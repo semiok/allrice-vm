@@ -81,6 +81,7 @@ describe('B0 anchors against the built workspace', () => {
   const common = [
     'apps/worker/dist/index.js',
     'apps/worker/dist/person-vm/native-model-turn/execution.js',
+    'apps/worker/dist/person-vm/native-model-turn/managed-stream.js',
     'apps/worker/dist/person-vm/model-authorization/account-model.js',
     'apps/worker/dist/person-vm/production-scheduled-model.js',
     'apps/worker/dist/person-vm/production-host.js',
@@ -136,6 +137,10 @@ describe('B0 anchors against the built workspace', () => {
           probe === 'heavy',
         );
       }
+      if (path.endsWith('/managed-stream.js')) {
+        expect(loaded.source).toContain('.streamAdmission(request, signal,');
+        expect(loaded.source).toContain('.issueManaged(request);');
+      }
     });
 
     it('stages the actual Guest adapters with reference and turn-read marks', () => {
@@ -165,10 +170,61 @@ describe('B0 anchors against the built workspace', () => {
         ),
         'utf8',
       );
-      checkModule(guestSource(adapter, runId));
+      const stagedAdapter = guestSource(adapter, runId);
+      expect(stagedAdapter).toContain(
+        'bench42Guest(reference, managedSelection)',
+      );
+      checkModule(stagedAdapter);
       checkModule(guestReferenceSource(owner, runId));
       checkModule(guestTurnControlSource(control, runId));
     });
+  });
+
+  it('emits Guest fetch and frame keys for managed and legacy streams', async () => {
+    const reference = 'legacy-reference';
+    const selection = Buffer.from(
+      JSON.stringify({ recipient: Buffer.alloc(32, 1).toString('base64url') }),
+    ).toString('base64url');
+    const source = guestSource(
+      `async function* stream(reference, managedSelection) {
+        const response = await fetch(this.endpoint, {});
+        for (const chunk of response) {
+          yield chunk;
+        }
+      }`,
+      'a'.repeat(32),
+    );
+    const body = source.slice(source.indexOf('function streamIdentity('));
+    for (const [legacy, managed, identity] of [
+      [reference, undefined, reference],
+      [undefined, selection, 'managed:' + selection],
+    ] as const) {
+      const events: unknown[] = [];
+      await runInNewContext(
+        body + '\nstream.call({ endpoint: "stub" }, legacy, managed).next();',
+        {
+          bench42Append: (_path: string, line: string) =>
+            events.push(JSON.parse(line)),
+          bench42Hash: createHash,
+          fetch: async () => [{ type: 'text-delta', text: 'x' }],
+          process,
+          legacy,
+          managed,
+        },
+      );
+      const referenceKey = createHash('sha256')
+        .update(identity)
+        .digest('hex')
+        .slice(0, 24);
+      expect(events).toEqual([
+        expect.objectContaining({ stage: 'guest.stream_fetch', referenceKey }),
+        expect.objectContaining({
+          stage: 'guest.frame',
+          kind: 'text-delta',
+          referenceKey,
+        }),
+      ]);
+    }
   });
 
   it.each([

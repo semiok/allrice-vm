@@ -29,6 +29,28 @@ const identifier = (value) =>
     ? value
     : undefined;
 
+// Hash the same wire value on the Guest and Worker. The managed selection
+// already carries a fresh recipient, so tracing needs no extra decoding.
+function streamIdentity(reference, managedSelection) {
+  if (managedSelection === undefined) return reference;
+  if (
+    reference === undefined &&
+    typeof managedSelection === 'string' &&
+    managedSelection.length > 0 &&
+    managedSelection.length <= 2048
+  )
+    return 'managed:' + managedSelection;
+}
+
+function streamReferenceKey({ headers }) {
+  return key(
+    streamIdentity(
+      headers['x-allrice-model-call-reference'],
+      headers['x-allrice-managed-model-selection'],
+    ),
+  );
+}
+
 export function replaceObservation(source, anchor, replacement, label) {
   if (source.split(anchor).length !== 2)
     throw Error('BENCH_TRACE_ANCHOR_CHANGED ' + label);
@@ -482,37 +504,34 @@ function executionSource(source) {
     '"schedule-write-guard-invalid"',
     { count: 2 },
   );
-  const entry = 'async resolve(request, binding, signal) {';
-  const resolveEnd = 'return await run(signal, resolve);';
+  const run = 'return await run(signal, resolve);';
   const failure = 'logModelReferenceFailure(stage, error, signal);';
   const dispatch = 'async dispatch(response, current) {';
-  const dispatchEnd = "signal.removeEventListener('abort', abort);";
-  const ready = 'const wanted = await readSelection(request, active);';
+  const dispatchEnd =
+    /signal\.removeEventListener\('abort', abort\);\s+\}\s+(?=\},\s+\};)/u.exec(
+      source,
+    )?.[0];
+  const ready =
+    /const wanted = managed\s+\? \{ \.\.\.managed, managed: managed\.locator \}\s+: await readSelection\(request, active\);/u.exec(
+      source,
+    )?.[0];
+  if (!ready) throw Error('BENCH_TRACE_ANCHOR_CHANGED reference-selection');
+  if (!dispatchEnd)
+    throw Error('BENCH_TRACE_ANCHOR_CHANGED reference-dispatch-end');
   const bind = 'const call = attributed?.call ?? proposedCall;';
   const issue = 'response.end(JSON.stringify({ reference }));';
   const egress = 'onAuthorizationFailure(error, current) {';
-  let result = replaceObservation(
-    source,
-    entry,
-    entry + '\nreturn ' + use + '.withinReference(request, async () => {',
-    'reference-start',
-  );
-  // Close the injected scope around the existing resolve try/catch.
-  const index = result.indexOf(resolveEnd);
-  const marker = result.indexOf('}));', index);
-  const end = result.lastIndexOf('},', marker);
-  if (
-    index < 0 ||
-    marker < index ||
-    end < index ||
-    result.indexOf(resolveEnd, index + 1) !== -1
-  )
-    throw Error('BENCH_TRACE_ANCHOR_CHANGED reference-end');
-  result = result.slice(0, end) + '});\n' + result.slice(end);
   for (const [anchor, change, label] of [
     [
+      run,
+      'return await ' +
+        use +
+        '.withinReference(request, () => run(signal, resolve));',
+      'reference-run',
+    ],
+    [
       ready,
-      ready + use + '.select(wanted.sessionId, wanted.recipient);',
+      ready + '\n' + use + '.select(wanted.sessionId, wanted.recipient);',
       'reference-selection',
     ],
     [
@@ -532,6 +551,7 @@ function executionSource(source) {
       dispatch + '\nreturn ' + use + '.withinReference(request, async () => {',
       'reference-dispatch-start',
     ],
+    [dispatchEnd, dispatchEnd + '});\n', 'reference-dispatch-end'],
     [issue, use + '.issue(reference);\n' + issue, 'reference-issue'],
     [
       'logModelReferenceFailure(dispatchStage, error, current);',
@@ -541,21 +561,12 @@ function executionSource(source) {
     ],
     [
       failure,
-      use + '.fault(stage, error, signal);\n' + failure,
+      use + '.fault(stage, error, signal, request);\n' + failure,
       'reference-resolution-failure',
     ],
   ])
-    result = replaceObservation(result, anchor, change, label);
-  // Only the method after the existing finally is closed, not the try scope.
-  const cleanup = result.indexOf(dispatchEnd, result.indexOf(dispatch));
-  const methodEnd = result.indexOf('},', cleanup);
-  if (
-    cleanup < 0 ||
-    methodEnd < 0 ||
-    result.indexOf('}', cleanup) === methodEnd
-  )
-    throw Error('BENCH_TRACE_ANCHOR_CHANGED reference-dispatch-end');
-  return result.slice(0, methodEnd) + '});\n' + result.slice(methodEnd);
+    source = replaceObservation(source, anchor, change, label);
+  return source;
 }
 
 export function gatewaySource(source) {
@@ -613,47 +624,47 @@ export function gatewaySource(source) {
 }
 
 function streamAdmissionSource(source) {
-  const first = 'const modelService = {';
-  const start = source.indexOf(first);
-  const end = source.indexOf('const vmCleanupTimeoutMs =', start);
-  if (
-    start < 0 ||
-    end < start ||
-    source.indexOf(first, start + first.length) !== -1
-  )
-    throw Error('BENCH_TRACE_ANCHOR_CHANGED stream-service');
   const method = 'async resolve(request, binding, signal) {';
-  const dispatch = 'modelOwner.handle(request, response, call, active),';
-  let service = source.slice(start, end);
-  service = replaceObservation(
-    service,
-    method,
-    method +
-      '\nreturn ' +
-      use +
-      '.streamAdmission(request, signal, async () => {',
-    'stream-admission',
-  );
-  service = replaceObservation(
-    service,
-    dispatch,
-    dispatch +
-      '\nonAuthorizationFailure(error, active) { ' +
-      use +
-      '.streamAdmissionFailure(request, "egress_authorization", error, active); },',
-    'stream-egress-failure',
-  );
-  const close = service.indexOf('};', service.indexOf(dispatch));
-  const boundary = service.indexOf('},', close + 2);
-  if (close < 0 || boundary < close)
-    throw Error('BENCH_TRACE_ANCHOR_CHANGED stream-admission-end');
-  return (
-    source.slice(0, start) +
-    service.slice(0, boundary) +
-    '});\n' +
-    service.slice(boundary) +
-    source.slice(end)
-  );
+  const dispatch = 'async dispatch(response, active) {';
+  const redeem = 'await input.redeemManaged(call, active);';
+  const issue = 'handles.set(handle, { request, signal, stream, expires });';
+  const end = /managed\?\.close\(\);\s+throw error;\s+\}\s+(?=\},\s+\};)/u.exec(
+    source,
+  )?.[0];
+  if (!end) throw Error('BENCH_TRACE_ANCHOR_CHANGED stream-admission-end');
+  for (const [anchor, change, label] of [
+    [
+      method,
+      method +
+        '\nreturn ' +
+        use +
+        '.streamAdmission(request, signal, async () => {',
+      'stream-admission',
+    ],
+    [end, end + '});\n', 'stream-admission-end'],
+    [
+      dispatch,
+      'onAuthorizationFailure(error, active) { ' +
+        use +
+        '.streamAdmissionFailure(request, "egress_authorization", error, active); },\n' +
+        dispatch,
+      'stream-egress-failure',
+    ],
+    [
+      redeem,
+      'await ' +
+        use +
+        '.withinReference(request, () => input.redeemManaged(call, active));',
+      'stream-redeem',
+    ],
+    [
+      issue,
+      issue + '\n' + use + '.issueManaged(request);',
+      'stream-managed-issue',
+    ],
+  ])
+    source = replaceObservation(source, anchor, change, label);
+  return source;
 }
 
 function egressSource(source) {
@@ -1062,7 +1073,7 @@ export function guestSource(source, runId) {
     replaceObservation(
       source,
       request,
-      'const observe = bench42Guest(reference);\nobserve("guest.stream_fetch");\n' +
+      'const observe = bench42Guest(reference, managedSelection);\nobserve("guest.stream_fetch");\n' +
         request,
       'guest-stream-fetch',
     ),
@@ -1073,9 +1084,11 @@ export function guestSource(source, runId) {
   return (
     `import { appendFileSync as bench42Append } from 'node:fs';
 import { createHash as bench42Hash } from 'node:crypto';
-function bench42Guest(reference) {
-  if (typeof reference !== 'string') return () => {};
-  const referenceKey = bench42Hash('sha256').update(reference).digest('hex').slice(0, 24);
+${streamIdentity.toString()}
+function bench42Guest(reference, managedSelection) {
+  const identity = streamIdentity(reference, managedSelection);
+  if (typeof identity !== 'string' || !identity) return () => {};
+  const referenceKey = bench42Hash('sha256').update(identity).digest('hex').slice(0, 24);
   const seen = new Set();
   return (stage, chunk) => {
     const kind = chunk?.type;
@@ -1123,7 +1136,10 @@ export function guestReferenceSource(source, runId) {
     'guest-turn-claim-bridge',
   );
   const entry =
-    'async function resolveCallReference(selection, active, purpose) {';
+    /async function resolveCallReference\(\s*selection,\s*active,\s*purpose,\s*invocation,?\s*\) \{/u.exec(
+      source,
+    )?.[0];
+  if (!entry) throw Error('BENCH_TRACE_ANCHOR_CHANGED guest-reference-owner');
   const start = source.indexOf(entry);
   const end = source.indexOf('const groups = new Map(', start);
   if (
@@ -2007,11 +2023,22 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
       clock.getStore().keys.referenceKey = key(reference);
       record('worker.reference_issued');
     },
+    issueManaged(request) {
+      // The internal handle is issued on this stream request. Only its
+      // correlation key is recorded alongside the same call-binding stages.
+      record(
+        'worker.reference_issued',
+        { modelProtocol: 'managed' },
+        requests.get(request),
+      );
+    },
     stream(request, binding, response, callback) {
       const keys = {
         sessionKey: key(binding?.native?.sessionId),
         nativeCallKey: key(binding?.native?.callId),
-        referenceKey: key(request.headers['x-allrice-model-call-reference']),
+        referenceKey:
+          requests.get(request)?.keys.referenceKey ??
+          streamReferenceKey(request),
       };
       const context = { keys, frames: new Set() };
       return clock.run(context, () => {
@@ -2024,9 +2051,7 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
     },
     async streamAdmission(request, signal, callback) {
       const context = {
-        keys: {
-          referenceKey: key(request.headers['x-allrice-model-call-reference']),
-        },
+        keys: { referenceKey: streamReferenceKey(request) },
       };
       requests.set(request, context);
       return clock.run(context, async () => {
@@ -2044,9 +2069,7 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
     },
     earlyStreamFailure(request, checkpoint, error, signal) {
       if (request.url !== '/v1/stream' || request.method !== 'POST') return;
-      const referenceKey = key(
-        request.headers['x-allrice-model-call-reference'],
-      );
+      const referenceKey = streamReferenceKey(request);
       if (!referenceKey) return;
       requests.set(request, { keys: { referenceKey } });
       globalThis[symbol].fault(checkpoint, error, signal, request);
@@ -2571,6 +2594,8 @@ export function workerTraceHooks(checkout, probe) {
   const worker = pathToFileURL(join(checkout, 'apps/worker/dist/')).href;
   const workerEntry = worker + 'index.js';
   const execution = worker + 'person-vm/native-model-turn/execution.js';
+  const managedStream =
+    worker + 'person-vm/native-model-turn/managed-stream.js';
   const host = worker + 'person-vm/production-host.js';
   const launch = worker + 'native-web/launch.js';
   const tasks = worker + 'native-web/account-host/tasks.js';
@@ -2619,6 +2644,7 @@ export function workerTraceHooks(checkout, probe) {
       if (
         ![
           execution,
+          managedStream,
           workerEntry,
           host,
           egress,
@@ -2650,11 +2676,10 @@ export function workerTraceHooks(checkout, probe) {
         return result;
       let source = Buffer.from(result.source).toString('utf8');
       if (url === execution) source = executionSource(source);
+      else if (url === managedStream) source = streamAdmissionSource(source);
       else if (url === workerEntry) source = shutdownEntrySource(source);
       else if (url === host)
-        source = idleReadSource(
-          hostShutdownSource(streamAdmissionSource(source)),
-        );
+        source = idleReadSource(hostShutdownSource(source));
       else if (url === personVm) source = vmShutdownSource(source);
       else if (url === transport) source = firstWriteSource(source);
       else if (url === ownedTransport) source = ownedSocketSource(source);
