@@ -37,7 +37,13 @@ import { nativeWebLaunchOnGuest, prepareNativeWebLaunch } from '../launch.js';
 import {
   NativeAccountWriteCarrierRetired,
   openNativeWebOwner,
+  type NativeWebOwner,
 } from '../owner.js';
+import {
+  accountStageTurnPreparation,
+  accountTurnPreparationCapability,
+  accountTurnPreparationWire,
+} from '../account-capabilities/turn-context-wire.js';
 import { accountGuestProviderProof } from '../account-terminal-provider.js';
 import {
   accountEmployeeToolPromptProof,
@@ -47,6 +53,7 @@ import { waitForPromptFact } from '../prompt-observation.js';
 import type { AccountHostInbox } from './inbox.js';
 import type { AccountHostNative } from './native.js';
 import { currentOrigin } from './sessions.js';
+import { pushAccountTurnPreparation } from './turn-context.js';
 import {
   noteAccountTeamHistoryRevoked,
   noteAccountTeamReturnVerified,
@@ -61,6 +68,8 @@ import {
 } from './state.js';
 
 const home = '/var/lib/allrice/host-private/dsh';
+const { proof: turnPreparationProof, staged: turnPreparationStaged } =
+  accountTurnPreparationWire(z);
 
 class AccountGuestIdentityMismatch extends PersonVmError {
   constructor() {
@@ -138,9 +147,42 @@ export function createAccountHostLifecycle(
       input.lifetime,
       entry.stop.signal,
     ]);
-    const owner = await openNativeWebOwner({
+    let canPushTurnPreparation = false;
+    const owner: NativeWebOwner = await openNativeWebOwner({
       account: true,
       retainedAccountJob: true,
+      prepareAccountTurn(locator, caller) {
+        if (!canPushTurnPreparation) return;
+        return pushAccountTurnPreparation({
+          entry,
+          jobId: job.jobId,
+          locator,
+          caller,
+          async stage(candidate, active, beforeSend) {
+            const reply = await call(
+              entry,
+              accountStageTurnPreparation,
+              candidate,
+              active,
+              owner,
+              async (checking) => {
+                checking.throwIfAborted();
+                entry.stop.signal.throwIfAborted();
+                owner.jobExited.throwIfAborted();
+                if (
+                  entries.get(host.personId) !== entry ||
+                  entry.owner !== owner ||
+                  entry.job !== job
+                )
+                  throw denied();
+              },
+              beforeSend,
+            );
+            if (turnPreparationStaged.parse(reply).scopeId !== locator.scopeId)
+              throw unavailable();
+          },
+        });
+      },
       scope: {
         binding: host,
         signal: active,
@@ -211,6 +253,9 @@ export function createAccountHostLifecycle(
         .object({ goalEnabled: z.literal(true) })
         .safeParse(evidence).success;
       if (entry.goalExpected === true && !goalAvailable) throw unavailable();
+      canPushTurnPreparation =
+        turnPreparationProof.parse(evidence).turnPreparation ===
+        accountTurnPreparationCapability;
       entry.goalAvailable = goalAvailable;
       entry.adapter = accountModelAdapterForGuest(entry.adapter, evidence);
     } catch (error) {

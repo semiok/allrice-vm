@@ -1,11 +1,14 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { DEntryEmployeeSessionBinding as Binding } from '@allrice/contracts';
 import type { Agent } from '@deepseek-ai/dsh-agent';
+import type { UserMessage } from '@deepseek-ai/dsh-session';
 import {
   accountTurnBindingPending,
   accountTurnProtocolUnconfirmed,
   type AccountTurnBindingPending,
+  type AccountTurnCandidate,
   type AccountTurnDispatch,
+  type AccountTurnNativeReceipt,
   type AccountTurnPrep,
 } from './turn-context-wire.js';
 
@@ -21,14 +24,47 @@ type Preparation = Turn & {
   binding: Binding;
   value?: AccountTurnPrep;
   supportsProjection: boolean;
+  pushed?: ClaimedPreparation;
 };
 type Dispatch = Turn & { configuring: boolean };
 type LegacyBinding = { binding: Binding; supportsTurnContext?: true };
+type NativeInput = Pick<UserMessage, 'id' | 'source'>;
+type ClaimedPreparation = {
+  candidate: AccountTurnCandidate;
+  messageId: string;
+  caller?: AbortSignal;
+  entered?: true;
+  dispatched?: 'push' | 'pull';
+  receipt?: AccountTurnNativeReceipt;
+};
+type Claim = {
+  session: Agent['session'];
+  turn: number;
+  preparation?: ClaimedPreparation;
+};
+const stagedPreparationMs = 6_000;
+const stagedPreparationLimit = 32;
+
+function matchesOccurrence(
+  candidate: AccountTurnCandidate,
+  message: NativeInput,
+) {
+  const { source } = message;
+  return (
+    source.kind === 'user' &&
+    'rpcId' in source &&
+    source.rpcId === candidate.locator.requestId &&
+    source.principal?.kind === 'allrice-d-entry' &&
+    'scopeId' in source.principal &&
+    source.principal.scopeId === candidate.locator.scopeId
+  );
+}
 
 export function createGuestTurnContext(input: {
   lifetime: AbortSignal;
   eligible(agent: Agent): boolean;
   assertBinding(agent: Agent, binding: Binding): void;
+  modelSelection?: boolean;
   readPrep(
     id: string,
     active: AbortSignal,
@@ -54,6 +90,46 @@ export function createGuestTurnContext(input: {
     Pick<Turn, 'agent' | 'session'>
   >();
   const dispatch = new AsyncLocalStorage<Dispatch>();
+  // One candidate per root, including a cold Session before DSH opens its
+  // Agent. A canceled offer can leave no native event to clear that candidate.
+  const staged = new Map<
+    string,
+    {
+      expiresAt: number;
+      agent?: Agent;
+      session?: Agent['session'];
+      candidate: AccountTurnCandidate;
+    }
+  >();
+  input.lifetime.addEventListener('abort', () => staged.clear(), {
+    once: true,
+  });
+  const claimed = new WeakMap<Agent, Claim>();
+
+  function currentClaim(agent: Agent) {
+    const claim = claimed.get(agent);
+    return claim?.session === agent.session ? claim : undefined;
+  }
+
+  function stagedFor(agent: Agent) {
+    const id = agent.session.id;
+    const pending = staged.get(id);
+    if (!pending) return;
+    if (
+      pending.expiresAt <= performance.now() ||
+      (pending.agent &&
+        (pending.agent !== agent || pending.session !== agent.session))
+    ) {
+      staged.delete(id);
+      return;
+    }
+    return pending.candidate;
+  }
+
+  function needsCurrentModel(wantsModel?: boolean) {
+    // A database picker write does not advance the Guest's projection.
+    return input.modelSelection === true && wantsModel !== false;
+  }
 
   function assertTurn(turn: Turn) {
     turn.active.throwIfAborted();
@@ -68,6 +144,11 @@ export function createGuestTurnContext(input: {
       context.scope !== turn.agent ||
       context.signal !== turn.caller
     )
+      throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+  }
+
+  function assertPushed(turn: Turn, pushed?: ClaimedPreparation) {
+    if (pushed && currentClaim(turn.agent)?.preparation !== pushed)
       throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
   }
 
@@ -88,6 +169,126 @@ export function createGuestTurnContext(input: {
   }
 
   return {
+    stage(
+      agent: Agent | undefined,
+      candidate: AccountTurnCandidate,
+      signal: AbortSignal,
+    ) {
+      input.lifetime.throwIfAborted();
+      signal.throwIfAborted();
+      const { locator, preparation } = candidate;
+      const binding = preparation.sessionBinding.binding;
+      if (
+        locator.sessionId !== binding.nativeSessionId ||
+        (agent && locator.sessionId !== agent.session.id)
+      )
+        throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+      if (agent) input.assertBinding(agent, binding);
+      const now = performance.now();
+      for (const [id, pending] of staged)
+        if (pending.expiresAt <= now) staged.delete(id);
+      const existing = staged.get(locator.sessionId);
+      if (
+        existing?.candidate.locator.scopeId === locator.scopeId ||
+        (agent &&
+          currentClaim(agent)?.preparation?.candidate.locator.scopeId ===
+            locator.scopeId)
+      )
+        throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+      if (!existing && staged.size >= stagedPreparationLimit) return false;
+      staged.set(locator.sessionId, {
+        expiresAt: now + stagedPreparationMs,
+        agent,
+        session: agent?.session,
+        candidate,
+      });
+      return true;
+    },
+    claim(agent: Agent, message: NativeInput, turn: number) {
+      const prior = currentClaim(agent);
+      const pending = stagedFor(agent);
+      const matching = pending && matchesOccurrence(pending, message);
+      if (matching) staged.delete(agent.session.id);
+      if (prior?.turn === turn) {
+        // A turn with more than one claimed input has its own read path.
+        prior.preparation = undefined;
+        return;
+      }
+      claimed.set(agent, {
+        session: agent.session,
+        turn,
+        preparation: matching
+          ? { candidate: pending, messageId: message.id }
+          : undefined,
+      });
+    },
+    enter(
+      agent: Agent,
+      turn: number,
+      caller: AbortSignal,
+      messages: readonly NativeInput[],
+    ) {
+      const claim = currentClaim(agent);
+      const prep = claim?.preparation;
+      const inputs = messages.filter(
+        (message) => message.source.kind !== 'runtime-context',
+      );
+      const [message] = inputs;
+      if (
+        claim?.turn === turn &&
+        prep?.caller === caller &&
+        !caller.aborted &&
+        inputs.length === 1 &&
+        message &&
+        message.id === prep.messageId &&
+        matchesOccurrence(prep.candidate, message)
+      )
+        prep.entered = true;
+    },
+    recordAdoption(agent: Agent, message: NativeInput, sequence: number) {
+      const claim = currentClaim(agent);
+      const prep = claim?.preparation;
+      if (
+        claim &&
+        prep?.entered &&
+        prep.dispatched === 'push' &&
+        !prep.receipt &&
+        prep.caller &&
+        !prep.caller.aborted &&
+        !input.lifetime.aborted &&
+        message.id === prep.messageId &&
+        matchesOccurrence(prep.candidate, message)
+      )
+        prep.receipt = {
+          ...prep.candidate.locator,
+          messageId: message.id,
+          turn: claim.turn,
+          sequence,
+        };
+    },
+    receipt(agent: Agent, caller: AbortSignal) {
+      const prep = currentClaim(agent)?.preparation;
+      if (
+        prep?.receipt &&
+        prep.caller === caller &&
+        !caller.aborted &&
+        !input.lifetime.aborted
+      ) {
+        input.assertBinding(
+          agent,
+          prep.candidate.preparation.sessionBinding.binding,
+        );
+        return prep.receipt;
+      }
+    },
+    discard(agent: Agent, message: NativeInput) {
+      const pending = stagedFor(agent);
+      if (pending && matchesOccurrence(pending, message))
+        staged.delete(agent.session.id);
+    },
+    finishTurn(agent: Agent, turn: number) {
+      if (currentClaim(agent)?.turn === turn) claimed.delete(agent);
+    },
     async withPrep<T>(
       context: Assembly,
       assemble: (model?: ModelRoute) => Promise<T>,
@@ -100,15 +301,23 @@ export function createGuestTurnContext(input: {
       const enclosing = prep.get(context);
       if (enclosing) {
         assertAssembly(enclosing, context);
+        assertPushed(enclosing, enclosing.pushed);
         input.assertBinding(agent, enclosing.binding);
         return assemble(enclosing.value?.modelRoute);
       }
       const turn = begin(agent, signal, owner);
-      const receipt = await input.readPrep(
-        turn.session.id,
-        turn.active,
-        wantsModel,
-      );
+      const candidate = currentClaim(agent)?.preparation;
+      const pushed =
+        candidate &&
+        !needsCurrentModel(wantsModel) &&
+        !candidate.dispatched &&
+        (!candidate.caller || candidate.caller === turn.caller)
+          ? candidate
+          : undefined;
+      if (pushed) pushed.caller = turn.caller;
+      const receipt =
+        pushed?.candidate.preparation ??
+        (await input.readPrep(turn.session.id, turn.active, wantsModel));
       assertAssembly(turn, context);
       const unconfirmed = receipt === accountTurnProtocolUnconfirmed;
       const value = unconfirmed || 'status' in receipt ? undefined : receipt;
@@ -131,10 +340,12 @@ export function createGuestTurnContext(input: {
         value,
         supportsProjection:
           value !== undefined || current.supportsTurnContext === true,
+        pushed,
       });
       try {
         const result = await assemble(value?.modelRoute);
         assertAssembly(turn, context);
+        assertPushed(turn, pushed);
         input.assertBinding(agent, binding);
         return result;
       } finally {
@@ -145,6 +356,7 @@ export function createGuestTurnContext(input: {
       const outcome = prep.get(context);
       if (!outcome) return;
       assertAssembly(outcome, context);
+      assertPushed(outcome, outcome.pushed);
       input.assertBinding(outcome.agent, outcome.binding);
       return (
         outcome.value ??
@@ -155,6 +367,7 @@ export function createGuestTurnContext(input: {
       const turn = prep.get(context);
       if (!turn) return;
       assertAssembly(turn, context);
+      assertPushed(turn, turn.pushed);
       return turn.active;
     },
     async withDispatch<T, R>(
@@ -176,11 +389,23 @@ export function createGuestTurnContext(input: {
       // DSH publishes the request header after this waterfall returns.
       // Complete binding and model authorization after inner configuration.
       assertTurn(turn);
+      const prepared = currentClaim(agent)?.preparation;
+      const pushed =
+        prepared?.caller === signal &&
+        prepared.entered &&
+        !prepared.dispatched &&
+        !needsCurrentModel(wantsModel) &&
+        input.eligible(agent)
+          ? prepared
+          : undefined;
+      if (prepared?.caller === signal)
+        prepared.dispatched = pushed ? 'push' : 'pull';
       const legacy = legacyTurns.get(signal);
       const outcome =
-        legacy?.agent === agent && legacy.session === turn.session
+        pushed?.candidate.preparation ??
+        (legacy?.agent === agent && legacy.session === turn.session
           ? undefined
-          : await input.readDispatch(turn.session.id, turn.active, wantsModel);
+          : await input.readDispatch(turn.session.id, turn.active, wantsModel));
       assertTurn(turn);
       const binding = outcome
         ? outcome.sessionBinding.binding
@@ -189,6 +414,7 @@ export function createGuestTurnContext(input: {
       input.assertBinding(agent, binding);
       const result = await finish(config, outcome?.modelRoute);
       assertTurn(turn);
+      assertPushed(turn, pushed);
       input.assertBinding(agent, binding);
       return result;
     },

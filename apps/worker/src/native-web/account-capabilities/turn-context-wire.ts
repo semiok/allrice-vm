@@ -9,6 +9,8 @@ export const accountTurnProtocolUnconfirmed = Symbol(
 export const accountTurnProtocolHeader = 'x-allrice-account-turn-protocol';
 export const accountTurnBindingPending = { status: 'binding_pending' } as const;
 export type AccountTurnBindingPending = typeof accountTurnBindingPending;
+export const accountTurnPreparationCapability = 'turn-prep-v1';
+export const accountStageTurnPreparation = 'stage-turn-prep';
 
 export function accountTurnContextCommands(z: typeof Zod) {
   const id = z.string().min(1).max(256);
@@ -59,3 +61,34 @@ export type AccountTurnDispatch = Zod.infer<
 export type AccountTurnPrep = Zod.infer<
   ReturnType<typeof accountTurnContextReceipts>['prep']
 >;
+
+export function accountTurnPreparationWire(z: typeof Zod) {
+  const id = z.string().min(1).max(256);
+  const locator = z.strictObject({
+    sessionId: id,
+    scopeId: z.uuid(),
+    requestId: id,
+  });
+  return {
+    proof: z.object({
+      turnPreparation: z.literal(accountTurnPreparationCapability).optional(),
+    }),
+    candidate: z.strictObject({
+      locator,
+      preparation: accountTurnContextReceipts(z).prep.extend({
+        modelRoute: z.null(),
+      }),
+    }),
+    staged: z.strictObject({ scopeId: z.uuid(), staged: z.boolean() }),
+  };
+}
+
+export type AccountTurnCandidate = Zod.infer<
+  ReturnType<typeof accountTurnPreparationWire>['candidate']
+>;
+export type AccountTurnLocator = AccountTurnCandidate['locator'];
+export type AccountTurnNativeReceipt = AccountTurnLocator & {
+  messageId: string;
+  turn: number;
+  sequence: number;
+};

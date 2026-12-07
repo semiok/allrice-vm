@@ -6,13 +6,16 @@ import { createGuestTurnContext } from './turn-context.js';
 import {
   accountTurnBindingPending,
   accountTurnContextReceipts,
+  accountTurnPreparationCapability,
+  accountTurnPreparationWire,
   accountTurnProtocolUnconfirmed,
   type AccountTurnBindingPending,
+  type AccountTurnCandidate,
   type AccountTurnDispatch,
   type AccountTurnPrep,
 } from './turn-context-wire.js';
 
-function fixture() {
+function fixture(modelSelection = false) {
   const agent = { session: { id: 'session' } } as Agent;
   const turn = new AbortController();
   const lifetime = new AbortController();
@@ -76,6 +79,7 @@ function fixture() {
   }));
   const authority = createGuestTurnContext({
     lifetime: lifetime.signal,
+    modelSelection,
     eligible: (subject) => subject === agent,
     assertBinding: vi.fn(),
     readPrep,
@@ -95,6 +99,206 @@ function fixture() {
     readLegacyBinding,
   };
 }
+
+type Fixture = ReturnType<typeof fixture>;
+type NativeInput = Parameters<Fixture['authority']['claim']>[1];
+
+function candidate(f: Fixture) {
+  return {
+    locator: {
+      sessionId: f.agent.session.id,
+      scopeId: randomUUID(),
+      requestId: randomUUID(),
+    },
+    preparation: { ...f.value, modelRoute: null },
+  } satisfies AccountTurnCandidate;
+}
+
+function nativeInput({ locator }: AccountTurnCandidate): NativeInput {
+  return {
+    id: randomUUID(),
+    source: {
+      kind: 'user',
+      rpcId: locator.requestId,
+      principal: { kind: 'allrice-d-entry', scopeId: locator.scopeId },
+    },
+  } as NativeInput;
+}
+
+async function claim(f: Fixture, pushed: AccountTurnCandidate, turn = 1) {
+  const message = nativeInput(pushed);
+  f.authority.stage(f.agent, pushed, f.lifetime.signal);
+  f.authority.claim(f.agent, message, turn);
+  await f.authority.withPrep(f.context, async (model) =>
+    expect(model).toBe(pushed.preparation.modelRoute),
+  );
+  f.authority.enter(f.agent, turn, f.turn.signal, [message]);
+  return message;
+}
+
+function dispatch(f: Fixture, configure = async () => 'configured') {
+  return f.authority.withDispatch(
+    f.agent,
+    f.turn.signal,
+    configure,
+    (config, model) => ({ config, model }),
+  );
+}
+
+it('replaces the two reverse reads on an exact native turn and attaches its receipt only on adoption', async () => {
+  const legacy = fixture();
+  await legacy.authority.withPrep(legacy.context, async () => {});
+  await dispatch(legacy);
+  expect(legacy.readPrep).toHaveBeenCalledOnce();
+  expect(legacy.readDispatch).toHaveBeenCalledOnce();
+
+  const f = fixture();
+  const pushed = candidate(f);
+  const message = await claim(f, pushed);
+  expect(f.authority.receipt(f.agent, f.turn.signal)).toBeUndefined();
+  await expect(dispatch(f)).resolves.toEqual({
+    config: 'configured',
+    model: null,
+  });
+  expect(f.readPrep).not.toHaveBeenCalled();
+  expect(f.readDispatch).not.toHaveBeenCalled();
+  expect(f.readLegacyBinding).not.toHaveBeenCalled();
+  expect(f.authority.receipt(f.agent, f.turn.signal)).toBeUndefined();
+  f.authority.recordAdoption(
+    f.agent,
+    { ...message, id: nativeInput(pushed).id },
+    13,
+  );
+  expect(f.authority.receipt(f.agent, f.turn.signal)).toBeUndefined();
+  f.authority.recordAdoption(f.agent, message, 14);
+  expect(f.authority.receipt(f.agent, f.turn.signal)).toEqual({
+    ...pushed.locator,
+    messageId: message.id,
+    turn: 1,
+    sequence: 14,
+  });
+  expect(
+    f.authority.receipt(f.agent, new AbortController().signal),
+  ).toBeUndefined();
+  await dispatch(f);
+  expect(f.readDispatch).toHaveBeenCalledOnce();
+});
+
+it('checks picker changes after native ACK and after configuration on a selectable root', async () => {
+  const f = fixture(true);
+  const pushed = candidate(f);
+  const message = nativeInput(pushed);
+  f.authority.stage(f.agent, pushed, f.lifetime.signal);
+  const selected = {
+    ...f.dispatchValue.modelRoute!,
+    model: 'selected after ACK',
+  };
+  f.readPrep.mockResolvedValueOnce({ ...f.value, modelRoute: selected });
+  f.authority.claim(f.agent, message, 1);
+  await f.authority.withPrep(f.context, async (route) =>
+    expect(route).toBe(selected),
+  );
+  f.authority.enter(f.agent, 1, f.turn.signal, [message]);
+  await expect(
+    dispatch(f, async () => {
+      // The product picker persists the new revision without editing the
+      // Guest's projection. The current reverse read must see the new route.
+      f.readDispatch.mockResolvedValueOnce(f.dispatchValue);
+      return 'reconfigured';
+    }),
+  ).resolves.toEqual({
+    config: 'reconfigured',
+    model: f.dispatchValue.modelRoute,
+  });
+  expect(f.readPrep).toHaveBeenCalledOnce();
+  expect(f.readDispatch).toHaveBeenCalledOnce();
+  f.authority.recordAdoption(f.agent, message, 14);
+  expect(f.authority.receipt(f.agent, f.turn.signal)).toBeUndefined();
+});
+
+it('stages a cold root and binds it to the exact Agent only when native DSH claims the occurrence', async () => {
+  const f = fixture();
+  const pushed = candidate(f);
+  expect(f.authority.stage(undefined, pushed, f.lifetime.signal)).toBe(true);
+  const message = nativeInput(pushed);
+  await f.authority.withPrep(f.context, async () => {});
+  expect(f.readPrep).toHaveBeenCalledOnce();
+  f.authority.claim(f.agent, message, 1);
+  await f.authority.withPrep(f.context, async (model) =>
+    expect(model).toBeNull(),
+  );
+  f.authority.enter(f.agent, 1, f.turn.signal, [message]);
+  expect(f.readPrep).toHaveBeenCalledOnce();
+  await expect(dispatch(f)).resolves.toEqual({
+    config: 'configured',
+    model: null,
+  });
+  expect(f.readDispatch).not.toHaveBeenCalled();
+});
+
+it('does not carry preparation to an adjacent turn, a different Agent, or an unclaimed message', async () => {
+  const f = fixture();
+  const previous = candidate(f);
+  const message = await claim(f, previous);
+  await dispatch(f);
+  f.authority.recordAdoption(f.agent, message, 14);
+  f.authority.finishTurn(f.agent, 1);
+  expect(f.authority.receipt(f.agent, f.turn.signal)).toBeUndefined();
+  const next = candidate(f);
+  f.authority.stage(f.agent, next, f.lifetime.signal);
+  f.authority.claim(f.agent, message, 2);
+  await f.authority.withPrep(
+    { ...f.context, signal: new AbortController().signal },
+    async () => {},
+  );
+  expect(f.readPrep).toHaveBeenCalledOnce();
+  const otherAgent = { ...f.agent } as Agent;
+  f.authority.claim(otherAgent, nativeInput(next), 2);
+  await f.authority.withPrep(
+    { ...f.context, signal: new AbortController().signal },
+    async () => {},
+  );
+  expect(f.readPrep).toHaveBeenCalledTimes(2);
+});
+
+it('joins caller cancellation and forgets the occurrence with a replaced Guest generation', async () => {
+  const f = fixture();
+  const pushed = candidate(f);
+  const message = await claim(f, pushed);
+  const reason = Error('caller cancelled');
+  await expect(
+    dispatch(f, async () => {
+      f.turn.abort(reason);
+      return 'configured';
+    }),
+  ).rejects.toBe(reason);
+  f.authority.recordAdoption(f.agent, message, 14);
+  expect(f.authority.receipt(f.agent, f.turn.signal)).toBeUndefined();
+  expect(f.readDispatch).not.toHaveBeenCalled();
+  f.lifetime.abort(Error('generation replaced'));
+  expect(() => f.authority.stage(f.agent, pushed, f.lifetime.signal)).toThrow(
+    'generation replaced',
+  );
+  const replacement = fixture();
+  replacement.authority.claim(replacement.agent, message, 1);
+  await replacement.authority.withPrep(replacement.context, async () => {});
+  expect(replacement.readPrep).toHaveBeenCalledOnce();
+});
+
+it('accepts an older authenticated prove response and rejects an ambiguous version or staged receipt', () => {
+  const { proof, staged, candidate: schema } = accountTurnPreparationWire(z);
+  expect(proof.parse({ host: {} }).turnPreparation).toBeUndefined();
+  expect(
+    proof.parse({ turnPreparation: accountTurnPreparationCapability })
+      .turnPreparation,
+  ).toBe(accountTurnPreparationCapability);
+  expect(proof.safeParse({ turnPreparation: 'unknown' }).success).toBe(false);
+  expect(staged.safeParse({ staged: true }).success).toBe(false);
+  expect(
+    schema.safeParse({ ...candidate(fixture()), messageId: 'not-yet-adopted' })
+      .success,
+  ).toBe(false);
+});
 
 it('shares a single prep across native reassembly and retires it at the decision boundary', async () => {
   const f = fixture();
