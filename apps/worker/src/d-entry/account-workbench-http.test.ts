@@ -32,7 +32,10 @@ import {
   type DEntryAccountDocument,
   type DEntryAccountWorkbenchOwner,
 } from './account-workbench-http.js';
-import { DEntryNativeUnavailable } from './native-owner.js';
+import {
+  DEntryNativeHostReplaced,
+  DEntryNativeUnavailable,
+} from './native-owner.js';
 
 vi.mock('@allrice/database', async (original) => ({
   ...(await original<typeof database>()),
@@ -1232,17 +1235,21 @@ it('retires only the admitted document under its original login', async (t) => {
   expect((await closed)[0]).toBe(4403);
 });
 
-it.each(['PROVIDER_FAILED', 'LEASE_LOST'] as const)(
-  'closes the fenced document after Host %s without sending a permission revocation',
-  async (code) => {
+it.each([
+  ['transient carrier failure', new PersonVmError('PROVIDER_FAILED'), 1011],
+  ['withdrawn lease', new PersonVmError('LEASE_LOST'), 1011],
+  ['verified Host replacement', new DEntryNativeHostReplaced(), 1012],
+] as const)(
+  'reauthorizes the fenced document after %s',
+  async (_case, cause, code) => {
     const f = await fixture({ onTestFinished });
     const peer = f.connect();
     await once(peer, 'message');
     const frames = vi.fn();
     peer.on('message', frames);
     const closed = once(peer, 'close');
-    f.revoke.abort(new PersonVmError(code));
-    expect((await closed)[0]).toBe(1012);
+    f.revoke.abort(cause);
+    expect((await closed)[0]).toBe(code);
     expect(frames).not.toHaveBeenCalled();
     const refresh = await f.post('status', {
       workspaceId: f.scope.workspaceId,

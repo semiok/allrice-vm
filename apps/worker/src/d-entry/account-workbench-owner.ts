@@ -52,7 +52,10 @@ import {
   type DEntryAccountDocument,
   type DEntryAccountWorkbenchOwner,
 } from './account-workbench-http.js';
-import { DEntryNativeUnavailable } from './native-owner.js';
+import {
+  DEntryNativeHostReplaced,
+  DEntryNativeUnavailable,
+} from './native-owner.js';
 import { nativeSessionActiveFailure } from './session-change.js';
 import { startAccountBrandMedia } from './account-brand-media-start.js';
 
@@ -599,7 +602,10 @@ export function createStageAAccountWorkbenchOwner(input: {
               observe,
             );
           } catch (error) {
-            if (error instanceof AccountWorkbenchHostLost)
+            if (
+              error instanceof AccountWorkbenchHostLost ||
+              error instanceof DEntryNativeHostReplaced
+            )
               documentStop.abort(error);
             throw error;
           }
@@ -633,7 +639,7 @@ export function createStageAAccountWorkbenchOwner(input: {
             !sameDEntryAccountHost(current.host, control.host) ||
             current.jobId !== control.jobId
           ) {
-            const replaced = new DEntryNativeUnavailable();
+            const replaced = new DEntryNativeHostReplaced();
             documentStop.abort(replaced);
             throw replaced;
           }
@@ -656,7 +662,10 @@ export function createStageAAccountWorkbenchOwner(input: {
             );
           else await checkCarrier(await currentControl(), active);
         } catch (error) {
-          if (error instanceof AccountWorkbenchHostLost)
+          if (
+            error instanceof AccountWorkbenchHostLost ||
+            error instanceof DEntryNativeHostReplaced
+          )
             documentStop.abort(error);
           throw error;
         }

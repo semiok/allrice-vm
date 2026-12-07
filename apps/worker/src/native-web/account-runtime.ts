@@ -21,6 +21,7 @@ import {
 } from '@allrice/database';
 import type { DEntryEmployeeSessionNativePort } from '@allrice/d-entry-principal/policy';
 import type { BusinessTransaction } from '../person-vm/production-dentry-business.js';
+import { DEntryNativeHostReplaced } from '../d-entry/native-owner.js';
 import {
   PersonVmError,
   PersonVmService,
@@ -905,6 +906,14 @@ export function createStageAAccountRuntime(input: {
     signal.throwIfAborted();
     const stopping =
       row?.phase === 'stopping' && (busy || row.stopReason === 'idle');
+    if (
+      expected &&
+      row?.phase === 'running' &&
+      row.jobId &&
+      (!sameDEntryAccountHost(row.key, expected.host) ||
+        row.jobId !== expected.jobId)
+    )
+      throw new DEntryNativeHostReplaced();
     if (
       expected &&
       (!row ||

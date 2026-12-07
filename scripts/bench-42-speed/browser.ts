@@ -5,6 +5,7 @@ import { addAbortListener } from 'node:events';
 import { mkdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { isDeepStrictEqual } from 'node:util';
 import type {
   Browser,
   BrowserContext,
@@ -306,6 +307,17 @@ type NativeEvent = {
   };
 };
 
+export function observeNativeFollowEvent(
+  events: Map<number, NativeEvent>,
+  event: NativeEvent,
+) {
+  if (event.seq === undefined) return 'new';
+  const prior = events.get(event.seq);
+  if (prior) return isDeepStrictEqual(prior, event) ? 'replay' : 'conflict';
+  events.set(event.seq, event);
+  return 'new';
+}
+
 type WireFrame = Invocation & {
   type?: string;
   endpoint?: string;
@@ -334,6 +346,7 @@ type Attempt = {
   error?: string;
   errorAtMonoMs?: number;
   requestFailure?: string;
+  followedEvents: Map<number, NativeEvent>;
   assistant: boolean;
   schedule?: {
     delaySeconds: number;
@@ -474,6 +487,10 @@ function watchWire(
           else run.turn = turn;
         }
         if (run.turn === undefined || data.turn !== run.turn) continue;
+        const observed = observeNativeFollowEvent(run.followedEvents, event);
+        if (observed === 'conflict')
+          recordAttemptError(run, 'native-follow-replay-mismatch');
+        if (observed !== 'new') continue;
         if (event.type === 'tool/call') {
           if (
             !run.schedule ||
@@ -668,6 +685,7 @@ function watchWire(
         session,
         prompt,
         output,
+        followedEvents: new Map(),
         assistant: false,
         ...(delaySeconds !== undefined && { schedule: { delaySeconds } }),
       };

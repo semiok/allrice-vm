@@ -108,6 +108,9 @@ export class DEntryNativeUnavailable extends Error {
   }
 }
 
+/** The current Host or native job has a different verified identity. */
+export class DEntryNativeHostReplaced extends DEntryNativeUnavailable {}
+
 /** The native editor root RPC returned a verified, joined failure reply. */
 export class DEntryNativeRootRejected extends DEntryNativeUnavailable {}
 

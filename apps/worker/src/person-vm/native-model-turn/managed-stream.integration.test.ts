@@ -132,15 +132,12 @@ it('consumes a handle only for the exact request, service signal and incarnation
         }),
       },
     });
-    const authorize = async (selected: ManagedStreamSelection) => {
-      expect(selected.subagentGrantEpoch).toBe(subagentGrantEpoch);
-      return {
-        call,
-        lifetime: owner.signal,
-        prepare: async () => {},
-        close: () => {},
-      };
-    };
+    const authorize = vi.fn(async (_selected: ManagedStreamSelection) => ({
+      call,
+      lifetime: owner.signal,
+      prepare: async () => {},
+      close: () => {},
+    }));
     await expect(
       other.resolve(request, call.vm, service.signal, authorize),
     ).rejects.toThrow('DENIED');
@@ -149,6 +146,9 @@ it('consumes a handle only for the exact request, service signal and incarnation
       call.vm,
       service.signal,
       authorize,
+    );
+    expect(authorize).toHaveBeenLastCalledWith(
+      expect.objectContaining({ subagentGrantEpoch }),
     );
     expect(() =>
       offered.consume(request, new AbortController().signal),
@@ -187,6 +187,7 @@ it('consumes a handle only for the exact request, service signal and incarnation
       service.signal,
       authorize,
     );
+    expect(authorize.mock.lastCall?.[0].subagentGrantEpoch).toBeUndefined();
     owner.abort();
     expect(() => replaced.consume(request, service.signal)).toThrow();
   } finally {

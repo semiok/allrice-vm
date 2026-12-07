@@ -82,6 +82,7 @@ import {
 } from './trace-probe.mjs';
 import { webPublicationSource } from './web-publication-trace.mjs';
 import { installGuestPhases } from './guest-phase-probe.mjs';
+import { observeNativeFollowEvent } from './browser.ts';
 
 const args = [
   '--person-vm-template',
@@ -91,6 +92,26 @@ const args = [
   '--out',
   '/tmp/new-result',
 ];
+
+it('counts a native tool event once across a reconnect snapshot', () => {
+  const follow = new Map();
+  const call = {
+    seq: 18,
+    type: 'tool/call',
+    data: { turn: 1, name: 'schedule_create', callId: 'call-1' },
+  };
+  expect(observeNativeFollowEvent(follow, call)).toBe('new');
+  expect(observeNativeFollowEvent(follow, structuredClone(call))).toBe(
+    'replay',
+  );
+  expect(
+    observeNativeFollowEvent(follow, {
+      ...call,
+      data: { ...call.data, callId: 'call-2' },
+    }),
+  ).toBe('conflict');
+  expect(observeNativeFollowEvent(follow, { ...call, seq: 19 })).toBe('new');
+});
 
 it('joins a managed handle issuance and an actual first write to the v2 stage', () => {
   const requestKey = '1'.repeat(24);

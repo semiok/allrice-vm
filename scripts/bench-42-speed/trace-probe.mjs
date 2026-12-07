@@ -2827,6 +2827,7 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
         });
     },
     fault(checkpoint, error, signal, request, code, errorType) {
+      const cause = error instanceof Error ? error.cause : undefined;
       record(
         'worker.failure',
         {
@@ -2835,6 +2836,10 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
           errorType: identifier(
             errorType ?? error?.name ?? signal?.reason?.name,
           ),
+          causeCode: firstWriteFailure(cause).code,
+          ...(cause instanceof AggregateError && {
+            causes: cause.errors.slice(0, 4).map(firstWriteFailure),
+          }),
         },
         request ? requests.get(request) : undefined,
       );

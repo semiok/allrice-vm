@@ -103,7 +103,10 @@ import {
   awaitAccountAuthorityRead,
   openAccountStreamAuthority,
 } from './account-stream-authority.js';
-import { DEntryNativeUnavailable } from './native-owner.js';
+import {
+  DEntryNativeHostReplaced,
+  DEntryNativeUnavailable,
+} from './native-owner.js';
 import {
   accountRpcFailures,
   joinsAccountPresentationWrite,
@@ -1888,11 +1891,15 @@ export function createDEntryAccountWorkbenchHandlers(
       peer.send(accountFramePrefix + JSON.stringify({ type: 'revoked' }));
       peer.close(4403);
     } else if (status === 401 || revokedStatus === 401) peer.close(4401);
-    else if (revoked?.aborted && accountCarrierLost(revoked.reason)) {
-      // The exact document is fenced. Recheck the login and obtain a new
-      // document on a live Host without presenting a permission rejection.
+    else if (
+      revoked?.aborted &&
+      revoked.reason instanceof DEntryNativeHostReplaced
+    ) {
       peer.close(1012);
-    } else if (revoked?.aborted || status < 500) {
+    } else if (
+      status < 500 ||
+      (revokedStatus !== undefined && revokedStatus < 500)
+    ) {
       peer.send(accountFramePrefix + JSON.stringify({ type: 'revoked' }));
       peer.close(4403);
     } else peer.close(1011);
