@@ -1,5 +1,8 @@
 import { DataAccessError, getEmployeeSkillCatalog } from '@allrice/database';
-import { requireEmployeePanelsContext } from '../../../../../../../lib/d-entry/employee-panels-context';
+import {
+  employeePanelsDependencies,
+  requireEmployeePanelsContext,
+} from '../../../../../../../lib/d-entry/employee-panels-context';
 import type { PanelRoute } from '../../../../../../../lib/d-entry/employee-panels-http';
 import {
   workbenchFileError,
@@ -16,6 +19,8 @@ export async function GET(request: Request, { params }: PanelRoute) {
       request,
       panelEmployeeInstanceId,
       false,
+      employeePanelsDependencies,
+      { finalReadCheck: true },
     );
     if (
       !scope.selection.threadId ||

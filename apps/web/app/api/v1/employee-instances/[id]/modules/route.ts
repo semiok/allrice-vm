@@ -15,6 +15,13 @@ type Route = { params: Promise<{ id: string }> };
 export async function GET(request: Request, { params }: Route) {
   try {
     const context = await requireRequestContext(request);
+    const viewer = request.headers.get('x-allrice-expected-viewer-id');
+    const login = request.headers.get('x-allrice-expected-session-id');
+    if (
+      (viewer !== null && viewer !== context.actor.id) ||
+      (login !== null && login !== context.sessionId)
+    )
+      throw new DataAccessError('authorization_denied');
     const workspaceId =
       new URL(request.url).searchParams.get('workspaceId') ??
       context.workspaceId;
@@ -22,7 +29,6 @@ export async function GET(request: Request, { params }: Route) {
       workspaceId,
       instanceId: UuidSchema.parse((await params).id).toLowerCase(),
     };
-    await listEmployeeInstanceModules(context, scope);
     request.signal.throwIfAborted();
     // App builtins are separate from the existing brand module bindings.
     const applicationModules = await readApplicationBuiltinModules('web');

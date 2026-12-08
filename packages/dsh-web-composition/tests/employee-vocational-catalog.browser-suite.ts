@@ -1474,10 +1474,14 @@ export function registerVocationalCatalogTests() {
             'true',
           );
           expect(await team.count()).toBe(0);
+          expect(
+            await teamStatus
+              .getByRole('button', { name: '重试', exact: true })
+              .count(),
+          ).toBe(0);
           teamReadable = true;
-          await teamStatus
-            .getByRole('button', { name: '重试', exact: true })
-            .click();
+          await select(/^通用技能 /);
+          await select(/^应用插件 /);
           await team
             .getByRole('button', { name: '已安装', exact: true })
             .waitFor();
@@ -1528,10 +1532,14 @@ export function registerVocationalCatalogTests() {
               .count(),
           ).toBe(0);
           expect(teamWrites).toBe(1);
+          expect(
+            await teamStatus
+              .getByRole('button', { name: '重试', exact: true })
+              .count(),
+          ).toBe(0);
           teamReadable = true;
-          await teamStatus
-            .getByRole('button', { name: '重试', exact: true })
-            .click();
+          await select(/^通用技能 /);
+          await select(/^应用插件 /);
           await team
             .getByRole('button', { name: '已安装', exact: true })
             .waitFor();
@@ -1874,6 +1882,40 @@ export function registerVocationalCatalogTests() {
           ).toBe(0);
           expect(writes).toHaveLength(confirmedWrites);
           expect(promptRequests).toBe(0);
+          await dialog('前端设计')
+            .getByRole('button', { name: '关闭', exact: true })
+            .click();
+          await shelf
+            .getByRole('button', { name: '返回聊天', exact: true })
+            .click();
+          const revoked = Promise.withResolvers<void>();
+          const started = Promise.withResolvers<void>();
+          await page.route('**/vocational-skills?*', async (route) => {
+            started.resolve();
+            await revoked.promise;
+            await route.fulfill({ status: 401, json: {} });
+          });
+          try {
+            await openCatalog(page);
+            await started.promise;
+            await card('前端设计').waitFor();
+            expect(
+              await shelf
+                .getByText('正在读取职业技能…', { exact: true })
+                .count(),
+            ).toBe(0);
+          } finally {
+            revoked.resolve();
+          }
+          await shelf
+            .getByText('当前账号或员工的面板权限已变化。', { exact: true })
+            .waitFor();
+          expect(await shelf.getByRole('article').count()).toBe(0);
+          expect(
+            await shelf
+              .getByRole('button', { name: '重试', exact: true })
+              .count(),
+          ).toBe(0);
           expect(errors).toEqual([]);
           await writeFile(
             join(out, 'identity.json'),

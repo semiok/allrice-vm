@@ -1,0 +1,145 @@
+import type { VocationalSkillScope } from './employee-vocational-skills-http';
+
+export type VocationalPanelRead =
+  'skills' | 'workflows' | 'brand-media' | 'team-task' | 'subagent';
+
+export function panelReadStatus(error: unknown) {
+  return error instanceof Error &&
+    'status' in error &&
+    typeof error.status === 'number'
+    ? error.status
+    : undefined;
+}
+
+export function panelReadDenied(error: unknown) {
+  const status = panelReadStatus(error);
+  return status === 401 || status === 403 || status === 404 || status === 410;
+}
+
+export function panelReadRetryable(error: unknown) {
+  const status = panelReadStatus(error);
+  return (
+    status === 408 ||
+    (status !== undefined && status >= 500) ||
+    error instanceof TypeError ||
+    (error instanceof DOMException && error.name === 'TimeoutError')
+  );
+}
+
+const cacheLifetimeMs = 90_000;
+const maxEntries = 48;
+
+function scopeKey(scope: VocationalSkillScope) {
+  return JSON.stringify([
+    scope.organizationId,
+    scope.personId,
+    scope.loginSessionId,
+    scope.workspaceId,
+    scope.employeeInstanceId,
+    scope.threadId ?? null,
+  ]);
+}
+
+/** Lives with the authenticated workbench. Cached projections carry no write
+ * authority, and private values never leave this document's memory. */
+export class VocationalPanelCache {
+  #entries = new Map<
+    string,
+    { resource: VocationalPanelRead; value: unknown; expires: number }
+  >();
+  #requests = new Map<VocationalPanelRead, AbortController>();
+  #listeners = new Set<() => void>();
+  #denied = new Set<string>();
+  #revision = 0;
+  #loginLost = false;
+
+  subscribe = (listener: () => void) => {
+    this.#listeners.add(listener);
+    return () => this.#listeners.delete(listener);
+  };
+
+  revision = () => this.#revision;
+
+  blocked(scope: VocationalSkillScope) {
+    return this.#loginLost || this.#denied.has(scopeKey(scope));
+  }
+
+  get<T>(scope: VocationalSkillScope, resource: VocationalPanelRead) {
+    if (!scope.loginSessionId || this.blocked(scope)) return undefined;
+    const entry = this.#entries.get(scopeKey(scope) + resource);
+    return entry && entry.expires > Date.now() ? (entry.value as T) : undefined;
+  }
+
+  invalidate(...resources: VocationalPanelRead[]) {
+    for (const [key, entry] of this.#entries)
+      if (!resources.length || resources.includes(entry.resource))
+        this.#entries.delete(key);
+    for (const [resource, controller] of this.#requests) {
+      if (resources.length && !resources.includes(resource)) continue;
+      this.#requests.delete(resource);
+      controller.abort();
+    }
+  }
+
+  reset() {
+    this.invalidate();
+    this.#denied.clear();
+    this.#revision++;
+    for (const listener of this.#listeners) listener();
+  }
+
+  readFailed(
+    scope: VocationalSkillScope,
+    resource: VocationalPanelRead,
+    error: unknown,
+  ) {
+    if (!panelReadDenied(error)) return;
+    if (panelReadStatus(error) === 401 || panelReadStatus(error) === 410) {
+      this.#loginLost = true;
+      this.reset();
+    } else if (resource === 'skills') {
+      this.invalidate();
+      this.#denied.add(scopeKey(scope));
+      this.#revision++;
+      for (const listener of this.#listeners) listener();
+    } else if (resource === 'brand-media') {
+      this.#entries.delete(scopeKey(scope) + resource);
+    } else this.invalidate(resource);
+  }
+
+  async load<T>(
+    scope: VocationalSkillScope,
+    resource: VocationalPanelRead,
+    signal: AbortSignal,
+    read: (signal: AbortSignal) => Promise<T>,
+  ): Promise<T> {
+    if (this.blocked(scope))
+      throw new DOMException('Access lost', 'AbortError');
+    const controller = this.#requests.get(resource) ?? new AbortController();
+    this.#requests.set(resource, controller);
+    const lifetime = AbortSignal.any([signal, controller.signal]);
+    lifetime.throwIfAborted();
+    const deadline = AbortSignal.any([lifetime, AbortSignal.timeout(8_000)]);
+    try {
+      const value = await read(deadline);
+      deadline.throwIfAborted();
+      if (scope.loginSessionId) {
+        const key = scopeKey(scope) + resource;
+        this.#entries.delete(key);
+        this.#entries.set(key, {
+          resource,
+          value,
+          expires: Date.now() + cacheLifetimeMs,
+        });
+        if (this.#entries.size > maxEntries) {
+          const [oldest] = this.#entries.keys();
+          this.#entries.delete(oldest!);
+        }
+      }
+      return value;
+    } catch (error) {
+      if (!lifetime.aborted) this.readFailed(scope, resource, error);
+      throw error;
+    }
+  }
+}

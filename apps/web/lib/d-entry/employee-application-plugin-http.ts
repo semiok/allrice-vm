@@ -21,7 +21,10 @@ import {
 } from '@allrice/database/team-task-plugin';
 import { apiProblem } from '../api-error-response';
 import { workbenchFileError, workbenchFileHeaders } from '../workbench-files';
-import { requireEmployeePanelsContext } from './employee-panels-context';
+import {
+  employeePanelsDependencies,
+  requireEmployeePanelsContext,
+} from './employee-panels-context';
 import type { PanelRoute } from './employee-panels-http';
 
 function notifySubagentChange(
@@ -69,8 +72,10 @@ export async function employeeApplicationPluginResponse(
       request,
       panelEmployeeInstanceId,
       write,
+      employeePanelsDependencies,
+      { finalReadCheck: true },
     );
-    const { context, identity } = await scope.current();
+    const { context, identity } = write ? await scope.current() : scope;
     // Installation is account-scoped. A supplied thread has already been
     // checked at the panel boundary.
     const employee = { ...identity, threadId: null };

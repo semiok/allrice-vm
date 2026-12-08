@@ -169,6 +169,7 @@ export async function readVocationalSkills(
       panelEmployeeInstanceId,
       false,
       vocationalSkillDependencies,
+      { finalReadCheck: true },
     );
     if (!request.headers.get('x-allrice-expected-viewer-id'))
       throw new DataAccessError('authorization_denied');

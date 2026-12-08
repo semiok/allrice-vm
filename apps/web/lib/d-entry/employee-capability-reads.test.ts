@@ -12,6 +12,7 @@ import type * as Database from '@allrice/database';
 import { GET as brandMedia } from '../../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/brand-media/route';
 import { GET as modules } from '../../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/modules/route';
 import { GET as sceneSkills } from '../../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/scene-skills/route';
+import { GET as workflows } from '../../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/capabilities/workflows/route';
 
 const ports = vi.hoisted(() => ({
   context: vi.fn(),
@@ -22,6 +23,14 @@ const ports = vi.hoisted(() => ({
   publishedScenes: vi.fn(),
   modules: vi.fn(),
   brand: vi.fn(),
+  begin: vi.fn(),
+  thread: vi.fn(),
+  generation: vi.fn(),
+  policy: vi.fn(),
+  details: vi.fn(),
+  personalWorkflow: vi.fn(),
+  publishedWorkflow: vi.fn(),
+  activeLayers: vi.fn(),
 }));
 vi.mock('@allrice/database', async (original) => ({
   ...(await original<typeof Database>()),
@@ -32,6 +41,14 @@ vi.mock('@allrice/database', async (original) => ({
   listEmployeeSceneSkills: ports.publishedScenes,
   listEmployeeInstanceModules: ports.modules,
   readBrandMedia: ports.brand,
+  getDatabase: () => ({ begin: ports.begin }),
+  authorizeSessionOwner: ports.thread,
+  getSessionExecutionGeneration: ports.generation,
+  readDEntryReleasePolicy: ports.policy,
+  getEmployeeDetails: ports.details,
+  getPersonalSceneSkill: ports.personalWorkflow,
+  getEmployeeSceneSkill: ports.publishedWorkflow,
+  readPublishedEmployeeSceneLayers: ports.activeLayers,
 }));
 vi.mock('../identity/session', () => ({ getRequestContext: ports.context }));
 
@@ -80,6 +97,7 @@ const getByName = {
   'scene-skills': sceneSkills,
   modules,
   'brand-media': brandMedia,
+  'capabilities/workflows': workflows,
 };
 
 function get(
@@ -110,6 +128,116 @@ beforeEach(() => {
   ports.authorize.mockResolvedValue(identity);
   ports.instance.mockResolvedValue({ id: instanceId });
   ports.modules.mockResolvedValue(directory());
+});
+
+function workflowTransaction() {
+  const tx = Symbol('workflow snapshot');
+  ports.begin.mockImplementation(async (_mode, run) => run(tx));
+  ports.instance.mockResolvedValue({
+    id: instanceId,
+    ownerId: identity.personId,
+    organizationId: identity.organizationId,
+    workspaceId: identity.workspaceId,
+    revision: identity.employeeRevision,
+    source: { employeeVersionId: identity.employeeVersionId },
+  });
+  ports.thread.mockResolvedValue({ employeeInstanceId: instanceId });
+  ports.generation.mockResolvedValue('4.0');
+  ports.policy.mockResolvedValue({
+    revision: 'workflow-fixture',
+    defaultGeneration: '3.x',
+    selections: [
+      { organizationId: identity.organizationId, personId: identity.personId },
+    ],
+  });
+  ports.personalEligibility.mockResolvedValue(true);
+  return tx;
+}
+
+it('reads the workflow GET directory and author DTO once in the same read-only snapshot', async () => {
+  const tx = workflowTransaction();
+  const details = { profile: { revision: 1 } };
+  const catalog = { instanceId, revision: 0, skills: [] };
+  ports.details.mockImplementation(async (_context, _instanceId, db) =>
+    db.begin(
+      'isolation level repeatable read read only',
+      async (view: unknown) => {
+        expect(view).toBe(tx);
+        return details;
+      },
+    ),
+  );
+  ports.personalScenes.mockImplementation(async (_context, _instanceId, db) =>
+    db.begin(
+      'isolation level repeatable read read only',
+      async (view: unknown) => {
+        expect(view).toBe(tx);
+        return catalog;
+      },
+    ),
+  );
+
+  const reply = await get('capabilities/workflows');
+  expect(reply.status).toBe(200);
+  expect(await reply.json()).toMatchObject({ details, catalog });
+  expect(ports.begin).toHaveBeenCalledExactlyOnceWith(
+    'isolation level repeatable read read only',
+    expect.any(Function),
+  );
+  expect(ports.details).toHaveBeenCalledOnce();
+  expect(ports.personalScenes).toHaveBeenCalledOnce();
+  expect(ports.publishedScenes).not.toHaveBeenCalled();
+  expect(ports.context).toHaveBeenCalledOnce();
+  expect(ports.authorize).toHaveBeenCalledOnce();
+});
+
+it('drops the single workflow read if active authority changes during the snapshot', async () => {
+  workflowTransaction();
+  ports.personalWorkflow.mockImplementation(async () => {
+    ports.authorize.mockResolvedValue({ ...identity, employeeRevision: 2 });
+    return { content: 'private workflow body' };
+  });
+  const reply = await get('capabilities/workflows', { sceneId: randomUUID() });
+  expect(reply.status).toBe(403);
+  expect(await reply.text()).not.toContain('private workflow body');
+  expect(ports.personalWorkflow).toHaveBeenCalledOnce();
+});
+
+it('checks the active layer and reads just the exact published workflow', async () => {
+  const tx = workflowTransaction();
+  ports.personalEligibility.mockResolvedValue(false);
+  const pin = {
+    setId: randomUUID(),
+    revisionId: randomUUID(),
+    sceneId: randomUUID(),
+    sourceRevisionId: randomUUID(),
+  };
+  ports.activeLayers.mockResolvedValue({
+    layers: [{ setId: pin.setId, revision: { id: pin.revisionId } }],
+  });
+  ports.publishedWorkflow.mockResolvedValue({
+    skillPackage: {},
+    content: 'current body',
+  });
+  const response = await get('capabilities/workflows', pin);
+  expect(response.status).toBe(200);
+  expect(await response.json()).toEqual({
+    skillPackage: {},
+    content: 'current body',
+  });
+  expect(ports.activeLayers).toHaveBeenCalledExactlyOnceWith(
+    context,
+    instanceId,
+    tx,
+  );
+  expect(ports.publishedWorkflow).toHaveBeenCalledOnce();
+  expect(ports.publishedScenes).not.toHaveBeenCalled();
+
+  expect(
+    (await get('capabilities/workflows', { ...pin, revisionId: randomUUID() }))
+      .status,
+  ).toBe(404);
+  expect(ports.publishedWorkflow).toHaveBeenCalledOnce();
 });
 
 function duringFinalPageCheck(change: () => void) {

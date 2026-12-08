@@ -1962,9 +1962,6 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
         await page
           .getByRole('button', { name: '职业技能', exact: true })
           .click();
-        await shelf
-          .getByRole('button', { name: '重试添加表单', exact: true })
-          .waitFor();
         await add.click();
         await githubUrl.fill(repository);
         await sourceDialog
@@ -2026,6 +2023,11 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
           name: personalWorkflow.name,
           exact: true,
         });
+        const deniedWorkflowRead = page.waitForResponse(
+          (reply) =>
+            new URL(reply.url()).pathname.endsWith('/scene-skills') &&
+            reply.status() === 403,
+        );
         try {
           await workflows.click();
           const workflowFilters = shelf.getByRole('tablist', {
@@ -2051,9 +2053,15 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
         } finally {
           workflowRecheckReply.resolve();
         }
+        await deniedWorkflowRead;
         await workflowDetails.waitFor({ state: 'hidden' });
         await workflowCard.waitFor({ state: 'hidden' });
         await shelf.getByText('暂时无法读取已发布的工作流程。').waitFor();
+        expect(
+          await shelf
+            .getByRole('button', { name: '重试', exact: true })
+            .count(),
+        ).toBe(0);
         workflowsDenied = false;
         await typeTabs.getByRole('tab', { name: '通用技能 9' }).click();
         await typeTabs
@@ -8749,9 +8757,23 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               expect(
                 await page.getByText('AI 员工', { exact: true }).count(),
               ).toBe(0);
+              const catalog = page.getByRole('region', { name: '职业技能' });
+              const actualCatalog = page.waitForResponse(
+                (reply) =>
+                  reply.request().method() === 'GET' &&
+                  new URL(reply.url()).pathname.endsWith('/vocational-skills'),
+              );
+              await navigation.click();
+              expect((await actualCatalog).status()).toBe(200);
+              await catalog
+                .getByRole('tab', { name: '通用技能 31', exact: true })
+                .waitFor();
+              await catalog
+                .getByRole('button', { name: '返回聊天', exact: true })
+                .click();
+              await catalog.waitFor({ state: 'hidden' });
               const catalogRead = Promise.withResolvers<void>();
               holdVocationalCatalog = catalogRead.promise;
-              const catalog = page.getByRole('region', { name: '职业技能' });
               const workflowTab = catalog.getByRole('tab', {
                 name: /^工作流程(?: \d+)?$/u,
               });
@@ -8761,9 +8783,16 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 await catalog
                   .getByText('暂时无法读取已发布的工作流程。')
                   .waitFor();
-                await catalog
-                  .getByText('正在读取职业技能…', { exact: true })
-                  .waitFor();
+                expect(
+                  await catalog
+                    .getByRole('tab', { name: '通用技能 31', exact: true })
+                    .isVisible(),
+                ).toBe(true);
+                expect(
+                  await catalog
+                    .getByText('正在读取职业技能…', { exact: true })
+                    .count(),
+                ).toBe(0);
               } finally {
                 holdVocationalCatalog = undefined;
                 catalogRead.resolve();

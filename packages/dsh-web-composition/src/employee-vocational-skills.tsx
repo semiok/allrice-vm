@@ -44,6 +44,7 @@ import {
   type EmployeeSkillsHostView,
   type EmployeeSkillWriteStore,
 } from '../../../apps/web/app/chatflow/employee-skills-host';
+import type { EmployeeSkillsView } from '../../../apps/web/app/chatflow/employee-skills-section';
 import type {
   EmployeeAccountActiveRoot,
   EmployeeAccountSelection,
@@ -100,6 +101,12 @@ import {
   type VocationalPlugin,
 } from './employee-vocational-plugin-card';
 import { EmployeeVocationalSkillLayer } from './employee-vocational-skill-layer';
+import {
+  panelReadDenied,
+  panelReadRetryable,
+  panelReadStatus,
+  VocationalPanelCache,
+} from './employee-vocational-panel-cache';
 import css from './employee-vocational-catalog.module.css';
 
 export const vocationalSkillsPanel = 'allrice.vocational-skills' as MainPanelId;
@@ -129,6 +136,7 @@ export function bindEmployeeVocationalSkills(
   workbench: EmployeeAccountWorkbenchPort,
   selection: EmployeeAccountSelection,
 ) {
+  const cache = new VocationalPanelCache();
   const writes: EmployeeSkillWriteStore = new Map();
   const pendingPluginChanges = new Map<
     string,
@@ -143,6 +151,44 @@ export function bindEmployeeVocationalSkills(
   >();
   const viewKeys = new WeakMap<EmployeeAccountActiveRoot, number>();
   let nextViewKey = 0;
+  let priorWorkspace:
+    | NonNullable<ReturnType<typeof workbench.getDirectory>>['workspace']
+    | undefined;
+  let readAuthority: AbortSignal | undefined;
+  const clearPrivateReads = () => cache.reset();
+  function syncReadAuthority() {
+    const workspace = workbench.getDirectory()?.workspace;
+    if (
+      priorWorkspace &&
+      (!workspace ||
+        priorWorkspace.organizationId !== workspace.organizationId ||
+        priorWorkspace.viewerId !== workspace.viewerId ||
+        priorWorkspace.workspaceId !== workspace.workspaceId ||
+        priorWorkspace.employees.some(
+          (previous) =>
+            !workspace.employees.some(
+              (next) =>
+                next.instanceId === previous.instanceId &&
+                next.currentVersion.id === previous.currentVersion.id,
+            ),
+        ) ||
+        priorWorkspace.sessions.some(
+          (previous) =>
+            !workspace.sessions.some(({ id }) => id === previous.id),
+        ))
+    )
+      cache.reset();
+    priorWorkspace = workspace;
+    const signal = workbench.queryReadAuthority?.();
+    if (signal === readAuthority) return;
+    readAuthority?.removeEventListener('abort', clearPrivateReads);
+    readAuthority = signal;
+    if (signal?.aborted) cache.reset();
+    else signal?.addEventListener('abort', clearPrivateReads, { once: true });
+  }
+  const stopTrackingDirectory = workbench.subscribeDirectory(syncReadAuthority);
+  workbench.signal.addEventListener('abort', clearPrivateReads, { once: true });
+  syncReadAuthority();
   function Panel() {
     const view = useSyncExternalStore(
       selection.subscribe,
@@ -153,6 +199,8 @@ export function bindEmployeeVocationalSkills(
       workbench.getDirectory,
     );
     const workspace = directory?.workspace;
+    const cacheRevision = useSyncExternalStore(cache.subscribe, cache.revision);
+    const readSignal = workbench.queryReadAuthority?.() ?? workbench.signal;
     const back = () => ctx.layout.selectPanel(null);
     const employees =
       workspace &&
@@ -184,7 +232,7 @@ export function bindEmployeeVocationalSkills(
       employees.some(({ id }) => id === workbench.initial.employeeInstanceId)
         ? workbench.initial.employeeInstanceId
         : employees[0]?.id);
-    const scope = useMemo(
+    const selectionScope = useMemo(
       () =>
         owned?.root.target ??
         (workspace && employeeId
@@ -197,6 +245,19 @@ export function bindEmployeeVocationalSkills(
           : undefined),
       [owned, workspace, employeeId, workbench.principal.personId],
     );
+    const scope = useMemo(
+      () =>
+        selectionScope && {
+          ...selectionScope,
+          loginSessionId: workbench.loginSessionId,
+        },
+      [selectionScope],
+    );
+    const ownerSignal = owned?.signal ?? workbench.signal;
+    const scopeSignal = useMemo(
+      () => AbortSignal.any([ownerSignal, readSignal]),
+      [ownerSignal, readSignal],
+    );
     if (!scope || workbench.signal.aborted)
       return (
         <VocationalPage back={back}>
@@ -205,8 +266,15 @@ export function bindEmployeeVocationalSkills(
           </p>
         </VocationalPage>
       );
+    if (scopeSignal.aborted || cache.blocked(scope))
+      return (
+        <VocationalPage back={back}>
+          <StatusNotice tone="danger">
+            当前账号或员工的面板权限已变化。
+          </StatusNotice>
+        </VocationalPage>
+      );
     if (owned && !viewKeys.has(owned)) viewKeys.set(owned, ++nextViewKey);
-    const scopeSignal = owned?.signal ?? workbench.signal;
     const recoveryKey = JSON.stringify([
       scope.organizationId,
       scope.personId,
@@ -214,11 +282,11 @@ export function bindEmployeeVocationalSkills(
       scope.employeeInstanceId,
       owned?.root.target.threadId ?? null,
     ]);
-    let scoped = recoveries.get(scopeSignal);
+    let scoped = recoveries.get(ownerSignal);
     if (!scoped) {
       scoped = new Map();
-      recoveries.set(scopeSignal, scoped);
-      scopeSignal.addEventListener('abort', () => scoped?.clear(), {
+      recoveries.set(ownerSignal, scoped);
+      ownerSignal.addEventListener('abort', () => scoped?.clear(), {
         once: true,
       });
     }
@@ -258,9 +326,14 @@ export function bindEmployeeVocationalSkills(
     }
     return (
       <VocationalView
-        key={owned ? viewKeys.get(owned) : scope.employeeInstanceId}
+        key={JSON.stringify([
+          cacheRevision,
+          scope.workspaceId,
+          owned ? viewKeys.get(owned) : scope.employeeInstanceId,
+        ])}
         scope={scope}
         scopeSignal={scopeSignal}
+        cache={cache}
         recovery={recovery}
         employees={employees}
         expansionByWorkspace={expansionByWorkspace}
@@ -320,6 +393,10 @@ export function bindEmployeeVocationalSkills(
       });
   });
   return () => {
+    stopTrackingDirectory();
+    workbench.signal.removeEventListener('abort', clearPrivateReads);
+    readAuthority?.removeEventListener('abort', clearPrivateReads);
+    cache.reset();
     stopTrackingEmployee();
     card();
     main();
@@ -443,6 +520,7 @@ function tabLabel(label: string, count: number | undefined) {
 function VocationalView({
   scope,
   scopeSignal,
+  cache,
   recovery,
   employees,
   expansionByWorkspace,
@@ -457,6 +535,7 @@ function VocationalView({
 }: {
   scope: VocationalSkillScope;
   scopeSignal: AbortSignal;
+  cache: VocationalPanelCache;
   recovery: VocationalRecovery;
   employees: readonly ShelfEmployee[];
   expansionByWorkspace: Map<string, EmployeeExpansion>;
@@ -491,15 +570,48 @@ function VocationalView({
       recovery.brand.size > 0,
   );
   const [pluginRead, setPluginRead] = useState(0);
-  const [publishedWorkflows, setPublishedWorkflows] =
-    useState<PublishedWorkflows | null>();
+  const [publishedWorkflows, setPublishedWorkflows] = useState(() =>
+    cache.get<PublishedWorkflows>(scope, 'workflows'),
+  );
   const [workflowRead, setWorkflowRead] = useState(0);
-  const [catalog, setCatalog] = useState<VocationalCatalog>();
-  const [loadFailed, setLoadFailed] = useState(false);
-  const [readBusy, setReadBusy] = useState(true);
+  const [workflowFailure, setWorkflowFailure] = useState<'retry' | 'error'>();
+  const [catalog, setCatalog] = useState(() =>
+    cache.get<VocationalCatalog>(scope, 'skills'),
+  );
+  const [loadFailed, setLoadFailed] = useState<'retry' | 'error'>();
+  const [readingCatalog, setReadBusy] = useState(true);
+  const catalogView = useMemo<EmployeeSkillsView>(
+    () =>
+      loadFailed
+        ? { status: 'error', message: employeeSkillHostCopy.catalogError }
+        : catalog
+          ? { status: 'ready', catalog: catalog.employee }
+          : { status: 'loading', label: employeeSkillHostCopy.loading },
+    [catalog, loadFailed],
+  );
+  const skillScope = useMemo(
+    () => ({
+      scopeId: JSON.stringify([
+        scope.organizationId,
+        scope.personId,
+        scope.loginSessionId,
+        scope.workspaceId,
+        scope.threadId,
+      ]),
+      workspaceId: scope.workspaceId,
+      instanceId: scope.employeeInstanceId,
+      dEntryThreadId: scope.threadId,
+      headers: vocationalSkillHeaders(scope),
+    }),
+    [scope],
+  );
+  const readBusy = readingCatalog || (!!catalog && loadFailed !== undefined);
   const [notice, setNotice] = useState('');
   const [revision, setRevision] = useState(0);
+  const [catalogRead, setCatalogRead] = useState(0);
+  const invalidateSkills = () => cache.invalidate('skills', 'workflows');
   const refresh = () => {
+    invalidateSkills();
     setReadBusy(true);
     setRevision((version) => version + 1);
   };
@@ -579,9 +691,10 @@ function VocationalView({
   const brand = useVocationalBrandMedia({
     scope,
     scopeSignal,
+    cache,
     employees,
     pendingChanges: recovery.brand,
-    canManage: catalog?.canManageModules === true,
+    canManage: catalog?.canManageModules === true && !readBusy,
     active: loadPlugins,
     refresh: pluginRead,
     open: (signal, launcher) =>
@@ -590,10 +703,11 @@ function VocationalView({
   const managedPlugins = useManagedVocationalPlugins({
     scope,
     scopeSignal,
+    cache,
     employees,
     pendingChanges: pendingPluginChanges,
     inFlightChanges: inFlightPluginChanges,
-    canManage: catalog?.canManageModules === true,
+    canManage: catalog?.canManageModules === true && !readBusy,
     active: loadPlugins,
     refresh: pluginRead,
     back,
@@ -615,32 +729,42 @@ function VocationalView({
   useEffect(() => {
     const read = new AbortController();
     const signal = AbortSignal.any([read.signal, scopeSignal]);
-    void readVocationalCatalog(scope, signal).then(
-      (next) => {
-        if (signal.aborted) return;
-        setCatalog(next);
-        setLoadFailed(false);
-        setReadBusy(false);
-      },
-      () => {
-        if (signal.aborted) return;
-        setCatalog(undefined);
-        setSelection(undefined);
-        setUninstallRevision(undefined);
-        setSkillEditing(undefined);
-        setWorkflowContinuation(undefined);
-        setLoadFailed(true);
-        setReadBusy(false);
-      },
-    );
+    setReadBusy(true);
+    setLoadFailed(undefined);
+    void cache
+      .load(scope, 'skills', signal, (active) =>
+        readVocationalCatalog(scope, active),
+      )
+      .then(
+        (next) => {
+          if (signal.aborted) return;
+          setCatalog(next);
+          setReadBusy(false);
+        },
+        (error) => {
+          if (
+            signal.aborted ||
+            cache.blocked(scope) ||
+            (error instanceof DOMException && error.name === 'AbortError')
+          )
+            return;
+          if (!panelReadRetryable(error)) setCatalog(undefined);
+          setSelection(undefined);
+          setUninstallRevision(undefined);
+          setSkillEditing(undefined);
+          setWorkflowContinuation(undefined);
+          setLoadFailed(panelReadRetryable(error) ? 'retry' : 'error');
+          setReadBusy(false);
+        },
+      );
     return () => read.abort();
-  }, [scope, scopeSignal, revision]);
+  }, [cache, scope, scopeSignal, revision, catalogRead]);
 
   useEffect(() => {
     if (!scope.threadId) return;
     const read = new AbortController();
     const signal = AbortSignal.any([read.signal, scopeSignal]);
-    const settle = (items: PublishedWorkflows | null) => {
+    const settle = (items: PublishedWorkflows) => {
       if (signal.aborted) return;
       setPublishedWorkflows(items);
       setSelection((current) =>
@@ -654,33 +778,57 @@ function VocationalView({
           : current,
       );
     };
-    void readVocationalWorkflows(scope, signal).then(settle, () =>
-      settle(null),
-    );
+    setWorkflowFailure(undefined);
+    void cache
+      .load(scope, 'workflows', signal, (active) =>
+        readVocationalWorkflows(scope, active),
+      )
+      .then(settle, (error) => {
+        if (
+          signal.aborted ||
+          cache.blocked(scope) ||
+          (error instanceof DOMException && error.name === 'AbortError')
+        )
+          return;
+        if (!panelReadRetryable(error)) {
+          setPublishedWorkflows(undefined);
+          setSelection((current) => (current?.workflow ? undefined : current));
+          setWorkflowBody(undefined);
+        }
+        setWorkflowFailure(panelReadRetryable(error) ? 'retry' : 'error');
+      });
     return () => read.abort();
-  }, [scope, scopeSignal, revision, workflowRead]);
+  }, [cache, scope, scopeSignal, revision, workflowRead]);
 
   const workflow = selection?.workflow;
   useEffect(() => {
     if (!workflow) return;
     const read = new AbortController();
     const signal = AbortSignal.any([read.signal, scopeSignal]);
-    void readVocationalWorkflow(scope, workflow, signal).then(
+    void readVocationalWorkflow(
+      scope,
+      workflow,
+      AbortSignal.any([signal, AbortSignal.timeout(8_000)]),
+    ).then(
       (text) => {
         if (!signal.aborted) setWorkflowBody(text);
       },
       (error) => {
         if (signal.aborted) return;
-        setWorkflowError(
-          error instanceof VocationalSkillRequestError &&
-            [401, 403, 404, 409].includes(error.status)
-            ? 'changed'
-            : 'retry',
-        );
+        if ([401, 403].includes(panelReadStatus(error) ?? 0)) {
+          cache.readFailed(scope, 'workflows', error);
+          setPublishedWorkflows(undefined);
+          setWorkflowBody(undefined);
+          setSelection(undefined);
+          setWorkflowFailure('error');
+          return;
+        }
+        if (panelReadDenied(error)) cache.invalidate('workflows');
+        setWorkflowError(panelReadRetryable(error) ? 'retry' : 'changed');
       },
     );
     return () => read.abort();
-  }, [scope, scopeSignal, workflow, workflowRetry]);
+  }, [cache, scope, scopeSignal, workflow, workflowRetry]);
 
   const manageable = catalog
     ? [
@@ -786,6 +934,7 @@ function VocationalView({
           writes: writes.slice(confirmed),
           employeePlugins,
         };
+        invalidateSkills();
         await writeVocationalSkill(
           { ...scope, threadId: scope.threadId },
           input,
@@ -817,6 +966,10 @@ function VocationalView({
       return true;
     } catch (error) {
       if (signal.aborted || finishIfEmployeeRemoved()) return false;
+      if (panelReadDenied(error)) {
+        cache.readFailed(scope, 'skills', error);
+        return false;
+      }
       if (
         error instanceof VocationalSkillRequestError &&
         error.status < 500 &&
@@ -833,7 +986,7 @@ function VocationalView({
             ? '部分员工设置可能已保存。请核对上次操作，再继续保存剩余设置。'
             : '暂时无法确认保存结果。',
         );
-        if (confirmed > 0) refresh();
+        refresh();
       }
       return false;
     } finally {
@@ -1206,25 +1359,26 @@ function VocationalView({
   }
 
   function reloadWorkflows() {
-    setPublishedWorkflows(undefined);
     setWorkflowRead((read) => read + 1);
   }
 
   function workflowFeedback() {
+    if (workflowFailure)
+      return (
+        <div className={css.empty}>
+          <p role="alert">暂时无法读取已发布的工作流程。</p>
+          {workflowFailure === 'retry' && (
+            <Button type="button" variant="outline" onClick={reloadWorkflows}>
+              重试
+            </Button>
+          )}
+        </div>
+      );
     if (publishedWorkflows === undefined)
       return (
         <p role="status" className={css.empty}>
           正在读取已发布的工作流程…
         </p>
-      );
-    if (publishedWorkflows === null)
-      return (
-        <div className={css.empty}>
-          <p role="alert">暂时无法读取已发布的工作流程。</p>
-          <Button type="button" variant="outline" onClick={reloadWorkflows}>
-            重试
-          </Button>
-        </div>
       );
   }
 
@@ -1232,9 +1386,15 @@ function VocationalView({
     return loadFailed ? (
       <div className={css.empty}>
         <p role="alert">暂时无法读取职业技能。</p>
-        <Button type="button" variant="outline" onClick={refresh}>
-          重试
-        </Button>
+        {loadFailed === 'retry' && (
+          <Button
+            type="button"
+            variant="outline"
+            onClick={() => setCatalogRead((value) => value + 1)}
+          >
+            重试
+          </Button>
+        )}
       </div>
     ) : (
       <p role="status" className={css.empty}>
@@ -1360,7 +1520,7 @@ function VocationalView({
               ({ category }) => category ?? '工作流程',
               cardFor,
             )}
-          {!catalog && catalogFeedback()}
+          {(!catalog || loadFailed) && catalogFeedback()}
           {publishedFeedback}
           {catalog && !publishedFeedback && workflows.length === 0 && (
             <p className={css.empty}>
@@ -1374,18 +1534,23 @@ function VocationalView({
     }
     if (!catalog) return catalogFeedback();
     if (section === 'skills')
-      return groupedDirectory(
-        'skills',
-        '通用技能筛选',
-        allSkills,
-        ({ state }) => state === 'installed' || state === 'builtin',
-        ({ category }) => category ?? '其他技能',
-        cardFor,
-        independentVocationalEntries(
-          personalSkills,
-          industryPackages,
-          'skills',
-        ),
+      return (
+        <>
+          {loadFailed && catalogFeedback()}
+          {groupedDirectory(
+            'skills',
+            '通用技能筛选',
+            allSkills,
+            ({ state }) => state === 'installed' || state === 'builtin',
+            ({ category }) => category ?? '其他技能',
+            cardFor,
+            independentVocationalEntries(
+              personalSkills,
+              industryPackages,
+              'skills',
+            ),
+          )}
+        </>
       );
 
     const installedRows = installed.flatMap((item) => {
@@ -1690,7 +1855,9 @@ function VocationalView({
               ([candidate]) => candidate === value,
             )?.[0];
             if (!next || next === section) return;
-            if (next === 'workflows' && publishedWorkflows !== undefined)
+            if (next === 'skills' && catalog && !readingCatalog)
+              setCatalogRead((read) => read + 1);
+            if (next === 'workflows' && (publishedWorkflows || workflowFailure))
               setWorkflowRead((read) => read + 1);
             if (next === 'plugins' || next === 'employees') {
               setLoadPlugins(true);
@@ -1773,26 +1940,18 @@ function VocationalView({
   );
   return scope.threadId ? (
     <EmployeeSkillsHost
-      scope={{
-        scopeId: JSON.stringify([
-          scope.organizationId,
-          scope.personId,
-          scope.workspaceId,
-          scope.threadId,
-        ]),
-        workspaceId: scope.workspaceId,
-        instanceId: scope.employeeInstanceId,
-        dEntryThreadId: scope.threadId,
-        headers: vocationalSkillHeaders(scope),
-      }}
+      scope={skillScope}
       ownerView={!scopeSignal.aborted}
       employeeName={employeeName ?? ''}
       copy={employeeSkillHostCopy}
       scopeSignal={scopeSignal}
       writes={writes}
       active
+      catalogView={catalogView}
       backLabel="返回职业技能"
       onSkillChanged={refresh}
+      onSkillWriteStarted={invalidateSkills}
+      onSkillAccessLost={(error) => cache.readFailed(scope, 'skills', error)}
       onCreateSkillDraft={
         createSkillDraft &&
         (() => {

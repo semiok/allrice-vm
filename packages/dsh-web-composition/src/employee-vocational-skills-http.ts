@@ -14,7 +14,7 @@ import { z } from 'zod';
 import type { EmployeePluginScope } from './employee-plugin-carrier-authority';
 
 export type VocationalSkillScope = Omit<EmployeePluginScope, 'threadId'> &
-  Readonly<{ threadId?: string }>;
+  Readonly<{ threadId?: string; loginSessionId?: string }>;
 
 const skillsSchema = z
   .object({
@@ -62,6 +62,9 @@ export function vocationalSkillHeaders(scope: VocationalSkillScope) {
     'x-allrice-organization-id': scope.organizationId,
     'x-allrice-workspace-id': scope.workspaceId,
     'x-allrice-expected-viewer-id': scope.personId,
+    ...(scope.loginSessionId && {
+      'x-allrice-expected-session-id': scope.loginSessionId,
+    }),
   };
 }
 
@@ -130,6 +133,7 @@ export async function readVocationalCatalog(
   )
     throw new VocationalSkillRequestError(403);
   return {
+    employee,
     platform: official.length ? [] : employee.platformSkills,
     official,
     canManage: !!scope.threadId && employee.canInstall,
@@ -203,7 +207,7 @@ export async function readVocationalWorkflow(
 }
 
 export async function writeVocationalSkill(
-  scope: EmployeePluginScope,
+  scope: VocationalSkillScope & Pick<EmployeePluginScope, 'threadId'>,
   input: VocationalSkillWrite,
   signal: AbortSignal,
 ) {

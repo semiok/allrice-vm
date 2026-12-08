@@ -55,6 +55,7 @@ import {
   POST as addCapabilityModule,
 } from '../../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/modules/route';
 import { GET as readCapabilityBrandMedia } from '../../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/brand-media/route';
+import { GET as readCapabilityWorkflows } from '../../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/capabilities/workflows/route';
 import { POST as changeSubagentPlugin } from '../../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/subagent-plugin/route';
 import {
   GET as readAuthoredSkill,
@@ -306,6 +307,21 @@ suite(
                 .end(Buffer.from(await response.arrayBuffer()));
               return;
             }
+            if (
+              request.method === 'GET' &&
+              pieces.join('/') === 'capabilities/workflows'
+            ) {
+              const response = await readCapabilityWorkflows(request, {
+                params: Promise.resolve({ panelEmployeeInstanceId }),
+              });
+              outgoing
+                .writeHead(
+                  response.status,
+                  Object.fromEntries(response.headers),
+                )
+                .end(Buffer.from(await response.arrayBuffer()));
+              return;
+            }
             const parts = pieces.map((part, index) =>
               index === 2 &&
               pieces[0] === 'materials' &&
@@ -512,6 +528,53 @@ suite(
         ${p.selection.employeeInstanceId},${p.versionId},'3.x')`;
       return id;
     }
+
+    it('serves the workflow snapshot only to its current Cookie, employee and 4.0 thread', async () => {
+      const owner = await person();
+      const outsider = await person();
+      await release(owner, outsider);
+      const thread = await createChatSession(owner.context, owner.selection, {
+        executionGeneration: '4.0',
+      });
+      const read = (
+        caller: typeof owner,
+        threadId = thread.id,
+        loginSession = caller.context.sessionId,
+      ) =>
+        caller.options.fetch(
+          '/api/v1/d-entry/panels/' +
+            owner.selection.employeeInstanceId +
+            '/capabilities/workflows?' +
+            new URLSearchParams({
+              workspaceId: owner.selection.workspaceId,
+              threadId,
+            }),
+          {
+            headers: {
+              'x-allrice-expected-viewer-id': caller.context.actor.id,
+              'x-allrice-expected-session-id': loginSession,
+            },
+          },
+        );
+      const current = await read(owner);
+      expect(current.status).toBe(200);
+      expect(current.headers.get('cache-control')).toBe('private, no-store');
+      expect(await current.json()).toMatchObject({
+        instance: { id: owner.selection.employeeInstanceId },
+        catalog: { instanceId: owner.selection.employeeInstanceId, skills: [] },
+      });
+      expect(
+        (await read(owner, thread.id, outsider.context.sessionId)).status,
+      ).toBe(403);
+      expect((await read(owner, await seedLegacyThread(owner))).status).toBe(
+        403,
+      );
+      expect([403, 404]).toContain((await read(outsider)).status);
+      await revokeSession(owner.login.token);
+      const withdrawn = await read(owner);
+      expect(withdrawn.status).toBe(401);
+      expect(await withdrawn.json()).not.toHaveProperty('catalog');
+    });
     const signal = () => new AbortController().signal;
     async function bindDirectoryThread(
       p: Awaited<ReturnType<typeof person>>,

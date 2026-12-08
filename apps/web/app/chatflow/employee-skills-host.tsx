@@ -207,6 +207,8 @@ export interface EmployeeSkillsHostProps {
   active?: boolean;
   activeEntry?: 'sidebar' | 'employee';
   backLabel?: string;
+  /** The vocational panel already fetches this same catalog with its shelf. */
+  catalogView?: EmployeeSkillsView;
   readOnlyCatalog?: (signal: AbortSignal) => Promise<EmployeeSkillCatalog>;
   scopeSignal?: AbortSignal;
   lifetimeSignal?: AbortSignal;
@@ -215,6 +217,8 @@ export interface EmployeeSkillsHostProps {
   navigationRef?: Ref<{ navigateHome: () => void }>;
   onNotice?: (message: string) => void;
   onSkillChanged?: () => void;
+  onSkillWriteStarted?: () => void;
+  onSkillAccessLost?: (error: EmployeeSkillApiError) => void;
   onCreateSkillDraft?: () => void;
   children: ReactNode | ((view: EmployeeSkillsHostView) => ReactNode);
 }
@@ -416,11 +420,14 @@ const EmployeeSkillsReader = memo(function EmployeeSkillsReader({
   active,
   activeEntry,
   backLabel,
+  catalogView,
   readOnlyCatalog,
   lifetimeSignal,
   onStart,
   onNotice,
   onSkillChanged,
+  onSkillWriteStarted,
+  onSkillAccessLost,
   onCreateSkillDraft,
   onView,
 }: Omit<
@@ -460,7 +467,8 @@ const EmployeeSkillsReader = memo(function EmployeeSkillsReader({
     };
   }, []);
 
-  const revoke = () => {
+  const revoke = (error?: EmployeeSkillApiError) => {
+    if (error) onSkillAccessLost?.(error);
     read.current?.abort();
     read.current = null;
     readSequence.current += 1;
@@ -513,7 +521,7 @@ const EmployeeSkillsReader = memo(function EmployeeSkillsReader({
         )
           return;
         if (error instanceof EmployeeSkillApiError && error.accessLost) {
-          revoke();
+          revoke(error);
           return;
         }
         catalogReadFailed();
@@ -530,9 +538,20 @@ const EmployeeSkillsReader = memo(function EmployeeSkillsReader({
   }
 
   useEffect(() => {
-    if (active !== false && !read.current) retryCatalog();
+    if (!catalogView && active !== false && !read.current) retryCatalog();
     // The keyed reader fixes every scope/header used by its requests.
-  }, [active, activeEntry]);
+  }, [active, activeEntry, catalogView]);
+
+  useLayoutEffect(() => {
+    if (!catalogView) return;
+    catalog.current =
+      catalogView.status === 'ready' ? catalogView.catalog : null;
+    setView(catalogView);
+    if (catalogView.status !== 'ready' || !resumeAfterRead.current) return;
+    resumeAfterRead.current = false;
+    if (!readOnly && (!vocational || catalogView.catalog.canInstall))
+      show(initialPage(scope, writes, copy));
+  }, [catalogView, copy, readOnly, scope, vocational, writes]);
 
   const returnFromSource = (source: SourcePage) => {
     read.current?.abort();
@@ -749,7 +768,7 @@ const EmployeeSkillsReader = memo(function EmployeeSkillsReader({
     } catch (error) {
       if (!live()) return;
       if (error instanceof EmployeeSkillApiError && error.accessLost) {
-        revoke();
+        revoke(error);
         return;
       }
       if (vocational && readingCatalog) catalogReadFailed();
@@ -779,7 +798,7 @@ const EmployeeSkillsReader = memo(function EmployeeSkillsReader({
       )
         return;
       if (error instanceof EmployeeSkillApiError && error.accessLost) {
-        revoke();
+        revoke(error);
         return;
       }
       catalogReadFailed();
@@ -807,6 +826,7 @@ const EmployeeSkillsReader = memo(function EmployeeSkillsReader({
     writes.set(current.write.requestId, current.write);
     show({ ...current, pending: true, error: undefined });
     try {
+      onSkillWriteStarted?.();
       const result = await confirmEmployeeSkill(
         scope,
         current.payload.preview,
@@ -817,7 +837,7 @@ const EmployeeSkillsReader = memo(function EmployeeSkillsReader({
       writes.delete(current.write.requestId);
       if (!mounted.current || controller.signal.aborted) return;
       show({ kind: 'success', payload: current.payload, result });
-      finishRead();
+      if (!catalogView) finishRead();
       onSkillChanged?.();
     } catch (error) {
       if (!mounted.current || controller.signal.aborted) return;
@@ -827,7 +847,7 @@ const EmployeeSkillsReader = memo(function EmployeeSkillsReader({
         error.kind === 'unknown';
       if (!unknown) writes.delete(current.write.requestId);
       if (error instanceof EmployeeSkillApiError && error.accessLost) {
-        revoke();
+        revoke(error);
         return;
       }
       if (
@@ -926,7 +946,7 @@ const EmployeeSkillsReader = memo(function EmployeeSkillsReader({
       } catch (error) {
         if (!mounted.current || controller.signal.aborted) return;
         if (error instanceof EmployeeSkillApiError && error.accessLost) {
-          revoke();
+          revoke(error);
           return;
         }
         show({ ...current, pending: false, error: copy.catalogError });
@@ -941,6 +961,7 @@ const EmployeeSkillsReader = memo(function EmployeeSkillsReader({
     writes.set(current.write.requestId, current.write);
     show({ ...current, pending: true, error: undefined });
     try {
+      onSkillWriteStarted?.();
       await removeEmployeeSkill(
         scope,
         current.payload.skill,
@@ -951,7 +972,8 @@ const EmployeeSkillsReader = memo(function EmployeeSkillsReader({
       if (!mounted.current || controller.signal.aborted) return;
       show(null);
       onNotice?.(`已卸载“${current.payload.skill.displayName}”`);
-      finishRead();
+      if (!catalogView) finishRead();
+      onSkillChanged?.();
     } catch (error) {
       if (!mounted.current || controller.signal.aborted) return;
       const unknown =
@@ -960,7 +982,7 @@ const EmployeeSkillsReader = memo(function EmployeeSkillsReader({
         error.kind === 'unknown';
       if (!unknown) writes.delete(current.write.requestId);
       if (error instanceof EmployeeSkillApiError && error.accessLost) {
-        revoke();
+        revoke(error);
         return;
       }
       show({

@@ -8,6 +8,7 @@ import {
   createDeliverablesPort,
   createEnterpriseMaterialsPort,
   DataAccessError,
+  IdentityError,
   ReferenceLibraryError,
   requireEmployeePanelsAccess,
   createApplicationBuiltinModuleAuthority,
@@ -31,17 +32,16 @@ export const employeePanelsDependencies: EmployeePanelsDependencies = {
   builtinModules: createApplicationBuiltinModuleAuthority('web'),
 };
 
-/** Each call resolves the original Cookie again. Expected viewer is a stale
- * view precondition, never authority; the path employee is a target selector. */
-export async function requireEmployeePanelsContext(
+export async function authenticateEmployeePanelRequest(
   request: Request,
   panelEmployeeInstanceId: string,
-  write: boolean,
-  dependencies = employeePanelsDependencies,
+  authenticate = employeePanelsDependencies.context,
 ) {
-  if (write && !sameOriginBrowserWrite(request))
-    throw new DataAccessError('authorization_denied');
-  const authenticated = await dependencies.context(request);
+  const authenticated = await authenticate(request).catch((error: unknown) => {
+    if (error instanceof IdentityError)
+      throw new DataAccessError('authorization_denied');
+    throw error;
+  });
   if (!authenticated) throw new DataAccessError('authentication_required');
   const expectedLogin = request.headers.get('x-allrice-expected-session-id');
   if (expectedLogin !== null && expectedLogin !== authenticated.sessionId)
@@ -58,6 +58,25 @@ export async function requireEmployeePanelsContext(
     ...authenticated,
     workspaceId: authenticated.workspaceId ?? selection.workspaceId,
   };
+  return { context, selection };
+}
+
+/** Each current() resolves the original Cookie again. Read handlers that
+ * supply a final current() can skip repeating admission before business I/O. */
+export async function requireEmployeePanelsContext(
+  request: Request,
+  panelEmployeeInstanceId: string,
+  write: boolean,
+  dependencies = employeePanelsDependencies,
+  options?: { finalReadCheck: true },
+) {
+  if (write && !sameOriginBrowserWrite(request))
+    throw new DataAccessError('authorization_denied');
+  const { context, selection } = await authenticateEmployeePanelRequest(
+    request,
+    panelEmployeeInstanceId,
+    dependencies.context,
+  );
   const identity = await dependencies.authorize(context, selection);
   const expected = request.headers.get('x-allrice-expected-viewer-id');
   if (expected !== null && expected !== context.actor.id)
@@ -114,7 +133,7 @@ export async function requireEmployeePanelsContext(
     // Re-read the request authority after the asynchronous build policy check.
     await current(candidate, signal);
   }
-  await current(context, request.signal);
+  if (write || !options?.finalReadCheck) await current(context, request.signal);
   // Metadata-only management does not depend on opening the byte backend.
   // Each I/O still delegates to the real configured storage producer.
   const storage: StoragePort = {
