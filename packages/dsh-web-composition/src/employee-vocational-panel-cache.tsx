@@ -43,6 +43,7 @@ export function panelReadRetryable(error: unknown) {
 }
 
 const cacheLifetimeMs = 90_000;
+const freshForMs = 2_000;
 const maxEntries = 48;
 
 function workspaceKey(scope: VocationalSkillScope) {
@@ -62,6 +63,35 @@ function employeeKey(scope: VocationalSkillScope) {
   return JSON.stringify([workspaceKey(scope), scope.employeeInstanceId]);
 }
 
+function readKey(
+  scope: VocationalSkillScope,
+  resource: VocationalPanelRead,
+  variant?: string,
+) {
+  return JSON.stringify([scopeKey(scope), resource, variant ?? null]);
+}
+
+type PanelRead = {
+  key: string;
+  employee: string;
+  resource: VocationalPanelRead;
+  controller: AbortController;
+  result: Promise<unknown>;
+  discard: boolean;
+};
+
+function waitForRead<T>(result: Promise<T>, signal: AbortSignal) {
+  signal.throwIfAborted();
+  let stop: () => void;
+  const cancelled = new Promise<never>((_resolve, reject) => {
+    stop = () => reject(signal.reason);
+    signal.addEventListener('abort', stop, { once: true });
+  });
+  return Promise.race([result, cancelled]).finally(() =>
+    signal.removeEventListener('abort', stop),
+  );
+}
+
 /** Lives with the authenticated workbench. Cached projections carry no write
  * authority, and private values never leave this document's memory. */
 export class VocationalPanelCache {
@@ -71,16 +101,10 @@ export class VocationalPanelCache {
       employee: string;
       resource: VocationalPanelRead;
       value: unknown;
-      expires: number;
+      receivedAt: number;
     }
   >();
-  #requests = new Set<{
-    key: string;
-    employee: string;
-    resource: VocationalPanelRead;
-    controller: AbortController;
-    discard: boolean;
-  }>();
+  #requests = new Set<PanelRead>();
   #listeners = new Set<() => void>();
   #denied = new Set<string>();
   #deniedEmployees = new Set<string>();
@@ -121,10 +145,16 @@ export class VocationalPanelCache {
     );
   }
 
-  get<T>(scope: VocationalSkillScope, resource: VocationalPanelRead) {
+  get<T>(
+    scope: VocationalSkillScope,
+    resource: VocationalPanelRead,
+    variant?: string,
+  ) {
     if (!scope.loginSessionId || this.blocked(scope)) return undefined;
-    const entry = this.#entries.get(scopeKey(scope) + resource);
-    return entry && entry.expires > Date.now() ? (entry.value as T) : undefined;
+    const entry = this.#entries.get(readKey(scope, resource, variant));
+    return entry && Date.now() - entry.receivedAt < cacheLifetimeMs
+      ? (entry.value as T)
+      : undefined;
   }
 
   invalidate(...resources: VocationalPanelRead[]) {
@@ -174,10 +204,16 @@ export class VocationalPanelCache {
     ) {
       this.#loginLost = true;
       this.reset();
-    } else if (loss === 'workspace' || loss === 'employee') {
+    } else if (
+      loss === 'workspace' ||
+      loss === 'employee' ||
+      panelReadStatus(error) === 403
+    ) {
       this.invalidate();
       if (loss === 'workspace') this.#deniedWorkspaces.add(workspaceKey(scope));
-      else this.#deniedEmployees.add(employeeKey(scope));
+      else if (loss === 'employee')
+        this.#deniedEmployees.add(employeeKey(scope));
+      else this.#denied.add(scopeKey(scope));
       this.#revision++;
       for (const listener of this.#listeners) listener();
     } else if (resource === 'skills') {
@@ -185,11 +221,6 @@ export class VocationalPanelCache {
       this.#denied.add(scopeKey(scope));
       this.#revision++;
       for (const listener of this.#listeners) listener();
-    } else if (resource === 'brand-media') {
-      const key = scopeKey(scope) + resource;
-      this.#entries.delete(key);
-      for (const request of this.#requests)
-        if (request.key === key) request.controller.abort();
     } else this.invalidate(resource);
   }
 
@@ -198,27 +229,67 @@ export class VocationalPanelCache {
     resource: VocationalPanelRead,
     signal: AbortSignal,
     read: (signal: AbortSignal) => Promise<T>,
+    options?: { revalidate?: true; detail?: string; variant?: string },
   ): Promise<T> {
+    signal.throwIfAborted();
     if (this.blocked(scope))
       throw new DOMException('Access lost', 'AbortError');
-    const key = scopeKey(scope) + resource;
-    const controller = new AbortController();
-    const lifetime = AbortSignal.any([signal, controller.signal]);
-    lifetime.throwIfAborted();
-    const deadline = AbortSignal.any([lifetime, AbortSignal.timeout(8_000)]);
-    const employee = employeeKey(scope);
-    const request = { key, employee, resource, controller, discard: false };
+    const detail = options?.detail;
+    const key = readKey(scope, resource, detail ?? options?.variant);
+    // A consumer may leave the tab while the document still owns this read.
+    // Keep the producer available so the next consumer joins the same request.
+    if (scope.loginSessionId) {
+      for (const pending of this.#requests)
+        if (
+          pending.key === key &&
+          !pending.discard &&
+          !pending.controller.signal.aborted
+        )
+          return waitForRead(pending.result as Promise<T>, signal);
+      const entry = this.#entries.get(key);
+      if (
+        !options?.revalidate &&
+        entry &&
+        Date.now() - entry.receivedAt < freshForMs
+      )
+        return entry.value as T;
+    }
+    const request: PanelRead = {
+      key,
+      resource,
+      employee: employeeKey(scope),
+      controller: new AbortController(),
+      discard: false,
+      result: Promise.resolve().then(() =>
+        this.#read(scope, request, read, detail),
+      ),
+    };
     this.#requests.add(request);
+    return waitForRead(request.result as Promise<T>, signal);
+  }
+
+  async #read<T>(
+    scope: VocationalSkillScope,
+    request: PanelRead,
+    read: (signal: AbortSignal) => Promise<T>,
+    detail: string | undefined,
+  ) {
+    const { key, resource, employee, controller } = request;
+    const deadline = AbortSignal.any([
+      controller.signal,
+      AbortSignal.timeout(8_000),
+    ]);
     try {
-      const value = await read(deadline);
       deadline.throwIfAborted();
-      if (scope.loginSessionId && !request.discard) {
+      const value = await waitForRead(read(deadline), deadline);
+      deadline.throwIfAborted();
+      if (scope.loginSessionId && !request.discard && detail === undefined) {
         this.#entries.delete(key);
         this.#entries.set(key, {
           employee,
           resource,
           value,
-          expires: Date.now() + cacheLifetimeMs,
+          receivedAt: Date.now(),
         });
         if (this.#entries.size > maxEntries) {
           const [oldest] = this.#entries.keys();
@@ -227,7 +298,14 @@ export class VocationalPanelCache {
       }
       return value;
     } catch (error) {
-      if (!lifetime.aborted) {
+      if (
+        !controller.signal.aborted &&
+        detail !== undefined &&
+        panelReadStatus(error) === 404 &&
+        !panelReadAccessLoss(error)
+      ) {
+        this.forgetEmployeeResource(scope, resource);
+      } else if (!controller.signal.aborted) {
         if (!panelReadRetryable(error)) this.#entries.delete(key);
         this.readFailed(scope, resource, error);
       }

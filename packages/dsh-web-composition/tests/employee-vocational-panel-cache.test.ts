@@ -1,4 +1,4 @@
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import {
   VocationalPanelCache,
   panelReadRetryable,
@@ -32,14 +32,69 @@ it('drops responses started before a write invalidation and can refresh afterwar
   const cache = new VocationalPanelCache();
   await cache.load(scope, 'skills', signal, async () => ['before write']);
   const prior = Promise.withResolvers<string[]>();
-  const load = cache.load(scope, 'skills', signal, () => prior.promise);
+  const entered = Promise.withResolvers<void>();
+  const load = cache.load(
+    scope,
+    'skills',
+    signal,
+    () => {
+      entered.resolve();
+      return prior.promise;
+    },
+    { revalidate: true },
+  );
+  await entered.promise;
   cache.invalidate('skills');
   expect(cache.get(scope, 'skills')).toBeUndefined();
-  prior.resolve(['stale']);
-  await expect(load).rejects.toMatchObject({ name: 'AbortError' });
-  expect(cache.get(scope, 'skills')).toBeUndefined();
+  const aborted = expect(load).rejects.toMatchObject({ name: 'AbortError' });
   await cache.load(scope, 'skills', signal, async () => ['after write']);
+  prior.resolve(['stale']);
+  await aborted;
   expect(cache.get(scope, 'skills')).toEqual(['after write']);
+});
+
+it('coalesces matching reads across tab lifetimes and refreshes once when stale', async () => {
+  const cache = new VocationalPanelCache();
+  const first = new AbortController();
+  const second = new AbortController();
+  const reply = Promise.withResolvers<string[]>();
+  const load = vi.fn(() => reply.promise);
+  vi.useFakeTimers({ toFake: ['Date'] });
+  try {
+    const departed = cache.load(scope, 'skills', first.signal, load);
+    const reopened = cache.load(scope, 'skills', second.signal, load);
+    first.abort();
+    reply.resolve(['authoritative catalog']);
+    await expect(departed).rejects.toMatchObject({ name: 'AbortError' });
+    expect(await reopened).toEqual(['authoritative catalog']);
+    expect(await cache.load(scope, 'skills', signal, load)).toEqual([
+      'authoritative catalog',
+    ]);
+    expect(load).toHaveBeenCalledOnce();
+    vi.setSystemTime(Date.now() + 2_001);
+    expect(cache.get(scope, 'skills')).toEqual(['authoritative catalog']);
+    await Promise.all([
+      cache.load(scope, 'skills', signal, load),
+      cache.load(scope, 'skills', signal, load),
+    ]);
+    expect(load).toHaveBeenCalledTimes(2);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('coalesces detail requests for the same pin without caching private body text', async () => {
+  const cache = new VocationalPanelCache();
+  const read = vi.fn(async () => 'private detail');
+  const detail = { detail: 'exact workflow pin' };
+  await Promise.all([
+    cache.load(scope, 'workflows', signal, read, detail),
+    cache.load(scope, 'workflows', signal, read, detail),
+  ]);
+  expect(read).toHaveBeenCalledOnce();
+  expect(cache.get(scope, 'workflows')).toBeUndefined();
+  await cache.load(scope, 'workflows', signal, read, detail);
+  expect(read).toHaveBeenCalledTimes(2);
 });
 
 it('purges a denied workflow without carrying its private list on a late GET', async () => {
@@ -49,13 +104,15 @@ it('purges a denied workflow without carrying its private list on a late GET', a
     'private workflow',
   ]);
   const prior = Promise.withResolvers<string[]>();
-  const load = cache.load(scope, 'workflows', signal, () => prior.promise);
+  const load = cache.load(scope, 'workflows', signal, () => prior.promise, {
+    revalidate: true,
+  });
   const forbidden = new VocationalSkillRequestError(403);
   cache.readFailed(scope, 'workflows', forbidden);
   prior.resolve(['stale workflow']);
   await expect(load).rejects.toMatchObject({ name: 'AbortError' });
   expect(cache.get(scope, 'workflows')).toBeUndefined();
-  expect(cache.get(scope, 'skills')).toEqual(['allowed skills']);
+  expect(cache.get(scope, 'skills')).toBeUndefined();
   expect(panelReadRetryable(forbidden)).toBe(false);
 });
 
@@ -99,7 +156,15 @@ it('evicts a withdrawn workflow across the employee threads without cancelling a
   await cache.load(otherThread, 'workflows', signal, async () => ['withdrawn']);
   await cache.load(colleague, 'workflows', signal, async () => ['current']);
   const held = Promise.withResolvers<string[]>();
-  const revalidate = cache.load(scope, 'workflows', signal, () => held.promise);
+  const revalidate = cache.load(
+    scope,
+    'workflows',
+    signal,
+    () => held.promise,
+    {
+      revalidate: true,
+    },
+  );
   cache.forgetEmployeeResource(otherThread, 'workflows');
   expect(cache.get(scope, 'workflows')).toBeUndefined();
   expect(cache.get(otherThread, 'workflows')).toBeUndefined();

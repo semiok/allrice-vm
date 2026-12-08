@@ -47,6 +47,7 @@ import { brandMediaErrorResponse } from '../brand-media/responses';
 import { getStorageAdapter } from '../storage/runtime';
 import { workbenchFileError, workbenchFileHeaders } from '../workbench-files';
 import {
+  employeePanelsDependencies,
   qualifyEmployeePanel,
   requireEmployeePanelsContext,
   withEmployeePanelAccessLoss,
@@ -258,6 +259,8 @@ export async function addEmployeeBrandMediaModule(
       request,
       panelEmployeeInstanceId,
       true,
+      employeePanelsDependencies,
+      { recheck: 'caller' },
     );
     if (!request.headers.get('x-allrice-expected-viewer-id'))
       throw new DataAccessError('authorization_denied');

@@ -876,39 +876,41 @@ function VocationalView({
     if (!workflow) return;
     const read = new AbortController();
     const signal = AbortSignal.any([read.signal, scopeSignal]);
-    void readVocationalWorkflow(
-      scope,
-      workflow,
-      AbortSignal.any([signal, AbortSignal.timeout(8_000)]),
-    ).then(
-      (text) => {
-        if (!signal.aborted) setWorkflowBody(text);
-      },
-      (error) => {
-        if (signal.aborted) return;
-        const status = panelReadStatus(error);
-        if (status === 404 && !panelReadAccessLoss(error)) {
-          const removed = JSON.stringify(workflow);
-          withdrawnWorkflows.current.set(removed, Symbol());
-          cache.forgetEmployeeResource(scope, 'workflows');
-          setPublishedWorkflows((items) =>
-            items?.filter(({ ref }) => JSON.stringify(ref) !== removed),
-          );
-          setWorkflowBody(undefined);
-          setSelection(undefined);
-          return;
-        }
-        if (panelReadDenied(error)) {
-          cache.readFailed(scope, 'workflows', error);
-          setPublishedWorkflows(undefined);
-          setWorkflowBody(undefined);
-          setSelection(undefined);
-          setWorkflowFailure('error');
-          return;
-        }
-        setWorkflowError(panelReadRetryable(error) ? 'retry' : 'changed');
-      },
-    );
+    void cache
+      .load(
+        scope,
+        'workflows',
+        signal,
+        (active) => readVocationalWorkflow(scope, workflow, active),
+        { detail: JSON.stringify(workflow) },
+      )
+      .then(
+        (text) => {
+          if (!signal.aborted) setWorkflowBody(text);
+        },
+        (error) => {
+          if (signal.aborted) return;
+          const status = panelReadStatus(error);
+          if (status === 404 && !panelReadAccessLoss(error)) {
+            const removed = JSON.stringify(workflow);
+            withdrawnWorkflows.current.set(removed, Symbol());
+            setPublishedWorkflows((items) =>
+              items?.filter(({ ref }) => JSON.stringify(ref) !== removed),
+            );
+            setWorkflowBody(undefined);
+            setSelection(undefined);
+            return;
+          }
+          if (panelReadDenied(error)) {
+            setPublishedWorkflows(undefined);
+            setWorkflowBody(undefined);
+            setSelection(undefined);
+            setWorkflowFailure('error');
+            return;
+          }
+          setWorkflowError(panelReadRetryable(error) ? 'retry' : 'changed');
+        },
+      );
     return () => read.abort();
   }, [cache, scope, scopeSignal, workflow, workflowRetry]);
 

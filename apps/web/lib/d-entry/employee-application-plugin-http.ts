@@ -74,9 +74,9 @@ export async function employeeApplicationPluginResponse(
       panelEmployeeInstanceId,
       write,
       employeePanelsDependencies,
-      { finalReadCheck: true },
+      { recheck: 'caller' },
     );
-    const { context, identity } = write ? await scope.current() : scope;
+    const { context, identity } = scope;
     // Installation is account-scoped. A supplied thread has already been
     // checked at the panel boundary.
     const employee = { ...identity, threadId: null };

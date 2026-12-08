@@ -295,8 +295,12 @@ function useManagedPlugin(
     const lifetime = AbortSignal.any([scopeSignal, controller.signal]);
     setEntryOpening(true);
     try {
-      const next = await cache.load(scope, resource, lifetime, (signal) =>
-        client.request(scope, signal),
+      const next = await cache.load(
+        scope,
+        resource,
+        lifetime,
+        (signal) => client.request(scope, signal),
+        { revalidate: true },
       );
       if (lifetime.aborted) return;
       const current = observe(next);

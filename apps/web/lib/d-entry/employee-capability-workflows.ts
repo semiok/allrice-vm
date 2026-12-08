@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from 'node:util';
 import {
   DEntryIdentitySchema,
   EmployeeSceneSkillPinSchema,
+  ExecutionGenerationSchema,
   PersonalSceneActivationRequestSchema,
   PersonalSceneConfirmRequestSchema,
   PersonalScenePreviewRequestSchema,
@@ -23,8 +24,7 @@ import {
   getEmployeeInstance,
   getEmployeeSceneSkill,
   getEffectiveEmployeeContent,
-  getPersonalSceneSkill,
-  getSessionExecutionGeneration,
+  getPersonalScenePanelDetail,
   listEmployeeSceneSkills,
   listPersonalSceneSkills,
   parseWorkflowSkillSections,
@@ -84,21 +84,20 @@ const authorizeActiveThread: typeof requireEmployeePanelsAccess = (
   tx,
 ) => requireEmployeePanelsAccess(context, input, tx, { activeThread: true });
 
-async function workflowScope(
-  request: Request,
-  instanceId: string,
-  write: boolean,
-) {
-  const scope = await requireEmployeePanelsContext(request, instanceId, write, {
-    ...employeePanelsDependencies,
-    authorize: authorizeActiveThread,
-  });
+async function workflowScope(request: Request, instanceId: string) {
+  const scope = await requireEmployeePanelsContext(
+    request,
+    instanceId,
+    true,
+    { ...employeePanelsDependencies, authorize: authorizeActiveThread },
+    { recheck: 'caller' },
+  );
   if (
     !scope.selection.threadId ||
     !request.headers.has('x-allrice-expected-viewer-id')
   )
     throw new DataAccessError('authorization_denied');
-  const { context, identity } = await scope.current();
+  const { context, identity } = scope;
   const requireCurrent: NonNullable<
     Parameters<typeof setPersonalSceneActivation>[4]
   > = async (candidate, tx) => {
@@ -278,7 +277,7 @@ async function readWorkflow(
   const scene = query.get('sceneId');
   if (scene) {
     if (personal) {
-      const workflow = await getPersonalSceneSkill(
+      const workflow = await getPersonalScenePanelDetail(
         context,
         instanceId,
         UuidSchema.parse(scene),
@@ -292,7 +291,7 @@ async function readWorkflow(
           async requireCurrentSources(fresh, proof) {
             requireSameWorkflowEvidence(
               workflow,
-              await getPersonalSceneSkill(
+              await getPersonalScenePanelDetail(
                 fresh,
                 instanceId,
                 workflow.sceneId,
@@ -392,6 +391,13 @@ async function readWorkflowAddress(
     threadId,
     proof,
   );
+  // The owner and archive checks above already admitted this row in this
+  // snapshot. Only the immutable generation pin remains to be read.
+  const [pin] = await tx<{ execution_generation: unknown }[]>`
+    select execution_generation from allrice_chat_sessions
+    where id=${thread.id} and owner_id=${context.actor.id}
+      and workspace_id=${selection.workspaceId} and organization_id=${context.organizationId}`;
+  if (!pin) throw new DataAccessError('not_found');
   const identity = DEntryIdentitySchema.parse({
     organizationId: context.organizationId,
     workspaceId: selection.workspaceId,
@@ -409,12 +415,7 @@ async function readWorkflowAddress(
       instance.id ||
     selectDEntryGeneration(await readDEntryReleasePolicy(tx), identity) !==
       '4.0' ||
-    (await getSessionExecutionGeneration(
-      context,
-      selection.workspaceId,
-      threadId,
-      proof,
-    )) !== '4.0'
+    ExecutionGenerationSchema.parse(pin.execution_generation) !== '4.0'
   )
     throw new DataAccessError('authorization_denied');
   return { identity, instance };
@@ -474,8 +475,10 @@ export async function readEmployeePanelWorkflows(
           for (const record of audits.splice(0)) await record();
         });
     const { identity, view, evidence } = await read(async (tx) => {
-      const { identity, instance } = await qualifyEmployeePanel(() =>
-        readWorkflowAddress(scope, threadId, tx, deferDenialAudit),
+      const { identity, instance } = await qualifyEmployeePanel(
+        () => readWorkflowAddress(scope, threadId, tx, deferDenialAudit),
+        context,
+        tx,
       );
       const view = await readWorkflow(
         scope,
@@ -501,15 +504,19 @@ export async function readEmployeePanelWorkflows(
     requireSamePanelLogin(context, fresh);
     // A current membership alone cannot publish bytes captured before a
     // procedure, layer, or delegated content grant was withdrawn.
+    let sourceProofPassed = false;
     try {
       await read(async (tx) => {
-        const current = await qualifyEmployeePanel(() =>
-          readWorkflowAddress(
-            { context: fresh, selection },
-            threadId,
-            tx,
-            deferDenialAudit,
-          ),
+        const current = await qualifyEmployeePanel(
+          () =>
+            readWorkflowAddress(
+              { context: fresh, selection },
+              threadId,
+              tx,
+              deferDenialAudit,
+            ),
+          fresh,
+          tx,
         );
         if (!sameDEntryIdentity(identity, current.identity))
           throw new EmployeePanelAccessLost('employee');
@@ -524,24 +531,28 @@ export async function readEmployeePanelWorkflows(
         );
         await view.requireCurrentSources?.(fresh, workflowSnapshot(db, tx));
       });
+      sourceProofPassed = true;
     } finally {
-      request.signal.throwIfAborted();
-      // Report a workspace withdrawal even if the source proof denied first.
-      const { context: finalLogin } = await authenticateEmployeePanelRequest(
-        request,
-        panelEmployeeInstanceId,
-      );
-      requireSamePanelLogin(context, finalLogin);
-      const current = await qualifyEmployeePanel(
-        () => authorizeActiveThread(finalLogin, selection),
-        finalLogin,
-      );
-      if (!sameDEntryIdentity(identity, current))
-        throw new EmployeePanelAccessLost('employee');
-      const finalPrincipal = await readContentPrincipal(finalLogin);
-      if (!finalPrincipal) throw new EmployeePanelAccessLost('workspace');
-      if (!isDeepStrictEqual(evidence.principal, finalPrincipal))
-        throw new EmployeePanelAccessLost('employee');
+      if (view.requireCurrentSources || !sourceProofPassed) {
+        request.signal.throwIfAborted();
+        // Complex source reads can be slow. On a denied proof also surface any
+        // login or workspace revocation that would invalidate other panels.
+        const { context: finalLogin } = await authenticateEmployeePanelRequest(
+          request,
+          panelEmployeeInstanceId,
+        );
+        requireSamePanelLogin(context, finalLogin);
+        const current = await qualifyEmployeePanel(
+          () => authorizeActiveThread(finalLogin, selection),
+          finalLogin,
+        );
+        if (!sameDEntryIdentity(identity, current))
+          throw new EmployeePanelAccessLost('employee');
+        const finalPrincipal = await readContentPrincipal(finalLogin);
+        if (!finalPrincipal) throw new EmployeePanelAccessLost('workspace');
+        if (!isDeepStrictEqual(evidence.principal, finalPrincipal))
+          throw new EmployeePanelAccessLost('employee');
+      }
     }
     request.signal.throwIfAborted();
     return result(view.data);
@@ -564,7 +575,7 @@ export async function previewEmployeePanelWorkflow(
 ) {
   try {
     const { panelEmployeeInstanceId } = await params;
-    const scope = await workflowScope(request, panelEmployeeInstanceId, true);
+    const scope = await workflowScope(request, panelEmployeeInstanceId);
     const { input, archive } = await readSkillPreviewRequest(request);
     const parsed = PersonalScenePreviewRequestSchema.parse(input);
     if (parsed.workspaceId !== scope.context.workspaceId)
@@ -580,7 +591,7 @@ export async function previewEmployeePanelWorkflow(
     await scope.current();
     return result(preview);
   } catch (error) {
-    return workflowError(error, 'preview');
+    return withEmployeePanelAccessLoss(workflowError(error, 'preview'), error);
   }
 }
 
@@ -590,7 +601,7 @@ export async function confirmEmployeePanelWorkflow(
 ) {
   try {
     const { panelEmployeeInstanceId } = await params;
-    const scope = await workflowScope(request, panelEmployeeInstanceId, true);
+    const scope = await workflowScope(request, panelEmployeeInstanceId);
     const input = PersonalSceneConfirmRequestSchema.parse(
       await readSkillConfirmationRequest(request),
     );
@@ -607,7 +618,7 @@ export async function confirmEmployeePanelWorkflow(
       ),
     );
   } catch (error) {
-    return workflowError(error, 'confirm');
+    return withEmployeePanelAccessLoss(workflowError(error, 'confirm'), error);
   }
 }
 
@@ -619,7 +630,7 @@ export async function setEmployeePanelWorkflowActivation(
 ) {
   try {
     const { panelEmployeeInstanceId, sceneId } = await params;
-    const scope = await workflowScope(request, panelEmployeeInstanceId, true);
+    const scope = await workflowScope(request, panelEmployeeInstanceId);
     const input = PersonalSceneActivationRequestSchema.parse(
       await readSkillConfirmationRequest(request),
     );
@@ -633,6 +644,6 @@ export async function setEmployeePanelWorkflowActivation(
       ),
     );
   } catch (error) {
-    return workflowError(error, 'confirm');
+    return withEmployeePanelAccessLoss(workflowError(error, 'confirm'), error);
   }
 }

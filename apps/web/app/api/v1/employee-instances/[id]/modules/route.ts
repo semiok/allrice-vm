@@ -4,6 +4,7 @@ import {
   DataAccessError,
   addEmployeeInstanceModule,
   listEmployeeInstanceModules,
+  listVocationalBrandMediaBindings,
   readApplicationBuiltinModules,
 } from '@allrice/database';
 import { requireRequestContext } from '../../../../../../lib/identity/session';
@@ -27,14 +28,30 @@ export async function GET(request: Request, { params }: Route) {
       (login !== null && login !== context.sessionId)
     )
       throw new EmployeePanelAccessLost('login');
-    const workspaceId =
-      new URL(request.url).searchParams.get('workspaceId') ??
-      context.workspaceId;
+    const query = new URL(request.url).searchParams;
+    const workspaceId = query.get('workspaceId') ?? context.workspaceId;
     const scope = {
       workspaceId,
       instanceId: UuidSchema.parse((await params).id).toLowerCase(),
     };
     request.signal.throwIfAborted();
+    if (query.get('view') === 'vocational') {
+      const selected = UuidSchema.array().parse(query.getAll('employeeId'));
+      if (
+        !workspaceId ||
+        (context.workspaceId && context.workspaceId !== workspaceId)
+      )
+        throw new EmployeePanelAccessLost('workspace');
+      if (!selected.includes(scope.instanceId))
+        throw new DataAccessError('authorization_denied');
+      const selectedContext = { ...context, workspaceId };
+      const bindings = await qualifyEmployeePanel(
+        () => listVocationalBrandMediaBindings(selectedContext, selected),
+        selectedContext,
+      );
+      request.signal.throwIfAborted();
+      return Response.json({ bindings }, { headers });
+    }
     // App builtins are separate from the existing brand module bindings.
     const applicationModules = await readApplicationBuiltinModules('web');
     request.signal.throwIfAborted();

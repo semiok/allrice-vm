@@ -64,7 +64,8 @@ export function withEmployeePanelAccessLoss(
 
 export async function qualifyEmployeePanel<T>(
   read: () => Promise<T>,
-  context?: RequestContext,
+  context: RequestContext,
+  tx?: Parameters<typeof readContentPrincipal>[1],
 ) {
   try {
     return await read();
@@ -76,7 +77,7 @@ export async function qualifyEmployeePanel<T>(
           error.code === 'not_found')) ||
       (error instanceof BrandContentError && error.code === 'authority_denied')
     ) {
-      if (context && !(await readContentPrincipal(context)))
+      if (!(await readContentPrincipal(context, tx)))
         throw new EmployeePanelAccessLost('workspace');
       throw new EmployeePanelAccessLost(
         'employee',
@@ -102,7 +103,7 @@ async function readPanelLogin(
     )
       throw new EmployeePanelAccessLost('workspace');
     if (error instanceof IdentityError)
-      throw new DataAccessError('authorization_denied');
+      throw new EmployeePanelAccessLost('login');
     throw error;
   }
 }
@@ -148,14 +149,14 @@ export async function authenticateEmployeePanelRequest(
   return { context, selection };
 }
 
-/** Each current() resolves the original Cookie again. Read handlers that
- * supply a final current() can skip repeating admission before business I/O. */
+/** current() resolves the original Cookie again. A caller that supplies its
+ * own later recheck can reuse its admitted scope through the first phase. */
 export async function requireEmployeePanelsContext(
   request: Request,
   panelEmployeeInstanceId: string,
   write: boolean,
   dependencies = employeePanelsDependencies,
-  options?: { finalReadCheck: true },
+  options?: { recheck: 'caller' },
 ) {
   if (write && !sameOriginBrowserWrite(request))
     throw new DataAccessError('authorization_denied');
@@ -164,8 +165,9 @@ export async function requireEmployeePanelsContext(
     panelEmployeeInstanceId,
     dependencies.context,
   );
-  const identity = await qualifyEmployeePanel(() =>
-    dependencies.authorize(context, selection),
+  const identity = await qualifyEmployeePanel(
+    () => dependencies.authorize(context, selection),
+    context,
   );
   const expected = request.headers.get('x-allrice-expected-viewer-id');
   if (expected !== null && expected !== context.actor.id)
@@ -197,8 +199,9 @@ export async function requireEmployeePanelsContext(
       candidate.workspaceId !== selection.workspaceId
     )
       throw new DataAccessError('authorization_denied');
-    const next = await qualifyEmployeePanel(() =>
-      dependencies.authorize(fresh, selection),
+    const next = await qualifyEmployeePanel(
+      () => dependencies.authorize(fresh, selection),
+      fresh,
     );
     if (!sameDEntryIdentity(identity, next))
       throw new EmployeePanelAccessLost('employee');
@@ -232,7 +235,7 @@ export async function requireEmployeePanelsContext(
     // Re-read the request authority after the asynchronous build policy check.
     await current(candidate, signal);
   }
-  if (write || !options?.finalReadCheck) await current(context, request.signal);
+  if (!options) await current(context, request.signal);
   // Metadata-only management does not depend on opening the byte backend.
   // Each I/O still delegates to the real configured storage producer.
   const storage: StoragePort = {

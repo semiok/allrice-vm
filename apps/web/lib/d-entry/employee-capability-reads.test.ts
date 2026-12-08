@@ -32,6 +32,7 @@ const ports = vi.hoisted(() => ({
   begin: vi.fn(),
   thread: vi.fn(),
   generation: vi.fn(),
+  proof: vi.fn(),
   policy: vi.fn(),
   details: vi.fn(),
   personalWorkflow: vi.fn(),
@@ -51,17 +52,19 @@ vi.mock('@allrice/database', async (original) => ({
   readBrandMedia: ports.brand,
   getDatabase: () => ({ begin: ports.begin }),
   authorizeSessionOwner: ports.thread,
-  getSessionExecutionGeneration: ports.generation,
   readDEntryReleasePolicy: ports.policy,
   getEmployeeDetails: ports.details,
-  getPersonalSceneSkill: ports.personalWorkflow,
+  getPersonalScenePanelDetail: ports.personalWorkflow,
   getEmployeeSceneSkill: ports.publishedWorkflow,
   readPublishedEmployeeSceneLayers: ports.activeLayers,
   readContentPrincipal: ports.principal,
   addEmployeeInstanceModule: ports.addModule,
   readApplicationBuiltinModules: async () => [],
 }));
-vi.mock('../identity/session', () => ({ getRequestContext: ports.context }));
+vi.mock('../identity/session', () => ({
+  getRequestContext: ports.context,
+  requireRequestContext: ports.context,
+}));
 
 const selection = {
   workspaceId: randomUUID(),
@@ -142,7 +145,11 @@ beforeEach(() => {
 });
 
 function workflowTransaction() {
-  const tx = vi.fn().mockResolvedValue([{ proof: [] }]);
+  const tx = vi.fn(async (query: TemplateStringsArray) =>
+    query[0]?.includes('select execution_generation')
+      ? [{ execution_generation: ports.generation() }]
+      : [{ proof: ports.proof() }],
+  );
   ports.begin.mockImplementation(async (_mode, run) => run(tx));
   ports.instance.mockResolvedValue({
     id: instanceId,
@@ -152,8 +159,12 @@ function workflowTransaction() {
     revision: identity.employeeRevision,
     source: { employeeVersionId: identity.employeeVersionId },
   });
-  ports.thread.mockResolvedValue({ employeeInstanceId: instanceId });
-  ports.generation.mockResolvedValue('4.0');
+  ports.thread.mockResolvedValue({
+    id: selection.threadId,
+    employeeInstanceId: instanceId,
+  });
+  ports.generation.mockReturnValue('4.0');
+  ports.proof.mockReturnValue([]);
   ports.policy.mockResolvedValue({
     revision: 'workflow-fixture',
     defaultGeneration: '3.x',
@@ -200,14 +211,14 @@ it('reads the workflow GET directory and author DTO once in the same read-only s
   expect(ports.details).toHaveBeenCalledOnce();
   expect(ports.personalScenes).toHaveBeenCalledOnce();
   expect(ports.publishedScenes).not.toHaveBeenCalled();
-  expect(ports.context).toHaveBeenCalledTimes(3);
-  expect(ports.authorize).toHaveBeenCalledOnce();
+  expect(ports.context).toHaveBeenCalledTimes(2);
+  expect(ports.authorize).not.toHaveBeenCalled();
 });
 
 it('drops the single workflow read if active authority changes during the snapshot', async () => {
   workflowTransaction();
   ports.personalWorkflow.mockImplementation(async () => {
-    ports.generation.mockResolvedValue('3.x');
+    ports.generation.mockReturnValue('3.x');
     return { content: 'private workflow body', sources: [] };
   });
   const reply = await get('capabilities/workflows', { sceneId: randomUUID() });
@@ -224,12 +235,12 @@ it('drops a previously authorized body when the original Web login expires after
     .mockResolvedValueOnce(null);
   ports.personalWorkflow.mockResolvedValue({
     content: 'private workflow body',
-    sources: [],
+    sources: [{ reference: { sourceKind: 'knowledge' } }],
   });
   const reply = await get('capabilities/workflows', { sceneId: randomUUID() });
   expect(reply.status).toBe(401);
   expect(await reply.text()).not.toContain('private workflow body');
-  expect(ports.personalWorkflow).toHaveBeenCalledOnce();
+  expect(ports.personalWorkflow).toHaveBeenCalledTimes(2);
   expect(ports.begin).toHaveBeenCalledTimes(2);
   expect(ports.authorize).not.toHaveBeenCalled();
 });
@@ -238,7 +249,7 @@ it('rejects selected workspace loss on a still-valid tenant-wide login after the
   workflowTransaction();
   ports.personalWorkflow.mockResolvedValue({
     content: 'private workflow body',
-    sources: [],
+    sources: [{ reference: { sourceKind: 'knowledge' } }],
   });
   ports.context
     .mockResolvedValueOnce(context)
@@ -307,10 +318,10 @@ it('signals workspace loss from either BrandMedia module operation', async () =>
 });
 
 it('drops a previously authorized body on a committed dependency change', async () => {
-  const tx = workflowTransaction();
-  tx.mockResolvedValueOnce([{ proof: ['published'] }]).mockResolvedValueOnce([
-    { proof: ['withdrawn'] },
-  ]);
+  workflowTransaction();
+  ports.proof
+    .mockReturnValueOnce(['published'])
+    .mockReturnValueOnce(['withdrawn']);
   ports.personalWorkflow.mockResolvedValue({
     content: 'private workflow body',
     sources: [],
@@ -319,7 +330,7 @@ it('drops a previously authorized body on a committed dependency change', async 
   expect(reply.status).toBe(403);
   expect(await reply.text()).not.toContain('private workflow body');
   expect(ports.personalWorkflow).toHaveBeenCalledOnce();
-  expect(tx).toHaveBeenCalledTimes(2);
+  expect(ports.proof).toHaveBeenCalledTimes(2);
 });
 
 it('checks the active layer and reads just the exact published workflow', async () => {

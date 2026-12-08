@@ -16,10 +16,8 @@ import {
   DataAccessError,
   PersonalSkillError,
   ReferenceLibraryError,
-  getEmployeeSkillCatalog,
-  getOfficialVocationalSkills,
+  getVocationalSkillPanelCatalog,
   manageOfficialVocationalSkill,
-  listPersonalSkills,
   managePersonalSkill,
   manageVocationalSkill,
   requireEmployeePanelsAccess,
@@ -82,13 +80,14 @@ async function requireSkillWrite(
     authenticate
       ? { ...dependencies, context: () => authenticate() }
       : dependencies,
+    { recheck: 'caller' },
   );
   if (
     !scope.selection.threadId ||
     !request.headers.get('x-allrice-expected-viewer-id')
   )
     throw new DataAccessError('authorization_denied');
-  const { context, identity } = await scope.current();
+  const { context, identity } = scope;
   if (!context.sessionId) throw new DataAccessError('authentication_required');
   const requireCurrentAccess: NonNullable<
     Parameters<typeof managePersonalSkill>[2]
@@ -171,23 +170,18 @@ export async function readVocationalSkills(
       panelEmployeeInstanceId,
       false,
       vocationalSkillDependencies,
-      { finalReadCheck: true },
+      { recheck: 'caller' },
     );
     if (!request.headers.get('x-allrice-expected-viewer-id'))
       throw new DataAccessError('authorization_denied');
-    const [employee, library, official] = await Promise.all([
-      getEmployeeSkillCatalog(
-        scope.context,
-        scope.selection.employeeInstanceId,
-      ),
-      listPersonalSkills(scope.context),
-      getOfficialVocationalSkills(scope.context, vocationalManagedTools),
-    ]);
-    await scope.current();
-    return Response.json(
-      { employee, library, official },
-      { headers: workbenchFileHeaders },
+    const data = await getVocationalSkillPanelCatalog(
+      scope.context,
+      scope.selection.employeeInstanceId,
+      vocationalManagedTools,
+      request.signal,
     );
+    await scope.current();
+    return Response.json(data, { headers: workbenchFileHeaders });
   } catch (error) {
     return skillWriteError(error, 'read');
   }
@@ -238,6 +232,7 @@ export async function previewEmployeePanelSkill(
       panelEmployeeInstanceId,
       true,
       vocationalSkillDependencies,
+      { recheck: 'caller' },
     );
     if (
       !scope.selection.threadId ||

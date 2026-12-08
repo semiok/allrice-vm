@@ -10,11 +10,13 @@ const ports = vi.hoisted(() => ({
   context: vi.fn(),
   authorize: vi.fn(),
   catalog: vi.fn(),
+  principal: vi.fn(),
 }));
 vi.mock('@allrice/database', async (original) => ({
   ...(await original<typeof Database>()),
   requireEmployeePanelsAccess: ports.authorize,
   getEmployeeSkillCatalog: ports.catalog,
+  readContentPrincipal: ports.principal,
 }));
 vi.mock('../identity/session', () => ({ getRequestContext: ports.context }));
 
@@ -67,6 +69,7 @@ beforeEach(() => {
   ports.context.mockReset().mockResolvedValue(context);
   ports.authorize.mockReset().mockResolvedValue(identity);
   ports.catalog.mockReset().mockResolvedValue(catalog);
+  ports.principal.mockReset().mockResolvedValue({ writable: true });
 });
 
 it('reads only with the current 4.0 thread and rechecks that selection before exposing the catalog', async () => {

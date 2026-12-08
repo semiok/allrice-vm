@@ -5,10 +5,14 @@ import {
   brandMediaModule,
   brandMediaRelease,
   EmployeeModuleBindingSchema,
+  UuidSchema,
   type EmployeeModuleBinding,
 } from '@allrice/contracts';
 import { z } from 'zod';
-import { createBrandMediaModuleClient } from '../../../apps/web/app/chatflow/brand-media/frontend-module-entry';
+import {
+  brandMediaModuleEntrySchema,
+  createBrandMediaModuleClient,
+} from '../../../apps/web/app/chatflow/brand-media/frontend-module-entry';
 import {
   BrandMediaRequestError,
   readBrandMediaResponse,
@@ -34,9 +38,12 @@ import {
   type VocationalSkillScope,
 } from './employee-vocational-skills-http';
 
-type Entry = Awaited<
-  ReturnType<ReturnType<typeof createBrandMediaModuleClient>['catalog']>
->['modules'][number];
+type Entry = z.infer<typeof brandMediaModuleEntrySchema>;
+const shelfSchema = z.object({
+  bindings: z.array(
+    z.object({ instanceId: UuidSchema, entry: brandMediaModuleEntrySchema }),
+  ),
+});
 type Change = Readonly<{
   employeeId: string;
   requestId: string;
@@ -137,6 +144,41 @@ async function requestBrandMedia(
   }
 }
 
+async function readBindingShelf(
+  scope: VocationalSkillScope,
+  ids: readonly string[],
+  signal: AbortSignal,
+) {
+  const query = new URLSearchParams({
+    workspaceId: scope.workspaceId,
+    view: 'vocational',
+  });
+  for (const id of ids) query.append('employeeId', id);
+  const url =
+    '/api/v1/employee-instances/' +
+    encodeURIComponent(scope.employeeInstanceId) +
+    '/modules?' +
+    query;
+  const { bindings } = shelfSchema.parse(
+    await requestBrandMedia(scope, url, { signal }),
+  );
+  const snapshot = new Map(
+    bindings.map(({ instanceId, entry }) => [instanceId, entry]),
+  );
+  if (
+    snapshot.size !== ids.length ||
+    bindings.length !== ids.length ||
+    ids.some((id) => !snapshot.has(id)) ||
+    bindings.some(
+      ({ instanceId, entry }) =>
+        entry.descriptor.id !== brandMediaRelease.moduleId ||
+        (entry.binding && !owns(entry.binding, scope, instanceId)),
+    )
+  )
+    throw new BrandMediaRequestError('Access denied', 403);
+  return snapshot;
+}
+
 export function useVocationalBrandMedia({
   scope,
   scopeSignal,
@@ -179,18 +221,12 @@ export function useVocationalBrandMedia({
       ),
     [employees, scope],
   );
+  const roster = useMemo(() => [...clients.keys()].sort(), [clients]);
+  const variant = roster.join(',');
   const [entries, setEntries] = useState<ReadonlyMap<string, Entry | null>>(
-    () => {
-      const cached = new Map<string, Entry | null>();
-      for (const { id } of employees) {
-        const entry = cache.get<Entry | null>(
-          brandEmployeeScope(scope, id),
-          'brand-media',
-        );
-        if (entry !== undefined) cached.set(id, entry);
-      }
-      return cached;
-    },
+    () =>
+      cache.get<ReadonlyMap<string, Entry>>(scope, 'brand-media', variant) ??
+      new Map(),
   );
   const [readFailures, setReadFailures] = useState<
     ReadonlyMap<string, 'retry' | 'denied' | 'error'>
@@ -238,67 +274,61 @@ export function useVocationalBrandMedia({
   }, [active, cache, scopeSignal]);
 
   useLayoutEffect(() => {
-    if (!active || !lifetime.current) return;
-    reading.current = new Set(clients.keys());
+    if (!active || !lifetime.current || !roster.length) return;
+    reading.current = new Set(roster);
     setReadPending(reading.current);
     const read = new AbortController();
     const signal = AbortSignal.any([read.signal, lifetime.current]);
     const epoch = writeEpoch.current;
-    for (const [id, client] of clients) {
-      const before = latest.current.get(id);
-      const receive = (
-        entry: Entry | null,
-        failure?: 'retry' | 'denied' | 'error',
-      ) => {
-        if (signal.aborted || epoch !== writeEpoch.current) return;
-        const current = latest.current.get(id);
+    const before = latest.current;
+    const receive = (
+      snapshot: ReadonlyMap<string, Entry> | undefined,
+      failure?: 'retry' | 'denied' | 'error',
+    ) => {
+      if (signal.aborted || epoch !== writeEpoch.current) return;
+      const settled = new Map(latest.current);
+      for (const id of roster) {
+        const entry = snapshot?.get(id) ?? null;
+        const current = settled.get(id);
         if (
           !entry ||
-          current === before ||
+          current === before.get(id) ||
           (entry.binding?.revision ?? 0) >= (current?.binding?.revision ?? 0)
         ) {
-          if (failure !== 'retry' || !latest.current.has(id))
-            latest.current = new Map(latest.current).set(id, entry);
+          if (failure !== 'retry' || !settled.has(id)) settled.set(id, entry);
           if (failure !== 'retry') confirmedToggles.current.delete(id);
         }
-        setReadFailures((previous) => {
-          const next = new Map(previous);
-          if (failure) next.set(id, failure);
-          else next.delete(id);
-          return next;
-        });
-        const unread = new Set(reading.current);
-        unread.delete(id);
-        reading.current = unread;
-        setReadPending(unread);
-        setEntries(latest.current);
-      };
-      const target = brandEmployeeScope(scope, id);
-      void cache
-        .load(target, 'brand-media', signal, async (active) => {
-          const catalog = await client.catalog(active);
-          const entry = catalog.modules.find(
-            ({ descriptor }) => descriptor.id === brandMediaRelease.moduleId,
-          );
-          if (entry?.binding && !owns(entry.binding, scope, id))
-            throw new BrandMediaRequestError('Access denied', 403);
-          return entry ?? null;
-        })
-        .then(
-          (entry) => receive(entry),
-          (cause: unknown) =>
-            receive(
-              null,
-              panelReadDenied(cause)
-                ? 'denied'
-                : panelReadRetryable(cause)
-                  ? 'retry'
-                  : 'error',
-            ),
-        );
-    }
+      }
+      setReadFailures(
+        new Map(failure ? roster.map((id) => [id, failure]) : []),
+      );
+      reading.current = new Set();
+      setReadPending(reading.current);
+      latest.current = settled;
+      setEntries(settled);
+    };
+    void cache
+      .load(
+        scope,
+        'brand-media',
+        signal,
+        (active) => readBindingShelf(scope, roster, active),
+        { variant },
+      )
+      .then(
+        (snapshot) => receive(snapshot),
+        (cause: unknown) =>
+          receive(
+            undefined,
+            panelReadDenied(cause)
+              ? 'denied'
+              : panelReadRetryable(cause)
+                ? 'retry'
+                : 'error',
+          ),
+      );
     return () => read.abort();
-  }, [active, cache, clients, scope, revision, refresh]);
+  }, [active, cache, roster, scope, revision, refresh, variant]);
 
   // Keep installed rows mounted during revalidation. Their revisions and
   // entry actions still require a current authorized read.

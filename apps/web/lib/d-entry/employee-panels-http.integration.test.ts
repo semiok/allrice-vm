@@ -28,6 +28,7 @@ import {
   dEntryEmployeeAgentPresetId,
   employeeSkillAuthorRef,
   EmployeeAuthoredSkillConfirmResultSchema,
+  OfficialSkillViewSchema,
   PersonalSceneSkillSchema,
   encodeEmployeeFileMention,
   encodeReferenceShortId,
@@ -58,8 +59,22 @@ import {
 } from '../../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/modules/route';
 import { GET as readCapabilityBrandMedia } from '../../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/brand-media/route';
 import { GET as readCapabilityWorkflows } from '../../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/capabilities/workflows/route';
+import { PATCH as activateWorkflow } from '../../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/capabilities/workflows/[sceneId]/route';
 import { GET as readCapabilityScenes } from '../../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/scene-skills/route';
-import { POST as changeSubagentPlugin } from '../../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/subagent-plugin/route';
+import { GET as readEmployeeSkills } from '../../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/skills/route';
+import {
+  GET as readVocationalSkills,
+  POST as changeVocationalSkill,
+} from '../../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/vocational-skills/route';
+import { GET as readEmployeeModules } from '../../app/api/v1/employee-instances/[id]/modules/route';
+import {
+  GET as readSubagentPlugin,
+  POST as changeSubagentPlugin,
+} from '../../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/subagent-plugin/route';
+import {
+  GET as readTeamTaskPlugin,
+  POST as changeTeamTaskPlugin,
+} from '../../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/team-task-plugin/route';
 import {
   GET as readAuthoredSkill,
   POST as confirmAuthoredSkill,
@@ -133,6 +148,19 @@ vi.mock('next/headers', () => ({
 }));
 const cookieScope = new AsyncLocalStorage<string>();
 cookieBridge.read = () => cookieScope.getStore() ?? '';
+const skillAssetReads = new AsyncLocalStorage<string[]>();
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const filesystem = await importOriginal<typeof import('node:fs/promises')>();
+  return {
+    ...filesystem,
+    async open(...args: Parameters<typeof filesystem.open>) {
+      const handle = await filesystem.open(...args);
+      const asset = /\/skills\/(.+)$/.exec(String(args[0]))?.[1];
+      if (asset) skillAssetReads.getStore()?.push(asset);
+      return handle;
+    },
+  };
+});
 const suite =
   process.env.ALLRICE_RUN_DB_INTEGRATION === '1'
     ? describe.sequential
@@ -535,6 +563,302 @@ suite(
         ${p.selection.employeeInstanceId},${p.versionId},'3.x')`;
       return id;
     }
+
+    it('measures the real skill, workflow and plugin panel reads and writes', async () => {
+      const owner = await person();
+      await release(owner);
+      const instance = await createEmployeeInstance(owner.context, {
+        workspaceId: owner.selection.workspaceId,
+        expectedOwnerId: owner.context.actor.id,
+        requestId: randomUUID(),
+        profile: { name: '职业技能与流程验收' },
+      });
+      const { workspaceId, id: panelEmployeeInstanceId } = instance;
+      const thread = await createChatSession(
+        owner.context,
+        { workspaceId, employeeInstanceId: panelEmployeeInstanceId },
+        { executionGeneration: '4.0' },
+      );
+      const sceneId = randomUUID();
+      const payload = sceneSkillFixture();
+      const saved = await savePersonalSceneSkill(
+        owner.context,
+        panelEmployeeInstanceId,
+        {
+          workspaceId,
+          requestId: randomUUID(),
+          expectedRevision: 0,
+          expectedContentRef: null,
+          scene: { id: sceneId, name: '归档复核', appliesWhen: '有归档待复核' },
+          procedure: { kind: 'procedure', title: '复核步骤', ...payload },
+          references: [],
+          changeSummary: '读取和变更计数基线',
+        },
+        f.db,
+      );
+      const params = Promise.resolve({
+        panelEmployeeInstanceId,
+        id: panelEmployeeInstanceId,
+        sceneId,
+      });
+      const headers = {
+        origin: base,
+        'content-type': 'application/json',
+        'x-allrice-expected-viewer-id': owner.context.actor.id,
+        'x-allrice-expected-session-id': owner.context.sessionId,
+      };
+      async function measure(
+        label: string,
+        route: string,
+        handle: (
+          req: Request,
+          input: { params: typeof params },
+        ) => Promise<Response>,
+        init?: RequestInit,
+      ) {
+        const url = new URL(route, base);
+        url.searchParams.set('workspaceId', workspaceId);
+        url.searchParams.set('threadId', thread.id);
+        const sql: string[] = [];
+        const connections = new Set<number>();
+        const files: string[] = [];
+        const debug = f.db.options.debug;
+        f.db.options.debug = (connection, query) => {
+          connections.add(connection);
+          sql.push(query.replaceAll(/\s+/g, ' ').trim());
+        };
+        const started = performance.now();
+        try {
+          const response = await skillAssetReads.run(files, () =>
+            cookieScope.run('allrice_session=' + owner.login.token, () =>
+              handle(new Request(url, { headers, ...init }), { params }),
+            ),
+          );
+          const elapsedMs = Math.round((performance.now() - started) * 10) / 10;
+          const data = await response.json();
+          const metrics = {
+            label,
+            status: response.status,
+            elapsedMs,
+            selects: sql.filter((query) => /^(select|with) /i.test(query))
+              .length,
+            queries: sql.length,
+            connections: connections.size,
+            loginReads: sql.filter((query) =>
+              /allrice_sessions\b.*token_hash/i.test(query),
+            ).length,
+            packageVerify: sql.filter((query) =>
+              /select content,digest from allrice_company_asset_revisions/.test(
+                query,
+              ),
+            ).length,
+            personalPackageReads: sql.filter((query) =>
+              /select definition,resource_manifest from allrice_personal_skill_versions/.test(
+                query,
+              ),
+            ).length,
+            assetOpens: files.length,
+            rowLocks: sql.filter((query) =>
+              /\bfor (share|update|no key update)\b/i.test(query),
+            ).length,
+          };
+          console.info('EMPLOYEE_PANEL_PATH', JSON.stringify(metrics));
+          expect(response.status, label).toBe(200);
+          if (!init?.method) expect(metrics.rowLocks, label).toBe(0);
+          return data;
+        } finally {
+          f.db.options.debug = debug;
+        }
+      }
+      const panel = '/api/v1/d-entry/panels/' + panelEmployeeInstanceId;
+      const post = (input: object, method = 'POST') => ({
+        method,
+        body: JSON.stringify(input),
+      });
+      expect(
+        await measure('general-skills', panel + '/skills', readEmployeeSkills),
+      ).toHaveProperty('instanceId', panelEmployeeInstanceId);
+      const [cutover] = await f.db<{ id: string }[]>`
+        insert into allrice_settings(scope_type,key,value)
+        values('system','d_entry_account_cutover',${f.db.json({
+          cutoverId: randomUUID(),
+          fence: randomUUID(),
+          plan: 'a'.repeat(64),
+          generation: '1',
+          state: 'new-open',
+          activation: 'b'.repeat(64),
+        })}) returning id`;
+      try {
+        const path = panel + '/vocational-skills';
+        const catalog = await measure(
+          'vocational-skills',
+          path,
+          readVocationalSkills,
+        );
+        expect(catalog).toHaveProperty(
+          'employee.instanceId',
+          panelEmployeeInstanceId,
+        );
+        const skill = OfficialSkillViewSchema.array()
+          .parse(catalog.official)
+          .find(({ state }) => state === 'uninstalled');
+        expect(skill, 'a real published skill is offered').toBeDefined();
+        const writeSkill = (
+          operation: 'install' | 'enable' | 'disable' | 'uninstall',
+          expectedRevision: number,
+        ) =>
+          measure(
+            'official-skill-' + operation,
+            path,
+            changeVocationalSkill,
+            post({
+              source: 'official',
+              installationId: skill!.id,
+              workspaceId,
+              requestId: randomUUID(),
+              expectedRevision,
+              operation,
+              ...(operation === 'enable' || operation === 'disable'
+                ? { instanceId: panelEmployeeInstanceId }
+                : {}),
+            }),
+          );
+        expect(await writeSkill('install', skill!.revision)).toMatchObject({
+          official: { state: 'installed', revision: 1 },
+        });
+        expect(await writeSkill('enable', 1)).toMatchObject({
+          official: {
+            revision: 2,
+            enabledEmployeeIds: [panelEmployeeInstanceId],
+          },
+        });
+        expect(await writeSkill('disable', 2)).toMatchObject({
+          official: { revision: 3, enabledEmployeeIds: [] },
+        });
+        expect(await writeSkill('uninstall', 3)).toMatchObject({
+          official: { state: 'uninstalled', revision: 4 },
+        });
+      } finally {
+        await f.db`delete from allrice_settings where id=${cutover!.id}`;
+      }
+      expect(
+        await measure(
+          'workflow-shelf',
+          panel + '/scene-skills?shelf=1',
+          readCapabilityScenes,
+        ),
+      ).toMatchObject({ source: 'personal', skills: [{ sceneId }] });
+      expect(
+        await measure(
+          'workflow-detail',
+          panel + '/capabilities/workflows?sceneId=' + sceneId,
+          readCapabilityWorkflows,
+        ),
+      ).toHaveProperty('content', payload.body);
+      expect(
+        await measure(
+          'workflow-disable',
+          panel + '/capabilities/workflows/' + sceneId,
+          activateWorkflow,
+          post(
+            {
+              workspaceId,
+              requestId: randomUUID(),
+              expectedRevision: saved.revision,
+              expectedContentRef: saved.contentRef,
+              enabled: false,
+            },
+            'PATCH',
+          ),
+        ),
+      ).toMatchObject({ sceneId, enabled: false });
+      for (const [plugin, read, change] of [
+        ['team-task', readTeamTaskPlugin, changeTeamTaskPlugin],
+        ['subagent', readSubagentPlugin, changeSubagentPlugin],
+      ] as const) {
+        const path = panel + '/' + plugin + '-plugin';
+        expect(await measure(plugin + '-read', path, read)).toMatchObject({
+          installed: plugin === 'subagent',
+          revision: 0,
+        });
+        const revision = plugin === 'subagent' ? 1 : 0;
+        if (plugin === 'subagent')
+          expect(
+            await measure(
+              'subagent-initial-uninstall',
+              path,
+              change,
+              post({
+                operation: 'uninstall',
+                revision: 0,
+              }),
+            ),
+          ).toMatchObject({ installed: false, revision });
+        expect(
+          await measure(
+            plugin + '-install',
+            path,
+            change,
+            post({
+              operation: 'install',
+              revision,
+              employeeIds: [panelEmployeeInstanceId],
+            }),
+          ),
+        ).toMatchObject({
+          installed: true,
+          revision: revision + 1,
+          enabledEmployeeIds: [panelEmployeeInstanceId],
+        });
+        expect(
+          await measure(
+            plugin + '-disable',
+            path,
+            change,
+            post({
+              operation: 'configure',
+              revision: revision + 1,
+              employeeChanges: [
+                { employeeId: panelEmployeeInstanceId, enabled: false },
+              ],
+            }),
+          ),
+        ).toMatchObject({
+          installed: true,
+          revision: revision + 2,
+          enabledEmployeeIds: [],
+        });
+        expect(
+          await measure(
+            plugin + '-uninstall',
+            path,
+            change,
+            post({
+              operation: 'uninstall',
+              revision: revision + 2,
+            }),
+          ),
+        ).toMatchObject({ installed: false, revision: revision + 3 });
+      }
+      const modulesPath =
+        '/api/v1/employee-instances/' + panelEmployeeInstanceId + '/modules';
+      expect(
+        await measure('brand-media-read', modulesPath, readEmployeeModules),
+      ).toMatchObject({ modules: [{ enabled: false }] });
+      expect(
+        await measure(
+          'brand-media-install',
+          panel + '/modules',
+          addCapabilityModule,
+          post({
+            workspaceId,
+            instanceId: panelEmployeeInstanceId,
+            requestId: randomUUID(),
+            release: brandMediaRelease,
+          }),
+        ),
+      ).toHaveProperty('binding.instanceId', panelEmployeeInstanceId);
+    });
 
     it('serves the workflow snapshot only to its current Cookie, employee and 4.0 thread', async () => {
       const owner = await person();

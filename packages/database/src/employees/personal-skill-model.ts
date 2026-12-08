@@ -77,8 +77,23 @@ export async function personalSkillItems(
   sql: ContentSql,
   id?: string,
 ) {
+  return (await readPersonalSkillInventory(context, sql, { id })).map(
+    ({ skill }) => skill,
+  );
+}
+
+/** The panel already needs the library version for each installed skill. Share
+ * the selected version with the verified employee projection in this snapshot. */
+export async function readPersonalSkillInventory(
+  context: ContentIdentity,
+  sql: ContentSql,
+  options: { id?: string; currentInstanceId?: string; onlyCurrent?: true } = {},
+) {
+  const { id, currentInstanceId, onlyCurrent } = options;
   const rows = await sql`
-    select i.*,v.version,v.source,v.definition,v.definition_checksum,v.resource_manifest,v.package_checksum,v.card from allrice_personal_skill_installations i
+    select i.*,v.version,v.source,v.definition,v.definition_checksum,v.resource_manifest,v.package_checksum,v.card,
+      (v.installation_id=i.id and v.organization_id=i.organization_id and v.owner_id=i.owner_id) as version_owned
+    from allrice_personal_skill_installations i
     join allrice_personal_skill_versions v on v.id=i.current_version_id
     where i.organization_id=${context.organizationId} and i.owner_id=${owner(context)}
       and (${id ?? null}::uuid is null or i.id=${id ?? null}) order by i.created_at desc limit 128`;
@@ -88,13 +103,23 @@ export async function personalSkillItems(
     join allrice_employee_assignments a on a.id=e.assignment_id and a.active
     join allrice_employees emp on emp.id=a.employee_id
     where b.installation_id in ${sql(rows.map((r) => r.id))} and b.organization_id=${context.organizationId}
-      and b.owner_id=${owner(context)} and b.workspace_id=${context.workspaceId} order by b.id`
+      and b.owner_id=${owner(context)} and b.workspace_id=${context.workspaceId}
+      ${onlyCurrent ? sql`and b.instance_id=${currentInstanceId!}` : sql``}
+    order by b.id`
     : [];
-  const readable = new Map<string, boolean>();
+  const readable = new Map(
+    currentInstanceId ? [[currentInstanceId, true]] : [],
+  );
+  const byInstallation = new Map<string, (typeof bindings)[number][]>();
+  for (const binding of bindings) {
+    const existing = byInstallation.get(binding.installation_id);
+    if (existing) existing.push(binding);
+    else byInstallation.set(binding.installation_id, [binding]);
+  }
   const results = [];
   for (const row of rows) {
     const visible = [];
-    for (const b of bindings.filter((b) => b.installation_id === row.id)) {
+    for (const b of byInstallation.get(row.id) ?? []) {
       if (!readable.has(b.instance_id)) {
         try {
           await getEmployeeInstance(context, b.instance_id, sql);
@@ -115,8 +140,8 @@ export async function personalSkillItems(
       });
     }
     // The library belongs to the person, independently of a revoked binding.
-    results.push(
-      PersonalSkillItemSchema.parse({
+    results.push({
+      skill: PersonalSkillItemSchema.parse({
         id: row.id,
         name: row.name,
         description: row.definition.description,
@@ -141,7 +166,12 @@ export async function personalSkillItems(
         createdAt: row.created_at.toISOString(),
         updatedAt: row.updated_at.toISOString(),
       }),
-    );
+      version: {
+        owned: row.version_owned === true,
+        definition: row.definition as unknown,
+        resourceManifest: row.resource_manifest as unknown,
+      },
+    });
   }
   return results;
 }

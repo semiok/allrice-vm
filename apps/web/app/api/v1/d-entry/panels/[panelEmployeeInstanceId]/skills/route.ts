@@ -21,7 +21,7 @@ export async function GET(request: Request, { params }: PanelRoute) {
       panelEmployeeInstanceId,
       false,
       employeePanelsDependencies,
-      { finalReadCheck: true },
+      { recheck: 'caller' },
     );
     if (
       !scope.selection.threadId ||
