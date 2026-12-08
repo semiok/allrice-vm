@@ -35,6 +35,10 @@ import {
   type SkillSourceErrorReason,
 } from '@allrice/contracts';
 import { PersonalSceneHttpError } from './personal-scene-files';
+import {
+  publishEmployeeCapabilityUpdate,
+  watchEmployeeCapabilityUpdates,
+} from './employee-capability-updates';
 
 type PersonalCatalog = ReturnType<typeof PersonalSceneSkillCatalogSchema.parse>;
 export type SceneCatalog =
@@ -56,6 +60,24 @@ type Scope = {
   ownerSignal?: AbortSignal;
   onAuthenticationRequired?: () => void;
 };
+
+function employeeWorkflowTopic(
+  scope: Pick<Scope, 'organizationId' | 'workspaceId' | 'viewerId'>,
+) {
+  return `allrice.employee-workflows:${scope.organizationId}:${scope.workspaceId}:${scope.viewerId}`;
+}
+
+export function watchEmployeeWorkflowChanges(
+  scope: Pick<Scope, 'organizationId' | 'workspaceId' | 'viewerId'>,
+  update: () => void,
+) {
+  return watchEmployeeCapabilityUpdates(employeeWorkflowTopic(scope), update);
+}
+
+function employeeWorkflowChanged(scope: Scope) {
+  if (!scope.nativeThreadId) return;
+  publishEmployeeCapabilityUpdate(employeeWorkflowTopic(scope), null);
+}
 type ReadView = {
   key: string;
   details?: EmployeeDetails;
@@ -714,6 +736,7 @@ export function useEmployeeSceneCatalog(input: Scope) {
         JSON.stringify(receipt.source) !== JSON.stringify(preview.source)
       )
         throw Error('receipt_mismatch');
+      employeeWorkflowChanged(input);
       if (current() && !controller.signal.aborted) {
         store({ ...operation, busy: false, uncertain: false, receipt });
         void load();
@@ -814,6 +837,7 @@ export function useEmployeeSceneCatalog(input: Scope) {
         receipt.revision <= request.expectedRevision
       )
         throw Error('receipt_mismatch');
+      employeeWorkflowChanged(input);
       if (current() && !controller.signal.aborted) {
         store({ ...operation, busy: false, uncertain: false, receipt });
         clearSelection();
@@ -894,6 +918,7 @@ export function useEmployeeSceneCatalog(input: Scope) {
         receipt.revision <= request.expectedRevision
       )
         throw Error('回执暂无法确认，请重试同一次操作。');
+      employeeWorkflowChanged(input);
       activation.delete(key);
       if (current() && !controller.signal.aborted) {
         clearSelection();

@@ -24,7 +24,10 @@ import { getDatabase } from '../core/client.ts';
 import { withDedicatedCallerTransaction } from '../business-runtime/caller-transaction.ts';
 import { DataAccessError } from '../data.ts';
 import { runtimePolicyDigest } from '../runtime-policy.ts';
-import { assertPersonalSceneNamespace } from './personal-scene-names.ts';
+import {
+  assertPersonalSceneNamespace,
+  readPersonalSceneNames,
+} from './personal-scene-names.ts';
 import { getEmployeeInstance } from './employee-instances.ts';
 import { employeeChatUuid } from './employee-chat-authority.ts';
 import { resolvePersonalEmployeeContentTarget } from './employee-content-target.ts';
@@ -401,6 +404,56 @@ export async function getPersonalSceneSkill(
     ),
   );
 }
+
+/** The Web detail needs one active package. Use retained name metadata to
+ * check the namespace. If names collide or metadata is incomplete, resolve
+ * the available packages with the original reader before making a decision. */
+export async function getPersonalScenePanelDetail(
+  context: Context,
+  instanceId: string,
+  sceneIdInput: string,
+  db = getDatabase(),
+) {
+  const sceneId = UuidSchema.parse(sceneIdInput);
+  return db.begin('isolation level repeatable read read only', async (tx) => {
+    const view = await readPersonalEmployeeSceneLayer(context, instanceId, tx);
+    const scene = view.layer?.revision.manifest.scenes.find(
+      ({ id }) => id === sceneId,
+    );
+    if (!view.layer || !scene) throw new DataAccessError('not_found');
+    const { skill } = await resolvePackage(
+      context,
+      view.instanceId,
+      view.employeeId,
+      view.layer,
+      scene,
+      tx,
+      false,
+    );
+    try {
+      const names = await readPersonalSceneNames(tx, context, instanceId);
+      await assertPersonalSceneNamespace(
+        tx,
+        context,
+        await getEmployeeInstance(context, instanceId, tx),
+        names,
+      );
+    } catch (error) {
+      if (
+        !(error instanceof EmployeeContentError) ||
+        (error.code !== 'source_changed' && error.code !== 'version_conflict')
+      )
+        throw error;
+      const current = (
+        await currentPersonalPackages(context, view, tx, false)
+      ).find((entry) => entry.skill.sceneId === sceneId);
+      if (!current) throw new DataAccessError('not_found');
+      return personalSceneSkillAuthorView(current.skill);
+    }
+    return personalSceneSkillAuthorView(skill);
+  });
+}
+
 export async function getPersonalSceneSkillResource(
   context: Context,
   instanceId: string,
@@ -435,18 +488,21 @@ export async function savePersonalSceneSkill(
   db = getDatabase(),
   requireCurrent?: (context: RequestContext, tx: ContentSql) => Promise<void>,
   workflowPreviewExpiresAt?: number,
+  beforeCommit?: (tx: ContentSql) => Promise<void>,
 ) {
   const input = SavePersonalSceneSkillSchema.parse(raw);
-  return withDedicatedCallerTransaction(db, (tx) =>
-    savePersonalSceneSkillInTransaction(
+  return withDedicatedCallerTransaction(db, async (tx) => {
+    const result = await savePersonalSceneSkillInTransaction(
       contextInput,
       instanceId,
       input,
       tx,
       requireCurrent,
       workflowPreviewExpiresAt,
-    ),
-  );
+    );
+    if (beforeCommit) await beforeCommit(tx);
+    return result;
+  });
 }
 
 /** The existing personal writer, composed inside the caller's transaction.

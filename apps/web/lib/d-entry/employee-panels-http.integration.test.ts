@@ -10,6 +10,7 @@ import { createRequire } from 'node:module';
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { readFile, rm, writeFile } from 'node:fs/promises';
+import type * as FsPromises from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type {
@@ -28,6 +29,8 @@ import {
   dEntryEmployeeAgentPresetId,
   employeeSkillAuthorRef,
   EmployeeAuthoredSkillConfirmResultSchema,
+  OfficialSkillViewSchema,
+  PersonalSceneSkillSchema,
   encodeEmployeeFileMention,
   encodeReferenceShortId,
   REFERENCE_UPLOAD_MAX_BYTES,
@@ -46,6 +49,7 @@ import {
   requireDEntryNativeIdentity,
   requireEmployeePanelsAccess,
   runtimePolicyDigest,
+  savePersonalSceneSkill,
   stageEmployeeAuthoredSkill,
   updateDEntryReleasePolicy,
   type BuiltinModuleId,
@@ -55,7 +59,28 @@ import {
   POST as addCapabilityModule,
 } from '../../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/modules/route';
 import { GET as readCapabilityBrandMedia } from '../../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/brand-media/route';
-import { POST as changeSubagentPlugin } from '../../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/subagent-plugin/route';
+import { GET as readCapabilityWorkflows } from '../../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/capabilities/workflows/route';
+import { PATCH as activateWorkflow } from '../../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/capabilities/workflows/[sceneId]/route';
+import { GET as readCapabilityScenes } from '../../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/scene-skills/route';
+import { GET as readEmployeeSkills } from '../../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/skills/route';
+import {
+  GET as readVocationalSkills,
+  POST as changeVocationalSkill,
+} from '../../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/vocational-skills/route';
+import { GET as readEmployeeModules } from '../../app/api/v1/employee-instances/[id]/modules/route';
+import { resolvePortal } from '../portal/config';
+import {
+  createPortalSession,
+  portalSessionCookieName,
+} from '../portal/session';
+import {
+  GET as readSubagentPlugin,
+  POST as changeSubagentPlugin,
+} from '../../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/subagent-plugin/route';
+import {
+  GET as readTeamTaskPlugin,
+  POST as changeTeamTaskPlugin,
+} from '../../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/team-task-plugin/route';
 import {
   GET as readAuthoredSkill,
   POST as confirmAuthoredSkill,
@@ -79,6 +104,7 @@ import {
   employeeManifestChecksum,
 } from '../../../../packages/database/src/employees/employee-config.ts';
 import { ensureGeneralEmployeeInstance } from '../../../../packages/database/src/employees/employee-instances.ts';
+import { sceneSkillFixture } from '../../../../packages/database/src/employees/employee-scene-skills.fixture.ts';
 import {
   claimReferenceProcessing,
   finishReferenceProcessing,
@@ -128,6 +154,19 @@ vi.mock('next/headers', () => ({
 }));
 const cookieScope = new AsyncLocalStorage<string>();
 cookieBridge.read = () => cookieScope.getStore() ?? '';
+const skillAssetReads = new AsyncLocalStorage<string[]>();
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const filesystem = await importOriginal<typeof FsPromises>();
+  return {
+    ...filesystem,
+    async open(...args: Parameters<typeof filesystem.open>) {
+      const handle = await filesystem.open(...args);
+      const asset = /\/skills\/(.+)$/.exec(String(args[0]))?.[1];
+      if (asset) skillAssetReads.getStore()?.push(asset);
+      return handle;
+    },
+  };
+});
 const suite =
   process.env.ALLRICE_RUN_DB_INTEGRATION === '1'
     ? describe.sequential
@@ -179,6 +218,18 @@ suite(
       'GET deliverables/:objectId/preview': 'previewDeliverable',
       'GET deliverables/:objectId/download': 'downloadDeliverable',
       'GET write-receipts/:requestId': 'readWriteReceipt',
+    };
+    const readShelf: Record<string, typeof readCapabilityWorkflows> = {
+      'GET skills': readEmployeeSkills,
+      'GET vocational-skills': readVocationalSkills,
+      'HEAD vocational-skills': readVocationalSkills,
+      'POST vocational-skills': changeVocationalSkill,
+      'GET capabilities/workflows': readCapabilityWorkflows,
+      'GET scene-skills': readCapabilityScenes,
+      'GET team-task-plugin': readTeamTaskPlugin,
+      'POST team-task-plugin': changeTeamTaskPlugin,
+      'GET subagent-plugin': readSubagentPlugin,
+      'POST subagent-plugin': changeSubagentPlugin,
     };
     beforeAll(async () => {
       vi.stubEnv('ALLRICE_PORTAL_AUTH_ENABLED', '0');
@@ -271,6 +322,22 @@ suite(
               outgoing.end(Buffer.from(await response.arrayBuffer()));
               return;
             }
+            const employeeModule =
+              /^\/api\/v1\/employee-instances\/([^/]+)\/modules$/.exec(
+                url.pathname,
+              );
+            if (request.method === 'GET' && employeeModule) {
+              const response = await readEmployeeModules(request, {
+                params: Promise.resolve({ id: employeeModule[1]! }),
+              });
+              outgoing
+                .writeHead(
+                  response.status,
+                  Object.fromEntries(response.headers),
+                )
+                .end(Buffer.from(await response.arrayBuffer()));
+              return;
+            }
             const pieces = url.pathname.split('/').slice(5);
             const panelEmployeeInstanceId = pieces.shift()!;
             if (
@@ -298,6 +365,20 @@ suite(
                   pieces[2]!,
                   response.status,
                 );
+              outgoing
+                .writeHead(
+                  response.status,
+                  Object.fromEntries(response.headers),
+                )
+                .end(Buffer.from(await response.arrayBuffer()));
+              return;
+            }
+            const readCapability =
+              readShelf[request.method + ' ' + pieces.join('/')];
+            if (readCapability) {
+              const response = await readCapability(request, {
+                params: Promise.resolve({ panelEmployeeInstanceId }),
+              });
               outgoing
                 .writeHead(
                   response.status,
@@ -512,6 +593,761 @@ suite(
         ${p.selection.employeeInstanceId},${p.versionId},'3.x')`;
       return id;
     }
+
+    it('measures the real skill, workflow and plugin panel reads and writes', async () => {
+      const owner = await person();
+      await release(owner);
+      const instance = await createEmployeeInstance(owner.context, {
+        workspaceId: owner.selection.workspaceId,
+        expectedOwnerId: owner.context.actor.id,
+        requestId: randomUUID(),
+        profile: { name: '职业技能与流程验收' },
+      });
+      const { workspaceId, id: panelEmployeeInstanceId } = instance;
+      const thread = await createChatSession(
+        owner.context,
+        { workspaceId, employeeInstanceId: panelEmployeeInstanceId },
+        { executionGeneration: '4.0' },
+      );
+      const sceneId = randomUUID();
+      const payload = sceneSkillFixture();
+      const saved = await savePersonalSceneSkill(
+        owner.context,
+        panelEmployeeInstanceId,
+        {
+          workspaceId,
+          requestId: randomUUID(),
+          expectedRevision: 0,
+          expectedContentRef: null,
+          scene: { id: sceneId, name: '归档复核', appliesWhen: '有归档待复核' },
+          procedure: { kind: 'procedure', title: '复核步骤', ...payload },
+          references: [],
+          changeSummary: '读取和变更计数基线',
+        },
+        f.db,
+      );
+      const siblingId = randomUUID();
+      await savePersonalSceneSkill(
+        owner.context,
+        panelEmployeeInstanceId,
+        {
+          workspaceId,
+          requestId: randomUUID(),
+          expectedRevision: saved.revision,
+          expectedContentRef: null,
+          scene: {
+            id: siblingId,
+            name: '第二条流程',
+            appliesWhen: '校验精确读',
+          },
+          procedure: { kind: 'procedure', title: '第二条流程步骤', ...payload },
+          references: [],
+          changeSummary: '验证详情查询不会读取其他工作流包',
+        },
+        f.db,
+      );
+      const params = Promise.resolve({
+        panelEmployeeInstanceId,
+        id: panelEmployeeInstanceId,
+        sceneId,
+      });
+      const headers = {
+        origin: base,
+        'content-type': 'application/json',
+        'x-allrice-expected-viewer-id': owner.context.actor.id,
+        'x-allrice-expected-session-id': owner.context.sessionId,
+      };
+      async function measure(
+        label: string,
+        route: string,
+        handle: (
+          req: Request,
+          input: { params: typeof params },
+        ) => Promise<Response>,
+        init?: RequestInit,
+      ) {
+        const url = new URL(route, base);
+        url.searchParams.set('workspaceId', workspaceId);
+        url.searchParams.set('threadId', thread.id);
+        const sql: string[] = [];
+        const connections = new Set<number>();
+        const files: string[] = [];
+        const debug = f.db.options.debug;
+        f.db.options.debug = (connection, query) => {
+          connections.add(connection);
+          sql.push(query.replaceAll(/\s+/g, ' ').trim());
+        };
+        const started = performance.now();
+        try {
+          const response = await skillAssetReads.run(files, () =>
+            cookieScope.run('allrice_session=' + owner.login.token, () =>
+              handle(new Request(url, { headers, ...init }), { params }),
+            ),
+          );
+          const elapsedMs = Math.round((performance.now() - started) * 10) / 10;
+          const data = await response.json();
+          const metrics = {
+            label,
+            status: response.status,
+            elapsedMs,
+            selects: sql.filter((query) => /^(select|with) /i.test(query))
+              .length,
+            queries: sql.length,
+            connections: connections.size,
+            loginReads: sql.filter((query) =>
+              /allrice_sessions\b.*token_hash/i.test(query),
+            ).length,
+            packageVerify: sql.filter((query) =>
+              /select content,digest from allrice_company_asset_revisions/.test(
+                query,
+              ),
+            ).length,
+            personalPackageReads: sql.filter((query) =>
+              /select definition,resource_manifest from allrice_personal_skill_versions/.test(
+                query,
+              ),
+            ).length,
+            assetOpens: files.length,
+            rowLocks: sql.filter((query) =>
+              /\bfor (share|update|no key update)\b/i.test(query),
+            ).length,
+          };
+          console.info('EMPLOYEE_PANEL_PATH', JSON.stringify(metrics));
+          expect(response.status, label).toBe(200);
+          if (!init?.method) expect(metrics.rowLocks, label).toBe(0);
+          const maxQueries: Record<string, number> = {
+            'general-skills': 32,
+            'vocational-skills': 40,
+            'workflow-detail': 60,
+            'workflow-shelf': 90,
+            'team-task-read': 28,
+            'subagent-read': 31,
+            'brand-media-shelf': 8,
+          };
+          if (maxQueries[label] !== undefined)
+            expect(metrics.queries, label).toBeLessThanOrEqual(
+              maxQueries[label]!,
+            );
+          const managedWrite =
+            (label.startsWith('team-task-') || label.startsWith('subagent-')) &&
+            init?.method === 'POST';
+          expect(metrics.loginReads, label).toBeLessThanOrEqual(
+            managedWrite ? 3 : 2,
+          );
+          if (label === 'workflow-detail')
+            expect(metrics.packageVerify).toBe(1);
+          if (label === 'workflow-shelf') expect(metrics.packageVerify).toBe(2);
+          if (label === 'vocational-skills') {
+            expect(metrics.assetOpens).toBe(2);
+            expect(metrics.packageVerify).toBe(0);
+            expect(metrics.connections).toBe(1);
+          }
+          return data;
+        } finally {
+          f.db.options.debug = debug;
+        }
+      }
+      async function expirePortalDuring(
+        route: string,
+        handle: Parameters<typeof measure>[2],
+        shouldExpire: (query: string) => boolean,
+        init?: RequestInit,
+      ) {
+        const host = 'allrice-snow.bplabs.xyz';
+        const origin = 'https://' + host;
+        const url = new URL(route, origin);
+        url.searchParams.set('workspaceId', workspaceId);
+        url.searchParams.set('threadId', thread.id);
+        const oldSecret = process.env.ALLRICE_PORTAL_SESSION_SECRET;
+        const oldEnabled = process.env.ALLRICE_PORTAL_AUTH_ENABLED;
+        process.env.ALLRICE_PORTAL_AUTH_ENABLED = '1';
+        process.env.ALLRICE_PORTAL_SESSION_SECRET = randomUUID();
+        const debug = f.db.options.debug;
+        try {
+          const portal = resolvePortal(host);
+          expect(portal?.kind).toBe('tenant');
+          const signed = createPortalSession({
+            portal: portal!,
+            subject: owner.context.actor.id,
+            organizationId: owner.context.organizationId,
+            workspaceId,
+          });
+          const cookie =
+            'allrice_session=' +
+            owner.login.token +
+            '; ' +
+            portalSessionCookieName +
+            '=' +
+            signed.value;
+          let expired = false;
+          const now = Date.now;
+          const clock = vi
+            .spyOn(Date, 'now')
+            .mockImplementation(() =>
+              expired ? signed.expiresAt.getTime() : now(),
+            );
+          f.db.options.debug = (_connection, query) => {
+            if (!expired) expired = shouldExpire(query);
+          };
+          try {
+            const response = await cookieScope.run(cookie, () =>
+              handle(
+                new Request(url, {
+                  ...init,
+                  headers: { ...headers, origin, host, cookie },
+                }),
+                { params },
+              ),
+            );
+            const body = await response.text();
+            expect(
+              expired,
+              `the signed Cookie for ${route} expired at the database boundary, HTTP ${response.status}: ${body}`,
+            ).toBe(true);
+            expect(response.status).toBe(401);
+            return body;
+          } finally {
+            clock.mockRestore();
+          }
+        } finally {
+          f.db.options.debug = debug;
+          if (oldSecret === undefined)
+            delete process.env.ALLRICE_PORTAL_SESSION_SECRET;
+          else process.env.ALLRICE_PORTAL_SESSION_SECRET = oldSecret;
+          if (oldEnabled === undefined)
+            delete process.env.ALLRICE_PORTAL_AUTH_ENABLED;
+          else process.env.ALLRICE_PORTAL_AUTH_ENABLED = oldEnabled;
+        }
+      }
+      async function readDuringConcurrentChange(
+        route: string,
+        handle: Parameters<typeof measure>[2],
+        snapshotNumber: number,
+        commitChange: (loginId: string) => PromiseLike<unknown>,
+      ) {
+        const login = await createSession(owner.context.actor.id);
+        const url = new URL(route, base);
+        url.searchParams.set('workspaceId', workspaceId);
+        url.searchParams.set('threadId', thread.id);
+        const begin = f.db.begin;
+        let snapshots = 0;
+        let changed = false;
+        const transaction = vi
+          .spyOn(f.db, 'begin')
+          .mockImplementation((mode, read) => {
+            if (
+              typeof mode !== 'string' ||
+              !mode.startsWith('isolation level ') ||
+              ++snapshots !== snapshotNumber
+            )
+              return Reflect.apply(begin, f.db, [mode, read]);
+            return begin(mode, async (tx) => {
+              const [session] = await tx<{ live: boolean }[]>`
+                select revoked_at is null as live
+                from allrice_sessions where id=${login.id}`;
+              expect(session?.live).toBe(true);
+              await commitChange(login.id);
+              changed = true;
+              return read(tx);
+            });
+          });
+        try {
+          const response = await cookieScope.run(
+            'allrice_session=' + login.token,
+            () =>
+              handle(
+                new Request(url, {
+                  headers: {
+                    ...headers,
+                    'x-allrice-expected-session-id': login.id,
+                  },
+                }),
+                { params },
+              ),
+          );
+          expect(changed, route).toBe(true);
+          return response;
+        } finally {
+          transaction.mockRestore();
+        }
+      }
+      const revokeLogin = (loginId: string) =>
+        f.db`update allrice_sessions
+          set revoked_at=clock_timestamp() where id=${loginId}`;
+      const panel = '/api/v1/d-entry/panels/' + panelEmployeeInstanceId;
+      const post = (input: object, method = 'POST') => ({
+        method,
+        body: JSON.stringify(input),
+      });
+      expect(
+        await measure('general-skills', panel + '/skills', readEmployeeSkills),
+      ).toHaveProperty('instanceId', panelEmployeeInstanceId);
+      const [cutover] = await f.db<{ id: string }[]>`
+        insert into allrice_settings(scope_type,key,value)
+        values('system','d_entry_account_cutover',${f.db.json({
+          cutoverId: randomUUID(),
+          fence: randomUUID(),
+          plan: 'a'.repeat(64),
+          generation: '1',
+          state: 'new-open',
+          activation: 'b'.repeat(64),
+        })}) returning id`;
+      try {
+        const path = panel + '/vocational-skills';
+        const catalog = await measure(
+          'vocational-skills',
+          path,
+          readVocationalSkills,
+        );
+        expect(catalog).toHaveProperty(
+          'employee.instanceId',
+          panelEmployeeInstanceId,
+        );
+        const skill = OfficialSkillViewSchema.array()
+          .parse(catalog.official)
+          .find(({ state }) => state === 'uninstalled');
+        expect(skill, 'a real published skill is offered').toBeDefined();
+        await expirePortalDuring(
+          path,
+          changeVocationalSkill,
+          (sql) => /insert into allrice_personal_skill_receipts/i.test(sql),
+          post({
+            source: 'official',
+            installationId: skill!.id,
+            operation: 'install',
+            workspaceId,
+            requestId: randomUUID(),
+            expectedRevision: skill!.revision,
+          }),
+        );
+        const writeSkill = (
+          operation: 'install' | 'enable' | 'disable' | 'uninstall',
+          expectedRevision: number,
+        ) =>
+          measure(
+            'official-skill-' + operation,
+            path,
+            changeVocationalSkill,
+            post({
+              source: 'official',
+              installationId: skill!.id,
+              workspaceId,
+              requestId: randomUUID(),
+              expectedRevision,
+              operation,
+              ...(operation === 'enable' || operation === 'disable'
+                ? { instanceId: panelEmployeeInstanceId }
+                : {}),
+            }),
+          );
+        expect(await writeSkill('install', skill!.revision)).toMatchObject({
+          official: { state: 'installed', revision: 1 },
+        });
+        expect(await writeSkill('enable', 1)).toMatchObject({
+          official: {
+            revision: 2,
+            enabledEmployeeIds: [panelEmployeeInstanceId],
+          },
+        });
+        expect(await writeSkill('disable', 2)).toMatchObject({
+          official: { revision: 3, enabledEmployeeIds: [] },
+        });
+        expect(await writeSkill('uninstall', 3)).toMatchObject({
+          official: { state: 'uninstalled', revision: 4 },
+        });
+      } finally {
+        await f.db`delete from allrice_settings where id=${cutover!.id}`;
+      }
+      expect(
+        await measure(
+          'workflow-shelf',
+          panel + '/scene-skills?shelf=1',
+          readCapabilityScenes,
+        ),
+      ).toMatchObject({
+        source: 'personal',
+        skills: expect.arrayContaining(
+          [{ sceneId }, { sceneId: siblingId }].map((entry) =>
+            expect.objectContaining(entry),
+          ),
+        ),
+      });
+      const detail = PersonalSceneSkillSchema.parse(
+        await measure(
+          'workflow-detail',
+          panel + '/capabilities/workflows?sceneId=' + sceneId,
+          readCapabilityWorkflows,
+        ),
+      );
+      expect(detail).toMatchObject({ sceneId, content: payload.body });
+      let proofs = 0;
+      const expiredDetail = await expirePortalDuring(
+        panel + '/capabilities/workflows?sceneId=' + sceneId,
+        readCapabilityWorkflows,
+        (sql) => /with layers as/.test(sql) && ++proofs === 2,
+      );
+      expect(expiredDetail).not.toContain(payload.body);
+      const workflowPath = panel + '/capabilities/workflows/' + sceneId;
+      const detailPath = panel + '/capabilities/workflows?sceneId=' + sceneId;
+      const loggedOutDetail = await readDuringConcurrentChange(
+        detailPath,
+        readCapabilityWorkflows,
+        2,
+        revokeLogin,
+      );
+      expect(loggedOutDetail.status).toBe(401);
+      expect(await loggedOutDetail.json()).not.toHaveProperty('content');
+      try {
+        const archivedDetail = await readDuringConcurrentChange(
+          detailPath,
+          readCapabilityWorkflows,
+          2,
+          () => f.db`update allrice_chat_sessions
+            set archived_at=clock_timestamp() where id=${thread.id}`,
+        );
+        expect([403, 404]).toContain(archivedDetail.status);
+        expect(await archivedDetail.json()).not.toHaveProperty('content');
+      } finally {
+        await f.db`update allrice_chat_sessions set archived_at=null
+          where id=${thread.id}`;
+      }
+      const disableWorkflow = post(
+        {
+          workspaceId,
+          requestId: randomUUID(),
+          expectedRevision: detail.revision,
+          expectedContentRef: detail.contentRef,
+          enabled: false,
+        },
+        'PATCH',
+      );
+      await expirePortalDuring(
+        workflowPath,
+        activateWorkflow,
+        (sql) => /insert into allrice_employee_content_requests/i.test(sql),
+        disableWorkflow,
+      );
+      expect(
+        await measure(
+          'workflow-disable',
+          workflowPath,
+          activateWorkflow,
+          disableWorkflow,
+        ),
+      ).toMatchObject({ sceneId, enabled: false });
+      for (const [plugin, read, change] of [
+        ['team-task', readTeamTaskPlugin, changeTeamTaskPlugin],
+        ['subagent', readSubagentPlugin, changeSubagentPlugin],
+      ] as const) {
+        const path = panel + '/' + plugin + '-plugin';
+        expect(await measure(plugin + '-read', path, read)).toMatchObject({
+          installed: plugin === 'subagent',
+          revision: 0,
+        });
+        const revision = plugin === 'subagent' ? 1 : 0;
+        if (plugin === 'subagent')
+          expect(
+            await measure(
+              'subagent-initial-uninstall',
+              path,
+              change,
+              post({
+                operation: 'uninstall',
+                revision: 0,
+              }),
+            ),
+          ).toMatchObject({ installed: false, revision });
+        const install = post({
+          operation: 'install',
+          revision,
+          employeeIds: [panelEmployeeInstanceId],
+        });
+        await expirePortalDuring(
+          path,
+          change,
+          (sql) =>
+            /insert into allrice_settings\(scope_type,scope_id,key,value,updated_by\)/i.test(
+              sql,
+            ),
+          install,
+        );
+        // The attempted write rolled back. Reusing its original CAS revision
+        // with a current login is sufficient to install exactly once.
+        expect(
+          await measure(plugin + '-install', path, change, install),
+        ).toMatchObject({
+          installed: true,
+          revision: revision + 1,
+          enabledEmployeeIds: [panelEmployeeInstanceId],
+        });
+        expect(
+          await measure(
+            plugin + '-disable',
+            path,
+            change,
+            post({
+              operation: 'configure',
+              revision: revision + 1,
+              employeeChanges: [
+                { employeeId: panelEmployeeInstanceId, enabled: false },
+              ],
+            }),
+          ),
+        ).toMatchObject({
+          installed: true,
+          revision: revision + 2,
+          enabledEmployeeIds: [],
+        });
+        expect(
+          await measure(
+            plugin + '-uninstall',
+            path,
+            change,
+            post({
+              operation: 'uninstall',
+              revision: revision + 2,
+            }),
+          ),
+        ).toMatchObject({ installed: false, revision: revision + 3 });
+      }
+      const modulesPath =
+        '/api/v1/employee-instances/' + panelEmployeeInstanceId + '/modules';
+      expect(
+        await measure('brand-media-read', modulesPath, readEmployeeModules),
+      ).toMatchObject({ modules: [{ enabled: false }] });
+      const colleague = owner.selection.employeeInstanceId;
+      const query = new URLSearchParams({ view: 'vocational' });
+      query.append('employeeId', panelEmployeeInstanceId);
+      query.append('employeeId', colleague);
+      const groupedPath = modulesPath + '?' + query;
+      const expiredBrandShelf = await expirePortalDuring(
+        groupedPath,
+        readEmployeeModules,
+        (sql) => /join allrice_employee_module_bindings/i.test(sql),
+      );
+      expect(JSON.parse(expiredBrandShelf)).not.toHaveProperty('bindings');
+      expect(
+        await measure('brand-media-shelf', groupedPath, readEmployeeModules),
+      ).toMatchObject({
+        bindings: [panelEmployeeInstanceId, colleague]
+          .sort()
+          .map((instanceId) =>
+            expect.objectContaining({
+              instanceId,
+              entry: expect.objectContaining({ enabled: false }),
+            }),
+          ),
+      });
+      const installBrand = post({
+        workspaceId,
+        instanceId: panelEmployeeInstanceId,
+        requestId: randomUUID(),
+        release: brandMediaRelease,
+      });
+      await expirePortalDuring(
+        panel + '/modules',
+        addCapabilityModule,
+        (sql) => /insert into allrice_brand_content_requests/i.test(sql),
+        installBrand,
+      );
+      expect(
+        await measure(
+          'brand-media-install',
+          panel + '/modules',
+          addCapabilityModule,
+          installBrand,
+        ),
+      ).toMatchObject({
+        binding: { instanceId: panelEmployeeInstanceId },
+        replayed: false,
+      });
+      const loggedOutShelf = await readDuringConcurrentChange(
+        groupedPath,
+        readEmployeeModules,
+        1,
+        revokeLogin,
+      );
+      expect(loggedOutShelf.status).toBe(401);
+      expect(await loggedOutShelf.json()).not.toHaveProperty('bindings');
+      const withdrawnEmployee = await readDuringConcurrentChange(
+        groupedPath,
+        readEmployeeModules,
+        1,
+        () => f.db`update allrice_employee_assignments set active=false
+          where id=(select assignment_id from allrice_employee_instances
+            where id=${colleague})`,
+      );
+      expect(withdrawnEmployee.status).toBe(404);
+      expect(await withdrawnEmployee.json()).not.toHaveProperty('bindings');
+      const withdrawnWorkspace = await readDuringConcurrentChange(
+        groupedPath,
+        readEmployeeModules,
+        1,
+        () => f.db`update allrice_memberships set active=false
+          where organization_id=${owner.context.organizationId}
+            and user_id=${owner.context.actor.id}
+            and (workspace_id is null or workspace_id=${workspaceId})`,
+      );
+      expect(withdrawnWorkspace.status).toBe(403);
+      expect(
+        withdrawnWorkspace.headers.get('x-allrice-panel-access-loss'),
+      ).toBe('workspace');
+      expect(await withdrawnWorkspace.json()).not.toHaveProperty('bindings');
+    });
+
+    it('serves the workflow snapshot only to its current Cookie, employee and 4.0 thread', async () => {
+      const owner = await person();
+      const outsider = await person();
+      await release(owner, outsider);
+      const thread = await createChatSession(owner.context, owner.selection, {
+        executionGeneration: '4.0',
+      });
+      const read = (
+        caller: typeof owner,
+        threadId = thread.id,
+        loginSession = caller.context.sessionId,
+      ) =>
+        caller.options.fetch(
+          '/api/v1/d-entry/panels/' +
+            owner.selection.employeeInstanceId +
+            '/capabilities/workflows?' +
+            new URLSearchParams({
+              workspaceId: owner.selection.workspaceId,
+              threadId,
+            }),
+          {
+            headers: {
+              'x-allrice-expected-viewer-id': caller.context.actor.id,
+              'x-allrice-expected-session-id': loginSession,
+            },
+          },
+        );
+      const current = await read(owner);
+      expect(current.status).toBe(200);
+      expect(current.headers.get('cache-control')).toBe('private, no-store');
+      expect(await current.json()).toMatchObject({
+        instance: { id: owner.selection.employeeInstanceId },
+        catalog: { instanceId: owner.selection.employeeInstanceId, skills: [] },
+      });
+      expect(
+        (await read(owner, thread.id, outsider.context.sessionId)).status,
+      ).toBe(403);
+      expect((await read(owner, await seedLegacyThread(owner))).status).toBe(
+        403,
+      );
+      expect([403, 404]).toContain((await read(outsider)).status);
+      await revokeSession(owner.login.token);
+      const withdrawn = await read(owner);
+      expect(withdrawn.status).toBe(401);
+      expect(await withdrawn.json()).not.toHaveProperty('catalog');
+    });
+
+    it('projects one real shelf catalog and rejects a source withdrawn after the workflow body snapshot', async () => {
+      const owner = await person();
+      await release(owner);
+      const instance = await createEmployeeInstance(owner.context, {
+        workspaceId: owner.selection.workspaceId,
+        expectedOwnerId: owner.context.actor.id,
+        requestId: randomUUID(),
+        profile: { name: '流程授权核对' },
+      });
+      const thread = await createChatSession(
+        owner.context,
+        {
+          workspaceId: instance.workspaceId,
+          employeeInstanceId: instance.id,
+        },
+        { executionGeneration: '4.0' },
+      );
+      const sceneId = randomUUID();
+      const payload = sceneSkillFixture();
+      await savePersonalSceneSkill(
+        owner.context,
+        instance.id,
+        {
+          workspaceId: instance.workspaceId,
+          requestId: randomUUID(),
+          expectedRevision: 0,
+          expectedContentRef: null,
+          scene: { id: sceneId, name: '复核归档', appliesWhen: '有归档待复核' },
+          procedure: { kind: 'procedure', title: '核对方法', ...payload },
+          references: [],
+          changeSummary: '流程读边界验收',
+        },
+        f.db,
+      );
+      const path = `/api/v1/d-entry/panels/${instance.id}/`;
+      const read = (suffix: string) =>
+        owner.options.fetch(
+          path +
+            suffix +
+            `&workspaceId=${instance.workspaceId}&threadId=${thread.id}`,
+          {
+            headers: {
+              'x-allrice-expected-viewer-id': owner.context.actor.id,
+              'x-allrice-expected-session-id': owner.context.sessionId,
+            },
+          },
+        );
+      const queries: string[] = [];
+      const debug = f.db.options.debug;
+      f.db.options.debug = (_connection, sql) => queries.push(sql);
+      try {
+        const summary = await read('scene-skills?shelf=1');
+        expect(summary.status).toBe(200);
+        expect(await summary.json()).toMatchObject({
+          source: 'personal',
+          skills: [{ sceneId, name: '复核归档' }],
+        });
+        expect(
+          queries.filter((sql) =>
+            /select content,digest from allrice_company_asset_revisions/.test(
+              sql,
+            ),
+          ),
+        ).toHaveLength(1);
+        expect(
+          queries.some((sql) =>
+            /\bfor (share|update|no key update)\b/i.test(sql),
+          ),
+        ).toBe(false);
+        console.info(
+          'VOCATIONAL_WORKFLOW_SHELF_READ',
+          JSON.stringify({
+            queries: queries.length,
+            packageVerificationQueries: 1,
+            explicitRowLocks: 0,
+          }),
+        );
+      } finally {
+        f.db.options.debug = debug;
+      }
+      const current = await read(`capabilities/workflows?sceneId=${sceneId}`);
+      expect(current.status).toBe(200);
+      const body = PersonalSceneSkillSchema.parse(await current.json());
+      expect(body.content).toBe(payload.body);
+      const procedure = body.sources.find(
+        ({ reference }) => reference.sourceKind === 'procedure',
+      );
+      if (!procedure) throw new Error('Missing the workflow procedure');
+      const cookie = cookieBridge.read;
+      let reads = 0;
+      cookieBridge.read = async () => {
+        const original = await cookie();
+        if (++reads === 2)
+          await f.db`update allrice_company_assets set state='withdrawn', revision=revision+1
+            where id=${procedure.reference.contentId}`;
+        return original;
+      };
+      try {
+        const denied = await read(`capabilities/workflows?sceneId=${sceneId}`);
+        expect(reads).toBe(3);
+        expect(denied.status).toBe(403);
+        expect(await denied.json()).not.toHaveProperty('content');
+      } finally {
+        cookieBridge.read = cookie;
+      }
+    });
     const signal = () => new AbortController().signal;
     async function bindDirectoryThread(
       p: Awaited<ReturnType<typeof person>>,
@@ -645,6 +1481,312 @@ suite(
       }
     });
 
+    async function measureBrowserShelf(
+      page: Page,
+      originalToken: string,
+      otherToken: string,
+    ) {
+      const requests: { method: string; route: string }[] = [];
+      let resume!: () => void;
+      const resumed = new Promise<void>((resolve) => {
+        resume = resolve;
+      });
+      let requestHeld!: () => void;
+      const held = new Promise<void>((resolve) => {
+        requestHeld = resolve;
+      });
+      let holdCatalog = false;
+      let checkingNewLogin = false;
+      let newLoginChecked!: () => void;
+      let releaseNewLogin!: () => void;
+      const checkedNewLogin = new Promise<void>((resolve) => {
+        newLoginChecked = resolve;
+      });
+      const releasedNewLogin = new Promise<void>((resolve) => {
+        releaseNewLogin = resolve;
+      });
+      const shelfRoutes =
+        /\/api\/v1\/(?:d-entry\/panels\/[^/]+\/(?:skills|vocational-skills|scene-skills|team-task-plugin|subagent-plugin)|employee-instances\/[^/]+\/modules)(?:\?|$)/;
+      const counts = (method: string, route: string) =>
+        requests.filter(
+          (item) => item.method === method && item.route === route,
+        ).length;
+      await page.route(shelfRoutes, async (browserRoute) => {
+        const request = browserRoute.request();
+        const url = new URL(request.url());
+        const route = url.pathname.split('/').at(-1)!;
+        const method = request.method();
+        requests.push({ method, route });
+        const headers = { ...request.headers() };
+        delete headers.cookie;
+        const reply = await page.request.fetch(
+          base + url.pathname + url.search,
+          {
+            method,
+            headers: { ...headers, origin: base },
+            data: request.postDataBuffer() ?? undefined,
+            maxRedirects: 0,
+          },
+        );
+        if (checkingNewLogin) {
+          console.info(
+            'EMPLOYEE_PANEL_BROWSER_AUTH',
+            JSON.stringify({
+              route,
+              status: reply.status(),
+              scope: reply.headers()['x-allrice-panel-access-loss'],
+            }),
+          );
+          if (method === 'HEAD') {
+            newLoginChecked();
+            await releasedNewLogin;
+          }
+        }
+        if (holdCatalog && method === 'GET' && route === 'vocational-skills') {
+          requestHeld();
+          await resumed;
+        }
+        await browserRoute.fulfill({ response: reply });
+      });
+      const replyFor = (method: string, suffix: string) =>
+        page.waitForResponse(
+          (reply) =>
+            reply.request().method() === method &&
+            new URL(reply.url()).pathname.endsWith(suffix),
+        );
+      const open = () =>
+        page.evaluate(() => {
+          Reflect.get(window, '__a6Observed').openVocational();
+        });
+      const shelf = page.getByRole('region', { name: '职业技能', exact: true });
+      const close = shelf.getByRole('button', {
+        name: '返回聊天',
+        exact: true,
+      });
+      const skill = shelf
+        .getByRole('article')
+        .filter({ hasText: '工作记录核对' });
+      const sections = shelf.getByRole('tablist', { name: '职业技能类型' });
+      const filter = shelf.getByRole('tablist', { name: '通用技能筛选' });
+      const mark = Date.now();
+      await page.clock.setFixedTime(mark);
+      const started = performance.now();
+      try {
+        const queries: string[] = [];
+        const debug = f.db.options.debug;
+        f.db.options.debug = (_connection, sql) => queries.push(sql);
+        try {
+          const [catalogRead, workflowRead] = await Promise.all([
+            replyFor('GET', '/vocational-skills'),
+            replyFor('GET', '/scene-skills'),
+            open(),
+          ]);
+          expect([catalogRead.status(), workflowRead.status()]).toEqual([
+            200, 200,
+          ]);
+        } finally {
+          f.db.options.debug = debug;
+        }
+        const inventoryReads = queries.filter((sql) =>
+          /select i\.\*,v\.version,v\.source,v\.definition/.test(sql),
+        ).length;
+        const exactVersionReads = queries.filter((sql) =>
+          /select definition,resource_manifest from allrice_personal_skill_versions/.test(
+            sql,
+          ),
+        ).length;
+        await skill.waitFor();
+        console.info(
+          'EMPLOYEE_PANEL_BROWSER',
+          JSON.stringify({
+            phase: 'first-open',
+            elapsedMs: performance.now() - started,
+            catalog: counts('GET', 'vocational-skills'),
+            general: counts('GET', 'skills'),
+            workflows: counts('GET', 'scene-skills'),
+            inventoryReads,
+            exactVersionReads,
+          }),
+        );
+        expect(counts('GET', 'vocational-skills')).toBe(1);
+        expect(counts('GET', 'scene-skills')).toBe(1);
+        expect(counts('GET', 'skills')).toBe(0);
+        expect(counts('HEAD', 'vocational-skills')).toBe(0);
+        expect(inventoryReads).toBe(1);
+        expect(exactVersionReads).toBe(0);
+
+        const beforeTabs = requests.length;
+        await sections.getByRole('tab', { name: /^工作流程/ }).click();
+        await sections.getByRole('tab', { name: /^通用技能/ }).click();
+        await filter.getByRole('tab', { name: /^已安装/ }).click();
+        await filter.getByRole('tab', { name: /^我的添加/ }).click();
+        await skill.waitFor();
+        console.info(
+          'EMPLOYEE_PANEL_BROWSER',
+          JSON.stringify({
+            phase: 'return-tab-and-filters',
+            requests: requests.length - beforeTabs,
+          }),
+        );
+        expect(requests).toHaveLength(beforeTabs);
+
+        await close.click();
+        await shelf.waitFor({ state: 'hidden' });
+        await page.clock.setFixedTime(mark + 2_500);
+        holdCatalog = true;
+        const revalidated = replyFor('GET', '/vocational-skills');
+        const reopened = replyFor('HEAD', '/vocational-skills');
+        await open();
+        expect((await reopened).status()).toBe(204);
+        await Promise.race([
+          held,
+          revalidated.then(() => {
+            throw Error('The catalog response was not held');
+          }),
+        ]);
+        await skill.waitFor();
+        const warm = await skill.isVisible();
+        console.info(
+          'EMPLOYEE_PANEL_BROWSER',
+          JSON.stringify({
+            phase: 'reopen-pending',
+            cachedContentVisible: warm,
+            catalog: counts('GET', 'vocational-skills'),
+            accessChecks: counts('HEAD', 'vocational-skills'),
+          }),
+        );
+        expect(warm).toBe(true);
+        expect(counts('GET', 'vocational-skills')).toBe(2);
+        expect(counts('HEAD', 'vocational-skills')).toBe(1);
+        holdCatalog = false;
+        resume();
+        expect((await revalidated).status()).toBe(200);
+        await skill.waitFor();
+
+        const [team, subagentRead, brand] = await Promise.all([
+          replyFor('GET', '/team-task-plugin'),
+          replyFor('GET', '/subagent-plugin'),
+          replyFor('GET', '/modules'),
+          sections.getByRole('tab', { name: /^应用插件/ }).click(),
+        ]);
+        expect([team.status(), subagentRead.status(), brand.status()]).toEqual([
+          200, 200, 200,
+        ]);
+        const subagent = shelf.getByRole('article', {
+          name: '子智能体',
+          exact: true,
+        });
+        const dialog = page.getByRole('dialog', {
+          name: '子智能体',
+          exact: true,
+        });
+        await subagent
+          .getByRole('button', { name: '已安装', exact: true })
+          .click();
+        const prepare = dialog.getByRole('switch', {
+          name: '验收同事',
+          exact: true,
+        });
+        expect(await prepare.getAttribute('aria-checked')).toBe('true');
+        await prepare.click();
+        const beforeToggle = counts('GET', 'subagent-plugin');
+        const save = dialog.getByRole('button', { name: '保存', exact: true });
+        const [committed, refreshed] = await Promise.all([
+          replyFor('POST', '/subagent-plugin'),
+          replyFor('GET', '/subagent-plugin'),
+          save.evaluate((button: HTMLElement) => {
+            button.click();
+            button.click();
+          }),
+        ]);
+        expect(committed.status()).toBe(200);
+        expect(await committed.json()).toMatchObject({
+          installed: true,
+          revision: 1,
+        });
+        expect(refreshed.status()).toBe(200);
+        expect(await refreshed.json()).toMatchObject({
+          installed: true,
+          revision: 1,
+        });
+        await expect
+          .poll(() => prepare.getAttribute('aria-checked'))
+          .toBe('false');
+        console.info(
+          'EMPLOYEE_PANEL_BROWSER',
+          JSON.stringify({
+            phase: 'plugins-and-toggle',
+            brandCatalog: counts('GET', 'modules'),
+            subagentBeforeToggle: beforeToggle,
+            subagentRead: counts('GET', 'subagent-plugin'),
+            subagentWrites: counts('POST', 'subagent-plugin'),
+          }),
+        );
+        expect(counts('POST', 'subagent-plugin')).toBe(1);
+        expect(counts('GET', 'modules')).toBe(1);
+        expect(counts('GET', 'subagent-plugin') - beforeToggle).toBe(1);
+        await dialog.getByRole('button', { name: '关闭', exact: true }).click();
+        await close.click();
+        await shelf.waitFor({ state: 'hidden' });
+
+        // The prior AllRice AppFrame still has its old login identity here.
+        // A different valid Cookie must retire every old projection on 403.
+        const replaceCookie = (token: string) =>
+          page.context().addCookies([
+            {
+              name: 'allrice_session',
+              value: token,
+              url: base,
+              httpOnly: true,
+            },
+          ]);
+        await replaceCookie(otherToken);
+        expect(
+          (await page.context().cookies(base)).some(
+            (cookie) =>
+              cookie.name === 'allrice_session' && cookie.value === otherToken,
+          ),
+        ).toBe(true);
+        try {
+          checkingNewLogin = true;
+          // The catalog is inside its hot window. Hold the real forbidden
+          // authority response and require zero old rendering before it lands.
+          await page.clock.setFixedTime(mark + 3_000);
+          const before = requests.length;
+          const denied = replyFor('HEAD', '/vocational-skills');
+          await open();
+          await checkedNewLogin;
+          expect(await shelf.getByRole('article').count()).toBe(0);
+          releaseNewLogin();
+          const reply = await denied;
+          expect(reply.status()).toBe(403);
+          expect(reply.headers()['x-allrice-panel-access-loss']).toBe('login');
+          expect(requests.slice(before)).toEqual([
+            { method: 'HEAD', route: 'vocational-skills' },
+          ]);
+          await shelf
+            .getByText('当前账号或员工的面板权限已变化。', { exact: true })
+            .waitFor();
+          expect(await shelf.getByRole('article').count()).toBe(0);
+          expect(
+            await shelf
+              .getByRole('button', { name: '重试', exact: true })
+              .count(),
+          ).toBe(0);
+          await close.click();
+          await shelf.waitFor({ state: 'hidden' });
+        } finally {
+          releaseNewLogin();
+          checkingNewLogin = false;
+          await replaceCookie(originalToken);
+        }
+      } finally {
+        resume();
+        await page.clock.setFixedTime(Date.now());
+        await page.unroute(shelfRoutes);
+      }
+    }
+
     it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
       'reopens installed and upgraded authored Skill cards after logout with the new Cookie and keeps pending drafts private',
       { timeout: 90_000 },
@@ -672,6 +1814,12 @@ suite(
             ...owner.context,
             organizationId: otherOrganization.context.organizationId,
           },
+        });
+        await createEmployeeInstance(owner.context, {
+          workspaceId: owner.selection.workspaceId,
+          expectedOwnerId: owner.context.actor.id,
+          requestId: randomUUID(),
+          profile: { name: '验收同事' },
         });
         type Account = {
           context: typeof owner.context;
@@ -1073,6 +2221,11 @@ suite(
             install.draftId,
             '确认安装',
             '已安装',
+          );
+          await measureBrowserShelf(
+            original,
+            owner.login.token,
+            other.login.token,
           );
           const upgrade = await sendDraft(
             original,

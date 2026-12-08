@@ -33,6 +33,30 @@ const respond = (body: unknown, status = 200, headers?: HeadersInit) =>
 afterEach(() => vi.unstubAllGlobals());
 
 describe('employee Skill browser HTTP contracts', () => {
+  it('keeps the scoped authority loss through a preview 404', async () => {
+    vi.stubGlobal(
+      'fetch',
+      respond(skillTestProblem(), 404, {
+        'x-allrice-panel-access-loss': 'employee',
+      }),
+    );
+    await expect(
+      previewEmployeeSkill(
+        skillTestScope,
+        { operation: 'install' },
+        {
+          kind: 'github',
+          url: 'https://github.com/example/translation-review',
+        },
+      ),
+    ).rejects.toMatchObject({
+      operation: 'preview',
+      status: 404,
+      panelAccessLoss: 'employee',
+      accessLost: true,
+    });
+  });
+
   it('does not accept a catalog projected for a different employee or workspace', async () => {
     const catalog = skillTestCatalog(skillTestId(8));
     vi.stubGlobal('fetch', respond(catalog));

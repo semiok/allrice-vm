@@ -167,6 +167,7 @@ export async function confirmPersonalSceneSource(
   signal?: AbortSignal,
   requireCurrent?: Parameters<typeof savePersonalSceneSkill>[4],
   instructionOnly = false,
+  beforeCommit?: Parameters<typeof savePersonalSceneSkill>[6],
 ) {
   const input = PersonalSceneConfirmRequestSchema.parse(raw);
   const instanceId = UuidSchema.parse(instanceIdInput);
@@ -224,6 +225,7 @@ export async function confirmPersonalSceneSource(
     undefined,
     requireCurrent,
     instructionOnly ? Date.parse(preview.expiresAt) : undefined,
+    beforeCommit,
   ).catch((error: unknown) => {
     if (
       error instanceof EmployeeContentError &&

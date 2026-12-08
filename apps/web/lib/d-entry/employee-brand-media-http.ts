@@ -46,7 +46,13 @@ import {
 import { brandMediaErrorResponse } from '../brand-media/responses';
 import { getStorageAdapter } from '../storage/runtime';
 import { workbenchFileError, workbenchFileHeaders } from '../workbench-files';
-import { requireEmployeePanelsContext } from './employee-panels-context';
+import {
+  employeePanelsDependencies,
+  qualifyEmployeePanel,
+  requireEmployeePanelsContext,
+  withEmployeePanelAccessLoss,
+  withEmployeePanelWriteCheck,
+} from './employee-panels-context';
 import { getRequestContext, sessionCookieName } from '../identity/session';
 import { browserAccountPublication } from './brand-media-portal';
 import { bindBrowserReply, renewedDocument } from './account-workbench-http';
@@ -254,6 +260,8 @@ export async function addEmployeeBrandMediaModule(
       request,
       panelEmployeeInstanceId,
       true,
+      employeePanelsDependencies,
+      { recheck: 'caller' },
     );
     if (!request.headers.get('x-allrice-expected-viewer-id'))
       throw new DataAccessError('authorization_denied');
@@ -270,14 +278,18 @@ export async function addEmployeeBrandMediaModule(
       throw new DataAccessError('authorization_denied');
     const { context, identity } = await scope.current();
     const access = { identity, signal: request.signal };
-    const result =
-      'enabled' in input
-        ? await setEmployeeInstanceModuleEnabled(context, input, access)
-        : await addEmployeeInstanceModule(context, input, undefined, access);
-    request.signal.throwIfAborted();
+    const db = withEmployeePanelWriteCheck(scope.assertPortalCredential);
+    const result = await qualifyEmployeePanel(
+      () =>
+        'enabled' in input
+          ? setEmployeeInstanceModuleEnabled(context, input, access, db)
+          : addEmployeeInstanceModule(context, input, db, access),
+      context,
+    );
+    scope.assertPortalCredential();
     return Response.json(result, { headers: workbenchFileHeaders });
   } catch (error) {
-    return errorResponse(error);
+    return withEmployeePanelAccessLoss(errorResponse(error), error);
   }
 }
 

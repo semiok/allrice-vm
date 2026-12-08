@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { beforeEach, expect, it, vi } from 'vitest';
 import { type DEntryIdentity, type RequestContext } from '@allrice/contracts';
-import { DataAccessError } from '@allrice/database';
+import { DataAccessError, IdentityError } from '@allrice/database';
 import type * as Database from '@allrice/database';
 import { GET } from '../../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/skills/route';
 import { skillTestCatalog } from '../../test/employee-skills-host-data';
@@ -10,11 +10,13 @@ const ports = vi.hoisted(() => ({
   context: vi.fn(),
   authorize: vi.fn(),
   catalog: vi.fn(),
+  principal: vi.fn(),
 }));
 vi.mock('@allrice/database', async (original) => ({
   ...(await original<typeof Database>()),
   requireEmployeePanelsAccess: ports.authorize,
   getEmployeeSkillCatalog: ports.catalog,
+  readContentPrincipal: ports.principal,
 }));
 vi.mock('../identity/session', () => ({ getRequestContext: ports.context }));
 
@@ -67,6 +69,7 @@ beforeEach(() => {
   ports.context.mockReset().mockResolvedValue(context);
   ports.authorize.mockReset().mockResolvedValue(identity);
   ports.catalog.mockReset().mockResolvedValue(catalog);
+  ports.principal.mockReset().mockResolvedValue({ writable: true });
 });
 
 it('reads only with the current 4.0 thread and rechecks that selection before exposing the catalog', async () => {
@@ -78,7 +81,6 @@ it('reads only with the current 4.0 thread and rechecks that selection before ex
     [context, selection.employeeInstanceId],
   ]);
   expect(ports.authorize.mock.calls).toEqual([
-    [context, selection],
     [context, selection],
     [context, selection],
   ]);
@@ -122,5 +124,19 @@ it('discards a completed catalog if employee authority changes during the read',
   expect(problem).toMatchObject({ error: { code: 'AUTHORIZATION_DENIED' } });
   expect(problem).not.toHaveProperty('personalSkills');
   expect(ports.catalog).toHaveBeenCalledOnce();
-  expect(ports.authorize).toHaveBeenCalledTimes(3);
+  expect(ports.authorize).toHaveBeenCalledTimes(2);
+});
+
+it('classifies workspace loss during final cookie validation as authorization denial', async () => {
+  ports.catalog.mockImplementationOnce(async () => {
+    ports.context.mockRejectedValueOnce(
+      new IdentityError('tenant_context_invalid'),
+    );
+    return catalog;
+  });
+  const response = await get();
+  expect(response.status).toBe(403);
+  expect(response.headers.get('x-allrice-panel-access-loss')).toBe('workspace');
+  expect(await response.json()).not.toHaveProperty('personalSkills');
+  expect(ports.catalog).toHaveBeenCalledOnce();
 });

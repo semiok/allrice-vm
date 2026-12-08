@@ -15,6 +15,11 @@ import {
   teamTaskPluginClient,
 } from './employee-team-task-plugin-http';
 import type { VocationalPlugin } from './employee-vocational-plugin-card';
+import {
+  panelReadDenied,
+  panelReadRetryable,
+  type VocationalPanelCache,
+} from './employee-vocational-panel-cache';
 import { TeamTaskGuide } from './employee-team-task-plugin-guide';
 import {
   VocationalSkillRequestError,
@@ -27,6 +32,7 @@ type PluginDefinition = typeof teamTaskPlugin | typeof subagentPlugin;
 type PluginProps = {
   scope: VocationalSkillScope;
   scopeSignal: AbortSignal;
+  cache: VocationalPanelCache;
   employees: readonly { id: string; name: string }[];
   pendingChanges: Map<string, EmployeeApplicationPluginChange>;
   inFlightChanges: Map<string, Promise<void>>;
@@ -66,6 +72,7 @@ function useManagedPlugin(
   {
     scope,
     scopeSignal,
+    cache,
     employees,
     pendingChanges,
     inFlightChanges,
@@ -78,16 +85,21 @@ function useManagedPlugin(
   client: typeof teamTaskPluginClient,
 ): VocationalPlugin {
   const loadError = `暂时无法读取${plugin.name}状态。`;
-  const [view, setView] = useState<EmployeeApplicationPluginView>();
+  const isTeam = plugin.id === teamTaskPlugin.id;
+  const resource = isTeam ? 'team-task' : 'subagent';
+  const [view, setView] = useState(() =>
+    cache.get<EmployeeApplicationPluginView>(scope, resource),
+  );
   const [denied, setDenied] = useState(false);
   const [saving, setSaving] = useState(false);
   const [reading, setReading] = useState(false);
   const [entryOpening, setEntryOpening] = useState(false);
   const [error, setError] = useState('');
+  const [retryable, setRetryable] = useState(false);
   const [loadAttempt, setLoadAttempt] = useState(0);
   const opening = useRef<AbortController>(undefined);
   const writing = useRef(false);
-  const latest = useRef<EmployeeApplicationPluginView>(undefined);
+  const latest = useRef(view);
   const authority = useRef(0);
   const canWrite = useRef(false);
   useLayoutEffect(() => {
@@ -97,11 +109,7 @@ function useManagedPlugin(
   const pendingKey = plugin.id + ':' + workspaceId;
 
   const clearDenied = useCallback((cause: unknown) => {
-    if (
-      !(cause instanceof VocationalSkillRequestError) ||
-      ![401, 403].includes(cause.status)
-    )
-      return;
+    if (!panelReadDenied(cause)) return;
     authority.current++;
     opening.current?.abort();
     latest.current = undefined;
@@ -146,6 +154,7 @@ function useManagedPlugin(
       { organizationId, personId, workspaceId, employeeInstanceId },
       (affectsEmployee) => {
         if (affectsEmployee) opening.current?.abort();
+        cache.invalidate(resource);
         setLoadAttempt((attempt) => attempt + 1);
       },
       true,
@@ -156,11 +165,13 @@ function useManagedPlugin(
     };
   }, [
     active,
+    cache,
     client,
     organizationId,
     personId,
     workspaceId,
     employeeInstanceId,
+    resource,
   ]);
 
   useLayoutEffect(() => {
@@ -171,24 +182,25 @@ function useManagedPlugin(
     const read = () => {
       if (lifetime.aborted) return;
       const revision = authority.current;
-      const request = AbortSignal.any([
-        lifetime,
-        AbortSignal.timeout(responseTimeoutMs),
-      ]);
-      void client.request(scope, request).then(
-        (next) => {
-          if (lifetime.aborted || revision !== authority.current) return;
-          observe(next);
-          setReading(false);
-          setError('');
-        },
-        (cause: unknown) => {
-          if (lifetime.aborted || revision !== authority.current) return;
-          setReading(false);
-          clearDenied(cause);
-          setError((previous) => previous || loadError);
-        },
-      );
+      void cache
+        .load(scope, resource, lifetime, (signal) =>
+          client.request(scope, signal),
+        )
+        .then(
+          (next) => {
+            if (lifetime.aborted || revision !== authority.current) return;
+            observe(next);
+            setReading(false);
+            setError('');
+          },
+          (cause: unknown) => {
+            if (lifetime.aborted || revision !== authority.current) return;
+            setReading(false);
+            clearDenied(cause);
+            setError((previous) => previous || loadError);
+            setRetryable(panelReadRetryable(cause));
+          },
+        );
     };
     const priorWrite = writing.current
       ? undefined
@@ -198,6 +210,7 @@ function useManagedPlugin(
     return () => controller.abort();
   }, [
     active,
+    cache,
     client,
     scope,
     scopeSignal,
@@ -208,6 +221,7 @@ function useManagedPlugin(
     clearDenied,
     inFlightChanges,
     pendingKey,
+    resource,
   ]);
 
   async function applyChange(change: EmployeeApplicationPluginChange) {
@@ -228,11 +242,13 @@ function useManagedPlugin(
     const epoch = authority.current;
     setSaving(true);
     try {
+      cache.invalidate(resource);
       const next = await client.request(
         scope,
         AbortSignal.any([scopeSignal, AbortSignal.timeout(responseTimeoutMs)]),
         change,
       );
+      cache.invalidate(resource);
       if (scopeSignal.aborted) return false;
       if (epoch !== authority.current) {
         // A late receipt invalidates peers without restoring this denied view.
@@ -249,6 +265,7 @@ function useManagedPlugin(
       return true;
     } catch (cause) {
       if (scopeSignal.aborted) return false;
+      cache.readFailed(scope, resource, cause);
       if (
         !(cause instanceof VocationalSkillRequestError) ||
         cause.status === 408 ||
@@ -258,7 +275,8 @@ function useManagedPlugin(
       if (epoch !== authority.current) return false;
       clearDenied(cause);
       setError(uncertainWriteMessage);
-      setLoadAttempt((attempt) => attempt + 1);
+      setRetryable(panelReadRetryable(cause));
+      if (!panelReadDenied(cause)) setLoadAttempt((attempt) => attempt + 1);
       return false;
     } finally {
       writing.current = false;
@@ -277,9 +295,12 @@ function useManagedPlugin(
     const lifetime = AbortSignal.any([scopeSignal, controller.signal]);
     setEntryOpening(true);
     try {
-      const next = await client.request(
+      const next = await cache.load(
         scope,
-        AbortSignal.any([lifetime, AbortSignal.timeout(responseTimeoutMs)]),
+        resource,
+        lifetime,
+        (signal) => client.request(scope, signal),
+        { revalidate: true },
       );
       if (lifetime.aborted) return;
       const current = observe(next);
@@ -293,6 +314,7 @@ function useManagedPlugin(
       if (!lifetime.aborted) {
         clearDenied(cause);
         setError(loadError);
+        setRetryable(panelReadRetryable(cause));
       }
     } finally {
       if (opening.current === controller) {
@@ -302,7 +324,6 @@ function useManagedPlugin(
     }
   }
 
-  const isTeam = plugin.id === teamTaskPlugin.id;
   const Icon = isTeam ? IconUsersOutlineRegular : IconAgentPresetOutlineRegular;
   const currentEnabled = view?.enabledEmployeeIds.includes(employeeInstanceId);
   const unconfirmedChange = pendingChanges.get(pendingKey);
@@ -341,15 +362,17 @@ function useManagedPlugin(
     feedback: error ? (
       <>
         <StatusNotice tone="danger">{denied ? loadError : error}</StatusNotice>
-        <Button
-          variant="outline"
-          disabled={reading}
-          onClick={() => setLoadAttempt((attempt) => attempt + 1)}
-        >
-          重试
-        </Button>
+        {!denied && retryable && (
+          <Button
+            variant="outline"
+            disabled={reading}
+            onClick={() => setLoadAttempt((attempt) => attempt + 1)}
+          >
+            重试
+          </Button>
+        )}
       </>
-    ) : active && (reading || !view) ? (
+    ) : active && !view ? (
       <StatusNotice>正在读取安装状态…</StatusNotice>
     ) : undefined,
     setEmployees(ids, enabled, expectedRevision) {

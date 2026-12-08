@@ -1,5 +1,9 @@
 import { DataAccessError, getEmployeeSkillCatalog } from '@allrice/database';
-import { requireEmployeePanelsContext } from '../../../../../../../lib/d-entry/employee-panels-context';
+import {
+  employeePanelsDependencies,
+  requireEmployeePanelsContext,
+  withEmployeePanelAccessLoss,
+} from '../../../../../../../lib/d-entry/employee-panels-context';
 import type { PanelRoute } from '../../../../../../../lib/d-entry/employee-panels-http';
 import {
   workbenchFileError,
@@ -16,6 +20,8 @@ export async function GET(request: Request, { params }: PanelRoute) {
       request,
       panelEmployeeInstanceId,
       false,
+      employeePanelsDependencies,
+      { recheck: 'caller' },
     );
     if (
       !scope.selection.threadId ||
@@ -32,6 +38,6 @@ export async function GET(request: Request, { params }: PanelRoute) {
     const response = workbenchFileError(error);
     for (const [header, value] of Object.entries(workbenchFileHeaders))
       response.headers.set(header, value);
-    return response;
+    return withEmployeePanelAccessLoss(response, error);
   }
 }

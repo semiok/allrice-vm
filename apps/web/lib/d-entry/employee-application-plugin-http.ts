@@ -4,11 +4,7 @@ import {
   type EmployeeApplicationPluginView,
 } from '@allrice/contracts/employee-application-plugin';
 import { teamTaskPlugin } from '@allrice/contracts/team-task-plugin';
-import {
-  DataAccessError,
-  dEntryAuthorityChannel,
-  getDatabase,
-} from '@allrice/database';
+import { DataAccessError, dEntryAuthorityChannel } from '@allrice/database';
 import {
   changeSubagentPlugin,
   readSubagentPlugin,
@@ -21,37 +17,13 @@ import {
 } from '@allrice/database/team-task-plugin';
 import { apiProblem } from '../api-error-response';
 import { workbenchFileError, workbenchFileHeaders } from '../workbench-files';
-import { requireEmployeePanelsContext } from './employee-panels-context';
+import {
+  employeePanelsDependencies,
+  requireEmployeePanelsContext,
+  withEmployeePanelAccessLoss,
+  withEmployeePanelWriteCheck,
+} from './employee-panels-context';
 import type { PanelRoute } from './employee-panels-http';
-
-function notifySubagentChange(
-  organizationId: string,
-  personId: string,
-  signal: AbortSignal,
-) {
-  const db = getDatabase();
-  type Transaction = Parameters<Parameters<typeof db.begin>[1]>[0];
-  // changeSubagentPlugin owns the write and calls begin once. PostgreSQL
-  // publishes this hint only if that same transaction commits.
-  return new Proxy(db, {
-    get(target, property, receiver) {
-      if (property !== 'begin') return Reflect.get(target, property, receiver);
-      return (
-        change: (tx: Transaction) => Promise<EmployeeApplicationPluginView>,
-      ) =>
-        db.begin(async (tx) => {
-          const result = await change(tx);
-          signal.throwIfAborted();
-          await tx`select pg_notify(${dEntryAuthorityChannel}, jsonb_build_object(
-            'schema',current_schema(),'table','allrice_subagent_plugin','id',null,
-            'organizationId',${organizationId}::text,'workspaceId',null,
-            'personId',${personId}::text)::text)`;
-          signal.throwIfAborted();
-          return result;
-        });
-    },
-  });
-}
 
 export async function employeeApplicationPluginResponse(
   request: Request,
@@ -69,8 +41,10 @@ export async function employeeApplicationPluginResponse(
       request,
       panelEmployeeInstanceId,
       write,
+      employeePanelsDependencies,
+      { recheck: 'caller' },
     );
-    const { context, identity } = await scope.current();
+    const { context, identity } = scope;
     // Installation is account-scoped. A supplied thread has already been
     // checked at the panel boundary.
     const employee = { ...identity, threadId: null };
@@ -85,23 +59,29 @@ export async function employeeApplicationPluginResponse(
           code: 'VALIDATION_FAILED',
           message: name + '的安装请求无效。',
         });
+      const { context: current } = await scope.current();
+      const db = withEmployeePanelWriteCheck(async (tx) => {
+        if (subagent)
+          await tx`select pg_notify(${dEntryAuthorityChannel}, jsonb_build_object(
+            'schema',current_schema(),'table','allrice_subagent_plugin','id',null,
+            'organizationId',${identity.organizationId}::text,'workspaceId',null,
+            'personId',${identity.personId}::text)::text)`;
+        await scope.assertWriteCurrent(tx);
+      });
       result = subagent
         ? await changeSubagentPlugin(
-            context,
+            current,
             employee,
             change.data,
             request.signal,
-            notifySubagentChange(
-              identity.organizationId,
-              identity.personId,
-              request.signal,
-            ),
+            db,
           )
         : await changeTeamTaskPlugin(
-            context,
+            current,
             employee,
             change.data,
             request.signal,
+            db,
           );
     } else {
       result = subagent
@@ -118,6 +98,6 @@ export async function employeeApplicationPluginResponse(
         code: 'CONFLICT',
         message: name + '状态已更新，请刷新后重试。',
       });
-    return workbenchFileError(error);
+    return withEmployeePanelAccessLoss(workbenchFileError(error), error);
   }
 }

@@ -33,6 +33,7 @@ export async function confirmPersonalSkillSource(
   signal?: AbortSignal,
   requireCurrentAccess?: Parameters<typeof confirmPersonalSkillBrowser>[2],
   { vocational = false } = {},
+  beforeCommit?: Parameters<typeof confirmPersonalSkillBrowser>[3],
 ) {
   const input = PersonalSkillConfirmRequestSchema.parse(raw),
     instanceId = UuidSchema.parse(instanceIdInput);
@@ -101,6 +102,7 @@ export async function confirmPersonalSkillSource(
     bytes,
     bounded,
     requireCurrentAccess,
+    beforeCommit,
   );
 }
 
@@ -110,6 +112,7 @@ export async function publishPersonalSkillArchive(
   bytes: Uint8Array,
   signal: AbortSignal,
   requireCurrentAccess?: Parameters<typeof confirmPersonalSkillBrowser>[2],
+  beforeCommit?: Parameters<typeof confirmPersonalSkillBrowser>[3],
 ) {
   const { archiveObjectId: objectId } = confirmation.resourceManifest;
   const checksum = skillBytesChecksum(bytes);
@@ -117,6 +120,7 @@ export async function publishPersonalSkillArchive(
     context,
     confirmation,
     requireCurrentAccess,
+    beforeCommit,
   );
   if (completed) return PersonalSkillConfirmResponseSchema.parse(completed);
   const storage = getStorageAdapter();
@@ -143,6 +147,7 @@ export async function publishPersonalSkillArchive(
         context,
         confirmation,
         requireCurrentAccess,
+        beforeCommit,
       ),
     );
   } finally {

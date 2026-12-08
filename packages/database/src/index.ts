@@ -81,6 +81,7 @@ export { canUsePersonalEmployeeScenes } from './employees/employee-instance-poli
 export * from './employees/personal-scene-reads.ts';
 export {
   listPersonalSceneSkills,
+  getPersonalScenePanelDetail,
   getPersonalSceneSkill,
   getPersonalSceneSkillResource,
   savePersonalSceneSkill,

@@ -28,6 +28,7 @@ import {
   BrandMediaWorkspaceReadResultSchema,
   EmployeeModuleBindingSchema,
   EmployeeModuleScopeSchema,
+  UuidSchema,
   SetEmployeeModuleEnabledInputSchema,
   brandMediaModule,
   brandMediaPromptPreamble,
@@ -42,6 +43,7 @@ import {
   type BrandMediaWorkspaceMutationResult,
   type BrandMediaWorkspaceReadResult,
   type DEntryIdentity,
+  type EmployeeModuleBinding,
   type DEntryAccountWorkbenchRoot,
   type RequestContext,
 } from '@allrice/contracts';
@@ -489,20 +491,7 @@ export async function listEmployeeInstanceModules(
           )
         )?.writable === true;
       // Static assembly, no second registration or mutable catalog authority.
-      return {
-        modules: [
-          {
-            descriptor: brandMediaModule,
-            binding,
-            available,
-            enabled:
-              !!binding &&
-              !binding.revokedAt &&
-              Date.parse(binding.enabledAt) <= Date.now() &&
-              sameEmployeeModuleRelease(binding.release, brandMediaRelease),
-          },
-        ],
-      };
+      return { modules: [brandMediaModuleEntry(binding, available)] };
     },
     true,
   );
@@ -560,6 +549,102 @@ export async function addEmployeeInstanceModule(
       access.signal.throwIfAborted();
     }
     return { binding: response.result, replayed: response.replayed };
+  });
+}
+
+function brandMediaModuleEntry(
+  binding: EmployeeModuleBinding | null,
+  available: boolean,
+) {
+  return {
+    descriptor: brandMediaModule,
+    binding,
+    available,
+    enabled:
+      !!binding &&
+      !binding.revokedAt &&
+      Date.parse(binding.enabledAt) <= Date.now() &&
+      sameEmployeeModuleRelease(binding.release, brandMediaRelease),
+  };
+}
+
+/** Web shelf projection over requested employees. One live owner/assignment
+ * boundary and one binding query serve the entire current workspace selection. */
+export async function listVocationalBrandMediaBindings(
+  context: RequestContext,
+  instanceIdsInput: readonly string[],
+  db: Db = getDatabase(),
+) {
+  const instanceIds = [
+    ...new Set(
+      UuidSchema.array()
+        .parse(instanceIdsInput)
+        .map((id) => id.toLowerCase()),
+    ),
+  ];
+  const { actor, organizationId, workspaceId } = context;
+  if (actor.type !== 'user' || !context.sessionId || !workspaceId)
+    throw new BrandContentError('authority_denied');
+  const { rows, principal } = await db.begin(
+    'isolation level read committed read only',
+    async (tx) => {
+      const rows = await tx`
+      select i.id target_id,b.module_id,b.contract_version,b.content_version,
+        b.digest,b.revision,b.enabled_at,b.revoked_at
+      from allrice_employee_instances i
+      join allrice_employee_assignments a on a.id=i.assignment_id and a.active
+        and a.organization_id=i.organization_id and a.workspace_id=i.workspace_id
+        and a.user_id=i.owner_id
+      join allrice_employees e on e.id=a.employee_id and e.status='active'
+        and e.organization_id=a.organization_id and e.workspace_id=a.workspace_id
+      left join allrice_employee_module_bindings b on b.instance_id=i.id
+        and b.organization_id=i.organization_id and b.workspace_id=i.workspace_id
+        and b.owner_id=i.owner_id and b.module_id=${brandMediaModule.id}
+      where i.id=any(${instanceIds}::uuid[]) and i.organization_id=${organizationId}
+        and i.workspace_id=${workspaceId} and i.owner_id=${actor.id}
+        and i.archived_at is null
+        and not exists(select 1 from allrice_platform_employee_tenant_assignments d
+          where d.organization_id=a.organization_id and d.workspace_id=a.workspace_id
+            and d.tenant_employee_id=a.employee_id and not d.active)
+      order by i.id`;
+      // The roster and the last login check each see current committed state.
+      const principal = await readContentPrincipal(context, tx);
+      if (!principal) {
+        const [login] = await tx`select s.id from allrice_sessions s
+          join allrice_users u on u.id=s.user_id and u.status='active'
+          where s.id=${context.sessionId} and s.user_id=${actor.id}
+            and s.revoked_at is null and s.expires_at>clock_timestamp()`;
+        if (!login) throw new DataAccessError('authentication_required');
+        throw new BrandContentError('authority_denied');
+      }
+      if (rows.length !== instanceIds.length)
+        throw new DataAccessError('not_found');
+      return { rows, principal };
+    },
+  );
+  return rows.map((row) => {
+    const instanceId = row.target_id as string;
+    const binding = row.module_id
+      ? EmployeeModuleBindingSchema.parse({
+          instanceId,
+          organizationId,
+          workspaceId,
+          ownerId: actor.id,
+          release: {
+            moduleId: row.module_id,
+            contractVersion: row.contract_version,
+            contentVersion: row.content_version,
+            digest: row.digest,
+          },
+          revision: row.revision,
+          enabledAt: row.enabled_at.toISOString(),
+          revokedAt: row.revoked_at?.toISOString() ?? null,
+        })
+      : null;
+    return {
+      instanceId,
+      entry: brandMediaModuleEntry(binding, !binding && principal.writable),
+    };
   });
 }
 

@@ -15,15 +15,14 @@ import { readBrandMediaResponse, mayBeScopeDenial } from './frontend-request';
 import type { BrandMediaClientScope } from './frontend-wiring';
 import css from './frontend-module-entry.module.css';
 
+export const brandMediaModuleEntrySchema = z.object({
+  descriptor: z.object({ id: z.string(), displayName: z.string() }),
+  binding: EmployeeModuleBindingSchema.nullable(),
+  available: z.boolean(),
+  enabled: z.boolean(),
+});
 const catalogSchema = z.object({
-  modules: z.array(
-    z.object({
-      descriptor: z.object({ id: z.string(), displayName: z.string() }),
-      binding: EmployeeModuleBindingSchema.nullable(),
-      available: z.boolean(),
-      enabled: z.boolean(),
-    }),
-  ),
+  modules: z.array(brandMediaModuleEntrySchema),
 });
 
 export function createBrandMediaModuleClient(

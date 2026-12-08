@@ -814,11 +814,18 @@ export async function managePersonalSkill(
   contextInput: RequestContext,
   raw: unknown,
   requireCurrentAccess?: PersonalSkillWriteAuthority,
+  beforeCommit?: (tx: ContentTx) => Promise<void>,
 ) {
   const args = PersonalSkillManageRequestSchema.parse(raw);
   if (requireCurrentAccess && args.operation !== 'disable')
     throw new DataAccessError('authorization_denied');
-  return manageSkillBinding(contextInput, args, requireCurrentAccess);
+  return manageSkillBinding(
+    contextInput,
+    args,
+    requireCurrentAccess,
+    undefined,
+    beforeCommit,
+  );
 }
 
 /** The signed-in workbench checks the original page and the independently
@@ -830,11 +837,18 @@ export function manageVocationalSkill(
     context: RequestContext,
     tx: ContentTx,
   ) => Promise<void>,
+  beforeCommit?: (tx: ContentTx) => Promise<void>,
 ) {
   const args = VocationalSkillManageRequestSchema.parse(raw);
   if (context.workspaceId !== args.workspaceId)
     throw new DataAccessError('authorization_denied');
-  return manageSkillBinding(context, args, undefined, requireCurrentAccess);
+  return manageSkillBinding(
+    context,
+    args,
+    undefined,
+    requireCurrentAccess,
+    beforeCommit,
+  );
 }
 
 async function manageSkillBinding(
@@ -842,6 +856,7 @@ async function manageSkillBinding(
   args: ReturnType<typeof VocationalSkillManageRequestSchema.parse>,
   requireCurrentAccess?: PersonalSkillWriteAuthority,
   requireWorkbench?: (context: RequestContext, tx: ContentTx) => Promise<void>,
+  beforeCommit?: (tx: ContentTx) => Promise<void>,
 ) {
   const context = { ...contextInput, workspaceId: args.workspaceId };
   const requestInput = requireCurrentAccess
@@ -868,7 +883,10 @@ async function manageSkillBinding(
       return current;
     }
     const prior = await priorReceipt(tx, context, args.requestId, requestInput);
-    if (prior) return prior;
+    if (prior) {
+      if (beforeCommit) await beforeCommit(tx);
+      return prior;
+    }
     const [row] = await tx`select * from allrice_personal_skill_installations
       where id=${args.installationId} and organization_id=${context.organizationId} and owner_id=${owner(context)} for update`;
     if (!row) return unavailable();
@@ -921,7 +939,15 @@ async function manageSkillBinding(
     await tx`update allrice_personal_skill_installations set state=${args.operation === 'uninstall' ? 'uninstalled' : 'installed'},
       revoked_at=case when ${args.operation === 'uninstall'} then clock_timestamp() else revoked_at end,
       revision=revision+1,updated_at=clock_timestamp() where id=${row.id}`;
-    return receipt(tx, context, args.requestId, requestInput, row.id);
+    const result = await receipt(
+      tx,
+      context,
+      args.requestId,
+      requestInput,
+      row.id,
+    );
+    if (beforeCommit) await beforeCommit(tx);
+    return result;
   });
 }
 

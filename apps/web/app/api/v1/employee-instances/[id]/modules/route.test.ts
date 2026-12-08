@@ -11,6 +11,7 @@ const ports = vi.hoisted(() => ({
   application: vi.fn(),
 }));
 vi.mock('../../../../../../lib/identity/session', () => ({
+  getRequestContext: ports.context,
   requireRequestContext: ports.context,
 }));
 vi.mock('@allrice/database', async (original) => ({

@@ -7,4 +7,5 @@ export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
 export const GET = readVocationalSkills;
+export const HEAD = readVocationalSkills;
 export const POST = manageVocationalSkills;

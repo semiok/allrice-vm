@@ -149,6 +149,7 @@ export async function replayEmployeeAuthoredSkillConfirmation(
   context: RequestContext,
   origin: AuthoredReceiptScope,
   requireCurrentAccess: PersonalSkillWriteAuthority,
+  beforeCommit?: (tx: ContentTx) => Promise<void>,
 ) {
   return employeeAccessTransaction(getDatabase(), async (tx) => {
     if (!(await readContentPrincipal(context, tx, true))?.writable)
@@ -165,13 +166,15 @@ export async function replayEmployeeAuthoredSkillConfirmation(
       and owner_id=${owner(context)} and request_id=${origin.requestId}
       and request_input->>'purpose'='d-entry-authored-skill-confirm-v1'`;
     if (!receipt?.matches) throw new PersonalSkillError('conflict');
-    return requireCurrentAuthoredSkillReceipt(
+    const current = await requireCurrentAuthoredSkillReceipt(
       tx,
       context,
       employee,
       origin,
       receipt.response.skill,
     );
+    if (beforeCommit) await beforeCommit(tx);
+    return current;
   });
 }
 
@@ -182,8 +185,15 @@ export async function confirmPersonalSkillBrowser(
   context: RequestContext,
   input: PersonalSkillBrowserInput,
   requireCurrentAccess?: PersonalSkillWriteAuthority,
+  beforeCommit?: (tx: ContentTx) => Promise<void>,
 ) {
-  return browserOperation(context, input, false, requireCurrentAccess);
+  return browserOperation(
+    context,
+    input,
+    false,
+    requireCurrentAccess,
+    beforeCommit,
+  );
 }
 
 /** Complete a replay or an existing-version operation without allocating a
@@ -193,8 +203,15 @@ export async function preparePersonalSkillBrowserConfirmation(
   context: RequestContext,
   input: PersonalSkillBrowserInput,
   requireCurrentAccess?: PersonalSkillWriteAuthority,
+  beforeCommit?: (tx: ContentTx) => Promise<void>,
 ) {
-  return browserOperation(context, input, true, requireCurrentAccess);
+  return browserOperation(
+    context,
+    input,
+    true,
+    requireCurrentAccess,
+    beforeCommit,
+  );
 }
 
 async function browserOperation(
@@ -202,6 +219,7 @@ async function browserOperation(
   input: PersonalSkillBrowserInput,
   withoutArchive: boolean,
   requireCurrentAccess?: PersonalSkillWriteAuthority,
+  beforeCommit?: (tx: ContentTx) => Promise<void>,
 ) {
   const instanceId = UuidSchema.parse(input.instanceId);
   const requestId = UuidSchema.parse(input.requestId);
@@ -257,7 +275,7 @@ async function browserOperation(
       threadId: authored.threadId,
     }),
   };
-  return employeeAccessTransaction(getDatabase(), async (tx) => {
+  async function commitOperation(tx: ContentTx) {
     if (!(await readContentPrincipal(context, tx, true))?.writable)
       throw new DataAccessError('authorization_denied');
     await tx`select pg_advisory_xact_lock(hashtextextended(${`employee-content:${context.organizationId}`},0))`;
@@ -596,6 +614,11 @@ async function browserOperation(
     if (authored)
       await tx`update allrice_employee_authored_skill_drafts set archive=null where id=${requestId}`;
     return result;
+  }
+  return employeeAccessTransaction(getDatabase(), async (tx) => {
+    const response = await commitOperation(tx);
+    if (beforeCommit) await beforeCommit(tx);
+    return response;
   });
 }
 

@@ -14,7 +14,7 @@ import { z } from 'zod';
 import type { EmployeePluginScope } from './employee-plugin-carrier-authority';
 
 export type VocationalSkillScope = Omit<EmployeePluginScope, 'threadId'> &
-  Readonly<{ threadId?: string }>;
+  Readonly<{ threadId?: string; loginSessionId?: string }>;
 
 const skillsSchema = z
   .object({
@@ -62,44 +62,86 @@ export function vocationalSkillHeaders(scope: VocationalSkillScope) {
     'x-allrice-organization-id': scope.organizationId,
     'x-allrice-workspace-id': scope.workspaceId,
     'x-allrice-expected-viewer-id': scope.personId,
+    ...(scope.loginSessionId && {
+      'x-allrice-expected-session-id': scope.loginSessionId,
+    }),
   };
 }
 
 export class VocationalSkillRequestError extends Error {
-  constructor(readonly status: number) {
+  constructor(
+    readonly status: number,
+    readonly panelAccessLoss?: 'login' | 'workspace' | 'employee',
+  ) {
     super('Vocational skill request failed');
   }
 }
 
-async function request(
+export function vocationalRequestError(response: Response) {
+  const loss = response.headers.get('x-allrice-panel-access-loss');
+  return new VocationalSkillRequestError(
+    response.status,
+    loss === 'login' || loss === 'workspace' || loss === 'employee'
+      ? loss
+      : undefined,
+  );
+}
+
+function vocationalUrl(
   scope: VocationalSkillScope,
   resource: 'vocational-skills' | 'scene-skills' | 'capabilities/workflows',
-  signal: AbortSignal,
-  body?: VocationalSkillWrite,
   reference?: VocationalWorkflowRef,
 ) {
   const query = new URLSearchParams({
     workspaceId: scope.workspaceId,
     ...(scope.threadId && { threadId: scope.threadId }),
   });
+  if (resource === 'scene-skills') query.set('shelf', '1');
   if (reference?.source === 'personal') query.set('sceneId', reference.sceneId);
   if (reference?.source === 'published')
     for (const [key, value] of Object.entries(reference.pin))
       query.set(key, value);
-  const response = await fetch(
-    `/api/v1/d-entry/panels/${encodeURIComponent(scope.employeeInstanceId)}/${resource}?${query}`,
-    {
-      cache: 'no-store',
-      credentials: 'same-origin',
-      headers: {
-        ...vocationalSkillHeaders(scope),
-        ...(body && { 'Content-Type': 'application/json' }),
-      },
-      signal,
-      ...(body && { method: 'POST', body: JSON.stringify(body) }),
+  return `/api/v1/d-entry/panels/${encodeURIComponent(scope.employeeInstanceId)}/${resource}?${query}`;
+}
+
+export async function verifyVocationalPanelAccess(
+  scope: VocationalSkillScope,
+  signal: AbortSignal,
+) {
+  const response = await fetch(vocationalUrl(scope, 'vocational-skills'), {
+    method: 'HEAD',
+    cache: 'no-store',
+    credentials: 'same-origin',
+    redirect: 'manual',
+    headers: vocationalSkillHeaders(scope),
+    signal,
+  });
+  if (!response.ok) throw vocationalRequestError(response);
+  if (response.status !== 204) throw new VocationalSkillRequestError(403);
+  signal.throwIfAborted();
+  return {
+    readOnly: response.headers.get('x-allrice-panel-read-only') === '1',
+  };
+}
+
+async function request(
+  scope: VocationalSkillScope,
+  resource: Parameters<typeof vocationalUrl>[1],
+  signal: AbortSignal,
+  body?: VocationalSkillWrite,
+  reference?: VocationalWorkflowRef,
+) {
+  const response = await fetch(vocationalUrl(scope, resource, reference), {
+    cache: 'no-store',
+    credentials: 'same-origin',
+    headers: {
+      ...vocationalSkillHeaders(scope),
+      ...(body && { 'Content-Type': 'application/json' }),
     },
-  );
-  if (!response.ok) throw new VocationalSkillRequestError(response.status);
+    signal,
+    ...(body && { method: 'POST', body: JSON.stringify(body) }),
+  });
+  if (!response.ok) throw vocationalRequestError(response);
   const data: unknown = await response.json();
   signal.throwIfAborted();
   return data;
@@ -130,6 +172,7 @@ export async function readVocationalCatalog(
   )
     throw new VocationalSkillRequestError(403);
   return {
+    employee,
     platform: official.length ? [] : employee.platformSkills,
     official,
     canManage: !!scope.threadId && employee.canInstall,
@@ -203,7 +246,7 @@ export async function readVocationalWorkflow(
 }
 
 export async function writeVocationalSkill(
-  scope: EmployeePluginScope,
+  scope: VocationalSkillScope & Pick<EmployeePluginScope, 'threadId'>,
   input: VocationalSkillWrite,
   signal: AbortSignal,
 ) {

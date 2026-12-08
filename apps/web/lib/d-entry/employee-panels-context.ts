@@ -7,8 +7,13 @@ import {
 import {
   createDeliverablesPort,
   createEnterpriseMaterialsPort,
+  BrandContentError,
   DataAccessError,
+  EmployeeInstanceError,
+  getDatabase,
+  IdentityError,
   ReferenceLibraryError,
+  readContentPrincipal,
   requireEmployeePanelsAccess,
   createApplicationBuiltinModuleAuthority,
   type BuiltinModuleAuthority,
@@ -17,6 +22,7 @@ import {
 import { getRequestContext } from '../identity/session';
 import { sameOriginBrowserWrite } from '../identity/request-origin';
 import { getStorageAdapter } from '../storage/runtime';
+import { brandMediaPortalDeadline } from './brand-media-portal';
 
 export interface EmployeePanelsDependencies {
   context(request: Request): Promise<RequestContext | null>;
@@ -31,59 +37,217 @@ export const employeePanelsDependencies: EmployeePanelsDependencies = {
   builtinModules: createApplicationBuiltinModuleAuthority('web'),
 };
 
-/** Each call resolves the original Cookie again. Expected viewer is a stale
- * view precondition, never authority; the path employee is a target selector. */
-export async function requireEmployeePanelsContext(
+export class EmployeePanelAccessLost extends DataAccessError {
+  constructor(
+    readonly scope: 'login' | 'workspace' | 'employee',
+    code: 'authorization_denied' | 'not_found' = 'authorization_denied',
+  ) {
+    super(code);
+  }
+}
+
+export function withEmployeePanelAccessLoss(
+  response: Response,
+  error: unknown,
+) {
+  const scope =
+    error instanceof EmployeePanelAccessLost
+      ? error.scope
+      : error instanceof IdentityError &&
+          error.code === 'tenant_context_invalid'
+        ? 'workspace'
+        : error instanceof EmployeeInstanceError &&
+            error.code === 'instance_archived'
+          ? 'employee'
+          : undefined;
+  if (scope) response.headers.set('x-allrice-panel-access-loss', scope);
+  return response;
+}
+
+type PanelTransaction = Parameters<
+  Parameters<ReturnType<typeof getDatabase>['begin']>[1]
+>[0];
+
+/** Attach the check to the existing owner transaction, before it can commit. */
+export function withEmployeePanelWriteCheck(
+  check: (tx: PanelTransaction) => void | Promise<void>,
+) {
+  const db = getDatabase();
+  return new Proxy(db, {
+    get(target, property, receiver) {
+      if (property !== 'begin') return Reflect.get(target, property, receiver);
+      return <T>(write: (tx: PanelTransaction) => Promise<T>) =>
+        db.begin(async (tx) => {
+          const result = await write(tx);
+          await check(tx);
+          return result;
+        });
+    },
+  });
+}
+
+export async function qualifyEmployeePanel<T>(
+  read: () => Promise<T>,
+  context: RequestContext,
+  tx?: Parameters<typeof readContentPrincipal>[1],
+) {
+  try {
+    return await read();
+  } catch (error) {
+    if (error instanceof EmployeePanelAccessLost) throw error;
+    if (
+      (error instanceof DataAccessError &&
+        (error.code === 'authorization_denied' ||
+          error.code === 'not_found')) ||
+      (error instanceof BrandContentError && error.code === 'authority_denied')
+    ) {
+      if (!(await readContentPrincipal(context, tx)))
+        throw new EmployeePanelAccessLost('workspace');
+      throw new EmployeePanelAccessLost(
+        'employee',
+        error instanceof DataAccessError && error.code === 'not_found'
+          ? 'not_found'
+          : 'authorization_denied',
+      );
+    }
+    throw error;
+  }
+}
+
+async function readPanelLogin(
+  request: Request,
+  dependencies: Pick<EmployeePanelsDependencies, 'context'>,
+) {
+  try {
+    return await dependencies.context(request);
+  } catch (error) {
+    if (
+      error instanceof IdentityError &&
+      error.code === 'tenant_context_invalid'
+    )
+      throw new EmployeePanelAccessLost('workspace');
+    if (error instanceof IdentityError)
+      throw new EmployeePanelAccessLost('login');
+    throw error;
+  }
+}
+
+function requirePanelWorkspace(context: RequestContext, workspaceId: string) {
+  if (context.workspaceId === workspaceId) return;
+  if (
+    context.workspaceId !== null ||
+    !context.memberships.some(
+      (member) =>
+        member.active &&
+        member.userId === context.actor.id &&
+        member.organizationId === context.organizationId &&
+        (member.workspaceId === null || member.workspaceId === workspaceId),
+    )
+  )
+    throw new EmployeePanelAccessLost('workspace');
+}
+
+export async function authenticateEmployeePanelRequest(
   request: Request,
   panelEmployeeInstanceId: string,
-  write: boolean,
-  dependencies = employeePanelsDependencies,
+  dependencies: Pick<
+    EmployeePanelsDependencies,
+    'context'
+  > = employeePanelsDependencies,
 ) {
-  if (write && !sameOriginBrowserWrite(request))
-    throw new DataAccessError('authorization_denied');
-  const authenticated = await dependencies.context(request);
+  const authenticated = await readPanelLogin(request, dependencies);
   if (!authenticated) throw new DataAccessError('authentication_required');
   const expectedLogin = request.headers.get('x-allrice-expected-session-id');
   if (expectedLogin !== null && expectedLogin !== authenticated.sessionId)
-    throw new DataAccessError('authorization_denied');
+    throw new EmployeePanelAccessLost('login');
   const params = new URL(request.url).searchParams;
   const selection = DEntrySelectionInputSchema.parse({
     workspaceId: params.get('workspaceId') ?? authenticated.workspaceId,
     employeeInstanceId: panelEmployeeInstanceId,
     ...(params.has('threadId') ? { threadId: params.get('threadId') } : {}),
   });
+  requirePanelWorkspace(authenticated, selection.workspaceId);
   // A Cookie may be tenant-wide. The selected workspace still needs the real
   // current membership, employee ownership and release checks below.
   const context = {
     ...authenticated,
     workspaceId: authenticated.workspaceId ?? selection.workspaceId,
   };
-  const identity = await dependencies.authorize(context, selection);
+  return { context, selection };
+}
+
+/** current() resolves the original Cookie again. A caller that supplies its
+ * own later recheck can reuse its admitted scope through the first phase. */
+export async function requireEmployeePanelsContext(
+  request: Request,
+  panelEmployeeInstanceId: string,
+  write: boolean,
+  dependencies = employeePanelsDependencies,
+  options?: { recheck: 'caller' },
+) {
+  if (write && !sameOriginBrowserWrite(request))
+    throw new DataAccessError('authorization_denied');
+  const { context, selection } = await authenticateEmployeePanelRequest(
+    request,
+    panelEmployeeInstanceId,
+    dependencies,
+  );
+  const identity = await qualifyEmployeePanel(
+    () => dependencies.authorize(context, selection),
+    context,
+  );
   const expected = request.headers.get('x-allrice-expected-viewer-id');
   if (expected !== null && expected !== context.actor.id)
     throw new ReferenceLibraryError('request_conflict');
+  function assertPortalCredential() {
+    request.signal.throwIfAborted();
+    // Legacy portals require a signed Cookie in addition to the database
+    // login. Its expiry can be checked inside a write without another checkout.
+    brandMediaPortalDeadline(request, context, selection.workspaceId);
+  }
+  if (write) assertPortalCredential();
+  async function assertWriteCurrent(
+    tx: NonNullable<Parameters<typeof readContentPrincipal>[1]>,
+  ) {
+    assertPortalCredential();
+    if (!(await readContentPrincipal(context, tx))?.writable)
+      throw new DataAccessError('authorization_denied');
+    assertPortalCredential();
+  }
   async function current(candidate: RequestContext, signal: AbortSignal) {
     signal.throwIfAborted();
-    const authenticated = await dependencies.context(request);
+    const authenticated = await readPanelLogin(request, dependencies);
+    if (authenticated)
+      requirePanelWorkspace(authenticated, selection.workspaceId);
     const fresh = authenticated && {
       ...authenticated,
       workspaceId: authenticated.workspaceId ?? selection.workspaceId,
     };
+    if (!fresh) throw new EmployeePanelAccessLost('login');
     if (
-      !fresh ||
-      fresh.sessionId !== context!.sessionId ||
-      fresh.actor.id !== context!.actor.id ||
-      fresh.organizationId !== context!.organizationId ||
-      fresh.workspaceId !== context!.workspaceId ||
+      fresh.sessionId !== context.sessionId ||
+      fresh.actor.id !== context.actor.id
+    )
+      throw new EmployeePanelAccessLost('login');
+    if (
+      fresh.organizationId !== context.organizationId ||
+      fresh.workspaceId !== context.workspaceId
+    )
+      throw new EmployeePanelAccessLost('workspace');
+    if (
       candidate.sessionId !== context!.sessionId ||
       candidate.actor.id !== context!.actor.id ||
       candidate.organizationId !== context!.organizationId ||
       candidate.workspaceId !== selection.workspaceId
     )
       throw new DataAccessError('authorization_denied');
-    const next = await dependencies.authorize(fresh, selection);
+    const next = await qualifyEmployeePanel(
+      () => dependencies.authorize(fresh, selection),
+      fresh,
+    );
     if (!sameDEntryIdentity(identity, next))
-      throw new DataAccessError('authorization_denied');
+      throw new EmployeePanelAccessLost('employee');
+    assertPortalCredential();
     signal.throwIfAborted();
     return { context: fresh, identity: next };
   }
@@ -114,7 +278,7 @@ export async function requireEmployeePanelsContext(
     // Re-read the request authority after the asynchronous build policy check.
     await current(candidate, signal);
   }
-  await current(context, request.signal);
+  if (!options) await current(context, request.signal);
   // Metadata-only management does not depend on opening the byte backend.
   // Each I/O still delegates to the real configured storage producer.
   const storage: StoragePort = {
@@ -127,6 +291,8 @@ export async function requireEmployeePanelsContext(
     context,
     identity,
     selection,
+    assertPortalCredential,
+    assertWriteCurrent,
     current: (signal = request.signal) => current(context, signal),
     requireDeliverables: (signal: AbortSignal) =>
       currentModule('deliverables', context, signal),

@@ -5,11 +5,18 @@ import {
   brandMediaModule,
   brandMediaRelease,
   EmployeeModuleBindingSchema,
+  UuidSchema,
   type EmployeeModuleBinding,
 } from '@allrice/contracts';
 import { z } from 'zod';
-import { createBrandMediaModuleClient } from '../../../apps/web/app/chatflow/brand-media/frontend-module-entry';
-import { BrandMediaRequestError } from '../../../apps/web/app/chatflow/brand-media/frontend-request';
+import {
+  brandMediaModuleEntrySchema,
+  createBrandMediaModuleClient,
+} from '../../../apps/web/app/chatflow/brand-media/frontend-module-entry';
+import {
+  BrandMediaRequestError,
+  readBrandMediaResponse,
+} from '../../../apps/web/app/chatflow/brand-media/frontend-request';
 import { sameEmployeePluginGrant } from './employee-plugin-carrier-authority';
 import {
   employeePluginDirectoryChanged,
@@ -21,13 +28,22 @@ import {
 } from './employee-vocational-controls';
 import type { VocationalPlugin } from './employee-vocational-plugin-card';
 import {
+  panelReadDenied,
+  panelReadRetryable,
+  type VocationalPanelCache,
+} from './employee-vocational-panel-cache';
+import {
   vocationalSkillHeaders,
+  vocationalRequestError,
   type VocationalSkillScope,
 } from './employee-vocational-skills-http';
 
-type Entry = Awaited<
-  ReturnType<ReturnType<typeof createBrandMediaModuleClient>['catalog']>
->['modules'][number];
+type Entry = z.infer<typeof brandMediaModuleEntrySchema>;
+const shelfSchema = z.object({
+  bindings: z.array(
+    z.object({ instanceId: UuidSchema, entry: brandMediaModuleEntrySchema }),
+  ),
+});
 type Change = Readonly<{
   employeeId: string;
   requestId: string;
@@ -94,9 +110,92 @@ function isWritable(entry: Entry | null | undefined) {
     : entry.available;
 }
 
+function brandEmployeeScope(scope: VocationalSkillScope, id: string) {
+  return id === scope.employeeInstanceId
+    ? scope
+    : { ...scope, employeeInstanceId: id, threadId: undefined };
+}
+
+async function requestBrandMedia(
+  scope: VocationalSkillScope,
+  url: string,
+  options?: RequestInit,
+) {
+  const response = await fetch(url, {
+    cache: 'no-store',
+    ...options,
+    headers: {
+      ...vocationalSkillHeaders(scope),
+      'Content-Type': 'application/json',
+    },
+  });
+  if (!response.ok) {
+    const failure = vocationalRequestError(response);
+    if (panelReadDenied(failure)) {
+      void response.body?.cancel().catch(() => {});
+      throw Object.assign(
+        new BrandMediaRequestError(
+          'Brand Media request failed',
+          failure.status,
+        ),
+        { panelAccessLoss: failure.panelAccessLoss },
+      );
+    }
+  }
+  try {
+    return await readBrandMediaResponse(response);
+  } catch (error) {
+    const { panelAccessLoss } = vocationalRequestError(response);
+    if (error instanceof BrandMediaRequestError && panelAccessLoss)
+      throw Object.assign(error, { panelAccessLoss });
+    if (!response.ok && error instanceof SyntaxError)
+      throw new BrandMediaRequestError(
+        'Brand Media request failed',
+        response.status,
+      );
+    throw error;
+  }
+}
+
+async function readBindingShelf(
+  scope: VocationalSkillScope,
+  ids: readonly string[],
+  signal: AbortSignal,
+) {
+  const query = new URLSearchParams({
+    workspaceId: scope.workspaceId,
+    view: 'vocational',
+  });
+  for (const id of ids) query.append('employeeId', id);
+  const url =
+    '/api/v1/employee-instances/' +
+    encodeURIComponent(scope.employeeInstanceId) +
+    '/modules?' +
+    query;
+  const { bindings } = shelfSchema.parse(
+    await requestBrandMedia(scope, url, { signal }),
+  );
+  const snapshot = new Map(
+    bindings.map(({ instanceId, entry }) => [instanceId, entry]),
+  );
+  if (
+    snapshot.size !== ids.length ||
+    bindings.length !== ids.length ||
+    ids.some((id) => !snapshot.has(id)) ||
+    bindings.some(
+      ({ instanceId, entry }) =>
+        entry.descriptor.id !== brandMediaRelease.moduleId ||
+        (entry.binding && !owns(entry.binding, scope, instanceId)),
+    )
+  )
+    throw new BrandMediaRequestError('Access denied', 403);
+  return snapshot;
+}
+
 export function useVocationalBrandMedia({
   scope,
   scopeSignal,
+  cache,
   employees,
   pendingChanges,
   canManage,
@@ -106,6 +205,7 @@ export function useVocationalBrandMedia({
 }: {
   scope: VocationalSkillScope;
   scopeSignal: AbortSignal;
+  cache: VocationalPanelCache;
   employees: readonly { id: string; name: string }[];
   pendingChanges: BrandMediaPendingChanges;
   canManage: boolean;
@@ -118,22 +218,32 @@ export function useVocationalBrandMedia({
       new Map(
         employees.map(({ id }) => [
           id,
-          createBrandMediaModuleClient({
-            organizationId: scope.organizationId,
-            ownerId: scope.personId,
-            workspaceId: scope.workspaceId,
-            instanceId: id,
-            panelThreadId:
-              id === scope.employeeInstanceId ? scope.threadId : undefined,
-            headers: vocationalSkillHeaders(scope),
-          }),
+          createBrandMediaModuleClient(
+            {
+              organizationId: scope.organizationId,
+              ownerId: scope.personId,
+              workspaceId: scope.workspaceId,
+              instanceId: id,
+              panelThreadId:
+                id === scope.employeeInstanceId ? scope.threadId : undefined,
+              headers: vocationalSkillHeaders(scope),
+            },
+            (url, options) => requestBrandMedia(scope, url, options),
+          ),
         ]),
       ),
     [employees, scope],
   );
+  const roster = useMemo(() => [...clients.keys()].sort(), [clients]);
+  const variant = roster.join(',');
   const [entries, setEntries] = useState<ReadonlyMap<string, Entry | null>>(
-    () => new Map(),
+    () =>
+      cache.get<ReadonlyMap<string, Entry>>(scope, 'brand-media', variant) ??
+      new Map(),
   );
+  const [readFailures, setReadFailures] = useState<
+    ReadonlyMap<string, 'retry' | 'denied' | 'error'>
+  >(new Map());
   const latest = useRef(entries);
   const confirmedToggles = useRef(new Map<string, boolean>());
   const reading = useRef<ReadonlySet<string>>(new Set());
@@ -166,60 +276,72 @@ export function useVocationalBrandMedia({
     if (!active) return;
     const owner = new AbortController();
     lifetime.current = AbortSignal.any([owner.signal, scopeSignal]);
-    window.addEventListener(employeePluginDirectoryChanged, reload, {
+    const invalidate = () => {
+      cache.invalidate('brand-media');
+      reload();
+    };
+    window.addEventListener(employeePluginDirectoryChanged, invalidate, {
       signal: lifetime.current,
     });
     return () => owner.abort();
-  }, [active, scopeSignal]);
+  }, [active, cache, scopeSignal]);
 
   useLayoutEffect(() => {
-    if (!active || !lifetime.current) return;
-    reading.current = new Set(clients.keys());
+    if (!active || !lifetime.current || !roster.length) return;
+    reading.current = new Set(roster);
     setReadPending(reading.current);
     const read = new AbortController();
     const signal = AbortSignal.any([read.signal, lifetime.current]);
     const epoch = writeEpoch.current;
-    for (const [id, client] of clients) {
-      const before = latest.current.get(id);
-      const receive = (entry: Entry | null, transient = false) => {
-        if (signal.aborted || epoch !== writeEpoch.current) return;
-        const current = latest.current.get(id);
+    const before = latest.current;
+    const receive = (
+      snapshot: ReadonlyMap<string, Entry> | undefined,
+      failure?: 'retry' | 'denied' | 'error',
+    ) => {
+      if (signal.aborted || epoch !== writeEpoch.current) return;
+      const settled = new Map(latest.current);
+      for (const id of roster) {
+        const entry = snapshot?.get(id) ?? null;
+        const current = settled.get(id);
         if (
           !entry ||
-          current === before ||
+          current === before.get(id) ||
           (entry.binding?.revision ?? 0) >= (current?.binding?.revision ?? 0)
         ) {
-          latest.current = new Map(latest.current).set(id, entry);
-          if (!transient) confirmedToggles.current.delete(id);
+          if (failure !== 'retry' || !settled.has(id)) settled.set(id, entry);
+          if (failure !== 'retry') confirmedToggles.current.delete(id);
         }
-        const unread = new Set(reading.current);
-        unread.delete(id);
-        reading.current = unread;
-        setReadPending(unread);
-        setEntries(latest.current);
-      };
-      void client.catalog(signal).then(
-        (catalog) => {
-          const entry = catalog.modules.find(
-            ({ descriptor }) => descriptor.id === brandMediaRelease.moduleId,
-          );
-          receive(
-            entry && (!entry.binding || owns(entry.binding, scope, id))
-              ? entry
-              : null,
-          );
-        },
+      }
+      setReadFailures(
+        new Map(failure ? roster.map((id) => [id, failure]) : []),
+      );
+      reading.current = new Set();
+      setReadPending(reading.current);
+      latest.current = settled;
+      setEntries(settled);
+    };
+    void cache
+      .load(
+        scope,
+        'brand-media',
+        signal,
+        (active) => readBindingShelf(scope, roster, active),
+        { variant },
+      )
+      .then(
+        (snapshot) => receive(snapshot),
         (cause: unknown) =>
           receive(
-            null,
-            cause instanceof TypeError ||
-              (cause instanceof BrandMediaRequestError &&
-                (cause.status === 408 || cause.status >= 500)),
+            undefined,
+            panelReadDenied(cause)
+              ? 'denied'
+              : panelReadRetryable(cause)
+                ? 'retry'
+                : 'error',
           ),
       );
-    }
     return () => read.abort();
-  }, [active, clients, scope, revision, refresh]);
+  }, [active, cache, roster, scope, revision, refresh, variant]);
 
   // Keep installed rows mounted during revalidation. Their revisions and
   // entry actions still require a current authorized read.
@@ -227,8 +349,12 @@ export function useVocationalBrandMedia({
   const loading = employees.some(
     ({ id }) => readPending.has(id) || !entries.has(id),
   );
+  const waitingForFirstRead = employees.some(({ id }) => !entries.has(id));
   const failed = employees.some(
-    ({ id }) => !readPending.has(id) && entries.get(id) === null,
+    ({ id }) => !readPending.has(id) && readFailures.has(id),
+  );
+  const retryable = employees.some(
+    ({ id }) => !readPending.has(id) && readFailures.get(id) === 'retry',
   );
   const pending = employees.flatMap(({ id }) => {
     const change = pendingChanges.get(id);
@@ -256,7 +382,7 @@ export function useVocationalBrandMedia({
     );
 
   function readableEntry(employeeId: string) {
-    return reading.current.has(employeeId)
+    return reading.current.has(employeeId) || readFailures.has(employeeId)
       ? undefined
       : latest.current.get(employeeId);
   }
@@ -320,6 +446,7 @@ export function useVocationalBrandMedia({
         attempted: true,
       });
       try {
+        cache.invalidate('brand-media');
         const { binding } = bindingReceiptSchema.parse(
           revision === undefined
             ? await client.addFromPanel(requestId, signal)
@@ -368,6 +495,14 @@ export function useVocationalBrandMedia({
           deferRemaining(pendingChanges, liveEmployees.current, queued);
         return true;
       } catch (cause) {
+        if (!signal.aborted && panelReadDenied(cause)) {
+          cache.readFailed(
+            brandEmployeeScope(scope, employeeId),
+            'brand-media',
+            cause,
+          );
+          confirmedToggles.current.delete(employeeId);
+        }
         if (
           !signal.aborted &&
           cause instanceof BrandMediaRequestError &&
@@ -410,6 +545,7 @@ export function useVocationalBrandMedia({
     } finally {
       writing.current = false;
       writeEpoch.current++;
+      cache.invalidate('brand-media');
       if (!signal.aborted) {
         setSaving(false);
         window.dispatchEvent(new Event(employeePluginDirectoryChanged));
@@ -477,8 +613,10 @@ export function useVocationalBrandMedia({
   const hasUnconfirmed = pending.some(({ attempted }) => attempted);
   const hasWaiting = pending.some(({ attempted }) => !attempted);
   const readablePending = pending.filter(
-    ({ change: { employeeId } }) =>
-      !readPending.has(employeeId) && entries.get(employeeId),
+    ({ attempted, change: { employeeId } }) =>
+      attempted === hasUnconfirmed &&
+      !readPending.has(employeeId) &&
+      entries.get(employeeId),
   );
   return {
     id: brandMediaRelease.moduleId,
@@ -497,14 +635,15 @@ export function useVocationalBrandMedia({
           ? (confirmedToggles.current.get(id) ?? false)
           : isEnabled(entries.get(id)),
       reading: readPending.has(id) || !entries.has(id),
-      readFailed: entries.get(id) === null && !readPending.has(id),
+      readFailed: readFailures.has(id) && !readPending.has(id),
       unconfirmed: pendingChanges.get(id)?.attempted === true,
       disabled:
         readPending.has(id) ||
+        readFailures.has(id) ||
         pendingChanges.has(id) ||
         !isWritable(entries.get(id)),
       revision:
-        readPending.has(id) || pendingChanges.has(id)
+        readPending.has(id) || readFailures.has(id) || pendingChanges.has(id)
           ? undefined
           : employeeRevision(entries.get(id)),
     })),
@@ -513,6 +652,7 @@ export function useVocationalBrandMedia({
       employees.some(
         ({ id }) =>
           !readPending.has(id) &&
+          !readFailures.has(id) &&
           !pendingChanges.has(id) &&
           isWritable(entries.get(id)),
       ),
@@ -527,7 +667,7 @@ export function useVocationalBrandMedia({
       </p>
     ),
     feedback:
-      error || recoverable || failed || (active && loading) ? (
+      error || recoverable || failed || (active && waitingForFirstRead) ? (
         <>
           {error && <StatusNotice tone="danger">{error}</StatusNotice>}
           {recoverable ? (
@@ -542,10 +682,9 @@ export function useVocationalBrandMedia({
                 disabled={saving || !canManage || !readablePending.length}
                 onClick={() =>
                   void commit(
-                    readablePending.map(({ change, remaining }) => [
-                      change,
-                      ...remaining,
-                    ]),
+                    readablePending.map(({ change, remaining, attempted }) =>
+                      attempted ? [change] : [change, ...remaining],
+                    ),
                   )
                 }
               >
@@ -574,11 +713,16 @@ export function useVocationalBrandMedia({
             </>
           ) : null}
           {failed && (
+            <StatusNotice tone="danger">暂时无法读取启用状态。</StatusNotice>
+          )}
+          {retryable && (
             <Button variant="outline" onClick={reload}>
               重新读取启用状态
             </Button>
           )}
-          {active && loading && <StatusNotice>正在读取启用状态…</StatusNotice>}
+          {active && waitingForFirstRead && (
+            <StatusNotice>正在读取启用状态…</StatusNotice>
+          )}
         </>
       ) : undefined,
     setEmployees(ids, enabled, expectedRevision, receipt) {
@@ -615,6 +759,7 @@ export function useVocationalBrandMedia({
     entry:
       scope.threadId &&
       isEnabled(current) &&
+      !readFailures.has(scope.employeeInstanceId) &&
       !pendingChanges.has(scope.employeeInstanceId)
         ? {
             label: '打开面板',

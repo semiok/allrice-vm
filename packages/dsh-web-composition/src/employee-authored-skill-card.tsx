@@ -14,10 +14,19 @@ import {
   EmployeeSkillAuthorResultSchema,
   type EmployeeAuthoredSkillPreview,
 } from '@allrice/contracts';
-import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from 'react';
 import type { EmployeeAccountSelection } from './employee-account-workbench';
 import {
   vocationalSkillHeaders,
+  vocationalRequestError,
+  type VocationalSkillRequestError,
   type VocationalSkillScope,
 } from './employee-vocational-skills-http';
 import css from './employee-authored-skill-card.module.css';
@@ -25,14 +34,31 @@ import css from './employee-authored-skill-card.module.css';
 export function bindEmployeeAuthoredSkillCard(
   ctx: Context,
   selection: EmployeeAccountSelection,
+  options: {
+    loginSessionId?: string;
+    onWriteSettled: () => void;
+    onAccessLost: (
+      scope: VocationalSkillScope,
+      error: VocationalSkillRequestError,
+    ) => void;
+  },
 ) {
   function Card(props: ToolCallViewProps) {
     const active = useSyncExternalStore(
       selection.subscribe,
       selection.getSnapshot,
     );
+    const scope = useMemo(
+      () =>
+        active && {
+          ...active.root.target,
+          loginSessionId: options.loginSessionId,
+        },
+      [active],
+    );
     if (
       !active ||
+      !scope ||
       active.signal.aborted ||
       props.sessionId !== active.root.target.nativeSessionId
     )
@@ -83,8 +109,10 @@ export function bindEmployeeAuthoredSkillCard(
         key={ref.data.draftId}
         draftId={ref.data.draftId}
         callId={props.callId}
-        scope={active.root.target}
+        scope={scope}
         scopeSignal={active.signal}
+        onWriteSettled={options.onWriteSettled}
+        onAccessLost={options.onAccessLost}
       />
     );
   }
@@ -101,11 +129,18 @@ export function EmployeeAuthoredSkillCard({
   callId,
   scope,
   scopeSignal,
+  onWriteSettled,
+  onAccessLost,
 }: {
   draftId: string;
   callId: string;
   scope: VocationalSkillScope;
   scopeSignal: AbortSignal;
+  onWriteSettled?: () => void;
+  onAccessLost?: (
+    scope: VocationalSkillScope,
+    error: VocationalSkillRequestError,
+  ) => void;
 }) {
   const [draft, setDraft] = useState<EmployeeAuthoredSkillPreview>();
   const [chosen, setChosen] = useState<string[]>([]);
@@ -118,6 +153,25 @@ export function EmployeeAuthoredSkillCard({
     ...(scope.threadId && { threadId: scope.threadId }),
   });
   const href = `/api/v1/d-entry/panels/${scope.employeeInstanceId}/skills/authored/${draftId}?${query}`;
+  const retireDenied = useCallback(
+    (response: Response) => {
+      const error = vocationalRequestError(response);
+      if (
+        !error.panelAccessLoss &&
+        ![401, 403, 404, 410].includes(error.status)
+      )
+        return false;
+      action.current?.abort();
+      setDraft(undefined);
+      setChosen([]);
+      setPending(false);
+      setFailure('expired');
+      if (error.panelAccessLoss || error.status === 401 || error.status === 403)
+        onAccessLost?.(scope, error);
+      return true;
+    },
+    [onAccessLost, scope],
+  );
 
   useEffect(() => {
     const read = new AbortController();
@@ -126,16 +180,11 @@ export function EmployeeAuthoredSkillCard({
       cache: 'no-store',
       credentials: 'same-origin',
       headers: vocationalSkillHeaders(scope),
-      signal,
+      signal: AbortSignal.any([signal, AbortSignal.timeout(8_000)]),
     })
       .then(async (response) => {
         if (!response.ok) {
-          if (!signal.aborted)
-            setFailure(
-              [401, 403, 404, 410].includes(response.status)
-                ? 'expired'
-                : 'retry',
-            );
+          if (!signal.aborted && !retireDenied(response)) setFailure('retry');
           return;
         }
         const result = EmployeeAuthoredSkillPreviewSchema.parse(
@@ -154,7 +203,7 @@ export function EmployeeAuthoredSkillCard({
         if (!signal.aborted) setFailure('retry');
       });
     return () => read.abort();
-  }, [href, scope, scopeSignal, draftId, callId, readVersion]);
+  }, [href, scope, scopeSignal, draftId, callId, readVersion, retireDenied]);
 
   useEffect(() => () => action.current?.abort(), [scopeSignal, href]);
 
@@ -184,11 +233,9 @@ export function EmployeeAuthoredSkillCard({
         signal,
       });
       if (!response.ok) {
-        if (!signal.aborted)
+        if (!signal.aborted && !retireDenied(response))
           setFailure(
-            [401, 403, 404, 409, 410, 422].includes(response.status)
-              ? 'expired'
-              : 'unknown',
+            [409, 422].includes(response.status) ? 'expired' : 'unknown',
           );
         return;
       }
@@ -206,6 +253,7 @@ export function EmployeeAuthoredSkillCard({
     } catch {
       if (!signal.aborted) setFailure('unknown');
     } finally {
+      onWriteSettled?.();
       if (action.current === controller) action.current = undefined;
       if (!signal.aborted) setPending(false);
     }

@@ -126,20 +126,82 @@ export async function getOfficialVocationalSkills(
   context: RequestContext,
   registeredTools?: ReadonlySet<string>,
 ) {
-  const { skills } = await readOfficialSkillSources(undefined, registeredTools);
+  const read = await prepareOfficialVocationalSkillShelf(registeredTools);
   return getDatabase().begin(
     'isolation level repeatable read read only',
     async (tx) => {
       if (!(await readContentPrincipal(context, tx)))
         throw new DataAccessError('authorization_denied');
-      if ((await readDEntryCutoverState(tx)) !== 'new-open') return [];
-      const states = await readSelections(tx, context);
-      const employees = await employeeSkillNames(context, tx);
-      return skills.map((source) =>
-        project(source, current(source, states), employees),
-      );
+      return read(context, tx);
     },
   );
+}
+
+/** Catalog files are opened before the shared SQL snapshot. The names query
+ * selects potential collisions. It never grants access to a workflow. */
+export async function prepareOfficialVocationalSkillShelf(
+  registeredTools?: ReadonlySet<string>,
+  signal?: AbortSignal,
+) {
+  const { skills } = await readOfficialSkillSources(signal, registeredTools);
+  return async (context: RequestContext, tx: ContentSql) => {
+    if ((await readDEntryCutoverState(tx)) !== 'new-open') return [];
+    if (!context.workspaceId) throw new DataAccessError('authorization_denied');
+    const states = await readSelections(tx, context);
+    const employees = await listEmployeeInstances(
+      context,
+      context.workspaceId,
+      tx,
+    );
+    const occupied = new Map(
+      employees.map(({ id }) => [id, new Set<string>()] as const),
+    );
+    const ids = [...occupied.keys()];
+    const names = skills.map(({ name }) => name);
+    if (ids.length && names.length) {
+      const ordinary = await tx<{ instance_id: string; name: string }[]>`
+        select b.instance_id,i.name from allrice_personal_skill_bindings b
+        join allrice_personal_skill_installations i on i.id=b.installation_id
+          and i.organization_id=b.organization_id and i.owner_id=b.owner_id and i.state='installed'
+        join allrice_personal_skill_versions v on v.id=i.current_version_id
+          and v.installation_id=i.id and v.organization_id=i.organization_id and v.owner_id=i.owner_id
+        where b.instance_id=any(${ids}::uuid[]) and b.organization_id=${context.organizationId}
+          and b.workspace_id=${context.workspaceId} and b.owner_id=${context.actor.id} and b.enabled
+          and i.name=any(${names}::text[])
+          and coalesce(jsonb_array_length(v.resource_manifest->'resources'),0)=0
+          and (v.definition#>>'{invocation,userInvocable}'='true'
+            or v.definition#>>'{invocation,modelInvocable}'='true')`;
+      for (const { instance_id, name } of ordinary)
+        occupied.get(instance_id)!.add(name);
+      const candidates = await tx<{ instance_id: string }[]>`
+        select distinct s.instance_id
+        from allrice_employee_content_sets s
+        join allrice_employee_content_revisions r on r.id=s.active_revision_id and r.set_id=s.id
+        cross join lateral jsonb_array_elements(r.manifest->'scenes') scene
+        cross join lateral jsonb_array_elements(scene->'references') ref
+        join allrice_company_asset_revisions a on a.id=(ref->>'revisionId')::uuid
+          and a.asset_id=(ref->>'contentId')::uuid and a.organization_id=s.organization_id
+        where s.instance_id=any(${ids}::uuid[]) and s.organization_id=${context.organizationId}
+          and s.workspace_id=${context.workspaceId} and s.owner_id=${context.actor.id}
+          and s.scope='personal' and ref->>'sourceKind'='procedure'
+          and a.content#>>'{skillPackage,frontmatter,name}'=any(${names}::text[])`;
+      for (const { instance_id } of candidates) {
+        const workflows = await readDEntryWorkflowSkills(
+          context,
+          instance_id,
+          signal ?? new AbortController().signal,
+          undefined,
+          tx,
+        );
+        for (const workflow of workflows)
+          if (workflow.userInvocable || workflow.modelInvocable)
+            occupied.get(instance_id)!.add(workflow.name);
+      }
+    }
+    return skills.map((source) =>
+      project(source, current(source, states), occupied),
+    );
+  };
 }
 
 export async function readActiveOfficialSkills(
@@ -308,6 +370,7 @@ export async function manageOfficialVocationalSkill(
   input: unknown,
   requireAccess: (context: RequestContext, tx: ContentTx) => Promise<void>,
   registeredTools?: ReadonlySet<string>,
+  beforeCommit?: (tx: ContentTx) => Promise<void>,
 ) {
   const args = OfficialSkillWriteSchema.parse(input);
   if (!context.sessionId || context.workspaceId !== args.workspaceId)
@@ -341,7 +404,9 @@ export async function manageOfficialVocationalSkill(
         runtimePolicyDigest(replay.request_input) !== runtimePolicyDigest(args)
       )
         throw new PersonalSkillError('conflict');
-      return OfficialSkillViewSchema.parse(replay.response);
+      const result = OfficialSkillViewSchema.parse(replay.response);
+      if (beforeCommit) await beforeCommit(tx);
+      return result;
     }
     const states = await readSelections(tx, context);
     const previous = current(source, states);
@@ -394,6 +459,7 @@ export async function manageOfficialVocationalSkill(
       'schema',current_schema(), 'table',${dEntryOfficialSkillChange}::text,
       'id',${args.instanceId ?? null}::text,'organizationId',${context.organizationId}::text,
       'workspaceId',${args.instanceId ? args.workspaceId : null}::text,'personId',${personId}::text)::text)`;
+    if (beforeCommit) await beforeCommit(tx);
     return result;
   });
 }

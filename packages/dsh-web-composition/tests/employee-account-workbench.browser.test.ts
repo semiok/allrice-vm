@@ -1252,6 +1252,12 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
               }
             };
             const lifetime = new AbortController();
+            let readAuthority = new AbortController();
+            window.addEventListener('fixture-renew-skill-authority', () => {
+              const prior = readAuthority;
+              readAuthority = new AbortController();
+              prior.abort();
+            });
             const employees = [
               {
                 id: target.employeeInstanceId,
@@ -1309,6 +1315,7 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
                   EmployeeAccountWorkbenchPort['getDirectory']
                 >,
               subscribeDirectory: () => () => {},
+              queryReadAuthority: () => readAuthority.signal,
               async readDelegation(id) {
                 if (id !== delegationId) throw Error('Wrong delegation ID');
                 return {
@@ -1329,6 +1336,10 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
         );
 
         let promptRequests = 0;
+        const staleShelf = async () =>
+          page.clock.setFixedTime(
+            (await page.evaluate(() => Date.now())) + 2_500,
+          );
         page.on('request', (request) => {
           if (
             request.method() === 'POST' &&
@@ -1338,7 +1349,16 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
         });
         let skillCatalogAvailable = true;
         let personalWorkflowVisible = false;
+        let workflowDetailReads = 0;
         let workflowsDenied = false;
+        let workflowDetailMissing = false;
+        let workflowWorkspaceDenied = false;
+        let reopenWorkflow:
+          | {
+              requested: PromiseWithResolvers<void>;
+              release: PromiseWithResolvers<void>;
+            }
+          | undefined;
         const workflowRecheckReply = Promise.withResolvers<void>();
         const personalWorkflow = {
           sceneId: id(50),
@@ -1463,19 +1483,27 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
             json: { tasks: [], activeLimit: 4, nextCursor: null },
           }),
         );
-        await page.route('**/api/v1/employee-instances/*/modules?*', (route) =>
-          route.fulfill({
-            json: {
-              modules: [
-                {
-                  descriptor: brandMediaModule,
-                  binding: null,
-                  available: true,
-                  enabled: false,
-                },
-              ],
-            },
-          }),
+        await page.route(
+          '**/api/v1/employee-instances/*/modules?*',
+          (route) => {
+            const query = new URL(route.request().url()).searchParams;
+            const entry = {
+              descriptor: brandMediaModule,
+              binding: null,
+              available: true,
+              enabled: false,
+            };
+            return route.fulfill({
+              json:
+                query.get('view') === 'vocational'
+                  ? {
+                      bindings: query
+                        .getAll('employeeId')
+                        .map((instanceId) => ({ instanceId, entry })),
+                    }
+                  : { modules: [entry] },
+            });
+          },
         );
         await page.route('**/api/v1/d-entry/panels/**', async (route) => {
           const url = new URL(route.request().url());
@@ -1486,6 +1514,8 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
             platformSkills: [],
           };
           if (url.pathname.endsWith('/vocational-skills')) {
+            if (route.request().method() === 'HEAD')
+              return route.fulfill({ status: 204 });
             await route.fulfill({
               json: {
                 employee,
@@ -1497,8 +1527,37 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
             githubPreviewRequests++;
             await githubPreviewReply.promise;
             await route.fulfill({ status: 422, json: {} });
+          } else if (url.pathname.endsWith('/capabilities/workflows')) {
+            workflowDetailReads++;
+            await route.fulfill(
+              workflowDetailMissing
+                ? { status: 404, json: {} }
+                : {
+                    json: {
+                      ...personalWorkflow,
+                      nativeName: 'department-handoff',
+                      contentRef: 'fixture-workflow-pin',
+                      content: '私有工作步骤，等待授权确认。',
+                      contentChecksum: checksum,
+                      bundleVersion: '1.0.0',
+                      bundleChecksum: checksum,
+                      resources: [],
+                      sources: [],
+                    },
+                  },
+            );
           } else if (url.pathname.endsWith('/scene-skills')) {
-            if (workflowsDenied) {
+            if (reopenWorkflow) {
+              reopenWorkflow.requested.resolve();
+              await reopenWorkflow.release.promise;
+            }
+            if (workflowWorkspaceDenied) {
+              await route.fulfill({
+                status: 403,
+                headers: { 'x-allrice-panel-access-loss': 'workspace' },
+                json: {},
+              });
+            } else if (workflowsDenied) {
               await workflowRecheckReply.promise;
               await route.fulfill({ status: 403, json: {} });
             } else {
@@ -1959,12 +2018,10 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
           .click();
         await shelf.waitFor({ state: 'hidden' });
         skillCatalogAvailable = false;
+        await staleShelf();
         await page
           .getByRole('button', { name: '职业技能', exact: true })
           .click();
-        await shelf
-          .getByRole('button', { name: '重试添加表单', exact: true })
-          .waitFor();
         await add.click();
         await githubUrl.fill(repository);
         await sourceDialog
@@ -1992,6 +2049,7 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
 
         skillCatalogAvailable = true;
         personalWorkflowVisible = true;
+        await staleShelf();
         github.card.title = fresh.card.title;
         zip.card.title = '周报核对 · @weekly-report-check';
         await page
@@ -2017,15 +2075,50 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
           exact: true,
         });
         await workflows.waitFor();
-        workflowsDenied = true;
         const workflowCard = shelf.getByRole('article', {
           name: personalWorkflow.name,
           exact: true,
         });
+        await workflows.click();
+        await workflowCard.waitFor();
+        await shelf
+          .getByRole('button', { name: '返回聊天', exact: true })
+          .click();
+        await shelf.waitFor({ state: 'hidden' });
+        const reopened = {
+          requested: Promise.withResolvers<void>(),
+          release: Promise.withResolvers<void>(),
+        };
+        reopenWorkflow = reopened;
+        try {
+          await page
+            .getByRole('button', { name: '职业技能', exact: true })
+            .click();
+          await typeTabs.getByRole('tab', { name: /^工作流程/ }).click();
+          await reopened.requested.promise;
+          expect(await workflowCard.count()).toBe(0);
+          expect(
+            await shelf
+              .getByText(personalWorkflow.description, { exact: true })
+              .count(),
+          ).toBe(0);
+        } finally {
+          reopenWorkflow = undefined;
+          reopened.release.resolve();
+        }
+        await workflowCard.waitFor();
+        await typeTabs.getByRole('tab', { name: /^通用技能/ }).click();
+        workflowsDenied = true;
+        await staleShelf();
         const workflowDetails = page.getByRole('dialog', {
           name: personalWorkflow.name,
           exact: true,
         });
+        const deniedWorkflowRead = page.waitForResponse(
+          (reply) =>
+            new URL(reply.url()).pathname.endsWith('/scene-skills') &&
+            reply.status() === 403,
+        );
         try {
           await workflows.click();
           const workflowFilters = shelf.getByRole('tablist', {
@@ -2039,6 +2132,7 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
               .getByRole('tab', { name: /^已发布流程/ })
               .count(),
           ).toBe(0);
+          const detailReadsBeforeOpen = workflowDetailReads;
           await workflowCard
             .getByRole('button', {
               name: `查看${personalWorkflow.name}详情`,
@@ -2046,21 +2140,74 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
             })
             .click();
           await workflowDetails
-            .getByText(personalWorkflow.description)
+            .getByText('私有工作步骤，等待授权确认。')
             .waitFor();
+          expect(workflowDetailReads - detailReadsBeforeOpen).toBe(1);
         } finally {
           workflowRecheckReply.resolve();
         }
+        await deniedWorkflowRead;
         await workflowDetails.waitFor({ state: 'hidden' });
         await workflowCard.waitFor({ state: 'hidden' });
-        await shelf.getByText('暂时无法读取已发布的工作流程。').waitFor();
+        const deniedShelf = shelf.getByText(
+          '当前账号或员工的面板权限已变化。',
+          { exact: true },
+        );
+        await deniedShelf.waitFor();
+        expect(await shelf.getByRole('article').count()).toBe(0);
+        expect(
+          await shelf
+            .getByRole('button', { name: '重试', exact: true })
+            .count(),
+        ).toBe(0);
         workflowsDenied = false;
-        await typeTabs.getByRole('tab', { name: '通用技能 9' }).click();
-        await typeTabs
-          .getByRole('tab', { name: '工作流程', exact: true })
-          .click();
+        await page.evaluate(() =>
+          window.dispatchEvent(new Event('fixture-renew-skill-authority')),
+        );
         await workflows.waitFor();
+        await workflows.click();
         await workflowCard.waitFor();
+        workflowDetailMissing = true;
+        const detailReadsBeforeWithdrawal = workflowDetailReads;
+        await workflowCard
+          .getByRole('button', {
+            name: `查看${personalWorkflow.name}详情`,
+            exact: true,
+          })
+          .click();
+        await workflowCard.waitFor({ state: 'hidden' });
+        await workflowDetails.waitFor({ state: 'hidden' });
+        expect(workflowDetailReads - detailReadsBeforeWithdrawal).toBe(1);
+        expect(
+          await shelf
+            .getByText(personalWorkflow.description, { exact: true })
+            .count(),
+        ).toBe(0);
+        await typeTabs.getByRole('tab', { name: '通用技能 9' }).click();
+        await shelf.getByRole('tablist', { name: '通用技能筛选' }).waitFor();
+        workflowWorkspaceDenied = true;
+        await staleShelf();
+        await typeTabs.getByRole('tab', { name: /^工作流程/ }).click();
+        await shelf
+          .getByText('当前账号或员工的面板权限已变化。', { exact: true })
+          .waitFor();
+        expect(await shelf.getByRole('article').count()).toBe(0);
+        expect(
+          await shelf
+            .getByRole('button', { name: '重试', exact: true })
+            .count(),
+        ).toBe(0);
+        await shelf
+          .getByRole('button', { name: '返回聊天', exact: true })
+          .click();
+        await shelf.waitFor({ state: 'hidden' });
+        await page
+          .getByRole('button', { name: '职业技能', exact: true })
+          .click();
+        await shelf
+          .getByText('当前账号或员工的面板权限已变化。', { exact: true })
+          .waitFor();
+        expect(await shelf.getByRole('article').count()).toBe(0);
         await shelf
           .getByRole('button', { name: '返回聊天', exact: true })
           .click();
@@ -8749,9 +8896,32 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               expect(
                 await page.getByText('AI 员工', { exact: true }).count(),
               ).toBe(0);
+              const catalog = page.getByRole('region', { name: '职业技能' });
+              const actualCatalog = page.waitForResponse(
+                (reply) =>
+                  reply.request().method() === 'GET' &&
+                  new URL(reply.url()).pathname.endsWith('/vocational-skills'),
+              );
+              await navigation.click();
+              expect((await actualCatalog).status()).toBe(200);
+              await catalog
+                .getByRole('tab', { name: '通用技能 31', exact: true })
+                .waitFor();
+              await catalog
+                .getByRole('button', { name: '返回聊天', exact: true })
+                .click();
+              await catalog.waitFor({ state: 'hidden' });
+              // Hold the real background GET after the freshness window.
+              await page.clock.setFixedTime(
+                (await page.evaluate(() => Date.now())) + 2_500,
+              );
               const catalogRead = Promise.withResolvers<void>();
               holdVocationalCatalog = catalogRead.promise;
-              const catalog = page.getByRole('region', { name: '职业技能' });
+              const revalidatedCatalog = page.waitForResponse(
+                (reply) =>
+                  reply.request().method() === 'GET' &&
+                  new URL(reply.url()).pathname.endsWith('/vocational-skills'),
+              );
               const workflowTab = catalog.getByRole('tab', {
                 name: /^工作流程(?: \d+)?$/u,
               });
@@ -8761,13 +8931,22 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 await catalog
                   .getByText('暂时无法读取已发布的工作流程。')
                   .waitFor();
-                await catalog
-                  .getByText('正在读取职业技能…', { exact: true })
-                  .waitFor();
+                expect(
+                  await catalog
+                    .getByRole('tab', { name: '通用技能 31', exact: true })
+                    .isVisible(),
+                ).toBe(true);
+                expect(
+                  await catalog
+                    .getByText('正在读取职业技能…', { exact: true })
+                    .count(),
+                ).toBe(0);
               } finally {
                 holdVocationalCatalog = undefined;
                 catalogRead.resolve();
               }
+              expect((await revalidatedCatalog).status()).toBe(200);
+              await page.clock.setSystemTime(Date.now());
               await catalog
                 .getByRole('button', { name: '重试', exact: true })
                 .click();
@@ -9218,6 +9397,11 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 active,
                 db,
               );
+              // The fixture writes directly to PG. Notify the open panel just
+              // as the client does after an acknowledged plugin change.
+              await page.evaluate((topic) => {
+                window.dispatchEvent(new CustomEvent(topic));
+              }, `allrice.team-task-plugin:${organizationId}:${viewerId}`);
               await typeTabs.getByRole('tab', { name: /^员工启停 /u }).click();
               const employeeStatus = catalog.getByRole('button', {
                 name: '数据分析',

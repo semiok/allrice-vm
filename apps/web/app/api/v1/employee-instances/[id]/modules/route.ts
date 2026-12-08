@@ -4,10 +4,17 @@ import {
   DataAccessError,
   addEmployeeInstanceModule,
   listEmployeeInstanceModules,
+  listVocationalBrandMediaBindings,
   readApplicationBuiltinModules,
 } from '@allrice/database';
 import { requireRequestContext } from '../../../../../../lib/identity/session';
 import { brandMediaErrorResponse } from '../../../../../../lib/brand-media/responses';
+import { brandMediaPortalDeadline } from '../../../../../../lib/d-entry/brand-media-portal';
+import {
+  EmployeePanelAccessLost,
+  qualifyEmployeePanel,
+  withEmployeePanelAccessLoss,
+} from '../../../../../../lib/d-entry/employee-panels-context';
 
 export const runtime = 'nodejs';
 const headers = { 'Cache-Control': 'private, no-store' };
@@ -15,23 +22,50 @@ type Route = { params: Promise<{ id: string }> };
 export async function GET(request: Request, { params }: Route) {
   try {
     const context = await requireRequestContext(request);
-    const workspaceId =
-      new URL(request.url).searchParams.get('workspaceId') ??
-      context.workspaceId;
+    const query = new URL(request.url).searchParams;
+    const workspaceId = query.get('workspaceId') ?? context.workspaceId;
     const scope = {
       workspaceId,
       instanceId: UuidSchema.parse((await params).id).toLowerCase(),
     };
+    request.signal.throwIfAborted();
+    if (query.get('view') === 'vocational') {
+      const login = request.headers.get('x-allrice-expected-session-id');
+      if (
+        request.headers.get('x-allrice-expected-viewer-id') !==
+          context.actor.id ||
+        (login !== null && login !== context.sessionId)
+      )
+        throw new EmployeePanelAccessLost('login');
+      const selected = UuidSchema.array()
+        .parse(query.getAll('employeeId'))
+        .map((id) => id.toLowerCase());
+      if (
+        !workspaceId ||
+        (context.workspaceId && context.workspaceId !== workspaceId)
+      )
+        throw new EmployeePanelAccessLost('workspace');
+      if (!selected.includes(scope.instanceId))
+        throw new DataAccessError('authorization_denied');
+      const selectedContext = { ...context, workspaceId };
+      const bindings = await qualifyEmployeePanel(
+        () => listVocationalBrandMediaBindings(selectedContext, selected),
+        selectedContext,
+      );
+      brandMediaPortalDeadline(request, selectedContext, workspaceId);
+      request.signal.throwIfAborted();
+      return Response.json({ bindings }, { headers });
+    }
+    // App builtins are separate from the existing brand module bindings.
     await listEmployeeInstanceModules(context, scope);
     request.signal.throwIfAborted();
-    // App builtins are separate from the existing brand module bindings.
     const applicationModules = await readApplicationBuiltinModules('web');
     request.signal.throwIfAborted();
     const current = await listEmployeeInstanceModules(context, scope);
     request.signal.throwIfAborted();
     return Response.json({ ...current, applicationModules }, { headers });
   } catch (error) {
-    return brandMediaErrorResponse(error);
+    return withEmployeePanelAccessLoss(brandMediaErrorResponse(error), error);
   }
 }
 export async function POST(request: Request, { params }: Route) {

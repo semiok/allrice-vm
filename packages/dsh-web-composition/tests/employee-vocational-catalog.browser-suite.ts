@@ -37,6 +37,20 @@ function openCatalog(page: Page) {
   return page.getByRole('button', { name: '职业技能', exact: true }).click();
 }
 
+async function awaitBrowserGate(gate: Promise<void>, operation: string) {
+  const deadline = AbortSignal.timeout(7_000);
+  await Promise.race([
+    gate,
+    new Promise<never>((_resolve, reject) => {
+      deadline.addEventListener(
+        'abort',
+        () => reject(Error('Browser did not reach ' + operation)),
+        { once: true },
+      );
+    }),
+  ]);
+}
+
 async function expectPickerAlignment(surface: Locator) {
   const rows = surface
     .getByRole('region', { name: '按员工启用', exact: true })
@@ -412,6 +426,15 @@ export function registerVocationalCatalogTests() {
                 }
               };
               const lifetime = new AbortController();
+              let readAuthority = new AbortController();
+              window.addEventListener(
+                'fixture-renew-vocational-authority',
+                () => {
+                  const previous = readAuthority;
+                  readAuthority = new AbortController();
+                  previous.abort();
+                },
+              );
               const workspace = {
                 viewerId: target.personId,
                 organizationId: target.organizationId,
@@ -467,7 +490,18 @@ export function registerVocationalCatalogTests() {
                 initial: target,
                 sidebar: { createEmployee() {}, openEmployeeSettings() {} },
                 getDirectory: () => directory,
-                subscribeDirectory: () => () => {},
+                subscribeDirectory(listener) {
+                  window.addEventListener(
+                    'fixture-renew-vocational-authority',
+                    listener,
+                  );
+                  return () =>
+                    window.removeEventListener(
+                      'fixture-renew-vocational-authority',
+                      listener,
+                    );
+                },
+                queryReadAuthority: () => readAuthority.signal,
                 async openThread() {
                   throw Error('The fixture has one open native Session');
                 },
@@ -525,6 +559,7 @@ export function registerVocationalCatalogTests() {
           let subagentRevision = 1;
           let subagentEmployees = [peer];
           let failPeerModules = true;
+          let brandShelfReads = 0;
           let holdPeerModules = false;
           let holdBulkPeerRead = false;
           const bulkPeerRequested = Promise.withResolvers<void>();
@@ -572,33 +607,49 @@ export function registerVocationalCatalogTests() {
           await page.route(
             '**/api/v1/employee-instances/*/modules?*',
             async (route) => {
-              const instance = new URL(route.request().url()).pathname
-                .split('/')
-                .at(-2)!;
-              if (instance === peer && failPeerModules) {
+              const url = new URL(route.request().url());
+              const instance = url.pathname.split('/').at(-2)!;
+              const ids = url.searchParams.getAll('employeeId');
+              const shelf = url.searchParams.get('view') === 'vocational';
+              if (shelf) {
+                brandShelfReads++;
+                expect(new Set(ids)).toEqual(
+                  new Set([target.employeeInstanceId, peer]),
+                );
+              }
+              const includesPeer = shelf
+                ? ids.includes(peer)
+                : instance === peer;
+              if (includesPeer && failPeerModules) {
                 await route.fulfill({ status: 503, json: {} });
                 return;
               }
-              if (instance === peer && holdPeerModules) {
+              if (includesPeer && holdPeerModules) {
                 peerModulesStarted.resolve();
                 await peerModulesReady.promise;
               }
-              if (instance === peer && holdBulkPeerRead) {
+              if (includesPeer && holdBulkPeerRead) {
                 bulkPeerRequested.resolve();
                 await bulkPeerReady.promise;
               }
-              const binding = grants.get(instance) ?? null;
+              const entry = (id: string) => {
+                const binding = grants.get(id) ?? null;
+                return {
+                  descriptor: brandMediaModule,
+                  binding,
+                  available: true,
+                  enabled: !!binding && !binding.revokedAt,
+                };
+              };
               return route.fulfill({
-                json: {
-                  modules: [
-                    {
-                      descriptor: brandMediaModule,
-                      binding,
-                      available: true,
-                      enabled: !!binding && !binding.revokedAt,
-                    },
-                  ],
-                },
+                json: shelf
+                  ? {
+                      bindings: ids.map((instanceId) => ({
+                        instanceId,
+                        entry: entry(instanceId),
+                      })),
+                    }
+                  : { modules: [entry(instance)] },
               });
             },
           );
@@ -612,6 +663,8 @@ export function registerVocationalCatalogTests() {
               platformSkills: [],
             };
             if (url.pathname.endsWith('/vocational-skills')) {
+              if (request.method() === 'HEAD')
+                return route.fulfill({ status: 204 });
               if (request.method() === 'GET') {
                 await route.fulfill({
                   json: { employee, library, official },
@@ -920,6 +973,16 @@ export function registerVocationalCatalogTests() {
           const filters = shelf.getByRole('tablist', { name: '通用技能筛选' });
           const select = (name: RegExp) =>
             tabs.getByRole('tab', { name }).click();
+          const stale = async () =>
+            page.clock.setFixedTime(
+              (await page.evaluate(() => Date.now())) + 2_500,
+            );
+          const renewPanelAuthority = () =>
+            page.evaluate(() => {
+              window.dispatchEvent(
+                new Event('fixture-renew-vocational-authority'),
+              );
+            });
           const card = (name: string) =>
             shelf.getByRole('article', { name, exact: true });
           const detail = (name: string) =>
@@ -1249,6 +1312,10 @@ export function registerVocationalCatalogTests() {
             name: '全选',
           });
           expect(await currentBulk.isDisabled()).toBe(true);
+          failPeerModules = false;
+          await brandStatus
+            .getByRole('button', { name: '重新读取启用状态' })
+            .click();
           await select(/^应用插件 /);
           await media
             .getByRole('button', { name: '安装', exact: true })
@@ -1259,7 +1326,7 @@ export function registerVocationalCatalogTests() {
             name: '产品策划',
           });
           expect(await installA.isEnabled()).toBe(true);
-          expect(await installB.isDisabled()).toBe(true);
+          expect(await installB.isEnabled()).toBe(true);
           await installA.click();
           await installBrand.getByRole('button', { name: '确认安装' }).click();
           await plugin
@@ -1272,9 +1339,14 @@ export function registerVocationalCatalogTests() {
 
           failPeerModules = false;
           holdPeerModules = true;
+          await stale();
+          const beforeBatch = brandShelfReads;
           try {
             await select(/^员工启停 /);
-            await peerModulesStarted.promise;
+            await awaitBrowserGate(
+              peerModulesStarted.promise,
+              'the held BrandMedia shelf read',
+            );
             expect(
               await shelf
                 .getByRole('region', { name: '产品策划', exact: true })
@@ -1282,20 +1354,18 @@ export function registerVocationalCatalogTests() {
                 .isDisabled(),
             ).toBe(true);
             await select(/^应用插件 /);
+            expect(brandShelfReads).toBe(beforeBatch + 1);
             await media
               .getByText('已安装 · 启用状态待确认', { exact: true })
               .waitFor();
             await detail('品牌自媒体').click();
-            await plugin
-              .getByRole('button', { name: '打开面板', exact: true })
-              .waitFor();
             expect(
               await plugin.getByRole('checkbox', { name: '全选' }).isDisabled(),
             ).toBe(true);
             expect(
               await plugin
                 .getByRole('switch', { name: '小 A', exact: true })
-                .isEnabled(),
+                .isDisabled(),
             ).toBe(true);
             await plugin
               .getByRole('button', { name: '关闭', exact: true })
@@ -1380,13 +1450,10 @@ export function registerVocationalCatalogTests() {
             .click();
           await childManage.waitFor({ state: 'hidden' });
           teamEnabled = true;
+          await stale();
           await select(/^通用技能 /);
           await select(/^应用插件 /);
           const team = card('团队任务');
-          const teamStatus = shelf.getByRole('region', {
-            name: '团队任务状态',
-            exact: true,
-          });
           const pluginInstalled = shelf
             .getByRole('tablist', { name: '应用插件筛选' })
             .getByRole('tab', { name: /^已安装 / });
@@ -1461,23 +1528,20 @@ export function registerVocationalCatalogTests() {
           teamReadable = false;
           await invalidateTeam();
           await configure.waitFor({ state: 'hidden' });
-          await teamStatus
-            .getByText('暂时无法读取团队任务状态。', { exact: true })
-            .waitFor();
+          const denied = shelf.getByText('当前账号或员工的面板权限已变化。', {
+            exact: true,
+          });
+          await denied.waitFor();
+          expect(teamWrites).toBe(0);
+          expect(await shelf.getByRole('article').count()).toBe(0);
           expect(
-            await team
-              .getByRole('button', { name: /去对话使用|已安装/ })
+            await shelf
+              .getByRole('button', { name: '重试', exact: true })
               .count(),
           ).toBe(0);
-          expect(teamWrites).toBe(0);
-          expect(await pluginInstalled.getAttribute('aria-selected')).toBe(
-            'true',
-          );
-          expect(await team.count()).toBe(0);
           teamReadable = true;
-          await teamStatus
-            .getByRole('button', { name: '重试', exact: true })
-            .click();
+          await renewPanelAuthority();
+          await select(/^应用插件 /);
           await team
             .getByRole('button', { name: '已安装', exact: true })
             .waitFor();
@@ -1512,10 +1576,14 @@ export function registerVocationalCatalogTests() {
             await configure
               .getByRole('button', { name: '保存', exact: true })
               .click();
-            await teamSaveStarted.promise;
+            await awaitBrowserGate(
+              teamSaveStarted.promise,
+              'the pending team mutation',
+            );
             teamReadable = false;
             await invalidateTeam();
             await configure.waitFor({ state: 'hidden' });
+            await denied.waitFor();
           } finally {
             teamSaveReply.resolve();
           }
@@ -1528,10 +1596,14 @@ export function registerVocationalCatalogTests() {
               .count(),
           ).toBe(0);
           expect(teamWrites).toBe(1);
+          expect(
+            await shelf
+              .getByRole('button', { name: '重试', exact: true })
+              .count(),
+          ).toBe(0);
           teamReadable = true;
-          await teamStatus
-            .getByRole('button', { name: '重试', exact: true })
-            .click();
+          await renewPanelAuthority();
+          await select(/^应用插件 /);
           await team
             .getByRole('button', { name: '已安装', exact: true })
             .waitFor();
@@ -1721,7 +1793,10 @@ export function registerVocationalCatalogTests() {
           holdTeamRetry = true;
           try {
             await resumeBatch.click();
-            await teamRetryStarted.promise;
+            await awaitBrowserGate(
+              teamRetryStarted.promise,
+              'the team mutation reconciliation',
+            );
             await shelf
               .getByRole('button', { name: '返回聊天', exact: true })
               .click();
@@ -1786,18 +1861,26 @@ export function registerVocationalCatalogTests() {
           });
           try {
             await allBrand.click();
-            await bulkPeerRequested.promise;
-            await plugin
-              .getByRole('button', { name: '核对上次操作', exact: true })
-              .click();
-            await continueBrandSelection.waitFor();
-            expect(await continueBrandSelection.isDisabled()).toBe(true);
+            await awaitBrowserGate(
+              bulkPeerRequested.promise,
+              'the held BrandMedia reconciliation read',
+            );
+            const replay = plugin.getByRole('button', {
+              name: '核对上次操作',
+              exact: true,
+            });
+            expect(await replay.isDisabled()).toBe(true);
             expect(grants.get(peer)?.revision).toBe(revisionBeforeSelection);
-            expect(lostBrandReplays).toBe(3);
+            expect(lostBrandReplays).toBe(2);
           } finally {
             holdBulkPeerRead = false;
             bulkPeerReady.resolve();
           }
+          await plugin
+            .getByRole('button', { name: '核对上次操作', exact: true })
+            .click();
+          await continueBrandSelection.waitFor();
+          expect(grants.get(peer)?.revision).toBe(revisionBeforeSelection);
           await continueBrandSelection.click();
           await expect.poll(() => allBrand.isChecked()).toBe(true);
           expect(grants.get(peer)?.revokedAt).toBeNull();
@@ -1837,6 +1920,7 @@ export function registerVocationalCatalogTests() {
             .click();
           await sourceDialog.waitFor({ state: 'hidden' });
           expect(previews).toBe(3);
+          await expect.poll(() => add.count()).toBe(0);
           await expect
             .poll(() =>
               page.evaluate(() => ({
@@ -1874,6 +1958,40 @@ export function registerVocationalCatalogTests() {
           ).toBe(0);
           expect(writes).toHaveLength(confirmedWrites);
           expect(promptRequests).toBe(0);
+          await dialog('前端设计')
+            .getByRole('button', { name: '关闭', exact: true })
+            .click();
+          await shelf
+            .getByRole('button', { name: '返回聊天', exact: true })
+            .click();
+          const revoked = Promise.withResolvers<void>();
+          const started = Promise.withResolvers<void>();
+          await stale();
+          await page.route('**/vocational-skills?*', async (route) => {
+            expect(route.request().method()).toBe('HEAD');
+            started.resolve();
+            await revoked.promise;
+            await route.fulfill({ status: 401, json: {} });
+          });
+          try {
+            await openCatalog(page);
+            await awaitBrowserGate(
+              started.promise,
+              'the revoked catalog refresh',
+            );
+            expect(await shelf.getByRole('article').count()).toBe(0);
+          } finally {
+            revoked.resolve();
+          }
+          await shelf
+            .getByText('当前账号或员工的面板权限已变化。', { exact: true })
+            .waitFor();
+          expect(await shelf.getByRole('article').count()).toBe(0);
+          expect(
+            await shelf
+              .getByRole('button', { name: '重试', exact: true })
+              .count(),
+          ).toBe(0);
           expect(errors).toEqual([]);
           await writeFile(
             join(out, 'identity.json'),
