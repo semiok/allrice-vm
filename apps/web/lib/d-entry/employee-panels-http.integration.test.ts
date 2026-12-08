@@ -1179,6 +1179,20 @@ suite(
       );
       expect(withdrawnEmployee.status).toBe(404);
       expect(await withdrawnEmployee.json()).not.toHaveProperty('bindings');
+      const withdrawnWorkspace = await readDuringConcurrentChange(
+        groupedPath,
+        readEmployeeModules,
+        1,
+        () => f.db`update allrice_memberships set active=false
+          where organization_id=${owner.context.organizationId}
+            and user_id=${owner.context.actor.id}
+            and (workspace_id is null or workspace_id=${workspaceId})`,
+      );
+      expect(withdrawnWorkspace.status).toBe(403);
+      expect(withdrawnWorkspace.headers.get('x-allrice-panel-access-loss')).toBe(
+        'workspace',
+      );
+      expect(await withdrawnWorkspace.json()).not.toHaveProperty('bindings');
     });
 
     it('serves the workflow snapshot only to its current Cookie, employee and 4.0 thread', async () => {

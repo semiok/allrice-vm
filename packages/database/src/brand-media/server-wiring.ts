@@ -609,7 +609,14 @@ export async function listVocationalBrandMediaBindings(
       order by i.id`;
       // The roster and the last login check each see current committed state.
       const principal = await readContentPrincipal(context, tx);
-      if (!principal) throw new DataAccessError('authentication_required');
+      if (!principal) {
+        const [login] = await tx`select s.id from allrice_sessions s
+          join allrice_users u on u.id=s.user_id and u.status='active'
+          where s.id=${context.sessionId} and s.user_id=${actor.id}
+            and s.revoked_at is null and s.expires_at>clock_timestamp()`;
+        if (!login) throw new DataAccessError('authentication_required');
+        throw new BrandContentError('authority_denied');
+      }
       if (rows.length !== instanceIds.length)
         throw new DataAccessError('not_found');
       return { rows, principal };
