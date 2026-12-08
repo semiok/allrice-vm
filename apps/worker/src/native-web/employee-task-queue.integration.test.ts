@@ -2936,6 +2936,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       const active = test.signal;
       const cleanup: (() => Promise<void>)[] = [];
       const roots: string[] = [];
+      const schedulePrompt = '请在两小时后提醒我核对报告。';
       const plans = ['before', 'after', 'receipt', 'unknown'].map((fault) => ({
         fault,
         requestId: randomUUID(),
@@ -2944,12 +2945,6 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       }));
       const scheduled = new Map<string, string>();
       const scheduleCalls: string[] = [];
-      const modelTurns: {
-        sessionId: string;
-        title: boolean;
-        roles: string[];
-        userAfterTool?: unknown;
-      }[] = [];
       const references = new Map<
         string,
         { sessionId: string; title: boolean }
@@ -3016,26 +3011,23 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           if (!call) throw Error('Missing fixture model reference');
           references.delete(ref);
           const payload = JSON.parse(Buffer.concat(chunks).toString()) as {
-            messages?: { role: string; content?: unknown }[];
+            messages?: {
+              role: string;
+              content?: string | { type: string; text?: string }[];
+            }[];
           };
-          const lastTool =
-            payload.messages?.findLastIndex(({ role }) => role === 'tool') ??
-            -1;
-          const userAfterTool =
-            lastTool < 0
-              ? undefined
-              : payload.messages
-                  ?.slice(lastTool + 1)
-                  .find(({ role }) => role === 'user')?.content;
-          modelTurns.push({
-            sessionId: call.sessionId,
-            title: call.title,
-            roles: payload.messages?.map(({ role }) => role) ?? [],
-            userAfterTool,
-          });
           const title = scheduled.get(call.sessionId);
+          // DSH can append skill reminders with role=user between model steps.
           const lastInput = payload.messages?.findLast(
-            ({ role }) => role === 'user' || role === 'tool',
+            ({ role, content }) =>
+              role === 'tool' ||
+              (role === 'user' &&
+                (content === schedulePrompt ||
+                  (Array.isArray(content) &&
+                    content.some(
+                      (part) =>
+                        part.type === 'text' && part.text === schedulePrompt,
+                    )))),
           );
           const create = !call.title && lastInput?.role === 'user';
           if (create) {
@@ -3340,9 +3332,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
                     request: {
                       sessionId: binding.nativeSessionId,
                       requestId: plan.requestId,
-                      content: [
-                        { type: 'text', text: '请在两小时后提醒我核对报告。' },
-                      ],
+                      content: [{ type: 'text', text: schedulePrompt }],
                       mode: 'queue',
                     },
                   },
@@ -3405,23 +3395,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
               ],
             }),
           );
-        const nativeTitles =
-          scheduleCalls.length === plans.length - 1
-            ? undefined
-            : (await owner.readScheduleCatalog(verify, active)).map(
-                ({ title }) => title,
-              );
-        expect(
-          scheduleCalls.sort(),
-          JSON.stringify({
-            plans: submissions.map(({ plan, binding }) => ({
-              fault: plan.fault,
-              sessionId: binding.nativeSessionId,
-            })),
-            modelTurns,
-            nativeTitles,
-          }),
-        ).toEqual(
+        expect(scheduleCalls.sort()).toEqual(
           submissions
             .filter(({ plan }) => plan.fault !== 'unknown')
             .map(({ binding }) => binding.nativeSessionId)
