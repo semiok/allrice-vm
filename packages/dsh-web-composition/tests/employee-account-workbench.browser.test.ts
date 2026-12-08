@@ -8911,6 +8911,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 .getByRole('button', { name: '返回聊天', exact: true })
                 .click();
               await catalog.waitFor({ state: 'hidden' });
+              // Hold the real background GET after the freshness window.
+              await page.clock.setFixedTime(
+                (await page.evaluate(() => Date.now())) + 2_500,
+              );
               const catalogRead = Promise.withResolvers<void>();
               holdVocationalCatalog = catalogRead.promise;
               const revalidatedCatalog = page.waitForResponse(
@@ -8942,6 +8946,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 catalogRead.resolve();
               }
               expect((await revalidatedCatalog).status()).toBe(200);
+              await page.clock.setSystemTime(Date.now());
               await catalog
                 .getByRole('button', { name: '重试', exact: true })
                 .click();

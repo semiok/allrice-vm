@@ -523,8 +523,10 @@ function VerifiedVocationalView(props: ComponentProps<typeof VocationalView>) {
     const lifetime = AbortSignal.any([active.signal, scopeSignal]);
     const bounded = AbortSignal.any([lifetime, AbortSignal.timeout(8_000)]);
     void verifyVocationalPanelAccess(scope, bounded).then(
-      () => {
-        if (!lifetime.aborted) setVerified(true);
+      ({ readOnly }) => {
+        if (lifetime.aborted) return;
+        if (readOnly) cache.invalidate();
+        setVerified(true);
       },
       (failure) => {
         if (lifetime.aborted) return;

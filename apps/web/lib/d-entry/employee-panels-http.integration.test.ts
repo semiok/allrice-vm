@@ -780,11 +780,11 @@ suite(
             '=' +
             signed.value;
           let expired = false;
-          const now = Date.now();
+          const now = Date.now;
           const clock = vi
             .spyOn(Date, 'now')
             .mockImplementation(() =>
-              expired ? signed.expiresAt.getTime() : now,
+              expired ? signed.expiresAt.getTime() : now(),
             );
           f.db.options.debug = (_connection, query) => {
             if (!expired) expired = shouldExpire(query);

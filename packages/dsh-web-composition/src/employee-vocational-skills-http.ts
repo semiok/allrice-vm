@@ -119,6 +119,9 @@ export async function verifyVocationalPanelAccess(
   if (!response.ok) throw vocationalRequestError(response);
   if (response.status !== 204) throw new VocationalSkillRequestError(403);
   signal.throwIfAborted();
+  return {
+    readOnly: response.headers.get('x-allrice-panel-read-only') === '1',
+  };
 }
 
 async function request(

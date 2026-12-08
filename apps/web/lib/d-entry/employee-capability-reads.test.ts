@@ -216,6 +216,13 @@ it('reads the workflow GET directory and author DTO once in the same read-only s
   expect(ports.authorize).not.toHaveBeenCalled();
 });
 
+it('returns the private conflict contract when a workflow shelf expects another viewer', async () => {
+  const reply = await get('scene-skills', { shelf: '1' }, randomUUID());
+  expect(reply.status).toBe(409);
+  expect(reply.headers.get('cache-control')).toBe('private, no-store');
+  expect(ports.begin).not.toHaveBeenCalled();
+});
+
 it('drops the single workflow read if active authority changes during the snapshot', async () => {
   workflowTransaction();
   ports.personalWorkflow.mockImplementation(async () => {

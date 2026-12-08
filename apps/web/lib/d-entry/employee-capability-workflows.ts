@@ -67,13 +67,17 @@ function workflowError(error: unknown, operation: 'preview' | 'confirm') {
   if (
     error instanceof ReferenceLibraryError &&
     error.code === 'request_conflict'
-  )
-    return apiProblem({
+  ) {
+    const conflict = apiProblem({
       status: 409,
       code: 'CONFLICT',
       retryable: false,
       message: '当前登录身份已变化，请刷新后重试。',
     });
+    for (const [name, value] of Object.entries(sceneSourceHeaders))
+      conflict.headers.set(name, value);
+    return conflict;
+  }
   if (!(error instanceof UnsupportedNativeWorkflowResources))
     return sceneSourceErrorResponse(error, operation);
   const response = apiProblem({

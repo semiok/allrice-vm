@@ -179,10 +179,16 @@ export async function readVocationalSkills(
     if (request.method === 'HEAD') {
       if (!request.headers.get('x-allrice-expected-session-id'))
         throw new DataAccessError('authentication_required');
-      if (!(await readContentPrincipal(scope.context)))
-        throw new DataAccessError('authorization_denied');
+      const principal = await readContentPrincipal(scope.context);
+      if (!principal) throw new DataAccessError('authorization_denied');
       scope.assertPortalCredential();
-      return new Response(null, { status: 204, headers: workbenchFileHeaders });
+      return new Response(null, {
+        status: 204,
+        headers: {
+          ...workbenchFileHeaders,
+          ...(!principal.writable && { 'x-allrice-panel-read-only': '1' }),
+        },
+      });
     }
     const data = await getVocationalSkillPanelCatalog(
       scope.context,
