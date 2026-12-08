@@ -93,10 +93,10 @@ export async function qualifyEmployeePanel<T>(
 
 async function readPanelLogin(
   request: Request,
-  authenticate: EmployeePanelsDependencies['context'],
+  dependencies: Pick<EmployeePanelsDependencies, 'context'>,
 ) {
   try {
-    return await authenticate(request);
+    return await dependencies.context(request);
   } catch (error) {
     if (
       error instanceof IdentityError &&
@@ -127,9 +127,12 @@ function requirePanelWorkspace(context: RequestContext, workspaceId: string) {
 export async function authenticateEmployeePanelRequest(
   request: Request,
   panelEmployeeInstanceId: string,
-  authenticate = employeePanelsDependencies.context,
+  dependencies: Pick<
+    EmployeePanelsDependencies,
+    'context'
+  > = employeePanelsDependencies,
 ) {
-  const authenticated = await readPanelLogin(request, authenticate);
+  const authenticated = await readPanelLogin(request, dependencies);
   if (!authenticated) throw new DataAccessError('authentication_required');
   const expectedLogin = request.headers.get('x-allrice-expected-session-id');
   if (expectedLogin !== null && expectedLogin !== authenticated.sessionId)
@@ -164,7 +167,7 @@ export async function requireEmployeePanelsContext(
   const { context, selection } = await authenticateEmployeePanelRequest(
     request,
     panelEmployeeInstanceId,
-    dependencies.context,
+    dependencies,
   );
   const identity = await qualifyEmployeePanel(
     () => dependencies.authorize(context, selection),
@@ -182,7 +185,7 @@ export async function requireEmployeePanelsContext(
   if (write) assertPortalCredential();
   async function current(candidate: RequestContext, signal: AbortSignal) {
     signal.throwIfAborted();
-    const authenticated = await readPanelLogin(request, dependencies.context);
+    const authenticated = await readPanelLogin(request, dependencies);
     if (authenticated)
       requirePanelWorkspace(authenticated, selection.workspaceId);
     const fresh = authenticated && {

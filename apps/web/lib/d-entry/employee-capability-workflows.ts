@@ -11,6 +11,8 @@ import {
   selectDEntryGeneration,
   skillSourceErrorHeader,
   type EmployeeContentReference,
+  type EmployeePublishedSceneSkill,
+  type PersonalSceneSkill,
   type RequestContext,
 } from '@allrice/contracts';
 import {
@@ -146,15 +148,79 @@ type WorkflowRead = {
   references: readonly EmployeeContentReference[];
   nativeNames?: readonly string[];
   includesDraft?: true;
-  requireCurrentSources?(
-    context: RequestContext,
-    snapshot: Database,
-  ): Promise<void>;
+  sourceProof?: WorkflowSourceProof;
 };
+
+type PersonalCatalog = Awaited<ReturnType<typeof listPersonalSceneSkills>>;
+type PublishedCatalog = Awaited<ReturnType<typeof listEmployeeSceneSkills>>;
+type WorkflowSourceProof =
+  | { kind: 'personal-list'; catalog: PersonalCatalog }
+  | { kind: 'published-list'; catalog: PublishedCatalog }
+  | { kind: 'personal-detail'; workflow: PersonalSceneSkill }
+  | { kind: 'published-detail'; workflow: EmployeePublishedSceneSkill }
+  | {
+      kind: 'directory';
+      catalog: PersonalCatalog | PublishedCatalog;
+      content: Awaited<ReturnType<typeof getEmployeeDetails>>['content'];
+    };
 
 function requireSameWorkflowEvidence(before: unknown, current: unknown) {
   if (!isDeepStrictEqual(before, current))
     throw new DataAccessError('authorization_denied');
+}
+
+async function requireCurrentWorkflowSources(
+  proof: WorkflowSourceProof,
+  fresh: RequestContext,
+  instanceId: string,
+  snapshot: Database,
+) {
+  switch (proof.kind) {
+    case 'personal-list':
+      requireSameWorkflowEvidence(
+        proof.catalog,
+        await listPersonalSceneSkills(fresh, instanceId, snapshot),
+      );
+      return;
+    case 'published-list':
+      requireSameWorkflowEvidence(
+        proof.catalog,
+        await listEmployeeSceneSkills(fresh, instanceId, snapshot),
+      );
+      return;
+    case 'personal-detail':
+      requireSameWorkflowEvidence(
+        proof.workflow,
+        await getPersonalScenePanelDetail(
+          fresh,
+          instanceId,
+          proof.workflow.sceneId,
+          snapshot,
+        ),
+      );
+      return;
+    case 'published-detail':
+      requireSameWorkflowEvidence(
+        proof.workflow,
+        await getEmployeeSceneSkill(
+          fresh,
+          instanceId,
+          proof.workflow.pin,
+          snapshot,
+        ),
+      );
+      return;
+    case 'directory': {
+      const [content, catalog] = await Promise.all([
+        getEffectiveEmployeeContent(fresh, instanceId, snapshot),
+        'employeeId' in proof.catalog
+          ? listEmployeeSceneSkills(fresh, instanceId, snapshot)
+          : listPersonalSceneSkills(fresh, instanceId, snapshot),
+      ]);
+      requireSameWorkflowEvidence(proof.content, content);
+      requireSameWorkflowEvidence(proof.catalog, catalog);
+    }
+  }
 }
 
 function moreThanAssetMetadata(reference: EmployeeContentReference) {
@@ -295,13 +361,10 @@ async function readWorkflow(
         nativeNames: picked.catalog.skills.map(({ nativeName }) => nativeName),
       }),
       ...(references.some(moreThanAssetMetadata) && {
-        async requireCurrentSources(fresh: RequestContext, proof: Database) {
-          const next =
-            picked.source === 'personal'
-              ? await listPersonalSceneSkills(fresh, instanceId, proof)
-              : await listEmployeeSceneSkills(fresh, instanceId, proof);
-          requireSameWorkflowEvidence(picked.catalog, next);
-        },
+        sourceProof:
+          picked.source === 'personal'
+            ? { kind: 'personal-list', catalog: picked.catalog }
+            : { kind: 'published-list', catalog: picked.catalog },
       }),
     };
   }
@@ -320,17 +383,7 @@ async function readWorkflow(
         references,
         nativeNames: workflow.nativeName ? [workflow.nativeName] : [],
         ...(references.some(moreThanAssetMetadata) && {
-          async requireCurrentSources(fresh, proof) {
-            requireSameWorkflowEvidence(
-              workflow,
-              await getPersonalScenePanelDetail(
-                fresh,
-                instanceId,
-                workflow.sceneId,
-                proof,
-              ),
-            );
-          },
+          sourceProof: { kind: 'personal-detail', workflow },
         }),
       };
     }
@@ -367,12 +420,7 @@ async function readWorkflow(
         : published,
       references,
       ...(references.some(moreThanAssetMetadata) && {
-        async requireCurrentSources(fresh, proof) {
-          requireSameWorkflowEvidence(
-            published,
-            await getEmployeeSceneSkill(fresh, instanceId, pin, proof),
-          );
-        },
+        sourceProof: { kind: 'published-detail', workflow: published },
       }),
     };
   }
@@ -397,14 +445,7 @@ async function readWorkflow(
       nativeNames: catalog.skills.map(({ nativeName }) => nativeName),
     }),
     ...(references.some(moreThanAssetMetadata) && {
-      async requireCurrentSources(fresh, proof) {
-        const [content, currentCatalog] = await Promise.all([
-          getEffectiveEmployeeContent(fresh, instanceId, proof),
-          readCatalog(fresh, instanceId, proof),
-        ]);
-        requireSameWorkflowEvidence(details.content, content);
-        requireSameWorkflowEvidence(catalog, currentCatalog);
-      },
+      sourceProof: { kind: 'directory', catalog, content: details.content },
     }),
   };
 }
@@ -564,14 +605,20 @@ export async function readEmployeePanelWorkflows(
           evidence,
           await workflowReadEvidence(context, current.instance, view, tx),
         );
-        await view.requireCurrentSources?.(context, workflowSnapshot(db, tx));
+        if (view.sourceProof)
+          await requireCurrentWorkflowSources(
+            view.sourceProof,
+            context,
+            current.instance.id,
+            workflowSnapshot(db, tx),
+          );
       });
     } catch (error) {
       // Surface a current scope loss even when the source proof denied first.
       await requireFinalAuthority(true);
       throw error;
     }
-    await requireFinalAuthority(Boolean(view.requireCurrentSources));
+    await requireFinalAuthority(Boolean(view.sourceProof));
     request.signal.throwIfAborted();
     return result(view.data);
   } catch (error) {

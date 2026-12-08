@@ -2506,12 +2506,9 @@ suite(
           (await catalog.GET(request(a, 'modules'), params(a.scope.instanceId)))
             .status,
         ).toBe(200);
-        // The catalog checks the existing management scope before and after
-        // its awaited application build read; neither check locks rows.
-        expect(reader.transactions).toEqual([
-          { index: 0, xid: null },
-          { index: 1, xid: null },
-        ]);
+        // Qualify the catalog after the awaited application build read in one
+        // read-only transaction.
+        expect(reader.transactions).toEqual([{ index: 0, xid: null }]);
         const queries: Record<string, string>[] = [
           { view: 'topics' },
           { view: 'articles' },
@@ -2542,7 +2539,7 @@ suite(
           ).status,
         ).toBe(403);
         reader.expectNoRowLocks();
-        expect(reader.transactions).toHaveLength(6);
+        expect(reader.transactions).toHaveLength(5);
       } finally {
         database.mockReturnValue(f.db);
       }
