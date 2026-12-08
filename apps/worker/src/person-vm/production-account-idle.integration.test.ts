@@ -286,6 +286,7 @@ suite('production account idle ownership', () => {
       const readers = createAccountUpgradeReaders(trusted, vmStore, accounts);
       const stop = new AbortController();
       const ownerRevoked = new AbortController();
+      const ownerJobExited = new AbortController();
       const signal = AbortSignal.any([stop.signal, testSignal]);
       const unexpected = async () => {
         throw Error('Unexpected Guest operation');
@@ -298,6 +299,7 @@ suite('production account idle ownership', () => {
       };
       const owner = {
         revoked: ownerRevoked.signal,
+        jobExited: ownerJobExited.signal,
         async readAccountControl(_secret, body, assertCurrent, active) {
           const envelope = JSON.parse(body);
           expect(envelope).toMatchObject({
@@ -319,7 +321,7 @@ suite('production account idle ownership', () => {
         },
       } satisfies Pick<
         NonNullable<Entry['owner']>,
-        'revoked' | 'readAccountControl' | 'readNativeActivity'
+        'revoked' | 'jobExited' | 'readAccountControl' | 'readNativeActivity'
       > as unknown as NonNullable<Entry['owner']>;
       const entry: Entry = {
         host,
@@ -2197,6 +2199,7 @@ suite('production account idle ownership', () => {
               throw Error('Guest check ended before revocation');
             }),
           ]);
+          ownerJobExited.abort(revoked);
           ownerRevoked.abort(revoked);
           returnRow.resolve();
           await expect(checked).resolves.toMatchObject({
