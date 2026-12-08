@@ -207,7 +207,7 @@ it('reads the workflow GET directory and author DTO once in the same read-only s
   expect(ports.begin).toHaveBeenCalledTimes(2);
   expect(ports.begin.mock.calls.map(([mode]) => mode)).toEqual([
     'isolation level repeatable read read only',
-    'isolation level repeatable read read only',
+    'isolation level read committed read only',
   ]);
   expect(ports.details).toHaveBeenCalledOnce();
   expect(ports.personalScenes).toHaveBeenCalledOnce();
