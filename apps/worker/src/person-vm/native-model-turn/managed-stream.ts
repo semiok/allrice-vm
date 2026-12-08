@@ -58,6 +58,21 @@ export type PreparedManagedStream = Readonly<{
   close(): void;
 }>;
 
+/** This proof runs before reservation and activation. A failed read can
+ * settle the queued permit without claiming an outcome for a durable write. */
+export async function proveManagedAttempt(read: () => Promise<void>) {
+  try {
+    await read();
+  } catch (error) {
+    if (
+      error instanceof ModelGatewayError &&
+      error.code === 'AUTHORIZATION_DENIED'
+    )
+      throw error;
+    throw new ModelGatewayError('ADMISSION_CLOSED', { cause: error });
+  }
+}
+
 function exactBytes(value: string) {
   if (value.length !== 43) return;
   const bytes = Buffer.from(value, 'base64url');

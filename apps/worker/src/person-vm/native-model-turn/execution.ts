@@ -112,6 +112,7 @@ import {
 import { createTurnSearchServices } from './search.js';
 import {
   createManagedStream,
+  proveManagedAttempt,
   type ManagedStreamSelection,
   type PreparedManagedStream,
   type ResolveManagedStream,
@@ -2703,8 +2704,9 @@ export function createProductionNativeModelExecution(
                 }
                 dispatchStage = 'reserve_call';
                 if (managed) {
-                  if (!accountAdmission?.assertManagedAttempt) return reject();
-                  await accountAdmission.assertManagedAttempt(admitted);
+                  const prove = accountAdmission?.assertManagedAttempt;
+                  if (!prove) return reject();
+                  await proveManagedAttempt(() => prove(admitted));
                 }
                 if (ordinaryBusiness) {
                   // Recheck the current login after the native attempt proof.

@@ -1314,7 +1314,11 @@ export function createProductionAccountModel(
       read: (tx: BusinessTransaction, signal: AbortSignal) => Promise<T>,
     ) {
       if (!admitted.has(bound)) return denied();
-      using proof = createLinkedAbortSignal([signal, guest.revoked]);
+      using proof = createLinkedAbortSignal([
+        signal,
+        guest.revoked,
+        ...(taskRuntimeRevoked ? [taskRuntimeRevoked] : []),
+      ]);
       const active = proof.signal;
       // Check the live native preset before entering PG. Inside the
       // transaction the canonical A5 gate must reproduce its exact binding.
@@ -1340,7 +1344,7 @@ export function createProductionAccountModel(
               request.source,
             );
           const value = await read(tx, current);
-          current.throwIfAborted();
+          assertLocalHostLifetime(current);
           return value;
         },
       );

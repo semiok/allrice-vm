@@ -200,6 +200,18 @@ it('requires the complete Guest trace of the exact acknowledged model command', 
     ),
   ).toBe(true);
   expect(completeModelSyncTrace(recovered('not-started'), [])).toBe(true);
+  expect(
+    completeModelSyncTrace(
+      recovered('not-started'),
+      marks(['entered', 'error', 'sealed']),
+    ),
+  ).toBe(true);
+  expect(
+    completeModelSyncTrace(
+      recovered('not-started'),
+      marks(['entered', 'select.start', 'error', 'sealed']),
+    ),
+  ).toBe(false);
 });
 
 it('counts a native tool event once across a reconnect snapshot', () => {

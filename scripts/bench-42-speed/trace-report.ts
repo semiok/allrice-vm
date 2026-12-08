@@ -62,6 +62,7 @@ export type WorkerEvent = {
   queued?: boolean;
   outcome?: string;
   durationMs?: number;
+  remainingMs?: number;
   gcKind?: number;
   gcFlags?: number;
   ok?: boolean;
@@ -843,7 +844,16 @@ export function completeModelSyncTrace(
     }
     if (!settled.joined || sent.length !== 1) return false;
     if (settled.outcome === 'not-started') {
-      if (marks.length || settled.recovered !== true || settled.ok)
+      // The join seals the slot before execution. A delayed RPC can still
+      // reach the control handler and be recorded before that slot refuses it.
+      const refused = ['entered', 'error', 'sealed'];
+      if (
+        settled.recovered !== true ||
+        settled.ok ||
+        (marks.length !== 0 &&
+          (marks.length !== refused.length ||
+            marks.some(({ phase }, i) => phase !== refused[i])))
+      )
         return false;
       continue;
     }

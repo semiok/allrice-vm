@@ -45,6 +45,7 @@ import {
 import {
   createManagedStream,
   createModelStreamService,
+  proveManagedAttempt,
   sameManagedRecipient,
   type ManagedStreamSelection,
 } from './managed-stream.js';
@@ -520,19 +521,21 @@ suite('managed stream with real HTTP, PG admission and model ledger', () => {
               async prepare(active) {
                 preparations.push(selected.recipient);
                 ready.get(selected.recipient)?.resolve();
-                const barrier = resume.get(selected.recipient);
-                if (barrier) {
-                  const aborted = () => barrier.reject(active.reason);
-                  active.addEventListener('abort', aborted, { once: true });
-                  try {
-                    active.throwIfAborted();
-                    await barrier.promise;
-                  } finally {
-                    active.removeEventListener('abort', aborted);
+                await proveManagedAttempt(async () => {
+                  const barrier = resume.get(selected.recipient);
+                  if (barrier) {
+                    const aborted = () => barrier.reject(active.reason);
+                    active.addEventListener('abort', aborted, { once: true });
+                    try {
+                      active.throwIfAborted();
+                      await barrier.promise;
+                    } finally {
+                      active.removeEventListener('abort', aborted);
+                    }
                   }
-                }
-                active.throwIfAborted();
-                assertAttempt(selected);
+                  active.throwIfAborted();
+                  assertAttempt(selected);
+                });
                 await store.reserveNativeCall!(call);
               },
               close: () => {
@@ -950,6 +953,33 @@ suite('managed stream with real HTTP, PG admission and model ledger', () => {
     await w.reconcileClosed();
     expect(await f.permitRows()).toHaveLength(0);
   });
+
+  it.for(['timeout', 'disconnect'] as const)(
+    'releases the real queued permit after a read-only proof %s',
+    async (fault) => {
+      const f = await fixture();
+      const w = await f.worker();
+      const selected = w.select({ wait: true });
+      const client = new AbortController();
+      const pending = w.post(selected, 'managed', client.signal);
+      void pending.catch(() => {});
+      await f.ready.get(selected.recipient)!.promise;
+      expect(await f.permitRows()).toEqual([{ disposition: 'queued' }]);
+      if (fault === 'timeout')
+        f.resume
+          .get(selected.recipient)!
+          .reject(new DOMException('proof budget', 'TimeoutError'));
+      else
+        client.abort(Error('client disconnected while checking the attempt'));
+      await expect(pending).rejects.toBeDefined();
+      await vi.waitFor(async () =>
+        expect(await f.permitRows()).toHaveLength(0),
+      );
+      expect(f.claims).toHaveLength(0);
+      expect(f.up.requests).toHaveLength(0);
+      expect(w.stats()).toMatchObject({ posts: 1, reads: 0, legacy: 0 });
+    },
+  );
 
   it('keeps a possibly activated permit when the activation COMMIT reply is lost', async () => {
     const f = await fixture();

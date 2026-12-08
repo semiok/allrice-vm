@@ -665,6 +665,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       readTeamReturnPreference?: ReadTeamReturnPreference;
       accepted?: { requestId: string; receipt: DEntryTaskNativeAcceptance };
       active?: AbortSignal;
+      taskRuntimeRevoked?: AbortSignal;
     } = {},
   ) {
     const active = options.active ?? signal;
@@ -743,6 +744,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           guest,
           sessions: f.sessionNative,
           readTeamReturnPreference: options.readTeamReturnPreference,
+          taskRuntimeRevoked: options.taskRuntimeRevoked,
           async readAcceptedMessage() {
             return null;
           },
@@ -871,6 +873,63 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       await Promise.allSettled([occupied, checked]);
       await pool.end({ timeout: 3 });
     }
+  });
+
+  it('rolls back a managed reservation when the task runtime revokes during A5', async (test) => {
+    const f = await setup();
+    await openModelGate(test);
+    const active = test.signal;
+    const runtime = new AbortController();
+    const { admission } = await modelInbox(f, f.a, {
+      active,
+      taskRuntimeRevoked: runtime.signal,
+    });
+    const bound = await admission.bind(
+      {
+        context: admission.context,
+        vm: f.initial,
+        execution: admission.execution,
+        employeeInstanceId: f.a.employeeInstanceId,
+        employeeRelease: admission.identity.employeeVersionId,
+        allriceThreadRef: f.a.threadId,
+        native: {
+          instanceId: admission.guest.nativeInstanceId,
+          profile: admission.guest.modelAdapterId!,
+          sessionId: f.a.nativeSessionId,
+          rootSessionId: f.a.nativeSessionId,
+          parentSessionId: null,
+          callId: randomUUID(),
+          attemptKind: 'assistant',
+          attemptId: admission.attempt.id,
+          attemptTurn: admission.attempt.turn,
+          attemptCursor: admission.attempt.cursor,
+        },
+        executionGeneration: '4.0',
+        gatewayRelease: 'fixture',
+        provider: 'deepseek',
+        model: 'fixture',
+      },
+      active,
+    );
+    const revoked = Error('account task runtime stopped');
+    const reserve = vi.fn(async (tx: EmployeeInboxTransaction) => {
+      const gateway = createPostgresModelGatewayStore(
+        isolated.db,
+        undefined,
+        tx,
+      );
+      await gateway.reserveNativeCall!(bound.call);
+      runtime.abort(revoked);
+    });
+    await expect(
+      admission.withModelEvidence!(bound, active, false, reserve),
+    ).rejects.toBe(revoked);
+    expect(reserve).toHaveBeenCalledOnce();
+    expect(
+      await isolated.db`select id from allrice_model_gateway_calls
+      where person_id=${f.initial.personId}`,
+    ).toEqual([]);
+    expect(admission.guest.revoked.aborted).toBe(false);
   });
 
   async function openModelInboxGateway(
