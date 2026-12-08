@@ -762,6 +762,24 @@ export function createAccountHostLifecycle(
           previousOwners.delete(host.personId);
       }
     },
+    attached(host, jobId) {
+      const entry = entries.get(host.personId);
+      if (
+        !entry ||
+        entry.stop.signal.aborted ||
+        !sameDEntryAccountHost(host, entry.host) ||
+        entry.job?.jobId !== jobId
+      )
+        return null;
+      if (entry.failure) throw entry.failure;
+      const guest = entry.guest;
+      return guest &&
+        sameDEntryAccountHost(guest.host, host) &&
+        guest.jobId === jobId &&
+        !guest.revoked?.aborted
+        ? guest
+        : null;
+    },
     async get(host, jobId, signal, options) {
       const entry = entries.get(host.personId);
       if (
@@ -940,9 +958,13 @@ export function createAccountHostLifecycle(
       )
         throw denied();
       if (entry.model && current.phase === 'running') {
-        // The Host query can race with a new physical lease. Recheck before
-        // starting the task observer or returning the usable model owner.
-        await assertExact(entry, active, false, undefined, proof);
+        // For readers without a joint VM/Host snapshot, retain the check
+        // for a physical lease that started during the separate Host read.
+        if (
+          !input.store.withReadSnapshot ||
+          PostgresPersonVmStore.usesDedicatedReads()
+        )
+          await assertExact(entry, active, false, undefined, proof);
         const { model, guest, owner } = entry;
         if (
           !model ||

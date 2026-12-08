@@ -18,6 +18,7 @@ import type { PersonVmBinding } from '@allrice/person-vm';
 import { createProductionCodexRuntime } from '../production-codex-runtime.js';
 import type { ReadProductionModelImage } from '../production-model-images.js';
 import type { BusinessTransaction } from '../production-dentry-business.js';
+import type { ReadModelRouteSnapshot } from './codex-subscription.js';
 import {
   accountOpenAiSolHighModelInfo,
   createProductionOpenAiRuntime,
@@ -342,6 +343,20 @@ export async function createProductionModelRouting(
         fallback.route,
       );
     }
+    function runtimeForCall(call: ModelCallBinding, signal: AbortSignal) {
+      if (!matches(call)) throw new ModelGatewayError('BINDING_INVALID');
+      const selected = call.accountModelSelection;
+      const runtime = authorisedRuntime(call);
+      if (
+        selected &&
+        ('connectionId' in runtime
+          ? runtime.connectionId
+          : api.connectionId) !== selected.connectionId
+      )
+        throw new ModelGatewayError('AUTHORIZATION_DENIED');
+      signal.throwIfAborted();
+      return runtime;
+    }
     return {
       fallback,
       close,
@@ -373,20 +388,22 @@ export async function createProductionModelRouting(
         signal: AbortSignal,
         transaction?: BusinessTransaction,
       ) {
-        if (!matches(call)) throw new ModelGatewayError('BINDING_INVALID');
-        const selected = call.accountModelSelection;
-        const runtime = authorisedRuntime(call);
-        if (
-          selected &&
-          ('connectionId' in runtime
-            ? runtime.connectionId
-            : api.connectionId) !== selected.connectionId
-        )
-          throw new ModelGatewayError('AUTHORIZATION_DENIED');
-        signal.throwIfAborted();
+        const runtime = runtimeForCall(call, signal);
         return 'connectionId' in runtime
           ? runtime.assertCurrent(signal, transaction)
           : runtime.assertCurrent(signal);
+      },
+      async observeCurrent(
+        call: ModelCallBinding,
+        signal: AbortSignal,
+        observe: ReadModelRouteSnapshot,
+      ) {
+        const runtime = runtimeForCall(call, signal);
+        if ('connectionId' in runtime)
+          return runtime.observeCurrent(signal, observe);
+        const current = await runtime.assertCurrent(signal);
+        await observe(signal, async () => {});
+        return current;
       },
       async guestCatalog(binding: VmOwner, signal: AbortSignal) {
         using checking = createLinkedAbortSignal([

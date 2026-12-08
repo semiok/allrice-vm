@@ -15,6 +15,7 @@ import {
   PostgresPersonVmStore,
 } from '@allrice/person-vm';
 import type { z } from 'zod';
+import type { BusinessTransaction } from '../../person-vm/production-dentry-business.js';
 import type { StageAAccountControlPort } from '../account-runtime.js';
 import { awaitAccountVmShortRead } from '../../person-vm/model-authorization/authority-read.js';
 import {
@@ -70,14 +71,17 @@ export function createAccountHostDocument(
       ? createLinkedAbortSignal([args.signal, entry.stop.signal])
       : undefined;
     const opening = openingLink?.signal ?? args.signal;
-    const guest = await awaitAccountVmShortRead(opening, () =>
-      control.get(args.host, args.jobId, opening, { shortRead: true }),
-    );
+    const guest =
+      control.attached?.(args.host, args.jobId) ??
+      (await awaitAccountVmShortRead(opening, () =>
+        control.get(args.host, args.jobId, opening, { shortRead: true }),
+      ));
     if (!entry?.owner || !guest?.revoked) throw unavailable();
     const owner = entry.owner;
     const assertCurrent = async (
       context: RequestContext,
       signal: AbortSignal,
+      transaction?: BusinessTransaction,
     ) => {
       if (
         context.actor.type !== 'user' ||
@@ -93,7 +97,10 @@ export function createAccountHostDocument(
         signal,
       ]);
       const checking = checkingLink.signal;
-      await assertCarrier(entry, owner, checking, { shortRead: true });
+      await assertCarrier(entry, owner, checking, {
+        shortRead: true,
+        transaction,
+      });
       checking.throwIfAborted();
     };
     const authorizePreview = async (
@@ -128,7 +135,9 @@ export function createAccountHostDocument(
       await assertCurrent(context, signal);
       return path;
     };
-    await assertCurrent(args.context, args.signal);
+    await awaitAccountVmShortRead(opening, () =>
+      assertCurrent(args.context, opening),
+    );
     const goalBinding = async (
       context: RequestContext,
       id: string,

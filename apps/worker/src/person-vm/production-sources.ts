@@ -185,6 +185,7 @@ export interface ProductionNativeModelExecution {
         ProductionModelRouting,
         | 'select'
         | 'assertCurrent'
+        | 'observeCurrent'
         | 'guestCatalog'
         | 'applies'
         | 'accountModelSelection'

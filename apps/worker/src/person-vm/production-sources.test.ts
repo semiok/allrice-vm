@@ -149,6 +149,10 @@ function fixture(useOpenAi = false) {
       connectionId: randomUUID(),
       reasoningEffort: 'high',
       readSearchSlot: vi.fn(),
+      async observeCurrent(signal, observe) {
+        await observe(signal, async () => {});
+        return codex.signal;
+      },
     });
   const entryClose = vi.fn(async () => {});
   io.entry.mockReturnValue({ close: entryClose, readiness: vi.fn() });

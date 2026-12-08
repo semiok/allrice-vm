@@ -614,6 +614,13 @@ export function createAccountHostTaskRuntime(
           signal,
           AbortSignal.timeout(nativePromptPreparationMs),
         ]);
+        let modelSyncPreparation:
+          | Promise<{
+              operation: AccountModelSyncOperation;
+              guestMonoMs: number;
+              receivedAt: number;
+            }>
+          | undefined;
         try {
           if (
             !owner.modelAdapterId ||
@@ -725,8 +732,7 @@ export function createAccountHostTaskRuntime(
                 receivedAt: number;
               }
             | undefined;
-          if (entry.modelSyncFence && needsPicker) {
-            stage = 'prepare-model-sync';
+          async function prepareModelSync() {
             const operation = {
               id: task.id,
               scopeId,
@@ -744,8 +750,13 @@ export function createAccountHostTaskRuntime(
             const prepared = accountModelSyncPreparation(z).parse(raw);
             if (!isDeepStrictEqual(prepared.operation, operation))
               throw unavailable();
-            modelSync = { ...prepared, receivedAt };
-            stage = 'prompt-scope';
+            return { ...prepared, receivedAt };
+          }
+          if (entry.modelSyncFence && needsPicker) {
+            // Both preparations identify the adopted Agent. Neither can
+            // synchronize the model or send a prompt before the inbox fence.
+            modelSyncPreparation = prepareModelSync();
+            void modelSyncPreparation.catch(() => {});
           }
           return await withAccountPromptScope(
             owner,
@@ -784,6 +795,11 @@ export function createAccountHostTaskRuntime(
               const managed = prepareTurn && owner.managedStreamCarrier;
               if (managed && (!staged || !('authority' in staged)))
                 throw unavailable();
+              if (modelSyncPreparation) {
+                stage = 'prepare-model-sync';
+                modelSync = await modelSyncPreparation;
+                stage = 'prompt-scope';
+              }
               if (modelSync) {
                 const { operation } = modelSync;
                 await withInboxAuthority(async (active, tx) => {
@@ -932,11 +948,12 @@ export function createAccountHostTaskRuntime(
                   throw denied();
                 if (selected && modelSync) {
                   stage = 'sync-model';
-                  await readCurrentWorkspaceWriteContext(
-                    authority.context,
-                    binding.workspaceId,
-                    tx,
-                  );
+                  if (receipts.length)
+                    await readCurrentWorkspaceWriteContext(
+                      authority.context,
+                      binding.workspaceId,
+                      tx,
+                    );
                   active.throwIfAborted();
                   const loginDeadline = authority.context.sessionId
                     ? await readDEntryLoginDispatchDeadline(
@@ -1266,6 +1283,7 @@ export function createAccountHostTaskRuntime(
           });
           return noAcceptance(retryable);
         } finally {
+          await modelSyncPreparation?.catch(() => {});
           await settleModelSync();
         }
       },

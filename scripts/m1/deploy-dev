@@ -427,7 +427,8 @@ for role,src in (('web',web_src),('worker',worker_src)):
     if 'Program' in d:
         d['Program']=loader
     d['WorkingDirectory']=f'{rel}/apps/web' if role=='web' else rel
-    if role == 'worker': d['KeepAlive'] = {'SuccessfulExit': False}
+    if role == 'worker':
+        d['KeepAlive'] = {'SuccessfulExit': False}
     e['ALLRICE_DSH_CORDIS_CONFIG']=f'{rel}/apps/worker/dsh/allrice-restricted.cordis.yml'
     e['ALLRICE_RELEASE_SHA']=sha
     for key in list(e):

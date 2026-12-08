@@ -562,13 +562,14 @@ export function createAccountHostCapabilityHandler(
       let stage: 'projection' | 'delivery' = 'projection';
       const deliver = async (checking: AbortSignal) => {
         stage = 'projection';
-        const assertCurrent = (signal: AbortSignal) =>
-          assertExact(entry, signal, true, job.jobId, { shortRead: true });
-        const verifyCurrentHost = (signal: AbortSignal) =>
-          readWithCurrentHost(signal, assertCurrent);
-        await (body.args.model
-          ? verifyCurrentHost(checking)
-          : assertCurrent(checking));
+        const assertCurrent = (
+          signal: AbortSignal,
+          transaction?: BusinessTransaction,
+        ) =>
+          assertExact(entry, signal, true, job.jobId, {
+            shortRead: true,
+            transaction,
+          });
         // Resolution permits an absent origin only when its probe blocked.
         // Egress and the exact Host still have to admit this empty receipt.
         const value = origin
@@ -578,10 +579,14 @@ export function createAccountHostCapabilityHandler(
               body,
               context.requestId,
               checking,
-              verifyCurrentHost,
+              assertCurrent,
               request.receivedAt,
             )
           : accountTurnBindingPending;
+        if (!origin)
+          await (body.args.model
+            ? readWithCurrentHost(checking, assertCurrent)
+            : assertCurrent(checking));
         const granted = !('status' in value);
         const payload = JSON.stringify(value);
         stage = 'delivery';
@@ -623,29 +628,57 @@ export function createAccountHostCapabilityHandler(
       let stage: 'exact-host' | 'projection' | 'delivery' = 'exact-host';
       let projectionFailure: unknown;
       const projection = await readWithCurrentHost(active, async (checking) => {
-        stage = 'exact-host';
-        await assertExact(entry, checking, true, job.jobId, {
-          shortRead: true,
-        });
-        stage = 'projection';
-        const result = await readAccountGuestSession({
+        const input = {
           session: origin.binding,
           request: body.args,
           adapter: entry.adapter,
           requestId: context.requestId,
           signal: checking,
-        }).catch((error: unknown) => {
+        };
+        const read = async (
+          transaction?: BusinessTransaction,
+          signal = checking,
+        ) => {
+          stage = 'exact-host';
+          await assertExact(entry, signal, true, job.jobId, {
+            shortRead: true,
+            transaction,
+          });
+          stage = 'projection';
+          return readAccountGuestSession({ ...input, signal }, transaction);
+        };
+        const separateProjection =
+          body.args.vocational || body.args.peers?.length;
+        const result = await (
+          separateProjection
+            ? read()
+            : withDatabaseShortRead(checking, read, getDatabase(), {
+                repeatableRead: true,
+              })
+        ).catch((error: unknown) => {
           if (error instanceof DEntryA2WriteFrozenError) return null;
           if (error !== checking.reason) projectionFailure = error;
           throw error;
         });
         stage = 'delivery';
-        // Goal commands can query the session from Guest while their Host
-        // writer owns the row. Keep this legacy query reentrant.
-        await assertExact(entry, checking, true, job.jobId, {
-          shortRead: true,
+        // Check the binding again in the delivery snapshot. Goal commands
+        // can reenter this endpoint while their Host writer owns the row.
+        return withDatabaseShortRead(
+          checking,
+          async (tx, active) => {
+            await assertExact(entry, active, true, job.jobId, {
+              shortRead: true,
+              transaction: tx,
+            });
+            if (result) await assertDEntryA2WriteOpen(tx, origin.binding);
+            return result;
+          },
+          getDatabase(),
+          { repeatableRead: true },
+        ).catch((error: unknown) => {
+          if (error instanceof DEntryA2WriteFrozenError) return null;
+          throw error;
         });
-        return result;
       }).catch((error: unknown) => {
         if (projectionFailure !== undefined && projectionFailure !== error)
           logGuestReadFailure('projection', projectionFailure, active);
@@ -1204,13 +1237,16 @@ export function createAccountHostCapabilityHandler(
         tools.discarded.size >= 1024
       )
         throw denied();
-      const begin = input.store.withWriter(entry.host, async ({ tx }) => {
+      const occurrenceId =
+        schedule && scheduleCallId(value, schedule.callCursor);
+      const begin = input.store.withWriter(entry.host, async (writer) => {
+        const { tx } = writer;
         active.throwIfAborted();
         await lockDEntryA2AttachmentOperation(tx, operationId);
         assertWriteRegistrationFresh(issuedAt);
         active.throwIfAborted();
         if (isDiscarded()) throw denied();
-        if (schedule) {
+        if (occurrenceId) {
           // The stable native event fence blocks replay. The independently
           // minted attempt is the only row an unstarted report can settle.
           await lockDEntryA2AttachmentOperation(
@@ -1224,17 +1260,21 @@ export function createAccountHostCapabilityHandler(
               and finished_at is null and not page_terminal
             limit 1`;
           if (isDiscarded() || pendingWrite) throw denied();
-          const call = scheduleCallId(value, schedule.callCursor);
-          await recordDEntryA2Write(tx, entry.host, job.jobId, value, call);
-          await finishDEntryA2Write(tx, entry.host, job.jobId, id, call);
+          await writer.recordScheduleWrite(
+            job.jobId,
+            value,
+            occurrenceId,
+            operationId,
+          );
+        } else {
+          await recordDEntryA2Write(
+            tx,
+            entry.host,
+            job.jobId,
+            value,
+            operationId,
+          );
         }
-        await recordDEntryA2Write(
-          tx,
-          entry.host,
-          job.jobId,
-          value,
-          operationId,
-        );
         active.throwIfAborted();
       });
       tools.pending.set(operationId, begin);

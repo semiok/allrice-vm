@@ -544,6 +544,12 @@ function executionSource(source) {
       'reference-call-binding',
     ],
     [
+      'if (readAttempt) {',
+      use +
+        '.modelEvidence("checkpoint", Boolean(readAttempt), Boolean(transaction), Boolean(projection), Boolean(pinned));\nif (readAttempt) {',
+      'model-evidence-checkpoint',
+    ],
+    [
       'if (evidence && author) {',
       'if (managed) ' +
         use +
@@ -784,6 +790,18 @@ function accountMuxSource(source) {
       '.logicalDocument(input.context.requestId, () => openNativeDocument(input));',
     'account-document-open',
   );
+  const directoryRead =
+    /withDatabaseShortRead\(\s*signal,\s*async \(tx, active\) => \{\s*await native\.assertCurrent\(context, active, tx\);[\s\S]*?\},\s*getDatabase\(\),\s*\{\s*repeatableRead: true,?\s*\},?\s*\)/u.exec(
+      source,
+    )?.[0];
+  if (!directoryRead)
+    throw Error('BENCH_TRACE_ANCHOR_CHANGED account-directory-snapshot');
+  source = replaceObservation(
+    source,
+    directoryRead,
+    `${use}.withReadCaller("current-document", "directory", "snapshot", () => ${directoryRead})`,
+    'account-directory-snapshot',
+  );
   source = replaceObservation(
     source,
     start,
@@ -860,7 +878,7 @@ function accountDocumentSource(source) {
 }
 
 function documentOwnerSource(source) {
-  const entry = 'async function assertCurrent(next, signal, observe) {';
+  const entry = 'async function assertCurrent(next, signal, observe, read) {';
   const start = source.indexOf(entry);
   const tail = /\n\s*\}(\s+let revision = 0;\s+let selectionOrder = 0;)/u.exec(
     source.slice(start),
@@ -885,7 +903,12 @@ function documentOwnerSource(source) {
 }
 
 function nativeDocumentSource(source) {
-  const current = 'assertCarrier(entry, owner, checking, { shortRead: true })';
+  const current =
+    /assertCarrier\(entry, owner, checking, \{\s*shortRead: true,\s*transaction,?\s*\}\)/u.exec(
+      source,
+    )?.[0];
+  if (!current)
+    throw Error('BENCH_TRACE_ANCHOR_CHANGED account-document-current');
   return replaceObservation(
     source,
     current,
@@ -1178,6 +1201,61 @@ export function guestTracePath(runId) {
   return '/tmp/allrice-b42-' + runId + '.jsonl';
 }
 
+function guestSkillFifoSource(source) {
+  const start = source.indexOf('const previous = agent');
+  const end = source.indexOf('const read = (request, signal)', start);
+  const run =
+    /const run = async \(\w+, signal, next, \w+ = false, agent\) => \{/u.exec(
+      source.slice(Math.max(0, start - 160), start),
+    )?.[0];
+  if (!run || start < 0 || end < 0)
+    throw Error('BENCH_TRACE_ANCHOR_CHANGED guest-skill-fifo');
+  let body = source.slice(start, end);
+  for (const [anchor, edit] of [
+    [
+      'const previous = agent',
+      'const benchQueued = bench42SkillPhase(benchStep, "skill-fifo-wait"); const previous = agent',
+    ],
+    [
+      'await Promise.all(previous);',
+      'await Promise.all(previous); benchQueued?.("end"); let benchHeld;',
+    ],
+    [
+      'return await current.run(',
+      'benchHeld = bench42SkillPhase(benchStep, "skill-fifo-next"); return await current.run(',
+    ],
+    [
+      '} finally {\n      try {',
+      '} finally {\n      benchHeld?.("end"); try {',
+    ],
+  ])
+    body = replaceObservation(body, anchor, edit, 'guest-skill-fifo');
+  source = source.slice(0, start) + body + source.slice(end);
+  source = replaceObservation(
+    source,
+    run,
+    run.replace('false, agent)', 'false, agent, benchStep)'),
+    'guest-skill-fifo-run',
+  );
+  source = replaceObservation(
+    source,
+    '({ agent, messages, turn, signal }, next) => {',
+    '({ agent, messages, turn, step, signal }, next) => {',
+    'guest-skill-fifo-step',
+  );
+  const call =
+    /return run\(\s*claimed\?\.turn === turn \? claimed\.scope : void 0,\s*signal,\s*next,\s*false,\s*agent\s*\);/u.exec(
+      source,
+    )?.[0];
+  if (!call) throw Error('BENCH_TRACE_ANCHOR_CHANGED guest-skill-fifo-call');
+  return replaceObservation(
+    source,
+    call,
+    'return run(claimed?.turn === turn ? claimed.scope : void 0, signal, next, false, agent, { sessionId: agent.session.id, turn, step });',
+    'guest-skill-fifo-call',
+  );
+}
+
 export function guestFollowFrameSource(source, runId) {
   const path = guestTracePath(runId);
   const anchor =
@@ -1187,7 +1265,7 @@ export function guestFollowFrameSource(source, runId) {
   if (!anchor)
     throw Error('BENCH_TRACE_ANCHOR_CHANGED guest-publication-frame');
   const observed = replaceObservation(
-    source,
+    guestSkillFifoSource(source),
     anchor[0],
     'bench42FollowFrame(' +
       anchor[1] +
@@ -1198,6 +1276,19 @@ export function guestFollowFrameSource(source, runId) {
   return (
     `import { appendFile as benchFollowAppend } from 'node:fs';
 import { createHash as benchFollowHash } from 'node:crypto';
+let benchSkillSequence = 0;
+function bench42SkillPhase(step, kind) {
+  if (!step) return;
+  const key = (value) => benchFollowHash('sha256').update(value).digest('hex').slice(0, 24);
+  const sessionKey = key(step.sessionId);
+  const phaseKey = key(kind + ':' + process.pid + ':' + ++benchSkillSequence);
+  const mark = (phase) => benchFollowAppend('${path}', JSON.stringify({
+    stage: 'guest.phase', kind, phase, phaseKey, sessionKey, turn: step.turn,
+    step: step.step, atGuestMonoMs: Number(process.hrtime.bigint()) / 1e6,
+  }) + '\\n', { mode: 0o600 }, () => {});
+  mark('start');
+  return mark;
+}
 function bench42FollowFrame(id, root, value) {
   const hash = (value) => benchFollowHash('sha256').update(value).digest('hex').slice(0, 24);
   const snapshot = value?.type === 'snapshot';
@@ -2060,7 +2151,10 @@ export function shortReadSource(source, probe = 'heavy') {
     );
   }
   const acquire = 'async function acquire(signal) {';
-  const immediate = /if \(slot\)\s+return slot;/u.exec(source)?.[0];
+  const immediate =
+    /if \(slot\)\s*(?:\{\s*stopIdleTimer\(slot\);\s*return slot;\s*\}|return slot;)/u.exec(
+      source,
+    )?.[0];
   const full =
     /if \(waiting.size >= shortReadQueueLimit\)\s+throw shortReadPoolBusy\(\);/u.exec(
       source,
@@ -2079,12 +2173,13 @@ export function shortReadSource(source, probe = 'heavy') {
       acquire +
         '\n        const queuedAt = ' +
         use +
-        '.pgShortQueue(waiting.size);',
+        '.pgShortQueue(waiting.size, typeof purpose === "undefined" ? "short-read" : purpose);',
       'acquire',
     ],
     [
       immediate,
       'if (slot) { ' +
+        (immediate.includes('stopIdleTimer') ? 'stopIdleTimer(slot); ' : '') +
         use +
         ".pgShortAcquire(queuedAt, false, 'ok'); return slot; }",
       'immediate',
@@ -3201,7 +3296,7 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
         () => sql.begin(mode, callback),
       );
     },
-    pgShortQueue(depth) {
+    pgShortQueue(depth, readerPool) {
       const context = clock.getStore() ?? null;
       const scope = logical.logicalCurrent();
       const attribution = scope ??
@@ -3214,6 +3309,7 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
           : undefined;
       return {
         depth,
+        readerPool,
         start: now(),
         context,
         attribution: {
@@ -3226,12 +3322,31 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
         stack,
       };
     },
+    modelEvidence(phase, joined, transaction, projection, pinned) {
+      record('worker.model_evidence', {
+        phase,
+        joined,
+        transaction,
+        projection,
+        pinned,
+      });
+    },
+    modelEvidenceRoute(ordinary, source, subagent, managed) {
+      record('worker.model_evidence', {
+        phase: 'route',
+        ordinary,
+        source,
+        subagent,
+        managed,
+      });
+    },
     pgShortAcquire(lease, queued, outcome) {
       record(
         'pg.short_read_acquire',
         {
           startedMonoMs: lease.start,
           depth: lease.depth,
+          readerPool: lease.readerPool,
           queued,
           outcome,
           callerStack: lease.context?.shortReadCaller?.length
@@ -3485,8 +3600,18 @@ export function workerTraceHooks(checkout, probe) {
         );
       } else if (url === documentOwner) source = documentOwnerSource(source);
       else if (url === nativeDocument) source = nativeDocumentSource(source);
-      else if (url === accountModel) source = accountModelRetrySource(source);
-      else if (url === scheduledModel) source = scheduledRetrySource(source);
+      else if (url === accountModel) {
+        source = accountModelRetrySource(source);
+        const admitted = 'const admitted = new WeakSet();';
+        source = replaceObservation(
+          source,
+          admitted,
+          use +
+            '.modelEvidenceRoute(ordinaryHuman, request.source.kind, Boolean(wanted.subagentGrantEpoch), Boolean(wanted.managed));\n' +
+            admitted,
+          'model-ordinary-evidence-route',
+        );
+      } else if (url === scheduledModel) source = scheduledRetrySource(source);
       else if (url === nativeOwner)
         source = nativeOwnerReadSource(nativeOwnerRetrySource(source));
       else if (url === accountRuntime) {
@@ -3496,6 +3621,20 @@ export function workerTraceHooks(checkout, probe) {
           'native-owner',
           'assertPhysical',
           'physical-scope',
+        );
+        source = readCaller(
+          source,
+          'readRunningControl(binding, signal)',
+          'account-reader',
+          'readRunningControl',
+          'control',
+        );
+        source = readCaller(
+          source,
+          'snapshot(signal, read)',
+          'account-reader',
+          'readRunningControl',
+          'snapshot',
         );
       } else if (url === accountReaders) {
         source = readCaller(
@@ -3533,6 +3672,13 @@ export function workerTraceHooks(checkout, probe) {
       else if (url === notifications) source = notificationsSource(source);
       else if (url === native) {
         source = hostLeaseRetrySource(source, 'vm');
+        source = readCaller(
+          source,
+          'snapshot(readSignal ?? signal, check)',
+          'account-reader',
+          'readExact',
+          'snapshot',
+        );
         if (probe === 'heavy') {
           const proof = '(active) => assertExact(entry, active, true)';
           source = replaceObservation(

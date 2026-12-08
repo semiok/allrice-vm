@@ -244,6 +244,32 @@ export function createRowLockAudit(
       : symbol;
   }
 
+  /** Recognize the two session SET choices without interpreting arbitrary SQL. */
+  function transactionModeChoice(argument: ts.Expression) {
+    if (!ts.isConditionalExpression(argument)) return false;
+    const { condition, whenTrue, whenFalse } = argument;
+    if (
+      !ts.isBinaryExpression(condition) ||
+      condition.operatorToken.kind !== ts.SyntaxKind.EqualsEqualsEqualsToken ||
+      !ts.isIdentifier(condition.left) ||
+      !ts.isStringLiteral(condition.right)
+    )
+      return false;
+    const binding = symbolOf(condition.left)?.valueDeclaration;
+    const parameter =
+      binding && ts.isBindingElement(binding) ? binding.parent.parent : binding;
+    return (
+      parameter !== undefined &&
+      ts.isParameter(parameter) &&
+      [whenTrue, whenFalse].every(
+        (arm) =>
+          ts.isStringLiteralLike(arm) &&
+          (arm.text === 'set default_transaction_read_only = on' ||
+            arm.text === 'set default_transaction_read_only = off'),
+      )
+    );
+  }
+
   // Declaration identity keeps captured defaults separate from shadowed names.
   const emptyPrefix = '\0empty:';
   const emptyKey = (parameter: ts.ParameterDeclaration) =>
@@ -1404,12 +1430,13 @@ export function createRowLockAudit(
           if (SQL_WRITE.test(text)) summary.writes = true;
         }
         if (
-          !(
+          (!(
             ts.isStringLiteral(argument) ||
             ts.isNoSubstitutionTemplateLiteral(argument) ||
             ts.isTemplateExpression(argument)
           ) ||
-          spans.some((span) => span === null)
+            spans.some((span) => span === null)) &&
+          !transactionModeChoice(argument)
         ) {
           const where = label(node);
           summary.unresolved.push(`${where.file} unsafe(<dynamic SQL>)`);

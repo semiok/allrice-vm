@@ -20,8 +20,15 @@ import {
   createLinkedAbortSignal,
   PostgresPersonVmStore,
 } from '@allrice/person-vm';
-import { getDatabase, withDatabaseShortReadProjection } from './core/client.ts';
-import { settleDEntryA2WritesAfterVmStop } from './d-entry-a2-write-revocation.ts';
+import {
+  getDatabase,
+  withDatabaseShortRead,
+  withDatabaseShortReadProjection,
+} from './core/client.ts';
+import {
+  recordLockedDEntryA2ScheduleWrite,
+  settleDEntryA2WritesAfterVmStop,
+} from './d-entry-a2-write-revocation.ts';
 import { assertDEntryCutoverAdmission } from './d-entry-account-cutover.ts';
 import type { DEntryTaskExecutionTransition } from './d-entry-task-queue.ts';
 
@@ -467,9 +474,10 @@ async function lockOrphanedIdleStop(
 
 function executionWriter(
   tx: TransactionSql,
-  key: DEntryAccountHostKey,
+  host: ReturnType<typeof hostRecord>,
   touch: () => void,
 ) {
+  const { key } = host;
   async function insert(
     ref: DEntryAccountExecutionKey,
     stage: DEntryAccountExecutionStage,
@@ -516,6 +524,22 @@ function executionWriter(
   return {
     tx,
     touch,
+    recordScheduleWrite(
+      jobId: string,
+      binding: DEntryEmployeeSessionBinding,
+      occurrenceId: string,
+      attemptId: string,
+    ) {
+      if (host.jobId !== jobId) return denied();
+      return recordLockedDEntryA2ScheduleWrite(
+        tx,
+        key,
+        jobId,
+        binding,
+        occurrenceId,
+        attemptId,
+      );
+    },
     /** A4's queue and this A3 execution row commit or roll back together.
      * A reservation by itself needs no inbox fence. Armed attempts do. */
     async advance(change: DEntryTaskExecutionTransition) {
@@ -769,6 +793,12 @@ export function createDEntryAccountHostStore(
   }
 
   return {
+    withReadSnapshot<T>(
+      signal: AbortSignal,
+      read: (tx: TransactionSql, active: AbortSignal) => Promise<T>,
+    ) {
+      return withDatabaseShortRead(signal, read, sql, { repeatableRead: true });
+    },
     async read(personId: string, transaction?: TransactionSql) {
       const read = (reader: ISql) =>
         reader<HostRow[]>`select * from allrice_d_entry_account_hosts
@@ -884,10 +914,10 @@ export function createDEntryAccountHostStore(
         if (options.requireCutover)
           await assertDEntryCutoverAdmission(tx, 'account');
         await lockCurrentVm(tx, key);
-        await exact(tx, key, ['running']);
+        const host = await exact(tx, key, ['running']);
         let active = false;
         const value = await operation(
-          executionWriter(tx, key, () => {
+          executionWriter(tx, host, () => {
             active = true;
           }),
         );
@@ -1248,6 +1278,9 @@ export function createDEntryAccountHostStore(
   };
 }
 
-export type DEntryAccountHostStore = ReturnType<
-  typeof createDEntryAccountHostStore
->;
+type AccountHostStore = ReturnType<typeof createDEntryAccountHostStore>;
+export type DEntryAccountHostStore = Omit<
+  AccountHostStore,
+  'withReadSnapshot'
+> &
+  Partial<Pick<AccountHostStore, 'withReadSnapshot'>>;

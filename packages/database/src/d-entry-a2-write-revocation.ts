@@ -306,6 +306,24 @@ async function registerDEntryA2Write(
   operationId: string,
   source?: 'page-terminal',
 ) {
+  const employeeId = await authorizeWriteRegistration(tx, host, binding);
+  return insertWriteRegistration(
+    tx,
+    host,
+    jobId,
+    binding,
+    employeeId,
+    operationId,
+    source === 'page-terminal',
+    tx`from allrice_d_entry_account_hosts where ${hostScope(tx, host, jobId)} and phase='running'`,
+  );
+}
+
+async function authorizeWriteRegistration(
+  tx: TransactionSql,
+  host: DEntryAccountHostKey,
+  binding: DEntryEmployeeSessionBinding,
+) {
   if (
     host.organizationId !== binding.organizationId ||
     host.personId !== binding.personId ||
@@ -326,6 +344,19 @@ async function registerDEntryA2Write(
     binding,
     observedEmployeeId,
   );
+  return employeeId;
+}
+
+async function insertWriteRegistration(
+  tx: TransactionSql,
+  host: DEntryAccountHostKey,
+  jobId: string,
+  binding: DEntryEmployeeSessionBinding,
+  employeeId: string,
+  operationId: string,
+  pageTerminal: boolean,
+  hostCheck: ReturnType<typeof hostScope>,
+) {
   const [accepted] = await tx<
     { registration_seq: string }[]
   >`insert into allrice_d_entry_a2_write_operations
@@ -333,11 +364,44 @@ async function registerDEntryA2Write(
         vm_id,instance_id,lease_epoch,generation,job_id,native_session_id,page_terminal)
     select ${operationId},${binding.organizationId},${binding.workspaceId},${binding.personId},
       ${binding.employeeInstanceId},${employeeId},${host.vmId},${host.instanceId},${host.leaseEpoch},
-      ${host.generation},${jobId},${binding.nativeSessionId},${source === 'page-terminal'}
-    from allrice_d_entry_account_hosts where ${hostScope(tx, host, jobId)} and phase='running'
+      ${host.generation},${jobId},${binding.nativeSessionId},${pageTerminal}
+    ${hostCheck}
     on conflict (operation_id) do nothing returning registration_seq::text`;
   if (!accepted) return denied();
   return accepted.registration_seq;
+}
+
+/** The A3 writer already pinned the exact running Host and Guest job, and
+ * holds the attempt and session operation locks until both rows commit. */
+export async function recordLockedDEntryA2ScheduleWrite(
+  tx: TransactionSql,
+  host: DEntryAccountHostKey,
+  jobId: string,
+  binding: DEntryEmployeeSessionBinding,
+  occurrenceId: string,
+  attemptId: string,
+): Promise<void> {
+  const employeeId = await authorizeWriteRegistration(tx, host, binding);
+  const insert = (id: string) =>
+    insertWriteRegistration(
+      tx,
+      host,
+      jobId,
+      binding,
+      employeeId,
+      id,
+      false,
+      tx``,
+    );
+  await insert(occurrenceId);
+  await finishDEntryA2Write(
+    tx,
+    host,
+    jobId,
+    binding.nativeSessionId,
+    occurrenceId,
+  );
+  await insert(attemptId);
 }
 
 /** Settle only the original model-sync registration. The sequence is

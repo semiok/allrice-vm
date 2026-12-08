@@ -169,6 +169,7 @@ import { createProductionEgressAuthority } from '../person-vm/production-egress-
 import { createProductionNativeModelExecution } from '../person-vm/production-native-model-execution.js';
 import { createProductionAccountModelDispatch } from '../person-vm/production-sources.js';
 import { withAccountModelDispatchTransaction } from '../person-vm/production-dentry-business.js';
+import type { ReadModelRouteSnapshot } from '../person-vm/model-authorization/codex-subscription.js';
 import {
   createProductionNativeMemorySource,
   selectNativeMemoryConfiguration,
@@ -2935,6 +2936,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       const active = test.signal;
       const cleanup: (() => Promise<void>)[] = [];
       const roots: string[] = [];
+      const schedulePrompt = '请在两小时后提醒我核对报告。';
       const plans = ['before', 'after', 'receipt', 'unknown'].map((fault) => ({
         fault,
         requestId: randomUUID(),
@@ -3009,11 +3011,23 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           if (!call) throw Error('Missing fixture model reference');
           references.delete(ref);
           const payload = JSON.parse(Buffer.concat(chunks).toString()) as {
-            messages?: { role: string }[];
+            messages?: {
+              role: string;
+              content?: string | { type: string; text?: string }[];
+            }[];
           };
           const title = scheduled.get(call.sessionId);
+          // DSH can append skill reminders with role=user between model steps.
           const lastInput = payload.messages?.findLast(
-            ({ role }) => role === 'user' || role === 'tool',
+            ({ role, content }) =>
+              role === 'tool' ||
+              (role === 'user' &&
+                (content === schedulePrompt ||
+                  (Array.isArray(content) &&
+                    content.some(
+                      (part) =>
+                        part.type === 'text' && part.text === schedulePrompt,
+                    )))),
           );
           const create = !call.title && lastInput?.role === 'user';
           if (create) {
@@ -3318,9 +3332,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
                     request: {
                       sessionId: binding.nativeSessionId,
                       requestId: plan.requestId,
-                      content: [
-                        { type: 'text', text: '请在两小时后提醒我核对报告。' },
-                      ],
+                      content: [{ type: 'text', text: schedulePrompt }],
                       mode: 'queue',
                     },
                   },
@@ -10124,6 +10136,10 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
               accountModelPin: () => undefined,
               select: () => model,
               assertCurrent: async () => fixture.lifetime.signal,
+              async observeCurrent(_call, signal, observe) {
+                await observe(signal, async () => {});
+                return fixture.lifetime.signal;
+              },
               guestCatalog: vi.fn(),
               applies: () => false,
             },
@@ -11130,6 +11146,14 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
 
               select: () => fallback,
               assertCurrent: async () => lifetime.signal,
+              async observeCurrent(
+                _call: unknown,
+                signal: AbortSignal,
+                observe: ReadModelRouteSnapshot,
+              ) {
+                await observe(signal, async () => {});
+                return lifetime.signal;
+              },
               guestCatalog: vi.fn(),
               applies: () => false,
             },

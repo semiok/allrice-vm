@@ -6434,7 +6434,17 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             });
           await page
             .getByRole('button', { name: /选择模型，当前.*OpenAI API.*High/ })
-            .waitFor();
+            .waitFor()
+            .catch(async (cause: unknown) => {
+              throw Error(
+                JSON.stringify({
+                  catalog: browserModelCatalog,
+                  modelProjections,
+                  picker: await page.locator('body').ariaSnapshot(),
+                }),
+                { cause },
+              );
+            });
           const requestModel = (endpoint: string, args: object) =>
             modelCarrier!.rpc(
               context,

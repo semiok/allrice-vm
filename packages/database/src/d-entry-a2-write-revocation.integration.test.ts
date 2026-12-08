@@ -173,6 +173,40 @@ suite('A2 durable write admission and revocation on PostgreSQL', () => {
     return { db, f, host, jobId, store, employeeSession, login, context };
   }
 
+  it('records a native schedule occurrence once and rejects a different Guest job', async () => {
+    const { db, host, jobId, store, employeeSession } = await setup();
+    const { binding, finish } = await employeeSession(
+      'Register my daily check-in',
+    );
+    const occurrence = randomUUID();
+    const attempt = randomUUID();
+    const retry = randomUUID();
+    const register = (job: string, id: string) =>
+      store.withWriter(host, (writer) =>
+        writer.recordScheduleWrite(job, binding, occurrence, id),
+      );
+
+    await expect(register('another-job', attempt)).rejects.toThrow();
+    await register(jobId, attempt);
+    await finish(attempt);
+    await expect(register(jobId, retry)).rejects.toThrow();
+    const rows =
+      await db`select operation_id, native_session_id, job_id, completion_kind
+      from allrice_d_entry_a2_write_operations
+      where operation_id in ${db([occurrence, attempt, retry])}`;
+    expect(rows).toHaveLength(2);
+    expect(rows).toEqual(
+      expect.arrayContaining(
+        [occurrence, attempt].map((id) => ({
+          operation_id: id,
+          native_session_id: binding.nativeSessionId,
+          job_id: jobId,
+          completion_kind: 'guest-joined',
+        })),
+      ),
+    );
+  });
+
   it('separates picker drift, expired login, and trusted publication denial', async () => {
     const { db, f, login, context, host, jobId, employeeSession } =
       await setup();

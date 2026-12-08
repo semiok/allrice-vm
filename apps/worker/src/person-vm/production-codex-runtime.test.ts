@@ -34,6 +34,8 @@ import { join } from 'node:path';
 import { zstdDecompressSync } from 'node:zlib';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { createProductionCodexRuntime } from './production-codex-runtime.js';
+import type { BusinessTransaction } from './production-dentry-business.js';
+import type { ReadModelRouteSnapshot } from './model-authorization/codex-subscription.js';
 import { createProductionModelRouting } from './production-model-routing.js';
 import {
   awaitAccountAuthorityRead,
@@ -638,6 +640,46 @@ it('reuses the real Codex SSE connection across turns and replaces it when the s
     ]);
   }
 }, 15_000);
+
+it('reads the subscription in the caller snapshot after reading the live credential', async () => {
+  await saveSyntheticGrant();
+  const signal = controller().signal;
+  const host = await createProductionCodexRuntime(signal, 'test-owner');
+  try {
+    const generation = await host.assertCurrent(signal);
+    const describe = vi.spyOn(LocalCredentials.prototype, 'describeRecord');
+    state.statementTimeout.mockClear();
+    state.subscription.mockClear();
+    const observe: ReadModelRouteSnapshot = async (active, read) => {
+      expect(describe).toHaveBeenCalled();
+      return read(state.subscription as unknown as BusinessTransaction, active);
+    };
+    try {
+      await expect(host.observeCurrent(signal, observe)).resolves.toBe(
+        generation,
+      );
+      expect(state.statementTimeout).not.toHaveBeenCalled();
+      expect(state.subscription).toHaveBeenCalledOnce();
+
+      const refused = Error('Account login revoked');
+      await expect(
+        host.observeCurrent(signal, async () => {
+          throw refused;
+        }),
+      ).rejects.toBe(refused);
+      expect(generation.aborted).toBe(false);
+      state.subscription.mockResolvedValue([]);
+      await expect(host.observeCurrent(signal, observe)).rejects.toMatchObject({
+        code: 'AUTHORIZATION_DENIED',
+      });
+      expect(generation.aborted).toBe(true);
+    } finally {
+      describe.mockRestore();
+    }
+  } finally {
+    await host.close();
+  }
+});
 
 it('does not enable the route without a grant from the managed store', async () => {
   state.subscription.mockResolvedValue([]);

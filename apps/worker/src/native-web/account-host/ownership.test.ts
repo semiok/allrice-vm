@@ -10,6 +10,7 @@ import { PostgresPersonVmStore } from '@allrice/person-vm';
 import { deferred } from '../../../../../packages/model-gateway/src/gateway.fixture.ts';
 import { afterEach, expect, it, vi } from 'vitest';
 import { AccountAuthorityLeaseBusy } from '../../d-entry/account-stream-authority.js';
+import type { BusinessTransaction } from '../../person-vm/production-dentry-business.js';
 import * as nativeWeb from '../owner.js';
 import type { NativeWebOwner } from '../owner.js';
 import { createAccountHostSupervisor } from '../account-host-supervisor.js';
@@ -490,6 +491,13 @@ it.each([
     const current = entry();
     const rejected = Error('physical proof rejected');
     const assertExact = vi.fn().mockRejectedValue(rejected);
+    const transaction = {} as BusinessTransaction;
+    vi.spyOn(database, 'getDatabase').mockReturnValue(
+      {} as ReturnType<typeof database.getDatabase>,
+    );
+    const snapshot = vi
+      .spyOn(database, 'withDatabaseShortRead')
+      .mockImplementation((signal, read) => read(transaction, signal));
     const dispatch = vi.fn();
     const service = createAccountHostReverseService(
       new Map([[current.host.personId, current]]),
@@ -517,9 +525,12 @@ it.each([
       expect.any(AbortSignal),
       true,
       pinsJob ? current.job!.jobId : undefined,
-      command === 'watch-tool-grants'
-        ? { shortRead: true, toolLeaseId: id }
+      command === 'watch-tool-grants' || command === 'read-session'
+        ? { transaction }
         : { shortRead: true },
+    );
+    expect(snapshot).toHaveBeenCalledTimes(
+      command === 'watch-tool-grants' || command === 'read-session' ? 1 : 0,
     );
     expect(dispatch).not.toHaveBeenCalled();
   },

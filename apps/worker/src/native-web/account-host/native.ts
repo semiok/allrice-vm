@@ -127,17 +127,24 @@ export function createAccountHostNative(
       ? { entry, id: options.toolLeaseId }
       : undefined;
     const dedicated = PostgresPersonVmStore.usesDedicatedReads();
-    const check = async (transaction?: BusinessTransaction) => {
+    const readSignal =
+      options?.shortRead || dedicated
+        ? signal
+        : PostgresPersonVmStore.proofReadSignalFor(entry.host.personId);
+    const check = async (
+      transaction?: BusinessTransaction,
+      active = signal,
+      wholeLease = false,
+    ) => {
+      const readLease = wholeLease ? undefined : lease;
       let busy: AccountAuthorityLeaseBusy | undefined;
       try {
         await assertPhysical(
           entry.host,
-          signal,
+          active,
           guestReadJobId !== undefined,
-          options?.shortRead || dedicated
-            ? signal
-            : PostgresPersonVmStore.proofReadSignalFor(entry.host.personId),
-          lease,
+          readSignal,
+          readLease,
           transaction,
         );
       } catch (error) {
@@ -147,14 +154,14 @@ export function createAccountHostNative(
       const personId = entry.host.personId;
       const readHost = () => input.store.read(personId);
       const row = await readCurrent(
-        signal,
+        active,
         () => {
           if (transaction) return input.store.read(personId, transaction);
           return options?.shortRead
             ? withShortProof(entry, signal, readHost)
             : readHost();
         },
-        lease,
+        readLease,
       );
       const stopping =
         row?.phase === 'stopping' && (busy || row.stopReason === 'idle');
@@ -173,18 +180,24 @@ export function createAccountHostNative(
           throw new PersonVmError('AUTHORIZATION_DENIED');
         throw unavailable();
       }
-      signal.throwIfAborted();
+      active.throwIfAborted();
       if (busy || stopping) throw busy ?? new AccountAuthorityLeaseBusy();
       return row;
     };
-    if (
-      !options?.transaction &&
-      options?.shortRead &&
-      dedicated &&
-      input.store.withDedicatedRead
-    )
+    if (options?.transaction) return check(options.transaction);
+    if (options?.shortRead && dedicated && input.store.withDedicatedRead)
       return await input.store.withDedicatedRead(signal, check);
-    return await check(options?.transaction);
+    const snapshot = input.store.withReadSnapshot;
+    if (!dedicated && snapshot) {
+      if (lease)
+        return readAccountToolLease(entry, lease.id, signal, () =>
+          snapshot(readSignal ?? signal, (tx, active) =>
+            check(tx, active, true),
+          ),
+        );
+      return await snapshot(readSignal ?? signal, check);
+    }
+    return await check();
   }
 
   async function assertExact(
@@ -355,12 +368,16 @@ export function createAccountHostNative(
     entry: Entry,
     owner: NativeWebOwner,
     signal: AbortSignal,
-    options: { shortRead: true } = { shortRead: true },
+    options: { shortRead: true; transaction?: BusinessTransaction } = {
+      shortRead: true,
+    },
   ) {
     owner.revoked.throwIfAborted();
     using current = createLinkedAbortSignal([signal, owner.revoked]);
     const read =
-      entry.job && accountWorkbenchCarrierRead(entry.host, entry.job.jobId);
+      !options.transaction &&
+      entry.job &&
+      accountWorkbenchCarrierRead(entry.host, entry.job.jobId);
     if (read)
       await read(current.signal, (transaction, active) =>
         assertExact(entry, active, false, undefined, {

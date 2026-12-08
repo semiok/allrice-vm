@@ -286,6 +286,7 @@ suite('production account idle ownership', () => {
       const readers = createAccountUpgradeReaders(trusted, vmStore, accounts);
       const stop = new AbortController();
       const ownerRevoked = new AbortController();
+      const ownerJobExited = new AbortController();
       const signal = AbortSignal.any([stop.signal, testSignal]);
       const unexpected = async () => {
         throw Error('Unexpected Guest operation');
@@ -298,6 +299,7 @@ suite('production account idle ownership', () => {
       };
       const owner = {
         revoked: ownerRevoked.signal,
+        jobExited: ownerJobExited.signal,
         async readAccountControl(_secret, body, assertCurrent, active) {
           const envelope = JSON.parse(body);
           expect(envelope).toMatchObject({
@@ -319,7 +321,7 @@ suite('production account idle ownership', () => {
         },
       } satisfies Pick<
         NonNullable<Entry['owner']>,
-        'revoked' | 'readAccountControl' | 'readNativeActivity'
+        'revoked' | 'jobExited' | 'readAccountControl' | 'readNativeActivity'
       > as unknown as NonNullable<Entry['owner']>;
       const entry: Entry = {
         host,
@@ -494,7 +496,7 @@ suite('production account idle ownership', () => {
           ordinaryVmNewTcp: 0,
         });
 
-        // The first proof also supplies the Host phase, without a third Host read.
+        // One snapshot supplies the VM and the Host phase for this observation.
         entry.model = {
           key: host,
           guest: owner,
@@ -511,8 +513,8 @@ suite('production account idle ownership', () => {
             guest: owner,
           });
           expect(opened - beforeModelProof).toBe(0);
-          expect(vmReads).toHaveBeenCalledTimes(2);
-          expect(hostReads).toHaveBeenCalledTimes(2);
+          expect(vmReads).toHaveBeenCalledOnce();
+          expect(hostReads).toHaveBeenCalledOnce();
           expect(taskRuntime).toHaveBeenCalledOnce();
 
           const observed = deferred();
@@ -541,10 +543,14 @@ suite('production account idle ownership', () => {
               { now: () => new Date(), ttlMs: 5_000 },
               async () => {
                 resume.resolve();
-                await expect(checking).resolves.toBeInstanceOf(
+                await expect(checking).resolves.toMatchObject({
+                  key: host,
+                  guest: owner,
+                });
+                await expect(currentModel(host, signal)).rejects.toBeInstanceOf(
                   AccountAuthorityLeaseBusy,
                 );
-                expect(taskRuntime).toHaveBeenCalledOnce();
+                expect(taskRuntime).toHaveBeenCalledTimes(2);
               },
             );
           } finally {
@@ -1762,9 +1768,10 @@ suite('production account idle ownership', () => {
                       },
                       'brand-media-cancellation',
                       caller.signal,
-                      (active) =>
+                      (active, transaction) =>
                         native.assertExact(entry, active, true, jobId, {
                           shortRead: true,
+                          transaction,
                         }),
                     )
                   : guestRead(
@@ -1883,9 +1890,9 @@ suite('production account idle ownership', () => {
           let timeouts = 0;
           const observed = vi
             .spyOn(readers.vm, 'read')
-            .mockImplementation(async (personId, active) => {
+            .mockImplementation(async (...args) => {
               try {
-                return await read(personId, active);
+                return await read(...args);
               } catch (error) {
                 if (
                   error instanceof Error &&
@@ -2011,30 +2018,30 @@ suite('production account idle ownership', () => {
         });
 
         const observedControl = vi.spyOn(control, 'get');
-        const readHost = readers.account.read;
-        const readScopes: boolean[] = [];
-        const observedHostReads = vi
-          .spyOn(readers.account, 'read')
-          .mockImplementation((personId) => {
-            const active = PostgresPersonVmStore.proofReadSignalFor(personId);
-            readScopes.push(
-              personId === host.personId && active?.aborted === false,
-            );
-            return readHost(personId);
-          });
+        const observedAttached = vi.spyOn(control, 'attached');
+        const observedHostReads = vi.spyOn(readers.account, 'read');
+        const observedVmReads = vi.spyOn(vmStore, 'read');
         try {
           await expect(
             assembly.runningControl(host, signal, undefined, true),
           ).resolves.toBe(guest);
-          expect(observedControl).toHaveBeenLastCalledWith(
-            host,
-            jobId,
-            signal,
-            { shortRead: true },
+          expect(observedControl).not.toHaveBeenCalled();
+          expect(observedAttached).toHaveBeenCalledExactlyOnceWith(host, jobId);
+          const tx = observedHostReads.mock.calls[0]?.[1];
+          expect(typeof tx).toBe('function');
+          expect(observedHostReads).toHaveBeenCalledExactlyOnceWith(
+            host.personId,
+            tx,
           );
-          expect(readScopes).toEqual([true, true]);
+          expect(observedVmReads).toHaveBeenCalledExactlyOnceWith(
+            host.personId,
+            expect.any(AbortSignal),
+            tx,
+          );
         } finally {
+          observedVmReads.mockRestore();
           observedHostReads.mockRestore();
+          observedAttached.mockRestore();
           observedControl.mockRestore();
         }
 
@@ -2169,14 +2176,14 @@ suite('production account idle ownership', () => {
           code: 'AUTHORIZATION_DENIED',
         });
 
-        // Hold get()'s physical read. runningControl uses the raw VM store.
+        // Hold the joined physical read while the attached Guest retires.
         const getChecked = deferred();
         const returnRow = deferred();
-        const read = readers.vm.read;
+        const read = vmStore.read.bind(vmStore);
         const reads = vi
-          .spyOn(readers.vm, 'read')
-          .mockImplementationOnce(async (personId, active) => {
-            const row = await read(personId, active);
+          .spyOn(vmStore, 'read')
+          .mockImplementationOnce(async (personId, active, tx) => {
+            const row = await read(personId, active, tx);
             getChecked.resolve();
             await returnRow.promise;
             return row;
@@ -2192,6 +2199,7 @@ suite('production account idle ownership', () => {
               throw Error('Guest check ended before revocation');
             }),
           ]);
+          ownerJobExited.abort(revoked);
           ownerRevoked.abort(revoked);
           returnRow.resolve();
           await expect(checked).resolves.toMatchObject({
@@ -2208,6 +2216,9 @@ suite('production account idle ownership', () => {
 
         const nextOwner = new AbortController();
         entry.guest = { ...guest, revoked: nextOwner.signal };
+        const attachment = vi
+          .spyOn(control, 'attached')
+          .mockReturnValueOnce(null);
         const get = control.get;
         const calls = vi
           .spyOn(control, 'get')
@@ -2226,6 +2237,7 @@ suite('production account idle ownership', () => {
           });
           expect(nextOwner.signal.aborted).toBe(true);
         } finally {
+          attachment.mockRestore();
           calls.mockRestore();
         }
       } finally {

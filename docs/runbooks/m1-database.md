@@ -173,6 +173,14 @@ grep -E "out of shared memory|too many clients" ~/allrice40-dev/.local/postgres/
 
 如果占用来自 `allrice40_qa_*`，停止自己的测试，联系其他任务的负责人处理其占用。调整独立集群的 `max_locks_per_transaction` 须由发布负责人安排重启。
 
+## 账号 Worker 的 PG 读连接预算
+
+同一主库、数据库角色和端点共用 `ALLRICE_ACCOUNT_PG_READER_WORKERS`。它是最多四个唯一读连接所有者 UUID 的逗号分隔名单。每个 Worker 用 `ALLRICE_ACCOUNT_PG_READER_OWNER` 标识自己的独占部署槽位。程序将主库读写池的四个名额分给名单内的槽位，把专用只读池的一个名额交给排序第一的槽位。名单内没有专用只读份额的 Worker 通过既有通用短读池取得账户 Host 的只读 SQL 快照，适用于正常挂接与普通库存。冻结采样使用既有独占读取。
+
+M1 发布脚本和单 Worker Compose 配置分配整份预算。多 Worker 部署由发布控制面使用同一名单，每个槽位同一时间仅一个实例。保留该槽位在 `ALLRICE_STORAGE_ROOT/.account-pg-readers/` 的退役凭据。正常关闭在查询确认结束、退役时限届满后清除凭据。进程异常退出后，继任实例用同一 PostgreSQL 服务端的 `pg_stat_activity` 验证前任。只有前任两个应用名 `allrice-<所有者 UUID>-admission-binding` 和 `allrice-<所有者 UUID>-account-dedicated` 已退出，继任才能接管。
+
+前任存在未证实的启动、数据库端点变更或原服务端身份无法核对时，槽位保持隔离。变更名单、迁移 Worker 存储或人工解除隔离前，先按发布排空流程停止原 Worker 并证明原端点（含代理上游）的旧 backend 已退出。将退出证据与原凭据归档，再启用继任槽位。
+
 ## 每日备份
 
 `backup` 告警：launchd `ai.bplabs.allrice40-dev-backup` 每天 04:00 跑 `~/allrice40-dev/bin/backup-daily`。

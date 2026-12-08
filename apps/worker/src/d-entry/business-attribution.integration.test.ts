@@ -1402,11 +1402,19 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
           let checks = 0;
           const observe = vi
             .spyOn(vmStore, 'read')
-            .mockImplementation(async (personId) => {
+            .mockImplementation(async (personId, signal, tx) => {
               ++checks;
+              if (scenario === 'session') {
+                const sampled = await readVm(personId, signal, tx);
+                if (checks === 3)
+                  await db`update person_virtual_machines set lease_owner=${leaseOwner},
+                    lease_expires_at=clock_timestamp() + interval '10 seconds'
+                    where person_id=${personId}`;
+                if (checks === 4) await releaseLease();
+                return sampled;
+              }
               if (checks === 4 && scenario === 'grant') await releaseLease();
-              if (checks !== (scenario === 'session' ? 4 : 3))
-                return readVm(personId);
+              if (checks !== 3) return readVm(personId);
               if (scenario === 'revoked') {
                 const current = await readVm(personId);
                 await db`delete from allrice_settings where scope_type='user'
@@ -1419,12 +1427,7 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
               where person_id=${personId}`;
               // Acquire the lease after the outer Host check samples this
               // row. The protected grant read must see the later lease.
-              if (scenario === 'grant') return current;
-              try {
-                return await readVm(personId);
-              } finally {
-                await releaseLease();
-              }
+              return current;
             });
           const active = AbortSignal.any([
             stop.signal,
@@ -1577,7 +1580,7 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
           expect(readWarnings).toHaveBeenCalledWith(
             '[person-vm] account Guest session read failed',
             expect.objectContaining({
-              stage: 'projection',
+              stage: 'delivery',
               errorCode: 'AUTHORIZATION_DENIED',
             }),
           );

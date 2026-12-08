@@ -381,11 +381,13 @@ for sub in ('storage', 'executions', 'dsh-runtime', 'native-once-control', 'nati
     os.makedirs(f'{L}/{sub}', mode=0o700, exist_ok=True); os.chmod(f'{L}/{sub}', 0o700)
 dburl = f'postgres://{os.environ.get("USER","snow")}@127.0.0.1:5434/{db}'
 worker_url = f'http://127.0.0.1:{worker}'
+reader_owner = str(uuid.uuid4())
 once = {'artifactId': art, 'profileId': 'allrice-once-control-v1', 'storageId': f'allrice-qa-{task}-once-{uuid.uuid4().hex[:8]}', 'stateRoot': f'{L}/native-once-control'}
 rec = {'artifactId': art, 'profileId': 'allrice-recurring-control-v1', 'storageId': f'allrice-qa-{task}-recurring-{uuid.uuid4().hex[:8]}', 'stateRoot': f'{L}/native-recurring-control'}
 overrides = {
     'DATABASE_URL': dburl, 'ALLRICE_WEB_PORT': web, 'ALLRICE_WORKER_PORT': worker,
     'ALLRICE_WORKER_INTERNAL_URL': worker_url, 'ALLRICE_STORAGE_ROOT': f'{L}/storage',
+    'ALLRICE_ACCOUNT_PG_READER_OWNER': reader_owner, 'ALLRICE_ACCOUNT_PG_READER_WORKERS': reader_owner,
     'ALLRICE_NATIVE_ONCE_REFERENCE': json.dumps(once, separators=(',', ':')),
     'ALLRICE_NATIVE_RECURRING_REFERENCE': json.dumps(rec, separators=(',', ':')),
 }

@@ -40,6 +40,7 @@ import {
   withLinkedAbortSignal,
 } from '@allrice/person-vm';
 import type { VmStartupMemoryWait } from '../memory-gate.js';
+import type { BusinessTransaction } from '../person-vm/production-dentry-business.js';
 import { joinsAccountPresentationWrite } from '../native-web/account-presentation-rpc.js';
 import {
   AccountWorkbenchHostLost,
@@ -581,6 +582,7 @@ export function createStageAAccountWorkbenchOwner(input: {
         next: RequestContext,
         signal: AbortSignal,
         observe?: true,
+        read?: (tx: BusinessTransaction, active: AbortSignal) => Promise<void>,
       ) {
         using activeLink = createLinkedAbortSignal([signal, revoked]);
         const active = activeLink.signal;
@@ -611,27 +613,6 @@ export function createStageAAccountWorkbenchOwner(input: {
             throw error;
           }
         };
-        for (let retried = false; ; retried = true) {
-          try {
-            await PostgresPersonVmStore.withProofReadSignal(
-              binding.personId,
-              active,
-              () => runtime.service.assertCurrentBinding(next, binding, active),
-            );
-            break;
-          } catch (error) {
-            active.throwIfAborted();
-            if (
-              !(error instanceof PersonVmError) ||
-              (error.code !== 'LEASE_CONFLICT' && error.code !== 'LEASE_LOST')
-            )
-              throw error;
-            // The generic Person VM read conflates a busy lease and a stopped
-            // VM. Check the exact Host before retrying a possibly ended lease.
-            await currentControl();
-            if (retried || error.code === 'LEASE_LOST') throw error;
-          }
-        }
         const checkCarrier = async (
           current: typeof control,
           checking: AbortSignal,
@@ -647,28 +628,79 @@ export function createStageAAccountWorkbenchOwner(input: {
           await carrier.assertCurrent(next, checking);
           checking.throwIfAborted();
         };
-        try {
-          if (runtime.checkWorkbenchRoute)
-            await runtime.checkWorkbenchRoute(
-              {
-                root: activeRoot,
-                loginId: next.sessionId,
-                host: control.host,
-                jobId: control.jobId,
-              },
-              binding,
-              active,
-              checkCarrier,
-              observe,
-            );
-          else await checkCarrier(await currentControl(), active);
-        } catch (error) {
-          if (
-            error instanceof AccountWorkbenchHostLost ||
-            error instanceof DEntryNativeHostReplaced
-          )
-            documentStop.abort(error);
-          throw error;
+        for (let retried = false; ; retried = true) {
+          let bindingFailure: unknown;
+          let publishAccess: (() => void) | undefined;
+          const verifyBinding = async (
+            transaction?: BusinessTransaction,
+            checking = active,
+          ) => {
+            try {
+              if (transaction)
+                publishAccess =
+                  await runtime.service.assertCurrentBindingInTransaction(
+                    next,
+                    binding,
+                    checking,
+                    transaction,
+                  );
+              else
+                await PostgresPersonVmStore.withProofReadSignal(
+                  binding.personId,
+                  checking,
+                  () =>
+                    runtime.service.assertCurrentBinding(
+                      next,
+                      binding,
+                      checking,
+                    ),
+                );
+            } catch (error) {
+              bindingFailure = error;
+              throw error;
+            }
+            if (transaction) await read?.(transaction, checking);
+          };
+          try {
+            if (runtime.checkWorkbenchRoute)
+              await runtime.checkWorkbenchRoute(
+                {
+                  root: activeRoot,
+                  loginId: next.sessionId,
+                  host: control.host,
+                  jobId: control.jobId,
+                },
+                binding,
+                active,
+                checkCarrier,
+                observe,
+                verifyBinding,
+              );
+            else {
+              await verifyBinding();
+              await checkCarrier(await currentControl(), active);
+            }
+            active.throwIfAborted();
+            publishAccess?.();
+            break;
+          } catch (error) {
+            if (
+              error instanceof AccountWorkbenchHostLost ||
+              error instanceof DEntryNativeHostReplaced
+            )
+              documentStop.abort(error);
+            active.throwIfAborted();
+            if (
+              error !== bindingFailure ||
+              !(error instanceof PersonVmError) ||
+              (error.code !== 'LEASE_CONFLICT' && error.code !== 'LEASE_LOST')
+            )
+              throw error;
+            // The read has joined. Check the exact Host before retrying a
+            // possibly ended VM lease.
+            await currentControl();
+            if (retried || error.code === 'LEASE_LOST') throw error;
+          }
         }
         active.throwIfAborted();
       }
@@ -679,6 +711,21 @@ export function createStageAAccountWorkbenchOwner(input: {
       let activeRoot = root;
       async function directory(next: RequestContext, signal: AbortSignal) {
         const mark = ++revision;
+        if (runtime.checkWorkbenchRoute) {
+          let result:
+            Awaited<ReturnType<typeof readDEntryAccountDirectory>> | undefined;
+          await assertCurrent(next, signal, undefined, async (tx, active) => {
+            result = await readDEntryAccountDirectory(
+              next,
+              activeSelection,
+              binding.vmId,
+              active,
+              { allowArchivedAnchor: true, transaction: tx },
+            );
+          });
+          if (!result) throw denied();
+          return { revision: mark, ...result };
+        }
         await assertCurrent(next, signal);
         const result = await readDEntryAccountDirectory(
           next,
@@ -741,7 +788,6 @@ export function createStageAAccountWorkbenchOwner(input: {
           carrier.jobId !== control.jobId
         )
           throw denied();
-        await assertCurrent(context, caller);
         const snapshot = await directory(context, caller);
         const document: DEntryAccountDocument = {
           scope,

@@ -8,6 +8,7 @@ import {
   type DEntryIdentity,
   type RequestContext,
 } from '@allrice/contracts';
+import type { TransactionSql } from 'postgres';
 import { DataAccessError } from './data.ts';
 import {
   authorizeSessionHistoryOwner,
@@ -207,9 +208,12 @@ export async function readDEntryEmployeeDirectory(
     documentOnly?: boolean;
     accountVmId?: string;
     accountWorkspaceOnly?: boolean;
+    transaction?: TransactionSql;
   } = {},
 ) {
   const selection = DEntrySelectionInputSchema.parse(input);
+  if (options.transaction && !options.accountWorkspaceOnly)
+    throw new DataAccessError('authorization_denied');
   const employee = options.accountWorkspaceOnly
     ? null
     : await requireDEntryNativeIdentity(context, selection);
@@ -233,47 +237,45 @@ export async function readDEntryEmployeeDirectory(
     throw new DataAccessError('not_found');
   signal.throwIfAborted();
   const scope = { ...context, workspaceId: identity.workspaceId };
-  const result = await getDatabase().begin(
-    'isolation level repeatable read read only',
-    async (sql) => {
-      const policy = await readDEntryReleasePolicy(sql);
-      if (!hasDEntryPersonRelease(policy, identity))
-        throw new DataAccessError('authorization_denied');
-      if (!employee && !(await readContentPrincipal(scope, sql))) {
-        // Classify the failed read inside the same snapshot. This check
-        // supplies a close reason only and cannot authorize any content.
-        const { actor, organizationId, workspaceId, sessionId } = scope;
-        if (
-          sessionId &&
-          (await readContentPrincipal(
-            { actor, organizationId, workspaceId },
-            sql,
-          ))
-        )
-          throw new DataAccessError('authentication_required');
-        throw new DataAccessError('authorization_denied');
-      }
-      const instances = options.documentOnly
-        ? [await getEmployeeInstance(scope, identity.employeeInstanceId, sql)]
-        : await listEmployeeInstances(scope, identity.workspaceId, sql);
+  const read = async (sql: TransactionSql) => {
+    const policy = await readDEntryReleasePolicy(sql);
+    if (!hasDEntryPersonRelease(policy, identity))
+      throw new DataAccessError('authorization_denied');
+    if (!employee && !(await readContentPrincipal(scope, sql))) {
+      // Classify the failed read inside the same snapshot. This check
+      // supplies a close reason only and cannot authorize any content.
+      const { actor, organizationId, workspaceId, sessionId } = scope;
       if (
-        employee &&
-        !instances.some(({ id }) => id === identity.employeeInstanceId)
+        sessionId &&
+        (await readContentPrincipal(
+          { actor, organizationId, workspaceId },
+          sql,
+        ))
       )
-        throw new DataAccessError('authorization_denied');
-      signal.throwIfAborted();
-      // The inventory already checked the owned live instances in this cut.
-      // Qualify the current assignments together using the same owner,
-      // employee, release and version predicates as the individual reads.
-      const versions = await sql<
-        {
-          assignment_id: string;
-          employee_version_id: string;
-          employee_id: string;
-          name: string;
-          is_default: boolean;
-        }[]
-      >`
+        throw new DataAccessError('authentication_required');
+      throw new DataAccessError('authorization_denied');
+    }
+    const instances = options.documentOnly
+      ? [await getEmployeeInstance(scope, identity.employeeInstanceId, sql)]
+      : await listEmployeeInstances(scope, identity.workspaceId, sql);
+    if (
+      employee &&
+      !instances.some(({ id }) => id === identity.employeeInstanceId)
+    )
+      throw new DataAccessError('authorization_denied');
+    signal.throwIfAborted();
+    // The inventory already checked the owned live instances in this cut.
+    // Qualify the current assignments together using the same owner,
+    // employee, release and version predicates as the individual reads.
+    const versions = await sql<
+      {
+        assignment_id: string;
+        employee_version_id: string;
+        employee_id: string;
+        name: string;
+        is_default: boolean;
+      }[]
+    >`
         select a.id assignment_id,a.employee_version_id,v.employee_id,v.name,a.is_default
         from allrice_employee_assignments a
         join allrice_employees e on e.id=a.employee_id
@@ -287,79 +289,81 @@ export async function readDEntryEmployeeDirectory(
           and not exists(select 1 from allrice_platform_employee_tenant_assignments d
             where d.organization_id=a.organization_id and d.workspace_id=a.workspace_id
               and d.tenant_employee_id=a.employee_id and not d.active)`;
-      const assignments = new Map(
-        versions.map((row) => [row.assignment_id, row]),
-      );
-      const employees = instances.flatMap((instance) => {
-        const version = assignments.get(instance.assignmentId);
-        if (
-          !version ||
-          version.employee_version_id !== instance.source.employeeVersionId
-        )
-          return [];
-        const currentVersion = {
-          id: instance.source.employeeVersionId,
-          manifest: {
-            name: instance.profile.name ?? version.name,
-            description: instance.profile.description,
-            appearance: instance.profile.appearance,
-          },
-        };
-        return [
-          {
-            id: instance.assignmentId,
-            instanceId: instance.id,
-            employeeId: version.employee_id,
-            isDefault: version.is_default && instance.kind === 'general',
-            currentVersion,
-            versions: [currentVersion],
-          },
-        ];
-      });
-      const employeeIds = employees.map(({ instanceId }) => instanceId);
-      if (employee && !employeeIds.includes(identity.employeeInstanceId))
-        throw new DataAccessError('authorization_denied');
-      const sessions = [];
-      let cursor: string | undefined;
-      do {
-        signal.throwIfAborted();
-        const page = await readDEntrySidebarSessionPage(
-          scope,
-          identity.workspaceId,
-          employeeIds,
-          cursor,
-          sql,
-          {
-            ...(options.documentOnly &&
-              identity.threadId && {
-                threadId: identity.threadId,
-                includeTeamSessions: true,
-              }),
-            ...(options.accountVmId && {
-              accountVmId: UuidSchema.parse(options.accountVmId),
+    const assignments = new Map(
+      versions.map((row) => [row.assignment_id, row]),
+    );
+    const employees = instances.flatMap((instance) => {
+      const version = assignments.get(instance.assignmentId);
+      if (
+        !version ||
+        version.employee_version_id !== instance.source.employeeVersionId
+      )
+        return [];
+      const currentVersion = {
+        id: instance.source.employeeVersionId,
+        manifest: {
+          name: instance.profile.name ?? version.name,
+          description: instance.profile.description,
+          appearance: instance.profile.appearance,
+        },
+      };
+      return [
+        {
+          id: instance.assignmentId,
+          instanceId: instance.id,
+          employeeId: version.employee_id,
+          isDefault: version.is_default && instance.kind === 'general',
+          currentVersion,
+          versions: [currentVersion],
+        },
+      ];
+    });
+    const employeeIds = employees.map(({ instanceId }) => instanceId);
+    if (employee && !employeeIds.includes(identity.employeeInstanceId))
+      throw new DataAccessError('authorization_denied');
+    const sessions = [];
+    let cursor: string | undefined;
+    do {
+      signal.throwIfAborted();
+      const page = await readDEntrySidebarSessionPage(
+        scope,
+        identity.workspaceId,
+        employeeIds,
+        cursor,
+        sql,
+        {
+          ...(options.documentOnly &&
+            identity.threadId && {
+              threadId: identity.threadId,
               includeTeamSessions: true,
             }),
-          },
-        );
-        sessions.push(...page.sessions);
-        cursor = page.nextCursor ?? undefined;
-      } while (cursor);
-      if (
-        identity.threadId &&
-        !sessions.some(
-          (thread) =>
-            thread.id === identity.threadId &&
-            (thread.employeeInstanceId ?? thread.employeeAssignmentId) ===
-              identity.employeeInstanceId,
-        )
+          ...(options.accountVmId && {
+            accountVmId: UuidSchema.parse(options.accountVmId),
+            includeTeamSessions: true,
+          }),
+        },
+      );
+      sessions.push(...page.sessions);
+      cursor = page.nextCursor ?? undefined;
+    } while (cursor);
+    if (
+      identity.threadId &&
+      !sessions.some(
+        (thread) =>
+          thread.id === identity.threadId &&
+          (thread.employeeInstanceId ?? thread.employeeAssignmentId) ===
+            identity.employeeInstanceId,
       )
-        throw new DataAccessError('not_found');
-      return { employees, sessions, revision: policy.revision };
-    },
-  );
+    )
+      throw new DataAccessError('not_found');
+    return { employees, sessions, revision: policy.revision };
+  };
+  const result = await (options.transaction
+    ? read(options.transaction)
+    : getDatabase().begin('isolation level repeatable read read only', read));
   const currentPrincipal =
     !employee || options.accountVmId
-      ? await readContentPrincipal(scope)
+      ? await readContentPrincipal(scope, options.transaction)
       : undefined;
   const current = employee
     ? sameDEntryIdentity(
@@ -367,7 +371,7 @@ export async function readDEntryEmployeeDirectory(
         employee,
       )
     : Boolean(currentPrincipal);
-  const currentPolicy = await readDEntryReleasePolicy();
+  const currentPolicy = await readDEntryReleasePolicy(options.transaction);
   signal.throwIfAborted();
   if (!current || currentPolicy.revision !== result.revision)
     throw new DataAccessError('authorization_denied');

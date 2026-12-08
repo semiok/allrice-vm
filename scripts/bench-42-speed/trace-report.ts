@@ -44,6 +44,7 @@ export type WorkerEvent = {
   hostKey?: string;
   shortReadId?: number;
   shortReadTransactionId?: number;
+  readerPool?: 'short-read' | 'admission-binding' | 'account-dedicated';
   kind?: string;
   checkpoint?: string;
   code?: string;
@@ -167,6 +168,7 @@ export function postgresAttribution(
       (event) => event.stage === 'pg.short_read_acquire' && within(event),
     );
     const requestScopes = acquisitions.map(requestOwner);
+    const readerPools = new Map<string, number>();
     const logicalOrigins = new Map<
       string,
       Pick<
@@ -183,6 +185,8 @@ export function postgresAttribution(
       }
     >();
     for (const event of acquisitions) {
+      const readerPool = event.readerPool ?? 'short-read';
+      readerPools.set(readerPool, (readerPools.get(readerPool) ?? 0) + 1);
       const logicalOrigin = event.logicalOrigin ?? 'unknown';
       const { endpoint, logicalKind, logicalCaller, logicalPhase } = event;
       const key = JSON.stringify([
@@ -246,6 +250,7 @@ export function postgresAttribution(
       workerPhysical: measured.length,
       shortRead: {
         attempts: acquisitions.length,
+        readerPools: Object.fromEntries(readerPools),
         logicalOrigins: [...logicalOrigins.values()].sort(
           (a, b) =>
             b.attempts - a.attempts ||
@@ -414,6 +419,8 @@ type GuestManagedAdoption = {
 const guestPhaseKinds = [
   'preStep',
   'preStep-assembly',
+  'skill-fifo-wait',
+  'skill-fifo-next',
   'request-config',
   'prepareCall',
   'context-refresh',

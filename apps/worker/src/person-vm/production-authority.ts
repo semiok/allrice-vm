@@ -23,6 +23,7 @@ import {
   type PersonVmAuthority,
   type PersonVmBinding,
 } from '@allrice/person-vm';
+import type { BusinessTransaction } from './production-dentry-business.js';
 
 export async function authorizeProductionPersonVmDeletion(
   context: RequestContext,
@@ -154,6 +155,7 @@ export function createProductionPersonVmAuthority(lifetime?: AbortSignal) {
       context: RequestContext,
       action: PersonVmAction,
       signal: AbortSignal,
+      transaction?: BusinessTransaction,
     ) {
       const operation = operations.getStore();
       return own(
@@ -165,6 +167,7 @@ export function createProductionPersonVmAuthority(lifetime?: AbortSignal) {
             const modelRead = modelReads.get(scope.requestId);
             if (modelRead) {
               if (
+                transaction ||
                 action !== 'read' ||
                 JSON.stringify(scope) !== JSON.stringify(modelRead.context)
               )
@@ -183,7 +186,9 @@ export function createProductionPersonVmAuthority(lifetime?: AbortSignal) {
               };
             }
             if (action === 'read') {
-              const principal = await readContentPrincipal(scope);
+              const principal = await (transaction
+                ? readContentPrincipal(scope, transaction)
+                : readContentPrincipal(scope));
               stop.throwIfAborted();
               if (operation) guard(operation, stop);
               if (

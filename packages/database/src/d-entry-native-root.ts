@@ -398,6 +398,7 @@ export async function requireDEntryAccountSessionChangeRoot(
   context: RequestContext,
   selection: z.infer<typeof DEntrySelectionInputSchema> & { threadId: string },
   host: DEntryAccountHostKey,
+  checkCarrier?: (tx: TransactionSql) => Promise<void>,
 ) {
   const current = await requireDEntryNativeIdentity(context, {
     workspaceId: selection.workspaceId,
@@ -405,6 +406,7 @@ export async function requireDEntryAccountSessionChangeRoot(
   });
   return getDatabase().begin(async (tx) => {
     await assertDEntryAccountHostWriter(tx, host, true);
+    await checkCarrier?.(tx);
     return readAccountSessionChangePin(
       tx,
       { ...current, threadId: selection.threadId },

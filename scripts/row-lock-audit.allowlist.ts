@@ -234,4 +234,9 @@ export const reviewedUnresolvedCalls: readonly {
     reason:
       'The unresolved short-read transaction dispatch is used for GET snapshot reads. Reachable callbacks such as readPlatformSession still have their SQL audited. The VM and Host multi-endpoint fallbacks use the same manually reviewed SELECTs as project. Re-review changes to the callbacks or GET transaction options.',
   },
+  {
+    target: 'packages/person-vm/src/postgres-short-read.ts server',
+    reason:
+      'The ordinary pool and the legacy snapshot reader do not supply readerStartup. Only getDatabase named Worker pools pass createAccountPgReaderCustody as readerStartup. Its server callback selects the current PostgreSQL identity and application name, without a row lock. Re-review a change to either the producer or this callback.',
+  },
 ];

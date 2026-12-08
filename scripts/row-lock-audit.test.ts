@@ -440,6 +440,45 @@ export function armPrivate() {
     'export async function GET(request: Request) { const tail = new URL(request.url).search; await sql.unsafe(`select * from runs ${tail}`); }',
   );
   route(
+    'unsafe-transaction-mode',
+    `async function initialize({ purpose }: { purpose: string }) {
+  await sql.unsafe(purpose === 'admission-binding'
+    ? 'set default_transaction_read_only = off'
+    : 'set default_transaction_read_only = on');
+}
+export async function GET(request: Request) {
+  await initialize({ purpose: new URL(request.url).search });
+}`,
+  );
+  route(
+    'unsafe-conditional-lock',
+    `async function read(mode: string) {
+  await sql.unsafe(mode === 'default'
+    ? 'select pg_catalog."pg_advisory_xact_lock"(1)'
+    : 'select 1');
+}
+export async function GET(request: Request) {
+  await read(new URL(request.url).search);
+}`,
+  );
+  route(
+    'unsafe-conditional-effect',
+    `export async function GET(request: Request) {
+  await sql.unsafe(request.headers.has('fixture')
+    ? 'set default_transaction_read_only = off'
+    : 'set default_transaction_read_only = on');
+}`,
+  );
+  route(
+    'unsafe-wrapped-interpolation',
+    `async function read({ lock }: { lock?: boolean }) {
+  await sql.unsafe((\`select * from runs \${lock ? 'for update' : ''}\` as string));
+}
+export async function GET(request: Request) {
+  await read({ 'lock': request.headers.has('fixture') });
+}`,
+  );
+  route(
     'client-dynamic-key',
     "export async function GET(request: Request) { const name = new URL(request.url).search as 'unsafe'; await sql[name]('select 1'); }",
   );
@@ -660,11 +699,16 @@ export async function GET() { ${arm}(); await ${factory}().read(); }`,
     expect(unresolved).toEqual(
       expect.arrayContaining([
         'apps/web/app/api/unsafe-dynamic/route.ts unsafe(<dynamic SQL>)',
+        'apps/web/app/api/unsafe-conditional-lock/route.ts unsafe(<dynamic SQL>)',
+        'apps/web/app/api/unsafe-conditional-effect/route.ts unsafe(<dynamic SQL>)',
+        'apps/web/app/api/unsafe-wrapped-interpolation/route.ts unsafe(<dynamic SQL>)',
         'apps/web/app/api/client-dynamic-key/route.ts [<dynamic key>]()',
       ]),
     );
     expect(
-      unresolved.filter((entry) => /unsafe-(?:const|element)\//.test(entry)),
+      unresolved.filter((entry) =>
+        /unsafe-(?:const|element|transaction-mode)\//.test(entry),
+      ),
     ).toEqual([]);
   });
 

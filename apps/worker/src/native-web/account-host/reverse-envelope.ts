@@ -8,6 +8,8 @@ import {
   DEntryA2WriteFrozenError,
   DEntryAccountHostFenceError,
   createDEntryAccountReadBudget,
+  getDatabase,
+  withDatabaseShortRead,
   waitForDEntryAccountRead,
   type DEntryAccountReadBudget,
 } from '@allrice/database';
@@ -32,6 +34,7 @@ import { accountControlDiagnostic } from '../startup-diagnostic.js';
 import type { AccountHostNative } from './native.js';
 import { currentOrigin } from './sessions.js';
 import { denied, unavailable, type Entry } from './state.js';
+import { readAccountToolLease } from './team-lease.js';
 import {
   accountTurnBindingBlocked,
   probeAccountTurnBinding,
@@ -205,6 +208,7 @@ export function createAccountHostReverseService(
         body.command === 'read-turn-prep' ||
         body.command === 'read-turn-dispatch';
       const sessionRead = turnRead || body.command === 'read-session';
+      const watchesToolGrants = body.command === 'watch-tool-grants';
       const pluginGrantRead =
         body.command === 'read-ant-collab-grant' ||
         body.command === 'read-subagent-grant';
@@ -214,9 +218,7 @@ export function createAccountHostReverseService(
       let transferred = false;
       try {
         const waitsForReadAuthority =
-          pluginGrantRead ||
-          sessionRead ||
-          body.command === 'watch-tool-grants';
+          pluginGrantRead || sessionRead || watchesToolGrants;
         const shortProjection = body.command === 'read-model';
         function logGuestReadFailure(
           stage:
@@ -361,7 +363,7 @@ export function createAccountHostReverseService(
             throw denied();
         };
         try {
-          if (!turnRead) await verify(signal);
+          if (!sessionRead && !watchesToolGrants) await verify(signal);
         } catch (error) {
           if (brandRead) logBrandMediaReadFailure('resolve-authority', error);
           throw error;
@@ -380,17 +382,40 @@ export function createAccountHostReverseService(
             checking,
             grantBudget && { businessPool: true },
           );
+        let lookupStage: 'exact-host' | 'root-origin' = 'root-origin';
         const lookup = async () => {
           if (waitsForReadAuthority) {
             const reading = grantBudget?.signal ?? signal;
             const found = readWithCurrentHost(reading, async (checking) => {
               if (turnRead) {
-                await assertExact(entry, checking, true, job.jobId, {
-                  shortRead: true,
-                });
-                return probeAccountTurnBinding(checking, (tx, active) =>
-                  currentOrigin(entry, id, active, { transaction: tx }),
+                return probeAccountTurnBinding(
+                  checking,
+                  (tx, active) =>
+                    currentOrigin(entry, id, active, { transaction: tx }),
+                  (active, transaction) =>
+                    assertExact(entry, active, true, job.jobId, {
+                      transaction,
+                    }),
                 );
+              }
+              if (sessionRead || watchesToolGrants) {
+                const read = () =>
+                  withDatabaseShortRead(
+                    checking,
+                    async (transaction, active) => {
+                      lookupStage = 'exact-host';
+                      await assertExact(entry, active, true, job.jobId, {
+                        transaction,
+                      });
+                      lookupStage = 'root-origin';
+                      return currentOrigin(entry, id, active, { transaction });
+                    },
+                    getDatabase(),
+                    { repeatableRead: true },
+                  );
+                return watchesToolGrants
+                  ? readAccountToolLease(entry, id, checking, read)
+                  : read();
               }
               return lookupOrigin(checking);
             });
@@ -413,7 +438,7 @@ export function createAccountHostReverseService(
         const lookupResult = finishing
           ? null
           : await lookup().catch((error: unknown) => {
-              logGuestReadFailure('root-origin', error, signal);
+              logGuestReadFailure(lookupStage, error, signal);
               throw waitsForReadAuthority ? guestReadFailure(error) : error;
             });
         const bindingPending = lookupResult === accountTurnBindingBlocked;

@@ -141,6 +141,11 @@ export interface StageAAccountControlPort {
       job: PersonVmManagedJob;
     }>,
   ): Promise<Extract<DEntryAccountHostStop, { kind: 'job-joined' }> | void>;
+  /** Local lookup. The caller must prove the exact binding from PG. */
+  attached?(
+    host: DEntryAccountHostKey,
+    jobId: string,
+  ): StageAAccountGuestControl | null;
   get(
     host: DEntryAccountHostKey,
     jobId: string,
@@ -792,8 +797,8 @@ export function createStageAAccountRuntime(input: {
     );
   }
 
-  /** Called after the real Person VM access. Share the prepared route only
-   * within the argument check and the lookup of its existing local carrier. */
+  /** Share the prepared locator while looking up the local carrier. The
+   * current login, VM access and carrier are proved in the same fresh read. */
   async function checkWorkbenchRoute(
     address: AccountRouteScope,
     binding: PersonVmBinding,
@@ -803,6 +808,10 @@ export function createStageAAccountRuntime(input: {
       active: AbortSignal,
     ) => Promise<void>,
     observe?: true,
+    checkBinding?: (
+      tx: BusinessTransaction,
+      active: AbortSignal,
+    ) => Promise<void>,
   ) {
     const { root, host, jobId } = address;
     if (
@@ -812,15 +821,17 @@ export function createStageAAccountRuntime(input: {
       root.organizationId !== binding.organizationId
     )
       throw new AccountWorkbenchHostLost();
-    const verifyCarrier = (
+    const verifyCarrier = async (
       port: StageAAccountGuestControl,
       active: AbortSignal,
-    ) =>
-      withAccountWorkbenchCarrierRead(
+    ) => {
+      let bindingChecked = !checkBinding;
+      await withAccountWorkbenchCarrierRead(
         address,
         async (checking, read) => {
           const sql = getDatabase();
           const prove = async (tx: BusinessTransaction, live: AbortSignal) => {
+            await checkBinding?.(tx, live);
             if (requireCutover)
               await assertDEntryCutoverAdmission(tx, 'account', live);
             const deadline = await readWorkbenchLoginDeadline(tx, address);
@@ -833,13 +844,34 @@ export function createStageAAccountRuntime(input: {
                 checking,
                 (tx) => prove(tx, checking),
               )
-            : await withDatabaseShortRead(checking, prove, sql);
+            : await withDatabaseShortRead(checking, prove, sql, {
+                repeatableRead: true,
+              });
           assertWorkbenchLoginDeadline(deadline);
           checking.throwIfAborted();
+          bindingChecked = true;
         },
         () => check(port, active),
       );
+      if (!bindingChecked) throw unavailable();
+    };
     if (!PostgresPersonVmStore.usesDedicatedReads()) {
+      const attached = input.control.attached?.(host, jobId);
+      if (attached) {
+        try {
+          await verifyCarrier(attached, signal);
+          attached.revoked?.throwIfAborted();
+        } catch (error) {
+          signal.throwIfAborted();
+          if (
+            error instanceof PersonVmError &&
+            (error.code === 'LEASE_LOST' || error.code === 'RUNTIME_NOT_READY')
+          )
+            await runningControl(binding, signal, address, observe);
+          throw error;
+        }
+        return;
+      }
       const routed = await routes.withRoute(
         address,
         signal,
@@ -881,16 +913,16 @@ export function createStageAAccountRuntime(input: {
     const dedicated = !options && store.withDedicatedRead !== undefined;
     const readOptions =
       options || dedicated ? { shortRead: true as const } : undefined;
-    const read = async (transaction?: BusinessTransaction) => {
+    const read = async (transaction?: BusinessTransaction, active = signal) => {
       let busy: AccountAuthorityLeaseBusy | undefined;
       try {
         await assertPhysical(
           binding,
-          signal,
+          active,
           transaction ? { transaction } : readOptions,
         );
       } catch (error) {
-        signal.throwIfAborted();
+        active.throwIfAborted();
         if (
           expected &&
           error instanceof PersonVmError &&
@@ -906,16 +938,23 @@ export function createStageAAccountRuntime(input: {
         : readOptions?.shortRead
           ? PostgresPersonVmStore.withProofReadSignal(
               binding.personId,
-              signal,
+              active,
               readHost,
             )
           : readHost());
       return { row, busy };
     };
+    const snapshot =
+      !dedicated &&
+      readOptions?.shortRead &&
+      !PostgresPersonVmStore.usesDedicatedReads() &&
+      store.withReadSnapshot;
     const { row, busy } =
       dedicated && store.withDedicatedRead
         ? await store.withDedicatedRead(signal, read)
-        : await read();
+        : snapshot
+          ? await snapshot(signal, read)
+          : await read();
     signal.throwIfAborted();
     const stopping =
       row?.phase === 'stopping' && (busy || row.stopReason === 'idle');
@@ -945,7 +984,9 @@ export function createStageAAccountRuntime(input: {
     )
       return unavailable();
     if (busy) throw busy;
-    const port = await exactControl(row.key, row.jobId, signal, readOptions);
+    const port =
+      (snapshot && input.control.attached?.(row.key, row.jobId)) ||
+      (await exactControl(row.key, row.jobId, signal, readOptions));
     signal.throwIfAborted();
     return port && !port.revoked?.aborted ? port : unavailable();
   }

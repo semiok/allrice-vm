@@ -1633,7 +1633,7 @@ process.exit(0);
       source: readFileSync(file, 'utf8'),
     }));
     const start = source.indexOf(
-      'async function assertCurrent(next, signal, observe) {',
+      'async function assertCurrent(next, signal, observe, read) {',
     );
     const end = source.indexOf('let revision = 0;', start);
     expect(start).toBeGreaterThanOrEqual(0);
@@ -1656,6 +1656,7 @@ process.exit(0);
       observed.push([step, trace.logicalCurrent()]);
     };
     const control = { host: {}, jobId: 'job' };
+    const snapshot = {};
     const assertCurrent = runInNewContext(
       source.slice(start, end) + '\nassertCurrent',
       {
@@ -1666,24 +1667,39 @@ process.exit(0);
         revoked: new AbortController().signal,
         binding: { personId: 'person' },
         control,
+        activeRoot: {},
         sameDEntryAccountHost: (left: object, right: object) => left === right,
         __addDisposableResource: (_env: object, value: object) => value,
         __disposeResources() {},
         createLinkedAbortSignal: (signals: AbortSignal[]) => ({
           signal: AbortSignal.any(signals),
         }),
-        PostgresPersonVmStore: {
-          withProofReadSignal: (
-            _id: string,
-            _signal: AbortSignal,
-            read: () => Promise<void>,
-          ) => read(),
-        },
         runtime: {
-          service: { assertCurrentBinding: () => note('vm') },
-          async runningControl() {
+          service: {
+            assertCurrentBindingInTransaction(
+              _context: object,
+              _binding: object,
+              _signal: AbortSignal,
+              tx: object,
+            ) {
+              expect(tx).toBe(snapshot);
+              return note('vm');
+            },
+          },
+          async checkWorkbenchRoute(
+            _route: object,
+            _binding: object,
+            signal: AbortSignal,
+            checkCarrier: (
+              control: object,
+              signal: AbortSignal,
+            ) => Promise<void>,
+            _observe: boolean | undefined,
+            verify: (tx: object, signal: AbortSignal) => Promise<void>,
+          ) {
+            await verify(snapshot, signal);
             await note('host');
-            return control;
+            await checkCarrier(control, signal);
           },
         },
         carrier: { assertCurrent: () => note('carrier') },

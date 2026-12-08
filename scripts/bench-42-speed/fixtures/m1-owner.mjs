@@ -997,6 +997,7 @@ export function createM1AllRiceOwner({ personVmTemplate }) {
         guest,
         ...(await runtimeIdentity(checkout, 'apps/worker', guest.dshVersion)),
       };
+      const readerOwner = randomUUID();
       env = {
         ...packageEnv,
         DATABASE_URL: input.databaseUrl,
@@ -1012,6 +1013,8 @@ export function createM1AllRiceOwner({ personVmTemplate }) {
         ALLRICE_STORAGE_SIGNING_SECRET: randomBytes(32).toString('hex'),
         ALLRICE_WEB_PORT: String(webPort),
         ALLRICE_WORKER_PORT: String(workerPort),
+        ALLRICE_ACCOUNT_PG_READER_OWNER: readerOwner,
+        ALLRICE_ACCOUNT_PG_READER_WORKERS: readerOwner,
         ALLRICE_WORKER_HOST: '127.0.0.1',
         ALLRICE_WORKER_INTERNAL_URL: workerOrigin,
         ALLRICE_PUBLIC_URL: origin,

@@ -287,13 +287,14 @@ export async function readDEntryAccountDirectory(
   selection: DEntrySelectionInput,
   vmId: string,
   signal: AbortSignal,
-  options: { allowArchivedAnchor?: boolean } = {},
+  options: { allowArchivedAnchor?: boolean; transaction?: TransactionSql } = {},
 ) {
+  const sql = options.transaction ?? getDatabase();
   if (options.allowArchivedAnchor) {
     // A document can still show its directory after archiving its current
     // thread. The anchor must still name the original private A1 root.
     if (!selection.threadId || context.actor.type !== 'user') throw denied();
-    const [origin] = await getDatabase()`select thread_id
+    const [origin] = await sql`select thread_id
       from allrice_d_entry_employee_sessions where vm_id=${vmId}
         and organization_id=${context.organizationId} and person_id=${context.actor.id}
         and workspace_id=${selection.workspaceId} and employee_instance_id=${selection.employeeInstanceId}
@@ -309,12 +310,15 @@ export async function readDEntryAccountDirectory(
         }
       : selection,
     signal,
-    { accountVmId: vmId, accountWorkspaceOnly: options.allowArchivedAnchor },
+    {
+      accountVmId: vmId,
+      accountWorkspaceOnly: options.allowArchivedAnchor,
+      transaction: options.transaction,
+    },
   );
   const threads = new Map(
     workspace.sessions.map((session) => [session.id, session]),
   );
-  const sql = getDatabase();
   const rows = threads.size
     ? await sql<
         {

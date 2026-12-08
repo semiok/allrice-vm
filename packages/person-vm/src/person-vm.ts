@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import type { TransactionSql } from 'postgres';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { addAbortListener } from 'node:events';
 import {
@@ -32,6 +33,7 @@ import {
   checkAdmissionBinding,
   rowBinding,
   PostgresPersonVmAdmissionStore,
+  type AdmissionBindingProjection,
   type AdmissionTransaction,
 } from './admission-store.ts';
 import type {
@@ -331,6 +333,7 @@ export class PersonVmService
    * providers and physical store; the callbacks below never reacquire a lock. */
   createAdmissionHost(input: {
     openSql: PersonVmSqlFactory;
+    projectBinding?: AdmissionBindingProjection;
     watchEntry?: PostgresPersonVmAdmissionStore['listen'];
     idleMs?: number;
     nativeActivity?: PersonVmNativeActivityPort;
@@ -347,7 +350,10 @@ export class PersonVmService
     if (!(this.options.store instanceof PostgresPersonVmStore))
       throw new PersonVmError('PROVIDER_FAILED');
     this.options.store.assertAdmissionFactory(input.openSql);
-    const shared = new PostgresPersonVmAdmissionStore(input.openSql);
+    const shared = new PostgresPersonVmAdmissionStore(
+      input.openSql,
+      input.projectBinding,
+    );
     const host = new PersonVmAdmissionHost({
       ...input,
       shared,
@@ -439,14 +445,13 @@ export class PersonVmService
     context: RequestContext,
     action: PersonVmAction,
     signal: AbortSignal,
+    transaction?: TransactionSql,
   ) {
     signal.throwIfAborted();
     RequestContextSchema.parse(context); // Shape only; authority below supplies current trust.
-    const identity = await this.options.authority.authorize(
-      context,
-      action,
-      signal,
-    );
+    const identity = await (transaction
+      ? this.options.authority.authorize(context, action, signal, transaction)
+      : this.options.authority.authorize(context, action, signal));
     if (this.workerDrain && (action === 'create' || action === 'start'))
       throw new PersonVmError('RUNTIME_NOT_READY');
     if (
@@ -4006,8 +4011,16 @@ export class PersonVmService
     signal.throwIfAborted();
   }
   async resolve(context: RequestContext, signal: AbortSignal) {
+    return this.resolveBinding(context, signal);
+  }
+  private async resolveBinding(
+    context: RequestContext,
+    signal: AbortSignal,
+    transaction?: TransactionSql,
+    deferAccess?: (publish: () => void) => void,
+  ) {
     const accessOrder = ++this.idleAccessOrder;
-    const identity = await this.identity(context, 'read', signal);
+    const identity = await this.identity(context, 'read', signal, transaction);
     const active = this.currentLease.getStore();
     const ownLease =
       active?.active === true &&
@@ -4015,11 +4028,20 @@ export class PersonVmService
       active.personId === identity.personId
         ? active.lease
         : null;
-    if (ownLease) await ownLease.guard();
+    if (ownLease) {
+      if (transaction) throw new PersonVmError('RUNTIME_NOT_READY');
+      await ownLease.guard();
+    }
     const row = this.required(
       ownLease
         ? ownLease.row
-        : await this.options.store.read(identity.personId, signal),
+        : transaction
+          ? await this.options.store.read(
+              identity.personId,
+              signal,
+              transaction,
+            )
+          : await this.options.store.read(identity.personId, signal),
     );
     this.checkOrganization(row, identity.organizationId);
     // A stopped instance can still have a pending stop receipt. Renew only
@@ -4031,7 +4053,14 @@ export class PersonVmService
       row.diskRetained &&
       row.phase !== 'deleted'
     )
-      await this.observeCurrentAccess(context, row, accessOrder, signal);
+      await this.observeCurrentAccess(
+        context,
+        row,
+        accessOrder,
+        signal,
+        transaction,
+        deferAccess,
+      );
     if (
       (!ownLease && row.leaseOwner) ||
       row.phase !== 'running' ||
@@ -4052,15 +4081,19 @@ export class PersonVmService
     row: VmRecord,
     order: number,
     signal: AbortSignal,
+    transaction?: TransactionSql,
+    defer?: (publish: () => void) => void,
   ) {
     const publish = this.options.observeOwnedAccess;
     if (!publish) return;
-    const identity = await this.identity(context, 'read', signal);
+    const identity = await this.identity(context, 'read', signal, transaction);
     this.checkOrganization(row, identity.organizationId);
     if (row.personId !== identity.personId)
       throw new PersonVmError('AUTHORIZATION_DENIED');
     signal.throwIfAborted();
-    publish(bindingOf(row), context, order);
+    const notify = () => publish(bindingOf(row), context, order);
+    if (defer) defer(notify);
+    else notify();
   }
   async assertCurrentBinding(
     context: RequestContext,
@@ -4069,6 +4102,22 @@ export class PersonVmService
   ) {
     if (!sameVmBinding(await this.resolve(context, signal), binding))
       throw new PersonVmError('LEASE_LOST');
+  }
+  async assertCurrentBindingInTransaction(
+    context: RequestContext,
+    binding: PersonVmBinding,
+    signal: AbortSignal,
+    transaction: TransactionSql,
+  ) {
+    let publishAccess: (() => void) | undefined;
+    const current = await this.resolveBinding(
+      context,
+      signal,
+      transaction,
+      (publish) => (publishAccess = publish),
+    );
+    if (!sameVmBinding(current, binding)) throw new PersonVmError('LEASE_LOST');
+    return publishAccess;
   }
   private async finishDispatchedIdleStop(
     lease: VmLease,

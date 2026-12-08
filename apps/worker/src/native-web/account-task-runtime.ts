@@ -16,7 +16,7 @@ import {
   getDatabase,
   readDEntryTeamReturns,
   subscribeDEntryTaskWakeups,
-  type createDEntryAccountHostStore,
+  type DEntryAccountHostStore,
   type DEntryTeamReturn,
 } from '@allrice/database';
 import { DEntryTaskEnqueueSchema } from '@allrice/contracts';
@@ -132,7 +132,7 @@ function retryableAccountObservation(error: unknown): boolean {
 export function createAccountTaskRuntime(input: {
   host: DEntryAccountHostKey;
   lifetime: AbortSignal;
-  store: ReturnType<typeof createDEntryAccountHostStore>;
+  store: DEntryAccountHostStore;
   ports: NativeTaskPorts;
   businessProof: AccountBusinessProof;
   onTaskWake?(taskId?: string): void;

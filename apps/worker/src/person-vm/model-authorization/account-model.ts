@@ -1292,6 +1292,9 @@ export function createProductionAccountModel(
         },
       },
     });
+    // A human root can carry the current subagent tool grant without being
+    // a delegated or relayed turn. The grant still has its own first-write
+    // lock and is checked again in the final observational snapshot.
     ordinaryHuman =
       kind === 'assistant' &&
       request.source.kind === 'human' &&
@@ -1302,7 +1305,6 @@ export function createProductionAccountModel(
       !wanted.teamGrantEpoch &&
       !wanted.teamHistorySubjects &&
       !wanted.teamHistoryReturns &&
-      !wanted.subagentGrantEpoch &&
       !wanted.brandMediaGrant;
     const admitted = new WeakSet<NativeModelBusinessAdmission>();
     const sessionGate = createDEntryEmployeeSessionGate(proofSessions);
@@ -1355,9 +1357,19 @@ export function createProductionAccountModel(
     async function readAttemptWithModelEvidence(
       bound: NativeModelBusinessAdmission,
       signal: AbortSignal,
-      read: (tx: BusinessTransaction, signal: AbortSignal) => Promise<void>,
+      readExecution?: (
+        tx: BusinessTransaction,
+        signal: AbortSignal,
+      ) => Promise<void>,
     ) {
-      await withModelEvidence(bound, signal, true, read);
+      if (readExecution)
+        await withModelEvidence(bound, signal, true, readExecution);
+      else {
+        if (!admitted.has(bound)) return denied();
+        // The reference is still being issued. Its later prepare step owns
+        // the A5 locks, while this observation needs the live Host and login.
+        await readAttemptHostAndLogin(signal, async () => {});
+      }
       // The enclosing authorization must pair this current recipient read
       // with a fresh Host and login snapshot after revalidating the route.
       return guest.readNativeAttemptFor(
@@ -1369,14 +1381,24 @@ export function createProductionAccountModel(
       );
     }
 
-    async function assertAttemptHostAndLogin(signal: AbortSignal) {
-      await readHostEvidence(signal, async (tx, active) => {
+    function readAttemptHostAndLogin<T>(
+      signal: AbortSignal,
+      read: (tx: BusinessTransaction, signal: AbortSignal) => Promise<T>,
+    ) {
+      return readHostEvidence(signal, async (tx, active) => {
         await requireCurrentWorkspaceWriteAuthority(
           context,
           session.workspaceId,
           tx,
         );
+        if (
+          wanted.subagentGrantEpoch &&
+          (await readSubagentPluginGrant(tx, teamEmployee, false, active)) !==
+            wanted.subagentGrantEpoch
+        )
+          return denied();
         assertLocalHostLifetime(active);
+        return read(tx, active);
       });
     }
 
@@ -1477,7 +1499,7 @@ export function createProductionAccountModel(
       ordinaryAttemptEvidence: ordinaryHuman
         ? {
             read: readAttemptWithModelEvidence,
-            assertHostAndLogin: assertAttemptHostAndLogin,
+            readHostAndLogin: readAttemptHostAndLogin,
           }
         : undefined,
       memoryPrompt,
