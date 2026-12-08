@@ -799,12 +799,13 @@ suite(
                 { params },
               ),
             );
+            const body = await response.text();
             expect(
               expired,
-              'the signed Cookie expired at the database boundary',
+              `the signed Cookie for ${route} expired at the database boundary, HTTP ${response.status}: ${body}`,
             ).toBe(true);
             expect(response.status).toBe(401);
-            return await response.text();
+            return body;
           } finally {
             clock.mockRestore();
           }
