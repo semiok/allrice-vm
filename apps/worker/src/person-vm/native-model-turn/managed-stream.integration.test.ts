@@ -965,13 +965,20 @@ suite('managed stream with real HTTP, PG admission and model ledger', () => {
       void pending.catch(() => {});
       await f.ready.get(selected.recipient)!.promise;
       expect(await f.permitRows()).toEqual([{ disposition: 'queued' }]);
-      if (fault === 'timeout')
+      if (fault === 'timeout') {
         f.resume
           .get(selected.recipient)!
           .reject(new DOMException('proof budget', 'TimeoutError'));
-      else
+        expect(await pending).toMatchObject([
+          {
+            type: 'finish',
+            reason: { kind: 'error', failure: { code: 'ADMISSION_CLOSED' } },
+          },
+        ]);
+      } else {
         client.abort(Error('client disconnected while checking the attempt'));
-      await expect(pending).rejects.toBeDefined();
+        await expect(pending).rejects.toBeDefined();
+      }
       await vi.waitFor(async () =>
         expect(await f.permitRows()).toHaveLength(0),
       );
