@@ -2940,7 +2940,7 @@ suite('short reads on real PostgreSQL', () => {
       try {
         const started = unconfirmed
           ? proxy.statement
-          : once(predecessor, 'message');
+          : once(predecessor, 'message').then(([pid]) => pid as number);
         const result = await Promise.race([
           started,
           exited.then(() => {
@@ -2952,7 +2952,7 @@ suite('short reads on real PostgreSQL', () => {
           select pid from pg_stat_activity where application_name = ${name}
         `;
         expect(backend?.pid).toBeGreaterThan(0);
-        if (!unconfirmed) expect(result).toEqual([backend!.pid]);
+        if (!unconfirmed) expect(result).toBe(backend?.pid);
         predecessor.kill('SIGKILL');
         expect(await exited).toEqual([null, 'SIGKILL']);
         for (const [key, value] of Object.entries(env)) vi.stubEnv(key, value);
