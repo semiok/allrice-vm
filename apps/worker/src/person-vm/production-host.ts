@@ -1900,9 +1900,11 @@ export function createProductionPersonVmHost(input: {
             const running = await store.listUpgradeCandidates(active);
             const unknown = new Set<string>();
             for (const row of running) {
+              if (row.phase !== 'running' || !row.instanceId) continue;
+              // Startup attaches immediately. Reuse the existing inventory
+              // to cover a missed start handoff without polling stopped VMs.
+              if (!pauseIdle) accountWorkbench?.watch(row.personId);
               if (
-                row.phase !== 'running' ||
-                !row.instanceId ||
                 ownsRunningBinding({
                   personId: row.personId,
                   organizationId: row.organizationId,

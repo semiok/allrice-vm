@@ -46,6 +46,7 @@ function fixture() {
     join: { receiptId: 'original-no-input', joined: true },
   };
   const queue = {
+    readGoalWorkHint: vi.fn(async () => ({ retired: true, active: true })),
     settleRetiredGoals: vi.fn(async () => 0),
     listGoalActivations: vi.fn(async () => [row]),
     readGoalActivationCurrent: vi.fn(async () => true),
@@ -148,6 +149,15 @@ it('closes a dispatched reservation after a Worker dies before it reaches the Gu
     life.signal,
   );
   expect(queue.settleGoal).toHaveBeenCalledWith(host, row, proof, 'revoke');
+});
+
+it('leaves the writer and Guest idle when the Goal scan is empty', async () => {
+  const { life, queue, invoke, runtime } = fixture();
+  queue.readGoalWorkHint.mockResolvedValue({ retired: false, active: false });
+  await runtime.observe(life.signal, true);
+  expect(queue.settleRetiredGoals).not.toHaveBeenCalled();
+  expect(queue.listGoalActivations).not.toHaveBeenCalled();
+  expect(invoke).not.toHaveBeenCalled();
 });
 
 it('requires a joined root across generations and a still-selected root before clearing', async () => {

@@ -1417,11 +1417,20 @@ export function createAccountHostTaskRuntime(
               input.configuration.nativeGoalEnabled === true,
             );
           else if (inspectPriorGoals) {
-            await goalQueue.settleRetiredGoals(entry.host, signal);
-            const tasks = await goalQueue.listGoalActivations(entry.host, {
-              previousGenerations: true,
-            });
-            inspectPriorGoals = tasks.length > 0;
+            const work = await goalQueue.readGoalWorkHint(
+              entry.host,
+              signal,
+              true,
+            );
+            if (work.retired)
+              await goalQueue.settleRetiredGoals(entry.host, signal);
+            inspectPriorGoals =
+              work.active &&
+              (
+                await goalQueue.listGoalActivations(entry.host, {
+                  previousGenerations: true,
+                })
+              ).length > 0;
           }
         } catch (error) {
           // Missing family-join evidence leaves A3/A4 fenced. The same

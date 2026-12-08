@@ -288,17 +288,30 @@ export function createStageAAccountRuntime(input: {
   const lifetime = AbortSignal.any([input.lifetime, closing.signal]);
   const routes = createAccountAuthorityCache(lifetime);
   const emptyPhysical = new Map<string, PersonVmBinding>();
-  const firstStops = new Map<string, { task?: Promise<void> }>();
+  const firstStops = new Map<
+    string,
+    { host: DEntryAccountHostKey; task?: Promise<void> }
+  >();
   const firstCleanupPending = new Map<string, PersonVmBinding>();
   function ownsEmptyPhysical(binding: PersonVmBinding) {
     const tracked = emptyPhysical.get(binding.personId);
     return tracked !== undefined && sameDEntryAccountVm(tracked, binding);
   }
 
+  function clearFirstCleanup(binding: PersonVmBinding) {
+    const pending = firstCleanupPending.get(binding.personId);
+    if (pending && sameDEntryAccountVm(pending, binding))
+      firstCleanupPending.delete(binding.personId);
+  }
+
   async function stopReservedFirstHost(host: DEntryAccountHostKey) {
     if (!input.stopUnlaunchedFirstHost) return unavailable();
-    const existing = firstStops.get(host.generation) ?? {};
-    firstStops.set(host.generation, existing);
+    const previous = firstStops.get(host.personId);
+    const existing =
+      previous && sameDEntryAccountHost(previous.host, host)
+        ? previous
+        : { host };
+    firstStops.set(host.personId, existing);
     const stop = input.stopUnlaunchedFirstHost;
     existing.task ??= (async () => {
       await stop(host);
@@ -310,14 +323,15 @@ export function createStageAAccountRuntime(input: {
         }))
       )
         return unavailable();
-      firstStops.delete(host.generation);
-      firstCleanupPending.delete(host.personId);
+      if (firstStops.get(host.personId) === existing)
+        firstStops.delete(host.personId);
+      clearFirstCleanup(host);
     })();
     try {
       await existing.task;
     } catch (error) {
       existing.task = undefined;
-      watchFirstCleanup(host);
+      if (firstStops.get(host.personId) === existing) watchFirstCleanup(host);
       throw error;
     }
   }
@@ -504,7 +518,8 @@ export function createStageAAccountRuntime(input: {
 
     async observe(record, signal) {
       const { key, jobId } = record;
-      if (!jobId && firstStops.has(key.generation)) {
+      const firstStop = firstStops.get(key.personId);
+      if (!jobId && firstStop && sameDEntryAccountHost(firstStop.host, key)) {
         await stopReservedFirstHost(key);
         return {
           kind: 'stopped',
@@ -659,14 +674,16 @@ export function createStageAAccountRuntime(input: {
     }),
   });
 
-  const watches = new Map<string, Promise<void>>();
+  const watches = new Map<
+    string,
+    { revision: { value: number }; joined: Promise<void> }
+  >();
   const starting = new Set<Promise<unknown>>();
   function watchFirstCleanup(binding: PersonVmBinding) {
     const report = input.onSupervisorError;
     if (!report || lifetime.aborted) return;
     firstCleanupPending.set(binding.personId, binding);
-    if (!watches.has(binding.personId))
-      void watchAccount(binding.personId, report).catch(report);
+    watchAccount(binding.personId, report);
   }
 
   function watchAccount(
@@ -675,45 +692,95 @@ export function createStageAAccountRuntime(input: {
   ) {
     lifetime.throwIfAborted();
     const existing = watches.get(personId);
-    if (existing) return existing;
+    if (existing) {
+      existing.revision.value++;
+      return existing.joined;
+    }
+    const revision = { value: 0 };
     const joined = supervisor
       .supervise({
         async currentVm() {
+          const requested = revision.value;
           const row = await input.vmStore.read(personId, lifetime);
           lifetime.throwIfAborted();
-          if (
-            !row ||
-            !row.instanceId ||
-            !row.nativeCreated ||
-            !row.diskRetained
-          ) {
-            firstCleanupPending.delete(personId);
-            return null;
-          }
-          const binding = {
-            personId,
-            vmId: row.vmId,
-            organizationId: row.organizationId,
-            instanceId: row.instanceId,
-            leaseEpoch: row.leaseEpoch,
-          };
+          if (!row) return null;
+          const binding = row.instanceId
+            ? {
+                personId,
+                vmId: row.vmId,
+                organizationId: row.organizationId,
+                instanceId: row.instanceId,
+                leaseEpoch: row.leaseEpoch,
+              }
+            : null;
           const firstCleanup = firstCleanupPending.get(personId);
-          if (firstCleanup && !sameDEntryAccountVm(binding, firstCleanup))
-            firstCleanupPending.delete(personId);
-          else if (firstCleanup && !row.leaseOwner) {
+          if (
+            firstCleanup &&
+            binding &&
+            !sameDEntryAccountVm(binding, firstCleanup)
+          )
+            clearFirstCleanup(firstCleanup);
+          const firstStop = firstStops.get(personId);
+          if (!row.leaseOwner && (firstStop || (firstCleanup && binding))) {
             const host = await store.read(personId);
             if (
+              host &&
+              firstStop &&
+              !firstStop.task &&
+              firstStops.get(personId) === firstStop &&
+              !sameDEntryAccountHost(firstStop.host, host.key)
+            ) {
+              // The current A3 generation could only replace the reservation
+              // after its predecessor stopped. Join a lost first-stop ACK.
+              firstStops.delete(personId);
+              clearFirstCleanup(firstStop.host);
+            }
+            if (
+              binding &&
               host?.jobId === null &&
               sameDEntryAccountVm(host.key, binding) &&
-              firstStops.has(host.key.generation)
+              firstStop &&
+              firstStops.get(personId) === firstStop &&
+              sameDEntryAccountHost(firstStop.host, host.key)
             ) {
               await stopReservedFirstHost(host.key);
               return null;
             }
-            if (row.phase === 'running' && (await stopEmptyPhysical(binding)))
+            const pending = firstCleanupPending.get(personId);
+            if (
+              binding &&
+              pending &&
+              sameDEntryAccountVm(pending, binding) &&
+              row.phase === 'running' &&
+              (await stopEmptyPhysical(binding))
+            )
               return null;
           }
-          if (row.phase !== 'running') return null;
+          if (
+            (row.phase === 'stopped' ||
+              row.phase === 'cold' ||
+              row.phase === 'deleted') &&
+            !row.leaseOwner &&
+            !row.egressReceipt &&
+            !firstCleanupPending.has(personId) &&
+            !firstStops.has(personId) &&
+            (await store.canRetirePhysicalWatch(row, lifetime))
+          ) {
+            // A start or cleanup can register while the terminal SELECT is
+            // outstanding. Only retire the exact unrenewed subscription.
+            lifetime.throwIfAborted();
+            if (requested === revision.value) {
+              watches.delete(personId);
+              return 'retired';
+            }
+          }
+          if (
+            row.phase !== 'running' ||
+            !binding ||
+            !row.nativeCreated ||
+            !row.diskRetained
+          )
+            return null;
           if (row.leaseOwner) {
             const stopped = await store.read(personId);
             if (
@@ -731,8 +798,12 @@ export function createStageAAccountRuntime(input: {
         intervalMs: 1_000,
         onError,
       })
-      .finally(() => watches.delete(personId));
-    watches.set(personId, joined);
+      .finally(() => {
+        if (watches.get(personId)?.revision === revision)
+          watches.delete(personId);
+      });
+    watches.set(personId, { revision, joined });
+    void joined.catch(onError);
     return joined;
   }
 
@@ -1059,11 +1130,7 @@ export function createStageAAccountRuntime(input: {
         // A disconnected first page must not detach the account supervisor
         // from a job already acknowledged by the provider.
         if (input.onSupervisorError && !lifetime.aborted)
-          void watchAccount(binding.personId, input.onSupervisorError).catch(
-            (error: unknown) => {
-              input.onSupervisorError?.(error);
-            },
-          );
+          watchAccount(binding.personId, input.onSupervisorError);
       }
     },
     async retireAfterAccountStartFailure(binding) {
@@ -1079,7 +1146,7 @@ export function createStageAAccountRuntime(input: {
     async retireAfterNativeStop(binding, signal) {
       await input.control.retireAfterPhysicalStop(binding, signal);
       if (ownsEmptyPhysical(binding)) emptyPhysical.delete(binding.personId);
-      firstCleanupPending.delete(binding.personId);
+      clearFirstCleanup(binding);
     },
     async assertScheduledReady(binding, signal) {
       const port = await runningControl(binding, signal);
@@ -1114,7 +1181,7 @@ export function createStageAAccountRuntime(input: {
       closing.abort();
       await Promise.allSettled([
         routes.close(),
-        ...watches.values(),
+        ...[...watches.values()].map(({ joined }) => joined),
         ...starting,
       ]);
     },

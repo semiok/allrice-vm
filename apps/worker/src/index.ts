@@ -68,7 +68,6 @@ import {
   probeReadyJobs,
   recoverPlatformQualityOccurrences,
   collectPendingMemorySources,
-  pingDatabase,
   queueSummary,
   recoverCodexAuthorizationFlows,
   recordCodexProviderStatus,
@@ -90,6 +89,7 @@ import {
 } from './codex-auth-broker.js';
 import { executeClaimedJob } from './runtime.js';
 import { createCoalescedTick, startQueueWakeups } from './queue-wakeup.js';
+import { createWorkerDatabaseReadiness } from './worker-database-readiness.js';
 import {
   installDshNativeArtifact,
   checkedDshNativeLaunch,
@@ -281,12 +281,18 @@ const stopPressureLog = startExecutionPressureLog(
   capacity,
   startup.bootId,
 );
-let databaseReady = false;
-let lastDatabaseError: string | undefined;
+const readiness = createWorkerDatabaseReadiness(
+  async (signal) => {
+    for (const control of nativeScheduleControls)
+      if (control.enabled) await control.admissionOpen(signal);
+    await queueSummary(signal);
+  },
+  () => queueTicks.request(),
+);
 let stopping = false;
 const runProducer = workerProducerRunner(producerLifecycle, () => stopping);
 // Idle DSH close writes durable close receipts; never start one unready.
-getHarnessRouter().setIdleCloseGate(() => databaseReady && !stopping);
+getHarnessRouter().setIdleCloseGate(() => readiness.ready && !stopping);
 const maintenanceReportingAborter = new AbortController();
 let platformEmployeeTestTask: Promise<void> | null = null;
 const activeExecutions = new Set<Promise<void>>();
@@ -300,7 +306,7 @@ function managedCloudTick() {
   if (
     managedCloudTask ||
     stopping ||
-    !databaseReady ||
+    !readiness.ready ||
     !runtimeFeatureEnabled('ALLRICE_RUNTIME_POLICY_ENABLED')
   )
     return;
@@ -314,7 +320,7 @@ function managedCloudTick() {
 }
 let mcpRecoveryTask: Promise<void> | null = null;
 function mcpRecoveryTick() {
-  if (mcpRecoveryTask || stopping || !databaseReady) return;
+  if (mcpRecoveryTask || stopping || !readiness.ready) return;
   mcpRecoveryTask = runProducer('mcp_recovery', () =>
     recoverMcpRuntimeOperations(),
   )
@@ -327,7 +333,7 @@ function mcpRecoveryTick() {
     });
 }
 function cloudRecoveryTick() {
-  if (cloudRecoveryTask || stopping || !databaseReady) return;
+  if (cloudRecoveryTask || stopping || !readiness.ready) return;
   cloudRecoveryTask = runProducer('cloud_recovery', () =>
     recoverCloudCommandOperations(),
   )
@@ -343,7 +349,7 @@ function mcpDiscoveryTick() {
   if (
     mcpDiscoveryTask ||
     stopping ||
-    !databaseReady ||
+    !readiness.ready ||
     !runtimeFeatureEnabled('ALLRICE_CLOUD_MCP_ENABLED')
   )
     return;
@@ -360,21 +366,6 @@ function mcpDiscoveryTick() {
     .finally(() => {
       mcpDiscoveryTask = null;
     });
-}
-
-async function refreshReadiness() {
-  try {
-    for (const control of nativeScheduleControls)
-      if (control.enabled) await control.admissionOpen();
-    await pingDatabase();
-    await queueSummary();
-    databaseReady = true;
-    lastDatabaseError = undefined;
-  } catch (error) {
-    databaseReady = false;
-    lastDatabaseError =
-      error instanceof Error ? error.message : 'Unknown database error';
-  }
 }
 
 let codexProbeTask: Promise<void> | null = null;
@@ -415,7 +406,7 @@ function codexAuthorizationTick() {
   if (
     codexAuthorizationTask ||
     stopping ||
-    !databaseReady ||
+    !readiness.ready ||
     codexAuthorizationBroker.hasUnconfirmedClose()
   )
     return;
@@ -649,7 +640,7 @@ const server = createServer(async (request, response) => {
             (!maintenance || maintenance.state === 'open');
           const ready =
             !stopping &&
-            databaseReady &&
+            readiness.ready &&
             !nativeOnceBlocked &&
             !nativeOnceRestartRequired &&
             !nativeRecurringBlocked &&
@@ -666,7 +657,7 @@ const server = createServer(async (request, response) => {
                     ? 'native_recurring_blocked'
                     : nativeRecurringRestartRequired
                       ? 'native_recurring_restart_required'
-                      : (lastDatabaseError ??
+                      : (readiness.lastError ??
                         (stopping ? 'worker_stopping' : undefined)),
             ),
             ...(serviceBuildIdentity ? { identity: serviceBuildIdentity } : {}),
@@ -726,7 +717,7 @@ async function runClaimed(jobId: string, leaseToken: string) {
 
 const queueTicks = createCoalescedTick(
   runQueueTick,
-  () => !stopping && databaseReady,
+  () => !stopping && readiness.ready,
 );
 function tick() {
   return queueTicks.tick();
@@ -765,15 +756,13 @@ async function runQueueTick() {
       },
     );
   } catch (error) {
-    databaseReady = false;
-    lastDatabaseError =
-      error instanceof Error ? error.message : 'Unknown queue error';
+    readiness.fail(error, 'Unknown queue error');
   }
 }
 
 const automationTicks = createCoalescedTick(
   runAutomationTick,
-  () => !stopping && databaseReady,
+  () => !stopping && readiness.ready,
 );
 function automationTick() {
   return automationTicks.tick();
@@ -842,7 +831,7 @@ function maintenanceReportingTick() {
   if (
     maintenanceReportingTask ||
     stopping ||
-    !databaseReady ||
+    !readiness.ready ||
     (!process.env.ALLRICE_MAINTENANCE_CONNECTION_FILE &&
       !maintenanceDiagnosticRuntime)
   )
@@ -869,7 +858,7 @@ function maintenanceReportingTick() {
 }
 
 function platformEmployeeTestTick() {
-  if (platformEmployeeTestTask || stopping || !databaseReady)
+  if (platformEmployeeTestTask || stopping || !readiness.ready)
     return platformEmployeeTestTask;
   platformEmployeeTestTask = runPlatformEmployeeTestTick().finally(() => {
     platformEmployeeTestTask = null;
@@ -897,8 +886,8 @@ async function runPlatformEmployeeTestTick() {
 }
 
 const databaseReadinessObservation = startup.start('database_readiness');
-await refreshReadiness();
-if (databaseReady) databaseReadinessObservation.complete();
+await readiness.refresh();
+if (readiness.ready) databaseReadinessObservation.complete();
 else databaseReadinessObservation.fail();
 const authorizationRecoveryObservation = startup.start(
   'provider_authorization_recovery',
@@ -917,12 +906,11 @@ try {
   throw error;
 }
 await refreshCodexProviderStatus();
-const readinessTimer = setInterval(async () => {
-  const wasReady = databaseReady;
-  await refreshReadiness();
-  // MET-223: a resubscription sweep is dropped while the database is unready.
-  if (!wasReady && databaseReady) queueTicks.request();
-}, readinessIntervalMs);
+// MET-223: readiness recovery requests a sweep missed while the DB was down.
+const readinessTimer = setInterval(
+  () => void readiness.refresh(true),
+  readinessIntervalMs,
+);
 const codexProviderStatusTimer = setInterval(
   () => void refreshCodexProviderStatus(),
   codexProviderStatusIntervalMs,
@@ -1003,6 +991,7 @@ function shutdown(signal: string) {
   if (shutdownTask) return shutdownTask;
   startup.mark('shutdown_requested');
   stopping = true;
+  const readinessClosing = readiness.close();
   // Fence preview admission before waiting for commands or service shutdown.
   const previewClosing = startWorkerShutdownTask(() =>
     cloudPreviewTransport?.close(),
@@ -1086,6 +1075,7 @@ function shutdown(signal: string) {
           },
         },
         { name: 'preview', run: () => previewClosing },
+        { name: 'readiness', run: () => readinessClosing },
         { name: 'mcp_discovery', run: () => mcpDiscoveryTask },
         { name: 'cloud_recovery', run: () => cloudRecoveryTask },
         { name: 'managed_cloud', run: () => managedCloudTask },

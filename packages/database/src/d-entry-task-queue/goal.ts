@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import type { TransactionSql } from 'postgres';
+import type { ISql, TransactionSql } from 'postgres';
 import {
   DEntryGoalCloseReceiptSchema,
   DEntryGoalModelReceiptSchema,
@@ -57,6 +57,18 @@ import type {
 } from './types.ts';
 
 import { stageDEntryTaskWake } from './wakeups.ts';
+
+function goalCandidates(sql: ISql, host: DEntryTaskHost) {
+  return sql`from allrice_d_entry_task_queue q
+    where q.source='goal' and q.person_id=${host.personId}
+      and q.organization_id=${host.organizationId} and q.native_attempt_id is not null
+      and q.state in ('reserved','dispatching','running','recovering','uncertain')`;
+}
+
+function retiredGoalEvidence(sql: ISql) {
+  return sql`q.state<>'reserved'
+    and (q.input ? 'retired' or jsonb_typeof(q.input->'goal'->'close')='object')`;
+}
 
 async function lockGoal(tx: TransactionSql, scope: DEntryGoalScope) {
   const [row] = await tx<Row[]>`select q.* from allrice_d_entry_task_queue q
@@ -206,11 +218,31 @@ async function settleGoalEvidence(
 }
 
 export function createGoalMethods(
-  { transaction, hostTransaction }: QueueTransactions,
+  { transaction, hostTransaction, readHint }: QueueTransactions,
   authority: DEntryTaskHostAuthority | undefined,
   options: { requireCutover?: boolean },
 ) {
   return {
+    /** Empty scans need neither the A3 writer nor a quota lock. A positive
+     * hint still runs the original activation or retirement transaction. */
+    async readGoalWorkHint(
+      host: DEntryTaskHost,
+      signal: AbortSignal,
+      previousGenerations?: true,
+    ) {
+      const [hint] = await readHint(
+        signal,
+        (sql) =>
+          sql<{ retired: boolean; active: boolean }[]>`select
+          exists (select 1 ${goalCandidates(sql, host)}
+            and ${retiredGoalEvidence(sql)}) as retired,
+          exists (select 1 ${goalCandidates(sql, host)}
+            ${previousGenerations ? sql`` : sql`and q.claim_generation=${host.generation} and q.vm_id=${host.vmId}`}
+          ) as active`,
+      );
+      return hint!;
+    },
+
     /** Commit exactly one A4 slot and its A3 fence before the Guest can mutate. */
     async reserveGoal(
       host: DEntryTaskHost,
@@ -577,9 +609,7 @@ export function createGoalMethods(
       if (!authority) throw Error('D_ENTRY_TASK_HOST_FENCE_REQUIRED');
       const list = async (tx: TransactionSql) => {
         const rows = await tx<Row[]>`
-          select * from allrice_d_entry_task_queue
-          where source='goal' and person_id=${host.personId} and organization_id=${host.organizationId}
-            and state in ${tx(active)} and native_attempt_id is not null
+          select q.* ${goalCandidates(tx, host)}
             ${filters.previousGenerations ? tx`` : tx`and claim_generation=${host.generation} and vm_id=${host.vmId}`}
             ${filters.nativeSessionId === undefined ? tx`` : tx`and native_session_id=${filters.nativeSessionId}`}
           order by position`;
@@ -638,10 +668,8 @@ export function createGoalMethods(
       signal.throwIfAborted();
       const settled = await hostTransaction(host, async ({ tx }) => {
         const rows = await tx<Row[]>`
-          select q.* from allrice_d_entry_task_queue q
-          where q.source='goal' and q.person_id=${host.personId} and q.organization_id=${host.organizationId}
-            and q.state in ${tx(queueTransitions.deferGoalSettlement.from)} and q.native_attempt_id is not null
-            and (q.input ? 'retired' or jsonb_typeof(q.input->'goal'->'close')='object')
+          select q.* ${goalCandidates(tx, host)}
+            and ${retiredGoalEvidence(tx)}
           order by q.position for update`;
         let released = 0;
         for (const row of rows) {

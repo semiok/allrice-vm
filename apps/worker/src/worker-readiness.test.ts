@@ -82,8 +82,7 @@ async function host(options: { detail?: string; arrivals?: number } = {}) {
     nativeScheduleControls: [once, recurring],
     nativeOnceControl: once,
     nativeRecurringControl: recurring,
-    databaseReady: true,
-    lastDatabaseError: undefined as string | undefined,
+    readiness: { ready: true, lastError: undefined as string | undefined },
     serviceBuildIdentity: { sourceSha: 'a'.repeat(40) },
     nativeCloseIdentity: { fixture: 'native-close' },
     nativeArtifact: { artifactId: `sha256:${'b'.repeat(64)}` },
@@ -106,8 +105,8 @@ async function host(options: { detail?: string; arrivals?: number } = {}) {
       Error('private maintenance failure'),
     );
   else if (options.detail) {
-    context.databaseReady = false;
-    context.lastDatabaseError = options.detail;
+    context.readiness.ready = false;
+    context.readiness.lastError = options.detail;
   }
   const server = runInNewContext(handlerSource, context) as Server;
   servers.push(server);
@@ -290,8 +289,8 @@ it.each([
     await arrived;
     h.context.serviceBuildIdentity = { sourceSha: 'c'.repeat(40) };
     if (change === 'database') {
-      h.context.databaseReady = false;
-      h.context.lastDatabaseError = detail;
+      h.context.readiness.ready = false;
+      h.context.readiness.lastError = detail;
     } else if (change === 'native_once') h.once.value = { state: 'blocked' };
     else if (change === 'native_recurring')
       h.recurring.value = { state: 'blocked' };

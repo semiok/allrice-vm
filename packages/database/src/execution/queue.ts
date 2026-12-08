@@ -141,7 +141,10 @@ import {
 import type postgres from 'postgres';
 
 import { DataAccessError } from '../data.ts';
-import { getDatabase } from '../core/client.ts';
+import {
+  getDatabase,
+  withDatabaseShortReadProjection,
+} from '../core/client.ts';
 import {
   mapDEntryNativeRunEvent,
   readDEntryNativeRunSnapshot,
@@ -3756,13 +3759,17 @@ export async function maintainQueue(limit = 100) {
   return counts;
 }
 
-export async function queueSummary() {
-  const sql = getDatabase();
-  const rows = await sql<{ status: JobStatus; count: number | string }[]>`
+export async function queueSummary(signal?: AbortSignal) {
+  const read = (sql: postgres.ISql) =>
+    sql<{ status: JobStatus; count: number | string }[]>`
     select status, count(*)::bigint as count
     from allrice_jobs
     where status not in ('succeeded', 'failed', 'dead_letter', 'canceled')
     group by status
   `;
+  const sql = getDatabase();
+  const rows = await (signal
+    ? withDatabaseShortReadProjection(signal, read, sql)
+    : read(sql));
   return Object.fromEntries(rows.map((row) => [row.status, Number(row.count)]));
 }

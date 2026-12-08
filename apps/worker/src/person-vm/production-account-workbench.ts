@@ -396,8 +396,8 @@ export function createProductionAccountWorkbench(input: {
       });
     },
     watch(personId: string) {
-      // The runtime owns and joins the actual observation task at close.
-      void runtime.watchAccount(personId, report).catch(report);
+      if (!closing && !input.lifetime.aborted)
+        runtime.watchAccount(personId, report);
     },
     async confirmPhysicalStop(binding: PersonVmBinding, signal: AbortSignal) {
       idle.forget(binding.personId);

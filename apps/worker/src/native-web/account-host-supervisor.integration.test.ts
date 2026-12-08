@@ -111,12 +111,17 @@ suite('MET-299 A3 account Host supervisor on real PostgreSQL', () => {
     vi.stubEnv('ALLRICE_DSH_NATIVE_ARTIFACT_ID', 'sha256:' + 'a'.repeat(64));
     fixture = await createRuntimeFixtureDatabase({
       ownSchemaOnly: true,
+      // The cutover advisory lock is shared across schemas in one database.
+      ownDatabase: true,
     });
     vi.spyOn(database, 'getDatabase').mockReturnValue(fixture.db);
   }, 120_000);
   afterAll(async () => {
     try {
-      await fixture?.close();
+      if (fixture)
+        expect(await fixture.close()).toMatchObject({
+          isolatedDatabaseRemoved: true,
+        });
     } finally {
       vi.restoreAllMocks();
       vi.unstubAllEnvs();
@@ -162,6 +167,138 @@ suite('MET-299 A3 account Host supervisor on real PostgreSQL', () => {
     await putVm(vm);
     return vm;
   }
+
+  it('retires a joined terminal watch and keeps a newer start observed across the retirement read', async () => {
+    const personId = randomUUID();
+    const organizationId = randomUUID();
+    const store = createDEntryAccountHostStore(fixture.db);
+    const vmStore = new PostgresPersonVmStore(() =>
+      database.createDedicatedDatabase(fixture.db),
+    );
+    const reads = vi.spyOn(vmStore, 'read');
+    const hostReads = vi.spyOn(store, 'read');
+    const retirementRead = barrier();
+    const release = barrier();
+    const readProof = store.canRetirePhysicalWatch;
+    let pauseProof = true;
+    const retire = vi
+      .spyOn(store, 'canRetirePhysicalWatch')
+      .mockImplementation(async (...args) => {
+        const allowed = await readProof(...args);
+        if (allowed && pauseProof) {
+          pauseProof = false;
+          retirementRead.done();
+          await release.pending;
+        }
+        return allowed;
+      });
+    const forbidden = vi.fn(() => {
+      throw Error('unexpected native account call');
+    });
+    const report = vi.fn();
+    const account = createStageAAccountRuntime({
+      lifetime: signal(),
+      accountStore: store,
+      vmStore,
+      disk: { inspect: forbidden },
+      native: {
+        attestAccountGuest: forbidden,
+        launchPreparedAccountGuest: forbidden,
+        inspectAccountGuestJob: forbidden,
+      },
+      resolveLaunchProfile: forbidden,
+      memoryGuestPlan: forbidden,
+      control: {
+        command: forbidden,
+        get: forbidden,
+        retireAfterPhysicalStop: forbidden,
+      },
+    });
+    const watch = account.watchAccount(personId, report);
+    try {
+      await vi.waitFor(() => expect(reads).toHaveBeenCalledTimes(1));
+      expect(account.watchAccount(personId, report)).toBe(watch);
+      const vm = await makeVm(organizationId, personId);
+      const request = randomUUID();
+      const { db } = fixture;
+      const publishStopped = () => db`update person_virtual_machines
+        set phase='stopped', stopped_at=clock_timestamp(), egress_receipt=null
+        where person_id=${personId}`;
+      await db`insert into person_vm_audit
+        (vm_id,person_id,organization_id,request_id,action,result,lease_epoch)
+        values (${vm.vmId},${personId},${organizationId},${request},
+          'stop.idle-dispatch','started',${vm.leaseEpoch})`;
+      await publishStopped();
+      await vi.waitFor(
+        async () => {
+          const first = retire.mock.results[0];
+          expect(first?.type).toBe('return');
+          await expect(first?.value).resolves.toBe(false);
+        },
+        { timeout: 5_000 },
+      );
+      expect(account.watchAccount(personId, report)).toBe(watch);
+      await db`insert into person_vm_audit
+        (vm_id,person_id,organization_id,request_id,action,result,lease_epoch)
+        values
+          (${vm.vmId},${personId},${organizationId},${request},'stop.idle-dispatch','succeeded',${vm.leaseEpoch}),
+          (${vm.vmId},${personId},${organizationId},${request},'stop','succeeded',${vm.leaseEpoch})`;
+      await retirementRead.pending;
+      await db`update person_virtual_machines
+        set phase='running', instance_id=${randomUUID()}, lease_epoch=2, stopped_at=null, egress_receipt='{}'
+        where person_id=${personId}`;
+      expect(account.watchAccount(personId, report)).toBe(watch);
+      release.done();
+      await vi.waitFor(() => expect(hostReads).toHaveBeenCalledWith(personId), {
+        timeout: 5_000,
+      });
+      await publishStopped();
+      await watch;
+      const next = account.watchAccount(personId, report);
+      expect(next).not.toBe(watch);
+      await next;
+      expect(report).not.toHaveBeenCalled();
+      expect(forbidden).not.toHaveBeenCalled();
+    } finally {
+      release.done();
+      await account.close();
+    }
+  }, 15_000);
+
+  it('observes a ready Host without waiting on its writer row lock', async () => {
+    const store = createDEntryAccountHostStore(fixture.db);
+    const vm = await makeVm();
+    const { port } = stubProcess();
+    const supervisor = createAccountHostSupervisor({
+      store,
+      process: port,
+      lifetime: signal(),
+    });
+    const first = await supervisor.acquire(vm, signal());
+    expect(first.kind).toBe('ready');
+    const locked = barrier();
+    const release = barrier();
+    const lock = fixture.db.begin(async (tx) => {
+      await tx`select person_id from allrice_d_entry_account_hosts
+        where person_id=${vm.personId} for update`;
+      locked.done();
+      await release.pending;
+    });
+    let checking: ReturnType<typeof supervisor.reconcile> | undefined;
+    try {
+      await Promise.race([locked.pending, lock]);
+      checking = supervisor.reconcile(vm, AbortSignal.timeout(3_000));
+      const result = await Promise.race([
+        checking,
+        delay(3_000, 'still waiting for the writer row lock', { ref: false }),
+      ]);
+      expect(result).toEqual(first);
+      expect(port.observe).toHaveBeenCalledOnce();
+    } finally {
+      release.done();
+      await Promise.allSettled([lock, checking]);
+    }
+  });
 
   async function bindSession() {
     const f = await createRunAuthorityFixture(fixture.db, { configure: false });
@@ -404,6 +541,66 @@ suite('MET-299 A3 account Host supervisor on real PostgreSQL', () => {
     expect(observed).toEqual({ ...replacement, kind: 'waiting' });
     expect(port.launch).toHaveBeenCalledTimes(2);
   }, 20_000);
+
+  it('keeps a stopped watch for open recovery and rechecks cutover before recording that recovery', async () => {
+    const { db } = fixture;
+    const { vm, origin } = await bindSession();
+    const store = createDEntryAccountHostStore(db);
+    const gate = createDEntryCutoverGateStore(db);
+    const plan = {
+      cutoverId: randomUUID(),
+      generation: '42',
+      fence: randomUUID(),
+      plan: 'a'.repeat(64),
+    };
+    try {
+      const {
+        record: { key: first },
+      } = await store.reserve(vm);
+      const stopped = exited(first);
+      await store.registerJob(first, stopped.jobId);
+      await store.publishReady(first);
+      const ticket = {
+        executionId: randomUUID(),
+        nativeSessionId: origin.binding.nativeSessionId,
+      };
+      await store.withWriter(first, (writer) => writer.claim(ticket));
+      expect(await store.confirmStopped(stopped)).toBe(true);
+      await db`update person_virtual_machines set phase='stopped',egress_receipt=null,
+        stopped_at=clock_timestamp() where person_id=${vm.personId}`;
+      await expect(store.canRetirePhysicalWatch(vm, signal())).resolves.toBe(
+        false,
+      );
+      await db`update person_virtual_machines set phase='running',egress_receipt='{}',
+        stopped_at=null where person_id=${vm.personId}`;
+      const {
+        record: { key: next },
+      } = await store.reserve(vm);
+      const [candidate] = await store.readRecoveryCandidates(next);
+      expect(candidate).toMatchObject(ticket);
+      const gated = createDEntryAccountHostStore(db, undefined, {
+        requireCutover: true,
+      });
+      await gate.freeze(plan);
+      await expect(
+        gated.recordRecovery(next, candidate!, { state: 'requeue' }),
+      ).rejects.toMatchObject({ code: 'authorization_denied' });
+      await expect(
+        store.readRecoveryFor(origin.binding, ticket.executionId),
+      ).resolves.toBeNull();
+      const receipt = 'b'.repeat(64);
+      await gate.openOnce(plan, receipt, async () => receipt);
+      await gated.recordRecovery(next, candidate!, { state: 'requeue' });
+      await expect(
+        store.readRecoveryFor(origin.binding, ticket.executionId),
+      ).resolves.toBe('requeue');
+    } finally {
+      await db`delete from allrice_settings where scope_type='system' and (
+        key=${dEntryReleasePolicyKey} and value->'selections' @> ${db.json([{ organizationId: vm.organizationId, personId: vm.personId }])}
+        or key='d_entry_account_cutover' and value->>'cutoverId'=${plan.cutoverId}
+      )`;
+    }
+  });
 
   it('recovers each execution phase without reissuing an unknown dispatch or external effect', async () => {
     const store = createDEntryAccountHostStore(fixture.db);

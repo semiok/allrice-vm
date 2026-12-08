@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import type postgres from 'postgres';
-import { getDatabase } from './core/client.ts';
+import { getDatabase, withDatabaseShortReadProjection } from './core/client.ts';
 import { devReleaseJobType } from './dev-release-control.ts';
 
 type Transaction = postgres.TransactionSql;
@@ -99,11 +99,16 @@ export async function devAdmissionOpen(transaction: Transaction) {
     throw e;
   }
 }
-export async function readDevMaintenance() {
+export async function readDevMaintenance(signal?: AbortSignal) {
   if (!enabled()) return null;
-  const [row] = await getDatabase()<
-    BarrierRow[]
-  >`select * from allrice_dev_maintenance where environment_id='dev'`;
+  const read = (sql: postgres.ISql) =>
+    sql<
+      BarrierRow[]
+    >`select * from allrice_dev_maintenance where environment_id='dev'`;
+  const sql = getDatabase();
+  const [row] = await (signal
+    ? withDatabaseShortReadProjection(signal, read, sql)
+    : read(sql));
   if (!row) throw new DevMaintenanceError('dev_maintenance_requested');
   // Host authority and lease secrets never appear in health responses.
   return {

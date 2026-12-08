@@ -321,7 +321,7 @@ export function createProductionAccountIdle(input: {
       const sample = await readNative(host, signal);
       const quiet =
         sample.quiet &&
-        quietQueue(await queue.readHostActivity(host)) &&
+        quietQueue(await queue.readHostActivitySnapshot(host, signal)) &&
         !(await hasUnfinishedDEntryA2Writes(host)) &&
         !(await hasUnfinishedDEntryHostToolOperations(host));
       if (transitions.has(personId)) return operation(null);

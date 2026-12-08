@@ -5,7 +5,7 @@ import type {
   DEntryTeamReturnAuthorization,
   RequestContext,
 } from '@allrice/contracts';
-import type { Sql, TransactionSql } from 'postgres';
+import type { ISql } from 'postgres';
 import { teamTaskPluginSettingKey } from './team-task-plugin.ts';
 
 export type DEntryTeamReturn = {
@@ -56,7 +56,7 @@ export function dEntryTeamReturnContext(
  * can be admitted once this query can see its terminal state.
  */
 export function readDEntryTeamReturns(
-  sql: Sql | TransactionSql,
+  sql: ISql,
   host: DEntryAccountHostKey,
   runId?: string,
 ) {
