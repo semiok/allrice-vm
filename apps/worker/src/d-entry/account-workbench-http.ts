@@ -2297,11 +2297,28 @@ export function createDEntryAccountWorkbenchHandlers(
         options?: { observe: true },
         project?: AccountMuxProjection,
       ) {
+        let projectionFailure: { error: unknown } | undefined;
         try {
-          const login = await current(caller, options, project);
+          const login = await current(
+            caller,
+            options,
+            project &&
+              (async (...args) => {
+                try {
+                  await project(...args);
+                } catch (error) {
+                  projectionFailure = { error };
+                  throw error;
+                }
+              }),
+          );
           assertPortalDeadline(portalExpiresAt);
           return login;
         } catch (error) {
+          // A failed stream projection belongs to that stream. An invalid
+          // browser or carrier still closes the connection.
+          if (projectionFailure && projectionFailure.error === error)
+            throw error;
           if (!caller.aborted && !active.aborted) {
             closePeer(ws, muxFailureStatus(error), admitted.revoked);
             stop.abort(error);

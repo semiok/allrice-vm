@@ -842,16 +842,18 @@ export function createStageAAccountWorkbenchOwner(input: {
               await assertCurrent(next, signal, observe);
             // Reserve before reading so a newer directory publication wins.
             const mark = ++revision;
-            let snapshot: Awaited<ReturnType<typeof readDirectory>> | undefined;
-            if (runtime.checkWorkbenchRoute)
+            let snapshot: Awaited<ReturnType<typeof readDirectory>>;
+            if (runtime.checkWorkbenchRoute) {
+              let current: typeof snapshot | undefined;
               await assertCurrent(next, signal, observe, async (tx, active) => {
-                snapshot = await readDirectory(tx, active);
+                current = await readDirectory(tx, active);
               });
-            else {
+              if (!current) throw denied();
+              snapshot = current;
+            } else {
               snapshot = await readDirectory();
               await assertCurrent(next, signal, observe);
             }
-            if (!snapshot) throw denied();
             const receipt = {
               threadId: prepared.chosen.threadId,
               directory: { revision: mark, ...snapshot },
