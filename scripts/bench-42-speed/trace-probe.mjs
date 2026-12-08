@@ -1221,7 +1221,7 @@ function guestSkillFifoSource(source) {
     'guest-skill-fifo-step',
   );
   const call =
-    /return run\(\s*claimed\?\.turn === turn \? claimed\.scope : void 0,\s*signal,\s*next, false, agent\s*\);/u.exec(
+    /return run\(\s*claimed\?\.turn === turn \? claimed\.scope : void 0,\s*signal,\s*next,\s*false,\s*agent\s*\);/u.exec(
       source,
     )?.[0];
   if (!call) throw Error('BENCH_TRACE_ANCHOR_CHANGED guest-skill-fifo-call');
