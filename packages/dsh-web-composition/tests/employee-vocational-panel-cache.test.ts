@@ -97,6 +97,30 @@ it('coalesces detail requests for the same pin without caching private body text
   expect(read).toHaveBeenCalledTimes(2);
 });
 
+it('isolates a delayed catalog across employee and workspace switches', async () => {
+  const cache = new VocationalPanelCache();
+  const oldView = new AbortController();
+  const held = Promise.withResolvers<string[]>();
+  const old = cache.load(scope, 'skills', oldView.signal, () => held.promise);
+  const replacement = {
+    ...scope,
+    workspaceId: 'another-workspace',
+    employeeInstanceId: 'another-employee',
+  };
+  const current = await cache.load(replacement, 'skills', signal, async () => [
+    'the selected employee',
+  ]);
+  const rejected = expect(old).rejects.toMatchObject({ name: 'AbortError' });
+  oldView.abort();
+  held.resolve(['the previous employee']);
+  await rejected;
+  expect(current).toEqual(['the selected employee']);
+  expect(cache.get(replacement, 'skills')).toEqual(current);
+  cache.reset();
+  expect(cache.get(scope, 'skills')).toBeUndefined();
+  expect(cache.get(replacement, 'skills')).toBeUndefined();
+});
+
 it('purges a denied workflow without carrying its private list on a late GET', async () => {
   const cache = new VocationalPanelCache();
   await cache.load(scope, 'skills', signal, async () => ['allowed skills']);

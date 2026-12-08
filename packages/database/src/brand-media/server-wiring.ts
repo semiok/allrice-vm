@@ -575,7 +575,13 @@ export async function listVocationalBrandMediaBindings(
   instanceIdsInput: readonly string[],
   db: Db = getDatabase(),
 ) {
-  const instanceIds = [...new Set(UuidSchema.array().parse(instanceIdsInput))];
+  const instanceIds = [
+    ...new Set(
+      UuidSchema.array()
+        .parse(instanceIdsInput)
+        .map((id) => id.toLowerCase()),
+    ),
+  ];
   const { actor, organizationId, workspaceId } = context;
   if (actor.type !== 'user' || !context.sessionId || !workspaceId)
     throw new BrandContentError('authority_denied');

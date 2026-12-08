@@ -36,7 +36,9 @@ export async function GET(request: Request, { params }: Route) {
     };
     request.signal.throwIfAborted();
     if (query.get('view') === 'vocational') {
-      const selected = UuidSchema.array().parse(query.getAll('employeeId'));
+      const selected = UuidSchema.array()
+        .parse(query.getAll('employeeId'))
+        .map((id) => id.toLowerCase());
       if (
         !workspaceId ||
         (context.workspaceId && context.workspaceId !== workspaceId)

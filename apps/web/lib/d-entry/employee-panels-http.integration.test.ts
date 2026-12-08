@@ -213,6 +213,17 @@ suite(
       'GET deliverables/:objectId/download': 'downloadDeliverable',
       'GET write-receipts/:requestId': 'readWriteReceipt',
     };
+    const readShelf: Record<string, typeof readCapabilityWorkflows> = {
+      'GET skills': readEmployeeSkills,
+      'GET vocational-skills': readVocationalSkills,
+      'POST vocational-skills': changeVocationalSkill,
+      'GET capabilities/workflows': readCapabilityWorkflows,
+      'GET scene-skills': readCapabilityScenes,
+      'GET team-task-plugin': readTeamTaskPlugin,
+      'POST team-task-plugin': changeTeamTaskPlugin,
+      'GET subagent-plugin': readSubagentPlugin,
+      'POST subagent-plugin': changeSubagentPlugin,
+    };
     beforeAll(async () => {
       vi.stubEnv('ALLRICE_PORTAL_AUTH_ENABLED', '0');
       vi.stubEnv('ALLRICE_LOCAL_PORTAL', 'unified');
@@ -304,6 +315,22 @@ suite(
               outgoing.end(Buffer.from(await response.arrayBuffer()));
               return;
             }
+            const employeeModule =
+              /^\/api\/v1\/employee-instances\/([^/]+)\/modules$/.exec(
+                url.pathname,
+              );
+            if (request.method === 'GET' && employeeModule) {
+              const response = await readEmployeeModules(request, {
+                params: Promise.resolve({ id: employeeModule[1]! }),
+              });
+              outgoing
+                .writeHead(
+                  response.status,
+                  Object.fromEntries(response.headers),
+                )
+                .end(Buffer.from(await response.arrayBuffer()));
+              return;
+            }
             const pieces = url.pathname.split('/').slice(5);
             const panelEmployeeInstanceId = pieces.shift()!;
             if (
@@ -339,14 +366,10 @@ suite(
                 .end(Buffer.from(await response.arrayBuffer()));
               return;
             }
-            const readWorkflow =
-              pieces.join('/') === 'capabilities/workflows'
-                ? readCapabilityWorkflows
-                : pieces.join('/') === 'scene-skills'
-                  ? readCapabilityScenes
-                  : undefined;
-            if (request.method === 'GET' && readWorkflow) {
-              const response = await readWorkflow(request, {
+            const readCapability =
+              readShelf[request.method + ' ' + pieces.join('/')];
+            if (readCapability) {
+              const response = await readCapability(request, {
                 params: Promise.resolve({ panelEmployeeInstanceId }),
               });
               outgoing
@@ -596,6 +619,26 @@ suite(
         },
         f.db,
       );
+      const siblingId = randomUUID();
+      await savePersonalSceneSkill(
+        owner.context,
+        panelEmployeeInstanceId,
+        {
+          workspaceId,
+          requestId: randomUUID(),
+          expectedRevision: saved.revision,
+          expectedContentRef: null,
+          scene: {
+            id: siblingId,
+            name: '第二条流程',
+            appliesWhen: '校验精确读',
+          },
+          procedure: { kind: 'procedure', title: '第二条流程步骤', ...payload },
+          references: [],
+          changeSummary: '验证详情查询不会读取其他工作流包',
+        },
+        f.db,
+      );
       const params = Promise.resolve({
         panelEmployeeInstanceId,
         id: panelEmployeeInstanceId,
@@ -665,6 +708,28 @@ suite(
           console.info('EMPLOYEE_PANEL_PATH', JSON.stringify(metrics));
           expect(response.status, label).toBe(200);
           if (!init?.method) expect(metrics.rowLocks, label).toBe(0);
+          const maxQueries: Record<string, number> = {
+            'general-skills': 32,
+            'vocational-skills': 40,
+            'workflow-detail': 60,
+            'workflow-shelf': 90,
+            'team-task-read': 28,
+            'subagent-read': 31,
+            'brand-media-shelf': 8,
+          };
+          if (maxQueries[label] !== undefined)
+            expect(metrics.queries, label).toBeLessThanOrEqual(
+              maxQueries[label]!,
+            );
+          expect(metrics.loginReads, label).toBeLessThanOrEqual(2);
+          if (label === 'workflow-detail')
+            expect(metrics.packageVerify).toBe(1);
+          if (label === 'workflow-shelf') expect(metrics.packageVerify).toBe(2);
+          if (label === 'vocational-skills') {
+            expect(metrics.assetOpens).toBe(2);
+            expect(metrics.packageVerify).toBe(0);
+            expect(metrics.connections).toBe(1);
+          }
           return data;
         } finally {
           f.db.options.debug = debug;
@@ -747,14 +812,22 @@ suite(
           panel + '/scene-skills?shelf=1',
           readCapabilityScenes,
         ),
-      ).toMatchObject({ source: 'personal', skills: [{ sceneId }] });
-      expect(
+      ).toMatchObject({
+        source: 'personal',
+        skills: expect.arrayContaining(
+          [{ sceneId }, { sceneId: siblingId }].map((entry) =>
+            expect.objectContaining(entry),
+          ),
+        ),
+      });
+      const detail = PersonalSceneSkillSchema.parse(
         await measure(
           'workflow-detail',
           panel + '/capabilities/workflows?sceneId=' + sceneId,
           readCapabilityWorkflows,
         ),
-      ).toHaveProperty('content', payload.body);
+      );
+      expect(detail.content).toBe(payload.body);
       expect(
         await measure(
           'workflow-disable',
@@ -764,8 +837,8 @@ suite(
             {
               workspaceId,
               requestId: randomUUID(),
-              expectedRevision: saved.revision,
-              expectedContentRef: saved.contentRef,
+              expectedRevision: detail.revision,
+              expectedContentRef: detail.contentRef,
               enabled: false,
             },
             'PATCH',
@@ -845,6 +918,26 @@ suite(
       expect(
         await measure('brand-media-read', modulesPath, readEmployeeModules),
       ).toMatchObject({ modules: [{ enabled: false }] });
+      const colleague = owner.selection.employeeInstanceId;
+      const query = new URLSearchParams({ view: 'vocational' });
+      query.append('employeeId', panelEmployeeInstanceId);
+      query.append('employeeId', colleague);
+      expect(
+        await measure(
+          'brand-media-shelf',
+          modulesPath + '?' + query,
+          readEmployeeModules,
+        ),
+      ).toMatchObject({
+        bindings: expect.arrayContaining(
+          [panelEmployeeInstanceId, colleague].map((instanceId) =>
+            expect.objectContaining({
+              instanceId,
+              entry: expect.objectContaining({ enabled: false }),
+            }),
+          ),
+        ),
+      });
       expect(
         await measure(
           'brand-media-install',
@@ -1146,6 +1239,246 @@ suite(
       }
     });
 
+    async function measureBrowserShelf(
+      page: Page,
+      originalToken: string,
+      otherToken: string,
+    ) {
+      const requests: { method: string; route: string }[] = [];
+      let resume!: () => void;
+      const resumed = new Promise<void>((resolve) => {
+        resume = resolve;
+      });
+      let requestHeld!: () => void;
+      const held = new Promise<void>((resolve) => {
+        requestHeld = resolve;
+      });
+      let holdCatalog = false;
+      const shelfRoutes =
+        /\/api\/v1\/(?:d-entry\/panels\/[^/]+\/(?:skills|vocational-skills|scene-skills|team-task-plugin|subagent-plugin)|employee-instances\/[^/]+\/modules)(?:\?|$)/;
+      const counts = (method: string, route: string) =>
+        requests.filter(
+          (item) => item.method === method && item.route === route,
+        ).length;
+      await page.route(shelfRoutes, async (browserRoute) => {
+        const request = browserRoute.request();
+        const url = new URL(request.url());
+        const route = url.pathname.split('/').at(-1)!;
+        const method = request.method();
+        requests.push({ method, route });
+        const reply = await page.request.fetch(
+          base + url.pathname + url.search,
+          {
+            method,
+            headers: { ...request.headers(), origin: base },
+            data: request.postDataBuffer() ?? undefined,
+            maxRedirects: 0,
+          },
+        );
+        if (holdCatalog && method === 'GET' && route === 'vocational-skills') {
+          requestHeld();
+          await resumed;
+        }
+        await browserRoute.fulfill({ response: reply });
+      });
+      const replyFor = (method: string, suffix: string) =>
+        page.waitForResponse(
+          (reply) =>
+            reply.request().method() === method &&
+            new URL(reply.url()).pathname.endsWith(suffix),
+        );
+      const open = () =>
+        page.evaluate(() => {
+          Reflect.get(window, '__a6Observed').openVocational();
+        });
+      const shelf = page.getByRole('region', { name: '职业技能', exact: true });
+      const close = shelf.getByRole('button', {
+        name: '返回聊天',
+        exact: true,
+      });
+      const skill = shelf
+        .getByRole('article')
+        .filter({ hasText: '工作记录核对' });
+      const sections = shelf.getByRole('tablist', { name: '职业技能类型' });
+      const filter = shelf.getByRole('tablist', { name: '通用技能筛选' });
+      const mark = Date.now();
+      await page.clock.setFixedTime(mark);
+      const started = performance.now();
+      try {
+        const [catalogRead, workflowRead] = await Promise.all([
+          replyFor('GET', '/vocational-skills'),
+          replyFor('GET', '/scene-skills'),
+          open(),
+        ]);
+        expect([catalogRead.status(), workflowRead.status()]).toEqual([
+          200, 200,
+        ]);
+        await skill.waitFor();
+        console.info(
+          'EMPLOYEE_PANEL_BROWSER',
+          JSON.stringify({
+            phase: 'first-open',
+            elapsedMs: performance.now() - started,
+            catalog: counts('GET', 'vocational-skills'),
+            general: counts('GET', 'skills'),
+            workflows: counts('GET', 'scene-skills'),
+          }),
+        );
+        expect(counts('GET', 'vocational-skills')).toBe(1);
+        expect(counts('GET', 'scene-skills')).toBe(1);
+        expect(counts('GET', 'skills')).toBe(0);
+
+        const beforeTabs = requests.length;
+        await sections.getByRole('tab', { name: /^工作流程/ }).click();
+        await sections.getByRole('tab', { name: /^通用技能/ }).click();
+        await filter.getByRole('tab', { name: /^已安装/ }).click();
+        await filter.getByRole('tab', { name: /^我的添加/ }).click();
+        await skill.waitFor();
+        console.info(
+          'EMPLOYEE_PANEL_BROWSER',
+          JSON.stringify({
+            phase: 'return-tab-and-filters',
+            requests: requests.length - beforeTabs,
+          }),
+        );
+        expect(requests).toHaveLength(beforeTabs);
+
+        await close.click();
+        await shelf.waitFor({ state: 'hidden' });
+        await page.clock.setFixedTime(mark + 2_500);
+        holdCatalog = true;
+        const revalidated = replyFor('GET', '/vocational-skills');
+        await open();
+        await Promise.race([
+          held,
+          revalidated.then(() => {
+            throw Error('The catalog response was not held');
+          }),
+        ]);
+        const warm = await skill.isVisible();
+        console.info(
+          'EMPLOYEE_PANEL_BROWSER',
+          JSON.stringify({
+            phase: 'reopen-pending',
+            cachedContentVisible: warm,
+            catalog: counts('GET', 'vocational-skills'),
+          }),
+        );
+        expect(warm).toBe(true);
+        expect(counts('GET', 'vocational-skills')).toBe(2);
+        holdCatalog = false;
+        resume();
+        expect((await revalidated).status()).toBe(200);
+        await skill.waitFor();
+
+        const [team, subagentRead, brand] = await Promise.all([
+          replyFor('GET', '/team-task-plugin'),
+          replyFor('GET', '/subagent-plugin'),
+          replyFor('GET', '/modules'),
+          sections.getByRole('tab', { name: /^应用插件/ }).click(),
+        ]);
+        expect([team.status(), subagentRead.status(), brand.status()]).toEqual([
+          200, 200, 200,
+        ]);
+        const subagent = shelf.getByRole('article', {
+          name: '子智能体',
+          exact: true,
+        });
+        const dialog = page.getByRole('dialog', {
+          name: '子智能体',
+          exact: true,
+        });
+        await subagent
+          .getByRole('button', { name: '已安装', exact: true })
+          .click();
+        const prepare = dialog.getByRole('switch', {
+          name: '验收同事',
+          exact: true,
+        });
+        expect(await prepare.getAttribute('aria-checked')).toBe('true');
+        await prepare.click();
+        const beforeToggle = counts('GET', 'subagent-plugin');
+        const save = dialog.getByRole('button', { name: '保存', exact: true });
+        const [committed, refreshed] = await Promise.all([
+          replyFor('POST', '/subagent-plugin'),
+          replyFor('GET', '/subagent-plugin'),
+          save.evaluate((button: HTMLElement) => {
+            button.click();
+            button.click();
+          }),
+        ]);
+        expect(committed.status()).toBe(200);
+        expect(await committed.json()).toMatchObject({
+          installed: true,
+          revision: 1,
+        });
+        expect(refreshed.status()).toBe(200);
+        expect(await refreshed.json()).toMatchObject({
+          installed: true,
+          revision: 1,
+        });
+        await expect
+          .poll(() => prepare.getAttribute('aria-checked'))
+          .toBe('false');
+        console.info(
+          'EMPLOYEE_PANEL_BROWSER',
+          JSON.stringify({
+            phase: 'plugins-and-toggle',
+            brandCatalog: counts('GET', 'modules'),
+            subagentBeforeToggle: beforeToggle,
+            subagentRead: counts('GET', 'subagent-plugin'),
+            subagentWrites: counts('POST', 'subagent-plugin'),
+          }),
+        );
+        expect(counts('POST', 'subagent-plugin')).toBe(1);
+        expect(counts('GET', 'modules')).toBe(1);
+        expect(counts('GET', 'subagent-plugin') - beforeToggle).toBe(1);
+        await dialog.getByRole('button', { name: '关闭', exact: true }).click();
+        await close.click();
+        await shelf.waitFor({ state: 'hidden' });
+
+        // The prior AllRice AppFrame still has its old login identity here.
+        // A different valid Cookie must retire every old projection on 403.
+        const replaceCookie = (token: string) =>
+          page.context().addCookies([
+            {
+              name: 'allrice_session',
+              value: token,
+              url: base,
+              httpOnly: true,
+            },
+          ]);
+        await replaceCookie(otherToken);
+        try {
+          await page.clock.setFixedTime(mark + 5_000);
+          await Promise.all([
+            page.waitForResponse(
+              (reply) =>
+                reply.status() === 403 && shelfRoutes.test(reply.url()),
+            ),
+            open(),
+          ]);
+          await shelf
+            .getByText('当前账号或员工的面板权限已变化。', { exact: true })
+            .waitFor();
+          expect(await shelf.getByRole('article').count()).toBe(0);
+          expect(
+            await shelf
+              .getByRole('button', { name: '重试', exact: true })
+              .count(),
+          ).toBe(0);
+          await close.click();
+          await shelf.waitFor({ state: 'hidden' });
+        } finally {
+          await replaceCookie(originalToken);
+        }
+      } finally {
+        resume();
+        await page.clock.setFixedTime(Date.now());
+        await page.unroute(shelfRoutes);
+      }
+    }
+
     it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
       'reopens installed and upgraded authored Skill cards after logout with the new Cookie and keeps pending drafts private',
       { timeout: 90_000 },
@@ -1173,6 +1506,12 @@ suite(
             ...owner.context,
             organizationId: otherOrganization.context.organizationId,
           },
+        });
+        await createEmployeeInstance(owner.context, {
+          workspaceId: owner.selection.workspaceId,
+          expectedOwnerId: owner.context.actor.id,
+          requestId: randomUUID(),
+          profile: { name: '验收同事' },
         });
         type Account = {
           context: typeof owner.context;
@@ -1574,6 +1913,11 @@ suite(
             install.draftId,
             '确认安装',
             '已安装',
+          );
+          await measureBrowserShelf(
+            original,
+            owner.login.token,
+            other.login.token,
           );
           const upgrade = await sendDraft(
             original,
