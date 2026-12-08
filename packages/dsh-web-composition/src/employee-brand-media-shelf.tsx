@@ -134,7 +134,10 @@ async function requestBrandMedia(
     if (panelReadDenied(failure)) {
       void response.body?.cancel().catch(() => {});
       throw Object.assign(
-        new BrandMediaRequestError('Brand Media request failed', failure.status),
+        new BrandMediaRequestError(
+          'Brand Media request failed',
+          failure.status,
+        ),
         { panelAccessLoss: failure.panelAccessLoss },
       );
     }

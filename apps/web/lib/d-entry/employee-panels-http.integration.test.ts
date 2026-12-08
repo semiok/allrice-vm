@@ -1189,9 +1189,9 @@ suite(
             and (workspace_id is null or workspace_id=${workspaceId})`,
       );
       expect(withdrawnWorkspace.status).toBe(403);
-      expect(withdrawnWorkspace.headers.get('x-allrice-panel-access-loss')).toBe(
-        'workspace',
-      );
+      expect(
+        withdrawnWorkspace.headers.get('x-allrice-panel-access-loss'),
+      ).toBe('workspace');
       expect(await withdrawnWorkspace.json()).not.toHaveProperty('bindings');
     });
 

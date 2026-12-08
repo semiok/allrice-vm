@@ -646,7 +646,8 @@ export async function readEmployeePanelWorkflows(
         if (!sameDEntryIdentity(identity, current.identity))
           throw new EmployeePanelAccessLost('employee');
         const livePrincipal = await readContentPrincipal(fresh, tx);
-        if (!livePrincipal) throw new DataAccessError('authentication_required');
+        if (!livePrincipal)
+          throw new DataAccessError('authentication_required');
         requireSameWorkflowEvidence(evidence.principal, livePrincipal);
       }, 'read committed');
     } catch (error) {
