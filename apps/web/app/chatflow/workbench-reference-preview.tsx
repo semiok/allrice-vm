@@ -30,6 +30,7 @@ export function ReferenceSnapshotPreview(props: {
   active: boolean;
   dataClient?: EmployeePanelDataClient;
   scopedDownload?: boolean;
+  onReadFailure?: (cause: unknown) => void;
   material?: {
     purpose: string;
     beforePreview?: ReactNode;
@@ -42,17 +43,28 @@ export function ReferenceSnapshotPreview(props: {
   const scope = `${props.workspaceId}/${props.revisionId}`;
   const download = useEmployeePanelDownload(data, scope, props.active);
   const useScopedDownload = !!props.dataClient || !!props.scopedDownload;
+  const onReadFailure = useCallback(
+    (cause: unknown, signal: AbortSignal) => {
+      if (!signal.aborted) props.onReadFailure?.(cause);
+    },
+    [props.onReadFailure],
+  );
   const readPage = useCallback(
     (page: { source: true; offset?: number }, signal: AbortSignal) =>
-      data.previewMaterial(
-        {
-          workspaceId: props.workspaceId,
-          revisionId: props.revisionId,
-          ...page,
-        },
-        signal,
-      ),
-    [data, props.workspaceId, props.revisionId],
+      data
+        .previewMaterial(
+          {
+            workspaceId: props.workspaceId,
+            revisionId: props.revisionId,
+            ...page,
+          },
+          signal,
+        )
+        .catch((cause) => {
+          onReadFailure(cause, signal);
+          throw cause;
+        }),
+    [data, props.workspaceId, props.revisionId, onReadFailure],
   );
   const [preview, setPreview] = useState<ArtifactPreview | null>(null),
     [error, setError] = useState(''),
@@ -81,6 +93,7 @@ export function ReferenceSnapshotPreview(props: {
         if (!controller.signal.aborted) setPreview(value);
       })
       .catch((error) => {
+        onReadFailure(error, controller.signal);
         if (!controller.signal.aborted)
           setError(
             error instanceof Error ? error.message : '此资料版本暂不可用。',
@@ -97,6 +110,7 @@ export function ReferenceSnapshotPreview(props: {
     props.dataClient,
     props.workspaceId,
     props.revisionId,
+    onReadFailure,
   ]);
   const nativeViewport = hasNativeViewport(preview) && !source;
   const pdfFooter = !!props.material && preview?.kind === 'pdf' && !source;
@@ -137,13 +151,18 @@ export function ReferenceSnapshotPreview(props: {
             ? () =>
                 void download.download(
                   (signal) =>
-                    data.downloadMaterial(
-                      {
-                        workspaceId: props.workspaceId,
-                        revisionId: props.revisionId,
-                      },
-                      signal,
-                    ),
+                    data
+                      .downloadMaterial(
+                        {
+                          workspaceId: props.workspaceId,
+                          revisionId: props.revisionId,
+                        },
+                        signal,
+                      )
+                      .catch((cause) => {
+                        onReadFailure(cause, signal);
+                        throw cause;
+                      }),
                   props.title,
                 )
             : undefined

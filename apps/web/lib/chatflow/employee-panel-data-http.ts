@@ -12,6 +12,7 @@ import {
   ReferenceInputSelectionResultSchema,
   ReferenceLibraryOptionsSchema,
   ReferencePublicationActionSchema,
+  ReferencePublicationCandidatesSchema,
   ReferencePublicationQueryResultSchema,
   ReferencePublicationQuerySchema,
   ReferencePublishInputSchema,
@@ -25,7 +26,10 @@ import {
 } from '@allrice/contracts';
 import { WorkbenchDeliverablesActionsCatalogSchema } from './workbench-file-actions';
 import { parseArtifactPreview } from './workbench-model';
-import { checkReferenceSelectionFailure } from './reference-selection';
+import {
+  checkReferenceSelectionFailure,
+  referenceReadDenied,
+} from './reference-selection';
 
 export class EmployeePanelsHttpError extends Error {
   constructor(
@@ -79,6 +83,7 @@ export class EmployeePanelsWriteUnknownError extends Error {
 export interface EmployeePanelsHttpOptions {
   fetch?: typeof globalThis.fetch;
   expectedViewerId?: string;
+  expectedLoginSessionId?: string;
   lifetimeSignal?: AbortSignal;
   beginWrite?: BeginPageWrite;
   recordWrite?: (key: string) => void;
@@ -103,6 +108,10 @@ const catalog = ReferencePublicationQueryResultSchema.extend({
   viewerId: UuidSchema,
   options: ReferenceLibraryOptionsSchema,
 });
+const candidates = ReferencePublicationCandidatesSchema.extend({
+  viewerId: UuidSchema,
+  workspaceId: UuidSchema,
+});
 
 /** Named fixed routes only. Cookie remains with same-origin fetch. These
  * selectors neither mint identity nor grant native execution/read receipts. */
@@ -113,6 +122,19 @@ export function createEmployeePanelsHttpClient(
   const selection = DEntrySelectionInputSchema.parse(selectionInput);
   const root = `/api/v1/d-entry/panels/${encodeURIComponent(selection.employeeInstanceId)}`;
   const fetcher = options.fetch ?? globalThis.fetch;
+  const materialReads = new Map<
+    string,
+    {
+      stop: AbortController;
+      request: Promise<unknown>;
+      callers: number;
+    }
+  >();
+  function clearMaterialReads(reason?: unknown, rejected?: AbortSignal) {
+    for (const entry of materialReads.values())
+      if (entry.stop.signal !== rejected) entry.stop.abort(reason);
+    materialReads.clear();
+  }
   async function call(
     path: string,
     signal: AbortSignal,
@@ -166,6 +188,11 @@ export function createEmployeePanelsHttpClient(
           ...(options.expectedViewerId
             ? { 'x-allrice-expected-viewer-id': options.expectedViewerId }
             : {}),
+          ...(path.startsWith('/materials') && options.expectedLoginSessionId
+            ? {
+                'x-allrice-expected-session-id': options.expectedLoginSessionId,
+              }
+            : {}),
         },
         ...(config.body === undefined
           ? {}
@@ -195,6 +222,12 @@ export function createEmployeePanelsHttpClient(
       active.throwIfAborted();
       return result;
     } catch (error) {
+      if (
+        !active.aborted &&
+        path.startsWith('/materials') &&
+        referenceReadDenied(error)
+      )
+        clearMaterialReads(error, signal);
       // No automatic replay or new requestId. Caller can only read the original
       // receipt; an absent receipt still does not establish that nothing ran.
       if (error instanceof EmployeePanelsWriteRejectedError) throw error;
@@ -208,6 +241,60 @@ export function createEmployeePanelsHttpClient(
       throw error;
     } finally {
       if (settle) settle(confirmed);
+    }
+  }
+  async function readMaterialDirectory(
+    value: z.output<typeof queryInput>,
+    caller: AbortSignal,
+    projection?: 'mention',
+  ) {
+    const load = (signal: AbortSignal) =>
+      call('/materials', signal, value, {
+        query: { ...value.query, projection },
+      });
+    const owner = options.lifetimeSignal;
+    if (!owner || !options.expectedViewerId || !options.expectedLoginSessionId)
+      return load(caller);
+    caller.throwIfAborted();
+    owner.throwIfAborted();
+    const key = JSON.stringify([projection, value]);
+    let entry = materialReads.get(key);
+    if (!entry) {
+      const stop = new AbortController();
+      const invalidate = () => clearMaterialReads();
+      const live = AbortSignal.any([owner, stop.signal]);
+      if (typeof window !== 'undefined')
+        window.addEventListener('allrice:workbench-files-changed', invalidate, {
+          signal: live,
+        });
+      const request = load(stop.signal).finally(() => {
+        if (typeof window !== 'undefined')
+          window.removeEventListener(
+            'allrice:workbench-files-changed',
+            invalidate,
+          );
+        if (materialReads.get(key)?.stop === stop) materialReads.delete(key);
+      });
+      entry = { stop, request, callers: 0 };
+      materialReads.set(key, entry);
+    }
+    entry.callers++;
+    const active = AbortSignal.any([caller, owner, entry.stop.signal]);
+    let abort!: () => void;
+    const cancelled = new Promise<never>((_resolve, reject) => {
+      abort = () => reject(active.reason);
+      active.addEventListener('abort', abort, { once: true });
+    });
+    try {
+      const result = await Promise.race([entry.request, cancelled]);
+      active.throwIfAborted();
+      return result;
+    } finally {
+      active.removeEventListener('abort', abort);
+      if (--entry.callers === 0 && materialReads.get(key) === entry) {
+        materialReads.delete(key);
+        entry.stop.abort();
+      }
     }
   }
   const preview = async (
@@ -240,8 +327,15 @@ export function createEmployeePanelsHttpClient(
       signal: AbortSignal,
     ) {
       const value = queryInput.parse(input);
-      return catalog.parse(
-        await call('/materials', signal, value, { query: value.query }),
+      return catalog.parse(await readMaterialDirectory(value, signal));
+    },
+    async materialCandidates(
+      input: z.input<typeof queryInput>,
+      signal: AbortSignal,
+    ) {
+      const value = queryInput.parse(input);
+      return candidates.parse(
+        await readMaterialDirectory(value, signal, 'mention'),
       );
     },
     async publicationOptions(
@@ -591,6 +685,7 @@ export function createEmployeePanelsHttpResolver<T>(
   ) => {
     selection: DEntrySelectionInput;
     viewerId: string;
+    loginSessionId?: string;
     signal?: AbortSignal;
   } | null,
   lifetimeSignal: AbortSignal,
@@ -606,6 +701,7 @@ export function createEmployeePanelsHttpResolver<T>(
       ? createEmployeePanelsHttpClient(value.selection, {
           ...options,
           expectedViewerId: UuidSchema.parse(value.viewerId),
+          expectedLoginSessionId: value.loginSessionId,
           lifetimeSignal: value.signal
             ? AbortSignal.any([lifetimeSignal, value.signal])
             : lifetimeSignal,

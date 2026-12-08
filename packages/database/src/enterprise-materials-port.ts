@@ -34,7 +34,11 @@ import {
   readReferenceWriteReceipt,
 } from './reference-library.ts';
 import { createAuthorizedFileResource } from './authorized-file-resource.ts';
-import { queryReferencePublications } from './reference-search.ts';
+import {
+  queryPanelReferencePublications,
+  queryReferencePublicationCandidates,
+  queryReferencePublications,
+} from './reference-search.ts';
 import { readReferenceInputSelection } from './reference-runtime.ts';
 
 export interface EnterpriseMaterialsPortOptions {
@@ -218,6 +222,34 @@ export function createEnterpriseMaterialsPort(
         signal,
       );
       const result = await queryReferencePublications(context, value);
+      await current(context, context.workspaceId!, signal);
+      return result;
+    },
+    async queryPanel(contextInput, input, signal) {
+      const context = await current(
+        contextInput,
+        contextInput.workspaceId ?? '',
+        signal,
+      );
+      const result = await queryPanelReferencePublications(
+        context,
+        input,
+        signal,
+      );
+      await current(context, context.workspaceId!, signal);
+      return result;
+    },
+    async materialCandidates(contextInput, input, signal) {
+      const context = await current(
+        contextInput,
+        contextInput.workspaceId ?? '',
+        signal,
+      );
+      const result = await queryReferencePublicationCandidates(
+        context,
+        input,
+        signal,
+      );
       await current(context, context.workspaceId!, signal);
       return result;
     },

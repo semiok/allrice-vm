@@ -386,6 +386,7 @@ export function bindEmployeeAccountPanels(
       return {
         selection: { workspaceId, employeeInstanceId, threadId },
         viewerId: personId,
+        loginSessionId,
         signal: view.signal,
       };
     },

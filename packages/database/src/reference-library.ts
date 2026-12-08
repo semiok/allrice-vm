@@ -263,7 +263,9 @@ export async function referenceSourceAccess(
   };
 }
 
-function publicationAudience(policy: WorkbenchFilePolicy): ReferenceAudience {
+function publicationAudience(
+  policy: Pick<WorkbenchFilePolicy, 'scope' | 'department_ids'>,
+): ReferenceAudience {
   return { scope: policy.scope, departmentIds: policy.department_ids };
 }
 
@@ -351,7 +353,22 @@ function selectReferenceRevisions(
       order by r.revision desc ${includeHistory ? sql`` : sql`limit 1`}`;
 }
 
-function projectReferenceRevision(
+export function projectReferenceReadCapabilities(
+  available: boolean,
+  publication: boolean,
+  r: postgres.Row,
+) {
+  return referenceReadCapabilities({
+    publication,
+    available,
+    textReady: r.state === 'ready',
+    definition: r.definition,
+    checksum: r.checksum,
+    sizeBytes: Number(r.size_bytes),
+  });
+}
+
+export function projectReferenceRevision(
   s: SourceRow,
   r: postgres.Row,
   {
@@ -365,19 +382,19 @@ function projectReferenceRevision(
     ownership: ContentOwnership;
     bound: boolean;
     canMaintain: boolean;
-    publication: WorkbenchFilePolicy | null;
+    publication: Pick<
+      WorkbenchFilePolicy,
+      'scope' | 'department_ids' | 'revision'
+    > | null;
     purpose?: string | null;
     publisherName?: string | null;
   },
 ): ReferenceRevision {
-  const readCapabilities = referenceReadCapabilities({
-    publication: !!publication,
-    available: s.status === 'active' && r.file_available,
-    textReady: r.state === 'ready',
-    definition: r.definition,
-    checksum: r.checksum,
-    sizeBytes: Number(r.size_bytes),
-  });
+  const readCapabilities = projectReferenceReadCapabilities(
+    s.status === 'active' && r.file_available,
+    !!publication,
+    r,
+  );
   return ReferenceRevisionSchema.parse({
     sourceId: s.id,
     revisionId: r.id,
@@ -1865,11 +1882,29 @@ export async function referencePublicationOptions(
   context: RequestContext,
   workspaceId: string,
 ) {
-  const options = await referenceLibraryOptions(context, workspaceId);
-  const departments =
-    await getDatabase()`select id,name from allrice_departments
+  const qualified = scoped(context, workspaceId);
+  const sql = getDatabase();
+  const principal = await readContentPrincipal(qualified, sql);
+  if (!principal) throw new DataAccessError('authorization_denied');
+  return projectPublicationOptions(qualified, principal, sql);
+}
+
+/** The directory supplies the principal from its final authorization gate. */
+export async function projectPublicationOptions(
+  context: ContentIdentity,
+  principal: ContentPrincipal,
+  sql: Sql,
+) {
+  const departments = await sql`select id,name from allrice_departments
     where organization_id=${context.organizationId} and archived_at is null order by name,id`;
-  return { ...options, departments: Array.from(departments) };
+  return {
+    workspaceId: context.workspaceId!,
+    platformMaintainer: await platformReferenceMaintainer(context, sql),
+    maintenanceLevel: principal.maintenanceLevel,
+    writable: principal.writable,
+    departmentId: principal.departmentId,
+    departments: Array.from(departments),
+  };
 }
 
 export async function listReferencePublications(

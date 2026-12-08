@@ -87,6 +87,29 @@ export const ReferencePublicationQueryResultSchema = z
   })
   .strict();
 
+export const ReferencePublicationCandidateSchema = ReferenceRevisionSchema.pick(
+  {
+    sourceId: true,
+    revisionId: true,
+    revision: true,
+    fileName: true,
+    manifestDigest: true,
+    checksum: true,
+    mediaType: true,
+    sizeBytes: true,
+    status: true,
+    processing: true,
+    readCapabilities: true,
+  },
+);
+export type ReferencePublicationCandidate = z.infer<
+  typeof ReferencePublicationCandidateSchema
+>;
+export const ReferencePublicationCandidatesSchema =
+  ReferencePublicationQueryResultSchema.pick({
+    nextCursor: true,
+  }).extend({ references: z.array(ReferencePublicationCandidateSchema) });
+
 export const ReferenceSearchInputSchema = ReferencePublicationQuerySchema.omit({
   sourceId: true,
   limit: true,

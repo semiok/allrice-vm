@@ -34,7 +34,10 @@ import {
   useEmployeePanelData,
   useEmployeePanelDownload,
 } from './use-employee-panel-data';
-import { ReferenceSelectionUnavailableError } from '../../lib/chatflow/reference-selection';
+import {
+  ReferenceSelectionUnavailableError,
+  referenceReadDenied,
+} from '../../lib/chatflow/reference-selection';
 import type { ReferenceDraft } from './reference-chips';
 import { ReferenceSnapshotPreview } from './workbench-reference-preview';
 import { WorkbenchIcon } from './workbench-modules';
@@ -92,17 +95,10 @@ export function EnterpriseMaterialsPanel(props: {
   const identity = `${props.ownerKey}/${props.workspaceId}/${props.viewerId}/${props.sessionId ?? 'draft'}`;
   const download = useEmployeePanelDownload(data, identity, props.active);
   const scopedDownload = !!props.dataClient || !!props.initialReference;
-  const downloadFile = (r: ReferenceRevision) =>
-    void download.download(
-      (signal) =>
-        data.downloadMaterial(
-          { workspaceId: props.workspaceId, revisionId: r.revisionId },
-          signal,
-        ),
-      r.fileName,
-    );
   const current = useRef(identity);
   current.current = identity;
+  const currentClient = useRef(data);
+  currentClient.current = data;
   const active = useRef(props.active);
   active.current = props.active;
   const inputAllowed = useRef(false);
@@ -151,13 +147,52 @@ export function EnterpriseMaterialsPanel(props: {
     selected?.sourceId === sourceId && selected?.revisionId === revisionId
       ? sourceId
       : undefined;
-  const filterKey = `${identity}/${category}/${query.trim()}/${locatedSourceId ?? ''}`;
+  const search = query.trim();
+  const filterKey = `${identity}/${category}/${search}/${locatedSourceId ?? ''}`;
   const cursor = page?.key === filterKey ? page.cursor : undefined;
   const requestKey = `${filterKey}/${cursor ? JSON.stringify(cursor) : ''}`;
+  const listRequest = useRef({ requestKey, data, attempt });
+  listRequest.current = { requestKey, data, attempt };
+  const reading = useRef<AbortController | null>(null);
   const reload = useCallback(() => {
     setPage(null);
     setAttempt((n) => n + 1);
   }, []);
+  const onResourceFailure = useCallback(
+    (cause: unknown) => {
+      if (
+        !referenceReadDenied(cause) ||
+        !active.current ||
+        current.current !== identity ||
+        currentClient.current !== data
+      )
+        return;
+      reading.current?.abort();
+      setStatus((prior) => ({ ...prior, loading: false }));
+      setSnapshot(null);
+      setSelected(null);
+      setPage(null);
+      setDeniedRevisions([]);
+      setAction((prior) => ({
+        ...prior,
+        error: cause instanceof Error ? cause.message : '此资料版本暂不可用。',
+      }));
+      if ((cause as { status?: number }).status === 404) reload();
+    },
+    [identity, data, reload],
+  );
+  const downloadFile = (r: ReferenceRevision) =>
+    void download.download(async (signal) => {
+      try {
+        return await data.downloadMaterial(
+          { workspaceId: props.workspaceId, revisionId: r.revisionId },
+          signal,
+        );
+      } catch (cause) {
+        if (!signal.aborted) onResourceFailure(cause);
+        throw cause;
+      }
+    }, r.fileName);
   useEffect(() => {
     setSelected(sourceId && revisionId ? { sourceId, revisionId } : null);
   }, [identity, sourceId, revisionId]);
@@ -193,84 +228,100 @@ export function EnterpriseMaterialsPanel(props: {
   useEffect(() => {
     if (!props.active || !props.viewerId) return;
     const controller = new AbortController();
+    reading.current = controller;
+    const live = () =>
+      !controller.signal.aborted &&
+      active.current &&
+      current.current === identity &&
+      listRequest.current.data === data &&
+      listRequest.current.requestKey === requestKey &&
+      listRequest.current.attempt === attempt;
     setStatus({ key: requestKey, loading: true, error: '', denied: false });
     const input = ReferencePublicationQuerySchema.parse({
-      query: locatedSourceId ? '' : query,
+      query: locatedSourceId ? '' : search,
       category: locatedSourceId ? 'all' : category,
       limit: 20,
       ...(locatedSourceId ? { sourceId: locatedSourceId } : {}),
       ...(cursor ? { cursor } : {}),
     });
-    void data
-      .queryMaterials(
-        { workspaceId: props.workspaceId, query: input },
-        controller.signal,
-      )
-      .then((value) => {
-        if (controller.signal.aborted || current.current !== identity) return;
-        if (
-          value.viewerId !== props.viewerId ||
-          value.options.workspaceId !== props.workspaceId
+    const read = () =>
+      void data
+        .queryMaterials(
+          { workspaceId: props.workspaceId, query: input },
+          controller.signal,
         )
-          throw Error('资料加载失败');
-        const denied =
-          !!locatedSourceId &&
-          !value.references.some(
-            (r) =>
-              r.sourceId === locatedSourceId && r.revisionId === revisionId,
-          );
-        setSnapshot((prior) => ({
-          key: filterKey,
-          client: data,
-          value:
-            cursor && prior?.key === filterKey && prior.client === data
-              ? {
-                  ...value,
-                  references: [
-                    ...new Map(
-                      [...prior.value.references, ...value.references].map(
-                        (r) => [r.revisionId, r],
-                      ),
-                    ).values(),
-                  ],
-                  matches: [
-                    ...new Map(
-                      [...prior.value.matches, ...value.matches].map(
-                        (match) => [match.revisionId, match],
-                      ),
-                    ).values(),
-                  ],
-                }
-              : value,
-        }));
-        setStatus({ key: requestKey, loading: false, error: '', denied });
-      })
-      .catch((cause) => {
-        if (controller.signal.aborted || current.current !== identity) return;
-        setSnapshot(null);
-        setStatus({
-          key: requestKey,
-          loading: false,
-          error: '资料加载失败',
-          denied:
+        .then((value) => {
+          if (!live()) return;
+          if (
+            value.viewerId !== props.viewerId ||
+            value.options.workspaceId !== props.workspaceId
+          )
+            throw Error('资料加载失败');
+          const denied =
             !!locatedSourceId &&
-            [401, 403, 404].includes(
-              (cause as { status?: number }).status ?? 0,
-            ),
+            !value.references.some(
+              (r) =>
+                r.sourceId === locatedSourceId && r.revisionId === revisionId,
+            );
+          setSnapshot((prior) => ({
+            key: filterKey,
+            client: data,
+            value:
+              cursor && prior?.key === filterKey && prior.client === data
+                ? {
+                    ...value,
+                    references: [
+                      ...new Map(
+                        [...prior.value.references, ...value.references].map(
+                          (r) => [r.revisionId, r],
+                        ),
+                      ).values(),
+                    ],
+                    matches: [
+                      ...new Map(
+                        [...prior.value.matches, ...value.matches].map(
+                          (match) => [match.revisionId, match],
+                        ),
+                      ).values(),
+                    ],
+                  }
+                : value,
+          }));
+          setStatus({ key: requestKey, loading: false, error: '', denied });
+        })
+        .catch((cause) => {
+          if (!live()) return;
+          setSnapshot(null);
+          setStatus({
+            key: requestKey,
+            loading: false,
+            error: '资料加载失败',
+            denied:
+              !!locatedSourceId &&
+              [401, 403, 404].includes(
+                (cause as { status?: number }).status ?? 0,
+              ),
+          });
         });
-      });
-    return () => controller.abort();
+    if (!search || cursor || locatedSourceId) {
+      read();
+      return () => controller.abort();
+    }
+    const timer = window.setTimeout(read, 180);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
   }, [
     identity,
     requestKey,
     filterKey,
-    query,
+    search,
     category,
     cursor,
     props.active,
     props.viewerId,
     props.workspaceId,
-    props.headers,
     locatedSourceId,
     revisionId,
     attempt,
@@ -345,7 +396,10 @@ export function EnterpriseMaterialsPanel(props: {
         value.workspaceId !== props.workspaceId ||
         value.selection.sourceId !== r.sourceId ||
         value.selection.revisionId !== r.revisionId ||
-        value.selection.revision !== r.revision
+        value.selection.revision !== r.revision ||
+        value.selection.checksum !== r.checksum ||
+        (r.manifestDigest !== undefined &&
+          value.selection.digest !== r.manifestDigest)
       )
         throw Error('操作未完成，请重试。');
       props.onUse({ ...value.selection, publication: r.publication });
@@ -361,7 +415,7 @@ export function EnterpriseMaterialsPanel(props: {
       if (cause instanceof ReferenceSelectionUnavailableError) {
         setDeniedRevisions((ids) => [...new Set([...ids, r.revisionId])]);
         setSelected(null);
-      }
+      } else onResourceFailure(cause);
       setAction({
         key: identity,
         busy: '',
@@ -542,6 +596,7 @@ export function EnterpriseMaterialsPanel(props: {
             active={props.active}
             dataClient={props.dataClient}
             scopedDownload={scopedDownload}
+            onReadFailure={onResourceFailure}
             material={{
               purpose: reference.purpose,
               quickActions: (

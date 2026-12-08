@@ -61,6 +61,7 @@ let previewGate:
   | undefined;
 let metadataStatus: number | undefined;
 let metadataCode: string | undefined;
+let withdrawOnRead: 'previewMaterial' | 'downloadMaterial' | undefined;
 let publicationReplyLost = false;
 let publicationRejected: number | undefined;
 let publicationGate: PromiseWithResolvers<void> | undefined;
@@ -107,6 +108,11 @@ async function call(
     }
   }
   signal.throwIfAborted();
+  if (name === withdrawOnRead) {
+    withdrawOnRead = undefined;
+    references = [];
+    throw Object.assign(Error('此资料版本已不可用。'), { status: 404 });
+  }
   if (state === 'denied')
     throw Object.assign(Error('当前权限已撤销或不允许此操作。'), {
       status: 403,
@@ -421,6 +427,9 @@ function Fixture() {
         metadataStatus = status;
         metadataCode = code;
         window.dispatchEvent(new Event('allrice:workbench-files-changed'));
+      },
+      withdrawOnMaterialRead(method) {
+        withdrawOnRead = method;
       },
       losePublicationReply() {
         publicationReplyLost = true;

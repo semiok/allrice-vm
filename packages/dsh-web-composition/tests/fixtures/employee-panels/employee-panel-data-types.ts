@@ -21,6 +21,7 @@ export interface PanelDataFixture {
   setKind(value: 'files' | 'materials'): void;
   mutateOriginal(): void;
   refusePreview(status: number, code?: string): void;
+  withdrawOnMaterialRead(method: 'previewMaterial' | 'downloadMaterial'): void;
   losePublicationReply(): void;
   rejectNextPublication(status?: number): void;
   setReferenceExcerpt(value: string): void;
@@ -28,7 +29,11 @@ export interface PanelDataFixture {
   holdReferencePreparation(): void;
   finishReferencePreparation(): void;
   holdPreview(
-    method: 'listDeliverables' | 'previewDeliverable' | 'previewMaterial',
+    method:
+      | 'listDeliverables'
+      | 'previewDeliverable'
+      | 'previewMaterial'
+      | 'queryMaterials',
   ): void;
   finishPreview(): void;
   setLegacyPanel(enabled: boolean): void;

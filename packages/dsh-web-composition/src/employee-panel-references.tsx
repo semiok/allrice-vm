@@ -19,6 +19,7 @@ import {
 import {
   conversationCandidate,
   conversationPick,
+  debounceMaterialMention,
   employeeMentionSource,
   filesSection,
   isMaterialMentionPath,
@@ -245,6 +246,7 @@ export function apply(ctx: Context) {
             fixed && {
               organizationId: fixed.organizationId,
               viewerId: fixed.viewerId,
+              loginSessionId: page?.dataset.loginSessionId,
               selection: fixed.selection,
               signal: lifetime,
             }
@@ -262,6 +264,7 @@ export function apply(ctx: Context) {
         return {
           organizationId: target.organizationId,
           viewerId: target.personId,
+          loginSessionId: account.loginSessionId,
           selection: {
             workspaceId: target.workspaceId,
             employeeInstanceId: target.employeeInstanceId,
@@ -325,7 +328,11 @@ export function apply(ctx: Context) {
       ) =>
         createEmployeePanelsHttpClient(
           { ...owner.selection, threadId },
-          { expectedViewerId: owner.viewerId, lifetimeSignal: owner.signal },
+          {
+            expectedViewerId: owner.viewerId,
+            expectedLoginSessionId: owner.loginSessionId,
+            lifetimeSignal: owner.signal,
+          },
         );
       const sameOwner = (
         id: SessionIdOf,
@@ -351,6 +358,7 @@ export function apply(ctx: Context) {
       let mentionRefresh:
         | {
             sessionId: string;
+            query: string;
             employees?: readonly InputTriggerCandidate[];
             references: ReadonlyMap<string, readonly InputTriggerCandidate[]>;
           }
@@ -433,6 +441,7 @@ export function apply(ctx: Context) {
             // Unchanged ready groups keep the native (source, index) cursor.
             mentionRefresh = {
               sessionId,
+              query: menu.hit.query,
               employees:
                 rows ?? (group?.status === 'ready' ? group.items : undefined),
               references,
@@ -454,7 +463,20 @@ export function apply(ctx: Context) {
           : undefined;
       }
 
-      function panelQuery(id: SessionIdOf, signal: AbortSignal) {
+      let materialReader:
+        | {
+            key: string;
+            owner: AbortSignal;
+            bound: AbortSignal;
+            stop: AbortController;
+            catalog: ReturnType<typeof createEmployeePanelsHttpClient>;
+          }
+        | undefined;
+      function panelQuery(
+        id: SessionIdOf,
+        signal: AbortSignal,
+        materials = false,
+      ) {
         const binding = current(id);
         const owner = resolveOwner(id);
         const target = currentPanelOwner(id);
@@ -466,8 +488,44 @@ export function apply(ctx: Context) {
           owner.signal,
           target.bound.signal,
         ]);
+        if (materials) {
+          const key = JSON.stringify([
+            target.snapshot.scopeKey,
+            owner.viewerId,
+            owner.selection,
+            threadId,
+          ]);
+          if (
+            materialReader?.key !== key ||
+            materialReader.owner !== owner.signal ||
+            materialReader.bound !== target.bound.signal
+          ) {
+            materialReader?.stop.abort();
+            const stop = new AbortController();
+            materialReader = {
+              key,
+              stop,
+              owner: owner.signal,
+              bound: target.bound.signal,
+              catalog: dataClient(
+                {
+                  ...owner,
+                  signal: AbortSignal.any([
+                    active,
+                    owner.signal,
+                    target.bound.signal,
+                    stop.signal,
+                  ]),
+                },
+                threadId,
+              ),
+            };
+          }
+        }
         return {
-          catalog: dataClient(owner, threadId),
+          catalog: materials
+            ? materialReader!.catalog
+            : dataClient(owner, threadId),
           workspaceId: owner.selection.workspaceId,
           viewerId: owner.viewerId,
           attempt,
@@ -539,27 +597,30 @@ export function apply(ctx: Context) {
                   ]
                 : [];
             }
-            const scope = panelQuery(id, signal);
+            const scope = panelQuery(id, signal, true);
             if (!scope?.valid()) return [];
             const { catalog, workspaceId, viewerId, attempt, valid, encode } =
               scope;
-            const cached = cachedCandidates(id, source);
+            const cached =
+              mentionRefresh?.query === query && cachedCandidates(id, source);
             if (cached) return cached;
+            const search = query
+              .slice(materialPath.length, materialPath.length + 200)
+              .trim();
+            await debounceMaterialMention(search, attempt);
+            if (!valid()) return [];
             const choices = await mentionChoices<
               InputTriggerCandidate,
               NonNullable<
                 z.input<typeof ReferencePublicationQuerySchema>['cursor']
               >
             >(async (cursor) => {
-              const result = await catalog.queryMaterials(
+              const result = await catalog.materialCandidates(
                 {
                   workspaceId,
                   query: {
                     category: 'all',
-                    query: query.slice(
-                      materialPath.length,
-                      materialPath.length + 200,
-                    ),
+                    query: search,
                     limit: 50,
                     cursor,
                   },
@@ -569,7 +630,7 @@ export function apply(ctx: Context) {
               if (
                 !valid() ||
                 result.viewerId !== viewerId ||
-                result.options.workspaceId !== workspaceId
+                result.workspaceId !== workspaceId
               )
                 return { choices: [], next: null };
               return {

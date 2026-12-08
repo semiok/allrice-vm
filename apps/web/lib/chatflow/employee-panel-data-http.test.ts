@@ -57,7 +57,17 @@ function fixture() {
     if (path.endsWith('/download'))
       return new Response('abc', { headers: { 'Content-Type': 'text/plain' } });
     let body: unknown;
-    if (path === '/materials')
+    if (
+      path === '/materials' &&
+      url.searchParams.get('projection') === 'mention'
+    )
+      body = {
+        viewerId,
+        workspaceId: selection.workspaceId,
+        references: [],
+        nextCursor: null,
+      };
+    else if (path === '/materials')
       body = {
         viewerId,
         options,
@@ -139,6 +149,110 @@ function fixture() {
     reference,
   };
 }
+
+function heldResponse() {
+  let release!: (response: Response) => void;
+  const promise = new Promise<Response>((resolve) => {
+    release = resolve;
+  });
+  return { promise, release };
+}
+const loginSessionId = randomUUID();
+
+it('joins the same owner and normalized directory query until it settles', async () => {
+  const f = fixture();
+  const lifetime = new AbortController();
+  const firstCaller = new AbortController();
+  const held = heldResponse();
+  f.fetcher.mockImplementationOnce(() => held.promise);
+  const client = createEmployeePanelsHttpClient(f.selection, {
+    fetch: f.fetcher,
+    expectedViewerId: f.viewerId,
+    expectedLoginSessionId: loginSessionId,
+    lifetimeSignal: lifetime.signal,
+  });
+  const input = { workspaceId: f.workspaceId, query: { query: '销售' } };
+  const first = client.materialCandidates(input, firstCaller.signal);
+  const joined = client.materialCandidates(
+    {
+      ...input,
+      query: { query: ' 销售 ', category: 'all', limit: 20 },
+    },
+    f.signal,
+  );
+  expect(f.fetcher).toHaveBeenCalledTimes(1);
+  firstCaller.abort();
+  await expect(first).rejects.toMatchObject({ name: 'AbortError' });
+  const response = {
+    viewerId: f.viewerId,
+    workspaceId: f.workspaceId,
+    references: [],
+    nextCursor: null,
+  };
+  held.release(Response.json(response));
+  await expect(joined).resolves.toEqual(response);
+  await expect(client.materialCandidates(input, f.signal)).resolves.toEqual(
+    response,
+  );
+  expect(f.fetcher).toHaveBeenCalledTimes(2);
+  expect(f.calls.at(-1)?.url.searchParams.get('projection')).toBe('mention');
+  expect(
+    new Headers(f.calls.at(-1)?.init.headers).get(
+      'x-allrice-expected-session-id',
+    ),
+  ).toBe(loginSessionId);
+});
+
+it.each([401, 403, 404])(
+  'drops pending materials on %i and fences a prior owner',
+  async (status) => {
+    const f = fixture();
+    const lifetime = new AbortController();
+    const held = heldResponse();
+    f.fetcher.mockImplementationOnce(() => held.promise);
+    const client = createEmployeePanelsHttpClient(f.selection, {
+      fetch: f.fetcher,
+      expectedViewerId: f.viewerId,
+      expectedLoginSessionId: loginSessionId,
+      lifetimeSignal: lifetime.signal,
+    });
+    const input = { workspaceId: f.workspaceId, query: {} };
+    const first = client.queryMaterials(input, f.signal);
+    const rejected = expect(first).rejects.toMatchObject({ status });
+    f.fetcher.mockResolvedValueOnce(new Response(null, { status }));
+    await expect(
+      client.previewMaterial(
+        {
+          workspaceId: f.workspaceId,
+          revisionId: f.revisionId,
+        },
+        f.signal,
+      ),
+    ).rejects.toMatchObject({ status });
+    await rejected;
+    await expect(client.queryMaterials(input, f.signal)).resolves.toMatchObject(
+      { viewerId: f.viewerId },
+    );
+    lifetime.abort();
+    const next = fixture();
+    const nextClient = createEmployeePanelsHttpClient(next.selection, {
+      fetch: next.fetcher,
+      expectedViewerId: next.viewerId,
+      lifetimeSignal: next.signal,
+    });
+    held.release(Response.json({ viewerId: f.viewerId, references: [] }));
+    await expect(client.queryMaterials(input, f.signal)).rejects.toMatchObject({
+      name: 'AbortError',
+    });
+    await expect(
+      nextClient.queryMaterials(
+        { ...input, workspaceId: next.workspaceId },
+        next.signal,
+      ),
+    ).resolves.toMatchObject({ viewerId: next.viewerId });
+    expect(f.fetcher).toHaveBeenCalledTimes(3);
+  },
+);
 describe('sixteen fixed n4 browser methods', () => {
   it('binds all sixteen named methods to exact routes and trusted Cookie transport', async () => {
     const f = fixture(),

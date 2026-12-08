@@ -145,7 +145,11 @@ export function installEmployeeProductOwner(ctx: Context) {
     if (signal.aborted || switchingScope) return null;
     const root = registered.get(nativeId);
     return root?.scopeId === resourceScopeId && root.threadId === activeThreadId
-      ? { selection: { ...selection, threadId: root.threadId }, viewerId }
+      ? {
+          selection: { ...selection, threadId: root.threadId },
+          viewerId,
+          loginSessionId: data.loginSessionId,
+        }
       : null;
   };
   const panelSelection = (nativeId: string) =>
