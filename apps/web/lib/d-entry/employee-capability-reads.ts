@@ -81,7 +81,7 @@ async function sceneCatalog({ context, selection }: Scope) {
   return { source: 'published' as const, catalog };
 }
 
-function projectSceneCatalog({
+export function projectSceneCatalog({
   source,
   catalog,
 }: Awaited<ReturnType<typeof sceneCatalog>>) {

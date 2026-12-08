@@ -31,6 +31,7 @@ const ports = vi.hoisted(() => ({
   personalWorkflow: vi.fn(),
   publishedWorkflow: vi.fn(),
   activeLayers: vi.fn(),
+  principal: vi.fn(),
 }));
 vi.mock('@allrice/database', async (original) => ({
   ...(await original<typeof Database>()),
@@ -49,6 +50,7 @@ vi.mock('@allrice/database', async (original) => ({
   getPersonalSceneSkill: ports.personalWorkflow,
   getEmployeeSceneSkill: ports.publishedWorkflow,
   readPublishedEmployeeSceneLayers: ports.activeLayers,
+  readContentPrincipal: ports.principal,
 }));
 vi.mock('../identity/session', () => ({ getRequestContext: ports.context }));
 
@@ -131,7 +133,7 @@ beforeEach(() => {
 });
 
 function workflowTransaction() {
-  const tx = Symbol('workflow snapshot');
+  const tx = vi.fn().mockResolvedValue([{ proof: [] }]);
   ports.begin.mockImplementation(async (_mode, run) => run(tx));
   ports.instance.mockResolvedValue({
     id: instanceId,
@@ -151,12 +153,13 @@ function workflowTransaction() {
     ],
   });
   ports.personalEligibility.mockResolvedValue(true);
+  ports.principal.mockResolvedValue({ writable: true });
   return tx;
 }
 
 it('reads the workflow GET directory and author DTO once in the same read-only snapshot', async () => {
   const tx = workflowTransaction();
-  const details = { profile: { revision: 1 } };
+  const details = { profile: { revision: 1 }, content: { sources: [] } };
   const catalog = { instanceId, revision: 0, skills: [] };
   ports.details.mockImplementation(async (_context, _instanceId, db) =>
     db.begin(
@@ -180,27 +183,58 @@ it('reads the workflow GET directory and author DTO once in the same read-only s
   const reply = await get('capabilities/workflows');
   expect(reply.status).toBe(200);
   expect(await reply.json()).toMatchObject({ details, catalog });
-  expect(ports.begin).toHaveBeenCalledExactlyOnceWith(
+  expect(ports.begin).toHaveBeenCalledTimes(2);
+  expect(ports.begin.mock.calls.map(([mode]) => mode)).toEqual([
     'isolation level repeatable read read only',
-    expect.any(Function),
-  );
+    'isolation level repeatable read read only',
+  ]);
   expect(ports.details).toHaveBeenCalledOnce();
   expect(ports.personalScenes).toHaveBeenCalledOnce();
   expect(ports.publishedScenes).not.toHaveBeenCalled();
-  expect(ports.context).toHaveBeenCalledOnce();
-  expect(ports.authorize).toHaveBeenCalledOnce();
+  expect(ports.context).toHaveBeenCalledTimes(2);
+  expect(ports.authorize).not.toHaveBeenCalled();
 });
 
 it('drops the single workflow read if active authority changes during the snapshot', async () => {
   workflowTransaction();
   ports.personalWorkflow.mockImplementation(async () => {
-    ports.authorize.mockResolvedValue({ ...identity, employeeRevision: 2 });
-    return { content: 'private workflow body' };
+    ports.generation.mockResolvedValue('3.x');
+    return { content: 'private workflow body', sources: [] };
   });
   const reply = await get('capabilities/workflows', { sceneId: randomUUID() });
   expect(reply.status).toBe(403);
   expect(await reply.text()).not.toContain('private workflow body');
   expect(ports.personalWorkflow).toHaveBeenCalledOnce();
+});
+
+it('drops a previously authorized body when the original Web login expires', async () => {
+  workflowTransaction();
+  ports.context.mockResolvedValueOnce(context).mockResolvedValueOnce(null);
+  ports.personalWorkflow.mockResolvedValue({
+    content: 'private workflow body',
+    sources: [],
+  });
+  const reply = await get('capabilities/workflows', { sceneId: randomUUID() });
+  expect(reply.status).toBe(401);
+  expect(await reply.text()).not.toContain('private workflow body');
+  expect(ports.personalWorkflow).toHaveBeenCalledOnce();
+  expect(ports.begin).toHaveBeenCalledOnce();
+});
+
+it('drops a previously authorized body on a committed dependency change', async () => {
+  const tx = workflowTransaction();
+  tx.mockResolvedValueOnce([{ proof: ['published'] }]).mockResolvedValueOnce([
+    { proof: ['withdrawn'] },
+  ]);
+  ports.personalWorkflow.mockResolvedValue({
+    content: 'private workflow body',
+    sources: [],
+  });
+  const reply = await get('capabilities/workflows', { sceneId: randomUUID() });
+  expect(reply.status).toBe(403);
+  expect(await reply.text()).not.toContain('private workflow body');
+  expect(ports.personalWorkflow).toHaveBeenCalledOnce();
+  expect(tx).toHaveBeenCalledTimes(2);
 });
 
 it('checks the active layer and reads just the exact published workflow', async () => {
@@ -218,12 +252,16 @@ it('checks the active layer and reads just the exact published workflow', async 
   ports.publishedWorkflow.mockResolvedValue({
     skillPackage: {},
     content: 'current body',
+    common: [],
+    scene: { references: [] },
   });
   const response = await get('capabilities/workflows', pin);
   expect(response.status).toBe(200);
   expect(await response.json()).toEqual({
     skillPackage: {},
     content: 'current body',
+    common: [],
+    scene: { references: [] },
   });
   expect(ports.activeLayers).toHaveBeenCalledExactlyOnceWith(
     context,

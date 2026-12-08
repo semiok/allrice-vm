@@ -55,6 +55,8 @@ export class VocationalPanelCache {
   #listeners = new Set<() => void>();
   #denied = new Set<string>();
   #revision = 0;
+  #skillRevision = 0;
+  #workflowRevision = 0;
   #loginLost = false;
 
   subscribe = (listener: () => void) => {
@@ -63,6 +65,21 @@ export class VocationalPanelCache {
   };
 
   revision = () => this.#revision;
+
+  skillRevision = () => this.#skillRevision;
+  workflowRevision = () => this.#workflowRevision;
+
+  skillsChanged = () => {
+    this.invalidate('skills');
+    this.#skillRevision++;
+    for (const listener of this.#listeners) listener();
+  };
+
+  workflowsChanged = () => {
+    this.invalidate('workflows');
+    this.#workflowRevision++;
+    for (const listener of this.#listeners) listener();
+  };
 
   blocked(scope: VocationalSkillScope) {
     return this.#loginLost || this.#denied.has(scopeKey(scope));

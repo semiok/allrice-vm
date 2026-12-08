@@ -8774,6 +8774,11 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               await catalog.waitFor({ state: 'hidden' });
               const catalogRead = Promise.withResolvers<void>();
               holdVocationalCatalog = catalogRead.promise;
+              const revalidatedCatalog = page.waitForResponse(
+                (reply) =>
+                  reply.request().method() === 'GET' &&
+                  new URL(reply.url()).pathname.endsWith('/vocational-skills'),
+              );
               const workflowTab = catalog.getByRole('tab', {
                 name: /^工作流程(?: \d+)?$/u,
               });
@@ -8797,6 +8802,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 holdVocationalCatalog = undefined;
                 catalogRead.resolve();
               }
+              expect((await revalidatedCatalog).status()).toBe(200);
               await catalog
                 .getByRole('button', { name: '重试', exact: true })
                 .click();

@@ -32,16 +32,25 @@ export const employeePanelsDependencies: EmployeePanelsDependencies = {
   builtinModules: createApplicationBuiltinModuleAuthority('web'),
 };
 
+async function readPanelLogin(
+  request: Request,
+  authenticate: EmployeePanelsDependencies['context'],
+) {
+  try {
+    return await authenticate(request);
+  } catch (error) {
+    if (error instanceof IdentityError)
+      throw new DataAccessError('authorization_denied');
+    throw error;
+  }
+}
+
 export async function authenticateEmployeePanelRequest(
   request: Request,
   panelEmployeeInstanceId: string,
   authenticate = employeePanelsDependencies.context,
 ) {
-  const authenticated = await authenticate(request).catch((error: unknown) => {
-    if (error instanceof IdentityError)
-      throw new DataAccessError('authorization_denied');
-    throw error;
-  });
+  const authenticated = await readPanelLogin(request, authenticate);
   if (!authenticated) throw new DataAccessError('authentication_required');
   const expectedLogin = request.headers.get('x-allrice-expected-session-id');
   if (expectedLogin !== null && expectedLogin !== authenticated.sessionId)
@@ -83,7 +92,7 @@ export async function requireEmployeePanelsContext(
     throw new ReferenceLibraryError('request_conflict');
   async function current(candidate: RequestContext, signal: AbortSignal) {
     signal.throwIfAborted();
-    const authenticated = await dependencies.context(request);
+    const authenticated = await readPanelLogin(request, dependencies.context);
     const fresh = authenticated && {
       ...authenticated,
       workspaceId: authenticated.workspaceId ?? selection.workspaceId,

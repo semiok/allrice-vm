@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { beforeEach, expect, it, vi } from 'vitest';
 import { type DEntryIdentity, type RequestContext } from '@allrice/contracts';
-import { DataAccessError } from '@allrice/database';
+import { DataAccessError, IdentityError } from '@allrice/database';
 import type * as Database from '@allrice/database';
 import { GET } from '../../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/skills/route';
 import { skillTestCatalog } from '../../test/employee-skills-host-data';
@@ -122,4 +122,17 @@ it('discards a completed catalog if employee authority changes during the read',
   expect(problem).not.toHaveProperty('personalSkills');
   expect(ports.catalog).toHaveBeenCalledOnce();
   expect(ports.authorize).toHaveBeenCalledTimes(2);
+});
+
+it('classifies workspace loss during final cookie validation as authorization denial', async () => {
+  ports.catalog.mockImplementationOnce(async () => {
+    ports.context.mockRejectedValueOnce(
+      new IdentityError('tenant_context_invalid'),
+    );
+    return catalog;
+  });
+  const response = await get();
+  expect(response.status).toBe(403);
+  expect(await response.json()).not.toHaveProperty('personalSkills');
+  expect(ports.catalog).toHaveBeenCalledOnce();
 });

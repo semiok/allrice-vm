@@ -25,6 +25,7 @@ import css from './employee-authored-skill-card.module.css';
 export function bindEmployeeAuthoredSkillCard(
   ctx: Context,
   selection: EmployeeAccountSelection,
+  onWriteSettled?: () => void,
 ) {
   function Card(props: ToolCallViewProps) {
     const active = useSyncExternalStore(
@@ -85,6 +86,7 @@ export function bindEmployeeAuthoredSkillCard(
         callId={props.callId}
         scope={active.root.target}
         scopeSignal={active.signal}
+        onWriteSettled={onWriteSettled}
       />
     );
   }
@@ -101,11 +103,13 @@ export function EmployeeAuthoredSkillCard({
   callId,
   scope,
   scopeSignal,
+  onWriteSettled,
 }: {
   draftId: string;
   callId: string;
   scope: VocationalSkillScope;
   scopeSignal: AbortSignal;
+  onWriteSettled?: () => void;
 }) {
   const [draft, setDraft] = useState<EmployeeAuthoredSkillPreview>();
   const [chosen, setChosen] = useState<string[]>([]);
@@ -206,6 +210,7 @@ export function EmployeeAuthoredSkillCard({
     } catch {
       if (!signal.aborted) setFailure('unknown');
     } finally {
+      onWriteSettled?.();
       if (action.current === controller) action.current = undefined;
       if (!signal.aborted) setPending(false);
     }

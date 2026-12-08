@@ -85,6 +85,7 @@ async function request(
     workspaceId: scope.workspaceId,
     ...(scope.threadId && { threadId: scope.threadId }),
   });
+  if (resource === 'scene-skills') query.set('shelf', '1');
   if (reference?.source === 'personal') query.set('sceneId', reference.sceneId);
   if (reference?.source === 'published')
     for (const [key, value] of Object.entries(reference.pin))

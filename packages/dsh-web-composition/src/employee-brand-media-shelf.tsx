@@ -335,7 +335,7 @@ export function useVocationalBrandMedia({
     );
 
   function readableEntry(employeeId: string) {
-    return reading.current.has(employeeId)
+    return reading.current.has(employeeId) || readFailures.has(employeeId)
       ? undefined
       : latest.current.get(employeeId);
   }
@@ -590,10 +590,11 @@ export function useVocationalBrandMedia({
       unconfirmed: pendingChanges.get(id)?.attempted === true,
       disabled:
         readPending.has(id) ||
+        readFailures.has(id) ||
         pendingChanges.has(id) ||
         !isWritable(entries.get(id)),
       revision:
-        readPending.has(id) || pendingChanges.has(id)
+        readPending.has(id) || readFailures.has(id) || pendingChanges.has(id)
           ? undefined
           : employeeRevision(entries.get(id)),
     })),
@@ -602,6 +603,7 @@ export function useVocationalBrandMedia({
       employees.some(
         ({ id }) =>
           !readPending.has(id) &&
+          !readFailures.has(id) &&
           !pendingChanges.has(id) &&
           isWritable(entries.get(id)),
       ),
