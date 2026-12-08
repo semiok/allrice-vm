@@ -188,7 +188,7 @@ it('preserves cancellation after joining an incompatible retained Guest', async 
   expect(stop).toHaveBeenCalledOnce();
 });
 
-it('joins a legacy picker Guest without a model writer before allowing replacement', async () => {
+it('joins a confirmed Guest missing the required picker writer before replacement', async () => {
   const signal = new AbortController().signal;
   const legacy = {
     providers: 'account-attachment-a2-terminal-team-follow-goal-profile-v13',

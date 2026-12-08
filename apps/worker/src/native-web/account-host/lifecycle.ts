@@ -256,6 +256,9 @@ export function createAccountHostLifecycle(
         throw new AccountGuestIdentityMismatch();
       await exact();
       const pickerEnabled = entry.adapter?.accountModelSelection !== undefined;
+      const carrierConfirmed =
+        owner.legacyModelCarrier === true ||
+        owner.managedStreamCarrier !== undefined;
       const modelSyncFence = z
         .object({ modelSync: z.literal(accountModelSyncCapability) })
         .safeParse(evidence).success;
@@ -267,7 +270,7 @@ export function createAccountHostLifecycle(
         input.accountWebSearchEnabled?.() ??
           entry.adapter?.webSearchEnabled ??
           false,
-        owner.legacyModelCarrier && pickerEnabled
+        carrierConfirmed && pickerEnabled
           ? accountModelSyncCapability
           : undefined,
       );
