@@ -32,6 +32,7 @@ import {
   readDEntryLoginDispatchDeadline,
   readPersonVmWakeRoster,
   requireCurrentWorkspaceWriteAuthority,
+  waitForDEntryAccountRead,
   withDEntryBusinessAuthority,
   withDatabaseShortRead,
   type DEntryBusinessRequest,
@@ -1172,7 +1173,7 @@ export function createProductionAccountModel(
         });
         const active = proof.signal;
         assertLocalHostLifetime(active);
-        await getDatabase().begin(async (tx) => {
+        const reading = getDatabase().begin(async (tx) => {
           assertLocalHostLifetime(active);
           const remaining = Math.floor(deadline - performance.now());
           if (remaining <= 0)
@@ -1191,6 +1192,9 @@ export function createProductionAccountModel(
           await assertReadyHost(active, tx);
           await assertTask(active, tx);
         });
+        // A cancelled checkout is still owned by postgres. Its callback
+        // checks the closed proof before issuing any SQL on that connection.
+        await waitForDEntryAccountRead(reading, active);
         assertLocalHostLifetime(active);
         return;
       }

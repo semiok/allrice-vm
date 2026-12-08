@@ -21,6 +21,12 @@ export const accountModelSyncOutcomes = [
   'deferred',
 ] as const;
 export type AccountModelSyncOutcome = (typeof accountModelSyncOutcomes)[number];
+export const accountModelSyncJoinOutcomes = [
+  ...accountModelSyncOutcomes,
+  'not-started',
+] as const;
+export type AccountModelSyncJoinOutcome =
+  (typeof accountModelSyncJoinOutcomes)[number];
 
 export function accountModelSyncPreparation(z: typeof Zod) {
   return z.strictObject({

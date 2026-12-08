@@ -23,12 +23,16 @@ async function trace(code: string, module: string) {
       const runId = ${JSON.stringify(runId)};
       ${code}
     `;
-    await promisify(execFile)(
+    const worker = promisify(execFile)(
       process.execPath,
       ['--input-type=module', '-e', source],
       { timeout: 12_000 },
     );
+    await worker;
+    const workerPid = worker.child.pid;
+    if (workerPid === undefined) throw Error('Missing trace Worker PID');
     return {
+      workerPid,
       events: (await readFile(join(root, 'worker-trace.jsonl'), 'utf8'))
         .trim()
         .split('\n')
@@ -139,7 +143,7 @@ it('captures skipped loop windows and joins allowlisted Gateway timing without r
 }, 15_000);
 
 it('seals both Worker observation files before shutdown with bound ownership', async () => {
-  const { events, receipt, wire } = await trace(
+  const { events, receipt, wire, workerPid } = await trace(
     `
     const { readFile } = await import('node:fs/promises');
     const { join } = await import('node:path');
@@ -163,18 +167,20 @@ it('seals both Worker observation files before shutdown with bound ownership', a
   expect(receipt).toMatchObject({
     boundary: 'fixture-stop',
     writerThreadId: expect.any(Number),
+    workerPid,
   });
   expect(events.at(-1)).toMatchObject({ stage: 'worker.trace_sealed' });
   expect(JSON.parse(wire)).toEqual({
     stage: 'guest.inbox.accepted',
     requestId: 'wire-only-id',
     atMonoMs: 42,
+    workerPid,
   });
   expect(JSON.stringify(events)).not.toContain('wire-only-id');
   expect(completeTrace(receipt, events, runId)).toBe(true);
-  expect(fixtureTraceSealed(receipt, runId, receipt.workerPid)).toBe(true);
+  expect(fixtureTraceSealed(receipt, runId, workerPid)).toBe(true);
   expect(fixtureTraceSealed(receipt, runId, undefined)).toBe(false);
-  expect(fixtureTraceSealed(receipt, runId, receipt.workerPid + 1)).toBe(false);
+  expect(fixtureTraceSealed(receipt, runId, workerPid + 1)).toBe(false);
 }, 15_000);
 
 it('never publishes a finished receipt if syncing the receipt fails', async () => {

@@ -122,6 +122,7 @@ it('requires the complete Guest trace of the exact acknowledged model command', 
     phase,
     atMonoMs: i,
     workerPid: 3,
+    ...(phase !== 'settled' && { remainingMs: 500 - i }),
     ...(phase === 'settled' && { joined: true, ok: true, outcome: 'written' }),
   }));
   const written = marks([
@@ -133,7 +134,27 @@ it('requires the complete Guest trace of the exact acknowledged model command', 
     'written',
     'sealed',
   ]);
-  expect(completeModelSyncTrace(worker, written)).toBe(true);
+  const claimedRoute = guestEvents(
+    JSON.stringify({
+      stage: 'guest.turn_state',
+      phase: 'claim',
+      ...identity,
+      scopeKey: claimKey,
+      modelRoute: true,
+      matched: true,
+      atGuestMonoMs: 10,
+    }) + '\n',
+  );
+  expect(completeModelSyncTrace(worker, [...written, ...claimedRoute])).toBe(
+    true,
+  );
+  expect(completeModelSyncTrace([], claimedRoute)).toBe(false);
+  expect(
+    completeModelSyncTrace(
+      [{ ...worker[0]!, remainingMs: undefined }, ...worker.slice(1)],
+      written,
+    ),
+  ).toBe(false);
   expect(
     completeModelSyncTrace(
       worker,
@@ -167,6 +188,18 @@ it('requires the complete Guest trace of the exact acknowledged model command', 
       marks(['entered', 'unchanged', 'sealed']),
     ),
   ).toBe(true);
+  const recovered = (outcome: string) => [
+    ...worker.slice(0, 2),
+    { ...worker[2]!, outcome, ok: false, recovered: true },
+  ];
+  expect(completeModelSyncTrace(recovered('deferred'), [])).toBe(false);
+  expect(
+    completeModelSyncTrace(
+      recovered('deferred'),
+      marks(['entered', 'select.start', 'deferred', 'sealed']),
+    ),
+  ).toBe(true);
+  expect(completeModelSyncTrace(recovered('not-started'), [])).toBe(true);
 });
 
 it('counts a native tool event once across a reconnect snapshot', () => {

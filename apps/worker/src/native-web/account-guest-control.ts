@@ -86,6 +86,7 @@ import {
   accountModelSyncPreparation,
   accountSelectedModelReceipt,
   promptModelMatches,
+  type AccountModelSyncJoinOutcome,
   type AccountModelSyncOperation,
   type AccountModelSyncOutcome,
   type AccountSelectedModel as AccountModel,
@@ -216,6 +217,13 @@ function matches(expected: string, supplied: string | null) {
   );
 }
 
+class AccountModelWriteExpired extends Error {}
+
+export function assertAccountModelWriteDeadline(deadline: number) {
+  if (performance.now() >= deadline)
+    throw new AccountModelWriteExpired('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
+}
+
 /** Session resolves Cordis dispatch validation before appending. Ordinary
  * session/event observers run later and cannot veto the write. */
 export function installAccountModelWriteFence(ctx: Context) {
@@ -224,6 +232,7 @@ export function installAccountModelWriteFence(ctx: Context) {
     selected: AccountModel;
     assertCurrent: () => void;
     accepted: boolean;
+    refusedAtAppend: boolean;
   }>();
   const active = new Set<Promise<unknown>>();
   const stop = new AbortController();
@@ -245,7 +254,13 @@ export function installAccountModelWriteFence(ctx: Context) {
         )
           throw Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
         stop.signal.throwIfAborted();
-        write.assertCurrent();
+        try {
+          write.assertCurrent();
+        } catch (error) {
+          if (error instanceof AccountModelWriteExpired)
+            write.refusedAtAppend = true;
+          throw error;
+        }
         write.accepted = true;
       },
       { global: true },
@@ -264,7 +279,7 @@ export function installAccountModelWriteFence(ctx: Context) {
   ) {
     stop.signal.throwIfAborted();
     let started = false;
-    let result: Promise<void>;
+    let result: Promise<boolean>;
     try {
       // AgentLoop cancels and joins maintenance before detaching this Session.
       result = agent.runMaintenance((maintenance) => {
@@ -273,14 +288,21 @@ export function installAccountModelWriteFence(ctx: Context) {
           session: agent.session,
           selected,
           accepted: false,
+          refusedAtAppend: false,
           assertCurrent() {
             maintenance.throwIfAborted();
             assertCurrent();
           },
         };
         return current.run(write, async () => {
-          await invoke();
-          if (!write.accepted) throw Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
+          try {
+            await invoke();
+          } catch (error) {
+            if (!write.refusedAtAppend || write.accepted) throw error;
+          }
+          if (!write.accepted && !write.refusedAtAppend)
+            throw Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
+          return write.accepted;
         });
       });
     } catch (error) {
@@ -289,8 +311,7 @@ export function installAccountModelWriteFence(ctx: Context) {
     }
     active.add(result);
     try {
-      await result;
-      return true;
+      return await result;
     } finally {
       active.delete(result);
     }
@@ -306,7 +327,7 @@ export function createAccountModelSyncReceipts() {
       binding: DEntryEmployeeSessionBinding;
       operation: AccountModelSyncOperation;
       pending?: true;
-      run?: { deadline: number; outcome: Promise<AccountModelSyncOutcome> };
+      run?: { deadline: number; outcome: Promise<AccountModelSyncJoinOutcome> };
     }
   >();
   function slot(
@@ -361,7 +382,7 @@ export function createAccountModelSyncReceipts() {
       const current = slot(agent, binding, operation);
       // Close an untouched slot before attesting that no Guest write ran.
       // The original command cannot start if it arrives after this receipt.
-      current.run ??= { deadline, outcome: Promise.resolve('deferred') };
+      current.run ??= { deadline, outcome: Promise.resolve('not-started') };
       if (current.run.deadline !== deadline)
         throw Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
       return current.run.outcome;
@@ -1541,6 +1562,7 @@ export async function apply(ctx: Context, config: Configuration) {
             : undefined;
           try {
             const assertWrite = () => {
+              assertAccountModelWriteDeadline(deadline);
               signal.throwIfAborted();
               if (live !== ctx.sessions.get(id) || agent !== ctx.agents.get(id))
                 throw Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
@@ -1551,10 +1573,13 @@ export async function apply(ctx: Context, config: Configuration) {
                 )
               )
                 throw Error('D_ENTRY_ATTACHMENT_RECEIPT_DENIED');
-              if (performance.now() >= deadline)
-                throw Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
             };
-            assertWrite();
+            try {
+              assertWrite();
+            } catch (error) {
+              if (error instanceof AccountModelWriteExpired) return 'deferred';
+              throw error;
+            }
             const joined = await modelWrite(
               agent,
               selected,

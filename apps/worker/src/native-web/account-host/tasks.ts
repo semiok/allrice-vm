@@ -44,6 +44,7 @@ import {
 } from '../account-team-return-authority.js';
 import type { NativeDelegationInboxLookup } from '../account-guest-control.js';
 import {
+  accountModelSyncJoinOutcomes,
   accountModelSyncOutcomes,
   accountModelSyncPreparation,
   type AccountModelSyncOperation,
@@ -173,7 +174,7 @@ export async function joinAccountModelSync(
           .catch(() => undefined);
         const outcome =
           maintenance &&
-          accountModelSyncOutcomes.find((outcome) =>
+          accountModelSyncJoinOutcomes.find((outcome) =>
             isDeepStrictEqual(receipt, {
               ...operation,
               sessionId: maintenance.sessionId,
@@ -1013,6 +1014,7 @@ export function createAccountHostTaskRuntime(
                   // for a fresh A4 attempt if its admission cannot continue.
                   if (
                     result.outcome === 'deferred' ||
+                    result.outcome === 'not-started' ||
                     result.outcome === 'unchanged'
                   )
                     modelSyncSent = false;

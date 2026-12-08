@@ -836,6 +836,39 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     },
   );
 
+  it('settles a cancelled model admission while the pool is still occupied', async (test) => {
+    const f = await setup();
+    await openModelGate(test);
+    const { admission } = await modelInbox(f, f.a, { active: test.signal });
+    const pool = database.createDedicatedDatabase(isolated.db, { max: 1 });
+    const acquired = deferred();
+    const release = deferred();
+    const occupied = pool.begin(async () => {
+      acquired.resolve();
+      await release.promise;
+    });
+    const getDatabase = vi.mocked(database.getDatabase);
+    let checked: Promise<unknown> | undefined;
+    try {
+      await Promise.race([acquired.promise, occupied]);
+      getDatabase.mockReturnValue(pool);
+      const caller = new AbortController();
+      const closed = Error('model request closed');
+      checked = admission
+        .assertAdmission(caller.signal)
+        .catch((error: unknown) => error);
+      caller.abort(closed);
+      expect(await waitForPromptFact(checked, AbortSignal.timeout(750))).toBe(
+        closed,
+      );
+    } finally {
+      getDatabase.mockReturnValue(isolated.db);
+      release.resolve();
+      await Promise.allSettled([occupied, checked]);
+      await pool.end({ timeout: 3 });
+    }
+  });
+
   async function openModelInboxGateway(
     model: Awaited<ReturnType<typeof modelInbox>>,
     report?: () => Promise<void>,

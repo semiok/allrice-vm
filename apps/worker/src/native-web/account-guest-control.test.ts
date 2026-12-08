@@ -36,6 +36,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import {
+  assertAccountModelWriteDeadline,
   installAccountModelWriteFence,
   createAccountModelSyncReceipts,
   nativeDelegationIssuer,
@@ -243,7 +244,8 @@ const accountReverse = {
   egressCapability: 'fixture',
 };
 
-it('joins the lost model ACK while the same Agent has moved on and a sibling stays live', async () => {
+const modelSyncOutcomes = ['written', 'deferred'] as const;
+it.for(modelSyncOutcomes)('joins a lost %s model ACK', async (expected) => {
   const ctx = new Context();
   const durable = deferredPromptFact<void>();
   const laterWork = deferredPromptFact<void>();
@@ -256,6 +258,10 @@ it('joins the lost model ACK while the same Agent has moved on and a sibling sta
     await ctx.plugin(ToolRuntime, {});
     await ctx.plugin(LlmRuntime);
     await ctx.plugin(AgentLoop, {});
+    let guarded!: ReturnType<typeof installAccountModelWriteFence>;
+    await ctx.plugin((plugin) => {
+      guarded = installAccountModelWriteFence(plugin);
+    });
     const create = () =>
       ctx.agents.create({
         sessionId: SessionId(randomUUID()),
@@ -306,13 +312,32 @@ it('joins the lost model ACK while the same Agent has moved on and a sibling sta
       operation,
       async (beforeSend) => {
         beforeSend();
-        const original = receipts.run(agent, binding, operation, deadline, () =>
-          agent.runMaintenance(async () => {
-            agent.session.append('model/selection', selected);
-            issued.resolve();
-            await durable.promise;
-            return 'written' as const;
-          }),
+        const original = receipts.run(
+          agent,
+          binding,
+          operation,
+          deadline,
+          async () => {
+            let appendDeadline = deadline;
+            const joined = await guarded(
+              agent,
+              selected,
+              () => assertAccountModelWriteDeadline(appendDeadline),
+              async () => {
+                if (expected === 'deferred') {
+                  issued.resolve();
+                  await durable.promise;
+                  appendDeadline = 0;
+                  agent.session.append('model/selection', selected);
+                } else {
+                  agent.session.append('model/selection', selected);
+                  issued.resolve();
+                  await durable.promise;
+                }
+              },
+            );
+            return joined ? 'written' : 'deferred';
+          },
         );
         await issued.promise;
         await original;
@@ -350,16 +375,19 @@ it('joins the lost model ACK while the same Agent has moved on and a sibling sta
     await expect(worker).resolves.toEqual({
       ok: false,
       joined: true,
-      outcome: 'written',
+      outcome: expected,
       recovered: true,
-      error: timeout,
+      error:
+        expected === 'written'
+          ? timeout
+          : expect.objectContaining({ cause: timeout }),
     });
     await proof;
     expect(
       agent.session
         .snapshotEvents()
         .filter(({ type }) => type === 'model/selection'),
-    ).toHaveLength(1);
+    ).toHaveLength(expected === 'written' ? 1 : 0);
     expect(offerInbox).not.toHaveBeenCalled();
     expect(retire).not.toHaveBeenCalled();
     expect(siblingFinished).not.toHaveBeenCalled();
@@ -374,7 +402,7 @@ it('joins the lost model ACK while the same Agent has moved on and a sibling sta
     receipts.prepare(agent, binding, unstarted);
     await expect(
       receipts.join(agent, binding, unstarted, deadline),
-    ).resolves.toBe('deferred');
+    ).resolves.toBe('not-started');
     const late = vi.fn(async () => 'written' as const);
     expect(() =>
       receipts.run(agent, binding, unstarted, deadline, late),

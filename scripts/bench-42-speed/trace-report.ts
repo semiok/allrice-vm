@@ -32,6 +32,7 @@ export type WorkerEvent = {
   handleKey?: string;
   referenceRequestKey?: string;
   modelProtocol?: 'managed';
+  modelRoute?: boolean;
   wire?: string;
   wireAttemptId?: number;
   authorizationId?: number;
@@ -452,6 +453,11 @@ type GuestTurnState = {
   sessionKey: string;
   requestKey?: string;
   scopeKey?: string;
+  modelRoute: boolean;
+  matched?: boolean;
+  messageMatches?: boolean;
+  callerMatches?: boolean;
+  entered?: boolean;
 };
 
 type GuestEvent =
@@ -642,6 +648,15 @@ export function guestEvents(output: string): GuestEvent[] {
       if (row.stage === 'guest.turn_state') {
         check(
           isTraceKey(row.sessionKey) &&
+            typeof row.modelRoute === 'boolean' &&
+            [
+              row.matched,
+              row.messageMatches,
+              row.callerMatches,
+              row.entered,
+            ].every(
+              (value) => value === undefined || typeof value === 'boolean',
+            ) &&
             ['claim', 'enter', 'dispatch', 'invocation-unavailable'].includes(
               row.phase,
             ) &&
@@ -707,8 +722,7 @@ export function webPublicationEvents(output: string): WebPublicationMark[] {
     });
 }
 
-/** Join the Guest's sealed per-command observations to the Worker receipt.
- * A recovered deferral can have closed an untouched slot before delivery. */
+/** Match claimed routes to the Worker receipt and the Guest's sealed command. */
 export function completeModelSyncTrace(
   worker: WorkerEvent[],
   guest: GuestEvent[],
@@ -736,6 +750,34 @@ export function completeModelSyncTrace(
     return false;
   const workers = index(workerMarks, workerKey);
   const guests = index(guestMarks, commandKey);
+  const settledRoute = (key: string | undefined) =>
+    workers(key).some(({ phase, ok }) => phase === 'settled' && ok === true);
+  const adopted = new Set(
+    guest
+      .filter((row) => row.stage === 'guest.managed_adoption')
+      .map(commandKey),
+  );
+  for (const stage of worker) {
+    if (
+      stage.stage === 'worker.turn_preparation' &&
+      stage.ok &&
+      stage.modelRoute &&
+      adopted.has(workerKey(stage)) &&
+      !settledRoute(workerKey(stage))
+    )
+      return false;
+  }
+  for (const turn of guest) {
+    if (
+      turn.stage === 'guest.turn_state' &&
+      turn.modelRoute &&
+      ((turn.phase === 'claim' && turn.matched) ||
+        (turn.phase === 'enter' && turn.messageMatches && turn.callerMatches) ||
+        (turn.phase === 'dispatch' && turn.entered && turn.callerMatches)) &&
+      !settledRoute(commandKey(turn))
+    )
+      return false;
+  }
   const written = [
     'entered',
     'select.start',
@@ -774,7 +816,16 @@ export function completeModelSyncTrace(
       rows.at(-1) !== settled ||
       !settled ||
       sent.length > 1 ||
-      settled.workerPid !== start.workerPid ||
+      rows.length !== sent.length + 2 ||
+      rows.some(
+        (row, i) =>
+          row.workerPid !== start.workerPid ||
+          !Number.isFinite(row.atMonoMs) ||
+          (i > 0 && row.atMonoMs < rows[i - 1]!.atMonoMs),
+      ) ||
+      ![start, ...sent].every(({ remainingMs }) =>
+        Number.isFinite(remainingMs),
+      ) ||
       typeof settled.joined !== 'boolean' ||
       typeof settled.ok !== 'boolean'
     )
@@ -785,19 +836,23 @@ export function completeModelSyncTrace(
       settled.outcome !== 'unchanged'
     )
       return false;
-    if (!settled.outcome) continue;
-    if (!settled.joined || sent.length !== 1) return false;
     const marks = guests(key);
-    if (
-      !marks.length &&
-      settled.outcome === 'deferred' &&
-      settled.recovered === true
-    )
+    if (!settled.outcome) {
+      if (sent.length || marks.length) return false;
       continue;
+    }
+    if (!settled.joined || sent.length !== 1) return false;
+    if (settled.outcome === 'not-started') {
+      if (marks.length || settled.recovered !== true || settled.ok)
+        return false;
+      continue;
+    }
     const expected =
       settled.outcome === 'written'
         ? [...written, 'written', 'sealed']
-        : ['entered', settled.outcome, 'sealed'];
+        : settled.outcome === 'deferred' && marks[1]?.phase === 'select.start'
+          ? ['entered', 'select.start', 'deferred', 'sealed']
+          : ['entered', settled.outcome, 'sealed'];
     if (
       marks.length !== expected.length ||
       marks.some(({ phase }, i) => phase !== expected[i])

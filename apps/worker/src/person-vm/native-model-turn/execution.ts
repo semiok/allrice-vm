@@ -2634,7 +2634,7 @@ export function createProductionNativeModelExecution(
                 );
                 entry.persisted = true;
                 const business = entry.business;
-                const ordinaryAccount =
+                const ordinaryBusiness =
                   accountAdmission?.loginSessionId &&
                   !accountAdmission.goal &&
                   !accountAdmission.rootRelay &&
@@ -2649,16 +2649,9 @@ export function createProductionNativeModelExecution(
                   !scheduled &&
                   !recoveredOriginalRequestId &&
                   kind === 'assistant'
-                    ? await readAccountExecutionProjection(
-                        call,
-                        business,
-                        admitted,
-                        accountAdmission?.withModelEvidence,
-                      )
+                    ? business
                     : undefined;
-                if (ordinaryAccount)
-                  entry.executionProjection = ordinaryAccount.projection;
-                else
+                if (!ordinaryBusiness)
                   await assertPersistedExecution(
                     call,
                     admitted,
@@ -2708,6 +2701,31 @@ export function createProductionNativeModelExecution(
                       ...reader,
                     };
                 }
+                dispatchStage = 'reserve_call';
+                if (managed) {
+                  if (!accountAdmission?.assertManagedAttempt) return reject();
+                  await accountAdmission.assertManagedAttempt(admitted);
+                }
+                if (ordinaryBusiness) {
+                  // Recheck the current login after the native attempt proof.
+                  // The managed reservation commits under that same row lock.
+                  const { projection, loginDeadline } =
+                    await readAccountExecutionProjection(
+                      call,
+                      ordinaryBusiness,
+                      admitted,
+                      accountAdmission?.withModelEvidence,
+                      managed
+                        ? (tx) => host.reserveNativeModelCall(call, tx)
+                        : undefined,
+                    );
+                  entry.executionProjection = projection;
+                  if (!managed && performance.now() >= loginDeadline)
+                    return reject();
+                }
+                if (!ordinaryBusiness || !managed)
+                  await host.reserveNativeModelCall(call);
+                admitted.throwIfAborted();
                 if (kind === 'assistant')
                   for (const member of direct)
                     sourceExecutions.set(member, call.execution);
@@ -2724,18 +2742,6 @@ export function createProductionNativeModelExecution(
                     sourceTurn,
                     coalesced,
                   );
-                dispatchStage = 'reserve_call';
-                if (managed) {
-                  if (!accountAdmission?.assertManagedAttempt) return reject();
-                  await accountAdmission.assertManagedAttempt(admitted);
-                }
-                if (
-                  ordinaryAccount &&
-                  performance.now() >= ordinaryAccount.loginDeadline
-                )
-                  return reject();
-                await host.reserveNativeModelCall(call);
-                admitted.throwIfAborted();
                 if (evidence && author) {
                   // Model references and tool facts use separate
                   // transports. A later request cannot evict an older

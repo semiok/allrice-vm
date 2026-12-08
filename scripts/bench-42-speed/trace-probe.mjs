@@ -544,10 +544,10 @@ function executionSource(source) {
       'reference-call-binding',
     ],
     [
-      'await host.reserveNativeModelCall(call);',
-      'await host.reserveNativeModelCall(call);\nif (managed) ' +
+      'if (evidence && author) {',
+      'if (managed) ' +
         use +
-        '.managedCheckpoint(request, "reserve", call.native);',
+        '.managedCheckpoint(request, "reserve", call.native);\nif (evidence && author) {',
       'managed-reserve',
     ],
     [
@@ -2652,6 +2652,7 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
         sessionKey: key(locator.sessionId),
         ok: staged.staged && staged.scopeId === locator.scopeId,
         kind: 'authority' in candidate ? 'v2' : 'v1',
+        modelRoute: Boolean(candidate.preparation.modelRoute),
       });
     },
     wire(event) {
