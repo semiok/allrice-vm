@@ -303,7 +303,7 @@ it('waits for the expired model maintenance and Session durability while sibling
     nativeWrite.resolve();
     durable.resolve(true);
     siblingWork.resolve();
-    await ctx.scope.dispose();
+    await ctx.fiber.dispose();
   }
 });
 
