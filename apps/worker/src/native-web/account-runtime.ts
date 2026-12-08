@@ -141,6 +141,11 @@ export interface StageAAccountControlPort {
       job: PersonVmManagedJob;
     }>,
   ): Promise<Extract<DEntryAccountHostStop, { kind: 'job-joined' }> | void>;
+  /** Local lookup. The caller must prove the exact binding from PG. */
+  attached?(
+    host: DEntryAccountHostKey,
+    jobId: string,
+  ): StageAAccountGuestControl | null;
   get(
     host: DEntryAccountHostKey,
     jobId: string,
@@ -851,6 +856,22 @@ export function createStageAAccountRuntime(input: {
       if (!bindingChecked) throw unavailable();
     };
     if (!PostgresPersonVmStore.usesDedicatedReads()) {
+      const attached = input.control.attached?.(host, jobId);
+      if (attached) {
+        try {
+          await verifyCarrier(attached, signal);
+          attached.revoked?.throwIfAborted();
+        } catch (error) {
+          signal.throwIfAborted();
+          if (
+            error instanceof PersonVmError &&
+            (error.code === 'LEASE_LOST' || error.code === 'RUNTIME_NOT_READY')
+          )
+            await runningControl(binding, signal, address, observe);
+          throw error;
+        }
+        return;
+      }
       const routed = await routes.withRoute(
         address,
         signal,
@@ -923,13 +944,16 @@ export function createStageAAccountRuntime(input: {
           : readHost());
       return { row, busy };
     };
+    const snapshot =
+      !dedicated &&
+      readOptions?.shortRead &&
+      !PostgresPersonVmStore.usesDedicatedReads() &&
+      store.withReadSnapshot;
     const { row, busy } =
       dedicated && store.withDedicatedRead
         ? await store.withDedicatedRead(signal, read)
-        : readOptions?.shortRead &&
-            !PostgresPersonVmStore.usesDedicatedReads() &&
-            store.withReadSnapshot
-          ? await store.withReadSnapshot(signal, read)
+        : snapshot
+          ? await snapshot(signal, read)
           : await read();
     signal.throwIfAborted();
     const stopping =
@@ -960,7 +984,9 @@ export function createStageAAccountRuntime(input: {
     )
       return unavailable();
     if (busy) throw busy;
-    const port = await exactControl(row.key, row.jobId, signal, readOptions);
+    const port =
+      (snapshot && input.control.attached?.(row.key, row.jobId)) ||
+      (await exactControl(row.key, row.jobId, signal, readOptions));
     signal.throwIfAborted();
     return port && !port.revoked?.aborted ? port : unavailable();
   }

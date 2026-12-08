@@ -790,6 +790,18 @@ function accountMuxSource(source) {
       '.logicalDocument(input.context.requestId, () => openNativeDocument(input));',
     'account-document-open',
   );
+  const directoryRead =
+    /withDatabaseShortRead\(\s*signal,\s*async \(tx, active\) => \{\s*await native\.assertCurrent\(context, active, tx\);[\s\S]*?\},\s*undefined,\s*\{\s*repeatableRead: true,?\s*\},?\s*\)/u.exec(
+      source,
+    )?.[0];
+  if (!directoryRead)
+    throw Error('BENCH_TRACE_ANCHOR_CHANGED account-directory-snapshot');
+  source = replaceObservation(
+    source,
+    directoryRead,
+    `${use}.withReadCaller("current-document", "directory", "snapshot", () => ${directoryRead})`,
+    'account-directory-snapshot',
+  );
   source = replaceObservation(
     source,
     start,

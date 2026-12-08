@@ -2308,7 +2308,9 @@ export function createProductionAccountCarrier(
                     : method === 'session/modelCatalog'
                       ? await modelCatalog(result.value, selectedRoot)
                       : result.value;
-                  await native.assertCurrent(context, active);
+                  // The sidebar projection already checks the exact carrier
+                  // in the SQL snapshot opened after the native reply.
+                  if (!sidebar) await native.assertCurrent(context, active);
                   active.throwIfAborted();
                   const reply = encodeResult(
                     rpcId,

@@ -762,6 +762,24 @@ export function createAccountHostLifecycle(
           previousOwners.delete(host.personId);
       }
     },
+    attached(host, jobId) {
+      const entry = entries.get(host.personId);
+      if (
+        !entry ||
+        entry.stop.signal.aborted ||
+        !sameDEntryAccountHost(host, entry.host) ||
+        entry.job?.jobId !== jobId
+      )
+        return null;
+      if (entry.failure) throw entry.failure;
+      const guest = entry.guest;
+      return guest &&
+        sameDEntryAccountHost(guest.host, host) &&
+        guest.jobId === jobId &&
+        !guest.revoked?.aborted
+        ? guest
+        : null;
+    },
     async get(host, jobId, signal, options) {
       const entry = entries.get(host.personId);
       if (
