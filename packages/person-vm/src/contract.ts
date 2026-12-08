@@ -3,6 +3,7 @@ import {
   type DEntryIdentity,
   type RequestContext,
 } from '@allrice/contracts';
+import type { TransactionSql } from 'postgres';
 import type {
   PersonVmBootstrapScope,
   PersonVmMemoryGuestPlan,
@@ -62,6 +63,7 @@ export interface PersonVmAuthority {
     context: RequestContext,
     action: PersonVmAction,
     signal: AbortSignal,
+    transaction?: TransactionSql,
   ): Promise<{
     /** Globally stable allrice_users identity, normally context.actor.id. */
     personId: string;
@@ -317,6 +319,7 @@ export interface PersonVmPort {
     context: RequestContext,
     binding: PersonVmBinding,
     signal: AbortSignal,
+    transaction?: TransactionSql,
   ): Promise<void>;
 }
 

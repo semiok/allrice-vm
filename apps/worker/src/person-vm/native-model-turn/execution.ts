@@ -1540,15 +1540,19 @@ export function createProductionNativeModelExecution(
           const evidence =
             !transaction && owned.account?.ordinaryAttemptEvidence;
           const readAttempt =
-            evidence && pinned && projection
+            evidence && pinned && (!owned.persisted || projection)
               ? (active: AbortSignal) =>
-                  evidence.read(pinned, active, (tx, current) =>
-                    assertAccountExecutionInTransaction(
-                      call,
-                      projection,
-                      tx,
-                      current,
-                    ),
+                  evidence.read(
+                    pinned,
+                    active,
+                    projection &&
+                      ((tx, current) =>
+                        assertAccountExecutionInTransaction(
+                          call,
+                          projection,
+                          tx,
+                          current,
+                        )),
                   )
               : undefined;
           if (readAttempt) {

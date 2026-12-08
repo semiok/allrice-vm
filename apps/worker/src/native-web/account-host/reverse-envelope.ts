@@ -385,12 +385,15 @@ export function createAccountHostReverseService(
             const reading = grantBudget?.signal ?? signal;
             const found = readWithCurrentHost(reading, async (checking) => {
               if (turnRead) {
-                return probeAccountTurnBinding(checking, async (tx, active) => {
-                  await assertExact(entry, active, true, job.jobId, {
-                    transaction: tx,
-                  });
-                  return currentOrigin(entry, id, active, { transaction: tx });
-                });
+                return probeAccountTurnBinding(
+                  checking,
+                  (tx, active) =>
+                    currentOrigin(entry, id, active, { transaction: tx }),
+                  (active, transaction) =>
+                    assertExact(entry, active, true, job.jobId, {
+                      transaction,
+                    }),
+                );
               }
               return lookupOrigin(checking);
             });

@@ -3657,7 +3657,7 @@ export function workerTraceHooks(checkout, probe) {
         source = hostLeaseRetrySource(source, 'vm');
         source = readCaller(
           source,
-          'input.store.withReadSnapshot(readSignal, check)',
+          'input.store.withReadSnapshot(readSignal ?? signal, check)',
           'account-reader',
           'readExact',
           'snapshot',

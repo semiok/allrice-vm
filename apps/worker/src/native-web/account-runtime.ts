@@ -792,8 +792,8 @@ export function createStageAAccountRuntime(input: {
     );
   }
 
-  /** Called after the real Person VM access. Share the prepared route only
-   * within the argument check and the lookup of its existing local carrier. */
+  /** Share the prepared locator while looking up the local carrier. The
+   * current login, VM access and carrier are proved in the same fresh read. */
   async function checkWorkbenchRoute(
     address: AccountRouteScope,
     binding: PersonVmBinding,
@@ -803,6 +803,10 @@ export function createStageAAccountRuntime(input: {
       active: AbortSignal,
     ) => Promise<void>,
     observe?: true,
+    checkBinding?: (
+      tx: BusinessTransaction,
+      active: AbortSignal,
+    ) => Promise<void>,
   ) {
     const { root, host, jobId } = address;
     if (
@@ -812,15 +816,17 @@ export function createStageAAccountRuntime(input: {
       root.organizationId !== binding.organizationId
     )
       throw new AccountWorkbenchHostLost();
-    const verifyCarrier = (
+    const verifyCarrier = async (
       port: StageAAccountGuestControl,
       active: AbortSignal,
-    ) =>
-      withAccountWorkbenchCarrierRead(
+    ) => {
+      let bindingChecked = !checkBinding;
+      await withAccountWorkbenchCarrierRead(
         address,
         async (checking, read) => {
           const sql = getDatabase();
           const prove = async (tx: BusinessTransaction, live: AbortSignal) => {
+            await checkBinding?.(tx, live);
             if (requireCutover)
               await assertDEntryCutoverAdmission(tx, 'account', live);
             const deadline = await readWorkbenchLoginDeadline(tx, address);
@@ -833,12 +839,17 @@ export function createStageAAccountRuntime(input: {
                 checking,
                 (tx) => prove(tx, checking),
               )
-            : await withDatabaseShortRead(checking, prove, sql);
+            : await withDatabaseShortRead(checking, prove, sql, {
+                repeatableRead: true,
+              });
           assertWorkbenchLoginDeadline(deadline);
           checking.throwIfAborted();
+          bindingChecked = true;
         },
         () => check(port, active),
       );
+      if (!bindingChecked) throw unavailable();
+    };
     if (!PostgresPersonVmStore.usesDedicatedReads()) {
       const routed = await routes.withRoute(
         address,

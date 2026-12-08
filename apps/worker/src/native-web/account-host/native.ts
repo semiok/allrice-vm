@@ -185,8 +185,8 @@ export function createAccountHostNative(
     if (options?.transaction) return check(options.transaction);
     if (options?.shortRead && dedicated && input.store.withDedicatedRead)
       return await input.store.withDedicatedRead(signal, check);
-    if (readSignal && !dedicated && !lease && input.store.withReadSnapshot)
-      return await input.store.withReadSnapshot(readSignal, check);
+    if (!dedicated && !lease && input.store.withReadSnapshot)
+      return await input.store.withReadSnapshot(readSignal ?? signal, check);
     return await check();
   }
 
