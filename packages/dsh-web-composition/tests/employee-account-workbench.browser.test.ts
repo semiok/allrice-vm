@@ -9397,6 +9397,11 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 active,
                 db,
               );
+              // The fixture writes directly to PG. Notify the open panel just
+              // as the client does after an acknowledged plugin change.
+              await page.evaluate((topic) => {
+                window.dispatchEvent(new CustomEvent(topic));
+              }, `allrice.team-task-plugin:${organizationId}:${viewerId}`);
               await typeTabs.getByRole('tab', { name: /^员工启停 /u }).click();
               const employeeStatus = catalog.getByRole('button', {
                 name: '数据分析',

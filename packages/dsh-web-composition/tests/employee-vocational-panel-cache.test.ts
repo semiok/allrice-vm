@@ -213,6 +213,47 @@ it('discards an older successful list after another thread withdraws its detail'
   expect(cache.get(scope, 'workflows')).toEqual(['current']);
 });
 
+it('discards the same workflow detail across threads when another reader sees 404', async () => {
+  const cache = new VocationalPanelCache();
+  const otherThread = { ...scope, threadId: 'other-thread' };
+  const detail = { detail: 'exact workflow pin' };
+  const held = Promise.withResolvers<string>();
+  const inFlight = cache.load(
+    scope,
+    'workflows',
+    signal,
+    () => held.promise,
+    detail,
+  );
+  const discarded = expect(inFlight).rejects.toMatchObject({
+    name: 'AbortError',
+  });
+  const notFound = new VocationalSkillRequestError(404);
+  await expect(
+    cache.load(
+      otherThread,
+      'workflows',
+      signal,
+      async () => {
+        throw notFound;
+      },
+      detail,
+    ),
+  ).rejects.toBe(notFound);
+  held.resolve('withdrawn private body');
+  await discarded;
+  const read = vi.fn(async () => 'current body');
+  await expect(
+    cache.load(scope, 'workflows', signal, read, detail),
+  ).rejects.toMatchObject({
+    name: 'AbortError',
+  });
+  expect(read).not.toHaveBeenCalled();
+  await expect(
+    cache.load(scope, 'workflows', signal, read, { detail: 'unrelated pin' }),
+  ).resolves.toBe('current body');
+});
+
 it('classifies only transient transport failures as retryable', () => {
   expect(panelReadRetryable(new TypeError('network disconnected'))).toBe(true);
   expect(panelReadRetryable(new DOMException('deadline', 'TimeoutError'))).toBe(

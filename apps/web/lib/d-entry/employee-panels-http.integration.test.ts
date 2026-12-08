@@ -1042,9 +1042,12 @@ suite(
       query.append('employeeId', panelEmployeeInstanceId);
       query.append('employeeId', colleague);
       const groupedPath = modulesPath + '?' + query;
-      await expirePortalDuring(groupedPath, readEmployeeModules, (sql) =>
-        /join allrice_employee_module_bindings/i.test(sql),
+      const expiredBrandShelf = await expirePortalDuring(
+        groupedPath,
+        readEmployeeModules,
+        (sql) => /join allrice_employee_module_bindings/i.test(sql),
       );
+      expect(JSON.parse(expiredBrandShelf)).not.toHaveProperty('bindings');
       expect(
         await measure('brand-media-shelf', groupedPath, readEmployeeModules),
       ).toMatchObject({
@@ -1076,7 +1079,10 @@ suite(
           addCapabilityModule,
           installBrand,
         ),
-      ).toHaveProperty('binding.instanceId', panelEmployeeInstanceId);
+      ).toMatchObject({
+        binding: { instanceId: panelEmployeeInstanceId },
+        replayed: false,
+      });
     });
 
     it('serves the workflow snapshot only to its current Cookie, employee and 4.0 thread', async () => {

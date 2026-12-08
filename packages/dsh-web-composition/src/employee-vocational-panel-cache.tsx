@@ -222,7 +222,15 @@ export class VocationalPanelCache {
   }
 
   #withdrawWorkflow(scope: VocationalSkillScope, detail: string) {
-    this.#withdrawn.add(JSON.stringify([employeeKey(scope), detail]));
+    const employee = employeeKey(scope);
+    this.#withdrawn.add(JSON.stringify([employee, detail]));
+    for (const request of this.#requests)
+      if (
+        request.resource === 'workflows' &&
+        request.employee === employee &&
+        request.detail === detail
+      )
+        request.discard = true;
     if (this.#withdrawn.size > maxEntries) {
       const [oldest] = this.#withdrawn.keys();
       this.#withdrawn.delete(oldest!);
@@ -281,6 +289,12 @@ export class VocationalPanelCache {
     if (this.blocked(scope))
       throw new DOMException('Access lost', 'AbortError');
     const detail = options?.detail;
+    if (
+      resource === 'workflows' &&
+      detail !== undefined &&
+      this.workflowWithdrawn(scope, detail)
+    )
+      throw new DOMException('Workflow withdrawn', 'AbortError');
     const key = readKey(scope, resource, detail ?? options?.variant);
     // A consumer may leave the tab while the document still owns this read.
     // Keep the producer available so the next consumer joins the same request.

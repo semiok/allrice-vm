@@ -611,7 +611,7 @@ export async function listVocationalBrandMediaBindings(
       order by i.id`;
       if (rows.length !== instanceIds.length)
         throw new DataAccessError('not_found');
-      return rows.map((row) => {
+      const bindings = rows.map((row) => {
         const instanceId = row.target_id as string;
         const binding = row.module_id
           ? EmployeeModuleBindingSchema.parse({
@@ -635,6 +635,9 @@ export async function listVocationalBrandMediaBindings(
           entry: brandMediaModuleEntry(binding, !binding && principal.writable),
         };
       });
+      if (!(await readContentPrincipal(context, tx)))
+        throw new DataAccessError('authentication_required');
+      return bindings;
     },
     true,
   );

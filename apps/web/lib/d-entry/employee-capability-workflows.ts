@@ -641,6 +641,9 @@ export async function readEmployeePanelWorkflows(
             current.instance.id,
             workflowSnapshot(db, tx),
           );
+        const livePrincipal = await readContentPrincipal(fresh, tx);
+        if (!livePrincipal) throw new DataAccessError('authentication_required');
+        requireSameWorkflowEvidence(evidence.principal, livePrincipal);
       });
     } catch (error) {
       // Surface a current scope loss even when the source proof denied first.

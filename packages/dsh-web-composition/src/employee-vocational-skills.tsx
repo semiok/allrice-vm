@@ -734,10 +734,22 @@ function VocationalView({
     setReadBusy(true);
     cache.skillsChanged();
   };
-  const [selection, setSelection] = useState<CardDetail>();
+  const [selectedDetail, setSelection] = useState<CardDetail>();
+  const selection =
+    selectedDetail?.workflow &&
+    cache.workflowWithdrawn(scope, JSON.stringify(selectedDetail.workflow))
+      ? undefined
+      : selectedDetail;
   const [workflowBody, setWorkflowBody] = useState<string>();
   const [workflowError, setWorkflowError] = useState<'changed' | 'retry'>();
   const [workflowRetry, setWorkflowRetry] = useState(0);
+  useEffect(() => {
+    if (selectedDetail && !selection) {
+      setSelection(undefined);
+      setWorkflowBody(undefined);
+      setWorkflowError(undefined);
+    }
+  }, [selectedDetail, selection]);
   const [uninstallRevision, setUninstallRevision] = useState<number>();
   const [skillEditing, setSkillEditing] = useState<{
     revision: number;
