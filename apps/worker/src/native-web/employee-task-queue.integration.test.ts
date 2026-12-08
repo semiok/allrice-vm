@@ -840,7 +840,11 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     const f = await setup();
     await openModelGate(test);
     const { admission } = await modelInbox(f, f.a, { active: test.signal });
-    const pool = database.createDedicatedDatabase(isolated.db, { max: 1 });
+    const pool = database.createDedicatedDatabase(isolated.db, {
+      max: 1,
+      lockTimeoutMs: 500,
+      statementTimeoutMs: 1500,
+    });
     const acquired = deferred();
     const release = deferred();
     const occupied = pool.begin(async () => {

@@ -293,10 +293,10 @@ it.for(modelSyncOutcomes)('joins a lost %s model ACK', async (expected) => {
     const receipts = createAccountModelSyncReceipts();
     const deadline = performance.now() + 1_000;
     const selected = {
-      provider: 'fixture',
+      provider: 'openai-codex',
       model: 'fixture',
       reasoningEffort: 'high',
-    };
+    } as const;
     receipts.prepare(agent, binding, operation);
     const siblingFinished = vi.fn();
     const other = sibling.runMaintenance(() =>
