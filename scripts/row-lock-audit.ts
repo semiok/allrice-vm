@@ -1328,6 +1328,39 @@ export function createRowLockAudit(
       for (const node of list) if (statement(node)) return true;
       return false;
     };
+    const recordUnsafeSql = (
+      expression: ts.Expression,
+      call: ts.CallExpression,
+    ) => {
+      const argument = unwrap(expression);
+      if (ts.isConditionalExpression(argument)) {
+        const condition = evaluate(argument.condition, env);
+        if (!condition || truthy(condition.value))
+          recordUnsafeSql(argument.whenTrue, call);
+        if (!condition || !truthy(condition.value))
+          recordUnsafeSql(argument.whenFalse, call);
+        return;
+      }
+      const spans = ts.isTemplateExpression(argument)
+        ? argument.templateSpans.map((span) => stringValue(span.expression))
+        : [];
+      const literal =
+        ts.isStringLiteral(argument) ||
+        ts.isNoSubstitutionTemplateLiteral(argument) ||
+        ts.isTemplateExpression(argument);
+      if (literal) {
+        const text = ts.isTemplateExpression(argument)
+          ? argument.head.text +
+            argument.templateSpans
+              .map((span, index) => (spans[index] ?? ' $ ') + span.literal.text)
+              .join('')
+          : argument.text;
+        if (ROW_LOCK.test(text)) summary.locks.push(siteKey(call, text));
+        if (SQL_WRITE.test(text)) summary.writes = true;
+      }
+      if (!literal || spans.some((span) => span === null))
+        summary.unresolved.push(`${label(call).file} unsafe(<dynamic SQL>)`);
+    };
     const visit = (node: ts.Node): void => {
       if (node !== state.node && boundary(node)) return;
       // `typeof f` and type arguments name functions without calling them.
@@ -1382,39 +1415,8 @@ export function createRowLockAudit(
             callee.argumentExpression.text === 'unsafe')) &&
         node.arguments[0] &&
         own(node.getSourceFile())
-      ) {
-        const argument = node.arguments[0];
-        const spans = ts.isTemplateExpression(argument)
-          ? argument.templateSpans.map((span) => stringValue(span.expression))
-          : [];
-        if (
-          ts.isStringLiteral(argument) ||
-          ts.isNoSubstitutionTemplateLiteral(argument) ||
-          ts.isTemplateExpression(argument)
-        ) {
-          const text = ts.isTemplateExpression(argument)
-            ? argument.head.text +
-              argument.templateSpans
-                .map(
-                  (span, index) => (spans[index] ?? ' $ ') + span.literal.text,
-                )
-                .join('')
-            : argument.text;
-          if (ROW_LOCK.test(text)) summary.locks.push(siteKey(node, text));
-          if (SQL_WRITE.test(text)) summary.writes = true;
-        }
-        if (
-          !(
-            ts.isStringLiteral(argument) ||
-            ts.isNoSubstitutionTemplateLiteral(argument) ||
-            ts.isTemplateExpression(argument)
-          ) ||
-          spans.some((span) => span === null)
-        ) {
-          const where = label(node);
-          summary.unresolved.push(`${where.file} unsafe(<dynamic SQL>)`);
-        }
-      }
+      )
+        recordUnsafeSql(node.arguments[0], node);
       // `helpers['read']()`: follow the literal key like a property access.
       if (
         ts.isElementAccessExpression(node) &&

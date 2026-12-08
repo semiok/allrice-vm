@@ -440,6 +440,21 @@ export function armPrivate() {
     'export async function GET(request: Request) { const tail = new URL(request.url).search; await sql.unsafe(`select * from runs ${tail}`); }',
   );
   route(
+    'unsafe-conditional',
+    `export async function GET(request: Request) {
+  await sql.unsafe(request.headers.has('fixture')
+    ? 'select * from runs for update'
+    : 'select * from runs for share');
+  await sql.unsafe(false ? 'select * from runs for no key update' : 'select 1');
+}`,
+  );
+  route(
+    'unsafe-conditional-dynamic',
+    `export async function GET(request: Request) {
+  await sql.unsafe(request.headers.has('fixture') ? 'select 1' : new URL(request.url).search);
+}`,
+  );
+  route(
     'client-dynamic-key',
     "export async function GET(request: Request) { const name = new URL(request.url).search as 'unsafe'; await sql[name]('select 1'); }",
   );
@@ -625,6 +640,7 @@ export async function GET() { ${arm}(); await ${factory}().read(); }`,
         'reassigned-parameter',
         'switch-break',
         'unknown-object',
+        'unsafe-conditional',
         'unsafe-const',
         'unsafe-element',
         'unsafe-string',
@@ -660,12 +676,27 @@ export async function GET() { ${arm}(); await ${factory}().read(); }`,
     expect(unresolved).toEqual(
       expect.arrayContaining([
         'apps/web/app/api/unsafe-dynamic/route.ts unsafe(<dynamic SQL>)',
+        'apps/web/app/api/unsafe-conditional-dynamic/route.ts unsafe(<dynamic SQL>)',
         'apps/web/app/api/client-dynamic-key/route.ts [<dynamic key>]()',
       ]),
     );
     expect(
-      unresolved.filter((entry) => /unsafe-(?:const|element)\//.test(entry)),
+      unresolved.filter((entry) =>
+        /unsafe-(?:conditional|const|element)\//.test(entry),
+      ),
     ).toEqual([]);
+  });
+
+  it('audits both possible literal SQL arms and prunes a proven unreachable arm', () => {
+    expect(
+      report.reached
+        .filter(
+          (site) =>
+            site.file === 'apps/web/app/api/unsafe-conditional/route.ts',
+        )
+        .map((site) => site.clause)
+        .sort(),
+    ).toEqual(['for share', 'for update']);
   });
 
   it('prunes only proven unmodified absent factory ports, including a local returned handler', () => {
