@@ -1,7 +1,10 @@
 import { createHash } from 'node:crypto';
 import { setImmediate as turn } from 'node:timers/promises';
 import { describe, expect, it, vi } from 'vitest';
-import { createAuthorizedFileResource } from './authorized-file-resource.ts';
+import {
+  createAuthorizedFileResource,
+  getPrivateFileStagingReader,
+} from './authorized-file-resource.ts';
 
 function deferred<T = void>() {
   let resolve!: (value: T | PromiseLike<T>) => void;
@@ -63,6 +66,74 @@ describe('shared authorized immutable owner stream', () => {
     expect(f.get).toHaveBeenCalledTimes(1);
     expect(f.recheck.mock.calls.length).toBeGreaterThan(4);
     expect(f.cancel).not.toHaveBeenCalled();
+  });
+  it.each([false, true])(
+    'qualifies private staging at open and actual EOF only (revoked: %s)',
+    async (revoked) => {
+      const f = fixture(Buffer.from('abcdefghi'));
+      const staged = getPrivateFileStagingReader(
+        await f.open(new AbortController().signal),
+      );
+      try {
+        expect(staged.verifiesAtEof).toBe(true);
+        for (const bytes of ['abc', 'def', 'ghi']) {
+          expect(await staged.read()).toEqual({
+            done: false,
+            value: Buffer.from(bytes),
+          });
+        }
+        expect(f.recheck).toHaveBeenCalledTimes(2);
+        if (revoked) {
+          f.revoke();
+          await expect(staged.read()).rejects.toThrow('current access revoked');
+        } else {
+          expect(await staged.read()).toMatchObject({ done: true });
+        }
+        expect(f.recheck).toHaveBeenCalledTimes(3);
+      } finally {
+        await staged.cancel().catch(() => {});
+        staged.releaseLock();
+      }
+    },
+  );
+  it('prevents handing off private custody while a source read is in flight', async () => {
+    const bytes = Buffer.from('abc');
+    const f = fixture(bytes);
+    const reading = deferred();
+    const release = deferred();
+    f.get.mockImplementationOnce(
+      async () =>
+        new ReadableStream(
+          {
+            async pull(controller) {
+              reading.resolve();
+              await release.promise;
+              controller.enqueue(bytes);
+              controller.close();
+            },
+          },
+          { highWaterMark: 0 },
+        ),
+    );
+    const stream = await f.open(new AbortController().signal);
+    const staged = getPrivateFileStagingReader(stream);
+    const pending = staged.read();
+    try {
+      await reading.promise;
+      expect(() => staged.releaseLock()).toThrow('must finish or cancel');
+      expect(() => stream.getReader()).toThrow(TypeError);
+      release.resolve();
+      expect(await pending).toEqual({ done: false, value: bytes });
+      f.revoke();
+      await expect(staged.read()).rejects.toThrow('current access revoked');
+    } finally {
+      release.resolve();
+      await staged.cancel().catch(() => {});
+      staged.releaseLock();
+    }
+    const reader = stream.getReader();
+    await expect(reader.read()).rejects.toThrow('current access revoked');
+    reader.releaseLock();
   });
   it.each(['short', 'long', 'hash'] as const)(
     'rejects %s bytes without accepting EOF',

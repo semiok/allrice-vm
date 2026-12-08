@@ -62,6 +62,7 @@ export {
 } from './d-entry-native-execution.ts';
 export * from './d-entry-authority.ts';
 export { requireEmployeePanelsAccess } from './employee-panels-access.ts';
+export { getPrivateFileStagingReader } from './authorized-file-resource.ts';
 export { requireCurrentPlatformAdmin } from './platform-authority.ts';
 export { readAdministrationRuntimeTimeline } from './administration-runtime.ts';
 export { readPersonVmAdministrationSummary } from './person-vm-administration.ts';

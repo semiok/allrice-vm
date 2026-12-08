@@ -82,12 +82,7 @@ export function createDeliverablesPort(options: DeliverablesPortOptions) {
     if (workspaceId !== context.workspaceId)
       throw new DataAccessError('authorization_denied');
   }
-  async function ownedFile(
-    context: RequestContext,
-    objectId: string,
-    signal: AbortSignal,
-  ) {
-    await current(context, signal);
+  async function readOwnedFile(context: RequestContext, objectId: string) {
     // Candidate eligibility is the same owner-only business directory used for
     // favorites. Reference copies and arbitrary storage objects are excluded.
     const file = await readPersonalWorkbenchFile(context, objectId);
@@ -97,6 +92,15 @@ export function createDeliverablesPort(options: DeliverablesPortOptions) {
       !file.object.immutable
     )
       throw new DataAccessError('not_found');
+    return file;
+  }
+  async function ownedFile(
+    context: RequestContext,
+    objectId: string,
+    signal: AbortSignal,
+  ) {
+    await current(context, signal);
+    const file = await readOwnedFile(context, objectId);
     await current(context, signal);
     return file;
   }
@@ -113,8 +117,7 @@ export function createDeliverablesPort(options: DeliverablesPortOptions) {
       objectId,
       checksum: original.object.checksum,
     });
-    async function recheck(transferSignal: AbortSignal) {
-      const file = await ownedFile(context, objectId, transferSignal);
+    function assertOriginal(file: Awaited<ReturnType<typeof readOwnedFile>>) {
       if (
         file.object.checksum !== source.checksum ||
         file.object.sizeBytes !== original.object.sizeBytes ||
@@ -123,6 +126,9 @@ export function createDeliverablesPort(options: DeliverablesPortOptions) {
       )
         throw new DataAccessError('not_found');
       return file;
+    }
+    async function recheck(transferSignal: AbortSignal) {
+      return assertOriginal(await ownedFile(context, objectId, transferSignal));
     }
     const resource: AuthorizedDeliverableResource = {
       source,
@@ -146,7 +152,15 @@ export function createDeliverablesPort(options: DeliverablesPortOptions) {
     return {
       resource,
       async reauthorize(signal: AbortSignal) {
-        await recheck(signal);
+        signal.throwIfAborted();
+        // Only pinned download/preview delivery uses this check. Read the
+        // owner metadata, then qualify live request authority before exposing
+        // bytes or the disposition of that metadata read.
+        assertOriginal(
+          await readOwnedFile(context, objectId).finally(() =>
+            current(context, signal),
+          ),
+        );
       },
     };
   }
