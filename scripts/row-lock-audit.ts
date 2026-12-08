@@ -244,6 +244,32 @@ export function createRowLockAudit(
       : symbol;
   }
 
+  /** Recognize the two session SET choices without interpreting arbitrary SQL. */
+  function transactionModeChoice(argument: ts.Expression) {
+    if (!ts.isConditionalExpression(argument)) return false;
+    const { condition, whenTrue, whenFalse } = argument;
+    if (
+      !ts.isBinaryExpression(condition) ||
+      condition.operatorToken.kind !== ts.SyntaxKind.EqualsEqualsEqualsToken ||
+      !ts.isIdentifier(condition.left) ||
+      !ts.isStringLiteral(condition.right)
+    )
+      return false;
+    const binding = symbolOf(condition.left)?.valueDeclaration;
+    const parameter =
+      binding && ts.isBindingElement(binding) ? binding.parent.parent : binding;
+    return (
+      parameter !== undefined &&
+      ts.isParameter(parameter) &&
+      [whenTrue, whenFalse].every(
+        (arm) =>
+          ts.isStringLiteralLike(arm) &&
+          (arm.text === 'set default_transaction_read_only = on' ||
+            arm.text === 'set default_transaction_read_only = off'),
+      )
+    );
+  }
+
   // Declaration identity keeps captured defaults separate from shadowed names.
   const emptyPrefix = '\0empty:';
   const emptyKey = (parameter: ts.ParameterDeclaration) =>
@@ -1328,46 +1354,6 @@ export function createRowLockAudit(
       for (const node of list) if (statement(node)) return true;
       return false;
     };
-    const recordUnsafeSql = (
-      expression: ts.Expression,
-      call: ts.CallExpression,
-      conditionalArm = false,
-    ) => {
-      const argument = unwrap(expression);
-      if (ts.isConditionalExpression(argument)) {
-        // Do not use inferred values from argument binding to rule out SQL.
-        const condition = unwrap(argument.condition).kind;
-        if (condition !== ts.SyntaxKind.FalseKeyword)
-          recordUnsafeSql(argument.whenTrue, call, true);
-        if (condition !== ts.SyntaxKind.TrueKeyword)
-          recordUnsafeSql(argument.whenFalse, call, true);
-        return;
-      }
-      let text: string;
-      let unresolved: boolean;
-      if (ts.isStringLiteralLike(argument)) {
-        text = argument.text;
-        // The lock matcher does not parse SQL comments between keywords.
-        unresolved = conditionalArm && /\/\*|--/u.test(text);
-      } else if (ts.isTemplateExpression(argument) && !conditionalArm) {
-        const spans = argument.templateSpans.map((span) =>
-          stringValue(span.expression),
-        );
-        text =
-          argument.head.text +
-          argument.templateSpans
-            .map((span, index) => (spans[index] ?? ' $ ') + span.literal.text)
-            .join('');
-        unresolved = spans.some((span) => span === null);
-      } else {
-        text = '';
-        unresolved = true;
-      }
-      if (ROW_LOCK.test(text)) summary.locks.push(siteKey(call, text));
-      if (SQL_WRITE.test(text)) summary.writes = true;
-      if (unresolved)
-        summary.unresolved.push(`${label(call).file} unsafe(<dynamic SQL>)`);
-    };
     const visit = (node: ts.Node): void => {
       if (node !== state.node && boundary(node)) return;
       // `typeof f` and type arguments name functions without calling them.
@@ -1422,8 +1408,40 @@ export function createRowLockAudit(
             callee.argumentExpression.text === 'unsafe')) &&
         node.arguments[0] &&
         own(node.getSourceFile())
-      )
-        recordUnsafeSql(node.arguments[0], node);
+      ) {
+        const argument = node.arguments[0];
+        const spans = ts.isTemplateExpression(argument)
+          ? argument.templateSpans.map((span) => stringValue(span.expression))
+          : [];
+        if (
+          ts.isStringLiteral(argument) ||
+          ts.isNoSubstitutionTemplateLiteral(argument) ||
+          ts.isTemplateExpression(argument)
+        ) {
+          const text = ts.isTemplateExpression(argument)
+            ? argument.head.text +
+              argument.templateSpans
+                .map(
+                  (span, index) => (spans[index] ?? ' $ ') + span.literal.text,
+                )
+                .join('')
+            : argument.text;
+          if (ROW_LOCK.test(text)) summary.locks.push(siteKey(node, text));
+          if (SQL_WRITE.test(text)) summary.writes = true;
+        }
+        if (
+          (!(
+            ts.isStringLiteral(argument) ||
+            ts.isNoSubstitutionTemplateLiteral(argument) ||
+            ts.isTemplateExpression(argument)
+          ) ||
+            spans.some((span) => span === null)) &&
+          !transactionModeChoice(argument)
+        ) {
+          const where = label(node);
+          summary.unresolved.push(`${where.file} unsafe(<dynamic SQL>)`);
+        }
+      }
       // `helpers['read']()`: follow the literal key like a property access.
       if (
         ts.isElementAccessExpression(node) &&
