@@ -434,6 +434,7 @@ it('requires the current login scope and sealed assets before publishing the top
       context,
       token: 'the-original-login-session',
       signal: expect.any(AbortSignal),
+      publication: { accountKind: undefined, portalExpiresAt: undefined },
     },
     'rpc',
     {
