@@ -819,10 +819,11 @@ suite(
           else process.env.ALLRICE_PORTAL_AUTH_ENABLED = oldEnabled;
         }
       }
-      async function revokeDuringReadSnapshot(
+      async function readDuringConcurrentChange(
         route: string,
         handle: Parameters<typeof measure>[2],
         snapshotNumber: number,
+        commitChange: (loginId: string) => PromiseLike<unknown>,
       ) {
         const login = await createSession(owner.context.actor.id);
         const url = new URL(route, base);
@@ -830,13 +831,13 @@ suite(
         url.searchParams.set('threadId', thread.id);
         const begin = f.db.begin;
         let snapshots = 0;
-        let revoked = false;
+        let changed = false;
         const transaction = vi
           .spyOn(f.db, 'begin')
           .mockImplementation((mode, read) => {
             if (
               typeof mode !== 'string' ||
-              !mode.includes('repeatable read') ||
+              !mode.startsWith('isolation level ') ||
               ++snapshots !== snapshotNumber
             )
               return Reflect.apply(begin, f.db, [mode, read]);
@@ -845,9 +846,8 @@ suite(
                 select revoked_at is null as live
                 from allrice_sessions where id=${login.id}`;
               expect(session?.live).toBe(true);
-              await f.db`update allrice_sessions
-                set revoked_at=clock_timestamp() where id=${login.id}`;
-              revoked = true;
+              await commitChange(login.id);
+              changed = true;
               return read(tx);
             });
           });
@@ -865,13 +865,15 @@ suite(
                 { params },
               ),
           );
-          expect(revoked, route).toBe(true);
-          expect(response.status, route).toBe(401);
-          return await response.json();
+          expect(changed, route).toBe(true);
+          return response;
         } finally {
           transaction.mockRestore();
         }
       }
+      const revokeLogin = (loginId: string) =>
+        f.db`update allrice_sessions
+          set revoked_at=clock_timestamp() where id=${loginId}`;
       const panel = '/api/v1/d-entry/panels/' + panelEmployeeInstanceId;
       const post = (input: object, method = 'POST') => ({
         method,
@@ -985,14 +987,30 @@ suite(
         (sql) => /with layers as/.test(sql) && ++proofs === 2,
       );
       expect(expiredDetail).not.toContain(payload.body);
-      expect(
-        await revokeDuringReadSnapshot(
-          panel + '/capabilities/workflows?sceneId=' + sceneId,
+      const workflowPath = panel + '/capabilities/workflows/' + sceneId;
+      const detailPath = panel + '/capabilities/workflows?sceneId=' + sceneId;
+      const loggedOutDetail = await readDuringConcurrentChange(
+        detailPath,
+        readCapabilityWorkflows,
+        2,
+        revokeLogin,
+      );
+      expect(loggedOutDetail.status).toBe(401);
+      expect(await loggedOutDetail.json()).not.toHaveProperty('content');
+      try {
+        const archivedDetail = await readDuringConcurrentChange(
+          detailPath,
           readCapabilityWorkflows,
           2,
-        ),
-      ).not.toHaveProperty('content');
-      const workflowPath = panel + '/capabilities/workflows/' + sceneId;
+          () => f.db`update allrice_chat_sessions
+            set archived_at=clock_timestamp() where id=${thread.id}`,
+        );
+        expect([403, 404]).toContain(archivedDetail.status);
+        expect(await archivedDetail.json()).not.toHaveProperty('content');
+      } finally {
+        await f.db`update allrice_chat_sessions set archived_at=null
+          where id=${thread.id}`;
+      }
       const disableWorkflow = post(
         {
           workspaceId,
@@ -1143,9 +1161,24 @@ suite(
         binding: { instanceId: panelEmployeeInstanceId },
         replayed: false,
       });
-      expect(
-        await revokeDuringReadSnapshot(groupedPath, readEmployeeModules, 1),
-      ).not.toHaveProperty('bindings');
+      const loggedOutShelf = await readDuringConcurrentChange(
+        groupedPath,
+        readEmployeeModules,
+        1,
+        revokeLogin,
+      );
+      expect(loggedOutShelf.status).toBe(401);
+      expect(await loggedOutShelf.json()).not.toHaveProperty('bindings');
+      const withdrawnEmployee = await readDuringConcurrentChange(
+        groupedPath,
+        readEmployeeModules,
+        1,
+        () => f.db`update allrice_employee_assignments set active=false
+          where id=(select assignment_id from allrice_employee_instances
+            where id=${colleague})`,
+      );
+      expect(withdrawnEmployee.status).toBe(404);
+      expect(await withdrawnEmployee.json()).not.toHaveProperty('bindings');
     });
 
     it('serves the workflow snapshot only to its current Cookie, employee and 4.0 thread', async () => {

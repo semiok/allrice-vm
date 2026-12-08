@@ -585,11 +585,9 @@ export async function listVocationalBrandMediaBindings(
   const { actor, organizationId, workspaceId } = context;
   if (actor.type !== 'user' || !context.sessionId || !workspaceId)
     throw new BrandContentError('authority_denied');
-  const rows = await transaction(
-    db,
+  const { rows, principal } = await db.begin(
+    'isolation level read committed read only',
     async (tx) => {
-      if (!(await readContentPrincipal(context, tx)))
-        throw new BrandContentError('authority_denied');
       const rows = await tx`
       select i.id target_id,b.module_id,b.contract_version,b.content_version,
         b.digest,b.revision,b.enabled_at,b.revoked_at
@@ -609,15 +607,14 @@ export async function listVocationalBrandMediaBindings(
           where d.organization_id=a.organization_id and d.workspace_id=a.workspace_id
             and d.tenant_employee_id=a.employee_id and not d.active)
       order by i.id`;
+      // The roster and the last login check each see current committed state.
+      const principal = await readContentPrincipal(context, tx);
+      if (!principal) throw new DataAccessError('authentication_required');
       if (rows.length !== instanceIds.length)
         throw new DataAccessError('not_found');
-      return rows;
+      return { rows, principal };
     },
-    true,
   );
-  // Use current login and write eligibility beyond the repeatable-read snapshot.
-  const principal = await readContentPrincipal(context, db);
-  if (!principal) throw new DataAccessError('authentication_required');
   return rows.map((row) => {
     const instanceId = row.target_id as string;
     const binding = row.module_id

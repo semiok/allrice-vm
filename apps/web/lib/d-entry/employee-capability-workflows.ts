@@ -488,12 +488,13 @@ async function readWorkflowAddress(
     threadId,
     proof,
   );
-  // The owner and archive checks above already admitted this row in this
-  // snapshot. Only the immutable generation pin remains to be read.
+  // Check the active pin again when earlier address reads use READ COMMITTED.
   const [pin] = await tx<{ execution_generation: unknown }[]>`
     select execution_generation from allrice_chat_sessions
     where id=${thread.id} and owner_id=${context.actor.id}
-      and workspace_id=${selection.workspaceId} and organization_id=${context.organizationId}`;
+      and workspace_id=${selection.workspaceId} and organization_id=${context.organizationId}
+      and coalesce(employee_instance_id,employee_assignment_id)=${instance.id}
+      and archived_at is null`;
   if (!pin) throw new DataAccessError('not_found');
   const identity = DEntryIdentitySchema.parse({
     organizationId: context.organizationId,
@@ -562,16 +563,19 @@ export async function readEmployeePanelWorkflows(
     const audits: (() => Promise<void>)[] = [];
     const deferDenialAudit = (record: () => Promise<void>) =>
       void audits.push(record);
-    const read = <T>(run: (tx: Transaction) => Promise<T>) =>
+    const read = <T>(
+      run: (tx: Transaction) => Promise<T>,
+      isolation: 'repeatable read' | 'read committed' = 'repeatable read',
+    ) =>
       db
-        .begin('isolation level repeatable read read only', async (tx) => {
+        .begin(`isolation level ${isolation} read only`, async (tx) => {
           request.signal.throwIfAborted();
           return run(tx);
         })
         .finally(async () => {
           for (const record of audits.splice(0)) await record();
         });
-    const { identity, view, evidence } = await read(async (tx) => {
+    const { identity, instance, view, evidence } = await read(async (tx) => {
       const { identity, instance } = await qualifyEmployeePanel(
         () => readWorkflowAddress(scope, threadId, tx, deferDenialAudit),
         context,
@@ -586,7 +590,7 @@ export async function readEmployeePanelWorkflows(
         summary,
       );
       const evidence = await workflowReadEvidence(context, instance, view, tx);
-      return { identity, view, evidence };
+      return { identity, instance, view, evidence };
     });
     request.signal.throwIfAborted();
     const { context: fresh } = await authenticateEmployeePanelRequest(
@@ -613,10 +617,21 @@ export async function readEmployeePanelWorkflows(
         throw new EmployeePanelAccessLost('employee');
       brandMediaPortalDeadline(request, finalLogin, selection.workspaceId);
     }
-    // A current membership alone cannot publish bytes captured before a
-    // procedure, layer, or delegated content grant was withdrawn.
+    // Use current authority for publication. A repeatable-read verifier
+    // would miss revocations committed between the verification statements.
     try {
       await read(async (tx) => {
+        if (view.sourceProof)
+          await requireCurrentWorkflowSources(
+            view.sourceProof,
+            fresh,
+            instance.id,
+            workflowSnapshot(db, tx),
+          );
+        requireSameWorkflowEvidence(
+          evidence,
+          await workflowReadEvidence(fresh, instance, view, tx),
+        );
         const current = await qualifyEmployeePanel(
           () =>
             readWorkflowAddress(
@@ -630,22 +645,10 @@ export async function readEmployeePanelWorkflows(
         );
         if (!sameDEntryIdentity(identity, current.identity))
           throw new EmployeePanelAccessLost('employee');
-        requireSameWorkflowEvidence(
-          evidence,
-          await workflowReadEvidence(fresh, current.instance, view, tx),
-        );
-        if (view.sourceProof)
-          await requireCurrentWorkflowSources(
-            view.sourceProof,
-            fresh,
-            current.instance.id,
-            workflowSnapshot(db, tx),
-          );
-      });
-      // The evidence snapshot cannot see a logout committed during the read.
-      const livePrincipal = await readContentPrincipal(fresh, db);
-      if (!livePrincipal) throw new DataAccessError('authentication_required');
-      requireSameWorkflowEvidence(evidence.principal, livePrincipal);
+        const livePrincipal = await readContentPrincipal(fresh, tx);
+        if (!livePrincipal) throw new DataAccessError('authentication_required');
+        requireSameWorkflowEvidence(evidence.principal, livePrincipal);
+      }, 'read committed');
     } catch (error) {
       // Surface a current scope loss even when the source proof denied first.
       await qualifyFailedProof();
