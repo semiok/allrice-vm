@@ -169,6 +169,7 @@ import { createProductionEgressAuthority } from '../person-vm/production-egress-
 import { createProductionNativeModelExecution } from '../person-vm/production-native-model-execution.js';
 import { createProductionAccountModelDispatch } from '../person-vm/production-sources.js';
 import { withAccountModelDispatchTransaction } from '../person-vm/production-dentry-business.js';
+import type { ReadModelRouteSnapshot } from '../person-vm/model-authorization/codex-subscription.js';
 import {
   createProductionNativeMemorySource,
   selectNativeMemoryConfiguration,
@@ -10124,6 +10125,10 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
               accountModelPin: () => undefined,
               select: () => model,
               assertCurrent: async () => fixture.lifetime.signal,
+              async observeCurrent(_call, signal, observe) {
+                await observe(signal, async () => {});
+                return fixture.lifetime.signal;
+              },
               guestCatalog: vi.fn(),
               applies: () => false,
             },
@@ -11130,6 +11135,14 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
 
               select: () => fallback,
               assertCurrent: async () => lifetime.signal,
+              async observeCurrent(
+                _call: unknown,
+                signal: AbortSignal,
+                observe: ReadModelRouteSnapshot,
+              ) {
+                await observe(signal, async () => {});
+                return lifetime.signal;
+              },
               guestCatalog: vi.fn(),
               applies: () => false,
             },

@@ -1044,6 +1044,10 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             offersOpenAiSolHigh: () => false,
             guestCatalog: async () => undefined,
             assertCurrent: async () => life,
+            async observeCurrent(_call, signal, observe) {
+              await observe(signal, async () => {});
+              return life;
+            },
           },
           async readModelMetadata() {
             throw Error('No external provider');

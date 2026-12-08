@@ -209,6 +209,10 @@ export async function openBrandMediaModelFixture(input: {
         accountModelPin: () => undefined,
         select: () => model,
         assertCurrent: async () => fixture.lifetime.signal,
+        async observeCurrent(_call, signal, observe) {
+          await observe(signal, async () => {});
+          return fixture.lifetime.signal;
+        },
         guestCatalog: vi.fn(),
         applies: () => false,
       },
