@@ -186,7 +186,9 @@ export function createProductionPersonVmAuthority(lifetime?: AbortSignal) {
               };
             }
             if (action === 'read') {
-              const principal = await readContentPrincipal(scope, transaction);
+              const principal = await (transaction
+                ? readContentPrincipal(scope, transaction)
+                : readContentPrincipal(scope));
               stop.throwIfAborted();
               if (operation) guard(operation, stop);
               if (

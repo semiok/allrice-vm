@@ -173,6 +173,12 @@ grep -E "out of shared memory|too many clients" ~/allrice40-dev/.local/postgres/
 
 如果占用来自 `allrice40_qa_*`，停止自己的测试，联系其他任务的负责人处理其占用。调整独立集群的 `max_locks_per_transaction` 须由发布负责人安排重启。
 
+## 账号 Worker 的 PG 读连接预算
+
+同一主库、数据库角色和端点共用 `ALLRICE_ACCOUNT_PG_READER_WORKERS`。它是最多四个唯一读连接所有者 UUID 的逗号分隔名单。每个 Worker 用 `ALLRICE_ACCOUNT_PG_READER_OWNER` 标识自己的独占部署槽位。程序将主库读写池的四个名额分给名单内的槽位，把专用只读池的一个名额交给排序第一的槽位。未分配名额的入口沿用原有的独占查询。已分配入口在队列满、取消或退役仍待证时继续受原名额约束。
+
+M1 发布脚本给单个 Worker 分配整份预算。多 Worker 部署由发布控制面使用同一名单，禁止并行启动同一槽位的继任实例。变更名单或分配槽位之前，按既有排空流程确认旧所有者的查询结束、连接关闭。用 `pg_stat_activity.application_name` 核对 `allrice-<所有者 UUID>-admission-binding` 和 `allrice-<所有者 UUID>-account-dedicated` 的 backend。退役待证继续占用原名额，等到有明确退出证据或已验证的服务端时限才可分配。
+
 ## 每日备份
 
 `backup` 告警：launchd `ai.bplabs.allrice40-dev-backup` 每天 04:00 跑 `~/allrice40-dev/bin/backup-daily`。

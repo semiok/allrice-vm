@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
+import { UuidSchema } from '@allrice/contracts';
 import { types as pgTypes } from 'pg';
 import postgres from 'postgres';
 import {
@@ -19,13 +20,17 @@ const readerKinds = [
   'account-dedicated',
 ] as const;
 type ReaderKind = (typeof readerKinds)[number];
+type AccountReader = Exclude<ReaderKind, 'shortRead'>;
 type ReaderPool = ReturnType<typeof createPostgresShortReadPool>;
+type ReaderPools = { shortRead: ReaderPool } & Partial<
+  Record<AccountReader, ReaderPool>
+>;
 let client: Database | undefined;
 let shortReads:
   | {
       binding: ReturnType<typeof shortReadBinding>;
       endpoints: ReadonlySet<string>;
-      pools: Record<ReaderKind, ReaderPool>;
+      pools: ReaderPools;
     }
   | undefined;
 let diagnostics: ReturnType<typeof postgres> | undefined;
@@ -43,6 +48,31 @@ const proofArrayTypes = [
   [pgTypes.builtins.TEXT, 1009],
   [pgTypes.builtins.UUID, 2951],
 ] as const;
+
+/** All Workers sharing these database credentials use one deployment roster.
+ * Unlisted Workers have zero pooled capacity. The deployment owns exclusive
+ * custody of each reader owner and drains its predecessor before reassignment. */
+export function accountPgReaderBudget(
+  owner: string | undefined,
+  roster: string | undefined,
+): Readonly<Record<AccountReader, number>> {
+  if (!owner || !roster)
+    return { 'admission-binding': 0, 'account-dedicated': 0 };
+  const workers = roster.split(',').map((value) => value.trim().toLowerCase());
+  if (
+    workers.length > 4 ||
+    new Set(workers).size !== workers.length ||
+    workers.some((id) => !UuidSchema.safeParse(id).success)
+  )
+    throw Error('ACCOUNT_PG_READER_ROSTER_INVALID');
+  const index = workers.sort().indexOf(owner.toLowerCase());
+  if (index < 0) return { 'admission-binding': 0, 'account-dedicated': 0 };
+  return {
+    'admission-binding':
+      Math.floor(4 / workers.length) + Number(index < 4 % workers.length),
+    'account-dedicated': Number(index === 0),
+  };
+}
 
 function serializeProofArray(
   value: unknown,
@@ -66,7 +96,9 @@ function createShortReadPool(
   source: Database,
   retain = true,
   startupFences?: readonly PostgresStartupFence[],
-  purpose?: Exclude<ReaderKind, 'shortRead'>,
+  purpose?: AccountReader,
+  max = retain ? 4 : Math.min(4, source.options.max),
+  owner?: string,
 ) {
   const options = source.options;
   const parsers = { ...options.parsers };
@@ -87,14 +119,19 @@ function createShortReadPool(
       );
   }
   return createPostgresShortReadPool(
-    { ...options, parsers, serializers },
     {
-      max:
-        purpose === 'account-dedicated'
-          ? 1
-          : retain
-            ? 4
-            : Math.min(4, options.max),
+      ...options,
+      parsers,
+      serializers,
+      ...(owner && {
+        connection: {
+          ...options.connection,
+          application_name: `allrice-${owner.toLowerCase()}`,
+        },
+      }),
+    },
+    {
+      max,
       retain,
       arrayTypeMap,
       startupFences,
@@ -145,6 +182,13 @@ export function getDatabase() {
   if (!client) {
     if (closingDatabase) throw Error('DATABASE_SHORT_READS_CLOSED');
     const worker = process.env.ALLRICE_SERVICE_ROLE === 'worker';
+    const owner = worker
+      ? process.env.ALLRICE_ACCOUNT_PG_READER_OWNER
+      : undefined;
+    const budget = accountPgReaderBudget(
+      owner,
+      process.env.ALLRICE_ACCOUNT_PG_READER_WORKERS,
+    );
     const database = postgres(databaseUrl, {
       connect_timeout: 5,
       idle_timeout: 20,
@@ -159,24 +203,25 @@ export function getDatabase() {
     const endpoints = new Set(postgresShortReadEndpointKeys(database.options));
     const fences = (kind: ReaderKind) =>
       unfinishedStartups[kind].filter((fence) => endpoints.has(fence));
+    const pools: ReaderPools = {
+      shortRead: createShortReadPool(database, true, fences('shortRead')),
+    };
+    for (const purpose of ['admission-binding', 'account-dedicated'] as const) {
+      const slots = budget[purpose];
+      if (slots)
+        pools[purpose] = createShortReadPool(
+          database,
+          true,
+          fences(purpose),
+          purpose,
+          slots,
+          owner,
+        );
+    }
     shortReads = {
       binding,
       endpoints,
-      pools: {
-        shortRead: createShortReadPool(database, true, fences('shortRead')),
-        'admission-binding': createShortReadPool(
-          database,
-          true,
-          fences('admission-binding'),
-          'admission-binding',
-        ),
-        'account-dedicated': createShortReadPool(
-          database,
-          true,
-          fences('account-dedicated'),
-          'account-dedicated',
-        ),
-      },
+      pools,
     };
     function currentPool() {
       const current = shortReads;
@@ -202,14 +247,21 @@ export function getDatabase() {
   return client;
 }
 
+export function hasAccountPgReader(database: Database, purpose: AccountReader) {
+  return (
+    !closingDatabase && database === client && !!shortReads?.pools[purpose]
+  );
+}
+
 export function projectPersonVmAdmissionBinding<Rows extends postgres.Row[]>(
   database: Database,
   signal: AbortSignal,
   project: (sql: postgres.ISql) => postgres.PendingQuery<Rows>,
 ) {
-  if (closingDatabase || database !== client || !shortReads)
+  const pool = shortReads?.pools['admission-binding'];
+  if (closingDatabase || database !== client || !pool)
     throw Error('DATABASE_ADMISSION_BINDING_READER_CLOSED');
-  return shortReads.pools['admission-binding'].project(signal, project);
+  return pool.project(signal, project);
 }
 
 export function withDedicatedAccountRead<T>(
@@ -217,9 +269,10 @@ export function withDedicatedAccountRead<T>(
   signal: AbortSignal,
   read: (tx: postgres.TransactionSql, active: AbortSignal) => Promise<T>,
 ) {
-  if (closingDatabase || database !== client || !shortReads)
+  const pool = shortReads?.pools['account-dedicated'];
+  if (closingDatabase || database !== client || !pool)
     throw Error('DATABASE_ACCOUNT_DEDICATED_READER_CLOSED');
-  return shortReads.pools['account-dedicated'].read(signal, read);
+  return pool.read(signal, read);
 }
 
 /** One short, SQL-only transaction. Use SET LOCAL for transaction settings.
@@ -378,7 +431,7 @@ async function closeDatabaseOwners() {
   const current = shortReads;
   const readers =
     current &&
-    Promise.allSettled(readerKinds.map((kind) => current.pools[kind].close()));
+    Promise.allSettled(readerKinds.map((kind) => current.pools[kind]?.close()));
   const errors: unknown[] = [];
   try {
     await diagnostics?.end({ timeout: 2 });
@@ -397,15 +450,16 @@ async function closeDatabaseOwners() {
   if (current && readers) {
     const results = await readers;
     for (const [index, kind] of readerKinds.entries()) {
+      const pool = current.pools[kind];
+      if (!pool) continue;
       const result = results[index]!;
       if (result.status === 'rejected') errors.push(result.reason);
-      else
-        unfinishedStartups[kind] = [
-          ...unfinishedStartups[kind].filter(
-            (fence) => !current.endpoints.has(fence),
-          ),
-          ...current.pools[kind].unfinishedStartupFences(),
-        ];
+      unfinishedStartups[kind] = [
+        ...unfinishedStartups[kind].filter(
+          (fence) => !current.endpoints.has(fence),
+        ),
+        ...pool.unfinishedStartupFences(),
+      ];
     }
   }
   try {
@@ -417,6 +471,11 @@ async function closeDatabaseOwners() {
   } catch (error) {
     errors.push(error);
   }
+  if (
+    unfinishedStartups['admission-binding'].length ||
+    unfinishedStartups['account-dedicated'].length
+  )
+    errors.push(Error('ACCOUNT_PG_READER_STARTUP_UNCONFIRMED'));
   if (errors.length === 1) throw errors[0];
   if (errors.length) throw new AggregateError(errors, 'Database close failed');
 }

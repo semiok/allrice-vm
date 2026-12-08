@@ -1140,6 +1140,7 @@ export function createPostgresShortReadPool(
         }
         assertRunning();
         if ('project' in operation) {
+          if (purpose === 'admission-binding') clearTimeout(startupTimer);
           projection = (async () => {
             try {
               const value = await operation.project(connection.sql);

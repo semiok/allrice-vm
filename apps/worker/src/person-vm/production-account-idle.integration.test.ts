@@ -494,7 +494,7 @@ suite('production account idle ownership', () => {
           ordinaryVmNewTcp: 0,
         });
 
-        // The first proof also supplies the Host phase, without a third Host read.
+        // One snapshot supplies the VM and the Host phase for this observation.
         entry.model = {
           key: host,
           guest: owner,
@@ -511,8 +511,8 @@ suite('production account idle ownership', () => {
             guest: owner,
           });
           expect(opened - beforeModelProof).toBe(0);
-          expect(vmReads).toHaveBeenCalledTimes(2);
-          expect(hostReads).toHaveBeenCalledTimes(2);
+          expect(vmReads).toHaveBeenCalledOnce();
+          expect(hostReads).toHaveBeenCalledOnce();
           expect(taskRuntime).toHaveBeenCalledOnce();
 
           const observed = deferred();
@@ -541,10 +541,14 @@ suite('production account idle ownership', () => {
               { now: () => new Date(), ttlMs: 5_000 },
               async () => {
                 resume.resolve();
-                await expect(checking).resolves.toBeInstanceOf(
+                await expect(checking).resolves.toMatchObject({
+                  key: host,
+                  guest: owner,
+                });
+                await expect(currentModel(host, signal)).rejects.toBeInstanceOf(
                   AccountAuthorityLeaseBusy,
                 );
-                expect(taskRuntime).toHaveBeenCalledOnce();
+                expect(taskRuntime).toHaveBeenCalledTimes(2);
               },
             );
           } finally {

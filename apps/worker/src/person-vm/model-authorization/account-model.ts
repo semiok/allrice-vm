@@ -1362,12 +1362,14 @@ export function createProductionAccountModel(
         signal: AbortSignal,
       ) => Promise<void>,
     ) {
-      await withModelEvidence(
-        bound,
-        signal,
-        Boolean(readExecution),
-        readExecution ?? (async () => {}),
-      );
+      if (readExecution)
+        await withModelEvidence(bound, signal, true, readExecution);
+      else {
+        if (!admitted.has(bound)) return denied();
+        // The reference is still being issued. Its later prepare step owns
+        // the A5 locks, while this observation needs the live Host and login.
+        await readAttemptHostAndLogin(signal, async () => {});
+      }
       // The enclosing authorization must pair this current recipient read
       // with a fresh Host and login snapshot after revalidating the route.
       return guest.readNativeAttemptFor(

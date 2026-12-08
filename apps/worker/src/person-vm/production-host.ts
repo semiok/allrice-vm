@@ -17,6 +17,7 @@ import {
   createDEntryAuthorityFeed,
   createPostgresPersonVmScheduledWakeStore,
   getDatabase,
+  hasAccountPgReader,
   openDatabaseNotifications,
   projectPersonVmAdmissionBinding,
   readApplicationBuiltinModules,
@@ -1180,8 +1181,10 @@ export function createProductionPersonVmHost(input: {
             requireCutover: true,
             idleMs: providers.platform.idleMs,
           }),
-          (signal, check) =>
-            withDedicatedAccountRead(trustedDatabase, signal, check),
+          hasAccountPgReader(trustedDatabase, 'account-dedicated')
+            ? (signal, check) =>
+                withDedicatedAccountRead(trustedDatabase, signal, check)
+            : undefined,
         );
         const accountStore = accountReaders.account;
         accountControl = createProductionStageAAccountControl({
@@ -1332,16 +1335,18 @@ export function createProductionPersonVmHost(input: {
       };
       const admission = vm.createAdmissionHost({
         openSql,
-        ...(input.account && {
-          projectBinding: (signal, select) =>
-            isAccountUpgradeStop() || PostgresPersonVmStore.usesDedicatedReads()
-              ? undefined
-              : projectPersonVmAdmissionBinding(
-                  trustedDatabase,
-                  signal,
-                  select,
-                ),
-        }),
+        ...(input.account &&
+          hasAccountPgReader(trustedDatabase, 'admission-binding') && {
+            projectBinding: (signal, select) =>
+              isAccountUpgradeStop() ||
+              PostgresPersonVmStore.usesDedicatedReads()
+                ? undefined
+                : projectPersonVmAdmissionBinding(
+                    trustedDatabase,
+                    signal,
+                    select,
+                  ),
+          }),
         watchEntry: watchPersonVmEntryAdmission,
         idleMs: providers.platform.idleMs,
         ...(providers.configuration.lifecycle.idleStopEnabled === true && {

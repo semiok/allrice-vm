@@ -26,6 +26,7 @@ import {
 } from '../identity.ts';
 import { assertRuntimeFixtureDatabase } from '../runtime-fixture-database.ts';
 import {
+  accountPgReaderBudget,
   closeDatabase,
   createDedicatedDatabase,
   getDatabase,
@@ -2837,77 +2838,109 @@ suite('short reads on real PostgreSQL', () => {
       }
     },
   );
-});
-it('keeps four implicit admission reads separate from the single read-only account reader', async () => {
-  vi.stubEnv('DATABASE_URL', fixtureUrl().href);
-  const db = getDatabase();
-  const tableName = `bench_admission_${randomUUID().replaceAll('-', '')}`;
-  const table = db(tableName);
-  await db`create table ${table} (id integer primary key)`;
-  await db`insert into ${table} values (1)`;
-  const locked = deferred();
-  const unlock = deferred();
-  const holder = db.begin(async (tx) => {
-    await tx`select id from ${table} for update`;
-    locked.resolve();
-    await unlock.promise;
+  it('divides four admission and one account slot over a common Worker roster', () => {
+    const workers = [randomUUID(), randomUUID(), randomUUID()].sort();
+    const roster = workers.toReversed().join(',');
+    expect(
+      workers.map((worker) => accountPgReaderBudget(worker, roster)),
+    ).toEqual([
+      { 'admission-binding': 2, 'account-dedicated': 1 },
+      { 'admission-binding': 1, 'account-dedicated': 0 },
+      { 'admission-binding': 1, 'account-dedicated': 0 },
+    ]);
+    expect(accountPgReaderBudget(randomUUID(), roster)).toEqual({
+      'admission-binding': 0,
+      'account-dedicated': 0,
+    });
+    expect(() =>
+      accountPgReaderBudget(workers[0], `${roster},${workers[0]}`),
+    ).toThrow('ACCOUNT_PG_READER_ROSTER_INVALID');
   });
-  const signal = new AbortController().signal;
-  const binding = (sql: postgres.ISql) => sql`
+  it('keeps four implicit admission reads separate from the single read-only account reader', async () => {
+    const owner = randomUUID();
+    vi.stubEnv('DATABASE_URL', fixtureUrl().href);
+    vi.stubEnv('ALLRICE_SERVICE_ROLE', 'worker');
+    vi.stubEnv('ALLRICE_ACCOUNT_PG_READER_OWNER', owner);
+    vi.stubEnv('ALLRICE_ACCOUNT_PG_READER_WORKERS', owner);
+    const db = getDatabase();
+    const tableName = `bench_admission_${randomUUID().replaceAll('-', '')}`;
+    const table = db(tableName);
+    await db`create table ${table} (id integer primary key)`;
+    await db`insert into ${table} values (1)`;
+    const locked = deferred();
+    const unlock = deferred();
+    const holder = db.begin(async (tx) => {
+      await tx`select id from ${table} for update`;
+      locked.resolve();
+      await unlock.promise;
+    });
+    const signal = new AbortController().signal;
+    const binding = (sql: postgres.ISql) => sql`
       select id, pg_backend_pid() as pid, current_setting('transaction_read_only') as mode
       from ${table} where id=1 for share
     `;
-  const requests: ReturnType<typeof projectPersonVmAdmissionBinding>[] = [];
-  const caller = new AbortController();
-  try {
-    await locked.promise;
-    for (let slot = 0; slot < 4; slot++)
-      requests.push(projectPersonVmAdmissionBinding(db, signal, binding));
-    const admitted = Promise.all(requests);
-    void admitted.catch(() => {});
-    await vi.waitFor(
-      async () => {
-        const [row] =
-          await db`select count(*)::integer as waiting from pg_stat_activity
+    const requests: ReturnType<typeof projectPersonVmAdmissionBinding>[] = [];
+    const caller = new AbortController();
+    try {
+      await locked.promise;
+      for (let slot = 0; slot < 4; slot++)
+        requests.push(projectPersonVmAdmissionBinding(db, signal, binding));
+      const admitted = Promise.all(requests);
+      void admitted.catch(() => {});
+      await vi.waitFor(
+        async () => {
+          const [row] =
+            await db`select count(*)::integer as waiting from pg_stat_activity
           where application_name like '%-admission-binding'
             and wait_event_type='Lock' and strpos(query, ${tableName})>0`;
-        expect(row?.waiting).toBe(4);
-      },
-      { timeout: 1_500 },
-    );
-    const unwanted = vi.fn(binding);
-    const reason = Error('admission caller cancelled in queue');
-    const queued = projectPersonVmAdmissionBinding(db, caller.signal, unwanted);
-    const rejection = expect(queued).rejects.toBe(reason);
-    caller.abort(reason);
-    await rejection;
-    expect(unwanted).not.toHaveBeenCalled();
+          expect(row?.waiting).toBe(4);
+        },
+        { timeout: 1_500 },
+      );
+      const unwanted = vi.fn(binding);
+      const reason = Error('admission caller cancelled in queue');
+      const queued = projectPersonVmAdmissionBinding(
+        db,
+        caller.signal,
+        unwanted,
+      );
+      const rejection = expect(queued).rejects.toBe(reason);
+      caller.abort(reason);
+      await rejection;
+      expect(unwanted).not.toHaveBeenCalled();
 
-    const accountRead = () =>
-      withDedicatedAccountRead(db, signal, async (tx) => {
-        const [row] = await tx`select pg_backend_pid() as pid,
+      const accountRead = () =>
+        withDedicatedAccountRead(db, signal, async (tx) => {
+          const [row] = await tx`select pg_backend_pid() as pid,
           current_setting('transaction_read_only') as mode,
           extract(epoch from current_setting('idle_session_timeout')::interval)::float8 as idle_seconds`;
-        return row;
-      });
-    const account = await accountRead();
-    expect(account?.mode).toBe('on');
-    expect(account?.idle_seconds).toBeGreaterThan(0);
-    expect(account?.idle_seconds).toBeLessThanOrEqual(4);
-    expect((await accountRead())?.pid).toBe(account?.pid);
-    unlock.resolve();
-    const rows = (await admitted).flat();
-    expect(rows).toHaveLength(4);
-    expect(rows.every((row) => row.mode === 'off' && row.id === 1)).toBe(true);
-    const used = new Set(rows.map(({ pid }) => pid));
-    expect(used.size).toBe(4);
-    expect(used.has(account?.pid)).toBe(false);
-    const [reused] = await projectPersonVmAdmissionBinding(db, signal, binding);
-    expect(used.has(reused?.pid)).toBe(true);
-  } finally {
-    caller.abort();
-    unlock.resolve();
-    await Promise.allSettled([holder, ...requests]);
-    await db`drop table ${table}`;
-  }
-}, 12_000);
+          return row;
+        });
+      const account = await accountRead();
+      expect(account?.mode).toBe('on');
+      expect(account?.idle_seconds).toBeGreaterThan(0);
+      expect(account?.idle_seconds).toBeLessThanOrEqual(4);
+      expect((await accountRead())?.pid).toBe(account?.pid);
+      unlock.resolve();
+      const rows = (await admitted).flat();
+      expect(rows).toHaveLength(4);
+      expect(rows.every((row) => row.mode === 'off' && row.id === 1)).toBe(
+        true,
+      );
+      const used = new Set(rows.map(({ pid }) => pid));
+      expect(used.size).toBe(4);
+      expect(used.has(account?.pid)).toBe(false);
+      const [reused] = await projectPersonVmAdmissionBinding(
+        db,
+        signal,
+        binding,
+      );
+      expect(used.has(reused?.pid)).toBe(true);
+    } finally {
+      caller.abort();
+      unlock.resolve();
+      await Promise.allSettled([holder, ...requests]);
+      await db`drop table ${table}`;
+    }
+  }, 12_000);
+});

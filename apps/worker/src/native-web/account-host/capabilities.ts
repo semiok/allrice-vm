@@ -663,10 +663,9 @@ export function createAccountHostCapabilityHandler(
         stage = 'delivery';
         // Goal commands can query the session from Guest while their Host
         // writer owns the row. Keep this legacy query reentrant.
-        if (separateProjection || !result)
-          await assertExact(entry, checking, true, job.jobId, {
-            shortRead: true,
-          });
+        await assertExact(entry, checking, true, job.jobId, {
+          shortRead: true,
+        });
         return result;
       }).catch((error: unknown) => {
         if (projectionFailure !== undefined && projectionFailure !== error)
