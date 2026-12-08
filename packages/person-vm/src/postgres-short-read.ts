@@ -42,7 +42,9 @@ const transactionTimeoutMs = Number(transactionTimeout);
 const idleTransactionTimeoutMs = Number(idleTransactionTimeout);
 const idleSessionTimeoutMs = Number(idleSessionTimeout);
 const rejectedEndpointIdleTimeoutMs = Number(rejectedEndpointIdleTimeout);
-const serverCloseMarginMs = 100;
+// An idle timeout can fire before PostgreSQL has removed its backend from
+// pg_stat_activity. Hold the disconnected slot through that exit interval.
+const serverCloseMarginMs = 250;
 const retainedProofIdleMs = 3_500;
 const projectionReceiptGraceMs = Number(lockTimeout) + serverCloseMarginMs;
 const shortReadQueueLimit = 32;
