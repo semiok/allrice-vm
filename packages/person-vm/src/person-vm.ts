@@ -4091,11 +4091,17 @@ export class PersonVmService
     context: RequestContext,
     binding: PersonVmBinding,
     signal: AbortSignal,
-    transaction?: TransactionSql,
   ) {
-    const current = await (transaction
-      ? this.resolveBinding(context, signal, transaction)
-      : this.resolve(context, signal));
+    if (!sameVmBinding(await this.resolve(context, signal), binding))
+      throw new PersonVmError('LEASE_LOST');
+  }
+  async assertCurrentBindingInTransaction(
+    context: RequestContext,
+    binding: PersonVmBinding,
+    signal: AbortSignal,
+    transaction: TransactionSql,
+  ) {
+    const current = await this.resolveBinding(context, signal, transaction);
     if (!sameVmBinding(current, binding)) throw new PersonVmError('LEASE_LOST');
   }
   private async finishDispatchedIdleStop(

@@ -168,7 +168,7 @@ export function postgresAttribution(
       (event) => event.stage === 'pg.short_read_acquire' && within(event),
     );
     const requestScopes = acquisitions.map(requestOwner);
-    const readerPools: Record<string, number> = {};
+    const readerPools = new Map<string, number>();
     const logicalOrigins = new Map<
       string,
       Pick<
@@ -186,7 +186,7 @@ export function postgresAttribution(
     >();
     for (const event of acquisitions) {
       const readerPool = event.readerPool ?? 'short-read';
-      readerPools[readerPool] = (readerPools[readerPool] ?? 0) + 1;
+      readerPools.set(readerPool, (readerPools.get(readerPool) ?? 0) + 1);
       const logicalOrigin = event.logicalOrigin ?? 'unknown';
       const { endpoint, logicalKind, logicalCaller, logicalPhase } = event;
       const key = JSON.stringify([
@@ -250,7 +250,7 @@ export function postgresAttribution(
       workerPhysical: measured.length,
       shortRead: {
         attempts: acquisitions.length,
-        readerPools,
+        readerPools: Object.fromEntries(readerPools),
         logicalOrigins: [...logicalOrigins.values()].sort(
           (a, b) =>
             b.attempts - a.attempts ||

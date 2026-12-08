@@ -319,7 +319,6 @@ export interface PersonVmPort {
     context: RequestContext,
     binding: PersonVmBinding,
     signal: AbortSignal,
-    transaction?: TransactionSql,
   ): Promise<void>;
 }
 

@@ -635,7 +635,7 @@ export function createStageAAccountWorkbenchOwner(input: {
           ) => {
             try {
               if (transaction)
-                await runtime.service.assertCurrentBinding(
+                await runtime.service.assertCurrentBindingInTransaction(
                   next,
                   binding,
                   checking,
