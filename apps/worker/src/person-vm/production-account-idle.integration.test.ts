@@ -2018,7 +2018,7 @@ suite('production account idle ownership', () => {
         const observedControl = vi.spyOn(control, 'get');
         const observedAttached = vi.spyOn(control, 'attached');
         const observedHostReads = vi.spyOn(readers.account, 'read');
-        const observedVmReads = vi.spyOn(readers.vm, 'read');
+        const observedVmReads = vi.spyOn(vmStore, 'read');
         try {
           await expect(
             assembly.runningControl(host, signal, undefined, true),
@@ -2177,9 +2177,9 @@ suite('production account idle ownership', () => {
         // Hold the joined physical read while the attached Guest retires.
         const getChecked = deferred();
         const returnRow = deferred();
-        const read = readers.vm.read;
+        const read = vmStore.read.bind(vmStore);
         const reads = vi
-          .spyOn(readers.vm, 'read')
+          .spyOn(vmStore, 'read')
           .mockImplementationOnce(async (personId, active, tx) => {
             const row = await read(personId, active, tx);
             getChecked.resolve();
