@@ -2944,6 +2944,11 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       }));
       const scheduled = new Map<string, string>();
       const scheduleCalls: string[] = [];
+      const modelTurns: {
+        sessionId: string;
+        title: boolean;
+        roles: string[];
+      }[] = [];
       const references = new Map<
         string,
         { sessionId: string; title: boolean }
@@ -3012,6 +3017,11 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           const payload = JSON.parse(Buffer.concat(chunks).toString()) as {
             messages?: { role: string }[];
           };
+          modelTurns.push({
+            sessionId: call.sessionId,
+            title: call.title,
+            roles: payload.messages?.map(({ role }) => role) ?? [],
+          });
           const title = scheduled.get(call.sessionId);
           const lastInput = payload.messages?.findLast(
             ({ role }) => role === 'user' || role === 'tool',
@@ -3384,7 +3394,16 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
               ],
             }),
           );
-        expect(scheduleCalls.sort()).toEqual(
+        expect(
+          scheduleCalls.sort(),
+          JSON.stringify({
+            plans: submissions.map(({ plan, binding }) => ({
+              fault: plan.fault,
+              sessionId: binding.nativeSessionId,
+            })),
+            modelTurns,
+          }),
+        ).toEqual(
           submissions
             .filter(({ plan }) => plan.fault !== 'unknown')
             .map(({ binding }) => binding.nativeSessionId)

@@ -42,9 +42,10 @@ const transactionTimeoutMs = Number(transactionTimeout);
 const idleTransactionTimeoutMs = Number(idleTransactionTimeout);
 const idleSessionTimeoutMs = Number(idleSessionTimeout);
 const rejectedEndpointIdleTimeoutMs = Number(rejectedEndpointIdleTimeout);
-// An idle timeout can fire before PostgreSQL has removed its backend from
-// pg_stat_activity. Hold the disconnected slot through that exit interval.
-const serverCloseMarginMs = 250;
+const serverCloseMarginMs = 100;
+// An idle timeout can fire before PostgreSQL removes the idle backend from
+// pg_stat_activity.
+const idleBackendExitMarginMs = 250;
 const retainedProofIdleMs = 3_500;
 const projectionReceiptGraceMs = Number(lockTimeout) + serverCloseMarginMs;
 const shortReadQueueLimit = 32;
@@ -891,11 +892,11 @@ export function createPostgresShortReadPool(
     slot.idleSince = undefined;
   }
 
-  function idleExpiresAt(slot: Slot) {
+  function idleExpiresAt(slot: Slot, marginMs = idleBackendExitMarginMs) {
     return (
       (slot.idleSince ?? performance.now()) +
       slot.connection!.idleTimeoutMs! +
-      serverCloseMarginMs
+      marginMs
     );
   }
 
@@ -1284,7 +1285,7 @@ export function createPostgresShortReadPool(
             connection.idleTimeoutMs = rejectedEndpointIdleTimeoutMs;
           }
           slot.idleSince = performance.now();
-          slot.fencedUntil = idleExpiresAt(slot);
+          slot.fencedUntil = idleExpiresAt(slot, serverCloseMarginMs);
         } catch {
           fenceUnconfirmed();
         }
