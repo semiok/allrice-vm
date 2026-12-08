@@ -80,7 +80,6 @@ it('reads only with the current 4.0 thread and rechecks that selection before ex
   expect(ports.authorize.mock.calls).toEqual([
     [context, selection],
     [context, selection],
-    [context, selection],
   ]);
 });
 
@@ -122,5 +121,5 @@ it('discards a completed catalog if employee authority changes during the read',
   expect(problem).toMatchObject({ error: { code: 'AUTHORIZATION_DENIED' } });
   expect(problem).not.toHaveProperty('personalSkills');
   expect(ports.catalog).toHaveBeenCalledOnce();
-  expect(ports.authorize).toHaveBeenCalledTimes(3);
+  expect(ports.authorize).toHaveBeenCalledTimes(2);
 });

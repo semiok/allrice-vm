@@ -47,7 +47,11 @@ export class VocationalPanelCache {
     string,
     { resource: VocationalPanelRead; value: unknown; expires: number }
   >();
-  #requests = new Map<VocationalPanelRead, AbortController>();
+  #requests = new Set<{
+    key: string;
+    resource: VocationalPanelRead;
+    controller: AbortController;
+  }>();
   #listeners = new Set<() => void>();
   #denied = new Set<string>();
   #revision = 0;
@@ -74,10 +78,9 @@ export class VocationalPanelCache {
     for (const [key, entry] of this.#entries)
       if (!resources.length || resources.includes(entry.resource))
         this.#entries.delete(key);
-    for (const [resource, controller] of this.#requests) {
-      if (resources.length && !resources.includes(resource)) continue;
-      this.#requests.delete(resource);
-      controller.abort();
+    for (const request of this.#requests) {
+      if (resources.length && !resources.includes(request.resource)) continue;
+      request.controller.abort();
     }
   }
 
@@ -103,7 +106,10 @@ export class VocationalPanelCache {
       this.#revision++;
       for (const listener of this.#listeners) listener();
     } else if (resource === 'brand-media') {
-      this.#entries.delete(scopeKey(scope) + resource);
+      const key = scopeKey(scope) + resource;
+      this.#entries.delete(key);
+      for (const request of this.#requests)
+        if (request.key === key) request.controller.abort();
     } else this.invalidate(resource);
   }
 
@@ -115,16 +121,17 @@ export class VocationalPanelCache {
   ): Promise<T> {
     if (this.blocked(scope))
       throw new DOMException('Access lost', 'AbortError');
-    const controller = this.#requests.get(resource) ?? new AbortController();
-    this.#requests.set(resource, controller);
+    const key = scopeKey(scope) + resource;
+    const controller = new AbortController();
     const lifetime = AbortSignal.any([signal, controller.signal]);
     lifetime.throwIfAborted();
     const deadline = AbortSignal.any([lifetime, AbortSignal.timeout(8_000)]);
+    const request = { key, resource, controller };
+    this.#requests.add(request);
     try {
       const value = await read(deadline);
       deadline.throwIfAborted();
       if (scope.loginSessionId) {
-        const key = scopeKey(scope) + resource;
         this.#entries.delete(key);
         this.#entries.set(key, {
           resource,
@@ -138,8 +145,13 @@ export class VocationalPanelCache {
       }
       return value;
     } catch (error) {
-      if (!lifetime.aborted) this.readFailed(scope, resource, error);
+      if (!lifetime.aborted) {
+        if (!panelReadRetryable(error)) this.#entries.delete(key);
+        this.readFailed(scope, resource, error);
+      }
       throw error;
+    } finally {
+      this.#requests.delete(request);
     }
   }
 }

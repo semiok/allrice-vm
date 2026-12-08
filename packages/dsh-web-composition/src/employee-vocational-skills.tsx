@@ -69,6 +69,11 @@ import {
   type BrandMediaPendingChanges,
 } from './employee-brand-media-shelf';
 import { useManagedVocationalPlugins } from './employee-team-task-plugin';
+import {
+  subagentPluginClient,
+  teamTaskPluginClient,
+} from './employee-team-task-plugin-http';
+import { employeePluginDirectoryChanged } from './employee-plugin-carrier-http';
 import { bindEmployeeAuthoredSkillCard } from './employee-authored-skill-card';
 import { EmployeeVocationalAvatar } from './employee-vocational-avatar';
 import { EmployeeVocationalCatalogCard } from './employee-vocational-catalog-card';
@@ -155,7 +160,10 @@ export function bindEmployeeVocationalSkills(
     | NonNullable<ReturnType<typeof workbench.getDirectory>>['workspace']
     | undefined;
   let readAuthority: AbortSignal | undefined;
+  let watchedWorkspace: string | undefined;
+  let stopWatchingCatalogue: (() => void) | undefined;
   const clearPrivateReads = () => cache.reset();
+  const clearBrandMedia = () => cache.invalidate('brand-media');
   function syncReadAuthority() {
     const workspace = workbench.getDirectory()?.workspace;
     if (
@@ -179,6 +187,32 @@ export function bindEmployeeVocationalSkills(
     )
       cache.reset();
     priorWorkspace = workspace;
+    if (workspace?.workspaceId !== watchedWorkspace) {
+      stopWatchingCatalogue?.();
+      watchedWorkspace = workspace?.workspaceId;
+      if (workspace) {
+        const scope = {
+          organizationId: workbench.principal.organizationId,
+          personId: workbench.principal.personId,
+          workspaceId: workspace.workspaceId,
+          employeeInstanceId: workbench.initial.employeeInstanceId,
+        };
+        const stopTeam = teamTaskPluginClient.watch(
+          scope,
+          () => cache.invalidate('team-task'),
+          true,
+        );
+        const stopSubagent = subagentPluginClient.watch(
+          scope,
+          () => cache.invalidate('subagent'),
+          true,
+        );
+        stopWatchingCatalogue = () => {
+          stopTeam();
+          stopSubagent();
+        };
+      }
+    }
     const signal = workbench.queryReadAuthority?.();
     if (signal === readAuthority) return;
     readAuthority?.removeEventListener('abort', clearPrivateReads);
@@ -187,6 +221,7 @@ export function bindEmployeeVocationalSkills(
     else signal?.addEventListener('abort', clearPrivateReads, { once: true });
   }
   const stopTrackingDirectory = workbench.subscribeDirectory(syncReadAuthority);
+  window.addEventListener(employeePluginDirectoryChanged, clearBrandMedia);
   workbench.signal.addEventListener('abort', clearPrivateReads, { once: true });
   syncReadAuthority();
   function Panel() {
@@ -394,6 +429,8 @@ export function bindEmployeeVocationalSkills(
   });
   return () => {
     stopTrackingDirectory();
+    stopWatchingCatalogue?.();
+    window.removeEventListener(employeePluginDirectoryChanged, clearBrandMedia);
     workbench.signal.removeEventListener('abort', clearPrivateReads);
     readAuthority?.removeEventListener('abort', clearPrivateReads);
     cache.reset();
@@ -823,7 +860,6 @@ function VocationalView({
           setWorkflowFailure('error');
           return;
         }
-        if (panelReadDenied(error)) cache.invalidate('workflows');
         setWorkflowError(panelReadRetryable(error) ? 'retry' : 'changed');
       },
     );
