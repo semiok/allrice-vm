@@ -585,11 +585,11 @@ export async function listVocationalBrandMediaBindings(
   const { actor, organizationId, workspaceId } = context;
   if (actor.type !== 'user' || !context.sessionId || !workspaceId)
     throw new BrandContentError('authority_denied');
-  return transaction(
+  const rows = await transaction(
     db,
     async (tx) => {
-      const principal = await readContentPrincipal(context, tx);
-      if (!principal) throw new BrandContentError('authority_denied');
+      if (!(await readContentPrincipal(context, tx)))
+        throw new BrandContentError('authority_denied');
       const rows = await tx`
       select i.id target_id,b.module_id,b.contract_version,b.content_version,
         b.digest,b.revision,b.enabled_at,b.revoked_at
@@ -611,36 +611,37 @@ export async function listVocationalBrandMediaBindings(
       order by i.id`;
       if (rows.length !== instanceIds.length)
         throw new DataAccessError('not_found');
-      const bindings = rows.map((row) => {
-        const instanceId = row.target_id as string;
-        const binding = row.module_id
-          ? EmployeeModuleBindingSchema.parse({
-              instanceId,
-              organizationId,
-              workspaceId,
-              ownerId: actor.id,
-              release: {
-                moduleId: row.module_id,
-                contractVersion: row.contract_version,
-                contentVersion: row.content_version,
-                digest: row.digest,
-              },
-              revision: row.revision,
-              enabledAt: row.enabled_at.toISOString(),
-              revokedAt: row.revoked_at?.toISOString() ?? null,
-            })
-          : null;
-        return {
-          instanceId,
-          entry: brandMediaModuleEntry(binding, !binding && principal.writable),
-        };
-      });
-      if (!(await readContentPrincipal(context, tx)))
-        throw new DataAccessError('authentication_required');
-      return bindings;
+      return rows;
     },
     true,
   );
+  // Use current login and write eligibility beyond the repeatable-read snapshot.
+  const principal = await readContentPrincipal(context, db);
+  if (!principal) throw new DataAccessError('authentication_required');
+  return rows.map((row) => {
+    const instanceId = row.target_id as string;
+    const binding = row.module_id
+      ? EmployeeModuleBindingSchema.parse({
+          instanceId,
+          organizationId,
+          workspaceId,
+          ownerId: actor.id,
+          release: {
+            moduleId: row.module_id,
+            contractVersion: row.contract_version,
+            contentVersion: row.content_version,
+            digest: row.digest,
+          },
+          revision: row.revision,
+          enabledAt: row.enabled_at.toISOString(),
+          revokedAt: row.revoked_at?.toISOString() ?? null,
+        })
+      : null;
+    return {
+      instanceId,
+      entry: brandMediaModuleEntry(binding, !binding && principal.writable),
+    };
+  });
 }
 
 export async function setEmployeeInstanceModuleEnabled(

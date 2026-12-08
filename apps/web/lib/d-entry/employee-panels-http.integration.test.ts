@@ -819,6 +819,59 @@ suite(
           else process.env.ALLRICE_PORTAL_AUTH_ENABLED = oldEnabled;
         }
       }
+      async function revokeDuringReadSnapshot(
+        route: string,
+        handle: Parameters<typeof measure>[2],
+        snapshotNumber: number,
+      ) {
+        const login = await createSession(owner.context.actor.id);
+        const url = new URL(route, base);
+        url.searchParams.set('workspaceId', workspaceId);
+        url.searchParams.set('threadId', thread.id);
+        const begin = f.db.begin;
+        let snapshots = 0;
+        let revoked = false;
+        const transaction = vi
+          .spyOn(f.db, 'begin')
+          .mockImplementation((mode, read) => {
+            if (
+              typeof mode !== 'string' ||
+              !mode.includes('repeatable read') ||
+              ++snapshots !== snapshotNumber
+            )
+              return Reflect.apply(begin, f.db, [mode, read]);
+            return begin(mode, async (tx) => {
+              const [session] = await tx<{ live: boolean }[]>`
+                select revoked_at is null as live
+                from allrice_sessions where id=${login.id}`;
+              expect(session?.live).toBe(true);
+              await f.db`update allrice_sessions
+                set revoked_at=clock_timestamp() where id=${login.id}`;
+              revoked = true;
+              return read(tx);
+            });
+          });
+        try {
+          const response = await cookieScope.run(
+            'allrice_session=' + login.token,
+            () =>
+              handle(
+                new Request(url, {
+                  headers: {
+                    ...headers,
+                    'x-allrice-expected-session-id': login.id,
+                  },
+                }),
+                { params },
+              ),
+          );
+          expect(revoked, route).toBe(true);
+          expect(response.status, route).toBe(401);
+          return await response.json();
+        } finally {
+          transaction.mockRestore();
+        }
+      }
       const panel = '/api/v1/d-entry/panels/' + panelEmployeeInstanceId;
       const post = (input: object, method = 'POST') => ({
         method,
@@ -932,6 +985,13 @@ suite(
         (sql) => /with layers as/.test(sql) && ++proofs === 2,
       );
       expect(expiredDetail).not.toContain(payload.body);
+      expect(
+        await revokeDuringReadSnapshot(
+          panel + '/capabilities/workflows?sceneId=' + sceneId,
+          readCapabilityWorkflows,
+          2,
+        ),
+      ).not.toHaveProperty('content');
       const workflowPath = panel + '/capabilities/workflows/' + sceneId;
       const disableWorkflow = post(
         {
@@ -1083,6 +1143,9 @@ suite(
         binding: { instanceId: panelEmployeeInstanceId },
         replayed: false,
       });
+      expect(
+        await revokeDuringReadSnapshot(groupedPath, readEmployeeModules, 1),
+      ).not.toHaveProperty('bindings');
     });
 
     it('serves the workflow snapshot only to its current Cookie, employee and 4.0 thread', async () => {
