@@ -3013,7 +3013,7 @@ suite(
     it('executes a pooled binding as one locked read of the requested UUID', async () => {
       const h = await setup();
       const source = factory('binding-reader').open();
-      source.options.connection.idle_session_timeout = '1000';
+      source.options.connection.idle_session_timeout = 1000;
       const pool = createPostgresShortReadPool(source.options, {
         max: 1,
         retain: true,
