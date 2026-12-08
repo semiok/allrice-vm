@@ -1162,13 +1162,36 @@ export function createProductionAccountModel(
       tx?: BusinessTransaction,
     ) {
       if (ordinaryHuman && !tx) {
-        signal.throwIfAborted();
-        await getDatabase().begin(async (tx) => {
-          await boundBusinessFirstWrite(tx);
-          await assertHostCurrent(signal, tx);
-          await assertTask(signal, tx);
+        // Permit retirement can queue for the VM while another lane persists
+        // its native schedule. Let this exact VM/Host proof wait through that
+        // window within the admission budget. This transaction only reads.
+        const timeoutMs = 2_000;
+        const deadline = performance.now() + timeoutMs;
+        using proof = createLinkedAbortSignal([signal, guest.revoked], {
+          timeoutMs,
         });
-        assertLocalHostLifetime(signal);
+        const active = proof.signal;
+        assertLocalHostLifetime(active);
+        await getDatabase().begin(async (tx) => {
+          assertLocalHostLifetime(active);
+          const remaining = Math.floor(deadline - performance.now());
+          if (remaining <= 0)
+            throw new DOMException(
+              'Model admission proof deadline',
+              'TimeoutError',
+            );
+          const budget = String(remaining);
+          await tx`select set_config('lock_timeout', ${budget}, true),
+            set_config('statement_timeout', ${budget}, true),
+            set_config('transaction_timeout', ${budget}, true)`;
+          assertLocalHostLifetime(active);
+          await assertDEntryAccountHostWriter(tx, key, true);
+          assertLocalHostLifetime(active);
+          await boundBusinessFirstWrite(tx);
+          await assertReadyHost(active, tx);
+          await assertTask(active, tx);
+        });
+        assertLocalHostLifetime(active);
         return;
       }
       await assertHostCurrent(signal, tx);

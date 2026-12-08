@@ -785,6 +785,57 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     };
   }
 
+  it.for(['current', 'replaced'] as const)(
+    'rechecks the %s claim after waiting past 500ms for the VM writer',
+    async (claim, test) => {
+      const f = await setup();
+      await openModelGate(test);
+      const active = test.signal;
+      const { admission } = await modelInbox(f, f.a, { active });
+      const db = isolated.db;
+      const locked = deferred();
+      const release = deferred();
+      let writerPid: number | undefined;
+      const writer = db.begin(async (tx) => {
+        await tx`select vm_id from person_virtual_machines
+          where person_id=${f.initial.personId} for update`;
+        const [backend] = await tx<
+          { pid: number }[]
+        >`select pg_backend_pid() as pid`;
+        writerPid = backend!.pid;
+        locked.resolve();
+        await release.promise;
+        if (claim === 'replaced')
+          await tx`update allrice_d_entry_task_queue set claim_id=${randomUUID()}
+            where id=${admission.execution.runId}`;
+      });
+      let read: Promise<unknown> | undefined;
+      try {
+        await Promise.race([locked.promise, writer]);
+        const result = admission
+          .assertAdmission(active)
+          .catch((error: unknown) => error);
+        read = result;
+        await vi.waitFor(async () => {
+          const [waiting] = await db`select pid from pg_stat_activity
+            where datname=current_database() and wait_event_type='Lock'
+              and ${writerPid!}=any(pg_blocking_pids(pid))
+              and query like '%from person_virtual_machines%for share%'`;
+          expect(waiting).toBeDefined();
+        });
+        await delay(700, undefined, { signal: active });
+        release.resolve();
+        await writer;
+        if (claim === 'current') expect(await result).toBeUndefined();
+        else
+          expect(await result).toMatchObject({ code: 'AUTHORIZATION_DENIED' });
+      } finally {
+        release.resolve();
+        await Promise.allSettled([writer, read]);
+      }
+    },
+  );
+
   async function openModelInboxGateway(
     model: Awaited<ReturnType<typeof modelInbox>>,
     report?: () => Promise<void>,
