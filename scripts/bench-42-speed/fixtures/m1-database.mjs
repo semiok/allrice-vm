@@ -36,6 +36,22 @@ try {
     });
     if (!account.created || account.user.email !== email)
       throw Error('BENCH_M1_PRINCIPAL');
+    const operatorEmail = 'qa-bench-maintenance-' + runId + '@example.invalid';
+    const operator = await ensureBootstrapPortalPrincipal({
+      organizationSlug: 'allrice-platform',
+      organizationName: 'Isolated maintenance',
+      workspaceSlug: 'control-plane',
+      workspaceName: 'Control plane',
+      email: operatorEmail,
+      displayName: 'Benchmark maintenance',
+      role: 'member',
+    });
+    if (
+      !operator.created ||
+      operator.user.email !== operatorEmail ||
+      operator.user.id === account.user.id
+    )
+      throw Error('BENCH_M1_MAINTENANCE_PRINCIPAL');
     const choice = {
       personId: account.user.id,
       organizationId: account.organizationId,
@@ -63,8 +79,14 @@ try {
         configuration=configuration || '{"workModel":"gpt-6.2-sol","reasoningEffort":"high"}'::jsonb where singleton`;
     });
     const login = await createSession(account.user.id);
+    const maintenance = await createSession(operator.user.id);
     process.stdout.write(
-      JSON.stringify({ ...choice, workspaceId: account.workspaceId, login }),
+      JSON.stringify({
+        ...choice,
+        workspaceId: account.workspaceId,
+        login,
+        maintenance,
+      }),
     );
   } else if (action === 'release-identities' || action === 'owned-identities') {
     const rows = await db`select v.vm_id id, u.email, u.username
@@ -79,6 +101,11 @@ try {
       throw Error('BENCH_M1_FOREIGN_VM');
     if (action === 'release-identities' && process.env.ALLRICE_BENCH_LOGIN)
       await revokeSession(process.env.ALLRICE_BENCH_LOGIN);
+    if (
+      action === 'release-identities' &&
+      process.env.ALLRICE_BENCH_MAINTENANCE
+    )
+      await revokeSession(process.env.ALLRICE_BENCH_MAINTENANCE);
     process.stdout.write(JSON.stringify(rows.map(({ id }) => id)));
   } else if (action === 'owned-job') {
     const rows =
@@ -110,6 +137,20 @@ try {
           : null,
       ),
     );
+  } else if (action === 'owned-schedule-roots') {
+    const roots = await db.begin(
+      'read only',
+      (tx) =>
+        tx`select s.native_session_id as session, s.vm_id as "vmId",
+        s.organization_id as "organizationId", s.workspace_id as "workspaceId",
+        s.employee_instance_id as "employeeInstanceId", s.thread_id as "threadId"
+        from allrice_d_entry_employee_sessions s
+        join person_virtual_machines vm on vm.vm_id = s.vm_id
+          and vm.person_id = s.person_id and vm.organization_id = s.organization_id
+        join allrice_users u on u.id = vm.person_id
+        where u.email = ${email} and s.parent_native_session_id is null`,
+    );
+    process.stdout.write(JSON.stringify(roots));
   } else throw Error('BENCH_M1_UNKNOWN_DB_ACTION');
 } finally {
   await closeDatabase();

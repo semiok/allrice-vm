@@ -13,22 +13,32 @@ import {
   type DEntryEmployeeSessionBinding,
 } from '@allrice/contracts';
 import { Context } from '@deepseek-ai/cordis';
-import type { Agent } from '@deepseek-ai/dsh-agent';
+import AgentRegistry, { type Agent } from '@deepseek-ai/dsh-agent';
+import AgentLoop from '@deepseek-ai/dsh-agent-loop';
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection';
 import SkillRegistry from '@deepseek-ai/dsh-skill';
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
 import ToolRuntime from '@deepseek-ai/dsh-tools';
 import type { SessionRequestId } from '@deepseek-ai/dsh-api-session-controller/types';
-import {
+import LlmRuntime, {
   createAssistantMessage,
   createUserMessage,
 } from '@deepseek-ai/dsh-llm';
-import { SessionLogOffset, SessionSeq } from '@deepseek-ai/dsh-session';
+import {
+  SessionId,
+  SessionLogOffset,
+  SessionSeq,
+  SessionStore,
+} from '@deepseek-ai/dsh-session';
+import '@deepseek-ai/dsh-api-session-controller';
 import type { SessionEvent } from '@deepseek-ai/dsh-session/types';
 import { setTimeout as delay } from 'node:timers/promises';
 import { expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import {
+  assertAccountModelWriteDeadline,
+  installAccountModelWriteFence,
+  createAccountModelSyncReceipts,
   nativeDelegationIssuer,
   nativeDelegationReceipt,
   nativeDelegationResult,
@@ -39,6 +49,7 @@ import {
   submitAccountWriteReceipt,
 } from './account-guest-control.js';
 import { accountModelAdapterForGuest } from './account-model-selection.js';
+import { accountModelSyncCapability } from './account-capabilities/model-wire.js';
 import { createAccountGuestTurnReader } from './account-capabilities/guest-control.js';
 import {
   accountTurnBindingPending,
@@ -54,6 +65,8 @@ import {
   requireAccountGuestProviders,
 } from './production-account-control.js';
 import { readStageAAccountGuestFiles } from './account-guest-artifacts.js';
+import { deferredPromptFact } from './prompt-observation.js';
+import { joinAccountModelSync } from './account-host/tasks.js';
 import type * as ProductionGuest from './account-guest-control.js';
 import type * as AccountTerminalProvider from './account-terminal-provider.js';
 
@@ -179,6 +192,44 @@ it('preserves cancellation after joining an incompatible retained Guest', async 
   expect(stop).toHaveBeenCalledOnce();
 });
 
+it('joins a confirmed Guest missing the required picker writer before replacement', async () => {
+  const signal = new AbortController().signal;
+  const legacy = {
+    providers: 'account-attachment-a2-terminal-team-follow-goal-profile-v13',
+  };
+  let confirmStop!: () => void;
+  const job = new Promise<void>((resolve) => {
+    confirmStop = resolve;
+  });
+  const stop = vi.fn(() => job);
+  const checkPicker = (proof: object) =>
+    requireAccountGuestProviders(
+      proof,
+      stop,
+      signal,
+      undefined,
+      undefined,
+      accountModelSyncCapability,
+    );
+  await expect(
+    requireAccountGuestProviders(legacy, stop, signal),
+  ).resolves.toBeUndefined();
+  await expect(
+    checkPicker({ ...legacy, modelSync: accountModelSyncCapability }),
+  ).resolves.toBeUndefined();
+  expect(stop).not.toHaveBeenCalled();
+  const settled = vi.fn();
+  const retired = checkPicker(legacy).catch(settled);
+  expect(stop).toHaveBeenCalledOnce();
+  await Promise.resolve();
+  expect(settled).not.toHaveBeenCalled();
+  confirmStop();
+  await retired;
+  expect(settled).toHaveBeenCalledWith(
+    expect.objectContaining({ code: 'RUNTIME_NOT_READY' }),
+  );
+});
+
 const accountReverse = {
   host: {
     organizationId: 'organization',
@@ -192,6 +243,262 @@ const accountReverse = {
   reverseOrigin: 'http://127.0.0.1',
   egressCapability: 'fixture',
 };
+
+const modelSyncOutcomes = ['written', 'deferred'] as const;
+it.for(modelSyncOutcomes)('joins a lost %s model ACK', async (expected) => {
+  const ctx = new Context();
+  const durable = deferredPromptFact<void>();
+  const laterWork = deferredPromptFact<void>();
+  const siblingWork = deferredPromptFact<void>();
+  try {
+    await ctx.plugin(AgentRegistry);
+    await ctx.plugin(SessionStore);
+    await ctx.plugin(SessionProjectionRegistry);
+    await ctx.plugin(SystemPrompt, {});
+    await ctx.plugin(ToolRuntime, {});
+    await ctx.plugin(LlmRuntime);
+    await ctx.plugin(AgentLoop, {});
+    let guarded!: ReturnType<typeof installAccountModelWriteFence>;
+    await ctx.plugin((plugin) => {
+      guarded = installAccountModelWriteFence(plugin);
+    });
+    const create = () =>
+      ctx.agents.create({
+        sessionId: SessionId(randomUUID()),
+        meta: { cwd: '/tmp' },
+        agentOptions: { provider: 'fixture', model: 'fixture' },
+      });
+    const { agent } = await create();
+    const { agent: sibling } = await create();
+    const binding = {
+      ...accountReverse.host,
+      employeeInstanceId: randomUUID(),
+      workspaceId: randomUUID(),
+      threadId: randomUUID(),
+      nativeSessionId: agent.id,
+      nativeWorkspaceId: randomUUID(),
+      cwd: '/tmp',
+      parentNativeSessionId: null,
+      preset: {
+        employeeRevision: 1,
+        employeeVersionId: randomUUID(),
+        agentPreset: 'fixture',
+      },
+    } satisfies DEntryEmployeeSessionBinding;
+    const operation = {
+      id: randomUUID(),
+      scopeId: randomUUID(),
+      requestId: 'model',
+    };
+    const receipts = createAccountModelSyncReceipts();
+    const deadline = performance.now() + 1_000;
+    const selected = {
+      provider: 'openai-codex',
+      model: 'fixture',
+      reasoningEffort: 'high',
+    } as const;
+    receipts.prepare(agent, binding, operation);
+    const siblingFinished = vi.fn();
+    const other = sibling.runMaintenance(() =>
+      siblingWork.promise.then(siblingFinished),
+    );
+    const laterFinished = vi.fn();
+    const retire = vi.fn(async () => {});
+    const offerInbox = vi.fn();
+    const issued = deferredPromptFact<void>();
+    const joining = deferredPromptFact<void>();
+    const timeout = new DOMException('control deadline', 'TimeoutError');
+    const worker = joinAccountModelSync(
+      operation,
+      async (beforeSend) => {
+        beforeSend();
+        const original = receipts.run(
+          agent,
+          binding,
+          operation,
+          deadline,
+          async () => {
+            let appendDeadline = deadline;
+            const joined = await guarded(
+              agent,
+              selected,
+              () => assertAccountModelWriteDeadline(appendDeadline),
+              async () => {
+                if (expected === 'deferred') {
+                  issued.resolve();
+                  await durable.promise;
+                  appendDeadline = 0;
+                  agent.session.append('model/selection', selected);
+                } else {
+                  agent.session.append('model/selection', selected);
+                  issued.resolve();
+                  await durable.promise;
+                }
+              },
+            );
+            return joined ? 'written' : 'deferred';
+          },
+        );
+        await issued.promise;
+        await original;
+        void agent.runMaintenance(() => laterWork.promise.then(laterFinished));
+        throw timeout;
+      },
+      retire,
+      {
+        sessionId: agent.id,
+        deadline,
+        async readJoin() {
+          joining.resolve();
+          const outcome = await receipts.join(
+            agent,
+            binding,
+            operation,
+            deadline,
+          );
+          return { ...operation, sessionId: agent.id, deadline, outcome };
+        },
+      },
+    ).then((result) => {
+      if (result.ok) offerInbox();
+      return result;
+    });
+    await issued.promise;
+    const joined = vi.fn();
+    const proof = receipts
+      .join(agent, binding, operation, deadline)
+      .then(joined);
+    await Promise.resolve();
+    expect(joined).not.toHaveBeenCalled();
+    durable.resolve();
+    await joining.promise;
+    await expect(worker).resolves.toEqual({
+      ok: false,
+      joined: true,
+      outcome: expected,
+      recovered: true,
+      error:
+        expected === 'written'
+          ? timeout
+          : expect.objectContaining({ cause: timeout }),
+    });
+    await proof;
+    expect(
+      agent.session
+        .snapshotEvents()
+        .filter(({ type }) => type === 'model/selection'),
+    ).toHaveLength(expected === 'written' ? 1 : 0);
+    expect(offerInbox).not.toHaveBeenCalled();
+    expect(retire).not.toHaveBeenCalled();
+    expect(siblingFinished).not.toHaveBeenCalled();
+    expect(laterFinished).not.toHaveBeenCalled();
+    expect(() =>
+      receipts.join(sibling, binding, operation, deadline),
+    ).toThrow();
+    expect(() =>
+      receipts.join(agent, binding, operation, deadline + 1),
+    ).toThrow();
+    const unstarted = { ...operation, scopeId: randomUUID() };
+    receipts.prepare(agent, binding, unstarted);
+    await expect(
+      receipts.join(agent, binding, unstarted, deadline),
+    ).resolves.toBe('not-started');
+    const late = vi.fn(async () => 'written' as const);
+    expect(() =>
+      receipts.run(agent, binding, unstarted, deadline, late),
+    ).toThrow();
+    expect(late).not.toHaveBeenCalled();
+    siblingWork.resolve();
+    await other;
+  } finally {
+    durable.resolve();
+    laterWork.resolve();
+    siblingWork.resolve();
+    await ctx.fiber.dispose();
+  }
+});
+
+it.each([false, true])(
+  'refuses a late model append with root shutdown %s',
+  async (shutdown) => {
+    const ctx = new Context();
+    const selection = {
+      provider: 'openai-codex',
+      model: 'gpt-6.2-sol',
+      reasoningEffort: 'high',
+    } as const;
+    const expired = Error('login expired');
+    let loginCurrent = true;
+    let unqueue!: () => void;
+    const queue = new Promise<void>((resolve) => {
+      unqueue = resolve;
+    });
+    const assertLogin = () => {
+      if (!loginCurrent) throw expired;
+    };
+    let stopped: Promise<unknown> | undefined;
+    try {
+      await ctx.plugin(AgentRegistry);
+      await ctx.plugin(SessionStore);
+      await ctx.plugin(SessionProjectionRegistry);
+      await ctx.plugin(SystemPrompt, {});
+      await ctx.plugin(ToolRuntime, {});
+      await ctx.plugin(LlmRuntime);
+      await ctx.plugin(AgentLoop, {});
+      const sessions = ctx.sessions;
+      const { agent } = await ctx.agents.create({
+        sessionId: SessionId(randomUUID()),
+        meta: { cwd: '/tmp' },
+        agentOptions: { provider: 'fixture', model: 'fixture' },
+      });
+      const { session } = agent;
+      let guarded!: ReturnType<typeof installAccountModelWriteFence>;
+      await ctx.plugin((plugin) => {
+        guarded = installAccountModelWriteFence(plugin);
+      });
+      const append = async () => {
+        await queue;
+        session.append('model/selection', selection);
+      };
+      const selectionEvents = () =>
+        session
+          .snapshotEvents()
+          .filter(({ type }) => type === 'model/selection');
+      const response = guarded(agent, selection, assertLogin, append);
+      const observed = shutdown
+        ? expect(response).rejects.toBeDefined()
+        : expect(response).rejects.toBe(expired);
+      const secondWrite = vi.fn(async () => {});
+      await expect(
+        guarded(agent, selection, assertLogin, secondWrite),
+      ).resolves.toBe(false);
+      expect(secondWrite).not.toHaveBeenCalled();
+      if (shutdown) {
+        let detached = false;
+        stopped = ctx.fiber.dispose().then(() => {
+          detached = true;
+        });
+        await delay(1);
+        expect(detached).toBe(false);
+        expect(sessions.get(agent.id)).toBe(session);
+      }
+      loginCurrent = false;
+      unqueue();
+      await observed;
+      expect(selectionEvents()).toHaveLength(0);
+      if (!shutdown) {
+        loginCurrent = true;
+        await expect(
+          guarded(agent, selection, assertLogin, append),
+        ).resolves.toBe(true);
+        expect(selectionEvents()).toHaveLength(1);
+      }
+    } finally {
+      unqueue();
+      await (stopped ?? ctx.fiber.dispose());
+    }
+  },
+);
 
 it('mounts the production Guest and resolves both turn hooks over HTTP', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'allrice-account-turn-'));

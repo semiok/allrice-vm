@@ -150,13 +150,16 @@ export function sendDEntryHttpProblem(
   response: ServerResponse,
   error: unknown,
   requestId = randomUUID(),
+  options?: { documentDenied: 403 | 410 },
 ) {
   if (response.destroyed || response.writableEnded) return;
   if (response.headersSent) {
     response.destroy();
     return;
   }
-  const problem = dEntryHttpProblem(error);
+  const problem = options?.documentDenied
+    ? { status: options.documentDenied, code: 'AUTHORIZATION_DENIED' as const }
+    : dEntryHttpProblem(error);
   response.writeHead(problem.status, {
     'content-type': 'application/json',
     'cache-control': 'no-store',

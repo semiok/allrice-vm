@@ -49,10 +49,14 @@ import type { createAccountTaskRuntime } from '../native-web/account-task-runtim
 import {
   accountCarrierLost,
   accountNeedsPreparation,
+  captureDEntryAccountPublicationSource,
   type DEntryAccountDocument,
   type DEntryAccountWorkbenchOwner,
 } from './account-workbench-http.js';
-import { DEntryNativeUnavailable } from './native-owner.js';
+import {
+  DEntryNativeHostReplaced,
+  DEntryNativeUnavailable,
+} from './native-owner.js';
 import { nativeSessionActiveFailure } from './session-change.js';
 import { startAccountBrandMedia } from './account-brand-media-start.js';
 
@@ -555,7 +559,7 @@ export function createStageAAccountWorkbenchOwner(input: {
         detachTimer = undefined;
         documents.delete(accountId);
         pendingRetirement = Promise.allSettled([...writes]).then(async () => {
-          documentStop.abort();
+          documentStop.abort(denied());
           await dispose();
         });
         return pendingRetirement;
@@ -599,7 +603,10 @@ export function createStageAAccountWorkbenchOwner(input: {
               observe,
             );
           } catch (error) {
-            if (error instanceof AccountWorkbenchHostLost)
+            if (
+              error instanceof AccountWorkbenchHostLost ||
+              error instanceof DEntryNativeHostReplaced
+            )
               documentStop.abort(error);
             throw error;
           }
@@ -633,7 +640,7 @@ export function createStageAAccountWorkbenchOwner(input: {
             !sameDEntryAccountHost(current.host, control.host) ||
             current.jobId !== control.jobId
           ) {
-            const replaced = new DEntryNativeUnavailable();
+            const replaced = new DEntryNativeHostReplaced();
             documentStop.abort(replaced);
             throw replaced;
           }
@@ -656,7 +663,10 @@ export function createStageAAccountWorkbenchOwner(input: {
             );
           else await checkCarrier(await currentControl(), active);
         } catch (error) {
-          if (error instanceof AccountWorkbenchHostLost)
+          if (
+            error instanceof AccountWorkbenchHostLost ||
+            error instanceof DEntryNativeHostReplaced
+          )
             documentStop.abort(error);
           throw error;
         }
@@ -834,6 +844,12 @@ export function createStageAAccountWorkbenchOwner(input: {
                 });
             const target = prepared?.root ?? activeRoot;
             await assertCurrent(next, active, true);
+            captureDEntryAccountPublicationSource(() => ({
+              employeeInstanceId: target.employeeInstanceId,
+              threadId: target.threadId,
+              nativeSessionId: target.nativeSessionId,
+              nativeWorkspaceId: target.nativeWorkspaceId,
+            }));
             let hostSnapshotConflict = false;
             await publishDEntryBrandMediaBootstrap(
               next,
@@ -996,9 +1012,9 @@ export function createStageAAccountWorkbenchOwner(input: {
               const current = await request.current(request.signal, {
                 observe: true,
               });
-              const snapshot = await directory(current, request.signal);
+              const snapshot = directory(current, request.signal);
               await request.publish(snapshot);
-              carrier.didPublishDirectory?.(snapshot);
+              carrier.didPublishDirectory?.(await snapshot);
             });
             const unsubscribe = await subscribeDEntryEmployeeArchive(
               identity,

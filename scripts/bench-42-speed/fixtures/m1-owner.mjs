@@ -21,10 +21,17 @@ import { dirname, join, relative } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
-import { BenchError, check, failureCode } from '../contracts.ts';
+import {
+  BenchError,
+  check,
+  failureCode,
+  idPattern,
+  loopbackOrigin,
+} from '../contracts.ts';
 import { syntheticCodexCredentials } from '../native-dsh.ts';
 import { repository, restartStep } from '../owner.ts';
 import { runtimeIdentity } from '../runtime-identity.ts';
+import { verifyScheduleList } from '../schedule.ts';
 import { cleanEnv, exec, freePort, launch } from '../sandbox.ts';
 import { guestTracePath, shutdownTraceFile } from '../trace-probe.mjs';
 import { fixtureTraceSealed } from '../trace-writer.mjs';
@@ -720,6 +727,7 @@ export function createM1AllRiceOwner({ personVmTemplate }) {
     registered = false,
     sealIncomplete = false;
   const captureRecovery = [];
+  let traceSealPid;
   const fixture = (name) =>
     join(checkout, 'scripts/bench-42-speed/fixtures', name);
   async function db(action, signal) {
@@ -730,9 +738,67 @@ export function createM1AllRiceOwner({ personVmTemplate }) {
         cwd: checkout,
         timeout: 120_000,
         signal,
-        env: { ...env, ALLRICE_BENCH_LOGIN: account?.login.token },
+        env: {
+          ...env,
+          ALLRICE_BENCH_LOGIN: account?.login.token,
+          ALLRICE_BENCH_MAINTENANCE: account?.maintenance.token,
+        },
       },
     );
+  }
+  async function drainOwnedWorker(active) {
+    const prefix = '[MET-195] worker startup ';
+    const startup = (await worker.output())
+      .split('\n')
+      .filter((line) => line.startsWith(prefix))
+      .map((line) => JSON.parse(line.slice(prefix.length)));
+    const ready = startup.find(
+      (row) => row.phase === 'health_ready' && row.pid === worker.pid,
+    );
+    check(
+      ready && /^[0-9a-f-]{36}$/u.test(ready.bootId),
+      'm1-worker-boot-unconfirmed',
+    );
+    const request = (args = []) => {
+      const call = exec(
+        'python3',
+        [
+          join(checkout, 'scripts/m1/person-vm-drain'),
+          '--pid',
+          String(worker.pid),
+          '--boot-id',
+          ready.bootId,
+          '--timeout',
+          '90',
+          ...args,
+        ],
+        { cwd: checkout, env, signal: active, timeout: 95_000 },
+      );
+      call.child.stdin?.end(account.maintenance.token + '\n');
+      return call;
+    };
+    const { stdout } = await request();
+    const receipt = JSON.parse(stdout);
+    check(
+      receipt.bootId === ready.bootId &&
+        Number.isSafeInteger(receipt.stopped) &&
+        receipt.stopped >= 0 &&
+        Date.parse(receipt.expiresAt) > Date.now(),
+      'm1-worker-drain-unconfirmed',
+    );
+    await writeFile(
+      join(input.evidence, 'm1-drain-receipt.json'),
+      JSON.stringify({ runId: input.runId, pid: worker.pid, ...receipt }) +
+        '\n',
+      { mode: 0o600, flag: 'wx' },
+    );
+    await request(['--claim-expiry', receipt.expiresAt]);
+    const exited = await worker.wait(active);
+    check(
+      exited.code === 0 && !exited.signal,
+      'm1-worker-drained-exit-unconfirmed',
+    );
+    return { exited, drain: receipt };
   }
   async function ready(url, child, signal, confirm) {
     const stop = globalThis.AbortSignal.any([
@@ -939,6 +1005,8 @@ export function createM1AllRiceOwner({ personVmTemplate }) {
         ALLRICE_RELEASE_SHA: input.sha,
         ALLRICE_LOCAL_PORTAL: 'unified',
         ALLRICE_PORTAL_AUTH_ENABLED: '1',
+        ALLRICE_PLATFORM_ADMIN_EMAILS:
+          'qa-bench-maintenance-' + input.runId + '@example.invalid',
         ALLRICE_PORTAL_SECURE_COOKIE: '0',
         ALLRICE_PORTAL_SESSION_SECRET: randomBytes(32).toString('hex'),
         ALLRICE_STORAGE_SIGNING_SECRET: randomBytes(32).toString('hex'),
@@ -1107,6 +1175,8 @@ export function createM1AllRiceOwner({ personVmTemplate }) {
           [
             '--import',
             join(checkout, 'scripts/bench-42-speed/provider-wire.mjs'),
+            '--import',
+            join(checkout, 'scripts/bench-42-speed/web-publication-trace.mjs'),
             join(checkout, 'apps/web/server.mjs'),
             '--hostname',
             '127.0.0.1',
@@ -1115,7 +1185,14 @@ export function createM1AllRiceOwner({ personVmTemplate }) {
           ],
           {
             cwd: join(checkout, 'apps/web'),
-            env: { ...env, ...wire },
+            env: {
+              ...env,
+              ...wire,
+              ALLRICE_BENCH_PUBLICATION_LOG: join(
+                input.evidence,
+                'trace-web.jsonl',
+              ),
+            },
             logPath: join(root, 'web.log'),
           },
         );
@@ -1396,6 +1473,125 @@ export function createM1AllRiceOwner({ personVmTemplate }) {
         };
       };
     },
+    get traceSealPid() {
+      return traceSealPid;
+    },
+    async retireSchedules(tasks, signal) {
+      check(
+        workerReady &&
+          worker?.alive() &&
+          account &&
+          tasks.length > 0 &&
+          tasks.every(
+            ({ session, receipt }) =>
+              idPattern.test(session) &&
+              /^schedule-[0-9a-f-]{36}$/u.test(receipt.id),
+          ),
+        'schedule-cleanup-scope-unconfirmed',
+      );
+      // The browser's publication can end after the last readback. Use the
+      // isolated login to bind a fresh document to an independently read root.
+      const origin = loopbackOrigin(env.ALLRICE_WORKER_INTERNAL_URL);
+      const roots = JSON.parse(
+        (await db('owned-schedule-roots', signal)).stdout,
+      );
+      const selected = tasks.map(({ session }) => {
+        const matches = roots.filter(
+          (root) =>
+            root.session === session &&
+            root.organizationId === account.organizationId &&
+            root.workspaceId === account.workspaceId,
+        );
+        check(matches.length === 1, 'schedule-cleanup-root-unconfirmed');
+        return matches[0];
+      });
+      const first = selected[0];
+      check(
+        selected.every(({ vmId }) => vmId === first.vmId),
+        'schedule-cleanup-vm-unconfirmed',
+      );
+      async function post(path, body) {
+        const response = await fetch(
+          origin + '/internal/d-entry/account/' + path,
+          {
+            method: 'POST',
+            redirect: 'error',
+            signal: globalThis.AbortSignal.any([
+              signal,
+              globalThis.AbortSignal.timeout(15_000),
+            ]),
+            headers: {
+              'content-type': 'application/json',
+              authorization: 'Bearer ' + account.login.token,
+            },
+            body: JSON.stringify({
+              organizationId: account.organizationId,
+              ...body,
+            }),
+          },
+        );
+        check(
+          response.ok,
+          'schedule-cleanup-' + path + '-http-' + response.status,
+        );
+        return response.json();
+      }
+      const { vmId, accountId, initial } = await post('bootstrap', {
+        selection: {
+          workspaceId: account.workspaceId,
+          employeeInstanceId: first.employeeInstanceId,
+          threadId: first.threadId,
+        },
+      });
+      check(
+        vmId === first.vmId &&
+          /^[0-9a-f-]{36}$/u.test(accountId) &&
+          initial?.workspaceId === first.workspaceId &&
+          initial?.threadId === first.threadId &&
+          initial?.employeeInstanceId === first.employeeInstanceId,
+        'schedule-cleanup-bootstrap-unconfirmed',
+      );
+      async function call(method, request) {
+        const rpcId = randomUUID();
+        const reply = await post('rpc', {
+          workspaceId: account.workspaceId,
+          accountId,
+          endpoint: method,
+          envelope: JSON.stringify({
+            type: 'client-request',
+            method,
+            rpcId,
+            payload: { args: { request } },
+          }),
+        });
+        check(
+          reply?.type === 'server-response' &&
+            reply.rpcId === rpcId &&
+            reply.result?.ok === true,
+          'schedule-cleanup-rpc-unconfirmed',
+        );
+        return reply.result.value;
+      }
+      for (const { session: sessionId, receipt } of tasks) {
+        const { id } = receipt;
+        const list = await call('schedule/list', { sessionId });
+        check(Array.isArray(list), 'schedule-cleanup-readback-unconfirmed');
+        const matches = list.filter((task) => task?.id === id);
+        if (matches.length === 0) continue;
+        // DSH list is scoped by the request. Its records omit sessionId.
+        verifyScheduleList(matches, sessionId, receipt);
+        const removed = await call('schedule/delete', { sessionId, id });
+        check(
+          removed?.id === id && removed.deleted === true,
+          'schedule-cleanup-rpc-unconfirmed',
+        );
+        const after = await call('schedule/list', { sessionId });
+        check(
+          Array.isArray(after) && after.every((task) => task?.id !== id),
+          'schedule-cleanup-readback-unconfirmed',
+        );
+      }
+    },
     async close(signal) {
       let workerStop;
       let watchdogStop;
@@ -1451,6 +1647,7 @@ export function createM1AllRiceOwner({ personVmTemplate }) {
                         'm1-worker-trace-seal-unconfirmed',
                       );
                       traceSeal = 'sealed';
+                      traceSealPid = worker.pid;
                       break;
                     }
                     await delay(50, undefined, { signal: active });
@@ -1460,13 +1657,27 @@ export function createM1AllRiceOwner({ personVmTemplate }) {
                 traceSeal = failureCode(error);
               } finally {
                 const requestedMonoMs = monoMs();
-                const exited = await worker.close(75_000);
+                let drain;
+                let exited;
+                if (workerReady) {
+                  ({ exited, drain } = await drainOwnedWorker(signal));
+                } else {
+                  // A partial boot may still own resources. Request the
+                  // production graceful check and retain recovery on refusal.
+                  worker.signal('SIGTERM');
+                  exited = await worker.wait(signal);
+                  check(
+                    exited.code === 0 && !exited.signal,
+                    'm1-worker-startup-exit-unconfirmed',
+                  );
+                }
                 workerStop = {
                   pid: worker.pid,
                   requestedMonoMs,
                   traceSeal,
                   exitCode: exited.code,
                   exitSignal: exited.signal,
+                  drain,
                 };
               }
             }
@@ -1507,7 +1718,13 @@ export function createM1AllRiceOwner({ personVmTemplate }) {
       } catch (error) {
         await writeFile(
           join(input.evidence, 'allrice-recovery.json'),
-          JSON.stringify({ checkout, socketRoot, captureRecovery }) + '\n',
+          JSON.stringify({
+            checkout,
+            socketRoot,
+            captureRecovery,
+            workerPid: worker?.pid,
+            failure: failureCode(error),
+          }) + '\n',
           { mode: 0o600, flag: 'wx' },
         );
         throw error;
@@ -1563,8 +1780,6 @@ export function createM1AllRiceOwner({ personVmTemplate }) {
       return {
         runId: input.runId,
         released: true,
-        traceSealPid:
-          workerStop?.traceSeal === 'sealed' ? workerStop.pid : undefined,
       };
     },
   };

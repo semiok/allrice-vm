@@ -1,4 +1,5 @@
 import type { z as Zod } from 'zod';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { createRequire } from 'node:module';
 import { timingSafeEqual } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
@@ -10,6 +11,7 @@ import type {
 } from '@allrice/contracts';
 import type * as LinuxAccount from '@allrice/person-vm/linux-account-guest';
 import type { Context } from '@deepseek-ai/cordis';
+import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { PresetDefinition } from '@deepseek-ai/dsh-agent-preset-registry';
 import type * as NativeCommands from '@deepseek-ai/dsh-commands';
 import type * as NativeScope from '@deepseek-ai/dsh-scope';
@@ -74,8 +76,19 @@ import {
   type NativeHumanOrigin,
 } from './account-capabilities/guest-control.js';
 import {
+  managedCarrierOffer,
+  type ManagedCarrierOffer,
+} from './account-capabilities/managed-carrier-wire.js';
+import {
   accountModelReadTimeoutMs,
+  accountModelSyncCapability,
+  accountModelSyncOperation,
+  accountModelSyncPreparation,
   accountSelectedModelReceipt,
+  promptModelMatches,
+  type AccountModelSyncJoinOutcome,
+  type AccountModelSyncOperation,
+  type AccountModelSyncOutcome,
   type AccountSelectedModel as AccountModel,
 } from './account-capabilities/model-wire.js';
 import {
@@ -88,13 +101,19 @@ import {
 } from './account-capabilities/native-proof.js';
 import { createAccountVocationalTools } from './account-capabilities/registry.js';
 import {
+  accountScheduleRegistrationMs,
+  readAccountScheduleStartDeadline,
+} from './account-capabilities/schedule-wire.js';
+import {
   createAccountDelegationToolFence,
   createAccountToolLeases,
 } from './account-capabilities/team-lease.js';
 import { createGuestTurnContext } from './account-capabilities/turn-context.js';
 import {
+  accountDiscardTurnPreparation,
   accountStageTurnPreparation,
   accountTurnPreparationCapability,
+  accountTurnPreparationV2,
   accountTurnPreparationWire,
 } from './account-capabilities/turn-context-wire.js';
 import { accountToolLeaseRootSchema } from './account-capabilities/team-lease-wire.js';
@@ -198,10 +217,184 @@ function matches(expected: string, supplied: string | null) {
   );
 }
 
+class AccountModelWriteExpired extends Error {}
+
+export function assertAccountModelWriteDeadline(deadline: number) {
+  if (performance.now() >= deadline)
+    throw new AccountModelWriteExpired('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
+}
+
+/** Session resolves Cordis dispatch validation before appending. Ordinary
+ * session/event observers run later and cannot veto the write. */
+export function installAccountModelWriteFence(ctx: Context) {
+  const current = new AsyncLocalStorage<{
+    session: NativeSession.Session;
+    selected: AccountModel;
+    assertCurrent: () => void;
+    accepted: boolean;
+    refusedAtAppend: boolean;
+  }>();
+  const active = new Set<Promise<unknown>>();
+  const stop = new AbortController();
+  ctx.effect(function* () {
+    yield ctx.on(
+      'internal/dispatch',
+      (mode, name, args) => {
+        const write = current.getStore();
+        if (!write || mode !== 'emit' || name !== 'session/event') return;
+        const [session, event] = args as [
+          unknown,
+          NativeSession.SessionEvent | undefined,
+        ];
+        if (event?.type !== 'model/selection') return;
+        if (
+          session !== write.session ||
+          write.accepted ||
+          !isDeepStrictEqual(event.data, write.selected)
+        )
+          throw Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
+        stop.signal.throwIfAborted();
+        try {
+          write.assertCurrent();
+        } catch (error) {
+          if (error instanceof AccountModelWriteExpired)
+            write.refusedAtAppend = true;
+          throw error;
+        }
+        write.accepted = true;
+      },
+      { global: true },
+    );
+    // Cordis tears down this effect in reverse order.
+    yield async () => {
+      stop.abort();
+      await Promise.allSettled(active);
+    };
+  });
+  return async function run(
+    agent: Agent,
+    selected: AccountModel,
+    assertCurrent: () => void,
+    invoke: () => Promise<void>,
+  ) {
+    stop.signal.throwIfAborted();
+    let started = false;
+    let result: Promise<boolean>;
+    try {
+      // AgentLoop cancels and joins maintenance before detaching this Session.
+      result = agent.runMaintenance((maintenance) => {
+        started = true;
+        const write = {
+          session: agent.session,
+          selected,
+          accepted: false,
+          refusedAtAppend: false,
+          assertCurrent() {
+            maintenance.throwIfAborted();
+            assertCurrent();
+          },
+        };
+        return current.run(write, async () => {
+          try {
+            await invoke();
+          } catch (error) {
+            if (!write.refusedAtAppend || write.accepted) throw error;
+          }
+          if (!write.accepted && !write.refusedAtAppend)
+            throw Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
+          return write.accepted;
+        });
+      });
+    } catch (error) {
+      if (started) throw error;
+      return false;
+    }
+    active.add(result);
+    try {
+      return await result;
+    } finally {
+      active.delete(result);
+    }
+  };
+}
+
+/** A4 serializes dispatch by native Session. Keep its one exact operation on
+ * the live Agent, with the outcome of that maintenance and its own flush. */
+export function createAccountModelSyncReceipts() {
+  const slots = new WeakMap<
+    Agent,
+    {
+      binding: DEntryEmployeeSessionBinding;
+      operation: AccountModelSyncOperation;
+      pending?: true;
+      run?: { deadline: number; outcome: Promise<AccountModelSyncJoinOutcome> };
+    }
+  >();
+  function slot(
+    agent: Agent,
+    binding: DEntryEmployeeSessionBinding,
+    operation: AccountModelSyncOperation,
+  ) {
+    const current = slots.get(agent);
+    if (
+      !current ||
+      !isDeepStrictEqual(current.binding, binding) ||
+      !isDeepStrictEqual(current.operation, operation)
+    )
+      throw Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
+    return current;
+  }
+  return {
+    prepare(
+      agent: Agent,
+      binding: DEntryEmployeeSessionBinding,
+      operation: AccountModelSyncOperation,
+    ) {
+      const prior = slots.get(agent);
+      if (prior?.pending || prior?.operation.scopeId === operation.scopeId)
+        throw Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
+      slots.set(agent, { binding, operation });
+    },
+    run(
+      agent: Agent,
+      binding: DEntryEmployeeSessionBinding,
+      operation: AccountModelSyncOperation,
+      deadline: number,
+      write: () => Promise<AccountModelSyncOutcome>,
+    ) {
+      const current = slot(agent, binding, operation);
+      if (current.run) throw Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
+      current.pending = true;
+      const outcome = Promise.resolve()
+        .then(write)
+        .finally(() => {
+          delete current.pending;
+        });
+      current.run = { deadline, outcome };
+      return outcome;
+    },
+    join(
+      agent: Agent,
+      binding: DEntryEmployeeSessionBinding,
+      operation: AccountModelSyncOperation,
+      deadline: number,
+    ) {
+      const current = slot(agent, binding, operation);
+      // Close an untouched slot before attesting that no Guest write ran.
+      // The original command cannot start if it arrives after this receipt.
+      current.run ??= { deadline, outcome: Promise.resolve('not-started') };
+      if (current.run.deadline !== deadline)
+        throw Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
+      return current.run.outcome;
+    },
+  };
+}
+
 export async function apply(ctx: Context, config: Configuration) {
   const linuxHome = new URL('./linux-account-guest.js', import.meta.url).href;
   const linux: typeof LinuxAccount = await import(linuxHome);
   const closing = new AbortController();
+  const modelSyncReceipts = createAccountModelSyncReceipts();
   const { host, secret } = config;
   if (!/^[0-9a-f]{64}$/.test(secret))
     throw Error('D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE');
@@ -302,23 +495,23 @@ export async function apply(ctx: Context, config: Configuration) {
     const response = await reverse(
       'begin-tool-a2-write',
       { id, operationId, issuedAt: Date.now(), ...(schedule && { schedule }) },
-      AbortSignal.any([signal, AbortSignal.timeout(3_000)]),
+      AbortSignal.any([
+        signal,
+        AbortSignal.timeout(accountScheduleRegistrationMs),
+      ]),
     );
     if (response.status !== 204) {
       await response.body?.cancel();
       throw Error('D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE');
     }
     if (!schedule) return startedAt;
-    const duration = Number(
-      response.headers.get('x-allrice-schedule-start-ms'),
-    );
-    if (!Number.isInteger(duration) || duration <= 0 || duration > 1_000)
-      throw Error('D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE');
-    return startedAt + duration;
+    return readAccountScheduleStartDeadline(response.headers, startedAt);
   }
 
   const nativeRequire = createRequire(config.cliPath);
   const { z } = nativeRequire('zod') as { z: typeof Zod };
+  const carrierOffer = managedCarrierOffer(z);
+  let managedCarrier: ManagedCarrierOffer | undefined;
   let readToolTurn: ((id: string) => AccountToolTurn) | undefined;
   const delegationFence = createAccountDelegationToolFence();
   const turnReader =
@@ -341,8 +534,22 @@ export async function apply(ctx: Context, config: Configuration) {
           throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
         assertNativeEmployeeAgent(ctx, agent, binding);
       },
-      readPrep: (id, signal, model) =>
-        turnReader.readPrep(id, signal, Boolean(config.brandMedia), model),
+      assertCarrier(candidate) {
+        if (
+          'authority' in candidate &&
+          !isDeepStrictEqual(candidate.authority.carrier, managedCarrier)
+        )
+          throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+      },
+      watchBinding: (binding) => toolLeaseObserver.watch?.(binding),
+      readPrep: (id, signal, model, picker) =>
+        turnReader.readPrep(
+          id,
+          signal,
+          Boolean(config.brandMedia),
+          model,
+          picker,
+        ),
       readDispatch: turnReader.readDispatch,
       async readLegacyBinding(id, signal) {
         const session = await readSession(id, signal);
@@ -782,14 +989,33 @@ export async function apply(ctx: Context, config: Configuration) {
     requestId: z.string().min(1).max(256),
     teamReturn: teamReturnProof.optional(),
   });
-  const { candidate: turnPreparationCandidate } = accountTurnPreparationWire(z);
+  const { candidate: turnPreparationCandidate, locator: turnLocator } =
+    accountTurnPreparationWire(z);
+  const modelWrite =
+    config.modelSelection && installAccountModelWriteFence(ctx);
   const commands = {
     ...(turnContext && {
       [accountStageTurnPreparation](input: unknown, signal: AbortSignal) {
         const candidate = turnPreparationCandidate.parse(input);
+        if (managedCarrier && !('authority' in candidate))
+          throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+        if ('authority' in candidate) {
+          if (
+            !managedCarrier ||
+            !isDeepStrictEqual(candidate.authority.carrier, managedCarrier) ||
+            (candidate.authority.route === null) !==
+              (candidate.preparation.modelRoute === null)
+          )
+            throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+        }
         const { sessionId, scopeId } = candidate.locator;
         const agent = ctx.agents.get(sessionId as SessionId);
         return { scopeId, staged: turnContext.stage(agent, candidate, signal) };
+      },
+      [accountDiscardTurnPreparation](input: unknown, signal: AbortSignal) {
+        signal.throwIfAborted();
+        turnContext.drop(turnLocator.parse(input));
+        return null;
       },
     }),
     'prepare-delegated-tool-prompt': (input: unknown, signal: AbortSignal) => {
@@ -808,7 +1034,12 @@ export async function apply(ctx: Context, config: Configuration) {
     },
     prove: async () => ({
       host,
-      ...(turnContext && { turnPreparation: accountTurnPreparationCapability }),
+      ...(turnContext && {
+        turnPreparation: managedCarrier
+          ? accountTurnPreparationV2
+          : accountTurnPreparationCapability,
+      }),
+      ...(modelWrite && { modelSync: accountModelSyncCapability }),
       ...(config.modelSelection &&
         config.openAiSolHigh && {
           openAiSolHigh: config.openAiSolHigh,
@@ -1200,13 +1431,71 @@ export async function apply(ctx: Context, config: Configuration) {
       args: NativeInboxLookup & { id: string },
       signal: AbortSignal,
     ) => readAccountNativeInbox(ctx, args, signal),
-    'sync-model': async (
-      args: { id: string; selected: AccountModel },
+    'prepare-model-sync-v5': async (
+      {
+        binding,
+        operation,
+      }: { binding: DEntryEmployeeSessionBinding; operation: unknown },
+      signal: AbortSignal,
+    ) => {
+      signal.throwIfAborted();
+      const current = await ctx.sessionController.resolveAgent(
+        binding.nativeSessionId as SessionId,
+      );
+      signal.throwIfAborted();
+      if ('error' in current) throw current.error;
+      assertNativeEmployeeAgent(ctx, current.agent, binding);
+      const prepared = accountModelSyncPreparation(z).parse({
+        operation,
+        guestMonoMs: performance.now(),
+      });
+      modelSyncReceipts.prepare(current.agent, binding, prepared.operation);
+      return prepared;
+    },
+    'join-model-sync-v5': async (
+      args: {
+        id: string;
+        binding: DEntryEmployeeSessionBinding;
+        operation: unknown;
+        deadline: unknown;
+      },
+      signal: AbortSignal,
+    ) => {
+      const operation = accountModelSyncOperation(z).parse(args.operation);
+      const deadline = z.number().finite().positive().parse(args.deadline);
+      const id = args.id as SessionId;
+      const agent = ctx.agents.get(id);
+      if (!modelWrite || !agent || ctx.sessions.get(id) !== agent.session)
+        throw Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
+      signal.throwIfAborted();
+      assertNativeEmployeeAgent(ctx, agent, args.binding);
+      const outcome = await modelSyncReceipts.join(
+        agent,
+        args.binding,
+        operation,
+        deadline,
+      );
+      signal.throwIfAborted();
+      assertNativeEmployeeAgent(ctx, agent, args.binding);
+      return { ...operation, sessionId: id, deadline, outcome };
+    },
+    'sync-model-v5': async (
+      args: {
+        id: string;
+        binding: DEntryEmployeeSessionBinding;
+        selected: AccountModel;
+        skipMatching?: true | false;
+        receipts?: Parameters<Context['fileUploads']['bindPrompt']>[1];
+        operation: unknown;
+        deadline: unknown;
+      },
       signal: AbortSignal,
     ) => {
       const { selected } = args;
+      const operation = accountModelSyncOperation(z).parse(args.operation);
+      const deadline = z.number().finite().positive().parse(args.deadline);
       if (
-        !config.modelSelection ||
+        !modelWrite ||
         typeof args.id !== 'string' ||
         !args.id ||
         (selected?.provider !== 'openai-codex' &&
@@ -1226,20 +1515,103 @@ export async function apply(ctx: Context, config: Configuration) {
       const id = args.id as SessionId;
       // The authenticated Worker supplies the authorized selection. A reverse
       // model read here would need the VM row the Worker already has fenced.
-      await ctx.sessionController.selectModel({
-        sessionId: id,
-        provider: selected.provider,
-        model: selected.model,
-        reasoningEffort: selected.reasoningEffort,
-      });
-      const live = ctx.sessions.get(id);
-      if (
-        !live ||
-        !(await ctx.sessions.flush(live)) ||
-        live !== ctx.sessions.get(id)
-      )
+      // Start from a live ordinary Agent so selectModel cannot resume it while
+      // the Host holds the writer fence.
+      const agent = ctx.agents.get(id);
+      if (!agent || ctx.sessions.get(id) !== agent.session)
         throw Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
-      return null;
+      assertNativeEmployeeAgent(ctx, agent, args.binding);
+      const outcome = await modelSyncReceipts.run(
+        agent,
+        args.binding,
+        operation,
+        deadline,
+        async () => {
+          if (signal.aborted) return 'deferred';
+          assertNativeEmployeeAgent(ctx, agent, args.binding);
+          if (
+            args.receipts === undefined &&
+            args.skipMatching === true &&
+            promptModelMatches(
+              ctx.sessionProjections.snapshot(agent.session, ['modelSelection'])
+                .values.modelSelection,
+              selected,
+            )
+          )
+            return 'unchanged';
+          const live = agent.session;
+          const { receipts } = args;
+          if (
+            receipts !== undefined &&
+            (!Array.isArray(receipts) ||
+              !receipts.length ||
+              !receipts.every(
+                (receipt) =>
+                  typeof receipt === 'string' &&
+                  receipt.length > 0 &&
+                  receipt.length <= 256,
+              ))
+          )
+            throw Error('D_ENTRY_ATTACHMENT_RECEIPT_DENIED');
+          // DSH owns receipt retention and serializes its native model write.
+          // Bind the exact unoffered A4 occurrence while the controller awaits its
+          // model checks. The Host retains admission authority until this joins.
+          if (performance.now() >= deadline) return 'deferred';
+          const held = receipts
+            ? ctx.fileUploads.bindPrompt(agent, receipts, operation.requestId)
+            : undefined;
+          try {
+            const assertWrite = () => {
+              assertAccountModelWriteDeadline(deadline);
+              signal.throwIfAborted();
+              if (live !== ctx.sessions.get(id) || agent !== ctx.agents.get(id))
+                throw Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
+              assertNativeEmployeeAgent(ctx, agent, args.binding);
+              if (
+                receipts?.some(
+                  (receipt) => !ctx.fileUploads.resolve(agent, receipt),
+                )
+              )
+                throw Error('D_ENTRY_ATTACHMENT_RECEIPT_DENIED');
+            };
+            try {
+              assertWrite();
+            } catch (error) {
+              if (error instanceof AccountModelWriteExpired) return 'deferred';
+              throw error;
+            }
+            const joined = await modelWrite(
+              agent,
+              selected,
+              assertWrite,
+              async () => {
+                const result = await ctx.sessionController.selectModel({
+                  sessionId: id,
+                  provider: selected.provider,
+                  model: selected.model,
+                  reasoningEffort: selected.reasoningEffort,
+                });
+                if (
+                  !isDeepStrictEqual(result.selected, selected) ||
+                  agent !== ctx.agents.get(id) ||
+                  live !== ctx.sessions.get(id) ||
+                  !(await ctx.sessions.flush(live)) ||
+                  live !== ctx.sessions.get(id) ||
+                  agent !== ctx.agents.get(id)
+                )
+                  throw Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
+              },
+            );
+            // Keep a positive durability result even when the requester
+            // cannot receive it. The reply still checks its own signal.
+            return joined ? 'written' : 'deferred';
+          } finally {
+            held?.[Symbol.dispose]();
+          }
+        },
+      );
+      signal.throwIfAborted();
+      return { ...operation, outcome };
     },
   };
   type Command = keyof typeof commands;
@@ -1548,9 +1920,21 @@ export async function apply(ctx: Context, config: Configuration) {
     subagentChildEpoch: subagentAuthority.childEpoch,
     ...vocational.tools,
     ...(turnContext && {
+      acceptManagedCarrier(value: unknown) {
+        if (value === undefined) {
+          managedCarrier = undefined;
+          return;
+        }
+        const next = carrierOffer.parse(value);
+        if (!isDeepStrictEqual(next.host, host))
+          throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+        managedCarrier = next;
+        return next;
+      },
       withTurnPrep: turnContext.withPrep,
       withTurnDispatch: turnContext.withDispatch,
       readTurnPreparationReceipt: turnContext.receipt,
+      takeManagedTurnReceipt: turnContext.takeManagedReceipt,
     }),
     ...(brandMedia && {
       prepareBrandMediaModelRequest: (

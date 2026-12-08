@@ -3962,13 +3962,16 @@ export class PersonVmService
     binding: PersonVmBinding,
     signal: AbortSignal,
   ): Promise<void> {
-    const identity = await this.identity(context, 'read', signal);
-    if (
-      context.actor.type !== 'user' ||
-      identity.personId !== binding.personId ||
-      identity.organizationId !== binding.organizationId
-    )
-      throw new PersonVmError('AUTHORIZATION_DENIED');
+    const authorize = async () => {
+      const identity = await this.identity(context, 'read', signal);
+      if (
+        context.actor.type !== 'user' ||
+        identity.personId !== binding.personId ||
+        identity.organizationId !== binding.organizationId
+      )
+        throw new PersonVmError('AUTHORIZATION_DENIED');
+    };
+    await authorize();
     const shared = this.admissionShared;
     if (!this.admissionHost || !shared)
       throw new PersonVmError('RUNTIME_NOT_READY');
@@ -3987,10 +3990,16 @@ export class PersonVmService
     };
     // An initialized generation already has the required authority facts.
     // Only initialize or roll it via the existing locked transaction.
-    const current = await shared.readBinding(identity.personId, signal);
+    const read = () => shared.readBinding(binding.personId, signal);
+    const current = await read().catch(async (error: unknown) => {
+      if ((error as { code?: unknown } | null)?.code !== '55P03') throw error;
+      signal.throwIfAborted();
+      await authorize();
+      return read();
+    });
     const receipt = current.current
       ? qualify(current)
-      : await shared.transaction(identity.personId, signal, async (tx) =>
+      : await shared.transaction(binding.personId, signal, async (tx) =>
           qualify(tx),
         );
     await egress.assertActive(receipt, signal);

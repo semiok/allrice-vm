@@ -2344,7 +2344,7 @@ export function managedModelRequest(
         : config
       : route;
   }
-  return async ({ agent, signal }, next) => {
+  return async ({ agent, signal, turn, step }, next) => {
     const finish = (config, prepared) =>
       configure(agent, signal, config, prepared);
     return withTurnDispatch && isNativeOrdinaryRoot(agent.session.header)
@@ -2358,6 +2358,7 @@ export function managedModelRequest(
             readAccountModel &&
             accountModelOwner(select, rules, agent.session, isManagedSubagent),
           ),
+          { turn, step },
         )
       : finish(await next());
   };
@@ -2455,32 +2456,6 @@ function mountWorkspacePermissions(ctx) {
   };
   ctx.on('session/created', pin);
   for (const session of sessions.list()) pin(session);
-}
-
-// A reference success proves that the current carrier reached a Worker that
-// offers this protocol. A late reference cannot confirm a replacement carrier.
-export function createManagedStreamNegotiation() {
-  let carrier;
-  let offer;
-  return {
-    get offer() {
-      return offer;
-    },
-    open(next) {
-      if (carrier !== next) offer = undefined;
-      carrier = next;
-    },
-    confirm(opened, reference, proof) {
-      if (
-        !opened ||
-        opened !== carrier ||
-        typeof reference !== 'string' ||
-        !/^[A-Za-z0-9_-]{43}$/.test(reference)
-      )
-        return;
-      offer = proof && /^[A-Za-z0-9_-]{43}$/.test(proof) ? proof : undefined;
-    },
-  };
 }
 
 export function apply(ctx, config) {
@@ -2710,7 +2685,7 @@ export function applyNativeWebOwner(
           const modelCalls = new Map();
           const scheduleWrites = new Map();
           let writeCarrier;
-          const streamNegotiation = createManagedStreamNegotiation();
+          let streamOffer;
           // This listener runs in the same native owner as the call slot.
           // A Worker-side stream notification cannot attest a live attempt.
           const assistantOpenings = new WeakMap();
@@ -2756,6 +2731,7 @@ export function applyNativeWebOwner(
                     ? {
                         id: frame.attemptId,
                         turn: frame.turn,
+                        step: frame.step,
                         cursor: session.seq - 1,
                         next: 0,
                       }
@@ -2892,6 +2868,7 @@ export function applyNativeWebOwner(
             );
             return read;
           }
+          const retiredWriteCarriers = new Set();
           scope.connection.fetch.register({
             // Native exact Fetch routes are delivered only to the authenticated
             // owner Peer. This path is consumed by the managed Host transport.
@@ -2901,6 +2878,7 @@ export function applyNativeWebOwner(
             async fetch(request) {
               if (!current())
                 return new globalThis.Response(null, { status: 404 });
+              const opening = writeCarrier;
               const value = await request.json();
               if (
                 value?.adapterId === id &&
@@ -2911,6 +2889,12 @@ export function applyNativeWebOwner(
                 if (request.signal.aborted)
                   return new globalThis.Response(null, { status: 404 });
                 if (
+                  (opening !== writeCarrier &&
+                    value.carrier !== writeCarrier) ||
+                  retiredWriteCarriers.has(value.carrier)
+                )
+                  return globalThis.Response.json(false);
+                if (
                   writeCarrier !== value.carrier &&
                   (scheduleWrites.size ||
                     [...modelCalls.values()].some(
@@ -2918,9 +2902,33 @@ export function applyNativeWebOwner(
                     ))
                 )
                   return globalThis.Response.json(false);
-                streamNegotiation.open(value.carrier);
+                let accepted;
+                if (value.managed !== undefined) {
+                  if (
+                    value.managed?.adapterId !== id ||
+                    value.managed?.carrier !== value.carrier ||
+                    !modelAdapter.managedStream ||
+                    !account?.acceptManagedCarrier ||
+                    (writeCarrier === value.carrier &&
+                      streamOffer !== value.managed.offer)
+                  )
+                    return globalThis.Response.json(false);
+                  try {
+                    accepted = account.acceptManagedCarrier(value.managed);
+                  } catch {
+                    return globalThis.Response.json(false);
+                  }
+                  if (!accepted) return globalThis.Response.json(false);
+                } else {
+                  if (writeCarrier === value.carrier && streamOffer)
+                    return globalThis.Response.json(false);
+                  account?.acceptManagedCarrier?.(undefined);
+                }
+                if (writeCarrier && writeCarrier !== value.carrier)
+                  retiredWriteCarriers.add(writeCarrier);
+                streamOffer = accepted?.offer;
                 writeCarrier = value.carrier;
-                return globalThis.Response.json(true);
+                return globalThis.Response.json(accepted ?? true);
               }
               if (
                 value?.adapterId === id &&
@@ -3365,6 +3373,7 @@ export function applyNativeWebOwner(
             active,
             purpose,
             invocation,
+            reasoningEffort,
           ) {
             const key = JSON.stringify([
               selection.sessionId,
@@ -3392,26 +3401,37 @@ export function applyNativeWebOwner(
             try {
               active.throwIfAborted();
               const carrier = writeCarrier;
-              const { offer } = streamNegotiation;
+              const offer = streamOffer;
               if (
                 modelAdapter.managedStream &&
-                carrier &&
-                offer &&
-                invocation &&
                 !purpose &&
                 !selection.teamGrantEpoch &&
                 !selection.teamHistorySubjects &&
                 !selection.teamHistoryReturns &&
-                !selection.subagentGrantEpoch &&
                 !selection.brandMediaGrant
               ) {
                 const agent = scope.agents.get(selection.sessionId);
-                // PR 2 can only stage this preparation after its authenticated
-                // prove. Require adoption on this exact DSH invocation signal.
-                const locator =
+                const opening = assistantOpenings.get(
+                  original(session),
+                )?.active;
+                // Every native opening consumes its own dispatch. The adopted
+                // human receipt stays fixed through later steps of that turn.
+                const managed =
                   agent &&
-                  account?.readTurnPreparationReceipt?.(agent, invocation);
-                if (locator) {
+                  account?.takeManagedTurnReceipt?.(
+                    agent,
+                    invocation,
+                    opening,
+                    {
+                      provider: selection.provider,
+                      model: selection.model,
+                      reasoningEffort,
+                    },
+                  );
+                if (managed) {
+                  const { locator, modelChoice } = managed;
+                  if (!carrier || !offer)
+                    throw Error('Native managed stream carrier is unavailable');
                   const request = Buffer.from(
                     JSON.stringify({
                       ...selection,
@@ -3419,13 +3439,17 @@ export function applyNativeWebOwner(
                       recipient: owned.recipient,
                       offer,
                       locator,
+                      modelChoice,
                     }),
                   );
-                  if (request.byteLength <= 1536)
-                    return {
-                      managedSelection: request.toString('base64url'),
-                      release,
-                    };
+                  if (request.byteLength > 1536)
+                    throw Error(
+                      'Native managed stream selection exceeds limit',
+                    );
+                  return {
+                    managedSelection: request.toString('base64url'),
+                    release,
+                  };
                 }
               }
               const endpoint = new URL(
@@ -3456,12 +3480,6 @@ export function applyNativeWebOwner(
               }
               const { reference } = await response.json();
               active.throwIfAborted();
-              if (modelAdapter.managedStream)
-                streamNegotiation.confirm(
-                  carrier,
-                  reference,
-                  response.headers.get('x-allrice-managed-stream-proof'),
-                );
               return { reference, recipient: owned.recipient, release };
             } catch (error) {
               await release();
@@ -3510,7 +3528,7 @@ export function applyNativeWebOwner(
                   lifetime: signal,
                   resolveCallReference,
                   ...(modelAdapter.managedStream &&
-                  account?.readTurnPreparationReceipt
+                  account?.takeManagedTurnReceipt
                     ? { managedStream: true }
                     : {}),
                   prepareBrandMediaModelRequest:
@@ -3699,6 +3717,8 @@ export function applyNativeWebOwner(
                         next,
                         configure,
                         signal,
+                        undefined,
+                        { turn: request.turn, step: request.step },
                       )
                     : configure(await next());
                 },
@@ -3706,6 +3726,13 @@ export function applyNativeWebOwner(
               ),
             );
           }
+          // Compute this from the route actually installed above, on the
+          // same native owner that publishes the authenticated adapter ID.
+          registeredModel.rootModelRouting =
+            managed?.accountRootModelRoutingProof?.(
+              modelAdapter,
+              Boolean(scoped && managed.readAccountModel),
+            );
         },
       );
       if (
@@ -3755,6 +3782,7 @@ export function applyNativeWebOwner(
           v: 1,
           nonce,
           modelAdapterId: registeredModel?.id,
+          rootModelRouting: registeredModel?.rootModelRouting,
           authenticatedUrl: ctx.connection.authenticatedUrl(baseUrl),
         }),
         { flag: 'wx', mode: 0o600 },

@@ -26,7 +26,10 @@ import {
   accountPublicationKindHeader,
   accountPublicationPinMaxMs,
   accountPublicationPeerHeader,
+  DataAccessError,
+  DEntryA2WriteFrozenError,
   DEntryAccountPublicationSchema,
+  DEntryAccountPublicationSourceDenied,
   publishDEntryAccountOutput,
 } from '@allrice/database';
 import { createPendingWork } from './pending-work.mjs';
@@ -171,6 +174,7 @@ export function createDEntryNativeGateway({
       owners.add(abort);
       return work.run(async () => {
         let worker, peer, response, workerClosed;
+        let closingBrowserForWorkerFailure = false;
         let rejection = 403;
         try {
           if (stopping) throw Error('D_ENTRY_STOPPING');
@@ -390,17 +394,35 @@ export function createDEntryNativeGateway({
           });
           workerClosed = new Promise((resolve) =>
             worker.once('close', (code) => {
-              if (account && [1012, 4401, 4403].includes(code))
+              if (
+                account &&
+                accountCloseCode !== 4403 &&
+                [1011, 1012, 4401, 4403].includes(code)
+              )
                 accountCloseCode = code;
+              else if (account && code === 1006 && accountCloseCode === 1000)
+                accountCloseCode = 1011;
               resolve();
             }),
           );
           const terminate = () => worker.terminate();
           abort.signal.addEventListener('abort', terminate, { once: true });
+          const loseWorker = (reason) => {
+            if (
+              account &&
+              !abort.signal.aborted &&
+              peer?.readyState === WebSocket.OPEN
+            ) {
+              if (accountCloseCode === 1000) accountCloseCode = 1011;
+              closingBrowserForWorkerFailure = true;
+              peer.close(accountCloseCode);
+            }
+            stop(reason);
+          };
           // Let an accepted page owner forward its exact closed/end frames
           // already delivered before the Worker WebSocket close event.
           if ((!page && !account) || input.scopeId) worker.once('close', stop);
-          worker.on('error', stop);
+          worker.on('error', loseWorker);
           if (page || account)
             worker.once('unexpected-response', (_, response) => {
               if ([400, 401, 403, 404, 503].includes(response.statusCode))
@@ -505,8 +527,11 @@ export function createDEntryNativeGateway({
                 for (const [ws, answered] of pongs) {
                   if (ws.readyState !== WebSocket.OPEN) continue;
                   if (!answered) {
-                    ws.terminate();
-                    stop();
+                    if (ws === worker && account) loseWorker();
+                    else {
+                      ws.terminate();
+                      stop();
+                    }
                     return;
                   }
                   ping(ws);
@@ -632,7 +657,20 @@ export function createDEntryNativeGateway({
                 })
                 .catch(async (error) => {
                   if (!account || abort.signal.aborted) throw error;
-                  peer.close(4403);
+                  const denied =
+                    error instanceof DataAccessError &&
+                    !(error instanceof DEntryA2WriteFrozenError) &&
+                    !(error instanceof DEntryAccountPublicationSourceDenied) &&
+                    (error.code === 'authorization_denied' ||
+                      error.code === 'not_found');
+                  const expired =
+                    error instanceof DataAccessError &&
+                    error.code === 'authentication_required';
+                  if (accountCloseCode === 4403 || denied) peer.close(4403);
+                  else if (accountCloseCode === 4401 || expired)
+                    peer.close(4401);
+                  else if (accountCloseCode === 1012) peer.close(1012);
+                  else peer.close(1011);
                   await browserClosed;
                 })
                 .finally(stop),
@@ -653,6 +691,7 @@ export function createDEntryNativeGateway({
             await rejectHttp(rejection);
         } finally {
           abort.abort();
+          if (closingBrowserForWorkerFailure) await browserClosed;
           peer?.terminate();
           socket.destroy();
           worker?.terminate();

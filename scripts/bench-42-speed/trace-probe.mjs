@@ -14,6 +14,7 @@ import { clearInterval, setInterval } from 'node:timers';
 import { pathToFileURL } from 'node:url';
 import { getCallSites } from 'node:util';
 import { createTraceWriter } from './trace-writer.mjs';
+import { installGuestPhases } from './guest-phase-probe.mjs';
 
 const symbol = Symbol.for('allrice.bench-42.trace');
 const use = "globalThis[Symbol.for('allrice.bench-42.trace')]";
@@ -539,8 +540,15 @@ function executionSource(source) {
       bind,
       bind +
         use +
-        '.bind(call.native.callId, accountAdmission?.requestId ?? scope.requestId);',
+        '.bind(call.native, accountAdmission?.requestId ?? scope.requestId);',
       'reference-call-binding',
+    ],
+    [
+      'if (evidence && author) {',
+      'if (managed) ' +
+        use +
+        '.managedCheckpoint(request, "reserve", call.native);\nif (evidence && author) {',
+      'managed-reserve',
     ],
     [
       egress,
@@ -629,6 +637,8 @@ function streamAdmissionSource(source) {
   const dispatch = 'async dispatch(response, active) {';
   const redeem = 'await input.redeemManaged(call, active);';
   const issue = 'handles.set(handle, { request, signal, stream, expires });';
+  const consume =
+    'return { prepare: owned.stream.prepare, wake: owned.stream.wake };';
   const end = /managed\?\.close\(\);\s+throw error;\s+\}\s+(?=\},\s+\};)/u.exec(
     source,
   )?.[0];
@@ -655,13 +665,22 @@ function streamAdmissionSource(source) {
       redeem,
       'await ' +
         use +
-        '.withinReference(request, () => input.redeemManaged(call, active));',
+        '.withinReference(request, () => input.redeemManaged(call, active));\n' +
+        use +
+        '.managedCheckpoint(request, "redeem", call.native);',
       'stream-redeem',
     ],
     [
       issue,
-      issue + '\n' + use + '.issueManaged(request);',
+      issue + '\n' + use + '.issueManaged(request, handle);',
       'stream-managed-issue',
+    ],
+    [
+      consume,
+      use +
+        '.managedCheckpoint(actual, "consume", owned.stream.call.native, handle);\n' +
+        consume,
+      'stream-managed-consume',
     ],
   ])
     source = replaceObservation(source, anchor, change, label);
@@ -684,6 +703,11 @@ function egressSource(source) {
   const live = 'if (!state.active) {';
   const route = 'const service = services.find(';
   const resolved = 'if (service) {';
+  const admission = 'const admission = (async () => {';
+  const admissionEnd = /\}\)\(\);\s+if \(resolved\?\.deadline\) \{/u.exec(
+    handler,
+  )?.[0];
+  if (!admissionEnd) throw Error('BENCH_TRACE_ANCHOR_CHANGED egress-admission');
   const fail =
     'await withLinkedAbortSignal([disconnect.signal, state.controller.signal],';
   handler = replaceObservation(
@@ -726,6 +750,20 @@ function egressSource(source) {
     resolved,
     resolved + '\nobservedStage = undefined;',
     'egress-service-resolve',
+  );
+  handler = replaceObservation(
+    handler,
+    admission,
+    'const admission = ' +
+      use +
+      '.withServiceAdmission(req, service.id, async () => {',
+    'egress-admission-start',
+  );
+  handler = replaceObservation(
+    handler,
+    admissionEnd,
+    admissionEnd.replace('})();', '});'),
+    'egress-admission-end',
   );
   return source.slice(0, start) + handler + source.slice(end);
 }
@@ -915,6 +953,8 @@ function guestControlHostSource(source) {
       'const benchControl = ' +
         use +
         '.logicalScope("guest-control", body.command, "request");\n' +
+        use +
+        '.rememberServiceAdmission(request, benchControl);\n' +
         'return ' +
         use +
         '.logicalRun(benchControl, async () => {\n' +
@@ -973,6 +1013,78 @@ function idleReadSource(source) {
       'idle-' + kind,
     );
   return source;
+}
+
+function readCaller(source, anchor, origin, caller, phase) {
+  return replaceObservation(
+    source,
+    anchor,
+    use +
+      '.withReadCaller(' +
+      JSON.stringify(origin) +
+      ', ' +
+      JSON.stringify(caller) +
+      ', ' +
+      JSON.stringify(phase) +
+      ', () => ' +
+      anchor +
+      ')',
+    'read-caller-' + caller + '-' + phase,
+  );
+}
+
+function accountWatchSource(source) {
+  const anchor = 'async currentVm() {';
+  const tail = /return binding;\s*\},\s*intervalMs: 1_000,/u.exec(source)?.[0];
+  if (!tail) throw Error('BENCH_TRACE_ANCHOR_CHANGED watch-account');
+  source = replaceObservation(
+    source,
+    anchor,
+    'currentVm() { return ' +
+      use +
+      '.withReadCaller("idle-background", "watchAccount", "currentVm", async () => {',
+    'watch-account-start',
+  );
+  return replaceObservation(
+    source,
+    tail,
+    'return binding; }); }, intervalMs: 1_000,',
+    'watch-account-end',
+  );
+}
+
+function nativeOwnerReadSource(source) {
+  const startup = 'function stage(next) {';
+  source = replaceObservation(
+    source,
+    startup,
+    startup + '\n' + use + '.nativeOwnerStartup(input.scope.binding, next);',
+    'native-owner-startup',
+  );
+  const start = source.indexOf(
+    'async function readCurrent(requestSignal, assertCurrent, read) {',
+  );
+  const end = source.indexOf('function assertVmForRead(', start);
+  if (start < 0 || end < start)
+    throw Error('BENCH_TRACE_ANCHOR_CHANGED native-owner-read');
+  const section = source.slice(start, end);
+  const anchor = 'await assertCurrent(current);';
+  const parts = section.split(anchor);
+  if (parts.length !== 3)
+    throw Error('BENCH_TRACE_ANCHOR_CHANGED native-owner-proof');
+  return (
+    source.slice(0, start) +
+    parts[0] +
+    'await ' +
+    use +
+    '.withReadCaller("native-owner", "readCurrent", "before", () => assertCurrent(current));' +
+    parts[1] +
+    'await ' +
+    use +
+    '.withReadCaller("native-owner", "readCurrent", "after", () => assertCurrent(current));' +
+    parts[2] +
+    source.slice(end)
+  );
 }
 
 function observeLeaseRetry(
@@ -1066,6 +1178,127 @@ export function guestTracePath(runId) {
   return '/tmp/allrice-b42-' + runId + '.jsonl';
 }
 
+export function guestFollowFrameSource(source, runId) {
+  const path = guestTracePath(runId);
+  const anchor =
+    /return \{ value: \{ allriceFollowFrame: (id\d*) \}, claimed \};/u.exec(
+      source,
+    );
+  if (!anchor)
+    throw Error('BENCH_TRACE_ANCHOR_CHANGED guest-publication-frame');
+  const observed = replaceObservation(
+    source,
+    anchor[0],
+    'bench42FollowFrame(' +
+      anchor[1] +
+      ', publication.root, value);' +
+      anchor[0],
+    'guest-publication-frame',
+  );
+  return (
+    `import { appendFile as benchFollowAppend } from 'node:fs';
+import { createHash as benchFollowHash } from 'node:crypto';
+function bench42FollowFrame(id, root, value) {
+  const hash = (value) => benchFollowHash('sha256').update(value).digest('hex').slice(0, 24);
+  const snapshot = value?.type === 'snapshot';
+  const terminalCursors = snapshot && Array.isArray(value.records)
+    ? value.records.flatMap((record) => {
+        const event = record?.event;
+        return event?.type === 'turn/end' && Number.isSafeInteger(event.seq) ? [event.seq] : [];
+      })
+    : [];
+  benchFollowAppend('${path}', JSON.stringify({
+    stage: 'guest.follow_frame', frameKey: hash(id), sessionKey: hash(root),
+    cursor: value?.event?.seq, turn: value?.event?.data?.turn,
+    terminal: value?.event?.type === 'turn/end' || terminalCursors.length > 0,
+    ...(snapshot && { snapshot }),
+    ...(terminalCursors.length && { terminalCursors }),
+    atGuestMonoMs: Number(process.hrtime.bigint()) / 1e6,
+  }) + '\\n', { mode: 0o600 }, () => {});
+}
+` + observed
+  );
+}
+
+function followClaimSource(source) {
+  const anchor =
+    /await socket\s*\.sendPinned\(source, browserCancel\.signal, async \(signal\) => \{/u.exec(
+      source,
+    )?.[0];
+  if (!anchor) throw Error('BENCH_TRACE_ANCHOR_CHANGED follow-claim');
+  return replaceObservation(
+    source,
+    anchor,
+    anchor +
+      use +
+      '.trackFollowClaim(signal, pinned.allriceFollowFrame, streamId);',
+    'follow-claim',
+  );
+}
+
+function workerPublicationSource(source) {
+  const start = source.indexOf('async function claimFrame(delivery, claim) {');
+  const end = source.indexOf(
+    'async function sendPinned(sources, caller, claim) {',
+    start,
+  );
+  if (start < 0 || end < start)
+    throw Error('BENCH_TRACE_ANCHOR_CHANGED worker-publication');
+  let section = source.slice(start, end);
+  for (const [anchor, insertion, after, phase] of [
+    [
+      'const id = randomUUID();',
+      '.publicationFrame("offer", id);',
+      true,
+      'offer',
+    ],
+    [
+      'const held = await claim(checking);',
+      '.publicationFrame("claimed", id, checking);',
+      true,
+      'claim',
+    ],
+    [
+      'await publishAccount(proof, token, delivery, () => {',
+      '.publicationFrame("pg-start", pin?.id);',
+      false,
+      'pg-start',
+    ],
+    [
+      `sent = send(wrapped.slice(0, -1) + ',"pin":' + receipt + '}');`,
+      '.publicationFrame("pg-handoff", pin.id);',
+      true,
+      'pg-handoff',
+    ],
+    ['await sent;', '.publicationFrame("joined", pin?.id);', true, 'joined'],
+  ]) {
+    section = replaceObservation(
+      section,
+      anchor,
+      after ? anchor + use + insertion : use + insertion + anchor,
+      'worker-publication-' + phase,
+    );
+  }
+  section = replaceObservation(
+    section,
+    'await sent;',
+    use + '.publicationFrame("pg-end", pin?.id);await sent;',
+    'worker-publication-pg-end',
+  );
+  const socket = /void sent\.catch\(\(\) => \{\s*\}\);/u.exec(section)?.[0];
+  if (!socket)
+    throw Error('BENCH_TRACE_ANCHOR_CHANGED worker-publication-socket');
+  section = replaceObservation(
+    section,
+    socket,
+    'void sent.then(() => ' +
+      use +
+      '.publicationFrame("socket-complete", pin?.id), () => {});',
+    'worker-publication-socket',
+  );
+  return source.slice(0, start) + section + source.slice(end);
+}
+
 export function guestSource(source, runId) {
   const path = guestTracePath(runId);
   const request = 'const response = await fetch(this.endpoint, {';
@@ -1113,6 +1346,12 @@ export function guestReferenceSource(source, runId) {
   const path = guestTracePath(runId);
   source = replaceObservation(
     source,
+    "          'llm',\n          'connection',",
+    "          'llm',\n          'systemPrompt',\n          'connection',",
+    'guest-phase-system-prompt-provider',
+  );
+  source = replaceObservation(
+    source,
     '    toolTurn,\n    automationInput(id) {',
     `    toolTurn,
     bench42Turn(id) {
@@ -1136,8 +1375,44 @@ export function guestReferenceSource(source, runId) {
     '              delegations.toolTurn,\n              delegations.bench42Turn,',
     'guest-turn-claim-bridge',
   );
+  source = replaceObservation(
+    source,
+    'const removeAntProof = ctx',
+    'const benchPhases = installGuestPhases(scope, original, delegations.bench42Turn, bench42ReferenceKey, bench42GuestMark);\nconst removeAntProof = ctx',
+    'guest-phase-install',
+  );
+  for (const [pattern, kind] of [
+    [
+      /await observePromptOrigins\(\s*scope,\s*found\.session,\s*value\.cursor,\s*value\.turn,\s*value\.purpose,\s*delegations,\s*globalThis\.AbortSignal\.any/u,
+      'model-proof-history',
+    ],
+    [
+      /await observePromptOrigins\(\s*scope,\s*found\.session,\s*value\.cursor,\s*value\.turn,\s*value\.purpose,\s*delegations,\s*active,/u,
+      'vocational-receipt-history',
+    ],
+    [
+      /await observePromptOrigins\(\s*scope,\s*session,\s*session\.seq - 1,\s*turn,\s*request\.purpose \?\? 'assistant',/u,
+      'vocational-history',
+    ],
+    [
+      /const origin = await observePromptOrigins\(\s*scope,\s*session,\s*session\.seq - 1,\s*turn,\s*'compaction',/u,
+      'team-history',
+    ],
+  ]) {
+    const anchor = pattern.exec(source)?.[0];
+    if (!anchor) throw Error('BENCH_TRACE_ANCHOR_CHANGED guest-' + kind);
+    source = replaceObservation(
+      source,
+      anchor,
+      anchor.replace(
+        'observePromptOrigins(',
+        'benchPhases.history("' + kind + '", observePromptOrigins, ',
+      ),
+      'guest-' + kind,
+    );
+  }
   const entry =
-    /async function resolveCallReference\(\s*selection,\s*active,\s*purpose,\s*invocation,?\s*\) \{/u.exec(
+    /async function resolveCallReference\(\s*selection,\s*active,\s*purpose,\s*invocation,?\s*(?:reasoningEffort,?\s*)?\) \{/u.exec(
       source,
     )?.[0];
   if (!entry) throw Error('BENCH_TRACE_ANCHOR_CHANGED guest-reference-owner');
@@ -1149,24 +1424,47 @@ export function guestReferenceSource(source, runId) {
     source.indexOf(entry, start + entry.length) !== -1
   )
     throw Error('BENCH_TRACE_ANCHOR_CHANGED guest-reference-owner');
-  const body = replaceObservation(
+  let body = replaceObservation(
     source.slice(start, end),
     'const response = await globalThis.fetch(endpoint, {',
-    'const response = await bench42ReferenceFetch(owned.recipient, delegations.bench42Turn(selection.sessionId), endpoint, {',
+    'const response = await bench42ReferenceFetch(owned.recipient, delegations.bench42Turn(selection.sessionId), { purpose: purpose ?? "assistant", offer: !!offer, invocation: !!invocation, teamGrant: !!selection.teamGrantEpoch, teamHistory: !!selection.teamHistorySubjects, teamReturns: !!selection.teamHistoryReturns, subagentGrant: !!selection.subagentGrantEpoch, brandMediaGrant: !!selection.brandMediaGrant }, endpoint, {',
     'guest-reference-fetch',
+  );
+  body = replaceObservation(
+    body,
+    "managedSelection: request.toString('base64url'),",
+    'managedSelection: bench42ManagedAdoption(request, locator, opening.step),',
+    'guest-managed-adoption',
   );
   return (
     `import { appendFile as bench42ReferenceAppend } from 'node:fs';
 import { createHash as bench42ReferenceHash } from 'node:crypto';
+${installGuestPhases.toString()}
+function bench42GuestMark(mark) {
+  bench42ReferenceAppend('${path}', JSON.stringify(mark) + '\\n', { mode: 0o600 }, () => {});
+}
 function bench42ReferenceKey(value) {
   return bench42ReferenceHash('sha256').update(value).digest('hex').slice(0, 24);
 }
-async function bench42ReferenceFetch(recipient, turn, endpoint, options) {
+function bench42ManagedAdoption(bytes, locator, step) {
+  const selection = bytes.toString('base64url');
+  const { sessionId, scopeId, turn, messageId, requestId, sequence } = locator;
+  bench42ReferenceAppend('${path}', JSON.stringify({
+    stage: 'guest.managed_adoption', step, sequence, turn,
+    referenceKey: bench42ReferenceKey('managed:' + selection),
+    requestKey: bench42ReferenceKey(requestId),
+    scopeKey: bench42ReferenceKey(scopeId), sessionKey: bench42ReferenceKey(sessionId),
+    turnKey: bench42ReferenceKey(JSON.stringify([sessionId, scopeId, turn, messageId])),
+    atGuestMonoMs: Number(process.hrtime.bigint()) / 1e6,
+  }) + '\\n', { mode: 0o600 }, () => {});
+  return selection;
+}
+async function bench42ReferenceFetch(recipient, turn, route, endpoint, options) {
   const referenceRequestKey = bench42ReferenceKey(recipient);
   const note = (stage) => {
     const atGuestMonoMs = Number(process.hrtime.bigint()) / 1e6;
     bench42ReferenceAppend('${path}',
-      JSON.stringify({ stage, atGuestMonoMs, referenceRequestKey, ...turn }) + '\\n',
+      JSON.stringify({ stage, atGuestMonoMs, referenceRequestKey, ...turn, route }) + '\\n',
       { mode: 0o600 }, () => {});
   };
   note('guest.reference_send');
@@ -1201,13 +1499,13 @@ export function guestTurnControlSource(source, runId) {
       'clear',
     ],
     [
-      'readPrep: (id, signal, model) => turnReader.readPrep(id, signal, Boolean(config.brandMedia), model),',
-      'readPrep: (id, signal, model) => bench42TurnRead("read-turn-prep", id, benchReadTurn?.(id), () => turnReader.readPrep(id, signal, Boolean(config.brandMedia), model)),',
+      'readPrep: (id, signal, model, picker) => turnReader.readPrep(id, signal, Boolean(config.brandMedia), model, picker),',
+      'readPrep: (id, signal, ...options) => bench42TurnRead("read-turn-prep", id, benchReadTurn?.(id), () => turnReader.readPrep(id, signal, Boolean(config.brandMedia), ...options)),',
       'prep',
     ],
     [
       'readDispatch: turnReader.readDispatch,',
-      'readDispatch: (id, signal, model) => bench42TurnRead("read-turn-dispatch", id, benchReadTurn?.(id), () => turnReader.readDispatch(id, signal, model)),',
+      'readDispatch: (id, ...options) => bench42TurnRead("read-turn-dispatch", id, benchReadTurn?.(id), () => turnReader.readDispatch(id, ...options)),',
       'dispatch',
     ],
   ])
@@ -1217,9 +1515,84 @@ export function guestTurnControlSource(source, runId) {
       replacement,
       'guest-turn-' + label,
     );
+  const first = source.indexOf("'sync-model-v5':");
+  const last = source.indexOf('ctx.connection.fetch.register', first);
+  if (first < 0 || last <= first)
+    throw Error('BENCH_TRACE_ANCHOR_CHANGED guest-model-sync-handler');
+  let sync = source.slice(first, last);
+  const reply =
+    /signal\.throwIfAborted\(\);\s*return \{ \.\.\.operation, outcome \};/u.exec(
+      sync,
+    )?.[0];
+  if (!reply) throw Error('BENCH_TRACE_ANCHOR_CHANGED guest-model-sync-reply');
+  for (const [anchor, replacement, label] of [
+    [
+      'const deadline = z.number().finite().positive().parse(args.deadline);',
+      'const deadline = z.number().finite().positive().parse(args.deadline); const observeSync = bench42GuestModelSync(args.id, operation, deadline); observeSync("entered"); try {',
+      'model-sync-entered',
+    ],
+    [
+      'const result = await ctx.sessionController.selectModel({',
+      'observeSync("select.start"); const result = await ctx.sessionController.selectModel({',
+      'model-sync-select-start',
+    ],
+    [
+      'if (!isDeepStrictEqual(result.selected, selected) ||',
+      'observeSync("select.end"); if (!isDeepStrictEqual(result.selected, selected) ||',
+      'model-sync-select-end',
+    ],
+    [
+      '!(await ctx.sessions.flush(live))',
+      '!(await bench42GuestSyncFlush(observeSync, () => ctx.sessions.flush(live)))',
+      'model-sync-flush',
+    ],
+    [
+      reply,
+      'observeSync.finish(outcome); ' +
+        reply +
+        ' } catch (error) { observeSync.finish("error"); throw error; }',
+      'model-sync-outcome',
+    ],
+  ])
+    sync = replaceObservation(sync, anchor, replacement, 'guest-' + label);
+  source = source.slice(0, first) + sync + source.slice(last);
   return (
-    `import { appendFile as bench42TurnAppend } from 'node:fs';
+    `import { appendFile as bench42TurnAppend, appendFileSync as bench42ModelAppend } from 'node:fs';
 import { createHash as bench42TurnHash, randomBytes as bench42TurnRandom } from 'node:crypto';
+function bench42GuestModelSync(id, operation, deadline) {
+  const hash = (value) => typeof value === 'string' ? bench42TurnHash('sha256').update(value).digest('hex').slice(0, 24) : undefined;
+  const keys = { sessionKey: hash(id), requestKey: hash(operation.requestId), scopeKey: hash(operation.scopeId) };
+  const marks = [];
+  let sealed = false;
+  const observe = (phase, fields) => {
+    marks.push({
+      stage: 'guest.model_sync', phase, ...keys, ...fields,
+      remainingMs: deadline - performance.now(),
+      atGuestMonoMs: Number(process.hrtime.bigint()) / 1e6,
+    });
+  };
+  observe.finish = (outcome) => {
+    if (sealed) return;
+    sealed = true;
+    observe(outcome);
+    observe('sealed', { count: marks.length });
+    try {
+      bench42ModelAppend('${path}', marks.map((mark) => JSON.stringify(mark)).join('\\n') + '\\n', { mode: 0o600 });
+    } catch {}
+  };
+  return observe;
+}
+async function bench42GuestSyncFlush(observe, flush) {
+  observe('flush.start');
+  try {
+    const done = await flush();
+    observe(done ? 'flush.end' : 'flush.error');
+    return done;
+  } catch (error) {
+    observe('flush.error');
+    throw error;
+  }
+}
 async function bench42TurnRead(command, id, turn, read) {
   const readKey = bench42TurnRandom(12).toString('hex');
   const sessionKey = bench42TurnHash('sha256').update(id).digest('hex').slice(0, 24);
@@ -1240,6 +1613,234 @@ async function bench42TurnRead(command, id, turn, read) {
   }
 }
 ` + source
+  );
+}
+
+export function guestTurnStateSource(source, runId) {
+  const path = guestTracePath(runId);
+  const dispatch =
+    /if \(prepared\s*&&\s*'authority' in prepared\.candidate\s*&&\s*!pushed\s*&&\s*input\.eligible\(agent\)\)/u.exec(
+      source,
+    )?.[0];
+  if (!dispatch)
+    throw Error('BENCH_TRACE_ANCHOR_CHANGED guest-turn-state-dispatch');
+  for (const [anchor, mark, label] of [
+    [
+      'const matching = pending && matchesOccurrence(pending, message);',
+      'bench42TurnState("claim", agent.session.id, pending, { turn, matched: !!matching, priorTurn: prior?.turn });',
+      'claim',
+    ],
+    [
+      'const [message] = inputs;',
+      'bench42TurnState("enter", agent.session.id, prep?.candidate, { turn, callerMatches: prep?.caller === caller, inputCount: inputs.length, sourceKinds: messages.map(({ source }) => source.kind).filter((kind) => /^[a-z-]{1,32}$/u.test(kind)), messageMatches: !!(message && prep && message.id === prep.messageId), claimTurn: claim?.turn });',
+      'enter',
+    ],
+    [
+      dispatch,
+      'bench42TurnState("dispatch", agent.session.id, prepared?.candidate, { turn: position?.turn, step: position?.step, callerMatches: prepared?.caller === signal, entered: !!prepared?.entered, pushed: !!pushed, wantsModel });',
+      'dispatch',
+    ],
+  ])
+    source = replaceObservation(
+      source,
+      anchor,
+      label === 'dispatch' ? mark + anchor : anchor + mark,
+      'guest-turn-state-' + label,
+    );
+  const invocation =
+    /if \(!prepared\s*\|\|\s*!\('authority' in prepared\.candidate\)\s*\|\|\s*!input\.eligible\(agent\)\)\s*return;/u.exec(
+      source,
+    )?.[0];
+  if (!invocation)
+    throw Error('BENCH_TRACE_ANCHOR_CHANGED guest-turn-state-invocation');
+  source = replaceObservation(
+    source,
+    invocation,
+    invocation.replace(
+      'return;',
+      '{ bench42TurnState("invocation-unavailable", agent.session.id, prepared?.candidate, { turn: position?.turn, step: position?.step }); return; }',
+    ),
+    'guest-turn-state-invocation',
+  );
+  return (
+    `import { appendFile as benchTurnStateAppend } from 'node:fs';
+import { createHash as benchTurnStateHash } from 'node:crypto';
+function bench42TurnState(phase, id, candidate, facts) {
+  const hash = (value) => benchTurnStateHash('sha256').update(value).digest('hex').slice(0, 24);
+  benchTurnStateAppend('${path}', JSON.stringify({
+    stage: 'guest.turn_state', phase, sessionKey: hash(id),
+    requestKey: candidate && hash(candidate.locator.requestId),
+    scopeKey: candidate && hash(candidate.locator.scopeId),
+    version: candidate ? ('authority' in candidate ? 2 : 1) : undefined,
+    modelRoute: !!candidate?.preparation.modelRoute,
+    atGuestMonoMs: Number(process.hrtime.bigint()) / 1e6,
+    ...facts,
+  }) + '\\n', { mode: 0o600 }, () => {});
+}
+` + source
+  );
+}
+
+export function guestScheduleMutationSource(source, runId) {
+  const path = guestTracePath(runId);
+  const head = 'async function runAccountScheduleMutation(input) {';
+  const tail = 'function installAccountScheduleToolAuthority(';
+  const start = source.indexOf(head);
+  const end = source.indexOf(tail, start);
+  if (start < 0 || end < start)
+    throw Error('BENCH_TRACE_ANCHOR_CHANGED guest-schedule-mutation');
+  let section = source.slice(start, end);
+  let entry = source.slice(end);
+  entry = replaceObservation(
+    entry,
+    'const callCursor = turn?.calls.get(exec.callId);',
+    `const callCursor = turn?.calls.get(exec.callId);
+    if (name === 'schedule_create')
+      bench42ScheduleNote('tool.entry', agent.id, String(exec.callId), {
+        hasTurn: !!turn, hasSource: !!source, hasCursor: callCursor != null,
+        sameAgent: exec.agent === agent, hasParent: exec.parent !== undefined,
+      });`,
+    'guest-schedule-tool-entry',
+  );
+  const occurrenceGuard =
+    /if \(turns\.get\(agent\.session\) !== turn[\s\S]*?ctx\.tools\.get\(name, agent\) !== definition\)\s+throw Error\(unavailable\);/u.exec(
+      entry,
+    )?.[0];
+  if (!occurrenceGuard)
+    throw Error('BENCH_TRACE_ANCHOR_CHANGED guest-schedule-tool-occurrence');
+  entry = replaceObservation(
+    entry,
+    occurrenceGuard,
+    `const rejection =
+      turns.get(agent.session) !== turn ? 'turn-replaced' :
+      turn.mixed ? 'mixed-input' :
+      turn.calls.get(exec.callId) !== callCursor ? 'call-cursor' :
+      readToolTurn?.(agent.id) !== source.kind ? 'turn-kind' :
+      ctx.agents.get(agent.id) !== agent ? 'agent-replaced' :
+      agent.status !== 'running' ? 'agent-not-running' :
+      admitted().get(name) !== native ? 'tool-not-admitted' :
+      ctx.tools.get(name, agent) !== definition ? 'tool-replaced' : null;
+    if (rejection) {
+      if (name === 'schedule_create')
+        bench42ScheduleNote('occurrence.rejected', agent.id, String(exec.callId), { rejection });
+      throw Error(unavailable);
+    }`,
+    'guest-schedule-tool-occurrence',
+  );
+  for (const [anchor, replacement, name] of [
+    [
+      'const operationId = randomUUID();',
+      `const operationId = randomUUID();
+      const note = (phase, fields = {}) => {
+        if (input.name !== 'schedule_create') return;
+        bench42ScheduleNote(phase, nativeSessionId, operationId, fields);
+      };
+      let attempted = 'occurrence';
+      note('occurrence.start');`,
+      'operation',
+    ],
+    [
+      'input.assertOccurrence();\n    signal.throwIfAborted();',
+      `try {
+        input.assertOccurrence();
+        signal.throwIfAborted();
+      } catch (error) {
+        note('occurrence.error', { aborted: signal.aborted });
+        throw error;
+      }`,
+      'occurrence',
+    ],
+    [
+      'const deadline = await writes.registerSchedule(',
+      'attempted = "register"; note("register.start"); const deadline = await writes.registerSchedule(',
+      'register',
+    ],
+    [
+      'const guarded = AbortSignal.any([signal]);',
+      'note("register.end", { remainingMs: deadline - performance.now() }); const guarded = AbortSignal.any([signal]);',
+      'registered',
+    ],
+    [
+      'const assertStart = () => {',
+      'const assertStart = () => { attempted = "guard-occurrence";',
+      'guard',
+    ],
+    [
+      'throw Error(unavailable);',
+      '  { attempted = "guard-deadline"; note("guard.deadline", { remainingMs: deadline - performance.now() }); throw Error(unavailable); }',
+      'deadline',
+    ],
+    [
+      'assertStart();\n                reachedWrite = true;',
+      'note("persist.check", { remainingMs: deadline - performance.now() }); assertStart();\n                reachedWrite = true;',
+      'persist',
+    ],
+    [
+      'value = await input.execute(guarded);',
+      'attempted = "native-execute"; note("native-execute.start"); value = await input.execute(guarded); note("native-execute.end", { reachedWrite, committed: !!committedScheduleId(value, input.name, input.expectedScheduleId), nativeRejection: value && typeof value === "object" && nativeScheduleRejections.has(value.code) ? value.code : undefined });',
+      'execute',
+    ],
+    [
+      'await writes.finish(nativeSessionId, operationId).catch(() => {',
+      'let confirmed = true; note("receipt.join.start"); await writes.finish(nativeSessionId, operationId).catch(() => {',
+      'receipt',
+    ],
+    [
+      "console.warn('[d-entry-a2] schedule write receipt delivery unconfirmed');",
+      'confirmed = false; note("receipt.join.unconfirmed"); console.warn(\'[d-entry-a2] schedule write receipt delivery unconfirmed\');',
+      'receipt-error',
+    ],
+    [
+      '}\n    else if (!reachedWrite) {',
+      'if (confirmed) note("receipt.join.end"); }\n    else if (!reachedWrite) {',
+      'receipt-end',
+    ],
+    [
+      'if (!reachedWrite)\n            await discard();',
+      'note("error", { attempted, reachedWrite, aborted: signal.aborted, errorName: error instanceof Error ? error.name : undefined }); if (!reachedWrite)\n            await discard();',
+      'error',
+    ],
+  ]) {
+    if (name === 'error' || name === 'occurrence' || name === 'persist') {
+      const normalized =
+        name === 'error'
+          ? /if \(!reachedWrite\)\s+await discard\(\);/u.exec(section)?.[0]
+          : name === 'persist'
+            ? /assertStart\(\);\s+reachedWrite = true;/u.exec(section)?.[0]
+            : /input\.assertOccurrence\(\);\s+signal\.throwIfAborted\(\);/u.exec(
+                section,
+              )?.[0];
+      if (!normalized)
+        throw Error('BENCH_TRACE_ANCHOR_CHANGED guest-schedule-' + name);
+      section = replaceObservation(
+        section,
+        normalized,
+        replacement,
+        'guest-schedule-' + name,
+      );
+    } else
+      section = replaceObservation(
+        section,
+        anchor,
+        replacement,
+        'guest-schedule-' + name,
+      );
+  }
+  return (
+    `import { appendFile as bench42ScheduleAppend } from 'node:fs';
+import { createHash as bench42ScheduleHash } from 'node:crypto';
+const bench42ScheduleKey = (value) => bench42ScheduleHash('sha256').update(value).digest('hex').slice(0, 24);
+function bench42ScheduleNote(phase, session, operation, fields) {
+  bench42ScheduleAppend('${path}', JSON.stringify({
+    stage: 'guest.schedule_write', phase,
+    sessionKey: bench42ScheduleKey(session), operationKey: bench42ScheduleKey(operation),
+    atGuestMonoMs: Number(process.hrtime.bigint()) / 1e6, ...fields,
+  }) + '\\n', { mode: 0o600 }, () => {});
+}
+` +
+    source.slice(0, start) +
+    section +
+    entry
   );
 }
 
@@ -1723,6 +2324,17 @@ export function logicalReadScopes(clock = new AsyncLocalStorage()) {
     logicalScope: scope,
     logicalCurrent: () => store.getStore(),
     logicalRun: (current, callback) => store.run(current, callback),
+    withReadCaller(origin, logicalCaller, logicalPhase, callback) {
+      const current = store.getStore() ?? knownReadOrigin(clock.getStore());
+      return store.run(
+        {
+          ...(current ?? scope(origin, undefined, logicalPhase)),
+          logicalCaller,
+          logicalPhase,
+        },
+        callback,
+      );
+    },
     logicalPhase: (current, logicalKind, callback) =>
       store.run(operation(current, logicalKind), callback),
     logicalMux: (endpoint) =>
@@ -1781,6 +2393,15 @@ function sourceStack(checkout) {
       return relative + ':' + lineNumber + ':' + columnNumber;
     })
     .slice(0, 8);
+}
+
+function shortReadCallerStack(checkout) {
+  return sourceStack(checkout).filter(
+    (frame) =>
+      !frame.includes('/postgres-short-read.') &&
+      !frame.includes('/linked-abort-signal.') &&
+      !/^packages\/database\/(?:src|dist)\/core\/client\./u.test(frame),
+  );
 }
 
 function stackLocations(stack, checkout) {
@@ -1963,19 +2584,77 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
     });
   });
   record('worker.trace_started', { probe });
+  const followClaims = new WeakMap();
+  const serviceAdmissions = new WeakMap();
   globalThis[symbol] = {
     ...logical,
     firstWriteCause: failures.firstWriteCause,
     hashIdentity: key,
     guestReferenceSource: (source) => guestReferenceSource(source, runId),
+    guestFollowFrameSource: (source) => guestFollowFrameSource(source, runId),
+    trackFollowClaim(signal, frame, stream) {
+      followClaims.set(signal, {
+        frameKey: key(frame),
+        streamKey: key(stream),
+      });
+    },
+    publicationFrame(phase, claim, signal) {
+      if (!claim) return;
+      record('worker.follow_frame', {
+        phase,
+        claimKey: key(claim),
+        ...(signal && followClaims.get(signal)),
+      });
+    },
+    rememberServiceAdmission(request, scope) {
+      serviceAdmissions.set(request, logical.captureReadOwner(scope));
+    },
+    withServiceAdmission(request, service, callback) {
+      const caller = serviceAdmissions.get(request);
+      if (caller)
+        return logical.readUnderOwner(caller, 'egress-admission', callback);
+      const reference = requests.get(request);
+      if (reference)
+        return clock.run(reference, () =>
+          logical.withReadCaller(
+            'egress-service',
+            'authorizeService',
+            'egress-admission',
+            callback,
+          ),
+        );
+      const scope = logical.logicalScope(
+        'egress-service',
+        identifier(service),
+        'egress-admission',
+      );
+      return logical.logicalRun(scope, callback);
+    },
     guestAccountFile: (file) =>
       file.path.endsWith('/account-guest-control.js')
         ? { ...file, contents: guestTurnControlSource(file.contents, runId) }
-        : file,
+        : file.path.endsWith('/account-capabilities/turn-context.js')
+          ? { ...file, contents: guestTurnStateSource(file.contents, runId) }
+          : file.path.endsWith('/account-employee-tool-guard.js')
+            ? {
+                ...file,
+                contents: guestScheduleMutationSource(file.contents, runId),
+              }
+            : file,
     guestSource: (file) =>
       file.path.endsWith('/model-gateway/dsh-provider.js')
         ? { ...file, contents: guestSource(file.contents, runId) }
         : file,
+    turnPreparation(staged, locator, candidate) {
+      record('worker.turn_preparation', {
+        requestKey: key(locator.requestId),
+        claimKey: key(locator.scopeId),
+        sessionKey: key(locator.sessionId),
+        ok: staged.staged && staged.scopeId === locator.scopeId,
+        kind: 'authority' in candidate ? 'v2' : 'v1',
+        modelRoute: Boolean(candidate.preparation.modelRoute),
+      });
+    },
     wire(event) {
       writer.record(
         {
@@ -1989,12 +2668,28 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
           atMonoMs: event.atMonoMs,
           workerPid: process.pid,
         },
-        event,
+        { ...event, workerPid: process.pid },
       );
     },
     referenceEnter(request) {
       const entered = now();
-      if (request.method !== 'POST' || !referencePaths.has(request.url)) return;
+      if (request.method !== 'POST') return;
+      if (
+        request.url === '/v1/stream' &&
+        request.headers[managedSelectionHeader] !== undefined
+      ) {
+        const context = {
+          keys: {
+            referenceKey: streamReferenceKey(request),
+            referenceAttemptKey: key(randomUUID()),
+          },
+          managedStream: true,
+        };
+        requests.set(request, context);
+        record('worker.managed_arrived', {}, context, entered);
+        return;
+      }
+      if (!referencePaths.has(request.url)) return;
       const context = { keys: { referenceAttemptKey: key(randomUUID()) } };
       requests.set(request, context);
       record('host.reference_enter', {}, context, entered);
@@ -2013,9 +2708,10 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
         referenceRequestKey: key(recipient),
       });
     },
-    bind(nativeCallId, requestId) {
+    bind(native, requestId) {
       Object.assign(clock.getStore().keys, {
-        nativeCallKey: key(nativeCallId),
+        nativeCallKey: key(native.callId),
+        nativeAttemptKey: key(native.attemptId),
         requestKey: key(requestId),
       });
       record('worker.native_call_bound');
@@ -2024,24 +2720,40 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
       clock.getStore().keys.referenceKey = key(reference);
       record('worker.reference_issued');
     },
-    issueManaged(request) {
-      // The internal handle is issued on this stream request. Only its
-      // correlation key is recorded alongside the same call-binding stages.
+    issueManaged(request, handle) {
+      const context = requests.get(request);
+      context.keys.handleKey = key(handle);
+      record('worker.reference_issued', { modelProtocol: 'managed' }, context);
+    },
+    managedCheckpoint(request, phase, native, handle) {
+      const context = requests.get(request);
+      if (!context?.managedStream) return;
       record(
-        'worker.reference_issued',
-        { modelProtocol: 'managed' },
-        requests.get(request),
+        'worker.managed_checkpoint',
+        {
+          phase,
+          nativeCallKey: key(native.callId),
+          nativeAttemptKey: key(native.attemptId),
+          ...(handle && { handleKey: key(handle) }),
+        },
+        context,
       );
     },
     stream(request, binding, response, callback) {
+      const admission = requests.get(request);
       const keys = {
+        ...admission?.keys,
         sessionKey: key(binding?.native?.sessionId),
         nativeCallKey: key(binding?.native?.callId),
+        nativeAttemptKey: key(binding?.native?.attemptId),
         referenceKey:
-          requests.get(request)?.keys.referenceKey ??
-          streamReferenceKey(request),
+          admission?.keys.referenceKey ?? streamReferenceKey(request),
       };
-      const context = { keys, frames: new Set() };
+      const context = {
+        keys,
+        managedStream: admission?.managedStream,
+        frames: new Set(),
+      };
       return clock.run(context, () => {
         record('worker.stream_fetch');
         response.once('finish', () =>
@@ -2051,13 +2763,11 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
       });
     },
     async streamAdmission(request, signal, callback) {
-      const referenceKey = streamReferenceKey(request);
       const managedStream =
-        referenceKey !== undefined &&
         request.headers[managedSelectionHeader] !== undefined;
-      const context = {
+      const context = requests.get(request) ?? {
         keys: {
-          referenceKey,
+          referenceKey: streamReferenceKey(request),
           referenceAttemptKey: managedStream ? key(randomUUID()) : undefined,
         },
         managedStream,
@@ -2080,7 +2790,8 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
       if (request.url !== '/v1/stream' || request.method !== 'POST') return;
       const referenceKey = streamReferenceKey(request);
       if (!referenceKey) return;
-      requests.set(request, { keys: { referenceKey } });
+      if (!requests.has(request))
+        requests.set(request, { keys: { referenceKey } });
       globalThis[symbol].fault(checkpoint, error, signal, request);
     },
     nativeCallKey: () => clock.getStore()?.keys?.nativeCallKey,
@@ -2257,6 +2968,17 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
         sessionKey: key(sessionId),
       });
     },
+    a4ModelSync(phase, operation, sessionId, remainingMs, error, result) {
+      record('worker.model_sync', {
+        phase,
+        requestKey: key(operation.requestId),
+        claimKey: key(operation.scopeId),
+        sessionKey: key(sessionId),
+        remainingMs,
+        ...result,
+        ...failures.describe(error),
+      });
+    },
     withinShutdownAttempt(attemptId, initiator, callback) {
       return clock.run(
         {
@@ -2313,6 +3035,7 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
         });
     },
     fault(checkpoint, error, signal, request, code, errorType) {
+      const cause = error instanceof Error ? error.cause : undefined;
       record(
         'worker.failure',
         {
@@ -2321,6 +3044,10 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
           errorType: identifier(
             errorType ?? error?.name ?? signal?.reason?.name,
           ),
+          causeCode: firstWriteFailure(cause).code,
+          ...(cause instanceof AggregateError && {
+            causes: cause.errors.slice(0, 4).map(firstWriteFailure),
+          }),
         },
         request ? requests.get(request) : undefined,
       );
@@ -2439,8 +3166,11 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
       // put the same call site at every sample.
       if (probe === 'heavy' && offset === 0)
         sampleOffset = Math.floor(Math.random() * shortReadSampleEvery);
-      const sampled = probe === 'heavy' && offset === sampleOffset;
       const parent = clock.getStore();
+      const captureCaller =
+        probe === 'heavy' &&
+        (offset === sampleOffset ||
+          (!logical.logicalCurrent() && !knownReadOrigin(parent)));
       const observation = {
         ...(parent?.observation?.a4WriteId === undefined
           ? {}
@@ -2451,14 +3181,8 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
         {
           ...parent,
           observation,
-          shortReadCaller: sampled
-            ? sourceStack(localRoot).filter(
-                (frame) =>
-                  !frame.includes('/postgres-short-read.') &&
-                  !/^packages\/database\/(?:src|dist)\/core\/client\./u.test(
-                    frame,
-                  ),
-              )
+          shortReadCaller: captureCaller
+            ? shortReadCallerStack(localRoot)
             : undefined,
         },
         callback,
@@ -2482,7 +3206,25 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
       const scope = logical.logicalCurrent();
       const attribution = scope ??
         knownReadOrigin(context) ?? { logicalOrigin: 'unknown' };
-      return { depth, start: now(), context, attribution: { ...attribution } };
+      const stack =
+        probe === 'heavy' &&
+        attribution.logicalOrigin === 'unknown' &&
+        !context?.shortReadCaller?.length
+          ? shortReadCallerStack(localRoot)
+          : undefined;
+      return {
+        depth,
+        start: now(),
+        context,
+        attribution: {
+          ...attribution,
+          logicalCaller:
+            attribution.logicalCaller ??
+            stack?.[0] ??
+            context?.shortReadCaller?.[0],
+        },
+        stack,
+      };
     },
     pgShortAcquire(lease, queued, outcome) {
       record(
@@ -2492,7 +3234,9 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
           depth: lease.depth,
           queued,
           outcome,
-          callerStack: lease.context?.shortReadCaller,
+          callerStack: lease.context?.shortReadCaller?.length
+            ? lease.context.shortReadCaller
+            : lease.stack,
           ...lease.attribution,
         },
         lease.context,
@@ -2516,6 +3260,12 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
     },
     sealBranch(nativeCallId, kind) {
       record('gateway.seal_branch', { nativeCallKey: key(nativeCallId), kind });
+    },
+    nativeOwnerStartup(binding, phase) {
+      record('worker.native_owner_startup', {
+        hostKey: key(binding.vmId),
+        phase,
+      });
     },
     async supervisor(step, host, work) {
       const fields = {
@@ -2607,6 +3357,7 @@ export function workerTraceHooks(checkout, probe) {
     worker + 'person-vm/native-model-turn/managed-stream.js';
   const host = worker + 'person-vm/production-host.js';
   const launch = worker + 'native-web/launch.js';
+  const lifecycle = worker + 'native-web/account-host/lifecycle.js';
   const tasks = worker + 'native-web/account-host/tasks.js';
   const a4Runtime = worker + 'native-web/account-task-runtime.js';
   const a4Dispatch = worker + 'native-web/employee-task-queue.js';
@@ -2619,6 +3370,10 @@ export function workerTraceHooks(checkout, probe) {
   const scheduledModel = worker + 'person-vm/production-scheduled-model.js';
   const nativeOwner = worker + 'native-web/owner.js';
   const accountRuntime = worker + 'native-web/account-runtime.js';
+  const accountReaders =
+    worker + 'person-vm/host-lifecycle/account-upgrade-read.js';
+  const subscription =
+    worker + 'person-vm/model-authorization/codex-subscription.js';
   const authority = worker + 'd-entry/follow-authority.js';
   const guestControl = worker + 'native-web/account-host/reverse-envelope.js';
   const supervisor = worker + 'native-web/account-host-supervisor.js';
@@ -2660,6 +3415,7 @@ export function workerTraceHooks(checkout, probe) {
           gateway,
           gatewayWire,
           launch,
+          lifecycle,
           tasks,
           a4Runtime,
           a4Dispatch,
@@ -2671,6 +3427,8 @@ export function workerTraceHooks(checkout, probe) {
           scheduledModel,
           nativeOwner,
           accountRuntime,
+          accountReaders,
+          subscription,
           native,
           authority,
           guestControl,
@@ -2694,16 +3452,81 @@ export function workerTraceHooks(checkout, probe) {
       else if (url === ownedTransport) source = ownedSocketSource(source);
       else if (url === a4Runtime) source = a4WriterSource(source);
       else if (url === a4Dispatch) source = a4DispatcherSource(source);
-      else if (url === accountMux) source = accountMuxSource(source);
-      else if (url === accountDocument) source = accountDocumentSource(source);
-      else if (url === documentOwner) source = documentOwnerSource(source);
+      else if (url === lifecycle) {
+        const anchor = 'const staged = turnPreparationStaged.parse(reply);';
+        source = replaceObservation(
+          source,
+          anchor,
+          anchor + use + '.turnPreparation(staged, locator, candidate);',
+          'turn-preparation-ack',
+        );
+      } else if (url === accountMux)
+        source = followClaimSource(accountMuxSource(source));
+      else if (url === accountDocument) {
+        source = workerPublicationSource(accountDocumentSource(source));
+        source = readCaller(
+          source,
+          'observeAccountRead(signal, identify)',
+          'login-renewal',
+          'renewDocument',
+          'observe',
+        );
+        const current =
+          /read\(check, \(\) => context\(token, org, document\.scope\.workspaceId, check, options\)\)/u.exec(
+            source,
+          )?.[0];
+        if (!current) throw Error('BENCH_TRACE_ANCHOR_CHANGED login-current');
+        source = readCaller(
+          source,
+          current,
+          'login-renewal',
+          'current',
+          'authenticate',
+        );
+      } else if (url === documentOwner) source = documentOwnerSource(source);
       else if (url === nativeDocument) source = nativeDocumentSource(source);
       else if (url === accountModel) source = accountModelRetrySource(source);
       else if (url === scheduledModel) source = scheduledRetrySource(source);
-      else if (url === nativeOwner) source = nativeOwnerRetrySource(source);
-      else if (url === accountRuntime)
-        source = hostLeaseRetrySource(source, 'row');
-      else if (url === authority) source = followAuthoritySource(source);
+      else if (url === nativeOwner)
+        source = nativeOwnerReadSource(nativeOwnerRetrySource(source));
+      else if (url === accountRuntime) {
+        source = readCaller(
+          accountWatchSource(hostLeaseRetrySource(source, 'row')),
+          'assertPhysical(binding, signal, { freezeOwner })',
+          'native-owner',
+          'assertPhysical',
+          'physical-scope',
+        );
+      } else if (url === accountReaders) {
+        source = readCaller(
+          source,
+          'vm.read(personId, signal)',
+          'account-reader',
+          'readVm',
+          'ordinary',
+        );
+        source = readCaller(
+          source,
+          'account.read(personId)',
+          'account-reader',
+          'readHost',
+          'ordinary',
+        );
+      } else if (url === subscription) {
+        const selection =
+          /withDatabaseShortRead\(signal, \(tx\) => readSubscription\(tx, connectionId\), database \?\? getDatabase\(\)\)/u.exec(
+            source,
+          )?.[0];
+        if (!selection)
+          throw Error('BENCH_TRACE_ANCHOR_CHANGED subscription-read');
+        source = readCaller(
+          source,
+          selection,
+          'codex-subscription',
+          'readSelectedSubscription',
+          'selection',
+        );
+      } else if (url === authority) source = followAuthoritySource(source);
       else if (url === guestControl) source = guestControlHostSource(source);
       else if (url === supervisor) source = supervisorSource(source);
       else if (url === shortReads) source = shortReadSource(source, probe);
@@ -2747,6 +3570,37 @@ export function workerTraceHooks(checkout, probe) {
         if (close < 0 || close < source.indexOf(send))
           throw Error('BENCH_TRACE_ANCHOR_CHANGED task-scope-end');
         source = source.slice(0, close) + '});\n' + source.slice(close);
+        for (const [marker, phase, extra] of [
+          [
+            'modelSyncJoined = false;',
+            'start',
+            'hostDeadline - performance.now()',
+          ],
+          ['modelSyncSent = true;', 'sent', 'hostDeadline - performance.now()'],
+          [
+            'modelSyncJoined = result.joined;',
+            'settled',
+            'undefined, result.ok ? undefined : result.error, { ok: result.ok, joined: result.joined, outcome: result.outcome, recovered: result.recovered }',
+          ],
+        ]) {
+          source = replaceObservation(
+            source,
+            marker,
+            marker +
+              use +
+              `.a4ModelSync("${phase}", operation, binding.nativeSessionId, ${extra});`,
+            'a4-model-sync-' + phase,
+          );
+        }
+        const retire = 'const exit = await job.cancelAndWait(';
+        source = replaceObservation(
+          source,
+          retire,
+          use +
+            '.a4ModelSync("retire", operation, binding.nativeSessionId);\n' +
+            retire,
+          'a4-model-sync-retire',
+        );
         for (const [marker, phase] of [
           ["stage = 'inbox-offer';", 'start'],
           ['offered = true;', 'invoke'],
@@ -2779,6 +3633,14 @@ export function workerTraceHooks(checkout, probe) {
             use +
             '.guestReferenceSource(ownerSource) : ownerSource, mode: 0o600 },',
           'guest-reference-staging',
+        );
+        source = replaceObservation(
+          source,
+          '{ path: principalPlugin, contents: principalSource, mode: 0o600 },',
+          '{ path: principalPlugin, contents: modelAdapter ? ' +
+            use +
+            '.guestFollowFrameSource(principalSource) : principalSource, mode: 0o600 },',
+          'guest-follow-staging',
         );
         const account = 'await readStageAAccountGuestFiles(accountModules)';
         source = replaceObservation(

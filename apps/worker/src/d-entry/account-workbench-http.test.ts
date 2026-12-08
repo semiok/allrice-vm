@@ -11,6 +11,8 @@ import type {
 import {
   DataAccessError,
   DEntryA2WriteFrozenError,
+  DEntryAccountBrowserRevoked,
+  IdentityError,
   type authenticateSession,
 } from '@allrice/database';
 import * as database from '@allrice/database';
@@ -19,6 +21,7 @@ import { deferred } from '../../../../packages/d-entry-principal/test/host-fixtu
 import { WebSocket } from 'ws';
 import { accountRpcFailures } from '../native-web/account-presentation-rpc.js';
 import { accountResponseGuard } from '../native-web/account-response-guard.js';
+import { AccountWorkbenchCarrierLoginDenied } from '../native-web/account-authority-cache.js';
 import { AccountAttachmentFailure } from '../native-web/attachment-diagnostics.js';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import {
@@ -32,7 +35,10 @@ import {
   type DEntryAccountDocument,
   type DEntryAccountWorkbenchOwner,
 } from './account-workbench-http.js';
-import { DEntryNativeUnavailable } from './native-owner.js';
+import {
+  DEntryNativeHostReplaced,
+  DEntryNativeUnavailable,
+} from './native-owner.js';
 
 vi.mock('@allrice/database', async (original) => ({
   ...(await original<typeof database>()),
@@ -103,7 +109,9 @@ async function fixture(t: {
   const setConnected = vi.fn<(connected: boolean) => void>();
   const observeBrowserPresence = vi.fn<(connection: AbortSignal) => void>();
   const assertBrowserEligible = vi.fn(async () => {});
-  const retire = vi.fn(async () => revoke.abort());
+  const retire = vi.fn(async () =>
+    revoke.abort(new DataAccessError('authorization_denied')),
+  );
   const assertCurrent = vi.fn<DEntryAccountDocument['assertCurrent']>(
     async () => {},
   );
@@ -144,12 +152,18 @@ async function fixture(t: {
     },
     lookup: (id) => (id === scope.accountId ? document : undefined),
   };
+  const explainBrowserDenial = vi.fn<
+    typeof database.explainDEntryAccountBrowserDenial
+  >(async () => {
+    throw new DataAccessError('authentication_required');
+  });
   const route = createDEntryAccountWorkbenchHandlers(
     new AbortController().signal,
     {
       owner: () => owner,
       authenticate,
       assertOpen,
+      explainBrowserDenial,
     },
   );
   const responseClosed = vi.fn();
@@ -234,6 +248,7 @@ async function fixture(t: {
     revoke,
     rpc,
     authenticate,
+    explainBrowserDenial,
     assertOpen,
     assertCurrent,
     shutdown: () => route.close(),
@@ -974,6 +989,70 @@ it('uses the same account ID and exact original login for directory and native R
   ).toBe(404);
 });
 
+it.for(['select', 'rpc'] as const)(
+  'classifies carrier refusal after the document is bound (%s)',
+  async (operation, t) => {
+    const f = await fixture(t);
+    const read = vi.fn(async () => {
+      throw new AccountWorkbenchCarrierLoginDenied();
+    });
+    f.document.select = read;
+    f.document.rpc = read;
+    const fields =
+      operation === 'select'
+        ? {
+            selection: {
+              workspaceId: f.scope.workspaceId,
+              employeeInstanceId: randomUUID(),
+            },
+          }
+        : {
+            endpoint: 'session/list',
+            envelope: JSON.stringify({
+              type: 'client-request',
+              method: 'session/list',
+              rpcId: 'bound-document-read',
+              payload: {},
+            }),
+          };
+    f.explainBrowserDenial.mockRejectedValueOnce(
+      new DEntryAccountBrowserRevoked(),
+    );
+    const denied = await f.post(operation, fields);
+    expect(denied.status).toBe(410);
+    const expired = await f.post(operation, fields);
+    expect(expired.status).toBe(401);
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(f.explainBrowserDenial).toHaveBeenCalledTimes(2);
+  },
+);
+
+it('reports an exact bound workspace withdrawal and hides a mismatched selector', async (t) => {
+  const f = await fixture(t);
+  f.authenticate.mockImplementation(async (_token, tenant) => {
+    if (tenant?.workspaceId === f.scope.workspaceId)
+      throw new IdentityError('tenant_context_invalid');
+    return f.original;
+  });
+  const fields = {
+    endpoint: 'session/list',
+    envelope: JSON.stringify({
+      type: 'client-request',
+      method: 'session/list',
+      rpcId: 'bound-workspace',
+      payload: {},
+    }),
+  };
+  expect(
+    (await f.post('rpc', { ...fields, workspaceId: f.scope.workspaceId }))
+      .status,
+  ).toBe(410);
+  expect(
+    (await f.post('rpc', { ...fields, workspaceId: randomUUID() })).status,
+  ).toBe(404);
+  expect(f.rpc).not.toHaveBeenCalled();
+});
+
 it.for([
   {
     endpoint: 'session/rename',
@@ -1157,7 +1236,7 @@ it('publishes one directory on the account socket, rejects the second physical p
   await expect(once(second, 'open')).rejects.toThrow('404');
   expect(f.setConnected.mock.calls).toEqual([[true]]);
   const closed = once(first, 'close');
-  f.revoke.abort();
+  f.revoke.abort(new DataAccessError('authorization_denied'));
   const [code] = await closed;
   expect(code).toBe(4403);
   await vi.waitFor(() =>
@@ -1199,7 +1278,8 @@ it.each(['disconnect', 'logout', 'revoke'] as const)(
 
     const closed = once(peer, 'close');
     if (end === 'disconnect') peer.close();
-    else if (end === 'revoke') f.revoke.abort();
+    else if (end === 'revoke')
+      f.revoke.abort(new DataAccessError('authorization_denied'));
     else {
       f.assertBrowserEligible.mockRejectedValueOnce(
         new DataAccessError('authentication_required'),
@@ -1232,17 +1312,21 @@ it('retires only the admitted document under its original login', async (t) => {
   expect((await closed)[0]).toBe(4403);
 });
 
-it.each(['PROVIDER_FAILED', 'LEASE_LOST'] as const)(
-  'closes the fenced document after Host %s without sending a permission revocation',
-  async (code) => {
+it.each([
+  ['transient carrier failure', new PersonVmError('PROVIDER_FAILED'), 1011],
+  ['withdrawn lease', new PersonVmError('LEASE_LOST'), 1011],
+  ['verified Host replacement', new DEntryNativeHostReplaced(), 1012],
+] as const)(
+  'reauthorizes the fenced document after %s',
+  async (_case, cause, code) => {
     const f = await fixture({ onTestFinished });
     const peer = f.connect();
     await once(peer, 'message');
     const frames = vi.fn();
     peer.on('message', frames);
     const closed = once(peer, 'close');
-    f.revoke.abort(new PersonVmError(code));
-    expect((await closed)[0]).toBe(1012);
+    f.revoke.abort(cause);
+    expect((await closed)[0]).toBe(code);
     expect(frames).not.toHaveBeenCalled();
     const refresh = await f.post('status', {
       workspaceId: f.scope.workspaceId,
@@ -1306,6 +1390,25 @@ it('only renews recently lost documents for the original authenticated login', a
   expect((await f.post('status', { workspaceId: randomUUID() })).status).toBe(
     404,
   );
+  f.authenticate.mockImplementation(async (_token, tenant) => {
+    if (tenant?.workspaceId === f.scope.workspaceId)
+      throw new IdentityError('tenant_context_invalid');
+    return f.original;
+  });
+  const revokedStatus = await f.post('status', request);
+  expect(revokedStatus.status).toBe(403);
+  expect(revokedStatus.headers.has('x-allrice-account-renew')).toBe(false);
+  const revokedSelection = await f.post('select', {
+    selection: {
+      workspaceId: f.scope.workspaceId,
+      employeeInstanceId: randomUUID(),
+    },
+  });
+  expect(revokedSelection.status).toBe(410);
+  expect(revokedSelection.headers.has('x-allrice-account-renew')).toBe(false);
+  expect(
+    (await f.post('status', { ...request, accountId: randomUUID() })).status,
+  ).toBe(404);
   f.freeze();
   expect((await f.post('status', request)).status).toBe(404);
 });

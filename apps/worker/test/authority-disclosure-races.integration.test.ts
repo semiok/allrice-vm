@@ -14,6 +14,9 @@ import { SessionId } from '@deepseek-ai/dsh-session';
 import WorkspaceRegistry from '@deepseek-ai/dsh-workspace';
 import * as PrincipalHost from '@allrice/d-entry-principal/host';
 import {
+  accountBrowserPresencePing,
+  accountAttachmentRequestIdHeader,
+  accountPortalDeadlineHeader,
   brandMediaRelease,
   DEntryAccountWorkbenchRootSchema,
   dEntryEmployeeAgentPresetId,
@@ -22,8 +25,11 @@ import {
   type RequestContext,
 } from '@allrice/contracts';
 import {
+  accountPublicationKindHeader,
+  accountPublicationPeerHeader,
   addEmployeeInstanceModule,
   assertDEntryAccountHostReader,
+  assertDEntryAccountBrowserRelease,
   assertDEntryBrandMediaCutoverAdmission,
   authenticateSession,
   claimDEntryEmployeeSessionRoot,
@@ -32,13 +38,17 @@ import {
   createEmployeeInstance,
   createSession,
   dEntryReleasePolicyKey,
+  listOrganizationPeople,
   pinDEntryEmployeeSession,
   publishDEntryAccountOutput,
   publishDEntryBrandMediaBootstrap,
+  readDEntryAccountDirectory,
   requireEmployeePanelsAccess,
   revokeSession,
   setEmployeeInstanceModuleEnabled,
+  setOrganizationAccountStatus,
   type DEntryAccountPublicationSource,
+  type DEntryAccountPublication,
 } from '@allrice/database';
 import { expect, it, vi } from 'vitest';
 import { chromium, type Browser, type Page } from 'playwright-core';
@@ -54,6 +64,9 @@ import {
 import { createDEntryPrincipalControl } from '../src/d-entry/principal-control.js';
 import * as releasedProfile from '../src/d-entry/released-profile.js';
 import { createProductionAccountCarrier } from '../src/native-web/production-account-carrier.js';
+import { createProductionPersonVmAuthority } from '../src/person-vm/production-authority.js';
+import { PersonVmError } from '@allrice/person-vm';
+import { AccountWorkbenchCarrierLoginDenied } from '../src/native-web/account-authority-cache.js';
 import {
   captureDEntryAccountPublicationOwner,
   captureDEntryAccountPublicationSource,
@@ -137,6 +150,22 @@ type Trial = {
   observed: string[];
   atGate?: ReturnType<typeof deferred<void>>;
   resume?: ReturnType<typeof deferred<void>>;
+  beforeWorkerPublication?: (proof: DEntryAccountPublication) => Promise<void>;
+  beforeBrandView?: () => Promise<void>;
+  attachmentRequestId?: string;
+  closeCode?: number;
+  readDirectory?: (
+    login: RequestContext,
+    signal: AbortSignal,
+  ) => Promise<DEntryAccountDirectory>;
+  beforeCurrent?: (login: RequestContext, signal: AbortSignal) => Promise<void>;
+  refresh?: {
+    ready: Promise<void>;
+    read(
+      login: RequestContext,
+      signal: AbortSignal,
+    ): Promise<DEntryAccountDirectory>;
+  };
 };
 
 function queueTrial(
@@ -168,6 +197,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
     let handlers:
       ReturnType<typeof createDEntryAccountWorkbenchHandlers> | undefined;
     let owner: DEntryAccountDocument | undefined;
+    let expiredDocument: DEntryAccountDocument | undefined;
     let trial: Trial | undefined;
     let browser: Browser | undefined;
     let guest: Awaited<ReturnType<typeof hostFixture>> | undefined;
@@ -246,6 +276,12 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           defaultGeneration: '3.x',
           selections: [{ organizationId, personId }],
         })}) on conflict (scope_type,scope_id,key) do update set value=excluded.value`;
+      const setBrowserRelease = (active: boolean) =>
+        db`update allrice_settings set value=${db.json({
+          revision: randomUUID(),
+          defaultGeneration: '3.x',
+          selections: active ? [{ organizationId, personId }] : [],
+        })} where scope_type='system' and key=${dEntryReleasePolicyKey}`;
       const login = await createSession(personId);
       const context = await authenticateSession(login.token, {
         organizationId,
@@ -329,6 +365,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         nativeSessionId: root.nativeSessionId,
       };
       let scope = { accountId: randomUUID(), organizationId, workspaceId };
+      const connectedAccounts = new Set<string>();
       const directory: DEntryAccountDirectory = {
         revision: 1,
         workspace: {
@@ -344,21 +381,48 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         receipt: 'fixture-only-'.repeat(8_192),
       });
       function document(login: RequestContext): DEntryAccountDocument {
+        const documentScope = scope;
         return {
-          scope,
+          scope: documentScope,
           personId,
           loginSessionId: login.sessionId!,
           vmId: host.vmId,
           revoked: stop.signal,
-          assertCurrent: async (_caller, signal) => {
+          setConnected(connected) {
+            if (connected) connectedAccounts.add(documentScope.accountId);
+            else connectedAccounts.delete(documentScope.accountId);
+          },
+          browserPresence: {
+            assertEligible: assertDEntryAccountBrowserRelease,
+            track: async (_active, _checking, proof) => {
+              await proof;
+            },
+          },
+          assertCurrent: async (caller, signal) => {
             signal.throwIfAborted();
+            await trial?.beforeCurrent?.(caller, signal);
             captureDEntryAccountPublicationOwner({ host, jobId }, source);
           },
-          async directory() {
-            return directory;
+          async directory(initial, signal) {
+            return trial?.readDirectory
+              ? trial.readDirectory(initial, signal)
+              : directory;
           },
-          async select() {
-            return { directory, threadId: root.threadId };
+          async select(_login, _input, _signal, publish) {
+            const result = {
+              directory: { ...directory, roots: [brandRoot] },
+              threadId: root.threadId,
+            };
+            await publish?.(result, () => {});
+            return result;
+          },
+          async uploadAttachment(login, input, body, signal) {
+            trial!.receipts.push({ kind: 'native-start' });
+            expect(input.sessionId).toBe(root.nativeSessionId);
+            trial!.attachmentRequestId = login.requestId;
+            for await (const chunk of body(signal))
+              expect(chunk.byteLength).toBeGreaterThan(0);
+            return { sessionId: input.sessionId, requestId: login.requestId };
           },
           async rpc() {
             trial!.receipts.push({ kind: 'native-start' });
@@ -371,6 +435,8 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             return Buffer.alloc(0);
           },
           async brandMediaBootstrap(context, { calendar }, signal, deliver) {
+            captureDEntryAccountPublicationSource(() => source);
+            await trial?.beforeBrandView?.();
             await publishDEntryBrandMediaBootstrap(
               context,
               brandRoot,
@@ -382,6 +448,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               },
               (view, assertFresh) => {
                 deliver(view, assertFresh);
+                trial!.receipts.push({ kind: 'worker-handoff' });
                 return undefined;
               },
               db,
@@ -406,6 +473,11 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             };
           },
           async mux(socket) {
+            const refresh = trial?.refresh;
+            if (refresh) {
+              await refresh.ready;
+              await socket.publish(refresh.read(login, socket.signal));
+            }
             for await (const input of socket.incoming) {
               if (input.type !== 'open') continue;
               const running = trial!;
@@ -443,7 +515,10 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       }
       const installed = {
         lookup: () => owner,
+        expired: (id: string) =>
+          expiredDocument?.scope.accountId === id ? expiredDocument : undefined,
         prepare: async () => ({ state: 'preparing' as const }),
+        firstEntry: async () => ({ state: 'preparing' as const }),
         async bootstrap(): Promise<never> {
           throw Error('unexpected fixture bootstrap');
         },
@@ -452,8 +527,10 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         owner: () => installed,
         authenticate: authenticateSession,
         assertOpen: async () => {},
-        publishAccount: (proof, token, signal, write) => {
+        publishAccount: async (proof, token, signal, write) => {
           const active = trial!;
+          if (active.beforeWorkerPublication)
+            await active.beforeWorkerPublication(proof);
           return publishDEntryAccountOutput(
             proof,
             token,
@@ -474,7 +551,8 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       worker.on('upgrade', (request, socket, head) => {
         void handlers!.upgrade(request, socket, head);
       });
-      vi.stubEnv('ALLRICE_WORKER_INTERNAL_URL', await listen(worker));
+      const workerOrigin = await listen(worker);
+      vi.stubEnv('ALLRICE_WORKER_INTERNAL_URL', workerOrigin);
       web = new AllRiceHttpServer();
       const origin = await listen(web);
       let page: Page | undefined;
@@ -495,7 +573,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         signal,
         write,
       ) => {
-        if (!proof.owner && !proof.navigation)
+        if (!proof.owner && !proof.navigation && !proof.renewedAccountId)
           return publishDEntryAccountOutput(proof, token, signal, write, db);
         const active = trial!;
         const attempt = active.attempt++;
@@ -659,7 +737,11 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       expect(prepared.status).toBe(200);
       expect(await prepared.json()).toEqual({ state: 'preparing' });
       owner = document(context);
-      const change = (change: object) => {
+      const change = (
+        change: object,
+        currentLogin = login,
+        extra: Record<string, string> = {},
+      ) => {
         const target = new URL('/api/v1/sessions/' + thread.id, origin);
         target.search = new URLSearchParams({
           entry: '4.0',
@@ -669,13 +751,14 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         return fetch(target, {
           method: 'PATCH',
           headers: {
-            cookie: 'allrice_session=' + login.token,
+            cookie: 'allrice_session=' + currentLogin.token,
             origin,
             'content-type': 'application/json',
             'x-allrice-account-id': scope.accountId,
-            'x-allrice-expected-session-id': context.sessionId!,
+            'x-allrice-expected-session-id': currentLogin.id,
             'x-allrice-organization-id': organizationId,
             'x-allrice-workspace-id': workspaceId,
+            ...extra,
           },
           body: JSON.stringify(change),
         });
@@ -713,11 +796,867 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       await revokeSession(login.token);
       heldResponse.resume!.resolve();
       const withdrawn = await activity;
-      expect(withdrawn.status).toBe(403);
+      expect(withdrawn.status).toBe(401);
       expect(await withdrawn.text()).toBe('');
       expect(
         heldResponse.receipts.filter(({ kind }) => kind === 'handoff'),
       ).toEqual([]);
+
+      function readAccountResponse(
+        login: Trial['login'],
+        extra: Record<string, string> = {},
+        operation: 'status' | 'rpc' = 'status',
+      ) {
+        return fetch(origin + '/api/v1/d-entry/account/' + operation, {
+          method: 'POST',
+          headers: {
+            origin,
+            cookie: 'allrice_session=' + login.token,
+            'content-type': 'application/json',
+            'x-allrice-organization-id': organizationId,
+            'x-allrice-workspace-id': workspaceId,
+            ...extra,
+          },
+          body: JSON.stringify({
+            accountId: scope.accountId,
+            ...(operation === 'status'
+              ? { workspaceId }
+              : {
+                  endpoint: 'session/page',
+                  envelope: JSON.stringify({
+                    type: 'client-request',
+                    rpcId: 'portal-directory-fixture',
+                    method: 'session/page',
+                    payload: { args: {} },
+                  }),
+                }),
+          }),
+        });
+      }
+      function whileReleaseReaderBlocked(
+        resume: () => void,
+        check: (pid: number) => Promise<void>,
+      ) {
+        return db.begin(async (hold) => {
+          await hold`select key from allrice_settings where scope_type='system' and key=${dEntryReleasePolicyKey} for update`;
+          const [blockedBy] = await hold<
+            { pid: number }[]
+          >`select pg_backend_pid() as pid`;
+          if (!blockedBy) throw Error('publication blocker missing');
+          resume();
+          const reader = await vi.waitFor(
+            async () => {
+              const readers = await db<
+                { pid: number }[]
+              >`select pid from pg_stat_activity
+              where usename=current_user and ${blockedBy.pid}=any(pg_blocking_pids(pid))
+              and query like '%allrice_settings%'`;
+              expect(readers).toHaveLength(1);
+              return readers[0]!;
+            },
+            { timeout: 400, interval: 10 },
+          );
+          await check(reader.pid);
+        });
+      }
+      for (const status of [503, 401, 403]) {
+        const login = await createSession(personId);
+        const context = await authenticateSession(login.token, {
+          organizationId,
+          workspaceId,
+        });
+        if (!context) throw Error('missing directory status login');
+        scope = { ...scope, accountId: randomUUID() };
+        owner = document(context);
+        const active = (trial = queueTrial('http-body', login, true));
+        active.holdAt = 0;
+        const directoryStatus = readAccountResponse(login);
+        await Promise.race([
+          active.atGate!.promise,
+          directoryStatus.then((reply) => {
+            throw Error(
+              'directory did not reach the Web gate: ' + reply.status,
+            );
+          }),
+        ]);
+        if (status === 503) {
+          // The Worker has published its directory. End only the Web PG
+          // reader stopped at this fixture schema's release row.
+          await whileReleaseReaderBlocked(
+            active.resume!.resolve,
+            async (pid) => {
+              const [closed] = await db<
+                { stopped: boolean }[]
+              >`select pg_terminate_backend(${pid}) as stopped`;
+              expect(closed?.stopped).toBe(true);
+            },
+          );
+        } else {
+          if (status === 401) await revokeSession(login.token);
+          if (status === 403)
+            await db`update allrice_memberships set active=false where organization_id=${organizationId} and user_id=${personId}`;
+          active.resume!.resolve();
+        }
+        const response = await directoryStatus;
+        if (status === 403)
+          await db`update allrice_memberships set active=true where organization_id=${organizationId} and user_id=${personId}`;
+        expect(response.status).toBe(status);
+        expect(await response.text()).toBe('');
+        expect(
+          active.receipts.filter(({ kind }) => kind === 'worker-handoff'),
+        ).toHaveLength(1);
+        expect(
+          active.receipts.filter(({ kind }) => kind === 'handoff'),
+        ).toHaveLength(0);
+      }
+
+      const boundLogin = await createSession(personId);
+      const boundContext = await authenticateSession(boundLogin.token, {
+        organizationId,
+        workspaceId,
+      });
+      if (!boundContext) throw Error('missing directory publication login');
+      scope = { ...scope, accountId: randomUUID() };
+      owner = document(boundContext);
+      const requestHeaders = {
+        origin,
+        cookie: 'allrice_session=' + boundLogin.token,
+        'content-type': 'application/json',
+        'x-allrice-organization-id': organizationId,
+        'x-allrice-workspace-id': workspaceId,
+        'x-allrice-expected-session-id': boundLogin.id,
+      };
+      const selection = {
+        workspaceId,
+        employeeInstanceId: employee.id,
+        threadId: thread.id,
+      };
+      trial = queueTrial('http-body', boundLogin, false);
+      const unprovedSelect = await fetch(
+        origin + '/api/v1/d-entry/account/select',
+        {
+          method: 'POST',
+          headers: requestHeaders,
+          body: JSON.stringify({ accountId: scope.accountId, selection }),
+        },
+      );
+      expect(unprovedSelect.status).toBe(404);
+      expect(trial.receipts).toEqual([]);
+      const originalDocument = owner;
+      try {
+        owner = undefined;
+        for (const status of [409, 401, 410, 404]) {
+          const retiredLogin = await createSession(personId);
+          const retiredContext = await authenticateSession(retiredLogin.token, {
+            organizationId,
+            workspaceId,
+          });
+          if (!retiredContext) throw Error('missing retired account fixture');
+          expiredDocument = document(retiredContext);
+          const held = status === 401 || status === 410;
+          const active = (trial = queueTrial('http-body', retiredLogin, held));
+          active.holdAt = 0;
+          const proof = vi.fn(async (proof: DEntryAccountPublication) => {
+            expect(proof.renewedAccountId).toBe(scope.accountId);
+            expect(proof.loginSessionId).toBe(retiredContext.sessionId);
+            expect(proof.owner).toBeUndefined();
+          });
+          active.beforeWorkerPublication = proof;
+          const pending = fetch(origin + '/api/v1/d-entry/account/select', {
+            method: 'POST',
+            headers: {
+              ...requestHeaders,
+              cookie: 'allrice_session=' + retiredLogin.token,
+            },
+            body: JSON.stringify({
+              accountId: status === 404 ? randomUUID() : scope.accountId,
+              selection,
+            }),
+          });
+          if (held) {
+            await Promise.race([
+              active.atGate!.promise,
+              pending.then((reply) => {
+                throw Error(
+                  'renewal ended before the Web gate: ' + reply.status,
+                );
+              }),
+            ]);
+            if (status === 401) await revokeSession(retiredLogin.token);
+            else await setBrowserRelease(false);
+            active.resume!.resolve();
+          }
+          const reply = await pending;
+          expect(reply.status).toBe(status);
+          expect(reply.headers.has('x-allrice-account-renew')).toBe(
+            status === 409,
+          );
+          if (status === 409)
+            expect(await reply.json()).toEqual({ state: 'renew' });
+          if (held) expect(await reply.text()).toBe('');
+          expect(proof).toHaveBeenCalledTimes(Number(status !== 404));
+          expect(
+            active.receipts.filter(({ kind }) => kind === 'worker-handoff'),
+          ).toHaveLength(Number(status !== 404));
+          expect(
+            active.receipts.filter(({ kind }) => kind === 'handoff'),
+          ).toHaveLength(Number(status === 409));
+          if (status === 410) await setBrowserRelease(true);
+        }
+      } finally {
+        trial?.resume?.resolve();
+        expiredDocument = undefined;
+        owner = originalDocument;
+        await setBrowserRelease(true);
+      }
+      for (const operation of ['prepare', 'first-entry'] as const) {
+        const active = (trial = queueTrial('http-body', boundLogin, true));
+        active.holdBeforeClaim = true;
+        const opening = fetch(origin + '/api/v1/d-entry/account/' + operation, {
+          method: 'POST',
+          headers: requestHeaders,
+          body: JSON.stringify(
+            operation === 'prepare'
+              ? { selection }
+              : { workspaceId, phase: 'prepare' },
+          ),
+        });
+        try {
+          await Promise.race([
+            active.atGate!.promise,
+            opening.then((reply) => {
+              throw Error(
+                'startup completed before the Web gate: ' + reply.status,
+              );
+            }),
+          ]);
+          await setBrowserRelease(false);
+          active.resume!.resolve();
+          const reply = await opening;
+          expect(reply.status).toBe(403);
+          expect(await reply.text()).toBe('');
+          expect(active.receipts).toEqual([{ kind: 'worker-handoff' }]);
+        } finally {
+          active.resume!.resolve();
+          await setBrowserRelease(true);
+        }
+      }
+      const selectionPeer = await openNavigation(boundLogin);
+      let sequence = 0;
+      function selectBody() {
+        return JSON.stringify({
+          accountId: scope.accountId,
+          selection,
+          navigation: {
+            connectionId: selectionPeer.connectionId,
+            sequence: ++sequence,
+          },
+        });
+      }
+      trial = queueTrial('http-body', boundLogin, false);
+      const allowedSelect = await fetch(
+        origin + '/api/v1/d-entry/account/select',
+        {
+          method: 'POST',
+          headers: requestHeaders,
+          body: selectBody(),
+        },
+      );
+      expect(allowedSelect.status).toBe(200);
+      expect(await allowedSelect.json()).toMatchObject({ threadId: thread.id });
+      for (const operation of ['select', 'attachment'] as const) {
+        for (const boundary of ['worker', 'web'] as const) {
+          const active = (trial = queueTrial(
+            'http-body',
+            boundLogin,
+            boundary === 'web',
+          ));
+          active.holdAt = 0;
+          const verify = vi.fn(async (proof: DEntryAccountPublication) => {
+            expect(proof.owner?.accountId).toBe(scope.accountId);
+            if (boundary === 'worker') await setBrowserRelease(false);
+          });
+          active.beforeWorkerPublication = verify;
+          const upload = operation === 'attachment';
+          const path = upload
+            ? 'attachment?' +
+              new URLSearchParams({
+                accountId: scope.accountId,
+                sessionId: root.nativeSessionId,
+              })
+            : 'select';
+          const pending = fetch(origin + '/api/v1/d-entry/account/' + path, {
+            method: 'POST',
+            headers: upload
+              ? {
+                  ...requestHeaders,
+                  'content-type': 'application/octet-stream',
+                }
+              : requestHeaders,
+            body: upload ? Uint8Array.of(1) : selectBody(),
+          });
+          try {
+            if (boundary === 'web') {
+              await Promise.race([
+                active.atGate!.promise,
+                pending.then((reply) => {
+                  throw Error(
+                    operation +
+                      ' completed before the Web gate: ' +
+                      reply.status,
+                  );
+                }),
+              ]);
+              await setBrowserRelease(false);
+              active.resume!.resolve();
+            }
+            const reply = await pending;
+            expect(
+              verify,
+              operation + ' at ' + boundary,
+            ).toHaveBeenCalledOnce();
+            expect(reply.status, operation + ' at ' + boundary).toBe(410);
+            const body = await reply.text();
+            if (boundary === 'web') expect(body).toBe('');
+            if (upload) {
+              const requestId = reply.headers.get(
+                accountAttachmentRequestIdHeader,
+              );
+              expect(active.attachmentRequestId).toMatch(/^[0-9a-f-]{36}$/u);
+              expect(requestId).toBe(active.attachmentRequestId);
+              if (boundary === 'worker')
+                expect(JSON.parse(body).error.requestId).toBe(requestId);
+            }
+            expect(
+              active.receipts.filter(({ kind }) => kind === 'native-start'),
+            ).toHaveLength(Number(upload));
+            expect(
+              active.receipts.filter(({ kind }) => kind === 'worker-handoff'),
+            ).toHaveLength(Number(boundary === 'web'));
+            expect(
+              active.receipts.filter(({ kind }) => kind === 'handoff'),
+            ).toEqual([]);
+          } finally {
+            active.resume?.resolve();
+            await setBrowserRelease(true);
+          }
+        }
+      }
+      selectionPeer.socket.close();
+      const revokedBeforeWorker = (trial = queueTrial(
+        'http-body',
+        boundLogin,
+        false,
+      ));
+      const revokeAtWorker = vi.fn(async () => {
+        await db`update allrice_memberships set active=false where organization_id=${organizationId} and user_id=${personId}`;
+      });
+      revokedBeforeWorker.beforeWorkerPublication = revokeAtWorker;
+      try {
+        const response = await readAccountResponse(boundLogin);
+        expect(response.status).toBe(403);
+        expect(await response.text()).toBe('');
+        expect(revokeAtWorker).toHaveBeenCalledOnce();
+        expect(revokedBeforeWorker.receipts).toEqual([]);
+      } finally {
+        await db`update allrice_memberships set active=true where organization_id=${organizationId} and user_id=${personId}`;
+      }
+      const revokedBeforeDirectoryCheck = (trial = queueTrial(
+        'http-body',
+        boundLogin,
+        false,
+      ));
+      const revokeOnDirectoryRead = vi.fn(async () => {
+        await db`update allrice_memberships set active=false where organization_id=${organizationId} and user_id=${personId}`;
+        return directory;
+      });
+      revokedBeforeDirectoryCheck.readDirectory = revokeOnDirectoryRead;
+      try {
+        const response = await readAccountResponse(boundLogin);
+        expect(response.status).toBe(403);
+        expect(await response.text()).toBe('');
+        expect(revokeOnDirectoryRead).toHaveBeenCalledOnce();
+        expect(revokedBeforeDirectoryCheck.receipts).toEqual([]);
+      } finally {
+        await db`update allrice_memberships set active=true where organization_id=${organizationId} and user_id=${personId}`;
+      }
+      const expiredDirectoryLogin = await createSession(personId);
+      const expiredDirectoryContext = await authenticateSession(
+        expiredDirectoryLogin.token,
+        {
+          organizationId,
+          workspaceId,
+        },
+      );
+      if (!expiredDirectoryContext) throw Error('missing directory read login');
+      owner = document(expiredDirectoryContext);
+      const expiredOnRead = (trial = queueTrial(
+        'http-body',
+        expiredDirectoryLogin,
+        false,
+      ));
+      const signOutBeforeDirectoryRead = vi.fn(
+        async (login: RequestContext, signal: AbortSignal) => {
+          await revokeSession(expiredDirectoryLogin.token);
+          const view = await readDEntryAccountDirectory(
+            login,
+            {
+              workspaceId,
+              employeeInstanceId: root.employeeInstanceId,
+              threadId: root.threadId,
+            },
+            host.vmId,
+            signal,
+            { allowArchivedAnchor: true },
+          );
+          return { revision: directory.revision, ...view };
+        },
+      );
+      expiredOnRead.readDirectory = signOutBeforeDirectoryRead;
+      const expiredDirectory = await readAccountResponse(expiredDirectoryLogin);
+      expect(expiredDirectory.status).toBe(401);
+      expect(expiredOnRead.receipts).toEqual([]);
+      expect(signOutBeforeDirectoryRead).toHaveBeenCalledOnce();
+      const personVm = createProductionPersonVmAuthority();
+      try {
+        for (const expected of [401, 403]) {
+          const login = await createSession(personId);
+          const context = await authenticateSession(login.token, {
+            organizationId,
+            workspaceId,
+          });
+          if (!context) throw Error('missing PersonVM revalidation login');
+          owner = document(context);
+          const active = (trial = queueTrial('http-body', login, false));
+          const loseAuthority = vi.fn(
+            async (current: RequestContext, signal: AbortSignal) => {
+              if (expected === 401) await revokeSession(login.token);
+              else
+                await db`update allrice_memberships set active=false where organization_id=${organizationId} and user_id=${personId}`;
+              await personVm.authority.authorize(current, 'read', signal);
+            },
+          );
+          let reads = 0;
+          active.beforeCurrent = async (current, signal) => {
+            if (++reads === 2) await loseAuthority(current, signal);
+          };
+          try {
+            const response = await readAccountResponse(login);
+            expect(response.status).toBe(expected);
+            expect(loseAuthority).toHaveBeenCalledOnce();
+            expect(active.receipts).toEqual([]);
+          } finally {
+            if (expected === 403)
+              await db`update allrice_memberships set active=true where organization_id=${organizationId} and user_id=${personId}`;
+          }
+        }
+      } finally {
+        await personVm.close();
+      }
+      owner = document(boundContext);
+
+      const portalEnabled = process.env.ALLRICE_PORTAL_AUTH_ENABLED;
+      const portalSecret = process.env.ALLRICE_PORTAL_SESSION_SECRET;
+      const localPortal = process.env.ALLRICE_LOCAL_PORTAL;
+      const platformAdmins = process.env.ALLRICE_PLATFORM_ADMIN_EMAILS;
+      vi.stubEnv('ALLRICE_PORTAL_AUTH_ENABLED', '1');
+      vi.stubEnv(
+        'ALLRICE_PORTAL_SESSION_SECRET',
+        'fixture-signing-key-for-directory-status',
+      );
+      vi.stubEnv('ALLRICE_LOCAL_PORTAL', 'snow');
+      try {
+        const [
+          { resolvePortal },
+          { createPortalSession, portalSessionCookieName },
+        ] = await Promise.all([
+          vi.importActual<{
+            resolvePortal(host: string): object | null;
+          }>('../../web/lib/portal/config.ts'),
+          vi.importActual<{
+            createPortalSession(input: {
+              portal: object;
+              subject: string;
+              organizationId: string;
+              workspaceId: string;
+            }): { value: string; expiresAt: Date };
+            portalSessionCookieName: string;
+          }>('../../web/lib/portal/session.ts'),
+        ]);
+        const portal = resolvePortal(new URL(origin).host);
+        if (!portal) throw Error('missing fixture tenant portal');
+        const signed = createPortalSession({
+          portal,
+          subject: personId,
+          organizationId,
+          workspaceId,
+        });
+        const extra = {
+          cookie: `allrice_session=${boundLogin.token}; ${portalSessionCookieName}=${signed.value}`,
+          [accountPublicationKindHeader]: 'platform_admin',
+          [accountPortalDeadlineHeader]: '9999999999999',
+        };
+        trial = queueTrial('http-body', boundLogin, false);
+        const valid = await readAccountResponse(boundLogin, extra, 'rpc');
+        expect(valid.status).toBe(200);
+        expect(await valid.text()).toBe(privateBody);
+        for (const [operation, boundary] of [
+          ['status', 'worker'],
+          ['rpc', 'worker'],
+          ['rpc', 'web'],
+        ] as const) {
+          const active = (trial = queueTrial('http-body', boundLogin, true));
+          active.holdAt = 0;
+          const verifyWorker = vi.fn(
+            async (proof: DEntryAccountPublication) => {
+              expect(proof).toMatchObject({
+                loginSessionId: boundContext.sessionId,
+                accountKind: 'employee',
+                portalExpiresAt: signed.expiresAt.getTime(),
+              });
+              if (boundary === 'worker') {
+                active.atGate!.resolve();
+                await active.resume!.promise;
+              }
+            },
+          );
+          active.beforeWorkerPublication = verifyWorker;
+          const response = readAccountResponse(boundLogin, extra, operation);
+          await Promise.race([
+            active.atGate!.promise,
+            response.then((reply) => {
+              throw Error(
+                'portal did not reach the publication gate: ' + reply.status,
+              );
+            }),
+          ]);
+          let restoreClock: (() => void) | undefined;
+          try {
+            await whileReleaseReaderBlocked(
+              active.resume!.resolve,
+              async () => {
+                const clock = vi
+                  .spyOn(Date, 'now')
+                  .mockReturnValue(signed.expiresAt.getTime());
+                restoreClock = () => clock.mockRestore();
+              },
+            );
+            const failed = await response;
+            expect(failed.status).toBe(401);
+            expect(verifyWorker).toHaveBeenCalledOnce();
+            expect(
+              active.receipts.filter(({ kind }) => kind === 'worker-handoff'),
+            ).toHaveLength(Number(boundary === 'web'));
+            expect(
+              active.receipts.filter(({ kind }) => kind === 'handoff'),
+            ).toHaveLength(0);
+          } finally {
+            restoreClock?.();
+          }
+        }
+        const [accountUser] = await db<
+          { email: string }[]
+        >`select email from allrice_users where id=${personId}`;
+        if (!accountUser) throw Error('missing portal fixture user');
+        const promoted = 'directory-kind-change@fixture.invalid';
+        vi.stubEnv('ALLRICE_PLATFORM_ADMIN_EMAILS', promoted);
+        trial = queueTrial('http-body', boundLogin, false);
+        const changed = await change({ archived: true }, boundLogin, extra);
+        expect(changed.status).toBe(200);
+        expect((await changed.json()).session.archivedAt).toBeTruthy();
+        for (const boundary of ['worker', 'web'] as const) {
+          const active = (trial = queueTrial(
+            'http-body',
+            boundLogin,
+            boundary === 'web',
+          ));
+          active.holdAt = 0;
+          const promote = () =>
+            db`update allrice_users set email=${promoted} where id=${personId}`;
+          const validateWorkerKind = vi.fn(
+            async (proof: DEntryAccountPublication) => {
+              expect(proof.accountKind).toBe('employee');
+              if (boundary === 'worker') await promote();
+            },
+          );
+          active.beforeWorkerPublication = validateWorkerKind;
+          try {
+            const updated = change(
+              { archived: boundary === 'web' },
+              boundLogin,
+              extra,
+            );
+            if (boundary === 'web') {
+              await Promise.race([
+                active.atGate!.promise,
+                updated.then((reply) => {
+                  throw Error(
+                    'role change did not reach Web gate: ' + reply.status,
+                  );
+                }),
+              ]);
+              await promote();
+              active.resume!.resolve();
+            }
+            const reply = await updated;
+            expect(reply.status).toBe(410);
+            expect(validateWorkerKind).toHaveBeenCalledOnce();
+            expect(
+              active.receipts.filter(({ kind }) => kind === 'worker-handoff'),
+            ).toHaveLength(Number(boundary === 'web'));
+            expect(
+              active.receipts.filter(({ kind }) => kind === 'handoff'),
+            ).toHaveLength(0);
+          } finally {
+            await db`update allrice_users set email=${accountUser.email} where id=${personId}`;
+          }
+        }
+        trial = queueTrial('http-body', boundLogin, false);
+        expect(
+          (await change({ archived: false }, boundLogin, extra)).status,
+        ).toBe(200);
+        expect(
+          await authenticateSession(boundLogin.token, {
+            organizationId,
+            workspaceId,
+          }),
+        ).not.toBeNull();
+      } finally {
+        vi.stubEnv('ALLRICE_PORTAL_AUTH_ENABLED', portalEnabled);
+        vi.stubEnv('ALLRICE_PORTAL_SESSION_SECRET', portalSecret);
+        vi.stubEnv('ALLRICE_LOCAL_PORTAL', localPortal);
+        vi.stubEnv('ALLRICE_PLATFORM_ADMIN_EMAILS', platformAdmins);
+      }
+
+      const currentPersonVm = createProductionPersonVmAuthority();
+      try {
+        const adminId = randomUUID();
+        const adminEmail = adminId + '@fixture.invalid';
+        await db`insert into allrice_users(id,email,display_name,password_hash) values(${adminId},${adminEmail},'Fixture administrator','not-a-login')`;
+        await db`insert into allrice_memberships(organization_id,workspace_id,user_id,role,active) values(${organizationId},${workspaceId},${adminId},'admin',true)`;
+        const admin = await createSession(adminId);
+        const adminContext = await authenticateSession(admin.token, {
+          organizationId,
+          workspaceId,
+        });
+        if (!adminContext) throw Error('missing fixture administrator');
+        async function disableAccount() {
+          vi.stubEnv('ALLRICE_PLATFORM_ADMIN_EMAILS', adminEmail);
+          try {
+            const { people } = await listOrganizationPeople(
+              adminContext!,
+              organizationId,
+            );
+            const member = people.find((person) => person.userId === personId);
+            if (!member) throw Error('missing fixture target member');
+            await setOrganizationAccountStatus(
+              adminContext!,
+              organizationId,
+              personId,
+              {
+                active: false,
+                expectedVersion: member.version,
+              },
+            );
+          } finally {
+            vi.stubEnv('ALLRICE_PLATFORM_ADMIN_EMAILS', platformAdmins);
+          }
+        }
+        try {
+          const login = await createSession(personId);
+          const context = await authenticateSession(login.token, {
+            organizationId,
+            workspaceId,
+          });
+          if (!context) throw Error('missing login before account disable');
+          owner = document(context);
+          const active = (trial = queueTrial('http-body', login, false));
+          let reads = 0;
+          const disable = vi.fn(
+            async (current: RequestContext, signal: AbortSignal) => {
+              await disableAccount();
+              await currentPersonVm.authority.authorize(
+                current,
+                'read',
+                signal,
+              );
+            },
+          );
+          active.beforeCurrent = async (current, signal) => {
+            if (++reads === 2) await disable(current, signal);
+          };
+          const response = await readAccountResponse(login);
+          expect(response.status).toBe(403);
+          expect(await response.text()).toBe('');
+          expect(disable).toHaveBeenCalledOnce();
+          expect(active.receipts).toEqual([]);
+        } finally {
+          await db`update allrice_users set status='active' where id=${personId}`;
+        }
+
+        for (const expected of [4401, 4403, 1011]) {
+          const login = await createSession(personId);
+          const context = await authenticateSession(login.token, {
+            organizationId,
+            workspaceId,
+          });
+          if (!context) throw Error('missing fixture mux login');
+          scope = { ...scope, accountId: randomUUID() };
+          owner = document(context);
+          const active = (trial = queueTrial('directory', login, false));
+          const loseAtDirectory = vi.fn(
+            async (current: RequestContext, signal: AbortSignal) => {
+              if (expected === 4401) await revokeSession(login.token);
+              if (expected === 4403)
+                await db`update allrice_memberships set active=false where organization_id=${organizationId} and user_id=${personId}`;
+              await currentPersonVm.authority.authorize(
+                current,
+                'read',
+                signal,
+              );
+              if (expected !== 1011)
+                throw Error('principal read should have been refused');
+              throw new PersonVmError('AUTHORIZATION_DENIED');
+            },
+          );
+          active.readDirectory = loseAtDirectory;
+          const peer = new WsClient(
+            origin.replace('http:', 'ws:') +
+              '/api/v1/d-entry/account-mux?' +
+              new URLSearchParams(scope),
+            {
+              headers: { origin, cookie: 'allrice_session=' + login.token },
+            },
+          );
+          peers.add(peer);
+          peer.on('error', () => {});
+          const frames: string[] = [];
+          peer.on('message', (frame) => frames.push(frame.toString()));
+          try {
+            const [code] = await once(peer, 'close', {
+              signal: AbortSignal.timeout(8_000),
+            });
+            expect(code).toBe(expected);
+            expect(loseAtDirectory).toHaveBeenCalledOnce();
+            expect(frames).toEqual(
+              expected === 4403
+                ? ['allrice-account-v1 {"type":"revoked"}']
+                : [],
+            );
+            expect(active.receipts).toEqual([]);
+          } finally {
+            peers.delete(peer);
+            peer.terminate();
+            if (expected === 4403)
+              await db`update allrice_memberships set active=true where organization_id=${organizationId} and user_id=${personId}`;
+          }
+        }
+
+        for (const phase of ['http', 'first', 'refresh', 'presence'] as const) {
+          for (const disabled of [false, true]) {
+            const login = await createSession(personId);
+            const context = await authenticateSession(login.token, {
+              organizationId,
+              workspaceId,
+            });
+            if (!context) throw Error('missing login for browser revalidation');
+            scope = { ...scope, accountId: randomUUID() };
+            owner = document(context);
+            const active = (trial = queueTrial(
+              phase === 'http' ? 'http-body' : 'directory',
+              login,
+              false,
+            ));
+            const lose = async () => {
+              if (disabled) await disableAccount();
+              else await revokeSession(login.token);
+            };
+            const failedCarrier = vi.fn(
+              async (current: RequestContext, signal: AbortSignal) => {
+                await currentPersonVm.authority.authorize(
+                  current,
+                  'read',
+                  signal,
+                );
+                await lose();
+                throw new AccountWorkbenchCarrierLoginDenied();
+              },
+            );
+            const refresh = deferred<void>();
+            try {
+              if (phase === 'http') {
+                let reads = 0;
+                active.beforeCurrent = async (current, signal) => {
+                  if (++reads === 2) await failedCarrier(current, signal);
+                };
+                const reply = await readAccountResponse(login);
+                expect(reply.status).toBe(disabled ? 403 : 401);
+                expect(failedCarrier).toHaveBeenCalledOnce();
+                expect(active.receipts).toEqual([]);
+                continue;
+              }
+              if (phase === 'first') active.readDirectory = failedCarrier;
+              if (phase === 'refresh')
+                active.refresh = {
+                  ready: refresh.promise,
+                  read: failedCarrier,
+                };
+              const presence = phase === 'presence';
+              const endpoint = presence
+                ? '/internal/d-entry/account/mux?'
+                : '/api/v1/d-entry/account-mux?';
+              const peer = new WsClient(
+                (presence ? workerOrigin : origin).replace('http:', 'ws:') +
+                  endpoint +
+                  new URLSearchParams(scope),
+                {
+                  headers: presence
+                    ? {
+                        authorization: 'Bearer ' + login.token,
+                        [accountPublicationPeerHeader]: randomUUID(),
+                      }
+                    : { origin, cookie: 'allrice_session=' + login.token },
+                },
+              );
+              peers.add(peer);
+              peer.on('error', () => {});
+              try {
+                const closed = once(peer, 'close', {
+                  signal: AbortSignal.timeout(8_000),
+                });
+                if (phase !== 'first') {
+                  await once(peer, 'message', {
+                    signal: AbortSignal.timeout(8_000),
+                  });
+                  if (presence) {
+                    await lose();
+                    peer.ping(accountBrowserPresencePing);
+                  } else refresh.resolve();
+                }
+                expect((await closed)[0]).toBe(disabled ? 4403 : 4401);
+                if (!presence) expect(failedCarrier).toHaveBeenCalledOnce();
+                expect(
+                  active.receipts.filter(
+                    ({ kind }) => kind === 'worker-handoff',
+                  ),
+                ).toHaveLength(Number(phase !== 'first'));
+                expect(
+                  active.receipts.filter(({ kind }) => kind === 'handoff'),
+                ).toHaveLength(Number(phase === 'refresh'));
+              } finally {
+                refresh.resolve();
+                peers.delete(peer);
+                peer.terminate();
+              }
+            } finally {
+              if (disabled)
+                await db`update allrice_users set status='active' where id=${personId}`;
+            }
+          }
+        }
+      } finally {
+        await currentPersonVm.close();
+      }
 
       const samples: AuthoritySample[] = [];
       for (const sink of authoritySinks)
@@ -780,51 +1719,54 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               completed = page
                 .evaluate(
                   ({ scope, sink }) =>
-                    new Promise<string[]>((resolve, reject) => {
-                      const target = new URL(
-                        '/api/v1/d-entry/account-mux',
-                        location.href,
-                      );
-                      target.protocol = 'ws:';
-                      target.search = new URLSearchParams(scope).toString();
-                      const peer = new WebSocket(target);
-                      const deadline = setTimeout(() => {
-                        peer.close();
-                        reject(Error('browser publication deadline'));
-                      }, 8_000);
-                      const frames: string[] = [];
-                      peer.onerror = () =>
-                        reject(Error('browser publication socket failed'));
-                      peer.onclose = () => {
-                        clearTimeout(deadline);
-                        resolve(frames);
-                      };
-                      peer.onmessage = ({ data }) => {
-                        const frame = String(data);
-                        if (frame.startsWith('allrice-account-v1 ')) {
-                          if (sink === 'directory') {
-                            frames.push(frame);
-                            peer.close();
+                    new Promise<{ frames: string[]; code: number }>(
+                      (resolve, reject) => {
+                        const target = new URL(
+                          '/api/v1/d-entry/account-mux',
+                          location.href,
+                        );
+                        target.protocol = 'ws:';
+                        target.search = new URLSearchParams(scope).toString();
+                        const peer = new WebSocket(target);
+                        const deadline = setTimeout(() => {
+                          peer.close();
+                          reject(Error('browser publication deadline'));
+                        }, 8_000);
+                        const frames: string[] = [];
+                        peer.onerror = () =>
+                          reject(Error('browser publication socket failed'));
+                        peer.onclose = ({ code }) => {
+                          clearTimeout(deadline);
+                          resolve({ frames, code });
+                        };
+                        peer.onmessage = ({ data }) => {
+                          const frame = String(data);
+                          if (frame.startsWith('allrice-account-v1 ')) {
+                            if (sink === 'directory') {
+                              frames.push(frame);
+                              peer.close();
+                            } else {
+                              peer.send(
+                                JSON.stringify({
+                                  type: 'open',
+                                  streamId: 'fixture-stream',
+                                  endpoint: 'session/follow',
+                                  payload: { args: {} },
+                                }),
+                              );
+                            }
                           } else {
-                            peer.send(
-                              JSON.stringify({
-                                type: 'open',
-                                streamId: 'fixture-stream',
-                                endpoint: 'session/follow',
-                                payload: { args: {} },
-                              }),
-                            );
+                            frames.push(frame);
+                            if (JSON.parse(frame).type === 'end') peer.close();
                           }
-                        } else {
-                          frames.push(frame);
-                          if (JSON.parse(frame).type === 'end') peer.close();
-                        }
-                      };
-                    }),
+                        };
+                      },
+                    ),
                   { scope, sink },
                 )
-                .then((frames) => {
+                .then(({ frames, code }) => {
                   active.observed.push(...frames);
+                  active.closeCode = code;
                 });
             }
           } else if (sink === 'http-body') {
@@ -865,6 +1807,9 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               { headers: { origin, cookie } },
             );
             peers.add(browser);
+            browser.once('close', (code) => {
+              active.closeCode = code;
+            });
             browser.on('error', () => {});
             completed = (async () => {
               for await (const [message] of on(browser, 'message', {
@@ -912,6 +1857,14 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             active.resume!.resolve();
           }
           await completed;
+          if (revoked && (sink === 'ws-mux' || sink === 'native-terminal'))
+            expect(active.closeCode).toBe(1011);
+          if (revoked && sink === 'native-terminal') {
+            trial = queueTrial('directory', login, false);
+            const current = await readAccountResponse(login);
+            expect(current.status).toBe(200);
+            expect(await current.json()).toEqual(directory);
+          }
           if (revoked && sink === 'ws-mux')
             await db`update allrice_employee_assignments set active=true where id=${employee.assignmentId}`;
           if (revoked && sink === 'model-delta')
@@ -1175,24 +2128,68 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       );
       scope = { ...scope, accountId: randomUUID() };
       owner = document(brandContext);
-      trial = queueTrial('directory', brandLogin, false);
-      const browserCookie = 'allrice_session=' + brandLogin.token;
-      const navigationSocket = new WsClient(
-        origin.replace('http:', 'ws:') +
-          '/api/v1/d-entry/account-mux?' +
-          new URLSearchParams({ ...scope, brandMedia: '1' }),
-        { headers: { origin, cookie: browserCookie } },
-      );
-      peers.add(navigationSocket);
-      const [directoryMessage] = await once(navigationSocket, 'message', {
-        signal: AbortSignal.timeout(5_000),
+      async function openNavigation(login: Trial['login']) {
+        trial = queueTrial('directory', login, false);
+        const socket = new WsClient(
+          origin.replace('http:', 'ws:') +
+            '/api/v1/d-entry/account-mux?' +
+            new URLSearchParams({ ...scope, brandMedia: '1' }),
+          { headers: { origin, cookie: 'allrice_session=' + login.token } },
+        );
+        peers.add(socket);
+        const [directoryMessage] = await once(socket, 'message', {
+          signal: AbortSignal.timeout(5_000),
+        });
+        const frame = JSON.parse(
+          directoryMessage.toString().slice('allrice-account-v1 '.length),
+        );
+        expect(frame.type).toBe('directory');
+        expect(typeof frame.brandMediaConnectionId).toBe('string');
+        return { socket, connectionId: String(frame.brandMediaConnectionId) };
+      }
+      let navigation = await openNavigation(brandLogin);
+      const heldSelect = (trial = queueTrial('http-body', brandLogin, true));
+      heldSelect.holdBeforeClaim = true;
+      const pendingSelect = fetch(origin + '/api/v1/d-entry/account/select', {
+        method: 'POST',
+        headers: {
+          ...requestHeaders,
+          cookie: 'allrice_session=' + brandLogin.token,
+          'x-allrice-expected-session-id': brandLogin.id,
+        },
+        body: JSON.stringify({
+          accountId: scope.accountId,
+          selection,
+          navigation: { connectionId: navigation.connectionId, sequence: 1 },
+        }),
       });
-      const directoryFrame = JSON.parse(
-        directoryMessage.toString().slice('allrice-account-v1 '.length),
-      );
-      expect(directoryFrame.type).toBe('directory');
-      expect(typeof directoryFrame.brandMediaConnectionId).toBe('string');
-      const brandBootstrap = (sequence: number) =>
+      try {
+        await Promise.race([
+          heldSelect.atGate!.promise,
+          pendingSelect.then(({ status }) => {
+            throw Error('select ended before the final gate: ' + status);
+          }),
+        ]);
+        const replaced = navigation;
+        const closed = once(replaced.socket, 'close', {
+          signal: AbortSignal.timeout(4_000),
+        });
+        replaced.socket.close();
+        await closed;
+        await vi.waitFor(() =>
+          expect(connectedAccounts.has(scope.accountId)).toBe(false),
+        );
+        navigation = await openNavigation(brandLogin);
+        expect(navigation.connectionId).not.toBe(replaced.connectionId);
+      } finally {
+        heldSelect.resume!.resolve();
+      }
+      const staleSelect = await pendingSelect;
+      expect(staleSelect.status).toBe(403);
+      expect(await staleSelect.text()).toBe('');
+      expect(heldSelect.receipts).toEqual([{ kind: 'worker-handoff' }]);
+
+      const brandBootstrap = (sequence: number, login = brandLogin) =>
         fetch(
           origin +
             '/api/v1/d-entry/panels/' +
@@ -1205,10 +2202,10 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             method: 'POST',
             headers: {
               origin,
-              cookie: browserCookie,
+              cookie: 'allrice_session=' + login.token,
               'content-type': 'application/json',
               'x-allrice-expected-viewer-id': personId,
-              'x-allrice-expected-session-id': brandContext.sessionId!,
+              'x-allrice-expected-session-id': login.id,
               'x-allrice-organization-id': organizationId,
               'x-allrice-workspace-id': workspaceId,
             },
@@ -1216,7 +2213,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               accountId: scope.accountId,
               calendar: { month: '2026-11', timezone: 'UTC' },
               navigation: {
-                connectionId: directoryFrame.brandMediaConnectionId,
+                connectionId: navigation.connectionId,
                 sequence,
               },
             }),
@@ -1258,7 +2255,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           throw Error('BrandMedia handoff ended early: ' + status);
         }),
       ]);
-      await setEmployeeInstanceModuleEnabled(
+      const disabledModule = await setEmployeeInstanceModuleEnabled(
         brandContext,
         {
           workspaceId,
@@ -1290,9 +2287,80 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           message: '当前员工的品牌自媒体授权已撤回。',
         },
       });
+      const workerError = (trial = queueTrial('http-body', brandLogin, false));
+      const withdrawRelease = vi.fn(async (proof: DEntryAccountPublication) => {
+        expect(proof.owner?.accountId).toBe(scope.accountId);
+        expect(proof.navigation?.sequence).toBe(6);
+        expect(proof.brandMedia).toBeUndefined();
+        await setBrowserRelease(false);
+      });
+      workerError.beforeWorkerPublication = withdrawRelease;
+      try {
+        const withdrawn = await brandBootstrap(6);
+        expect(withdrawn.status).toBe(410);
+        expect(await withdrawn.text()).not.toContain(
+          '当前员工的品牌自媒体授权已撤回',
+        );
+        expect(withdrawRelease).toHaveBeenCalledOnce();
+        expect(workerError.receipts).toEqual([]);
+      } finally {
+        await setBrowserRelease(true);
+      }
+      for (const boundary of ['worker', 'web'] as const) {
+        const active = (trial = queueTrial(
+          'http-body',
+          brandLogin,
+          boundary === 'web',
+        ));
+        active.holdAt = 0;
+        const withdrawTarget = () =>
+          db`update allrice_employee_assignments set active=false where id=${employee.assignmentId}`;
+        if (boundary === 'worker')
+          active.beforeWorkerPublication = async () => {
+            await withdrawTarget();
+          };
+        const opened = brandBootstrap(boundary === 'worker' ? 7 : 8);
+        try {
+          if (boundary === 'web') {
+            await Promise.race([
+              active.atGate!.promise,
+              opened.then(({ status }) => {
+                throw Error('BrandMedia source ended before Web: ' + status);
+              }),
+            ]);
+            await withdrawTarget();
+            active.resume!.resolve();
+          }
+          const reply = await opened;
+          expect(reply.status).toBe(403);
+          expect(await reply.text()).not.toContain(
+            '当前员工的品牌自媒体授权已撤回',
+          );
+          expect(
+            active.receipts.filter(({ kind }) => kind === 'worker-handoff'),
+          ).toHaveLength(Number(boundary === 'web'));
+          expect(
+            active.receipts.filter(({ kind }) => kind === 'handoff'),
+          ).toEqual([]);
+        } finally {
+          active.resume?.resolve();
+          await db`update allrice_employee_assignments set active=true where id=${employee.assignmentId}`;
+        }
+      }
+      const revokedView = (trial = queueTrial('http-body', brandLogin, false));
+      revokedView.beforeBrandView = async () => {
+        await setBrowserRelease(false);
+      };
+      try {
+        const reply = await brandBootstrap(9);
+        expect(reply.status).toBe(410);
+        expect(revokedView.receipts).toEqual([]);
+      } finally {
+        await setBrowserRelease(true);
+      }
       const heldError = (trial = queueTrial('http-body', brandLogin, true));
       heldError.holdAt = 0;
-      const privateError = brandBootstrap(6);
+      const privateError = brandBootstrap(10);
       await Promise.race([
         heldError.atGate!.promise,
         privateError.then(({ status }) => {
@@ -1302,9 +2370,55 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       await revokeSession(brandLogin.token);
       heldError.resume!.resolve();
       const withdrawnError = await privateError;
-      expect(withdrawnError.status).toBe(403);
+      expect(withdrawnError.status).toBe(401);
       expect(await withdrawnError.text()).toBe('');
-      navigationSocket.close();
+      expect(heldError.receipts).toEqual([{ kind: 'worker-handoff' }]);
+      navigation.socket.close();
+
+      const viewLogin = await createSession(personId);
+      const viewContext = await authenticateSession(viewLogin.token, {
+        organizationId,
+        workspaceId,
+      });
+      if (!viewContext) throw Error('missing BrandMedia view login');
+      await setEmployeeInstanceModuleEnabled(
+        viewContext,
+        {
+          workspaceId,
+          instanceId: employee.id,
+          requestId: randomUUID(),
+          release: brandMediaRelease,
+          expectedRevision: disabledModule.binding.revision,
+          enabled: true,
+        },
+        {
+          identity: { ...identity, threadId: thread.id },
+          signal: AbortSignal.timeout(4_000),
+        },
+        db,
+      );
+      scope = { ...scope, accountId: randomUUID() };
+      owner = document(viewContext);
+      navigation = await openNavigation(viewLogin);
+      const heldView = (trial = queueTrial('http-body', viewLogin, true));
+      heldView.holdAt = 0;
+      const privateView = brandBootstrap(1, viewLogin);
+      try {
+        await Promise.race([
+          heldView.atGate!.promise,
+          privateView.then(({ status }) => {
+            throw Error('BrandMedia view ended before Web: ' + status);
+          }),
+        ]);
+        await revokeSession(viewLogin.token);
+      } finally {
+        heldView.resume!.resolve();
+      }
+      const signedOutView = await privateView;
+      expect(signedOutView.status).toBe(401);
+      expect(await signedOutView.text()).toBe('');
+      expect(heldView.receipts).toEqual([{ kind: 'worker-handoff' }]);
+      navigation.socket.close();
 
       const result = verifyAuthorityAcceptance(samples);
       expect(result).toHaveLength(10);

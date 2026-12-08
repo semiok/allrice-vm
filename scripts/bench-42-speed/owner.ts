@@ -6,6 +6,7 @@ import { check, failureCode, loopbackOrigin } from './contracts.ts';
 import type { Engine, Probe } from './contracts.ts';
 import type { ProviderFixture } from './bench-42-provider-fixture.ts';
 import type { RuntimeIdentity } from './runtime-identity.ts';
+import type { ScheduleReceipt } from './schedule.ts';
 
 export const repository = fileURLToPath(new URL('../../', import.meta.url));
 
@@ -41,15 +42,18 @@ export type Owner = {
     guest: Record<string, string>;
   };
   target(engine: Engine): Promise<Target>;
+  retireSchedules(
+    tasks: readonly { session: string; receipt: ScheduleReceipt }[],
+    signal: AbortSignal,
+  ): Promise<void>;
   collectGuestTrace(signal: AbortSignal): Promise<string>;
   flushWire(signal: AbortSignal): Promise<void>;
   restart(
     signal: AbortSignal,
     observe: RestartObserver,
   ): Promise<ConfirmRestart>;
-  close(
-    signal: AbortSignal,
-  ): Promise<{ runId: string; released: true; traceSealPid?: number }>;
+  readonly traceSealPid: number | undefined;
+  close(signal: AbortSignal): Promise<{ runId: string; released: true }>;
 };
 
 export type ConfirmRestart = (signal: AbortSignal) => Promise<Restart>;

@@ -1,15 +1,21 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { IncomingMessage, ServerResponse } from 'node:http';
 import { Socket } from 'node:net';
 import type { DEntryAccountHostKey, RequestContext } from '@allrice/contracts';
 import * as database from '@allrice/database';
 import * as subagents from '@allrice/database/subagent-plugin';
 import * as teams from '@allrice/database/team-task-plugin';
+import { accountRootModelRoutingProof } from '@allrice/model-gateway';
 import { PostgresPersonVmStore } from '@allrice/person-vm';
 import { deferred } from '../../../../../packages/model-gateway/src/gateway.fixture.ts';
 import { afterEach, expect, it, vi } from 'vitest';
 import { AccountAuthorityLeaseBusy } from '../../d-entry/account-stream-authority.js';
+import * as nativeWeb from '../owner.js';
 import type { NativeWebOwner } from '../owner.js';
+import { createAccountHostSupervisor } from '../account-host-supervisor.js';
+import { accountModelSyncCapability } from '../account-capabilities/model-wire.js';
+import { accountGuestProviderProof } from '../account-terminal-provider.js';
+import { accountEmployeeToolPromptProof } from '../account-employee-tool-guard.js';
 import { accountTeamHistoryExclusionLimit } from '../account-capabilities/team-lease-wire.js';
 import { createAccountHostCapabilityHandler } from './capabilities.js';
 import { createAccountHostInbox } from './inbox.js';
@@ -278,6 +284,198 @@ it('cleans up just the old entry when its confirmed job join returns after repla
   expect(replacement.stop.signal.aborted).toBe(false);
   expect(uploads.has('original')).toBe(false);
   expect(uploads.get('replacement')?.entry).toBe(replacement);
+});
+
+it('withholds the recovered Host until its mismatched picker job has joined', async () => {
+  const { host, secret, job: previous } = entry();
+  const signal = AbortSignal.timeout(3000);
+  const joined = deferred<{ exitCode: number; timedOut: boolean }>();
+  const stopStarted = deferred<void>();
+  const job = {
+    ...previous!,
+    cancelAndWait: vi.fn(() => {
+      stopStarted.resolve();
+      return joined.promise;
+    }),
+  };
+  const origin = 'http://127.0.0.1:40831/';
+  const capability = 'fixture';
+  const installed = {
+    origin,
+    capability,
+    provider: 'openai-codex',
+    model: 'sol',
+    modelInfo: { provider: 'openai-codex', id: 'sol', name: 'Sol' },
+    accountModelSelection: { connectionId: randomUUID() },
+    scoped: { rules: [], models: [] },
+  };
+  const adapterId = 'b'.repeat(64);
+  const owner = {
+    revoked: signal,
+    jobExited: signal,
+    rootModelRouting: accountRootModelRoutingProof(installed, true),
+    managedStreamCarrier: {
+      adapterId,
+      carrier: randomUUID(),
+      version: 2,
+      worker: randomUUID(),
+      offer: 'c'.repeat(43),
+      jobId: job.jobId,
+      host,
+    },
+    releaseUnpublishedAccountCarrier: vi.fn(),
+  } as unknown as NativeWebOwner;
+  vi.spyOn(nativeWeb, 'openNativeWebOwner').mockResolvedValue(owner);
+  vi.spyOn(database, 'getDatabase').mockReturnValue({
+    begin: (read: (tx: object) => Promise<unknown>) => read({}),
+  } as unknown as ReturnType<typeof database.getDatabase>);
+  vi.spyOn(database, 'readCurrentPersonVmWakeRoster').mockResolvedValue({
+    personId: host.personId,
+    organizationId: host.organizationId,
+    entries: [],
+    digest: '',
+  });
+  const replacement = { ...host, generation: randomUUID() };
+  const replacementJob = randomUUID();
+  const record: database.DEntryAccountHostRecord = {
+    key: host,
+    phase: 'running',
+    jobId: job.jobId,
+    stopReason: null,
+    stopId: null,
+    stopFreezeOwner: null,
+    stopDispatched: false,
+    lastActivityAt: new Date(),
+  };
+  const confirmStopped = vi.fn(async () => true);
+  const store = {
+    reserve: vi
+      .fn<AccountHostInput['store']['reserve']>()
+      .mockResolvedValueOnce({ kind: 'existing', record })
+      .mockResolvedValueOnce({
+        kind: 'launch',
+        record: { ...record, key: replacement, phase: 'starting', jobId: null },
+      }),
+    confirmStopped,
+    registerJob: vi.fn(),
+    readRecoveryCandidates: vi.fn(async () => []),
+    publishReady: vi.fn(),
+  } as unknown as AccountHostInput['store'];
+  const input = {
+    store,
+    lifetime: signal,
+    native: {
+      openAccountWebGuest: async () => ({
+        receipt: {
+          slots: [{ hostPort: 40831, guestPort: 40831 }],
+          endpoints: [],
+        },
+        readRetainedControl: async () => ({
+          host,
+          egressOrigin: origin,
+          egressDigest: createHash('sha256').update(capability).digest('hex'),
+          secret,
+          nonce: randomUUID(),
+          modelAdapterId: adapterId,
+          modelSelection: true,
+          origin,
+        }),
+      }),
+    },
+    readEgress: async () => ({ origin, capability }),
+    prepareGuestModelAdapter: async () => ({
+      ...installed,
+      scoped: {
+        ...installed.scoped,
+        rules: [
+          {
+            provider: installed.provider,
+            model: installed.model,
+            sessionId: randomUUID(),
+          },
+        ],
+      },
+    }),
+    configuration: { startupTimeoutMs: 3000 },
+  } as unknown as AccountHostInput;
+  const entries = new Map<string, Entry>();
+  const native = {
+    ...createAccountHostNative(input, entries),
+    assertOpening: vi.fn(),
+    call: vi.fn(async () => ({
+      host,
+      providers: accountGuestProviderProof,
+      toolPrompt: accountEmployeeToolPromptProof,
+      modelSync: accountModelSyncCapability,
+    })),
+  };
+  const inbox = createAccountHostInbox(input, entries, native);
+  const { control } = createAccountHostLifecycle(
+    input,
+    entries,
+    new Map(),
+    native,
+    inbox,
+  );
+  const launch = vi.fn(async () => ({
+    kind: 'ready' as const,
+    host: replacement,
+    jobId: replacementJob,
+  }));
+  const onReady = vi.fn();
+  const supervisor = createAccountHostSupervisor({
+    store,
+    lifetime: signal,
+    onReady,
+    process: {
+      launch,
+      async observe() {
+        const proof = await control.recoverRetained!(
+          host,
+          job.jobId,
+          signal,
+          async () => ({
+            scope: { binding: host, signal, assertCurrent: async () => {} },
+            mount: '/isolated-mount',
+            job,
+          }),
+        );
+        return proof ? { kind: 'stopped', proof } : { kind: 'waiting' };
+      },
+      recover: vi.fn(),
+      withIdleFence: vi.fn(),
+    },
+  });
+  const open = supervisor.acquire(host, signal);
+  void open.catch(() => {});
+  try {
+    await Promise.race([
+      stopStarted.promise,
+      open.then(() => {
+        throw Error('Host became ready before exact job join');
+      }),
+    ]);
+    expect(entries.get(host.personId)?.guest).toBeUndefined();
+    expect(onReady).not.toHaveBeenCalled();
+    expect(confirmStopped).not.toHaveBeenCalled();
+    expect(launch).not.toHaveBeenCalled();
+  } finally {
+    joined.resolve({ exitCode: 0, timedOut: false });
+    await open.catch(() => {});
+  }
+  await expect(open).resolves.toEqual({ kind: 'ready', host: replacement });
+  expect(confirmStopped).toHaveBeenCalledExactlyOnceWith({
+    kind: 'job-joined',
+    host,
+    jobId: job.jobId,
+    receiptId: job.jobId,
+  });
+  expect(onReady).toHaveBeenCalledExactlyOnceWith(
+    replacement,
+    replacementJob,
+    expect.any(AbortSignal),
+  );
+  expect(entries.get(host.personId)).toBeUndefined();
 });
 
 it.each([

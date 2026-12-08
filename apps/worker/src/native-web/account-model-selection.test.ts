@@ -1,5 +1,6 @@
 import type { DEntryEmployeeSessionBinding } from '@allrice/contracts';
 import * as database from '@allrice/database';
+import { accountRootModelRoutingProof } from '@allrice/model-gateway';
 import { beforeEach, expect, it, vi } from 'vitest';
 import { readAccountModelForGuest } from './account-model-selection.js';
 import type { NativeWebModelAdapter } from './launch.js';
@@ -41,6 +42,56 @@ type ReadTransaction = Parameters<
 >[0];
 const tx = {} as ReadTransaction;
 const shortRead = vi.mocked(withDatabaseShortRead);
+
+it('compares effective ordinary routes including a scoped pin with the same model name', () => {
+  const scoped = { ...adapter, scoped: { rules: [], models: [] } };
+  const route = { provider: adapter.provider, model: adapter.model };
+  const pinned = {
+    ...scoped,
+    scoped: {
+      rules: [{ ...route, sessionId: binding.nativeSessionId }],
+      models: [],
+    },
+  };
+  const picker = accountRootModelRoutingProof(scoped, true);
+  expect(accountRootModelRoutingProof(pinned, true)).not.toBe(picker);
+  expect(accountRootModelRoutingProof(scoped, false)).not.toBe(picker);
+  expect(accountRootModelRoutingProof(pinned, false)).toBe(
+    accountRootModelRoutingProof(scoped, false),
+  );
+  expect(
+    accountRootModelRoutingProof(
+      {
+        ...scoped,
+        scoped: {
+          rules: [
+            { ...route, sessionId: binding.nativeSessionId, scope: 'subagent' },
+          ],
+          models: [],
+        },
+      },
+      true,
+    ),
+  ).toBe(picker);
+  expect(
+    accountRootModelRoutingProof(
+      {
+        ...pinned,
+        scoped: {
+          ...pinned.scoped,
+          rules: [
+            {
+              provider: 'other-provider',
+              model: route.model,
+              sessionId: binding.nativeSessionId,
+            },
+          ],
+        },
+      },
+      true,
+    ),
+  ).not.toBe(accountRootModelRoutingProof(pinned, true));
+});
 
 beforeEach(() => {
   vi.resetAllMocks();

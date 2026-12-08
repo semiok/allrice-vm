@@ -79,7 +79,13 @@ import { createM1AllRiceOwner } from './fixtures/m1-owner.mjs';
 import { concurrentScheduleReads, firstScheduleList } from './schedule.ts';
 import type { ScheduleRead } from './schedule.ts';
 import {
+  completeModelSyncTrace,
   guestEvents,
+  guestTimingBreakdown,
+  managedLegEvidence,
+  verifyManagedLegs,
+  publicationBreakdown,
+  webPublicationEvents,
   pgLockEvents,
   postgresAttribution,
   readTraceEvents,
@@ -114,6 +120,7 @@ type Leg = {
   measurement?: Awaited<ReturnType<Lane['prepare']>>;
   guestAckMonoMs?: number;
   failedAtMonoMs?: number;
+  laneEvidence?: Record<string, unknown>[];
 };
 type ScheduledSession = { sample: Sample; session: string };
 type ObservedFailure = Pick<
@@ -207,6 +214,8 @@ async function prepareUi(
     provider: [],
   };
   const leg: Leg = { sample, lane };
+  const laneEvidence: Leg['laneEvidence'] =
+    width >= 4 ? (leg.laneEvidence = []) : undefined;
   const preparation: PreparationEvidence = {};
   try {
     stop.throwIfAborted();
@@ -217,6 +226,9 @@ async function prepareUi(
       seen.has(lane.session),
       preparation,
       delaySeconds,
+      laneEvidence &&
+        ((stage, fields) =>
+          laneEvidence.push({ stage, atMonoMs: monoMs(), ...fields })),
     );
     check(!seen.has(leg.measurement.session), 'concurrency-root-reused');
     seen.add(leg.measurement.session);
@@ -249,9 +261,11 @@ function measuredWithin(browser: Sample['browser'], options: Options) {
 async function observeUi(leg: Leg, options: Options, stop: AbortSignal) {
   const { sample, measurement } = leg;
   check(measurement, 'batch-preparation-incomplete');
+  let clickReturned = false;
   try {
     stop.throwIfAborted();
     await measurement.click(options.timeoutMs);
+    clickReturned = true;
     const timer = AbortSignal.any([
       stop,
       AbortSignal.timeout(options.timeoutMs),
@@ -271,6 +285,16 @@ async function observeUi(leg: Leg, options: Options, stop: AbortSignal) {
   } catch (error) {
     const failure = failureCode(error);
     const attempt = measurement.attempt;
+    leg.laneEvidence?.push({
+      stage: 'ui.error',
+      atMonoMs: monoMs(),
+      clickReturned,
+      failure,
+      requestKey: attempt.requestId && keyOf(attempt.requestId),
+      promptSent: !!attempt.promptSent,
+      requestFailure: attempt.requestFailure,
+      ...measurement.wireEvidence(),
+    });
     const failedAtMonoMs =
       (attempt.error === failure ? attempt.errorAtMonoMs : undefined) ??
       monoMs();
@@ -292,6 +316,13 @@ async function observeUi(leg: Leg, options: Options, stop: AbortSignal) {
   } finally {
     const id = measurement.attempt.requestId;
     if (id) sample.requestKey = keyOf(id);
+    leg.laneEvidence?.push({
+      stage: 'ui.complete',
+      atMonoMs: monoMs(),
+      clickReturned,
+      requestKey: sample.requestKey,
+      ...measurement.wireEvidence(),
+    });
   }
 }
 
@@ -623,7 +654,6 @@ async function run(options: Options, signal: AbortSignal) {
   let sealedWireEvents: WireEvent[] | undefined;
   let workerTrace: WorkerEvent[] = [];
   let traceReceipt: unknown;
-  let traceSealPid: number | undefined;
   let guestTrace: ReturnType<typeof guestEvents> = [];
   let lockTrace: ReturnType<typeof pgLockEvents> = [];
   let guestTraceFailure: string | undefined;
@@ -641,9 +671,9 @@ async function run(options: Options, signal: AbortSignal) {
       return;
     guestTraceCollected = true;
     try {
-      guestTrace = guestEvents(
-        await owner.collectGuestTrace(AbortSignal.timeout(45_000)),
-      );
+      const raw = await owner.collectGuestTrace(AbortSignal.timeout(45_000));
+      await save('trace-guest.raw.jsonl', raw);
+      guestTrace = guestEvents(raw);
     } catch (error) {
       guestTraceFailure = failureCode(error);
     }
@@ -965,6 +995,18 @@ async function run(options: Options, signal: AbortSignal) {
           'runs.jsonl',
           legs.map(({ sample }) => sample),
         );
+        await append(
+          'lane-evidence.jsonl',
+          legs.flatMap(({ sample, laneEvidence }) =>
+            (laneEvidence ?? []).map((event) => ({
+              engine: sample.engine,
+              index: sample.index,
+              phase: sample.phase,
+              sessionKey: sample.sessionKey,
+              ...event,
+            })),
+          ),
+        );
         const first = !firstObservedFailure && firstLegFailure(legs);
         if (first) await saveFirst(failureAt(first.sample, 'creation'));
         const firstFailurePage = first ? first.lane?.page : undefined;
@@ -1226,6 +1268,32 @@ async function run(options: Options, signal: AbortSignal) {
               check(!closeUnconfirmed, 'schedule-read-quiescence-unconfirmed');
             }
           }
+          if (stage === 'restarted' && owner) {
+            const owned = scheduled.flatMap(({ sample, session }) => {
+              const { receipt, receiptBound, restarted } =
+                sample.schedule ?? {};
+              return sample.engine === 'allrice' &&
+                receiptBound &&
+                receipt &&
+                restarted?.count === 1
+                ? [{ session, receipt }]
+                : [];
+            });
+            if (owned.length) {
+              await owner.retireSchedules(
+                owned,
+                AbortSignal.any([signal, AbortSignal.timeout(240_000)]),
+              );
+              await append(
+                'schedule-cleanup.jsonl',
+                owned.map(({ session, receipt }) => ({
+                  sessionKey: keyOf(session),
+                  taskId: receipt.id,
+                  confirmedAbsent: true,
+                })),
+              );
+            }
+          }
         } finally {
           const closed = await Promise.allSettled(
             [...replay.values()].map((lane) => lane.close()),
@@ -1262,7 +1330,6 @@ async function run(options: Options, signal: AbortSignal) {
           receipt.runId === runId && receipt.released === true,
           'owner-release-unconfirmed',
         );
-        traceSealPid = receipt.traceSealPid;
       }
     });
     await dispose('provider', async () => provider?.close());
@@ -1339,12 +1406,14 @@ async function run(options: Options, signal: AbortSignal) {
       await append('trace-guest.jsonl', guestTrace);
       await append('trace-pg-locks.jsonl', lockTrace);
     });
-    await dispose('postgres', async () => database?.close());
+    if (!cleanup.includes('allrice-owner'))
+      await dispose('postgres', async () => database?.close());
     if (!cleanup.length)
       await dispose('scratch', () =>
         rm(root, { force: true, recursive: true }),
       );
   }
+  const traceSealPid = owner?.traceSealPid;
   const traceComplete =
     completeTrace(traceReceipt, workerTrace, runId) &&
     fixtureTraceSealed(traceReceipt, runId, traceSealPid);
@@ -1368,6 +1437,56 @@ async function run(options: Options, signal: AbortSignal) {
       'spans.jsonl',
       pendingWireLegs.flatMap((leg) => spans(leg, options.timeoutMs)),
     );
+  }
+  await append('guest-timings.jsonl', guestTimingBreakdown(guestTrace));
+  const managedLegs = managedLegEvidence(guestTrace, workerTrace, wireTrace);
+  await append('managed-legs.jsonl', managedLegs);
+  const managedAcceptance =
+    options.engine !== 'native-dsh' &&
+    (options.scenario === 'chat-normal' ||
+      options.scenario === 'schedule-create')
+      ? verifyManagedLegs(
+          [...batches(options)].flatMap(({ slots }) =>
+            slots.map(({ trace }) => trace),
+          ),
+          options.scenario === 'schedule-create' ? 2 : 1,
+          samples,
+          managedLegs,
+          guestTrace,
+          workerTrace,
+          wireTrace,
+        )
+      : undefined;
+  if (managedAcceptance && !managedAcceptance.ok)
+    setupFailure ??= 'managed-leg-evidence-unconfirmed';
+  const modelSyncComplete = completeModelSyncTrace(workerTrace, guestTrace);
+  if (!modelSyncComplete) setupFailure ??= 'model-sync-trace-unconfirmed';
+  try {
+    const web = webPublicationEvents(
+      await optionalFile(join(options.out, 'trace-web.jsonl')),
+    );
+    const timings = publicationBreakdown(samples, guestTrace, workerTrace, web);
+    await append('publication-timings.jsonl', timings);
+    if (managedAcceptance?.ok) {
+      const delivered = new Set(
+        timings
+          .filter(
+            (row) => row.terminal && row.webToNativeTerminalMs !== undefined,
+          )
+          .map((row) => row.requestKey),
+      );
+      if (
+        samples.some(
+          (sample) =>
+            sample.engine === 'allrice' &&
+            sample.status === 'ok' &&
+            !delivered.has(sample.requestKey),
+        )
+      )
+        setupFailure ??= 'terminal-publication-trace-unconfirmed';
+    }
+  } catch (error) {
+    setupFailure ??= failureCode(error);
   }
   const result = report(options, samples, pg, cleanup.length === 0);
   const attribution = postgresAttribution(workerTrace, pg);
@@ -1449,6 +1568,8 @@ async function run(options: Options, signal: AbortSignal) {
         },
       }),
       guestTraceFailure,
+      modelSyncComplete,
+      managedAcceptance,
       unboundFailures: traces.unboundFailures.length,
       unboundLocks: traces.unmappedLocks.length,
       probeGaps,

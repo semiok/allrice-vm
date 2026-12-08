@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { Agent } from '@deepseek-ai/dsh-agent';
+import { MessageId } from '@deepseek-ai/dsh-llm/brand';
 import { expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { createGuestTurnContext } from './turn-context.js';
@@ -77,11 +78,15 @@ function fixture(modelSelection = false) {
     binding: value.sessionBinding.binding,
     supportsTurnContext: true as const,
   }));
+  const watchBinding = vi.fn();
+  const assertCarrier = vi.fn();
   const authority = createGuestTurnContext({
     lifetime: lifetime.signal,
     modelSelection,
     eligible: (subject) => subject === agent,
     assertBinding: vi.fn(),
+    assertCarrier,
+    watchBinding,
     readPrep,
     readDispatch,
     readLegacyBinding,
@@ -97,6 +102,8 @@ function fixture(modelSelection = false) {
     readPrep,
     readDispatch,
     readLegacyBinding,
+    assertCarrier,
+    watchBinding,
   };
 }
 
@@ -114,25 +121,35 @@ function candidate(f: Fixture) {
   } satisfies AccountTurnCandidate;
 }
 
-function nativeInput({ locator }: AccountTurnCandidate): NativeInput {
+function nativeInput(candidate: AccountTurnCandidate): NativeInput {
+  const { locator } = candidate;
   return {
     id: randomUUID(),
     source: {
       kind: 'user',
       rpcId: locator.requestId,
-      principal: { kind: 'allrice-d-entry', scopeId: locator.scopeId },
+      principal: {
+        kind: 'allrice-d-entry',
+        scopeId: locator.scopeId,
+        ...('authority' in candidate && { managedTurn: 2 }),
+      },
     },
   } as NativeInput;
 }
 
-async function claim(f: Fixture, pushed: AccountTurnCandidate, turn = 1) {
+async function claim(
+  f: Fixture,
+  pushed: AccountTurnCandidate,
+  turn = 1,
+  advisories: readonly NativeInput[] = [],
+) {
   const message = nativeInput(pushed);
   f.authority.stage(f.agent, pushed, f.lifetime.signal);
   f.authority.claim(f.agent, message, turn);
   await f.authority.withPrep(f.context, async (model) =>
     expect(model).toBe(pushed.preparation.modelRoute),
   );
-  f.authority.enter(f.agent, turn, f.turn.signal, [message]);
+  f.authority.enter(f.agent, turn, f.turn.signal, [message, ...advisories]);
   return message;
 }
 
@@ -182,6 +199,170 @@ it('replaces the two reverse reads on an exact native turn and attaches its rece
   ).toBeUndefined();
   await dispatch(f);
   expect(f.readDispatch).toHaveBeenCalledOnce();
+});
+
+it('uses one adopted occurrence across two separately consumed selectable-model steps', async () => {
+  const f = fixture(true);
+  const { personId, organizationId, vmId } = f.value.sessionBinding.binding;
+  const staged = accountTurnPreparationWire(z).candidate.parse({
+    ...candidate(f),
+    preparation: f.value,
+    authority: {
+      taskId: randomUUID(),
+      loginSessionId: randomUUID(),
+      employeeRevision: 2,
+      employeeVersionId: randomUUID(),
+      route: { connectionId: randomUUID(), pickerRevision: 7 },
+      carrier: {
+        version: 2,
+        host: {
+          personId,
+          organizationId,
+          vmId,
+          instanceId: randomUUID(),
+          generation: randomUUID(),
+          leaseEpoch: 1,
+        },
+        jobId: 'fixture',
+        worker: randomUUID(),
+        adapterId: 'a'.repeat(64),
+        carrier: randomUUID(),
+        offer: 'a'.repeat(43),
+      },
+    },
+  });
+  const time: NativeInput = {
+    id: MessageId(randomUUID()),
+    // The shipped time-context plugin extends DSH's source registry at runtime.
+    source: {
+      kind: 'time-context',
+      form: 'snapshot',
+      sections: [{ name: 'time-context', text: 'Current time' }],
+    } as unknown as NativeInput['source'],
+  };
+  const message = await claim(f, staged, 1, [time]);
+  const selected = f.value.modelRoute!;
+  const invocation = (step: number) =>
+    f.authority.withDispatch(
+      f.agent,
+      f.turn.signal,
+      async () => selected,
+      (_config, route) => route,
+      undefined,
+      true,
+      { turn: 1, step },
+    );
+  const take = (step: number, model = selected) =>
+    f.authority.takeManagedReceipt(
+      f.agent,
+      f.turn.signal,
+      { turn: 1, step },
+      model,
+    );
+
+  await expect(invocation(1)).resolves.toEqual(selected);
+  expect(() => take(1)).toThrow('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+  f.authority.recordAdoption(f.agent, message, 14);
+  expect(() => take(2)).toThrow('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+  expect(() => take(1, { ...selected, reasoningEffort: 'low' })).toThrow();
+  const receipt = take(1);
+  expect(receipt?.locator).toMatchObject({
+    messageId: message.id,
+    turn: 1,
+    sequence: 14,
+  });
+  expect(() => take(1)).toThrow('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+  const picker = { connectionId: randomUUID(), pickerRevision: 8 };
+  const replacement = f.dispatchValue.modelRoute!;
+  f.readPrep.mockResolvedValue({
+    ...f.value,
+    modelRoute: replacement,
+    picker,
+    sessionBinding: {
+      ...f.value.sessionBinding,
+      vocational: ['current-skill'],
+    },
+  });
+  f.readDispatch.mockResolvedValue({ ...f.dispatchValue, picker });
+  const prepare = () =>
+    f.authority.withPrep(f.context, async (model) => {
+      expect(model).toEqual(replacement);
+      const projected = f.authority.prepFor(f.context);
+      expect(projected).toMatchObject({
+        sessionBinding: { vocational: ['current-skill'] },
+      });
+    });
+  await prepare();
+  f.authority.enter(f.agent, 1, f.turn.signal, [time]);
+  await expect(invocation(2)).resolves.toEqual(replacement);
+  expect(() => take(2)).toThrow('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+  expect(take(2, replacement)).toEqual({
+    locator: receipt?.locator,
+    modelChoice: { ...picker, reasoningEffort: replacement.reasoningEffort },
+  });
+  await expect(invocation(2)).rejects.toThrow('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+  await prepare();
+  f.readDispatch.mockResolvedValueOnce({
+    ...f.dispatchValue,
+    picker: { ...picker, pickerRevision: 9 },
+  });
+  await expect(invocation(3)).rejects.toThrow('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+  await prepare();
+  await invocation(3);
+  f.assertCarrier.mockImplementation(() => {
+    throw Error('retired carrier');
+  });
+  expect(() => take(3, replacement)).toThrow('retired carrier');
+  expect(f.watchBinding).toHaveBeenCalledWith(f.value.sessionBinding.binding);
+  expect(f.readPrep).toHaveBeenCalledWith(
+    f.agent.session.id,
+    expect.any(AbortSignal),
+    undefined,
+    true,
+  );
+  expect(f.readDispatch).toHaveBeenCalledWith(
+    f.agent.session.id,
+    expect.any(AbortSignal),
+    true,
+    true,
+  );
+  expect(f.readLegacyBinding).not.toHaveBeenCalled();
+
+  f.assertCarrier.mockImplementation(() => {});
+  f.authority.enter(f.agent, 1, f.turn.signal, [nativeInput(candidate(f))]);
+  await invocation(4);
+  expect(f.readDispatch).toHaveBeenLastCalledWith(
+    f.agent.session.id,
+    expect.any(AbortSignal),
+    true,
+  );
+  expect(take(4)).toBeUndefined();
+});
+
+it('rejects a durable v2 input whose candidate has been discarded', async () => {
+  const f = fixture(true);
+  const message = nativeInput(candidate(f));
+  const managed = {
+    ...message,
+    source: {
+      ...message.source,
+      principal: { kind: 'allrice-d-entry', managedTurn: 2 },
+    },
+  } as NativeInput;
+  f.authority.claim(f.agent, managed, 1);
+  await expect(f.authority.withPrep(f.context, async () => {})).rejects.toThrow(
+    'D_ENTRY_ACCOUNT_GUEST_REVOKED',
+  );
+  expect(() =>
+    f.authority.takeManagedReceipt(
+      f.agent,
+      f.turn.signal,
+      { turn: 1, step: 1 },
+      f.value.modelRoute!,
+    ),
+  ).toThrow('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+  expect(f.readPrep).not.toHaveBeenCalled();
+  expect(f.readLegacyBinding).not.toHaveBeenCalled();
 });
 
 it('checks picker changes after native ACK and after configuration on a selectable root', async () => {

@@ -57,6 +57,7 @@ import {
   type DEntryAccountDocument,
 } from '../d-entry/account-workbench-http.js';
 import { createStageAAccountWorkbenchOwner } from '../d-entry/account-workbench-owner.js';
+import { DEntryNativeHostReplaced } from '../d-entry/native-owner.js';
 import { createAccountHostCapabilityHandler } from '../native-web/account-host/capabilities.js';
 import * as accountBrandMediaGrants from '../native-web/account-host/brand-media-grant.js';
 import { createAccountHostSupervisor } from '../native-web/account-host-supervisor.js';
@@ -1201,7 +1202,9 @@ suite('production account idle ownership', () => {
             const dispatch = deferred();
             const preselection = vi.spyOn(
               accountModelSelection,
-              'readAccountModelForGuest',
+              command === 'read-model'
+                ? 'readAccountModelForGuest'
+                : 'readAccountModelChoiceForGuest',
             );
             const selecting = guestRead(
               command,
@@ -1264,7 +1267,7 @@ suite('production account idle ownership', () => {
             });
           const selectAfterRetry = vi.spyOn(
             accountModelSelection,
-            'readAccountModelForGuest',
+            'readAccountModelChoiceForGuest',
           );
           const recoveringBinding = guestRead(
             'read-turn-dispatch',
@@ -1302,9 +1305,9 @@ suite('production account idle ownership', () => {
             selectAfterRetry.mockRestore();
           }
           const shortRead = trusted.shortRead!;
-          const choose = accountModelSelection.readAccountModelForGuest;
+          const choose = accountModelSelection.readAccountModelChoiceForGuest;
           const denyRetry = vi
-            .spyOn(accountModelSelection, 'readAccountModelForGuest')
+            .spyOn(accountModelSelection, 'readAccountModelChoiceForGuest')
             .mockImplementationOnce(
               async (binding, adapter, caller, verify) => {
                 const losingRollback = vi.fn();
@@ -1362,7 +1365,7 @@ suite('production account idle ownership', () => {
             await db`update allrice_chat_sessions set archived_at=null where id=${thread.id}`;
           }
           const denySelection = vi
-            .spyOn(accountModelSelection, 'readAccountModelForGuest')
+            .spyOn(accountModelSelection, 'readAccountModelChoiceForGuest')
             .mockImplementationOnce(async (...args) => {
               await db`update allrice_chat_sessions set archived_at=now() where id=${thread.id}`;
               const losingRollback = vi
@@ -1400,7 +1403,7 @@ suite('production account idle ownership', () => {
             await db`update allrice_chat_sessions set archived_at=null where id=${thread.id}`;
           }
           const selectingRevoked = vi
-            .spyOn(accountModelSelection, 'readAccountModelForGuest')
+            .spyOn(accountModelSelection, 'readAccountModelChoiceForGuest')
             .mockImplementationOnce(async (...args) => {
               const route = await choose(...args);
               await db`update allrice_chat_sessions set archived_at=now() where id=${thread.id}`;
@@ -1454,7 +1457,9 @@ suite('production account idle ownership', () => {
               async (blocked, release) => {
                 const select = vi.spyOn(
                   accountModelSelection,
-                  'readAccountModelForGuest',
+                  command === 'read-model'
+                    ? 'readAccountModelForGuest'
+                    : 'readAccountModelChoiceForGuest',
                 );
                 const reading = guestRead(
                   command,
@@ -1494,7 +1499,7 @@ suite('production account idle ownership', () => {
                 async (employeeBlocked, releaseEmployee) => {
                   const select = vi.spyOn(
                     accountModelSelection,
-                    'readAccountModelForGuest',
+                    'readAccountModelChoiceForGuest',
                   );
                   const reading = guestRead(
                     'read-turn-dispatch',
@@ -2041,7 +2046,7 @@ suite('production account idle ownership', () => {
           code: 'RUNTIME_NOT_READY',
         });
         await expect(checkControl(signal)).rejects.toBeInstanceOf(
-          AccountWorkbenchHostLost,
+          DEntryNativeHostReplaced,
         );
         await expect(checkDefaultProof(signal)).rejects.toMatchObject({
           code: 'RUNTIME_NOT_READY',
@@ -2478,7 +2483,7 @@ suite('production account idle ownership', () => {
       ).resolves.toBe(control);
       await expect(
         foreground.runningControl(host, signal, { host, jobId: 'another-job' }),
-      ).rejects.toBeInstanceOf(AccountWorkbenchHostLost);
+      ).rejects.toBeInstanceOf(DEntryNativeHostReplaced);
       await foreground.close();
 
       allowDispatch = true;

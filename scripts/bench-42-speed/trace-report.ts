@@ -10,6 +10,7 @@ export type WireEvent = {
   trace?: string;
   requestId?: string;
   nativeCallKey?: string;
+  workerPid?: number;
   wireAttemptId?: number;
   tlsReadyMonoMs?: number;
   clientReused?: boolean;
@@ -27,13 +28,18 @@ export type WorkerEvent = {
   nativeCallKey?: string;
   referenceKey?: string;
   referenceAttemptKey?: string;
+  nativeAttemptKey?: string;
+  handleKey?: string;
   referenceRequestKey?: string;
   modelProtocol?: 'managed';
+  modelRoute?: boolean;
   wire?: string;
   wireAttemptId?: number;
   authorizationId?: number;
   phase?: string;
   claimKey?: string;
+  frameKey?: string;
+  streamKey?: string;
   a4WriteId?: number;
   hostKey?: string;
   shortReadId?: number;
@@ -56,6 +62,7 @@ export type WorkerEvent = {
   queued?: boolean;
   outcome?: string;
   durationMs?: number;
+  remainingMs?: number;
   gcKind?: number;
   gcFlags?: number;
   ok?: boolean;
@@ -65,6 +72,8 @@ export type WorkerEvent = {
   p95Ms?: number;
   maxMs?: number;
   count?: number;
+  joined?: boolean;
+  recovered?: boolean;
   expectedSamples?: number;
   missedSamples?: number;
   missedWindows?: number;
@@ -160,7 +169,14 @@ export function postgresAttribution(
     const requestScopes = acquisitions.map(requestOwner);
     const logicalOrigins = new Map<
       string,
-      Pick<ShortReadOrigin, 'logicalOrigin' | 'endpoint' | 'logicalKind'> & {
+      Pick<
+        ShortReadOrigin,
+        | 'logicalOrigin'
+        | 'endpoint'
+        | 'logicalKind'
+        | 'logicalCaller'
+        | 'logicalPhase'
+      > & {
         attempts: number;
         queued: number;
         rejected: number;
@@ -168,12 +184,20 @@ export function postgresAttribution(
     >();
     for (const event of acquisitions) {
       const logicalOrigin = event.logicalOrigin ?? 'unknown';
-      const { endpoint, logicalKind } = event;
-      const key = JSON.stringify([logicalOrigin, endpoint, logicalKind]);
+      const { endpoint, logicalKind, logicalCaller, logicalPhase } = event;
+      const key = JSON.stringify([
+        logicalOrigin,
+        endpoint,
+        logicalKind,
+        logicalCaller,
+        logicalPhase,
+      ]);
       const counts = logicalOrigins.get(key) ?? {
         logicalOrigin,
         endpoint,
         logicalKind,
+        logicalCaller,
+        logicalPhase,
         attempts: 0,
         queued: 0,
         rejected: 0,
@@ -347,6 +371,96 @@ type GuestTurnMark = GuestTurnIdentity & {
   atGuestMonoMs: number;
 };
 
+const guestSchedulePhases = [
+  'tool.entry',
+  'occurrence.start',
+  'occurrence.error',
+  'occurrence.rejected',
+  'register.start',
+  'register.end',
+  'guard.deadline',
+  'persist.check',
+  'persist.guard',
+  'native-execute.start',
+  'native-execute.end',
+  'receipt.join.start',
+  'receipt.join.end',
+  'receipt.join.unconfirmed',
+  'error',
+] as const;
+
+type GuestScheduleMark = {
+  stage: 'guest.schedule_write';
+  phase: (typeof guestSchedulePhases)[number];
+  sessionKey: string;
+  operationKey: string;
+  remainingMs?: number;
+  atGuestMonoMs: number;
+};
+
+type GuestManagedAdoption = {
+  stage: 'guest.managed_adoption';
+  referenceKey: string;
+  scopeKey: string;
+  sessionKey: string;
+  requestKey: string;
+  turnKey: string;
+  step: number;
+  turn: number;
+  sequence: number;
+  atGuestMonoMs: number;
+};
+
+const guestPhaseKinds = [
+  'preStep',
+  'preStep-assembly',
+  'request-config',
+  'prepareCall',
+  'context-refresh',
+  'event-append',
+  'model-proof-history',
+  'vocational-history',
+  'vocational-receipt-history',
+  'team-history',
+] as const;
+type GuestPhaseMark = GuestTurnIdentity & {
+  stage: 'guest.phase';
+  kind: (typeof guestPhaseKinds)[number];
+  phase: 'start' | 'end' | 'error';
+  phaseKey: string;
+  atGuestMonoMs: number;
+  turn?: number;
+  step?: number;
+  cursor?: number;
+  eventKind?: string;
+};
+
+type GuestFollowFrame = {
+  stage: 'guest.follow_frame';
+  frameKey: string;
+  sessionKey: string;
+  terminal: boolean;
+  snapshot?: true;
+  terminalCursors?: number[];
+  cursor?: number;
+  turn?: number;
+  atGuestMonoMs: number;
+};
+
+type GuestTurnState = {
+  stage: 'guest.turn_state';
+  phase: 'claim' | 'enter' | 'dispatch' | 'invocation-unavailable';
+  atGuestMonoMs: number;
+  sessionKey: string;
+  requestKey?: string;
+  scopeKey?: string;
+  modelRoute: boolean;
+  matched?: boolean;
+  messageMatches?: boolean;
+  callerMatches?: boolean;
+  entered?: boolean;
+};
+
 type GuestEvent =
   | {
       stage: 'guest.stream_fetch' | 'guest.frame';
@@ -359,7 +473,22 @@ type GuestEvent =
       referenceRequestKey: string;
       atGuestMonoMs: number;
     } & GuestTurnIdentity)
-  | GuestTurnMark;
+  | GuestTurnMark
+  | GuestManagedAdoption
+  | GuestPhaseMark
+  | {
+      stage: 'guest.model_sync';
+      phase: string;
+      sessionKey: string;
+      requestKey: string;
+      scopeKey: string;
+      remainingMs: number;
+      atGuestMonoMs: number;
+      count?: number;
+    }
+  | GuestFollowFrame
+  | GuestTurnState
+  | GuestScheduleMark;
 
 const isTraceKey = (value: unknown): value is string =>
   typeof value === 'string' && /^[0-9a-f]{24}$/u.test(value);
@@ -426,6 +555,118 @@ export function guestEvents(output: string): GuestEvent[] {
           ...readGuestTurnIdentity(row),
         };
       }
+      if (row.stage === 'guest.schedule_write') {
+        check(
+          isTraceKey(row.sessionKey) &&
+            isTraceKey(row.operationKey) &&
+            guestSchedulePhases.includes(row.phase) &&
+            (row.remainingMs === undefined || Number.isFinite(row.remainingMs)),
+          'guest-trace-invalid',
+        );
+        return row;
+      }
+      if (row.stage === 'guest.model_sync') {
+        check(
+          isTraceKey(row.sessionKey) &&
+            isTraceKey(row.requestKey) &&
+            isTraceKey(row.scopeKey) &&
+            Number.isFinite(row.remainingMs) &&
+            [
+              'entered',
+              'select.start',
+              'select.end',
+              'flush.start',
+              'flush.end',
+              'flush.error',
+              'written',
+              'unchanged',
+              'deferred',
+              'error',
+              'sealed',
+            ].includes(row.phase) &&
+            (row.phase === 'sealed'
+              ? Number.isSafeInteger(row.count)
+              : row.count === undefined),
+          'guest-trace-invalid',
+        );
+        return row;
+      }
+      if (row.stage === 'guest.managed_adoption') {
+        readGuestTurnIdentity(row);
+        check(
+          isTraceKey(row.referenceKey) &&
+            isTraceKey(row.scopeKey) &&
+            isTraceKey(row.sessionKey) &&
+            isTraceKey(row.requestKey) &&
+            isTraceKey(row.turnKey) &&
+            Number.isSafeInteger(row.step) &&
+            row.step >= 0 &&
+            Number.isSafeInteger(row.turn) &&
+            row.turn > 0 &&
+            Number.isSafeInteger(row.sequence) &&
+            row.sequence >= 0,
+          'guest-trace-invalid',
+        );
+        return row;
+      }
+      if (row.stage === 'guest.phase') {
+        readGuestTurnIdentity(row);
+        check(
+          isTraceKey(row.sessionKey) &&
+            isTraceKey(row.phaseKey) &&
+            guestPhaseKinds.includes(row.kind) &&
+            ['start', 'end', 'error'].includes(row.phase) &&
+            [row.turn, row.step, row.cursor].every(
+              (value) =>
+                value === undefined ||
+                (Number.isSafeInteger(value) && value >= 0),
+            ),
+          'guest-trace-invalid',
+        );
+        return row;
+      }
+      if (row.stage === 'guest.follow_frame') {
+        check(
+          isTraceKey(row.sessionKey) &&
+            isTraceKey(row.frameKey) &&
+            typeof row.terminal === 'boolean' &&
+            (row.snapshot === undefined || row.snapshot === true) &&
+            (row.terminalCursors === undefined ||
+              (row.snapshot === true &&
+                Array.isArray(row.terminalCursors) &&
+                row.terminalCursors.every(
+                  (cursor) => Number.isSafeInteger(cursor) && cursor >= 0,
+                ))) &&
+            [row.turn, row.cursor].every(
+              (value) =>
+                value === undefined ||
+                (Number.isSafeInteger(value) && value >= 0),
+            ),
+          'guest-trace-invalid',
+        );
+        return row;
+      }
+      if (row.stage === 'guest.turn_state') {
+        check(
+          isTraceKey(row.sessionKey) &&
+            typeof row.modelRoute === 'boolean' &&
+            [
+              row.matched,
+              row.messageMatches,
+              row.callerMatches,
+              row.entered,
+            ].every(
+              (value) => value === undefined || typeof value === 'boolean',
+            ) &&
+            ['claim', 'enter', 'dispatch', 'invocation-unavailable'].includes(
+              row.phase,
+            ) &&
+            ((row.requestKey === undefined && row.scopeKey === undefined) ||
+              (isTraceKey(row.requestKey) && isTraceKey(row.scopeKey))),
+          'guest-trace-invalid',
+        );
+        return row;
+      }
       check(
         'referenceKey' in row &&
           typeof row.referenceKey === 'string' &&
@@ -444,6 +685,655 @@ export function guestEvents(output: string): GuestEvent[] {
         atGuestMonoMs: row.atGuestMonoMs,
       };
     });
+}
+
+type WebPublicationMark = {
+  stage: 'web.follow_frame';
+  claimKey: string;
+  phase: string;
+  atMonoMs: number;
+  webPid: number;
+};
+
+export function webPublicationEvents(output: string): WebPublicationMark[] {
+  check(!output || output.endsWith('\n'), 'web-publication-trace-truncated');
+  return output
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => {
+      const row = JSON.parse(line) as WebPublicationMark;
+      check(
+        row?.stage === 'web.follow_frame' &&
+          isTraceKey(row.claimKey) &&
+          Number.isSafeInteger(row.webPid) &&
+          row.webPid > 0 &&
+          Number.isFinite(row.atMonoMs) &&
+          row.atMonoMs >= 0 &&
+          [
+            'claim-sent',
+            'pg-start',
+            'pg-handoff',
+            'pg-end',
+            'socket-complete',
+            'joined',
+          ].includes(row.phase),
+        'web-publication-trace-invalid',
+      );
+      return row;
+    });
+}
+
+/** Match claimed routes to the Worker receipt and the Guest's sealed command. */
+export function completeModelSyncTrace(
+  worker: WorkerEvent[],
+  guest: GuestEvent[],
+) {
+  const commandKey = (row: {
+    requestKey?: string;
+    sessionKey?: string;
+    scopeKey?: string;
+  }) =>
+    isTraceKey(row.requestKey) &&
+    isTraceKey(row.sessionKey) &&
+    isTraceKey(row.scopeKey)
+      ? [row.requestKey, row.sessionKey, row.scopeKey].join(':')
+      : undefined;
+  const workerMarks = worker.filter(
+    ({ stage }) => stage === 'worker.model_sync',
+  );
+  const guestMarks = guest.filter(({ stage }) => stage === 'guest.model_sync');
+  const workerKey = ({ claimKey, ...row }: WorkerEvent) =>
+    commandKey({ ...row, scopeKey: claimKey });
+  if (
+    workerMarks.some((row) => !workerKey(row)) ||
+    guestMarks.some((row) => !commandKey(row))
+  )
+    return false;
+  const workers = index(workerMarks, workerKey);
+  const guests = index(guestMarks, commandKey);
+  const settledRoute = (key: string | undefined) =>
+    workers(key).some(({ phase, ok }) => phase === 'settled' && ok === true);
+  const adopted = new Set(
+    guest
+      .filter((row) => row.stage === 'guest.managed_adoption')
+      .map(commandKey),
+  );
+  for (const stage of worker) {
+    if (
+      stage.stage === 'worker.turn_preparation' &&
+      stage.ok &&
+      stage.modelRoute &&
+      adopted.has(workerKey(stage)) &&
+      !settledRoute(workerKey(stage))
+    )
+      return false;
+  }
+  for (const turn of guest) {
+    if (
+      turn.stage === 'guest.turn_state' &&
+      turn.modelRoute &&
+      ((turn.phase === 'claim' && turn.matched) ||
+        (turn.phase === 'enter' && turn.messageMatches && turn.callerMatches) ||
+        (turn.phase === 'dispatch' && turn.entered && turn.callerMatches)) &&
+      !settledRoute(commandKey(turn))
+    )
+      return false;
+  }
+  const written = [
+    'entered',
+    'select.start',
+    'select.end',
+    'flush.start',
+    'flush.end',
+  ];
+  for (const mark of guestMarks.filter(({ phase }) => phase === 'sealed')) {
+    const rows = guests(commandKey(mark));
+    if (
+      rows.at(-1) !== mark ||
+      rows[0]?.phase !== 'entered' ||
+      rows.length < 3 ||
+      mark.count !== rows.length - 1 ||
+      rows.some(
+        (row, i) => i > 0 && row.atGuestMonoMs < rows[i - 1].atGuestMonoMs,
+      )
+    )
+      return false;
+  }
+  for (const mark of guestMarks) {
+    const rows = guests(commandKey(mark));
+    if (
+      rows.at(-1)?.phase !== 'sealed' ||
+      !workers(commandKey(mark)).some(({ phase }) => phase === 'sent')
+    )
+      return false;
+  }
+  for (const start of workerMarks.filter(({ phase }) => phase === 'start')) {
+    const key = workerKey(start);
+    const rows = workers(key);
+    const settled = one(rows, ({ phase }) => phase === 'settled');
+    const sent = rows.filter(({ phase }) => phase === 'sent');
+    if (
+      rows[0] !== start ||
+      rows.at(-1) !== settled ||
+      !settled ||
+      sent.length > 1 ||
+      rows.length !== sent.length + 2 ||
+      rows.some(
+        (row, i) =>
+          row.workerPid !== start.workerPid ||
+          !Number.isFinite(row.atMonoMs) ||
+          (i > 0 && row.atMonoMs < rows[i - 1]!.atMonoMs),
+      ) ||
+      ![start, ...sent].every(({ remainingMs }) =>
+        Number.isFinite(remainingMs),
+      ) ||
+      typeof settled.joined !== 'boolean' ||
+      typeof settled.ok !== 'boolean'
+    )
+      return false;
+    if (
+      settled.ok &&
+      settled.outcome !== 'written' &&
+      settled.outcome !== 'unchanged'
+    )
+      return false;
+    const marks = guests(key);
+    if (!settled.outcome) {
+      if (sent.length || marks.length) return false;
+      continue;
+    }
+    if (!settled.joined || sent.length !== 1) return false;
+    if (settled.outcome === 'not-started') {
+      // The join seals the slot before execution. A delayed RPC can still
+      // reach the control handler and be recorded before that slot refuses it.
+      const refused = ['entered', 'error', 'sealed'];
+      if (
+        settled.recovered !== true ||
+        settled.ok ||
+        (marks.length !== 0 &&
+          (marks.length !== refused.length ||
+            marks.some(({ phase }, i) => phase !== refused[i])))
+      )
+        return false;
+      continue;
+    }
+    const expected =
+      settled.outcome === 'written'
+        ? [...written, 'written', 'sealed']
+        : settled.outcome === 'deferred' && marks[1]?.phase === 'select.start'
+          ? ['entered', 'select.start', 'deferred', 'sealed']
+          : ['entered', settled.outcome, 'sealed'];
+    if (
+      marks.length !== expected.length ||
+      marks.some(({ phase }, i) => phase !== expected[i])
+    )
+      return false;
+  }
+  return workerMarks.every(
+    (row) => workers(workerKey(row))[0]?.phase === 'start',
+  );
+}
+
+export function publicationBreakdown(
+  samples: Sample[],
+  guest: GuestEvent[],
+  worker: WorkerEvent[],
+  web: WebPublicationMark[],
+) {
+  const byFrame = index(
+    worker.filter(
+      (row) => row.stage === 'worker.follow_frame' && row.phase === 'claimed',
+    ),
+    (row) => row.frameKey,
+  );
+  const byClaim = index(
+    worker.filter((row) => row.stage === 'worker.follow_frame'),
+    (row) => row.claimKey,
+  );
+  const webClaim = index(web, (row) => row.claimKey);
+  const bySessionCursor = index(samples, (sample) =>
+    sample.engine === 'allrice' &&
+    sample.sessionKey &&
+    sample.browser?.nativeTerminalCursor !== undefined
+      ? sample.sessionKey + ':' + sample.browser.nativeTerminalCursor
+      : undefined,
+  );
+  const byAppend = index(
+    guest.filter(
+      (row) =>
+        row.stage === 'guest.phase' &&
+        row.kind === 'event-append' &&
+        row.phase === 'end',
+    ),
+    (row) =>
+      row.sessionKey && row.cursor !== undefined
+        ? row.sessionKey + ':' + row.cursor
+        : undefined,
+  );
+  return guest
+    .filter((row) => row.stage === 'guest.follow_frame')
+    .flatMap((frame) => {
+      return byFrame(frame.frameKey).flatMap(
+        ({ claimKey, workerPid, streamKey }) => {
+          const workerStages = byClaim(claimKey).filter(
+            (row) => row.workerPid === workerPid,
+          );
+          if (
+            one(workerStages, (row) => row.phase === 'claimed')?.frameKey !==
+            frame.frameKey
+          )
+            return [];
+          const webStages = webClaim(claimKey);
+          const workerAt = (phase: string) =>
+            one(workerStages, (row) => row.phase === phase)?.atMonoMs;
+          const webAt = (phase: string) =>
+            one(webStages, (row) => row.phase === phase)?.atMonoMs;
+          const delivery = {
+            ...frame,
+            claimKey,
+            streamKey,
+            workerClaimMs: difference(workerAt('offer'), workerAt('claimed')),
+            workerPgMs: difference(
+              workerAt('pg-start'),
+              workerAt('pg-handoff'),
+            ),
+            workerPgReleaseMs: difference(
+              workerAt('pg-handoff'),
+              workerAt('pg-end'),
+            ),
+            workerSendJoinMs: difference(
+              workerAt('pg-handoff'),
+              workerAt('joined'),
+            ),
+            workerSocketMs: difference(
+              workerAt('pg-handoff'),
+              workerAt('socket-complete'),
+            ),
+            workerToWebMs: difference(
+              workerAt('pg-handoff'),
+              webAt('pg-start'),
+            ),
+            webPgMs: difference(webAt('pg-start'), webAt('pg-handoff')),
+            webPgReleaseMs: difference(webAt('pg-handoff'), webAt('pg-end')),
+            webSocketMs: difference(
+              webAt('pg-handoff'),
+              webAt('socket-complete'),
+            ),
+            workerStages,
+            webStages,
+          };
+          return (frame.terminalCursors ?? [frame.cursor]).map((cursor) => {
+            const sessionCursor = frame.sessionKey + ':' + cursor;
+            const sample =
+              streamKey &&
+              one(
+                bySessionCursor(sessionCursor),
+                ({ browser }) => browser?.nativeTerminalStreamKey === streamKey,
+              );
+            const append = one(byAppend(sessionCursor), () => true);
+            const workerHandoff = workerAt('pg-handoff');
+            const webHandoff = webAt('pg-handoff');
+            const webToNativeTerminalMs =
+              sample &&
+              orderedDifference(workerHandoff, webHandoff) !== undefined
+                ? orderedDifference(
+                    webHandoff,
+                    sample.browser?.nativeTerminalMonoMs,
+                  )
+                : undefined;
+            return {
+              ...delivery,
+              cursor,
+              requestKey:
+                !sample || webToNativeTerminalMs === undefined
+                  ? undefined
+                  : sample.requestKey,
+              appendToOfferMs: orderedDifference(
+                append?.atGuestMonoMs,
+                frame.atGuestMonoMs,
+              ),
+              webToNativeTerminalMs,
+            };
+          });
+        },
+      );
+    });
+}
+
+export function guestTimingBreakdown(guest: GuestEvent[]) {
+  const phases = guest.filter((row) => row.stage === 'guest.phase');
+  const phaseEnds = index(
+    phases.filter((row) => row.phase !== 'start'),
+    (row) => row.phaseKey,
+  );
+  const nativeTurns = index(
+    guest.filter((row) => row.stage === 'guest.managed_adoption'),
+    (row) => row.sessionKey + ':' + row.turn,
+  );
+  const nativePhases = phases
+    .filter((row) => row.phase === 'start')
+    .map((row) => {
+      const ended = one(phaseEnds(row.phaseKey), () => true);
+      const adoption = nativeTurns(row.sessionKey + ':' + row.turn)[0];
+      return {
+        ...row,
+        requestKey: row.requestKey ?? adoption?.requestKey,
+        turnKey: row.turnKey ?? adoption?.turnKey,
+        outcome: ended?.phase,
+        cursor: ended?.cursor,
+        durationMs: difference(row.atGuestMonoMs, ended?.atGuestMonoMs),
+      };
+    });
+  const writes = guest.filter((row) => row.stage === 'guest.schedule_write');
+  const operations = index(writes, (row) => row.operationKey);
+  const boundaries = {
+    'register.start': 'register.end',
+    'native-execute.start': 'native-execute.end',
+    'receipt.join.start': 'receipt.join.end',
+  } as const;
+  const schedulePhases = writes.flatMap((row) => {
+    if (
+      row.phase !== 'register.start' &&
+      row.phase !== 'native-execute.start' &&
+      row.phase !== 'receipt.join.start'
+    )
+      return [];
+    const finalPhase = boundaries[row.phase];
+    const ended = one(
+      operations(row.operationKey),
+      (mark) =>
+        mark.phase === finalPhase ||
+        (row.phase === 'receipt.join.start' &&
+          mark.phase === 'receipt.join.unconfirmed'),
+    );
+    return [
+      {
+        ...row,
+        outcome: ended?.phase,
+        durationMs: difference(row.atGuestMonoMs, ended?.atGuestMonoMs),
+      },
+    ];
+  });
+  return [...nativePhases, ...schedulePhases];
+}
+
+export function managedLegEvidence(
+  guest: GuestEvent[],
+  worker: WorkerEvent[],
+  wire: WireEvent[],
+) {
+  const staged = index(
+    worker.filter(
+      (row) =>
+        row.stage === 'worker.turn_preparation' && row.ok && row.kind === 'v2',
+    ),
+    (row) => row.claimKey,
+  );
+  const calls = index(
+    worker.filter(
+      (row) =>
+        row.stage === 'worker.reference_issued' &&
+        row.modelProtocol === 'managed',
+    ),
+    (row) => row.referenceKey,
+  );
+  const writes = index(
+    wire.filter((row) => row.stage === 'provider.first_body_write'),
+    (row) => row.nativeCallKey,
+  );
+  const nativeCalls = index(
+    worker.filter((row) => row.stage === 'worker.native_call_bound'),
+    (row) => row.nativeCallKey,
+  );
+  const recipients = index(
+    worker.filter((row) => row.stage === 'worker.reference_selected'),
+    (row) => row.referenceAttemptKey,
+  );
+  const arrivals = index(
+    worker.filter((row) => row.stage === 'worker.managed_arrived'),
+    (row) => row.referenceAttemptKey,
+  );
+  const checkpoints = index(
+    worker.filter((row) => row.stage === 'worker.managed_checkpoint'),
+    (row) => row.referenceAttemptKey,
+  );
+  return guest
+    .filter((row) => row.stage === 'guest.managed_adoption')
+    .map((row) => {
+      const ack = staged(row.scopeKey).filter(
+        (ack) =>
+          ack.requestKey === row.requestKey &&
+          ack.sessionKey === row.sessionKey,
+      );
+      const bound = calls(row.referenceKey).filter(
+        (issued) =>
+          issued.requestKey === row.requestKey &&
+          issued.sessionKey === row.sessionKey &&
+          issued.nativeCallKey !== undefined,
+      );
+      const written = bound.flatMap((call) => writes(call.nativeCallKey));
+      const nativeCallKey =
+        bound.length === 1 ? bound[0]?.nativeCallKey : undefined;
+      const nativeBound = nativeCalls(nativeCallKey).filter(
+        (call) =>
+          call.requestKey === row.requestKey &&
+          call.sessionKey === row.sessionKey &&
+          call.referenceAttemptKey !== undefined &&
+          call.referenceAttemptKey === bound[0]?.referenceAttemptKey &&
+          call.nativeAttemptKey !== undefined &&
+          call.nativeAttemptKey === bound[0]?.nativeAttemptKey &&
+          call.referenceKey === row.referenceKey &&
+          call.workerPid === bound[0]?.workerPid,
+      );
+      const referenceAttemptKey =
+        nativeBound.length === 1
+          ? nativeBound[0]?.referenceAttemptKey
+          : undefined;
+      const selected = recipients(referenceAttemptKey).filter(
+        (call) =>
+          call.referenceKey === row.referenceKey &&
+          call.sessionKey === row.sessionKey &&
+          call.workerPid === bound[0]?.workerPid,
+      );
+      const nativeAttemptKey = nativeBound[0]?.nativeAttemptKey;
+      const handleKey = bound[0]?.handleKey;
+      const marks = checkpoints(referenceAttemptKey).filter(
+        (mark) =>
+          mark.workerPid === bound[0]?.workerPid &&
+          mark.nativeCallKey === nativeCallKey &&
+          mark.nativeAttemptKey === nativeAttemptKey &&
+          mark.handleKey === handleKey &&
+          mark.referenceKey === row.referenceKey &&
+          mark.requestKey === row.requestKey &&
+          mark.sessionKey === row.sessionKey,
+      );
+      const arrival = one(
+        arrivals(referenceAttemptKey),
+        (mark) =>
+          mark.workerPid === bound[0]?.workerPid &&
+          mark.referenceKey === row.referenceKey,
+      );
+      return {
+        ...row,
+        staged: ack.length,
+        managed: bound.length,
+        nativeBound: nativeBound.length,
+        workerPid: bound[0]?.workerPid,
+        nativeCallKey,
+        nativeAttemptKey,
+        handleKey,
+        arrival: arrival !== undefined,
+        joined:
+          marks.length === 3 &&
+          new Set(marks.map((mark) => mark.phase)).size === 3 &&
+          marks.every(
+            ({ phase }) =>
+              phase === 'reserve' || phase === 'redeem' || phase === 'consume',
+          ),
+        joinedBeforeWrite:
+          written.length === 1 &&
+          written[0]?.workerPid === bound[0]?.workerPid &&
+          marks.every((mark) => mark.atMonoMs < written[0]!.atMonoMs),
+        referenceAttemptKey,
+        recipientKey:
+          selected.length === 1 ? selected[0]?.referenceRequestKey : undefined,
+        firstWrites: written.length,
+      };
+    });
+}
+
+export function verifyManagedLegs(
+  planned: readonly string[],
+  stepsPerTurn: 1 | 2,
+  samples: Sample[],
+  legs: ReturnType<typeof managedLegEvidence>,
+  guest: GuestEvent[],
+  worker: WorkerEvent[],
+  wire: WireEvent[],
+) {
+  const allrice = index(
+    samples.filter((row) => row.engine === 'allrice'),
+    (row) => row.trace,
+  );
+  const adopted = index(legs, (row) => row.requestKey);
+  const writes = wire.filter(
+    (event) =>
+      event.engine === 'allrice' && event.stage === 'provider.first_body_write',
+  );
+  const byTrace = index(writes, (event) => event.trace);
+  const guestFetch = index(
+    guest.filter((event) => event.stage === 'guest.stream_fetch'),
+    (event) => event.referenceKey,
+  );
+  const workerFetch = index(
+    worker.filter((event) => event.stage === 'worker.stream_fetch'),
+    (event) => event.referenceKey,
+  );
+  const legacy = index(
+    guest.filter((event) => event.stage === 'guest.reference_send'),
+    (event) => event.requestKey,
+  );
+  const claimedCalls = new Set<string>();
+  const claimedReferences = new Set<string>();
+  const claimedAttempts = new Set<string>();
+  const claimedNativeAttempts = new Set<string>();
+  const claimedHandles = new Set<string>();
+  const claimedRecipients = new Set<string>();
+  const failures: string[] = [];
+  let verified = 0;
+  for (const trace of planned) {
+    const [sample, duplicate] = allrice(trace);
+    const rows = adopted(sample?.requestKey).filter(
+      (leg) => leg.sessionKey === sample?.sessionKey,
+    );
+    const bodies = byTrace(trace).sort((a, b) => a.atMonoMs - b.atMonoMs);
+    if (
+      !sample?.requestKey ||
+      !sample.sessionKey ||
+      duplicate ||
+      rows.length !== stepsPerTurn ||
+      bodies.length !== stepsPerTurn ||
+      bodies.some((event) => !event.wire) ||
+      bodies.some(
+        (event, i) => i > 0 && event.atMonoMs <= bodies[i - 1]!.atMonoMs,
+      ) ||
+      new Set(bodies.map((event) => event.wire)).size !== stepsPerTurn ||
+      legacy(sample.requestKey).some(
+        (row) => row.sessionKey === sample.sessionKey,
+      ) ||
+      new Set(
+        rows.map((leg) =>
+          JSON.stringify([leg.scopeKey, leg.turnKey, leg.turn, leg.sequence]),
+        ),
+      ).size !== 1
+    ) {
+      failures.push(trace);
+      continue;
+    }
+    const byStep = index(rows, (leg) => leg.step);
+    for (let step = 1; step <= stepsPerTurn; step++) {
+      const [leg, repeated] = byStep(step);
+      if (
+        !leg?.nativeCallKey ||
+        !leg.referenceAttemptKey ||
+        !leg.nativeAttemptKey ||
+        !leg.handleKey ||
+        !leg.recipientKey ||
+        repeated ||
+        leg.staged !== 1 ||
+        leg.managed !== 1 ||
+        leg.nativeBound !== 1 ||
+        !leg.arrival ||
+        !leg.joined ||
+        !leg.joinedBeforeWrite ||
+        leg.firstWrites !== 1 ||
+        bodies[step - 1]?.nativeCallKey !== leg.nativeCallKey ||
+        bodies[step - 1]?.workerPid !== leg.workerPid ||
+        claimedCalls.has(leg.nativeCallKey) ||
+        claimedReferences.has(leg.referenceKey) ||
+        claimedAttempts.has(leg.referenceAttemptKey) ||
+        claimedNativeAttempts.has(leg.nativeAttemptKey) ||
+        claimedHandles.has(leg.handleKey) ||
+        claimedRecipients.has(leg.recipientKey) ||
+        bodies.filter((event) => event.nativeCallKey === leg.nativeCallKey)
+          .length !== 1 ||
+        guestFetch(leg.referenceKey).length !== 1 ||
+        workerFetch(leg.referenceKey).filter(
+          (event) =>
+            event.sessionKey === sample.sessionKey &&
+            event.nativeCallKey === leg.nativeCallKey &&
+            event.nativeAttemptKey === leg.nativeAttemptKey &&
+            event.handleKey === leg.handleKey &&
+            event.referenceAttemptKey === leg.referenceAttemptKey,
+        ).length !== 1
+      ) {
+        failures.push(trace);
+        continue;
+      }
+      claimedCalls.add(leg.nativeCallKey);
+      claimedReferences.add(leg.referenceKey);
+      claimedAttempts.add(leg.referenceAttemptKey);
+      claimedNativeAttempts.add(leg.nativeAttemptKey);
+      claimedHandles.add(leg.handleKey);
+      claimedRecipients.add(leg.recipientKey);
+      verified++;
+    }
+  }
+  const expected = planned.length * stepsPerTurn;
+  const requests = new Set(
+    samples
+      .filter((sample) => sample.engine === 'allrice')
+      .map((sample) => sample.requestKey)
+      .filter((id) => id !== undefined),
+  );
+  const nativeBinds = worker.filter(
+    (event) =>
+      event.stage === 'worker.native_call_bound' &&
+      event.requestKey &&
+      requests.has(event.requestKey),
+  );
+  const issued = worker.filter(
+    (event) =>
+      event.stage === 'worker.reference_issued' &&
+      event.modelProtocol === 'managed',
+  );
+  const orphaned =
+    legs.length !== verified ||
+    writes.length !== verified ||
+    nativeBinds.length !== verified ||
+    issued.length !== verified ||
+    worker.filter((event) => event.stage === 'worker.managed_arrived')
+      .length !== verified ||
+    worker.filter((event) => event.stage === 'worker.managed_checkpoint')
+      .length !==
+      3 * verified;
+  return {
+    expected,
+    verified,
+    orphaned,
+    failures: [...new Set(failures)],
+    ok: verified === expected && !orphaned,
+  };
 }
 
 type LockWait = {
@@ -1804,8 +2694,8 @@ export function traceSummary(
       ? [
           '## 短读取槽逻辑来源',
           '',
-          '| 并发 / 宽度 | 来源 | Endpoint | 类别 | 取槽 / 窗口总数 | 排队 | 拒绝 |',
-          '| --- | --- | --- | --- | --- | --- | --- |',
+          '| 并发 / 宽度 | 来源 | Endpoint | 类别 | 调用方 | 阶段 | 取槽 / 窗口总数 | 排队 | 拒绝 |',
+          '| --- | --- | --- | --- | --- | --- | --- | --- | --- |',
           ...postgres
             .filter(({ phase }) => phase === 'measure')
             .flatMap(({ concurrency, width, shortRead }) =>
@@ -1817,6 +2707,8 @@ export function traceSummary(
                     group.logicalOrigin,
                     group.endpoint ?? '—',
                     group.logicalKind ?? '—',
+                    group.logicalCaller ?? '—',
+                    group.logicalPhase ?? '—',
                     group.attempts + ' / ' + shortRead.attempts,
                     group.queued,
                     group.rejected,

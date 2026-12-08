@@ -140,10 +140,12 @@ export class PostgresPersonVmAdmissionStore {
     work: (tx: AdmissionTransaction) => Promise<T>,
     allowDeleted = false,
     bounded = false,
+    retryInitialRowLock?: () => Promise<void>,
   ): Promise<T> {
     signal.throwIfAborted();
     const session = new VmSqlSession(this.openSql());
     let rollbackNeeded = false;
+    let acquiringVmRow = false;
     // One NEW max1 client owns this transaction. Every step goes through the
     // same fail-stop guard; postgres.begin's hidden post-close rollback is not used.
     const sql: AdmissionSql = Object.assign(
@@ -179,8 +181,10 @@ export class PostgresPersonVmAdmissionStore {
       await session.query(() => session.client.unsafe('begin'));
       rollbackNeeded = true;
       signal.throwIfAborted();
+      acquiringVmRow = true;
       const [row] =
         await sql`select * from person_virtual_machines where person_id=${personId} for update`;
+      acquiringVmRow = false;
       if (!row || (row.phase === 'deleted' && !allowDeleted))
         throw new PersonVmError('NOT_FOUND');
       const binding = rowBinding(row);
@@ -261,12 +265,24 @@ export class PostgresPersonVmAdmissionStore {
           );
         }
       }
-      if (bounded && code === '55P03')
-        throw new PersonVmError('LEASE_CONFLICT', { cause: error });
-      throw error;
+      if (
+        !retryInitialRowLock ||
+        !acquiringVmRow ||
+        session.connectionFailure ||
+        code !== '55P03'
+      ) {
+        if (bounded && code === '55P03')
+          throw new PersonVmError('LEASE_CONFLICT', { cause: error });
+        throw error;
+      }
     } finally {
       await session.end();
     }
+    // An exact busy VM row stopped this transaction before its owner ran.
+    // Recheck authority after rollback and join, then acquire it once more.
+    signal.throwIfAborted();
+    await retryInitialRowLock();
+    return this.transaction(personId, signal, work, allowDeleted, bounded);
   }
 
   async counts(

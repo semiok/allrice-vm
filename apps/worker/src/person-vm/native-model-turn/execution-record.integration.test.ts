@@ -264,12 +264,14 @@ suite(
           bound,
         );
       const reserve = async (bound: Awaited<ReturnType<typeof bind>>) => {
-        const { projection, loginDeadline } =
-          await readAccountExecutionProjection(bound.call, bound, signal);
-        if (performance.now() >= loginDeadline)
-          throw new ModelGatewayError('AUTHORIZATION_DENIED');
-        await createPostgresModelGatewayStore(db).reserveNativeCall!(
+        const { projection } = await readAccountExecutionProjection(
           bound.call,
+          bound,
+          signal,
+          undefined,
+          (tx) =>
+            createPostgresModelGatewayStore(db, undefined, tx)
+              .reserveNativeCall!(bound.call),
         );
         return projection;
       };
@@ -823,12 +825,49 @@ suite(
       const bound = await f.bind();
       await f.persist(bound);
       expect(await f.ledger()).toEqual([]);
-      await expect(f.reserve(bound)).resolves.toEqual(
-        expect.objectContaining({
-          executionId: bound.call.execution.executionId,
-        }),
+      const { projection } = await readAccountExecutionProjection(
+        bound.call,
+        bound,
+        signal,
+        undefined,
+        async (tx) => {
+          await expect(
+            f.db`select id from allrice_sessions
+              where id=${bound.call.context.sessionId} for update nowait`,
+          ).rejects.toMatchObject({ code: '55P03' });
+          await createPostgresModelGatewayStore(f.db, undefined, tx)
+            .reserveNativeCall!(bound.call);
+          expect(await f.ledger()).toEqual([]);
+        },
       );
+      expect(projection.executionId).toBe(bound.call.execution.executionId);
       expect(await f.ledger()).toEqual([{ binding: bound.call }]);
+    }, 20_000);
+
+    it('cannot reserve with a revoked login after a successful earlier execution read', async () => {
+      const f = await account();
+      const bound = await f.bind();
+      await f.persist(bound);
+      await readAccountExecutionProjection(bound.call, bound, signal);
+      const reading = deferred();
+      const release = deferred();
+      f.pauseSource(async () => {
+        reading.resolve();
+        await release.promise;
+      });
+      const reserving = f.reserve(bound);
+      void reserving.catch(() => {});
+      try {
+        await Promise.race([reading.promise, reserving]);
+        await f.db`update allrice_sessions set revoked_at=clock_timestamp()
+          where id=${bound.call.context.sessionId}`;
+      } finally {
+        release.resolve();
+      }
+      await expect(reserving).rejects.toMatchObject({
+        code: 'authorization_denied',
+      });
+      expect(await f.ledger()).toEqual([]);
     }, 20_000);
 
     it('keeps competing stream entries behind one claim, real PG capacity and current authorization', async () => {

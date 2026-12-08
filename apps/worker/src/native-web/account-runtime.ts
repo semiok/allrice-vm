@@ -13,7 +13,6 @@ import {
   assertDEntryCutoverAdmission,
   assertDEntryCutoverOpen,
   createDEntryAccountHostStore,
-  DataAccessError,
   getDatabase,
   isDEntryFirstEmployee,
   readCurrentPersonVmWakeRoster,
@@ -21,6 +20,7 @@ import {
 } from '@allrice/database';
 import type { DEntryEmployeeSessionNativePort } from '@allrice/d-entry-principal/policy';
 import type { BusinessTransaction } from '../person-vm/production-dentry-business.js';
+import { DEntryNativeHostReplaced } from '../d-entry/native-owner.js';
 import {
   PersonVmError,
   PersonVmService,
@@ -51,6 +51,7 @@ import type { accountGuestHistory } from './account-guest-runtime.js';
 import type { AccountHostInput } from './account-host/state.js';
 import { AccountAuthorityLeaseBusy } from '../d-entry/account-stream-authority.js';
 import {
+  AccountWorkbenchCarrierLoginDenied,
   createAccountAuthorityCache,
   type AccountRouteScope,
   withAccountWorkbenchCarrierRead,
@@ -166,9 +167,21 @@ class RetainedAccountJobUnavailable extends PersonVmError {
   }
 }
 
-function assertWorkbenchLoginDeadline(deadline: number) {
-  if (!Number.isFinite(deadline) || performance.now() >= deadline)
-    throw new DataAccessError('authorization_denied');
+function workbenchLoginWindow(started: number, remainingMs?: number) {
+  const received = performance.now();
+  if (remainingMs === undefined || remainingMs <= 0)
+    throw new AccountWorkbenchCarrierLoginDenied();
+  if (!Number.isFinite(remainingMs)) return unavailable();
+  return { stopAt: started + remainingMs, expiredBy: received + remainingMs };
+}
+
+function assertWorkbenchLoginDeadline({
+  stopAt,
+  expiredBy,
+}: ReturnType<typeof workbenchLoginWindow>) {
+  const now = performance.now();
+  if (now >= expiredBy) throw new AccountWorkbenchCarrierLoginDenied();
+  if (now >= stopAt) throw new AccountAuthorityLeaseBusy();
 }
 
 async function readWorkbenchLoginDeadline(
@@ -177,11 +190,9 @@ async function readWorkbenchLoginDeadline(
 ) {
   const started = performance.now();
   const [login] = await tx<{ remaining_ms: number }[]>`
-    select floor(extract(epoch from (expires_at - clock_timestamp())) * 1000)::float8 remaining_ms
+    select (extract(epoch from (expires_at - clock_timestamp())) * 1000)::float8 remaining_ms
     from allrice_sessions where id=${loginId} and user_id=${host.personId} and revoked_at is null`;
-  const deadline = started + (login?.remaining_ms ?? 0);
-  assertWorkbenchLoginDeadline(deadline);
-  return deadline;
+  return workbenchLoginWindow(started, login?.remaining_ms);
 }
 
 function unavailable(): never {
@@ -744,15 +755,15 @@ export function createStageAAccountRuntime(input: {
         const [login] = await tx<
           { remaining_ms: number; employee_id: string | null }[]
         >`
-        select floor(extract(epoch from (s.expires_at - clock_timestamp())) * 1000)::float8 remaining_ms,
+        select (extract(epoch from (s.expires_at - clock_timestamp())) * 1000)::float8 remaining_ms,
           (select a.employee_id from allrice_employee_instances i
             join allrice_employee_assignments a on a.id=i.assignment_id
             where i.id=${root.employeeInstanceId} and i.organization_id=${root.organizationId}
               and i.workspace_id=${root.workspaceId} and i.owner_id=s.user_id) employee_id
         from allrice_sessions s
         where s.id=${loginId} and s.user_id=${host.personId} and s.revoked_at is null`;
-        const loginDeadline = started + (login?.remaining_ms ?? 0);
-        assertWorkbenchLoginDeadline(loginDeadline);
+        const window = workbenchLoginWindow(started, login?.remaining_ms);
+        assertWorkbenchLoginDeadline(window);
         const vm = await input.vmStore.read(host.personId, active, tx);
         if (
           !vm?.instanceId ||
@@ -772,7 +783,10 @@ export function createStageAAccountRuntime(input: {
           row.jobId !== jobId
         )
           return null;
-        return { loginDeadline, employeeId: login?.employee_id ?? null };
+        return {
+          loginDeadline: window.stopAt,
+          employeeId: login?.employee_id ?? null,
+        };
       },
       getDatabase(),
     );
@@ -905,6 +919,14 @@ export function createStageAAccountRuntime(input: {
     signal.throwIfAborted();
     const stopping =
       row?.phase === 'stopping' && (busy || row.stopReason === 'idle');
+    if (
+      expected &&
+      row?.phase === 'running' &&
+      row.jobId &&
+      (!sameDEntryAccountHost(row.key, expected.host) ||
+        row.jobId !== expected.jobId)
+    )
+      throw new DEntryNativeHostReplaced();
     if (
       expected &&
       (!row ||

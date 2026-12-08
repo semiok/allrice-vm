@@ -95,6 +95,7 @@ import {
   type ResolveManagedStream,
 } from './native-model-turn/managed-stream.js';
 import { createProductionAccountWorkbench } from './production-account-workbench.js';
+import type { BusinessTransaction } from './production-dentry-business.js';
 import {
   stopAccountForUpgrade,
   withAccountUpgradeAuthority,
@@ -188,7 +189,10 @@ export type ProductionPersonVmHostSources = Readonly<{
     modelOwnerId: string;
     nativeExecutionBuild: ApplicationBuiltinModulesProjection['applicationBuild'];
     nativeMemory?: ReturnType<typeof selectNativeMemoryConfiguration>;
-    reserveNativeModelCall(call: ModelCallBinding): Promise<void>;
+    reserveNativeModelCall(
+      call: ModelCallBinding,
+      transaction?: BusinessTransaction,
+    ): Promise<void>;
     issueReference<T>(
       call: ModelCallBinding,
       signal: AbortSignal,
@@ -1470,10 +1474,17 @@ export function createProductionPersonVmHost(input: {
             );
           return model.issueReference(call, signal, issue);
         },
-        async reserveNativeModelCall(call) {
-          if (!storeModel.reserveNativeCall)
+        async reserveNativeModelCall(call, transaction) {
+          const store = transaction
+            ? createPostgresModelGatewayStore(
+                trustedDatabase,
+                undefined,
+                transaction,
+              )
+            : storeModel;
+          if (!store.reserveNativeCall)
             throw new Error('MODEL_CALL_AUTHORIZATION_STORE_UNAVAILABLE');
-          await storeModel.reserveNativeCall(call);
+          await store.reserveNativeCall(call);
         },
       });
       lifetime.throwIfAborted();

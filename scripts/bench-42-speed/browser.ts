@@ -1,10 +1,11 @@
 import { createRequire } from 'node:module';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { createServer } from 'node:net';
 import { addAbortListener } from 'node:events';
 import { mkdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { isDeepStrictEqual } from 'node:util';
 import type {
   Browser,
   BrowserContext,
@@ -224,9 +225,40 @@ type ScheduleBrowserMark =
     }
   | { kind: 'settled'; index: number; read: BrowserScheduleRead };
 
+export type LaneObservation = (
+  stage: string,
+  fields?: Record<string, unknown>,
+) => void;
+
+function clickFailure(error: unknown) {
+  const message = error instanceof Error ? error.message : '';
+  return {
+    failure: failureCode(error),
+    actionability: [
+      ['disabled', 'element is not enabled'],
+      ['detached', 'element was detached'],
+      ['hidden', 'element is not visible'],
+      ['intercepted', 'intercepts pointer events'],
+      ['moving', 'element is not stable'],
+      ['outside-viewport', 'element is outside of the viewport'],
+      ['closed', 'Target page, context or browser has been closed'],
+      ['no-element', 'waiting for locator'],
+    ].flatMap(([code, fragment]) =>
+      message.includes(fragment!) ? [code] : [],
+    ),
+  };
+}
+
 declare global {
   interface Window {
     __bench42Paint: DomState;
+    __bench42TrialButton?: Element;
+    __bench42Action?: {
+      atEpochMs: number;
+      sameNode: boolean;
+      inRoot: boolean;
+    };
+    __bench42ActionListener?: AbortController;
     __bench42ScheduleRead(
       batchId: string,
       mark: ScheduleBrowserMark,
@@ -258,6 +290,7 @@ type Invocation = {
 };
 
 type NativeEvent = {
+  seq?: number;
   type: string;
   data?: {
     turn?: number;
@@ -274,6 +307,17 @@ type NativeEvent = {
   };
 };
 
+export function observeNativeFollowEvent(
+  events: Map<number, NativeEvent>,
+  event: NativeEvent,
+) {
+  if (event.seq === undefined) return 'new';
+  const prior = events.get(event.seq);
+  if (prior) return isDeepStrictEqual(prior, event) ? 'replay' : 'conflict';
+  events.set(event.seq, event);
+  return 'new';
+}
+
 type WireFrame = Invocation & {
   type?: string;
   endpoint?: string;
@@ -284,6 +328,8 @@ type WireFrame = Invocation & {
     records?: { event?: NativeEvent }[];
   };
 };
+
+type FollowBinding = { peerKey: string; streamKey: string };
 
 type Attempt = {
   session: string;
@@ -296,10 +342,16 @@ type Attempt = {
   ackConfirmed?: boolean;
   ackReceipt?: { requestId: string; epochMs: number };
   endedMonoMs?: number;
+  endedCursor?: number;
+  endedStreamKey?: string;
   endedEpochMs?: number;
   turn?: number;
   error?: string;
   errorAtMonoMs?: number;
+  requestFailure?: string;
+  promptFollows?: FollowBinding[];
+  adoptedFollow?: FollowBinding & { requestKey: string };
+  followedEvents: Map<number, NativeEvent>;
   assistant: boolean;
   schedule?: {
     delaySeconds: number;
@@ -329,15 +381,36 @@ function watchWire(
   };
   let active: Attempt | undefined;
   const followed = new Map<string, number>();
+  const pageKey = randomUUID();
+  const traceKey = (id: string) =>
+    createHash('sha256').update(id).digest('hex').slice(0, 24);
+  const wireClosures: {
+    session: string;
+    closeCode?: number;
+    atMonoMs: number;
+    peerKey: string;
+    streamKeys: string[];
+  }[] = [];
   type Subscription = { root: string; started?: number; confirmed: boolean };
   const sockets = new Map<
     string,
     {
       streams: Map<string, Subscription>;
+      roots: Map<string, Set<string>>;
+      peerKey: string;
       epochOffsetMs?: number;
+      closeCode?: number;
       url: URL;
     }
   >();
+  const activeFollows = (session: string) =>
+    [...sockets.values()].flatMap(({ streams, peerKey }) =>
+      [...streams].flatMap(([id, state]) =>
+        state.root === session && state.confirmed
+          ? [{ peerKey, streamKey: traceKey(id) }]
+          : [],
+      ),
+    );
   const drop = (streams: Map<string, Subscription>, key: string) => {
     const stream = streams.get(key);
     if (stream?.confirmed)
@@ -354,7 +427,12 @@ function watchWire(
   cdp.on('Network.webSocketCreated', ({ requestId, url: address }) => {
     const url = new URL(address);
     if (url.host === new URL(origin).host && url.pathname === paths.mux)
-      sockets.set(requestId, { streams: new Map(), url });
+      sockets.set(requestId, {
+        streams: new Map(),
+        roots: new Map(),
+        peerKey: traceKey(pageKey + ':' + requestId),
+        url,
+      });
   });
   cdp.on(
     'Network.webSocketWillSendHandshakeRequest',
@@ -365,8 +443,9 @@ function watchWire(
     },
   );
   cdp.on('Network.webSocketFrameSent', ({ requestId, response }) => {
-    const streams = sockets.get(requestId)?.streams;
-    if (!streams) return;
+    const socket = sockets.get(requestId);
+    if (!socket) return;
+    const { streams } = socket;
     const frame = decode(response);
     if (!frame?.streamId) return;
     if (frame.type === 'cancel' || frame.type === 'end')
@@ -376,17 +455,26 @@ function watchWire(
       frame.type === 'open' &&
       frame.endpoint === 'session/follow' &&
       address?.kind === 'session'
-    )
+    ) {
       streams.set(frame.streamId, {
         root: address.sessionId,
         confirmed: false,
       });
+      const streamsForRoot = socket.roots.get(address.sessionId) ?? new Set();
+      streamsForRoot.add(traceKey(frame.streamId));
+      socket.roots.set(address.sessionId, streamsForRoot);
+    }
   });
   cdp.on(
     'Network.webSocketFrameReceived',
     ({ requestId, response, timestamp }) => {
       const socket = sockets.get(requestId);
       if (!socket) return;
+      if (response.opcode === 8) {
+        const payload = Buffer.from(response.payloadData, 'base64');
+        if (payload.length >= 2) socket.closeCode = payload.readUInt16BE();
+        return;
+      }
       const { streams, epochOffsetMs } = socket;
       const frame = decode(response);
       if (!frame?.streamId) return;
@@ -422,9 +510,22 @@ function watchWire(
           const turn = data.turn ?? stream.started;
           if (!Number.isSafeInteger(turn))
             recordAttemptError(run, 'unbound-native-turn');
-          else run.turn = turn;
+          else if (run.turn !== undefined && run.turn !== turn)
+            recordAttemptError(run, 'native-follow-replay-mismatch');
+          else {
+            run.turn = turn;
+            run.adoptedFollow ??= {
+              peerKey: socket.peerKey,
+              streamKey: traceKey(frame.streamId),
+              requestKey: traceKey(run.requestId),
+            };
+          }
         }
         if (run.turn === undefined || data.turn !== run.turn) continue;
+        const observed = observeNativeFollowEvent(run.followedEvents, event);
+        if (observed === 'conflict')
+          recordAttemptError(run, 'native-follow-replay-mismatch');
+        if (observed !== 'new') continue;
         if (event.type === 'tool/call') {
           if (
             !run.schedule ||
@@ -466,6 +567,11 @@ function watchWire(
           if (data.reason?.kind !== 'completed' || !run.assistant)
             recordAttemptError(run, 'native-turn-unconfirmed');
           run.endedMonoMs = monoMs();
+          run.endedCursor = event.seq;
+          run.endedStreamKey = createHash('sha256')
+            .update(frame.streamId)
+            .digest('hex')
+            .slice(0, 24);
           if (epochOffsetMs !== undefined)
             run.endedEpochMs = epochOffsetMs + timestamp * 1000;
         }
@@ -475,6 +581,17 @@ function watchWire(
   cdp.on('Network.webSocketClosed', ({ requestId }) => {
     const socket = sockets.get(requestId);
     if (!socket) return;
+    for (const [session, streams] of socket.roots) {
+      wireClosures.push({
+        session,
+        closeCode: socket.closeCode,
+        atMonoMs: monoMs(),
+        peerKey: socket.peerKey,
+        streamKeys: [...streams],
+      });
+    }
+    if (wireClosures.length > 32)
+      wireClosures.splice(0, wireClosures.length - 32);
     for (const key of socket.streams.keys()) drop(socket.streams, key);
     sockets.delete(requestId);
   });
@@ -495,6 +612,7 @@ function watchWire(
       if (!run || request.method !== 'POST' || !matchesRpc(request.url)) return;
       const prompt = promptFrame(request.postData)?.payload?.args?.request;
       if (prompt?.sessionId === run.session && prompt.requestId) {
+        run.promptFollows ??= activeFollows(run.session);
         run.promptSent ??= {
           requestId: prompt.requestId,
           epochMs: wallTime * 1000,
@@ -574,11 +692,33 @@ function watchWire(
     );
   });
   page.on('requestfailed', (request) => {
-    if (active && active.request === request)
+    if (active && active.request === request) {
+      const code = request.failure()?.errorText;
+      if (code && /^net::ERR_[A-Z_]+$/u.test(code))
+        active.requestFailure = code;
       recordAttemptError(active, 'native-prompt-disconnected');
+    }
   });
   return {
     ready: (session: string) => (followed.get(session) ?? 0) > 0,
+    evidence(session: string) {
+      return {
+        followed: this.ready(session),
+        follows: activeFollows(session),
+        promptFollows:
+          active?.session === session ? active.promptFollows : undefined,
+        adoptedFollow:
+          active?.session === session ? active.adoptedFollow : undefined,
+        closed: wireClosures
+          .filter((entry) => entry.session === session)
+          .map(({ closeCode, atMonoMs, peerKey, streamKeys }) => ({
+            closeCode,
+            atMonoMs,
+            peerKey,
+            streamKeys,
+          })),
+      };
+    },
     account(session: string) {
       return [...sockets.values()].find(({ streams }) =>
         [...streams.values()].some(
@@ -597,6 +737,7 @@ function watchWire(
         session,
         prompt,
         output,
+        followedEvents: new Map(),
         assistant: false,
         ...(delaySeconds !== undefined && { schedule: { delaySeconds } }),
       };
@@ -961,6 +1102,7 @@ export async function openLane(
         createRoot: boolean,
         evidence: PreparationEvidence,
         delaySeconds?: number,
+        observe?: LaneObservation,
       ) {
         await withBrowserDeadline(
           cancel,
@@ -988,6 +1130,10 @@ export async function openLane(
           name: '发送消息',
           exact: true,
         });
+        const sessionKey = createHash('sha256')
+          .update(bound)
+          .digest('hex')
+          .slice(0, 24);
         const prepared = AbortSignal.any([signal, AbortSignal.timeout(20_000)]);
         await withBrowserDeadline(cancel, prepared, async () => {
           await editor.click();
@@ -1001,22 +1147,131 @@ export async function openLane(
             }
             evidence.sendEnabled = await send.isEnabled();
             if (evidence.draftMatches && evidence.sendEnabled) {
-              await send.click({ trial: true });
+              observe?.('trial.start', {
+                sessionKey,
+                ...evidence,
+                ...wire.evidence(bound),
+              });
+              try {
+                const button = await send.elementHandle();
+                try {
+                  if (observe)
+                    await button.evaluate((node) => {
+                      window.__bench42TrialButton = node;
+                    });
+                  await button.click({ trial: true });
+                } finally {
+                  await button.dispose();
+                }
+              } catch (error) {
+                observe?.('trial.error', {
+                  sessionKey,
+                  ...clickFailure(error),
+                  ...wire.evidence(bound),
+                });
+                throw error;
+              }
               evidence.draftMatches = (await editor.textContent()) === prompt;
+              observe?.('trial.return', {
+                sessionKey,
+                ...evidence,
+                ...wire.evidence(bound),
+              });
               if (evidence.draftMatches) break;
             }
             await delay(75, undefined, { signal: prepared });
           }
           await send.evaluate(
-            (button, config) => window.__bench42Paint.arm(button, config),
+            (button, config) => {
+              if (config.observe) {
+                const trial = window.__bench42TrialButton;
+                window.__bench42Action = undefined;
+                window.__bench42ActionListener?.abort();
+                const listener = new AbortController();
+                window.__bench42ActionListener = listener;
+                document.addEventListener(
+                  'click',
+                  (event) => {
+                    const target =
+                      event.target instanceof Element
+                        ? event.target.closest('button')
+                        : null;
+                    if (!event.isTrusted || !target || window.__bench42Action)
+                      return;
+                    if (
+                      target
+                        .closest('[data-conversation-session]')
+                        ?.getAttribute('data-conversation-session') !==
+                      config.session
+                    )
+                      return;
+                    if (
+                      target !== button &&
+                      target.getAttribute('aria-label') !== '发送消息' &&
+                      target.textContent?.trim() !== '发送消息'
+                    )
+                      return;
+                    window.__bench42Action = {
+                      atEpochMs: performance.timeOrigin + performance.now(),
+                      sameNode: target === trial,
+                      inRoot: true,
+                    };
+                  },
+                  { capture: true, signal: listener.signal },
+                );
+              }
+              window.__bench42Paint.arm(button, config);
+            },
             {
               session: bound,
               expected,
+              observe: observe !== undefined,
               ...(delaySeconds !== undefined && { schedule: schedule.title }),
             },
           );
         });
         const attempt = wire.begin(bound, prompt, expected, delaySeconds);
+        const inspect = () =>
+          root
+            .evaluateAll(
+              (roots, { editable, prompt }) => {
+                const root = roots[0];
+                const editor = root?.querySelector(editable);
+                const composer = root?.querySelector('[data-composer-input]');
+                const button = [
+                  ...(root?.querySelectorAll('button') ?? []),
+                ].find(
+                  (node) =>
+                    node === window.__bench42TrialButton ||
+                    node.getAttribute('aria-label') === '发送消息' ||
+                    node.textContent?.trim() === '发送消息',
+                );
+                return {
+                  rootCount: roots.length,
+                  editorPresent: !!editor,
+                  composerPresent: !!composer,
+                  workspaceTrigger:
+                    composer?.getAttribute('aria-haspopup') === 'menu',
+                  composerDisabled:
+                    composer?.getAttribute('aria-disabled') === 'true',
+                  composerPhase: composer?.getAttribute('data-phase'),
+                  composerOpening:
+                    composer?.getAttribute('data-placeholder') ===
+                    '正在打开会话…',
+                  draftMatches: editor?.textContent === prompt,
+                  buttonPresent: !!button,
+                  trialButtonConnected:
+                    window.__bench42TrialButton?.isConnected,
+                  replaced: !!button && button !== window.__bench42TrialButton,
+                  disabled:
+                    button?.disabled ||
+                    button?.getAttribute('aria-disabled') === 'true',
+                  trustedClick: window.__bench42Action,
+                };
+              },
+              { editable, prompt },
+            )
+            .catch(() => ({ pageStateUnavailable: true }));
         let lastPaint: Paint | undefined;
         let paintTurn: number | undefined;
         const snapshot = (): BrowserMarks | undefined => {
@@ -1054,6 +1309,8 @@ export async function openLane(
                 : undefined,
             nativeTurnBound: attempt.turn !== undefined,
             nativeTerminalMonoMs: attempt.endedMonoMs,
+            nativeTerminalCursor: attempt.endedCursor,
+            nativeTerminalStreamKey: attempt.endedStreamKey,
             nativeTerminalElapsedMs: terminal,
             finishedMs:
               attempt.error || painted === undefined || terminal === undefined
@@ -1081,11 +1338,37 @@ export async function openLane(
           session: bound,
           marks,
           snapshot,
-          click: (timeoutMs: number) => send.click({ timeout: timeoutMs }),
+          wireEvidence: () => wire.evidence(bound),
+          async click(timeoutMs: number) {
+            if (!observe) return send.click({ timeout: timeoutMs });
+            const before = inspect();
+            observe('click.begin', { sessionKey, ...wire.evidence(bound) });
+            try {
+              await send.click({ timeout: timeoutMs });
+            } catch (error) {
+              observe('click.error', {
+                sessionKey,
+                ...clickFailure(error),
+                before: await before,
+                after: await inspect(),
+                ...wire.evidence(bound),
+              });
+              throw error;
+            }
+            observe('click.return', {
+              sessionKey,
+              before: await before,
+              after: await inspect(),
+              ...wire.evidence(bound),
+            });
+          },
           async end() {
             wire.end();
             await withBrowserDeadline(cancel, AbortSignal.timeout(2_000), () =>
-              page.evaluate(() => window.__bench42Paint.stop()),
+              page.evaluate(() => {
+                window.__bench42ActionListener?.abort();
+                window.__bench42Paint.stop();
+              }),
             ).catch(() => {});
             await closing;
           },

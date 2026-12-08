@@ -824,6 +824,8 @@ export function createDEntryPrincipalControl(
                   frame.type !== 'opened' ||
                   frame.baseline.owner ||
                   frame.principal.scopeId !== issue.scopeId ||
+                  frame.principal.managedTurn !==
+                    ('managedTurn' in issue ? issue.managedTurn : undefined) ||
                   !sameDEntryIdentity(
                     frame.principal.identity,
                     issue.identity,

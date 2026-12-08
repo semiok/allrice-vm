@@ -1,17 +1,30 @@
 import { randomUUID } from 'node:crypto';
 import { dEntryEmployeeAgentPresetId } from '@allrice/contracts';
+import type { TransactionSql } from 'postgres';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import * as database from './core/client.ts';
+import { DataAccessError } from './data.ts';
 import {
   assertDEntryA2WriteOpen,
   finishDEntryA2Write,
   hasUnfinishedDEntryA2Writes,
   lockDEntryA2AttachmentOperation,
+  recordDEntryA2ModelSync,
   recordDEntryA2Write,
   requireDEntryA2RevocationDrain,
+  settleDEntryA2ModelSync,
   withDEntryA2RevocationDrain,
 } from './d-entry-a2-write-revocation.ts';
 import { createDEntryAccountHostStore } from './d-entry-account-host.ts';
+import { createDEntryCutoverGateStore } from './d-entry-account-cutover.ts';
+import {
+  DEntryAccountModelPolicyBusy,
+  readDEntryAccountModelPool,
+} from './d-entry-account-model-selection.ts';
+import {
+  DEntryAccountPublicationStale,
+  publishDEntryAccountOutput,
+} from './d-entry-account-publication.ts';
 import {
   claimDEntryEmployeeSessionRoot,
   pinDEntryEmployeeSession,
@@ -157,8 +170,292 @@ suite('A2 durable write admission and revocation on PostgreSQL', () => {
         },
       };
     }
-    return { db, f, host, jobId, store, employeeSession };
+    return { db, f, host, jobId, store, employeeSession, login, context };
   }
+
+  it('separates picker drift, expired login, and trusted publication denial', async () => {
+    const { db, f, login, context, host, jobId, employeeSession } =
+      await setup();
+    const { binding, employeeId } = await employeeSession('Publication picker');
+    const cutover = createDEntryCutoverGateStore(db);
+    const plan = {
+      cutoverId: randomUUID(),
+      fence: randomUUID(),
+      generation: '41',
+      plan: '1'.repeat(64),
+    };
+    await cutover.freeze(plan);
+    expect(
+      (await cutover.openOnce(plan, '2'.repeat(64), async () => '2'.repeat(64)))
+        .state,
+    ).toBe('new-open');
+    const proof = {
+      organizationId: f.org,
+      workspaceId: f.workspace,
+      personId: f.user,
+      loginSessionId: context.sessionId,
+      owner: {
+        accountId: randomUUID(),
+        vmId: host.vmId,
+        instanceId: host.instanceId,
+        generation: host.generation,
+        leaseEpoch: host.leaseEpoch,
+        jobId,
+      },
+      sources: [
+        {
+          employeeInstanceId: binding.employeeInstanceId,
+          threadId: binding.threadId,
+          nativeSessionId: binding.nativeSessionId,
+          modelSelectionRevision: null,
+        },
+      ],
+    };
+    const enqueue = vi.fn();
+    const publish = (stale = false) =>
+      publishDEntryAccountOutput(
+        stale
+          ? {
+              ...proof,
+              sources: [{ ...proof.sources[0]!, modelSelectionRevision: 1 }],
+            }
+          : proof,
+        login.token,
+        new AbortController().signal,
+        enqueue,
+        db,
+      );
+    await expect(publish()).resolves.toBeUndefined();
+    expect(enqueue).toHaveBeenCalledOnce();
+    await expect(publish(true)).rejects.toBeInstanceOf(
+      DEntryAccountPublicationStale,
+    );
+    const portalExpiresAt = Date.now() + 30_000;
+    const portalEnqueue = vi.fn();
+    const publishPortal = () =>
+      publishDEntryAccountOutput(
+        { ...proof, portalExpiresAt },
+        login.token,
+        new AbortController().signal,
+        portalEnqueue,
+        db,
+      );
+    await expect(publishPortal()).resolves.toBeUndefined();
+    const afterPortalExpiry = () => {
+      const clock = vi.spyOn(Date, 'now').mockReturnValueOnce(portalExpiresAt);
+      try {
+        return publishPortal();
+      } finally {
+        clock.mockRestore();
+      }
+    };
+    await expect(afterPortalExpiry()).rejects.toMatchObject({
+      code: 'authentication_required',
+    });
+    expect(portalEnqueue).toHaveBeenCalledOnce();
+
+    const waitForPublication = async (hold: TransactionSql, query: string) => {
+      const [holder] = await hold<
+        { pid: number }[]
+      >`select pg_backend_pid() as pid`;
+      if (!holder) throw Error('publication blocker missing');
+      return vi.waitFor(
+        async () => {
+          const rows = await db<
+            { pid: number }[]
+          >`select pid from pg_stat_activity
+            where usename=current_user and ${holder.pid}=any(pg_blocking_pids(pid))
+            and query like ${query}`;
+          expect(rows).toHaveLength(1);
+          return rows[0]!;
+        },
+        { timeout: 400, interval: 10 },
+      );
+    };
+    // The delay is injected only after PG has blocked on this fixture's
+    // member row. The session still has time left when PG returns.
+    const now = performance.now.bind(performance);
+    let queryDelayMs = 0;
+    const clock = vi
+      .spyOn(performance, 'now')
+      .mockImplementation(() => now() + queryDelayMs);
+    try {
+      const { outcome } = await db.begin(async (hold) => {
+        await hold`select id from allrice_memberships where organization_id=${f.org} and user_id=${f.user} for update`;
+        await db`update allrice_sessions
+          set expires_at=clock_timestamp()+interval '750 milliseconds'
+          where id=${context.sessionId}`;
+        const outcome = publish().catch((error: unknown) => error);
+        await waitForPublication(hold, '%with organization as materialized%');
+        queryDelayMs = 850;
+        return { outcome };
+      });
+      expect(await outcome).toMatchObject({
+        message: 'D_ENTRY_ACCOUNT_LOGIN_WINDOW_UNCERTAIN',
+      });
+      const [session] = await db`select expires_at>clock_timestamp() as active
+        from allrice_sessions where id=${context.sessionId}`;
+      expect(session?.active).toBe(true);
+    } finally {
+      clock.mockRestore();
+      await db`update allrice_sessions
+        set expires_at=clock_timestamp()+interval '1 hour'
+        where id=${context.sessionId}`;
+    }
+
+    // Release is checked only after the login result has been recorded.
+    const disconnectAfterLogin = () =>
+      db.begin(async (hold) => {
+        await hold`select key from allrice_settings where scope_type='system' and key=${dEntryReleasePolicyKey} for update`;
+        const outcome = publish().catch((error: unknown) => error);
+        const reader = await waitForPublication(hold, '%allrice_settings%');
+        const [stopped] = await db<
+          { stopped: boolean }[]
+        >`select pg_terminate_backend(${reader.pid}) as stopped`;
+        expect(stopped?.stopped).toBe(true);
+        return outcome;
+      });
+    const disconnected = await disconnectAfterLogin();
+    expect(disconnected).toBeInstanceOf(Error);
+    expect(disconnected).not.toBeInstanceOf(DataAccessError);
+    await db.begin(async (tx) => {
+      await tx`update allrice_codex_subscriptions set enabled=false where enabled and slot<>1`;
+      await tx`update allrice_codex_subscriptions set enabled=true where slot=1`;
+    });
+    const [route] = await readDEntryAccountModelPool(binding, db);
+    if (!route?.efforts.length) throw Error('fixture model route missing');
+    const routed = {
+      ...proof,
+      sources: [
+        {
+          ...proof.sources[0]!,
+          modelRoutes: [
+            {
+              connectionId: route.connectionId,
+              provider: route.provider,
+              model: route.model,
+              efforts: route.efforts,
+            },
+          ],
+        },
+      ],
+    };
+    const publishRouted = () =>
+      publishDEntryAccountOutput(
+        routed,
+        login.token,
+        new AbortController().signal,
+        enqueue,
+        db,
+      );
+    const whilePolicyBusy = <T>(
+      verify: (publication: Promise<void>) => Promise<T>,
+    ) =>
+      db.begin(async (tx) => {
+        await tx`select pg_advisory_xact_lock(hashtextextended(${'employee-model-policy:' + employeeId}, 0))`;
+        await expect(
+          db.begin((reader) =>
+            readDEntryAccountModelPool(binding, reader, true),
+          ),
+        ).rejects.toBeInstanceOf(DEntryAccountModelPolicyBusy);
+        return verify(publishRouted());
+      });
+    const whileSubscriptionBusy = <T>(
+      verify: (publication: Promise<void>) => Promise<T>,
+    ) =>
+      db.begin(async (tx) => {
+        const [enabled] =
+          await tx`select slot from allrice_codex_subscriptions where enabled for update`;
+        expect(enabled?.slot).toBe(1);
+        return verify(publishRouted());
+      });
+    await whilePolicyBusy((publication) =>
+      expect(publication).rejects.toBeInstanceOf(DEntryAccountModelPolicyBusy),
+    );
+    await whileSubscriptionBusy((publication) =>
+      expect(publication).rejects.toMatchObject({ code: '55P03' }),
+    );
+    await db`update allrice_sessions
+      set created_at=clock_timestamp() - interval '2 seconds',
+          expires_at=clock_timestamp() - interval '1 second'
+      where id=${context.sessionId}`;
+    await expect(publish(true)).rejects.toMatchObject({
+      code: 'authentication_required',
+    });
+    expect(await disconnectAfterLogin()).toMatchObject({
+      code: 'authentication_required',
+    });
+    await whilePolicyBusy((publication) =>
+      expect(publication).rejects.toMatchObject({
+        code: 'authentication_required',
+      }),
+    );
+    await whileSubscriptionBusy((publication) =>
+      expect(publication).rejects.toMatchObject({
+        code: 'authentication_required',
+      }),
+    );
+    await db`update allrice_memberships set active=false where organization_id=${f.org} and user_id=${f.user}`;
+    await expect(publish(true)).rejects.toMatchObject(denied);
+    await expect(afterPortalExpiry()).rejects.toMatchObject(denied);
+    await whilePolicyBusy((publication) =>
+      expect(publication).rejects.toMatchObject(denied),
+    );
+    await whileSubscriptionBusy((publication) =>
+      expect(publication).rejects.toMatchObject(denied),
+    );
+    expect(enqueue).toHaveBeenCalledOnce();
+    expect(portalEnqueue).toHaveBeenCalledOnce();
+  });
+
+  it('settles only the exact model-sync registration across a lost commit acknowledgement', async () => {
+    const { db, host, jobId, store, employeeSession } = await setup();
+    const { binding } = await employeeSession('Model sync write');
+    const operationId = randomUUID();
+    let sequence: string | undefined;
+    const lost = Error('lost model sync commit acknowledgement');
+    const reserve = () =>
+      store.withWriter(host, async ({ tx }) => {
+        return (sequence = await recordDEntryA2ModelSync(
+          tx,
+          host,
+          jobId,
+          binding,
+          operationId,
+        ));
+      });
+    const settle = (sequence: string, outcome: 'not-sent' | 'joined') =>
+      db.begin((tx) =>
+        settleDEntryA2ModelSync(
+          tx,
+          host,
+          jobId,
+          {
+            sessionId: binding.nativeSessionId,
+            operationId,
+            sequence,
+          },
+          outcome,
+        ),
+      );
+    await expect(
+      reserve().then(() => {
+        throw lost;
+      }),
+    ).rejects.toBe(lost);
+    expect(await hasUnfinishedDEntryA2Writes(host, db)).toBe(true);
+    const first = sequence!;
+    await settle(first, 'not-sent');
+    const second = await reserve();
+    expect(second).not.toBe(first);
+    await settle(first, 'not-sent');
+    await settle(first, 'joined');
+    expect(await hasUnfinishedDEntryA2Writes(host, db)).toBe(true);
+    await settle(second, 'joined');
+    await settle(second, 'joined');
+    await expect(reserve()).rejects.toMatchObject(denied);
+    expect(await hasUnfinishedDEntryA2Writes(host, db)).toBe(false);
+  });
 
   it('joins the original attachment registration after an ambiguous commit', async () => {
     const { db, host, jobId, store, employeeSession } = await setup();
@@ -259,6 +556,14 @@ suite('A2 durable write admission and revocation on PostgreSQL', () => {
         await db`select archived_at from allrice_employee_instances where id=${a.binding.employeeInstanceId}`;
       expect(archive?.archived_at).toBeNull();
       await expect(a.open()).rejects.toMatchObject(denied);
+      await expect(
+        db.begin((tx) =>
+          assertDEntryA2WriteOpen(tx, a.binding, {
+            pinRoot: true,
+            publication: true,
+          }),
+        ),
+      ).rejects.toMatchObject(denied);
       await expect(a.start(randomUUID())).rejects.toMatchObject(denied);
       await expect(b.open()).resolves.toBeUndefined();
       const siblingOperation = randomUUID();

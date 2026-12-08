@@ -2,9 +2,15 @@ import { addAbortListener } from 'node:events';
 import {
   ApiErrorSchema,
   accountAttachmentBinary,
+  accountPortalDeadlineHeader,
   type DEntrySelectionInput,
   type RequestContext,
 } from '@allrice/contracts';
+import {
+  accountPublicationHeader,
+  accountPublicationKindHeader,
+  type DEntryAccountPublication,
+} from '@allrice/database';
 import { DEntryDependencyUnavailable } from './release-policy';
 
 const prewarmHttpTimeoutMs = 15_000;
@@ -17,6 +23,33 @@ type WorkerRequest = {
   selection: DEntrySelectionInput;
   signal: AbortSignal;
 };
+
+type AccountWorkerRequest = Pick<
+  WorkerRequest,
+  'token' | 'context' | 'signal'
+> & {
+  publication?: Pick<
+    DEntryAccountPublication,
+    'accountKind' | 'portalExpiresAt'
+  >;
+};
+
+function accountPublicationHeaders(input: AccountWorkerRequest) {
+  const publication = input.publication;
+  if (!publication) return {};
+  return {
+    [accountPublicationHeader]: '1',
+    ...(input.context.workspaceId && {
+      'x-allrice-workspace-id': input.context.workspaceId,
+    }),
+    ...(publication.accountKind && {
+      [accountPublicationKindHeader]: publication.accountKind,
+    }),
+    ...(publication.portalExpiresAt !== undefined && {
+      [accountPortalDeadlineHeader]: String(publication.portalExpiresAt),
+    }),
+  };
+}
 
 export class DEntryWorkerProblem extends Error {
   constructor(
@@ -115,7 +148,7 @@ function workerBase() {
 /** Account controls share the configured Worker and the original login
  * credential. The Worker checks the account admission on every request. */
 export function requestAccountWorkbench(
-  input: Pick<WorkerRequest, 'token' | 'context' | 'signal'>,
+  input: AccountWorkerRequest,
   operation:
     | 'bootstrap'
     | 'first-entry'
@@ -145,6 +178,7 @@ export function requestAccountWorkbench(
     headers: {
       authorization: 'Bearer ' + input.token,
       'content-type': 'application/json',
+      ...accountPublicationHeaders(input),
     },
     body: JSON.stringify({
       ...fields,
@@ -215,7 +249,7 @@ export function requestAccountWorkbench(
 }
 
 export function requestAccountAttachment(
-  input: Pick<WorkerRequest, 'token' | 'context' | 'signal'>,
+  input: AccountWorkerRequest,
   fields: { accountId: string; sessionId: string; name?: string | undefined },
   body: ReadableStream<Uint8Array>,
 ) {
@@ -231,6 +265,7 @@ export function requestAccountAttachment(
     headers: {
       authorization: 'Bearer ' + input.token,
       'content-type': accountAttachmentBinary,
+      ...accountPublicationHeaders(input),
     },
     body,
     duplex: 'half',

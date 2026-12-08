@@ -467,6 +467,20 @@ export async function runAccountScheduleMutation(input: {
   return value;
 }
 
+export function createAccountScheduleMutationQueue() {
+  let tail = Promise.resolve();
+  return (input: Parameters<typeof runAccountScheduleMutation>[0]) => {
+    // DSH serializes the durable schedule writes. Join the previous account
+    // mutation before opening another A2 window that would wait on that FIFO.
+    const mutation = tail.then(() => runAccountScheduleMutation(input));
+    tail = mutation.then(
+      () => {},
+      () => {},
+    );
+    return mutation;
+  };
+}
+
 function installAccountScheduleToolAuthority(
   ctx: Context,
   admitted: () => ReadonlyMap<string, ToolDefinition>,
@@ -478,6 +492,7 @@ function installAccountScheduleToolAuthority(
   >,
   readToolTurn: ((sessionId: string) => AccountToolTurn) | undefined,
 ) {
+  const enqueueScheduleMutation = createAccountScheduleMutationQueue();
   const definitions = new WeakMap<Agent, Map<string, ToolDefinition>>();
   const turns = new WeakMap<
     Agent['session'],
@@ -596,7 +611,7 @@ function installAccountScheduleToolAuthority(
               typeof args.id === 'string'
                 ? args.id
                 : undefined;
-            return runAccountScheduleMutation({
+            return enqueueScheduleMutation({
               name,
               nativeSessionId: agent.id,
               schedule: { source, callCursor },

@@ -104,10 +104,13 @@ async function currentWriteTarget(
       signal,
     );
     if (employee?.workspaceId !== binding.workspaceId) return denied();
+    return employee;
   };
   // Revocation takes its row locks before ordering on the advisory keys.
   // Acquire the employee locks before taking shared scope locks as well.
-  if (options?.publication) await assertEmployee();
+  const pinnedEmployee = options?.publication
+    ? await assertEmployee()
+    : undefined;
   const employeeId = await readEmployeeAssignment(
     tx,
     binding,
@@ -175,9 +178,7 @@ async function currentWriteTarget(
     origin.binding.preset.employeeRevision !== binding.preset.employeeRevision
   )
     return denied();
-  if (!options?.publication) await assertEmployee();
-
-  return employeeId;
+  return { employeeId, employee: pinnedEmployee ?? (await assertEmployee()) };
 }
 
 export async function assertDEntryA2WriteOpen(
@@ -186,6 +187,24 @@ export async function assertDEntryA2WriteOpen(
   options?: A2WriteTargetOptions,
 ): Promise<void> {
   await currentWriteTarget(tx, binding, undefined, options);
+}
+
+/** The effective assignment and the root's immutable preset can have
+ * different revisions. Return the employee protected by this A2 grant. */
+export async function readDEntryA2WritePublicationEmployee(
+  tx: TransactionSql,
+  binding: DEntryEmployeeSessionBinding,
+  signal: AbortSignal,
+) {
+  const { employee } = await currentWriteTarget(tx, binding, undefined, {
+    pinRoot: true,
+    publication: true,
+    signal,
+  });
+  return {
+    employeeRevision: employee.employeeRevision,
+    employeeVersionId: employee.employeeVersionId,
+  };
 }
 
 function physicalScope(
@@ -263,6 +282,30 @@ export async function recordDEntryA2Write(
   operationId: string,
   source?: 'page-terminal',
 ): Promise<void> {
+  await registerDEntryA2Write(tx, host, jobId, binding, operationId, source);
+}
+
+export async function recordDEntryA2ModelSync(
+  tx: TransactionSql,
+  host: DEntryAccountHostKey,
+  jobId: string,
+  binding: DEntryEmployeeSessionBinding,
+  operationId: string,
+  signal?: AbortSignal,
+) {
+  await lockDEntryA2AttachmentOperation(tx, operationId);
+  signal?.throwIfAborted();
+  return registerDEntryA2Write(tx, host, jobId, binding, operationId);
+}
+
+async function registerDEntryA2Write(
+  tx: TransactionSql,
+  host: DEntryAccountHostKey,
+  jobId: string,
+  binding: DEntryEmployeeSessionBinding,
+  operationId: string,
+  source?: 'page-terminal',
+) {
   if (
     host.organizationId !== binding.organizationId ||
     host.personId !== binding.personId ||
@@ -278,16 +321,49 @@ export async function recordDEntryA2Write(
       select pg_try_advisory_xact_lock_shared(hashtextextended(${key}, 0)) as locked`;
     if (!scope?.locked) return denied();
   }
-  const employeeId = await currentWriteTarget(tx, binding, observedEmployeeId);
-  const [accepted] = await tx`insert into allrice_d_entry_a2_write_operations
+  const { employeeId } = await currentWriteTarget(
+    tx,
+    binding,
+    observedEmployeeId,
+  );
+  const [accepted] = await tx<
+    { registration_seq: string }[]
+  >`insert into allrice_d_entry_a2_write_operations
       (operation_id,organization_id,workspace_id,person_id,employee_instance_id,employee_id,
         vm_id,instance_id,lease_epoch,generation,job_id,native_session_id,page_terminal)
     select ${operationId},${binding.organizationId},${binding.workspaceId},${binding.personId},
       ${binding.employeeInstanceId},${employeeId},${host.vmId},${host.instanceId},${host.leaseEpoch},
       ${host.generation},${jobId},${binding.nativeSessionId},${source === 'page-terminal'}
     from allrice_d_entry_account_hosts where ${hostScope(tx, host, jobId)} and phase='running'
-    on conflict (operation_id) do nothing returning operation_id`;
+    on conflict (operation_id) do nothing returning registration_seq::text`;
   if (!accepted) return denied();
+  return accepted.registration_seq;
+}
+
+/** Settle only the original model-sync registration. The sequence is
+ * returned inside the insert transaction, before its commit can lose ACK. */
+export async function settleDEntryA2ModelSync(
+  tx: TransactionSql,
+  host: DEntryAccountHostKey,
+  jobId: string,
+  registration: { sessionId: string; operationId: string; sequence: string },
+  outcome: 'not-sent' | 'joined',
+): Promise<void> {
+  await tx`set local lock_timeout = '500ms'`;
+  await tx`set local statement_timeout = '1500ms'`;
+  await lockDEntryA2AttachmentOperation(tx, registration.operationId);
+  const row = tx`operation_id=${registration.operationId}
+    and registration_seq=${registration.sequence}::bigint
+    and native_session_id=${registration.sessionId} and not page_terminal
+    and ${hostScope(tx, host, jobId)}`;
+  if (outcome === 'not-sent') {
+    // Positive pre-send proof releases this task ID for the ordinary A4 retry.
+    await tx`delete from allrice_d_entry_a2_write_operations where ${row}`;
+  } else {
+    await tx`update allrice_d_entry_a2_write_operations
+      set finished_at=clock_timestamp(), completion_kind='guest-joined'
+      where ${row} and finished_at is null`;
+  }
 }
 
 /** Safe to repeat with the original receipt after business or Host revocation.

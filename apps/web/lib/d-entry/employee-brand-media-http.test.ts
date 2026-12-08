@@ -369,6 +369,7 @@ it('opens BrandMedia using a Worker receipt bound to its final publication scope
                 personId: proof.personId,
                 workspaceId: proof.workspaceId,
                 loginSessionId: proof.loginSessionId,
+                renewedAccountId: input.accountId,
                 sources: [],
               }),
             ).toString('base64url'),

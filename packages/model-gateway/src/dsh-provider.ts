@@ -75,6 +75,7 @@ type ManagedGuestModelCall = {
     signal: AbortSignal,
     purpose?: GenerateOptions['purpose'],
     invocation?: AbortSignal,
+    reasoningEffort?: GenerateOptions['reasoningEffort'],
   ): Promise<
     | string
     | { reference: string; recipient?: string; release(): void | Promise<void> }
@@ -301,6 +302,7 @@ export class GatewayLlmAdapter extends LlmAdapter {
               signal,
               options.purpose,
               invocation,
+              options.reasoningEffort,
             )
           : options.purpose
             ? await this.managed.resolveCallReference(

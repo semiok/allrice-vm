@@ -8,6 +8,7 @@ import {
   DataAccessError,
   databaseErrorCode,
   DEntryAccountHostFenceError,
+  DEntryAccountModelPolicyBusy,
   DEntryEmployeeVmUnavailableError,
   EmployeeInstanceError,
   getDatabase,
@@ -72,6 +73,7 @@ export function retryAccountPromptPreparation(
     (error instanceof DOMException && error.name === 'TimeoutError') ||
     error instanceof DEntryEmployeeVmUnavailableError ||
     error instanceof DEntryAccountHostFenceError ||
+    error instanceof DEntryAccountModelPolicyBusy ||
     error instanceof NativePromptReprepare ||
     accountTaskDatabaseUnavailable(error) ||
     ['55P03', '57014', '40001', '40P01'].includes(

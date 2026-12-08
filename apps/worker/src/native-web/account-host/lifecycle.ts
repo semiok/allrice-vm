@@ -1,6 +1,7 @@
 import { addAbortListener } from 'node:events';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { accountModelAdapterForGuest } from '../account-model-selection.js';
+import { accountModelSyncCapability } from '../account-capabilities/model-wire.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
   sameDEntryAccountHost,
@@ -14,6 +15,7 @@ import {
   readCurrentPersonVmWakeRoster,
   readDEntryEmployeeSessionOrigin,
 } from '@allrice/database';
+import { accountRootModelRoutingProof } from '@allrice/model-gateway';
 import {
   createLinkedAbortSignal,
   withLinkedAbortSignal,
@@ -42,6 +44,7 @@ import {
 import {
   accountStageTurnPreparation,
   accountTurnPreparationCapability,
+  accountTurnPreparationV2,
   accountTurnPreparationWire,
 } from '../account-capabilities/turn-context-wire.js';
 import { accountGuestProviderProof } from '../account-terminal-provider.js';
@@ -88,16 +91,21 @@ export async function requireAccountGuestProviders(
   active: AbortSignal,
   requiredToolPrompt?: typeof accountEmployeeToolPromptProof,
   webSearchEnabled?: boolean,
+  requiredModelSync?: typeof accountModelSyncCapability,
+  rootRoutingMatches = true,
 ) {
   const webSearch = 'webSearch' in evidence ? evidence.webSearch : undefined;
   if (
     'providers' in evidence &&
     evidence.providers === accountGuestProviderProof &&
+    rootRoutingMatches &&
     (requiredToolPrompt === undefined ||
       ('toolPrompt' in evidence &&
         evidence.toolPrompt === requiredToolPrompt)) &&
     (webSearchEnabled === undefined ||
-      webSearch === (webSearchEnabled ? accountWebSearchProof : undefined))
+      webSearch === (webSearchEnabled ? accountWebSearchProof : undefined)) &&
+    (requiredModelSync === undefined ||
+      ('modelSync' in evidence && evidence.modelSync === requiredModelSync))
   )
     return;
   // A retained Host may precede this Worker. Join only the authenticated
@@ -151,6 +159,12 @@ export function createAccountHostLifecycle(
     const owner: NativeWebOwner = await openNativeWebOwner({
       account: true,
       retainedAccountJob: true,
+      openManagedCarrier(adapterId, carrier, signal) {
+        return entry.adapter?.openManagedStreamCarrier?.(
+          { adapterId, carrier, jobId: job.jobId, host },
+          signal,
+        );
+      },
       prepareAccountTurn(locator, caller) {
         if (!canPushTurnPreparation) return;
         return pushAccountTurnPreparation({
@@ -158,6 +172,9 @@ export function createAccountHostLifecycle(
           jobId: job.jobId,
           locator,
           caller,
+          ...(owner.managedStreamCarrier && {
+            carrier: owner.managedStreamCarrier,
+          }),
           async stage(candidate, active, beforeSend) {
             const reply = await call(
               entry,
@@ -178,7 +195,8 @@ export function createAccountHostLifecycle(
               },
               beforeSend,
             );
-            if (turnPreparationStaged.parse(reply).scopeId !== locator.scopeId)
+            const staged = turnPreparationStaged.parse(reply);
+            if (staged.scopeId !== locator.scopeId || !staged.staged)
               throw unavailable();
           },
         });
@@ -240,6 +258,18 @@ export function createAccountHostLifecycle(
       if (!sameDEntryAccountHost(host, evidence.host as DEntryAccountHostKey))
         throw new AccountGuestIdentityMismatch();
       await exact();
+      const pickerEnabled = entry.adapter?.accountModelSelection !== undefined;
+      const carrierConfirmed =
+        owner.legacyModelCarrier === true ||
+        owner.managedStreamCarrier !== undefined;
+      const rootRoutingMatches =
+        carrierConfirmed &&
+        entry.adapter !== undefined &&
+        owner.rootModelRouting ===
+          accountRootModelRoutingProof(entry.adapter, pickerEnabled);
+      const modelSyncFence = z
+        .object({ modelSync: z.literal(accountModelSyncCapability) })
+        .safeParse(evidence).success;
       await requireAccountGuestProviders(
         evidence,
         () => job.cancelAndWait(active),
@@ -248,15 +278,26 @@ export function createAccountHostLifecycle(
         input.accountWebSearchEnabled?.() ??
           entry.adapter?.webSearchEnabled ??
           false,
+        carrierConfirmed && pickerEnabled
+          ? accountModelSyncCapability
+          : undefined,
+        rootRoutingMatches,
       );
+      if (pickerEnabled && !modelSyncFence) throw unavailable();
       const goalAvailable = z
         .object({ goalEnabled: z.literal(true) })
         .safeParse(evidence).success;
       if (entry.goalExpected === true && !goalAvailable) throw unavailable();
+      const capability = turnPreparationProof.parse(evidence).turnPreparation;
+      if (owner.managedStreamCarrier && capability !== accountTurnPreparationV2)
+        throw unavailable();
       canPushTurnPreparation =
-        turnPreparationProof.parse(evidence).turnPreparation ===
-        accountTurnPreparationCapability;
+        capability ===
+        (owner.managedStreamCarrier
+          ? accountTurnPreparationV2
+          : accountTurnPreparationCapability);
       entry.goalAvailable = goalAvailable;
+      entry.modelSyncFence = modelSyncFence;
       entry.adapter = accountModelAdapterForGuest(entry.adapter, evidence);
     } catch (error) {
       await owner.releaseUnpublishedAccountCarrier(host);
@@ -652,12 +693,9 @@ export function createAccountHostLifecycle(
             web.receipt.endpoints.length ? undefined : { allowEmpty: true },
           ),
         );
-        // A previous Guest can still be adopted without a refreshed model
-        // catalog. Only a Guest launched with model sync needs this adapter.
-        const adapter =
-          recovered.data.modelSelection || recovered.data.vocationalTools
-            ? await input.prepareGuestModelAdapter(host, active)
-            : undefined;
+        // Scoped rules can pin an individual root even when the global picker
+        // setting stays the same across a Worker restart.
+        const adapter = await input.prepareGuestModelAdapter(host, active);
         if (!roster || entries.has(host.personId)) throw unavailable();
         const entry: Entry = {
           unpublished: true,

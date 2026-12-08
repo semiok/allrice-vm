@@ -555,6 +555,147 @@ it.each(['source', 'target', 'same-workspace source'] as const)(
 describe('account browser directory', () => {
   afterEach(() => vi.restoreAllMocks());
 
+  it('keeps an admitted focus in native workspace updates while its directory receipt trails', async () => {
+    const focused = {
+      ...root,
+      threadId: '4debfc3b-77c5-42e6-a262-8368e1e7dbce',
+      nativeSessionId: 'newly-focused-session',
+    };
+    const workspace = {
+      ...nativeWorkspace,
+      sessionIds: [root.nativeSessionId, focused.nativeSessionId, foreignId],
+    };
+    const baseline = {
+      type: 'baseline',
+      value: {
+        items: [workspace],
+        archivedSessionIds: [],
+        pinnedSessionIds: [],
+      },
+    };
+    const stop = new AbortController();
+    const update = deferred<void>();
+    const finish = deferred<void>();
+    let streams = 0;
+    type Open = Parameters<typeof createProductionAccountCarrier>[0];
+    const native = {
+      host: root,
+      revoked: stop.signal,
+      assertCurrent: vi.fn(),
+      owner: {
+        acquirePrincipal: ({ scopeId }: { scopeId: string }) => ({
+          async run() {
+            return {
+              revoked: stop.signal,
+              async *streamPage() {
+                const original = ++streams === 1;
+                yield { scopeId, value: baseline };
+                if (original) {
+                  await update.promise;
+                  yield { scopeId, value: { type: 'upsert', workspace } };
+                  await finish.promise;
+                }
+              },
+            };
+          },
+          async close() {},
+        }),
+      },
+    } as unknown as Awaited<ReturnType<Open>>;
+    vi.spyOn(profile, 'readWorkerEmployeeWebSeal').mockResolvedValue({
+      directory: 'sealed-fixture',
+    } as Awaited<ReturnType<typeof profile.readWorkerEmployeeWebSeal>>);
+    vi.spyOn(profile, 'holdReleasedProfile').mockResolvedValue({
+      injections: [],
+    } as unknown as Awaited<ReturnType<typeof profile.holdReleasedProfile>>);
+    vi.spyOn(
+      database,
+      'requireDEntryAccountSessionChangeRoot',
+    ).mockImplementation(
+      async (_context, target) =>
+        ({
+          identity: { employeeVersionId: 'version', employeeRevision: 1 },
+          rootNativeSessionId:
+            target.threadId === root.threadId
+              ? root.nativeSessionId
+              : focused.nativeSessionId,
+        }) as Awaited<
+          ReturnType<typeof database.requireDEntryAccountSessionChangeRoot>
+        >,
+    );
+    vi.spyOn(database, 'readDEntryAccountDirectory').mockResolvedValue({
+      roots: [root, focused],
+    } as Awaited<ReturnType<typeof database.readDEntryAccountDirectory>>);
+    const open = createProductionAccountCarrier(async () => native);
+    const context = { sessionId: 'sidebar-login' } as RequestContext;
+    const carrier = await open({
+      initial: root,
+      host: {
+        organizationId: root.organizationId,
+        personId: root.personId,
+        vmId: root.vmId,
+        instanceId: 'fixture-instance',
+        generation: 'fixture-generation',
+        leaseEpoch: 1,
+      },
+      jobId: 'fixture-job',
+      workspaceId: root.workspaceId,
+      context,
+      signal: stop.signal,
+    });
+    carrier.didPublishDirectory?.({
+      revision: 1,
+      roots: [root],
+    } as DEntryAccountDirectory);
+    const send = vi
+      .fn<Parameters<typeof carrier.mux>[0]['send']>()
+      .mockResolvedValue(undefined);
+    const mux = carrier
+      .mux({
+        signal: stop.signal,
+        current: async () => context,
+        publication: true,
+        publish: vi.fn(),
+        send,
+        incoming: (async function* () {
+          yield {
+            type: 'open' as const,
+            streamId: 'workspace',
+            endpoint: 'workspace/follow',
+            payload: { args: {} },
+          };
+          await finish.promise;
+        })(),
+      })
+      .catch((error) => {
+        if (!stop.signal.aborted) throw error;
+      });
+    try {
+      await vi.waitFor(() => expect(send).toHaveBeenCalledOnce());
+      carrier.setSelection?.(focused);
+      await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(2));
+      update.resolve();
+      await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(3));
+      const [frame, , , , sources] = send.mock.lastCall!;
+      expect(JSON.parse(frame).value).toEqual({
+        type: 'upsert',
+        workspace: {
+          workspaceId: root.nativeWorkspaceId,
+          sessionIds: [root.nativeSessionId, focused.nativeSessionId],
+        },
+      });
+      expect(sources).toContainEqual(
+        expect.objectContaining({ nativeSessionId: focused.nativeSessionId }),
+      );
+    } finally {
+      stop.abort();
+      update.resolve();
+      finish.resolve();
+      await mux;
+      await carrier.close();
+    }
+  });
+
   it('republishes both catalog entries for a selected root on the open mux', async () => {
     const colleague = {
       ...root,

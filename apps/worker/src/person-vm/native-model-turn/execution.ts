@@ -112,7 +112,7 @@ import {
 import { createTurnSearchServices } from './search.js';
 import {
   createManagedStream,
-  managedStreamProofHeader,
+  proveManagedAttempt,
   type ManagedStreamSelection,
   type PreparedManagedStream,
   type ResolveManagedStream,
@@ -409,7 +409,14 @@ export function createProductionNativeModelExecution(
         const routing = input.scoped;
         return {
           ...access,
-          ...(managedStream && { managedStream: true as const }),
+          ...(managedStream && {
+            managedStream: true as const,
+            openManagedStreamCarrier: (target, lifetime) => {
+              if (!sameVmBinding(binding, target.host))
+                throw new PersonVmError('AUTHORIZATION_DENIED');
+              return managedStream.openCarrier(target, lifetime);
+            },
+          }),
           ...(scoped ? { scoped } : {}),
           ...(routing?.accountModelSelection && {
             accountModelSelection: {
@@ -2069,6 +2076,20 @@ export function createProductionNativeModelExecution(
               if (canChoose && !preference) return reject();
               const route = preference?.selected ?? fallback;
               if (!sameModelRoute(wanted, route)) return reject();
+              if (
+                managed &&
+                !isDeepStrictEqual(
+                  managed.modelChoice,
+                  preference
+                    ? {
+                        connectionId: preference.connectionId,
+                        pickerRevision: preference.pickerRevision,
+                        reasoningEffort: preference.selected.reasoningEffort,
+                      }
+                    : null,
+                )
+              )
+                return reject();
               matched = {
                 scope: {
                   context,
@@ -2614,7 +2635,7 @@ export function createProductionNativeModelExecution(
                 );
                 entry.persisted = true;
                 const business = entry.business;
-                const ordinaryAccount =
+                const ordinaryBusiness =
                   accountAdmission?.loginSessionId &&
                   !accountAdmission.goal &&
                   !accountAdmission.rootRelay &&
@@ -2629,16 +2650,9 @@ export function createProductionNativeModelExecution(
                   !scheduled &&
                   !recoveredOriginalRequestId &&
                   kind === 'assistant'
-                    ? await readAccountExecutionProjection(
-                        call,
-                        business,
-                        admitted,
-                        accountAdmission?.withModelEvidence,
-                      )
+                    ? business
                     : undefined;
-                if (ordinaryAccount)
-                  entry.executionProjection = ordinaryAccount.projection;
-                else
+                if (!ordinaryBusiness)
                   await assertPersistedExecution(
                     call,
                     admitted,
@@ -2688,6 +2702,32 @@ export function createProductionNativeModelExecution(
                       ...reader,
                     };
                 }
+                dispatchStage = 'reserve_call';
+                if (managed) {
+                  const prove = accountAdmission?.assertManagedAttempt;
+                  if (!prove) return reject();
+                  await proveManagedAttempt(() => prove(admitted));
+                }
+                if (ordinaryBusiness) {
+                  // Recheck the current login after the native attempt proof.
+                  // The managed reservation commits under that same row lock.
+                  const { projection, loginDeadline } =
+                    await readAccountExecutionProjection(
+                      call,
+                      ordinaryBusiness,
+                      admitted,
+                      accountAdmission?.withModelEvidence,
+                      managed
+                        ? (tx) => host.reserveNativeModelCall(call, tx)
+                        : undefined,
+                    );
+                  entry.executionProjection = projection;
+                  if (!managed && performance.now() >= loginDeadline)
+                    return reject();
+                }
+                if (!ordinaryBusiness || !managed)
+                  await host.reserveNativeModelCall(call);
+                admitted.throwIfAborted();
                 if (kind === 'assistant')
                   for (const member of direct)
                     sourceExecutions.set(member, call.execution);
@@ -2704,18 +2744,6 @@ export function createProductionNativeModelExecution(
                     sourceTurn,
                     coalesced,
                   );
-                dispatchStage = 'reserve_call';
-                if (managed) {
-                  if (!accountAdmission?.assertManagedAttempt) return reject();
-                  await accountAdmission.assertManagedAttempt(admitted);
-                }
-                if (
-                  ordinaryAccount &&
-                  performance.now() >= ordinaryAccount.loginDeadline
-                )
-                  return reject();
-                await host.reserveNativeModelCall(call);
-                admitted.throwIfAborted();
                 if (evidence && author) {
                   // Model references and tool facts use separate
                   // transports. A later request cannot evict an older
@@ -2798,9 +2826,6 @@ export function createProductionNativeModelExecution(
                     response.writeHead(200, {
                       'content-type': 'application/json',
                       'cache-control': 'no-store',
-                      ...(managedStream && {
-                        [managedStreamProofHeader]: managedStream.offer,
-                      }),
                     });
                     response.end(JSON.stringify({ reference }));
                   } catch (error) {

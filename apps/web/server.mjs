@@ -1,6 +1,7 @@
 import { createCloudProjectPreviewTransport } from './server/cloud-project-preview.mjs';
 import { portalEntries } from './server/portal-hosts.mjs';
 import {
+  accountAttachmentRequestIdHeader,
   cloudArchitectureTranslationProblem,
   configuredCloudCommandRuntimeLimits,
   runtimeFeatureEnabled,
@@ -16,6 +17,11 @@ import { bridgeSocketPath } from '@allrice/contracts';
 import {
   closeDatabase,
   createBridgeConnectionAuthority,
+  DataAccessError,
+  DEntryA2WriteFrozenError,
+  DEntryAccountBrowserRevoked,
+  DEntryAccountPublicationSourceDenied,
+  explainDEntryAccountBrowserDenial,
   resolveProjectPreviewAccess,
   readServicePersonVmEmployeePortSlots,
   installDevProducerLifecycle,
@@ -48,7 +54,7 @@ function accountHttpPath(request) {
     const path = decodeURIComponent(url.pathname)
       .replace(/\/{2,}/g, '/')
       .replace(/\/$/, '');
-    return (
+    if (
       path === '/chatflow/4.0/account' ||
       path.startsWith('/api/v1/d-entry/account/') ||
       (request.method === 'PATCH' &&
@@ -60,9 +66,10 @@ function accountHttpPath(request) {
           path,
         ) &&
         url.searchParams.get('operation') === 'bootstrap')
-    );
+    )
+      return path;
   } catch {
-    return false;
+    return undefined;
   }
 }
 
@@ -84,7 +91,16 @@ export function handleDEntryBrowserHttp(
   handle,
   publish = publishDEntryAccountOutput,
 ) {
-  if (!accountHttpPath(request)) return handle();
+  const path = accountHttpPath(request);
+  if (!path) return handle();
+  const statusRead =
+    request.method === 'POST' && path === '/api/v1/d-entry/account/status';
+  const openingAccount = [
+    '/chatflow/4.0/account',
+    '/api/v1/d-entry/account/prepare',
+    '/api/v1/d-entry/account/first-entry',
+    '/api/v1/d-entry/account/bootstrap',
+  ].includes(path);
   return withDEntryAccountHttpPublication((current) => {
     const stop = new globalThis.AbortController();
     response.once('close', () => stop.abort());
@@ -116,19 +132,72 @@ export function handleDEntryBrowserHttp(
           response.statusCode !== 204)
       );
     }
-    function fail() {
+    function fail(error, scope) {
       if (response.destroyed || response.writableEnded) return;
       stop.abort();
       if (response.headersSent) {
         response.destroy();
         return;
       }
+      const attachmentRequestId =
+        path === '/api/v1/d-entry/account/attachment'
+          ? response.getHeader(accountAttachmentRequestIdHeader)
+          : undefined;
       for (const header of response.getHeaderNames())
         response.removeHeader(header);
+      if (attachmentRequestId !== undefined)
+        response.setHeader(
+          accountAttachmentRequestIdHeader,
+          attachmentRequestId,
+        );
+      let status = 403;
+      if (scope && token) {
+        if (error instanceof DEntryAccountBrowserRevoked)
+          status =
+            !statusRead &&
+            !openingAccount &&
+            (scope.owner || scope.navigation || scope.renewedAccountId)
+              ? 410
+              : 403;
+        else if (
+          error instanceof DataAccessError &&
+          error.code === 'authentication_required'
+        )
+          status = 401;
+        else if (statusRead) {
+          const denied =
+            error instanceof DataAccessError &&
+            !(error instanceof DEntryA2WriteFrozenError) &&
+            !(error instanceof DEntryAccountPublicationSourceDenied) &&
+            (error.code === 'authorization_denied' ||
+              error.code === 'not_found');
+          if (!denied) status = 503;
+        }
+      }
       writeNative(() => {
-        nativeHead(403, { 'cache-control': 'private, no-store' });
+        response.statusMessage = undefined;
+        nativeHead(status, { 'cache-control': 'private, no-store' });
         nativeEnd();
       });
+    }
+    async function claimNavigation(scope) {
+      try {
+        return await claimDEntryBrowserNavigation(scope, token, stop.signal);
+      } catch (error) {
+        await explainDEntryAccountBrowserDenial(
+          scope,
+          token,
+          stop.signal,
+        ).catch((cause) => {
+          if (
+            cause instanceof DEntryAccountBrowserRevoked ||
+            (cause instanceof DataAccessError &&
+              cause.code === 'authentication_required')
+          )
+            throw cause;
+        });
+        throw error;
+      }
     }
     function queue(write, notifyDrain) {
       const scope = current();
@@ -138,7 +207,7 @@ export function handleDEntryBrowserHttp(
           if (response.writableNeedDrain)
             await once(response, 'drain', { signal: stop.signal });
           const assertNavigation = scope.navigation
-            ? await claimDEntryBrowserNavigation(scope, token, stop.signal)
+            ? await claimNavigation(scope)
             : undefined;
           let ready = false;
           await publish(scope, token, stop.signal, () => {
@@ -152,7 +221,7 @@ export function handleDEntryBrowserHttp(
           if (notifyDrain && ready && !response.destroyed)
             response.emit('drain');
         })
-        .catch(fail);
+        .catch((error) => fail(error, scope));
     }
     response.writeHead = (code, reason, headers) => {
       if (issuing) return nativeHead(code, reason, headers);

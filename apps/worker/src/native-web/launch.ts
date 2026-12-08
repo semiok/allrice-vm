@@ -32,6 +32,7 @@ import {
   type PersonVmNativeWebGuestAddress,
 } from '@allrice/person-vm';
 import type { createPersonVmDshCommandMemoryPatch } from '@allrice/vm-memory/guest-plan';
+import type { OpenManagedCarrier } from './account-capabilities/managed-carrier-wire.js';
 import {
   nativeEmployeePresetPatches,
   nativeWebBundlePatches,
@@ -98,6 +99,8 @@ export type NativeWebModelAdapter = Readonly<{
   provider: string;
   model: string;
   modelInfo: LlmResolvedModelInfo;
+  managedStream?: true;
+  openManagedStreamCarrier?: OpenManagedCarrier;
   accountModelSelection?: Readonly<{
     connectionId: string;
     openAiSolHigh?: () => boolean;
@@ -412,7 +415,7 @@ export async function prepareNativeWebLaunch(
 import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 import { registerManagedGatewayAdapter } from './model-gateway/dsh-provider.js';
-import { selectScopedModel } from './model-gateway/scoped-routes.js';
+import { accountRootModelRoutingProof, selectScopedModel } from './model-gateway/scoped-routes.js';
 import { apply as applyManagedSearch, observeManagedSearchCalls } from './allrice-managed-web-search.mjs';
 ${
   config.account
@@ -430,6 +433,7 @@ export function apply(ctx, config) {
     },
     observeManagedSearchCalls,
     selectScopedModel,
+    ${config.account ? 'accountRootModelRoutingProof,' : ''}
     ${config.account ? "readAccountModel: ctx.get('allriceAccountGuestReady')?.readModel," : ''}
   });
 }
@@ -509,6 +513,7 @@ export async function apply(ctx, { cliPath, ...selection }) {
                     ? {
                         modelAdapter: {
                           ...modelAdapter,
+                          openManagedStreamCarrier: undefined,
                           id: auth.modelAdapterId,
                           cliPath: config.cliPath,
                           ...(config.nativeMemoryEnabled && {

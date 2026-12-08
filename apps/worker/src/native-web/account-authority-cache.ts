@@ -31,6 +31,14 @@ export type AccountRoutePreparation = Readonly<{
   employeeId: string | null;
 }>;
 
+/** This query proves loss of the original login alone. A bound browser
+ * separately determines whether the subject was also withdrawn. */
+export class AccountWorkbenchCarrierLoginDenied extends DataAccessError {
+  constructor() {
+    super('authentication_required');
+  }
+}
+
 type Prepared = Readonly<{
   scope: AccountRouteScope;
   facts: AccountRoutePreparation;
@@ -335,10 +343,9 @@ export function createAccountAuthorityCache(
         uses.add(use);
         using checking = createLinkedAbortSignal([active, dirty.signal]);
         const expiresAt = entry.readAt + expirationMs;
-        const loginExpires = entry.facts.loginDeadline <= expiresAt;
-        const expiryError = loginExpires
-          ? new DataAccessError('authorization_denied')
-          : new AccountAuthorityLeaseBusy();
+        // The cached login bound stops this attempt. Only a fresh check can
+        // distinguish a login expiry from the conservative time window.
+        const expiryError = new AccountAuthorityLeaseBusy();
         const deadline = Math.min(expiresAt, entry.facts.loginDeadline);
         const expiry = setTimeout(
           () => dirty.abort(expiryError),

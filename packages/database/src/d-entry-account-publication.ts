@@ -22,6 +22,7 @@ import {
   withDEntryAccountReadPublication,
 } from './d-entry-account-host.ts';
 import {
+  DEntryAccountModelPolicyBusy,
   lockDEntryAccountModelSelection,
   readDEntryAccountModelPool,
   readDEntryAccountModelSelection,
@@ -85,6 +86,7 @@ export const DEntryAccountPublicationSchema = z.strictObject({
   navigation: BrandMediaWorkspaceBootstrapInputSchema.shape.navigation
     .extend({ accountId: UuidSchema, peer: UuidSchema })
     .optional(),
+  renewedAccountId: UuidSchema.optional(),
   brandMedia: z
     .strictObject({
       root: DEntryAccountWorkbenchRootSchema,
@@ -141,6 +143,12 @@ export function dEntryAccountPublicationDigest(body: string) {
 
 function deny(): never {
   throw new DataAccessError('authorization_denied');
+}
+
+export class DEntryAccountPublicationStale extends Error {
+  constructor() {
+    super('D_ENTRY_PUBLICATION_PICKER_CHANGED');
+  }
 }
 
 /** Record the session-change source before the owner can read native data.
@@ -203,21 +211,32 @@ export async function readDEntrySessionPublicationSource(
 }
 
 function monotonicPortalDeadline(expiresAt?: number) {
-  return expiresAt === undefined
-    ? Infinity
-    : performance.now() + (expiresAt - Date.now());
+  if (expiresAt === undefined)
+    return { publishBefore: Infinity, confirmedExpiredAt: Infinity };
+  const started = performance.now();
+  const remaining = expiresAt - Date.now();
+  const received = performance.now();
+  if (remaining <= 0)
+    return { publishBefore: -Infinity, confirmedExpiredAt: -Infinity };
+  return {
+    publishBefore: started + remaining,
+    confirmedExpiredAt: received + remaining,
+  };
 }
 
 async function lockBrowser(
   tx: TransactionSql,
-  scope: DEntryAccountPublication,
+  scope: Pick<
+    DEntryAccountPublication,
+    'organizationId' | 'workspaceId' | 'personId' | 'loginSessionId'
+  >,
   token: string,
 ) {
   const started = performance.now();
   const { organizationId, workspaceId, personId, loginSessionId } = scope;
   // Lock in the content-principal writer order. Each CTE depends on its
   // predecessor, including the stable tenant/workspace/user parents.
-  const [login] = await tx<{ remaining: number }[]>`
+  const [authorized] = await tx<{ remaining: number | null }[]>`
     with organization as materialized (
       select id from allrice_organizations where id=${organizationId} and archived_at is null for share
     ), workspace as materialized (
@@ -227,26 +246,104 @@ async function lockBrowser(
       select u.id from workspace cross join allrice_users u
       where u.id=${personId} and u.status='active' for share of u
     ), login as materialized (
-      select s.expires_at from person u join allrice_sessions s on s.user_id=u.id
-      where s.id=${loginSessionId} and s.token_hash=${hashOpaqueToken(token)}
-        and s.revoked_at is null and s.expires_at>clock_timestamp() for share of s
+      select authenticated.expires_at from person u left join lateral (
+        select s.expires_at from allrice_sessions s
+        where s.user_id=u.id and s.id=${loginSessionId} and s.token_hash=${hashOpaqueToken(token)}
+          and s.revoked_at is null and s.expires_at>clock_timestamp() for share of s
+      ) authenticated on true
     ), member as materialized (
-      select m.id from login cross join allrice_memberships m
+      select login.expires_at from login cross join allrice_memberships m
       where m.organization_id=${organizationId} and m.user_id=${personId} and m.active
         and m.role in ('admin','member') and (m.workspace_id is null or m.workspace_id=${workspaceId})
       order by m.id limit 1 for share of m
     )
-    select (1000 * extract(epoch from (login.expires_at - clock_timestamp())))::float8 as remaining
-    from login cross join member`;
-  if (!login || !Number.isFinite(login.remaining)) return deny();
+    select (1000 * extract(epoch from (member.expires_at - clock_timestamp())))::float8 as remaining
+    from member`;
+  const received = performance.now();
+  if (!authorized) throw new DEntryAccountBrowserRevoked();
+  const { remaining } = authorized;
+  if (remaining === null || remaining <= 0)
+    return { publishBefore: -Infinity, confirmedExpiredAt: -Infinity };
+  if (!Number.isFinite(remaining))
+    throw Error('D_ENTRY_ACCOUNT_LOGIN_DEADLINE_UNAVAILABLE');
+  // PG measured the remaining time between these two local observations.
+  // Stop sending at the earliest possible expiry. Claim expiry only once
+  // even the latest possible deadline has passed.
+  return {
+    publishBefore: started + remaining,
+    confirmedExpiredAt: received + remaining,
+  };
+}
+
+export class DEntryAccountBrowserRevoked extends DataAccessError {
+  constructor() {
+    super('authorization_denied');
+  }
+}
+
+export class DEntryAccountPublicationSourceDenied extends DataAccessError {
+  constructor() {
+    super('authorization_denied');
+  }
+}
+
+async function lockBrowserRelease(
+  tx: TransactionSql,
+  scope: Pick<
+    DEntryAccountPublication,
+    'organizationId' | 'personId' | 'accountKind'
+  >,
+  signal: AbortSignal,
+) {
   if (scope.accountKind) {
     const admin = await isPlatformAdmin(
-      { actor: { type: 'user', id: personId } },
+      { actor: { type: 'user', id: scope.personId } },
       tx,
     );
-    if (admin !== (scope.accountKind === 'platform_admin')) return deny();
+    if (admin !== (scope.accountKind === 'platform_admin'))
+      throw new DEntryAccountBrowserRevoked();
   }
-  return started + login.remaining;
+  if (
+    !hasDEntryPersonRelease(
+      await readDEntryReleasePolicy(tx, true, signal),
+      scope,
+    )
+  )
+    throw new DEntryAccountBrowserRevoked();
+}
+
+/** Classify a refusal for an already-bound document or peer. This read
+ * never returns publication authority or permits the failed write. */
+export async function explainDEntryAccountBrowserDenial(
+  identity: Pick<
+    DEntryAccountPublication,
+    | 'organizationId'
+    | 'workspaceId'
+    | 'personId'
+    | 'loginSessionId'
+    | 'accountKind'
+    | 'portalExpiresAt'
+  >,
+  token: string,
+  signal: AbortSignal,
+  sql = getDatabase(),
+): Promise<never> {
+  const login = await withDEntryAccountReadPublication(
+    sql,
+    signal,
+    async (tx, publication) => {
+      const login = await lockBrowser(tx, identity, token);
+      await lockBrowserRelease(tx, identity, publication.signal);
+      return login;
+    },
+  );
+  if (
+    performance.now() >= login.confirmedExpiredAt ||
+    (identity.portalExpiresAt !== undefined &&
+      Date.now() >= identity.portalExpiresAt)
+  )
+    throw new DataAccessError('authentication_required');
+  throw Error('D_ENTRY_ACCOUNT_BROWSER_DENIAL_UNCONFIRMED');
 }
 
 async function lockSources(
@@ -358,6 +455,8 @@ async function lockSources(
     })
   )
     return deny();
+  let issue:
+    DEntryAccountModelPolicyBusy | DEntryAccountPublicationStale | undefined;
   for (const source of roots) {
     const target = {
       organizationId,
@@ -371,7 +470,7 @@ async function lockSources(
       await lockDEntryAccountModelSelection(tx, source);
       const selection = await readDEntryAccountModelSelection(target, tx, true);
       if ((selection?.revision ?? null) !== source.modelSelectionRevision)
-        return deny();
+        issue ??= new DEntryAccountPublicationStale();
     }
     if (!source.modelRoutes?.length) continue;
     // The actual model policies can change without editing the picker.
@@ -380,7 +479,12 @@ async function lockSources(
       tx,
       true,
       source.modelRoutes.some(({ provider }) => provider === 'openai'),
-    );
+    ).catch((error: unknown) => {
+      if (!(error instanceof DEntryAccountModelPolicyBusy)) throw error;
+      issue = error;
+      return undefined;
+    });
+    if (!pool) continue;
     for (const route of source.modelRoutes)
       if (
         !pool.some(
@@ -395,6 +499,7 @@ async function lockSources(
       )
         return deny();
   }
+  return issue;
 }
 
 /** The callback enqueues bytes synchronously. Waiting for a socket or a
@@ -408,91 +513,139 @@ export async function publishDEntryAccountOutput(
 ) {
   const scope = DEntryAccountPublicationSchema.parse(input);
   const portal = monotonicPortalDeadline(scope.portalExpiresAt);
+  const portalExpired = () =>
+    scope.portalExpiresAt !== undefined && Date.now() >= scope.portalExpiresAt;
   const { organizationId, workspaceId, personId, owner, brandMedia } = scope;
+  let confirmedLoginExpiry = Infinity;
+  let confirmedDenial: DataAccessError | undefined;
+  const isDenial = (error: unknown): error is DataAccessError =>
+    error instanceof DataAccessError &&
+    (error.code === 'authorization_denied' || error.code === 'not_found');
   async function authorize(tx: TransactionSql, active: AbortSignal) {
-    if (owner)
-      await assertDEntryAccountHostReader(
-        tx,
-        {
-          organizationId,
-          personId,
-          vmId: owner.vmId,
-          instanceId: owner.instanceId,
-          generation: owner.generation,
-          leaseEpoch: owner.leaseEpoch,
-        },
-        owner.jobId,
-        active,
+    try {
+      if (owner)
+        await assertDEntryAccountHostReader(
+          tx,
+          {
+            organizationId,
+            personId,
+            vmId: owner.vmId,
+            instanceId: owner.instanceId,
+            generation: owner.generation,
+            leaseEpoch: owner.leaseEpoch,
+          },
+          owner.jobId,
+          active,
+        );
+      else await assertDEntryCutoverAdmission(tx, 'account', active);
+      const login = await lockBrowser(tx, scope, token);
+      confirmedLoginExpiry = Math.min(
+        confirmedLoginExpiry,
+        login.confirmedExpiredAt,
       );
-    else await assertDEntryCutoverAdmission(tx, 'account', active);
-    const login = await lockBrowser(tx, scope, token);
-    if (
-      !hasDEntryPersonRelease(
-        await readDEntryReleasePolicy(tx, true, active),
-        scope,
+      await lockBrowserRelease(tx, scope, active);
+      if (
+        portalExpired() ||
+        performance.now() >=
+          Math.min(portal.confirmedExpiredAt, confirmedLoginExpiry)
       )
-    )
-      return deny();
-    await lockSources(tx, scope);
-    return login;
+        throw new DataAccessError('authentication_required');
+      const issue = await lockSources(tx, scope).catch((error: unknown) => {
+        if (isDenial(error)) throw new DEntryAccountPublicationSourceDenied();
+        throw error;
+      });
+      return { publishBefore: login.publishBefore, issue };
+    } catch (error) {
+      if (isDenial(error)) confirmedDenial = error;
+      throw error;
+    }
   }
 
-  function write(login: number) {
+  function write({
+    publishBefore,
+    issue,
+  }: Awaited<ReturnType<typeof authorize>>) {
     signal.throwIfAborted();
-    if (performance.now() >= Math.min(login, portal)) return deny();
+    if (confirmedDenial) throw confirmedDenial;
+    const now = performance.now();
+    if (now >= Math.min(portal.confirmedExpiredAt, confirmedLoginExpiry))
+      throw new DataAccessError('authentication_required');
+    if (now >= Math.min(portal.publishBefore, publishBefore))
+      throw Error('D_ENTRY_ACCOUNT_LOGIN_WINDOW_UNCERTAIN');
+    if (issue) throw issue;
+    if (portalExpired()) throw new DataAccessError('authentication_required');
     enqueue();
   }
 
-  if (brandMedia) {
-    const { root, calendar, authenticatedAt, digest } = brandMedia;
-    if (
-      !owner ||
-      root.vmId !== owner.vmId ||
-      root.organizationId !== organizationId ||
-      root.workspaceId !== workspaceId ||
-      root.personId !== personId
-    )
-      return deny();
-    let login = -Infinity;
-    await publishDEntryBrandMediaBootstrap(
-      {
-        organizationId,
-        workspaceId,
-        sessionId: scope.loginSessionId,
-        requestId: randomUUID(),
-        authenticatedAt,
-        actor: { type: 'user', id: personId },
-        memberships: [],
-      },
-      root,
-      calendar,
-      signal,
-      async (tx) => {
-        await assertDEntryBrandMediaCutoverAdmission(tx);
-        login = await authorize(tx, signal);
-      },
-      (view, assertFresh) => {
-        const body = JSON.stringify(
-          BrandMediaWorkspaceBootstrapResultSchema.parse(view),
-        );
-        if (dEntryAccountPublicationDigest(body) !== digest) return deny();
-        assertFresh();
-        write(login);
-        return undefined;
-      },
-      sql,
-    );
-    return;
-  }
+  try {
+    if (brandMedia) {
+      const { root, calendar, authenticatedAt, digest } = brandMedia;
+      if (
+        !owner ||
+        root.vmId !== owner.vmId ||
+        root.organizationId !== organizationId ||
+        root.workspaceId !== workspaceId ||
+        root.personId !== personId
+      )
+        return deny();
+      let authority: Awaited<ReturnType<typeof authorize>> = {
+        publishBefore: -Infinity,
+        issue: undefined,
+      };
+      await publishDEntryBrandMediaBootstrap(
+        {
+          organizationId,
+          workspaceId,
+          sessionId: scope.loginSessionId,
+          requestId: randomUUID(),
+          authenticatedAt,
+          actor: { type: 'user', id: personId },
+          memberships: [],
+        },
+        root,
+        calendar,
+        signal,
+        async (tx) => {
+          await assertDEntryBrandMediaCutoverAdmission(tx);
+          authority = await authorize(tx, signal);
+        },
+        (view, assertFresh) => {
+          const body = JSON.stringify(
+            BrandMediaWorkspaceBootstrapResultSchema.parse(view),
+          );
+          if (dEntryAccountPublicationDigest(body) !== digest) return deny();
+          assertFresh();
+          write(authority);
+          return undefined;
+        },
+        sql,
+      );
+      return;
+    }
 
-  await withDEntryAccountReadPublication(
-    sql,
-    signal,
-    async (tx, publication) => {
-      const login = await authorize(tx, publication.signal);
-      publication.publish(() => write(login));
-    },
-  );
+    await withDEntryAccountReadPublication(
+      sql,
+      signal,
+      async (tx, publication) => {
+        const authority = await authorize(tx, publication.signal);
+        publication.publish(() => write(authority));
+      },
+    );
+  } catch (error) {
+    // A disconnect can reject BEGIN before its callback returns. Use the
+    // facts already established for this frame to decide its close reason.
+    if (confirmedDenial instanceof DEntryAccountBrowserRevoked)
+      throw confirmedDenial;
+    if (error instanceof DEntryAccountBrowserRevoked) throw error;
+    if (
+      portalExpired() ||
+      performance.now() >=
+        Math.min(portal.confirmedExpiredAt, confirmedLoginExpiry)
+    )
+      throw new DataAccessError('authentication_required');
+    if (confirmedDenial) throw confirmedDenial;
+    throw error;
+  }
 }
 
 type HttpPublication = { scope?: DEntryAccountPublication };

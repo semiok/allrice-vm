@@ -46,8 +46,6 @@ const scheduleWrite = z.strictObject({
   callCursor: z.int().positive(),
 });
 export type AccountScheduleWrite = z.infer<typeof scheduleWrite>;
-export const accountScheduleStartMs = 700;
-export const accountScheduleStartHeader = 'x-allrice-schedule-start-ms';
 export const AccountGuestReadSessionRequestSchema = z.strictObject({
   command: z.literal('read-session'),
   generation: z.uuid(),

@@ -1,6 +1,6 @@
 import type {} from '@deepseek-ai/dsh-compaction/types';
 import type {} from '@deepseek-ai/dsh-repeat-tool-reminder';
-import type { GenerateOptions } from '@deepseek-ai/dsh-llm';
+import type { GenerateOptions, UserMessage } from '@deepseek-ai/dsh-llm';
 import type { SessionEvent } from '@deepseek-ai/dsh-session/types';
 
 export type AccountToolDisclosure = Readonly<{
@@ -13,6 +13,33 @@ export type DisclosureKind = 'human-tools' | 'brand-media' | 'goal';
 export const accountHistoryRecord = 'plugin:allrice/account-history-proof';
 export const accountDisclosurePolicy = 2;
 export const projectedBrandRequests = new WeakSet<GenerateOptions>();
+
+export function isNativeTurnAdvisory(message: Pick<UserMessage, 'source'>) {
+  const source = message.source as {
+    kind: string;
+    form?: string;
+    summary?: string;
+    entries?: readonly { name: string; description: string }[];
+  };
+  return (
+    source.kind === 'runtime-context' ||
+    source.kind === 'time-context' ||
+    (source.kind === 'model-selection' &&
+      source.form === 'notice' &&
+      typeof source.summary === 'string') ||
+    (source.kind === 'skill-catalog' &&
+      source.form === 'catalog' &&
+      Array.isArray(source.entries) &&
+      source.entries.every(
+        (entry) =>
+          typeof entry?.name === 'string' &&
+          typeof entry.description === 'string',
+      )) ||
+    (source.kind === 'repeat-tool-reminder' &&
+      source.form === 'notice' &&
+      typeof source.summary === 'string')
+  );
+}
 
 export function isNativeCompactionRecord(
   event: Extract<SessionEvent, { type: 'user/message' }>,

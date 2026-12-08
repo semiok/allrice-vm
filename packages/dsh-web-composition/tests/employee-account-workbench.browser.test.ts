@@ -155,7 +155,10 @@ import {
   employeePluginDirectoryChanged,
   employeePluginGrantChanged,
 } from '../src/employee-plugin-carrier-http';
-import { requireEmployeePanelsAccess } from '@allrice/database';
+import {
+  DEntryAccountBrowserRevoked,
+  requireEmployeePanelsAccess,
+} from '@allrice/database';
 import {
   changeTeamTaskPlugin,
   readTeamTaskPlugin,
@@ -11042,7 +11045,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             result: { ok: false },
           });
           expect(revokedThemeCalls).toEqual([]);
-          revoked.abort();
+          // This fixture's document carries an authoritative denial.
+          revoked.abort(new DEntryAccountBrowserRevoked());
           await page.waitForURL(
             (url) => url.searchParams.get('openError') === 'denied',
           );

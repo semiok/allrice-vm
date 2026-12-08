@@ -5,11 +5,11 @@ import {
 } from '@allrice/contracts';
 import {
   DEntryA2WriteFrozenError,
-  assertDEntryA2WriteOpen,
   assertDEntryAccountHostReader,
   getDatabase,
   isDEntryAccountReadConflict,
   readContentPrincipal,
+  readDEntryA2WritePublicationEmployee,
   readDEntryEmployeeSessionOrigin,
   readDEntryLoginDispatchDeadline,
   waitForDEntryAccountRead,
@@ -23,8 +23,10 @@ import {
 import { awaitAccountVmShortRead } from '../../person-vm/model-authorization/authority-read.js';
 import {
   accountModelSelectionEnabled,
-  readAccountModelForGuest,
+  readAccountModelForRoot,
+  readAccountModelChoiceForGuest,
 } from '../account-model-selection.js';
+import type { ManagedCarrierOffer } from '../account-capabilities/managed-carrier-wire.js';
 import {
   accountTurnBindingPending,
   type AccountTurnCandidate,
@@ -54,30 +56,38 @@ export async function pushAccountTurnPreparation(input: {
   jobId: string;
   locator: AccountTurnLocator;
   caller: AbortSignal;
+  carrier?: ManagedCarrierOffer;
   stage(
     candidate: AccountTurnCandidate,
     active: AbortSignal,
     beforeSend: () => void,
   ): Promise<void>;
 }) {
-  const { entry, jobId, locator, caller } = input;
+  const { entry, jobId, locator, caller, carrier } = input;
   const { host, adapter } = entry;
+  const selectable = accountModelSelectionEnabled(adapter, locator.sessionId);
   if (
     !UuidSchema.safeParse(locator.scopeId).success ||
-    accountModelSelectionEnabled(adapter, locator.sessionId)
+    (selectable && !carrier)
   )
     return;
   let sent = false;
   let staging: Promise<void> | undefined;
   using lifetime = createLinkedAbortSignal([caller, entry.stop.signal]);
   const signal = lifetime.signal;
+  using optional = createLinkedAbortSignal([signal]);
+  const catalogRead = optionalProjection(
+    optional.signal,
+    performance.now() + optionalTurnProjectionMs,
+    async (checking) => prepareAccountGuestVocationalRead(adapter, checking),
+  );
+  let catalog: Awaited<typeof catalogRead> = projectionUnavailable;
+  void catalogRead.then(
+    (result) => (catalog = result),
+    () => {},
+  );
   try {
-    const catalog = await optionalProjection(
-      signal,
-      performance.now() + optionalTurnProjectionMs,
-      async (checking) => prepareAccountGuestVocationalRead(adapter, checking),
-    );
-    await withDEntryAccountReadPublication(
+    return await withDEntryAccountReadPublication(
       getDatabase(),
       signal,
       async (tx, publication) => {
@@ -135,11 +145,11 @@ export async function pushAccountTurnPreparation(input: {
           binding.threadId !== task.thread_id
         )
           throw denied();
-        await assertDEntryA2WriteOpen(tx, binding, {
-          pinRoot: true,
-          publication: true,
-          signal: active,
-        });
+        const employee = await readDEntryA2WritePublicationEmployee(
+          tx,
+          binding,
+          active,
+        );
         const [armed] = await readOccurrence(task.id);
         if (
           !armed ||
@@ -150,9 +160,14 @@ export async function pushAccountTurnPreparation(input: {
         )
           return;
         const brandMediaGrant = await readGuestBrandMediaGrant(tx, binding);
+        const route = selectable
+          ? await readAccountModelForRoot(binding, adapter, tx, true)
+          : null;
+        if (selectable && !route) throw denied();
+        const readVocational = carrier ? catalog : await catalogRead;
         const vocational = brandMediaGrant?.aiRoot
           ? []
-          : catalog === projectionUnavailable
+          : readVocational === projectionUnavailable
             ? undefined
             : await readAccountGuestVocational(
                 {
@@ -160,7 +175,7 @@ export async function pushAccountTurnPreparation(input: {
                   adapter,
                   requestId: context.requestId,
                   signal: active,
-                  readVocational: catalog,
+                  readVocational,
                 },
                 tx,
               );
@@ -168,24 +183,40 @@ export async function pushAccountTurnPreparation(input: {
           tx,
           context,
         );
-        const candidate: AccountTurnCandidate = {
-          locator,
-          preparation: {
-            sessionBinding: {
-              binding: { ...binding, parentNativeSessionId: null },
-              peerEmployeeIds: [],
-              vocational,
-            },
-            modelRoute: null,
-            brandMediaGrant,
+        const preparation = {
+          sessionBinding: {
+            binding: { ...binding, parentNativeSessionId: null },
+            peerEmployeeIds: [],
+            vocational,
           },
+          brandMediaGrant,
         };
+        const candidate: AccountTurnCandidate = carrier
+          ? {
+              locator,
+              preparation: {
+                ...preparation,
+                modelRoute: route?.selected ?? null,
+              },
+              authority: {
+                carrier,
+                taskId: task.id,
+                loginSessionId: task.login_session_id,
+                ...employee,
+                route: route && {
+                  connectionId: route.connectionId,
+                  pickerRevision: route.pickerRevision,
+                },
+              },
+            }
+          : { locator, preparation: { ...preparation, modelRoute: null } };
         await (staging = input.stage(candidate, active, () => {
           if (performance.now() >= loginDeadline) throw denied();
           publication.publish(() => {
             sent = true;
           });
         }));
+        return candidate;
       },
     );
   } catch (error) {
@@ -349,17 +380,30 @@ export function readAccountTurnContext(
         await readBindingDecision(signal, readBinding);
       };
       const model = body.args.model
-        ? readAccountModelForGuest(
+        ? readAccountModelChoiceForGuest(
             binding,
             adapter,
             active,
             verifyBeforeModelRetry,
           )
         : null;
+      const modelReceipt = (selected: Awaited<typeof model>) => {
+        if (body.args.picker && !selected) throw denied();
+        return {
+          modelRoute: selected?.selected ?? null,
+          ...(body.args.picker &&
+            selected && {
+              picker: {
+                connectionId: selected.connectionId,
+                pickerRevision: selected.pickerRevision,
+              },
+            }),
+        };
+      };
       if (body.command === 'read-turn-dispatch') {
-        const modelRoute = await model;
+        const selected = await model;
         active.throwIfAborted();
-        return { sessionBinding, modelRoute };
+        return { sessionBinding, ...modelReceipt(selected) };
       }
 
       const stopVocational = new AbortController();
@@ -388,7 +432,7 @@ export function readAccountTurnContext(
         : null;
       const reads = [vocation, model, brand] as const;
       try {
-        const [vocational, modelRoute, grant] = await Promise.all(reads);
+        const [vocational, selected, grant] = await Promise.all(reads);
         active.throwIfAborted();
         const brandMediaGrant = grant === projectionUnavailable ? null : grant;
         const vocationalTools = brandMediaGrant?.aiRoot ? [] : vocational;
@@ -401,7 +445,7 @@ export function readAccountTurnContext(
               vocational: vocationalTools,
             }),
           },
-          modelRoute,
+          ...modelReceipt(selected),
           brandMediaGrant,
         };
       } catch (error) {

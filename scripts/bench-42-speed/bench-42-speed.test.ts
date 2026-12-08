@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
@@ -54,10 +54,14 @@ import {
   verifyScheduleList,
 } from './schedule.ts';
 import {
+  completeModelSyncTrace,
   guestEvents,
   guestFrameBounds,
+  managedLegEvidence,
+  verifyManagedLegs,
   pgLockEvents,
   postgresAttribution,
+  publicationBreakdown,
   readTraceEvents,
   referenceClockBounds,
   segmentedTraces,
@@ -69,13 +73,19 @@ import {
   accountModelRetrySource,
   firstWriteFailures,
   firstWriteSource,
+  guestFollowFrameSource,
   guestReferenceSource,
+  guestScheduleMutationSource,
   guestSource,
   guestTracePath,
   guestTurnControlSource,
+  guestTurnStateSource,
   logicalReadScopes,
   workerTraceHooks,
 } from './trace-probe.mjs';
+import { webPublicationSource } from './web-publication-trace.mjs';
+import { installGuestPhases } from './guest-phase-probe.mjs';
+import { observeNativeFollowEvent } from './browser.ts';
 
 const args = [
   '--person-vm-template',
@@ -86,6 +96,557 @@ const args = [
   '/tmp/new-result',
 ];
 
+it('requires the complete Guest trace of the exact acknowledged model command', () => {
+  const identity = { requestKey: 'a'.repeat(24), sessionKey: 'b'.repeat(24) };
+  const claimKey = 'c'.repeat(24);
+  const marks = (steps: string[]) =>
+    guestEvents(
+      steps
+        .map((phase, i) =>
+          JSON.stringify({
+            stage: 'guest.model_sync',
+            ...identity,
+            scopeKey: claimKey,
+            phase,
+            remainingMs: 500 - i,
+            atGuestMonoMs: i,
+            ...(phase === 'sealed' && { count: steps.length - 1 }),
+          }),
+        )
+        .join('\n') + '\n',
+    );
+  const worker = ['start', 'sent', 'settled'].map((phase, i) => ({
+    stage: 'worker.model_sync',
+    ...identity,
+    claimKey,
+    phase,
+    atMonoMs: i,
+    workerPid: 3,
+    ...(phase !== 'settled' && { remainingMs: 500 - i }),
+    ...(phase === 'settled' && { joined: true, ok: true, outcome: 'written' }),
+  }));
+  const written = marks([
+    'entered',
+    'select.start',
+    'select.end',
+    'flush.start',
+    'flush.end',
+    'written',
+    'sealed',
+  ]);
+  const claimedRoute = guestEvents(
+    JSON.stringify({
+      stage: 'guest.turn_state',
+      phase: 'claim',
+      ...identity,
+      scopeKey: claimKey,
+      modelRoute: true,
+      matched: true,
+      atGuestMonoMs: 10,
+    }) + '\n',
+  );
+  expect(completeModelSyncTrace(worker, [...written, ...claimedRoute])).toBe(
+    true,
+  );
+  expect(completeModelSyncTrace([], claimedRoute)).toBe(false);
+  expect(
+    completeModelSyncTrace(
+      [{ ...worker[0]!, remainingMs: undefined }, ...worker.slice(1)],
+      written,
+    ),
+  ).toBe(false);
+  expect(
+    completeModelSyncTrace(
+      worker,
+      written.filter((_, i) => i !== 4),
+    ),
+  ).toBe(false);
+  expect(completeModelSyncTrace(worker, written.slice(0, -1))).toBe(false);
+  expect(
+    completeModelSyncTrace(
+      worker,
+      marks([
+        'entered',
+        'select.start',
+        'select.end',
+        'flush.start',
+        'flush.error',
+        'error',
+        'sealed',
+      ]),
+    ),
+  ).toBe(false);
+  expect(
+    completeModelSyncTrace(
+      [...worker.slice(0, 2), { ...worker[2], joined: false }],
+      written,
+    ),
+  ).toBe(false);
+  expect(
+    completeModelSyncTrace(
+      [...worker.slice(0, 2), { ...worker[2], outcome: 'unchanged' }],
+      marks(['entered', 'unchanged', 'sealed']),
+    ),
+  ).toBe(true);
+  const recovered = (outcome: string) => [
+    ...worker.slice(0, 2),
+    { ...worker[2]!, outcome, ok: false, recovered: true },
+  ];
+  expect(completeModelSyncTrace(recovered('deferred'), [])).toBe(false);
+  expect(
+    completeModelSyncTrace(
+      recovered('deferred'),
+      marks(['entered', 'select.start', 'deferred', 'sealed']),
+    ),
+  ).toBe(true);
+  expect(completeModelSyncTrace(recovered('not-started'), [])).toBe(true);
+  expect(
+    completeModelSyncTrace(
+      recovered('not-started'),
+      marks(['entered', 'error', 'sealed']),
+    ),
+  ).toBe(true);
+  expect(
+    completeModelSyncTrace(
+      recovered('not-started'),
+      marks(['entered', 'select.start', 'error', 'sealed']),
+    ),
+  ).toBe(false);
+});
+
+it('counts a native tool event once across a reconnect snapshot', () => {
+  const follow = new Map();
+  const call = {
+    seq: 18,
+    type: 'tool/call',
+    data: { turn: 1, name: 'schedule_create', callId: 'call-1' },
+  };
+  expect(observeNativeFollowEvent(follow, call)).toBe('new');
+  expect(observeNativeFollowEvent(follow, structuredClone(call))).toBe(
+    'replay',
+  );
+  expect(
+    observeNativeFollowEvent(follow, {
+      ...call,
+      data: { ...call.data, callId: 'call-2' },
+    }),
+  ).toBe('conflict');
+  expect(observeNativeFollowEvent(follow, { ...call, seq: 19 })).toBe('new');
+});
+
+it('starts paint timing for one trusted send from the replacement composer', () => {
+  class Button {
+    readonly tagName = 'BUTTON';
+    getAttribute() {
+      return '发送消息';
+    }
+  }
+  const original = new Button();
+  const replacement = new Button();
+  const sibling = new Button();
+  let current = original;
+  let time = 10;
+  const listeners = new Map<string, (event: object) => void>();
+  const window = {} as {
+    __bench42Paint: {
+      arm: (
+        button: Button,
+        settings: { session: string; expected: string },
+      ) => void;
+      read: () => { actionEpochMs: number } | undefined;
+    };
+  };
+  function click(button: Button, isTrusted: boolean) {
+    listeners.get('click')?.({ isTrusted, composedPath: () => [button] });
+  }
+  const root = {
+    contains: (node: object) => node === current,
+    querySelectorAll: () => [],
+  };
+  const frame = vi.fn();
+  runInNewContext(
+    readFileSync(new URL('./paint-probe.js', import.meta.url), 'utf8'),
+    {
+      window,
+      document: {
+        querySelector: () => root,
+        visibilityState: 'visible',
+        addEventListener: (name: string, listener: (event: object) => void) =>
+          listeners.set(name, listener),
+      },
+      CSS: { escape: (value: string) => value },
+      HTMLElement: Button,
+      performance: { timeOrigin: 1000, now: () => time },
+      requestAnimationFrame: frame,
+    },
+  );
+  window.__bench42Paint.arm(original, {
+    session: 'session',
+    expected: 'answer',
+  });
+  current = replacement;
+  click(sibling, true);
+  click(replacement, false);
+  expect(window.__bench42Paint.read()).toBeUndefined();
+  click(replacement, true);
+  time += 10;
+  click(replacement, true);
+  expect(window.__bench42Paint.read()?.actionEpochMs).toBe(1010);
+  expect(frame).toHaveBeenCalledOnce();
+});
+
+it('nails each planned step to one native occurrence, recipient, and first write', () => {
+  const identity = { requestKey: '1'.repeat(24), sessionKey: '2'.repeat(24) };
+  const scopeKey = '3'.repeat(24);
+  const turnKey = '4'.repeat(24);
+  const sample = { ...run('allrice', 1, 10), ...identity };
+  const stage = {
+    ...identity,
+    workerPid: 1,
+    atMonoMs: 1,
+    stage: 'worker.turn_preparation',
+    claimKey: scopeKey,
+    kind: 'v2',
+    ok: true,
+  };
+  const step = (index: number) => {
+    const referenceKey = String(10 + index).repeat(12);
+    const nativeCallKey = String(20 + index).repeat(12);
+    const referenceAttemptKey = String(30 + index).repeat(12);
+    const referenceRequestKey = String(40 + index).repeat(12);
+    const nativeAttemptKey = String(50 + index).repeat(12);
+    const handleKey = String(60 + index).repeat(12);
+    const worker = {
+      ...identity,
+      referenceKey,
+      nativeCallKey,
+      nativeAttemptKey,
+      handleKey,
+      referenceAttemptKey,
+      workerPid: 1,
+      atMonoMs: 10 + index,
+    };
+    const adoption = {
+      ...identity,
+      referenceKey,
+      scopeKey,
+      turnKey,
+      step: index,
+      turn: 1,
+      sequence: 2,
+      atGuestMonoMs: 10 + index,
+      stage: 'guest.managed_adoption' as const,
+    };
+    return {
+      adoption,
+      guest: [
+        adoption,
+        {
+          stage: 'guest.stream_fetch' as const,
+          referenceKey,
+          atGuestMonoMs: 12 + index,
+        },
+      ],
+      events: [
+        { ...worker, stage: 'worker.reference_selected', referenceRequestKey },
+        { ...worker, stage: 'worker.native_call_bound' },
+        {
+          ...worker,
+          stage: 'worker.reference_issued',
+          modelProtocol: 'managed' as const,
+        },
+        { ...worker, stage: 'worker.stream_fetch' },
+        { ...worker, stage: 'worker.managed_arrived' },
+        ...['consume', 'redeem', 'reserve'].map((phase) => ({
+          ...worker,
+          stage: 'worker.managed_checkpoint',
+          phase,
+        })),
+      ],
+      write: {
+        engine: 'allrice' as const,
+        stage: 'provider.first_body_write',
+        nativeCallKey,
+        workerPid: worker.workerPid,
+        trace: sample.trace,
+        wire: String(index),
+        atMonoMs: 14 + index,
+      },
+    };
+  };
+  const first = step(1);
+  const second = step(2);
+  const guest = [...first.guest, ...second.guest];
+  const events = [stage, ...first.events, ...second.events];
+  const writes = [first.write, second.write];
+  const verify = (
+    guestEvents = guest,
+    workerEvents = events,
+    provider = writes,
+  ) =>
+    verifyManagedLegs(
+      [sample.trace],
+      2,
+      [sample],
+      managedLegEvidence(guestEvents, workerEvents, provider),
+      guestEvents,
+      workerEvents,
+      provider,
+    );
+  expect(verify()).toMatchObject({ expected: 2, verified: 2, ok: true });
+  expect(
+    verify(guest, events, [
+      { ...first.write, nativeCallKey: second.write.nativeCallKey },
+      { ...second.write, nativeCallKey: first.write.nativeCallKey },
+    ]).ok,
+  ).toBe(false);
+  expect(
+    verify(guest, [
+      stage,
+      ...first.events,
+      ...second.events.map((event) =>
+        event.stage === 'worker.managed_checkpoint' &&
+        'phase' in event &&
+        event.phase === 'reserve'
+          ? { ...event, atMonoMs: second.write.atMonoMs + 1 }
+          : event,
+      ),
+    ]).ok,
+  ).toBe(false);
+  expect(
+    verify(guest, events, [
+      first.write,
+      { ...second.write, workerPid: second.write.workerPid + 1 },
+    ]).ok,
+  ).toBe(false);
+  expect(verify(first.guest, [stage, ...first.events], [first.write]).ok).toBe(
+    false,
+  );
+  expect(
+    verify([
+      ...first.guest,
+      { ...second.adoption, turnKey: 'f'.repeat(24) },
+      second.guest[1]!,
+    ]).ok,
+  ).toBe(false);
+  expect(
+    verify(guest, [
+      stage,
+      ...first.events,
+      ...second.events.map((row) => ({
+        ...row,
+        nativeAttemptKey: first.events[0]!.nativeAttemptKey,
+      })),
+    ]).ok,
+  ).toBe(false);
+  expect(
+    verify(guest, [
+      stage,
+      ...first.events,
+      ...second.events.map((row) => ({
+        ...row,
+        handleKey: first.events[0]!.handleKey,
+      })),
+    ]).ok,
+  ).toBe(false);
+  expect(
+    verify(guest, [
+      ...events,
+      {
+        stage: 'worker.managed_arrived',
+        workerPid: 1,
+        atMonoMs: 20,
+        referenceAttemptKey: 'e'.repeat(24),
+      },
+    ]),
+  ).toMatchObject({ orphaned: true, ok: false });
+  expect(
+    verify(
+      guest,
+      events.filter((row) => !('phase' in row) || row.phase !== 'reserve'),
+    ).ok,
+  ).toBe(false);
+  expect(
+    verify(guest, [
+      stage,
+      ...first.events,
+      ...second.events.map((row) => ({
+        ...row,
+        referenceAttemptKey: first.events[0]!.referenceAttemptKey,
+      })),
+    ]).ok,
+  ).toBe(false);
+  expect(
+    verify(guest, [
+      ...events,
+      { ...second.events[2]!, referenceKey: 'e'.repeat(24) },
+    ]),
+  ).toMatchObject({ orphaned: true, ok: false });
+  expect(
+    verify(guest, events, [...writes, { ...first.write, trace: 'orphan' }]),
+  ).toMatchObject({ orphaned: true, ok: false });
+});
+
+it('uses the exact browser stream to time terminals received in a follow snapshot', () => {
+  const sessionKey = 'a'.repeat(24);
+  const requestKey = 'b'.repeat(24);
+  const frameKey = 'c'.repeat(24);
+  const firstClaim = 'd'.repeat(24);
+  const otherClaim = 'e'.repeat(24);
+  const streamKey = 'f'.repeat(24);
+  const sample: Sample = {
+    ...run('allrice', 1, 10),
+    sessionKey,
+    requestKey,
+    browser: {
+      actionEpochMs: 1_000,
+      nativeTurnBound: true,
+      nativeTerminalCursor: 18,
+      nativeTerminalMonoMs: 35,
+      nativeTerminalStreamKey: streamKey,
+      foreground: true,
+    },
+  };
+  const guest = guestEvents(
+    [
+      {
+        stage: 'guest.phase',
+        kind: 'event-append',
+        phase: 'end',
+        phaseKey: '1'.repeat(24),
+        sessionKey,
+        cursor: 18,
+        atGuestMonoMs: 9,
+      },
+      {
+        stage: 'guest.follow_frame',
+        frameKey,
+        sessionKey,
+        terminal: true,
+        snapshot: true,
+        terminalCursors: [18],
+        atGuestMonoMs: 12,
+      },
+    ]
+      .map((record) => JSON.stringify(record))
+      .join('\n') + '\n',
+  );
+  const claims = [
+    { claimKey: firstClaim, streamKey, atMonoMs: 26 },
+    { claimKey: otherClaim, streamKey: '2'.repeat(24), atMonoMs: 25 },
+  ];
+  const worker = claims.flatMap((claim) =>
+    ['claimed', 'pg-handoff'].map((phase) => ({
+      claimKey: claim.claimKey,
+      stage: 'worker.follow_frame',
+      phase,
+      atMonoMs: claim.atMonoMs - 2,
+      ...(phase === 'claimed' && { frameKey, streamKey: claim.streamKey }),
+      workerPid: 1,
+    })),
+  );
+  const web = claims.map(
+    ({ claimKey, atMonoMs }) =>
+      ({
+        stage: 'web.follow_frame',
+        phase: 'pg-handoff',
+        claimKey,
+        atMonoMs,
+        webPid: 2,
+      }) as const,
+  );
+  const deliveries = publicationBreakdown([sample], guest, worker, web);
+  expect(deliveries).toMatchObject([
+    {
+      frameKey,
+      requestKey,
+      cursor: 18,
+      appendToOfferMs: 3,
+      webToNativeTerminalMs: 9,
+    },
+    { frameKey, requestKey: undefined, webToNativeTerminalMs: undefined },
+  ]);
+  const withoutWorkerHandoff = worker.filter(
+    (mark) => mark.phase === 'claimed',
+  );
+  expect(
+    publicationBreakdown([sample], guest, withoutWorkerHandoff, web),
+  ).toMatchObject([
+    { requestKey: undefined, webToNativeTerminalMs: undefined },
+    { requestKey: undefined, webToNativeTerminalMs: undefined },
+  ]);
+  expect(
+    publicationBreakdown([sample], guest, worker, [...web, web[0]!])[0],
+  ).toMatchObject({
+    requestKey: undefined,
+    webToNativeTerminalMs: undefined,
+  });
+  expect(
+    publicationBreakdown([sample], guest, [...worker, worker[0]!], web),
+  ).toMatchObject([{ claimKey: otherClaim, requestKey: undefined }]);
+});
+
+it('observes Guest prompt assembly before the preStep waterfall on both legs', async () => {
+  const marks: unknown[] = [];
+  const listeners = new Map<string, (...payload: unknown[]) => unknown>();
+  const notify = (event: string, ...payload: unknown[]) =>
+    listeners.get(event)?.(...payload);
+  let sequence = 0;
+  const session = {
+    id: 'session',
+    append(type: string, data: { turn: number; step?: number }) {
+      notify('session/event', session, { type, data });
+      return { seq: ++sequence };
+    },
+  };
+  const scope = {
+    on(name: string, handler: (...payload: unknown[]) => unknown) {
+      listeners.set(name, handler);
+    },
+    llm: { prepareCall: async () => undefined },
+    systemPrompt: {
+      assemble: async ({
+        agent,
+      }: {
+        agent: { session: typeof session };
+        signal: AbortSignal;
+      }) => agent.session.id,
+      refreshContext: () => undefined,
+    },
+  };
+  installGuestPhases(
+    scope,
+    (value: unknown) => value,
+    () => undefined,
+    (value: string) =>
+      createHash('sha256').update(value).digest('hex').slice(0, 24),
+    (mark: unknown) => marks.push(mark),
+  );
+  const signal = new AbortController().signal;
+  const agent = { session };
+  notify('agent/created', { agent });
+  session.append('turn/start', { turn: 1 });
+  await scope.systemPrompt.assemble({ agent, signal });
+  session.append('step/end', { turn: 1, step: 1 });
+  await scope.systemPrompt.assemble({ agent, signal });
+  session.append('turn/end', { turn: 1 });
+  await scope.systemPrompt.assemble({ agent, signal });
+  const phases = guestEvents(
+    marks.map((mark) => JSON.stringify(mark) + '\n').join(''),
+  );
+  expect(
+    phases.filter(
+      (mark) =>
+        mark.stage === 'guest.phase' &&
+        mark.phase === 'start' &&
+        mark.kind === 'preStep-assembly',
+    ),
+  ).toMatchObject([
+    { turn: 1, step: 1 },
+    { turn: 1, step: 2 },
+  ]);
+});
+
 describe('B0 anchors against the built workspace', () => {
   const checkout = new URL('../../', import.meta.url);
   const common = [
@@ -93,15 +654,18 @@ describe('B0 anchors against the built workspace', () => {
     'apps/worker/dist/person-vm/native-model-turn/execution.js',
     'apps/worker/dist/person-vm/native-model-turn/managed-stream.js',
     'apps/worker/dist/person-vm/model-authorization/account-model.js',
+    'apps/worker/dist/person-vm/model-authorization/codex-subscription.js',
     'apps/worker/dist/person-vm/production-scheduled-model.js',
     'apps/worker/dist/person-vm/production-host.js',
     'apps/worker/dist/native-web/launch.js',
+    'apps/worker/dist/native-web/account-host/lifecycle.js',
     'apps/worker/dist/native-web/account-host/tasks.js',
     'apps/worker/dist/native-web/account-host/document.js',
     'apps/worker/dist/native-web/account-host/reverse-envelope.js',
     'apps/worker/dist/native-web/production-account-carrier.js',
     'apps/worker/dist/native-web/owner.js',
     'apps/worker/dist/native-web/account-runtime.js',
+    'apps/worker/dist/person-vm/host-lifecycle/account-upgrade-read.js',
     'apps/worker/dist/native-web/account-host/native.js',
     'apps/worker/dist/d-entry/account-workbench-http.js',
     'apps/worker/dist/d-entry/account-workbench-owner.js',
@@ -126,6 +690,72 @@ describe('B0 anchors against the built workspace', () => {
     execFileSync(process.execPath, ['--input-type=module', '--check'], {
       input: source,
     });
+
+  it('checks the schedule deadline after the persistence probe observes the call', async () => {
+    const file = new URL(
+      'apps/worker/dist/native-web/account-employee-tool-guard.js',
+      checkout,
+    );
+    const source = guestScheduleMutationSource(
+      readFileSync(file, 'utf8'),
+      'a'.repeat(32),
+    );
+    const start = source.indexOf(
+      'export async function runAccountScheduleMutation(input)',
+    );
+    const end = source.indexOf(
+      '\nexport function createAccountScheduleMutationQueue',
+      start,
+    );
+    expect(start).toBeGreaterThanOrEqual(0);
+    expect(end).toBeGreaterThan(start);
+    let now = 0;
+    const note = vi.fn((phase: string) => {
+      if (phase === 'persist.check' || phase === 'persist.guard') now = 11;
+    });
+    const persist = vi.fn();
+    const discard = vi.fn(async () => {});
+    const runMutation = runInNewContext(
+      '(' + source.slice(start + 'export '.length, end) + ')',
+      {
+        AbortSignal,
+        performance: { now: () => now },
+        randomUUID,
+        unavailable: 'deadline-expired',
+        bench42ScheduleNote: note,
+      },
+    ) as (input: unknown) => Promise<unknown>;
+    await expect(
+      runMutation({
+        name: 'schedule_create',
+        nativeSessionId: 'fixture',
+        writes: { registerSchedule: async () => 10, discard },
+        signal: new AbortController().signal,
+        assertOccurrence() {},
+        async execute(signal: AbortSignal) {
+          signal.throwIfAborted();
+          persist();
+        },
+      }),
+    ).rejects.toThrow('deadline-expired');
+    const phases = note.mock.calls.map(([phase]) => phase);
+    expect(phases).toContain('persist.check');
+    const raw = phases
+      .map(
+        (phase) =>
+          JSON.stringify({
+            stage: 'guest.schedule_write',
+            phase,
+            sessionKey: 'a'.repeat(24),
+            operationKey: 'b'.repeat(24),
+            atGuestMonoMs: 0,
+          }) + '\n',
+      )
+      .join('');
+    expect(guestEvents(raw)).toHaveLength(phases.length);
+    expect(persist).not.toHaveBeenCalled();
+    expect(discard).toHaveBeenCalledOnce();
+  });
 
   it('loads every provider-wire anchor alongside the Worker trace hooks', async () => {
     const workspace = realpathSync(checkout);
@@ -245,16 +875,27 @@ process.stdout.write(JSON.stringify(files.map((file) => sources.get(file))));
       }
       if (path.endsWith('/managed-stream.js')) {
         expect(loaded.source).toContain('.streamAdmission(request, signal,');
-        expect(loaded.source).toContain('.issueManaged(request);');
+        expect(loaded.source).toContain('.issueManaged(request, handle);');
+        expect(loaded.source).toContain(
+          '.managedCheckpoint(actual, "consume",',
+        );
+      }
+      if (path.endsWith('/account-host/tasks.js')) {
+        expect(loaded.source).toContain('.a4ModelSync("sent",');
+        expect(loaded.source).toContain('.a4ModelSync("retire",');
+        expect(loaded.source).toContain('.a4ModelSync("settled",');
       }
       if (path.endsWith('/native-model-turn/execution.js')) {
         expect(loaded.source).toContain(
           '.withinReference(request, () => run(signal, resolve))',
         );
+        expect(loaded.source).toContain(
+          '.managedCheckpoint(request, "reserve",',
+        );
       }
     });
 
-    it('stages the actual Guest adapters with reference and turn-read marks', () => {
+    it('stages the actual Guest adapters with reference and turn-read marks', async () => {
       const runId = 'a'.repeat(32);
       const launcher = new URL(
         'apps/worker/dist/native-web/launch.js',
@@ -286,8 +927,72 @@ process.stdout.write(JSON.stringify(files.map((file) => sources.get(file))));
         'const observe = bench42Guest(reference, managedSelection);',
       );
       checkModule(stagedAdapter);
-      checkModule(guestReferenceSource(owner, runId));
-      checkModule(guestTurnControlSource(control, runId));
+      const stagedOwner = guestReferenceSource(owner, runId);
+      expect(stagedOwner).toContain(
+        "'llm',\n          'systemPrompt',\n          'connection',",
+      );
+      checkModule(stagedOwner);
+      const observedControl = guestTurnControlSource(control, runId);
+      checkModule(observedControl);
+      expect(observedControl).toContain('observeSync("select.start");');
+      expect(observedControl).toContain('bench42GuestSyncFlush(observeSync,');
+      expect(observedControl).toContain('observeSync.finish(outcome);');
+      const prep = observedControl.match(/^\s+readPrep:[^\n]+,$/m)?.[0];
+      const dispatch = observedControl.match(/^\s+readDispatch:[^\n]+,$/m)?.[0];
+      expect(prep).toBeDefined();
+      expect(dispatch).toBeDefined();
+      const turnReader = { readPrep: vi.fn(), readDispatch: vi.fn() };
+      const reads = runInNewContext(`({${prep}\n${dispatch}})`, {
+        config: { brandMedia: false },
+        benchReadTurn: () => undefined,
+        turnReader,
+        bench42TurnRead: (
+          _: string,
+          _id: string,
+          _turn: unknown,
+          read: () => unknown,
+        ) => read(),
+      });
+      const signal = new AbortController().signal;
+      await reads.readPrep('root', signal, true, true);
+      await reads.readDispatch('root', signal, true, true);
+      expect(turnReader.readPrep).toHaveBeenCalledExactlyOnceWith(
+        'root',
+        signal,
+        false,
+        true,
+        true,
+      );
+      expect(turnReader.readDispatch).toHaveBeenCalledExactlyOnceWith(
+        'root',
+        signal,
+        true,
+        true,
+      );
+      const worker = 'apps/worker/dist/native-web/';
+      const emitted = (path: string) =>
+        readFileSync(new URL(path, checkout), 'utf8');
+      checkModule(
+        guestTurnStateSource(
+          emitted(worker + 'account-capabilities/turn-context.js'),
+          runId,
+        ),
+      );
+      checkModule(
+        guestScheduleMutationSource(
+          emitted(worker + 'account-employee-tool-guard.js'),
+          runId,
+        ),
+      );
+      checkModule(
+        guestFollowFrameSource(
+          emitted('packages/d-entry-principal/lib/host.js'),
+          runId,
+        ),
+      );
+      checkModule(
+        webPublicationSource(emitted('apps/web/server/d-entry-native.mjs')),
+      );
     });
 
     it('joins one loopback managed POST with the staged Guest and Worker probes', async () => {
@@ -326,12 +1031,17 @@ const { createManagedStream, createModelStreamService } = await import(
 );
 const signal = new AbortController().signal;
 const registry = createManagedStream(signal);
+const vm = { vmId: randomUUID(), personId: randomUUID(), organizationId: randomUUID(), instanceId: randomUUID(), leaseEpoch: 1 };
 const call = {
-  vm: { vmId: 'vm', personId: 'user', organizationId: 'org', instanceId: 'instance', leaseEpoch: 1 },
-  context: { actor: { type: 'user', id: 'user' }, organizationId: 'org', memberships: [], requestId: 'request' },
+  vm,
+  context: { actor: { type: 'user', id: vm.personId }, organizationId: vm.organizationId, memberships: [], requestId: 'request' },
   execution: {},
-  native: { callId: 'call', sessionId: 'session' },
+  native: { callId: 'call', sessionId: 'session', attemptId: 'native-attempt' },
 };
+const carrier = registry.openCarrier({
+  host: { ...vm, generation: randomUUID() }, jobId: 'job', adapterId: 'b'.repeat(64), carrier: randomUUID(),
+}, signal);
+assert.equal(carrier.confirm(carrier.proof), true);
 const requestKey = trace.hashIdentity(call.context.requestId);
 const wire = {
   engine: 'allrice', trace: '0'.repeat(32), wire: 'a'.repeat(32),
@@ -362,7 +1072,7 @@ const service = createModelStreamService({
   resolveManaged: (request, vm, active) => registry.resolve(request, vm, active, (selection) =>
     trace.withinReference(request, async () => {
       trace.select(selection.sessionId, selection.recipient);
-      trace.bind(call.native.callId, call.context.requestId);
+      trace.bind(call.native, call.context.requestId);
       return { call, lifetime: signal, prepare: async () => {}, close() {} };
     })),
   redeemManaged: async () => {},
@@ -371,6 +1081,7 @@ const service = createModelStreamService({
 const posts = [];
 const server = createServer(async (request, response) => {
   try {
+    trace.referenceEnter(request);
     posts.push(request.method + ' ' + request.url);
     assert.equal(request.headers.authorization, 'Bearer fixture');
     const resolved = await service.resolve(request, call.vm, signal);
@@ -391,7 +1102,8 @@ const adapter = new GatewayLlmAdapter(endpoint, 'fixture', {
   provider: 'openai', model: 'fixture', managedStream: true,
   async resolveCallReference(selection) {
     const managedSelection = Buffer.from(JSON.stringify({
-      ...selection, adapterId: 'b'.repeat(64), offer: registry.offer,
+      ...selection, adapterId: 'b'.repeat(64), offer: carrier.proof.offer,
+      modelChoice: null,
       recipient: randomBytes(32).toString('base64url'),
       locator: { sessionId: selection.sessionId, scopeId: randomUUID(), requestId: 'request', messageId: 'message', turn: 1, sequence: 1 },
     })).toString('base64url');
@@ -433,6 +1145,30 @@ process.exit(0);
           readFileSync(join(root, 'worker-trace.jsonl'), 'utf8').split('\n'),
         );
         expect(worker.invalid).toBe(false);
+        const issued = worker.events.find(
+          (row) => row.stage === 'worker.reference_issued',
+        );
+        expect(issued).toMatchObject({
+          modelProtocol: 'managed',
+          nativeAttemptKey: expect.stringMatching(/^[a-f0-9]{24}$/u),
+          handleKey: expect.stringMatching(/^[a-f0-9]{24}$/u),
+        });
+        expect(
+          worker.events.filter((row) => row.stage === 'worker.managed_arrived'),
+        ).toMatchObject([
+          {
+            referenceAttemptKey: issued?.referenceAttemptKey,
+            referenceKey: issued?.referenceKey,
+          },
+        ]);
+        expect(
+          worker.events.filter(
+            (row) => row.stage === 'worker.managed_checkpoint',
+          ),
+        ).toMatchObject([
+          { phase: 'consume', handleKey: issued?.handleKey },
+          { phase: 'redeem', handleKey: issued?.handleKey },
+        ]);
         const guest = guestEvents(readFileSync(guestPath, 'utf8'));
         expect(guest.map(({ stage }) => stage)).toEqual([
           'guest.stream_fetch',
@@ -2067,6 +2803,11 @@ it('binds a native tool receipt to a unique stored task and the same confirmatio
   expect(scheduleReceipt(schedule.reply)).toBeUndefined();
   const receipt = scheduleReceipt(output, 'root-1')!;
   expect(verifyScheduleList([task], 'root-1', receipt)).toBe(1);
+  const { sessionId, ...scopedTask } = task;
+  expect(verifyScheduleList([scopedTask], sessionId, receipt)).toBe(1);
+  expect(() => verifyScheduleList([task], 'root-2', receipt)).toThrow(
+    'schedule-list-binding-mismatch',
+  );
   expect(() => verifyScheduleList([], 'root-1', receipt)).toThrow(
     'schedule-list-not-unique',
   );

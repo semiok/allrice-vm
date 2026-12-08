@@ -7,7 +7,10 @@ import {
   accountBrowserPresencePing,
   accountPortalDeadlineHeader,
 } from '@allrice/contracts';
-import { accountPublicationPeerHeader } from '@allrice/database';
+import {
+  accountPublicationPeerHeader,
+  DataAccessError,
+} from '@allrice/database';
 import { WebSocket, WebSocketServer } from 'ws';
 import { afterEach, expect, it, vi } from 'vitest';
 import { AllRiceHttpServer } from '../server.mjs';
@@ -35,17 +38,16 @@ async function fixture(connect, installPublisher = true) {
       controlReady: true,
     }),
   );
+  const publishAccount = vi.fn(async (_proof, _token, signal, write) => {
+    signal.throwIfAborted();
+    write();
+  });
   vi.stubEnv('ALLRICE_WORKER_INTERNAL_URL', worker.origin);
   server.dEntryNativeGateway = createDEntryNativeGateway({
     port: server.address().port,
     probe,
     connect,
-    ...(installPublisher && {
-      publishAccount: async (_proof, _token, signal, write) => {
-        signal.throwIfAborted();
-        write();
-      },
-    }),
+    ...(installPublisher && { publishAccount }),
   });
   const next = vi.fn((_request, socket) => socket.destroy());
   server.on('upgrade', next);
@@ -61,6 +63,7 @@ async function fixture(connect, installPublisher = true) {
     server,
     origin,
     probe,
+    publishAccount,
     next,
     connect(extra = {}) {
       const peer = new WebSocket(
@@ -263,7 +266,7 @@ it.for([true, false])(
       browser.on('message', received);
       const closed = once(browser, 'close');
       peer.send(frame);
-      expect((await closed)[0]).toBe(4403);
+      expect((await closed)[0]).toBe(1011);
       expect(received).not.toHaveBeenCalled();
     }
   },
@@ -273,12 +276,33 @@ it.for([
   { closeCode: 4403, backpressured: false },
   { closeCode: 4403, backpressured: false, brandMedia: true },
   { closeCode: 1012, backpressured: false },
+  { closeCode: 1011, backpressured: true },
   { closeCode: 4403, backpressured: true },
   { closeCode: 4403, backpressured: true, announce: true },
+  { closeCode: 1012, backpressured: true, announce: true },
   { closeCode: 4401, backpressured: true },
+  { closeCode: 1011, backpressured: true, workerError: true },
+  { closeCode: 4403, backpressured: true, announce: true, workerError: true },
+  {
+    closeCode: 1011,
+    backpressured: false,
+    publicationFailure: Error('D_ENTRY_ACCOUNT_LOGIN_WINDOW_UNCERTAIN'),
+  },
+  {
+    closeCode: 4401,
+    backpressured: false,
+    publicationFailure: new DataAccessError('authentication_required'),
+  },
 ])(
-  'relays account mux close $closeCode (backpressure: $backpressured, notice: $announce, BrandMedia: $brandMedia)',
-  async ({ closeCode, backpressured, announce, brandMedia }) => {
+  'relays account mux close $closeCode (backpressure: $backpressured, notice: $announce, BrandMedia: $brandMedia, publication failure: $publicationFailure)',
+  async ({
+    closeCode,
+    backpressured,
+    announce,
+    brandMedia,
+    workerError,
+    publicationFailure,
+  }) => {
     let upstream;
     const f = await fixture((url, options) => {
       upstream = new WebSocket(url, options);
@@ -366,6 +390,17 @@ it.for([
     const incoming = once(peer, 'message');
     browser.send('native prompt frame');
     expect((await incoming)[0].toString()).toBe('native prompt frame');
+    if (publicationFailure) {
+      f.publishAccount.mockRejectedValueOnce(publicationFailure);
+      const received = vi.fn();
+      browser.on('message', received);
+      const closed = once(browser, 'close');
+      peer.send(wrap(request, 'private frame'));
+      expect((await closed)[0]).toBe(closeCode);
+      expect(received).not.toHaveBeenCalled();
+      expect(f.publishAccount).toHaveBeenCalledTimes(2);
+      return;
+    }
     const frames = [],
       held = deferred(),
       release = deferred();
@@ -392,10 +427,12 @@ it.for([
         spy.mockRestore();
       });
     }
+    const noticeExpected =
+      (announce && !workerError) || (!backpressured && closeCode === 4403);
     const done = new Promise((resolve) => {
       browser.on('message', (body) => {
         frames.push(body.toString());
-        if (frames.length === (closeCode === 4403 ? 2 : 1)) resolve();
+        if (frames.length === (noticeExpected ? 2 : 1)) resolve();
       });
     });
     const firstReply = backpressured ? undefined : once(browser, 'message');
@@ -414,8 +451,10 @@ it.for([
         upstream.on('message', notice);
         peer.send(revocation);
         await seen.promise;
-        release.resolve();
-        await done;
+        if (!workerError) {
+          release.resolve();
+          await done;
+        }
       }
     } else {
       await firstReply;
@@ -424,16 +463,18 @@ it.for([
       await done;
     }
     const closed = once(browser, 'close');
-    const workerClosed = once(upstream, 'close');
-    peer.close(closeCode);
-    expect((await workerClosed)[0]).toBe(closeCode);
+    const workerCloseCode = new Promise((resolve) =>
+      upstream.once('close', resolve),
+    );
+    if (workerError)
+      upstream.emit('error', Error('fixture Worker transport loss'));
+    else peer.close(closeCode);
+    expect(await workerCloseCode).toBe(workerError ? 1006 : closeCode);
     release.resolve();
-    expect((await closed)[0]).toBe(closeCode);
+    expect((await closed)[0]).toBe(announce ? 4403 : closeCode);
     expect(frames).toEqual([
       'native reply frame',
-      ...(closeCode === 4403 && (!backpressured || announce)
-        ? ['allrice-account-v1 {"type":"revoked"}']
-        : []),
+      ...(noticeExpected ? ['allrice-account-v1 {"type":"revoked"}'] : []),
     ]);
   },
 );

@@ -32,6 +32,7 @@ import {
   readDEntryLoginDispatchDeadline,
   readPersonVmWakeRoster,
   requireCurrentWorkspaceWriteAuthority,
+  waitForDEntryAccountRead,
   withDEntryBusinessAuthority,
   withDatabaseShortRead,
   type DEntryBusinessRequest,
@@ -327,6 +328,8 @@ export function createProductionAccountModel(
       !attempt.recipient ||
       (wanted.managed &&
         (kind !== 'assistant' ||
+          parent !== null ||
+          rootRelay ||
           !adoption ||
           attempt.observation?.proofState !== 'adopted' ||
           adoption.kind !== 'ordinary-human-message' ||
@@ -1160,13 +1163,39 @@ export function createProductionAccountModel(
       tx?: BusinessTransaction,
     ) {
       if (ordinaryHuman && !tx) {
-        signal.throwIfAborted();
-        await getDatabase().begin(async (tx) => {
-          await boundBusinessFirstWrite(tx);
-          await assertHostCurrent(signal, tx);
-          await assertTask(signal, tx);
+        // Permit retirement can queue for the VM while another lane persists
+        // its native schedule. Let this exact VM/Host proof wait through that
+        // window within the admission budget. This transaction only reads.
+        const timeoutMs = 2_000;
+        const deadline = performance.now() + timeoutMs;
+        using proof = createLinkedAbortSignal([signal, guest.revoked], {
+          timeoutMs,
         });
-        assertLocalHostLifetime(signal);
+        const active = proof.signal;
+        assertLocalHostLifetime(active);
+        const reading = getDatabase().begin(async (tx) => {
+          assertLocalHostLifetime(active);
+          const remaining = Math.floor(deadline - performance.now());
+          if (remaining <= 0)
+            throw new DOMException(
+              'Model admission proof deadline',
+              'TimeoutError',
+            );
+          const budget = String(remaining);
+          await tx`select set_config('lock_timeout', ${budget}, true),
+            set_config('statement_timeout', ${budget}, true),
+            set_config('transaction_timeout', ${budget}, true)`;
+          assertLocalHostLifetime(active);
+          await assertDEntryAccountHostWriter(tx, key, true);
+          assertLocalHostLifetime(active);
+          await boundBusinessFirstWrite(tx);
+          await assertReadyHost(active, tx);
+          await assertTask(active, tx);
+        });
+        // A cancelled checkout is still owned by postgres. Its callback
+        // checks the closed proof before issuing any SQL on that connection.
+        await waitForDEntryAccountRead(reading, active);
+        assertLocalHostLifetime(active);
         return;
       }
       await assertHostCurrent(signal, tx);
@@ -1285,7 +1314,11 @@ export function createProductionAccountModel(
       read: (tx: BusinessTransaction, signal: AbortSignal) => Promise<T>,
     ) {
       if (!admitted.has(bound)) return denied();
-      using proof = createLinkedAbortSignal([signal, guest.revoked]);
+      using proof = createLinkedAbortSignal([
+        signal,
+        guest.revoked,
+        ...(taskRuntimeRevoked ? [taskRuntimeRevoked] : []),
+      ]);
       const active = proof.signal;
       // Check the live native preset before entering PG. Inside the
       // transaction the canonical A5 gate must reproduce its exact binding.
@@ -1311,7 +1344,7 @@ export function createProductionAccountModel(
               request.source,
             );
           const value = await read(tx, current);
-          current.throwIfAborted();
+          assertLocalHostLifetime(current);
           return value;
         },
       );

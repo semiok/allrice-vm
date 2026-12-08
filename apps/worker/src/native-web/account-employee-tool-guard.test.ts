@@ -34,10 +34,12 @@ import ToolRuntime, {
   type ToolExecutionInput,
 } from '@deepseek-ai/dsh-tools';
 import { expect, it, vi } from 'vitest';
+import { deferred } from '../../../../packages/model-gateway/src/gateway.fixture.js';
 import {
   accountEmployeePresetTools,
   accountEmployeeToolPromptProof,
   accountWebSearchProof,
+  createAccountScheduleMutationQueue,
   installAccountEmployeeToolGuard,
   installAccountEmployeeTools,
   loadAccountEmployeeToolModules,
@@ -53,6 +55,63 @@ import {
   readAccountToolDisclosure,
   type DisclosureKind,
 } from './account-capabilities/tool-disclosure.js';
+
+it('opens the next A2 schedule window after joining the previous native write', async () => {
+  const enqueue = createAccountScheduleMutationQueue();
+  const persisting = deferred();
+  const persisted = deferred();
+  const writes = {
+    registerSchedule: vi.fn(async () => performance.now() + 5_000),
+    discard: vi.fn(async () => {}),
+    finish: vi.fn(async () => {}),
+  };
+  const occurrence = {
+    source: {
+      kind: 'human' as const,
+      requestId: 'request',
+      scopeId: 'scope',
+      messageId: 'message',
+      cursor: 3,
+    },
+    callCursor: 4,
+  };
+  const participant = {
+    name: 'schedule_create' as const,
+    schedule: occurrence,
+    writes,
+    assertOccurrence() {},
+  };
+  const first = enqueue({
+    ...participant,
+    nativeSessionId: 'first-session',
+    signal: new AbortController().signal,
+    async execute(signal) {
+      signal.throwIfAborted();
+      persisting.resolve();
+      await persisted.promise;
+      return { id: 'schedule-first' };
+    },
+  });
+  await persisting.promise;
+  const canceled = new AbortController();
+  const execute = vi.fn(async () => undefined);
+  const second = enqueue({
+    ...participant,
+    nativeSessionId: 'next-session',
+    signal: canceled.signal,
+    execute,
+  });
+  await Promise.resolve();
+  expect(writes.registerSchedule).toHaveBeenCalledOnce();
+  canceled.abort(Error('request ended'));
+  const ignored = expect(second).rejects.toThrow('request ended');
+  persisted.resolve();
+  await first;
+  await ignored;
+  expect(execute).not.toHaveBeenCalled();
+  expect(writes.registerSchedule).toHaveBeenCalledOnce();
+  expect(writes.finish).toHaveBeenCalledOnce();
+});
 
 async function createToolRuntime() {
   const ctx = new Context();

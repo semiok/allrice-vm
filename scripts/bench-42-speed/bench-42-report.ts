@@ -14,6 +14,8 @@ export type BrowserMarks = {
   observedElapsedMs?: number;
   firstTextMs?: number;
   nativeTerminalMonoMs?: number;
+  nativeTerminalCursor?: number;
+  nativeTerminalStreamKey?: string;
   nativeTerminalElapsedMs?: number;
   finishedMs?: number;
   finishedPaintMs?: number;

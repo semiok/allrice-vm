@@ -54,8 +54,10 @@ export function useSessionArchive({
   archiveActiveSession,
   listRoot,
   onAuthenticationRequired,
+  acceptSessionChangeReply,
 }: {
   onAuthenticationRequired?: () => void;
+  acceptSessionChangeReply?: ((reply: Response) => Response) | undefined;
   listRoot?: React.RefObject<HTMLElement | null>;
   selectedSession?: Session;
   workspace: Workspace | null;
@@ -482,8 +484,9 @@ export function useSessionArchive({
             ...(stopActivity ? { stopActivity: true } : {}),
           }),
         }));
-      confirmed = response.status >= 400 && response.status < 500;
       if (lifetime?.aborted || currentScope.current !== scope) return;
+      acceptSessionChangeReply?.(response);
+      confirmed = response.status >= 400 && response.status < 500;
       if (response.status === 409) {
         const body = await response.json();
         if (body.error?.code === 'SESSION_ACTIVE') {
@@ -545,7 +548,7 @@ export function useSessionArchive({
   }
   const act = (id: string, archived: boolean, employeeId?: string) => {
     void mutate(id, archived, false, employeeId).catch((cause) => {
-      if (currentScope.current === scope)
+      if (!lifetime?.aborted && currentScope.current === scope)
         setError(cause instanceof Error ? cause.message : '归档操作失败');
     });
   };
@@ -569,6 +572,8 @@ export function useSessionArchive({
         signal: lifetime,
         body: JSON.stringify(update),
       });
+      if (lifetime?.aborted || currentScope.current !== scope) return false;
+      acceptSessionChangeReply?.(response);
       confirmed = response.status >= 400 && response.status < 500;
       const result = await readJson<{ session: Session }>(response, {
         onAuthenticationRequired,
@@ -594,7 +599,7 @@ export function useSessionArchive({
       await load();
       return true;
     } catch (cause) {
-      if (currentScope.current === scope)
+      if (!lifetime?.aborted && currentScope.current === scope)
         setError(
           cause instanceof Error
             ? cause.message

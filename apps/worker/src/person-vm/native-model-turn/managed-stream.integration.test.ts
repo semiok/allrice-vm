@@ -45,6 +45,7 @@ import {
 import {
   createManagedStream,
   createModelStreamService,
+  proveManagedAttempt,
   sameManagedRecipient,
   type ManagedStreamSelection,
 } from './managed-stream.js';
@@ -67,41 +68,48 @@ const selection = (offer: string): ManagedStreamSelection => ({
   adapterId: 'a'.repeat(64),
   provider: 'openai',
   model: 'fixture-model',
+  modelChoice: null,
 });
 const encode = (value: ManagedStreamSelection) =>
   Buffer.from(JSON.stringify(value)).toString('base64url');
 
-it('negotiates with the proven Worker and discards replies from an old carrier', async () => {
-  const url = new URL(
-    '../../../dsh/allrice-native-web-owner.mjs',
-    import.meta.url,
+function openCarrier(
+  registry: ReturnType<typeof createManagedStream>,
+  binding: ModelCallBinding['vm'],
+  signal: AbortSignal,
+) {
+  return registry.openCarrier(
+    {
+      adapterId: 'a'.repeat(64),
+      carrier: randomUUID(),
+      host: { ...binding, generation: randomUUID() },
+      jobId: randomUUID(),
+    },
+    signal,
   );
-  const { createManagedStreamNegotiation } = (await import(url.href)) as {
-    createManagedStreamNegotiation(): {
-      readonly offer: string | undefined;
-      open(carrier: string): void;
-      confirm(carrier: string, reference: string, proof: string | null): void;
-    };
-  };
-  const peer = createManagedStreamNegotiation();
-  const original = randomUUID();
-  const takeover = randomUUID();
-  const firstOffer = token();
-  const nextOffer = token();
-  peer.open(original);
-  expect(peer.offer).toBeUndefined();
-  peer.confirm(original, token(), null); // A Worker running the old protocol.
-  expect(peer.offer).toBeUndefined();
-  peer.confirm(original, token(), firstOffer);
-  expect(peer.offer).toBe(firstOffer);
-  peer.open(original);
-  expect(peer.offer).toBe(firstOffer);
-  peer.open(takeover);
-  expect(peer.offer).toBeUndefined();
-  peer.confirm(original, token(), firstOffer);
-  expect(peer.offer).toBeUndefined();
-  peer.confirm(takeover, token(), nextOffer);
-  expect(peer.offer).toBe(nextOffer);
+}
+
+it('accepts only an exact v2 acknowledgement or a positive legacy acknowledgement', () => {
+  const signal = new AbortController().signal;
+  const registry = createManagedStream(signal);
+  const vm = modelBinding().vm;
+  const first = openCarrier(registry, vm, signal);
+  const next = openCarrier(registry, vm, signal);
+  expect(first.confirm(first.proof)).toBe(false);
+  expect(next.confirm(false)).toBe(false);
+  expect(next.confirm(next.proof)).toBe(false);
+  const missing = openCarrier(registry, vm, signal);
+  expect(missing.confirm(null)).toBe(false);
+  expect(missing.confirm(missing.proof)).toBe(false);
+  const foreign = openCarrier(registry, vm, signal);
+  expect(foreign.confirm({ ...foreign.proof, worker: randomUUID() })).toBe(
+    false,
+  );
+  const current = openCarrier(registry, vm, signal);
+  expect(current.confirm(current.proof)).toBe(true);
+  expect(current.confirm(current.proof)).toBe(false);
+  const legacy = openCarrier(registry, vm, signal);
+  expect(legacy.confirm(true)).toBe(true);
 });
 
 it('consumes a handle only for the exact request, service signal and incarnation', async () => {
@@ -112,20 +120,26 @@ it('consumes a handle only for the exact request, service signal and incarnation
     const registry = createManagedStream(owner.signal);
     const other = createManagedStream(owner.signal);
     const call = modelBinding();
+    const carrier = openCarrier(registry, call.vm, owner.signal);
+    expect(carrier.confirm(carrier.proof)).toBe(true);
+    const subagentGrantEpoch = randomUUID();
     const request = Object.assign(new IncomingMessage(new Socket()), {
       method: 'POST',
       url: '/v1/stream',
       headers: {
         'x-allrice-model-contract': '1',
-        [header]: encode(selection(registry.offer)),
+        [header]: encode({
+          ...selection(carrier.proof.offer),
+          subagentGrantEpoch,
+        }),
       },
     });
-    const authorize = async () => ({
+    const authorize = vi.fn(async () => ({
       call,
       lifetime: owner.signal,
       prepare: async () => {},
       close: () => {},
-    });
+    }));
     await expect(
       other.resolve(request, call.vm, service.signal, authorize),
     ).rejects.toThrow('DENIED');
@@ -134,6 +148,9 @@ it('consumes a handle only for the exact request, service signal and incarnation
       call.vm,
       service.signal,
       authorize,
+    );
+    expect(authorize).toHaveBeenLastCalledWith(
+      expect.objectContaining({ subagentGrantEpoch }),
     );
     expect(() =>
       offered.consume(request, new AbortController().signal),
@@ -159,8 +176,23 @@ it('consumes a handle only for the exact request, service signal and incarnation
       service.signal,
       authorize,
     );
-    owner.abort();
+    const replacement = openCarrier(registry, call.vm, owner.signal);
+    expect(replacement.confirm(replacement.proof)).toBe(true);
     expect(() => stopped.consume(request, service.signal)).toThrow();
+    await expect(
+      registry.resolve(request, call.vm, service.signal, authorize),
+    ).rejects.toThrow('DENIED');
+    const replacementSelection = selection(replacement.proof.offer);
+    request.headers[header] = encode(replacementSelection);
+    const replaced = await registry.resolve(
+      request,
+      call.vm,
+      service.signal,
+      authorize,
+    );
+    expect(authorize).toHaveBeenLastCalledWith(replacementSelection);
+    owner.abort();
+    expect(() => replaced.consume(request, service.signal)).toThrow();
   } finally {
     vi.useRealTimers();
   }
@@ -431,6 +463,8 @@ suite('managed stream with real HTTP, PG admission and model ledger', () => {
         },
       });
       const registry = createManagedStream(ownerAbort.signal);
+      const carrier = openCarrier(registry, binding, ownerAbort.signal);
+      expect(carrier.confirm(carrier.proof)).toBe(true);
       const references = createNativeModelCallReferences(
         authority,
         lifetime.signal,
@@ -487,19 +521,21 @@ suite('managed stream with real HTTP, PG admission and model ledger', () => {
               async prepare(active) {
                 preparations.push(selected.recipient);
                 ready.get(selected.recipient)?.resolve();
-                const barrier = resume.get(selected.recipient);
-                if (barrier) {
-                  const aborted = () => barrier.reject(active.reason);
-                  active.addEventListener('abort', aborted, { once: true });
-                  try {
-                    active.throwIfAborted();
-                    await barrier.promise;
-                  } finally {
-                    active.removeEventListener('abort', aborted);
+                await proveManagedAttempt(async () => {
+                  const barrier = resume.get(selected.recipient);
+                  if (barrier) {
+                    const aborted = () => barrier.reject(active.reason);
+                    active.addEventListener('abort', aborted, { once: true });
+                    try {
+                      active.throwIfAborted();
+                      await barrier.promise;
+                    } finally {
+                      active.removeEventListener('abort', aborted);
+                    }
                   }
-                }
-                active.throwIfAborted();
-                assertAttempt(selected);
+                  active.throwIfAborted();
+                  assertAttempt(selected);
+                });
                 await store.reserveNativeCall!(call);
               },
               close: () => {
@@ -624,7 +660,7 @@ suite('managed stream with real HTTP, PG admission and model ledger', () => {
         wait?: boolean;
         locator?: ManagedStreamSelection['locator'];
       }) {
-        const selected = selection(registry.offer);
+        const selected = selection(carrier.proof.offer);
         if (options?.locator) selected.locator = options.locator;
         attempts.set(selected.recipient, {
           recipient: selected.recipient,
@@ -917,6 +953,40 @@ suite('managed stream with real HTTP, PG admission and model ledger', () => {
     await w.reconcileClosed();
     expect(await f.permitRows()).toHaveLength(0);
   });
+
+  it.for(['timeout', 'disconnect'] as const)(
+    'releases the real queued permit after a read-only proof %s',
+    async (fault) => {
+      const f = await fixture();
+      const w = await f.worker();
+      const selected = w.select({ wait: true });
+      const client = new AbortController();
+      const pending = w.post(selected, 'managed', client.signal);
+      void pending.catch(() => {});
+      await f.ready.get(selected.recipient)!.promise;
+      expect(await f.permitRows()).toEqual([{ disposition: 'queued' }]);
+      if (fault === 'timeout') {
+        f.resume
+          .get(selected.recipient)!
+          .reject(new DOMException('proof budget', 'TimeoutError'));
+        expect(await pending).toMatchObject([
+          {
+            type: 'finish',
+            reason: { kind: 'error', failure: { code: 'ADMISSION_CLOSED' } },
+          },
+        ]);
+      } else {
+        client.abort(Error('client disconnected while checking the attempt'));
+        await expect(pending).rejects.toBeDefined();
+      }
+      await vi.waitFor(async () =>
+        expect(await f.permitRows()).toHaveLength(0),
+      );
+      expect(f.claims).toHaveLength(0);
+      expect(f.up.requests).toHaveLength(0);
+      expect(w.stats()).toMatchObject({ posts: 1, reads: 0, legacy: 0 });
+    },
+  );
 
   it('keeps a possibly activated permit when the activation COMMIT reply is lost', async () => {
     const f = await fixture();

@@ -22,6 +22,7 @@ declare module '@deepseek-ai/dsh-typert-protocol' {
       kind: 'allrice-d-entry';
       scopeId: string;
       identity: DEntryIdentity;
+      managedTurn?: 2;
     }>;
   }
 }
@@ -30,6 +31,7 @@ export type DEntryPrincipalIssue = Readonly<{
   scopeId: string;
   identity: DEntryIdentity;
   access: 'history' | 'execute';
+  managedTurn?: 2;
   root: Readonly<{
     nativeSessionId: string;
     rootOriginDigest: string;
@@ -244,6 +246,7 @@ const scopeSchema = z
     scopeId: UuidSchema,
     identity: DEntryIdentitySchema,
     access: z.enum(['history', 'execute']),
+    managedTurn: z.literal(2).optional(),
     root: z
       .object({
         nativeSessionId: z.string().min(1),
@@ -254,10 +257,12 @@ const scopeSchema = z
       .strict(),
   })
   .strict();
-export const DEntryPrincipalIssueSchema = scopeSchema;
+export const DEntryPrincipalIssueSchema = scopeSchema.refine(
+  (issue) => issue.managedTurn === undefined || issue.access === 'execute',
+);
 export const DEntryScopeIssueSchema = z.union([
-  scopeSchema,
-  scopeSchema.extend({
+  DEntryPrincipalIssueSchema,
+  scopeSchema.omit({ managedTurn: true }).extend({
     access: z.literal('page'),
     root: scopeSchema.shape.root.optional(),
     terminalOwner: z.literal(true).optional(),

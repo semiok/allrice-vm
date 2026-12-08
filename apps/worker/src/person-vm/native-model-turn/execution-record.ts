@@ -383,6 +383,7 @@ export async function readAccountExecutionProjection(
   business: NativeModelBusinessAdmission,
   signal: AbortSignal,
   evidenceReader?: AccountModelEvidenceReader,
+  reserve?: (tx: BusinessTransaction) => Promise<void>,
 ) {
   const read = async (tx: BusinessTransaction, active: AbortSignal) => {
     const projection = await readAccountExecutionInTransaction(
@@ -394,6 +395,12 @@ export async function readAccountExecutionProjection(
       tx,
       call.context,
     );
+    if (reserve) {
+      active.throwIfAborted();
+      await reserve(tx);
+      active.throwIfAborted();
+      if (performance.now() >= loginDeadline) return reject();
+    }
     return { projection, loginDeadline };
   };
   return evidenceReader

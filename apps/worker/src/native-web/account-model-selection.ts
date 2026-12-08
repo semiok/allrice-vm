@@ -5,6 +5,7 @@ import {
   type DEntryEmployeeSessionBinding,
 } from '@allrice/contracts';
 import {
+  lockDEntryAccountModelSelection,
   readDEntryAccountModelPool,
   readDEntryAccountModelSelection,
   withDatabaseShortRead,
@@ -69,7 +70,8 @@ export function accountModelSelectionEnabled(
 export async function readAccountModelForRoot(
   binding: DEntryEmployeeSessionBinding,
   adapter: NativeWebModelAdapter | undefined,
-  sql: NonNullable<ModelQuery>,
+  sql: Parameters<typeof lockDEntryAccountModelSelection>[0],
+  lock = false,
 ) {
   const option = adapter?.accountModelSelection;
   if (
@@ -79,7 +81,8 @@ export async function readAccountModelForRoot(
     !accountModelSelectionEnabled(adapter, binding.nativeSessionId)
   )
     return null;
-  const route = await resolveAccountModelRoute(
+  if (lock) await lockDEntryAccountModelSelection(sql, binding);
+  return resolveAccountModelRoute(
     binding,
     option,
     {
@@ -89,8 +92,8 @@ export async function readAccountModelForRoot(
     },
     false,
     sql,
+    lock,
   );
-  return route?.selected ?? null;
 }
 
 export class AccountModelReadTimeout extends Error {
@@ -100,6 +103,16 @@ export class AccountModelReadTimeout extends Error {
 }
 
 export function readAccountModelForGuest(
+  ...args: Parameters<typeof readAccountModelChoiceForGuest>
+) {
+  return (
+    readAccountModelChoiceForGuest(...args)?.then(
+      (route) => route?.selected ?? null,
+    ) ?? null
+  );
+}
+
+export function readAccountModelChoiceForGuest(
   binding: DEntryEmployeeSessionBinding,
   adapter: NativeWebModelAdapter | undefined,
   signal: AbortSignal,
@@ -240,11 +253,12 @@ async function readAuthorizedAccountModels(
   target: Parameters<typeof readDEntryAccountModelPool>[0],
   option: SelectionOption,
   sql?: ModelQuery,
+  lock = false,
 ) {
   const pool = await readDEntryAccountModelPool(
     target,
     sql,
-    false,
+    lock,
     option.openAiSolHigh?.(),
   );
   const official = option.openAiSolHigh?.();
@@ -264,17 +278,19 @@ export async function resolveAccountModelRoute(
   preferred: { provider: string; model: string; reasoningEffort?: string },
   maintenance = false,
   sql?: ModelQuery,
+  lock = false,
 ) {
-  const readModels = () => readAuthorizedAccountModels(target, option, sql);
+  const readModels = () =>
+    readAuthorizedAccountModels(target, option, sql, lock);
   const readSelection = () =>
     maintenance && preferred.provider !== ACCOUNT_OPENAI_SOL_HIGH.provider
       ? null
-      : readDEntryAccountModelSelection(target, sql);
+      : readDEntryAccountModelSelection(target, sql, lock);
   // Shared SQL connections must retain the originating error instead of
   // observing a sibling query's aborted-transaction error.
-  const [authorized, saved] = sql
-    ? [await readModels(), await readSelection()]
-    : await Promise.all([readModels(), readSelection()]);
+  const [saved, authorized] = sql
+    ? [await readSelection(), await readModels()]
+    : await Promise.all([readSelection(), readModels()]);
   const pool = maintenance
     ? authorized
     : ordinaryModels(authorized, selectableAccountModels(authorized));
@@ -288,7 +304,11 @@ export async function resolveAccountModelRoute(
         row.efforts.includes(saved.selected.reasoningEffort),
     )
   )
-    return { selected: saved.selected, connectionId: saved.connectionId };
+    return {
+      selected: saved.selected,
+      connectionId: saved.connectionId,
+      pickerRevision: saved.revision,
+    };
   const chosen = preferredCodexModel(pool, preferred, maintenance);
   if (!chosen?.defaultEffort) return null;
   const reasoningEffort =
@@ -296,6 +316,7 @@ export async function resolveAccountModelRoute(
     chosen.defaultEffort;
   return {
     connectionId: chosen.connectionId,
+    pickerRevision: saved?.revision ?? null,
     selected: {
       provider: chosen.provider,
       model: chosen.model,
