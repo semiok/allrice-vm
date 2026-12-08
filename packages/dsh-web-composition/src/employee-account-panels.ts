@@ -56,7 +56,7 @@ export function bindEmployeeAccountPanels(
   let fileKeys: string[] | undefined;
   let fileUnread: number | null = null;
   let fileRead = false;
-  let fileRequest: Promise<void> | undefined;
+  let fileReading: AbortSignal | undefined;
 
   const notify = () => listeners.forEach((listener) => listener());
   const subscribe = (listener: () => void) => {
@@ -65,19 +65,18 @@ export function bindEmployeeAccountPanels(
   };
   const fileUnreadSource = { getSnapshot: () => fileUnread, subscribe };
 
-  function readFileCatalog(
-    target: EmployeeAccountActiveRoot['root']['target'],
-  ) {
+  function readFileCatalog(view: EmployeeAccountActiveRoot) {
+    const active = AbortSignal.any([signal, view.signal]);
     const {
       organizationId,
       personId,
       workspaceId,
       employeeInstanceId,
       threadId,
-    } = target;
+    } = view.root.target;
     const client = createEmployeePanelsHttpClient(
       { workspaceId, employeeInstanceId, threadId },
-      { expectedViewerId: personId, lifetimeSignal: signal },
+      { expectedViewerId: personId, lifetimeSignal: active },
     );
     const storageKey = [
       'allrice:workbench-read:v1:',
@@ -95,12 +94,14 @@ export function bindEmployeeAccountPanels(
       }
     };
     function refresh() {
-      if (signal.aborted || fileKeys || fileRequest) return;
-      fileRequest = client
-        .listDeliverables({ workspaceId }, signal)
-        .then((catalog) => {
-          if (signal.aborted) return;
-          fileKeys = catalog.files.map((file) => file.objectId);
+      if (active.aborted || fileKeys || (fileReading && !fileReading.aborted))
+        return;
+      fileReading = active;
+      void client
+        .listDeliverableIds({ workspaceId }, active)
+        .then((ids) => {
+          if (active.aborted || fileReading !== active) return;
+          fileKeys = ids;
           let previous: Set<string> | null = null;
           try {
             previous = unreadKeys(localStorage.getItem(key));
@@ -116,12 +117,12 @@ export function bindEmployeeAccountPanels(
         })
         .catch(() => {})
         .finally(() => {
-          fileRequest = undefined;
+          if (fileReading === active) fileReading = undefined;
         });
     }
     refresh();
     return () => {
-      if (signal.aborted) return;
+      if (active.aborted) return;
       fileRead = true;
       if (!fileKeys) {
         refresh();
@@ -320,7 +321,7 @@ export function bindEmployeeAccountPanels(
         ...common,
         refreshKey: scopeKey,
         currentEmployee: { id: employeeInstanceId, name: employeeName },
-        onRead: readFileCatalog(view.root.target),
+        onRead: readFileCatalog(view),
         onOpen(file) {
           if (active.aborted || snapshot?.scopeKey !== scopeKey) return;
           snapshot = {

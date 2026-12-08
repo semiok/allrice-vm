@@ -18,6 +18,45 @@ export type EmployeePanelsDataResolver = (
   snapshot: EmployeePanelsSnapshot,
 ) => EmployeePanelDataClient | null;
 
+function sharePendingFileList(
+  load: NonNullable<EmployeePanelDataHandlers['listDeliverables']>,
+  owner: AbortSignal,
+  assertCurrent: () => void,
+): NonNullable<EmployeePanelDataHandlers['listDeliverables']> {
+  const pending = new Map<string, Promise<unknown>>();
+  return async (input, caller) => {
+    if (input.objectId || input.cursor) return load(input, caller);
+    assertCurrent();
+    caller.throwIfAborted();
+    const key = JSON.stringify(input);
+    let request = pending.get(key);
+    if (!request) {
+      const stop = new AbortController();
+      const invalidate = () => {
+        if (pending.get(key) === request) pending.delete(key);
+        stop.abort();
+      };
+      if (typeof window !== 'undefined')
+        window.addEventListener('allrice:workbench-files-changed', invalidate);
+      request = load(input, AbortSignal.any([owner, stop.signal])).finally(
+        () => {
+          if (typeof window !== 'undefined')
+            window.removeEventListener(
+              'allrice:workbench-files-changed',
+              invalidate,
+            );
+          if (pending.get(key) === request) pending.delete(key);
+        },
+      );
+      pending.set(key, request);
+    }
+    const result = await request;
+    caller.throwIfAborted();
+    owner.throwIfAborted();
+    return result;
+  };
+}
+
 /** The authenticated owner supplies both ports. This adapter owns only UI
  * lifetimes. It neither creates an identity nor falls back to legacy HTTP. */
 export function createEmployeePanelsDataPort(
@@ -94,6 +133,14 @@ export function createEmployeePanelsDataPort(
         ];
       }),
     ) as EmployeePanelDataHandlers;
+    // Fast tab switches may join an outstanding list in the same snapshot.
+    // Once settled, the next visit revalidates live authorization.
+    if (resolved && handlers.listDeliverables)
+      handlers.listDeliverables = sharePendingFileList(
+        handlers.listDeliverables,
+        AbortSignal.any([signal, controller.signal]),
+        current,
+      );
     const client = createEmployeePanelDataClient(handlers);
     const value = {
       ...original,
