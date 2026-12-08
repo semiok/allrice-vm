@@ -1349,6 +1349,7 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
         });
         let skillCatalogAvailable = true;
         let personalWorkflowVisible = false;
+        let workflowDetailReads = 0;
         let workflowsDenied = false;
         let workflowDetailMissing = false;
         let workflowWorkspaceDenied = false;
@@ -1519,6 +1520,7 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
             await githubPreviewReply.promise;
             await route.fulfill({ status: 422, json: {} });
           } else if (url.pathname.endsWith('/capabilities/workflows')) {
+            workflowDetailReads++;
             await route.fulfill(
               workflowDetailMissing
                 ? { status: 404, json: {} }
@@ -2089,6 +2091,7 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
               .getByRole('tab', { name: /^已发布流程/ })
               .count(),
           ).toBe(0);
+          const detailReadsBeforeOpen = workflowDetailReads;
           await workflowCard
             .getByRole('button', {
               name: `查看${personalWorkflow.name}详情`,
@@ -2098,6 +2101,7 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
           await workflowDetails
             .getByText('私有工作步骤，等待授权确认。')
             .waitFor();
+          expect(workflowDetailReads - detailReadsBeforeOpen).toBe(1);
         } finally {
           workflowRecheckReply.resolve();
         }
@@ -2123,6 +2127,7 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
         await workflows.click();
         await workflowCard.waitFor();
         workflowDetailMissing = true;
+        const detailReadsBeforeWithdrawal = workflowDetailReads;
         await workflowCard
           .getByRole('button', {
             name: `查看${personalWorkflow.name}详情`,
@@ -2131,6 +2136,7 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
           .click();
         await workflowCard.waitFor({ state: 'hidden' });
         await workflowDetails.waitFor({ state: 'hidden' });
+        expect(workflowDetailReads - detailReadsBeforeWithdrawal).toBe(1);
         expect(
           await shelf
             .getByText(personalWorkflow.description, { exact: true })
