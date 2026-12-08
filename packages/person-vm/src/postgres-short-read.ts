@@ -47,7 +47,7 @@ const serverCloseMarginMs = 100;
 // pg_stat_activity.
 const idleBackendExitMarginMs = 250;
 const retainedProofIdleMs = 3_500;
-const projectionReceiptGraceMs = Number(lockTimeout) + serverCloseMarginMs;
+const projectionReceiptGraceMs = 750;
 const shortReadQueueLimit = 32;
 const postgresTextOid = 25;
 
@@ -1095,7 +1095,7 @@ export function createPostgresShortReadPool(
           const remaining = projectionConfirmed
             ? idleTimeout
             : idleTimeout * 2 + transactionTimeoutMs;
-          slot.fencedUntil = now + remaining + serverCloseMarginMs;
+          slot.fencedUntil = now + remaining + idleBackendExitMarginMs;
         } else if (transactionUntil === undefined) {
           // A buffered BEGIN can start near the end of idle. The preceding
           // role probe or session SET can additionally return to idle.

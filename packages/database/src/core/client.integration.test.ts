@@ -111,6 +111,7 @@ async function pauseStatement(
     keepUpstream = false,
     forwardStatement = false,
     holdStatement = false,
+    replyToHeldStatement = false,
     hideParameterStatus = false,
     keepClient = false,
     keepIdleUpstream = false,
@@ -118,6 +119,7 @@ async function pauseStatement(
     keepUpstream?: boolean;
     forwardStatement?: boolean;
     holdStatement?: boolean;
+    replyToHeldStatement?: boolean;
     hideParameterStatus?: boolean;
     keepClient?: boolean;
     keepIdleUpstream?: boolean;
@@ -168,8 +170,10 @@ async function pauseStatement(
     const pause = (statement: string) => {
       matched = true;
       paused = true;
-      // Keep this hop silent even when PostgreSQL later reaps the upstream.
-      muteReplies();
+      if (!replyToHeldStatement) {
+        // Keep this hop silent even when PostgreSQL later reaps the upstream.
+        muteReplies();
+      }
       client.once('close', () => released.resolve());
       first.resolve(statement);
     };
@@ -2965,6 +2969,58 @@ suite('short reads on real PostgreSQL', () => {
     } finally {
       await proxy.close();
       await Promise.all([pool.close(), source.end(), inspector.end()]);
+    }
+  }, 12_000);
+
+  it('accepts a late cancelled binding receipt before reusing the slot', async () => {
+    const url = fixtureUrl();
+    url.searchParams.set('idle_session_timeout', '1500');
+    const proxy = await pauseStatement(
+      url,
+      (sql) => sql.includes('late_binding_reply'),
+      {
+        keepUpstream: true,
+        holdStatement: true,
+        replyToHeldStatement: true,
+      },
+    );
+    const source = postgres(proxy.endpoint.href, { max: 1 });
+    const pool = createPostgresShortReadPool(source.options, {
+      max: 1,
+      retain: true,
+      purpose: 'admission-binding',
+    });
+    const caller = new AbortController();
+    const cancelled = Error('Cancelled after sending the binding query');
+    const readPid = (sql: postgres.ISql) =>
+      sql<{ pid: number }[]>`select pg_backend_pid() as pid`;
+    try {
+      const [old] = await pool.project(AbortSignal.timeout(5_000), readPid);
+      const pending = pool.project(caller.signal, (sql) =>
+        sql.unsafe('select 1 /* late_binding_reply */').simple(),
+      );
+      const outcome = pending.catch((error: unknown) => error);
+      await Promise.race([
+        proxy.statement,
+        outcome.then((cause) => {
+          throw Error('Binding did not reach the proxy', { cause });
+        }),
+      ]);
+      caller.abort(cancelled);
+      await expect(outcome).resolves.toBe(cancelled);
+      const next = pool.project(AbortSignal.timeout(5_000), readPid);
+      void next.catch(() => {});
+      await delay(650);
+      proxy.forwardHeldStatement();
+      expect(proxy.accepted).toHaveBeenCalledOnce();
+      const [replacement] = await next;
+      expect(replacement?.pid).toBeGreaterThan(0);
+      expect(replacement?.pid).not.toBe(old?.pid);
+      expect(proxy.accepted).toHaveBeenCalledTimes(2);
+    } finally {
+      caller.abort(cancelled);
+      await proxy.close();
+      await Promise.all([pool.close(), source.end()]);
     }
   }, 12_000);
 
