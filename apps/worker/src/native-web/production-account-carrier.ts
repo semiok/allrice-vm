@@ -32,6 +32,7 @@ import {
   DataAccessError,
   type DEntryAccountPublicationSource,
   DEntryDelegationHistoryUnavailable,
+  getDatabase,
   readDEntryAccountDirectory,
   readDEntryAccountModelSelection,
   readDEntryDelegationTeam,
@@ -602,7 +603,7 @@ export function createProductionAccountCarrier(
             active.throwIfAborted();
             return value;
           },
-          undefined,
+          getDatabase(),
           { repeatableRead: true },
         ),
       );

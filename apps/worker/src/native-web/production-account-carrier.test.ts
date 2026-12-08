@@ -36,6 +36,9 @@ const nativeWorkspace = {
 
 beforeEach(() => {
   const tx = {} as BusinessTransaction;
+  vi.spyOn(database, 'getDatabase').mockReturnValue(
+    {} as ReturnType<typeof database.getDatabase>,
+  );
   vi.spyOn(database, 'withDatabaseShortRead').mockImplementation(
     (signal, read) => read(tx, signal),
   );

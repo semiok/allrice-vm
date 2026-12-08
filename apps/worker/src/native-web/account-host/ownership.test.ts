@@ -492,6 +492,9 @@ it.each([
     const rejected = Error('physical proof rejected');
     const assertExact = vi.fn().mockRejectedValue(rejected);
     const transaction = {} as BusinessTransaction;
+    vi.spyOn(database, 'getDatabase').mockReturnValue(
+      {} as ReturnType<typeof database.getDatabase>,
+    );
     const snapshot = vi
       .spyOn(database, 'withDatabaseShortRead')
       .mockImplementation((signal, read) => read(transaction, signal));

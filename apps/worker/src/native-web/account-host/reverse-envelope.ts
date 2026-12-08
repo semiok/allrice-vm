@@ -8,6 +8,7 @@ import {
   DEntryA2WriteFrozenError,
   DEntryAccountHostFenceError,
   createDEntryAccountReadBudget,
+  getDatabase,
   withDatabaseShortRead,
   waitForDEntryAccountRead,
   type DEntryAccountReadBudget,
@@ -409,7 +410,7 @@ export function createAccountHostReverseService(
                       lookupStage = 'root-origin';
                       return currentOrigin(entry, id, active, { transaction });
                     },
-                    undefined,
+                    getDatabase(),
                     { repeatableRead: true },
                   );
                 return watchesToolGrants

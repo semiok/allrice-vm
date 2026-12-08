@@ -791,7 +791,7 @@ function accountMuxSource(source) {
     'account-document-open',
   );
   const directoryRead =
-    /withDatabaseShortRead\(\s*signal,\s*async \(tx, active\) => \{\s*await native\.assertCurrent\(context, active, tx\);[\s\S]*?\},\s*undefined,\s*\{\s*repeatableRead: true,?\s*\},?\s*\)/u.exec(
+    /withDatabaseShortRead\(\s*signal,\s*async \(tx, active\) => \{\s*await native\.assertCurrent\(context, active, tx\);[\s\S]*?\},\s*getDatabase\(\),\s*\{\s*repeatableRead: true,?\s*\},?\s*\)/u.exec(
       source,
     )?.[0];
   if (!directoryRead)
