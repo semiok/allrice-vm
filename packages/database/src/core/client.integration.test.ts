@@ -3024,6 +3024,62 @@ suite('short reads on real PostgreSQL', () => {
     }
   }, 12_000);
 
+  it('charges a silent binding to its existing PostgreSQL lifetime', async () => {
+    const url = fixtureUrl();
+    url.searchParams.set('idle_session_timeout', '150');
+    const proxy = await pauseStatement(
+      url,
+      (sql) => sql.includes('silent_binding_reply'),
+      { forwardStatement: true, keepUpstream: true },
+    );
+    const source = postgres(proxy.endpoint.href, { max: 1 });
+    const inspector = postgres(url.href, { max: 1 });
+    const pool = createPostgresShortReadPool(source.options, {
+      max: 1,
+      retain: true,
+      purpose: 'admission-binding',
+    });
+    const caller = new AbortController();
+    const cancelled = Error('Cancelled while PostgreSQL held the binding');
+    const readPid = (sql: postgres.ISql) =>
+      sql<{ pid: number }[]>`select pg_backend_pid() as pid`;
+    try {
+      const [old] = await pool.project(AbortSignal.timeout(5_000), readPid);
+      const pending = pool.project(caller.signal, (sql) =>
+        sql.unsafe('select pg_sleep(2.75) /* silent_binding_reply */').simple(),
+      );
+      const outcome = pending.catch((error: unknown) => error);
+      await Promise.race([
+        proxy.statement,
+        outcome.then((cause) => {
+          throw Error('Binding did not reach the proxy', { cause });
+        }),
+      ]);
+      caller.abort(cancelled);
+      await expect(outcome).resolves.toBe(cancelled);
+      const successor = vi.fn(readPid);
+      const next = pool.project(new AbortController().signal, successor);
+      void next.catch(() => {});
+      await proxy.released;
+      await expect(
+        inspector`select state from pg_stat_activity where pid = ${old!.pid}`,
+      ).resolves.toEqual([{ state: 'active' }]);
+      expect(proxy.accepted).toHaveBeenCalledOnce();
+      expect(successor).not.toHaveBeenCalled();
+      const [replacement] = await next;
+      expect(replacement?.pid).toBeGreaterThan(0);
+      expect(replacement?.pid).not.toBe(old?.pid);
+      expect(proxy.accepted).toHaveBeenCalledTimes(2);
+      await expect(
+        inspector`select pid from pg_stat_activity where pid = ${old!.pid}`,
+      ).resolves.toEqual([]);
+    } finally {
+      caller.abort(cancelled);
+      await proxy.close();
+      await Promise.all([pool.close(), source.end(), inspector.end()]);
+    }
+  }, 12_000);
+
   it.each([false, true])(
     'holds predecessor capacity through a process exit with startup unconfirmed=%s',
     async (unconfirmed) => {
