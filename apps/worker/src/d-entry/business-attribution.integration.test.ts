@@ -1580,7 +1580,7 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
           expect(readWarnings).toHaveBeenCalledWith(
             '[person-vm] account Guest session read failed',
             expect.objectContaining({
-              stage: 'projection',
+              stage: 'delivery',
               errorCode: 'AUTHORIZATION_DENIED',
             }),
           );

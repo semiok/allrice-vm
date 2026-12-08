@@ -20,7 +20,11 @@ import {
   createLinkedAbortSignal,
   withLinkedAbortSignal,
 } from '@allrice/person-vm';
-import { awaitAccountVmShortRead } from '../../person-vm/model-authorization/authority-read.js';
+import {
+  accountAuthorityTemporarilyUnavailable,
+  accountVmShortReadPoolBusy,
+  awaitAccountAuthorityRead,
+} from '../../person-vm/model-authorization/authority-read.js';
 import {
   accountModelSelectionEnabled,
   readAccountModelForRoot,
@@ -251,7 +255,7 @@ async function readBindingDecision<T>(
           throw error;
         }
       },
-      undefined,
+      getDatabase(),
       { repeatableRead: true },
     );
   } catch (error) {
@@ -351,7 +355,7 @@ async function readPreparedVocational(
         },
         tx,
       ),
-    undefined,
+    getDatabase(),
     { repeatableRead: true },
   );
 }
@@ -376,8 +380,12 @@ export function readAccountTurnContext(
     async (active) => {
       const adapter = entry.adapter;
       const readBinding = turnBindingRead(binding, requestId);
-      const sessionBinding = await awaitAccountVmShortRead(active, () =>
-        probeAccountTurnBinding(active, readBinding, verifyCurrentHost),
+      const sessionBinding = await awaitAccountAuthorityRead(
+        active,
+        () => probeAccountTurnBinding(active, readBinding, verifyCurrentHost),
+        (error) =>
+          !accountVmShortReadPoolBusy(error) &&
+          accountAuthorityTemporarilyUnavailable(error),
       );
       if (sessionBinding === accountTurnBindingBlocked)
         return accountTurnBindingPending;
@@ -427,8 +435,10 @@ export function readAccountTurnContext(
       });
       const brand = body.args.brandMedia
         ? optionalProjection(active, optionalUntil, (checking) =>
-            withDatabaseShortRead(checking, (tx) =>
-              readGuestBrandMediaGrant(tx, binding),
+            withDatabaseShortRead(
+              checking,
+              (tx) => readGuestBrandMediaGrant(tx, binding),
+              getDatabase(),
             ),
           ).then((grant) => {
             // A BrandMedia writer uses its own tools. End any speculative

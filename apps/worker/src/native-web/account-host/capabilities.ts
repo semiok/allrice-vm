@@ -661,12 +661,24 @@ export function createAccountHostCapabilityHandler(
           throw error;
         });
         stage = 'delivery';
-        // Goal commands can query the session from Guest while their Host
-        // writer owns the row. Keep this legacy query reentrant.
-        await assertExact(entry, checking, true, job.jobId, {
-          shortRead: true,
+        // Check the binding again in the delivery snapshot. Goal commands
+        // can reenter this endpoint while their Host writer owns the row.
+        return withDatabaseShortRead(
+          checking,
+          async (tx, active) => {
+            await assertExact(entry, active, true, job.jobId, {
+              shortRead: true,
+              transaction: tx,
+            });
+            if (result) await assertDEntryA2WriteOpen(tx, origin.binding);
+            return result;
+          },
+          getDatabase(),
+          { repeatableRead: true },
+        ).catch((error: unknown) => {
+          if (error instanceof DEntryA2WriteFrozenError) return null;
+          throw error;
         });
-        return result;
       }).catch((error: unknown) => {
         if (projectionFailure !== undefined && projectionFailure !== error)
           logGuestReadFailure('projection', projectionFailure, active);
