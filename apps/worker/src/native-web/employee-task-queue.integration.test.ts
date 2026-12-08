@@ -2001,6 +2001,10 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         }),
       };
       expect(await queue.settleGoal(host, activation, close)).toBe('pending');
+      await expect(queue.readGoalWorkHint(host, signal)).resolves.toEqual({
+        retired: true,
+        active: true,
+      });
       expect((await queue.listGoalActivations(host))[0]?.rounds).toEqual([
         first,
         second,
@@ -2012,6 +2016,10 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         finishDEntryA2Write(tx, host, jobId, f.a.nativeSessionId, operationId),
       );
       expect(await queue.settleRetiredGoals(host, signal)).toBe(1);
+      await expect(queue.readGoalWorkHint(host, signal)).resolves.toEqual({
+        retired: false,
+        active: false,
+      });
       expect(await queue.readHostActivity(host)).toEqual({
         active: 0,
         queued: 0,
@@ -5354,6 +5362,71 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     ).resolves.toBe('native ACK');
     expect(deliver).toHaveBeenCalledOnce();
   });
+
+  it.for(['notify', 'rescan'] as const)(
+    'claims a new prompt after an empty idle scan through %s',
+    async (delivery, test) => {
+      const f = await setup();
+      await openModelGate(test);
+      await f.queue.configureAccount(f.initial.personId, 1);
+      const deny = async () => {
+        throw new DataAccessError('authorization_denied');
+      };
+      const listened = deferred();
+      const hints = vi.spyOn(database, 'withDatabaseShortReadProjection');
+      const writer = vi.spyOn(f.hostStore, 'withWriter');
+      if (delivery === 'rescan') vi.stubEnv('DATABASE_URL', undefined);
+      const runtime = createAccountTaskRuntime({
+        host: f.initial,
+        lifetime: test.signal,
+        store: f.hostStore,
+        onTaskWake: (taskId) => {
+          if (taskId === undefined) listened.resolve();
+        },
+        authorizePrompt: deny,
+        businessProof: {
+          assertSource: deny,
+          assertBuiltinModule: deny,
+          assertScheduleAdmission: deny,
+        },
+        ports: {
+          sessionAuthority: f.sessionAuthority,
+          sessionNative: f.sessionNative,
+          recoveryAuthority: { withCurrent: deny },
+          nativeInbox: { send: f.send, observe: f.observe, resume: f.resume },
+        },
+      });
+      vi.stubEnv('DATABASE_URL', isolated.databaseUrl);
+      try {
+        if (delivery === 'notify') await listened.promise;
+        await vi.waitFor(async () => {
+          const reads = await Promise.allSettled(
+            hints.mock.results.map(({ value }) => value),
+          );
+          expect(reads).toContainEqual({
+            status: 'fulfilled',
+            value: [
+              expect.objectContaining({ recover: false, dispatch: false }),
+            ],
+          });
+        });
+        expect(writer).not.toHaveBeenCalled();
+        const ticket = await f.prompt(f.a, randomUUID(), '整理今天的工作记录');
+        await vi.waitFor(
+          async () => {
+            expect(await f.state(ticket.id)).toBe('running');
+          },
+          { timeout: delivery === 'notify' ? 4_500 : 8_000 },
+        );
+        expect(writer).toHaveBeenCalled();
+        expect(f.send.mock.calls.map(([task]) => task.id)).toEqual([ticket.id]);
+      } finally {
+        await runtime.close();
+        writer.mockRestore();
+        hints.mockRestore();
+      }
+    },
+  );
 
   it('uses A5 occurrence authority at schedule enqueue and again before the A4 native inbox write', async (test) => {
     const f = await setup();

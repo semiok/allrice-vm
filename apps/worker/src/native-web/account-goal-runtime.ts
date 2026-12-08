@@ -402,7 +402,9 @@ export function createAccountGoalRuntime({
       return line === undefined ? result.value : result.commandResult;
     },
     async observe(signal: AbortSignal, enabled: boolean) {
-      await queue.settleRetiredGoals(host, signal);
+      const work = await queue.readGoalWorkHint(host, signal);
+      if (work.retired) await queue.settleRetiredGoals(host, signal);
+      if (!work.active) return;
       const tasks = await queue.listGoalActivations(host);
       await Promise.allSettled(
         tasks.map(async (task) => {

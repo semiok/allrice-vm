@@ -197,14 +197,22 @@ export function createAccountHostSupervisor(input: {
   ) {
     const key = record.key;
     signal.throwIfAborted();
-    await store.registerJob(key, live.jobId);
-    for (const prior of await store.readRecoveryCandidates(key)) {
-      const decision = await recoveryDecision(port, key, prior, signal);
+    const alreadyPublished =
+      record.phase === 'running' && record.jobId === live.jobId;
+    if (!alreadyPublished) await store.registerJob(key, live.jobId);
+    if (
+      !alreadyPublished ||
+      (await store.readyHostHasRecovery(key, live.jobId, signal))
+    ) {
+      for (const prior of await store.readRecoveryCandidates(key)) {
+        const decision = await recoveryDecision(port, key, prior, signal);
+        signal.throwIfAborted();
+        await store.recordRecovery(key, prior, decision);
+      }
       signal.throwIfAborted();
-      await store.recordRecovery(key, prior, decision);
+      await store.publishReady(key);
     }
     signal.throwIfAborted();
-    await store.publishReady(key);
     await input.onReady?.(key, live.jobId, signal);
     return { kind: 'ready', host: key } as const;
   }
@@ -408,7 +416,7 @@ export function createAccountHostSupervisor(input: {
      * loop. Each iteration joins before the next; an unknown stop is retried
      * by observation only. There is no expiry-based writer takeover. */
     async supervise(options: {
-      currentVm(): Promise<DEntryAccountVm | null>;
+      currentVm(): Promise<DEntryAccountVm | null | 'retired'>;
       intervalMs: number;
       onError(
         error: unknown,
@@ -423,6 +431,7 @@ export function createAccountHostSupervisor(input: {
         let phase: AccountHostReconciliationStage = 'physical-vm';
         try {
           const vm = await options.currentVm();
+          if (vm === 'retired') return;
           if (vm)
             await reconcile(vm, lifetime, (stage) => {
               phase = stage;

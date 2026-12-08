@@ -967,6 +967,9 @@ export function createEmployeeTaskDispatcher(input: {
   }
 
   return {
+    hasUnoffered() {
+      return unoffered.size > 0;
+    },
     async dispatchOne(
       signal: AbortSignal,
       deferUntil?: (deadline: number) => void,

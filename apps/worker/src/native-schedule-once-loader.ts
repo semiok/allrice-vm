@@ -390,7 +390,7 @@ export function createNativeOnceWorkerService(
   input: {
     workerId: string;
     source: NativeScheduleControlSource | null;
-    readMaintenance: () => Promise<Maintenance>;
+    readMaintenance: (signal?: AbortSignal) => Promise<Maintenance>;
     onDelivery?: () => void;
   },
   testPorts: {
@@ -424,10 +424,10 @@ export function createNativeOnceWorkerService(
     }
     return !stopped;
   };
-  const admissionOpen = async () => {
+  const admissionOpen = async (signal?: AbortSignal) => {
     if (!runtime || stopped) return false;
     try {
-      return await observeMaintenance(await input.readMaintenance());
+      return await observeMaintenance(await input.readMaintenance(signal));
     } catch {
       await stop();
       throw new NativeScheduleOnceError('closed');

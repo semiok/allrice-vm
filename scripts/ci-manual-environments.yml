@@ -153,6 +153,7 @@ files:
     - apps/worker/src/native-schedule-once.test.ts
   db:
     - apps/worker/src/d-entry/account-stream-authority.integration.test.ts
+    - apps/worker/src/worker-database-readiness.integration.test.ts
     - apps/worker/src/native-web/a5-vocational-backends.integration.test.ts
     - apps/worker/src/native-web/account-authority-cache.integration.test.ts
     - apps/worker/src/native-web/account-host-supervisor.integration.test.ts

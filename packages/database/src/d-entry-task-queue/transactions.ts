@@ -1,4 +1,8 @@
-import type { Sql, TransactionSql } from 'postgres';
+import type { ISql, PendingQuery, Row, Sql, TransactionSql } from 'postgres';
+import {
+  withDatabaseShortRead,
+  withDatabaseShortReadProjection,
+} from '../core/client.ts';
 import { lockQuota } from './sql.ts';
 import type {
   DEntryTaskHost,
@@ -55,7 +59,21 @@ export function createQueueTransactions(
     }
   }
 
-  return { transaction, hostTransaction };
+  function readHint<Rows extends Row[]>(
+    signal: AbortSignal,
+    query: (sql: ISql) => PendingQuery<Rows>,
+  ) {
+    return withDatabaseShortReadProjection(signal, query, db);
+  }
+
+  function readSnapshot<T>(
+    signal: AbortSignal,
+    read: (tx: TransactionSql) => Promise<T>,
+  ) {
+    return withDatabaseShortRead(signal, read, db, { repeatableRead: true });
+  }
+
+  return { transaction, hostTransaction, readHint, readSnapshot };
 }
 
 export type QueueTransactions = ReturnType<typeof createQueueTransactions>;

@@ -16,6 +16,7 @@ import {
   getDatabase,
   readDEntryTeamReturns,
   subscribeDEntryTaskWakeups,
+  withDatabaseShortReadProjection,
   type DEntryAccountHostStore,
   type DEntryTeamReturn,
 } from '@allrice/database';
@@ -157,7 +158,8 @@ export function createAccountTaskRuntime(input: {
     input.lifetime,
     closing.signal,
   ]).signal;
-  const queue = createDEntryTaskQueue(undefined, input.store, {
+  const db = getDatabase();
+  const queue = createDEntryTaskQueue(db, input.store, {
     requireCutover: true,
   });
   const business = createProductionDEntryBusiness({
@@ -294,24 +296,32 @@ export function createAccountTaskRuntime(input: {
     let databaseUnavailable = false;
     try {
       while (!lifetime.aborted) {
+        let readingHint = false;
         try {
           // Snapshot before the read so a commit concurrent with an empty
           // scan cannot be lost between the database and the wait.
           const revision = dispatchWake.snapshot();
           const failure = offerErrors.shift();
           if (failure) throw failure.cause;
-          let deadline = Infinity;
+          const started = performance.now();
+          readingHint = true;
+          const hint = await queue.readDispatchHint(input.host, lifetime);
+          readingHint = false;
+          let deadline =
+            hint.retryAfterMs === null ? Infinity : started + hint.retryAfterMs;
           const progressed =
-            (await write(() =>
-              dispatcher.recoverOne(lifetime, observeTicket),
-            )) ||
-            (await dispatcher.dispatchOne(
-              lifetime,
-              (next) => {
-                deadline = next;
-              },
-              dispatchLane,
-            ));
+            (hint.recover &&
+              (await write(() =>
+                dispatcher.recoverOne(lifetime, observeTicket),
+              ))) ||
+            ((hint.dispatch || dispatcher.hasUnoffered()) &&
+              (await dispatcher.dispatchOne(
+                lifetime,
+                (next) => {
+                  deadline = next;
+                },
+                dispatchLane,
+              )));
           if (!progressed)
             await dispatchWake.wait(
               revision,
@@ -337,10 +347,14 @@ export function createAccountTaskRuntime(input: {
             await delay(200, undefined, { signal: lifetime, ref: false });
             continue;
           }
-          if (accountTaskDatabaseUnavailable(error)) {
+          const code = databaseErrorCode(error);
+          if (
+            accountTaskDatabaseUnavailable(error) ||
+            (readingHint && (code === '55P03' || code === '57014'))
+          ) {
             if (!databaseUnavailable)
               console.warn('[person-vm] account task database unavailable', {
-                code: databaseErrorCode(error),
+                code,
               });
             databaseUnavailable = true;
             // Renew neither quota nor native effects while PG is unavailable.
@@ -402,17 +416,24 @@ export function createAccountTaskRuntime(input: {
         if (full || tickets.length) {
           if (full) fullObservationAt = Infinity;
           try {
-            const observing = await dispatcher.observeRunning(
+            const wanted = full ? undefined : tickets;
+            const observing = (await queue.hasActiveAttemptHint(
+              input.host,
               lifetime,
-              full ? undefined : tickets,
-              write,
-              (taskId, observe) => {
-                // A directed scan will read this ticket after the pending
-                // hint. A full scan may already hold an older DB snapshot.
-                if (!full || !observationTickets.has(taskId))
-                  observeTask(taskId, observe);
-              },
-            );
+              wanted,
+            ))
+              ? await dispatcher.observeRunning(
+                  lifetime,
+                  wanted,
+                  write,
+                  (taskId, observe) => {
+                    // A directed scan will read this ticket after the pending
+                    // hint. A full scan may already hold an older DB snapshot.
+                    if (!full || !observationTickets.has(taskId))
+                      observeTask(taskId, observe);
+                  },
+                )
+              : dispatcher.hasUnoffered();
             if (full || observing)
               fullObservationAt = Math.min(
                 fullObservationAt,
@@ -524,15 +545,15 @@ export function createAccountTaskRuntime(input: {
     try {
       while (!lifetime.aborted) {
         const revision = teamWake.snapshot();
-        const ready = await getDatabase()
-          .begin('read only', async (tx) => {
-            await tx`set local statement_timeout = '1500ms'`;
-            return readDEntryTeamReturns(tx, input.host);
-          })
-          .catch((error: unknown) => {
-            pending(error);
-            return [];
-          });
+        using scan = createLinkedAbortSignal([lifetime], { timeoutMs: 1500 });
+        const ready = await withDatabaseShortReadProjection(
+          scan.signal,
+          (sql) => readDEntryTeamReturns(sql, input.host),
+          getDatabase(),
+        ).catch((error: unknown) => {
+          pending(error);
+          return [];
+        });
         for (const delivery of ready) {
           lifetime.throwIfAborted();
           try {

@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import type { TransactionSql } from 'postgres';
+import type { ISql, TransactionSql } from 'postgres';
 import { UuidSchema } from '@allrice/contracts';
 import {
   assertDEntryTaskNativeAcceptance,
@@ -40,8 +40,60 @@ import type {
 
 import { stageDEntryTaskWake } from './wakeups.ts';
 
+function predecessorTasks(sql: ISql, host: DEntryTaskHost) {
+  return sql`from allrice_d_entry_task_queue
+    where person_id=${host.personId} and organization_id=${host.organizationId}
+      and vm_id=${host.vmId} and claim_generation<>${host.generation}
+      and source<>'goal' and state in ('reserved','dispatching','running','recovering','uncertain')`;
+}
+
+function unacceptedDispatch(sql: ISql, host: DEntryTaskHost) {
+  return sql`from allrice_d_entry_task_queue q
+    where q.person_id=${host.personId} and q.organization_id=${host.organizationId}
+      and q.vm_id=${host.vmId} and q.claim_generation=${host.generation}
+      and q.source<>'goal' and q.state in ('dispatching','recovering','uncertain')
+      and q.native_operation='dispatch' and q.no_acceptance_retryable is not null`;
+}
+
+function nextRetry(sql: ISql, host: DEntryTaskHost) {
+  return sql`select ceil(extract(epoch from (min(q.eligible_at)-statement_timestamp()))*1000)::float8
+    from allrice_d_entry_task_queue q
+    where q.person_id=${host.personId} and q.organization_id=${host.organizationId}
+      and q.vm_id=${host.vmId} and q.source<>'goal' and q.state='queued'
+      and q.eligible_at>statement_timestamp()`;
+}
+
+function activeAttempts(sql: ISql, host: DEntryTaskHost) {
+  return sql`from allrice_d_entry_task_queue
+    where person_id=${host.personId} and organization_id=${host.organizationId}
+      and vm_id=${host.vmId} and claim_generation=${host.generation}
+      and source<>'goal' and state in ('reserved','dispatching','running','recovering','uncertain')
+      and native_attempt_id is not null`;
+}
+
+async function readHostActivityCounts(
+  tx: TransactionSql,
+  host: DEntryTaskHost,
+) {
+  const [row] = await tx<
+    { queued: number; active: number; uncertain: number }[]
+  >`
+    select (count(*) filter (where state='queued'
+        and (source<>'goal' or native_attempt_id is not null
+          or native_message_id is not null or checkpoint is not null)))::integer as queued,
+      (count(*) filter (where state<>'queued'))::integer as active,
+      (count(*) filter (where state='uncertain'))::integer as uncertain
+    from allrice_d_entry_task_queue where person_id=${host.personId}
+      and organization_id=${host.organizationId} and vm_id=${host.vmId}
+      and state in ('queued','reserved','dispatching','running','recovering','uncertain')`;
+  await tx`set local statement_timeout = '1500ms'`;
+  const { readDEntryTeamReturns } = await import('../d-entry-team-returns.ts');
+  const pendingReturn = (await readDEntryTeamReturns(tx, host)).length > 0;
+  return { ...row!, queued: row!.queued + Number(pendingReturn) };
+}
+
 export function createExecutionMethods(
-  { transaction, hostTransaction }: QueueTransactions,
+  { transaction, hostTransaction, readHint, readSnapshot }: QueueTransactions,
   authority: DEntryTaskHostAuthority | undefined,
 ) {
   function change(
@@ -219,19 +271,9 @@ export function createExecutionMethods(
       { unaccepted: Row | null; retry_after_ms: number | null }[]
     >`
       select (
-        select row_to_json(q) from allrice_d_entry_task_queue q
-        where q.person_id=${host.personId} and q.organization_id=${host.organizationId}
-          and q.vm_id=${host.vmId} and q.claim_generation=${host.generation}
-          and q.source<>'goal' and q.state in ('dispatching','recovering','uncertain')
-          and q.native_operation='dispatch' and q.no_acceptance_retryable is not null
+        select row_to_json(q) ${unacceptedDispatch(tx, host)}
         order by q.dispatch_position limit 1
-      ) as unaccepted, (
-        select ceil(extract(epoch from (min(q.eligible_at)-statement_timestamp()))*1000)::float8
-        from allrice_d_entry_task_queue q
-        where q.person_id=${host.personId} and q.organization_id=${host.organizationId}
-          and q.vm_id=${host.vmId} and q.source<>'goal' and q.state='queued'
-          and q.eligible_at>statement_timestamp()
-      ) as retry_after_ms`;
+      ) as unaccepted, (${nextRetry(tx, host)}) as retry_after_ms`;
     return {
       unaccepted: result?.unaccepted ? claim(result.unaccepted) : null,
       retryAfterMs: result?.retry_after_ms ?? null,
@@ -239,6 +281,48 @@ export function createExecutionMethods(
   }
 
   return {
+    /** Only steers a periodic scan. Quota, session order and authority must
+     * be rechecked by the existing writer even when a hint finds work. */
+    async readDispatchHint(host: DEntryTaskHost, signal: AbortSignal) {
+      const [hint] = await readHint(
+        signal,
+        (sql) =>
+          sql<
+            {
+              recover: boolean;
+              dispatch: boolean;
+              retryAfterMs: number | null;
+            }[]
+          >`
+          select exists (select 1 ${predecessorTasks(sql, host)}) as recover,
+            (exists (select 1 ${unacceptedDispatch(sql, host)})
+              or exists (select 1 from allrice_d_entry_task_queue q
+                where q.person_id=${host.personId} and q.organization_id=${host.organizationId}
+                  and q.source<>'goal' and q.state in ('queued','reserved')
+                  and (q.vm_id<>${host.vmId}
+                    or (q.state='queued' and q.eligible_at<=statement_timestamp())
+                    or (q.state='reserved' and q.claim_generation=${host.generation})))
+            ) as dispatch, (${nextRetry(sql, host)}) as "retryAfterMs"`,
+      );
+      return hint!;
+    },
+
+    async hasActiveAttemptHint(
+      host: DEntryTaskHost,
+      signal: AbortSignal,
+      ids?: readonly string[],
+    ) {
+      const [hint] = await readHint(
+        signal,
+        (sql) =>
+          sql<{ pending: boolean }[]>`select exists (
+          select 1 ${activeAttempts(sql, host)}
+          ${ids ? sql`and id in ${sql(ids)}` : sql``}
+        ) as pending`,
+      );
+      return hint?.pending === true;
+    },
+
     reserve(host: DEntryTaskHost) {
       return hostTransaction(host, (writer, limit) =>
         reserve(host, writer, limit),
@@ -463,13 +547,7 @@ export function createExecutionMethods(
     recoverNext(host: DEntryTaskHost) {
       return hostTransaction(host, async (writer) => {
         const { tx } = writer;
-        const [row] = await tx<Row[]>`select * from allrice_d_entry_task_queue
-          where person_id=${host.personId} and organization_id=${host.organizationId}
-            and vm_id=${host.vmId} and state in ${tx([
-              ...queueTransitions.releaseReservation.from,
-              ...queueTransitions.adoptPredecessor.from,
-            ])} and claim_generation<>${host.generation}
-            and source<>'goal'
+        const [row] = await tx<Row[]>`select * ${predecessorTasks(tx, host)}
           order by position limit 1`;
         if (!row) return null;
         if (row.state === queueTransitions.releaseReservation.from[0]) {
@@ -507,10 +585,7 @@ export function createExecutionMethods(
       const wantedIds = filter && 'ids' in filter ? filter.ids : undefined;
       if (!authority) throw Error('D_ENTRY_TASK_HOST_FENCE_REQUIRED');
       async function read(tx: TransactionSql) {
-        const rows = await tx<Row[]>`select * from allrice_d_entry_task_queue
-          where person_id=${host.personId} and organization_id=${host.organizationId}
-            and vm_id=${host.vmId} and claim_generation=${host.generation}
-            and source<>'goal' and state in ${tx(active)} and native_attempt_id is not null
+        const rows = await tx<Row[]>`select * ${activeAttempts(tx, host)}
             ${
               ticket
                 ? tx`and id=${ticket.id} and claim_id=${ticket.claimId}
@@ -587,31 +662,22 @@ export function createExecutionMethods(
 
     /** Idle inspection normally uses the live A3 writer fence. During the
      * physical idle-stop callback, pass its exact private freeze owner token. */
+    /** Idle pre-sampling only. A stop still rechecks under its physical lease. */
+    readHostActivitySnapshot(host: DEntryTaskHost, signal: AbortSignal) {
+      return readSnapshot(signal, (tx) => readHostActivityCounts(tx, host));
+    },
+
     readHostActivity(host: DEntryTaskHost, freezeOwner?: string) {
-      async function counts(tx: TransactionSql) {
-        const [row] = await tx<
-          { queued: number; active: number; uncertain: number }[]
-        >`
-          select (count(*) filter (where state='queued'
-              and (source<>'goal' or native_attempt_id is not null
-                or native_message_id is not null or checkpoint is not null)))::integer as queued,
-            (count(*) filter (where state in ${tx(active)}))::integer as active,
-            (count(*) filter (where state='uncertain'))::integer as uncertain
-          from allrice_d_entry_task_queue where person_id=${host.personId}
-            and organization_id=${host.organizationId} and vm_id=${host.vmId}`;
-        await tx`set local statement_timeout = '1500ms'`;
-        const { readDEntryTeamReturns } =
-          await import('../d-entry-team-returns.ts');
-        const pendingReturn =
-          (await readDEntryTeamReturns(tx, host)).length > 0;
-        return { ...row!, queued: row!.queued + Number(pendingReturn) };
-      }
       if (!freezeOwner) {
         if (!authority) throw Error('D_ENTRY_TASK_HOST_FENCE_REQUIRED');
-        return authority.withWriter(host, ({ tx }) => counts(tx));
+        return authority.withWriter(host, ({ tx }) =>
+          readHostActivityCounts(tx, host),
+        );
       }
       return transaction(async (tx) =>
-        (await currentStopLease(tx, host, freezeOwner)) ? counts(tx) : null,
+        (await currentStopLease(tx, host, freezeOwner))
+          ? readHostActivityCounts(tx, host)
+          : null,
       );
     },
   };

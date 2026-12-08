@@ -175,6 +175,12 @@ function terminalVmStopAudit(sql: ISql, key: DEntryAccountHostKey) {
     order by id desc limit 1`;
 }
 
+function predecessorRecovery(sql: ISql, key: DEntryAccountHostKey) {
+  return sql`person_id=${key.personId} and organization_id=${key.organizationId}
+    and generation<>${key.generation} and stage<>'finished'
+    and superseded_by is null and recovery_generation is distinct from ${key.generation}`;
+}
+
 async function exact(
   tx: TransactionSql,
   key: DEntryAccountHostKey,
@@ -882,6 +888,37 @@ export function createDEntryAccountHostStore(
       });
     },
 
+    /** An already-published job still needs current physical and A3 evidence.
+     * Only a positive predecessor hint enters the recovery writer. */
+    readyHostHasRecovery(
+      key: DEntryAccountHostKey,
+      jobId: string,
+      signal: AbortSignal,
+    ) {
+      return withDatabaseShortRead(
+        signal,
+        async (tx, active) => {
+          if (options.requireCutover)
+            await assertDEntryCutoverAdmission(tx, 'account', active);
+          const [row] = await tx<{ recovery: boolean }[]>`
+          select exists (select 1 from allrice_d_entry_account_execution_fences
+            where ${predecessorRecovery(tx, key)}) as recovery
+          from person_virtual_machines vm
+          join allrice_d_entry_account_hosts host using
+            (person_id,organization_id,vm_id,instance_id,lease_epoch)
+          where vm.person_id=${key.personId} and vm.organization_id=${key.organizationId}
+            and vm.vm_id=${key.vmId} and vm.instance_id=${key.instanceId}
+            and vm.lease_epoch=${key.leaseEpoch} and vm.phase='running'
+            and vm.disk_retained and vm.native_created and vm.lease_owner is null
+            and host.generation=${key.generation} and host.phase='running'
+            and host.job_id=${jobId}`;
+          if (!row) return denied();
+          return row.recovery;
+        },
+        sql,
+      );
+    },
+
     async publishReady(key: DEntryAccountHostKey) {
       return sql.begin(async (tx) => {
         if (options.requireCutover)
@@ -892,9 +929,7 @@ export function createDEntryAccountHostStore(
         if (row.phase === 'running') return;
         const [unfinished] = await tx`select execution_id
           from allrice_d_entry_account_execution_fences
-          where person_id=${key.personId} and organization_id=${key.organizationId}
-            and generation<>${key.generation} and stage<>'finished'
-            and superseded_by is null and recovery_generation is distinct from ${key.generation}
+          where ${predecessorRecovery(tx, key)}
           limit 1`;
         if (unfinished) denied();
         await tx`update allrice_d_entry_account_hosts set phase='running',
@@ -1128,6 +1163,62 @@ export function createDEntryAccountHostStore(
         : null;
     },
 
+    /** Retire polling only against a terminal physical row and a joined Host.
+     * An idle dispatch audit can still own cleanup after the physical stop. */
+    async canRetirePhysicalWatch(
+      vm: Omit<DEntryAccountVm, 'instanceId'> & { instanceId: string | null },
+      signal: AbortSignal,
+    ) {
+      const [proof] = await withDatabaseShortReadProjection(
+        signal,
+        (reader) =>
+          reader<{ terminal: boolean }[]>`select true as terminal
+          from person_virtual_machines vm
+          where vm.person_id=${vm.personId} and vm.organization_id=${vm.organizationId}
+            and vm.vm_id=${vm.vmId} and vm.lease_epoch=${vm.leaseEpoch}
+            and vm.instance_id is not distinct from ${vm.instanceId}::uuid
+            and vm.phase in ('stopped','cold','deleted')
+            and (vm.stopped_at is not null
+              or (vm.phase='deleted' and vm.instance_id is null and not vm.native_created))
+            and vm.egress_receipt is null and vm.lease_owner is null
+            and not exists (select 1 from allrice_d_entry_account_hosts host
+              where host.person_id=vm.person_id
+                and (host.phase<>'stopped' or host.stop_receipt is null))
+            and not exists (select 1 from allrice_d_entry_account_execution_fences recovery
+              where recovery.person_id=vm.person_id and recovery.organization_id=vm.organization_id
+                and recovery.stage<>'finished' and recovery.superseded_by is null)
+            and not (
+              vm.phase='deleted' and vm.disk_retained and vm.instance_id is null
+              and exists (select 1 from allrice_audit_events erasing
+                where erasing.organization_id=vm.organization_id
+                  and erasing.resource_type='person_vm' and erasing.resource_id=vm.vm_id
+                  and erasing.action='person_vm.platform.purge-disk.erasing'
+                  and erasing.metadata @> jsonb_build_object(
+                    'personId', vm.person_id, 'leaseEpoch', vm.lease_epoch
+                  ))
+            )
+            and not exists (
+              select 1 from (
+                select id, request_id, result from person_vm_audit
+                where person_id=vm.person_id and organization_id=vm.organization_id
+                  and vm_id=vm.vm_id and lease_epoch=vm.lease_epoch
+                  and action='stop.idle-dispatch'
+                order by id desc limit 1
+              ) idle where idle.result='started' or (
+                idle.result='succeeded' and not exists (
+                  select 1 from person_vm_audit receipt
+                  where receipt.vm_id=vm.vm_id and receipt.person_id=vm.person_id
+                    and receipt.organization_id=vm.organization_id and receipt.lease_epoch=vm.lease_epoch
+                    and receipt.id>idle.id and receipt.request_id=idle.request_id
+                    and receipt.action='stop' and receipt.result='succeeded'
+                )
+              )
+            )`,
+        sql,
+      );
+      return proof?.terminal === true;
+    },
+
     async confirmStopped(proof: DEntryAccountHostStop) {
       return sql.begin(async (tx) => {
         const key = proof.host;
@@ -1211,9 +1302,7 @@ export function createDEntryAccountHostStore(
         await exact(tx, key, ['starting', 'running']);
         const rows = await tx<ExecutionRow[]>`select *
           from allrice_d_entry_account_execution_fences
-          where person_id=${key.personId} and organization_id=${key.organizationId}
-            and generation<>${key.generation} and stage<>'finished'
-            and superseded_by is null and recovery_generation is distinct from ${key.generation}`;
+          where ${predecessorRecovery(tx, key)}`;
         return rows.map(execution);
       });
     },
@@ -1240,6 +1329,8 @@ export function createDEntryAccountHostStore(
       )
         denied();
       return sql.begin(async (tx) => {
+        if (options.requireCutover)
+          await assertDEntryCutoverAdmission(tx, 'account');
         await lockCurrentVm(tx, key);
         await exact(tx, key, ['starting', 'running']);
         const [recorded] =

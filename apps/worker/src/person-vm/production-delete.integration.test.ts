@@ -1692,7 +1692,19 @@ suite(
       nativeStates.set(vmId, 'running');
       const accountStore = createDEntryAccountHostStore(fixture.db);
       const failure = Error('isolated account dispatcher failure');
-      vi.spyOn(accountStore, 'withWriter').mockRejectedValueOnce(failure);
+      const writer = vi
+        .spyOn(accountStore, 'withWriter')
+        .mockRejectedValueOnce(failure);
+      // An empty dispatcher no longer calls the writer. Stage a due task
+      // so this fixture still fails at its original writer boundary.
+      const ticket = randomUUID();
+      await fixture.db`insert into allrice_d_entry_task_quotas (person_id)
+        values (${personId}) on conflict do nothing`;
+      await fixture.db`insert into allrice_d_entry_task_queue
+        (id,position,dispatch_position,person_id,organization_id,workspace_id,employee_instance_id,
+          thread_id,vm_id,native_session_id,source,request_id,input)
+        values (${ticket},1,1,${personId},${owner.organizationId},${owner.workspaceId},
+          ${randomUUID()},${randomUUID()},${vmId},${randomUUID()},'schedule',${randomUUID()},'{}')`;
       const forbidden = async () => {
         throw Error('unexpected native task');
       };
@@ -1739,6 +1751,8 @@ suite(
       };
       try {
         await expect(runtime.done).rejects.toBe(failure);
+        expect(writer).toHaveBeenCalledOnce();
+        await fixture.db`delete from allrice_d_entry_task_queue where id=${ticket}`;
         expect(runtime.revoked.reason).toBe(failure);
         expect(await purge()).toEqual({
           status: 409,
@@ -1764,6 +1778,7 @@ suite(
       } finally {
         retireAccount.delete(vmId);
         await Promise.allSettled([runtime.close()]);
+        await fixture.db`delete from allrice_d_entry_task_queue where id=${ticket}`;
       }
     });
     async function createTarget(role: 'admin' | 'member' = 'member') {
