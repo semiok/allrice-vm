@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import type { LlmResolvedModelInfo } from '@deepseek-ai/dsh-llm';
 import type { ModelCallBinding, ModelRouteKey } from './contract.ts';
 
 type AttemptKind = NonNullable<ModelCallBinding['native']['attemptKind']>;
@@ -51,7 +52,7 @@ export function selectScopedModel(
 }
 
 type RootModel = ModelRouteKey & {
-  modelInfo: { reasoning?: { defaultEffort?: string } };
+  modelInfo: LlmResolvedModelInfo;
 };
 
 /** Compare the installed and current assistant routing for every account root.
