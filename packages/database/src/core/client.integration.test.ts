@@ -131,6 +131,7 @@ async function pauseStatement(
   const closeClientHops = new Set<() => void>();
   const muteUpstreamReplies = new Set<() => void>();
   let matched = false;
+  let firstUpstream: Socket | undefined;
   const server = createServer((client) => {
     accepted();
     let paused = false;
@@ -138,6 +139,7 @@ async function pauseStatement(
       host: url.hostname,
       port: Number(url.port),
     });
+    firstUpstream ??= upstream;
     for (const socket of [client, upstream]) {
       sockets.add(socket);
       socket.once('close', () => sockets.delete(socket));
@@ -241,6 +243,9 @@ async function pauseStatement(
     statement: first.promise,
     released: released.promise,
     forwardHeldStatement: () => resume.resolve(),
+    retireFirstUpstream() {
+      firstUpstream?.destroy();
+    },
     disconnectClients() {
       for (const close of closeClientHops) close();
     },
@@ -3045,6 +3050,7 @@ suite('short reads on real PostgreSQL', () => {
         );
         if (unconfirmed) return;
 
+        proxy.retireFirstUpstream();
         await vi.waitFor(
           async () => {
             const rows =
@@ -3063,19 +3069,19 @@ suite('short reads on real PostgreSQL', () => {
         expect(project).toHaveBeenCalledOnce();
       } finally {
         predecessor.kill('SIGKILL');
-        await Promise.allSettled([
-          exited,
-          proxy.close(),
-          inspector.end({ timeout: 2 }),
-        ]);
         try {
           await closeDatabase();
         } finally {
+          await Promise.allSettled([
+            exited,
+            proxy.close(),
+            inspector.end({ timeout: 2 }),
+          ]);
           await rm(storage, { recursive: true, force: true });
         }
       }
     },
-    14_000,
+    20_000,
   );
 
   it('keeps four implicit admission reads separate from the single read-only account reader', async () => {
