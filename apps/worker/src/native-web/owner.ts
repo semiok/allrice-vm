@@ -1606,6 +1606,8 @@ export async function openNativeWebOwner(input: {
       jobExited: jobExited.signal,
       modelAdapterId: installedModelAdapter,
       ...(managedStreamCarrier && { managedStreamCarrier }),
+      ...(writeCarrierReady &&
+        !managedStreamCarrier && { legacyModelCarrier: true as const }),
       profileVerificationOwner,
       nativeInstanceId: job!.jobId,
       /** Connectivity only; never conveys current execution authorization. */

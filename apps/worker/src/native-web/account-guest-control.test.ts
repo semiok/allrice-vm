@@ -47,6 +47,7 @@ import {
   submitAccountWriteReceipt,
 } from './account-guest-control.js';
 import { accountModelAdapterForGuest } from './account-model-selection.js';
+import { accountModelSyncCapability } from './account-capabilities/model-wire.js';
 import { createAccountGuestTurnReader } from './account-capabilities/guest-control.js';
 import {
   accountTurnBindingPending,
@@ -185,6 +186,41 @@ it('preserves cancellation after joining an incompatible retained Guest', async 
     ),
   ).rejects.toBe(reason);
   expect(stop).toHaveBeenCalledOnce();
+});
+
+it('joins a legacy picker Guest without a model writer before allowing replacement', async () => {
+  const signal = new AbortController().signal;
+  const legacy = {
+    providers: 'account-attachment-a2-terminal-team-follow-goal-profile-v13',
+  };
+  const job = Promise.withResolvers<void>();
+  const stop = vi.fn(() => job.promise);
+  const checkPicker = (proof: object) =>
+    requireAccountGuestProviders(
+      proof,
+      stop,
+      signal,
+      undefined,
+      undefined,
+      accountModelSyncCapability,
+    );
+  await expect(
+    requireAccountGuestProviders(legacy, stop, signal),
+  ).resolves.toBeUndefined();
+  await expect(
+    checkPicker({ ...legacy, modelSync: accountModelSyncCapability }),
+  ).resolves.toBeUndefined();
+  expect(stop).not.toHaveBeenCalled();
+  const settled = vi.fn();
+  const retired = checkPicker(legacy).catch(settled);
+  expect(stop).toHaveBeenCalledOnce();
+  await Promise.resolve();
+  expect(settled).not.toHaveBeenCalled();
+  job.resolve();
+  await retired;
+  expect(settled).toHaveBeenCalledWith(
+    expect.objectContaining({ code: 'RUNTIME_NOT_READY' }),
+  );
 });
 
 const accountReverse = {

@@ -46,6 +46,7 @@ import {
   accountTurnPreparationV2,
   accountTurnPreparationWire,
 } from '../account-capabilities/turn-context-wire.js';
+import { accountModelSyncCapability } from '../account-capabilities/model-wire.js';
 import { accountGuestProviderProof } from '../account-terminal-provider.js';
 import {
   accountEmployeeToolPromptProof,
@@ -90,6 +91,7 @@ export async function requireAccountGuestProviders(
   active: AbortSignal,
   requiredToolPrompt?: typeof accountEmployeeToolPromptProof,
   webSearchEnabled?: boolean,
+  requiredModelSync?: typeof accountModelSyncCapability,
 ) {
   const webSearch = 'webSearch' in evidence ? evidence.webSearch : undefined;
   if (
@@ -99,7 +101,9 @@ export async function requireAccountGuestProviders(
       ('toolPrompt' in evidence &&
         evidence.toolPrompt === requiredToolPrompt)) &&
     (webSearchEnabled === undefined ||
-      webSearch === (webSearchEnabled ? accountWebSearchProof : undefined))
+      webSearch === (webSearchEnabled ? accountWebSearchProof : undefined)) &&
+    (requiredModelSync === undefined ||
+      ('modelSync' in evidence && evidence.modelSync === requiredModelSync))
   )
     return;
   // A retained Host may precede this Worker. Join only the authenticated
@@ -252,6 +256,10 @@ export function createAccountHostLifecycle(
       if (!sameDEntryAccountHost(host, evidence.host as DEntryAccountHostKey))
         throw new AccountGuestIdentityMismatch();
       await exact();
+      const pickerEnabled = entry.adapter?.accountModelSelection !== undefined;
+      const modelSyncFence = z
+        .object({ modelSync: z.literal(accountModelSyncCapability) })
+        .safeParse(evidence).success;
       await requireAccountGuestProviders(
         evidence,
         () => job.cancelAndWait(active),
@@ -260,7 +268,11 @@ export function createAccountHostLifecycle(
         input.accountWebSearchEnabled?.() ??
           entry.adapter?.webSearchEnabled ??
           false,
+        owner.legacyModelCarrier && pickerEnabled
+          ? accountModelSyncCapability
+          : undefined,
       );
+      if (pickerEnabled && !modelSyncFence) throw unavailable();
       const goalAvailable = z
         .object({ goalEnabled: z.literal(true) })
         .safeParse(evidence).success;
@@ -274,9 +286,7 @@ export function createAccountHostLifecycle(
           ? accountTurnPreparationV2
           : accountTurnPreparationCapability);
       entry.goalAvailable = goalAvailable;
-      entry.modelSyncFence = z
-        .object({ modelSync: z.literal(accountModelSyncCapability) })
-        .safeParse(evidence).success;
+      entry.modelSyncFence = modelSyncFence;
       entry.adapter = accountModelAdapterForGuest(entry.adapter, evidence);
     } catch (error) {
       await owner.releaseUnpublishedAccountCarrier(host);

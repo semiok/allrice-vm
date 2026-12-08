@@ -2941,6 +2941,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           },
           adapter,
         );
+        expect(fixture.owner.legacyModelCarrier).toBe(true);
         const plansById = new Map<string, (typeof plans)[number]>(
           plans.map((plan) => [plan.requestId, plan]),
         );
