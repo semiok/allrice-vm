@@ -455,6 +455,23 @@ export function armPrivate() {
 }`,
   );
   route(
+    'unsafe-conditional-bound',
+    `async function read({ lock }: { lock?: boolean }) {
+  await sql.unsafe(lock ? 'select * from runs for update' : 'select 1');
+}
+export async function GET(request: Request) {
+  await read({ 'lock': request.headers.has('fixture') });
+}`,
+  );
+  route(
+    'unsafe-conditional-comment',
+    `export async function GET(request: Request) {
+  await sql.unsafe(request.headers.has('fixture')
+    ? 'select * from runs for /* fixture */ update'
+    : 'select 1');
+}`,
+  );
+  route(
     'client-dynamic-key',
     "export async function GET(request: Request) { const name = new URL(request.url).search as 'unsafe'; await sql[name]('select 1'); }",
   );
@@ -641,6 +658,7 @@ export async function GET() { ${arm}(); await ${factory}().read(); }`,
         'switch-break',
         'unknown-object',
         'unsafe-conditional',
+        'unsafe-conditional-bound',
         'unsafe-const',
         'unsafe-element',
         'unsafe-string',
@@ -677,6 +695,7 @@ export async function GET() { ${arm}(); await ${factory}().read(); }`,
       expect.arrayContaining([
         'apps/web/app/api/unsafe-dynamic/route.ts unsafe(<dynamic SQL>)',
         'apps/web/app/api/unsafe-conditional-dynamic/route.ts unsafe(<dynamic SQL>)',
+        'apps/web/app/api/unsafe-conditional-comment/route.ts unsafe(<dynamic SQL>)',
         'apps/web/app/api/client-dynamic-key/route.ts [<dynamic key>]()',
       ]),
     );
@@ -697,6 +716,14 @@ export async function GET() { ${arm}(); await ${factory}().read(); }`,
         .map((site) => site.clause)
         .sort(),
     ).toEqual(['for share', 'for update']);
+    expect(
+      report.reached
+        .filter(
+          (site) =>
+            site.file === 'apps/web/app/api/unsafe-conditional-bound/route.ts',
+        )
+        .map((site) => site.clause),
+    ).toEqual(['for update']);
   });
 
   it('prunes only proven unmodified absent factory ports, including a local returned handler', () => {

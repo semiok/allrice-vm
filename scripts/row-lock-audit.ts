@@ -1331,34 +1331,41 @@ export function createRowLockAudit(
     const recordUnsafeSql = (
       expression: ts.Expression,
       call: ts.CallExpression,
+      conditionalArm = false,
     ) => {
       const argument = unwrap(expression);
       if (ts.isConditionalExpression(argument)) {
-        const condition = evaluate(argument.condition, env);
-        if (!condition || truthy(condition.value))
-          recordUnsafeSql(argument.whenTrue, call);
-        if (!condition || !truthy(condition.value))
-          recordUnsafeSql(argument.whenFalse, call);
+        // Do not use inferred values from argument binding to rule out SQL.
+        const condition = unwrap(argument.condition).kind;
+        if (condition !== ts.SyntaxKind.FalseKeyword)
+          recordUnsafeSql(argument.whenTrue, call, true);
+        if (condition !== ts.SyntaxKind.TrueKeyword)
+          recordUnsafeSql(argument.whenFalse, call, true);
         return;
       }
-      const spans = ts.isTemplateExpression(argument)
-        ? argument.templateSpans.map((span) => stringValue(span.expression))
-        : [];
-      const literal =
-        ts.isStringLiteral(argument) ||
-        ts.isNoSubstitutionTemplateLiteral(argument) ||
-        ts.isTemplateExpression(argument);
-      if (literal) {
-        const text = ts.isTemplateExpression(argument)
-          ? argument.head.text +
-            argument.templateSpans
-              .map((span, index) => (spans[index] ?? ' $ ') + span.literal.text)
-              .join('')
-          : argument.text;
-        if (ROW_LOCK.test(text)) summary.locks.push(siteKey(call, text));
-        if (SQL_WRITE.test(text)) summary.writes = true;
+      let text: string;
+      let unresolved: boolean;
+      if (ts.isStringLiteralLike(argument)) {
+        text = argument.text;
+        // The lock matcher does not parse SQL comments between keywords.
+        unresolved = conditionalArm && /\/\*|--/u.test(text);
+      } else if (ts.isTemplateExpression(argument) && !conditionalArm) {
+        const spans = argument.templateSpans.map((span) =>
+          stringValue(span.expression),
+        );
+        text =
+          argument.head.text +
+          argument.templateSpans
+            .map((span, index) => (spans[index] ?? ' $ ') + span.literal.text)
+            .join('');
+        unresolved = spans.some((span) => span === null);
+      } else {
+        text = '';
+        unresolved = true;
       }
-      if (!literal || spans.some((span) => span === null))
+      if (ROW_LOCK.test(text)) summary.locks.push(siteKey(call, text));
+      if (SQL_WRITE.test(text)) summary.writes = true;
+      if (unresolved)
         summary.unresolved.push(`${label(call).file} unsafe(<dynamic SQL>)`);
     };
     const visit = (node: ts.Node): void => {
