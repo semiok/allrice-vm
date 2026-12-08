@@ -21,13 +21,6 @@ type Route = { params: Promise<{ id: string }> };
 export async function GET(request: Request, { params }: Route) {
   try {
     const context = await requireRequestContext(request);
-    const viewer = request.headers.get('x-allrice-expected-viewer-id');
-    const login = request.headers.get('x-allrice-expected-session-id');
-    if (
-      (viewer !== null && viewer !== context.actor.id) ||
-      (login !== null && login !== context.sessionId)
-    )
-      throw new EmployeePanelAccessLost('login');
     const query = new URL(request.url).searchParams;
     const workspaceId = query.get('workspaceId') ?? context.workspaceId;
     const scope = {
@@ -36,6 +29,13 @@ export async function GET(request: Request, { params }: Route) {
     };
     request.signal.throwIfAborted();
     if (query.get('view') === 'vocational') {
+      const login = request.headers.get('x-allrice-expected-session-id');
+      if (
+        request.headers.get('x-allrice-expected-viewer-id') !==
+          context.actor.id ||
+        (login !== null && login !== context.sessionId)
+      )
+        throw new EmployeePanelAccessLost('login');
       const selected = UuidSchema.array()
         .parse(query.getAll('employeeId'))
         .map((id) => id.toLowerCase());
@@ -55,12 +55,11 @@ export async function GET(request: Request, { params }: Route) {
       return Response.json({ bindings }, { headers });
     }
     // App builtins are separate from the existing brand module bindings.
+    await listEmployeeInstanceModules(context, scope);
+    request.signal.throwIfAborted();
     const applicationModules = await readApplicationBuiltinModules('web');
     request.signal.throwIfAborted();
-    const current = await qualifyEmployeePanel(
-      () => listEmployeeInstanceModules(context, scope),
-      { ...context, workspaceId },
-    );
+    const current = await listEmployeeInstanceModules(context, scope);
     request.signal.throwIfAborted();
     return Response.json({ ...current, applicationModules }, { headers });
   } catch (error) {

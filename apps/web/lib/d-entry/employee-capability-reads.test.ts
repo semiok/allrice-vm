@@ -49,6 +49,7 @@ vi.mock('@allrice/database', async (original) => ({
   listPersonalSceneSkills: ports.personalScenes,
   listEmployeeSceneSkills: ports.publishedScenes,
   listEmployeeInstanceModules: ports.modules,
+  listVocationalBrandMediaBindings: ports.modules,
   readBrandMedia: ports.brand,
   getDatabase: () => ({ begin: ports.begin }),
   authorizeSessionOwner: ports.thread,
@@ -286,7 +287,13 @@ it('signals workspace loss from either BrandMedia module operation', async () =>
   });
   const read = await employeeModules(
     new Request(
-      `${origin}/api/v1/employee-instances/${instanceId}/modules?${query}`,
+      `${origin}/api/v1/employee-instances/${instanceId}/modules?${query}&view=vocational&employeeId=${instanceId}`,
+      {
+        headers: {
+          'x-allrice-expected-session-id': context.sessionId!,
+          'x-allrice-expected-viewer-id': context.actor.id,
+        },
+      },
     ),
     { params: Promise.resolve({ id: instanceId }) },
   );
