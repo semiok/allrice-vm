@@ -1,7 +1,10 @@
 import { createHash } from 'node:crypto';
 import { addAbortListener } from 'node:events';
 import {
+  closeSync,
+  fsyncSync,
   mkdirSync,
+  openSync,
   readFileSync,
   renameSync,
   rmSync,
@@ -20,6 +23,15 @@ type Receipt = {
   opening: number;
   servers: string[];
 };
+
+function flushDirectory(path: string) {
+  const fd = openSync(path, 'r');
+  try {
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
 
 function postgresServer(sql: postgres.ISql) {
   return sql`pg_catalog.json_build_array(
@@ -54,13 +66,15 @@ export function createAccountPgReaderCustody(
   let activating: Promise<void> | undefined;
 
   function persist(next: Receipt) {
-    mkdirSync(directory, { recursive: true, mode: 0o700 });
+    if (mkdirSync(directory, { recursive: true, mode: 0o700 }))
+      flushDirectory(root);
     try {
       writeFileSync(temporary, JSON.stringify(next), {
         mode: 0o600,
         flush: true,
       });
       renameSync(temporary, path);
+      flushDirectory(directory);
       receipt = next;
     } finally {
       rmSync(temporary, { force: true });

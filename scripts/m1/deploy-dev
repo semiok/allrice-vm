@@ -409,7 +409,7 @@ start_both_on() { # sha [restore wake evidence: yes/no]
 # original --env-file after retired settings have been removed.
 point_plists() { # release sha artifact stage-dir
   "$M1_PY" - "$4" "$1" "$2" "$3" "$(dev_plist web)" "$(dev_plist worker)" "$BIN/with-env" "$M1_TOOLS" <<'PY'
-import os,plistlib,sys,uuid
+import os,plistlib,sys
 out,rel,sha,art,web_src,worker_src,loader,tools=sys.argv[1:]
 sys.path.insert(0,tools)
 from service_target import DEV_DATABASE, DEV_PORTS, service_config
@@ -429,9 +429,6 @@ for role,src in (('web',web_src),('worker',worker_src)):
     d['WorkingDirectory']=f'{rel}/apps/web' if role=='web' else rel
     if role == 'worker':
         d['KeepAlive'] = {'SuccessfulExit': False}
-        if 'ALLRICE_ACCOUNT_PG_READER_WORKERS' not in e:
-            owner=e.setdefault('ALLRICE_ACCOUNT_PG_READER_OWNER',str(uuid.uuid4()))
-            e['ALLRICE_ACCOUNT_PG_READER_WORKERS']=owner
     e['ALLRICE_DSH_CORDIS_CONFIG']=f'{rel}/apps/worker/dsh/allrice-restricted.cordis.yml'
     e['ALLRICE_RELEASE_SHA']=sha
     for key in list(e):

@@ -21,4 +21,9 @@ unset PGHOSTADDR PGSERVICE PGSERVICEFILE ALLRICE_DSH_NEW_ROOT_ARTIFACT_ID ALLRIC
 for key in "${!ALLRICE_DSH_RETAINED_@}" "${!ALLRICE_DSH_ORIGIN_READER_@}"; do unset "$key"; done
 eval "$exports"
 [ -n "${DATABASE_URL:-}" ] || die "DATABASE_URL is empty"
+# Shared Dev has one Worker. Keep its roster identical in precheck and launch.
+if [ -z "${ALLRICE_ACCOUNT_PG_READER_WORKERS:-}" ]; then
+  export ALLRICE_ACCOUNT_PG_READER_OWNER="${ALLRICE_ACCOUNT_PG_READER_OWNER:-4b7854d6-85d0-45de-999a-42b67ce914ce}"
+  export ALLRICE_ACCOUNT_PG_READER_WORKERS="$ALLRICE_ACCOUNT_PG_READER_OWNER"
+fi
 exec "$@"

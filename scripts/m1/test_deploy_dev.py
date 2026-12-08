@@ -758,13 +758,6 @@ class DeployDevMigrations(unittest.TestCase):
                     self.assertEqual(env['ALLRICE_RELEASE_SHA'], 'b' * 40)
                     self.assertEqual(env['ALLRICE_NATIVE_ONCE_REFERENCE'], self.once_reference)
                     self.assertEqual(env['UNRELATED_SETTING'], 'keep')
-                    if role == 'worker':
-                        owner = env['ALLRICE_ACCOUNT_PG_READER_OWNER']
-                        self.assertRegex(owner, r'^[a-f0-9-]{36}$')
-                        self.assertEqual(env['ALLRICE_ACCOUNT_PG_READER_WORKERS'], owner)
-                    else:
-                        self.assertNotIn('ALLRICE_ACCOUNT_PG_READER_OWNER', env)
-                        self.assertNotIn('ALLRICE_ACCOUNT_PG_READER_WORKERS', env)
                     self.assertEqual(env['ALLRICE_DSH_CORDIS_CONFIG'], rel + '/apps/worker/dsh/allrice-restricted.cordis.yml')
                     self.assertEqual(value['WorkingDirectory'], rel + '/apps/web' if role == 'web' else rel)
                     self.assertEqual(value['ProgramArguments'], [os.path.join(HERE, 'with-env'), role, NODE,
@@ -817,6 +810,7 @@ class DeployDevMigrations(unittest.TestCase):
         # service configuration, excluding shell-only PWD/SHLVL and test inputs.
         config = lambda env: {k: v for k, v in env.items()
                               if k.startswith(('ALLRICE_', 'UNRELATED_')) or k == 'DATABASE_URL'}
+        worker_reader_owner = None
         for retry in (False, True):
             with self.subTest(retry=retry):
                 write(log, '')
@@ -834,6 +828,13 @@ class DeployDevMigrations(unittest.TestCase):
                     self.assertEqual(started.returncode, 0, started.stderr)
                     actual = json.loads(started.stdout)
                     self.assertEqual(config(actual), config(checked))
+                    if role == 'worker':
+                        owner = actual['ALLRICE_ACCOUNT_PG_READER_OWNER']
+                        self.assertRegex(owner, r'^[a-f0-9-]{36}$')
+                        self.assertEqual(actual['ALLRICE_ACCOUNT_PG_READER_WORKERS'], owner)
+                        if worker_reader_owner is not None:
+                            self.assertEqual(owner, worker_reader_owner)
+                        worker_reader_owner = owner
                     for env in (checked, actual):
                         self.assert_no_legacy_settings(env)
                         self.assertEqual(env['UNRELATED_ENV'], "space and 'quote'")
