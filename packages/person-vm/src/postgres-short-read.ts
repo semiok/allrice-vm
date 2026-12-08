@@ -47,7 +47,8 @@ const serverCloseMarginMs = 100;
 // pg_stat_activity.
 const idleBackendExitMarginMs = 250;
 const retainedProofIdleMs = 3_500;
-const projectionReceiptGraceMs = 750;
+const projectionReceiptGraceMs = Number(lockTimeout) + serverCloseMarginMs;
+const admissionReceiptGraceMs = 750;
 const shortReadQueueLimit = 32;
 const postgresTextOid = 25;
 
@@ -1076,7 +1077,7 @@ export function createPostgresShortReadPool(
     let startupExpired = false;
     let abort!: () => void;
     let startupTimer: ReturnType<typeof setTimeout> | undefined;
-    function fenceUnconfirmed() {
+    function fenceUnconfirmed(bindingAbortedAt?: number) {
       if (
         (purpose ? connection.peerUnconfirmed : connection.connected) &&
         !slot.fencedUntil &&
@@ -1092,10 +1093,16 @@ export function createPostgresShortReadPool(
         } else if (projection) {
           // A buffered projection can start in the first idle window and
           // return to idle after its implicit transaction ends.
-          const remaining = projectionConfirmed
-            ? idleTimeout
-            : idleTimeout * 2 + transactionTimeoutMs;
-          slot.fencedUntil = now + remaining + idleBackendExitMarginMs;
+          const margin =
+            purpose === 'admission-binding'
+              ? idleBackendExitMarginMs
+              : serverCloseMarginMs;
+          slot.fencedUntil = projectionConfirmed
+            ? now + idleTimeout + margin
+            : (bindingAbortedAt ?? now) +
+              idleTimeout * 2 +
+              transactionTimeoutMs +
+              margin;
         } else if (transactionUntil === undefined) {
           // A buffered BEGIN can start near the end of idle. The preceding
           // role probe or session SET can additionally return to idle.
@@ -1141,22 +1148,30 @@ export function createPostgresShortReadPool(
       // The caller's abort settles immediately. The slot stays checked out
       // until the read receipt or the bounded grace period, then closes.
       slot.drainingProjection = true;
+      // A binding uses one Simple Query without driver replay. Its previous
+      // ReadyForQuery was already received, so waiting for a receipt cannot
+      // restart the server's idle/transaction/idle lifetime.
+      const bindingAbortedAt =
+        purpose === 'admission-binding' ? performance.now() : undefined;
       slot.ending ??= (async () => {
         if (!projectionConfirmed && !connection.closed) {
           const grace = new AbortController();
           try {
             await Promise.race([
               query.catch(() => {}),
-              delay(projectionReceiptGraceMs, undefined, {
-                signal: grace.signal,
-                ref: false,
-              }).catch(() => {}),
+              delay(
+                bindingAbortedAt === undefined
+                  ? projectionReceiptGraceMs
+                  : admissionReceiptGraceMs,
+                undefined,
+                { signal: grace.signal, ref: false },
+              ).catch(() => {}),
             ]);
           } finally {
             grace.abort();
           }
         }
-        fenceUnconfirmed();
+        fenceUnconfirmed(bindingAbortedAt);
         await connection.close(false);
         await query.catch(() => {});
       })();
@@ -1353,10 +1368,9 @@ export function createPostgresShortReadPool(
       signal: AbortSignal,
       project: (sql: postgres.ISql) => postgres.PendingQuery<Rows>,
     ) {
-      if (
-        defaultEndpointConfig.endpoints > 1 &&
-        purpose !== 'admission-binding'
-      )
+      if (purpose === 'admission-binding')
+        return schedule(signal, { project: (sql) => project(sql).simple() });
+      if (defaultEndpointConfig.endpoints > 1)
         return schedule(signal, { read: async (tx) => project(tx) });
       return schedule(signal, { project });
     },

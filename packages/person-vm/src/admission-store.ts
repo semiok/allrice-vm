@@ -126,15 +126,23 @@ export class PostgresPersonVmAdmissionStore {
    * physical pin. Initialization and rollover use the writer path. */
   async readBinding(personId: string, signal: AbortSignal) {
     signal.throwIfAborted();
-    const select = (sql: postgres.ISql) =>
-      sql`select person_id,organization_id,vm_id,instance_id,lease_epoch,
-        phase,admission_state,admission_version,disk_retained,egress_receipt
-        from person_virtual_machines where person_id=${personId} for share`;
-    const projected = this.projectBinding?.(signal, select);
+    const select = `select person_id,organization_id,vm_id,instance_id,lease_epoch,
+      phase,admission_state,admission_version,disk_retained,egress_receipt
+      from person_virtual_machines where person_id=`;
+    const projected = this.projectBinding?.(signal, (sql) => {
+      // Simple Query has no bind parameters. A hex encoding carries the UUID
+      // as data through one wire message, including when the value is invalid.
+      const id = Buffer.from(personId, 'utf8').toString('hex');
+      return sql.unsafe(
+        `${select}pg_catalog.convert_from(pg_catalog.decode('${id}', 'hex'), 'UTF8')::uuid for share`,
+      );
+    });
     if (projected) return admissionBinding((await projected)[0], signal);
     const session = new VmSqlSession(this.openSql());
     try {
-      const [row] = await session.query(() => select(session.client));
+      const [row] = await session.query(() =>
+        session.client.unsafe(`${select}$1 for share`, [personId]),
+      );
       return admissionBinding(row, signal);
     } finally {
       await session.end();

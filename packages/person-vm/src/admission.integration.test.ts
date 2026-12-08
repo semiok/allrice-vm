@@ -19,6 +19,7 @@ import {
 import { createPostgresPersonVmScheduledWakeStore } from '../../database/src/capabilities/person-vm-scheduled-wake.ts';
 import { PersonVmError, type PersonVmBinding } from './contract.ts';
 import { PersonVmService } from './person-vm.ts';
+import { createPostgresShortReadPool } from './postgres-short-read.ts';
 import { PostgresPersonVmStore, type PersonVmSqlFactory } from './store.ts';
 import { PERSON_VM_IDLE_MS } from './contract.ts';
 import type { PersonVmAdmissionBindingPort } from './index.ts';
@@ -3006,6 +3007,48 @@ suite(
         expect(checks).toBe(2);
       } finally {
         f.options.authority.authorize = original;
+      }
+    });
+
+    it('executes a pooled binding as one locked read of the requested UUID', async () => {
+      const h = await setup();
+      const source = factory('binding-reader').open();
+      source.options.connection.idle_session_timeout = '1000';
+      const pool = createPostgresShortReadPool(source.options, {
+        max: 1,
+        retain: true,
+        purpose: 'admission-binding',
+      });
+      const openWriter = vi.fn(h.physical.open);
+      const store = new PostgresPersonVmAdmissionStore(
+        openWriter,
+        pool.project,
+      );
+      const personId = h.binding.personId;
+      try {
+        await db.begin(async (tx) => {
+          await tx`select 1 from person_virtual_machines
+            where person_id=${personId} for update`;
+          await expect(
+            store.readBinding(personId, signal()),
+          ).rejects.toMatchObject({ code: '55P03' });
+        });
+        await expect(
+          store.readBinding(personId.toUpperCase(), signal()),
+        ).resolves.toMatchObject({ row: { person_id: personId } });
+        await expect(
+          store.readBinding(randomUUID(), signal()),
+        ).rejects.toMatchObject({
+          code: 'NOT_FOUND',
+        });
+        await expect(
+          store.readBinding("invalid'uuid", signal()),
+        ).rejects.toMatchObject({
+          code: '22P02',
+        });
+        expect(openWriter).not.toHaveBeenCalled();
+      } finally {
+        await pool.close();
       }
     });
 
