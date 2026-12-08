@@ -7,9 +7,11 @@ import {
   createPostgresShortReadPool,
   postgresShortReadEndpointKeys,
   type PersonVmSqlFactory,
+  type PostgresReaderStartup,
   type PostgresShortReadOptions,
   type PostgresStartupFence,
 } from '@allrice/person-vm';
+import { createAccountPgReaderCustody } from './account-pg-reader-custody.ts';
 import { openPostgresNotifications } from './notification-client.ts';
 
 type Database = ReturnType<PersonVmSqlFactory>;
@@ -31,6 +33,7 @@ let shortReads:
       binding: ReturnType<typeof shortReadBinding>;
       endpoints: ReadonlySet<string>;
       pools: ReaderPools;
+      custody?: ReturnType<typeof createAccountPgReaderCustody>;
     }
   | undefined;
 let diagnostics: ReturnType<typeof postgres> | undefined;
@@ -99,6 +102,7 @@ function createShortReadPool(
   purpose?: AccountReader,
   max = retain ? 4 : Math.min(4, source.options.max),
   owner?: string,
+  readerStartup?: PostgresReaderStartup,
 ) {
   const options = source.options;
   const parsers = { ...options.parsers };
@@ -136,6 +140,7 @@ function createShortReadPool(
       arrayTypeMap,
       startupFences,
       purpose,
+      readerStartup,
     },
   );
 }
@@ -185,10 +190,8 @@ export function getDatabase() {
     const owner = worker
       ? process.env.ALLRICE_ACCOUNT_PG_READER_OWNER
       : undefined;
-    const budget = accountPgReaderBudget(
-      owner,
-      process.env.ALLRICE_ACCOUNT_PG_READER_WORKERS,
-    );
+    const roster = process.env.ALLRICE_ACCOUNT_PG_READER_WORKERS;
+    const budget = accountPgReaderBudget(owner, roster);
     const database = postgres(databaseUrl, {
       connect_timeout: 5,
       idle_timeout: 20,
@@ -201,6 +204,23 @@ export function getDatabase() {
     // The driver exposes false for a TCP socket even though path is typed
     // as a string. Keep unrelated TCP endpoint sets independent.
     const endpoints = new Set(postgresShortReadEndpointKeys(database.options));
+    const custody =
+      owner && roster && budget['admission-binding']
+        ? createAccountPgReaderCustody(
+            process.env.ALLRICE_STORAGE_ROOT ?? '.local/storage',
+            owner.toLowerCase(),
+            {
+              endpoints: [...endpoints],
+              database: binding.name,
+              user: binding.user,
+              roster: roster
+                .split(',')
+                .map((id) => id.trim().toLowerCase())
+                .sort()
+                .join(','),
+            },
+          )
+        : undefined;
     const fences = (kind: ReaderKind) =>
       unfinishedStartups[kind].filter((fence) => endpoints.has(fence));
     const pools: ReaderPools = {
@@ -216,12 +236,14 @@ export function getDatabase() {
           purpose,
           slots,
           owner,
+          custody,
         );
     }
     shortReads = {
       binding,
       endpoints,
       pools,
+      custody,
     };
     function currentPool() {
       const current = shortReads;
@@ -247,31 +269,48 @@ export function getDatabase() {
   return client;
 }
 
-export function hasAccountPgReader(database: Database, purpose: AccountReader) {
-  return (
-    !closingDatabase && database === client && !!shortReads?.pools[purpose]
-  );
+async function requireAccountPgReader(
+  database: Database,
+  signal: AbortSignal,
+  purpose: AccountReader,
+) {
+  const current = shortReads;
+  const pool = current?.pools[purpose];
+  if (closingDatabase || database !== client || !pool || !current?.custody)
+    throw Error(
+      purpose === 'admission-binding'
+        ? 'DATABASE_ADMISSION_BINDING_READER_CLOSED'
+        : 'DATABASE_ACCOUNT_DEDICATED_READER_CLOSED',
+    );
+  await current.custody.ready(signal, current.pools.shortRead.project);
+  return pool;
 }
 
-export function projectPersonVmAdmissionBinding<Rows extends postgres.Row[]>(
+export async function projectPersonVmAdmissionBinding<
+  Rows extends postgres.Row[],
+>(
   database: Database,
   signal: AbortSignal,
   project: (sql: postgres.ISql) => postgres.PendingQuery<Rows>,
 ) {
-  const pool = shortReads?.pools['admission-binding'];
-  if (closingDatabase || database !== client || !pool)
-    throw Error('DATABASE_ADMISSION_BINDING_READER_CLOSED');
+  const pool = await requireAccountPgReader(
+    database,
+    signal,
+    'admission-binding',
+  );
   return pool.project(signal, project);
 }
 
-export function withDedicatedAccountRead<T>(
+export async function withDedicatedAccountRead<T>(
   database: Database,
   signal: AbortSignal,
   read: (tx: postgres.TransactionSql, active: AbortSignal) => Promise<T>,
 ) {
-  const pool = shortReads?.pools['account-dedicated'];
-  if (closingDatabase || database !== client || !pool)
-    throw Error('DATABASE_ACCOUNT_DEDICATED_READER_CLOSED');
+  const pool = await requireAccountPgReader(
+    database,
+    signal,
+    'account-dedicated',
+  );
   return pool.read(signal, read);
 }
 
@@ -449,17 +488,29 @@ async function closeDatabaseOwners() {
     }
   if (current && readers) {
     const results = await readers;
+    let accountReadersRetired = true;
     for (const [index, kind] of readerKinds.entries()) {
       const pool = current.pools[kind];
       if (!pool) continue;
       const result = results[index]!;
       if (result.status === 'rejected') errors.push(result.reason);
+      const fences = pool.unfinishedStartupFences();
+      if (
+        kind !== 'shortRead' &&
+        (result.status === 'rejected' || fences.length)
+      )
+        accountReadersRetired = false;
       unfinishedStartups[kind] = [
         ...unfinishedStartups[kind].filter(
           (fence) => !current.endpoints.has(fence),
         ),
-        ...pool.unfinishedStartupFences(),
+        ...fences,
       ];
+    }
+    try {
+      await current.custody?.close(accountReadersRetired);
+    } catch (error) {
+      errors.push(error);
     }
   }
   try {

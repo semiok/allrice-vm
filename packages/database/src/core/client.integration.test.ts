@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { getEventListeners, once } from 'node:events';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
@@ -1100,6 +1100,30 @@ suite('short reads on real PostgreSQL', () => {
             expect(first.accepted).toHaveBeenCalledOnce();
             expect(first.handoff).not.toHaveBeenCalled();
             expect(healthy.handoff).toHaveBeenCalledOnce();
+            const namedSource = postgres(
+              url.href.replace(`@${url.host}/`, `@localhost:${first.port}/`),
+              { ssl: { ca: trusted.cert }, max: 1 },
+            );
+            const named = createPostgresShortReadPool(namedSource.options, {
+              max: 1,
+              retain: true,
+              purpose: 'account-dedicated',
+            });
+            try {
+              const read = vi.fn(readOnlyProbe);
+              await expect(
+                named.read(new AbortController().signal, read),
+              ).rejects.toMatchObject({ code: 'DEPTH_ZERO_SELF_SIGNED_CERT' });
+              await expect(
+                named.read(AbortSignal.timeout(100), read),
+              ).rejects.toMatchObject({ name: 'TimeoutError' });
+              expect(read).not.toHaveBeenCalled();
+              expect(first.accepted).toHaveBeenCalledTimes(2);
+              expect(named.unfinishedStartupFences()).toHaveLength(1);
+            } finally {
+              await named.close();
+              await namedSource.end({ timeout: 2 });
+            }
             const custom = postgres(url.href, { max: 1 });
             Reflect.set(custom.options, 'socket', async () => {
               const raw = createConnection({
@@ -2856,12 +2880,143 @@ suite('short reads on real PostgreSQL', () => {
       accountPgReaderBudget(workers[0], `${roster},${workers[0]}`),
     ).toThrow('ACCOUNT_PG_READER_ROSTER_INVALID');
   });
+  it('rejects a dedicated account read from a Worker with zero RO share', async () => {
+    const owners = [randomUUID(), randomUUID()].sort();
+    vi.stubEnv('DATABASE_URL', fixtureUrl().href);
+    vi.stubEnv('ALLRICE_SERVICE_ROLE', 'worker');
+    vi.stubEnv('ALLRICE_ACCOUNT_PG_READER_OWNER', owners[1]);
+    vi.stubEnv('ALLRICE_ACCOUNT_PG_READER_WORKERS', owners.join(','));
+    const db = getDatabase();
+    const read = vi.fn(readOnlyProbe);
+    await expect(
+      withDedicatedAccountRead(db, AbortSignal.timeout(1000), read),
+    ).rejects.toThrow('DATABASE_ACCOUNT_DEDICATED_READER_CLOSED');
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])(
+    'holds predecessor capacity through a process exit with startup unconfirmed=%s',
+    async (unconfirmed) => {
+      const url = fixtureUrl();
+      const owner = randomUUID();
+      const storage = await mkdtemp(join(tmpdir(), 'account-reader-custody-'));
+      const proxy = await pauseStatement(url, () => false, {
+        keepUpstream: true,
+        keepIdleUpstream: true,
+        hideParameterStatus: unconfirmed,
+      });
+      const inspector = postgres(url.href, { max: 1 });
+      const env = {
+        DATABASE_URL: proxy.endpoint.href,
+        ALLRICE_SERVICE_ROLE: 'worker',
+        ALLRICE_ACCOUNT_PG_READER_OWNER: owner,
+        ALLRICE_ACCOUNT_PG_READER_WORKERS: owner,
+        ALLRICE_STORAGE_ROOT: storage,
+      };
+      // The proxy keeps the PostgreSQL hop alive when the actual predecessor
+      // process dies. The inherited storage directory is shared with its successor.
+      const predecessor = spawn(
+        process.execPath,
+        [
+          '--import',
+          'tsx',
+          '--input-type=module',
+          '-e',
+          `
+          const { getDatabase, projectPersonVmAdmissionBinding } = await import(process.argv[1]);
+          const rows = await projectPersonVmAdmissionBinding(getDatabase(),
+            new AbortController().signal, (sql) => sql.unsafe('select pg_backend_pid() as pid'));
+          process.send(rows[0].pid);
+          process.on('message', () => {});
+        `,
+          new URL('./client.ts', import.meta.url).href,
+        ],
+        {
+          env: { ...process.env, ...env },
+          stdio: ['ignore', 'ignore', 'inherit', 'ipc'],
+        },
+      );
+      const exited = once(predecessor, 'exit');
+      try {
+        const started = unconfirmed
+          ? proxy.statement
+          : once(predecessor, 'message');
+        const result = await Promise.race([
+          started,
+          exited.then(() => {
+            throw Error('Predecessor exited before the startup fixture');
+          }),
+        ]);
+        const name = `allrice-${owner}-admission-binding`;
+        const [backend] = await inspector<{ pid: number }[]>`
+          select pid from pg_stat_activity where application_name = ${name}
+        `;
+        expect(backend?.pid).toBeGreaterThan(0);
+        if (!unconfirmed) expect(result).toEqual([backend!.pid]);
+        predecessor.kill('SIGKILL');
+        expect(await exited).toEqual([null, 'SIGKILL']);
+        for (const [key, value] of Object.entries(env)) vi.stubEnv(key, value);
+        const successor = getDatabase();
+        const project = vi.fn(
+          (sql: postgres.ISql) =>
+            sql<{ pid: number }[]>`select pg_backend_pid() as pid`,
+        );
+        const signal = AbortSignal.timeout(8_000);
+        const count = proxy.accepted.mock.calls.length;
+        await expect(
+          projectPersonVmAdmissionBinding(successor, signal, project),
+        ).rejects.toThrow(
+          unconfirmed
+            ? 'ACCOUNT_PG_READER_PREDECESSOR_UNCONFIRMED'
+            : 'ACCOUNT_PG_READER_PREDECESSOR_ACTIVE',
+        );
+        expect(project).not.toHaveBeenCalled();
+        expect(proxy.accepted.mock.calls.length - count).toBe(
+          unconfirmed ? 0 : 1,
+        );
+        if (unconfirmed) return;
+
+        await vi.waitFor(
+          async () => {
+            const rows =
+              await inspector`select pid from pg_stat_activity where pid = ${backend!.pid}`;
+            expect(rows).toHaveLength(0);
+          },
+          { timeout: 5_000 },
+        );
+        const [current] = await projectPersonVmAdmissionBinding(
+          successor,
+          signal,
+          project,
+        );
+        expect(current?.pid).toBeGreaterThan(0);
+        expect(current?.pid).not.toBe(backend?.pid);
+        expect(project).toHaveBeenCalledOnce();
+      } finally {
+        predecessor.kill('SIGKILL');
+        await Promise.allSettled([
+          exited,
+          proxy.close(),
+          inspector.end({ timeout: 2 }),
+        ]);
+        try {
+          await closeDatabase();
+        } finally {
+          await rm(storage, { recursive: true, force: true });
+        }
+      }
+    },
+    14_000,
+  );
+
   it('keeps four implicit admission reads separate from the single read-only account reader', async () => {
     const owner = randomUUID();
+    const storage = await mkdtemp(join(tmpdir(), 'account-reader-limit-'));
     vi.stubEnv('DATABASE_URL', fixtureUrl().href);
     vi.stubEnv('ALLRICE_SERVICE_ROLE', 'worker');
     vi.stubEnv('ALLRICE_ACCOUNT_PG_READER_OWNER', owner);
     vi.stubEnv('ALLRICE_ACCOUNT_PG_READER_WORKERS', owner);
+    vi.stubEnv('ALLRICE_STORAGE_ROOT', storage);
     const db = getDatabase();
     const tableName = `bench_admission_${randomUUID().replaceAll('-', '')}`;
     const table = db(tableName);
@@ -2941,6 +3096,11 @@ suite('short reads on real PostgreSQL', () => {
       unlock.resolve();
       await Promise.allSettled([holder, ...requests]);
       await db`drop table ${table}`;
+      try {
+        await closeDatabase();
+      } finally {
+        await rm(storage, { recursive: true, force: true });
+      }
     }
   }, 12_000);
 });

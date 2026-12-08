@@ -59,6 +59,7 @@ export {
   createDedicatedPostgresClient,
   createPostgresShortReadPool,
   postgresShortReadEndpointKeys,
+  type PostgresReaderStartup,
   type PostgresShortReadOptions,
   type PostgresStartupFence,
 } from './postgres-short-read.ts';
