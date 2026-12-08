@@ -41,6 +41,7 @@ import {
   saveDEntryAccountModelSelection,
   waitForDEntryAccountRead,
   watchDEntryIdentityAuthority,
+  withDatabaseShortRead,
   writeDEntryAccountSessionMetadata,
 } from '@allrice/database';
 import {
@@ -584,22 +585,26 @@ export function createProductionAccountCarrier(
     }
 
     async function directory(context: RequestContext, signal: AbortSignal) {
-      await awaitAccountAuthorityRead(signal, () =>
-        native.assertCurrent(context, signal),
-      );
-      const current = await awaitAccountAuthorityRead(signal, () =>
-        readDEntryAccountDirectory(
-          context,
-          selection,
-          native.host.vmId,
+      return awaitAccountAuthorityRead(signal, () =>
+        withDatabaseShortRead(
           signal,
-          { allowArchivedAnchor: true },
+          async (tx, active) => {
+            await native.assertCurrent(context, active, tx);
+            const value = await readDEntryAccountDirectory(
+              context,
+              selection,
+              native.host.vmId,
+              active,
+              { allowArchivedAnchor: true, transaction: tx },
+            );
+            native.revoked.throwIfAborted();
+            active.throwIfAborted();
+            return value;
+          },
+          undefined,
+          { repeatableRead: true },
         ),
       );
-      await awaitAccountAuthorityRead(signal, () =>
-        native.assertCurrent(context, signal),
-      );
-      return current;
     }
 
     async function pin(

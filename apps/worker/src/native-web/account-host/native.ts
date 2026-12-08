@@ -134,7 +134,9 @@ export function createAccountHostNative(
     const check = async (
       transaction?: BusinessTransaction,
       active = signal,
+      wholeLease = false,
     ) => {
+      const readLease = wholeLease ? undefined : lease;
       let busy: AccountAuthorityLeaseBusy | undefined;
       try {
         await assertPhysical(
@@ -142,7 +144,7 @@ export function createAccountHostNative(
           active,
           guestReadJobId !== undefined,
           readSignal,
-          lease,
+          readLease,
           transaction,
         );
       } catch (error) {
@@ -159,7 +161,7 @@ export function createAccountHostNative(
             ? withShortProof(entry, signal, readHost)
             : readHost();
         },
-        lease,
+        readLease,
       );
       const stopping =
         row?.phase === 'stopping' && (busy || row.stopReason === 'idle');
@@ -185,8 +187,16 @@ export function createAccountHostNative(
     if (options?.transaction) return check(options.transaction);
     if (options?.shortRead && dedicated && input.store.withDedicatedRead)
       return await input.store.withDedicatedRead(signal, check);
-    if (!dedicated && !lease && input.store.withReadSnapshot)
-      return await input.store.withReadSnapshot(readSignal ?? signal, check);
+    const snapshot = input.store.withReadSnapshot;
+    if (!dedicated && snapshot) {
+      if (lease)
+        return readAccountToolLease(entry, lease.id, signal, () =>
+          snapshot(readSignal ?? signal, (tx, active) =>
+            check(tx, active, true),
+          ),
+        );
+      return await snapshot(readSignal ?? signal, check);
+    }
     return await check();
   }
 
@@ -358,12 +368,16 @@ export function createAccountHostNative(
     entry: Entry,
     owner: NativeWebOwner,
     signal: AbortSignal,
-    options: { shortRead: true } = { shortRead: true },
+    options: { shortRead: true; transaction?: BusinessTransaction } = {
+      shortRead: true,
+    },
   ) {
     owner.revoked.throwIfAborted();
     using current = createLinkedAbortSignal([signal, owner.revoked]);
     const read =
-      entry.job && accountWorkbenchCarrierRead(entry.host, entry.job.jobId);
+      !options.transaction &&
+      entry.job &&
+      accountWorkbenchCarrierRead(entry.host, entry.job.jobId);
     if (read)
       await read(current.signal, (transaction, active) =>
         assertExact(entry, active, false, undefined, {

@@ -866,7 +866,7 @@ function accountDocumentSource(source) {
 }
 
 function documentOwnerSource(source) {
-  const entry = 'async function assertCurrent(next, signal, observe) {';
+  const entry = 'async function assertCurrent(next, signal, observe, read) {';
   const start = source.indexOf(entry);
   const tail = /\n\s*\}(\s+let revision = 0;\s+let selectionOrder = 0;)/u.exec(
     source.slice(start),
@@ -891,7 +891,8 @@ function documentOwnerSource(source) {
 }
 
 function nativeDocumentSource(source) {
-  const current = 'assertCarrier(entry, owner, checking, { shortRead: true })';
+  const current =
+    'assertCarrier(entry, owner, checking, { shortRead: true, transaction })';
   return replaceObservation(
     source,
     current,
@@ -3657,7 +3658,7 @@ export function workerTraceHooks(checkout, probe) {
         source = hostLeaseRetrySource(source, 'vm');
         source = readCaller(
           source,
-          'input.store.withReadSnapshot(readSignal ?? signal, check)',
+          'snapshot(readSignal ?? signal, check)',
           'account-reader',
           'readExact',
           'snapshot',

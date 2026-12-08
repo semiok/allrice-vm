@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type {
   DEntryAccountDirectory,
   RequestContext,
@@ -6,6 +6,7 @@ import type {
 import * as database from '@allrice/database';
 import { deferred } from '../../../../packages/d-entry-principal/test/host-fixture.js';
 import * as profile from '../d-entry/released-profile.js';
+import type { BusinessTransaction } from '../person-vm/production-dentry-business.js';
 import { accountResponseGuard } from './account-response-guard.js';
 import {
   createProductionAccountCarrier,
@@ -32,6 +33,14 @@ const nativeWorkspace = {
   workspaceId: root.nativeWorkspaceId,
   sessionIds: [root.nativeSessionId, foreignId],
 };
+
+beforeEach(() => {
+  const tx = {} as BusinessTransaction;
+  vi.spyOn(database, 'withDatabaseShortRead').mockImplementation(
+    (signal, read) => read(tx, signal),
+  );
+});
+afterEach(() => vi.restoreAllMocks());
 
 it.each(['source', 'target', 'same-workspace source'] as const)(
   'fences cross-workspace history on %s changes',

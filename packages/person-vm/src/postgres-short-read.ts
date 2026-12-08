@@ -1028,6 +1028,7 @@ export function createPostgresShortReadPool(
     let finalizing = false;
     let transactionUntil: number | undefined;
     let work: Promise<{ value: T }> | undefined;
+    let callbackFailure: { error: unknown } | undefined;
     let projection: Promise<{ value: T }> | undefined;
     let projectionConfirmed = false;
     let startupExpired = false;
@@ -1172,6 +1173,9 @@ export function createPostgresShortReadPool(
           work = (async () => {
             try {
               return { value: await operation.read(tx, active) };
+            } catch (error) {
+              callbackFailure = { error };
+              throw error;
             } finally {
               finalizing = true;
             }
@@ -1198,7 +1202,12 @@ export function createPostgresShortReadPool(
         ].includes(String(error.code));
       if (projection) {
         if (active.aborted) drainCancelledProjection(projection);
-        else if (fatal || transportLost || connection.closed)
+        else if (
+          fatal ||
+          transportLost ||
+          connection.closed ||
+          (purpose && !projectionConfirmed)
+        )
           retireUnconfirmed();
         active.throwIfAborted();
         throw error;
@@ -1237,6 +1246,11 @@ export function createPostgresShortReadPool(
       if (
         fatal ||
         transportLost ||
+        // postgres.js rethrows the callback error after a joined ROLLBACK.
+        // A different error can come from COMMIT or ROLLBACK itself.
+        (purpose &&
+          started &&
+          (!callbackFailure || callbackFailure.error !== error)) ||
         (connection.authenticated &&
           (connection.closed || connection.idleTimeoutMs === undefined))
       )

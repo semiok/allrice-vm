@@ -582,6 +582,7 @@ export function createStageAAccountWorkbenchOwner(input: {
         next: RequestContext,
         signal: AbortSignal,
         observe?: true,
+        read?: (tx: BusinessTransaction, active: AbortSignal) => Promise<void>,
       ) {
         using activeLink = createLinkedAbortSignal([signal, revoked]);
         const active = activeLink.signal;
@@ -656,6 +657,7 @@ export function createStageAAccountWorkbenchOwner(input: {
               bindingFailure = error;
               throw error;
             }
+            if (transaction) await read?.(transaction, checking);
           };
           try {
             if (runtime.checkWorkbenchRoute)
@@ -705,6 +707,21 @@ export function createStageAAccountWorkbenchOwner(input: {
       let activeRoot = root;
       async function directory(next: RequestContext, signal: AbortSignal) {
         const mark = ++revision;
+        if (runtime.checkWorkbenchRoute) {
+          let result:
+            Awaited<ReturnType<typeof readDEntryAccountDirectory>> | undefined;
+          await assertCurrent(next, signal, undefined, async (tx, active) => {
+            result = await readDEntryAccountDirectory(
+              next,
+              activeSelection,
+              binding.vmId,
+              active,
+              { allowArchivedAnchor: true, transaction: tx },
+            );
+          });
+          if (!result) throw denied();
+          return { revision: mark, ...result };
+        }
         await assertCurrent(next, signal);
         const result = await readDEntryAccountDirectory(
           next,
