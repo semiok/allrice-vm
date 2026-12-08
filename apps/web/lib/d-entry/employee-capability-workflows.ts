@@ -502,9 +502,26 @@ export async function readEmployeePanelWorkflows(
       panelEmployeeInstanceId,
     );
     requireSamePanelLogin(context, fresh);
+    async function requireFinalAuthority() {
+      request.signal.throwIfAborted();
+      const { context: finalLogin } = await authenticateEmployeePanelRequest(
+        request,
+        panelEmployeeInstanceId,
+      );
+      requireSamePanelLogin(context, finalLogin);
+      const current = await qualifyEmployeePanel(
+        () => authorizeActiveThread(finalLogin, selection),
+        finalLogin,
+      );
+      if (!sameDEntryIdentity(identity, current))
+        throw new EmployeePanelAccessLost('employee');
+      const finalPrincipal = await readContentPrincipal(finalLogin);
+      if (!finalPrincipal) throw new EmployeePanelAccessLost('workspace');
+      if (!isDeepStrictEqual(evidence.principal, finalPrincipal))
+        throw new EmployeePanelAccessLost('employee');
+    }
     // A current membership alone cannot publish bytes captured before a
     // procedure, layer, or delegated content grant was withdrawn.
-    let sourceProofPassed = false;
     try {
       await read(async (tx) => {
         const current = await qualifyEmployeePanel(
@@ -531,29 +548,12 @@ export async function readEmployeePanelWorkflows(
         );
         await view.requireCurrentSources?.(fresh, workflowSnapshot(db, tx));
       });
-      sourceProofPassed = true;
-    } finally {
-      if (view.requireCurrentSources || !sourceProofPassed) {
-        request.signal.throwIfAborted();
-        // Complex source reads can be slow. On a denied proof also surface any
-        // login or workspace revocation that would invalidate other panels.
-        const { context: finalLogin } = await authenticateEmployeePanelRequest(
-          request,
-          panelEmployeeInstanceId,
-        );
-        requireSamePanelLogin(context, finalLogin);
-        const current = await qualifyEmployeePanel(
-          () => authorizeActiveThread(finalLogin, selection),
-          finalLogin,
-        );
-        if (!sameDEntryIdentity(identity, current))
-          throw new EmployeePanelAccessLost('employee');
-        const finalPrincipal = await readContentPrincipal(finalLogin);
-        if (!finalPrincipal) throw new EmployeePanelAccessLost('workspace');
-        if (!isDeepStrictEqual(evidence.principal, finalPrincipal))
-          throw new EmployeePanelAccessLost('employee');
-      }
+    } catch (error) {
+      // Surface a current scope loss even when the source proof denied first.
+      await requireFinalAuthority();
+      throw error;
     }
+    if (view.requireCurrentSources) await requireFinalAuthority();
     request.signal.throwIfAborted();
     return result(view.data);
   } catch (error) {

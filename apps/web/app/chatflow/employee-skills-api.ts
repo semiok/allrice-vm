@@ -44,13 +44,17 @@ export class EmployeeSkillApiError extends Error {
     readonly status?: number,
     readonly reason?: SkillSourceErrorReason,
     readonly code?: ReturnType<typeof ApiErrorSchema.parse>['error']['code'],
+    readonly panelAccessLoss?: 'login' | 'workspace' | 'employee',
   ) {
     super(`employee_skill_${operation}_${kind}`);
     this.name = 'EmployeeSkillApiError';
   }
 
   get accessLost() {
-    return [401, 403, 404].includes(this.status ?? 0);
+    return (
+      this.panelAccessLoss !== undefined ||
+      [401, 403, 404, 410].includes(this.status ?? 0)
+    );
   }
 }
 
@@ -87,6 +91,11 @@ async function read(
   } catch {
     throw new EmployeeSkillApiError(operation, write ? 'unknown' : 'rejected');
   }
+  const marker = response.headers.get('x-allrice-panel-access-loss');
+  const loss =
+    marker === 'login' || marker === 'workspace' || marker === 'employee'
+      ? marker
+      : undefined;
   let body: unknown;
   try {
     body = await response.json();
@@ -95,6 +104,9 @@ async function read(
       operation,
       write ? 'unknown' : 'invalid_response',
       response.status,
+      undefined,
+      undefined,
+      loss,
     );
   }
   if (!response.ok) {
@@ -111,6 +123,7 @@ async function read(
       response.status,
       reason.success ? reason.data : undefined,
       problem.success ? problem.data.error.code : undefined,
+      loss,
     );
   }
   return body;

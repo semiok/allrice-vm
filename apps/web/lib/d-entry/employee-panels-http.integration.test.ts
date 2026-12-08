@@ -10,6 +10,7 @@ import { createRequire } from 'node:module';
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { readFile, rm, writeFile } from 'node:fs/promises';
+import type * as FsPromises from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type {
@@ -150,7 +151,7 @@ const cookieScope = new AsyncLocalStorage<string>();
 cookieBridge.read = () => cookieScope.getStore() ?? '';
 const skillAssetReads = new AsyncLocalStorage<string[]>();
 vi.mock('node:fs/promises', async (importOriginal) => {
-  const filesystem = await importOriginal<typeof import('node:fs/promises')>();
+  const filesystem = await importOriginal<typeof FsPromises>();
   return {
     ...filesystem,
     async open(...args: Parameters<typeof filesystem.open>) {

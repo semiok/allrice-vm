@@ -53,6 +53,7 @@ export function apply(ctx) {
           'cookie',
           'content-type',
           'x-allrice-expected-viewer-id',
+          'x-allrice-expected-session-id',
           'x-allrice-organization-id',
           'x-allrice-workspace-id',
         ])

@@ -424,11 +424,11 @@ export function bindEmployeeVocationalSkills(
   const main = ctx.slots.inject('main', () =>
     ctx.slots.register({ name: 'main', key: vocationalSkillsPanel }, Panel),
   );
-  const card = bindEmployeeAuthoredSkillCard(
-    ctx,
-    selection,
-    cache.skillsChanged,
-  );
+  const card = bindEmployeeAuthoredSkillCard(ctx, selection, {
+    loginSessionId: workbench.loginSessionId,
+    onWriteSettled: cache.skillsChanged,
+    onAccessLost: (scope, error) => cache.readFailed(scope, 'skills', error),
+  });
   const stopTrackingEmployee = selection.subscribe(() => {
     const current = selection.getSnapshot();
     if (!current || current.signal.aborted) return;
@@ -2051,7 +2051,12 @@ function VocationalView({
         refresh();
       }}
       onSkillAccessLost={(error) => {
-        if (error.status === 404 && error.operation !== 'catalog') refresh();
+        if (
+          error.status === 404 &&
+          !error.panelAccessLoss &&
+          error.operation !== 'catalog'
+        )
+          refresh();
         else cache.readFailed(scope, 'skills', error);
       }}
       onCreateSkillDraft={
