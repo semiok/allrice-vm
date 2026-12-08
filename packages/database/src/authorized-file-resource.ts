@@ -1,5 +1,38 @@
 import { createHash } from 'node:crypto';
 
+const stagingSources = new WeakMap<ReadableStream<Uint8Array>, () => void>();
+
+/** For a private spool or a buffered preview. The sink must keep its bytes
+ * private until verified EOF and check live authority again at disclosure.
+ * Private custody lasts until the stream closes or is canceled. Regular
+ * readers retain the per-read checks. */
+export function getPrivateFileStagingReader(
+  stream: ReadableStream<Uint8Array>,
+) {
+  const reader = stream.getReader();
+  const beginStaging = stagingSources.get(stream);
+  let canRelease = !beginStaging;
+  if (beginStaging) {
+    beginStaging();
+    const closed = () => {
+      canRelease = true;
+    };
+    void reader.closed.then(closed, closed);
+  }
+  return {
+    verifiesAtEof: beginStaging !== undefined,
+    read: () => reader.read(),
+    cancel: (reason?: unknown) => reader.cancel(reason),
+    releaseLock() {
+      if (!canRelease)
+        throw new TypeError(
+          'Private file reader must finish or cancel before releasing',
+        );
+      reader.releaseLock();
+    },
+  };
+}
+
 /** Shared owner stream. The caller supplies the exact immutable pin and live
  * ACL recheck; this helper does not establish identity or issue a grant. */
 export function createAuthorizedFileResource<T>(options: {
@@ -22,9 +55,11 @@ export function createAuthorizedFileResource<T>(options: {
       stopped.signal,
     ]);
     const source = await options.recheck(transferSignal);
+    transferSignal.throwIfAborted();
     const stream = await options.openSource(transferSignal, source);
     try {
       await options.recheck(transferSignal);
+      transferSignal.throwIfAborted();
     } catch (error) {
       try {
         await stream.cancel(error);
@@ -40,6 +75,7 @@ export function createAuthorizedFileResource<T>(options: {
     const reader = stream.getReader();
     const hash = createHash('sha256');
     let size = 0;
+    let staging = false;
     let controller: ReadableStreamDefaultController<Uint8Array>;
     let work: Promise<boolean> | undefined;
     let consumerCanceled = false;
@@ -99,7 +135,7 @@ export function createAuthorizedFileResource<T>(options: {
       // its always-fulfilled outcome also serves the consumer cancel path.
       void terminate(transferSignal.reason, 'error');
     };
-    return new ReadableStream<Uint8Array>(
+    const output = new ReadableStream<Uint8Array>(
       {
         start(value) {
           controller = value;
@@ -107,13 +143,16 @@ export function createAuthorizedFileResource<T>(options: {
           if (transferSignal.aborted) abort();
         },
         pull() {
+          stagingSources.delete(output);
           if (termination) return termination.then(() => {});
           // Register before executing even a synchronous qualification
           // callback, which may itself trigger cancellation.
           const reading = Promise.resolve().then(async () => {
-            await options.recheck(transferSignal);
+            if (!staging) await options.recheck(transferSignal);
+            transferSignal.throwIfAborted();
             const chunk = await reader.read();
-            await options.recheck(transferSignal);
+            if (!staging || chunk.done) await options.recheck(transferSignal);
+            transferSignal.throwIfAborted();
             if (chunk.done) {
               if (
                 size !== options.sizeBytes ||
@@ -149,5 +188,9 @@ export function createAuthorizedFileResource<T>(options: {
       },
       { highWaterMark: 0 },
     );
+    stagingSources.set(output, () => {
+      staging = true;
+    });
+    return output;
   };
 }

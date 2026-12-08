@@ -1,5 +1,8 @@
 import { createHash } from 'node:crypto';
-import { ArtifactReviewError } from '@allrice/database';
+import {
+  ArtifactReviewError,
+  getPrivateFileStagingReader,
+} from '@allrice/database';
 import type { StorageObject, StoragePort } from '@allrice/contracts';
 import { documentPreviewLimits as limits } from '../chatflow/document-preview-policy';
 
@@ -30,7 +33,7 @@ export async function readDocumentTextPageFromStream(
     throw new ArtifactReviewError('invalid_page');
   const deadline = AbortSignal.timeout(10_000);
   const lifetime = signal ? AbortSignal.any([signal, deadline]) : deadline;
-  const reader = (await open(lifetime)).getReader();
+  const reader = getPrivateFileStagingReader(await open(lifetime));
   const decoder = new TextDecoder('utf-8', { fatal: true });
   const hash = createHash('sha256');
   const lines: string[] = [];

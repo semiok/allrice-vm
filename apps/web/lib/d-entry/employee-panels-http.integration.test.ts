@@ -9,7 +9,7 @@ import { createServer, type ServerResponse } from 'node:http';
 import { createRequire } from 'node:module';
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
-import { readFile, rm, writeFile } from 'node:fs/promises';
+import { readFile, rm, truncate, writeFile } from 'node:fs/promises';
 import type * as FsPromises from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -155,6 +155,7 @@ vi.mock('next/headers', () => ({
 const cookieScope = new AsyncLocalStorage<string>();
 cookieBridge.read = () => cookieScope.getStore() ?? '';
 const skillAssetReads = new AsyncLocalStorage<string[]>();
+const panelSpoolHandles = new AsyncLocalStorage<FsPromises.FileHandle[]>();
 vi.mock('node:fs/promises', async (importOriginal) => {
   const filesystem = await importOriginal<typeof FsPromises>();
   return {
@@ -163,6 +164,8 @@ vi.mock('node:fs/promises', async (importOriginal) => {
       const handle = await filesystem.open(...args);
       const asset = /\/skills\/(.+)$/.exec(String(args[0]))?.[1];
       if (asset) skillAssetReads.getStore()?.push(asset);
+      if (/\/allrice-panel-[^/]+\/bytes$/.test(String(args[0])))
+        panelSpoolHandles.getStore()?.push(handle);
       return handle;
     },
   };
@@ -3333,58 +3336,348 @@ suite(
       },
     );
 
-    it('stops a download after session revocation while consuming it outside the request scope', async () => {
-      const p = await person();
-      await release(p);
-      const body = 'permission boundary\n'.repeat(10_000);
-      const file = await p.client.uploadDeliverable(
-        uploadInput(p, 'original.txt', body),
-        signal(),
-      );
+    function openPanelTransfer(
+      p: Awaited<ReturnType<typeof person>>,
+      file: { objectId: string } | { revisionId: string },
+      options: { preview?: true; threadId?: string; signal?: AbortSignal } = {},
+    ) {
+      const { workspaceId, employeeInstanceId } = p.selection;
+      const query = new URLSearchParams({ workspaceId });
+      if (options.threadId) query.set('threadId', options.threadId);
+      const kind = 'objectId' in file ? 'deliverable' : 'material';
+      const path =
+        'objectId' in file
+          ? `deliverables/${file.objectId}`
+          : `materials/revisions/${file.revisionId}`;
+      const method = options.preview ? 'preview' : 'download';
+      const name =
+        kind === 'deliverable'
+          ? options.preview
+            ? 'previewDeliverable'
+            : 'downloadDeliverable'
+          : options.preview
+            ? 'previewMaterial'
+            : 'downloadMaterial';
+      const cookie = 'allrice_session=' + p.login.token;
       const request = new Request(
-        base +
-          '/api/v1/d-entry/panels/' +
-          p.selection.employeeInstanceId +
-          '/deliverables/' +
-          file.objectId +
-          '/download?workspaceId=' +
-          p.selection.workspaceId,
-        {
-          headers: { cookie: 'allrice_session=' + p.login.token },
-          signal: signal(),
-        },
+        `${base}/api/v1/d-entry/panels/${employeeInstanceId}/${path}/${method}?${query}`,
+        { headers: { cookie }, signal: options.signal },
       );
-      const readCookie = cookieBridge.read;
-      cookieBridge.read = () => {
-        throw Error('Download accessed ambient cookies');
-      };
-      try {
-        const response = await handlers.downloadDeliverable(request, {
+      return cookieScope.run(cookie, () =>
+        handlers[name](request, {
           params: Promise.resolve({
-            panelEmployeeInstanceId: p.selection.employeeInstanceId,
-            objectId: file.objectId,
+            panelEmployeeInstanceId: employeeInstanceId,
+            ...file,
           }),
+        }),
+      );
+    }
+
+    it.each(['first byte', 'next chunk', 'EOF'] as const)(
+      'denies a revoked login at download %s outside the request scope',
+      async (boundary) => {
+        const p = await person();
+        await release(p);
+        const body = 'permission boundary\n'.repeat(10_000);
+        const file = await p.client.uploadDeliverable(
+          uploadInput(p, 'original.txt', body),
+          signal(),
+        );
+        const handles: FsPromises.FileHandle[] = [];
+        const readCookie = cookieBridge.read;
+        cookieBridge.read = () => {
+          throw Error('Download accessed ambient cookies');
+        };
+        try {
+          const response = await panelSpoolHandles.run(handles, () =>
+            openPanelTransfer(p, { objectId: file.objectId }),
+          );
+          expect(response.status).toBe(200);
+          expect(handles).toHaveLength(1);
+          const reader = response.body!.getReader();
+          try {
+            expect(cookieScope.getStore()).toBeUndefined();
+            const bytes = Buffer.from(body);
+            const allowed =
+              boundary === 'first byte'
+                ? 0
+                : boundary === 'next chunk'
+                  ? 64 * 1024
+                  : bytes.length;
+            for (let offset = 0; offset < allowed;) {
+              const chunk = await reader.read();
+              expect(chunk.done).toBe(false);
+              const end = offset + chunk.value!.byteLength;
+              expect(
+                Buffer.from(chunk.value!).equals(bytes.subarray(offset, end)),
+              ).toBe(true);
+              offset = end;
+            }
+            await revokeSession(p.login.token);
+            await expect(reader.read()).rejects.toMatchObject({
+              code: 'authorization_denied',
+            });
+            expect(handles[0]!.fd).toBe(-1);
+          } finally {
+            await reader.cancel().catch(() => {});
+            reader.releaseLock();
+          }
+        } finally {
+          cookieBridge.read = readCookie;
+        }
+      },
+    );
+
+    it.each(['revoke', 'edit'] as const)(
+      'stops a material download after a committed publication %s',
+      async (action) => {
+        const company = 'transfer-' + randomUUID();
+        const owner = await person('admin', company);
+        const reader = await person('viewer', company, 'reader');
+        await release(owner, reader);
+        const input = uploadInput(
+          owner,
+          'shared.txt',
+          'shared material\n'.repeat(10_000),
+        );
+        const deliverable = await owner.client.uploadDeliverable(
+          input,
+          signal(),
+        );
+        const saved = await owner.client.publishFile(
+          {
+            origin: 'file',
+            workspaceId: owner.selection.workspaceId,
+            objectId: deliverable.objectId,
+            requestId: randomUUID(),
+            purpose: '',
+            audience: { scope: 'company', departmentIds: [] },
+          },
+          signal(),
+        );
+        const catalog = await owner.client.queryMaterials(
+          {
+            workspaceId: owner.selection.workspaceId,
+            query: { sourceId: saved.sourceId },
+          },
+          signal(),
+        );
+        const response = await openPanelTransfer(reader, {
+          revisionId: saved.revisionId,
         });
         expect(response.status).toBe(200);
-        const reader = response.body!.getReader();
+        const body = response.body!.getReader();
         try {
-          expect(cookieScope.getStore()).toBeUndefined();
-          const first = await reader.read();
-          expect(
-            Buffer.from(first.value!).equals(
-              Buffer.from(body).subarray(0, 64 * 1024),
-            ),
-          ).toBe(true);
-          await f.db`update allrice_sessions set revoked_at=clock_timestamp() where id=${p.context.sessionId}`;
-          await expect(reader.read()).rejects.toMatchObject({
-            code: 'authorization_denied',
+          const first = await body.read();
+          expect(first.value?.byteLength).toBe(64 * 1024);
+          await owner.client.changePublication(
+            {
+              sourceId: saved.sourceId,
+              body: {
+                workspaceId: owner.selection.workspaceId,
+                requestId: randomUUID(),
+                expectedRevision:
+                  catalog.references[0]!.publication!.audienceRevision,
+                ...(action === 'revoke'
+                  ? { action }
+                  : {
+                      action,
+                      purpose: '',
+                      audience: { scope: 'personal', departmentIds: [] },
+                    }),
+              },
+            },
+            signal(),
+          );
+          await expect(body.read()).rejects.toMatchObject({
+            code: 'not_found',
           });
         } finally {
-          await reader.cancel().catch(() => {});
-          reader.releaseLock();
+          await body.cancel().catch(() => {});
+          body.releaseLock();
         }
-      } finally {
-        cookieBridge.read = readCookie;
+      },
+    );
+
+    it.each(['employee', 'thread'] as const)(
+      'denies the next chunk after invalidating the selected %s',
+      async (subject) => {
+        const p = await person();
+        await release(p);
+        const thread = await createChatSession(p.context, p.selection, {
+          executionGeneration: '4.0',
+        });
+        const file = await p.client.uploadDeliverable(
+          uploadInput(p, 'selection.txt', 'current selection\n'.repeat(10_000)),
+          signal(),
+        );
+        const response = await openPanelTransfer(
+          p,
+          { objectId: file.objectId },
+          {
+            threadId: thread.id,
+          },
+        );
+        expect(response.status).toBe(200);
+        const body = response.body!.getReader();
+        try {
+          expect((await body.read()).value?.byteLength).toBe(64 * 1024);
+          if (subject === 'employee')
+            await f.db`update allrice_employee_instances set archived_at=clock_timestamp() where id=${p.selection.employeeInstanceId}`;
+          else
+            await f.db`delete from allrice_chat_sessions where id=${thread.id}`;
+          await expect(body.read()).rejects.toThrow();
+        } finally {
+          await body.cancel().catch(() => {});
+          body.releaseLock();
+        }
+      },
+    );
+
+    it.each(['truncated', 'replaced'] as const)(
+      'discloses no bytes from a %s immutable original',
+      async (change) => {
+        const p = await person();
+        await release(p);
+        const bytes = 'a'.repeat(2 * 64 * 1024);
+        const file = await p.client.uploadDeliverable(
+          uploadInput(p, 'integrity.txt', bytes),
+          signal(),
+        );
+        const [object] = await f.db<{ object_key: string }[]>`
+          select object_key from allrice_storage_objects where id=${file.objectId}`;
+        const path = join(f.storageRoot, object!.object_key);
+        if (change === 'truncated') await truncate(path, bytes.length - 1);
+        else await writeFile(path, 'z'.repeat(bytes.length));
+        for (const preview of [true, undefined] as const) {
+          const response = await openPanelTransfer(
+            p,
+            { objectId: file.objectId },
+            { preview },
+          );
+          expect(response.ok).toBe(false);
+          expect(response.headers.get('content-disposition')).toBeNull();
+          expect(await response.text()).not.toContain('zzzz');
+        }
+      },
+    );
+
+    it.each(['consumer', 'request'] as const)(
+      'joins spool FD cleanup on %s cancellation',
+      async (side) => {
+        const p = await person();
+        await release(p);
+        const file = await p.client.uploadDeliverable(
+          uploadInput(p, 'cancel.txt', 'cancel\n'.repeat(30_000)),
+          signal(),
+        );
+        const stop = new AbortController();
+        const handles: FsPromises.FileHandle[] = [];
+        const response = await panelSpoolHandles.run(handles, () =>
+          openPanelTransfer(
+            p,
+            { objectId: file.objectId },
+            { signal: stop.signal },
+          ),
+        );
+        expect(response.ok).toBe(true);
+        expect(handles).toHaveLength(1);
+        const body = response.body!.getReader();
+        try {
+          expect((await body.read()).value?.byteLength).toBe(64 * 1024);
+          expect(handles[0]!.fd).toBeGreaterThanOrEqual(0);
+          if (side === 'consumer') await body.cancel();
+          else {
+            const reason = Error('client disconnected');
+            stop.abort(reason);
+            await expect(body.read()).rejects.toBe(reason);
+          }
+          expect(handles[0]!.fd).toBe(-1);
+        } finally {
+          await body.cancel().catch(() => {});
+          body.releaseLock();
+        }
+      },
+    );
+
+    it('keeps the private file-transfer SQL budget independent of source chunks', async () => {
+      const p = await person();
+      await release(p);
+      const thread = await createChatSession(p.context, p.selection, {
+        executionGeneration: '4.0',
+      });
+      const pooledBackends = () =>
+        f.db<{ pid: number }[]>`select pid from pg_stat_activity
+          where datname=current_database() and application_name=current_setting('application_name')
+          order by pid`;
+      const prior: Record<string, { sql: number; token: number }> = {};
+      for (const size of [1024, 1024 * 1024]) {
+        const text = 'x\n'.repeat(size / 2);
+        const input = uploadInput(p, `budget-${size}.txt`, text);
+        const file = await p.client.uploadDeliverable(input, signal());
+        const material = await p.client.publishUpload(
+          {
+            ...input,
+            origin: 'upload',
+            purpose: '',
+            audience: { scope: 'personal', departmentIds: [] },
+          },
+          signal(),
+        );
+        await Promise.allSettled([...running]);
+        for (const [kind, target] of [
+          ['deliverable', { objectId: file.objectId }],
+          ['material', { revisionId: material.revisionId }],
+        ] as const) {
+          for (const preview of [true, undefined] as const) {
+            const warmBackends = await pooledBackends();
+            let sql = 0;
+            let token = 0;
+            const connections = new Set<number>();
+            const debug = f.db.options.debug;
+            f.db.options.debug = (connection, query) => {
+              connections.add(connection);
+              sql++;
+              if (
+                /\bfrom\s+allrice_sessions\b/i.test(query) &&
+                /\btoken_hash\b/i.test(query)
+              )
+                token++;
+            };
+            try {
+              const response = await openPanelTransfer(p, target, {
+                preview,
+                threadId: thread.id,
+              });
+              expect(response.status).toBe(200);
+              const staged = { sql, token };
+              const operation = kind + (preview ? '-preview' : '-download');
+              if (prior[operation]) expect(staged).toEqual(prior[operation]);
+              else prior[operation] = staged;
+              expect(staged.sql).toBeLessThan(240);
+              if (preview) {
+                expect(await response.json()).toMatchObject({
+                  kind: 'text',
+                  offset: 1,
+                  lines: Math.min(size / 2, 5000),
+                });
+                expect(token).toBe(staged.token);
+              } else {
+                const bytes = Buffer.from(await response.arrayBuffer());
+                expect(bytes.equals(Buffer.from(text))).toBe(true);
+                // One fresh cookie proof per disclosed chunk and at EOF.
+                expect(token - staged.token).toBe(
+                  Math.ceil(size / (64 * 1024)) + 1,
+                );
+              }
+              expect(connections.size).toBeGreaterThan(0);
+              expect(connections.size).toBeLessThanOrEqual(warmBackends.length);
+            } finally {
+              f.db.options.debug = debug;
+            }
+            expect(await pooledBackends()).toEqual(warmBackends);
+          }
+        }
       }
     });
 

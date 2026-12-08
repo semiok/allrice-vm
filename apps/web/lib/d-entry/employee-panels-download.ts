@@ -9,6 +9,7 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
+import { getPrivateFileStagingReader } from '@allrice/database';
 
 export interface PanelResource {
   fileName: string;
@@ -24,7 +25,7 @@ export async function readPanelResourceBytes(
   signal: AbortSignal,
 ) {
   if (resource.sizeBytes > maximum) throw Error('Panel preview exceeds limit');
-  const reader = (await resource.open(signal)).getReader();
+  const reader = getPrivateFileStagingReader(await resource.open(signal));
   const chunks: Uint8Array[] = [];
   let size = 0;
   try {
@@ -58,7 +59,7 @@ export async function readPanelResourceBytes(
 
 /** Anonymous private spool: verify all source bytes before constructing a 200.
  * The response retains the same open handle and rechecks current object ACLs
- * around each read. This is a download, never a history/native ACL handle. */
+ * after each outbound read, before enqueue, and at EOF. */
 export async function preparePanelDownload(
   resource: PanelResource,
   checksum: string,
@@ -66,7 +67,7 @@ export async function preparePanelDownload(
   authorize: (signal: AbortSignal) => Promise<void>,
 ) {
   let file: FileHandle | undefined;
-  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+  let reader: ReturnType<typeof getPrivateFileStagingReader> | undefined;
   let directory: string | undefined;
   let path: string | undefined;
   let closing: Promise<void> | undefined;
@@ -149,14 +150,15 @@ export async function preparePanelDownload(
     path = undefined;
     await rmdir(directory);
     directory = undefined;
-    reader = (await resource.open(active)).getReader();
+    reader = getPrivateFileStagingReader(await resource.open(active));
     active.throwIfAborted();
     let size = 0;
     const hash = createHash('sha256');
     for (;;) {
       active.throwIfAborted();
       const chunk = await reader.read();
-      await current();
+      active.throwIfAborted();
+      if (!reader.verifiesAtEof) await current();
       if (chunk.done) break;
       size += chunk.value.byteLength;
       if (size > resource.sizeBytes) throw Error('Panel resource changed');
