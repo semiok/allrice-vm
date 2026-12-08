@@ -522,13 +522,13 @@ it.each([
       expect.any(AbortSignal),
       true,
       pinsJob ? current.job!.jobId : undefined,
-      command === 'watch-tool-grants'
-        ? { shortRead: true, toolLeaseId: id }
-        : command === 'read-session'
-          ? { transaction }
-          : { shortRead: true },
+      command === 'watch-tool-grants' || command === 'read-session'
+        ? { transaction }
+        : { shortRead: true },
     );
-    expect(snapshot).toHaveBeenCalledTimes(command === 'read-session' ? 1 : 0);
+    expect(snapshot).toHaveBeenCalledTimes(
+      command === 'watch-tool-grants' || command === 'read-session' ? 1 : 0,
+    );
     expect(dispatch).not.toHaveBeenCalled();
   },
 );

@@ -614,11 +614,15 @@ export function createProductionAccountCarrier(
         'workspaceId' | 'employeeInstanceId' | 'threadId' | 'nativeSessionId'
       >,
       signal: AbortSignal,
+      checkCarrier?: true,
     ) {
+      const check: [] | [(tx: BusinessTransaction) => Promise<void>] =
+        checkCarrier ? [(tx) => native.assertCurrent(context, signal, tx)] : [];
       const facts = await requireDEntryAccountSessionChangeRoot(
         context,
         target,
         native.host,
+        ...check,
       );
       signal.throwIfAborted();
       if (!facts || facts.rootNativeSessionId !== target.nativeSessionId)
@@ -675,6 +679,7 @@ export function createProductionAccountCarrier(
       resourceId: string,
       signal: AbortSignal,
       teamThreadId?: string,
+      checkCarrier?: true,
     ) {
       const permitted = await directory(context, signal);
       const found = await sessionOrigin(resourceId, signal);
@@ -724,7 +729,7 @@ export function createProductionAccountCarrier(
       const root = await sessionRootInDirectory(permitted, found, signal);
       if (found.nativeSessionId !== root.nativeSessionId)
         requireDEntryAccountMutablePublication();
-      const proof = await pin(context, root, signal);
+      const proof = await pin(context, root, signal, checkCarrier);
       return {
         proof,
         target: found,
@@ -1275,6 +1280,7 @@ export function createProductionAccountCarrier(
       carrier: 'http' | 'mux',
       signal: AbortSignal,
       teamThreadId?: string,
+      checkCarrier?: true,
     ) =>
       authorizeDEntryNativeInvocation(
         (id, effect, active) =>
@@ -1285,6 +1291,7 @@ export function createProductionAccountCarrier(
             effect === 'read' && delegationHistoryReads.has(endpoint)
               ? teamThreadId
               : undefined,
+            checkCarrier,
           ),
         endpoint,
         payload,
@@ -1384,10 +1391,13 @@ export function createProductionAccountCarrier(
         scopeId: string,
         signal: AbortSignal,
       ) => Promise<T>,
+      carrierChecked?: true,
     ) {
-      await awaitAccountAuthorityRead(signal, () =>
-        native.assertCurrent(context, signal),
-      );
+      if (carrierChecked) native.revoked.throwIfAborted();
+      else
+        await awaitAccountAuthorityRead(signal, () =>
+          native.assertCurrent(context, signal),
+        );
       const issue: DEntryScopeIssue = {
         scopeId: randomUUID(),
         access: 'page',
@@ -2725,7 +2735,13 @@ export function createProductionAccountCarrier(
                       request: { sessionId },
                     } = jobListArgs.parse(args);
                     const context = await socket.current(child);
-                    const target = await authorize(context, sessionId, child);
+                    const target = await authorize(
+                      context,
+                      sessionId,
+                      child,
+                      undefined,
+                      socket.publication,
+                    );
                     // Job rows lack the native ancestry fence provided by
                     // session/follow. Admit only an exact A1 root.
                     if (
@@ -2817,6 +2833,7 @@ export function createProductionAccountCarrier(
                           }
                           delivery.throwIfAborted();
                         },
+                        socket.publication,
                       );
                       await send({ type: 'end', streamId });
                     } finally {
@@ -2835,6 +2852,7 @@ export function createProductionAccountCarrier(
                         'mux',
                         child,
                         teamThreadId,
+                        socket.publication && !teamThreadId ? true : undefined,
                       )
                     : undefined;
                   const pinnedFollow = follow && socket.publication;
@@ -2855,7 +2873,7 @@ export function createProductionAccountCarrier(
                   );
                   const facts = checked
                     ? checked.resource.proof
-                    : await pin(context, selection, child);
+                    : await pin(context, selection, child, socket.publication);
                   if (socket.publication)
                     source = [
                       {
@@ -3498,6 +3516,7 @@ export function createProductionAccountCarrier(
                       active.throwIfAborted();
                       await send({ type: 'end', streamId });
                     },
+                    socket.publication,
                   ).finally(() => (authority ? authority.close() : undefined));
                 })()
                   .catch(async (error: unknown) => {

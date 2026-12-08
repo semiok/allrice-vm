@@ -647,8 +647,10 @@ export function createAccountHostCapabilityHandler(
           stage = 'projection';
           return readAccountGuestSession({ ...input, signal }, transaction);
         };
+        const separateProjection =
+          body.args.vocational || body.args.peers?.length;
         const result = await (
-          body.args.vocational || body.args.peers?.length
+          separateProjection
             ? read()
             : withDatabaseShortRead(checking, read, getDatabase(), {
                 repeatableRead: true,
@@ -661,9 +663,10 @@ export function createAccountHostCapabilityHandler(
         stage = 'delivery';
         // Goal commands can query the session from Guest while their Host
         // writer owns the row. Keep this legacy query reentrant.
-        await assertExact(entry, checking, true, job.jobId, {
-          shortRead: true,
-        });
+        if (separateProjection || !result)
+          await assertExact(entry, checking, true, job.jobId, {
+            shortRead: true,
+          });
         return result;
       }).catch((error: unknown) => {
         if (projectionFailure !== undefined && projectionFailure !== error)

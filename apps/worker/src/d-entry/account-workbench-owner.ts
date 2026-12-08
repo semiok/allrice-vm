@@ -630,18 +630,20 @@ export function createStageAAccountWorkbenchOwner(input: {
         };
         for (let retried = false; ; retried = true) {
           let bindingFailure: unknown;
+          let publishAccess: (() => void) | undefined;
           const verifyBinding = async (
             transaction?: BusinessTransaction,
             checking = active,
           ) => {
             try {
               if (transaction)
-                await runtime.service.assertCurrentBindingInTransaction(
-                  next,
-                  binding,
-                  checking,
-                  transaction,
-                );
+                publishAccess =
+                  await runtime.service.assertCurrentBindingInTransaction(
+                    next,
+                    binding,
+                    checking,
+                    transaction,
+                  );
               else
                 await PostgresPersonVmStore.withProofReadSignal(
                   binding.personId,
@@ -678,6 +680,8 @@ export function createStageAAccountWorkbenchOwner(input: {
               await verifyBinding();
               await checkCarrier(await currentControl(), active);
             }
+            active.throwIfAborted();
+            publishAccess?.();
             break;
           } catch (error) {
             if (

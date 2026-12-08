@@ -33,6 +33,7 @@ import { accountControlDiagnostic } from '../startup-diagnostic.js';
 import type { AccountHostNative } from './native.js';
 import { currentOrigin } from './sessions.js';
 import { denied, unavailable, type Entry } from './state.js';
+import { readAccountToolLease } from './team-lease.js';
 import {
   accountTurnBindingBlocked,
   probeAccountTurnBinding,
@@ -206,6 +207,7 @@ export function createAccountHostReverseService(
         body.command === 'read-turn-prep' ||
         body.command === 'read-turn-dispatch';
       const sessionRead = turnRead || body.command === 'read-session';
+      const watchesToolGrants = body.command === 'watch-tool-grants';
       const pluginGrantRead =
         body.command === 'read-ant-collab-grant' ||
         body.command === 'read-subagent-grant';
@@ -215,9 +217,7 @@ export function createAccountHostReverseService(
       let transferred = false;
       try {
         const waitsForReadAuthority =
-          pluginGrantRead ||
-          sessionRead ||
-          body.command === 'watch-tool-grants';
+          pluginGrantRead || sessionRead || watchesToolGrants;
         const shortProjection = body.command === 'read-model';
         function logGuestReadFailure(
           stage:
@@ -362,7 +362,7 @@ export function createAccountHostReverseService(
             throw denied();
         };
         try {
-          if (!sessionRead) await verify(signal);
+          if (!sessionRead && !watchesToolGrants) await verify(signal);
         } catch (error) {
           if (brandRead) logBrandMediaReadFailure('resolve-authority', error);
           throw error;
@@ -397,20 +397,25 @@ export function createAccountHostReverseService(
                     }),
                 );
               }
-              if (sessionRead)
-                return withDatabaseShortRead(
-                  checking,
-                  async (transaction, active) => {
-                    lookupStage = 'exact-host';
-                    await assertExact(entry, active, true, job.jobId, {
-                      transaction,
-                    });
-                    lookupStage = 'root-origin';
-                    return currentOrigin(entry, id, active, { transaction });
-                  },
-                  undefined,
-                  { repeatableRead: true },
-                );
+              if (sessionRead || watchesToolGrants) {
+                const read = () =>
+                  withDatabaseShortRead(
+                    checking,
+                    async (transaction, active) => {
+                      lookupStage = 'exact-host';
+                      await assertExact(entry, active, true, job.jobId, {
+                        transaction,
+                      });
+                      lookupStage = 'root-origin';
+                      return currentOrigin(entry, id, active, { transaction });
+                    },
+                    undefined,
+                    { repeatableRead: true },
+                  );
+                return watchesToolGrants
+                  ? readAccountToolLease(entry, id, checking, read)
+                  : read();
+              }
               return lookupOrigin(checking);
             });
             return grantBudget

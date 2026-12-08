@@ -4017,6 +4017,7 @@ export class PersonVmService
     context: RequestContext,
     signal: AbortSignal,
     transaction?: TransactionSql,
+    deferAccess?: (publish: () => void) => void,
   ) {
     const accessOrder = ++this.idleAccessOrder;
     const identity = await this.identity(context, 'read', signal, transaction);
@@ -4027,7 +4028,10 @@ export class PersonVmService
       active.personId === identity.personId
         ? active.lease
         : null;
-    if (ownLease) await ownLease.guard();
+    if (ownLease) {
+      if (transaction) throw new PersonVmError('RUNTIME_NOT_READY');
+      await ownLease.guard();
+    }
     const row = this.required(
       ownLease
         ? ownLease.row
@@ -4055,6 +4059,7 @@ export class PersonVmService
         accessOrder,
         signal,
         transaction,
+        deferAccess,
       );
     if (
       (!ownLease && row.leaseOwner) ||
@@ -4077,6 +4082,7 @@ export class PersonVmService
     order: number,
     signal: AbortSignal,
     transaction?: TransactionSql,
+    defer?: (publish: () => void) => void,
   ) {
     const publish = this.options.observeOwnedAccess;
     if (!publish) return;
@@ -4085,7 +4091,9 @@ export class PersonVmService
     if (row.personId !== identity.personId)
       throw new PersonVmError('AUTHORIZATION_DENIED');
     signal.throwIfAborted();
-    publish(bindingOf(row), context, order);
+    const notify = () => publish(bindingOf(row), context, order);
+    if (defer) defer(notify);
+    else notify();
   }
   async assertCurrentBinding(
     context: RequestContext,
@@ -4101,8 +4109,15 @@ export class PersonVmService
     signal: AbortSignal,
     transaction: TransactionSql,
   ) {
-    const current = await this.resolveBinding(context, signal, transaction);
+    let publishAccess: (() => void) | undefined;
+    const current = await this.resolveBinding(
+      context,
+      signal,
+      transaction,
+      (publish) => (publishAccess = publish),
+    );
     if (!sameVmBinding(current, binding)) throw new PersonVmError('LEASE_LOST');
+    return publishAccess;
   }
   private async finishDispatchedIdleStop(
     lease: VmLease,
