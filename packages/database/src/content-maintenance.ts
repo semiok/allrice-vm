@@ -18,19 +18,6 @@ export type ContentIdentity = Pick<
 > &
   Partial<Pick<RequestContext, 'sessionId'>>;
 
-function activeContentMembership(
-  sql: Sql,
-  person: string | postgres.Fragment,
-  organization: string | postgres.Fragment,
-  workspace: string | null | postgres.Fragment,
-  writable = false,
-) {
-  return sql`exists(select 1 from allrice_memberships m
-    where m.organization_id=${organization} and m.user_id=${person} and m.active
-      and (m.workspace_id is null or m.workspace_id=${workspace})
-      ${writable ? sql`and m.role in ('admin','member')` : sql``})`;
-}
-
 /** Never cache this principal in a Session/Run or trust context.memberships.
  * A new read resolves current membership, department and maintenance level.
  * Writes call this inside their transaction, after any storage-quota gate and
@@ -63,12 +50,12 @@ export async function readContentPrincipal(
       writable: boolean;
     }[]
   >`select d.id as department_id,coalesce(p.content_maintenance_level,'personal') as maintenance_level,
-      ${activeContentMembership(sql, sql`u.id`, sql`o.id`, context.workspaceId, true)} as writable
+      exists(select 1 from allrice_memberships m where m.organization_id=o.id and m.user_id=u.id and m.active and m.role in ('admin','member') and (m.workspace_id is null or m.workspace_id=${context.workspaceId})) as writable
     from allrice_users u join allrice_organizations o on o.id=${context.organizationId} and o.archived_at is null
     left join allrice_organization_people p on p.organization_id=o.id and p.user_id=u.id
     left join allrice_departments d on d.organization_id=o.id and d.id=p.department_id and d.archived_at is null
     where u.id=${context.actor.id} and u.status='active'
-      and ${activeContentMembership(sql, sql`u.id`, sql`o.id`, context.workspaceId)}
+      and exists(select 1 from allrice_memberships m where m.organization_id=o.id and m.user_id=u.id and m.active and (m.workspace_id is null or m.workspace_id=${context.workspaceId}))
       and (${context.workspaceId}::uuid is null or exists(select 1 from allrice_workspaces w where w.id=${context.workspaceId} and w.organization_id=o.id and w.archived_at is null))
       and (${context.sessionId ?? null}::uuid is null or exists(select 1 from allrice_sessions s where s.id=${context.sessionId ?? null} and s.user_id=u.id and s.revoked_at is null and s.expires_at>clock_timestamp()))`;
   return row
@@ -93,11 +80,13 @@ export async function readContentWorkspaceMemberships(
 ) {
   if (!workspaceIds.length) return new Map<string, boolean>();
   const rows = await tx<{ id: string; writable: boolean }[]>`
-    select w.id,${activeContentMembership(tx, principal.userId, tx`w.organization_id`, tx`w.id`, true)} as writable
+    select w.id,bool_or(m.role in ('admin','member')) as writable
     from allrice_workspaces w
+    join allrice_memberships m on m.organization_id=w.organization_id and m.user_id=${principal.userId}
+      and m.active and (m.workspace_id is null or m.workspace_id=w.id)
     where w.id=any(${[...workspaceIds]}::uuid[]) and w.organization_id=${principal.organizationId}
       and w.archived_at is null
-      and ${activeContentMembership(tx, principal.userId, tx`w.organization_id`, tx`w.id`)}
+    group by w.id
   `;
   return new Map(rows.map(({ id, writable }) => [id, writable]));
 }
