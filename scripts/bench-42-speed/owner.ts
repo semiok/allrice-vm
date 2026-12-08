@@ -42,7 +42,6 @@ export type Owner = {
   };
   target(engine: Engine): Promise<Target>;
   retireSchedules(
-    accountId: string,
     tasks: readonly { session: string; id: string }[],
     signal: AbortSignal,
   ): Promise<void>;

@@ -852,9 +852,6 @@ export async function openLane(
         return session;
       },
       target,
-      get accountId() {
-        return wire.account(session)?.get('accountId') ?? undefined;
-      },
       async readSchedules(
         requests: readonly { session: string; receipt?: ScheduleReceipt }[],
         timeoutMs: number,

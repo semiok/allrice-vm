@@ -1475,49 +1475,93 @@ export function createM1AllRiceOwner({ personVmTemplate }) {
     get traceSealPid() {
       return traceSealPid;
     },
-    async retireSchedules(accountId, tasks, signal) {
+    async retireSchedules(tasks, signal) {
       check(
         workerReady &&
           worker?.alive() &&
           account &&
-          /^[0-9a-f-]{36}$/u.test(accountId) &&
+          tasks.length > 0 &&
           tasks.every(
             ({ session, id }) =>
               idPattern.test(session) && /^schedule-[0-9a-f-]{36}$/u.test(id),
           ),
         'schedule-cleanup-scope-unconfirmed',
       );
-      // Each task already passed browser reconnect and restart readback.
-      // Retire it through this isolation's authenticated Worker.
+      // The browser's publication can end after the last readback. Use the
+      // isolated login to bind a fresh document to an independently read root.
       const origin = loopbackOrigin(env.ALLRICE_WORKER_INTERNAL_URL);
+      const roots = JSON.parse(
+        (await db('owned-schedule-roots', signal)).stdout,
+      );
+      const selected = tasks.map(({ session }) => {
+        const matches = roots.filter(
+          (root) =>
+            root.session === session &&
+            root.organizationId === account.organizationId &&
+            root.workspaceId === account.workspaceId,
+        );
+        check(matches.length === 1, 'schedule-cleanup-root-unconfirmed');
+        return matches[0];
+      });
+      const first = selected[0];
+      check(
+        selected.every(({ vmId }) => vmId === first.vmId),
+        'schedule-cleanup-vm-unconfirmed',
+      );
+      async function post(path, body) {
+        const response = await fetch(
+          origin + '/internal/d-entry/account/' + path,
+          {
+            method: 'POST',
+            redirect: 'error',
+            signal: globalThis.AbortSignal.any([
+              signal,
+              globalThis.AbortSignal.timeout(15_000),
+            ]),
+            headers: {
+              'content-type': 'application/json',
+              authorization: 'Bearer ' + account.login.token,
+            },
+            body: JSON.stringify({
+              organizationId: account.organizationId,
+              ...body,
+            }),
+          },
+        );
+        check(
+          response.ok,
+          'schedule-cleanup-' + path + '-http-' + response.status,
+        );
+        return response.json();
+      }
+      const { vmId, accountId, initial } = await post('bootstrap', {
+        selection: {
+          workspaceId: account.workspaceId,
+          employeeInstanceId: first.employeeInstanceId,
+          threadId: first.threadId,
+        },
+      });
+      check(
+        vmId === first.vmId &&
+          /^[0-9a-f-]{36}$/u.test(accountId) &&
+          initial?.workspaceId === first.workspaceId &&
+          initial?.threadId === first.threadId &&
+          initial?.employeeInstanceId === first.employeeInstanceId,
+        'schedule-cleanup-bootstrap-unconfirmed',
+      );
       async function call(method, request) {
         const rpcId = randomUUID();
-        const response = await fetch(origin + '/internal/d-entry/account/rpc', {
-          method: 'POST',
-          redirect: 'error',
-          signal: globalThis.AbortSignal.any([
-            signal,
-            globalThis.AbortSignal.timeout(15_000),
-          ]),
-          headers: {
-            'content-type': 'application/json',
-            authorization: 'Bearer ' + account.login.token,
-          },
-          body: JSON.stringify({
-            organizationId: account.organizationId,
-            workspaceId: account.workspaceId,
-            accountId,
-            endpoint: method,
-            envelope: JSON.stringify({
-              type: 'client-request',
-              method,
-              rpcId,
-              payload: { args: { request } },
-            }),
+        const reply = await post('rpc', {
+          workspaceId: account.workspaceId,
+          accountId,
+          endpoint: method,
+          envelope: JSON.stringify({
+            type: 'client-request',
+            method,
+            rpcId,
+            payload: { args: { request } },
           }),
         });
-        check(response.ok, 'schedule-cleanup-http-' + response.status);
-        const reply = await response.json();
         check(
           reply?.type === 'server-response' &&
             reply.rpcId === rpcId &&

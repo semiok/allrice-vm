@@ -137,6 +137,20 @@ try {
           : null,
       ),
     );
+  } else if (action === 'owned-schedule-roots') {
+    const roots = await db.begin(
+      'read only',
+      (tx) =>
+        tx`select s.native_session_id as session, s.vm_id as "vmId",
+        s.organization_id as "organizationId", s.workspace_id as "workspaceId",
+        s.employee_instance_id as "employeeInstanceId", s.thread_id as "threadId"
+        from allrice_d_entry_employee_sessions s
+        join person_virtual_machines vm on vm.vm_id = s.vm_id
+          and vm.person_id = s.person_id and vm.organization_id = s.organization_id
+        join allrice_users u on u.id = vm.person_id
+        where u.email = ${email} and s.parent_native_session_id is null`,
+    );
+    process.stdout.write(JSON.stringify(roots));
   } else throw Error('BENCH_M1_UNKNOWN_DB_ACTION');
 } finally {
   await closeDatabase();

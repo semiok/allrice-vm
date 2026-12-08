@@ -1268,8 +1268,7 @@ async function run(options: Options, signal: AbortSignal) {
               check(!closeUnconfirmed, 'schedule-read-quiescence-unconfirmed');
             }
           }
-          const cleanupLane = stage === 'restarted' && replay.get('allrice');
-          if (cleanupLane) {
+          if (stage === 'restarted' && owner) {
             const owned = scheduled.flatMap(({ sample, session }) => {
               const { receipt, receiptBound, restarted } =
                 sample.schedule ?? {};
@@ -1281,10 +1280,7 @@ async function run(options: Options, signal: AbortSignal) {
                 : [];
             });
             if (owned.length) {
-              const accountId = cleanupLane.accountId;
-              check(owner && accountId, 'schedule-cleanup-scope-unconfirmed');
               await owner.retireSchedules(
-                accountId,
                 owned.map(({ session, receipt }) => ({
                   session,
                   id: receipt.id,
