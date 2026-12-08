@@ -600,8 +600,10 @@ export function useVocationalBrandMedia({
   const hasUnconfirmed = pending.some(({ attempted }) => attempted);
   const hasWaiting = pending.some(({ attempted }) => !attempted);
   const readablePending = pending.filter(
-    ({ change: { employeeId } }) =>
-      !readPending.has(employeeId) && entries.get(employeeId),
+    ({ attempted, change: { employeeId } }) =>
+      attempted === hasUnconfirmed &&
+      !readPending.has(employeeId) &&
+      entries.get(employeeId),
   );
   return {
     id: brandMediaRelease.moduleId,
@@ -667,10 +669,9 @@ export function useVocationalBrandMedia({
                 disabled={saving || !canManage || !readablePending.length}
                 onClick={() =>
                   void commit(
-                    readablePending.map(({ change, remaining }) => [
-                      change,
-                      ...remaining,
-                    ]),
+                    readablePending.map(({ change, remaining, attempted }) =>
+                      attempted ? [change] : [change, ...remaining],
+                    ),
                   )
                 }
               >

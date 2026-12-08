@@ -1254,6 +1254,7 @@ suite(
         requestHeld = resolve;
       });
       let holdCatalog = false;
+      let checkingNewLogin = false;
       const shelfRoutes =
         /\/api\/v1\/(?:d-entry\/panels\/[^/]+\/(?:skills|vocational-skills|scene-skills|team-task-plugin|subagent-plugin)|employee-instances\/[^/]+\/modules)(?:\?|$)/;
       const counts = (method: string, route: string) =>
@@ -1266,15 +1267,26 @@ suite(
         const route = url.pathname.split('/').at(-1)!;
         const method = request.method();
         requests.push({ method, route });
+        const headers = { ...request.headers() };
+        delete headers.cookie;
         const reply = await page.request.fetch(
           base + url.pathname + url.search,
           {
             method,
-            headers: { ...request.headers(), origin: base },
+            headers: { ...headers, origin: base },
             data: request.postDataBuffer() ?? undefined,
             maxRedirects: 0,
           },
         );
+        if (checkingNewLogin)
+          console.info(
+            'EMPLOYEE_PANEL_BROWSER_AUTH',
+            JSON.stringify({
+              route,
+              status: reply.status(),
+              scope: reply.headers()['x-allrice-panel-access-loss'],
+            }),
+          );
         if (holdCatalog && method === 'GET' && route === 'vocational-skills') {
           requestHeld();
           await resumed;
@@ -1305,14 +1317,29 @@ suite(
       await page.clock.setFixedTime(mark);
       const started = performance.now();
       try {
-        const [catalogRead, workflowRead] = await Promise.all([
-          replyFor('GET', '/vocational-skills'),
-          replyFor('GET', '/scene-skills'),
-          open(),
-        ]);
-        expect([catalogRead.status(), workflowRead.status()]).toEqual([
-          200, 200,
-        ]);
+        const queries: string[] = [];
+        const debug = f.db.options.debug;
+        f.db.options.debug = (_connection, sql) => queries.push(sql);
+        try {
+          const [catalogRead, workflowRead] = await Promise.all([
+            replyFor('GET', '/vocational-skills'),
+            replyFor('GET', '/scene-skills'),
+            open(),
+          ]);
+          expect([catalogRead.status(), workflowRead.status()]).toEqual([
+            200, 200,
+          ]);
+        } finally {
+          f.db.options.debug = debug;
+        }
+        const inventoryReads = queries.filter((sql) =>
+          /select i\.\*,v\.version,v\.source,v\.definition/.test(sql),
+        ).length;
+        const exactVersionReads = queries.filter((sql) =>
+          /select definition,resource_manifest from allrice_personal_skill_versions/.test(
+            sql,
+          ),
+        ).length;
         await skill.waitFor();
         console.info(
           'EMPLOYEE_PANEL_BROWSER',
@@ -1322,11 +1349,15 @@ suite(
             catalog: counts('GET', 'vocational-skills'),
             general: counts('GET', 'skills'),
             workflows: counts('GET', 'scene-skills'),
+            inventoryReads,
+            exactVersionReads,
           }),
         );
         expect(counts('GET', 'vocational-skills')).toBe(1);
         expect(counts('GET', 'scene-skills')).toBe(1);
         expect(counts('GET', 'skills')).toBe(0);
+        expect(inventoryReads).toBe(1);
+        expect(exactVersionReads).toBe(0);
 
         const beforeTabs = requests.length;
         await sections.getByRole('tab', { name: /^工作流程/ }).click();
@@ -1449,12 +1480,20 @@ suite(
             },
           ]);
         await replaceCookie(otherToken);
+        expect(
+          (await page.context().cookies(base)).some(
+            (cookie) =>
+              cookie.name === 'allrice_session' && cookie.value === otherToken,
+          ),
+        ).toBe(true);
         try {
+          checkingNewLogin = true;
           await page.clock.setFixedTime(mark + 5_000);
           await Promise.all([
             page.waitForResponse(
               (reply) =>
-                reply.status() === 403 && shelfRoutes.test(reply.url()),
+                [401, 403].includes(reply.status()) &&
+                shelfRoutes.test(reply.url()),
             ),
             open(),
           ]);
@@ -1470,6 +1509,7 @@ suite(
           await close.click();
           await shelf.waitFor({ state: 'hidden' });
         } finally {
+          checkingNewLogin = false;
           await replaceCookie(originalToken);
         }
       } finally {

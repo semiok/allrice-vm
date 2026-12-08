@@ -3,6 +3,10 @@ import {
   type EmployeeApplicationPluginChange,
 } from '@allrice/contracts/employee-application-plugin';
 import {
+  publishEmployeeCapabilityUpdate,
+  watchEmployeeCapabilityUpdates,
+} from '../../../apps/web/app/chatflow/employee-capability-updates';
+import {
   vocationalSkillHeaders,
   vocationalRequestError,
   type VocationalSkillScope,
@@ -61,13 +65,7 @@ function applicationPluginClient(
             ),
           }
         : null;
-    window.dispatchEvent(new CustomEvent(topic, { detail: affected }));
-    const channel = new BroadcastChannel(topic);
-    try {
-      channel.postMessage(affected);
-    } finally {
-      channel.close();
-    }
+    publishEmployeeCapabilityUpdate(topic, affected);
   }
 
   function watch(
@@ -79,7 +77,6 @@ function applicationPluginClient(
     watchWorkspace = false,
   ) {
     const topic = changeEvent(scope);
-    const channel = new BroadcastChannel(topic);
     function notify(affected: unknown) {
       if (
         affected &&
@@ -100,15 +97,7 @@ function applicationPluginClient(
       }
       invalidate(true);
     }
-    const onMessage = (event: MessageEvent) => notify(event.data);
-    const onWindow = (event: Event) =>
-      notify(event instanceof CustomEvent ? event.detail : null);
-    channel.addEventListener('message', onMessage);
-    window.addEventListener(topic, onWindow);
-    return () => {
-      window.removeEventListener(topic, onWindow);
-      channel.close();
-    };
+    return watchEmployeeCapabilityUpdates(topic, notify);
   }
 
   return { request, notify, watch };

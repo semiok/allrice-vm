@@ -490,7 +490,17 @@ export function registerVocationalCatalogTests() {
                 initial: target,
                 sidebar: { createEmployee() {}, openEmployeeSettings() {} },
                 getDirectory: () => directory,
-                subscribeDirectory: () => () => {},
+                subscribeDirectory(listener) {
+                  window.addEventListener(
+                    'fixture-renew-vocational-authority',
+                    listener,
+                  );
+                  return () =>
+                    window.removeEventListener(
+                      'fixture-renew-vocational-authority',
+                      listener,
+                    );
+                },
                 queryReadAuthority: () => readAuthority.signal,
                 async openThread() {
                   throw Error('The fixture has one open native Session');
@@ -1867,6 +1877,8 @@ export function registerVocationalCatalogTests() {
           await plugin
             .getByRole('button', { name: '核对上次操作', exact: true })
             .click();
+          await continueBrandSelection.waitFor();
+          expect(grants.get(peer)?.revision).toBe(revisionBeforeSelection);
           await continueBrandSelection.click();
           await expect.poll(() => allBrand.isChecked()).toBe(true);
           expect(grants.get(peer)?.revokedAt).toBeNull();

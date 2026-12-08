@@ -35,6 +35,10 @@ import {
   type SkillSourceErrorReason,
 } from '@allrice/contracts';
 import { PersonalSceneHttpError } from './personal-scene-files';
+import {
+  publishEmployeeCapabilityUpdate,
+  watchEmployeeCapabilityUpdates,
+} from './employee-capability-updates';
 
 type PersonalCatalog = ReturnType<typeof PersonalSceneSkillCatalogSchema.parse>;
 export type SceneCatalog =
@@ -67,26 +71,12 @@ export function watchEmployeeWorkflowChanges(
   scope: Pick<Scope, 'organizationId' | 'workspaceId' | 'viewerId'>,
   update: () => void,
 ) {
-  const topic = employeeWorkflowTopic(scope);
-  const channel = new BroadcastChannel(topic);
-  channel.addEventListener('message', update);
-  window.addEventListener(topic, update);
-  return () => {
-    window.removeEventListener(topic, update);
-    channel.close();
-  };
+  return watchEmployeeCapabilityUpdates(employeeWorkflowTopic(scope), update);
 }
 
 function employeeWorkflowChanged(scope: Scope) {
   if (!scope.nativeThreadId) return;
-  const topic = employeeWorkflowTopic(scope);
-  window.dispatchEvent(new Event(topic));
-  const channel = new BroadcastChannel(topic);
-  try {
-    channel.postMessage(null);
-  } finally {
-    channel.close();
-  }
+  publishEmployeeCapabilityUpdate(employeeWorkflowTopic(scope), null);
 }
 type ReadView = {
   key: string;
