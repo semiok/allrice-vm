@@ -64,6 +64,16 @@ import { projectSceneCatalog } from './employee-capability-reads';
 import { brandMediaPortalDeadline } from './brand-media-portal';
 
 function workflowError(error: unknown, operation: 'preview' | 'confirm') {
+  if (
+    error instanceof ReferenceLibraryError &&
+    error.code === 'request_conflict'
+  )
+    return apiProblem({
+      status: 409,
+      code: 'CONFLICT',
+      retryable: false,
+      message: '当前登录身份已变化，请刷新后重试。',
+    });
   if (!(error instanceof UnsupportedNativeWorkflowResources))
     return sceneSourceErrorResponse(error, operation);
   const response = apiProblem({
@@ -115,7 +125,13 @@ async function workflowScope(request: Request, instanceId: string) {
       throw new DataAccessError('authorization_denied');
     scope.assertPortalCredential();
   };
-  return { context, identity, requireCurrent, current: scope.current };
+  return {
+    context,
+    identity,
+    requireCurrent,
+    current: scope.current,
+    assertWriteCurrent: scope.assertWriteCurrent,
+  };
 }
 
 const result = (data: unknown) =>
@@ -569,25 +585,28 @@ export async function readEmployeePanelWorkflows(
       return { identity, view, evidence };
     });
     request.signal.throwIfAborted();
-    async function requireFinalAuthority(checkPrincipal: boolean) {
+    const { context: fresh } = await authenticateEmployeePanelRequest(
+      request,
+      panelEmployeeInstanceId,
+    );
+    requireSamePanelLogin(context, fresh);
+    async function qualifyFailedProof() {
       request.signal.throwIfAborted();
       const { context: finalLogin } = await authenticateEmployeePanelRequest(
         request,
         panelEmployeeInstanceId,
       );
       requireSamePanelLogin(context, finalLogin);
-      if (checkPrincipal) {
-        const current = await qualifyEmployeePanel(
-          () => authorizeActiveThread(finalLogin, selection),
-          finalLogin,
-        );
-        if (!sameDEntryIdentity(identity, current))
-          throw new EmployeePanelAccessLost('employee');
-        const finalPrincipal = await readContentPrincipal(finalLogin);
-        if (!finalPrincipal) throw new EmployeePanelAccessLost('workspace');
-        if (!isDeepStrictEqual(evidence.principal, finalPrincipal))
-          throw new EmployeePanelAccessLost('employee');
-      }
+      const current = await qualifyEmployeePanel(
+        () => authorizeActiveThread(finalLogin, selection),
+        finalLogin,
+      );
+      if (!sameDEntryIdentity(identity, current))
+        throw new EmployeePanelAccessLost('employee');
+      const finalPrincipal = await readContentPrincipal(finalLogin);
+      if (!finalPrincipal) throw new EmployeePanelAccessLost('workspace');
+      if (!isDeepStrictEqual(evidence.principal, finalPrincipal))
+        throw new EmployeePanelAccessLost('employee');
       brandMediaPortalDeadline(request, finalLogin, selection.workspaceId);
     }
     // A current membership alone cannot publish bytes captured before a
@@ -595,30 +614,38 @@ export async function readEmployeePanelWorkflows(
     try {
       await read(async (tx) => {
         const current = await qualifyEmployeePanel(
-          () => readWorkflowAddress(scope, threadId, tx, deferDenialAudit),
-          context,
+          () =>
+            readWorkflowAddress(
+              { context: fresh, selection },
+              threadId,
+              tx,
+              deferDenialAudit,
+            ),
+          fresh,
           tx,
         );
         if (!sameDEntryIdentity(identity, current.identity))
           throw new EmployeePanelAccessLost('employee');
         requireSameWorkflowEvidence(
           evidence,
-          await workflowReadEvidence(context, current.instance, view, tx),
+          await workflowReadEvidence(fresh, current.instance, view, tx),
         );
         if (view.sourceProof)
           await requireCurrentWorkflowSources(
             view.sourceProof,
-            context,
+            fresh,
             current.instance.id,
             workflowSnapshot(db, tx),
           );
       });
     } catch (error) {
       // Surface a current scope loss even when the source proof denied first.
-      await requireFinalAuthority(true);
+      await qualifyFailedProof();
       throw error;
     }
-    await requireFinalAuthority(Boolean(view.sourceProof));
+    // The final database proof follows the Cookie lookup. Check the signed
+    // portal deadline immediately before handing out the qualified snapshot.
+    brandMediaPortalDeadline(request, fresh, selection.workspaceId);
     request.signal.throwIfAborted();
     return result(view.data);
   } catch (error) {
@@ -680,6 +707,7 @@ export async function confirmEmployeePanelWorkflow(
         request.signal,
         scope.requireCurrent,
         true,
+        scope.assertWriteCurrent,
       ),
     );
   } catch (error) {
@@ -706,6 +734,8 @@ export async function setEmployeePanelWorkflowActivation(
         UuidSchema.parse(sceneId),
         input,
         scope.requireCurrent,
+        undefined,
+        scope.assertWriteCurrent,
       ),
     );
   } catch (error) {

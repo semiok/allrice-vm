@@ -4,11 +4,7 @@ import {
   type EmployeeApplicationPluginView,
 } from '@allrice/contracts/employee-application-plugin';
 import { teamTaskPlugin } from '@allrice/contracts/team-task-plugin';
-import {
-  DataAccessError,
-  dEntryAuthorityChannel,
-  getDatabase,
-} from '@allrice/database';
+import { DataAccessError, dEntryAuthorityChannel } from '@allrice/database';
 import {
   changeSubagentPlugin,
   readSubagentPlugin,
@@ -25,37 +21,9 @@ import {
   employeePanelsDependencies,
   requireEmployeePanelsContext,
   withEmployeePanelAccessLoss,
+  withEmployeePanelWriteCheck,
 } from './employee-panels-context';
 import type { PanelRoute } from './employee-panels-http';
-
-function pluginWriteDatabase(
-  assertPortalCredential: () => void,
-  notify?: { organizationId: string; personId: string },
-) {
-  const db = getDatabase();
-  type Transaction = Parameters<Parameters<typeof db.begin>[1]>[0];
-  // The domain writer still owns its transaction and authorization. The
-  // signed Cookie check adds no reads. A Subagent hint commits with its write.
-  return new Proxy(db, {
-    get(target, property, receiver) {
-      if (property !== 'begin') return Reflect.get(target, property, receiver);
-      return (
-        change: (tx: Transaction) => Promise<EmployeeApplicationPluginView>,
-      ) =>
-        db.begin(async (tx) => {
-          assertPortalCredential();
-          const result = await change(tx);
-          if (notify)
-            await tx`select pg_notify(${dEntryAuthorityChannel}, jsonb_build_object(
-              'schema',current_schema(),'table','allrice_subagent_plugin','id',null,
-              'organizationId',${notify.organizationId}::text,'workspaceId',null,
-              'personId',${notify.personId}::text)::text)`;
-          assertPortalCredential();
-          return result;
-        });
-    },
-  });
-}
 
 export async function employeeApplicationPluginResponse(
   request: Request,
@@ -91,11 +59,15 @@ export async function employeeApplicationPluginResponse(
           code: 'VALIDATION_FAILED',
           message: name + '的安装请求无效。',
         });
-      const { context: current, identity: receipt } = await scope.current();
-      const db = pluginWriteDatabase(
-        scope.assertPortalCredential,
-        subagent ? receipt : undefined,
-      );
+      const { context: current } = await scope.current();
+      const db = withEmployeePanelWriteCheck(async (tx) => {
+        if (subagent)
+          await tx`select pg_notify(${dEntryAuthorityChannel}, jsonb_build_object(
+            'schema',current_schema(),'table','allrice_subagent_plugin','id',null,
+            'organizationId',${identity.organizationId}::text,'workspaceId',null,
+            'personId',${identity.personId}::text)::text)`;
+        await scope.assertWriteCurrent(tx);
+      });
       result = subagent
         ? await changeSubagentPlugin(
             current,

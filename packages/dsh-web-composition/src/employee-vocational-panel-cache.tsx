@@ -43,7 +43,7 @@ export function panelReadRetryable(error: unknown) {
 }
 
 const cacheLifetimeMs = 90_000;
-const freshForMs = 2_000;
+export const vocationalPanelFreshMs = 2_000;
 const maxEntries = 48;
 
 function workspaceKey(scope: VocationalSkillScope) {
@@ -76,6 +76,7 @@ type PanelRead = {
   scope: string;
   employee: string;
   resource: VocationalPanelRead;
+  detail?: string;
   controller: AbortController;
   result: Promise<unknown>;
   discard: boolean;
@@ -114,6 +115,8 @@ export class VocationalPanelCache {
   #revision = 0;
   #skillRevision = 0;
   #workflowRevision = 0;
+  #withdrawalRevision = 0;
+  #withdrawn = new Set<string>();
   #loginLost = false;
 
   subscribe = (listener: () => void) => {
@@ -125,6 +128,12 @@ export class VocationalPanelCache {
 
   skillRevision = () => this.#skillRevision;
   workflowRevision = () => this.#workflowRevision;
+
+  withdrawalRevision = () => this.#withdrawalRevision;
+
+  workflowWithdrawn(scope: VocationalSkillScope, detail: string) {
+    return this.#withdrawn.has(JSON.stringify([employeeKey(scope), detail]));
+  }
 
   skillsChanged = () => {
     this.invalidate('skills');
@@ -189,6 +198,7 @@ export class VocationalPanelCache {
     this.#denied.clear();
     this.#deniedEmployees.clear();
     this.#deniedWorkspaces.clear();
+    this.#withdrawn.clear();
     this.#revision++;
     for (const listener of this.#listeners) listener();
   }
@@ -203,8 +213,22 @@ export class VocationalPanelCache {
       if (entry.employee === employee && entry.resource === resource)
         this.#entries.delete(key);
     for (const request of this.#requests)
-      if (request.employee === employee && request.resource === resource)
+      if (
+        request.employee === employee &&
+        request.resource === resource &&
+        request.detail === undefined
+      )
         request.discard = true;
+  }
+
+  #withdrawWorkflow(scope: VocationalSkillScope, detail: string) {
+    this.#withdrawn.add(JSON.stringify([employeeKey(scope), detail]));
+    if (this.#withdrawn.size > maxEntries) {
+      const [oldest] = this.#withdrawn.keys();
+      this.#withdrawn.delete(oldest!);
+    }
+    this.#withdrawalRevision++;
+    for (const listener of this.#listeners) listener();
   }
 
   readFailed(
@@ -246,7 +270,12 @@ export class VocationalPanelCache {
     resource: VocationalPanelRead,
     signal: AbortSignal,
     read: (signal: AbortSignal) => Promise<T>,
-    options?: { revalidate?: true; detail?: string; variant?: string },
+    options?: {
+      revalidate?: true;
+      detail?: string;
+      variant?: string;
+      store?: false;
+    },
   ): Promise<T> {
     signal.throwIfAborted();
     if (this.blocked(scope))
@@ -267,7 +296,7 @@ export class VocationalPanelCache {
       if (
         !options?.revalidate &&
         entry &&
-        Date.now() - entry.receivedAt < freshForMs
+        Date.now() - entry.receivedAt < vocationalPanelFreshMs
       )
         return entry.value as T;
     }
@@ -275,11 +304,12 @@ export class VocationalPanelCache {
       key,
       scope: scopeKey(scope),
       resource,
+      detail,
       employee: employeeKey(scope),
       controller: new AbortController(),
       discard: false,
       result: Promise.resolve().then(() =>
-        this.#read(scope, request, read, detail),
+        this.#read(scope, request, read, options?.store !== false),
       ),
     };
     this.#requests.add(request);
@@ -290,9 +320,9 @@ export class VocationalPanelCache {
     scope: VocationalSkillScope,
     request: PanelRead,
     read: (signal: AbortSignal) => Promise<T>,
-    detail: string | undefined,
+    store: boolean,
   ) {
-    const { key, resource, employee, controller } = request;
+    const { key, resource, employee, controller, detail } = request;
     const deadline = AbortSignal.any([
       controller.signal,
       AbortSignal.timeout(8_000),
@@ -302,7 +332,7 @@ export class VocationalPanelCache {
       const value = await waitForRead(read(deadline), deadline);
       deadline.throwIfAborted();
       if (request.discard) throw new DOMException('Superseded', 'AbortError');
-      if (scope.loginSessionId && detail === undefined) {
+      if (scope.loginSessionId && detail === undefined && store) {
         this.#entries.delete(key);
         this.#entries.set(key, {
           scope: request.scope,
@@ -325,6 +355,7 @@ export class VocationalPanelCache {
         !panelReadAccessLoss(error)
       ) {
         this.forgetEmployeeResource(scope, resource);
+        if (resource === 'workflows') this.#withdrawWorkflow(scope, detail);
       } else if (!controller.signal.aborted) {
         if (!request.discard && !panelReadRetryable(error))
           this.#entries.delete(key);

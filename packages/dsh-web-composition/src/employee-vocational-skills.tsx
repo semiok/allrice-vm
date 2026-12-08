@@ -114,6 +114,7 @@ import {
   panelReadDenied,
   panelReadRetryable,
   panelReadStatus,
+  vocationalPanelFreshMs,
   VocationalPanelCache,
 } from './employee-vocational-panel-cache';
 import css from './employee-vocational-catalog.module.css';
@@ -675,9 +676,8 @@ function VocationalView({
       recovery.brand.size > 0,
   );
   const [pluginRead, setPluginRead] = useState(0);
-  const [publishedWorkflows, setPublishedWorkflows] = useState(() =>
-    cache.get<PublishedWorkflows>(scope, 'workflows'),
-  );
+  const [workflowItems, setPublishedWorkflows] = useState<PublishedWorkflows>();
+  const workflowsReceivedAt = useRef(0);
   const [workflowRead, setWorkflowRead] = useState(0);
   const [workflowFailure, setWorkflowFailure] = useState<'retry' | 'error'>();
   const withdrawnWorkflows = useRef(new Map<string, symbol>());
@@ -721,6 +721,10 @@ function VocationalView({
   const workflowRevision = useSyncExternalStore(
     cache.subscribe,
     cache.workflowRevision,
+  );
+  useSyncExternalStore(cache.subscribe, cache.withdrawalRevision);
+  const publishedWorkflows = workflowItems?.filter(
+    ({ ref }) => !cache.workflowWithdrawn(scope, JSON.stringify(ref)),
   );
   const [catalogRead, setCatalogRead] = useState(0);
   const invalidateSkills = () => cache.invalidate('skills');
@@ -884,6 +888,7 @@ function VocationalView({
     const withdrawnAtStart = new Map(withdrawnWorkflows.current);
     const settle = (items: PublishedWorkflows) => {
       if (signal.aborted) return;
+      workflowsReceivedAt.current = Date.now();
       const visibleItems = items.filter(({ ref }) => {
         const key = JSON.stringify(ref);
         const withdrawn = withdrawnWorkflows.current.get(key);
@@ -906,8 +911,14 @@ function VocationalView({
     };
     setWorkflowFailure(undefined);
     void cache
-      .load(scope, 'workflows', signal, (active) =>
-        readVocationalWorkflows(scope, active),
+      .load(
+        scope,
+        'workflows',
+        signal,
+        (active) => readVocationalWorkflows(scope, active),
+        // Each open view needs a current source read. Its result survives
+        // category switches inside this view, including the initial prefetch.
+        { variant: id, store: false },
       )
       .then(settle, (error) => {
         if (
@@ -924,7 +935,7 @@ function VocationalView({
         setWorkflowFailure(panelReadRetryable(error) ? 'retry' : 'error');
       });
     return () => read.abort();
-  }, [cache, scope, scopeSignal, workflowRead, workflowRevision]);
+  }, [cache, scope, scopeSignal, id, workflowRead, workflowRevision]);
 
   const workflow = selection?.workflow;
   useEffect(() => {
@@ -2000,7 +2011,11 @@ function VocationalView({
             if (!next || next === section) return;
             if (next === 'skills' && catalog && !readingCatalog)
               setCatalogRead((read) => read + 1);
-            if (next === 'workflows' && (publishedWorkflows || workflowFailure))
+            if (
+              next === 'workflows' &&
+              (publishedWorkflows || workflowFailure) &&
+              Date.now() - workflowsReceivedAt.current >= vocationalPanelFreshMs
+            )
               setWorkflowRead((read) => read + 1);
             if (next === 'plugins' || next === 'employees') {
               setLoadPlugins(true);

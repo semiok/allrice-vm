@@ -229,7 +229,7 @@ it('drops the single workflow read if active authority changes during the snapsh
 });
 
 it.each(['procedure', 'knowledge'] as const)(
-  'drops a previously authorized %s workflow when Web login expires during the source proof',
+  'drops a previously authorized %s workflow when Web login expires before the source proof',
   async (sourceKind) => {
     workflowTransaction();
     ports.context.mockResolvedValueOnce(context).mockResolvedValueOnce(null);
@@ -242,15 +242,13 @@ it.each(['procedure', 'knowledge'] as const)(
     });
     expect(reply.status).toBe(401);
     expect(await reply.text()).not.toContain('private workflow body');
-    expect(ports.personalWorkflow).toHaveBeenCalledTimes(
-      sourceKind === 'procedure' ? 1 : 2,
-    );
-    expect(ports.begin).toHaveBeenCalledTimes(2);
+    expect(ports.personalWorkflow).toHaveBeenCalledOnce();
+    expect(ports.begin).toHaveBeenCalledOnce();
     expect(ports.authorize).not.toHaveBeenCalled();
   },
 );
 
-it('rejects selected workspace loss on a still-valid tenant-wide login after the source proof', async () => {
+it('rejects selected workspace loss on a still-valid tenant-wide login before the source proof', async () => {
   workflowTransaction();
   ports.personalWorkflow.mockResolvedValue({
     content: 'private workflow body',

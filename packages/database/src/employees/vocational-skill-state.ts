@@ -370,6 +370,7 @@ export async function manageOfficialVocationalSkill(
   input: unknown,
   requireAccess: (context: RequestContext, tx: ContentTx) => Promise<void>,
   registeredTools?: ReadonlySet<string>,
+  beforeCommit?: (tx: ContentTx) => Promise<void>,
 ) {
   const args = OfficialSkillWriteSchema.parse(input);
   if (!context.sessionId || context.workspaceId !== args.workspaceId)
@@ -403,7 +404,9 @@ export async function manageOfficialVocationalSkill(
         runtimePolicyDigest(replay.request_input) !== runtimePolicyDigest(args)
       )
         throw new PersonalSkillError('conflict');
-      return OfficialSkillViewSchema.parse(replay.response);
+      const result = OfficialSkillViewSchema.parse(replay.response);
+      if (beforeCommit) await beforeCommit(tx);
+      return result;
     }
     const states = await readSelections(tx, context);
     const previous = current(source, states);
@@ -456,6 +459,7 @@ export async function manageOfficialVocationalSkill(
       'schema',current_schema(), 'table',${dEntryOfficialSkillChange}::text,
       'id',${args.instanceId ?? null}::text,'organizationId',${context.organizationId}::text,
       'workspaceId',${args.instanceId ? args.workspaceId : null}::text,'personId',${personId}::text)::text)`;
+    if (beforeCommit) await beforeCommit(tx);
     return result;
   });
 }

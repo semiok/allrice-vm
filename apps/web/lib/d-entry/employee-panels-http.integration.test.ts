@@ -851,6 +851,19 @@ suite(
           .parse(catalog.official)
           .find(({ state }) => state === 'uninstalled');
         expect(skill, 'a real published skill is offered').toBeDefined();
+        await expirePortalDuring(
+          path,
+          changeVocationalSkill,
+          (sql) => /insert into allrice_personal_skill_receipts/i.test(sql),
+          post({
+            source: 'official',
+            installationId: skill!.id,
+            operation: 'install',
+            workspaceId,
+            requestId: randomUUID(),
+            expectedRevision: skill!.revision,
+          }),
+        );
         const writeSkill = (
           operation: 'install' | 'enable' | 'disable' | 'uninstall',
           expectedRevision: number,
@@ -918,21 +931,29 @@ suite(
         (sql) => /with layers as/.test(sql) && ++proofs === 2,
       );
       expect(expiredDetail).not.toContain(payload.body);
+      const workflowPath = panel + '/capabilities/workflows/' + sceneId;
+      const disableWorkflow = post(
+        {
+          workspaceId,
+          requestId: randomUUID(),
+          expectedRevision: detail.revision,
+          expectedContentRef: detail.contentRef,
+          enabled: false,
+        },
+        'PATCH',
+      );
+      await expirePortalDuring(
+        workflowPath,
+        activateWorkflow,
+        (sql) => /insert into allrice_employee_content_requests/i.test(sql),
+        disableWorkflow,
+      );
       expect(
         await measure(
           'workflow-disable',
-          panel + '/capabilities/workflows/' + sceneId,
+          workflowPath,
           activateWorkflow,
-          post(
-            {
-              workspaceId,
-              requestId: randomUUID(),
-              expectedRevision: detail.revision,
-              expectedContentRef: detail.contentRef,
-              enabled: false,
-            },
-            'PATCH',
-          ),
+          disableWorkflow,
         ),
       ).toMatchObject({ sceneId, enabled: false });
       for (const [plugin, read, change] of [
@@ -1019,33 +1040,40 @@ suite(
       const query = new URLSearchParams({ view: 'vocational' });
       query.append('employeeId', panelEmployeeInstanceId);
       query.append('employeeId', colleague);
+      const groupedPath = modulesPath + '?' + query;
+      await expirePortalDuring(groupedPath, readEmployeeModules, (sql) =>
+        /join allrice_employee_module_bindings/i.test(sql),
+      );
       expect(
-        await measure(
-          'brand-media-shelf',
-          modulesPath + '?' + query,
-          readEmployeeModules,
-        ),
+        await measure('brand-media-shelf', groupedPath, readEmployeeModules),
       ).toMatchObject({
-        bindings: expect.arrayContaining(
-          [panelEmployeeInstanceId, colleague].map((instanceId) =>
+        bindings: [panelEmployeeInstanceId, colleague]
+          .sort()
+          .map((instanceId) =>
             expect.objectContaining({
               instanceId,
               entry: expect.objectContaining({ enabled: false }),
             }),
           ),
-        ),
       });
+      const installBrand = post({
+        workspaceId,
+        instanceId: panelEmployeeInstanceId,
+        requestId: randomUUID(),
+        release: brandMediaRelease,
+      });
+      await expirePortalDuring(
+        panel + '/modules',
+        addCapabilityModule,
+        (sql) => /insert into allrice_brand_content_requests/i.test(sql),
+        installBrand,
+      );
       expect(
         await measure(
           'brand-media-install',
           panel + '/modules',
           addCapabilityModule,
-          post({
-            workspaceId,
-            instanceId: panelEmployeeInstanceId,
-            requestId: randomUUID(),
-            release: brandMediaRelease,
-          }),
+          installBrand,
         ),
       ).toHaveProperty('binding.instanceId', panelEmployeeInstanceId);
     });

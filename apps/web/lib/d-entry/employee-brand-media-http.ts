@@ -51,6 +51,7 @@ import {
   qualifyEmployeePanel,
   requireEmployeePanelsContext,
   withEmployeePanelAccessLoss,
+  withEmployeePanelWriteCheck,
 } from './employee-panels-context';
 import { getRequestContext, sessionCookieName } from '../identity/session';
 import { browserAccountPublication } from './brand-media-portal';
@@ -277,14 +278,15 @@ export async function addEmployeeBrandMediaModule(
       throw new DataAccessError('authorization_denied');
     const { context, identity } = await scope.current();
     const access = { identity, signal: request.signal };
+    const db = withEmployeePanelWriteCheck(scope.assertPortalCredential);
     const result = await qualifyEmployeePanel(
       () =>
         'enabled' in input
-          ? setEmployeeInstanceModuleEnabled(context, input, access)
-          : addEmployeeInstanceModule(context, input, undefined, access),
+          ? setEmployeeInstanceModuleEnabled(context, input, access, db)
+          : addEmployeeInstanceModule(context, input, db, access),
       context,
     );
-    request.signal.throwIfAborted();
+    scope.assertPortalCredential();
     return Response.json(result, { headers: workbenchFileHeaders });
   } catch (error) {
     return withEmployeePanelAccessLoss(errorResponse(error), error);

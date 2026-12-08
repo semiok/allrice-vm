@@ -10,6 +10,7 @@ import {
   BrandContentError,
   DataAccessError,
   EmployeeInstanceError,
+  getDatabase,
   IdentityError,
   ReferenceLibraryError,
   readContentPrincipal,
@@ -61,6 +62,28 @@ export function withEmployeePanelAccessLoss(
           : undefined;
   if (scope) response.headers.set('x-allrice-panel-access-loss', scope);
   return response;
+}
+
+type PanelTransaction = Parameters<
+  Parameters<ReturnType<typeof getDatabase>['begin']>[1]
+>[0];
+
+/** Attach the check to the existing owner transaction, before it can commit. */
+export function withEmployeePanelWriteCheck(
+  check: (tx: PanelTransaction) => void | Promise<void>,
+) {
+  const db = getDatabase();
+  return new Proxy(db, {
+    get(target, property, receiver) {
+      if (property !== 'begin') return Reflect.get(target, property, receiver);
+      return <T>(write: (tx: PanelTransaction) => Promise<T>) =>
+        db.begin(async (tx) => {
+          const result = await write(tx);
+          await check(tx);
+          return result;
+        });
+    },
+  });
 }
 
 export async function qualifyEmployeePanel<T>(
@@ -183,6 +206,14 @@ export async function requireEmployeePanelsContext(
     brandMediaPortalDeadline(request, context, selection.workspaceId);
   }
   if (write) assertPortalCredential();
+  async function assertWriteCurrent(
+    tx: NonNullable<Parameters<typeof readContentPrincipal>[1]>,
+  ) {
+    assertPortalCredential();
+    if (!(await readContentPrincipal(context, tx))?.writable)
+      throw new DataAccessError('authorization_denied');
+    assertPortalCredential();
+  }
   async function current(candidate: RequestContext, signal: AbortSignal) {
     signal.throwIfAborted();
     const authenticated = await readPanelLogin(request, dependencies);
@@ -261,6 +292,7 @@ export async function requireEmployeePanelsContext(
     identity,
     selection,
     assertPortalCredential,
+    assertWriteCurrent,
     current: (signal = request.signal) => current(context, signal),
     requireDeliverables: (signal: AbortSignal) =>
       currentModule('deliverables', context, signal),

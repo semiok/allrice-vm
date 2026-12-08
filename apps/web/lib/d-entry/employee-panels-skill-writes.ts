@@ -20,6 +20,7 @@ import {
   manageOfficialVocationalSkill,
   managePersonalSkill,
   manageVocationalSkill,
+  readContentPrincipal,
   requireEmployeePanelsAccess,
   readEmployeeAuthoredSkillDraft,
   replayEmployeeAuthoredSkillConfirmation,
@@ -111,6 +112,7 @@ async function requireSkillWrite(
     identity,
     threadId: scope.selection.threadId,
     assertCurrent: scope.current,
+    assertWriteCurrent: scope.assertWriteCurrent,
     requireCurrentAccess,
   };
 }
@@ -177,6 +179,8 @@ export async function readVocationalSkills(
     if (request.method === 'HEAD') {
       if (!request.headers.get('x-allrice-expected-session-id'))
         throw new DataAccessError('authentication_required');
+      if (!(await readContentPrincipal(scope.context)))
+        throw new DataAccessError('authorization_denied');
       scope.assertPortalCredential();
       return new Response(null, { status: 204, headers: workbenchFileHeaders });
     }
@@ -214,13 +218,19 @@ export async function manageVocationalSkills(
         official.data,
         verify,
         vocationalManagedTools,
+        scope.assertWriteCurrent,
       );
       return Response.json(
         { official: skill },
         { headers: workbenchFileHeaders },
       );
     }
-    const skill = await manageVocationalSkill(scope.context, input, verify);
+    const skill = await manageVocationalSkill(
+      scope.context,
+      input,
+      verify,
+      scope.assertWriteCurrent,
+    );
     return Response.json({ skill }, { headers: workbenchFileHeaders });
   } catch (error) {
     return skillWriteError(error, 'manage');
@@ -286,6 +296,7 @@ export async function confirmEmployeePanelSkill(
       request.signal,
       scope.requireCurrentAccess,
       { vocational },
+      scope.assertWriteCurrent,
     );
     return Response.json(result, { headers: workbenchFileHeaders });
   } catch (error) {
@@ -307,7 +318,9 @@ export async function disableEmployeePanelSkill(
   try {
     const target = await params;
     const instanceId = target.panelEmployeeInstanceId;
-    const scope = await requireSkillWrite(request, instanceId);
+    const scope = await requireSkillWrite(request, instanceId, {
+      vocational: true,
+    });
     const installationId = UuidSchema.parse(target.installationId);
     const input = PersonalSkillRemoveRequestSchema.parse(await request.json());
     if (input.workspaceId !== scope.context.workspaceId)
@@ -316,6 +329,7 @@ export async function disableEmployeePanelSkill(
       scope.context,
       { ...input, instanceId, installationId, operation: 'disable' },
       scope.requireCurrentAccess,
+      scope.assertWriteCurrent,
     );
     const binding = skill.bindings.find(
       (item) => item.instanceId === instanceId,
@@ -394,6 +408,7 @@ export async function confirmEmployeePanelAuthoredSkill(
       draftScope,
       draftId,
       assertCurrent,
+      assertWriteCurrent,
       requireCurrentAccess,
     } = await authoredSkillScope(request, route);
     const input = EmployeeAuthoredSkillConfirmSchema.parse(
@@ -418,6 +433,7 @@ export async function confirmEmployeePanelAuthoredSkill(
           enabledEmployeeIds,
         },
         requireCurrentAccess,
+        assertWriteCurrent,
       );
       await assertCurrent();
       return Response.json(
@@ -492,6 +508,7 @@ export async function confirmEmployeePanelAuthoredSkill(
       draft.bytes,
       signal,
       requireCurrentAccess,
+      assertWriteCurrent,
     );
     await assertCurrent();
     return Response.json(

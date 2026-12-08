@@ -9,6 +9,7 @@ import {
 } from '@allrice/database';
 import { requireRequestContext } from '../../../../../../lib/identity/session';
 import { brandMediaErrorResponse } from '../../../../../../lib/brand-media/responses';
+import { brandMediaPortalDeadline } from '../../../../../../lib/d-entry/brand-media-portal';
 import {
   EmployeePanelAccessLost,
   qualifyEmployeePanel,
@@ -51,6 +52,7 @@ export async function GET(request: Request, { params }: Route) {
         () => listVocationalBrandMediaBindings(selectedContext, selected),
         selectedContext,
       );
+      brandMediaPortalDeadline(request, selectedContext, workspaceId);
       request.signal.throwIfAborted();
       return Response.json({ bindings }, { headers });
     }

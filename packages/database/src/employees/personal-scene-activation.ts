@@ -32,6 +32,7 @@ export async function setPersonalSceneActivation(
   raw: unknown,
   requireCurrent: (context: RequestContext, tx: ContentSql) => Promise<void>,
   db = getDatabase(),
+  beforeCommit?: (tx: ContentSql) => Promise<void>,
 ) {
   const input = PersonalSceneActivationRequestSchema.parse(raw);
   UuidSchema.parse(instanceId);
@@ -152,6 +153,7 @@ export async function setPersonalSceneActivation(
     );
     if (!receipt.active) throw new EmployeeContentError('source_changed');
     await notifyDEntryWorkflowChange(tx, context, instanceId);
+    if (beforeCommit) await beforeCommit(tx);
     return {
       instanceId,
       sceneId,

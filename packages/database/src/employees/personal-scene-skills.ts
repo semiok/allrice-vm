@@ -488,18 +488,21 @@ export async function savePersonalSceneSkill(
   db = getDatabase(),
   requireCurrent?: (context: RequestContext, tx: ContentSql) => Promise<void>,
   workflowPreviewExpiresAt?: number,
+  beforeCommit?: (tx: ContentSql) => Promise<void>,
 ) {
   const input = SavePersonalSceneSkillSchema.parse(raw);
-  return withDedicatedCallerTransaction(db, (tx) =>
-    savePersonalSceneSkillInTransaction(
+  return withDedicatedCallerTransaction(db, async (tx) => {
+    const result = await savePersonalSceneSkillInTransaction(
       contextInput,
       instanceId,
       input,
       tx,
       requireCurrent,
       workflowPreviewExpiresAt,
-    ),
-  );
+    );
+    if (beforeCommit) await beforeCommit(tx);
+    return result;
+  });
 }
 
 /** The existing personal writer, composed inside the caller's transaction.

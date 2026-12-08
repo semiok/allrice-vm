@@ -1353,6 +1353,12 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
         let workflowsDenied = false;
         let workflowDetailMissing = false;
         let workflowWorkspaceDenied = false;
+        let reopenWorkflow:
+          | {
+              requested: PromiseWithResolvers<void>;
+              release: PromiseWithResolvers<void>;
+            }
+          | undefined;
         const workflowRecheckReply = Promise.withResolvers<void>();
         const personalWorkflow = {
           sceneId: id(50),
@@ -1541,6 +1547,10 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
                   },
             );
           } else if (url.pathname.endsWith('/scene-skills')) {
+            if (reopenWorkflow) {
+              reopenWorkflow.requested.resolve();
+              await reopenWorkflow.release.promise;
+            }
             if (workflowWorkspaceDenied) {
               await route.fulfill({
                 status: 403,
@@ -2065,12 +2075,41 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
           exact: true,
         });
         await workflows.waitFor();
-        workflowsDenied = true;
-        await staleShelf();
         const workflowCard = shelf.getByRole('article', {
           name: personalWorkflow.name,
           exact: true,
         });
+        await workflows.click();
+        await workflowCard.waitFor();
+        await shelf
+          .getByRole('button', { name: '返回聊天', exact: true })
+          .click();
+        await shelf.waitFor({ state: 'hidden' });
+        const reopened = {
+          requested: Promise.withResolvers<void>(),
+          release: Promise.withResolvers<void>(),
+        };
+        reopenWorkflow = reopened;
+        try {
+          await page
+            .getByRole('button', { name: '职业技能', exact: true })
+            .click();
+          await typeTabs.getByRole('tab', { name: /^工作流程/ }).click();
+          await reopened.requested.promise;
+          expect(await workflowCard.count()).toBe(0);
+          expect(
+            await shelf
+              .getByText(personalWorkflow.description, { exact: true })
+              .count(),
+          ).toBe(0);
+        } finally {
+          reopenWorkflow = undefined;
+          reopened.release.resolve();
+        }
+        await workflowCard.waitFor();
+        await typeTabs.getByRole('tab', { name: /^通用技能/ }).click();
+        workflowsDenied = true;
+        await staleShelf();
         const workflowDetails = page.getByRole('dialog', {
           name: personalWorkflow.name,
           exact: true,
