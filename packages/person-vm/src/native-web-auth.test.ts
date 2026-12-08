@@ -140,3 +140,34 @@ it('requires the exact managed model installation ID when staged for this startu
     ),
   ).toThrow();
 });
+
+it('reads a root routing proof only on the exact model startup artifact', async () => {
+  const f = await fixture();
+  const request = { ...f.request, modelAdapterId: 'a'.repeat(64) };
+  const artifact = nativeWebAuthArtifact(request);
+  const value = {
+    ...f.value,
+    modelAdapterId: request.modelAdapterId,
+    rootModelRouting: 'c'.repeat(64),
+  };
+  await writeFile(artifact.path, JSON.stringify(value));
+  const result = await reader(artifact.path, artifact.maxBytes).done;
+  expect(result.code).toBe(0);
+  expect(parseNativeWebAuth(result.out, request)).toEqual({
+    authenticatedUrl: value.authenticatedUrl,
+    modelAdapterId: value.modelAdapterId,
+    rootModelRouting: value.rootModelRouting,
+  });
+  expect(() =>
+    parseNativeWebAuth(
+      JSON.stringify({ ...value, rootModelRouting: null }),
+      request,
+    ),
+  ).toThrow();
+  expect(() =>
+    parseNativeWebAuth(
+      JSON.stringify({ ...f.value, rootModelRouting: value.rootModelRouting }),
+      f.request,
+    ),
+  ).toThrow();
+});

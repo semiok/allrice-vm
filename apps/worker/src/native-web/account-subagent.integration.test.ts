@@ -42,6 +42,7 @@ import {
 import { changeTeamTaskPlugin } from '@allrice/database/team-task-plugin';
 import type { DEntryEmployeeSessionNativePort } from '@allrice/d-entry-principal/policy';
 import {
+  accountRootModelRoutingProof,
   createDshGatewayProvider,
   createModelGateway,
   createOwnedModelTransport,
@@ -511,6 +512,18 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           import.meta.url,
         ),
       ).resolve('@deepseek-ai/dsh/package.json');
+      const adapter = {
+        origin,
+        ...fallback,
+        capability,
+        modelInfo: modelInfo(fallback.model),
+        vocationalTools,
+        accountModelSelection: option,
+        scoped: {
+          rules: [],
+          models: [{ provider, model, modelInfo: modelInfo(model) }],
+        },
+      };
       const fixture = await setupNativeWebFixture(
         join(dirname(dsh), 'lib/bin.js'),
         roots,
@@ -525,23 +538,27 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           loginSessionId: context.sessionId,
           startupTimeoutMs: 20_000,
         },
-        {
-          origin,
-          ...fallback,
-          capability,
-          modelInfo: modelInfo(fallback.model),
-          vocationalTools,
-          accountModelSelection: option,
-          scoped: {
-            rules: [],
-            models: [{ provider, model, modelInfo: modelInfo(model) }],
-          },
-        },
+        adapter,
       );
       const opened = await fixture.owner.createRootFor(context, {}, signal);
       if (!opened.ok || !fixture.accountHost)
         throw Error('Missing native root or account Host');
       const id = opened.value.sessionId;
+      expect(fixture.owner.rootModelRouting).toBe(
+        accountRootModelRoutingProof(adapter, true),
+      );
+      expect(fixture.owner.rootModelRouting).not.toBe(
+        accountRootModelRoutingProof(
+          {
+            ...adapter,
+            scoped: {
+              ...adapter.scoped,
+              rules: [{ ...fallback, sessionId: id }],
+            },
+          },
+          true,
+        ),
+      );
       const host = fixture.accountHost;
       const { binding } = fixture.scope;
       const preset = {

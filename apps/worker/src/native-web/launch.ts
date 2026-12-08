@@ -415,7 +415,7 @@ export async function prepareNativeWebLaunch(
 import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 import { registerManagedGatewayAdapter } from './model-gateway/dsh-provider.js';
-import { selectScopedModel } from './model-gateway/scoped-routes.js';
+import { accountRootModelRoutingProof, selectScopedModel } from './model-gateway/scoped-routes.js';
 import { apply as applyManagedSearch, observeManagedSearchCalls } from './allrice-managed-web-search.mjs';
 ${
   config.account
@@ -433,6 +433,7 @@ export function apply(ctx, config) {
     },
     observeManagedSearchCalls,
     selectScopedModel,
+    ${config.account ? 'accountRootModelRoutingProof,' : ''}
     ${config.account ? "readAccountModel: ctx.get('allriceAccountGuestReady')?.readModel," : ''}
   });
 }

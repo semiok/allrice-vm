@@ -12,6 +12,7 @@ export type PersonVmNativeWebAuthRequest = Readonly<{
 export type PersonVmNativeWebAuth = Readonly<{
   authenticatedUrl: string;
   modelAdapterId?: string;
+  rootModelRouting?: string;
 }>;
 
 export function nativeWebAuthArtifact(request: PersonVmNativeWebAuthRequest) {
@@ -46,6 +47,7 @@ export function nativeWebAuthArtifact(request: PersonVmNativeWebAuthRequest) {
         v: 1,
         nonce: request.nonce,
         modelAdapterId: request.modelAdapterId,
+        rootModelRouting: request.modelAdapterId && 'a'.repeat(64),
         authenticatedUrl: `${origin.origin}/?token=${'a'.repeat(43)}`,
       }),
     ) + 1;
@@ -67,13 +69,20 @@ export function parseNativeWebAuth(
       nonce?: unknown;
       authenticatedUrl?: unknown;
       modelAdapterId?: unknown;
+      rootModelRouting?: unknown;
     };
+    const policy = value?.rootModelRouting;
+    const keys =
+      request.modelAdapterId === undefined
+        ? 'authenticatedUrl,nonce,v'
+        : policy === undefined
+          ? 'authenticatedUrl,modelAdapterId,nonce,v'
+          : 'authenticatedUrl,modelAdapterId,nonce,rootModelRouting,v';
     if (
       !value ||
-      Object.keys(value).sort().join(',') !==
-        (request.modelAdapterId === undefined
-          ? 'authenticatedUrl,nonce,v'
-          : 'authenticatedUrl,modelAdapterId,nonce,v') ||
+      Object.keys(value).sort().join(',') !== keys ||
+      (policy !== undefined &&
+        (typeof policy !== 'string' || !/^[0-9a-f]{64}$/.test(policy))) ||
       value.modelAdapterId !== request.modelAdapterId ||
       value.v !== 1 ||
       value.nonce !== request.nonce ||
@@ -96,6 +105,7 @@ export function parseNativeWebAuth(
       ...(request.modelAdapterId === undefined
         ? {}
         : { modelAdapterId: request.modelAdapterId }),
+      ...(policy === undefined ? {} : { rootModelRouting: policy }),
     });
   } catch {
     throw new PersonVmError('PROVIDER_FAILED', {

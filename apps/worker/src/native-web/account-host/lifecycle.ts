@@ -15,6 +15,7 @@ import {
   readCurrentPersonVmWakeRoster,
   readDEntryEmployeeSessionOrigin,
 } from '@allrice/database';
+import { accountRootModelRoutingProof } from '@allrice/model-gateway';
 import {
   createLinkedAbortSignal,
   withLinkedAbortSignal,
@@ -91,11 +92,13 @@ export async function requireAccountGuestProviders(
   requiredToolPrompt?: typeof accountEmployeeToolPromptProof,
   webSearchEnabled?: boolean,
   requiredModelSync?: typeof accountModelSyncCapability,
+  rootRoutingMatches = true,
 ) {
   const webSearch = 'webSearch' in evidence ? evidence.webSearch : undefined;
   if (
     'providers' in evidence &&
     evidence.providers === accountGuestProviderProof &&
+    rootRoutingMatches &&
     (requiredToolPrompt === undefined ||
       ('toolPrompt' in evidence &&
         evidence.toolPrompt === requiredToolPrompt)) &&
@@ -259,6 +262,11 @@ export function createAccountHostLifecycle(
       const carrierConfirmed =
         owner.legacyModelCarrier === true ||
         owner.managedStreamCarrier !== undefined;
+      const rootRoutingMatches =
+        carrierConfirmed &&
+        entry.adapter !== undefined &&
+        owner.rootModelRouting ===
+          accountRootModelRoutingProof(entry.adapter, pickerEnabled);
       const modelSyncFence = z
         .object({ modelSync: z.literal(accountModelSyncCapability) })
         .safeParse(evidence).success;
@@ -273,6 +281,7 @@ export function createAccountHostLifecycle(
         carrierConfirmed && pickerEnabled
           ? accountModelSyncCapability
           : undefined,
+        rootRoutingMatches,
       );
       if (pickerEnabled && !modelSyncFence) throw unavailable();
       const goalAvailable = z
@@ -684,12 +693,9 @@ export function createAccountHostLifecycle(
             web.receipt.endpoints.length ? undefined : { allowEmpty: true },
           ),
         );
-        // A previous Guest can still be adopted without a refreshed model
-        // catalog. Only a Guest launched with model sync needs this adapter.
-        const adapter =
-          recovered.data.modelSelection || recovered.data.vocationalTools
-            ? await input.prepareGuestModelAdapter(host, active)
-            : undefined;
+        // Scoped rules can pin an individual root even when the global picker
+        // setting stays the same across a Worker restart.
+        const adapter = await input.prepareGuestModelAdapter(host, active);
         if (!roster || entries.has(host.personId)) throw unavailable();
         const entry: Entry = {
           unpublished: true,

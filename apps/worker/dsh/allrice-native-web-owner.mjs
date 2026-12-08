@@ -3726,6 +3726,13 @@ export function applyNativeWebOwner(
               ),
             );
           }
+          // Compute this from the route actually installed above, on the
+          // same native owner that publishes the authenticated adapter ID.
+          registeredModel.rootModelRouting =
+            managed?.accountRootModelRoutingProof?.(
+              modelAdapter,
+              Boolean(scoped && managed.readAccountModel),
+            );
         },
       );
       if (
@@ -3775,6 +3782,7 @@ export function applyNativeWebOwner(
           v: 1,
           nonce,
           modelAdapterId: registeredModel?.id,
+          rootModelRouting: registeredModel?.rootModelRouting,
           authenticatedUrl: ctx.connection.authenticatedUrl(baseUrl),
         }),
         { flag: 'wx', mode: 0o600 },

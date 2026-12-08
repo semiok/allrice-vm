@@ -1605,6 +1605,9 @@ export async function openNativeWebOwner(input: {
       /** Positive exact managed wait. Transport loss cannot signal job exit. */
       jobExited: jobExited.signal,
       modelAdapterId: installedModelAdapter,
+      ...(auth.rootModelRouting && {
+        rootModelRouting: auth.rootModelRouting,
+      }),
       ...(managedStreamCarrier && { managedStreamCarrier }),
       ...(writeCarrierReady &&
         !managedStreamCarrier && { legacyModelCarrier: true as const }),

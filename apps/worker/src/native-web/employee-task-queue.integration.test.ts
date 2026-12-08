@@ -100,6 +100,7 @@ import {
   type DEntryTaskExecutionTransition,
 } from '@allrice/database';
 import {
+  accountRootModelRoutingProof,
   createModelGateway,
   createNativeModelCallReferences,
   createOwnedModelTransport,
@@ -2942,6 +2943,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           adapter,
         );
         expect(fixture.owner.legacyModelCarrier).toBe(true);
+        expect(fixture.owner.rootModelRouting).toBe(
+          accountRootModelRoutingProof(adapter, false),
+        );
         const plansById = new Map<string, (typeof plans)[number]>(
           plans.map((plan) => [plan.requestId, plan]),
         );
