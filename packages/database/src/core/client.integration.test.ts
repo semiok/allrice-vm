@@ -32,6 +32,7 @@ import {
   getDatabase,
   projectPersonVmAdmissionBinding,
   registerDatabaseCloseHook,
+  withAccountHostSnapshot,
   withDedicatedAccountRead,
   withDatabaseShortRead,
 } from './client.ts';
@@ -2880,7 +2881,7 @@ suite('short reads on real PostgreSQL', () => {
       accountPgReaderBudget(workers[0], `${roster},${workers[0]}`),
     ).toThrow('ACCOUNT_PG_READER_ROSTER_INVALID');
   });
-  it('rejects a dedicated account read from a Worker with zero RO share', async () => {
+  it('uses the existing Host reader for a Worker with zero dedicated RO share', async () => {
     const owners = [randomUUID(), randomUUID()].sort();
     vi.stubEnv('DATABASE_URL', fixtureUrl().href);
     vi.stubEnv('ALLRICE_SERVICE_ROLE', 'worker');
@@ -2892,7 +2893,75 @@ suite('short reads on real PostgreSQL', () => {
       withDedicatedAccountRead(db, AbortSignal.timeout(1000), read),
     ).rejects.toThrow('DATABASE_ACCOUNT_DEDICATED_READER_CLOSED');
     expect(read).not.toHaveBeenCalled();
+    const proof = async (sql: TransactionSql) => {
+      const [row] = await sql`select pg_backend_pid() as pid,
+        current_setting('transaction_read_only') as mode,
+        current_setting('application_name') as application`;
+      return row;
+    };
+    const signal = AbortSignal.timeout(5_000);
+    const warmed = await withDatabaseShortRead(signal, proof, db);
+    expect(warmed?.application).toBe('allrice-worker-short-read');
+    expect(warmed?.mode).toBe('on');
+    await expect(withAccountHostSnapshot(db, signal, proof)).resolves.toEqual(
+      warmed,
+    );
   });
+
+  it('keeps a named reader slot charged when its authenticated startup receipt fails', async () => {
+    const url = fixtureUrl();
+    url.searchParams.set('idle_session_timeout', '1500');
+    const proxy = await pauseStatement(url, () => false, {
+      keepUpstream: true,
+      keepIdleUpstream: true,
+    });
+    const source = postgres(proxy.endpoint.href, { max: 1 });
+    const inspector = postgres(url.href, { max: 1 });
+    const failure = Object.assign(
+      Error('Fixture startup receipt could not be written'),
+      {
+        code: 'ENOSPC',
+      },
+    );
+    let backendPid: number | undefined;
+    const pool = createPostgresShortReadPool(source.options, {
+      max: 1,
+      retain: true,
+      purpose: 'account-dedicated',
+      readerStartup: {
+        opening: () => () => {
+          throw failure;
+        },
+        async server(sql) {
+          const [row] = await sql<
+            { pid: number }[]
+          >`select pg_backend_pid() as pid`;
+          backendPid = row!.pid;
+          return String(backendPid);
+        },
+      },
+    });
+    const read = vi.fn(readOnlyProbe);
+    try {
+      await expect(pool.read(AbortSignal.timeout(5_000), read)).rejects.toBe(
+        failure,
+      );
+      expect(backendPid).toBeGreaterThan(0);
+      await expect(
+        inspector`select pid from pg_stat_activity where pid = ${backendPid!}`,
+      ).resolves.toEqual([{ pid: backendPid }]);
+      await expect(
+        pool.read(AbortSignal.timeout(200), read),
+      ).rejects.toMatchObject({
+        name: 'TimeoutError',
+      });
+      expect(proxy.accepted).toHaveBeenCalledOnce();
+      expect(read).not.toHaveBeenCalled();
+    } finally {
+      await proxy.close();
+      await Promise.all([pool.close(), source.end(), inspector.end()]);
+    }
+  }, 12_000);
 
   it.each([false, true])(
     'holds predecessor capacity through a process exit with startup unconfirmed=%s',

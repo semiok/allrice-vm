@@ -1297,11 +1297,9 @@ export function createPostgresShortReadPool(
         (purpose &&
           started &&
           (!callbackFailure || callbackFailure.error !== error)) ||
-        // TCP can be connected while TLS or PostgreSQL startup fails.
-        // A local connection error does not prove that upstream exited.
-        (purpose &&
-          connection.peerUnconfirmed &&
-          connection.idleTimeoutMs === undefined) ||
+        // A named startup can fail before or after the server confirms its
+        // hard limits. Either way a reached peer needs retirement evidence.
+        (purpose && !started && connection.peerUnconfirmed) ||
         (connection.authenticated &&
           (connection.closed || connection.idleTimeoutMs === undefined))
       )

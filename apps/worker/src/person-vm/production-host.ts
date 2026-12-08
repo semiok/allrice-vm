@@ -33,7 +33,7 @@ import {
   subscribeDEntryEmployeeArchive,
   watchPersonVmEntryAdmission,
   withBoundedPersonVmWakeAuthorityRead,
-  withDedicatedAccountRead,
+  withAccountHostSnapshot,
   withOwnedPersonVmAuthorityTransaction,
 } from '@allrice/database';
 import {
@@ -1181,7 +1181,7 @@ export function createProductionPersonVmHost(input: {
             idleMs: providers.platform.idleMs,
           }),
           (signal, check) =>
-            withDedicatedAccountRead(trustedDatabase, signal, check),
+            withAccountHostSnapshot(trustedDatabase, signal, check),
         );
         const accountStore = accountReaders.account;
         accountControl = createProductionStageAAccountControl({

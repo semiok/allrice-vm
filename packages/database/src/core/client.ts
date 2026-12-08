@@ -314,6 +314,24 @@ export async function withDedicatedAccountRead<T>(
   return pool.read(signal, read);
 }
 
+/** A roster member without the dedicated allocation uses the existing
+ * ordinary Host snapshot. The static allocation selects the reader. */
+export function withAccountHostSnapshot<T>(
+  database: Database,
+  signal: AbortSignal,
+  read: (tx: postgres.TransactionSql, active: AbortSignal) => Promise<T>,
+) {
+  const pools = shortReads?.pools;
+  if (
+    !closingDatabase &&
+    database === client &&
+    pools?.['admission-binding'] &&
+    !pools['account-dedicated']
+  )
+    return withDatabaseShortRead(signal, read, database);
+  return withDedicatedAccountRead(database, signal, read);
+}
+
 /** One short, SQL-only transaction. Use SET LOCAL for transaction settings.
  * Pass an existing writer transaction directly. An injected client without a
  * reader port supplies configuration. */
