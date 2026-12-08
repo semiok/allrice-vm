@@ -326,6 +326,7 @@ function scheduleModelMessage(
 
 suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
   let isolated: Awaited<ReturnType<typeof createRuntimeFixtureDatabase>>;
+  let fixtureProofs: ReturnType<typeof createPostgresShortReadPool> | undefined;
   const selections: { organizationId: string; personId: string }[] = [];
 
   beforeAll(async () => {
@@ -336,7 +337,23 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     });
     if (!isolated.databaseUrl)
       throw Error('A4 needs its own advisory lock namespace');
-    vi.spyOn(database, 'getDatabase').mockReturnValue(isolated.db);
+    // The account observer and admission share the retained proof reader in
+    // production. Keep those reads separate from the fixture's writer pool.
+    const proofs = (fixtureProofs = createPostgresShortReadPool(
+      isolated.db.options,
+      {
+        max: 4,
+        retain: true,
+      },
+    ));
+    const read: NonNullable<
+      ReturnType<typeof database.getDatabase>['shortRead']
+    > = (signal, operation, options) =>
+      proofs.read(signal, operation, undefined, options);
+    const source = Object.assign(isolated.db, {
+      shortRead: Object.assign(read, { project: proofs.project }),
+    });
+    vi.spyOn(database, 'getDatabase').mockReturnValue(source);
     // The production LISTEN connection is separate from the fixture query pool.
     vi.stubEnv('DATABASE_URL', isolated.databaseUrl);
     await isolated.db`create table a4_test_execution_journal (
@@ -349,10 +366,14 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       try {
         await closeDEntryAuthorityFeeds();
       } finally {
-        if (isolated)
-          expect(await isolated.close()).toMatchObject({
-            isolatedDatabaseRemoved: true,
-          });
+        try {
+          await fixtureProofs?.close();
+        } finally {
+          if (isolated)
+            expect(await isolated.close()).toMatchObject({
+              isolatedDatabaseRemoved: true,
+            });
+        }
       }
     } finally {
       vi.restoreAllMocks();
@@ -5451,7 +5472,22 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       throw new DataAccessError('authorization_denied');
     };
     const freeze = randomUUID();
-    const writer = vi.spyOn(store, 'withWriter');
+    const writerFenced = deferred();
+    const withWriter = store.withWriter;
+    const writer = vi
+      .spyOn(store, 'withWriter')
+      .mockImplementation(async (host, operation, assertCommit) => {
+        try {
+          return await withWriter(host, operation, assertCommit);
+        } catch (error) {
+          if (
+            error instanceof Error &&
+            error.message === 'D_ENTRY_ACCOUNT_HOST_FENCE'
+          )
+            writerFenced.resolve();
+          throw error;
+        }
+      });
     writer.mockRejectedValueOnce(
       Object.assign(Error('temporary PostgreSQL disconnect'), {
         code: 'CONNECTION_CLOSED',
@@ -5487,20 +5523,19 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         signal,
       );
     try {
-      await vi.waitFor(async () => {
-        const attempts = await Promise.allSettled(
-          writer.mock.results.map(({ value }) => value),
-        );
-        expect(attempts).toContainEqual({
-          status: 'rejected',
-          reason: expect.objectContaining({ code: 'CONNECTION_CLOSED' }),
-        });
-        expect(attempts).toContainEqual({
-          status: 'rejected',
-          reason: expect.objectContaining({
-            message: 'D_ENTRY_ACCOUNT_HOST_FENCE',
-          }),
-        });
+      await waitForPromptFact(writerFenced.promise, test.signal);
+      const attempts = await Promise.allSettled(
+        writer.mock.results.map(({ value }) => value),
+      );
+      expect(attempts).toContainEqual({
+        status: 'rejected',
+        reason: expect.objectContaining({ code: 'CONNECTION_CLOSED' }),
+      });
+      expect(attempts).toContainEqual({
+        status: 'rejected',
+        reason: expect.objectContaining({
+          message: 'D_ENTRY_ACCOUNT_HOST_FENCE',
+        }),
       });
       await isolated.db`update person_virtual_machines set lease_owner=null,
         lease_expires_at=null where person_id=${f.initial.personId} and lease_owner=${freeze}`;
@@ -9924,8 +9959,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         }
       }
       try {
-        // The suite injects a bare PG client. Give this scenario the retained
-        // proof reader port the real Worker uses instead of a new dial per read.
+        // This case owns and closes its own proof reader during cleanup.
+        const source: ReturnType<typeof database.getDatabase> = db;
+        const originalReader = source.shortRead;
         const proofs = createPostgresShortReadPool(db.options, {
           max: 4,
           retain: true,
@@ -9936,7 +9972,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           proofs.read(signal, read, undefined, options);
         Object.assign(db, { shortRead: proofReader });
         cleanup.push(async () => {
-          Reflect.deleteProperty(db, 'shortRead');
+          Object.assign(db, { shortRead: originalReader });
           await proofs.close();
         });
         const seal = vi
