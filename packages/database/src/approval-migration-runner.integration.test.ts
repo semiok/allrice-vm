@@ -134,6 +134,7 @@ suite('outbound approval migration through the global CLI (PostgreSQL)', () => {
     }
     for (const source of [
       'migrate.ts',
+      'core/account-pg-reader-custody.ts',
       'core/client.ts',
       'core/notification-client.ts',
     ]) {
