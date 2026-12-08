@@ -2948,6 +2948,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         sessionId: string;
         title: boolean;
         roles: string[];
+        userAfterTool?: unknown;
       }[] = [];
       const references = new Map<
         string,
@@ -3015,12 +3016,22 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           if (!call) throw Error('Missing fixture model reference');
           references.delete(ref);
           const payload = JSON.parse(Buffer.concat(chunks).toString()) as {
-            messages?: { role: string }[];
+            messages?: { role: string; content?: unknown }[];
           };
+          const lastTool =
+            payload.messages?.findLastIndex(({ role }) => role === 'tool') ??
+            -1;
+          const userAfterTool =
+            lastTool < 0
+              ? undefined
+              : payload.messages
+                  ?.slice(lastTool + 1)
+                  .find(({ role }) => role === 'user')?.content;
           modelTurns.push({
             sessionId: call.sessionId,
             title: call.title,
             roles: payload.messages?.map(({ role }) => role) ?? [],
+            userAfterTool,
           });
           const title = scheduled.get(call.sessionId);
           const lastInput = payload.messages?.findLast(
@@ -3394,6 +3405,12 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
               ],
             }),
           );
+        const nativeTitles =
+          scheduleCalls.length === plans.length - 1
+            ? undefined
+            : (await owner.readScheduleCatalog(verify, active)).map(
+                ({ title }) => title,
+              );
         expect(
           scheduleCalls.sort(),
           JSON.stringify({
@@ -3402,6 +3419,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
               sessionId: binding.nativeSessionId,
             })),
             modelTurns,
+            nativeTitles,
           }),
         ).toEqual(
           submissions
