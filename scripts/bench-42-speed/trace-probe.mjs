@@ -544,6 +544,12 @@ function executionSource(source) {
       'reference-call-binding',
     ],
     [
+      'if (readAttempt) {',
+      use +
+        '.modelEvidence("checkpoint", Boolean(readAttempt), Boolean(transaction), Boolean(projection), Boolean(pinned));\nif (readAttempt) {',
+      'model-evidence-checkpoint',
+    ],
+    [
       'if (evidence && author) {',
       'if (managed) ' +
         use +
@@ -3299,6 +3305,24 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
         stack,
       };
     },
+    modelEvidence(phase, joined, transaction, projection, pinned) {
+      record('worker.model_evidence', {
+        phase,
+        joined,
+        transaction,
+        projection,
+        pinned,
+      });
+    },
+    modelEvidenceRoute(ordinary, source, subagent, managed) {
+      record('worker.model_evidence', {
+        phase: 'route',
+        ordinary,
+        source,
+        subagent,
+        managed,
+      });
+    },
     pgShortAcquire(lease, queued, outcome) {
       record(
         'pg.short_read_acquire',
@@ -3559,8 +3583,18 @@ export function workerTraceHooks(checkout, probe) {
         );
       } else if (url === documentOwner) source = documentOwnerSource(source);
       else if (url === nativeDocument) source = nativeDocumentSource(source);
-      else if (url === accountModel) source = accountModelRetrySource(source);
-      else if (url === scheduledModel) source = scheduledRetrySource(source);
+      else if (url === accountModel) {
+        source = accountModelRetrySource(source);
+        const admitted = 'const admitted = new WeakSet();';
+        source = replaceObservation(
+          source,
+          admitted,
+          use +
+            '.modelEvidenceRoute(ordinaryHuman, request.source.kind, Boolean(wanted.subagentGrantEpoch), Boolean(wanted.managed));\n' +
+            admitted,
+          'model-ordinary-evidence-route',
+        );
+      } else if (url === scheduledModel) source = scheduledRetrySource(source);
       else if (url === nativeOwner)
         source = nativeOwnerReadSource(nativeOwnerRetrySource(source));
       else if (url === accountRuntime) {
@@ -3577,6 +3611,13 @@ export function workerTraceHooks(checkout, probe) {
           'account-reader',
           'readRunningControl',
           'control',
+        );
+        source = readCaller(
+          source,
+          'store.withReadSnapshot(signal, read)',
+          'account-reader',
+          'readRunningControl',
+          'snapshot',
         );
       } else if (url === accountReaders) {
         source = readCaller(
@@ -3614,6 +3655,13 @@ export function workerTraceHooks(checkout, probe) {
       else if (url === notifications) source = notificationsSource(source);
       else if (url === native) {
         source = hostLeaseRetrySource(source, 'vm');
+        source = readCaller(
+          source,
+          'input.store.withReadSnapshot(readSignal, check)',
+          'account-reader',
+          'readExact',
+          'snapshot',
+        );
         if (probe === 'heavy') {
           const proof = '(active) => assertExact(entry, active, true)';
           source = replaceObservation(
