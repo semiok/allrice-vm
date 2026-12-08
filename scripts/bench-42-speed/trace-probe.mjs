@@ -3631,7 +3631,7 @@ export function workerTraceHooks(checkout, probe) {
         );
         source = readCaller(
           source,
-          'store.withReadSnapshot(signal, read)',
+          'snapshot(signal, read)',
           'account-reader',
           'readRunningControl',
           'snapshot',
