@@ -642,6 +642,7 @@ it('reuses the real Codex SSE connection across turns and replaces it when the s
 }, 15_000);
 
 it('reads the subscription in the caller snapshot after reading the live credential', async () => {
+  await saveSyntheticGrant();
   const signal = controller().signal;
   const host = await createProductionCodexRuntime(signal, 'test-owner');
   try {
