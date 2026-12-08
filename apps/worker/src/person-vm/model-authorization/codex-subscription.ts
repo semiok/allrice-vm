@@ -2,7 +2,15 @@ import { getDatabase, withDatabaseShortRead } from '@allrice/database';
 import { ModelGatewayError } from '@allrice/model-gateway';
 import type { BusinessTransaction } from '../production-dentry-business.js';
 
-function readSubscription(tx: BusinessTransaction, connectionId: string) {
+export type ReadModelRouteSnapshot = <T>(
+  signal: AbortSignal,
+  read: (tx: BusinessTransaction, signal: AbortSignal) => Promise<T>,
+) => Promise<T>;
+
+export function readSubscription(
+  tx: BusinessTransaction,
+  connectionId: string,
+) {
   return tx<{ slot: 1 | 2; revision: string }[]>`
     select slot, extract(epoch from updated_at)::text as revision
     from allrice_codex_subscriptions

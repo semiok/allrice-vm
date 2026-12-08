@@ -136,7 +136,7 @@ export function installPrincipalSkillProvider(
   >();
   const turns = new WeakMap<Agent, { turn: number; scope: Scope }>();
   let registry: SkillProviderControl | undefined;
-  let discovery = Promise.resolve();
+  const discovery = new Map<Agent | undefined, Promise<void>>();
   const invalidate = () => registry?.invalidate();
   const bound = (scope: Scope | undefined) =>
     scope?.active &&
@@ -149,15 +149,18 @@ export function installPrincipalSkillProvider(
     signal: AbortSignal,
     next: () => T,
     page = false,
+    agent?: Agent,
   ): Promise<Awaited<T>> => {
-    // rc.2 reuses a catalog by cwd and native scope, which can be shared by
-    // multiple logins to the same conversation. Serialize its native list,
-    // pre-step and skill tool entry points. Discard the cache before giving
-    // another principal a turn, including when this lookup is cancelled.
-    const previous = discovery;
+    // Native pre-step and skill lookup key their catalog by the exact Agent.
+    // Logins using that Agent take turns. A page lookup can resolve either
+    // a live Agent or a preset scope, so it waits for every catalog user.
+    const previous = agent
+      ? [discovery.get(agent), discovery.get(undefined)]
+      : [...discovery.values()];
     let release!: () => void;
-    discovery = new Promise<void>((done) => (release = done));
-    await previous;
+    const joined = new Promise<void>((done) => (release = done));
+    discovery.set(agent, joined);
+    await Promise.all(previous);
     try {
       signal.throwIfAborted();
       invalidate();
@@ -170,6 +173,7 @@ export function installPrincipalSkillProvider(
       try {
         invalidate();
       } finally {
+        if (discovery.get(agent) === joined) discovery.delete(agent);
         release();
       }
     }
@@ -268,6 +272,8 @@ export function installPrincipalSkillProvider(
           claimed?.turn === turn ? claimed.scope : undefined,
           signal,
           next,
+          false,
+          agent,
         );
       },
       { prepend: true },
@@ -281,6 +287,8 @@ export function installPrincipalSkillProvider(
           agent ? turns.get(agent)?.scope : undefined,
           exec.signal,
           next,
+          false,
+          agent,
         );
       },
       { prepend: true },

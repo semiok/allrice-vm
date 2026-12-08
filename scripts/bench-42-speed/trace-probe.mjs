@@ -1179,10 +1179,10 @@ export function guestTracePath(runId) {
 }
 
 function guestSkillFifoSource(source) {
-  const start = source.indexOf('const previous = discovery;');
+  const start = source.indexOf('const previous = agent');
   const end = source.indexOf('const read = (request, signal)', start);
   const run =
-    /const run = async \(\w+, signal, next, \w+ = false\) => \{/u.exec(
+    /const run = async \(\w+, signal, next, \w+ = false, agent\) => \{/u.exec(
       source.slice(Math.max(0, start - 160), start),
     )?.[0];
   if (!run || start < 0 || end < 0)
@@ -1190,10 +1190,13 @@ function guestSkillFifoSource(source) {
   let body = source.slice(start, end);
   for (const [anchor, edit] of [
     [
-      'const previous = discovery;',
-      'const benchQueued = bench42SkillPhase(benchStep, "skill-fifo-wait"); const previous = discovery;',
+      'const previous = agent',
+      'const benchQueued = bench42SkillPhase(benchStep, "skill-fifo-wait"); const previous = agent',
     ],
-    ['await previous;', 'await previous; benchQueued?.("end"); let benchHeld;'],
+    [
+      'await Promise.all(previous);',
+      'await Promise.all(previous); benchQueued?.("end"); let benchHeld;',
+    ],
     [
       'return await current.run(',
       'benchHeld = bench42SkillPhase(benchStep, "skill-fifo-next"); return await current.run(',
@@ -1208,7 +1211,7 @@ function guestSkillFifoSource(source) {
   source = replaceObservation(
     source,
     run,
-    run.replace('false)', 'false, benchStep)'),
+    run.replace('false, agent)', 'false, agent, benchStep)'),
     'guest-skill-fifo-run',
   );
   source = replaceObservation(
@@ -1218,14 +1221,14 @@ function guestSkillFifoSource(source) {
     'guest-skill-fifo-step',
   );
   const call =
-    /return run\(\s*claimed\?\.turn === turn \? claimed\.scope : void 0,\s*signal,\s*next\s*\);/u.exec(
+    /return run\(\s*claimed\?\.turn === turn \? claimed\.scope : void 0,\s*signal,\s*next, false, agent\s*\);/u.exec(
       source,
     )?.[0];
   if (!call) throw Error('BENCH_TRACE_ANCHOR_CHANGED guest-skill-fifo-call');
   return replaceObservation(
     source,
     call,
-    'return run(claimed?.turn === turn ? claimed.scope : void 0, signal, next, false, { sessionId: agent.session.id, turn, step });',
+    'return run(claimed?.turn === turn ? claimed.scope : void 0, signal, next, false, agent, { sessionId: agent.session.id, turn, step });',
     'guest-skill-fifo-call',
   );
 }
@@ -2125,7 +2128,10 @@ export function shortReadSource(source, probe = 'heavy') {
     );
   }
   const acquire = 'async function acquire(signal) {';
-  const immediate = /if \(slot\)\s+return slot;/u.exec(source)?.[0];
+  const immediate =
+    /if \(slot\)\s*(?:\{\s*stopIdleTimer\(slot\);\s*return slot;\s*\}|return slot;)/u.exec(
+      source,
+    )?.[0];
   const full =
     /if \(waiting.size >= shortReadQueueLimit\)\s+throw shortReadPoolBusy\(\);/u.exec(
       source,
@@ -2144,12 +2150,13 @@ export function shortReadSource(source, probe = 'heavy') {
       acquire +
         '\n        const queuedAt = ' +
         use +
-        '.pgShortQueue(waiting.size);',
+        '.pgShortQueue(waiting.size, typeof purpose === "undefined" ? "short-read" : purpose);',
       'acquire',
     ],
     [
       immediate,
       'if (slot) { ' +
+        (immediate.includes('stopIdleTimer') ? 'stopIdleTimer(slot); ' : '') +
         use +
         ".pgShortAcquire(queuedAt, false, 'ok'); return slot; }",
       'immediate',
@@ -3266,7 +3273,7 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
         () => sql.begin(mode, callback),
       );
     },
-    pgShortQueue(depth) {
+    pgShortQueue(depth, readerPool) {
       const context = clock.getStore() ?? null;
       const scope = logical.logicalCurrent();
       const attribution = scope ??
@@ -3279,6 +3286,7 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
           : undefined;
       return {
         depth,
+        readerPool,
         start: now(),
         context,
         attribution: {
@@ -3297,6 +3305,7 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
         {
           startedMonoMs: lease.start,
           depth: lease.depth,
+          readerPool: lease.readerPool,
           queued,
           outcome,
           callerStack: lease.context?.shortReadCaller?.length
@@ -3561,6 +3570,13 @@ export function workerTraceHooks(checkout, probe) {
           'native-owner',
           'assertPhysical',
           'physical-scope',
+        );
+        source = readCaller(
+          source,
+          'readRunningControl(binding, signal)',
+          'account-reader',
+          'readRunningControl',
+          'control',
         );
       } else if (url === accountReaders) {
         source = readCaller(

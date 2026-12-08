@@ -13,19 +13,31 @@ import { openPostgresNotifications } from './notification-client.ts';
 
 type Database = ReturnType<PersonVmSqlFactory>;
 type ShortRead = NonNullable<Database['shortRead']>;
+const readerKinds = [
+  'shortRead',
+  'admission-binding',
+  'account-dedicated',
+] as const;
+type ReaderKind = (typeof readerKinds)[number];
+type ReaderPool = ReturnType<typeof createPostgresShortReadPool>;
 let client: Database | undefined;
 let shortReads:
   | {
       binding: ReturnType<typeof shortReadBinding>;
       endpoints: ReadonlySet<string>;
-      pool: ReturnType<typeof createPostgresShortReadPool>;
+      pools: Record<ReaderKind, ReaderPool>;
     }
   | undefined;
 let diagnostics: ReturnType<typeof postgres> | undefined;
 let closingDatabase: Promise<void> | undefined;
 const closeHooks = new Set<() => Promise<void>>();
 const injectedReaders = new WeakMap<Database, ShortRead>();
-let unfinishedStartups: readonly PostgresStartupFence[] = [];
+const unfinishedStartups: Record<ReaderKind, readonly PostgresStartupFence[]> =
+  {
+    shortRead: [],
+    'admission-binding': [],
+    'account-dedicated': [],
+  };
 const proofArrayTypes = [
   [pgTypes.builtins.INT4, 1007],
   [pgTypes.builtins.TEXT, 1009],
@@ -54,6 +66,7 @@ function createShortReadPool(
   source: Database,
   retain = true,
   startupFences?: readonly PostgresStartupFence[],
+  purpose?: Exclude<ReaderKind, 'shortRead'>,
 ) {
   const options = source.options;
   const parsers = { ...options.parsers };
@@ -76,10 +89,16 @@ function createShortReadPool(
   return createPostgresShortReadPool(
     { ...options, parsers, serializers },
     {
-      max: retain ? 4 : Math.min(4, options.max),
+      max:
+        purpose === 'account-dedicated'
+          ? 1
+          : retain
+            ? 4
+            : Math.min(4, options.max),
       retain,
       arrayTypeMap,
       startupFences,
+      purpose,
     },
   );
 }
@@ -138,13 +157,26 @@ export function getDatabase() {
     // The driver exposes false for a TCP socket even though path is typed
     // as a string. Keep unrelated TCP endpoint sets independent.
     const endpoints = new Set(postgresShortReadEndpointKeys(database.options));
-    const startupFences = unfinishedStartups.filter((fence) =>
-      endpoints.has(fence),
-    );
+    const fences = (kind: ReaderKind) =>
+      unfinishedStartups[kind].filter((fence) => endpoints.has(fence));
     shortReads = {
       binding,
       endpoints,
-      pool: createShortReadPool(database, true, startupFences),
+      pools: {
+        shortRead: createShortReadPool(database, true, fences('shortRead')),
+        'admission-binding': createShortReadPool(
+          database,
+          true,
+          fences('admission-binding'),
+          'admission-binding',
+        ),
+        'account-dedicated': createShortReadPool(
+          database,
+          true,
+          fences('account-dedicated'),
+          'account-dedicated',
+        ),
+      },
     };
     function currentPool() {
       const current = shortReads;
@@ -157,7 +189,7 @@ export function getDatabase() {
           !isDeepStrictEqual(current.binding, binding))
       )
         throw Error('DATABASE_SHORT_READS_CLOSED');
-      return current.pool;
+      return current.pools.shortRead;
     }
     const read: ShortRead = async (signal, query, options) =>
       currentPool().read(signal, query, undefined, options);
@@ -168,6 +200,26 @@ export function getDatabase() {
   }
 
   return client;
+}
+
+export function projectPersonVmAdmissionBinding<Rows extends postgres.Row[]>(
+  database: Database,
+  signal: AbortSignal,
+  project: (sql: postgres.ISql) => postgres.PendingQuery<Rows>,
+) {
+  if (closingDatabase || database !== client || !shortReads)
+    throw Error('DATABASE_ADMISSION_BINDING_READER_CLOSED');
+  return shortReads.pools['admission-binding'].project(signal, project);
+}
+
+export function withDedicatedAccountRead<T>(
+  database: Database,
+  signal: AbortSignal,
+  read: (tx: postgres.TransactionSql, active: AbortSignal) => Promise<T>,
+) {
+  if (closingDatabase || database !== client || !shortReads)
+    throw Error('DATABASE_ACCOUNT_DEDICATED_READER_CLOSED');
+  return shortReads.pools['account-dedicated'].read(signal, read);
 }
 
 /** One short, SQL-only transaction. Use SET LOCAL for transaction settings.
@@ -324,8 +376,9 @@ export function closeDatabase() {
 async function closeDatabaseOwners() {
   const database = client;
   const current = shortReads;
-  const readers = current?.pool.close();
-  void readers?.catch(() => {});
+  const readers =
+    current &&
+    Promise.allSettled(readerKinds.map((kind) => current.pools[kind].close()));
   const errors: unknown[] = [];
   try {
     await diagnostics?.end({ timeout: 2 });
@@ -341,16 +394,19 @@ async function closeDatabaseOwners() {
         errors.push(error);
       }
     }
-  try {
-    await readers;
-    if (current) {
-      unfinishedStartups = [
-        ...unfinishedStartups.filter((fence) => !current.endpoints.has(fence)),
-        ...current.pool.unfinishedStartupFences(),
-      ];
+  if (current && readers) {
+    const results = await readers;
+    for (const [index, kind] of readerKinds.entries()) {
+      const result = results[index]!;
+      if (result.status === 'rejected') errors.push(result.reason);
+      else
+        unfinishedStartups[kind] = [
+          ...unfinishedStartups[kind].filter(
+            (fence) => !current.endpoints.has(fence),
+          ),
+          ...current.pools[kind].unfinishedStartupFences(),
+        ];
     }
-  } catch (error) {
-    errors.push(error);
   }
   try {
     await database?.end({ timeout: 5 });

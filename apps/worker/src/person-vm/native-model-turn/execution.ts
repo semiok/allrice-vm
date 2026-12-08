@@ -1641,7 +1641,11 @@ export function createProductionNativeModelExecution(
             profile.owner.modelAdapterId !== call.native.profile
           )
             return reject();
-          const route = await assertCallRoute(call, active, transaction);
+          const observe =
+            readAttempt && evidence && input.scoped?.observeCurrent;
+          const route = observe
+            ? await observe(call, active, evidence.readHostAndLogin)
+            : await assertCallRoute(call, active, transaction);
           if (owned.scheduled && checkpoint !== 'before-wire') {
             using finalLink = createLinkedAbortSignal([
               active,
@@ -1660,7 +1664,8 @@ export function createProductionNativeModelExecution(
           }
           const account = owned.account;
           if (readAttempt && evidence) {
-            await evidence.assertHostAndLogin(active);
+            if (!observe)
+              await evidence.readHostAndLogin(active, async () => {});
           } else if (account?.loginSessionId) {
             const readLogin = (tx: BusinessTransaction) =>
               requireCurrentWorkspaceWriteAuthority(

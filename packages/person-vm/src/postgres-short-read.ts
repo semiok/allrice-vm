@@ -39,6 +39,7 @@ const idleTransactionTimeoutMs = Number(idleTransactionTimeout);
 const idleSessionTimeoutMs = Number(idleSessionTimeout);
 const rejectedEndpointIdleTimeoutMs = Number(rejectedEndpointIdleTimeout);
 const serverCloseMarginMs = 100;
+const retainedProofIdleMs = 3_500;
 const projectionReceiptGraceMs = Number(lockTimeout) + serverCloseMarginMs;
 const shortReadQueueLimit = 32;
 const postgresTextOid = 25;
@@ -368,9 +369,11 @@ function openShortReadConnection(
   {
     arrayTypeMap,
     dedicated = false,
+    capStartupIdle = dedicated,
   }: {
     arrayTypeMap?: Readonly<Record<number, number>>;
     dedicated?: boolean;
+    capStartupIdle?: boolean;
   } = {},
 ) {
   const { host, port, path, ssl, target_session_attrs: target } = options;
@@ -407,7 +410,7 @@ function openShortReadConnection(
     // driver's configuration would suppress a final socket factory error.
     host: [hostname],
     port: [serverPort],
-    connection: dedicated
+    connection: capStartupIdle
       ? dedicatedStartupSettings(options.connection)
       : options.connection,
     // Authority reads use scalars and JSON. postgres.js does not join its
@@ -511,7 +514,7 @@ function openShortReadConnection(
     capTimeouts() {
       return withoutResultTransforms(async () => {
         const timeout = await capReadTimeouts(sql);
-        if (!dedicated) return timeout;
+        if (!capStartupIdle) return timeout;
         const inherited = await dedicatedIdleLimit(sql);
         if (inherited >= timeout) return timeout;
         await applyDedicatedIdleLimit(sql, inherited);
@@ -702,11 +705,13 @@ export function createPostgresShortReadPool(
     retain,
     arrayTypeMap,
     startupFences = [],
+    purpose,
   }: {
     max: number;
     retain: boolean;
     arrayTypeMap?: Readonly<Record<number, number>>;
     startupFences?: readonly PostgresStartupFence[];
+    purpose?: 'admission-binding' | 'account-dedicated';
   },
 ) {
   type Slot = {
@@ -716,6 +721,7 @@ export function createPostgresShortReadPool(
     ending?: Promise<void>;
     drainingProjection?: true;
     idleSince?: number;
+    idleTimer?: ReturnType<typeof setTimeout>;
     fencedUntil?: number;
     startupUnconfirmed?: PostgresStartupFence;
     fenceTimer?: ReturnType<typeof setTimeout>;
@@ -731,9 +737,18 @@ export function createPostgresShortReadPool(
   let closing: Promise<void> | undefined;
   const defaultEndpointConfig = endpointConfig(source, startupFences);
 
+  function stopIdleTimer(slot: Slot) {
+    clearTimeout(slot.idleTimer);
+    slot.idleTimer = undefined;
+  }
+
   function takeIdle(eligible: (slot: Slot) => boolean) {
     const index = idle.findLastIndex(eligible);
-    if (index !== -1) return idle.splice(index, 1)[0];
+    if (index !== -1) {
+      const slot = idle.splice(index, 1)[0]!;
+      stopIdleTimer(slot);
+      return slot;
+    }
   }
 
   function endpointConfig(
@@ -742,9 +757,12 @@ export function createPostgresShortReadPool(
   ) {
     const options = {
       ...client,
+      ...(purpose === 'admission-binding' && {
+        target_session_attrs: 'read-write' as const,
+      }),
       connection: {
         ...client.connection,
-        application_name: `${client.connection.application_name}-short-read`,
+        application_name: `${client.connection.application_name}-${purpose ?? 'short-read'}`,
       },
     };
     const endpoints = options.path ? 1 : options.port.length;
@@ -761,7 +779,10 @@ export function createPostgresShortReadPool(
   async function acquire(signal: AbortSignal): Promise<Slot> {
     signal.throwIfAborted();
     const slot = idle.pop();
-    if (slot) return slot;
+    if (slot) {
+      stopIdleTimer(slot);
+      return slot;
+    }
     if (waiting.size >= shortReadQueueLimit) throw shortReadPoolBusy();
     return new Promise((resolve, reject) => {
       const abort = () => {
@@ -792,7 +813,26 @@ export function createPostgresShortReadPool(
     if (next) {
       waiting.delete(next);
       next(slot);
-    } else idle.push(slot);
+    } else {
+      idle.push(slot);
+      if (purpose && slot.connection)
+        slot.idleTimer = setTimeout(() => {
+          const index = idle.indexOf(slot);
+          if (index === -1 || stopped.signal.aborted) return;
+          idle.splice(index, 1);
+          slot.idleTimer = undefined;
+          // Terminate can close our hop while a proxy still owns the backend.
+          slot.fencedUntil = idleExpiresAt(slot);
+          void (async () => {
+            try {
+              await retire(slot, true);
+            } finally {
+              clear(slot);
+              release(slot);
+            }
+          })().catch(() => {});
+        }, retainedProofIdleMs).unref();
+    }
   }
 
   function retire(slot: Slot, graceful = false) {
@@ -803,11 +843,11 @@ export function createPostgresShortReadPool(
   }
 
   function clear(slot: Slot) {
+    stopIdleTimer(slot);
     slot.connection = undefined;
     slot.ending = undefined;
     slot.endpoint = undefined;
     slot.drainingProjection = undefined;
-    slot.idleSince = undefined;
     slot.idleSince = undefined;
   }
 
@@ -976,6 +1016,7 @@ export function createPostgresShortReadPool(
       slot.endpoint = slot.nextHost;
       slot.connection = openShortReadConnection(options, slot.nextHost, {
         arrayTypeMap,
+        capStartupIdle: purpose !== undefined,
       });
       slot.nextHost = (slot.nextHost + 1) % endpoints;
     }
@@ -1088,7 +1129,11 @@ export function createPostgresShortReadPool(
           await connection.assertTarget(connection.sql, active, allowPrimary);
           assertRunning();
           await connection.sql
-            .unsafe('set default_transaction_read_only = on')
+            .unsafe(
+              purpose === 'admission-binding'
+                ? 'set default_transaction_read_only = off'
+                : 'set default_transaction_read_only = on',
+            )
             .simple();
           connection.initialized = true;
         }
@@ -1100,7 +1145,11 @@ export function createPostgresShortReadPool(
               projectionConfirmed = true;
               return { value };
             } catch (error) {
-              if (error instanceof postgres.PostgresError)
+              if (
+                error instanceof postgres.PostgresError &&
+                error.severity !== 'FATAL' &&
+                error.severity !== 'PANIC'
+              )
                 projectionConfirmed = true;
               throw error;
             }
@@ -1135,6 +1184,9 @@ export function createPostgresShortReadPool(
       fencedEndpoints.delete(endpointKeys[endpoint]!);
       return result.value;
     } catch (error) {
+      const fatal =
+        error instanceof postgres.PostgresError &&
+        (error.severity === 'FATAL' || error.severity === 'PANIC');
       const transportLost =
         error instanceof Error &&
         'code' in error &&
@@ -1146,7 +1198,8 @@ export function createPostgresShortReadPool(
         ].includes(String(error.code));
       if (projection) {
         if (active.aborted) drainCancelledProjection(projection);
-        else if (transportLost || connection.closed) retireUnconfirmed();
+        else if (fatal || transportLost || connection.closed)
+          retireUnconfirmed();
         active.throwIfAborted();
         throw error;
       }
@@ -1182,6 +1235,7 @@ export function createPostgresShortReadPool(
         }
       }
       if (
+        fatal ||
         transportLost ||
         (connection.authenticated &&
           (connection.closed || connection.idleTimeoutMs === undefined))
@@ -1226,6 +1280,8 @@ export function createPostgresShortReadPool(
       replacement?: ClientOptions,
       options?: PostgresShortReadOptions,
     ) {
+      if (purpose === 'admission-binding')
+        throw Error('DATABASE_ADMISSION_BINDING_PROJECTION_REQUIRED');
       return schedule(signal, { read, options }, replacement);
     },
     /** One side-effect-free SELECT. Multi-host readers keep their BEGIN probe. */
@@ -1233,7 +1289,10 @@ export function createPostgresShortReadPool(
       signal: AbortSignal,
       project: (sql: postgres.ISql) => postgres.PendingQuery<Rows>,
     ) {
-      if (defaultEndpointConfig.endpoints > 1)
+      if (
+        defaultEndpointConfig.endpoints > 1 &&
+        purpose !== 'admission-binding'
+      )
         return schedule(signal, { read: async (tx) => project(tx) });
       return schedule(signal, { project });
     },
@@ -1250,7 +1309,10 @@ export function createPostgresShortReadPool(
     },
     close() {
       stopped.abort(new Error('DATABASE_SHORT_READS_CLOSED'));
-      for (const slot of slots) clearTimeout(slot.fenceTimer);
+      for (const slot of slots) {
+        clearTimeout(slot.fenceTimer);
+        stopIdleTimer(slot);
+      }
       return (closing ??= Promise.allSettled([...pending]).then(async () => {
         // Closing our idle socket may still leave the upstream backend
         // alive. Keep that capacity charged across close and reopen.

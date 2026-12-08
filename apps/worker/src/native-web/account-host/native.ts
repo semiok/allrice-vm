@@ -127,16 +127,21 @@ export function createAccountHostNative(
       ? { entry, id: options.toolLeaseId }
       : undefined;
     const dedicated = PostgresPersonVmStore.usesDedicatedReads();
-    const check = async (transaction?: BusinessTransaction) => {
+    const readSignal =
+      options?.shortRead || dedicated
+        ? signal
+        : PostgresPersonVmStore.proofReadSignalFor(entry.host.personId);
+    const check = async (
+      transaction?: BusinessTransaction,
+      active = signal,
+    ) => {
       let busy: AccountAuthorityLeaseBusy | undefined;
       try {
         await assertPhysical(
           entry.host,
-          signal,
+          active,
           guestReadJobId !== undefined,
-          options?.shortRead || dedicated
-            ? signal
-            : PostgresPersonVmStore.proofReadSignalFor(entry.host.personId),
+          readSignal,
           lease,
           transaction,
         );
@@ -147,7 +152,7 @@ export function createAccountHostNative(
       const personId = entry.host.personId;
       const readHost = () => input.store.read(personId);
       const row = await readCurrent(
-        signal,
+        active,
         () => {
           if (transaction) return input.store.read(personId, transaction);
           return options?.shortRead
@@ -173,18 +178,16 @@ export function createAccountHostNative(
           throw new PersonVmError('AUTHORIZATION_DENIED');
         throw unavailable();
       }
-      signal.throwIfAborted();
+      active.throwIfAborted();
       if (busy || stopping) throw busy ?? new AccountAuthorityLeaseBusy();
       return row;
     };
-    if (
-      !options?.transaction &&
-      options?.shortRead &&
-      dedicated &&
-      input.store.withDedicatedRead
-    )
+    if (options?.transaction) return check(options.transaction);
+    if (options?.shortRead && dedicated && input.store.withDedicatedRead)
       return await input.store.withDedicatedRead(signal, check);
-    return await check(options?.transaction);
+    if (readSignal && !dedicated && !lease && input.store.withReadSnapshot)
+      return await input.store.withReadSnapshot(readSignal, check);
+    return await check();
   }
 
   async function assertExact(

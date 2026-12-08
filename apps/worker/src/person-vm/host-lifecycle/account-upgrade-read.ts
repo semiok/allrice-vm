@@ -68,6 +68,10 @@ export function createAccountUpgradeReaders(
   database: Sql,
   vm: Pick<PersonVmStore, 'read'>,
   account: DEntryAccountHostStore,
+  readDedicated?: <T>(
+    signal: AbortSignal,
+    check: (tx: BusinessTransaction, active: AbortSignal) => Promise<T>,
+  ) => Promise<T>,
 ) {
   function read<T>(
     ordinary: () => Promise<T>,
@@ -110,11 +114,13 @@ export function createAccountUpgradeReaders(
           sql.begin('read only', async (tx) => ({ value: await check(tx) }));
         return read(
           () =>
-            PostgresPersonVmStore.readDedicatedSql(
-              database.options,
-              signal,
-              check,
-            ),
+            readDedicated
+              ? readDedicated(signal, check)
+              : PostgresPersonVmStore.readDedicatedSql(
+                  database.options,
+                  signal,
+                  check,
+                ),
           async (sql) => (await find(sql)).value,
         );
       },

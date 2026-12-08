@@ -20,7 +20,11 @@ import {
   type GatewayFetchClassification,
 } from '@allrice/model-gateway';
 import { accountAuthorityTemporarilyUnavailable } from './model-authorization/authority-read.js';
-import { readSelectedSubscription } from './model-authorization/codex-subscription.js';
+import {
+  readSelectedSubscription,
+  readSubscription,
+  type ReadModelRouteSnapshot,
+} from './model-authorization/codex-subscription.js';
 import {
   createProductionModelImages,
   type ReadProductionModelImage,
@@ -135,6 +139,7 @@ async function openCodexGeneration(
   async function assertCurrent(
     signal: AbortSignal,
     transaction?: BusinessTransaction,
+    observe?: ReadModelRouteSnapshot,
   ) {
     using activeLink = createLinkedAbortSignal([signal, revoked]);
     const active = activeLink.signal;
@@ -153,10 +158,14 @@ async function openCodexGeneration(
       active.throwIfAborted();
       return;
     }
-    const current = await readSelectedSubscription(connectionId, active);
+    // Credential I/O precedes opening the read-only snapshot. The locked
+    // dispatch path above still takes its original subscription locks.
+    const current = observe
+      ? (await observe(active, (tx) => readSubscription(tx, connectionId)))[0]
+      : await readSelectedSubscription(connectionId, active);
     active.throwIfAborted();
     if (
-      current.slot !== selection.slot ||
+      current?.slot !== selection.slot ||
       current.revision !== selection.revision
     )
       throw new ModelGatewayError('AUTHORIZATION_DENIED');
@@ -259,14 +268,28 @@ export async function createProductionCodexRuntime(
   }
   let closing: Promise<void> | undefined;
 
-  async function current(signal: AbortSignal = revoked) {
+  async function current(
+    signal: AbortSignal = revoked,
+    observe?: ReadModelRouteSnapshot,
+  ) {
     using activeLink = createLinkedAbortSignal([signal, revoked]);
     const active = activeLink.signal;
     const task = operations.then(async () => {
       active.throwIfAborted();
+      let snapshotFailed = false;
+      const readSnapshot: ReadModelRouteSnapshot | undefined =
+        observe &&
+        (async (signal, read) => {
+          try {
+            return await observe(signal, read);
+          } catch (error) {
+            snapshotFailed = true;
+            throw error;
+          }
+        });
       try {
         if (generation && !generation.revoked.aborted) {
-          await generation.assertCurrent(active);
+          await generation.assertCurrent(active, undefined, readSnapshot);
           return generation;
         }
         const selection = await readSelectedSubscription(connectionId, active);
@@ -281,6 +304,8 @@ export async function createProductionCodexRuntime(
           upstream,
         );
         active.throwIfAborted();
+        if (readSnapshot)
+          await generation.assertCurrent(active, undefined, readSnapshot);
         return generation;
       } catch (error) {
         // A transient read failure still blocks this check. Retiring here
@@ -288,7 +313,9 @@ export async function createProductionCodexRuntime(
         // its delivery observer can obtain a fresh proof.
         if (
           !revoked.aborted &&
-          (active.aborted || accountAuthorityTemporarilyUnavailable(error))
+          (snapshotFailed ||
+            active.aborted ||
+            accountAuthorityTemporarilyUnavailable(error))
         )
           throw error;
         if (generation) {
@@ -445,6 +472,12 @@ export async function createProductionCodexRuntime(
       }
       const selected = await current(signal);
       signal?.throwIfAborted();
+      selected.revoked.throwIfAborted();
+      return selected.revoked;
+    },
+    async observeCurrent(signal: AbortSignal, read: ReadModelRouteSnapshot) {
+      const selected = await current(signal, read);
+      signal.throwIfAborted();
       selected.revoked.throwIfAborted();
       return selected.revoked;
     },

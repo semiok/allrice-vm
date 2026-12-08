@@ -32,6 +32,10 @@ type AdmissionSql = {
   ): Promise<postgres.RowList<T>>;
   json: postgres.Sql['json'];
 };
+export type AdmissionBindingProjection = <Rows extends postgres.Row[]>(
+  signal: AbortSignal,
+  select: (sql: postgres.ISql) => postgres.PendingQuery<Rows>,
+) => Promise<Rows> | undefined;
 export type AdmissionTransaction = {
   sql: AdmissionSql;
   row: Record<string, unknown>;
@@ -99,7 +103,10 @@ function readAdmissionState(
 
 /** Only this PG projection owns gate/permit facts. Local handles never count as authority. */
 export class PostgresPersonVmAdmissionStore {
-  constructor(private readonly openSql: PersonVmSqlFactory) {}
+  constructor(
+    private readonly openSql: PersonVmSqlFactory,
+    private readonly projectBinding?: AdmissionBindingProjection,
+  ) {}
   async assertNotRevoked(personId: string, signal: AbortSignal) {
     signal.throwIfAborted();
     const session = new VmSqlSession(this.openSql());
@@ -119,17 +126,16 @@ export class PostgresPersonVmAdmissionStore {
    * physical pin. Initialization and rollover use the writer path. */
   async readBinding(personId: string, signal: AbortSignal) {
     signal.throwIfAborted();
+    const select = (sql: postgres.ISql) =>
+      sql`select person_id,organization_id,vm_id,instance_id,lease_epoch,
+        phase,admission_state,admission_version,disk_retained,egress_receipt
+        from person_virtual_machines where person_id=${personId} for share`;
+    const projected = this.projectBinding?.(signal, select);
+    if (projected) return admissionBinding((await projected)[0], signal);
     const session = new VmSqlSession(this.openSql());
     try {
-      const [row] = await session.query(
-        () =>
-          session.client`select person_id,organization_id,vm_id,instance_id,lease_epoch,
-            phase,admission_state,admission_version,disk_retained,egress_receipt
-            from person_virtual_machines where person_id=${personId} for share`,
-      );
-      signal.throwIfAborted();
-      if (!row || row.phase === 'deleted') throw new PersonVmError('NOT_FOUND');
-      return { row, ...readAdmissionState(row, rowBinding(row)) };
+      const [row] = await session.query(() => select(session.client));
+      return admissionBinding(row, signal);
     } finally {
       await session.end();
     }
@@ -358,4 +364,10 @@ export class PostgresPersonVmAdmissionStore {
       throw error;
     }
   }
+}
+
+function admissionBinding(row: postgres.Row | undefined, signal: AbortSignal) {
+  signal.throwIfAborted();
+  if (!row || row.phase === 'deleted') throw new PersonVmError('NOT_FOUND');
+  return { row, ...readAdmissionState(row, rowBinding(row)) };
 }

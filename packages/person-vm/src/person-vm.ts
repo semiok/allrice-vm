@@ -32,6 +32,7 @@ import {
   checkAdmissionBinding,
   rowBinding,
   PostgresPersonVmAdmissionStore,
+  type AdmissionBindingProjection,
   type AdmissionTransaction,
 } from './admission-store.ts';
 import type {
@@ -331,6 +332,7 @@ export class PersonVmService
    * providers and physical store; the callbacks below never reacquire a lock. */
   createAdmissionHost(input: {
     openSql: PersonVmSqlFactory;
+    projectBinding?: AdmissionBindingProjection;
     watchEntry?: PostgresPersonVmAdmissionStore['listen'];
     idleMs?: number;
     nativeActivity?: PersonVmNativeActivityPort;
@@ -347,7 +349,10 @@ export class PersonVmService
     if (!(this.options.store instanceof PostgresPersonVmStore))
       throw new PersonVmError('PROVIDER_FAILED');
     this.options.store.assertAdmissionFactory(input.openSql);
-    const shared = new PostgresPersonVmAdmissionStore(input.openSql);
+    const shared = new PostgresPersonVmAdmissionStore(
+      input.openSql,
+      input.projectBinding,
+    );
     const host = new PersonVmAdmissionHost({
       ...input,
       shared,

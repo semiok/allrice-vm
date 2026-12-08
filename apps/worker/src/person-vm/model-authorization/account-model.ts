@@ -1369,14 +1369,18 @@ export function createProductionAccountModel(
       );
     }
 
-    async function assertAttemptHostAndLogin(signal: AbortSignal) {
-      await readHostEvidence(signal, async (tx, active) => {
+    function readAttemptHostAndLogin<T>(
+      signal: AbortSignal,
+      read: (tx: BusinessTransaction, signal: AbortSignal) => Promise<T>,
+    ) {
+      return readHostEvidence(signal, async (tx, active) => {
         await requireCurrentWorkspaceWriteAuthority(
           context,
           session.workspaceId,
           tx,
         );
         assertLocalHostLifetime(active);
+        return read(tx, active);
       });
     }
 
@@ -1477,7 +1481,7 @@ export function createProductionAccountModel(
       ordinaryAttemptEvidence: ordinaryHuman
         ? {
             read: readAttemptWithModelEvidence,
-            assertHostAndLogin: assertAttemptHostAndLogin,
+            readHostAndLogin: readAttemptHostAndLogin,
           }
         : undefined,
       memoryPrompt,

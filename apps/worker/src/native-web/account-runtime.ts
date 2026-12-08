@@ -881,16 +881,16 @@ export function createStageAAccountRuntime(input: {
     const dedicated = !options && store.withDedicatedRead !== undefined;
     const readOptions =
       options || dedicated ? { shortRead: true as const } : undefined;
-    const read = async (transaction?: BusinessTransaction) => {
+    const read = async (transaction?: BusinessTransaction, active = signal) => {
       let busy: AccountAuthorityLeaseBusy | undefined;
       try {
         await assertPhysical(
           binding,
-          signal,
+          active,
           transaction ? { transaction } : readOptions,
         );
       } catch (error) {
-        signal.throwIfAborted();
+        active.throwIfAborted();
         if (
           expected &&
           error instanceof PersonVmError &&
@@ -906,7 +906,7 @@ export function createStageAAccountRuntime(input: {
         : readOptions?.shortRead
           ? PostgresPersonVmStore.withProofReadSignal(
               binding.personId,
-              signal,
+              active,
               readHost,
             )
           : readHost());
@@ -915,7 +915,11 @@ export function createStageAAccountRuntime(input: {
     const { row, busy } =
       dedicated && store.withDedicatedRead
         ? await store.withDedicatedRead(signal, read)
-        : await read();
+        : readOptions?.shortRead &&
+            !PostgresPersonVmStore.usesDedicatedReads() &&
+            store.withReadSnapshot
+          ? await store.withReadSnapshot(signal, read)
+          : await read();
     signal.throwIfAborted();
     const stopping =
       row?.phase === 'stopping' && (busy || row.stopReason === 'idle');
