@@ -11,6 +11,7 @@ import {
 import type { DEntryEmployeeSessionNativePort } from '@allrice/d-entry-principal/policy';
 import { EgressError } from '@allrice/egress-gateway';
 import {
+  accountRootModelRoutingProof,
   createPostgresModelGatewayStore,
   type ModelCallBinding,
 } from '@allrice/model-gateway';
@@ -1192,6 +1193,20 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
       );
       const nonce = randomUUID();
       const egress = { origin: 'http://127.0.0.1:2', capability: 'fixture' };
+      const adapter = {
+        ...egress,
+        provider: 'openai-codex',
+        model: 'fixture-model',
+        modelInfo: {
+          provider: 'openai-codex',
+          id: 'fixture-model',
+          name: 'Fixture model',
+        },
+      };
+      const routeProof = {
+        legacyModelCarrier: true as const,
+        rootModelRouting: accountRootModelRoutingProof(adapter, false),
+      };
       const unused = async (): Promise<never> => {
         throw Error('Reentry must not allocate a replacement VM or job');
       };
@@ -1228,7 +1243,7 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
         async readEgress() {
           return egress;
         },
-        prepareGuestModelAdapter: unused,
+        prepareGuestModelAdapter: async () => adapter,
       });
       const job = {
         binding: f.host,
@@ -1252,6 +1267,7 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
       const open = vi
         .spyOn(nativeWeb, 'openNativeWebOwner')
         .mockResolvedValueOnce({
+          ...routeProof,
           revoked: transportLost.signal,
           jobExited: stop.signal,
           readAccountControl,
@@ -1262,6 +1278,7 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
           async close() {},
         } as unknown as nativeWeb.NativeWebOwner)
         .mockResolvedValueOnce({
+          ...routeProof,
           revoked: replacement.signal,
           readAccountControl,
           nativeActivityRevision: () => 0,
