@@ -1352,8 +1352,14 @@ suite(
       });
       let holdCatalog = false;
       let checkingNewLogin = false;
-      const checkedNewLogin = Promise.withResolvers<void>();
-      const releaseNewLogin = Promise.withResolvers<void>();
+      let newLoginChecked!: () => void;
+      let releaseNewLogin!: () => void;
+      const checkedNewLogin = new Promise<void>((resolve) => {
+        newLoginChecked = resolve;
+      });
+      const releasedNewLogin = new Promise<void>((resolve) => {
+        releaseNewLogin = resolve;
+      });
       const shelfRoutes =
         /\/api\/v1\/(?:d-entry\/panels\/[^/]+\/(?:skills|vocational-skills|scene-skills|team-task-plugin|subagent-plugin)|employee-instances\/[^/]+\/modules)(?:\?|$)/;
       const counts = (method: string, route: string) =>
@@ -1387,8 +1393,8 @@ suite(
             }),
           );
           if (method === 'HEAD') {
-            checkedNewLogin.resolve();
-            await releaseNewLogin.promise;
+            newLoginChecked();
+            await releasedNewLogin;
           }
         }
         if (holdCatalog && method === 'GET' && route === 'vocational-skills') {
@@ -1604,9 +1610,9 @@ suite(
           const before = requests.length;
           const denied = replyFor('HEAD', '/vocational-skills');
           await open();
-          await checkedNewLogin.promise;
+          await checkedNewLogin;
           expect(await shelf.getByRole('article').count()).toBe(0);
-          releaseNewLogin.resolve();
+          releaseNewLogin();
           const reply = await denied;
           expect(reply.status()).toBe(403);
           expect(reply.headers()['x-allrice-panel-access-loss']).toBe('login');
@@ -1625,7 +1631,7 @@ suite(
           await close.click();
           await shelf.waitFor({ state: 'hidden' });
         } finally {
-          releaseNewLogin.resolve();
+          releaseNewLogin();
           checkingNewLogin = false;
           await replaceCookie(originalToken);
         }
