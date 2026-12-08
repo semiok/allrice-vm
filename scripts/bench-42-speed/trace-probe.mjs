@@ -892,7 +892,11 @@ function documentOwnerSource(source) {
 
 function nativeDocumentSource(source) {
   const current =
-    'assertCarrier(entry, owner, checking, { shortRead: true, transaction })';
+    /assertCarrier\(entry, owner, checking, \{\s*shortRead: true,\s*transaction,?\s*\}\)/u.exec(
+      source,
+    )?.[0];
+  if (!current)
+    throw Error('BENCH_TRACE_ANCHOR_CHANGED account-document-current');
   return replaceObservation(
     source,
     current,
