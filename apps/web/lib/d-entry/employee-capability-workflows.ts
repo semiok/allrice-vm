@@ -59,6 +59,7 @@ import {
 } from './employee-panels-context';
 import type { PanelRoute } from './employee-panels-http';
 import { projectSceneCatalog } from './employee-capability-reads';
+import { brandMediaPortalDeadline } from './brand-media-portal';
 
 function workflowError(error: unknown, operation: 'preview' | 'confirm') {
   if (!(error instanceof UnsupportedNativeWorkflowResources))
@@ -101,7 +102,7 @@ async function workflowScope(request: Request, instanceId: string) {
   const requireCurrent: NonNullable<
     Parameters<typeof setPersonalSceneActivation>[4]
   > = async (candidate, tx) => {
-    request.signal.throwIfAborted();
+    scope.assertPortalCredential();
     if (
       candidate.sessionId !== context.sessionId ||
       !sameDEntryIdentity(
@@ -110,7 +111,7 @@ async function workflowScope(request: Request, instanceId: string) {
       )
     )
       throw new DataAccessError('authorization_denied');
-    request.signal.throwIfAborted();
+    scope.assertPortalCredential();
   };
   return { context, identity, requireCurrent, current: scope.current };
 }
@@ -143,6 +144,8 @@ function workflowSnapshot(database: Database, tx: Transaction): Database {
 type WorkflowRead = {
   data: unknown;
   references: readonly EmployeeContentReference[];
+  nativeNames?: readonly string[];
+  includesDraft?: true;
   requireCurrentSources?(
     context: RequestContext,
     snapshot: Database,
@@ -165,24 +168,28 @@ function moreThanAssetMetadata(reference: EmployeeContentReference) {
 async function workflowReadEvidence(
   context: RequestContext,
   instance: Awaited<ReturnType<typeof getEmployeeInstance>>,
-  references: readonly EmployeeContentReference[],
+  view: WorkflowRead,
   tx: Transaction,
 ) {
   const principal = await readContentPrincipal(context, tx);
   if (!principal) throw new DataAccessError('authorization_denied');
-  const assets = references.filter((ref) => !moreThanAssetMetadata(ref));
+  const assets = view.references.filter((ref) => !moreThanAssetMetadata(ref));
   const contentIds = [...new Set(assets.map(({ contentId }) => contentId))];
   const revisionIds = [...new Set(assets.map(({ revisionId }) => revisionId))];
+  const nativeNames = [...new Set(view.nativeNames ?? [])];
   const [current] = await tx<{ proof: unknown }[]>`
     with layers as (
-      select s.id, s.active_revision_id, s.candidate_revision_id,
-        s.department_id, s.xmin::text as version
+      select s.id, s.active_revision_id, s.scope, s.department_id,
+        case when ${Boolean(view.includesDraft)} then s.candidate_revision_id end as candidate_revision_id
       from allrice_employee_content_sets s
       join allrice_employee_assignments a on a.employee_id=s.employee_id
         and a.organization_id=s.organization_id and a.workspace_id=s.workspace_id
       where a.id=${instance.assignmentId} and a.user_id=${context.actor.id}
         and s.organization_id=${context.organizationId} and s.workspace_id=${instance.workspaceId}
-        and (s.instance_id is null or (s.instance_id=${instance.id} and s.owner_id=${context.actor.id}))
+        and (s.active_revision_id is not null or ${Boolean(view.includesDraft)})
+        and (s.scope='company'
+          or (s.scope='department' and s.department_id=${principal.departmentId})
+          or (s.scope='personal' and s.instance_id=${instance.id} and s.owner_id=${context.actor.id}))
     ), assets as (
       select id, department_id, xmin::text as version from allrice_company_assets
       where organization_id=${context.organizationId} and id=any(${contentIds}::uuid[])
@@ -190,15 +197,21 @@ async function workflowReadEvidence(
       select active_revision_id as id from layers
       union select candidate_revision_id from layers
     ), versions as (
-      select v.id, v.xmin::text as version from allrice_employee_versions v
+      select v.id, v.employee_id, v.xmin::text as version from allrice_employee_versions v
       where v.id=${instance.source.employeeVersionId} and v.organization_id=${context.organizationId}
     ), platform as (
       select s.platform_revision_id, s.xmin::text as version from allrice_employee_version_sources s
       join versions v on v.id=s.employee_version_id
+    ), catalog_names as (
+      select entry
+      from allrice_runtime_metadata m
+      cross join lateral jsonb_array_elements(case when jsonb_typeof(m.value->'skills')='array'
+        then m.value->'skills' else '[]'::jsonb end) entry
+      where m.key='platform-content-catalog' and entry->>'name'=any(${nativeNames}::text[])
     )
     select coalesce(jsonb_agg(facts.value order by facts.value::text), '[]'::jsonb) as proof
     from (
-      select jsonb_build_array('layer', id, version) as value from layers
+      select jsonb_build_array('layer', id, scope, department_id, active_revision_id, candidate_revision_id) as value from layers
       union all select jsonb_build_array('revision', r.id, r.xmin::text)
         from allrice_employee_content_revisions r join layer_revisions l on r.id=l.id
       union all select jsonb_build_array('publication', p.set_id, p.revision_id, p.xmin::text)
@@ -218,6 +231,21 @@ async function workflowReadEvidence(
       union all select jsonb_build_array('platform-source', platform_revision_id, version) from platform
       union all select jsonb_build_array('platform-revision', r.id, r.xmin::text)
         from allrice_platform_employee_revisions r join platform p on p.platform_revision_id=r.id
+      union all select jsonb_build_array('platform-skill', n.entry, s.xmin::text)
+        from catalog_names n left join allrice_platform_dsh_skills s on s.name=n.entry->>'name'
+      union all select jsonb_build_array('employee-skill', s.id, s.xmin::text, b.xmin::text)
+        from allrice_employee_dsh_skill_bindings b join versions v on b.employee_id=v.employee_id
+        join allrice_dsh_skills s on s.id=b.skill_id and s.organization_id=b.organization_id and s.workspace_id=b.workspace_id
+        where b.organization_id=${context.organizationId} and b.workspace_id=${instance.workspaceId}
+          and s.name=any(${nativeNames}::text[]) and b.enabled and s.enabled
+      union all select jsonb_build_array('personal-skill-name', i.name)
+        from allrice_personal_skill_bindings b join allrice_personal_skill_installations i
+          on i.id=b.installation_id and i.organization_id=b.organization_id and i.owner_id=b.owner_id
+        join allrice_personal_skill_versions v on v.id=i.current_version_id and v.installation_id=i.id
+          and v.organization_id=i.organization_id and v.owner_id=i.owner_id
+        where b.organization_id=${context.organizationId} and b.workspace_id=${instance.workspaceId}
+          and b.owner_id=${context.actor.id} and b.instance_id=${instance.id}
+          and b.enabled and i.state='installed' and i.name=any(${nativeNames}::text[])
     ) facts`;
   return { principal, proof: current!.proof };
 }
@@ -263,6 +291,9 @@ async function readWorkflow(
     return {
       data,
       references,
+      ...(picked.source === 'personal' && {
+        nativeNames: picked.catalog.skills.map(({ nativeName }) => nativeName),
+      }),
       ...(references.some(moreThanAssetMetadata) && {
         async requireCurrentSources(fresh: RequestContext, proof: Database) {
           const next =
@@ -287,6 +318,7 @@ async function readWorkflow(
       return {
         data: workflow,
         references,
+        nativeNames: workflow.nativeName ? [workflow.nativeName] : [],
         ...(references.some(moreThanAssetMetadata) && {
           async requireCurrentSources(fresh, proof) {
             requireSameWorkflowEvidence(
@@ -360,6 +392,10 @@ async function readWorkflow(
   return {
     data: { instance, details, catalog },
     references,
+    includesDraft: true,
+    ...(!('employeeId' in catalog) && {
+      nativeNames: catalog.skills.map(({ nativeName }) => nativeName),
+    }),
     ...(references.some(moreThanAssetMetadata) && {
       async requireCurrentSources(fresh, proof) {
         const [content, currentCatalog] = await Promise.all([
@@ -488,72 +524,54 @@ export async function readEmployeePanelWorkflows(
         workflowSnapshot(db, tx),
         summary,
       );
-      const evidence = await workflowReadEvidence(
-        context,
-        instance,
-        view.references,
-        tx,
-      );
+      const evidence = await workflowReadEvidence(context, instance, view, tx);
       return { identity, view, evidence };
     });
     request.signal.throwIfAborted();
-    const { context: fresh } = await authenticateEmployeePanelRequest(
-      request,
-      panelEmployeeInstanceId,
-    );
-    requireSamePanelLogin(context, fresh);
-    async function requireFinalAuthority() {
+    async function requireFinalAuthority(checkPrincipal: boolean) {
       request.signal.throwIfAborted();
       const { context: finalLogin } = await authenticateEmployeePanelRequest(
         request,
         panelEmployeeInstanceId,
       );
       requireSamePanelLogin(context, finalLogin);
-      const current = await qualifyEmployeePanel(
-        () => authorizeActiveThread(finalLogin, selection),
-        finalLogin,
-      );
-      if (!sameDEntryIdentity(identity, current))
-        throw new EmployeePanelAccessLost('employee');
-      const finalPrincipal = await readContentPrincipal(finalLogin);
-      if (!finalPrincipal) throw new EmployeePanelAccessLost('workspace');
-      if (!isDeepStrictEqual(evidence.principal, finalPrincipal))
-        throw new EmployeePanelAccessLost('employee');
+      if (checkPrincipal) {
+        const current = await qualifyEmployeePanel(
+          () => authorizeActiveThread(finalLogin, selection),
+          finalLogin,
+        );
+        if (!sameDEntryIdentity(identity, current))
+          throw new EmployeePanelAccessLost('employee');
+        const finalPrincipal = await readContentPrincipal(finalLogin);
+        if (!finalPrincipal) throw new EmployeePanelAccessLost('workspace');
+        if (!isDeepStrictEqual(evidence.principal, finalPrincipal))
+          throw new EmployeePanelAccessLost('employee');
+      }
+      brandMediaPortalDeadline(request, finalLogin, selection.workspaceId);
     }
     // A current membership alone cannot publish bytes captured before a
     // procedure, layer, or delegated content grant was withdrawn.
     try {
       await read(async (tx) => {
         const current = await qualifyEmployeePanel(
-          () =>
-            readWorkflowAddress(
-              { context: fresh, selection },
-              threadId,
-              tx,
-              deferDenialAudit,
-            ),
-          fresh,
+          () => readWorkflowAddress(scope, threadId, tx, deferDenialAudit),
+          context,
           tx,
         );
         if (!sameDEntryIdentity(identity, current.identity))
           throw new EmployeePanelAccessLost('employee');
         requireSameWorkflowEvidence(
           evidence,
-          await workflowReadEvidence(
-            fresh,
-            current.instance,
-            view.references,
-            tx,
-          ),
+          await workflowReadEvidence(context, current.instance, view, tx),
         );
-        await view.requireCurrentSources?.(fresh, workflowSnapshot(db, tx));
+        await view.requireCurrentSources?.(context, workflowSnapshot(db, tx));
       });
     } catch (error) {
       // Surface a current scope loss even when the source proof denied first.
-      await requireFinalAuthority();
+      await requireFinalAuthority(true);
       throw error;
     }
-    if (view.requireCurrentSources) await requireFinalAuthority();
+    await requireFinalAuthority(Boolean(view.requireCurrentSources));
     request.signal.throwIfAborted();
     return result(view.data);
   } catch (error) {

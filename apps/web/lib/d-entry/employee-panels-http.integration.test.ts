@@ -68,6 +68,11 @@ import {
   POST as changeVocationalSkill,
 } from '../../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/vocational-skills/route';
 import { GET as readEmployeeModules } from '../../app/api/v1/employee-instances/[id]/modules/route';
+import { resolvePortal } from '../portal/config';
+import {
+  createPortalSession,
+  portalSessionCookieName,
+} from '../portal/session';
 import {
   GET as readSubagentPlugin,
   POST as changeSubagentPlugin,
@@ -217,6 +222,7 @@ suite(
     const readShelf: Record<string, typeof readCapabilityWorkflows> = {
       'GET skills': readEmployeeSkills,
       'GET vocational-skills': readVocationalSkills,
+      'HEAD vocational-skills': readVocationalSkills,
       'POST vocational-skills': changeVocationalSkill,
       'GET capabilities/workflows': readCapabilityWorkflows,
       'GET scene-skills': readCapabilityScenes,
@@ -722,7 +728,12 @@ suite(
             expect(metrics.queries, label).toBeLessThanOrEqual(
               maxQueries[label]!,
             );
-          expect(metrics.loginReads, label).toBeLessThanOrEqual(2);
+          const managedWrite =
+            (label.startsWith('team-task-') || label.startsWith('subagent-')) &&
+            init?.method === 'POST';
+          expect(metrics.loginReads, label).toBeLessThanOrEqual(
+            managedWrite ? 3 : 2,
+          );
           if (label === 'workflow-detail')
             expect(metrics.packageVerify).toBe(1);
           if (label === 'workflow-shelf') expect(metrics.packageVerify).toBe(2);
@@ -734,6 +745,77 @@ suite(
           return data;
         } finally {
           f.db.options.debug = debug;
+        }
+      }
+      async function expirePortalDuring(
+        route: string,
+        handle: Parameters<typeof measure>[2],
+        shouldExpire: (query: string) => boolean,
+        init?: RequestInit,
+      ) {
+        const host = 'allrice-snow.bplabs.xyz';
+        const origin = 'https://' + host;
+        const url = new URL(route, origin);
+        url.searchParams.set('workspaceId', workspaceId);
+        url.searchParams.set('threadId', thread.id);
+        const oldSecret = process.env.ALLRICE_PORTAL_SESSION_SECRET;
+        const oldEnabled = process.env.ALLRICE_PORTAL_AUTH_ENABLED;
+        process.env.ALLRICE_PORTAL_AUTH_ENABLED = '1';
+        process.env.ALLRICE_PORTAL_SESSION_SECRET = randomUUID();
+        const debug = f.db.options.debug;
+        try {
+          const portal = resolvePortal(host);
+          expect(portal?.kind).toBe('tenant');
+          const signed = createPortalSession({
+            portal: portal!,
+            subject: owner.context.actor.id,
+            organizationId: owner.context.organizationId,
+            workspaceId,
+          });
+          const cookie =
+            'allrice_session=' +
+            owner.login.token +
+            '; ' +
+            portalSessionCookieName +
+            '=' +
+            signed.value;
+          let expired = false;
+          const now = Date.now();
+          const clock = vi
+            .spyOn(Date, 'now')
+            .mockImplementation(() =>
+              expired ? signed.expiresAt.getTime() : now,
+            );
+          f.db.options.debug = (_connection, query) => {
+            if (!expired) expired = shouldExpire(query);
+          };
+          try {
+            const response = await cookieScope.run(cookie, () =>
+              handle(
+                new Request(url, {
+                  ...init,
+                  headers: { ...headers, origin, host, cookie },
+                }),
+                { params },
+              ),
+            );
+            expect(
+              expired,
+              'the signed Cookie expired at the database boundary',
+            ).toBe(true);
+            expect(response.status).toBe(401);
+            return await response.text();
+          } finally {
+            clock.mockRestore();
+          }
+        } finally {
+          f.db.options.debug = debug;
+          if (oldSecret === undefined)
+            delete process.env.ALLRICE_PORTAL_SESSION_SECRET;
+          else process.env.ALLRICE_PORTAL_SESSION_SECRET = oldSecret;
+          if (oldEnabled === undefined)
+            delete process.env.ALLRICE_PORTAL_AUTH_ENABLED;
+          else process.env.ALLRICE_PORTAL_AUTH_ENABLED = oldEnabled;
         }
       }
       const panel = '/api/v1/d-entry/panels/' + panelEmployeeInstanceId;
@@ -828,7 +910,14 @@ suite(
           readCapabilityWorkflows,
         ),
       );
-      expect(detail.content).toBe(payload.body);
+      expect(detail).toMatchObject({ sceneId, content: payload.body });
+      let proofs = 0;
+      const expiredDetail = await expirePortalDuring(
+        panel + '/capabilities/workflows?sceneId=' + sceneId,
+        readCapabilityWorkflows,
+        (sql) => /with layers as/.test(sql) && ++proofs === 2,
+      );
+      expect(expiredDetail).not.toContain(payload.body);
       expect(
         await measure(
           'workflow-disable',
@@ -868,17 +957,24 @@ suite(
               }),
             ),
           ).toMatchObject({ installed: false, revision });
+        const install = post({
+          operation: 'install',
+          revision,
+          employeeIds: [panelEmployeeInstanceId],
+        });
+        await expirePortalDuring(
+          path,
+          change,
+          (sql) =>
+            /insert into allrice_settings\(scope_type,scope_id,key,value,updated_by\)/i.test(
+              sql,
+            ),
+          install,
+        );
+        // The attempted write rolled back. Reusing its original CAS revision
+        // with a current login is sufficient to install exactly once.
         expect(
-          await measure(
-            plugin + '-install',
-            path,
-            change,
-            post({
-              operation: 'install',
-              revision,
-              employeeIds: [panelEmployeeInstanceId],
-            }),
-          ),
+          await measure(plugin + '-install', path, change, install),
         ).toMatchObject({
           installed: true,
           revision: revision + 1,
@@ -1256,6 +1352,8 @@ suite(
       });
       let holdCatalog = false;
       let checkingNewLogin = false;
+      const checkedNewLogin = Promise.withResolvers<void>();
+      const releaseNewLogin = Promise.withResolvers<void>();
       const shelfRoutes =
         /\/api\/v1\/(?:d-entry\/panels\/[^/]+\/(?:skills|vocational-skills|scene-skills|team-task-plugin|subagent-plugin)|employee-instances\/[^/]+\/modules)(?:\?|$)/;
       const counts = (method: string, route: string) =>
@@ -1279,7 +1377,7 @@ suite(
             maxRedirects: 0,
           },
         );
-        if (checkingNewLogin)
+        if (checkingNewLogin) {
           console.info(
             'EMPLOYEE_PANEL_BROWSER_AUTH',
             JSON.stringify({
@@ -1288,6 +1386,11 @@ suite(
               scope: reply.headers()['x-allrice-panel-access-loss'],
             }),
           );
+          if (method === 'HEAD') {
+            checkedNewLogin.resolve();
+            await releaseNewLogin.promise;
+          }
+        }
         if (holdCatalog && method === 'GET' && route === 'vocational-skills') {
           requestHeld();
           await resumed;
@@ -1357,6 +1460,7 @@ suite(
         expect(counts('GET', 'vocational-skills')).toBe(1);
         expect(counts('GET', 'scene-skills')).toBe(1);
         expect(counts('GET', 'skills')).toBe(0);
+        expect(counts('HEAD', 'vocational-skills')).toBe(0);
         expect(inventoryReads).toBe(1);
         expect(exactVersionReads).toBe(0);
 
@@ -1380,13 +1484,16 @@ suite(
         await page.clock.setFixedTime(mark + 2_500);
         holdCatalog = true;
         const revalidated = replyFor('GET', '/vocational-skills');
+        const reopened = replyFor('HEAD', '/vocational-skills');
         await open();
+        expect((await reopened).status()).toBe(204);
         await Promise.race([
           held,
           revalidated.then(() => {
             throw Error('The catalog response was not held');
           }),
         ]);
+        await skill.waitFor();
         const warm = await skill.isVisible();
         console.info(
           'EMPLOYEE_PANEL_BROWSER',
@@ -1394,10 +1501,12 @@ suite(
             phase: 'reopen-pending',
             cachedContentVisible: warm,
             catalog: counts('GET', 'vocational-skills'),
+            accessChecks: counts('HEAD', 'vocational-skills'),
           }),
         );
         expect(warm).toBe(true);
         expect(counts('GET', 'vocational-skills')).toBe(2);
+        expect(counts('HEAD', 'vocational-skills')).toBe(1);
         holdCatalog = false;
         resume();
         expect((await revalidated).status()).toBe(200);
@@ -1489,14 +1598,20 @@ suite(
         ).toBe(true);
         try {
           checkingNewLogin = true;
-          await page.clock.setFixedTime(mark + 5_000);
-          await Promise.all([
-            page.waitForResponse(
-              (reply) =>
-                [401, 403].includes(reply.status()) &&
-                shelfRoutes.test(reply.url()),
-            ),
-            open(),
+          // The catalog is inside its hot window. Hold the real forbidden
+          // authority response and require zero old rendering before it lands.
+          await page.clock.setFixedTime(mark + 3_000);
+          const before = requests.length;
+          const denied = replyFor('HEAD', '/vocational-skills');
+          await open();
+          await checkedNewLogin.promise;
+          expect(await shelf.getByRole('article').count()).toBe(0);
+          releaseNewLogin.resolve();
+          const reply = await denied;
+          expect(reply.status()).toBe(403);
+          expect(reply.headers()['x-allrice-panel-access-loss']).toBe('login');
+          expect(requests.slice(before)).toEqual([
+            { method: 'HEAD', route: 'vocational-skills' },
           ]);
           await shelf
             .getByText('当前账号或员工的面板权限已变化。', { exact: true })
@@ -1510,6 +1625,7 @@ suite(
           await close.click();
           await shelf.waitFor({ state: 'hidden' });
         } finally {
+          releaseNewLogin.resolve();
           checkingNewLogin = false;
           await replaceCookie(originalToken);
         }

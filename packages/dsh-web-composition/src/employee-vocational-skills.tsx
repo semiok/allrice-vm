@@ -33,6 +33,7 @@ import {
   useRef,
   useState,
   useSyncExternalStore,
+  type ComponentProps,
   type ReactNode,
   type Ref,
 } from 'react';
@@ -55,6 +56,7 @@ import {
   readVocationalCatalog,
   readVocationalWorkflow,
   readVocationalWorkflows,
+  verifyVocationalPanelAccess,
   vocationalSkillHeaders,
   vocationalWriteSchema,
   VocationalSkillRequestError,
@@ -369,7 +371,7 @@ export function bindEmployeeVocationalSkills(
       return true;
     }
     return (
-      <VocationalView
+      <VerifiedVocationalView
         key={JSON.stringify([
           cacheRevision,
           scope.workspaceId,
@@ -506,6 +508,59 @@ function VocationalPage({
         {children}
       </div>
     </section>
+  );
+}
+
+function VerifiedVocationalView(props: ComponentProps<typeof VocationalView>) {
+  const { cache, scope, scopeSignal, back } = props;
+  const [verified, setVerified] = useState(() => !cache.hasReads(scope));
+  const [error, setError] = useState<'retry' | 'error'>();
+  const [attempt, setAttempt] = useState(0);
+  useEffect(() => {
+    if (verified) return;
+    const active = new AbortController();
+    const lifetime = AbortSignal.any([active.signal, scopeSignal]);
+    const bounded = AbortSignal.any([lifetime, AbortSignal.timeout(8_000)]);
+    void verifyVocationalPanelAccess(scope, bounded).then(
+      () => {
+        if (!lifetime.aborted) setVerified(true);
+      },
+      (failure) => {
+        if (lifetime.aborted) return;
+        cache.readFailed(scope, 'skills', failure);
+        setError(panelReadRetryable(failure) ? 'retry' : 'error');
+      },
+    );
+    return () => active.abort();
+  }, [cache, scope, scopeSignal, verified, attempt]);
+
+  // A background tab can retain an A document after its HttpOnly Cookie has
+  // changed to B. Requalify the visible scope before reading document memory.
+  if (verified) return <VocationalView {...props} />;
+  return (
+    <VocationalPage back={back}>
+      {error ? (
+        <StatusNotice tone="danger">
+          {employeeSkillHostCopy.catalogError}
+          {error === 'retry' && (
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => {
+                setError(undefined);
+                setAttempt((current) => current + 1);
+              }}
+            >
+              重试
+            </Button>
+          )}
+        </StatusNotice>
+      ) : (
+        <p role="status" className={css.muted}>
+          {employeeSkillHostCopy.loading}
+        </p>
+      )}
+    </VocationalPage>
   );
 }
 
@@ -1054,6 +1109,7 @@ function VocationalView({
         panelReadDenied(error) &&
         (panelReadStatus(error) !== 404 || panelReadAccessLoss(error))
       ) {
+        showUncertain(undefined);
         cache.readFailed(scope, 'skills', error);
         return false;
       }

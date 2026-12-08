@@ -28,15 +28,14 @@ import {
 } from './employee-panels-context';
 import type { PanelRoute } from './employee-panels-http';
 
-function notifySubagentChange(
-  organizationId: string,
-  personId: string,
-  signal: AbortSignal,
+function pluginWriteDatabase(
+  assertPortalCredential: () => void,
+  notify?: { organizationId: string; personId: string },
 ) {
   const db = getDatabase();
   type Transaction = Parameters<Parameters<typeof db.begin>[1]>[0];
-  // changeSubagentPlugin owns the write and calls begin once. PostgreSQL
-  // publishes this hint only if that same transaction commits.
+  // The domain writer still owns its transaction and authorization. The
+  // signed Cookie check adds no reads. A Subagent hint commits with its write.
   return new Proxy(db, {
     get(target, property, receiver) {
       if (property !== 'begin') return Reflect.get(target, property, receiver);
@@ -44,13 +43,14 @@ function notifySubagentChange(
         change: (tx: Transaction) => Promise<EmployeeApplicationPluginView>,
       ) =>
         db.begin(async (tx) => {
+          assertPortalCredential();
           const result = await change(tx);
-          signal.throwIfAborted();
-          await tx`select pg_notify(${dEntryAuthorityChannel}, jsonb_build_object(
-            'schema',current_schema(),'table','allrice_subagent_plugin','id',null,
-            'organizationId',${organizationId}::text,'workspaceId',null,
-            'personId',${personId}::text)::text)`;
-          signal.throwIfAborted();
+          if (notify)
+            await tx`select pg_notify(${dEntryAuthorityChannel}, jsonb_build_object(
+              'schema',current_schema(),'table','allrice_subagent_plugin','id',null,
+              'organizationId',${notify.organizationId}::text,'workspaceId',null,
+              'personId',${notify.personId}::text)::text)`;
+          assertPortalCredential();
           return result;
         });
     },
@@ -91,23 +91,25 @@ export async function employeeApplicationPluginResponse(
           code: 'VALIDATION_FAILED',
           message: name + '的安装请求无效。',
         });
+      const { context: current, identity: receipt } = await scope.current();
+      const db = pluginWriteDatabase(
+        scope.assertPortalCredential,
+        subagent ? receipt : undefined,
+      );
       result = subagent
         ? await changeSubagentPlugin(
-            context,
+            current,
             employee,
             change.data,
             request.signal,
-            notifySubagentChange(
-              identity.organizationId,
-              identity.personId,
-              request.signal,
-            ),
+            db,
           )
         : await changeTeamTaskPlugin(
-            context,
+            current,
             employee,
             change.data,
             request.signal,
+            db,
           );
     } else {
       result = subagent

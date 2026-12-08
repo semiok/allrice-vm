@@ -92,7 +92,7 @@ async function requireSkillWrite(
   const requireCurrentAccess: NonNullable<
     Parameters<typeof managePersonalSkill>[2]
   > = async (candidate, target, tx) => {
-    request.signal.throwIfAborted();
+    scope.assertPortalCredential();
     if (
       target !== identity.employeeInstanceId ||
       candidate.sessionId !== context.sessionId
@@ -104,7 +104,7 @@ async function requireSkillWrite(
     const current = await authorize(candidate, scope.selection, tx);
     if (!sameDEntryIdentity(current, identity))
       throw new DataAccessError('authorization_denied');
-    request.signal.throwIfAborted();
+    scope.assertPortalCredential();
   };
   return {
     context,
@@ -174,6 +174,12 @@ export async function readVocationalSkills(
     );
     if (!request.headers.get('x-allrice-expected-viewer-id'))
       throw new DataAccessError('authorization_denied');
+    if (request.method === 'HEAD') {
+      if (!request.headers.get('x-allrice-expected-session-id'))
+        throw new DataAccessError('authentication_required');
+      scope.assertPortalCredential();
+      return new Response(null, { status: 204, headers: workbenchFileHeaders });
+    }
     const data = await getVocationalSkillPanelCatalog(
       scope.context,
       scope.selection.employeeInstanceId,

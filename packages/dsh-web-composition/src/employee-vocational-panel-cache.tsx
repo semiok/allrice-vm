@@ -73,6 +73,7 @@ function readKey(
 
 type PanelRead = {
   key: string;
+  scope: string;
   employee: string;
   resource: VocationalPanelRead;
   controller: AbortController;
@@ -98,6 +99,7 @@ export class VocationalPanelCache {
   #entries = new Map<
     string,
     {
+      scope: string;
       employee: string;
       resource: VocationalPanelRead;
       value: unknown;
@@ -143,6 +145,21 @@ export class VocationalPanelCache {
       this.#deniedEmployees.has(employeeKey(scope)) ||
       this.#denied.has(scopeKey(scope))
     );
+  }
+
+  hasReads(scope: VocationalSkillScope) {
+    if (!scope.loginSessionId) return false;
+    const key = scopeKey(scope);
+    for (const entry of this.#entries.values())
+      if (
+        entry.scope === key &&
+        Date.now() - entry.receivedAt < cacheLifetimeMs
+      )
+        return true;
+    for (const request of this.#requests)
+      if (request.scope === key && !request.controller.signal.aborted)
+        return true;
+    return false;
   }
 
   get<T>(
@@ -256,6 +273,7 @@ export class VocationalPanelCache {
     }
     const request: PanelRead = {
       key,
+      scope: scopeKey(scope),
       resource,
       employee: employeeKey(scope),
       controller: new AbortController(),
@@ -283,9 +301,11 @@ export class VocationalPanelCache {
       deadline.throwIfAborted();
       const value = await waitForRead(read(deadline), deadline);
       deadline.throwIfAborted();
-      if (scope.loginSessionId && !request.discard && detail === undefined) {
+      if (request.discard) throw new DOMException('Superseded', 'AbortError');
+      if (scope.loginSessionId && detail === undefined) {
         this.#entries.delete(key);
         this.#entries.set(key, {
+          scope: request.scope,
           employee,
           resource,
           value,
@@ -306,7 +326,8 @@ export class VocationalPanelCache {
       ) {
         this.forgetEmployeeResource(scope, resource);
       } else if (!controller.signal.aborted) {
-        if (!panelReadRetryable(error)) this.#entries.delete(key);
+        if (!request.discard && !panelReadRetryable(error))
+          this.#entries.delete(key);
         this.readFailed(scope, resource, error);
       }
       throw error;

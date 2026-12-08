@@ -1508,6 +1508,8 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
             platformSkills: [],
           };
           if (url.pathname.endsWith('/vocational-skills')) {
+            if (route.request().method() === 'HEAD')
+              return route.fulfill({ status: 204 });
             await route.fulfill({
               json: {
                 employee,

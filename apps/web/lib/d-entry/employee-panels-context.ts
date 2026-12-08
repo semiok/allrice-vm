@@ -21,6 +21,7 @@ import {
 import { getRequestContext } from '../identity/session';
 import { sameOriginBrowserWrite } from '../identity/request-origin';
 import { getStorageAdapter } from '../storage/runtime';
+import { brandMediaPortalDeadline } from './brand-media-portal';
 
 export interface EmployeePanelsDependencies {
   context(request: Request): Promise<RequestContext | null>;
@@ -172,6 +173,13 @@ export async function requireEmployeePanelsContext(
   const expected = request.headers.get('x-allrice-expected-viewer-id');
   if (expected !== null && expected !== context.actor.id)
     throw new ReferenceLibraryError('request_conflict');
+  function assertPortalCredential() {
+    request.signal.throwIfAborted();
+    // Legacy portals require a signed Cookie in addition to the database
+    // login. Its expiry can be checked inside a write without another checkout.
+    brandMediaPortalDeadline(request, context, selection.workspaceId);
+  }
+  if (write) assertPortalCredential();
   async function current(candidate: RequestContext, signal: AbortSignal) {
     signal.throwIfAborted();
     const authenticated = await readPanelLogin(request, dependencies.context);
@@ -205,6 +213,7 @@ export async function requireEmployeePanelsContext(
     );
     if (!sameDEntryIdentity(identity, next))
       throw new EmployeePanelAccessLost('employee');
+    assertPortalCredential();
     signal.throwIfAborted();
     return { context: fresh, identity: next };
   }
@@ -248,6 +257,7 @@ export async function requireEmployeePanelsContext(
     context,
     identity,
     selection,
+    assertPortalCredential,
     current: (signal = request.signal) => current(context, signal),
     requireDeliverables: (signal: AbortSignal) =>
       currentModule('deliverables', context, signal),

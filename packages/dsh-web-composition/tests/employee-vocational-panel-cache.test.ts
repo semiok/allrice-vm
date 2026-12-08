@@ -199,6 +199,20 @@ it('evicts a withdrawn workflow across the employee threads without cancelling a
   expect(cache.get(colleague, 'workflows')).toBeUndefined();
 });
 
+it('discards an older successful list after another thread withdraws its detail', async () => {
+  const cache = new VocationalPanelCache();
+  const earlier = Promise.withResolvers<string[]>();
+  const oldRead = cache.load(scope, 'workflows', signal, () => earlier.promise);
+  cache.forgetEmployeeResource({ ...scope, threadId: 'next' }, 'workflows');
+  const current = cache.load(scope, 'workflows', signal, async () => [
+    'current',
+  ]);
+  await expect(current).resolves.toEqual(['current']);
+  earlier.resolve(['withdrawn']);
+  await expect(oldRead).rejects.toMatchObject({ name: 'AbortError' });
+  expect(cache.get(scope, 'workflows')).toEqual(['current']);
+});
+
 it('classifies only transient transport failures as retryable', () => {
   expect(panelReadRetryable(new TypeError('network disconnected'))).toBe(true);
   expect(panelReadRetryable(new DOMException('deadline', 'TimeoutError'))).toBe(

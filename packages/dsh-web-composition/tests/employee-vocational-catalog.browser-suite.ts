@@ -663,6 +663,8 @@ export function registerVocationalCatalogTests() {
               platformSkills: [],
             };
             if (url.pathname.endsWith('/vocational-skills')) {
+              if (request.method() === 'HEAD')
+                return route.fulfill({ status: 204 });
               if (request.method() === 'GET') {
                 await route.fulfill({
                   json: { employee, library, official },
@@ -1966,6 +1968,7 @@ export function registerVocationalCatalogTests() {
           const started = Promise.withResolvers<void>();
           await stale();
           await page.route('**/vocational-skills?*', async (route) => {
+            expect(route.request().method()).toBe('HEAD');
             started.resolve();
             await revoked.promise;
             await route.fulfill({ status: 401, json: {} });
@@ -1976,12 +1979,7 @@ export function registerVocationalCatalogTests() {
               started.promise,
               'the revoked catalog refresh',
             );
-            await card('前端设计').waitFor();
-            expect(
-              await shelf
-                .getByText('正在读取职业技能…', { exact: true })
-                .count(),
-            ).toBe(0);
+            expect(await shelf.getByRole('article').count()).toBe(0);
           } finally {
             revoked.resolve();
           }

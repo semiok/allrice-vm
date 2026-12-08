@@ -227,23 +227,27 @@ it('drops the single workflow read if active authority changes during the snapsh
   expect(ports.personalWorkflow).toHaveBeenCalledOnce();
 });
 
-it('drops a previously authorized body when the original Web login expires after the source proof', async () => {
-  workflowTransaction();
-  ports.context
-    .mockResolvedValueOnce(context)
-    .mockResolvedValueOnce(context)
-    .mockResolvedValueOnce(null);
-  ports.personalWorkflow.mockResolvedValue({
-    content: 'private workflow body',
-    sources: [{ reference: { sourceKind: 'knowledge' } }],
-  });
-  const reply = await get('capabilities/workflows', { sceneId: randomUUID() });
-  expect(reply.status).toBe(401);
-  expect(await reply.text()).not.toContain('private workflow body');
-  expect(ports.personalWorkflow).toHaveBeenCalledTimes(2);
-  expect(ports.begin).toHaveBeenCalledTimes(2);
-  expect(ports.authorize).not.toHaveBeenCalled();
-});
+it.each(['procedure', 'knowledge'] as const)(
+  'drops a previously authorized %s workflow when Web login expires during the source proof',
+  async (sourceKind) => {
+    workflowTransaction();
+    ports.context.mockResolvedValueOnce(context).mockResolvedValueOnce(null);
+    ports.personalWorkflow.mockResolvedValue({
+      content: 'private workflow body',
+      sources: [{ reference: { sourceKind } }],
+    });
+    const reply = await get('capabilities/workflows', {
+      sceneId: randomUUID(),
+    });
+    expect(reply.status).toBe(401);
+    expect(await reply.text()).not.toContain('private workflow body');
+    expect(ports.personalWorkflow).toHaveBeenCalledTimes(
+      sourceKind === 'procedure' ? 1 : 2,
+    );
+    expect(ports.begin).toHaveBeenCalledTimes(2);
+    expect(ports.authorize).not.toHaveBeenCalled();
+  },
+);
 
 it('rejects selected workspace loss on a still-valid tenant-wide login after the source proof', async () => {
   workflowTransaction();
@@ -251,23 +255,20 @@ it('rejects selected workspace loss on a still-valid tenant-wide login after the
     content: 'private workflow body',
     sources: [{ reference: { sourceKind: 'knowledge' } }],
   });
-  ports.context
-    .mockResolvedValueOnce(context)
-    .mockResolvedValueOnce(context)
-    .mockResolvedValueOnce({
-      ...context,
-      workspaceId: null,
-      memberships: [
-        {
-          id: randomUUID(),
-          userId: context.actor.id,
-          organizationId: context.organizationId,
-          workspaceId: randomUUID(),
-          role: 'member',
-          active: true,
-        },
-      ],
-    });
+  ports.context.mockResolvedValueOnce(context).mockResolvedValueOnce({
+    ...context,
+    workspaceId: null,
+    memberships: [
+      {
+        id: randomUUID(),
+        userId: context.actor.id,
+        organizationId: context.organizationId,
+        workspaceId: randomUUID(),
+        role: 'member',
+        active: true,
+      },
+    ],
+  });
   const reply = await get('capabilities/workflows', { sceneId: randomUUID() });
   expect(reply.status).toBe(403);
   expect(reply.headers.get('x-allrice-panel-access-loss')).toBe('workspace');

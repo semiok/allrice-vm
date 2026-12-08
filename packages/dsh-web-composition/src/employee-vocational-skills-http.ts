@@ -87,11 +87,9 @@ export function vocationalRequestError(response: Response) {
   );
 }
 
-async function request(
+function vocationalUrl(
   scope: VocationalSkillScope,
   resource: 'vocational-skills' | 'scene-skills' | 'capabilities/workflows',
-  signal: AbortSignal,
-  body?: VocationalSkillWrite,
   reference?: VocationalWorkflowRef,
 ) {
   const query = new URLSearchParams({
@@ -103,19 +101,43 @@ async function request(
   if (reference?.source === 'published')
     for (const [key, value] of Object.entries(reference.pin))
       query.set(key, value);
-  const response = await fetch(
-    `/api/v1/d-entry/panels/${encodeURIComponent(scope.employeeInstanceId)}/${resource}?${query}`,
-    {
-      cache: 'no-store',
-      credentials: 'same-origin',
-      headers: {
-        ...vocationalSkillHeaders(scope),
-        ...(body && { 'Content-Type': 'application/json' }),
-      },
-      signal,
-      ...(body && { method: 'POST', body: JSON.stringify(body) }),
+  return `/api/v1/d-entry/panels/${encodeURIComponent(scope.employeeInstanceId)}/${resource}?${query}`;
+}
+
+export async function verifyVocationalPanelAccess(
+  scope: VocationalSkillScope,
+  signal: AbortSignal,
+) {
+  const response = await fetch(vocationalUrl(scope, 'vocational-skills'), {
+    method: 'HEAD',
+    cache: 'no-store',
+    credentials: 'same-origin',
+    redirect: 'manual',
+    headers: vocationalSkillHeaders(scope),
+    signal,
+  });
+  if (!response.ok) throw vocationalRequestError(response);
+  if (response.status !== 204) throw new VocationalSkillRequestError(403);
+  signal.throwIfAborted();
+}
+
+async function request(
+  scope: VocationalSkillScope,
+  resource: Parameters<typeof vocationalUrl>[1],
+  signal: AbortSignal,
+  body?: VocationalSkillWrite,
+  reference?: VocationalWorkflowRef,
+) {
+  const response = await fetch(vocationalUrl(scope, resource, reference), {
+    cache: 'no-store',
+    credentials: 'same-origin',
+    headers: {
+      ...vocationalSkillHeaders(scope),
+      ...(body && { 'Content-Type': 'application/json' }),
     },
-  );
+    signal,
+    ...(body && { method: 'POST', body: JSON.stringify(body) }),
+  });
   if (!response.ok) throw vocationalRequestError(response);
   const data: unknown = await response.json();
   signal.throwIfAborted();
