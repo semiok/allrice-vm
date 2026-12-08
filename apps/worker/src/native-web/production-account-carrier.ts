@@ -67,6 +67,7 @@ import {
   captureDEntryAccountPublicationOwner,
   captureDEntryAccountPublicationSource,
   requireDEntryAccountMutablePublication,
+  type DEntryAccountDocument,
 } from '../d-entry/account-workbench-http.js';
 import type { OpenAccountNativeCarrier } from '../d-entry/account-workbench-owner.js';
 import {
@@ -609,6 +610,35 @@ export function createProductionAccountCarrier(
       );
     }
 
+    async function muxDirectory(
+      socket: Pick<Parameters<DEntryAccountDocument['mux']>[0], 'current'>,
+      signal: AbortSignal,
+      options?: { observe: true },
+    ) {
+      let visible: Awaited<ReturnType<typeof directory>> | undefined;
+      // Open and refresh already prove the browser and exact carrier. Keep
+      // their directory projection in that SQL snapshot.
+      const context = await socket.current(
+        signal,
+        options,
+        async (login, tx, active) => {
+          visible = await readDEntryAccountDirectory(
+            login,
+            selection,
+            native.host.vmId,
+            active,
+            { allowArchivedAnchor: true, transaction: tx },
+          );
+        },
+      );
+      native.revoked.throwIfAborted();
+      signal.throwIfAborted();
+      return {
+        context,
+        visible: visible ?? (await directory(context, signal)),
+      };
+    }
+
     async function pin(
       context: RequestContext,
       target: Pick<
@@ -682,8 +712,9 @@ export function createProductionAccountCarrier(
       signal: AbortSignal,
       teamThreadId?: string,
       checkCarrier?: true,
+      visible?: Awaited<ReturnType<typeof directory>>,
     ) {
-      const permitted = await directory(context, signal);
+      const permitted = visible ?? (await directory(context, signal));
       const found = await sessionOrigin(resourceId, signal);
       const source = selection;
       const hint = teamCatalog;
@@ -1283,6 +1314,7 @@ export function createProductionAccountCarrier(
       signal: AbortSignal,
       teamThreadId?: string,
       checkCarrier?: true,
+      visible?: Awaited<ReturnType<typeof directory>>,
     ) =>
       authorizeDEntryNativeInvocation(
         (id, effect, active) =>
@@ -1294,6 +1326,7 @@ export function createProductionAccountCarrier(
               ? teamThreadId
               : undefined,
             checkCarrier,
+            visible,
           ),
         endpoint,
         payload,
@@ -2234,6 +2267,7 @@ export function createProductionAccountCarrier(
                   'http',
                   signal,
                   request.teamThreadId,
+                  true,
                 )
               : undefined;
             const args = jsonObject.parse(
@@ -2253,10 +2287,18 @@ export function createProductionAccountCarrier(
                   : undefined;
             if (catalogTarget === '') throw denied();
             const facts = catalogTarget
-              ? (await authorize(context, catalogTarget, signal)).proof
+              ? (
+                  await authorize(
+                    context,
+                    catalogTarget,
+                    signal,
+                    undefined,
+                    true,
+                  )
+                ).proof
               : checked
                 ? checked.resource.proof
-                : await pin(context, selectedRoot, signal);
+                : await pin(context, selectedRoot, signal, true);
             using team = checked?.resource.teamSource
               ? createLinkedAbortSignal([signal, checked.resource.teamSource])
               : undefined;
@@ -2300,17 +2342,25 @@ export function createProductionAccountCarrier(
                     { kind: 'page', scopeId, endpoint: method, args },
                     active,
                   );
-                  if (checked)
-                    await invocation(
-                      context,
-                      method,
-                      payload,
-                      'http',
-                      active,
-                      request.teamThreadId,
-                    );
+                  const rechecked = checked
+                    ? await invocation(
+                        context,
+                        method,
+                        payload,
+                        'http',
+                        active,
+                        request.teamThreadId,
+                        true,
+                      )
+                    : undefined;
                   if (catalogTarget)
-                    await authorize(context, catalogTarget, active);
+                    await authorize(
+                      context,
+                      catalogTarget,
+                      active,
+                      undefined,
+                      true,
+                    );
                   const sidebar =
                     method === 'session/list'
                       ? await sidebarSessionList(context, result.value, active)
@@ -2320,9 +2370,14 @@ export function createProductionAccountCarrier(
                     : method === 'session/modelCatalog'
                       ? await modelCatalog(result.value, selectedRoot)
                       : result.value;
-                  // The sidebar projection already checks the exact carrier
-                  // in the SQL snapshot opened after the native reply.
-                  if (!sidebar) await native.assertCurrent(context, active);
+                  // Ordinary root and sidebar projections already recheck
+                  // the carrier in SQL opened after the native reply.
+                  if (
+                    !sidebar &&
+                    !catalogTarget &&
+                    (!rechecked || rechecked.resource.teamSource)
+                  )
+                    await native.assertCurrent(context, active);
                   active.throwIfAborted();
                   const reply = encodeResult(
                     rpcId,
@@ -2477,6 +2532,7 @@ export function createProductionAccountCarrier(
                   });
                 }
               },
+              checked?.resource.teamSource ? undefined : true,
             );
           })(),
         ),
@@ -2736,13 +2792,17 @@ export function createProductionAccountCarrier(
                     const {
                       request: { sessionId },
                     } = jobListArgs.parse(args);
-                    const context = await socket.current(child);
+                    const { context, visible } = await muxDirectory(
+                      socket,
+                      child,
+                    );
                     const target = await authorize(
                       context,
                       sessionId,
                       child,
                       undefined,
                       socket.publication,
+                      visible,
                     );
                     // Job rows lack the native ancestry fence provided by
                     // session/follow. Admit only an exact A1 root.
@@ -2844,8 +2904,12 @@ export function createProductionAccountCarrier(
                     return;
                   }
                   if (!streamEndpoints.has(endpoint)) throw denied();
-                  const context = await socket.current(child);
                   const follow = endpoint === 'session/follow';
+                  const view = follow
+                    ? await muxDirectory(socket, child)
+                    : undefined;
+                  const context =
+                    view?.context ?? (await socket.current(child));
                   const checked = follow
                     ? await invocation(
                         context,
@@ -2855,6 +2919,7 @@ export function createProductionAccountCarrier(
                         child,
                         teamThreadId,
                         socket.publication && !teamThreadId ? true : undefined,
+                        view?.visible,
                       )
                     : undefined;
                   const pinnedFollow = follow && socket.publication;
@@ -3029,10 +3094,8 @@ export function createProductionAccountCarrier(
                       ) => {
                         const option = native.adapter?.accountModelSelection;
                         if (!option) return;
-                        const context = await socket.current(active, {
-                          observe: true,
-                        });
-                        const current = await directory(context, active);
+                        const { context, visible: current } =
+                          await muxDirectory(socket, active, { observe: true });
                         for (const root of current.roots) {
                           if (
                             root.nativeSessionId !== sessionId ||
@@ -3105,10 +3168,10 @@ export function createProductionAccountCarrier(
                         const expected = selection;
                         const run = async () => {
                           if (selection !== expected || active.aborted) return;
-                          const context = await socket.current(active, {
-                            observe: true,
-                          });
-                          const current = await directory(context, active);
+                          const { context, visible: current } =
+                            await muxDirectory(socket, active, {
+                              observe: true,
+                            });
                           const publish = async (
                             value: JsonValue,
                             sources = [rootSource(expected)],

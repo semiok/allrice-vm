@@ -788,7 +788,6 @@ export function createStageAAccountWorkbenchOwner(input: {
           carrier.jobId !== control.jobId
         )
           throw denied();
-        await assertCurrent(context, caller);
         const snapshot = await directory(context, caller);
         const document: DEntryAccountDocument = {
           scope,
@@ -828,16 +827,31 @@ export function createStageAAccountWorkbenchOwner(input: {
               signal,
               navigation ? 'navigation' : undefined,
             );
-            await assertCurrent(next, signal, observe);
+            const readDirectory = (
+              transaction?: BusinessTransaction,
+              active = signal,
+            ) =>
+              readDEntryAccountDirectory(
+                next,
+                prepared.chosen,
+                binding.vmId,
+                active,
+                transaction && { transaction },
+              );
+            if (!runtime.checkWorkbenchRoute)
+              await assertCurrent(next, signal, observe);
             // Reserve before reading so a newer directory publication wins.
             const mark = ++revision;
-            const snapshot = await readDEntryAccountDirectory(
-              next,
-              prepared.chosen,
-              binding.vmId,
-              signal,
-            );
-            await assertCurrent(next, signal, observe);
+            let snapshot: Awaited<ReturnType<typeof readDirectory>> | undefined;
+            if (runtime.checkWorkbenchRoute)
+              await assertCurrent(next, signal, observe, async (tx, active) => {
+                snapshot = await readDirectory(tx, active);
+              });
+            else {
+              snapshot = await readDirectory();
+              await assertCurrent(next, signal, observe);
+            }
+            if (!snapshot) throw denied();
             const receipt = {
               threadId: prepared.chosen.threadId,
               directory: { revision: mark, ...snapshot },

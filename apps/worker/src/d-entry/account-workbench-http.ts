@@ -104,6 +104,7 @@ import {
 import { accountResponseGuard } from '../native-web/account-response-guard.js';
 import { AccountWorkbenchCarrierLoginDenied } from '../native-web/account-authority-cache.js';
 import { accountWorkbenchClientDisconnected } from '../native-web/startup-diagnostic.js';
+import type { BusinessTransaction } from '../person-vm/production-dentry-business.js';
 import {
   awaitAccountAuthorityRead,
   openAccountStreamAuthority,
@@ -326,6 +327,11 @@ const inputs = {
 };
 type Frame = ReturnType<typeof parseRemoteStreamClientMessage>;
 type Scope = z.infer<typeof accountSocketQuerySchema>;
+type AccountMuxProjection = (
+  context: RequestContext,
+  tx: BusinessTransaction,
+  signal: AbortSignal,
+) => Promise<void>;
 
 function assertPortalDeadline(expiresAt: number | undefined) {
   if (expiresAt !== undefined && Date.now() >= expiresAt)
@@ -409,6 +415,7 @@ export interface DEntryAccountDocument {
     context: RequestContext,
     signal: AbortSignal,
     observe?: true,
+    read?: (tx: BusinessTransaction, signal: AbortSignal) => Promise<void>,
   ): Promise<void>;
   directory(
     context: RequestContext,
@@ -477,6 +484,7 @@ export interface DEntryAccountDocument {
     current(
       signal: AbortSignal,
       options?: { observe: true },
+      project?: AccountMuxProjection,
     ): Promise<RequestContext>;
     incoming: AsyncIterable<Frame>;
     send(
@@ -830,6 +838,7 @@ export function createDEntryAccountWorkbenchHandlers(
     async function current(
       caller: AbortSignal,
       options?: { observe: true } | { recordActivity: true },
+      project?: AccountMuxProjection,
     ) {
       using checkLink = createLinkedAbortSignal([active, caller]);
       const check = checkLink.signal;
@@ -857,7 +866,14 @@ export function createDEntryAccountWorkbenchHandlers(
       )
         throw denied();
       try {
-        await document!.assertCurrent(current, check, cancellableReads);
+        if (project)
+          await document!.assertCurrent(
+            current,
+            check,
+            cancellableReads,
+            (tx, active) => project(current, tx, active),
+          );
+        else await document!.assertCurrent(current, check, cancellableReads);
       } catch (error) {
         if (needsBrowserDenialProof(error)) await explainAuthorityDenial(check);
         throw error;
@@ -2201,9 +2217,11 @@ export function createDEntryAccountWorkbenchHandlers(
       // VM start. Rechecks belong to this socket, including when notified from
       // that finished operation's async context.
       const check = AsyncResource.bind(admission.current);
-      const current: typeof check = (caller, options) =>
+      const current: typeof check = (caller, options, project) =>
         withLinkedAbortSignal([active, caller], (checking) =>
-          awaitAccountAuthorityRead(checking, () => check(caller, options)),
+          awaitAccountAuthorityRead(checking, () =>
+            check(caller, options, project),
+          ),
         );
       document = admission.document;
       if (
@@ -2277,9 +2295,10 @@ export function createDEntryAccountWorkbenchHandlers(
       async function currentOrClose(
         caller: AbortSignal,
         options?: { observe: true },
+        project?: AccountMuxProjection,
       ) {
         try {
-          const login = await current(caller, options);
+          const login = await current(caller, options, project);
           assertPortalDeadline(portalExpiresAt);
           return login;
         } catch (error) {

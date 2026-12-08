@@ -1766,9 +1766,10 @@ suite('production account idle ownership', () => {
                       },
                       'brand-media-cancellation',
                       caller.signal,
-                      (active) =>
+                      (active, transaction) =>
                         native.assertExact(entry, active, true, jobId, {
                           shortRead: true,
+                          transaction,
                         }),
                     )
                   : guestRead(
