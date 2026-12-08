@@ -1918,6 +1918,7 @@ export function registerVocationalCatalogTests() {
             .click();
           await sourceDialog.waitFor({ state: 'hidden' });
           expect(previews).toBe(3);
+          await expect.poll(() => add.count()).toBe(0);
           await expect
             .poll(() =>
               page.evaluate(() => ({

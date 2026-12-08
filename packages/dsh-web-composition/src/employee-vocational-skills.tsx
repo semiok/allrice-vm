@@ -2038,6 +2038,18 @@ function VocationalView({
       backLabel="返回职业技能"
       onSkillChanged={refresh}
       onSkillWriteStarted={invalidateSkills}
+      onSkillWriteAuthorityLost={() => {
+        setCatalog(
+          (current) =>
+            current && {
+              ...current,
+              employee: { ...current.employee, canInstall: false },
+              canManage: false,
+              canManageModules: false,
+            },
+        );
+        refresh();
+      }}
       onSkillAccessLost={(error) => {
         if (error.status === 404 && error.operation !== 'catalog') refresh();
         else cache.readFailed(scope, 'skills', error);

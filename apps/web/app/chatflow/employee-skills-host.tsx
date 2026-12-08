@@ -218,6 +218,7 @@ export interface EmployeeSkillsHostProps {
   onNotice?: (message: string) => void;
   onSkillChanged?: () => void;
   onSkillWriteStarted?: () => void;
+  onSkillWriteAuthorityLost?: () => void;
   onSkillAccessLost?: (error: EmployeeSkillApiError) => void;
   onCreateSkillDraft?: () => void;
   children: ReactNode | ((view: EmployeeSkillsHostView) => ReactNode);
@@ -427,6 +428,7 @@ const EmployeeSkillsReader = memo(function EmployeeSkillsReader({
   onNotice,
   onSkillChanged,
   onSkillWriteStarted,
+  onSkillWriteAuthorityLost,
   onSkillAccessLost,
   onCreateSkillDraft,
   onView,
@@ -489,6 +491,7 @@ const EmployeeSkillsReader = memo(function EmployeeSkillsReader({
     if (requestSignal.aborted || !mounted.current) return null;
     catalog.current = result;
     setView({ status: 'ready', catalog: result });
+    if (!result.canInstall) onSkillWriteAuthorityLost?.();
     return result;
   };
 
