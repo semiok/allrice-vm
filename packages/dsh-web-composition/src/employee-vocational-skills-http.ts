@@ -69,9 +69,22 @@ export function vocationalSkillHeaders(scope: VocationalSkillScope) {
 }
 
 export class VocationalSkillRequestError extends Error {
-  constructor(readonly status: number) {
+  constructor(
+    readonly status: number,
+    readonly panelAccessLoss?: 'login' | 'workspace' | 'employee',
+  ) {
     super('Vocational skill request failed');
   }
+}
+
+export function vocationalRequestError(response: Response) {
+  const loss = response.headers.get('x-allrice-panel-access-loss');
+  return new VocationalSkillRequestError(
+    response.status,
+    loss === 'login' || loss === 'workspace' || loss === 'employee'
+      ? loss
+      : undefined,
+  );
 }
 
 async function request(
@@ -103,7 +116,7 @@ async function request(
       ...(body && { method: 'POST', body: JSON.stringify(body) }),
     },
   );
-  if (!response.ok) throw new VocationalSkillRequestError(response.status);
+  if (!response.ok) throw vocationalRequestError(response);
   const data: unknown = await response.json();
   signal.throwIfAborted();
   return data;

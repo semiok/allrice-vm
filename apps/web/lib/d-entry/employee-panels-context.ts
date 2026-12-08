@@ -7,9 +7,12 @@ import {
 import {
   createDeliverablesPort,
   createEnterpriseMaterialsPort,
+  BrandContentError,
   DataAccessError,
+  EmployeeInstanceError,
   IdentityError,
   ReferenceLibraryError,
+  readContentPrincipal,
   requireEmployeePanelsAccess,
   createApplicationBuiltinModuleAuthority,
   type BuiltinModuleAuthority,
@@ -32,6 +35,60 @@ export const employeePanelsDependencies: EmployeePanelsDependencies = {
   builtinModules: createApplicationBuiltinModuleAuthority('web'),
 };
 
+export class EmployeePanelAccessLost extends DataAccessError {
+  constructor(
+    readonly scope: 'login' | 'workspace' | 'employee',
+    code: 'authorization_denied' | 'not_found' = 'authorization_denied',
+  ) {
+    super(code);
+  }
+}
+
+export function withEmployeePanelAccessLoss(
+  response: Response,
+  error: unknown,
+) {
+  const scope =
+    error instanceof EmployeePanelAccessLost
+      ? error.scope
+      : error instanceof IdentityError &&
+          error.code === 'tenant_context_invalid'
+        ? 'workspace'
+        : error instanceof EmployeeInstanceError &&
+            error.code === 'instance_archived'
+          ? 'employee'
+          : undefined;
+  if (scope) response.headers.set('x-allrice-panel-access-loss', scope);
+  return response;
+}
+
+export async function qualifyEmployeePanel<T>(
+  read: () => Promise<T>,
+  context?: RequestContext,
+) {
+  try {
+    return await read();
+  } catch (error) {
+    if (error instanceof EmployeePanelAccessLost) throw error;
+    if (
+      (error instanceof DataAccessError &&
+        (error.code === 'authorization_denied' ||
+          error.code === 'not_found')) ||
+      (error instanceof BrandContentError && error.code === 'authority_denied')
+    ) {
+      if (context && !(await readContentPrincipal(context)))
+        throw new EmployeePanelAccessLost('workspace');
+      throw new EmployeePanelAccessLost(
+        'employee',
+        error instanceof DataAccessError && error.code === 'not_found'
+          ? 'not_found'
+          : 'authorization_denied',
+      );
+    }
+    throw error;
+  }
+}
+
 async function readPanelLogin(
   request: Request,
   authenticate: EmployeePanelsDependencies['context'],
@@ -39,10 +96,30 @@ async function readPanelLogin(
   try {
     return await authenticate(request);
   } catch (error) {
+    if (
+      error instanceof IdentityError &&
+      error.code === 'tenant_context_invalid'
+    )
+      throw new EmployeePanelAccessLost('workspace');
     if (error instanceof IdentityError)
       throw new DataAccessError('authorization_denied');
     throw error;
   }
+}
+
+function requirePanelWorkspace(context: RequestContext, workspaceId: string) {
+  if (context.workspaceId === workspaceId) return;
+  if (
+    context.workspaceId !== null ||
+    !context.memberships.some(
+      (member) =>
+        member.active &&
+        member.userId === context.actor.id &&
+        member.organizationId === context.organizationId &&
+        (member.workspaceId === null || member.workspaceId === workspaceId),
+    )
+  )
+    throw new EmployeePanelAccessLost('workspace');
 }
 
 export async function authenticateEmployeePanelRequest(
@@ -54,13 +131,14 @@ export async function authenticateEmployeePanelRequest(
   if (!authenticated) throw new DataAccessError('authentication_required');
   const expectedLogin = request.headers.get('x-allrice-expected-session-id');
   if (expectedLogin !== null && expectedLogin !== authenticated.sessionId)
-    throw new DataAccessError('authorization_denied');
+    throw new EmployeePanelAccessLost('login');
   const params = new URL(request.url).searchParams;
   const selection = DEntrySelectionInputSchema.parse({
     workspaceId: params.get('workspaceId') ?? authenticated.workspaceId,
     employeeInstanceId: panelEmployeeInstanceId,
     ...(params.has('threadId') ? { threadId: params.get('threadId') } : {}),
   });
+  requirePanelWorkspace(authenticated, selection.workspaceId);
   // A Cookie may be tenant-wide. The selected workspace still needs the real
   // current membership, employee ownership and release checks below.
   const context = {
@@ -86,32 +164,44 @@ export async function requireEmployeePanelsContext(
     panelEmployeeInstanceId,
     dependencies.context,
   );
-  const identity = await dependencies.authorize(context, selection);
+  const identity = await qualifyEmployeePanel(() =>
+    dependencies.authorize(context, selection),
+  );
   const expected = request.headers.get('x-allrice-expected-viewer-id');
   if (expected !== null && expected !== context.actor.id)
     throw new ReferenceLibraryError('request_conflict');
   async function current(candidate: RequestContext, signal: AbortSignal) {
     signal.throwIfAborted();
     const authenticated = await readPanelLogin(request, dependencies.context);
+    if (authenticated)
+      requirePanelWorkspace(authenticated, selection.workspaceId);
     const fresh = authenticated && {
       ...authenticated,
       workspaceId: authenticated.workspaceId ?? selection.workspaceId,
     };
+    if (!fresh) throw new EmployeePanelAccessLost('login');
     if (
-      !fresh ||
-      fresh.sessionId !== context!.sessionId ||
-      fresh.actor.id !== context!.actor.id ||
-      fresh.organizationId !== context!.organizationId ||
-      fresh.workspaceId !== context!.workspaceId ||
+      fresh.sessionId !== context.sessionId ||
+      fresh.actor.id !== context.actor.id
+    )
+      throw new EmployeePanelAccessLost('login');
+    if (
+      fresh.organizationId !== context.organizationId ||
+      fresh.workspaceId !== context.workspaceId
+    )
+      throw new EmployeePanelAccessLost('workspace');
+    if (
       candidate.sessionId !== context!.sessionId ||
       candidate.actor.id !== context!.actor.id ||
       candidate.organizationId !== context!.organizationId ||
       candidate.workspaceId !== selection.workspaceId
     )
       throw new DataAccessError('authorization_denied');
-    const next = await dependencies.authorize(fresh, selection);
+    const next = await qualifyEmployeePanel(() =>
+      dependencies.authorize(fresh, selection),
+    );
     if (!sameDEntryIdentity(identity, next))
-      throw new DataAccessError('authorization_denied');
+      throw new EmployeePanelAccessLost('employee');
     signal.throwIfAborted();
     return { context: fresh, identity: next };
   }

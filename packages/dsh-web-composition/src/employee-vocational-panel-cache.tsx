@@ -13,7 +13,23 @@ export function panelReadStatus(error: unknown) {
 
 export function panelReadDenied(error: unknown) {
   const status = panelReadStatus(error);
-  return status === 401 || status === 403 || status === 404 || status === 410;
+  return (
+    panelReadAccessLoss(error) !== undefined ||
+    status === 401 ||
+    status === 403 ||
+    status === 404 ||
+    status === 410
+  );
+}
+
+export function panelReadAccessLoss(error: unknown) {
+  const loss =
+    error instanceof Error && 'panelAccessLoss' in error
+      ? error.panelAccessLoss
+      : undefined;
+  return loss === 'login' || loss === 'workspace' || loss === 'employee'
+    ? loss
+    : undefined;
 }
 
 export function panelReadRetryable(error: unknown) {
@@ -29,15 +45,21 @@ export function panelReadRetryable(error: unknown) {
 const cacheLifetimeMs = 90_000;
 const maxEntries = 48;
 
-function scopeKey(scope: VocationalSkillScope) {
+function workspaceKey(scope: VocationalSkillScope) {
   return JSON.stringify([
     scope.organizationId,
     scope.personId,
     scope.loginSessionId,
     scope.workspaceId,
-    scope.employeeInstanceId,
-    scope.threadId ?? null,
   ]);
+}
+
+function scopeKey(scope: VocationalSkillScope) {
+  return JSON.stringify([employeeKey(scope), scope.threadId ?? null]);
+}
+
+function employeeKey(scope: VocationalSkillScope) {
+  return JSON.stringify([workspaceKey(scope), scope.employeeInstanceId]);
 }
 
 /** Lives with the authenticated workbench. Cached projections carry no write
@@ -45,15 +67,24 @@ function scopeKey(scope: VocationalSkillScope) {
 export class VocationalPanelCache {
   #entries = new Map<
     string,
-    { resource: VocationalPanelRead; value: unknown; expires: number }
+    {
+      employee: string;
+      resource: VocationalPanelRead;
+      value: unknown;
+      expires: number;
+    }
   >();
   #requests = new Set<{
     key: string;
+    employee: string;
     resource: VocationalPanelRead;
     controller: AbortController;
+    discard: boolean;
   }>();
   #listeners = new Set<() => void>();
   #denied = new Set<string>();
+  #deniedEmployees = new Set<string>();
+  #deniedWorkspaces = new Set<string>();
   #revision = 0;
   #skillRevision = 0;
   #workflowRevision = 0;
@@ -82,7 +113,12 @@ export class VocationalPanelCache {
   };
 
   blocked(scope: VocationalSkillScope) {
-    return this.#loginLost || this.#denied.has(scopeKey(scope));
+    return (
+      this.#loginLost ||
+      this.#deniedWorkspaces.has(workspaceKey(scope)) ||
+      this.#deniedEmployees.has(employeeKey(scope)) ||
+      this.#denied.has(scopeKey(scope))
+    );
   }
 
   get<T>(scope: VocationalSkillScope, resource: VocationalPanelRead) {
@@ -104,8 +140,24 @@ export class VocationalPanelCache {
   reset() {
     this.invalidate();
     this.#denied.clear();
+    this.#deniedEmployees.clear();
+    this.#deniedWorkspaces.clear();
     this.#revision++;
     for (const listener of this.#listeners) listener();
+  }
+
+  /** Do not cancel a pending authority reply when evicting an exact result. */
+  forgetEmployeeResource(
+    scope: VocationalSkillScope,
+    resource: VocationalPanelRead,
+  ) {
+    const employee = employeeKey(scope);
+    for (const [key, entry] of this.#entries)
+      if (entry.employee === employee && entry.resource === resource)
+        this.#entries.delete(key);
+    for (const request of this.#requests)
+      if (request.employee === employee && request.resource === resource)
+        request.discard = true;
   }
 
   readFailed(
@@ -114,9 +166,20 @@ export class VocationalPanelCache {
     error: unknown,
   ) {
     if (!panelReadDenied(error)) return;
-    if (panelReadStatus(error) === 401 || panelReadStatus(error) === 410) {
+    const loss = panelReadAccessLoss(error);
+    if (
+      loss === 'login' ||
+      panelReadStatus(error) === 401 ||
+      panelReadStatus(error) === 410
+    ) {
       this.#loginLost = true;
       this.reset();
+    } else if (loss === 'workspace' || loss === 'employee') {
+      this.invalidate();
+      if (loss === 'workspace') this.#deniedWorkspaces.add(workspaceKey(scope));
+      else this.#deniedEmployees.add(employeeKey(scope));
+      this.#revision++;
+      for (const listener of this.#listeners) listener();
     } else if (resource === 'skills') {
       this.invalidate();
       this.#denied.add(scopeKey(scope));
@@ -143,14 +206,16 @@ export class VocationalPanelCache {
     const lifetime = AbortSignal.any([signal, controller.signal]);
     lifetime.throwIfAborted();
     const deadline = AbortSignal.any([lifetime, AbortSignal.timeout(8_000)]);
-    const request = { key, resource, controller };
+    const employee = employeeKey(scope);
+    const request = { key, employee, resource, controller, discard: false };
     this.#requests.add(request);
     try {
       const value = await read(deadline);
       deadline.throwIfAborted();
-      if (scope.loginSessionId) {
+      if (scope.loginSessionId && !request.discard) {
         this.#entries.delete(key);
         this.#entries.set(key, {
+          employee,
           resource,
           value,
           expires: Date.now() + cacheLifetimeMs,

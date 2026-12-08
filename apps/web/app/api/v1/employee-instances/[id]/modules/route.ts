@@ -8,6 +8,11 @@ import {
 } from '@allrice/database';
 import { requireRequestContext } from '../../../../../../lib/identity/session';
 import { brandMediaErrorResponse } from '../../../../../../lib/brand-media/responses';
+import {
+  EmployeePanelAccessLost,
+  qualifyEmployeePanel,
+  withEmployeePanelAccessLoss,
+} from '../../../../../../lib/d-entry/employee-panels-context';
 
 export const runtime = 'nodejs';
 const headers = { 'Cache-Control': 'private, no-store' };
@@ -21,7 +26,7 @@ export async function GET(request: Request, { params }: Route) {
       (viewer !== null && viewer !== context.actor.id) ||
       (login !== null && login !== context.sessionId)
     )
-      throw new DataAccessError('authorization_denied');
+      throw new EmployeePanelAccessLost('login');
     const workspaceId =
       new URL(request.url).searchParams.get('workspaceId') ??
       context.workspaceId;
@@ -33,11 +38,14 @@ export async function GET(request: Request, { params }: Route) {
     // App builtins are separate from the existing brand module bindings.
     const applicationModules = await readApplicationBuiltinModules('web');
     request.signal.throwIfAborted();
-    const current = await listEmployeeInstanceModules(context, scope);
+    const current = await qualifyEmployeePanel(
+      () => listEmployeeInstanceModules(context, scope),
+      { ...context, workspaceId },
+    );
     request.signal.throwIfAborted();
     return Response.json({ ...current, applicationModules }, { headers });
   } catch (error) {
-    return brandMediaErrorResponse(error);
+    return withEmployeePanelAccessLoss(brandMediaErrorResponse(error), error);
   }
 }
 export async function POST(request: Request, { params }: Route) {

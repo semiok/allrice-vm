@@ -4,7 +4,7 @@ import {
 } from '@allrice/contracts/employee-application-plugin';
 import {
   vocationalSkillHeaders,
-  VocationalSkillRequestError,
+  vocationalRequestError,
   type VocationalSkillScope,
 } from './employee-vocational-skills-http';
 
@@ -30,7 +30,7 @@ function applicationPluginClient(
         ...(change && { method: 'POST', body: JSON.stringify(change) }),
       },
     );
-    if (!response.ok) throw new VocationalSkillRequestError(response.status);
+    if (!response.ok) throw vocationalRequestError(response);
     const data: unknown = await response.json();
     signal.throwIfAborted();
     return EmployeeApplicationPluginViewSchema.parse(data);

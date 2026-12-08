@@ -24,6 +24,7 @@ import { workbenchFileError, workbenchFileHeaders } from '../workbench-files';
 import {
   employeePanelsDependencies,
   requireEmployeePanelsContext,
+  withEmployeePanelAccessLoss,
 } from './employee-panels-context';
 import type { PanelRoute } from './employee-panels-http';
 
@@ -123,6 +124,6 @@ export async function employeeApplicationPluginResponse(
         code: 'CONFLICT',
         message: name + '状态已更新，请刷新后重试。',
       });
-    return workbenchFileError(error);
+    return withEmployeePanelAccessLoss(workbenchFileError(error), error);
   }
 }

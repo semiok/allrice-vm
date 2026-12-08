@@ -51,8 +51,11 @@ import {
 } from '../skills/scene-source-response';
 import {
   authenticateEmployeePanelRequest,
+  EmployeePanelAccessLost,
   employeePanelsDependencies,
+  qualifyEmployeePanel,
   requireEmployeePanelsContext,
+  withEmployeePanelAccessLoss,
 } from './employee-panels-context';
 import type { PanelRoute } from './employee-panels-http';
 import { projectSceneCatalog } from './employee-capability-reads';
@@ -417,6 +420,22 @@ async function readWorkflowAddress(
   return { identity, instance };
 }
 
+function requireSamePanelLogin(
+  before: RequestContext,
+  current: RequestContext,
+) {
+  if (
+    current.sessionId !== before.sessionId ||
+    current.actor.id !== before.actor.id
+  )
+    throw new EmployeePanelAccessLost('login');
+  if (
+    current.workspaceId !== before.workspaceId ||
+    current.organizationId !== before.organizationId
+  )
+    throw new EmployeePanelAccessLost('workspace');
+}
+
 export async function readEmployeePanelWorkflows(
   request: Request,
   { params }: PanelRoute,
@@ -455,11 +474,8 @@ export async function readEmployeePanelWorkflows(
           for (const record of audits.splice(0)) await record();
         });
     const { identity, view, evidence } = await read(async (tx) => {
-      const { identity, instance } = await readWorkflowAddress(
-        scope,
-        threadId,
-        tx,
-        deferDenialAudit,
+      const { identity, instance } = await qualifyEmployeePanel(() =>
+        readWorkflowAddress(scope, threadId, tx, deferDenialAudit),
       );
       const view = await readWorkflow(
         scope,
@@ -482,44 +498,62 @@ export async function readEmployeePanelWorkflows(
       request,
       panelEmployeeInstanceId,
     );
-    // Reverify the original Web credentials as well as database membership.
-    if (
-      fresh.sessionId !== context.sessionId ||
-      fresh.workspaceId !== context.workspaceId ||
-      fresh.actor.id !== context.actor.id ||
-      fresh.organizationId !== context.organizationId
-    )
-      throw new DataAccessError('authorization_denied');
+    requireSamePanelLogin(context, fresh);
     // A current membership alone cannot publish bytes captured before a
     // procedure, layer, or delegated content grant was withdrawn.
-    await read(async (tx) => {
-      const current = await readWorkflowAddress(
-        { context: fresh, selection },
-        threadId,
-        tx,
-        deferDenialAudit,
+    try {
+      await read(async (tx) => {
+        const current = await qualifyEmployeePanel(() =>
+          readWorkflowAddress(
+            { context: fresh, selection },
+            threadId,
+            tx,
+            deferDenialAudit,
+          ),
+        );
+        if (!sameDEntryIdentity(identity, current.identity))
+          throw new EmployeePanelAccessLost('employee');
+        requireSameWorkflowEvidence(
+          evidence,
+          await workflowReadEvidence(
+            fresh,
+            current.instance,
+            view.references,
+            tx,
+          ),
+        );
+        await view.requireCurrentSources?.(fresh, workflowSnapshot(db, tx));
+      });
+    } finally {
+      request.signal.throwIfAborted();
+      // Report a workspace withdrawal even if the source proof denied first.
+      const { context: finalLogin } = await authenticateEmployeePanelRequest(
+        request,
+        panelEmployeeInstanceId,
       );
-      if (!sameDEntryIdentity(identity, current.identity))
-        throw new DataAccessError('authorization_denied');
-      requireSameWorkflowEvidence(
-        evidence,
-        await workflowReadEvidence(
-          fresh,
-          current.instance,
-          view.references,
-          tx,
-        ),
+      requireSamePanelLogin(context, finalLogin);
+      const current = await qualifyEmployeePanel(
+        () => authorizeActiveThread(finalLogin, selection),
+        finalLogin,
       );
-      await view.requireCurrentSources?.(fresh, workflowSnapshot(db, tx));
-    });
+      if (!sameDEntryIdentity(identity, current))
+        throw new EmployeePanelAccessLost('employee');
+      const finalPrincipal = await readContentPrincipal(finalLogin);
+      if (!finalPrincipal) throw new EmployeePanelAccessLost('workspace');
+      if (!isDeepStrictEqual(evidence.principal, finalPrincipal))
+        throw new EmployeePanelAccessLost('employee');
+    }
     request.signal.throwIfAborted();
     return result(view.data);
   } catch (error) {
-    return workflowError(
-      error instanceof ReferenceRuntimeError
-        ? new DataAccessError('authorization_denied')
-        : error,
-      'confirm',
+    return withEmployeePanelAccessLoss(
+      workflowError(
+        error instanceof ReferenceRuntimeError
+          ? new DataAccessError('authorization_denied')
+          : error,
+        'confirm',
+      ),
+      error,
     );
   }
 }

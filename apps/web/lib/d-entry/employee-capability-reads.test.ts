@@ -7,12 +7,18 @@ import {
   type EmployeeModuleBinding,
   type RequestContext,
 } from '@allrice/contracts';
-import { BrandMediaError, DataAccessError } from '@allrice/database';
+import {
+  BrandContentError,
+  BrandMediaError,
+  DataAccessError,
+} from '@allrice/database';
 import type * as Database from '@allrice/database';
 import { GET as brandMedia } from '../../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/brand-media/route';
 import { GET as modules } from '../../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/modules/route';
 import { GET as sceneSkills } from '../../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/scene-skills/route';
 import { GET as workflows } from '../../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/capabilities/workflows/route';
+import { GET as employeeModules } from '../../app/api/v1/employee-instances/[id]/modules/route';
+import { POST as addPanelModule } from '../../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/modules/route';
 
 const ports = vi.hoisted(() => ({
   context: vi.fn(),
@@ -32,6 +38,7 @@ const ports = vi.hoisted(() => ({
   publishedWorkflow: vi.fn(),
   activeLayers: vi.fn(),
   principal: vi.fn(),
+  addModule: vi.fn(),
 }));
 vi.mock('@allrice/database', async (original) => ({
   ...(await original<typeof Database>()),
@@ -51,6 +58,8 @@ vi.mock('@allrice/database', async (original) => ({
   getEmployeeSceneSkill: ports.publishedWorkflow,
   readPublishedEmployeeSceneLayers: ports.activeLayers,
   readContentPrincipal: ports.principal,
+  addEmployeeInstanceModule: ports.addModule,
+  readApplicationBuiltinModules: async () => [],
 }));
 vi.mock('../identity/session', () => ({ getRequestContext: ports.context }));
 
@@ -191,8 +200,8 @@ it('reads the workflow GET directory and author DTO once in the same read-only s
   expect(ports.details).toHaveBeenCalledOnce();
   expect(ports.personalScenes).toHaveBeenCalledOnce();
   expect(ports.publishedScenes).not.toHaveBeenCalled();
-  expect(ports.context).toHaveBeenCalledTimes(2);
-  expect(ports.authorize).not.toHaveBeenCalled();
+  expect(ports.context).toHaveBeenCalledTimes(3);
+  expect(ports.authorize).toHaveBeenCalledOnce();
 });
 
 it('drops the single workflow read if active authority changes during the snapshot', async () => {
@@ -207,9 +216,12 @@ it('drops the single workflow read if active authority changes during the snapsh
   expect(ports.personalWorkflow).toHaveBeenCalledOnce();
 });
 
-it('drops a previously authorized body when the original Web login expires', async () => {
+it('drops a previously authorized body when the original Web login expires after the source proof', async () => {
   workflowTransaction();
-  ports.context.mockResolvedValueOnce(context).mockResolvedValueOnce(null);
+  ports.context
+    .mockResolvedValueOnce(context)
+    .mockResolvedValueOnce(context)
+    .mockResolvedValueOnce(null);
   ports.personalWorkflow.mockResolvedValue({
     content: 'private workflow body',
     sources: [],
@@ -218,7 +230,80 @@ it('drops a previously authorized body when the original Web login expires', asy
   expect(reply.status).toBe(401);
   expect(await reply.text()).not.toContain('private workflow body');
   expect(ports.personalWorkflow).toHaveBeenCalledOnce();
-  expect(ports.begin).toHaveBeenCalledOnce();
+  expect(ports.begin).toHaveBeenCalledTimes(2);
+  expect(ports.authorize).not.toHaveBeenCalled();
+});
+
+it('rejects selected workspace loss on a still-valid tenant-wide login after the source proof', async () => {
+  workflowTransaction();
+  ports.personalWorkflow.mockResolvedValue({
+    content: 'private workflow body',
+    sources: [],
+  });
+  ports.context
+    .mockResolvedValueOnce(context)
+    .mockResolvedValueOnce(context)
+    .mockResolvedValueOnce({
+      ...context,
+      workspaceId: null,
+      memberships: [
+        {
+          id: randomUUID(),
+          userId: context.actor.id,
+          organizationId: context.organizationId,
+          workspaceId: randomUUID(),
+          role: 'member',
+          active: true,
+        },
+      ],
+    });
+  const reply = await get('capabilities/workflows', { sceneId: randomUUID() });
+  expect(reply.status).toBe(403);
+  expect(reply.headers.get('x-allrice-panel-access-loss')).toBe('workspace');
+  expect(await reply.text()).not.toContain('private workflow body');
+});
+
+it('signals workspace loss from either BrandMedia module operation', async () => {
+  ports.modules.mockRejectedValue(new BrandContentError('authority_denied'));
+  ports.addModule.mockRejectedValue(new BrandContentError('authority_denied'));
+  ports.principal.mockResolvedValue(null);
+  const origin = 'https://allrice.test';
+  const query = new URLSearchParams({
+    workspaceId: selection.workspaceId,
+    threadId: selection.threadId,
+  });
+  const read = await employeeModules(
+    new Request(
+      `${origin}/api/v1/employee-instances/${instanceId}/modules?${query}`,
+    ),
+    { params: Promise.resolve({ id: instanceId }) },
+  );
+  const write = await addPanelModule(
+    new Request(
+      `${origin}/api/v1/d-entry/panels/${instanceId}/modules?${query}`,
+      {
+        method: 'POST',
+        headers: {
+          Origin: origin,
+          'x-allrice-expected-viewer-id': context.actor.id,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          requestId: randomUUID(),
+          instanceId,
+          workspaceId: selection.workspaceId,
+          release: brandMediaRelease,
+        }),
+      },
+    ),
+    { params: Promise.resolve({ panelEmployeeInstanceId: instanceId }) },
+  );
+  for (const reply of [read, write]) {
+    expect(reply.status).toBe(403);
+    expect(reply.headers.get('x-allrice-panel-access-loss')).toBe('workspace');
+  }
+  expect(ports.modules).toHaveBeenCalledOnce();
+  expect(ports.addModule).toHaveBeenCalledOnce();
 });
 
 it('drops a previously authorized body on a committed dependency change', async () => {

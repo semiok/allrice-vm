@@ -656,7 +656,7 @@ suite(
           'VOCATIONAL_WORKFLOW_SHELF_READ',
           JSON.stringify({
             queries: queries.length,
-            packageBodyReads: 1,
+            packageVerificationQueries: 1,
             explicitRowLocks: 0,
           }),
         );
@@ -682,7 +682,7 @@ suite(
       };
       try {
         const denied = await read(`capabilities/workflows?sceneId=${sceneId}`);
-        expect(reads).toBe(2);
+        expect(reads).toBe(3);
         expect(denied.status).toBe(403);
         expect(await denied.json()).not.toHaveProperty('content');
       } finally {

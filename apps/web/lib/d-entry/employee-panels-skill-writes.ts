@@ -50,6 +50,7 @@ import { bindRequestContext } from '../identity/session';
 import {
   employeePanelsDependencies,
   requireEmployeePanelsContext,
+  withEmployeePanelAccessLoss,
 } from './employee-panels-context';
 import type { PanelRoute } from './employee-panels-http';
 
@@ -153,6 +154,7 @@ function skillWriteError(
   } else response = employeeHubErrorResponse(error);
   for (const [header, value] of Object.entries(workbenchFileHeaders))
     response.headers.set(header, value);
+  withEmployeePanelAccessLoss(response, error);
   return operation === 'confirm' || operation === 'preview'
     ? addSkillSourceErrorReason(response, error, operation)
     : response;

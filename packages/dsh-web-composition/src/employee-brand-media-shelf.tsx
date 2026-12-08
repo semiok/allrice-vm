@@ -30,6 +30,7 @@ import {
 } from './employee-vocational-panel-cache';
 import {
   vocationalSkillHeaders,
+  vocationalRequestError,
   type VocationalSkillScope,
 } from './employee-vocational-skills-http';
 
@@ -124,6 +125,9 @@ async function requestBrandMedia(
   try {
     return await readBrandMediaResponse(response);
   } catch (error) {
+    const { panelAccessLoss } = vocationalRequestError(response);
+    if (error instanceof BrandMediaRequestError && panelAccessLoss)
+      throw Object.assign(error, { panelAccessLoss });
     if (!response.ok && error instanceof SyntaxError)
       throw new BrandMediaRequestError(
         'Brand Media request failed',
@@ -711,6 +715,7 @@ export function useVocationalBrandMedia({
     entry:
       scope.threadId &&
       isEnabled(current) &&
+      !readFailures.has(scope.employeeInstanceId) &&
       !pendingChanges.has(scope.employeeInstanceId)
         ? {
             label: '打开面板',

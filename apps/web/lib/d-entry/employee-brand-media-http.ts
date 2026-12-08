@@ -46,7 +46,11 @@ import {
 import { brandMediaErrorResponse } from '../brand-media/responses';
 import { getStorageAdapter } from '../storage/runtime';
 import { workbenchFileError, workbenchFileHeaders } from '../workbench-files';
-import { requireEmployeePanelsContext } from './employee-panels-context';
+import {
+  qualifyEmployeePanel,
+  requireEmployeePanelsContext,
+  withEmployeePanelAccessLoss,
+} from './employee-panels-context';
 import { getRequestContext, sessionCookieName } from '../identity/session';
 import { browserAccountPublication } from './brand-media-portal';
 import { bindBrowserReply, renewedDocument } from './account-workbench-http';
@@ -270,14 +274,17 @@ export async function addEmployeeBrandMediaModule(
       throw new DataAccessError('authorization_denied');
     const { context, identity } = await scope.current();
     const access = { identity, signal: request.signal };
-    const result =
-      'enabled' in input
-        ? await setEmployeeInstanceModuleEnabled(context, input, access)
-        : await addEmployeeInstanceModule(context, input, undefined, access);
+    const result = await qualifyEmployeePanel(
+      () =>
+        'enabled' in input
+          ? setEmployeeInstanceModuleEnabled(context, input, access)
+          : addEmployeeInstanceModule(context, input, undefined, access),
+      context,
+    );
     request.signal.throwIfAborted();
     return Response.json(result, { headers: workbenchFileHeaders });
   } catch (error) {
-    return errorResponse(error);
+    return withEmployeePanelAccessLoss(errorResponse(error), error);
   }
 }
 

@@ -1339,6 +1339,8 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
         let skillCatalogAvailable = true;
         let personalWorkflowVisible = false;
         let workflowsDenied = false;
+        let workflowDetailMissing = false;
+        let workflowWorkspaceDenied = false;
         const workflowRecheckReply = Promise.withResolvers<void>();
         const personalWorkflow = {
           sceneId: id(50),
@@ -1497,8 +1499,32 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
             githubPreviewRequests++;
             await githubPreviewReply.promise;
             await route.fulfill({ status: 422, json: {} });
+          } else if (url.pathname.endsWith('/capabilities/workflows')) {
+            await route.fulfill(
+              workflowDetailMissing
+                ? { status: 404, json: {} }
+                : {
+                    json: {
+                      ...personalWorkflow,
+                      nativeName: 'department-handoff',
+                      contentRef: 'fixture-workflow-pin',
+                      content: '私有工作步骤，等待授权确认。',
+                      contentChecksum: checksum,
+                      bundleVersion: '1.0.0',
+                      bundleChecksum: checksum,
+                      resources: [],
+                      sources: [],
+                    },
+                  },
+            );
           } else if (url.pathname.endsWith('/scene-skills')) {
-            if (workflowsDenied) {
+            if (workflowWorkspaceDenied) {
+              await route.fulfill({
+                status: 403,
+                headers: { 'x-allrice-panel-access-loss': 'workspace' },
+                json: {},
+              });
+            } else if (workflowsDenied) {
               await workflowRecheckReply.promise;
               await route.fulfill({ status: 403, json: {} });
             } else {
@@ -2048,7 +2074,7 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
             })
             .click();
           await workflowDetails
-            .getByText(personalWorkflow.description)
+            .getByText('私有工作步骤，等待授权确认。')
             .waitFor();
         } finally {
           workflowRecheckReply.resolve();
@@ -2069,6 +2095,44 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
           .click();
         await workflows.waitFor();
         await workflowCard.waitFor();
+        workflowDetailMissing = true;
+        await workflowCard
+          .getByRole('button', {
+            name: `查看${personalWorkflow.name}详情`,
+            exact: true,
+          })
+          .click();
+        await workflowCard.waitFor({ state: 'hidden' });
+        await workflowDetails.waitFor({ state: 'hidden' });
+        expect(
+          await shelf
+            .getByText(personalWorkflow.description, { exact: true })
+            .count(),
+        ).toBe(0);
+        await typeTabs.getByRole('tab', { name: '通用技能 9' }).click();
+        await shelf.getByRole('tablist', { name: '通用技能筛选' }).waitFor();
+        workflowWorkspaceDenied = true;
+        await typeTabs.getByRole('tab', { name: /^工作流程/ }).click();
+        await shelf
+          .getByText('当前账号或员工的面板权限已变化。', { exact: true })
+          .waitFor();
+        expect(await shelf.getByRole('article').count()).toBe(0);
+        expect(
+          await shelf
+            .getByRole('button', { name: '重试', exact: true })
+            .count(),
+        ).toBe(0);
+        await shelf
+          .getByRole('button', { name: '返回聊天', exact: true })
+          .click();
+        await shelf.waitFor({ state: 'hidden' });
+        await page
+          .getByRole('button', { name: '职业技能', exact: true })
+          .click();
+        await shelf
+          .getByText('当前账号或员工的面板权限已变化。', { exact: true })
+          .waitFor();
+        expect(await shelf.getByRole('article').count()).toBe(0);
         await shelf
           .getByRole('button', { name: '返回聊天', exact: true })
           .click();

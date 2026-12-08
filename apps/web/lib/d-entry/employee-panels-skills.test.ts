@@ -133,6 +133,7 @@ it('classifies workspace loss during final cookie validation as authorization de
   });
   const response = await get();
   expect(response.status).toBe(403);
+  expect(response.headers.get('x-allrice-panel-access-loss')).toBe('workspace');
   expect(await response.json()).not.toHaveProperty('personalSkills');
   expect(ports.catalog).toHaveBeenCalledOnce();
 });

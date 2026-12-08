@@ -108,6 +108,7 @@ import {
 } from './employee-vocational-plugin-card';
 import { EmployeeVocationalSkillLayer } from './employee-vocational-skill-layer';
 import {
+  panelReadAccessLoss,
   panelReadDenied,
   panelReadRetryable,
   panelReadStatus,
@@ -126,7 +127,9 @@ const sections = [
 ] as const;
 type Section = (typeof sections)[number][0];
 const industryPackages: readonly VocationalIndustryPackage[] = [];
-type PublishedWorkflows = Awaited<ReturnType<typeof readVocationalWorkflows>>;
+type PublishedWorkflows = ReadonlyArray<
+  Awaited<ReturnType<typeof readVocationalWorkflows>>[number]
+>;
 type ShelfEmployee = {
   id: string;
   name: string;
@@ -622,6 +625,7 @@ function VocationalView({
   );
   const [workflowRead, setWorkflowRead] = useState(0);
   const [workflowFailure, setWorkflowFailure] = useState<'retry' | 'error'>();
+  const withdrawnWorkflows = useRef(new Map<string, symbol>());
   const [catalog, setCatalog] = useState(() =>
     cache.get<VocationalCatalog>(scope, 'skills'),
   );
@@ -822,12 +826,21 @@ function VocationalView({
     if (!scope.threadId) return;
     const read = new AbortController();
     const signal = AbortSignal.any([read.signal, scopeSignal]);
+    const withdrawnAtStart = new Map(withdrawnWorkflows.current);
     const settle = (items: PublishedWorkflows) => {
       if (signal.aborted) return;
-      setPublishedWorkflows(items);
+      const visibleItems = items.filter(({ ref }) => {
+        const key = JSON.stringify(ref);
+        const withdrawn = withdrawnWorkflows.current.get(key);
+        if (!withdrawn) return true;
+        if (withdrawn !== withdrawnAtStart.get(key)) return false;
+        withdrawnWorkflows.current.delete(key);
+        return true;
+      });
+      setPublishedWorkflows(visibleItems);
       setSelection((current) =>
         current?.workflow &&
-        !items?.some(
+        !visibleItems.some(
           ({ id, ref }) =>
             id === current.id &&
             JSON.stringify(ref) === JSON.stringify(current.workflow),
@@ -873,7 +886,19 @@ function VocationalView({
       },
       (error) => {
         if (signal.aborted) return;
-        if ([401, 403].includes(panelReadStatus(error) ?? 0)) {
+        const status = panelReadStatus(error);
+        if (status === 404 && !panelReadAccessLoss(error)) {
+          const removed = JSON.stringify(workflow);
+          withdrawnWorkflows.current.set(removed, Symbol());
+          cache.forgetEmployeeResource(scope, 'workflows');
+          setPublishedWorkflows((items) =>
+            items?.filter(({ ref }) => JSON.stringify(ref) !== removed),
+          );
+          setWorkflowBody(undefined);
+          setSelection(undefined);
+          return;
+        }
+        if (panelReadDenied(error)) {
           cache.readFailed(scope, 'workflows', error);
           setPublishedWorkflows(undefined);
           setWorkflowBody(undefined);
@@ -1023,7 +1048,10 @@ function VocationalView({
       return true;
     } catch (error) {
       if (signal.aborted || finishIfEmployeeRemoved()) return false;
-      if (panelReadDenied(error) && panelReadStatus(error) !== 404) {
+      if (
+        panelReadDenied(error) &&
+        (panelReadStatus(error) !== 404 || panelReadAccessLoss(error))
+      ) {
         cache.readFailed(scope, 'skills', error);
         return false;
       }
