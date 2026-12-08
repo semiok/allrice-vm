@@ -2016,30 +2016,30 @@ suite('production account idle ownership', () => {
         });
 
         const observedControl = vi.spyOn(control, 'get');
-        const readHost = readers.account.read;
-        const readScopes: boolean[] = [];
-        const observedHostReads = vi
-          .spyOn(readers.account, 'read')
-          .mockImplementation((personId) => {
-            const active = PostgresPersonVmStore.proofReadSignalFor(personId);
-            readScopes.push(
-              personId === host.personId && active?.aborted === false,
-            );
-            return readHost(personId);
-          });
+        const observedAttached = vi.spyOn(control, 'attached');
+        const observedHostReads = vi.spyOn(readers.account, 'read');
+        const observedVmReads = vi.spyOn(readers.vm, 'read');
         try {
           await expect(
             assembly.runningControl(host, signal, undefined, true),
           ).resolves.toBe(guest);
-          expect(observedControl).toHaveBeenLastCalledWith(
-            host,
-            jobId,
-            signal,
-            { shortRead: true },
+          expect(observedControl).not.toHaveBeenCalled();
+          expect(observedAttached).toHaveBeenCalledExactlyOnceWith(host, jobId);
+          const tx = observedHostReads.mock.calls[0]?.[1];
+          expect(typeof tx).toBe('function');
+          expect(observedHostReads).toHaveBeenCalledExactlyOnceWith(
+            host.personId,
+            tx,
           );
-          expect(readScopes).toEqual([true, true]);
+          expect(observedVmReads).toHaveBeenCalledExactlyOnceWith(
+            host.personId,
+            expect.any(AbortSignal),
+            tx,
+          );
         } finally {
+          observedVmReads.mockRestore();
           observedHostReads.mockRestore();
+          observedAttached.mockRestore();
           observedControl.mockRestore();
         }
 
@@ -2174,14 +2174,14 @@ suite('production account idle ownership', () => {
           code: 'AUTHORIZATION_DENIED',
         });
 
-        // Hold get()'s physical read. runningControl uses the raw VM store.
+        // Hold the joined physical read while the attached Guest retires.
         const getChecked = deferred();
         const returnRow = deferred();
         const read = readers.vm.read;
         const reads = vi
           .spyOn(readers.vm, 'read')
-          .mockImplementationOnce(async (personId, active) => {
-            const row = await read(personId, active);
+          .mockImplementationOnce(async (personId, active, tx) => {
+            const row = await read(personId, active, tx);
             getChecked.resolve();
             await returnRow.promise;
             return row;
@@ -2213,6 +2213,9 @@ suite('production account idle ownership', () => {
 
         const nextOwner = new AbortController();
         entry.guest = { ...guest, revoked: nextOwner.signal };
+        const attachment = vi
+          .spyOn(control, 'attached')
+          .mockReturnValueOnce(null);
         const get = control.get;
         const calls = vi
           .spyOn(control, 'get')
@@ -2231,6 +2234,7 @@ suite('production account idle ownership', () => {
           });
           expect(nextOwner.signal.aborted).toBe(true);
         } finally {
+          attachment.mockRestore();
           calls.mockRestore();
         }
       } finally {
