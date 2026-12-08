@@ -46,7 +46,6 @@ import {
   accountTurnPreparationV2,
   accountTurnPreparationWire,
 } from '../account-capabilities/turn-context-wire.js';
-import { accountModelSyncCapability } from '../account-capabilities/model-wire.js';
 import { accountGuestProviderProof } from '../account-terminal-provider.js';
 import {
   accountEmployeeToolPromptProof,
