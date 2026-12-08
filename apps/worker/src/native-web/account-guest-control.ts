@@ -2,6 +2,7 @@ import type { z as Zod } from 'zod';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createRequire } from 'node:module';
 import { timingSafeEqual } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import type {
   DEntryAccountHostKey,
@@ -293,6 +294,30 @@ export function installAccountModelWriteFence(ctx: Context) {
       active.delete(result);
     }
   };
+}
+
+/** The deadline rules out a late append. Native quiescence and the Session
+ * durability barrier join any append that already crossed that deadline gate. */
+export async function joinAccountModelMaintenance(
+  deadline: number,
+  signal: AbortSignal,
+  agent: Pick<Agent, 'whenIdle'>,
+  assertCurrent: () => void,
+  flush: () => Promise<boolean>,
+) {
+  let remaining = deadline - performance.now();
+  while (remaining > 0) {
+    await delay(Math.ceil(remaining), undefined, { signal });
+    remaining = deadline - performance.now();
+  }
+  signal.throwIfAborted();
+  assertCurrent();
+  await agent.whenIdle();
+  signal.throwIfAborted();
+  assertCurrent();
+  if (!(await flush())) throw Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
+  signal.throwIfAborted();
+  assertCurrent();
 }
 
 export async function apply(ctx: Context, config: Configuration) {
@@ -1354,6 +1379,37 @@ export async function apply(ctx: Context, config: Configuration) {
         guestMonoMs: performance.now(),
       });
     },
+    'join-model-sync-v4': async (
+      args: {
+        id: string;
+        binding: DEntryEmployeeSessionBinding;
+        operation: unknown;
+        deadline: unknown;
+      },
+      signal: AbortSignal,
+    ) => {
+      const operation = accountModelSyncOperation(z).parse(args.operation);
+      const deadline = z.number().finite().positive().parse(args.deadline);
+      const id = args.id as SessionId;
+      const agent = ctx.agents.get(id);
+      const session = agent?.session;
+      if (!modelWrite || !agent || !session)
+        throw Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
+      const assertCurrent = () => {
+        if (ctx.agents.get(id) !== agent || ctx.sessions.get(id) !== session)
+          throw Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
+        assertNativeEmployeeAgent(ctx, agent, args.binding);
+      };
+      assertCurrent();
+      await joinAccountModelMaintenance(
+        deadline,
+        signal,
+        agent,
+        assertCurrent,
+        () => ctx.sessions.flush(session),
+      );
+      return { ...operation, sessionId: id, deadline, joined: true };
+    },
     'sync-model-v4': async (
       args: {
         id: string;
@@ -1423,6 +1479,8 @@ export async function apply(ctx: Context, config: Configuration) {
       // DSH owns receipt retention and serializes its native model write.
       // Bind the exact unoffered A4 occurrence while the controller awaits its
       // model checks. The Host retains admission authority until this joins.
+      if (performance.now() >= deadline)
+        return { ...operation, deferred: true };
       const held = receipts
         ? ctx.fileUploads.bindPrompt(agent, receipts, operation.requestId)
         : undefined;

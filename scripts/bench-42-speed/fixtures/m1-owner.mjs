@@ -720,6 +720,7 @@ export function createM1AllRiceOwner({ personVmTemplate }) {
     registered = false,
     sealIncomplete = false;
   const captureRecovery = [];
+  let traceSealPid;
   const fixture = (name) =>
     join(checkout, 'scripts/bench-42-speed/fixtures', name);
   async function db(action, signal) {
@@ -1465,6 +1466,9 @@ export function createM1AllRiceOwner({ personVmTemplate }) {
         };
       };
     },
+    get traceSealPid() {
+      return traceSealPid;
+    },
     async close(signal) {
       let workerStop;
       let watchdogStop;
@@ -1520,6 +1524,7 @@ export function createM1AllRiceOwner({ personVmTemplate }) {
                         'm1-worker-trace-seal-unconfirmed',
                       );
                       traceSeal = 'sealed';
+                      traceSealPid = worker.pid;
                       break;
                     }
                     await delay(50, undefined, { signal: active });
@@ -1652,8 +1657,6 @@ export function createM1AllRiceOwner({ personVmTemplate }) {
       return {
         runId: input.runId,
         released: true,
-        traceSealPid:
-          workerStop?.traceSeal === 'sealed' ? workerStop.pid : undefined,
       };
     },
   };

@@ -653,7 +653,6 @@ async function run(options: Options, signal: AbortSignal) {
   let sealedWireEvents: WireEvent[] | undefined;
   let workerTrace: WorkerEvent[] = [];
   let traceReceipt: unknown;
-  let traceSealPid: number | undefined;
   let guestTrace: ReturnType<typeof guestEvents> = [];
   let lockTrace: ReturnType<typeof pgLockEvents> = [];
   let guestTraceFailure: string | undefined;
@@ -1280,18 +1279,26 @@ async function run(options: Options, signal: AbortSignal) {
                 ? [{ session, receipt }]
                 : [];
             });
-            await cleanupLane.retireSchedules(
-              owned,
-              AbortSignal.any([signal, AbortSignal.timeout(240_000)]),
-            );
-            await append(
-              'schedule-cleanup.jsonl',
-              owned.map(({ session, receipt }) => ({
-                sessionKey: keyOf(session),
-                taskId: receipt.id,
-                confirmedAbsent: true,
-              })),
-            );
+            try {
+              await cleanupLane.retireSchedules(
+                owned,
+                AbortSignal.any([signal, AbortSignal.timeout(240_000)]),
+              );
+              await append(
+                'schedule-cleanup.jsonl',
+                owned.map(({ session, receipt }) => ({
+                  sessionKey: keyOf(session),
+                  taskId: receipt.id,
+                  confirmedAbsent: true,
+                })),
+              );
+            } catch (error) {
+              // Retiring the synthetic tasks follows both durability reads.
+              // The fixture release below still has to prove its own cleanup.
+              await append('schedule-cleanup.jsonl', [
+                { failure: failureCode(error), count: owned.length },
+              ]);
+            }
           }
         } finally {
           const closed = await Promise.allSettled(
@@ -1329,7 +1336,6 @@ async function run(options: Options, signal: AbortSignal) {
           receipt.runId === runId && receipt.released === true,
           'owner-release-unconfirmed',
         );
-        traceSealPid = receipt.traceSealPid;
       }
     });
     await dispose('provider', async () => provider?.close());
@@ -1413,6 +1419,7 @@ async function run(options: Options, signal: AbortSignal) {
         rm(root, { force: true, recursive: true }),
       );
   }
+  const traceSealPid = owner?.traceSealPid;
   const traceComplete =
     completeTrace(traceReceipt, workerTrace, runId) &&
     fixtureTraceSealed(traceReceipt, runId, traceSealPid);

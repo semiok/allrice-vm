@@ -763,6 +763,7 @@ process.stdout.write(JSON.stringify(files.map((file) => sources.get(file))));
       }
       if (path.endsWith('/account-host/tasks.js')) {
         expect(loaded.source).toContain('.a4ModelSync("sent",');
+        expect(loaded.source).toContain('.a4ModelSync("retire",');
         expect(loaded.source).toContain('.a4ModelSync("settled",');
       }
       if (path.endsWith('/native-model-turn/execution.js')) {

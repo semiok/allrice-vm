@@ -3572,6 +3572,15 @@ export function workerTraceHooks(checkout, probe) {
             'a4-model-sync-' + phase,
           );
         }
+        const retire = 'const exit = await job.cancelAndWait(';
+        source = replaceObservation(
+          source,
+          retire,
+          use +
+            '.a4ModelSync("retire", operation, binding.nativeSessionId);\n' +
+            retire,
+          'a4-model-sync-retire',
+        );
         for (const [marker, phase] of [
           ["stage = 'inbox-offer';", 'start'],
           ['offered = true;', 'invoke'],

@@ -37,6 +37,7 @@ import { expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import {
   installAccountModelWriteFence,
+  joinAccountModelMaintenance,
   nativeDelegationIssuer,
   nativeDelegationReceipt,
   nativeDelegationResult,
@@ -63,6 +64,7 @@ import {
   requireAccountGuestProviders,
 } from './production-account-control.js';
 import { readStageAAccountGuestFiles } from './account-guest-artifacts.js';
+import { deferredPromptFact } from './prompt-observation.js';
 import type * as ProductionGuest from './account-guest-control.js';
 import type * as AccountTerminalProvider from './account-terminal-provider.js';
 
@@ -239,6 +241,71 @@ const accountReverse = {
   reverseOrigin: 'http://127.0.0.1',
   egressCapability: 'fixture',
 };
+
+it('waits for the expired model maintenance and Session durability while sibling work stays live', async () => {
+  const ctx = new Context();
+  const nativeWrite = deferredPromptFact<void>();
+  const siblingWork = deferredPromptFact<void>();
+  const durable = deferredPromptFact<boolean>();
+  try {
+    await ctx.plugin(AgentRegistry);
+    await ctx.plugin(SessionStore);
+    await ctx.plugin(SessionProjectionRegistry);
+    await ctx.plugin(SystemPrompt, {});
+    await ctx.plugin(ToolRuntime, {});
+    await ctx.plugin(LlmRuntime);
+    await ctx.plugin(AgentLoop, {});
+    const create = () =>
+      ctx.agents.create({
+        sessionId: SessionId(randomUUID()),
+        meta: { cwd: '/tmp' },
+        agentOptions: { provider: 'fixture', model: 'fixture' },
+      });
+    const { agent } = await create();
+    const { agent: sibling } = await create();
+    const ongoing = agent.runMaintenance(() => nativeWrite.promise);
+    const siblingFinished = vi.fn();
+    const other = sibling.runMaintenance(() =>
+      siblingWork.promise.then(siblingFinished),
+    );
+    const flushStarted = deferredPromptFact<void>();
+    const flush = vi.fn(() => {
+      flushStarted.resolve();
+      return durable.promise;
+    });
+    const check = vi.fn();
+    const completed = vi.fn();
+    const signal = new AbortController().signal;
+    const deadline = performance.now() + 10;
+    const joined = joinAccountModelMaintenance(
+      deadline,
+      signal,
+      agent,
+      check,
+      flush,
+    ).then(completed);
+    expect(check).not.toHaveBeenCalled();
+    await delay(20);
+    expect(flush).not.toHaveBeenCalled();
+    expect(completed).not.toHaveBeenCalled();
+    nativeWrite.resolve();
+    await ongoing;
+    await flushStarted.promise;
+    expect(performance.now()).toBeGreaterThanOrEqual(deadline);
+    expect(completed).not.toHaveBeenCalled();
+    durable.resolve(true);
+    await joined;
+    expect(completed).toHaveBeenCalledOnce();
+    expect(siblingFinished).not.toHaveBeenCalled();
+    siblingWork.resolve();
+    await other;
+  } finally {
+    nativeWrite.resolve();
+    durable.resolve(true);
+    siblingWork.resolve();
+    await ctx.scope.dispose();
+  }
+});
 
 it.each([false, true])(
   'refuses a late model append with root shutdown %s',

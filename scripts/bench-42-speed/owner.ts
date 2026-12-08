@@ -47,9 +47,8 @@ export type Owner = {
     signal: AbortSignal,
     observe: RestartObserver,
   ): Promise<ConfirmRestart>;
-  close(
-    signal: AbortSignal,
-  ): Promise<{ runId: string; released: true; traceSealPid?: number }>;
+  readonly traceSealPid: number | undefined;
+  close(signal: AbortSignal): Promise<{ runId: string; released: true }>;
 };
 
 export type ConfirmRestart = (signal: AbortSignal) => Promise<Restart>;

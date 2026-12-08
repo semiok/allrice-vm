@@ -138,11 +138,17 @@ export async function completeAccountModelSync(
   }
 }
 
-/** Local transport completion cannot join a potentially issued Guest write. */
+/** A lost transport receipt never authorizes the inbox offer. Settle its
+ * issued write only with an exact native maintenance join or Guest exit. */
 export async function joinAccountModelSync(
   operation: AccountModelSyncOperation,
   invoke: (beforeSend: () => void) => Promise<unknown>,
-  joinGuest: () => Promise<void>,
+  retireGuest: () => Promise<void>,
+  maintenance?: {
+    sessionId: string;
+    deadline: number;
+    readJoin: () => Promise<unknown>;
+  },
 ) {
   let sent = false;
   try {
@@ -161,7 +167,19 @@ export async function joinAccountModelSync(
   } catch (error) {
     if (sent) {
       try {
-        await joinGuest();
+        const receipt = await Promise.resolve()
+          .then(() => maintenance?.readJoin())
+          .catch(() => undefined);
+        if (
+          !maintenance ||
+          !isDeepStrictEqual(receipt, {
+            ...operation,
+            sessionId: maintenance.sessionId,
+            deadline: maintenance.deadline,
+            joined: true,
+          })
+        )
+          await retireGuest();
       } catch (joinError) {
         return { ok: false, joined: false, error, joinError } as const;
       }
@@ -919,6 +937,12 @@ export function createAccountHostTaskRuntime(
                   // Subtracting from receipt time can only shorten the grant.
                   const deadline =
                     guestMonoMs + Math.floor(hostDeadline - receivedAt);
+                  const target = {
+                    id: binding.nativeSessionId,
+                    binding,
+                    operation,
+                    deadline,
+                  };
                   modelSyncJoined = false;
                   const result = await joinAccountModelSync(
                     operation,
@@ -927,11 +951,8 @@ export function createAccountHostTaskRuntime(
                         entry,
                         'sync-model-v4',
                         {
-                          id: binding.nativeSessionId,
+                          ...target,
                           selected,
-                          binding,
-                          operation,
-                          deadline,
                           skipMatching: !needsLiveModel,
                           ...(receipts.length && { receipts }),
                         },
@@ -939,6 +960,9 @@ export function createAccountHostTaskRuntime(
                         owner,
                         assertAttached,
                         () => {
+                          preparing.throwIfAborted();
+                          if (performance.now() >= hostDeadline)
+                            throw unavailable();
                           modelSyncSent = true;
                           beforeSend();
                         },
@@ -954,6 +978,21 @@ export function createAccountHostTaskRuntime(
                         typeof exit?.timedOut !== 'boolean'
                       )
                         throw unavailable();
+                    },
+                    {
+                      sessionId: target.id,
+                      deadline,
+                      readJoin: () =>
+                        call(
+                          entry,
+                          'join-model-sync-v4',
+                          target,
+                          AbortSignal.timeout(
+                            input.configuration.cleanupTimeoutMs,
+                          ),
+                          owner,
+                          assertAttached,
+                        ),
                     },
                   );
                   modelSyncJoined = result.joined;

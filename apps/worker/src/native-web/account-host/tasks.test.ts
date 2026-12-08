@@ -70,6 +70,50 @@ it('waits for the original Guest exit when a model write loses its ACK', async (
   expect(send).toHaveBeenCalledOnce();
 });
 
+it('joins a timed-out model write on its original Session without retiring the shared Guest', async () => {
+  const operation = { id: 'operation', scopeId: 'claim', requestId: 'request' };
+  const timeout = new DOMException('control deadline', 'TimeoutError');
+  const retirement = vi.fn(async () => {});
+  const readJoin = vi.fn(async () => ({
+    ...operation,
+    sessionId: 'session',
+    deadline: 500,
+    joined: true,
+  }));
+  const send = vi.fn(async (beforeSend: () => void) => {
+    beforeSend();
+    throw timeout;
+  });
+  await expect(
+    joinAccountModelSync(operation, send, retirement, {
+      sessionId: 'session',
+      deadline: 500,
+      readJoin,
+    }),
+  ).resolves.toEqual({ ok: false, joined: true, error: timeout });
+  expect(readJoin).toHaveBeenCalledOnce();
+  expect(retirement).not.toHaveBeenCalled();
+  expect(send).toHaveBeenCalledOnce();
+
+  readJoin.mockResolvedValueOnce({
+    ...operation,
+    sessionId: 'another-session',
+    deadline: 500,
+    joined: true,
+  });
+  readJoin.mockRejectedValueOnce(timeout);
+  for (const count of [1, 2]) {
+    await expect(
+      joinAccountModelSync(operation, send, retirement, {
+        sessionId: 'session',
+        deadline: 500,
+        readJoin,
+      }),
+    ).resolves.toEqual({ ok: false, joined: true, error: timeout });
+    expect(retirement).toHaveBeenCalledTimes(count);
+  }
+});
+
 it('retains the model write fence when a queued Guest command cannot join', async () => {
   const operation = { id: 'operation', scopeId: 'claim', requestId: 'request' };
   const joinError = Error('physical exit unconfirmed');
