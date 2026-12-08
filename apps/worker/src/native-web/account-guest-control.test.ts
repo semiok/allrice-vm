@@ -193,8 +193,11 @@ it('joins a legacy picker Guest without a model writer before allowing replaceme
   const legacy = {
     providers: 'account-attachment-a2-terminal-team-follow-goal-profile-v13',
   };
-  const job = Promise.withResolvers<void>();
-  const stop = vi.fn(() => job.promise);
+  let confirmStop!: () => void;
+  const job = new Promise<void>((resolve) => {
+    confirmStop = resolve;
+  });
+  const stop = vi.fn(() => job);
   const checkPicker = (proof: object) =>
     requireAccountGuestProviders(
       proof,
@@ -216,7 +219,7 @@ it('joins a legacy picker Guest without a model writer before allowing replaceme
   expect(stop).toHaveBeenCalledOnce();
   await Promise.resolve();
   expect(settled).not.toHaveBeenCalled();
-  job.resolve();
+  confirmStop();
   await retired;
   expect(settled).toHaveBeenCalledWith(
     expect.objectContaining({ code: 'RUNTIME_NOT_READY' }),
