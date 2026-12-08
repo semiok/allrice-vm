@@ -617,21 +617,22 @@ describe('account browser directory', () => {
     vi.spyOn(profile, 'holdReleasedProfile').mockResolvedValue({
       injections: [],
     } as unknown as Awaited<ReturnType<typeof profile.holdReleasedProfile>>);
+    const pinTransaction = {} as BusinessTransaction;
     vi.spyOn(
       database,
       'requireDEntryAccountSessionChangeRoot',
-    ).mockImplementation(
-      async (_context, target) =>
-        ({
-          identity: { employeeVersionId: 'version', employeeRevision: 1 },
-          rootNativeSessionId:
-            target.threadId === root.threadId
-              ? root.nativeSessionId
-              : focused.nativeSessionId,
-        }) as Awaited<
-          ReturnType<typeof database.requireDEntryAccountSessionChangeRoot>
-        >,
-    );
+    ).mockImplementation(async (_context, target, _host, checkCarrier) => {
+      await checkCarrier?.(pinTransaction);
+      return {
+        identity: { employeeVersionId: 'version', employeeRevision: 1 },
+        rootNativeSessionId:
+          target.threadId === root.threadId
+            ? root.nativeSessionId
+            : focused.nativeSessionId,
+      } as Awaited<
+        ReturnType<typeof database.requireDEntryAccountSessionChangeRoot>
+      >;
+    });
     vi.spyOn(database, 'readDEntryAccountDirectory').mockResolvedValue({
       roots: [root, focused],
     } as Awaited<ReturnType<typeof database.readDEntryAccountDirectory>>);
@@ -681,6 +682,11 @@ describe('account browser directory', () => {
       });
     try {
       await vi.waitFor(() => expect(send).toHaveBeenCalledOnce());
+      expect(native.assertCurrent).toHaveBeenCalledWith(
+        context,
+        expect.any(AbortSignal),
+        pinTransaction,
+      );
       carrier.setSelection?.(focused);
       await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(2));
       update.resolve();

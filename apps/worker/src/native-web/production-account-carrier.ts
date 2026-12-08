@@ -84,6 +84,7 @@ import {
   readWorkerEmployeeWebSeal,
 } from '../d-entry/released-profile.js';
 import { scheduleEndpoints } from '../d-entry/schedules.js';
+import type { BusinessTransaction } from '../person-vm/production-dentry-business.js';
 import { sameModelRoute } from '@allrice/model-gateway';
 import {
   accountModelSelectionEnabled,
