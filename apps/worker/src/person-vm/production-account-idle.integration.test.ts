@@ -1890,9 +1890,9 @@ suite('production account idle ownership', () => {
           let timeouts = 0;
           const observed = vi
             .spyOn(readers.vm, 'read')
-            .mockImplementation(async (personId, active) => {
+            .mockImplementation(async (...args) => {
               try {
-                return await read(personId, active);
+                return await read(...args);
               } catch (error) {
                 if (
                   error instanceof Error &&
