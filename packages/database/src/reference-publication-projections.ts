@@ -1,13 +1,18 @@
-import type { RequestContext, WorkbenchDeliverable } from '@allrice/contracts';
-import { getDatabase } from './core/client.ts';
-import { workbenchFileAccess } from './workbench-file-access.ts';
+import type {
+  ContentPrincipal,
+  RequestContext,
+  WorkbenchDeliverable,
+} from '@allrice/contracts';
+import type { TransactionSql } from 'postgres';
+import { readWorkbenchFilePolicies } from './workbench-file-access.ts';
 
 /** Owner-only display association for the exact originals already on this page.
  * It neither grants publication access nor exposes originals to reference readers. */
 export async function readOwnedReferencePublications(
   context: RequestContext,
   objectIds: string[],
-  sql = getDatabase(),
+  sql: TransactionSql,
+  principal: ContentPrincipal,
 ) {
   const result = new Map<
     string,
@@ -30,8 +35,14 @@ export async function readOwnedReferencePublications(
     where s.organization_id=${context.organizationId} and s.workspace_id=${context.workspaceId!}
       and s.created_by=${context.actor.id} and s.publication_kind='file' and s.status='active'
       and s.publication_origin_object_id in ${sql(objectIds)}`;
+  if (!rows.length) return result;
+  const policies = await readWorkbenchFilePolicies(
+    sql,
+    principal,
+    rows.map((row) => row.object_id),
+  );
   for (const row of rows) {
-    const access = await workbenchFileAccess(context, row.object_id, sql);
+    const access = policies.get(row.object_id);
     if (
       !access?.canRead ||
       access.policy.owner_id !== context.actor.id ||

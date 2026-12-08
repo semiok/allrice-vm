@@ -10,6 +10,7 @@ import {
   PanelWriteReceiptQuerySchema,
   PanelWriteReceiptSchema,
   type WorkbenchDeliverable,
+  type ContentPrincipal,
   UuidSchema,
   type RequestContext,
   type StorageObject,
@@ -31,12 +32,13 @@ import { readContentPrincipal } from './content-maintenance.ts';
 import { isPlatformAdmin } from './platform-authority.ts';
 import {
   completeReferenceUpload,
-  canPublishReferenceFile,
   getReferenceFile,
   listReferenceRevisions,
   prepareReferenceUpload,
   referenceLibraryOptions,
   referenceSourceAccess,
+  readPublishableWorkbenchArtifacts,
+  readDeliverableReferenceRevisions,
 } from './reference-library.ts';
 import {
   businessDeliverablePredicate,
@@ -48,6 +50,7 @@ import { personalInstanceNameSql } from './employees/employee-instance-policy.ts
 import { allocateWorkbenchFileName } from './workbench-file-name.ts';
 import {
   readWorkbenchFilePolicy,
+  readWorkbenchFilePolicies,
   workbenchFileAccess,
   workbenchOriginFileAccess,
   type FilePolicyDatabase,
@@ -125,8 +128,8 @@ function scoped(context: RequestContext, workspaceId: string): RequestContext {
     throw new DataAccessError('authorization_denied');
   return { ...context, workspaceId };
 }
-async function facts(objectId: string, sql: FilePolicyDatabase) {
-  const [row] = await sql<Facts[]>`
+function workbenchFileFacts(sql: FilePolicyDatabase) {
+  return sql`
     select o.*,coalesce(d.file_name,f.file_name,p.file_name,r.file_name,'未命名文件') as file_name,
       d.series_id,d.id as artifact_id,d.version as artifact_version,d.business_deliverable,
       d.session_id as artifact_session_id,d.session_owner as artifact_session_owner,
@@ -142,6 +145,11 @@ async function facts(objectId: string, sql: FilePolicyDatabase) {
       from allrice_knowledge_revisions kr join allrice_knowledge_sources s on s.id=kr.knowledge_source_id
       where kr.file_object_id=o.id and s.ownership is not null and kr.status='published'
       order by kr.revision desc limit 1) r on true
+  `;
+}
+async function facts(objectId: string, sql: FilePolicyDatabase) {
+  const [row] = await sql<Facts[]>`
+    ${workbenchFileFacts(sql)}
     where o.id=${UuidSchema.parse(objectId)} and o.state='ready' and o.deleted_at is null and (o.retention_until is null or o.retention_until>clock_timestamp())
   `;
   if (!row) throw new DataAccessError('not_found');
@@ -592,18 +600,22 @@ export async function readPersonalWorkbenchFile(
   return file;
 }
 
-/** Personal directory only. Keep the shared catalog's audience and latest-series
- * semantics below intact for its existing reference and technical consumers. */
-export async function readWorkbenchDeliverables(
-  contextInput: RequestContext,
-  input: unknown,
+type DeliverableFilter = ReturnType<
+  typeof WorkbenchDeliverablesFilterSchema.parse
+>;
+type DeliverableCandidate = {
+  id: string;
+  category: WorkbenchDeliverable['category'];
+  sources: WorkbenchDeliverable['sources'];
+  favorite: boolean;
+};
+
+function deliverableDirectory(
+  db: TransactionSql,
+  context: RequestContext,
+  filter: DeliverableFilter,
 ) {
-  const filter = WorkbenchDeliverablesFilterSchema.parse(input),
-    context = scoped(contextInput, filter.workspaceId),
-    db = getDatabase();
-  const principal = await readContentPrincipal(context);
-  if (!principal) throw new DataAccessError('authorization_denied');
-  const cte = db`with ${personalWorkbenchOrigins(db, { organizationId: context.organizationId, workspaceId: filter.workspaceId, ownerId: context.actor.id })}, source_ids as (
+  return db`with ${personalWorkbenchOrigins(db, { organizationId: context.organizationId, workspaceId: filter.workspaceId, ownerId: context.actor.id }, { objectId: filter.objectId })}, source_ids as (
     select b.object_id,b.session_id from business b join origins o on o.id=b.object_id
     union select r.object_id,r.session_id from allrice_file_references r join origins o on o.id=r.object_id and o.category='upload'
       where r.owner_id=${context.actor.id}
@@ -629,101 +641,210 @@ export async function readWorkbenchDeliverables(
       and (${filter.category}='favorite' or ${filter.employeeInstanceId ?? null}::uuid is null or exists(select 1 from sources s
         where s.object_id=e.id and s.employee_instance_id=${filter.employeeInstanceId ?? null}::uuid))
       and position(lower(${filter.query}) in lower(e.file_name))>0
-      and (${filter.objectId ?? null}::uuid is null or e.id=${filter.objectId ?? null}::uuid)
   )`;
-  if (filter.cursor) {
-    const [cursor] = await db<
-      { id: string }[]
-    >`${cte} select id from filtered where id=${filter.cursor}`;
-    if (!cursor) throw new DataAccessError('not_found');
-  }
-  const [rows, employees, references] = await Promise.all([
-    db<
-      {
-        id: string;
-        category: 'artifact' | 'upload';
-        sources: WorkbenchDeliverable['sources'];
-        favorite: boolean;
-      }[]
-    >`${cte}
-      select * from filtered where (${filter.cursor ?? null}::uuid is null or
-        (created_at,id)<((select created_at from filtered where id=${filter.cursor ?? null}::uuid),${filter.cursor ?? null}::uuid))
-      order by created_at desc,id desc limit 51`,
-    db<{ id: string; name: string }[]>`${cte}
-      select id,name from (select distinct on(employee_instance_id) employee_instance_id as id,employee_name as name
-        from sources order by employee_instance_id,session_updated_at desc,session_id desc) names order by name,id`,
-    listReferenceRevisions(context, filter.workspaceId, undefined, true),
-  ]);
-  const referenceBySource = new Map(references.map((r) => [r.sourceId, r]));
-  const publicationByObject = await readOwnedReferencePublications(
-    context,
-    rows.slice(0, 50).map((row) => row.id),
-    db,
+}
+
+async function projectDeliverablePage(
+  tx: TransactionSql,
+  context: RequestContext,
+  principal: ContentPrincipal,
+  candidates: readonly DeliverableCandidate[],
+): Promise<WorkbenchDeliverable[]> {
+  if (!candidates.length) return [];
+  const ids = candidates.map((row) => row.id);
+  const records = await tx<Facts[]>`
+    /* workbench deliverable facts */
+    ${workbenchFileFacts(tx)}
+    where o.id=any(${ids}::uuid[]) and o.organization_id=${context.organizationId}
+      and o.workspace_id=${context.workspaceId} and o.owner_id=${principal.userId}
+      and o.state='ready' and o.deleted_at is null and (o.retention_until is null or o.retention_until>clock_timestamp())
+      and r.source_id is null
+  `;
+  const policies = await readWorkbenchFilePolicies(
+    tx,
+    principal,
+    records.map((row) => row.id),
   );
-  const files: WorkbenchDeliverable[] = [];
-  for (const row of rows.slice(0, 50)) {
-    try {
-      // Reuse the current file ACL, including reference revocation, after the
-      // owner-only candidate selection. Maintenance authority is never ownership.
-      const file = await readWorkbenchFile(context, row.id),
-        p = file.policy;
-      if (file.object.ownerId !== context.actor.id) continue;
-      files.push({
+  const files = new Map(
+    records
+      .filter((row) => policies.get(row.id)?.canRead !== false)
+      .map((row) => [row.id, row]),
+  );
+  const publishable = await readPublishableWorkbenchArtifacts(
+    tx,
+    context,
+    principal.writable
+      ? [...files.values()].flatMap((file) =>
+          file.artifact_id ? [file.artifact_id] : [],
+        )
+      : [],
+  );
+  const publications = await readOwnedReferencePublications(
+    context,
+    [...files.keys()],
+    tx,
+    principal,
+  );
+  const sourceIds = new Set<string>();
+  for (const id of files.keys()) {
+    const policy = policies.get(id)?.policy;
+    if (policy?.reference_enabled && policy.reference_source_id)
+      sourceIds.add(policy.reference_source_id);
+  }
+  const references = await readDeliverableReferenceRevisions(
+    tx,
+    context,
+    principal,
+    [...sourceIds],
+  );
+  const bySource = new Map(
+    references.map((reference) => [reference.sourceId, reference]),
+  );
+
+  return candidates.flatMap((candidate) => {
+    const row = files.get(candidate.id);
+    if (!row) return [];
+    const access = policies.get(row.id);
+    const policy = access?.policy;
+    return [
+      {
         objectId: row.id,
-        workspaceId: filter.workspaceId,
-        fileName: file.row.file_name,
-        mediaType: file.object.mediaType,
-        checksum: file.object.checksum,
-        sizeBytes: file.object.sizeBytes,
-        createdAt: file.row.created_at.toISOString(),
+        workspaceId: context.workspaceId!,
+        fileName: row.file_name,
+        mediaType: row.media_type,
+        checksum: row.checksum,
+        sizeBytes: Number(row.size_bytes),
+        createdAt: row.created_at.toISOString(),
         ownedByMe: true,
-        canMaintain: file.canMaintain,
-        revision: p?.revision ?? 0,
+        canMaintain: access?.canMaintain ?? principal.writable,
+        revision: policy?.revision ?? 0,
         sharing: {
-          scope: p?.scope ?? 'personal',
-          departmentIds: p?.department_ids ?? [],
-          departmentNames: file.departments.map((d) => d.name),
+          scope: policy?.scope ?? 'personal',
+          departmentIds: policy?.department_ids ?? [],
+          departmentNames:
+            access?.departments.map((department) => department.name) ?? [],
         },
-        category: row.category,
-        sessionIds: row.sources.map((source) => source.sessionId),
+        category: candidate.category,
+        sessionIds: candidate.sources.map((source) => source.sessionId),
         artifact:
-          row.category === 'artifact' &&
-          file.row.artifact_id &&
-          file.row.artifact_session_id
+          candidate.category === 'artifact' &&
+          row.artifact_id &&
+          row.artifact_session_id
             ? {
-                id: file.row.artifact_id,
-                sessionId: file.row.artifact_session_id,
-                version: file.row.artifact_version!,
+                id: row.artifact_id,
+                sessionId: row.artifact_session_id,
+                version: row.artifact_version!,
               }
             : null,
         origin:
-          row.category === 'artifact' ? 'business-deliverable' : 'user-upload',
-        sources: row.sources,
-        favorite: row.favorite,
-        canPublishReference: await canPublishReferenceFile(
-          context,
-          file,
-          principal.writable,
-          db,
-        ),
-        publication: publicationByObject.get(row.id) ?? null,
-        isReference: p?.reference_enabled ?? false,
+          candidate.category === 'artifact'
+            ? 'business-deliverable'
+            : 'user-upload',
+        sources: candidate.sources,
+        favorite: candidate.favorite,
+        canPublishReference:
+          principal.writable &&
+          (row.artifact_id
+            ? publishable.has(row.artifact_id)
+            : candidate.category === 'upload'),
+        publication: publications.get(row.id) ?? null,
+        isReference: policy?.reference_enabled ?? false,
         reference:
-          p?.reference_enabled && p.reference_source_id
-            ? (referenceBySource.get(p.reference_source_id) ?? null)
+          policy?.reference_enabled && policy.reference_source_id
+            ? (bySource.get(policy.reference_source_id) ?? null)
             : null,
-      });
-    } catch (error) {
-      if (!(error instanceof DataAccessError)) throw error;
-    }
-  }
-  if (filter.objectId && !files.length) throw new DataAccessError('not_found');
-  return WorkbenchDeliverablesCatalogSchema.parse({
-    viewerId: context.actor.id,
-    files,
-    employees,
-    nextCursor: rows.length > 50 ? rows[49]!.id : null,
+      },
+    ];
   });
+}
+
+/** Personal directory and exact file metadata share one authorization snapshot. */
+export async function readWorkbenchDeliverables(
+  contextInput: RequestContext,
+  input: unknown,
+) {
+  const filter = WorkbenchDeliverablesFilterSchema.parse(input);
+  const context = scoped(contextInput, filter.workspaceId);
+  return getDatabase().begin(
+    'isolation level repeatable read read only',
+    async (tx) => {
+      const principal = await readContentPrincipal(context, tx);
+      if (!principal) throw new DataAccessError('authorization_denied');
+      const directory = deliverableDirectory(tx, context, filter);
+      if (filter.objectId) {
+        if (filter.cursor) throw new DataAccessError('not_found');
+        const rows = await tx<
+          DeliverableCandidate[]
+        >`${directory} select * from filtered`;
+        const files = await projectDeliverablePage(
+          tx,
+          context,
+          principal,
+          rows,
+        );
+        if (!files.length) throw new DataAccessError('not_found');
+        return WorkbenchDeliverablesCatalogSchema.parse({
+          viewerId: principal.userId,
+          files,
+          employees: [],
+          nextCursor: null,
+        });
+      }
+      if (filter.cursor) {
+        const [cursor] =
+          await tx`${directory} select id from filtered where id=${filter.cursor}`;
+        if (!cursor) throw new DataAccessError('not_found');
+      }
+      const rows = await tx<DeliverableCandidate[]>`${directory}
+      select * from filtered where (${filter.cursor ?? null}::uuid is null or
+        (created_at,id)<((select created_at from filtered where id=${filter.cursor ?? null}::uuid),${filter.cursor ?? null}::uuid))
+      order by created_at desc,id desc limit 51`;
+      const employees = await tx<{ id: string; name: string }[]>`${directory}
+      select id,name from (select distinct on(employee_instance_id) employee_instance_id as id,employee_name as name
+        from sources order by employee_instance_id,session_updated_at desc,session_id desc) names order by name,id`;
+      const files = await projectDeliverablePage(
+        tx,
+        context,
+        principal,
+        rows.slice(0, 50),
+      );
+      return WorkbenchDeliverablesCatalogSchema.parse({
+        viewerId: principal.userId,
+        files,
+        employees,
+        nextCursor: rows.length > 50 ? rows[49]!.id : null,
+      });
+    },
+  );
+}
+
+/** The badge observes the same first page as the unfiltered owner directory. */
+export async function readWorkbenchDeliverableIds(
+  contextInput: RequestContext,
+  workspaceId: string,
+) {
+  const context = scoped(contextInput, workspaceId);
+  return getDatabase().begin(
+    'isolation level repeatable read read only',
+    async (tx) => {
+      const principal = await readContentPrincipal(context, tx);
+      if (!principal) throw new DataAccessError('authorization_denied');
+      const rows = await tx<{ id: string }[]>`with ${personalWorkbenchOrigins(
+        tx,
+        {
+          organizationId: context.organizationId,
+          workspaceId,
+          ownerId: principal.userId,
+        },
+        {},
+      )}
+      select id from origins order by created_at desc,id desc limit 50`;
+      const ids = rows.map((row) => row.id);
+      if (!ids.length) return ids;
+      const policies = await readWorkbenchFilePolicies(tx, principal, ids);
+      return ids.filter((id) => policies.get(id)?.canRead !== false);
+    },
+  );
 }
 
 export async function setWorkbenchFileFavorite(

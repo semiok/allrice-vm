@@ -1,7 +1,8 @@
-import type { TransactionSql } from 'postgres';
+import type { Fragment, TransactionSql } from 'postgres';
 import {
   ContentOwnershipSchema,
   UuidSchema,
+  type ContentOwnership,
   type Visibility,
   type ContentPrincipal,
   type WorkbenchFileSharing,
@@ -14,6 +15,8 @@ import {
 import {
   readContentPrincipal,
   getContentAccess,
+  readContentOwnershipAccess,
+  readContentWorkspaceMemberships,
   type ContentIdentity,
 } from './content-maintenance.ts';
 
@@ -86,20 +89,28 @@ export interface WorkbenchFilePolicy {
   revision: number;
 }
 
+function selectFilePolicy(
+  sql: FilePolicyDatabase,
+  objectId: string | Fragment,
+  lock: 'share' | 'update' | false = false,
+) {
+  return sql`select p.* from allrice_workbench_file_policies p
+    where p.object_id=${objectId}
+      or p.series_id in (select d.series_id from allrice_deliverable_versions d where d.object_id=${objectId})
+      or p.reference_source_id in (select r.knowledge_source_id from allrice_knowledge_revisions r where r.file_object_id=${objectId})
+    order by p.object_id limit 1
+    ${lock === 'update' ? sql`for update` : lock === 'share' ? sql`for share` : sql``}`;
+}
+
 export async function readWorkbenchFilePolicy(
   objectId: string,
   sql: FilePolicyDatabase = getDatabase(),
   lock: 'share' | 'update' | false = false,
 ) {
   if (!(await workbenchFileSchemaReady(sql))) return null;
-  const [policy] = await sql<WorkbenchFilePolicy[]>`
-    select p.* from allrice_workbench_file_policies p
-    where p.object_id=${objectId}
-      or p.series_id in (select d.series_id from allrice_deliverable_versions d where d.object_id=${objectId})
-      or p.reference_source_id in (select r.knowledge_source_id from allrice_knowledge_revisions r where r.file_object_id=${objectId})
-    order by p.object_id limit 1
-    ${lock === 'update' ? sql`for update` : lock === 'share' ? sql`for share` : sql``}
-  `;
+  const [policy] = await sql<
+    WorkbenchFilePolicy[]
+  >`${selectFilePolicy(sql, objectId, lock)}`;
   return policy ?? null;
 }
 
@@ -144,19 +155,33 @@ export async function workbenchFileAccess(
           and archived_at is null order by id
         ${lockForWrite ? sql`for share` : sql``}`
     : [];
+  return evaluateFileAccess(
+    principal,
+    current,
+    departments,
+    publication?.status,
+  );
+}
+
+function evaluateFileAccess(
+  principal: ContentPrincipal | null,
+  policy: WorkbenchFilePolicy,
+  departments: { id: string; name: string }[],
+  publicationStatus?: string,
+) {
   // Publication policies govern the retained copy only. Tenant maintenance
   // levels do not grant publisher rights or membership in another department.
-  const publicationOwner = principal?.userId === current.owner_id;
+  const publicationOwner = principal?.userId === policy.owner_id;
   const publicationRead =
-    publication?.status === 'active' &&
-    principal?.organizationId === current.organization_id &&
+    publicationStatus === 'active' &&
+    principal?.organizationId === policy.organization_id &&
     (publicationOwner ||
-      current.scope === 'company' ||
-      (current.scope === 'departments' &&
+      policy.scope === 'company' ||
+      (policy.scope === 'departments' &&
         principal.departmentId !== null &&
         departments.some((d) => d.id === principal.departmentId)));
   return {
-    ...(publication
+    ...(publicationStatus !== undefined
       ? {
           canRead: !!publicationRead,
           canMaintain: !!(
@@ -165,10 +190,63 @@ export async function workbenchFileAccess(
             principal?.writable
           ),
         }
-      : evaluateWorkbenchFilePolicy(principal, current)),
-    policy: current,
+      : evaluateWorkbenchFilePolicy(principal, policy)),
+    policy,
     departments,
   };
+}
+
+/**
+ * Same policy selection and evaluation, on IDs already scoped to the current
+ * directory page or its published copies. The caller owns the read snapshot.
+ */
+export async function readWorkbenchFilePolicies(
+  tx: TransactionSql,
+  principal: ContentPrincipal,
+  objectIds: readonly string[],
+) {
+  if (!objectIds.length)
+    return new Map<string, ReturnType<typeof evaluateFileAccess>>();
+  const rows = await tx<
+    {
+      id: string;
+      policy: WorkbenchFilePolicy;
+      publication_status: string | null;
+      departments: { id: string; name: string }[];
+    }[]
+  >`
+    select requested.id, to_jsonb(p) as policy, s.status as publication_status,
+      coalesce(departments.items, '[]'::jsonb) as departments
+    from unnest(${[...objectIds]}::uuid[]) as requested(id)
+    join lateral (${selectFilePolicy(tx, tx`requested.id`)}) p on true
+    left join allrice_knowledge_sources s on s.id=p.reference_source_id
+      and s.organization_id=p.organization_id and s.publication_kind is not null
+    left join lateral (
+      select jsonb_agg(jsonb_build_object('id',d.id,'name',d.name) order by d.id) as items
+      from allrice_departments d
+      where d.organization_id=p.organization_id and d.id=any(p.department_ids)
+        and d.archived_at is null
+    ) departments on true`;
+  return new Map(
+    rows.map((row) => [
+      row.id,
+      evaluateFileAccess(
+        principal,
+        row.policy,
+        row.departments,
+        row.publication_status ?? undefined,
+      ),
+    ]),
+  );
+}
+
+function selectOriginReference(
+  sql: FilePolicyDatabase,
+  objectId: string | Fragment,
+) {
+  return sql`select s.ownership,s.status,s.legacy_company_asset_id
+    from allrice_knowledge_revisions r join allrice_knowledge_sources s on s.id=r.knowledge_source_id
+    where r.file_object_id=${objectId} and s.ownership is not null limit 1`;
 }
 
 /** Evaluate the original immutable file, never the snapshot creator's role. */
@@ -245,9 +323,7 @@ export async function workbenchOriginFileAccess(
       legacy_company_asset_id: string | null;
     }[]
   >`
-    select s.ownership,s.status,s.legacy_company_asset_id
-    from allrice_knowledge_revisions r join allrice_knowledge_sources s on s.id=r.knowledge_source_id
-    where r.file_object_id=${origin.id} and s.ownership is not null limit 1
+    ${selectOriginReference(sql, origin.id)}
   `;
   if (reference) {
     if (reference.status !== 'active' || reference.legacy_company_asset_id)
@@ -273,6 +349,138 @@ export async function workbenchOriginFileAccess(
   };
 }
 
+function selectReferenceBinding(
+  sql: FilePolicyDatabase,
+  sourceId: string | Fragment,
+  organizationId: string,
+) {
+  return sql`select b.origin_object_id from allrice_workbench_reference_bindings b
+    join allrice_knowledge_sources s on s.id=b.source_id and s.organization_id=b.organization_id
+    where b.source_id=${sourceId} and b.organization_id=${organizationId}
+      and s.publication_kind is null and s.legacy_company_asset_id is null`;
+}
+
+// Older artifact snapshots predate workbench bindings. Use the exact
+// version/policy relation, whose owner can differ from the copy's creator.
+function selectLegacyReferenceOrigins(
+  sql: FilePolicyDatabase,
+  sourceId: string | Fragment,
+  organizationId: string,
+) {
+  return sql`select o.owner_id,o.workspace_id from allrice_knowledge_sources s
+    join allrice_knowledge_revisions r on r.knowledge_source_id=s.id
+    join allrice_deliverable_versions v on v.id=r.source_artifact_version_id
+      and v.organization_id=s.organization_id
+    join allrice_storage_objects o on o.id=v.object_id and o.organization_id=s.organization_id
+    where s.id=${sourceId} and s.organization_id=${organizationId}
+      and s.publication_kind is null and s.legacy_company_asset_id is null
+    union
+    select o.owner_id,o.workspace_id from allrice_knowledge_sources s
+    join allrice_workbench_file_policies p on p.reference_source_id=s.id
+      and p.organization_id=s.organization_id
+    join allrice_storage_objects o on o.id=p.object_id and o.organization_id=s.organization_id
+    where s.id=${sourceId} and s.organization_id=${organizationId}
+      and s.publication_kind is null and s.legacy_company_asset_id is null`;
+}
+
+/** Directory links use the same bound or historical origins within one snapshot.
+ * Brand files are outside this surface and cannot own ordinary reference bindings. */
+export async function readDeliverableReferenceAccess(
+  tx: TransactionSql,
+  principal: ContentPrincipal,
+  workspaceId: string,
+  sourceIds: readonly string[],
+) {
+  const result = new Map<string, { canRead: boolean; canMaintain: boolean }>();
+  if (!sourceIds.length) return result;
+  const { organizationId, userId } = principal;
+  const rows = await tx<
+    {
+      source_id: string;
+      bound: boolean;
+      object_id: string | null;
+      owner_id: string | null;
+      workspace_id: string | null;
+      ownership: unknown;
+      status: string | null;
+      legacy_company_asset_id: string | null;
+    }[]
+  >`
+    select requested.id as source_id,b.origin_object_id is not null as bound,
+      o.id as object_id,coalesce(o.owner_id,old.owner_id) as owner_id,
+      coalesce(o.workspace_id,old.workspace_id) as workspace_id,ref.*
+    from unnest(${[...sourceIds]}::uuid[]) as requested(id)
+    left join lateral (${selectReferenceBinding(tx, tx`requested.id`, organizationId)}) b on true
+    left join allrice_storage_objects o on o.id=b.origin_object_id and o.organization_id=${organizationId}
+      and o.state='ready' and o.deleted_at is null and (o.retention_until is null or o.retention_until>clock_timestamp())
+      and exists(select 1 from allrice_workspaces w where w.id=o.workspace_id and w.archived_at is null)
+      and not ${brandMediaAiObject(tx, 'o')}
+    left join lateral (${selectOriginReference(tx, tx`o.id`)}) ref on true
+    left join lateral (${selectLegacyReferenceOrigins(tx, tx`requested.id`, organizationId)}) old
+      on b.origin_object_id is null
+  `;
+  const memberships = await readContentWorkspaceMemberships(tx, principal, [
+    ...new Set(
+      rows.flatMap((row) =>
+        row.workspace_id && row.workspace_id !== workspaceId
+          ? [row.workspace_id]
+          : [],
+      ),
+    ),
+  ]);
+  memberships.set(workspaceId, principal.writable);
+  const policies = await readWorkbenchFilePolicies(tx, principal, [
+    ...new Set(rows.flatMap((row) => (row.object_id ? [row.object_id] : []))),
+  ]);
+  const retainedOrigins = new Map<string, ContentOwnership>();
+  for (const row of rows) {
+    if (
+      row.object_id &&
+      !policies.has(row.object_id) &&
+      row.ownership &&
+      row.status === 'active' &&
+      !row.legacy_company_asset_id
+    )
+      retainedOrigins.set(
+        row.object_id,
+        ContentOwnershipSchema.parse(row.ownership),
+      );
+  }
+  const retainedAccess = await readContentOwnershipAccess(tx, principal, [
+    ...retainedOrigins.values(),
+  ]);
+  for (const row of rows) {
+    if (!row.bound && !row.owner_id) continue;
+    const writable = row.workspace_id
+      ? memberships.get(row.workspace_id)
+      : undefined;
+    const owner = row.owner_id === userId && writable !== undefined;
+    let access = { canRead: owner, canMaintain: owner && writable === true };
+    if (row.object_id) {
+      const policy = policies.get(row.object_id);
+      if (policy) {
+        access = {
+          canRead: owner && policy.canRead,
+          canMaintain: owner && policy.canMaintain,
+        };
+      } else if (row.ownership) {
+        const ownership = retainedOrigins.get(row.object_id);
+        const retained = ownership && retainedAccess.get(ownership);
+        access = {
+          canRead: retained ? retained.canRead : false,
+          canMaintain: retained ? retained.canMaintain : false,
+        };
+      }
+    }
+    const prior = result.get(row.source_id);
+    result.set(row.source_id, {
+      canRead: access.canRead && (prior?.canRead ?? true),
+      canMaintain: access.canMaintain && (prior?.canMaintain ?? true),
+    });
+  }
+  return result;
+}
+
 /** Explicit snapshots do not become a durable authorization bypass. */
 export async function workbenchReferenceAccess(
   context: ContentIdentity,
@@ -282,10 +490,7 @@ export async function workbenchReferenceAccess(
 ) {
   if (!(await workbenchFileSchemaReady(sql))) return null;
   const [binding] = await sql<{ origin_object_id: string }[]>`
-    select b.origin_object_id from allrice_workbench_reference_bindings b
-    join allrice_knowledge_sources s on s.id=b.source_id and s.organization_id=b.organization_id
-    where b.source_id=${sourceId} and b.organization_id=${context.organizationId}
-      and s.publication_kind is null and s.legacy_company_asset_id is null
+    ${selectReferenceBinding(sql, sourceId, context.organizationId)}
   `;
   if (binding)
     return workbenchOriginFileAccess(
@@ -294,23 +499,8 @@ export async function workbenchReferenceAccess(
       sql,
       lockForWrite,
     );
-  // Older artifact snapshots predate workbench bindings. Follow their exact
-  // version/policy relation, never the retained copy creator or source author.
   const origins = await sql<{ owner_id: string; workspace_id: string }[]>`
-    select o.owner_id,o.workspace_id from allrice_knowledge_sources s
-    join allrice_knowledge_revisions r on r.knowledge_source_id=s.id
-    join allrice_deliverable_versions v on v.id=r.source_artifact_version_id
-      and v.organization_id=s.organization_id
-    join allrice_storage_objects o on o.id=v.object_id and o.organization_id=s.organization_id
-    where s.id=${sourceId} and s.organization_id=${context.organizationId}
-      and s.publication_kind is null and s.legacy_company_asset_id is null
-    union
-    select o.owner_id,o.workspace_id from allrice_knowledge_sources s
-    join allrice_workbench_file_policies p on p.reference_source_id=s.id
-      and p.organization_id=s.organization_id
-    join allrice_storage_objects o on o.id=p.object_id and o.organization_id=s.organization_id
-    where s.id=${sourceId} and s.organization_id=${context.organizationId}
-      and s.publication_kind is null and s.legacy_company_asset_id is null
+    ${selectLegacyReferenceOrigins(sql, sourceId, context.organizationId)}
   `;
   if (!origins.length) return null;
   let canMaintain = true;

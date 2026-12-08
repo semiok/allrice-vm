@@ -1,6 +1,9 @@
 import type { TransactionSql } from 'postgres';
 import type { getDatabase } from './core/client.ts';
-import { brandMediaAiDeliveryPattern } from './brand-media/account-root.ts';
+import {
+  brandMediaAiDeliveryPattern,
+  brandMediaAiObject,
+} from './brand-media/account-root.ts';
 
 export type PersonalFileDatabase =
   ReturnType<typeof getDatabase> | TransactionSql;
@@ -30,7 +33,9 @@ export function isBusinessDeliverable(kind: string, provenanceKind: string) {
 export function personalWorkbenchOrigins(
   sql: PersonalFileDatabase,
   scope: { organizationId: string; workspaceId: string; ownerId: string },
+  directory?: { objectId?: string },
 ) {
+  const objectId = directory?.objectId;
   return sql`business as (
     select dv.* from allrice_deliverable_versions dv
     join allrice_chat_sessions s on s.id=dv.session_id and s.organization_id=dv.organization_id
@@ -40,6 +45,7 @@ export function personalWorkbenchOrigins(
     where dv.organization_id=${scope.organizationId} and dv.workspace_id=${scope.workspaceId}
       and dv.owner_id=${scope.ownerId} and dv.platform_test_run_id is null
       and ${businessDeliverablePredicate(sql)}
+      ${objectId ? sql`and dv.object_id=${objectId}` : sql``}
   ), origins as (
     select o.id,o.created_at,case when b.object_id is null then 'upload' else 'artifact' end as category,
       coalesce(b.file_name,f.file_name,p.file_name,'未命名文件') as file_name
@@ -49,6 +55,8 @@ export function personalWorkbenchOrigins(
     left join allrice_workbench_file_policies p on p.object_id=o.id and p.organization_id=o.organization_id and p.owner_id=o.owner_id
     left join lateral (select file_name from allrice_file_references where object_id=o.id and owner_id=${scope.ownerId} order by created_at limit 1) f on true
     where o.organization_id=${scope.organizationId} and o.workspace_id=${scope.workspaceId} and o.owner_id=${scope.ownerId}
+      ${objectId ? sql`and o.id=${objectId}` : sql``}
+      ${directory ? sql`and not ${brandMediaAiObject(sql, 'o')}` : sql``}
       and o.state='ready' and o.deleted_at is null and (o.retention_until is null or o.retention_until>clock_timestamp())
       and (b.object_id is not null or (o.category='uploads'
         and not exists(select 1 from allrice_deliverable_versions v where v.object_id=o.id)

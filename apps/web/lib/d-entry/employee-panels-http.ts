@@ -17,6 +17,7 @@ import {
   DataAccessError,
   findDEntryNativeDelivery,
   isIndexableKnowledgeTextSource,
+  readWorkbenchDeliverableIds,
 } from '@allrice/database';
 import { workbenchFileError, workbenchFileHeaders } from '../workbench-files';
 import { apiProblem } from '../api-error-response';
@@ -334,6 +335,15 @@ export function createEmployeePanelsHandlers(
     }),
     listDeliverables: route(false, async (scope, _params, request) => {
       const params = new URL(request.url).searchParams;
+      if (params.get('projection') === 'unread') {
+        await scope.requireDeliverables(request.signal);
+        const objectIds = await readWorkbenchDeliverableIds(
+          scope.context,
+          scope.selection.workspaceId,
+        );
+        await scope.requireDeliverables(request.signal);
+        return { viewerId: scope.context.actor.id, objectIds };
+      }
       const filter = WorkbenchDeliverablesFilterSchema.parse({
         workspaceId: scope.selection.workspaceId,
         employeeInstanceId: params.get('employeeInstanceId') ?? undefined,

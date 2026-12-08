@@ -71,6 +71,66 @@ export async function readContentPrincipal(
     : null;
 }
 
+/** The caller resolved this identity in the same read snapshot. Only the
+ * workspace and its applicable memberships can differ for a retained origin. */
+export async function readContentWorkspaceMemberships(
+  tx: postgres.TransactionSql,
+  principal: ContentPrincipal,
+  workspaceIds: readonly string[],
+) {
+  if (!workspaceIds.length) return new Map<string, boolean>();
+  const rows = await tx<{ id: string; writable: boolean }[]>`
+    select w.id,bool_or(m.role in ('admin','member')) as writable
+    from allrice_workspaces w
+    join allrice_memberships m on m.organization_id=w.organization_id and m.user_id=${principal.userId}
+      and m.active and (m.workspace_id is null or m.workspace_id=w.id)
+    where w.id=any(${[...workspaceIds]}::uuid[]) and w.organization_id=${principal.organizationId}
+      and w.archived_at is null
+    group by w.id
+  `;
+  return new Map(rows.map(({ id, writable }) => [id, writable]));
+}
+
+/** Evaluate ownership in the caller's read snapshot, including the current
+ * department even when the viewer has company-wide maintenance rights. */
+export async function readContentOwnershipAccess(
+  tx: postgres.TransactionSql,
+  principal: ContentPrincipal,
+  ownerships: readonly ContentOwnership[],
+) {
+  const decisions = new Map(
+    ownerships.map((ownership) => [
+      ownership,
+      evaluateContentAccess(principal, ownership),
+    ]),
+  );
+  const departments = ownerships.flatMap((ownership) =>
+    ownership.scope === 'department' && decisions.get(ownership)?.canRead
+      ? [ownership.departmentId]
+      : [],
+  );
+  if (departments.length) {
+    const rows = await tx<{ id: string }[]>`select id from allrice_departments
+      where organization_id=${principal.organizationId}
+        and id=any(${departments}::uuid[]) and archived_at is null`;
+    const active = new Set(rows.map(({ id }) => id));
+    for (const ownership of ownerships) {
+      if (
+        ownership.scope === 'department' &&
+        decisions.get(ownership)?.canRead &&
+        !active.has(ownership.departmentId.toLowerCase())
+      )
+        decisions.set(ownership, {
+          canRead: false,
+          canMaintain: false,
+          readReason: 'department_unavailable',
+          maintenanceReason: 'department_unavailable',
+        });
+    }
+  }
+  return decisions;
+}
+
 /** Ownership comes from the authoritative content row, not a user's choice of
  * scope. For new content the caller checks the requested target before insert.
  * Platform writes keep using their separate, existing administration boundary. */

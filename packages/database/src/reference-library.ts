@@ -6,7 +6,6 @@ import {
 import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type postgres from 'postgres';
-import type { readWorkbenchFile } from './workbench-files.ts';
 import type { OrganizationSharedReader } from './organization-shared-reader.ts';
 import {
   ContentOwnershipSchema,
@@ -23,6 +22,7 @@ import {
   PanelWriteReceiptSchema,
   type AuthorizedDeliverableResource,
   type ContentOwnership,
+  type ContentPrincipal,
   type ReferenceRevision,
   type ReferenceUploadInput,
   type StoragePort,
@@ -31,7 +31,6 @@ import {
   type ReferenceAudience,
 } from '@allrice/contracts';
 import {
-  ArtifactReviewError,
   assertWorkbenchSession,
   readArtifact,
   readArtifactBytes,
@@ -53,6 +52,7 @@ import { createStorageMetadata, DataAccessError } from './data.ts';
 import {
   getContentAccess,
   readContentPrincipal,
+  readContentOwnershipAccess,
   type ContentIdentity,
 } from './content-maintenance.ts';
 import {
@@ -64,6 +64,8 @@ import {
   workbenchFileSchemaReady,
   workbenchOriginFileAccess,
   workbenchFileAccess,
+  readDeliverableReferenceAccess,
+  readWorkbenchFilePolicies,
   type WorkbenchFilePolicy,
 } from './workbench-file-access.ts';
 
@@ -72,7 +74,6 @@ type ReferenceWriteQualification = {
   signal?: AbortSignal;
   requireCurrentAccess(transaction: postgres.TransactionSql): Promise<void>;
 };
-type PublicationFileFacts = Awaited<ReturnType<typeof readWorkbenchFile>>;
 export class ReferenceLibraryError extends Error {
   constructor(
     public readonly code:
@@ -270,8 +271,17 @@ function publicationAudience(policy: WorkbenchFilePolicy): ReferenceAudience {
  * Older empty purposes used a display fallback; preserve the actual blank input
  * until an acknowledged edit replaces it in the source metadata. */
 export async function readPublicationPurpose(sourceId: string, sql: Sql) {
-  const [row] = await sql<{ purpose: string }[]>`
-    select case when exists (
+  const [row] = await sql<
+    { purpose: string }[]
+  >`${selectPublicationPurpose(sql, sourceId)}`;
+  return row?.purpose;
+}
+
+function selectPublicationPurpose(
+  sql: Sql,
+  sourceId: string | postgres.Fragment,
+) {
+  return sql`select case when exists (
       select 1 from allrice_knowledge_reference_actions a
       where a.source_id=s.id and a.input->>'action'='edit'
     ) then s.description else coalesce(r.request_input->>'purpose',r.description) end as purpose
@@ -279,15 +289,150 @@ export async function readPublicationPurpose(sourceId: string, sql: Sql) {
     join allrice_knowledge_revisions r on r.knowledge_source_id=s.id and r.status='published'
     where s.id=${sourceId} and s.publication_kind is not null
     order by r.revision desc limit 1`;
-  return row?.purpose;
 }
+
+function selectPublicationPolicy(
+  sql: Sql,
+  sourceId: string | postgres.Fragment,
+  lock = false,
+) {
+  return sql`select p.* from allrice_workbench_file_policies p
+    join allrice_knowledge_revisions r on r.file_object_id=p.object_id and r.knowledge_source_id=p.reference_source_id
+    where p.reference_source_id=${sourceId} ${lock ? sql`for share of p` : sql``}`;
+}
+
 async function readPublicationPolicy(sourceId: string, sql: Sql, lock = false) {
   const [policy] = await sql<
     WorkbenchFilePolicy[]
-  >`select p.* from allrice_workbench_file_policies p
-    join allrice_knowledge_revisions r on r.file_object_id=p.object_id and r.knowledge_source_id=p.reference_source_id
-    where p.reference_source_id=${sourceId} ${lock ? sql`for share of p` : sql``}`;
+  >`${selectPublicationPolicy(sql, sourceId, lock)}`;
   return policy ?? null;
+}
+
+function selectReferenceSources(
+  sql: Sql,
+  organizationId: string,
+  filter: postgres.Fragment,
+) {
+  return sql`select s.id,s.organization_id,s.workspace_id,s.ownership,s.status,s.legacy_company_asset_id,
+    s.publication_kind,s.publication_origin_object_id,s.created_by from allrice_knowledge_sources s
+    left join allrice_company_assets a on a.id=s.legacy_company_asset_id
+    where s.ownership is not null and (s.organization_id=${organizationId} or s.ownership->>'scope'='platform')
+    and (s.legacy_company_asset_id is null or a.state='published')
+    and ${filter}
+    order by s.updated_at desc,s.id`;
+}
+
+function selectReferenceRevisions(
+  sql: Sql,
+  sourceId: string | postgres.Fragment,
+  active: boolean | postgres.Fragment,
+  includeHistory: boolean,
+) {
+  return sql`select r.id,r.revision,r.file_name,r.description,r.created_at,r.artifact_snapshot,r.definition,r.checksum as manifest_digest,o.checksum,o.size_bytes,o.media_type,
+      r.legacy_company_revision_id,cr.digest as company_digest,
+      p.state,p.failure,o.state as file_state,
+      (o.state='ready' and o.immutable and o.deleted_at is null and
+        (o.retention_until is null or o.retention_until>clock_timestamp())) as file_available,
+      (${active} and p.state='ready' and o.state='ready' and o.immutable and o.deleted_at is null
+        and (o.retention_until is null or o.retention_until>clock_timestamp()) and exists(
+          select 1 from allrice_knowledge_documents d where d.knowledge_revision_id=r.id and d.active
+            and d.organization_id=r.organization_id and d.workspace_id=r.workspace_id
+            and d.source_ref='file:'||o.id::text and d.checksum=o.checksum
+            and d.full_text is not null and length(d.full_text)>0
+            and d.full_text_locations is not null and d.full_text_metadata is not null)) as full_text_ready
+      from allrice_knowledge_revisions r join allrice_storage_objects o on o.id=r.file_object_id
+      join allrice_knowledge_processing p on p.revision_id=r.id
+      left join allrice_company_assets a on a.id=r.legacy_company_asset_id
+      left join allrice_company_asset_publications cp on cp.asset_id=a.id and cp.revision_id=r.legacy_company_revision_id
+      left join allrice_company_asset_revisions cr on cr.id=cp.revision_id
+      where r.knowledge_source_id=${sourceId} and r.status='published'
+      and (r.legacy_company_revision_id is null or (a.state='published' and cp.revision_id is not null
+        and (${includeHistory} or cp.revision_id=a.published_revision_id)))
+      order by r.revision desc ${includeHistory ? sql`` : sql`limit 1`}`;
+}
+
+function projectReferenceRevision(
+  s: SourceRow,
+  r: postgres.Row,
+  {
+    ownership,
+    bound,
+    canMaintain,
+    publication,
+    purpose,
+    publisherName,
+  }: {
+    ownership: ContentOwnership;
+    bound: boolean;
+    canMaintain: boolean;
+    publication: WorkbenchFilePolicy | null;
+    purpose?: string | null;
+    publisherName?: string | null;
+  },
+): ReferenceRevision {
+  const readCapabilities = referenceReadCapabilities({
+    publication: !!publication,
+    available: s.status === 'active' && r.file_available,
+    textReady: r.state === 'ready',
+    definition: r.definition,
+    checksum: r.checksum,
+    sizeBytes: Number(r.size_bytes),
+  });
+  return ReferenceRevisionSchema.parse({
+    sourceId: s.id,
+    revisionId: r.id,
+    revision: r.revision,
+    ownership,
+    fileName: r.file_name,
+    purpose: purpose ?? r.description,
+    checksum: r.checksum,
+    manifestDigest: r.manifest_digest,
+    sizeBytes: Number(r.size_bytes),
+    mediaType: r.media_type,
+    status: s.status,
+    processing: r.file_state === 'pending' ? 'uploading' : r.state,
+    failure: r.failure,
+    fullTextReady: r.full_text_ready,
+    readCapabilities,
+    canReference: Object.values(readCapabilities).some(Boolean),
+    canMaintain: !s.legacy_company_asset_id && !bound && canMaintain,
+    canRetryProcessing:
+      canMaintain &&
+      (r.state !== 'unsupported' ||
+        isIndexableReferenceSource({
+          mediaType: r.media_type,
+          sizeBytes: Number(r.size_bytes),
+        })),
+    createdAt: r.created_at.toISOString(),
+    ...(publication
+      ? {
+          publication: {
+            origin: s.publication_kind,
+            publisherId: s.created_by,
+            publisherName: publisherName ?? '',
+            audience: publicationAudience(publication),
+            audienceRevision: publication.revision,
+          },
+        }
+      : {}),
+    ...(s.legacy_company_asset_id
+      ? {
+          companyTemplate: {
+            assetId: s.legacy_company_asset_id,
+            revisionId: r.legacy_company_revision_id,
+            digest: r.company_digest,
+          },
+        }
+      : {}),
+    origin:
+      !publication && r.artifact_snapshot
+        ? {
+            fileName: r.artifact_snapshot.fileName,
+            version: r.artifact_snapshot.version,
+            checksum: r.artifact_snapshot.checksum,
+          }
+        : null,
+  });
 }
 
 export async function listReferenceRevisions(
@@ -298,16 +443,11 @@ export async function listReferenceRevisions(
 ): Promise<ReferenceRevision[]> {
   const context = scoped(contextInput, workspaceId),
     sql = getDatabase();
-  if (!(await readContentPrincipal(context)))
+  if (!(await readContentPrincipal(context, sql)))
     throw new DataAccessError('authorization_denied');
-  const sources = await sql<
-    SourceRow[]
-  >`select s.id,s.organization_id,s.workspace_id,s.ownership,s.status,s.legacy_company_asset_id,
-    s.publication_kind,s.publication_origin_object_id,s.created_by from allrice_knowledge_sources s
-    left join allrice_company_assets a on a.id=s.legacy_company_asset_id
-    where s.ownership is not null and (s.organization_id=${context.organizationId} or s.ownership->>'scope'='platform')
-    and (s.legacy_company_asset_id is null or a.state='published')
-    and (${sourceId ?? null}::uuid is null or s.id=${sourceId ?? null}) order by s.updated_at desc,s.id`;
+  const sources = await sql<SourceRow[]>`
+    ${selectReferenceSources(sql, context.organizationId, sql`(${sourceId ?? null}::uuid is null or s.id=${sourceId ?? null})`)}
+  `;
   const result: ReferenceRevision[] = [];
   for (const s of sources) {
     if (s.publication_kind && s.status !== 'active') continue;
@@ -351,98 +491,114 @@ export async function listReferenceRevisions(
       )
         continue;
     }
+
     const rows =
-      await sql`select r.id,r.revision,r.file_name,r.description,r.created_at,r.artifact_snapshot,r.definition,r.checksum as manifest_digest,o.checksum,o.size_bytes,o.media_type,
-      r.legacy_company_revision_id,cr.digest as company_digest,
-      p.state,p.failure,o.state as file_state,
-      (o.state='ready' and o.immutable and o.deleted_at is null and
-        (o.retention_until is null or o.retention_until>clock_timestamp())) as file_available,
-      (${s.status === 'active'} and p.state='ready' and o.state='ready' and o.immutable and o.deleted_at is null
-        and (o.retention_until is null or o.retention_until>clock_timestamp()) and exists(
-          select 1 from allrice_knowledge_documents d where d.knowledge_revision_id=r.id and d.active
-            and d.organization_id=r.organization_id and d.workspace_id=r.workspace_id
-            and d.source_ref='file:'||o.id::text and d.checksum=o.checksum
-            and d.full_text is not null and length(d.full_text)>0
-            and d.full_text_locations is not null and d.full_text_metadata is not null)) as full_text_ready
-      from allrice_knowledge_revisions r join allrice_storage_objects o on o.id=r.file_object_id
-      join allrice_knowledge_processing p on p.revision_id=r.id
-      left join allrice_company_assets a on a.id=r.legacy_company_asset_id
-      left join allrice_company_asset_publications cp on cp.asset_id=a.id and cp.revision_id=r.legacy_company_revision_id
-      left join allrice_company_asset_revisions cr on cr.id=cp.revision_id
-      where r.knowledge_source_id=${s.id} and r.status='published'
-      and (r.legacy_company_revision_id is null or (a.state='published' and cp.revision_id is not null
-        and (${!!sourceId} or cp.revision_id=a.published_revision_id)))
-      order by r.revision desc ${sourceId ? sql`` : sql`limit 1`}`;
-    for (const r of rows) {
-      const readCapabilities = referenceReadCapabilities({
-        publication: !!publication,
-        available: s.status === 'active' && r.file_available,
-        textReady: r.state === 'ready',
-        definition: r.definition,
-        checksum: r.checksum,
-        sizeBytes: Number(r.size_bytes),
-      });
+      await sql`${selectReferenceRevisions(sql, s.id, s.status === 'active', !!sourceId)}`;
+    for (const row of rows)
       result.push(
-        ReferenceRevisionSchema.parse({
-          sourceId: s.id,
-          revisionId: r.id,
-          revision: r.revision,
+        projectReferenceRevision(s, row, {
           ownership,
-          fileName: r.file_name,
-          purpose: purpose ?? r.description,
-          checksum: r.checksum,
-          manifestDigest: r.manifest_digest,
-          sizeBytes: Number(r.size_bytes),
-          mediaType: r.media_type,
-          status: s.status,
-          processing: r.file_state === 'pending' ? 'uploading' : r.state,
-          failure: r.failure,
-          fullTextReady: r.full_text_ready,
-          readCapabilities,
-          canReference: Object.values(readCapabilities).some(Boolean),
-          canMaintain:
-            !s.legacy_company_asset_id && !boundAccess && access.canMaintain,
-          canRetryProcessing:
-            access.canMaintain &&
-            (r.state !== 'unsupported' ||
-              isIndexableReferenceSource({
-                mediaType: r.media_type,
-                sizeBytes: Number(r.size_bytes),
-              })),
-          createdAt: r.created_at.toISOString(),
-          ...(publication
-            ? {
-                publication: {
-                  origin: s.publication_kind,
-                  publisherId: s.created_by,
-                  publisherName: publisher?.display_name ?? '',
-                  audience: publicationAudience(publication),
-                  audienceRevision: publication.revision,
-                },
-              }
-            : {}),
-          ...(s.legacy_company_asset_id
-            ? {
-                companyTemplate: {
-                  assetId: s.legacy_company_asset_id,
-                  revisionId: r.legacy_company_revision_id,
-                  digest: r.company_digest,
-                },
-              }
-            : {}),
-          origin:
-            !publication && r.artifact_snapshot
-              ? {
-                  fileName: r.artifact_snapshot.fileName,
-                  version: r.artifact_snapshot.version,
-                  checksum: r.artifact_snapshot.checksum,
-                }
-              : null,
+          bound: !!boundAccess,
+          canMaintain: access.canMaintain,
+          publication,
+          purpose,
+          publisherName: publisher?.display_name,
         }),
       );
-    }
   }
   return result;
+}
+
+type LinkedReferenceSource = SourceRow & {
+  publication: WorkbenchFilePolicy | null;
+  publisher_name: string | null;
+  purpose: string | null;
+};
+
+/** Only sources already linked from the authorized deliverable page. Retained
+ * revisions and their authority must be read from the directory's snapshot. */
+export async function readDeliverableReferenceRevisions(
+  tx: postgres.TransactionSql,
+  context: ContentIdentity,
+  principal: ContentPrincipal,
+  sourceIds: readonly string[],
+) {
+  if (!sourceIds.length) return [];
+  const sources = await tx<LinkedReferenceSource[]>`
+    /* workbench deliverable reference sources */
+    select requested.*,to_jsonb(p) as publication,u.display_name as publisher_name,pp.purpose
+    from (${selectReferenceSources(
+      tx,
+      principal.organizationId,
+      tx`s.id=any(${[...sourceIds]}::uuid[])
+      and (s.publication_kind is null or s.status='active')`,
+    )}) requested
+    left join lateral (${selectPublicationPolicy(tx, tx`requested.id`)}) p on requested.publication_kind is not null
+    left join allrice_users u on u.id=requested.created_by and p.object_id is not null
+    left join lateral (${selectPublicationPurpose(tx, tx`requested.id`)}) pp on p.object_id is not null
+  `;
+  const ownerships = sources.map((s) =>
+    ContentOwnershipSchema.parse(s.ownership),
+  );
+  const content = await readContentOwnershipAccess(tx, principal, ownerships);
+  const maintainPlatform =
+    principal.writable &&
+    ownerships.some((ownership) => ownership.scope === 'platform') &&
+    (await platformReferenceMaintainer(context, tx));
+  const bound = await readDeliverableReferenceAccess(
+    tx,
+    principal,
+    context.workspaceId!,
+    sources
+      .filter((s) => !s.publication_kind && !s.legacy_company_asset_id)
+      .map((s) => s.id),
+  );
+  const policies = await readWorkbenchFilePolicies(
+    tx,
+    principal,
+    sources.flatMap((s) => (s.publication ? [s.publication.object_id] : [])),
+  );
+  const authorized = new Map(
+    sources.flatMap((source, index) => {
+      if (source.publication_kind && !source.publication) return [];
+      const ownership = ownerships[index]!;
+      const boundAccess = bound.get(source.id);
+      const access = source.publication
+        ? policies.get(source.publication.object_id)
+        : (boundAccess ?? content.get(ownership));
+      const canMaintain =
+        !!access?.canMaintain ||
+        (!source.publication &&
+          !boundAccess &&
+          ownership.scope === 'platform' &&
+          maintainPlatform);
+      if (!access?.canRead || (source.status === 'archived' && !canMaintain))
+        return [];
+      return [
+        [
+          source.id,
+          { source, ownership, bound: !!boundAccess, canMaintain },
+        ] as const,
+      ];
+    }),
+  );
+  if (!authorized.size) return [];
+  const revisions = await tx`
+    /* workbench deliverable reference revisions */
+    select s.id as source_id,r.*
+    from allrice_knowledge_sources s
+    join lateral (${selectReferenceRevisions(tx, tx`s.id`, tx`s.status='active'`, false)}) r on true
+    where s.id=any(${[...authorized.keys()]}::uuid[])
+  `;
+  return revisions.map((row) => {
+    const { source, ...access } = authorized.get(row.source_id)!;
+    return projectReferenceRevision(source, row, {
+      ...access,
+      publication: source.publication,
+      publisherName: source.publisher_name,
+      purpose: source.purpose,
+    });
+  });
 }
 
 export async function getReferenceFile(
@@ -1086,14 +1242,32 @@ async function requireReferenceArtifact(
   // A 4.0 delivery is backed by the original native Run and capture step.
   // The root's birth release and the Run's release can differ after an
   // employee upgrade. Match the persistent root and employee instance.
-  const [valid] = await tx<
+  const [valid] = await readPublicationArtifactEvidence(
+    tx,
+    context,
+    [versionId],
+    lock,
+  );
+  if (!valid || !validPublicationArtifact(valid))
+    throw new ReferenceLibraryError('source_unavailable');
+  return readArtifact(tx, context, candidate.session_id, versionId);
+}
+
+function readPublicationArtifactEvidence(
+  tx: Sql,
+  context: RequestContext,
+  versionIds: readonly string[],
+  lock: boolean,
+) {
+  return tx<
     {
+      id: string;
       generation: string;
       account_attributed: boolean;
       native_prompt: unknown;
       native_attempt: unknown;
     }[]
-  >`select t.execution_generation as generation,b.run_id is not null as account_attributed,r.execution_spec as native_prompt,e.payload as native_attempt
+  >`select dv.id, t.execution_generation as generation,b.run_id is not null as account_attributed,r.execution_spec as native_prompt,e.payload as native_attempt
     from allrice_deliverable_versions dv
     join allrice_storage_objects o on o.id=dv.object_id and o.organization_id=dv.organization_id and o.workspace_id=dv.workspace_id and o.owner_id=dv.owner_id
     join allrice_chat_sessions t on t.id=dv.session_id and t.organization_id=dv.organization_id and t.workspace_id=dv.workspace_id and t.owner_id=dv.owner_id
@@ -1104,7 +1278,7 @@ async function requireReferenceArtifact(
     left join allrice_run_events e on e.run_id=r.id and e.organization_id=r.organization_id
       and e.workspace_id=r.workspace_id and e.id::text=a.provenance->>'stepId' and e.event_type='step.started'
     left join allrice_d_entry_business_run_origins b on b.run_id=r.id
-    where dv.id=${versionId} and dv.organization_id=${context.organizationId} and dv.workspace_id=${context.workspaceId} and dv.owner_id=${context.actor.id}
+    where dv.id=any(${[...versionIds]}::uuid[]) and dv.organization_id=${context.organizationId} and dv.workspace_id=${context.workspaceId} and dv.owner_id=${context.actor.id}
       and dv.platform_test_run_id is null and o.state='ready' and o.deleted_at is null and (o.retention_until is null or o.retention_until>clock_timestamp())
       and ${businessDeliverablePredicate(tx)}
       and (
@@ -1128,17 +1302,36 @@ async function requireReferenceArtifact(
         )
       )
     ${lock ? tx`for share of dv,o` : tx``}`;
-  if (
-    !valid ||
-    (valid.generation === '4.0' &&
-      !isDEntryNativeDeliveryAttempt(
-        valid.native_prompt,
-        valid.native_attempt,
-        valid.account_attributed,
-      ))
-  )
-    throw new ReferenceLibraryError('source_unavailable');
-  return readArtifact(tx, context, candidate.session_id, versionId);
+}
+
+function validPublicationArtifact(
+  row: Awaited<ReturnType<typeof readPublicationArtifactEvidence>>[number],
+) {
+  return (
+    row.generation !== '4.0' ||
+    isDEntryNativeDeliveryAttempt(
+      row.native_prompt,
+      row.native_attempt,
+      row.account_attributed,
+    )
+  );
+}
+
+/** Display eligibility for already-authorized originals. The write still
+ * checks the current Session, provenance and resource under its own locks. */
+export async function readPublishableWorkbenchArtifacts(
+  tx: postgres.TransactionSql,
+  context: RequestContext,
+  versionIds: readonly string[],
+) {
+  if (!versionIds.length) return new Set<string>();
+  const rows = await readPublicationArtifactEvidence(
+    tx,
+    context,
+    versionIds,
+    false,
+  );
+  return new Set(rows.filter(validPublicationArtifact).map((row) => row.id));
 }
 
 export async function changeReference(
@@ -1260,22 +1453,18 @@ async function requirePublicationFile(
   objectId: string,
   tx: Sql,
   lock = true,
-  knownFile?: PublicationFileFacts,
 ) {
   const { readWorkbenchFile } = await import('./workbench-files.ts');
-  let file = knownFile;
-  if (!file) {
-    try {
-      file = await readWorkbenchFile(context, objectId, tx);
-    } catch (error) {
+  const file = await readWorkbenchFile(context, objectId, tx).catch(
+    (error: unknown) => {
       if (
         error instanceof DataAccessError &&
         (error.code === 'not_found' || error.code === 'authorization_denied')
       )
         throw new ReferenceLibraryError('source_unavailable');
       throw error;
-    }
-  }
+    },
+  );
   if (
     file.object.ownerId !== context.actor.id ||
     file.object.organizationId !== context.organizationId ||
@@ -1296,36 +1485,6 @@ async function requirePublicationFile(
     if (!upload) throw new ReferenceLibraryError('source_unavailable');
   }
   return file;
-}
-
-/** A display fact only. The directory supplies its live principal and already
- * authorized file; every publication write still repeats the locked gate. */
-export async function canPublishReferenceFile(
-  context: RequestContext,
-  file: PublicationFileFacts,
-  writable: boolean,
-  sql: Sql = getDatabase(),
-) {
-  if (!writable) return false;
-  try {
-    await requirePublicationFile(context, file.object.id, sql, false, file);
-    return true;
-  } catch (error) {
-    if (
-      (error instanceof ReferenceLibraryError &&
-        error.code === 'source_unavailable') ||
-      (error instanceof DataAccessError &&
-        [
-          'not_found',
-          'authorization_denied',
-          'authentication_required',
-        ].includes(error.code)) ||
-      (error instanceof ArtifactReviewError &&
-        ['artifact_not_found', 'identity_denied'].includes(error.code))
-    )
-      return false;
-    throw error;
-  }
 }
 
 /** The only new publication command for both uploads and exact owned files.

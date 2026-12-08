@@ -41,6 +41,7 @@ import {
   readWorkbenchFile,
   readWorkbenchFileCatalog,
   readWorkbenchDeliverables,
+  readWorkbenchDeliverableIds,
   listWorkbenchFileVersions,
   uploadWorkbenchFile,
   setWorkbenchFileFavorite,
@@ -50,8 +51,10 @@ import {
   prepareReferenceUpload,
   listReferenceRevisions,
   publishReference,
+  readDeliverableReferenceRevisions,
   referenceSourceAccess,
 } from './reference-library.ts';
+import { readContentPrincipal } from './content-maintenance.ts';
 import { readReferenceSelection } from './reference-runtime.ts';
 import { listWorkspaceFiles } from './workspace/service.ts';
 import {
@@ -233,6 +236,8 @@ suite(
         category: 'upload',
         objectId: uploads[0],
       });
+      expect(direct.employees).toEqual([]);
+      expect(direct.nextCursor).toBeNull();
       expect(direct.files[0]).toMatchObject({
         origin: 'user-upload',
         sources: [],
@@ -241,10 +246,36 @@ suite(
       });
       // Tied timestamps exercise the object-ID tie breaker over multiple pages.
       await fixture.db`update allrice_storage_objects set created_at='2026-01-01T00:00:00Z' where id in ${fixture.db(uploads)}`;
+      // Each selected original reaches the batch query. The scalar facts
+      // query still exists for exact byte reads and must never run here.
+      const statements: string[] = [];
+      const oldDebug = fixture.db.options.debug;
+      fixture.db.options.debug = (_connection, statement) =>
+        statements.push(statement);
       const page = await readWorkbenchDeliverables(owner, {
         workspaceId: owner.workspaceId,
+      }).finally(() => {
+        fixture.db.options.debug = oldDebug;
       });
+      expect(
+        statements.filter((sql) =>
+          sql.includes('/* workbench deliverable facts */'),
+        ),
+      ).toHaveLength(1);
+      expect(
+        statements.filter(
+          (sql) =>
+            sql.includes('as artifact_session_owner') &&
+            /where o.id=\$\d/.test(sql),
+        ),
+      ).toEqual([]);
+      expect(
+        statements.every((sql) => !/\bfor (?:share|update)\b/i.test(sql)),
+      ).toBe(true);
       expect(page.files).toHaveLength(50);
+      expect(
+        await readWorkbenchDeliverableIds(owner, owner.workspaceId),
+      ).toEqual(page.files.map((file) => file.objectId));
       expect(page.nextCursor).not.toBeNull();
       expect(page.employees).toEqual([
         { id: session!.employee_assignment_id, name: 'P25 Fixture' },
@@ -2450,7 +2481,7 @@ suite(
         ...(await authenticateSession((await createSession(readerId)).token))!,
         workspaceId: owner.workspaceId,
       };
-      const files = [];
+      const files: string[] = [];
       for (const text of [
         'Version one original bytes',
         'Version two changed bytes',
@@ -2504,6 +2535,23 @@ suite(
         artifact: { id: v2 },
         reference: { revisionId: originalRef.revisionId },
       });
+      const exact = () =>
+        readWorkbenchDeliverables(owner, {
+          workspaceId: owner.workspaceId,
+          objectId: files[1],
+        });
+      expect((await exact()).files[0]?.reference).toEqual(
+        catalog.files[0]?.reference,
+      );
+      // The series link follows its pinned version even when rereading v2.
+      await fixture.db`update allrice_storage_objects set created_at=clock_timestamp()-interval '2 minutes',
+        retention_until=clock_timestamp()-interval '1 minute' where id=${files[0]!}`;
+      expect((await exact()).files[0]).toMatchObject({
+        objectId: files[1],
+        isReference: true,
+        reference: null,
+      });
+      await fixture.db`update allrice_storage_objects set retention_until=null where id=${files[0]!}`;
       expect(originalRef.checksum).not.toBe(catalog.files[0]!.checksum);
       expect(
         (
@@ -2616,6 +2664,21 @@ suite(
         (await readWorkbenchFileCatalog(t.a, { workspaceId: t.a.workspaceId! }))
           .files,
       ).toEqual([]);
+      const exact = () =>
+        readWorkbenchDeliverables(t.owner, {
+          workspaceId: t.owner.workspaceId,
+          objectId: file.objectId,
+        });
+      expect((await exact()).files[0]?.reference).toEqual(
+        catalog.files[0]?.reference,
+      );
+      // A pre-binding snapshot resolves the policy's exact owner/workspace.
+      await fixture.db`delete from allrice_workbench_reference_bindings where source_id=${ref.sourceId}`;
+      expect((await exact()).files[0]?.reference).toEqual(
+        catalog.files[0]?.reference,
+      );
+      await fixture.db`insert into allrice_workbench_reference_bindings(source_id,origin_object_id,organization_id)
+        values (${ref.sourceId},${file.objectId},${t.owner.organizationId})`;
       // This models historical unmarked rows; it is not an exposed write API.
       await fixture.db`update allrice_workbench_file_policies set reference_enabled=false where object_id=${file.objectId}`;
       expect(
@@ -2683,6 +2746,42 @@ suite(
           },
           storage(),
         );
+        const secondFile = await uploadWorkbenchFile(
+          t.owner,
+          { ...uploadInput(t.owner), fileName: '另一份口径.txt' },
+          storage(),
+        );
+        const secondPublication = await publishReference(
+          t.owner,
+          {
+            workspaceId: t.owner.workspaceId,
+            requestId: randomUUID(),
+            origin: 'file',
+            objectId: secondFile.objectId,
+            purpose: '另一份已发布口径',
+            audience: { scope: 'personal', departmentIds: [] },
+          },
+          storage(),
+        );
+        const references = await fixture.db.begin(
+          'isolation level repeatable read read only',
+          async (tx) => {
+            const principal = await readContentPrincipal(t.owner, tx);
+            expect(principal).not.toBeNull();
+            return readDeliverableReferenceRevisions(tx, t.owner, principal!, [
+              publication.sourceId,
+              secondPublication.sourceId,
+            ]);
+          },
+        );
+        expect(
+          Object.fromEntries(
+            references.map((ref) => [ref.sourceId, ref.purpose]),
+          ),
+        ).toEqual({
+          [publication.sourceId]: '确认后的收入统计口径',
+          [secondPublication.sourceId]: '另一份已发布口径',
+        });
         const retained = await getReferenceFile(
           t.a,
           t.a.workspaceId!,

@@ -388,6 +388,28 @@ export function createEmployeePanelsHttpClient(
         }),
       );
     },
+    async listDeliverableIds(
+      input: { workspaceId: string },
+      signal: AbortSignal,
+    ) {
+      const result = z
+        .object({
+          viewerId: UuidSchema,
+          objectIds: z.array(UuidSchema).max(50),
+        })
+        .strict()
+        .parse(
+          await call('/deliverables', signal, workspace.parse(input), {
+            query: { projection: 'unread' },
+          }),
+        );
+      if (
+        options.expectedViewerId &&
+        result.viewerId !== options.expectedViewerId
+      )
+        throw Error('文件视图已失效。');
+      return result.objectIds;
+    },
     async listDeliverables(
       {
         mention,

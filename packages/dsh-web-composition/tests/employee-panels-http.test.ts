@@ -1,3 +1,4 @@
+import { createEmployeePanelsHttpClient } from '../../../apps/web/lib/chatflow/employee-panel-data-http';
 import { Context } from '@deepseek-ai/cordis';
 import { describe, expect, it, vi } from 'vitest';
 import {
@@ -317,5 +318,121 @@ describe('formal HTTP resolver through the public employee panel binder', () => 
     } finally {
       await f.dispose();
     }
+  });
+});
+
+describe('deliverable list reads scoped to the current document', () => {
+  const selection = {
+    workspaceId: panelsWorkspace,
+    employeeInstanceId: panelsEmployee,
+    threadId: uid(707),
+  };
+  const input = { workspaceId: panelsWorkspace };
+  it('joins a pending request on a fast tab return and revalidates after settlement', async () => {
+    const f = await fixture();
+    try {
+      const firstTab = new AbortController();
+      const waiting = Promise.withResolvers<Response>();
+      f.fetcher
+        .mockImplementationOnce(() => waiting.promise)
+        .mockResolvedValueOnce(new Response(null, { status: 403 }));
+      const closed = f.client.listDeliverables(input, firstTab.signal);
+      const cancel = expect(closed).rejects.toMatchObject({
+        name: 'AbortError',
+      });
+      firstTab.abort();
+      const open = f.client.listDeliverables(input, signal());
+      expect(f.fetcher).toHaveBeenCalledTimes(1);
+      waiting.resolve(Response.json(f.data.files));
+      await cancel;
+      expect((await open).files).toEqual(f.data.files.files);
+      await expect(
+        f.client.listDeliverables(input, signal()),
+      ).rejects.toMatchObject({ status: 403 });
+      expect(f.fetcher).toHaveBeenCalledTimes(2);
+    } finally {
+      await f.dispose();
+    }
+  });
+
+  it('keeps simultaneous directory filters independent', async () => {
+    const f = await fixture();
+    try {
+      const waiting = Promise.withResolvers<Response>();
+      f.fetcher
+        .mockImplementationOnce(() => waiting.promise)
+        .mockResolvedValueOnce(Response.json({ ...f.data.files, files: [] }));
+      const all = f.client.listDeliverables(input, signal());
+      const favorite = await f.client.listDeliverables(
+        { ...input, category: 'favorite' },
+        signal(),
+      );
+      expect(favorite.files).toEqual([]);
+      waiting.resolve(Response.json(f.data.files));
+      expect((await all).files).toEqual(f.data.files.files);
+      expect(f.fetcher).toHaveBeenCalledTimes(2);
+    } finally {
+      await f.dispose();
+    }
+  });
+
+  it('invalidates a pre-write directory even if its transport ignores abort', async () => {
+    const f = await fixture();
+    const events = new EventTarget();
+    vi.stubGlobal('window', events);
+    try {
+      const waiting = Promise.withResolvers<Response>();
+      const refreshed = { ...f.data.files, files: [] };
+      f.fetcher
+        .mockImplementationOnce(() => waiting.promise)
+        .mockResolvedValueOnce(Response.json(refreshed));
+      const old = f.client.listDeliverables(input, signal());
+      const cancelled = expect(old).rejects.toMatchObject({
+        name: 'AbortError',
+      });
+      events.dispatchEvent(new Event('allrice:workbench-files-changed'));
+      expect((await f.client.listDeliverables(input, signal())).files).toEqual(
+        [],
+      );
+      waiting.resolve(Response.json(f.data.files));
+      await cancelled;
+      expect(f.fetcher).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.unstubAllGlobals();
+      await f.dispose();
+    }
+  });
+
+  it('discards the previous owner and only accepts unread IDs for the expected viewer', async () => {
+    const owner = new AbortController();
+    const waiting = Promise.withResolvers<Response>();
+    const fetch = vi
+      .fn<typeof globalThis.fetch>()
+      .mockImplementationOnce(() => waiting.promise)
+      .mockResolvedValueOnce(
+        Response.json({ viewerId: uid(876), objectIds: [uid(300)] }),
+      );
+    const client = createEmployeePanelsHttpClient(selection, {
+      fetch,
+      lifetimeSignal: owner.signal,
+      expectedViewerId: panelsViewer,
+    });
+    const old = client.listDeliverables(input, signal());
+    const cancelled = expect(old).rejects.toMatchObject({ name: 'AbortError' });
+    owner.abort();
+    waiting.resolve(Response.json(createSyntheticPanelsData().files));
+    await cancelled;
+    const newDoc = createEmployeePanelsHttpClient(selection, {
+      fetch,
+      expectedViewerId: panelsViewer,
+    });
+    await expect(newDoc.listDeliverableIds(input, signal())).rejects.toThrow(
+      '文件视图已失效。',
+    );
+    const url = new URL(
+      String(fetch.mock.calls[1]?.[0]),
+      'https://contract.example',
+    );
+    expect(url.searchParams.get('projection')).toBe('unread');
   });
 });
