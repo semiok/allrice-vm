@@ -41,6 +41,11 @@ export type Owner = {
     guest: Record<string, string>;
   };
   target(engine: Engine): Promise<Target>;
+  retireSchedules(
+    accountId: string,
+    tasks: readonly { session: string; id: string }[],
+    signal: AbortSignal,
+  ): Promise<void>;
   collectGuestTrace(signal: AbortSignal): Promise<string>;
   flushWire(signal: AbortSignal): Promise<void>;
   restart(

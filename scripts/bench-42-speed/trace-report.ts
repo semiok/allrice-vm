@@ -70,6 +70,8 @@ export type WorkerEvent = {
   p95Ms?: number;
   maxMs?: number;
   count?: number;
+  joined?: boolean;
+  recovered?: boolean;
   expectedSamples?: number;
   missedSamples?: number;
   missedWindows?: number;
@@ -475,6 +477,7 @@ type GuestEvent =
       scopeKey: string;
       remainingMs: number;
       atGuestMonoMs: number;
+      count?: number;
     }
   | GuestFollowFrame
   | GuestTurnState
@@ -568,9 +571,15 @@ export function guestEvents(output: string): GuestEvent[] {
               'flush.start',
               'flush.end',
               'flush.error',
-              'joined',
+              'written',
+              'unchanged',
               'deferred',
-            ].includes(row.phase),
+              'error',
+              'sealed',
+            ].includes(row.phase) &&
+            (row.phase === 'sealed'
+              ? Number.isSafeInteger(row.count)
+              : row.count === undefined),
           'guest-trace-invalid',
         );
         return row;
@@ -696,6 +705,108 @@ export function webPublicationEvents(output: string): WebPublicationMark[] {
       );
       return row;
     });
+}
+
+/** Join the Guest's sealed per-command observations to the Worker receipt.
+ * A recovered deferral can have closed an untouched slot before delivery. */
+export function completeModelSyncTrace(
+  worker: WorkerEvent[],
+  guest: GuestEvent[],
+) {
+  const commandKey = (row: {
+    requestKey?: string;
+    sessionKey?: string;
+    scopeKey?: string;
+  }) =>
+    isTraceKey(row.requestKey) &&
+    isTraceKey(row.sessionKey) &&
+    isTraceKey(row.scopeKey)
+      ? [row.requestKey, row.sessionKey, row.scopeKey].join(':')
+      : undefined;
+  const workerMarks = worker.filter(
+    ({ stage }) => stage === 'worker.model_sync',
+  );
+  const guestMarks = guest.filter(({ stage }) => stage === 'guest.model_sync');
+  const workerKey = ({ claimKey, ...row }: WorkerEvent) =>
+    commandKey({ ...row, scopeKey: claimKey });
+  if (
+    workerMarks.some((row) => !workerKey(row)) ||
+    guestMarks.some((row) => !commandKey(row))
+  )
+    return false;
+  const workers = index(workerMarks, workerKey);
+  const guests = index(guestMarks, commandKey);
+  const written = [
+    'entered',
+    'select.start',
+    'select.end',
+    'flush.start',
+    'flush.end',
+  ];
+  for (const mark of guestMarks.filter(({ phase }) => phase === 'sealed')) {
+    const rows = guests(commandKey(mark));
+    if (
+      rows.at(-1) !== mark ||
+      rows[0]?.phase !== 'entered' ||
+      rows.length < 3 ||
+      mark.count !== rows.length - 1 ||
+      rows.some(
+        (row, i) => i > 0 && row.atGuestMonoMs < rows[i - 1].atGuestMonoMs,
+      )
+    )
+      return false;
+  }
+  for (const mark of guestMarks) {
+    const rows = guests(commandKey(mark));
+    if (
+      rows.at(-1)?.phase !== 'sealed' ||
+      !workers(commandKey(mark)).some(({ phase }) => phase === 'sent')
+    )
+      return false;
+  }
+  for (const start of workerMarks.filter(({ phase }) => phase === 'start')) {
+    const key = workerKey(start);
+    const rows = workers(key);
+    const settled = one(rows, ({ phase }) => phase === 'settled');
+    const sent = rows.filter(({ phase }) => phase === 'sent');
+    if (
+      rows[0] !== start ||
+      rows.at(-1) !== settled ||
+      !settled ||
+      sent.length > 1 ||
+      settled.workerPid !== start.workerPid ||
+      typeof settled.joined !== 'boolean' ||
+      typeof settled.ok !== 'boolean'
+    )
+      return false;
+    if (
+      settled.ok &&
+      settled.outcome !== 'written' &&
+      settled.outcome !== 'unchanged'
+    )
+      return false;
+    if (!settled.outcome) continue;
+    if (!settled.joined || sent.length !== 1) return false;
+    const marks = guests(key);
+    if (
+      !marks.length &&
+      settled.outcome === 'deferred' &&
+      settled.recovered === true
+    )
+      continue;
+    const expected =
+      settled.outcome === 'written'
+        ? [...written, 'written', 'sealed']
+        : ['entered', settled.outcome, 'sealed'];
+    if (
+      marks.length !== expected.length ||
+      marks.some(({ phase }, i) => phase !== expected[i])
+    )
+      return false;
+  }
+  return workerMarks.every(
+    (row) => workers(workerKey(row))[0]?.phase === 'start',
+  );
 }
 
 export function publicationBreakdown(

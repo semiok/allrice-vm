@@ -2,7 +2,6 @@ import type { z as Zod } from 'zod';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createRequire } from 'node:module';
 import { timingSafeEqual } from 'node:crypto';
-import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import type {
   DEntryAccountHostKey,
@@ -87,6 +86,8 @@ import {
   accountModelSyncPreparation,
   accountSelectedModelReceipt,
   promptModelMatches,
+  type AccountModelSyncOperation,
+  type AccountModelSyncOutcome,
   type AccountSelectedModel as AccountModel,
 } from './account-capabilities/model-wire.js';
 import {
@@ -296,34 +297,83 @@ export function installAccountModelWriteFence(ctx: Context) {
   };
 }
 
-/** The deadline rules out a late append. Native quiescence and the Session
- * durability barrier join any append that already crossed that deadline gate. */
-export async function joinAccountModelMaintenance(
-  deadline: number,
-  signal: AbortSignal,
-  agent: Pick<Agent, 'whenIdle'>,
-  assertCurrent: () => void,
-  flush: () => Promise<boolean>,
-) {
-  let remaining = deadline - performance.now();
-  while (remaining > 0) {
-    await delay(Math.ceil(remaining), undefined, { signal });
-    remaining = deadline - performance.now();
+/** A4 serializes dispatch by native Session. Keep its one exact operation on
+ * the live Agent, with the outcome of that maintenance and its own flush. */
+export function createAccountModelSyncReceipts() {
+  const slots = new WeakMap<
+    Agent,
+    {
+      binding: DEntryEmployeeSessionBinding;
+      operation: AccountModelSyncOperation;
+      pending?: true;
+      run?: { deadline: number; outcome: Promise<AccountModelSyncOutcome> };
+    }
+  >();
+  function slot(
+    agent: Agent,
+    binding: DEntryEmployeeSessionBinding,
+    operation: AccountModelSyncOperation,
+  ) {
+    const current = slots.get(agent);
+    if (
+      !current ||
+      !isDeepStrictEqual(current.binding, binding) ||
+      !isDeepStrictEqual(current.operation, operation)
+    )
+      throw Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
+    return current;
   }
-  signal.throwIfAborted();
-  assertCurrent();
-  await agent.whenIdle();
-  signal.throwIfAborted();
-  assertCurrent();
-  if (!(await flush())) throw Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
-  signal.throwIfAborted();
-  assertCurrent();
+  return {
+    prepare(
+      agent: Agent,
+      binding: DEntryEmployeeSessionBinding,
+      operation: AccountModelSyncOperation,
+    ) {
+      const prior = slots.get(agent);
+      if (prior?.pending || prior?.operation.scopeId === operation.scopeId)
+        throw Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
+      slots.set(agent, { binding, operation });
+    },
+    run(
+      agent: Agent,
+      binding: DEntryEmployeeSessionBinding,
+      operation: AccountModelSyncOperation,
+      deadline: number,
+      write: () => Promise<AccountModelSyncOutcome>,
+    ) {
+      const current = slot(agent, binding, operation);
+      if (current.run) throw Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
+      current.pending = true;
+      const outcome = Promise.resolve()
+        .then(write)
+        .finally(() => {
+          delete current.pending;
+        });
+      current.run = { deadline, outcome };
+      return outcome;
+    },
+    join(
+      agent: Agent,
+      binding: DEntryEmployeeSessionBinding,
+      operation: AccountModelSyncOperation,
+      deadline: number,
+    ) {
+      const current = slot(agent, binding, operation);
+      // Close an untouched slot before attesting that no Guest write ran.
+      // The original command cannot start if it arrives after this receipt.
+      current.run ??= { deadline, outcome: Promise.resolve('deferred') };
+      if (current.run.deadline !== deadline)
+        throw Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
+      return current.run.outcome;
+    },
+  };
 }
 
 export async function apply(ctx: Context, config: Configuration) {
   const linuxHome = new URL('./linux-account-guest.js', import.meta.url).href;
   const linux: typeof LinuxAccount = await import(linuxHome);
   const closing = new AbortController();
+  const modelSyncReceipts = createAccountModelSyncReceipts();
   const { host, secret } = config;
   if (!/^[0-9a-f]{64}$/.test(secret))
     throw Error('D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE');
@@ -1360,7 +1410,7 @@ export async function apply(ctx: Context, config: Configuration) {
       args: NativeInboxLookup & { id: string },
       signal: AbortSignal,
     ) => readAccountNativeInbox(ctx, args, signal),
-    'prepare-model-sync-v4': async (
+    'prepare-model-sync-v5': async (
       {
         binding,
         operation,
@@ -1374,12 +1424,14 @@ export async function apply(ctx: Context, config: Configuration) {
       signal.throwIfAborted();
       if ('error' in current) throw current.error;
       assertNativeEmployeeAgent(ctx, current.agent, binding);
-      return accountModelSyncPreparation(z).parse({
+      const prepared = accountModelSyncPreparation(z).parse({
         operation,
         guestMonoMs: performance.now(),
       });
+      modelSyncReceipts.prepare(current.agent, binding, prepared.operation);
+      return prepared;
     },
-    'join-model-sync-v4': async (
+    'join-model-sync-v5': async (
       args: {
         id: string;
         binding: DEntryEmployeeSessionBinding;
@@ -1392,25 +1444,21 @@ export async function apply(ctx: Context, config: Configuration) {
       const deadline = z.number().finite().positive().parse(args.deadline);
       const id = args.id as SessionId;
       const agent = ctx.agents.get(id);
-      const session = agent?.session;
-      if (!modelWrite || !agent || !session)
+      if (!modelWrite || !agent || ctx.sessions.get(id) !== agent.session)
         throw Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
-      const assertCurrent = () => {
-        if (ctx.agents.get(id) !== agent || ctx.sessions.get(id) !== session)
-          throw Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
-        assertNativeEmployeeAgent(ctx, agent, args.binding);
-      };
-      assertCurrent();
-      await joinAccountModelMaintenance(
-        deadline,
-        signal,
+      signal.throwIfAborted();
+      assertNativeEmployeeAgent(ctx, agent, args.binding);
+      const outcome = await modelSyncReceipts.join(
         agent,
-        assertCurrent,
-        () => ctx.sessions.flush(session),
+        args.binding,
+        operation,
+        deadline,
       );
-      return { ...operation, sessionId: id, deadline, joined: true };
+      signal.throwIfAborted();
+      assertNativeEmployeeAgent(ctx, agent, args.binding);
+      return { ...operation, sessionId: id, deadline, outcome };
     },
-    'sync-model-v4': async (
+    'sync-model-v5': async (
       args: {
         id: string;
         binding: DEntryEmployeeSessionBinding;
@@ -1452,81 +1500,93 @@ export async function apply(ctx: Context, config: Configuration) {
       if (!agent || ctx.sessions.get(id) !== agent.session)
         throw Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
       assertNativeEmployeeAgent(ctx, agent, args.binding);
-      if (
-        args.receipts === undefined &&
-        args.skipMatching === true &&
-        promptModelMatches(
-          ctx.sessionProjections.snapshot(agent.session, ['modelSelection'])
-            .values.modelSelection,
-          selected,
-        )
-      )
-        return operation;
-      const live = agent.session;
-      const { receipts } = args;
-      if (
-        receipts !== undefined &&
-        (!Array.isArray(receipts) ||
-          !receipts.length ||
-          !receipts.every(
-            (receipt) =>
-              typeof receipt === 'string' &&
-              receipt.length > 0 &&
-              receipt.length <= 256,
-          ))
-      )
-        throw Error('D_ENTRY_ATTACHMENT_RECEIPT_DENIED');
-      // DSH owns receipt retention and serializes its native model write.
-      // Bind the exact unoffered A4 occurrence while the controller awaits its
-      // model checks. The Host retains admission authority until this joins.
-      if (performance.now() >= deadline)
-        return { ...operation, deferred: true };
-      const held = receipts
-        ? ctx.fileUploads.bindPrompt(agent, receipts, operation.requestId)
-        : undefined;
-      try {
-        const assertWrite = () => {
-          signal.throwIfAborted();
-          if (live !== ctx.sessions.get(id) || agent !== ctx.agents.get(id))
-            throw Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
+      const outcome = await modelSyncReceipts.run(
+        agent,
+        args.binding,
+        operation,
+        deadline,
+        async () => {
+          if (signal.aborted) return 'deferred';
           assertNativeEmployeeAgent(ctx, agent, args.binding);
           if (
-            receipts?.some(
-              (receipt) => !ctx.fileUploads.resolve(agent, receipt),
+            args.receipts === undefined &&
+            args.skipMatching === true &&
+            promptModelMatches(
+              ctx.sessionProjections.snapshot(agent.session, ['modelSelection'])
+                .values.modelSelection,
+              selected,
             )
           )
+            return 'unchanged';
+          const live = agent.session;
+          const { receipts } = args;
+          if (
+            receipts !== undefined &&
+            (!Array.isArray(receipts) ||
+              !receipts.length ||
+              !receipts.every(
+                (receipt) =>
+                  typeof receipt === 'string' &&
+                  receipt.length > 0 &&
+                  receipt.length <= 256,
+              ))
+          )
             throw Error('D_ENTRY_ATTACHMENT_RECEIPT_DENIED');
-          if (performance.now() >= deadline)
-            throw Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
-        };
-        assertWrite();
-        const joined = await modelWrite(
-          agent,
-          selected,
-          assertWrite,
-          async () => {
-            const result = await ctx.sessionController.selectModel({
-              sessionId: id,
-              provider: selected.provider,
-              model: selected.model,
-              reasoningEffort: selected.reasoningEffort,
-            });
-            if (
-              !isDeepStrictEqual(result.selected, selected) ||
-              agent !== ctx.agents.get(id) ||
-              live !== ctx.sessions.get(id) ||
-              !(await ctx.sessions.flush(live)) ||
-              live !== ctx.sessions.get(id) ||
-              agent !== ctx.agents.get(id)
-            )
-              throw Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
-          },
-        );
-        signal.throwIfAborted();
-        return joined ? operation : { ...operation, deferred: true };
-      } finally {
-        held?.[Symbol.dispose]();
-      }
+          // DSH owns receipt retention and serializes its native model write.
+          // Bind the exact unoffered A4 occurrence while the controller awaits its
+          // model checks. The Host retains admission authority until this joins.
+          if (performance.now() >= deadline) return 'deferred';
+          const held = receipts
+            ? ctx.fileUploads.bindPrompt(agent, receipts, operation.requestId)
+            : undefined;
+          try {
+            const assertWrite = () => {
+              signal.throwIfAborted();
+              if (live !== ctx.sessions.get(id) || agent !== ctx.agents.get(id))
+                throw Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
+              assertNativeEmployeeAgent(ctx, agent, args.binding);
+              if (
+                receipts?.some(
+                  (receipt) => !ctx.fileUploads.resolve(agent, receipt),
+                )
+              )
+                throw Error('D_ENTRY_ATTACHMENT_RECEIPT_DENIED');
+              if (performance.now() >= deadline)
+                throw Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
+            };
+            assertWrite();
+            const joined = await modelWrite(
+              agent,
+              selected,
+              assertWrite,
+              async () => {
+                const result = await ctx.sessionController.selectModel({
+                  sessionId: id,
+                  provider: selected.provider,
+                  model: selected.model,
+                  reasoningEffort: selected.reasoningEffort,
+                });
+                if (
+                  !isDeepStrictEqual(result.selected, selected) ||
+                  agent !== ctx.agents.get(id) ||
+                  live !== ctx.sessions.get(id) ||
+                  !(await ctx.sessions.flush(live)) ||
+                  live !== ctx.sessions.get(id) ||
+                  agent !== ctx.agents.get(id)
+                )
+                  throw Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
+              },
+            );
+            // Keep a positive durability result even when the requester
+            // cannot receive it. The reply still checks its own signal.
+            return joined ? 'written' : 'deferred';
+          } finally {
+            held?.[Symbol.dispose]();
+          }
+        },
+      );
+      signal.throwIfAborted();
+      return { ...operation, outcome };
     },
   };
   type Command = keyof typeof commands;

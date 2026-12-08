@@ -78,7 +78,7 @@ it('joins a timed-out model write on its original Session without retiring the s
     ...operation,
     sessionId: 'session',
     deadline: 500,
-    joined: true,
+    outcome: 'written',
   }));
   const send = vi.fn(async (beforeSend: () => void) => {
     beforeSend();
@@ -90,7 +90,13 @@ it('joins a timed-out model write on its original Session without retiring the s
       deadline: 500,
       readJoin,
     }),
-  ).resolves.toEqual({ ok: false, joined: true, error: timeout });
+  ).resolves.toEqual({
+    ok: false,
+    joined: true,
+    outcome: 'written',
+    recovered: true,
+    error: timeout,
+  });
   expect(readJoin).toHaveBeenCalledOnce();
   expect(retirement).not.toHaveBeenCalled();
   expect(send).toHaveBeenCalledOnce();
@@ -99,7 +105,7 @@ it('joins a timed-out model write on its original Session without retiring the s
     ...operation,
     sessionId: 'another-session',
     deadline: 500,
-    joined: true,
+    outcome: 'written',
   });
   readJoin.mockRejectedValueOnce(timeout);
   for (const count of [1, 2]) {
@@ -156,18 +162,29 @@ it('reprepares only an exact Guest deferral before its native model write', asyn
       },
       retire,
     );
-  const deferred = await attempt({ ...operation, deferred: true });
-  expect(deferred).toMatchObject({ ok: false, joined: true, deferred: true });
+  const deferred = await attempt({ ...operation, outcome: 'deferred' });
+  expect(deferred).toMatchObject({
+    ok: false,
+    joined: true,
+    outcome: 'deferred',
+  });
   expect(
     'error' in deferred && retryAccountPromptPreparation(deferred.error),
   ).toBe(true);
+  await expect(
+    attempt({ ...operation, outcome: 'unchanged' }),
+  ).resolves.toEqual({
+    ok: true,
+    joined: true,
+    outcome: 'unchanged',
+  });
   expect(retire).not.toHaveBeenCalled();
   const wrong = await attempt({
     ...operation,
     scopeId: 'other-claim',
-    deferred: true,
+    outcome: 'deferred',
   });
-  expect(wrong).not.toHaveProperty('deferred');
+  expect(wrong).not.toHaveProperty('outcome');
   expect(retire).toHaveBeenCalledOnce();
 });
 

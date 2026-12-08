@@ -1515,15 +1515,20 @@ export function guestTurnControlSource(source, runId) {
       replacement,
       'guest-turn-' + label,
     );
-  const first = source.indexOf("'sync-model-v4':");
+  const first = source.indexOf("'sync-model-v5':");
   const last = source.indexOf('ctx.connection.fetch.register', first);
   if (first < 0 || last <= first)
     throw Error('BENCH_TRACE_ANCHOR_CHANGED guest-model-sync-handler');
   let sync = source.slice(first, last);
+  const reply =
+    /signal\.throwIfAborted\(\);\s*return \{ \.\.\.operation, outcome \};/u.exec(
+      sync,
+    )?.[0];
+  if (!reply) throw Error('BENCH_TRACE_ANCHOR_CHANGED guest-model-sync-reply');
   for (const [anchor, replacement, label] of [
     [
       'const deadline = z.number().finite().positive().parse(args.deadline);',
-      'const deadline = z.number().finite().positive().parse(args.deadline); const observeSync = bench42GuestModelSync(args.id, operation, deadline); observeSync("entered");',
+      'const deadline = z.number().finite().positive().parse(args.deadline); const observeSync = bench42GuestModelSync(args.id, operation, deadline); observeSync("entered"); try {',
       'model-sync-entered',
     ],
     [
@@ -1542,33 +1547,46 @@ export function guestTurnControlSource(source, runId) {
       'model-sync-flush',
     ],
     [
-      'return joined ? operation : { ...operation, deferred: true };',
-      'observeSync(joined ? "joined" : "deferred"); return joined ? operation : { ...operation, deferred: true };',
-      'model-sync-joined',
+      reply,
+      'observeSync.finish(outcome); ' +
+        reply +
+        ' } catch (error) { observeSync.finish("error"); throw error; }',
+      'model-sync-outcome',
     ],
   ])
     sync = replaceObservation(sync, anchor, replacement, 'guest-' + label);
   source = source.slice(0, first) + sync + source.slice(last);
   return (
-    `import { appendFile as bench42TurnAppend } from 'node:fs';
+    `import { appendFile as bench42TurnAppend, appendFileSync as bench42ModelAppend } from 'node:fs';
 import { createHash as bench42TurnHash, randomBytes as bench42TurnRandom } from 'node:crypto';
 function bench42GuestModelSync(id, operation, deadline) {
-  if (typeof id !== 'string' || !id) return () => {};
   const hash = (value) => typeof value === 'string' ? bench42TurnHash('sha256').update(value).digest('hex').slice(0, 24) : undefined;
   const keys = { sessionKey: hash(id), requestKey: hash(operation.requestId), scopeKey: hash(operation.scopeId) };
-  return (phase) => {
-    const remainingMs = deadline - performance.now();
-    const atGuestMonoMs = Number(process.hrtime.bigint()) / 1e6;
-    bench42TurnAppend('${path}', JSON.stringify({
-      stage: 'guest.model_sync', phase, ...keys, remainingMs, atGuestMonoMs,
-    }) + '\\n', { mode: 0o600 }, () => {});
+  const marks = [];
+  let sealed = false;
+  const observe = (phase, fields) => {
+    marks.push({
+      stage: 'guest.model_sync', phase, ...keys, ...fields,
+      remainingMs: deadline - performance.now(),
+      atGuestMonoMs: Number(process.hrtime.bigint()) / 1e6,
+    });
   };
+  observe.finish = (outcome) => {
+    if (sealed) return;
+    sealed = true;
+    observe(outcome);
+    observe('sealed', { count: marks.length });
+    try {
+      bench42ModelAppend('${path}', marks.map((mark) => JSON.stringify(mark)).join('\\n') + '\\n', { mode: 0o600 });
+    } catch {}
+  };
+  return observe;
 }
 async function bench42GuestSyncFlush(observe, flush) {
   observe('flush.start');
   try {
     const done = await flush();
-    observe('flush.end');
+    observe(done ? 'flush.end' : 'flush.error');
     return done;
   } catch (error) {
     observe('flush.error');
@@ -2949,13 +2967,14 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
         sessionKey: key(sessionId),
       });
     },
-    a4ModelSync(phase, operation, sessionId, remainingMs, error) {
+    a4ModelSync(phase, operation, sessionId, remainingMs, error, result) {
       record('worker.model_sync', {
         phase,
         requestKey: key(operation.requestId),
         claimKey: key(operation.scopeId),
         sessionKey: key(sessionId),
         remainingMs,
+        ...result,
         ...failures.describe(error),
       });
     },
@@ -3560,7 +3579,7 @@ export function workerTraceHooks(checkout, probe) {
           [
             'modelSyncJoined = result.joined;',
             'settled',
-            'undefined, result.ok ? undefined : result.error',
+            'undefined, result.ok ? undefined : result.error, { ok: result.ok, joined: result.joined, outcome: result.outcome, recovered: result.recovered }',
           ],
         ]) {
           source = replaceObservation(

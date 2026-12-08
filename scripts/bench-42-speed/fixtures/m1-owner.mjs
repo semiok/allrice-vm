@@ -21,7 +21,13 @@ import { dirname, join, relative } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
-import { BenchError, check, failureCode } from '../contracts.ts';
+import {
+  BenchError,
+  check,
+  failureCode,
+  idPattern,
+  loopbackOrigin,
+} from '../contracts.ts';
 import { syntheticCodexCredentials } from '../native-dsh.ts';
 import { repository, restartStep } from '../owner.ts';
 import { runtimeIdentity } from '../runtime-identity.ts';
@@ -1468,6 +1474,78 @@ export function createM1AllRiceOwner({ personVmTemplate }) {
     },
     get traceSealPid() {
       return traceSealPid;
+    },
+    async retireSchedules(accountId, tasks, signal) {
+      check(
+        workerReady &&
+          worker?.alive() &&
+          account &&
+          /^[0-9a-f-]{36}$/u.test(accountId) &&
+          tasks.every(
+            ({ session, id }) =>
+              idPattern.test(session) && /^schedule-[0-9a-f-]{36}$/u.test(id),
+          ),
+        'schedule-cleanup-scope-unconfirmed',
+      );
+      // Each task already passed browser reconnect and restart readback.
+      // Retire it through this isolation's authenticated Worker.
+      const origin = loopbackOrigin(env.ALLRICE_WORKER_INTERNAL_URL);
+      async function call(method, request) {
+        const rpcId = randomUUID();
+        const response = await fetch(origin + '/internal/d-entry/account/rpc', {
+          method: 'POST',
+          redirect: 'error',
+          signal: globalThis.AbortSignal.any([
+            signal,
+            globalThis.AbortSignal.timeout(15_000),
+          ]),
+          headers: {
+            'content-type': 'application/json',
+            authorization: 'Bearer ' + account.login.token,
+          },
+          body: JSON.stringify({
+            organizationId: account.organizationId,
+            workspaceId: account.workspaceId,
+            accountId,
+            endpoint: method,
+            envelope: JSON.stringify({
+              type: 'client-request',
+              method,
+              rpcId,
+              payload: { args: { request } },
+            }),
+          }),
+        });
+        check(response.ok, 'schedule-cleanup-http-' + response.status);
+        const reply = await response.json();
+        check(
+          reply?.type === 'server-response' &&
+            reply.rpcId === rpcId &&
+            reply.result?.ok === true,
+          'schedule-cleanup-rpc-unconfirmed',
+        );
+        return reply.result.value;
+      }
+      for (const { session: sessionId, id } of tasks) {
+        const list = await call('schedule/list', { sessionId });
+        check(Array.isArray(list), 'schedule-cleanup-readback-unconfirmed');
+        const matches = list.filter((task) => task?.id === id);
+        if (matches.length === 0) continue;
+        check(
+          matches.length === 1 && matches[0].sessionId === sessionId,
+          'schedule-cleanup-scope-unconfirmed',
+        );
+        const removed = await call('schedule/delete', { sessionId, id });
+        check(
+          removed?.id === id && removed.deleted === true,
+          'schedule-cleanup-rpc-unconfirmed',
+        );
+        const after = await call('schedule/list', { sessionId });
+        check(
+          Array.isArray(after) && after.every((task) => task?.id !== id),
+          'schedule-cleanup-readback-unconfirmed',
+        );
+      }
     },
     async close(signal) {
       let workerStop;

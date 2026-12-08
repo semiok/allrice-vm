@@ -43,7 +43,11 @@ import {
   prepareAccountTeamReturn,
 } from '../account-team-return-authority.js';
 import type { NativeDelegationInboxLookup } from '../account-guest-control.js';
-import { accountModelSyncPreparation } from '../account-capabilities/model-wire.js';
+import {
+  accountModelSyncOutcomes,
+  accountModelSyncPreparation,
+  type AccountModelSyncOperation,
+} from '../account-capabilities/model-wire.js';
 import { accountDiscardTurnPreparation } from '../account-capabilities/turn-context-wire.js';
 import {
   createAccountTaskObserver,
@@ -109,12 +113,6 @@ export async function prepareDelegatedInboxPrompt(
   active.throwIfAborted();
 }
 
-type AccountModelSyncOperation = {
-  id: string;
-  scopeId: string;
-  requestId: string;
-};
-
 /** Bound retry inside the inbox fence. The same task can reconcile the
  * receipt outside that fence until its Host stops. */
 export async function completeAccountModelSync(
@@ -155,31 +153,46 @@ export async function joinAccountModelSync(
     const receipt = await invoke(() => {
       sent = true;
     });
-    if (isDeepStrictEqual(receipt, { ...operation, deferred: true }))
+    const outcome = accountModelSyncOutcomes.find((outcome) =>
+      isDeepStrictEqual(receipt, { ...operation, outcome }),
+    );
+    if (!outcome) throw unavailable();
+    if (outcome === 'deferred')
       return {
         ok: false,
         joined: true,
-        deferred: true,
+        outcome,
         error: new NativePromptReprepare(),
       } as const;
-    if (!isDeepStrictEqual(receipt, operation)) throw unavailable();
-    return { ok: true, joined: true } as const;
+    return { ok: true, joined: true, outcome } as const;
   } catch (error) {
     if (sent) {
       try {
         const receipt = await Promise.resolve()
           .then(() => maintenance?.readJoin())
           .catch(() => undefined);
-        if (
-          !maintenance ||
-          !isDeepStrictEqual(receipt, {
-            ...operation,
-            sessionId: maintenance.sessionId,
-            deadline: maintenance.deadline,
+        const outcome =
+          maintenance &&
+          accountModelSyncOutcomes.find((outcome) =>
+            isDeepStrictEqual(receipt, {
+              ...operation,
+              sessionId: maintenance.sessionId,
+              deadline: maintenance.deadline,
+              outcome,
+            }),
+          );
+        if (outcome)
+          return {
+            ok: false,
             joined: true,
-          })
-        )
-          await retireGuest();
+            outcome,
+            recovered: true,
+            error:
+              outcome === 'written'
+                ? error
+                : new NativePromptReprepare(undefined, { cause: error }),
+          } as const;
+        await retireGuest();
       } catch (joinError) {
         return { ok: false, joined: false, error, joinError } as const;
       }
@@ -720,7 +733,7 @@ export function createAccountHostTaskRuntime(
             };
             const raw = await call(
               entry,
-              'prepare-model-sync-v4',
+              'prepare-model-sync-v5',
               { binding, operation },
               preparing,
               owner,
@@ -949,7 +962,7 @@ export function createAccountHostTaskRuntime(
                     (beforeSend) =>
                       call(
                         entry,
-                        'sync-model-v4',
+                        'sync-model-v5',
                         {
                           ...target,
                           selected,
@@ -985,7 +998,7 @@ export function createAccountHostTaskRuntime(
                       readJoin: () =>
                         call(
                           entry,
-                          'join-model-sync-v4',
+                          'join-model-sync-v5',
                           target,
                           AbortSignal.timeout(
                             input.configuration.cleanupTimeoutMs,
@@ -996,8 +1009,13 @@ export function createAccountHostTaskRuntime(
                     },
                   );
                   modelSyncJoined = result.joined;
-                  // The original Guest proved its maintenance never started.
-                  if ('deferred' in result) modelSyncSent = false;
+                  // A positive no-write receipt releases this unoffered task
+                  // for a fresh A4 attempt if its admission cannot continue.
+                  if (
+                    result.outcome === 'deferred' ||
+                    result.outcome === 'unchanged'
+                  )
+                    modelSyncSent = false;
                   if (!result.joined) {
                     const failure = new PersonVmError('CLEANUP_INCOMPLETE', {
                       cause: result.joinError,

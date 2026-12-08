@@ -79,6 +79,7 @@ import { createM1AllRiceOwner } from './fixtures/m1-owner.mjs';
 import { concurrentScheduleReads, firstScheduleList } from './schedule.ts';
 import type { ScheduleRead } from './schedule.ts';
 import {
+  completeModelSyncTrace,
   guestEvents,
   guestTimingBreakdown,
   managedLegEvidence,
@@ -1279,9 +1280,15 @@ async function run(options: Options, signal: AbortSignal) {
                 ? [{ session, receipt }]
                 : [];
             });
-            try {
-              await cleanupLane.retireSchedules(
-                owned,
+            if (owned.length) {
+              const accountId = cleanupLane.accountId;
+              check(owner && accountId, 'schedule-cleanup-scope-unconfirmed');
+              await owner.retireSchedules(
+                accountId,
+                owned.map(({ session, receipt }) => ({
+                  session,
+                  id: receipt.id,
+                })),
                 AbortSignal.any([signal, AbortSignal.timeout(240_000)]),
               );
               await append(
@@ -1292,12 +1299,6 @@ async function run(options: Options, signal: AbortSignal) {
                   confirmedAbsent: true,
                 })),
               );
-            } catch (error) {
-              // Retiring the synthetic tasks follows both durability reads.
-              // The fixture release below still has to prove its own cleanup.
-              await append('schedule-cleanup.jsonl', [
-                { failure: failureCode(error), count: owned.length },
-              ]);
             }
           }
         } finally {
@@ -1465,6 +1466,8 @@ async function run(options: Options, signal: AbortSignal) {
       : undefined;
   if (managedAcceptance && !managedAcceptance.ok)
     setupFailure ??= 'managed-leg-evidence-unconfirmed';
+  const modelSyncComplete = completeModelSyncTrace(workerTrace, guestTrace);
+  if (!modelSyncComplete) setupFailure ??= 'model-sync-trace-unconfirmed';
   try {
     const web = webPublicationEvents(
       await optionalFile(join(options.out, 'trace-web.jsonl')),
@@ -1572,6 +1575,7 @@ async function run(options: Options, signal: AbortSignal) {
         },
       }),
       guestTraceFailure,
+      modelSyncComplete,
       managedAcceptance,
       unboundFailures: traces.unboundFailures.length,
       unboundLocks: traces.unmappedLocks.length,

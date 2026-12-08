@@ -1,7 +1,7 @@
 import type { z as Zod } from 'zod';
 
 export const accountModelReadTimeoutMs = 3_000;
-export const accountModelSyncCapability = 'native-append-v4';
+export const accountModelSyncCapability = 'native-append-v5';
 
 export function accountModelSyncOperation(z: typeof Zod) {
   return z.strictObject({
@@ -10,6 +10,17 @@ export function accountModelSyncOperation(z: typeof Zod) {
     requestId: z.string().min(1).max(256),
   });
 }
+
+export type AccountModelSyncOperation = Zod.infer<
+  ReturnType<typeof accountModelSyncOperation>
+>;
+
+export const accountModelSyncOutcomes = [
+  'written',
+  'unchanged',
+  'deferred',
+] as const;
+export type AccountModelSyncOutcome = (typeof accountModelSyncOutcomes)[number];
 
 export function accountModelSyncPreparation(z: typeof Zod) {
   return z.strictObject({

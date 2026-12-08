@@ -54,6 +54,7 @@ import {
   verifyScheduleList,
 } from './schedule.ts';
 import {
+  completeModelSyncTrace,
   guestEvents,
   guestFrameBounds,
   managedLegEvidence,
@@ -94,6 +95,79 @@ const args = [
   '--out',
   '/tmp/new-result',
 ];
+
+it('requires the complete Guest trace of the exact acknowledged model command', () => {
+  const identity = { requestKey: 'a'.repeat(24), sessionKey: 'b'.repeat(24) };
+  const claimKey = 'c'.repeat(24);
+  const marks = (steps: string[]) =>
+    guestEvents(
+      steps
+        .map((phase, i) =>
+          JSON.stringify({
+            stage: 'guest.model_sync',
+            ...identity,
+            scopeKey: claimKey,
+            phase,
+            remainingMs: 500 - i,
+            atGuestMonoMs: i,
+            ...(phase === 'sealed' && { count: steps.length - 1 }),
+          }),
+        )
+        .join('\n') + '\n',
+    );
+  const worker = ['start', 'sent', 'settled'].map((phase, i) => ({
+    stage: 'worker.model_sync',
+    ...identity,
+    claimKey,
+    phase,
+    atMonoMs: i,
+    workerPid: 3,
+    ...(phase === 'settled' && { joined: true, ok: true, outcome: 'written' }),
+  }));
+  const written = marks([
+    'entered',
+    'select.start',
+    'select.end',
+    'flush.start',
+    'flush.end',
+    'written',
+    'sealed',
+  ]);
+  expect(completeModelSyncTrace(worker, written)).toBe(true);
+  expect(
+    completeModelSyncTrace(
+      worker,
+      written.filter((_, i) => i !== 4),
+    ),
+  ).toBe(false);
+  expect(completeModelSyncTrace(worker, written.slice(0, -1))).toBe(false);
+  expect(
+    completeModelSyncTrace(
+      worker,
+      marks([
+        'entered',
+        'select.start',
+        'select.end',
+        'flush.start',
+        'flush.error',
+        'error',
+        'sealed',
+      ]),
+    ),
+  ).toBe(false);
+  expect(
+    completeModelSyncTrace(
+      [...worker.slice(0, 2), { ...worker[2], joined: false }],
+      written,
+    ),
+  ).toBe(false);
+  expect(
+    completeModelSyncTrace(
+      [...worker.slice(0, 2), { ...worker[2], outcome: 'unchanged' }],
+      marks(['entered', 'unchanged', 'sealed']),
+    ),
+  ).toBe(true);
+});
 
 it('counts a native tool event once across a reconnect snapshot', () => {
   const follow = new Map();
@@ -817,6 +891,7 @@ process.stdout.write(JSON.stringify(files.map((file) => sources.get(file))));
       checkModule(observedControl);
       expect(observedControl).toContain('observeSync("select.start");');
       expect(observedControl).toContain('bench42GuestSyncFlush(observeSync,');
+      expect(observedControl).toContain('observeSync.finish(outcome);');
       const prep = observedControl.match(/^\s+readPrep:[^\n]+,$/m)?.[0];
       const dispatch = observedControl.match(/^\s+readDispatch:[^\n]+,$/m)?.[0];
       expect(prep).toBeDefined();

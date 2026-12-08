@@ -37,7 +37,7 @@ import { expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import {
   installAccountModelWriteFence,
-  joinAccountModelMaintenance,
+  createAccountModelSyncReceipts,
   nativeDelegationIssuer,
   nativeDelegationReceipt,
   nativeDelegationResult,
@@ -65,6 +65,7 @@ import {
 } from './production-account-control.js';
 import { readStageAAccountGuestFiles } from './account-guest-artifacts.js';
 import { deferredPromptFact } from './prompt-observation.js';
+import { joinAccountModelSync } from './account-host/tasks.js';
 import type * as ProductionGuest from './account-guest-control.js';
 import type * as AccountTerminalProvider from './account-terminal-provider.js';
 
@@ -242,11 +243,11 @@ const accountReverse = {
   egressCapability: 'fixture',
 };
 
-it('waits for the expired model maintenance and Session durability while sibling work stays live', async () => {
+it('joins the lost model ACK while the same Agent has moved on and a sibling stays live', async () => {
   const ctx = new Context();
-  const nativeWrite = deferredPromptFact<void>();
+  const durable = deferredPromptFact<void>();
+  const laterWork = deferredPromptFact<void>();
   const siblingWork = deferredPromptFact<void>();
-  const durable = deferredPromptFact<boolean>();
   try {
     await ctx.plugin(AgentRegistry);
     await ctx.plugin(SessionStore);
@@ -263,45 +264,127 @@ it('waits for the expired model maintenance and Session durability while sibling
       });
     const { agent } = await create();
     const { agent: sibling } = await create();
-    const ongoing = agent.runMaintenance(() => nativeWrite.promise);
+    const binding = {
+      ...accountReverse.host,
+      employeeInstanceId: randomUUID(),
+      workspaceId: randomUUID(),
+      threadId: randomUUID(),
+      nativeSessionId: agent.id,
+      nativeWorkspaceId: randomUUID(),
+      cwd: '/tmp',
+      parentNativeSessionId: null,
+      preset: {
+        employeeRevision: 1,
+        employeeVersionId: randomUUID(),
+        agentPreset: 'fixture',
+      },
+    } satisfies DEntryEmployeeSessionBinding;
+    const operation = {
+      id: randomUUID(),
+      scopeId: randomUUID(),
+      requestId: 'model',
+    };
+    const receipts = createAccountModelSyncReceipts();
+    const deadline = performance.now() + 1_000;
+    const selected = {
+      provider: 'fixture',
+      model: 'fixture',
+      reasoningEffort: 'high',
+    };
+    receipts.prepare(agent, binding, operation);
     const siblingFinished = vi.fn();
     const other = sibling.runMaintenance(() =>
       siblingWork.promise.then(siblingFinished),
     );
-    const flushStarted = deferredPromptFact<void>();
-    const flush = vi.fn(() => {
-      flushStarted.resolve();
-      return durable.promise;
+    const laterFinished = vi.fn();
+    const retire = vi.fn(async () => {});
+    const offerInbox = vi.fn();
+    const issued = deferredPromptFact<void>();
+    const joining = deferredPromptFact<void>();
+    const timeout = new DOMException('control deadline', 'TimeoutError');
+    const worker = joinAccountModelSync(
+      operation,
+      async (beforeSend) => {
+        beforeSend();
+        const original = receipts.run(agent, binding, operation, deadline, () =>
+          agent.runMaintenance(async () => {
+            agent.session.append('model/selection', selected);
+            issued.resolve();
+            await durable.promise;
+            return 'written' as const;
+          }),
+        );
+        await issued.promise;
+        await original;
+        void agent.runMaintenance(() => laterWork.promise.then(laterFinished));
+        throw timeout;
+      },
+      retire,
+      {
+        sessionId: agent.id,
+        deadline,
+        async readJoin() {
+          joining.resolve();
+          const outcome = await receipts.join(
+            agent,
+            binding,
+            operation,
+            deadline,
+          );
+          return { ...operation, sessionId: agent.id, deadline, outcome };
+        },
+      },
+    ).then((result) => {
+      if (result.ok) offerInbox();
+      return result;
     });
-    const check = vi.fn();
-    const completed = vi.fn();
-    const signal = new AbortController().signal;
-    const deadline = performance.now() + 10;
-    const joined = joinAccountModelMaintenance(
-      deadline,
-      signal,
-      agent,
-      check,
-      flush,
-    ).then(completed);
-    expect(check).not.toHaveBeenCalled();
-    await delay(20);
-    expect(flush).not.toHaveBeenCalled();
-    expect(completed).not.toHaveBeenCalled();
-    nativeWrite.resolve();
-    await ongoing;
-    await flushStarted.promise;
-    expect(performance.now()).toBeGreaterThanOrEqual(deadline);
-    expect(completed).not.toHaveBeenCalled();
-    durable.resolve(true);
-    await joined;
-    expect(completed).toHaveBeenCalledOnce();
+    await issued.promise;
+    const joined = vi.fn();
+    const proof = receipts
+      .join(agent, binding, operation, deadline)
+      .then(joined);
+    await Promise.resolve();
+    expect(joined).not.toHaveBeenCalled();
+    durable.resolve();
+    await joining.promise;
+    await expect(worker).resolves.toEqual({
+      ok: false,
+      joined: true,
+      outcome: 'written',
+      recovered: true,
+      error: timeout,
+    });
+    await proof;
+    expect(
+      agent.session
+        .snapshotEvents()
+        .filter(({ type }) => type === 'model/selection'),
+    ).toHaveLength(1);
+    expect(offerInbox).not.toHaveBeenCalled();
+    expect(retire).not.toHaveBeenCalled();
     expect(siblingFinished).not.toHaveBeenCalled();
+    expect(laterFinished).not.toHaveBeenCalled();
+    expect(() =>
+      receipts.join(sibling, binding, operation, deadline),
+    ).toThrow();
+    expect(() =>
+      receipts.join(agent, binding, operation, deadline + 1),
+    ).toThrow();
+    const unstarted = { ...operation, scopeId: randomUUID() };
+    receipts.prepare(agent, binding, unstarted);
+    await expect(
+      receipts.join(agent, binding, unstarted, deadline),
+    ).resolves.toBe('deferred');
+    const late = vi.fn(async () => 'written' as const);
+    expect(() =>
+      receipts.run(agent, binding, unstarted, deadline, late),
+    ).toThrow();
+    expect(late).not.toHaveBeenCalled();
     siblingWork.resolve();
     await other;
   } finally {
-    nativeWrite.resolve();
-    durable.resolve(true);
+    durable.resolve();
+    laterWork.resolve();
     siblingWork.resolve();
     await ctx.fiber.dispose();
   }
