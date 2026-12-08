@@ -1130,6 +1130,49 @@ suite(
       30_000,
     );
 
+    it.each(['previewMaterial', 'downloadMaterial'] as const)(
+      '%s clears the withdrawn catalog before revalidation returns',
+      async (method) => {
+        const context = await browser.newContext();
+        try {
+          const page = await context.newPage();
+          await page.goto(origin);
+          await control(page, 'list', 'materials');
+          const panel = root(page);
+          const material = panel.getByText(firstFile, { exact: true }).first();
+          await material.waitFor();
+          if (method === 'downloadMaterial') await material.click();
+          await page.evaluate((failure) => {
+            window.__panelDataFixture.withdrawOnMaterialRead(failure);
+            window.__panelDataFixture.holdPreview('queryMaterials');
+          }, method);
+          if (method === 'downloadMaterial')
+            await panel
+              .locator('header[aria-label="文件操作"]')
+              .getByRole('button', {
+                name: '下载',
+                exact: true,
+              })
+              .click();
+          else await material.click();
+          await panel
+            .getByRole('alert')
+            .filter({ hasText: '此资料版本已不可用。' })
+            .waitFor();
+          expect(
+            await panel.getByText(firstFile, { exact: true }).count(),
+          ).toBe(0);
+          expect(
+            await panel.locator('header[aria-label="文件操作"]').count(),
+          ).toBe(0);
+          await page.evaluate(() => window.__panelDataFixture.finishPreview());
+          await panel.getByText('还没有企业资料', { exact: true }).waitFor();
+        } finally {
+          await context.close();
+        }
+      },
+    );
+
     it.each(environments)(
       '$width/$theme: both detail download errors use the danger strip below the toolbar',
       async (env) => {

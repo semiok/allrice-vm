@@ -8,6 +8,7 @@ import {
 } from '../src/employee-panel-references';
 import {
   conversationCandidate,
+  debounceMaterialMention,
   employeeMentionSource,
   refreshEmployeeMentionRows,
 } from '../src/employee-mention-source';
@@ -165,6 +166,29 @@ const fixture = (deferred = false) => {
 };
 
 afterEach(() => vi.unstubAllGlobals());
+
+it('settles an empty folder immediately and aborts typed searches replaced before 180 ms', async () => {
+  vi.useFakeTimers();
+  try {
+    const old = new AbortController();
+    const live = new AbortController();
+    await debounceMaterialMention('', live.signal);
+    const abandoned = expect(
+      debounceMaterialMention('销', old.signal),
+    ).rejects.toMatchObject({ name: 'AbortError' });
+    const ready = vi.fn();
+    const settled = debounceMaterialMention('销售', live.signal).then(ready);
+    old.abort();
+    await abandoned;
+    await vi.advanceTimersByTimeAsync(179);
+    expect(ready).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    await settled;
+    expect(ready).toHaveBeenCalledOnce();
+  } finally {
+    vi.useRealTimers();
+  }
+});
 
 it('offers the live employee names in the native mention group and rechecks the selected identity', async () => {
   const manifest = {

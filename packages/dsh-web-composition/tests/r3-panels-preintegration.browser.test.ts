@@ -1,4 +1,7 @@
-import { decodeEmployeeFileMention } from '@allrice/contracts';
+import {
+  decodeEmployeeFileMention,
+  ReferencePublicationCandidateSchema,
+} from '@allrice/contracts';
 import { createHash } from 'node:crypto';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -171,12 +174,27 @@ async function fixtureApis(page: Page, requests: string[]) {
     }
     if (key === 'materials') {
       const search = url.searchParams.get('query') ?? '';
+      const references = sample.catalog.references.filter((row) =>
+        row.fileName.includes(search),
+      );
+      if (url.searchParams.get('projection') === 'mention')
+        return route.fulfill({
+          json: {
+            viewerId: panelsViewer,
+            workspaceId: panelsWorkspace,
+            references: references.map((row) =>
+              ReferencePublicationCandidateSchema.strip().parse(row),
+            ),
+            nextCursor: null,
+          },
+        });
       return route.fulfill({
         json: {
           ...sample.catalog,
-          references: sample.catalog.references
-            .filter((row) => row.fileName.includes(search))
-            .map((row) => ({ ...row, fullTextReady: true })),
+          references: references.map((row) => ({
+            ...row,
+            fullTextReady: true,
+          })),
         },
       });
     }
@@ -378,7 +396,17 @@ suite('R3 preintegration through the installed workbench', () => {
         });
         await reference.waitFor();
         await shot('tab');
-        await page.keyboard.insertText(material.fileName.slice(0, 4));
+        const term = material.fileName.slice(0, 4);
+        const loaded = page.waitForRequest((request) => {
+          const url = new URL(request.url());
+          return (
+            url.pathname.endsWith('/materials') &&
+            url.searchParams.get('projection') === 'mention' &&
+            url.searchParams.get('query') === term
+          );
+        });
+        await page.keyboard.insertText(term);
+        await loaded;
         await expect.poll(() => options.count()).toBe(1);
         await page.keyboard.press('Enter');
         await editor.getByText(material.fileName, { exact: true }).waitFor();

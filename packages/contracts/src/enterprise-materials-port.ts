@@ -16,6 +16,7 @@ import {
   ReferenceUploadInputSchema,
 } from './reference-library.ts';
 import type {
+  ReferencePublicationCandidatesSchema,
   ReferencePublicationQueryResultSchema,
   ReferencePublicationQuerySchema,
 } from './reference-search.ts';
@@ -177,6 +178,20 @@ export interface EnterpriseMaterialsPort {
     input: z.input<typeof ReferencePublicationQuerySchema>,
     signal: AbortSignal,
   ): Promise<z.infer<typeof ReferencePublicationQueryResultSchema>>;
+  queryPanel(
+    context: RequestContext,
+    input: z.input<typeof ReferencePublicationQuerySchema>,
+    signal: AbortSignal,
+  ): Promise<
+    z.infer<typeof ReferencePublicationQueryResultSchema> & {
+      options: z.infer<typeof ReferenceLibraryOptionsSchema>;
+    }
+  >;
+  materialCandidates(
+    context: RequestContext,
+    input: z.input<typeof ReferencePublicationQuerySchema>,
+    signal: AbortSignal,
+  ): Promise<z.infer<typeof ReferencePublicationCandidatesSchema>>;
   captureSelection(
     context: RequestContext,
     input: z.input<typeof MaterialsSelectionQueryProjectionSchema>,

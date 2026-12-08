@@ -8,6 +8,16 @@ export class ReferenceSelectionUnavailableError extends Error {
   }
 }
 
+export function referenceReadDenied(cause: unknown) {
+  return (
+    cause instanceof ReferenceSelectionUnavailableError ||
+    (typeof cause === 'object' &&
+      cause !== null &&
+      'status' in cause &&
+      (cause.status === 401 || cause.status === 403 || cause.status === 404))
+  );
+}
+
 /** This one DTO identifies failed pins; other conflicts keep their existing handling. */
 export async function checkReferenceSelectionFailure(
   response: Response,

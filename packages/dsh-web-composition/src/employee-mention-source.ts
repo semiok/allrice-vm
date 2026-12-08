@@ -7,7 +7,7 @@ import {
   EmployeeFileMentionPinSchema,
   ReferenceSelectionSchema,
   UuidSchema,
-  type ReferenceRevision,
+  type ReferencePublicationCandidate,
 } from '@allrice/contracts';
 import { z } from 'zod';
 import type { Workspace } from '../../../apps/web/app/chatflow/chatflow-types';
@@ -45,6 +45,27 @@ export const materialFolder = '企业资料';
 export const materialPath = materialFolder + '/';
 export const filesSection = '文件与文件夹';
 export const nativeReferenceSource = 'reference';
+
+/** The native trigger aborts the previous candidate request on every edit. */
+export async function debounceMaterialMention(
+  search: string,
+  signal: AbortSignal,
+) {
+  signal.throwIfAborted();
+  if (!search) return;
+  await new Promise<void>((resolve, reject) => {
+    const abort = () => {
+      clearTimeout(timer);
+      reject(signal.reason);
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', abort);
+      resolve();
+    }, 180);
+    signal.addEventListener('abort', abort, { once: true });
+  });
+  signal.throwIfAborted();
+}
 
 export function isMaterialMentionPath(query: string) {
   // r1-exempt(format): Routes the fixed virtual materials directory prefix.
@@ -175,7 +196,9 @@ export const mentionOccurrence = z
   .strict();
 export type MentionTarget = z.infer<typeof mentionTarget>;
 
-export function materialTarget(reference: ReferenceRevision): MentionTarget {
+export function materialTarget(
+  reference: ReferencePublicationCandidate,
+): MentionTarget {
   return {
     fileName: reference.fileName,
     pin: {

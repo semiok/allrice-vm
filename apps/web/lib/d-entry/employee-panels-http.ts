@@ -18,6 +18,7 @@ import {
   findDEntryNativeDelivery,
   isIndexableKnowledgeTextSource,
   readWorkbenchDeliverableIds,
+  ReferenceRuntimeError,
 } from '@allrice/database';
 import { workbenchFileError, workbenchFileHeaders } from '../workbench-files';
 import { apiProblem } from '../api-error-response';
@@ -90,6 +91,7 @@ export function createEmployeePanelsHandlers(
         request: Request,
       ) => Promise<unknown>,
       bindContext?: typeof bindRequestContext,
+      finalGate: 'route' | 'materials-query' = 'route',
     ) =>
     async (request: Request, input: PanelRoute) => {
       try {
@@ -105,7 +107,9 @@ export function createEmployeePanelsHandlers(
         );
         const result = await action(scope, params, request);
         try {
-          await scope.current();
+          // Both directory projections finish by rechecking the original
+          // request and module inside the materials owner.
+          if (finalGate === 'route') await scope.current();
         } catch (error) {
           if (result instanceof Response) {
             try {
@@ -124,7 +128,12 @@ export function createEmployeePanelsHandlers(
           ? result
           : Response.json(result, { headers: workbenchFileHeaders });
       } catch (error) {
-        return workbenchFileError(error);
+        return workbenchFileError(
+          finalGate === 'materials-query' &&
+            error instanceof ReferenceRuntimeError
+            ? new DataAccessError('not_found')
+            : error,
+        );
       }
     };
   const workspace = (scope: Scope, input: { workspaceId: string }) => {
@@ -219,31 +228,49 @@ export function createEmployeePanelsHandlers(
       bindRequestContext,
     );
   return {
-    queryMaterials: route(false, async (scope, _params, request) => {
-      const params = new URL(request.url).searchParams;
-      const query = ReferencePublicationQuerySchema.parse({
-        ...(params.has('category') ? { category: params.get('category') } : {}),
-        ...(params.has('query') ? { query: params.get('query') } : {}),
-        ...(params.has('sourceId') ? { sourceId: params.get('sourceId') } : {}),
-        ...(params.has('limit') ? { limit: Number(params.get('limit')) } : {}),
-        ...(params.has('cursor')
-          ? { cursor: JSON.parse(params.get('cursor')!) }
-          : {}),
-      });
-      const result = await scope.materials.query(
-        scope.context,
-        query,
-        request.signal,
-      );
-      const options = await scope.materials.publicationOptions(
-        scope.context,
-        { workspaceId: scope.selection.workspaceId },
-        request.signal,
-      );
-      if (options.workspaceId !== scope.selection.workspaceId)
-        throw new DataAccessError('authorization_denied');
-      return { ...result, viewerId: scope.context.actor.id, options };
-    }),
+    queryMaterials: route(
+      false,
+      async (scope, _params, request) => {
+        const params = new URL(request.url).searchParams;
+        const query = ReferencePublicationQuerySchema.parse({
+          ...(params.has('category')
+            ? { category: params.get('category') }
+            : {}),
+          ...(params.has('query') ? { query: params.get('query') } : {}),
+          ...(params.has('sourceId')
+            ? { sourceId: params.get('sourceId') }
+            : {}),
+          ...(params.has('limit')
+            ? { limit: Number(params.get('limit')) }
+            : {}),
+          ...(params.has('cursor')
+            ? { cursor: JSON.parse(params.get('cursor')!) }
+            : {}),
+        });
+        if (params.get('projection') === 'mention') {
+          const result = await scope.materials.materialCandidates(
+            scope.context,
+            query,
+            request.signal,
+          );
+          return {
+            ...result,
+            viewerId: scope.context.actor.id,
+            workspaceId: scope.selection.workspaceId,
+          };
+        }
+        const result = await scope.materials.queryPanel(
+          scope.context,
+          query,
+          request.signal,
+        );
+        if (result.options.workspaceId !== scope.selection.workspaceId)
+          throw new DataAccessError('authorization_denied');
+        return { ...result, viewerId: scope.context.actor.id };
+      },
+      undefined,
+      'materials-query',
+    ),
     publicationOptions: route(false, async (scope, _params, request) => ({
       viewerId: scope.context.actor.id,
       options: await scope.materials.publicationOptions(

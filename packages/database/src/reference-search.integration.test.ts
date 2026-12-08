@@ -26,8 +26,11 @@ import {
   claimReferenceProcessing,
   finishReferenceProcessing,
 } from './reference-processing.ts';
+import { readContentPrincipal } from './content-maintenance.ts';
+import { readPublicationCoverage } from './reference-publication-directory.ts';
 import {
   queryReferencePublications,
+  queryReferencePublicationCandidates,
   prepareReferenceText,
   prepareReferenceSearch,
   referenceReadPin,
@@ -604,5 +607,109 @@ suite('R3 publication search uses complete text and current readers', () => {
     expect((await queryReferencePublications(owner, {})).references).toEqual(
       [],
     );
+  });
+
+  it('keeps the same pins and audience across light pages without projecting the catalog', async () => {
+    const department = randomUUID();
+    await f.db`insert into allrice_departments(id,organization_id,name,create_request_id,create_name)
+      values(${department},${owner.organizationId},'Sales',${randomUUID()},'Sales')`;
+    const hidden = await publish('专用关键词', {
+      fileName: '隐藏.txt',
+      audience: { scope: 'personal', departmentIds: [] },
+    });
+    const shared = await publish('专用关键词', { fileName: '团队.txt' });
+    const pending = await publish('未处理正文', {
+      fileName: '专用关键词.txt',
+      ready: false,
+      audience: { scope: 'departments', departmentIds: [department] },
+    });
+    const reader = await member(department);
+    const signal = new AbortController().signal;
+    const query = { query: '专用关键词', limit: 1 };
+    const first = await queryReferencePublicationCandidates(
+      reader,
+      query,
+      signal,
+    );
+    const second = await queryReferencePublicationCandidates(
+      reader,
+      {
+        ...query,
+        cursor: first.nextCursor,
+      },
+      signal,
+    );
+    expect(Object.keys(first).sort()).toEqual(['nextCursor', 'references']);
+    const rows = [...first.references, ...second.references];
+    expect(rows.map((r) => r.sourceId).sort()).toEqual(
+      [shared.sourceId, pending.sourceId].sort(),
+    );
+    expect(rows.find((r) => r.sourceId === pending.sourceId)?.processing).toBe(
+      pending.reference.processing,
+    );
+    expect(JSON.stringify([first, second])).not.toContain(hidden.sourceId);
+    expect(second.nextCursor).toBeNull();
+    for (const row of rows)
+      expect(referenceReadPin(row)).toEqual(
+        row.sourceId === shared.sourceId ? shared.pin : pending.pin,
+      );
+    expect(
+      await queryReferencePublicationCandidates(
+        reader,
+        { query: '未处理正文' },
+        signal,
+      ),
+    ).toEqual({ references: [], nextCursor: null });
+    await change(shared.sourceId);
+    const beforeArchive = await readContentPrincipal(reader, f.db);
+    expect(beforeArchive?.departmentId).toBe(department);
+    await f.db`update allrice_departments set archived_at=clock_timestamp() where id=${department}`;
+    await expect(
+      readPublicationCoverage(f.db, beforeArchive!, {
+        query: '',
+        category: 'all',
+        limit: 20,
+      }),
+    ).resolves.toMatchObject({ coverage: { ready: 0, unavailable: 0 } });
+    expect(
+      await queryReferencePublicationCandidates(reader, query, signal),
+    ).toEqual({ references: [], nextCursor: null });
+  });
+
+  it('discards a batch read when withdrawal wins the closing source lock', async () => {
+    const saved = await publish('撤回时不可披露的文本');
+    const reader = await member();
+    let markHeld!: () => void;
+    let markLocking!: () => void;
+    const held = new Promise<void>((resolve) => {
+      markHeld = resolve;
+    });
+    const locking = new Promise<void>((resolve) => {
+      markLocking = resolve;
+    });
+    const writer = f.db.begin(async (tx) => {
+      await tx`select id from allrice_knowledge_sources where id=${saved.sourceId} for update`;
+      markHeld();
+      await locking;
+      await tx`update allrice_knowledge_sources set status='archived' where id=${saved.sourceId}`;
+    });
+    const debug = f.db.options.debug;
+    await held;
+    f.db.options.debug = (_id, sql) => {
+      if (
+        sql.includes('from allrice_knowledge_sources where id=any') &&
+        sql.includes('for share')
+      )
+        markLocking();
+    };
+    try {
+      await expect(
+        queryReferencePublications(reader, { query: '撤回时' }),
+      ).rejects.toMatchObject({ code: 'REFERENCE_UNAVAILABLE' });
+    } finally {
+      markLocking();
+      await writer;
+      f.db.options.debug = debug;
+    }
   });
 });

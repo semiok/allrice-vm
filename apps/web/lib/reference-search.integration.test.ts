@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { RequestContext } from '@allrice/contracts';
 import * as database from '../../../packages/database/src/core/client.ts';
+import * as directory from '../../../packages/database/src/reference-publication-directory.ts';
 import {
   createRuntimeFixtureDatabase,
   runFixture,
@@ -214,26 +215,18 @@ suite('R3 publications HTTP search', () => {
       const before = await bookkeeping();
       const prepared = referenceGate(),
         release = referenceGate();
-      // Pause after the actual document SELECT resolves, not in a mocked ACL.
-      // Wrapping the SQL boundary also exercises the old implementation, where
-      // prepareReferenceText is called internally and cannot be module-spied.
-      const intercepted = new Proxy(fixture.db, {
-        apply(targetSql, receiver, args) {
-          const result = Reflect.apply(targetSql, receiver, args);
-          if (
-            Array.isArray(args[0]) &&
-            args[0].join('').includes('d.xmin::text as version') &&
-            args.includes(excerpt.revisionId)
-          )
-            return Promise.resolve(result).then(async (rows) => {
-              prepared.resolve();
-              await release.promise;
-              return rows;
-            });
-          return result;
-        },
-      });
-      vi.mocked(database.getDatabase).mockReturnValue(intercepted);
+      // Pause after the real batch returns the page and its document pins,
+      // so the writer can commit before the reader's closing authority gate.
+      const readPage = directory.readPublicationPage;
+      const spy = vi
+        .spyOn(directory, 'readPublicationPage')
+        .mockImplementation(async (...args) => {
+          const rows = await readPage(...args);
+          expect(rows.some((row) => row.id === excerpt.revisionId)).toBe(true);
+          prepared.resolve();
+          await release.promise;
+          return rows;
+        });
       browser.context = reader;
       const pending = get({ query });
       try {
@@ -266,7 +259,7 @@ suite('R3 publications HTTP search', () => {
       } finally {
         release.resolve();
         await pending;
-        vi.mocked(database.getDatabase).mockReturnValue(fixture.db);
+        spy.mockRestore();
         browser.context = owner;
       }
     },

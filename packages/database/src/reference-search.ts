@@ -1,13 +1,18 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import type postgres from 'postgres';
 import { z } from 'zod';
 import {
+  ContentOwnershipSchema,
   KnowledgeRetrievalResultSchema,
+  ReferencePublicationCandidatesSchema,
+  ReferenceLibraryOptionsSchema,
   ReferencePublicationQuerySchema,
   ReferencePublicationQueryResultSchema,
   ReferenceReadInputSchema,
   ReferenceSearchInputSchema,
   referenceSearchPolicy,
+  type ContentPrincipal,
   type ReferenceRevision,
   type ReferencePublicationQuery,
   type ReferenceTextLocation,
@@ -20,8 +25,18 @@ import {
 } from './content-maintenance.ts';
 import {
   listReferencePublications,
+  projectPublicationOptions,
+  projectReferenceReadCapabilities,
+  projectReferenceRevision,
   referenceSourceAccess,
 } from './reference-library.ts';
+import {
+  publicationDocumentJoin,
+  publicationFileAvailable,
+  readPublicationCoverage,
+  readPublicationPage,
+  type PublicationPageRow,
+} from './reference-publication-directory.ts';
 import { runtimePolicyDigest } from './runtime-policy.ts';
 import {
   readReferenceSelection,
@@ -130,33 +145,8 @@ function textMatchOffset(text: string, query: string) {
   return original;
 }
 
-/** Same current publication reader as F3. All filtering/counts/pagination happen
- * after current authorization. This never records a model read or holds any
- * realtime authority lock while scanning complete text. */
-export async function queryReferencePublications(
-  context: ContentIdentity,
-  input: unknown,
-) {
-  const prepared = await preparePublicationQuery(context, input);
-  return getDatabase().begin(async (tx) => {
-    await assertPreparedReferencesReadable(
-      context,
-      prepared.dependencies,
-      prepared.texts,
-      tx,
-    );
-    return prepared.page;
-  });
-}
-
-async function preparePublicationQuery(
-  context: ContentIdentity,
-  input: unknown,
-  includeMatches = true,
-) {
+function publicationQuery(context: ContentIdentity, input: unknown) {
   const query = ReferencePublicationQuerySchema.parse(input);
-  if (!context.workspaceId || !(await readContentPrincipal(context)))
-    throw new DataAccessError('authorization_denied');
   const digest = queryDigest(context, query);
   if (query.cursor && query.cursor.queryDigest !== digest)
     throw new z.ZodError([
@@ -166,6 +156,230 @@ async function preparePublicationQuery(
         message: 'Cursor belongs to another query or reader',
       },
     ]);
+  return { query, digest };
+}
+
+type PreparedPublicationDirectory = {
+  principal: ContentPrincipal;
+  rows: PublicationPageRow[];
+  lockDocuments: boolean;
+  checkDocuments: boolean;
+};
+
+function directoryReference(
+  row: PublicationPageRow,
+  principal: ContentPrincipal,
+) {
+  const ownership = ContentOwnershipSchema.parse(row.ownership);
+  return projectReferenceRevision({ ...row, id: row.source_id }, row, {
+    ownership,
+    bound: false,
+    canMaintain: row.created_by === principal.userId && principal.writable,
+    publication: {
+      scope: row.scope,
+      department_ids: row.department_ids,
+      revision: row.audience_revision,
+    },
+    purpose: row.purpose,
+    publisherName: row.publisher_name,
+  });
+}
+
+function directoryMatches(rows: PublicationPageRow[], query: string) {
+  if (!query) return [];
+  return rows.flatMap((row) => {
+    if (!row.full_text_ready) return [];
+    if (
+      row.full_text === null ||
+      !row.full_text_metadata ||
+      !row.full_text_locations
+    )
+      throw new ReferenceFullTextUnavailableError();
+    const fullText = validateReferenceFullText({
+      ...row.full_text_metadata,
+      ...row.full_text_locations,
+      text: row.full_text,
+    });
+    const at = textMatchOffset(fullText.text, query);
+    if (at < 0) return [];
+    const excerpt = referenceTextPage(
+      { fullText },
+      at,
+      referenceSearchPolicy.excerptCharacters,
+    );
+    return [
+      {
+        revisionId: row.id,
+        content: excerpt.content,
+        start: excerpt.start,
+        end: excerpt.end,
+        locations: excerpt.locations,
+        warnings: excerpt.warnings,
+      },
+    ];
+  });
+}
+
+type PublicationDirectoryPage = {
+  rows: PublicationPageRow[];
+  query: ReferencePublicationQuery;
+  nextCursor: ReferencePublicationQuery['cursor'] | null;
+  preparedCoverage?: Awaited<ReturnType<typeof readPublicationCoverage>>;
+};
+
+/** The page seek and excerpt decoding run without row locks on the same
+ * connection as the short closing authority check. */
+async function queryPublicationDirectory<Result>(
+  context: ContentIdentity,
+  input: unknown,
+  mention: boolean,
+  project: (
+    page: PublicationDirectoryPage,
+    principal: ContentPrincipal,
+  ) => (tx: postgres.TransactionSql) => Promise<Result> | Result,
+  signal?: AbortSignal,
+) {
+  signal?.throwIfAborted();
+  const { query, digest } = publicationQuery(context, input);
+  return getDatabase().begin(async (tx) => {
+    const principal =
+      context.workspaceId && (await readContentPrincipal(context, tx));
+    if (!principal) throw new DataAccessError('authorization_denied');
+    const pattern = query.query ? containsPattern(query.query) : null;
+    const preparedCoverage = mention
+      ? undefined
+      : await readPublicationCoverage(tx, principal, query);
+    const rows = await readPublicationPage(
+      tx,
+      principal,
+      query,
+      pattern,
+      mention,
+    );
+    signal?.throwIfAborted();
+    const page = rows.slice(0, query.limit);
+    const last = page.at(-1);
+    const nextCursor =
+      last && rows.length > page.length
+        ? {
+            queryDigest: digest,
+            createdAt: last.created_at.toISOString(),
+            sourceId: last.source_id,
+          }
+        : null;
+    const finish = project(
+      { rows: page, query, nextCursor, preparedCoverage },
+      principal,
+    );
+    await assertPreparedReferencesReadable(
+      context,
+      {
+        principal,
+        rows,
+        lockDocuments: !!pattern,
+        checkDocuments: !mention || !!pattern,
+      },
+      [],
+      tx,
+    );
+    signal?.throwIfAborted();
+    return finish(tx);
+  });
+}
+
+function directoryResult(
+  page: PublicationDirectoryPage,
+  principal: ContentPrincipal,
+) {
+  const { rows, query, nextCursor, preparedCoverage } = page;
+  const references = rows.map((row) => directoryReference(row, principal));
+  const matches = directoryMatches(rows, query.query);
+  return async (tx: postgres.TransactionSql) => {
+    // Closing metadata and counts must describe the same authorized view as
+    // preparation, even when the changed source never appeared on this page.
+    const currentCoverage = await readPublicationCoverage(tx, principal, query);
+    if (!isDeepStrictEqual(currentCoverage, preparedCoverage))
+      throw new ReferenceRuntimeError();
+    return ReferencePublicationQueryResultSchema.parse({
+      references,
+      matches,
+      nextCursor,
+      fullTextCoverage: currentCoverage.coverage,
+    });
+  };
+}
+
+export function queryReferencePublications(
+  context: ContentIdentity,
+  input: unknown,
+) {
+  return queryPublicationDirectory(context, input, false, directoryResult);
+}
+
+export function queryPanelReferencePublications(
+  context: ContentIdentity,
+  input: unknown,
+  signal: AbortSignal,
+) {
+  return queryPublicationDirectory(
+    context,
+    input,
+    false,
+    (page, principal) => {
+      const project = directoryResult(page, principal);
+      return async (tx) => ({
+        ...(await project(tx)),
+        options: ReferenceLibraryOptionsSchema.parse(
+          await projectPublicationOptions(context, principal, tx),
+        ),
+      });
+    },
+    signal,
+  );
+}
+
+export function queryReferencePublicationCandidates(
+  context: ContentIdentity,
+  input: unknown,
+  signal: AbortSignal,
+) {
+  return queryPublicationDirectory(
+    context,
+    input,
+    true,
+    ({ rows, nextCursor }) =>
+      () =>
+        ReferencePublicationCandidatesSchema.parse({
+          references: rows.map((row) => ({
+            sourceId: row.source_id,
+            revisionId: row.id,
+            revision: row.revision,
+            fileName: row.file_name,
+            manifestDigest: row.manifest_digest,
+            checksum: row.checksum,
+            mediaType: row.media_type,
+            sizeBytes: Number(row.size_bytes),
+            status: row.status,
+            processing: row.file_state === 'pending' ? 'uploading' : row.state,
+            readCapabilities: projectReferenceReadCapabilities(
+              row.file_available,
+              true,
+              row,
+            ),
+          })),
+          nextCursor,
+        }),
+    signal,
+  );
+}
+
+async function preparePublicationQuery(
+  context: ContentIdentity,
+  input: unknown,
+) {
+  if (!context.workspaceId || !(await readContentPrincipal(context)))
+    throw new DataAccessError('authorization_denied');
+  const { query, digest } = publicationQuery(context, input);
   const authorized = (
     await listReferencePublications(
       context,
@@ -231,35 +445,9 @@ async function preparePublicationQuery(
   }
   const references = candidates.slice(0, query.limit);
   const last = references.at(-1);
-  const matches = [];
-  const texts: PreparedReferenceText[] = [];
-  if (query.query && includeMatches)
-    for (const reference of references) {
-      if (!reference.fullTextReady) continue;
-      const prepared = await prepareReferenceText(
-        context,
-        referenceReadPin(reference),
-      );
-      texts.push(prepared);
-      const at = textMatchOffset(prepared.fullText.text, query.query);
-      if (at < 0) continue;
-      const excerpt = referenceTextPage(
-        prepared,
-        at,
-        referenceSearchPolicy.excerptCharacters,
-      );
-      matches.push({
-        revisionId: reference.revisionId,
-        content: excerpt.content,
-        start: excerpt.start,
-        end: excerpt.end,
-        locations: excerpt.locations,
-        warnings: excerpt.warnings,
-      });
-    }
   const page = ReferencePublicationQueryResultSchema.parse({
     references,
-    matches,
+    matches: [],
     nextCursor:
       candidates.length > references.length && last
         ? {
@@ -276,19 +464,102 @@ async function preparePublicationQuery(
       ).length,
     },
   });
-  return { page, dependencies: current, texts };
+  return { page, dependencies: current };
 }
 
-/** Shared final disclosure gate. Full-text scanning/decoding has already
- * finished outside this short transaction; the web path creates no Run/read. */
+/** Shared final disclosure gate. Full-text scanning/decoding precedes the
+ * short row-lock phase. The web path creates no Run/read receipt. */
 export async function assertPreparedReferencesReadable(
   context: ContentIdentity,
-  dependencies: readonly ReferenceRevision[],
+  dependencies: readonly ReferenceRevision[] | PreparedPublicationDirectory,
   texts: readonly PreparedReferenceText[],
   tx: postgres.TransactionSql,
 ) {
-  if (!(await readContentPrincipal(context, tx, true)))
-    throw new ReferenceRuntimeError();
+  const principal = await readContentPrincipal(context, tx, true);
+  if (!principal) throw new ReferenceRuntimeError();
+  if ('rows' in dependencies) {
+    const { rows, lockDocuments, checkDocuments } = dependencies;
+    if (!isDeepStrictEqual(principal, dependencies.principal))
+      throw new ReferenceRuntimeError();
+    if (!rows.length) return;
+
+    const sources = await tx<
+      { id: string; version: string }[]
+    >`select id,xmin::text as version
+      from allrice_knowledge_sources where id=any(${rows.map((r) => r.source_id)}::uuid[])
+      and organization_id=${principal.organizationId} and status='active' order by id for share`;
+    assertDirectoryPins(
+      sources,
+      rows.map((r) => [r.source_id, r.source_version]),
+    );
+    const policies = await tx<
+      { id: string; version: string }[]
+    >`select object_id as id,xmin::text as version
+      from allrice_workbench_file_policies where object_id=any(${rows.map((r) => r.object_id)}::uuid[])
+      and organization_id=${principal.organizationId} order by object_id for share`;
+    assertDirectoryPins(
+      policies,
+      rows.map((r) => [r.object_id, r.policy_version]),
+    );
+    const department = principal.departmentId;
+    if (
+      department &&
+      rows.some(
+        (r) => r.scope === 'departments' && r.created_by !== principal.userId,
+      )
+    ) {
+      const [current] =
+        await tx`select id from allrice_departments where id=${department}
+        and organization_id=${principal.organizationId} and archived_at is null for share`;
+      if (!current) throw new ReferenceRuntimeError();
+    }
+
+    // Extraction writes the document before its processing CAS. Keep that
+    // order and recheck the matched document even for a text-filtered mention.
+    const documents = lockDocuments
+      ? rows.flatMap((r): [string, string][] =>
+          r.document_id && r.document_version
+            ? [[r.document_id, r.document_version]]
+            : [],
+        )
+      : [];
+    if (documents.length) {
+      const current = await tx<
+        { id: string; version: string }[]
+      >`select id,xmin::text as version
+        from allrice_knowledge_documents where id=any(${documents.map(([id]) => id)}::uuid[])
+        and active order by id for share`;
+      assertDirectoryPins(current, documents);
+    }
+    const pins = await tx<
+      PublicationPageRow[]
+    >`select r.id,r.xmin::text as revision_version,
+        o.xmin::text as object_version,p.xmin::text as processing_version,
+        ${publicationFileAvailable(tx)} as file_available
+        ${checkDocuments ? tx`, d.id as document_id,d.xmin::text as document_version` : tx``}
+      from allrice_knowledge_revisions r join allrice_storage_objects o on o.id=r.file_object_id
+      join allrice_knowledge_processing p on p.revision_id=r.id
+      ${checkDocuments ? publicationDocumentJoin(tx) : tx``}
+      where r.id=any(${rows.map((r) => r.id)}::uuid[]) and r.status='published'
+      order by r.id for share of r,o,p`;
+    const byId = new Map(pins.map((row) => [row.id, row]));
+    if (
+      rows.some((row) => {
+        const pin = byId.get(row.id);
+        return (
+          !pin ||
+          pin.revision_version !== row.revision_version ||
+          pin.object_version !== row.object_version ||
+          pin.processing_version !== row.processing_version ||
+          pin.file_available !== row.file_available ||
+          pin.document_id !== row.document_id ||
+          pin.document_version !== row.document_version
+        );
+      })
+    )
+      throw new ReferenceRuntimeError();
+    return;
+  }
   const sources = new Set([
     ...dependencies.map((r) => r.sourceId),
     ...texts.map((r) => r.selection.sourceId),
@@ -362,6 +633,15 @@ export async function assertPreparedReferencesReadable(
     )
       throw new ReferenceRuntimeError();
   }
+}
+
+function assertDirectoryPins(
+  current: { id: string; version: string }[],
+  expected: [string, string][],
+) {
+  const versions = new Map(current.map(({ id, version }) => [id, version]));
+  if (expected.some(([id, version]) => versions.get(id) !== version))
+    throw new ReferenceRuntimeError();
 }
 
 type FullTextRow = {
@@ -490,7 +770,12 @@ export function referenceTextCitation(
 }
 
 /** Discovery's metadata pin becomes a byte-exact read pin; neither is authority. */
-export function referenceReadPin(reference: ReferenceRevision) {
+export function referenceReadPin(
+  reference: Pick<
+    ReferenceRevision,
+    'sourceId' | 'revisionId' | 'manifestDigest' | 'checksum'
+  >,
+) {
   if (!reference.manifestDigest) throw new ReferenceRuntimeError();
   return {
     sourceId: reference.sourceId,
@@ -505,11 +790,7 @@ export async function prepareReferenceSearch(
   input: unknown,
 ) {
   const args = ReferenceSearchInputSchema.parse(input);
-  const { page, dependencies } = await preparePublicationQuery(
-    context,
-    args,
-    false,
-  );
+  const { page, dependencies } = await preparePublicationQuery(context, args);
   const excerpts = [];
   for (const reference of page.references) {
     if (!reference.fullTextReady) continue;
