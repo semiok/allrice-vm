@@ -761,6 +761,10 @@ process.stdout.write(JSON.stringify(files.map((file) => sources.get(file))));
           '.managedCheckpoint(actual, "consume",',
         );
       }
+      if (path.endsWith('/account-host/tasks.js')) {
+        expect(loaded.source).toContain('.a4ModelSync("sent",');
+        expect(loaded.source).toContain('.a4ModelSync("settled",');
+      }
       if (path.endsWith('/native-model-turn/execution.js')) {
         expect(loaded.source).toContain(
           '.withinReference(request, () => run(signal, resolve))',
@@ -810,6 +814,8 @@ process.stdout.write(JSON.stringify(files.map((file) => sources.get(file))));
       checkModule(stagedOwner);
       const observedControl = guestTurnControlSource(control, runId);
       checkModule(observedControl);
+      expect(observedControl).toContain('observeSync("select.start");');
+      expect(observedControl).toContain('bench42GuestSyncFlush(observeSync,');
       const prep = observedControl.match(/^\s+readPrep:[^\n]+,$/m)?.[0];
       const dispatch = observedControl.match(/^\s+readDispatch:[^\n]+,$/m)?.[0];
       expect(prep).toBeDefined();

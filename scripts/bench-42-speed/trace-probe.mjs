@@ -1515,9 +1515,66 @@ export function guestTurnControlSource(source, runId) {
       replacement,
       'guest-turn-' + label,
     );
+  const first = source.indexOf("'sync-model-v4':");
+  const last = source.indexOf('ctx.connection.fetch.register', first);
+  if (first < 0 || last <= first)
+    throw Error('BENCH_TRACE_ANCHOR_CHANGED guest-model-sync-handler');
+  let sync = source.slice(first, last);
+  for (const [anchor, replacement, label] of [
+    [
+      'const deadline = z.number().finite().positive().parse(args.deadline);',
+      'const deadline = z.number().finite().positive().parse(args.deadline); const observeSync = bench42GuestModelSync(args.id, operation, deadline); observeSync("entered");',
+      'model-sync-entered',
+    ],
+    [
+      'const result = await ctx.sessionController.selectModel({',
+      'observeSync("select.start"); const result = await ctx.sessionController.selectModel({',
+      'model-sync-select-start',
+    ],
+    [
+      'if (!isDeepStrictEqual(result.selected, selected) ||',
+      'observeSync("select.end"); if (!isDeepStrictEqual(result.selected, selected) ||',
+      'model-sync-select-end',
+    ],
+    [
+      '!(await ctx.sessions.flush(live))',
+      '!(await bench42GuestSyncFlush(observeSync, () => ctx.sessions.flush(live)))',
+      'model-sync-flush',
+    ],
+    [
+      'return joined ? operation : { ...operation, deferred: true };',
+      'observeSync(joined ? "joined" : "deferred"); return joined ? operation : { ...operation, deferred: true };',
+      'model-sync-joined',
+    ],
+  ])
+    sync = replaceObservation(sync, anchor, replacement, 'guest-' + label);
+  source = source.slice(0, first) + sync + source.slice(last);
   return (
     `import { appendFile as bench42TurnAppend } from 'node:fs';
 import { createHash as bench42TurnHash, randomBytes as bench42TurnRandom } from 'node:crypto';
+function bench42GuestModelSync(id, operation, deadline) {
+  if (typeof id !== 'string' || !id) return () => {};
+  const hash = (value) => typeof value === 'string' ? bench42TurnHash('sha256').update(value).digest('hex').slice(0, 24) : undefined;
+  const keys = { sessionKey: hash(id), requestKey: hash(operation.requestId), scopeKey: hash(operation.scopeId) };
+  return (phase) => {
+    const remainingMs = deadline - performance.now();
+    const atGuestMonoMs = Number(process.hrtime.bigint()) / 1e6;
+    bench42TurnAppend('${path}', JSON.stringify({
+      stage: 'guest.model_sync', phase, ...keys, remainingMs, atGuestMonoMs,
+    }) + '\\n', { mode: 0o600 }, () => {});
+  };
+}
+async function bench42GuestSyncFlush(observe, flush) {
+  observe('flush.start');
+  try {
+    const done = await flush();
+    observe('flush.end');
+    return done;
+  } catch (error) {
+    observe('flush.error');
+    throw error;
+  }
+}
 async function bench42TurnRead(command, id, turn, read) {
   const readKey = bench42TurnRandom(12).toString('hex');
   const sessionKey = bench42TurnHash('sha256').update(id).digest('hex').slice(0, 24);
@@ -2892,6 +2949,16 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
         sessionKey: key(sessionId),
       });
     },
+    a4ModelSync(phase, operation, sessionId, remainingMs, error) {
+      record('worker.model_sync', {
+        phase,
+        requestKey: key(operation.requestId),
+        claimKey: key(operation.scopeId),
+        sessionKey: key(sessionId),
+        remainingMs,
+        ...failures.describe(error),
+      });
+    },
     withinShutdownAttempt(attemptId, initiator, callback) {
       return clock.run(
         {
@@ -3483,6 +3550,28 @@ export function workerTraceHooks(checkout, probe) {
         if (close < 0 || close < source.indexOf(send))
           throw Error('BENCH_TRACE_ANCHOR_CHANGED task-scope-end');
         source = source.slice(0, close) + '});\n' + source.slice(close);
+        for (const [marker, phase, extra] of [
+          [
+            'modelSyncJoined = false;',
+            'start',
+            'hostDeadline - performance.now()',
+          ],
+          ['modelSyncSent = true;', 'sent', 'hostDeadline - performance.now()'],
+          [
+            'modelSyncJoined = result.joined;',
+            'settled',
+            'undefined, result.ok ? undefined : result.error',
+          ],
+        ]) {
+          source = replaceObservation(
+            source,
+            marker,
+            marker +
+              use +
+              `.a4ModelSync("${phase}", operation, binding.nativeSessionId, ${extra});`,
+            'a4-model-sync-' + phase,
+          );
+        }
         for (const [marker, phase] of [
           ["stage = 'inbox-offer';", 'start'],
           ['offered = true;', 'invoke'],

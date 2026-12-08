@@ -467,6 +467,15 @@ type GuestEvent =
   | GuestTurnMark
   | GuestManagedAdoption
   | GuestPhaseMark
+  | {
+      stage: 'guest.model_sync';
+      phase: string;
+      sessionKey: string;
+      requestKey: string;
+      scopeKey: string;
+      remainingMs: number;
+      atGuestMonoMs: number;
+    }
   | GuestFollowFrame
   | GuestTurnState
   | GuestScheduleMark;
@@ -542,6 +551,26 @@ export function guestEvents(output: string): GuestEvent[] {
             isTraceKey(row.operationKey) &&
             guestSchedulePhases.includes(row.phase) &&
             (row.remainingMs === undefined || Number.isFinite(row.remainingMs)),
+          'guest-trace-invalid',
+        );
+        return row;
+      }
+      if (row.stage === 'guest.model_sync') {
+        check(
+          isTraceKey(row.sessionKey) &&
+            isTraceKey(row.requestKey) &&
+            isTraceKey(row.scopeKey) &&
+            Number.isFinite(row.remainingMs) &&
+            [
+              'entered',
+              'select.start',
+              'select.end',
+              'flush.start',
+              'flush.end',
+              'flush.error',
+              'joined',
+              'deferred',
+            ].includes(row.phase),
           'guest-trace-invalid',
         );
         return row;
