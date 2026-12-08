@@ -414,6 +414,8 @@ type GuestManagedAdoption = {
 const guestPhaseKinds = [
   'preStep',
   'preStep-assembly',
+  'skill-fifo-wait',
+  'skill-fifo-next',
   'request-config',
   'prepareCall',
   'context-refresh',

@@ -1178,6 +1178,58 @@ export function guestTracePath(runId) {
   return '/tmp/allrice-b42-' + runId + '.jsonl';
 }
 
+function guestSkillFifoSource(source) {
+  const start = source.indexOf('const previous = discovery;');
+  const end = source.indexOf('const read = (request, signal)', start);
+  const run =
+    /const run = async \(\w+, signal, next, \w+ = false\) => \{/u.exec(
+      source.slice(Math.max(0, start - 160), start),
+    )?.[0];
+  if (!run || start < 0 || end < 0)
+    throw Error('BENCH_TRACE_ANCHOR_CHANGED guest-skill-fifo');
+  let body = source.slice(start, end);
+  for (const [anchor, edit] of [
+    [
+      'const previous = discovery;',
+      'const benchQueued = bench42SkillPhase(benchStep, "skill-fifo-wait"); const previous = discovery;',
+    ],
+    ['await previous;', 'await previous; benchQueued?.("end"); let benchHeld;'],
+    [
+      'return await current.run(',
+      'benchHeld = bench42SkillPhase(benchStep, "skill-fifo-next"); return await current.run(',
+    ],
+    [
+      '} finally {\n      try {',
+      '} finally {\n      benchHeld?.("end"); try {',
+    ],
+  ])
+    body = replaceObservation(body, anchor, edit, 'guest-skill-fifo');
+  source = source.slice(0, start) + body + source.slice(end);
+  source = replaceObservation(
+    source,
+    run,
+    run.replace('false)', 'false, benchStep)'),
+    'guest-skill-fifo-run',
+  );
+  source = replaceObservation(
+    source,
+    '({ agent, messages, turn, signal }, next) => {',
+    '({ agent, messages, turn, step, signal }, next) => {',
+    'guest-skill-fifo-step',
+  );
+  const call =
+    /return run\(\s*claimed\?\.turn === turn \? claimed\.scope : void 0,\s*signal,\s*next\s*\);/u.exec(
+      source,
+    )?.[0];
+  if (!call) throw Error('BENCH_TRACE_ANCHOR_CHANGED guest-skill-fifo-call');
+  return replaceObservation(
+    source,
+    call,
+    'return run(claimed?.turn === turn ? claimed.scope : void 0, signal, next, false, { sessionId: agent.session.id, turn, step });',
+    'guest-skill-fifo-call',
+  );
+}
+
 export function guestFollowFrameSource(source, runId) {
   const path = guestTracePath(runId);
   const anchor =
@@ -1187,7 +1239,7 @@ export function guestFollowFrameSource(source, runId) {
   if (!anchor)
     throw Error('BENCH_TRACE_ANCHOR_CHANGED guest-publication-frame');
   const observed = replaceObservation(
-    source,
+    guestSkillFifoSource(source),
     anchor[0],
     'bench42FollowFrame(' +
       anchor[1] +
@@ -1198,6 +1250,19 @@ export function guestFollowFrameSource(source, runId) {
   return (
     `import { appendFile as benchFollowAppend } from 'node:fs';
 import { createHash as benchFollowHash } from 'node:crypto';
+let benchSkillSequence = 0;
+function bench42SkillPhase(step, kind) {
+  if (!step) return;
+  const key = (value) => benchFollowHash('sha256').update(value).digest('hex').slice(0, 24);
+  const sessionKey = key(step.sessionId);
+  const phaseKey = key(kind + ':' + process.pid + ':' + ++benchSkillSequence);
+  const mark = (phase) => benchFollowAppend('${path}', JSON.stringify({
+    stage: 'guest.phase', kind, phase, phaseKey, sessionKey, turn: step.turn,
+    step: step.step, atGuestMonoMs: Number(process.hrtime.bigint()) / 1e6,
+  }) + '\\n', { mode: 0o600 }, () => {});
+  mark('start');
+  return mark;
+}
 function bench42FollowFrame(id, root, value) {
   const hash = (value) => benchFollowHash('sha256').update(value).digest('hex').slice(0, 24);
   const snapshot = value?.type === 'snapshot';
