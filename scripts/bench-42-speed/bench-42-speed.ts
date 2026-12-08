@@ -1281,10 +1281,7 @@ async function run(options: Options, signal: AbortSignal) {
             });
             if (owned.length) {
               await owner.retireSchedules(
-                owned.map(({ session, receipt }) => ({
-                  session,
-                  id: receipt.id,
-                })),
+                owned,
                 AbortSignal.any([signal, AbortSignal.timeout(240_000)]),
               );
               await append(

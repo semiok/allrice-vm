@@ -31,6 +31,7 @@ import {
 import { syntheticCodexCredentials } from '../native-dsh.ts';
 import { repository, restartStep } from '../owner.ts';
 import { runtimeIdentity } from '../runtime-identity.ts';
+import { verifyScheduleList } from '../schedule.ts';
 import { cleanEnv, exec, freePort, launch } from '../sandbox.ts';
 import { guestTracePath, shutdownTraceFile } from '../trace-probe.mjs';
 import { fixtureTraceSealed } from '../trace-writer.mjs';
@@ -1482,8 +1483,9 @@ export function createM1AllRiceOwner({ personVmTemplate }) {
           account &&
           tasks.length > 0 &&
           tasks.every(
-            ({ session, id }) =>
-              idPattern.test(session) && /^schedule-[0-9a-f-]{36}$/u.test(id),
+            ({ session, receipt }) =>
+              idPattern.test(session) &&
+              /^schedule-[0-9a-f-]{36}$/u.test(receipt.id),
           ),
         'schedule-cleanup-scope-unconfirmed',
       );
@@ -1570,15 +1572,14 @@ export function createM1AllRiceOwner({ personVmTemplate }) {
         );
         return reply.result.value;
       }
-      for (const { session: sessionId, id } of tasks) {
+      for (const { session: sessionId, receipt } of tasks) {
+        const { id } = receipt;
         const list = await call('schedule/list', { sessionId });
         check(Array.isArray(list), 'schedule-cleanup-readback-unconfirmed');
         const matches = list.filter((task) => task?.id === id);
         if (matches.length === 0) continue;
-        check(
-          matches.length === 1 && matches[0].sessionId === sessionId,
-          'schedule-cleanup-scope-unconfirmed',
-        );
+        // DSH list is scoped by the request. Its records omit sessionId.
+        verifyScheduleList(matches, sessionId, receipt);
         const removed = await call('schedule/delete', { sessionId, id });
         check(
           removed?.id === id && removed.deleted === true,

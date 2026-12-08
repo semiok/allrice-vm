@@ -2758,6 +2758,11 @@ it('binds a native tool receipt to a unique stored task and the same confirmatio
   expect(scheduleReceipt(schedule.reply)).toBeUndefined();
   const receipt = scheduleReceipt(output, 'root-1')!;
   expect(verifyScheduleList([task], 'root-1', receipt)).toBe(1);
+  const { sessionId, ...scopedTask } = task;
+  expect(verifyScheduleList([scopedTask], sessionId, receipt)).toBe(1);
+  expect(() => verifyScheduleList([task], 'root-2', receipt)).toThrow(
+    'schedule-list-binding-mismatch',
+  );
   expect(() => verifyScheduleList([], 'root-1', receipt)).toThrow(
     'schedule-list-not-unique',
   );
