@@ -2716,7 +2716,21 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         publishAccount: (proof, token, signal, write) =>
           publishDEntryAccountOutput(proof, token, signal, write, db),
       });
+      let onWorkerSelectBodyEnd: (() => void) | undefined;
+      const waitForWorkerSelectEntry = () => {
+        const entered = deferred<void>();
+        onWorkerSelectBodyEnd = () => {
+          onWorkerSelectBodyEnd = undefined;
+          // Yield two turns so readBody resolves, intent updates requestedSequence,
+          // and activate() enters waitForNavigationPublication deterministically.
+          setImmediate(() => setImmediate(() => entered.resolve()));
+        };
+        return entered.promise;
+      };
       worker = createServer((req, res) => {
+        if (req.url === '/internal/d-entry/account/select') {
+          req.once('end', () => onWorkerSelectBodyEnd?.());
+        }
         void handlers!.handle(req, res).then((matched) => {
           if (!matched && !res.writableEnded) res.writeHead(404).end();
         });
@@ -2880,29 +2894,54 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       };
 
       // Quantified real-PG hot switches (A receipt completes -> immediate switch to B):
-      // Every switch must complete well below 750ms (event-driven release hit rate = 100%).
+      // Every switch must emit an active release ping (100% new-path hit rate, 0 fallbacks)
+      // and complete well below 750ms.
+      let hotSwitchReleaseCount = 0;
+      const countPing = WsClient.prototype.ping;
+      pingSpy = vi
+        .spyOn(WsClient.prototype, 'ping')
+        .mockImplementation(function (
+          this: WsClient,
+          data?: unknown,
+          mask?: unknown,
+          cb?: unknown,
+        ) {
+          if (
+            typeof data === 'string' &&
+            data.startsWith(accountNavigationReleasePrefix)
+          )
+            hotSwitchReleaseCount++;
+          return countPing.call(this, data, mask as boolean, cb as () => void);
+        });
       let seq = 1;
       const firstReply = await postSelect(seq++, 'A');
       expect(firstReply.status).toBe(200);
       expect(await firstReply.json()).toMatchObject({ threadId: threadA.id });
+      expect(hotSwitchReleaseCount).toBe(1);
       const hotSwitchMs: number[] = [];
       for (let i = 0; i < 6; i++) {
         const target = i % 2 === 0 ? 'B' : 'A';
         const expectedThread = target === 'B' ? threadB.id : threadA.id;
+        const releasesBefore = hotSwitchReleaseCount;
         const t0 = performance.now();
         const res = await postSelect(seq++, target);
         const body = await res.json();
         const elapsed = performance.now() - t0;
         expect(res.status).toBe(200);
         expect(body).toMatchObject({ threadId: expectedThread });
+        expect(hotSwitchReleaseCount).toBe(releasesBefore + 1);
         expect(elapsed).toBeLessThan(500);
         hotSwitchMs.push(elapsed);
       }
+      pingSpy.mockRestore();
+      pingSpy = undefined;
+      expect(hotSwitchReleaseCount).toBe(7);
       const sorted = [...hotSwitchMs].sort((a, b) => a - b);
       console.info(
         '[navigation-lease-real-pg]',
         JSON.stringify({
           runs: hotSwitchMs.length,
+          releases: hotSwitchReleaseCount - 1,
           p50Ms: Number(sorted[Math.ceil(0.5 * sorted.length) - 1]!.toFixed(2)),
           p95Ms: Number(
             sorted[Math.ceil(0.95 * sorted.length) - 1]!.toFixed(2),
@@ -2924,10 +2963,11 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       );
 
       // Negative #1 (real PG): if release ping is dropped, next switch waits out the
-      // 750ms ceiling (never releases early, never hangs permanently).
+      // 750ms ceiling from the actual claim grant time (never releases early, never hangs).
       const realPing = WsClient.prototype.ping;
       let dropReleases = true;
       let droppedClaimId: string | undefined;
+      let droppedClaimSentAt: number | undefined;
       pingSpy = vi
         .spyOn(WsClient.prototype, 'ping')
         .mockImplementation(function (
@@ -2936,6 +2976,13 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           mask?: unknown,
           cb?: unknown,
         ) {
+          if (
+            dropReleases &&
+            typeof data === 'string' &&
+            data.startsWith(accountNavigationClaimPrefix)
+          ) {
+            droppedClaimSentAt = performance.now();
+          }
           if (
             dropReleases &&
             typeof data === 'string' &&
@@ -2950,14 +2997,14 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       expect(droppedA.status).toBe(200);
       await droppedA.json();
       expect(droppedClaimId).toBeTypeOf('string');
+      expect(droppedClaimSentAt).toBeTypeOf('number');
       dropReleases = false;
-      const lostStart = performance.now();
       const afterLost = await postSelect(seq++, 'B');
-      const lostElapsed = performance.now() - lostStart;
+      const totalFromClaimMs = performance.now() - droppedClaimSentAt!;
       expect(afterLost.status).toBe(200);
       expect(await afterLost.json()).toMatchObject({ threadId: threadB.id });
-      expect(lostElapsed).toBeGreaterThanOrEqual(700);
-      expect(lostElapsed).toBeLessThan(2_500);
+      expect(totalFromClaimMs).toBeGreaterThanOrEqual(730);
+      expect(totalFromClaimMs).toBeLessThan(2_500);
       pingSpy.mockRestore();
       pingSpy = undefined;
 
@@ -3009,8 +3056,9 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       pingSpy.mockRestore();
       pingSpy = undefined;
       const callsBeforeNext = selectCalls;
+      const reqNextEntered = waitForWorkerSelectEntry();
       const reqNext = postSelect(seq++, 'B');
-      await new Promise((resolve) => setTimeout(resolve, 40));
+      await reqNextEntered;
 
       // Negative #4: claiming old sequence N after N+1 started must fail.
       await expect(
@@ -3062,8 +3110,9 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       const reqBeforeOwnerSwap = postSelect(seq++, 'A');
       await heldOwner.reached.promise;
       const callsBeforeOwnerSwap = selectCalls;
+      const waitingOwnerEntered = waitForWorkerSelectEntry();
       const waitingOwnerSwap = postSelect(seq++, 'B');
-      await new Promise((resolve) => setTimeout(resolve, 40));
+      await waitingOwnerEntered;
       activeOwner = replacementOwner;
       heldOwner.resume.resolve();
       const [resBeforeOwnerSwap, resAfterOwnerSwap] = await Promise.all([
@@ -3075,7 +3124,8 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       expect(await resAfterOwnerSwap.text()).not.toContain(threadB.id);
       expect(selectCalls).toBe(callsBeforeOwnerSwap);
 
-      // Peer close while waiting on an in-flight claim rejects promptly with 0 protected bytes.
+      // Peer close while waiting on an in-flight claim rejects promptly BEFORE the
+      // held claim is released, without executing select or leaking threadB bytes.
       activeOwner = primaryOwner;
       const navBSeq1 = await postSelect(1, 'A', {
         accountId: accountB,
@@ -3092,19 +3142,27 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         connectionId: navB.connectionId,
       });
       await heldPeerClose.reached.promise;
+      const callsBeforeClose = selectCalls;
+      const waitingPeerEntered = waitForWorkerSelectEntry();
       const waitingPeerClose = postSelect(3, 'B', {
         accountId: accountB,
         connectionId: navB.connectionId,
       });
-      await new Promise((resolve) => setTimeout(resolve, 40));
-      navB.socket.close();
-      heldPeerClose.resume.resolve();
-      const [, resAfterClose] = await Promise.all([
-        reqBeforeClose,
-        waitingPeerClose,
-      ]);
+      await waitingPeerEntered;
+      const closeStart = performance.now();
+      let resAfterClose: Response;
+      try {
+        navB.socket.close();
+        resAfterClose = await waitingPeerClose;
+      } finally {
+        heldPeerClose.resume.resolve();
+      }
+      const closeRejectMs = performance.now() - closeStart;
+      await reqBeforeClose;
       expect([403, 404, 503]).toContain(resAfterClose.status);
+      expect(closeRejectMs).toBeLessThan(500);
       expect(await resAfterClose.text()).not.toContain(threadB.id);
+      expect(selectCalls).toBe(callsBeforeClose);
     } finally {
       pingSpy?.mockRestore();
       stop.abort();

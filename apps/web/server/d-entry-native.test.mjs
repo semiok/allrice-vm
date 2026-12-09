@@ -779,7 +779,11 @@ it('isolates single-stream source denial on batched mux frames without closing t
 });
 
 it('invalidates navigation guard locally before sending release ping and blocks post-release writes with zero extra bytes', async () => {
-  const f = await fixture();
+  let upstream;
+  const f = await fixture((url, options) => {
+    upstream = new WebSocket(url, options);
+    return upstream;
+  });
   const worker = new WebSocketServer({ host: '127.0.0.1', port: 0 });
   await once(worker, 'listening');
   cleanups.push(async () => {
@@ -850,15 +854,38 @@ it('invalidates navigation guard locally before sending release ping and blocks 
     },
   });
 
-  // 1. Direct guard lifecycle: assert passes before release, throws immediately after release,
-  //    and repeated release() is idempotent (only one release ping sent).
+  // 1. Direct guard lifecycle: assert passes before release, local guard is ALREADY
+  //    invalidated BEFORE worker.ping(release) is invoked, throws immediately after
+  //    release, and repeated release() is idempotent (only one release ping sent).
   const guard = await claimDEntryBrowserNavigation(
     navScope(1),
     token,
     new globalThis.AbortController().signal,
   );
   expect(() => guard.assert()).not.toThrow();
-  guard.release();
+  let retiredBeforePing = false;
+  const originalPing = upstream.ping.bind(upstream);
+  const pingSpy = vi
+    .spyOn(upstream, 'ping')
+    .mockImplementation((data, mask, cb) => {
+      if (
+        typeof data === 'string' &&
+        data.startsWith(accountNavigationReleasePrefix)
+      ) {
+        try {
+          guard.assert();
+        } catch (error) {
+          retiredBeforePing = error?.message === 'D_ENTRY_NAVIGATION_RETIRED';
+        }
+      }
+      return originalPing(data, mask, cb);
+    });
+  try {
+    guard.release();
+  } finally {
+    pingSpy.mockRestore();
+  }
+  expect(retiredBeforePing).toBe(true);
   expect(() => guard.assert()).toThrow('D_ENTRY_NAVIGATION_RETIRED');
   guard.release();
   await vi.waitFor(() => expect(releases).toEqual([claims[0].claimId]));

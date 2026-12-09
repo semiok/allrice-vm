@@ -3403,14 +3403,26 @@ it('rejects waiting navigation when owner is replaced, peer closes, or account/l
     expect((await f.post('brand-media-bootstrap', f.input)).status).toBe(200);
     expect(f.bootstrap).toHaveBeenCalledTimes(1);
 
-    // Subcase 6c: switched account / login / workspace is strictly rejected.
+    // Subcase 6c (during active wait): while sequence 2 is waiting on an in-flight claim,
+    // switched account/login/workspace requests are rejected without disturbing sequence 2.
+    const heldDuringSwitch = await claimNavigationOnPeer(
+      f.peer,
+      f.input.navigation.connectionId,
+      1,
+    );
+    expect(heldDuringSwitch?.ttlMs).toBe(750);
+    const waitingDuringAccountSwitch = f.post('brand-media-bootstrap', {
+      ...f.input,
+      navigation: { ...f.input.navigation, sequence: 2 },
+    });
+    await delay(30);
     expect(
       (
         await f.post(
           'brand-media-bootstrap',
           {
             ...f.input,
-            navigation: { ...f.input.navigation, sequence: 2 },
+            navigation: { ...f.input.navigation, sequence: 3 },
           },
           f.bearer,
           randomUUID(),
@@ -3423,7 +3435,7 @@ it('rejects waiting navigation when owner is replaced, peer closes, or account/l
           'brand-media-bootstrap',
           {
             ...f.input,
-            navigation: { ...f.input.navigation, sequence: 2 },
+            navigation: { ...f.input.navigation, sequence: 3 },
           },
           'Bearer another-login-session',
         )
@@ -3434,22 +3446,25 @@ it('rejects waiting navigation when owner is replaced, peer closes, or account/l
         await f.post('brand-media-bootstrap', {
           ...f.input,
           selection: { ...f.selection, workspaceId: randomUUID() },
-          navigation: { ...f.input.navigation, sequence: 2 },
+          navigation: { ...f.input.navigation, sequence: 3 },
         })
       ).status,
     ).toBe(404);
     expect(f.bootstrap).toHaveBeenCalledTimes(1);
+    f.peer.ping(accountNavigationReleasePrefix + heldDuringSwitch!.claimId);
+    expect((await waitingDuringAccountSwitch).status).toBe(200);
+    expect(f.bootstrap).toHaveBeenCalledTimes(2);
 
-    // Subcase 6a: hold a claim on sequence 1, start sequence 2, then replace owner before releasing.
+    // Subcase 6a: hold a claim on sequence 2, start sequence 3, then replace owner before releasing.
     const heldClaim = await claimNavigationOnPeer(
       f.peer,
       f.input.navigation.connectionId,
-      1,
+      2,
     );
     expect(heldClaim?.ttlMs).toBe(750);
     const waiting = f.post('brand-media-bootstrap', {
       ...f.input,
-      navigation: { ...f.input.navigation, sequence: 2 },
+      navigation: { ...f.input.navigation, sequence: 3 },
     });
     await delay(30);
     f.setOwner({
@@ -3460,13 +3475,13 @@ it('rejects waiting navigation when owner is replaced, peer closes, or account/l
     });
     f.peer.ping(accountNavigationReleasePrefix + heldClaim!.claimId);
     expect((await waiting).status).toBe(404);
-    expect(f.bootstrap).toHaveBeenCalledTimes(1);
+    expect(f.bootstrap).toHaveBeenCalledTimes(2);
     // Subsequent claim after owner replacement must also be ignored.
     expect(
       await claimNavigationOnPeer(
         f.peer,
         f.input.navigation.connectionId,
-        1,
+        2,
         randomUUID(),
         120,
       ),
