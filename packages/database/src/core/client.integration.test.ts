@@ -30,11 +30,13 @@ import {
   closeDatabase,
   createDedicatedDatabase,
   getDatabase,
+  pingDatabase,
   projectPersonVmAdmissionBinding,
   registerDatabaseCloseHook,
   withAccountHostSnapshot,
   withDedicatedAccountRead,
   withDatabaseShortRead,
+  withQueuedDatabaseRead,
 } from './client.ts';
 
 const suite =
@@ -316,6 +318,384 @@ async function tlsPostgresProxy(
     },
   };
 }
+
+suite('cancellable admission to the ordinary PostgreSQL pool', () => {
+  afterEach(async () => {
+    try {
+      await closeDatabase();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it.each([
+    { releaseDuringAbort: false, order: 'before release' },
+    { releaseDuringAbort: true, order: 'during release' },
+  ])(
+    'preserves health and the transaction when the last waiter aborts $order',
+    async ({ releaseDuringAbort }) => {
+      vi.stubEnv('DATABASE_URL', fixtureUrl().href);
+      vi.stubEnv('ALLRICE_SERVICE_ROLE', 'web');
+      const pool = getDatabase();
+      const held = await Promise.all(
+        Array.from({ length: 4 }, () => pool.reserve()),
+      );
+      const entered = deferred();
+      const finish = deferred();
+      const transaction = pool.begin(async (tx) => {
+        const [before] = await tx`select pg_backend_pid() as pid`;
+        entered.resolve();
+        await finish.promise;
+        const [after] = await tx`select pg_backend_pid() as pid`;
+        expect(after).toEqual(before);
+      });
+      const stop = new AbortController();
+      const release = () => held.pop()!.release();
+      if (releaseDuringAbort)
+        stop.signal.addEventListener('abort', release, { once: true });
+      const sent = vi.fn();
+      const queued = deferred();
+      pool.options.debug = (_connection, statement) => {
+        if (statement.includes('abandoned_health')) sent();
+      };
+      try {
+        await entered.promise;
+        const pending = withQueuedDatabaseRead(stop.signal, () =>
+          withQueuedDatabaseRead(new AbortController().signal, async () => {
+            const query = getDatabase()`select 1 as abandoned_health`.execute();
+            queued.resolve();
+            return query;
+          }),
+        );
+        const rejected = expect(pending).rejects.toBeInstanceOf(DOMException);
+        await queued.promise;
+        expect(getEventListeners(stop.signal, 'abort')).toHaveLength(
+          releaseDuringAbort ? 2 : 1,
+        );
+        stop.abort();
+        await rejected;
+        expect(getEventListeners(stop.signal, 'abort')).toHaveLength(0);
+        const health = pingDatabase();
+        if (!releaseDuringAbort) release();
+        await health;
+        expect(sent).not.toHaveBeenCalled();
+      } finally {
+        held.forEach((connection) => connection.release());
+        finish.resolve();
+        await transaction;
+      }
+    },
+  );
+
+  it('uses a cold ordinary connection and fences the next read when its scope aborts', async () => {
+    vi.stubEnv('DATABASE_URL', fixtureUrl().href);
+    vi.stubEnv('ALLRICE_SERVICE_ROLE', 'web');
+    const pool = getDatabase();
+    const stop = new AbortController();
+    const reason = new DOMException('test request disconnected', 'AbortError');
+    const followUp = vi.fn();
+    pool.options.debug = (_connection, statement) => {
+      if (statement.includes('after_abort')) followUp();
+    };
+    await expect(
+      withQueuedDatabaseRead(stop.signal, async () => {
+        const read = getDatabase();
+        const [row] = await read`select 1 as ready`;
+        expect(row).toMatchObject({ ready: 1 });
+        expect(getEventListeners(stop.signal, 'abort')).toHaveLength(0);
+        stop.abort(reason);
+        await read`select 1 as after_abort`;
+      }),
+    ).rejects.toBe(reason);
+    expect(followUp).not.toHaveBeenCalled();
+    await pingDatabase();
+    expect(getDatabase()).toBe(pool);
+  });
+
+  it('drains a cancelled cold checkout with type discovery disabled', async () => {
+    const url = fixtureUrl();
+    const dialled = deferred();
+    const resume = deferred();
+    const finish = deferred();
+    const sockets = new Set<Socket>();
+    const proxy = createServer((client) => {
+      sockets.add(client);
+      client.once('close', () => sockets.delete(client));
+      client.on('error', () => client.destroy());
+      dialled.resolve();
+      void resume.promise.then(() => {
+        if (client.destroyed) return;
+        const upstream = createConnection({
+          host: url.hostname,
+          port: Number(url.port),
+        });
+        sockets.add(upstream);
+        upstream.once('close', () => {
+          sockets.delete(upstream);
+          client.destroy();
+        });
+        upstream.on('error', () => upstream.destroy());
+        client.once('close', () => upstream.destroy());
+        client.pipe(upstream).pipe(client);
+      });
+    });
+    proxy.listen(0, '127.0.0.1');
+    await once(proxy, 'listening');
+    let holders: Promise<unknown> | undefined;
+    try {
+      const address = proxy.address();
+      if (!address || typeof address === 'string')
+        throw Error('Proxy port missing');
+      const endpoint = new URL(url);
+      endpoint.port = String(address.port);
+      endpoint.searchParams.set('fetch_types', 'false');
+      endpoint.searchParams.set('sslmode', 'disable');
+      vi.stubEnv('DATABASE_URL', endpoint.href);
+      vi.stubEnv('ALLRICE_SERVICE_ROLE', 'web');
+      const pool = getDatabase();
+      expect(pool.options.fetch_types).toBe(false);
+      const statements: string[] = [];
+      pool.options.debug = (_connection, statement) =>
+        statements.push(statement);
+      const stop = new AbortController();
+      const pending = withQueuedDatabaseRead(
+        stop.signal,
+        async () => getDatabase()`select ${'discarded_cold_lookup'}`,
+      );
+      const cancelled = expect(pending).rejects.toBeInstanceOf(DOMException);
+      await dialled.promise;
+      stop.abort();
+      await cancelled;
+      resume.resolve();
+      await expect.poll(() => statements).toEqual(['']);
+
+      const pids = new Set<number>();
+      holders = Promise.all(
+        Array.from({ length: 5 }, () =>
+          pool.begin(async (tx) => {
+            const [row] = await tx<
+              { pid: number }[]
+            >`select pg_backend_pid() as pid`;
+            pids.add(row!.pid);
+            await finish.promise;
+          }),
+        ),
+      );
+      await expect.poll(() => pids.size).toBe(5);
+      expect(statements).not.toContain('select $1');
+    } finally {
+      resume.resolve();
+      finish.resolve();
+      try {
+        await holders;
+        await closeDatabase();
+      } finally {
+        const closed = once(proxy, 'close');
+        proxy.close();
+        for (const socket of sockets) socket.destroy();
+        await closed;
+      }
+    }
+  }, 15_000);
+
+  it('runs the surviving queued read after an occupied backend disconnects', async () => {
+    const url = fixtureUrl();
+    vi.stubEnv('DATABASE_URL', url.href);
+    vi.stubEnv('ALLRICE_SERVICE_ROLE', 'web');
+    const pool = getDatabase();
+    const inspector = postgres(url.href, { max: 1 });
+    const occupied = deferred<number>();
+    const finish = deferred();
+    const othersReady = deferred();
+    let waiting = 0;
+    const others = Promise.all(
+      Array.from({ length: 4 }, () =>
+        pool.begin(async (tx) => {
+          await tx`select 1`;
+          if (++waiting === 4) othersReady.resolve();
+          await finish.promise;
+        }),
+      ),
+    );
+    const sent = vi.fn();
+    pool.options.debug = (_connection, statement) => {
+      if (statement.includes('surviving_lookup')) sent();
+    };
+    const read = pool.begin(async (tx) => {
+      const [row] = await tx<{ pid: number }[]>`select pg_backend_pid() as pid`;
+      occupied.resolve(row!.pid);
+      await tx`select pg_sleep(8)`;
+    });
+    const lost = read.catch((error: unknown) => error);
+    try {
+      const [pid] = await Promise.all([occupied.promise, othersReady.promise]);
+      await expect
+        .poll(async () => {
+          const [state] = await inspector<{ event: string }[]>`
+          select wait_event as event from pg_stat_activity where pid=${pid}
+        `;
+          return state?.event;
+        })
+        .toBe('PgSleep');
+      const queued = deferred();
+      const survives = withQueuedDatabaseRead(
+        AbortSignal.timeout(4_000),
+        async () => {
+          const query = getDatabase()`select 1 as surviving_lookup`.execute();
+          queued.resolve();
+          return query;
+        },
+      );
+      const delivered = survives.catch((error: unknown) => error);
+      await queued.promise;
+      expect(sent).not.toHaveBeenCalled();
+      await inspector`select pg_terminate_backend(${pid})`;
+      expect(await lost).toMatchObject({
+        code: expect.stringMatching(/^(CONNECTION_CLOSED|ECONNRESET|57P01)$/u),
+      });
+      expect(await delivered).toEqual([{ surviving_lookup: 1 }]);
+      expect(sent).toHaveBeenCalledTimes(1);
+      await pingDatabase();
+    } finally {
+      finish.resolve();
+      await Promise.all([others, inspector.end({ timeout: 1 })]);
+    }
+  }, 15_000);
+
+  it('withdraws a queued read before closing the ordinary pool', async () => {
+    const url = fixtureUrl();
+    const application = `w2-e-close-${randomUUID()}`;
+    url.searchParams.set('application_name', application);
+    vi.stubEnv('DATABASE_URL', url.href);
+    vi.stubEnv('ALLRICE_SERVICE_ROLE', 'web');
+    const pool = getDatabase();
+    const inspector = postgres(fixtureUrl().href, { max: 1 });
+    const holders = await Promise.all(
+      Array.from({ length: 5 }, () => pool.reserve()),
+    );
+    const sent = vi.fn();
+    pool.options.debug = (_connection, statement) => {
+      if (statement.includes('after_pool_close')) sent();
+    };
+    try {
+      const queued = deferred();
+      const query = withQueuedDatabaseRead(
+        new AbortController().signal,
+        async () => {
+          const pending = getDatabase()`select 1 as after_pool_close`.execute();
+          queued.resolve();
+          return pending;
+        },
+      );
+      const closed = expect(query).rejects.toThrow(
+        'DATABASE_ORDINARY_READS_CLOSED',
+      );
+      await queued.promise;
+      const ending = closeDatabase();
+      while (holders.length) holders.pop()!.release();
+      await closed;
+      await ending;
+      expect(sent).not.toHaveBeenCalled();
+      await expect
+        .poll(async () => {
+          const [row] = await inspector<{ count: number }[]>`
+          select count(*)::int as count from pg_stat_activity
+          where application_name=${application}
+        `;
+          return row!.count;
+        })
+        .toBe(0);
+    } finally {
+      for (const connection of holders) connection.release();
+      await inspector.end({ timeout: 1 });
+    }
+  }, 15_000);
+
+  it('rejects a lazy scoped query awaited after its scope ends', async () => {
+    vi.stubEnv('DATABASE_URL', fixtureUrl().href);
+    vi.stubEnv('ALLRICE_SERVICE_ROLE', 'web');
+    const pool = getDatabase();
+    const sent = vi.fn();
+    pool.options.debug = (_connection, statement) => {
+      if (statement.includes('after_scope')) sent();
+    };
+    const { lazy } = await withQueuedDatabaseRead(
+      new AbortController().signal,
+      async () => ({ lazy: getDatabase().unsafe('select 1 as after_scope') }),
+    );
+    await expect(lazy).rejects.toThrow('DATABASE_ORDINARY_READ_SCOPE_CLOSED');
+    expect(sent).not.toHaveBeenCalled();
+    await pingDatabase();
+  });
+
+  it('blocks a scheduled cold redial after the ordinary pool has closed', async () => {
+    const url = fixtureUrl();
+    const sockets = new Set<Socket>();
+    let dials = 0;
+    const server = createServer((socket) => {
+      dials++;
+      sockets.add(socket);
+      socket.once('close', () => sockets.delete(socket));
+      socket.on('error', () => socket.destroy());
+      socket.once('data', () => socket.resetAndDestroy());
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    try {
+      const address = server.address();
+      if (!address || typeof address === 'string')
+        throw Error('Dial port missing');
+      const endpoint = new URL(url);
+      endpoint.port = String(address.port);
+      endpoint.searchParams.set('sslmode', 'disable');
+      endpoint.searchParams.set('backoff', '7');
+      vi.stubEnv('DATABASE_URL', endpoint.href);
+      vi.stubEnv('ALLRICE_SERVICE_ROLE', 'web');
+      const pool = getDatabase();
+      const retired = deferred();
+      let retiredCount = 0;
+      pool.options.onclose = () => {
+        if (++retiredCount === 5) retired.resolve();
+      };
+      const failures = await Promise.allSettled(
+        Array.from({ length: 5 }, () => pool`select 1`.execute()),
+      );
+      expect(failures.every(({ status }) => status === 'rejected')).toBe(true);
+      await retired.promise;
+      expect(dials).toBe(5);
+
+      const stop = new AbortController();
+      const queued = deferred();
+      const beforeClose = performance.now();
+      const pending = withQueuedDatabaseRead(stop.signal, async () => {
+        const query = getDatabase()`select 1 as cancelled_redial`.execute();
+        queued.resolve();
+        return query;
+      });
+      const cancelled = expect(pending).rejects.toBeInstanceOf(DOMException);
+      await queued.promise;
+      stop.abort();
+      await cancelled;
+      await closeDatabase();
+      // Observe past the native backoff, which exceeds the end() budget.
+      await delay(Math.max(0, 7_400 - (performance.now() - beforeClose)));
+      expect(dials).toBe(5);
+
+      vi.stubEnv('DATABASE_URL', url.href);
+      await pingDatabase();
+      expect(getDatabase()).not.toBe(pool);
+    } finally {
+      try {
+        await closeDatabase();
+      } finally {
+        const closed = once(server, 'close');
+        server.close();
+        for (const socket of sockets) socket.destroy();
+        await closed;
+      }
+    }
+  }, 20_000);
+});
 
 suite('short reads on real PostgreSQL', () => {
   afterEach(async () => {
