@@ -30,7 +30,8 @@ type SettingsAccessUpdate =
   | { type: 'login_lost'; login: SettingsLogin | undefined }
   | { type: 'workspace_lost'; workspaceId: string };
 let observedLogin: SettingsLogin | undefined;
-let loginGeneration = 0;
+let nextLoginRequest = 0;
+let latestLoginDecision = 0;
 
 function sameBrowserLogin(left: SettingsLogin, right: SettingsLogin) {
   return left.sessionId === right.sessionId && left.viewerId === right.viewerId;
@@ -42,32 +43,44 @@ function publishSettingsAccess(update: SettingsAccessUpdate) {
   );
 }
 
-export function settingsLoginGeneration() {
-  return loginGeneration;
+export function beginSettingsLoginRequest() {
+  return ++nextLoginRequest;
 }
 
 // A delayed proof may agree with a newer login, but cannot replace it.
 export function observeSettingsLogin(
   login: SettingsLogin,
-  requestedGeneration: number,
+  loginRequest: number,
 ) {
-  if (observedLogin && sameBrowserLogin(observedLogin, login)) return true;
-  if (requestedGeneration !== loginGeneration) return false;
+  if (observedLogin && sameBrowserLogin(observedLogin, login)) {
+    latestLoginDecision = Math.max(latestLoginDecision, loginRequest);
+    return true;
+  }
+  if (loginRequest < latestLoginDecision) return false;
   observedLogin = login;
-  loginGeneration++;
+  latestLoginDecision = loginRequest;
   publishSettingsAccess({ type: 'login_observed', login });
   return true;
 }
 
-export function publishSettingsLoginLoss(login?: SettingsLogin) {
+export function publishSettingsLoginLoss(
+  login?: SettingsLogin,
+  loginRequest?: number,
+) {
+  if (
+    !login &&
+    loginRequest !== undefined &&
+    loginRequest < latestLoginDecision
+  )
+    return;
   if (!login || !observedLogin || sameBrowserLogin(observedLogin, login)) {
     observedLogin = undefined;
-    loginGeneration++;
+    latestLoginDecision = ++nextLoginRequest;
   }
   publishSettingsAccess({ type: 'login_lost', login });
 }
 
-function publishSettingsWorkspaceLoss(workspaceId: string) {
+export function publishSettingsWorkspaceLoss(workspaceId: string) {
   publishSettingsAccess({ type: 'workspace_lost', workspaceId });
 }
 
@@ -167,7 +180,7 @@ export function useSettingsLoginScope(workspaceId?: string) {
     function check() {
       if (checking || document.visibilityState === 'hidden') return;
       const request = new AbortController();
-      const requestedGeneration = settingsLoginGeneration();
+      const loginRequest = beginSettingsLoginRequest();
       checking = request;
       void readSettingsLogin(request.signal, {
         'x-allrice-workspace-id': workspaceId!,
@@ -183,7 +196,7 @@ export function useSettingsLoginScope(workspaceId?: string) {
           lifetime?.abort();
           lifetime = new AbortController();
           current = { ...login, signal: lifetime.signal };
-          if (!observeSettingsLogin(login, requestedGeneration)) {
+          if (!observeSettingsLogin(login, loginRequest)) {
             cancel();
             setSnapshot({
               workspaceId: workspaceId!,
@@ -205,7 +218,7 @@ export function useSettingsLoginScope(workspaceId?: string) {
                 : '暂时无法读取登录状态。',
           });
           if (cause instanceof SettingsLoginError && cause.status === 401)
-            publishSettingsLoginLoss(previous);
+            publishSettingsLoginLoss(previous, loginRequest);
           else if (
             cause instanceof SettingsLoginError &&
             settingsAccessLost(cause.status)
@@ -318,7 +331,7 @@ export function usePersonalPreferences(
       if (!viewerId || saving.current) return false;
       request.current?.abort();
       const controller = new AbortController();
-      const requestedGeneration = settingsLoginGeneration();
+      const loginRequest = beginSettingsLoginRequest();
       request.current = controller;
       saving.current = update !== undefined;
       const current = () =>
@@ -374,7 +387,7 @@ export function usePersonalPreferences(
         }
         const preferences = UserPreferencesSchema.parse(result.preferences);
         if (current() && !controller.signal.aborted) {
-          if (!observeSettingsLogin(identity, requestedGeneration)) {
+          if (!observeSettingsLogin(identity, loginRequest)) {
             denied = true;
             throw Error('登录已变化，请重新读取个人偏好。');
           }
@@ -410,7 +423,10 @@ export function usePersonalPreferences(
                 : '个人偏好读取或保存超时，请重试',
           }));
           if (error instanceof SettingsLoginError && error.status === 401)
-            publishSettingsLoginLoss(eligibleBootstrap ?? undefined);
+            publishSettingsLoginLoss(
+              eligibleBootstrap ?? undefined,
+              loginRequest,
+            );
           else if (
             workspaceId &&
             error instanceof SettingsLoginError &&
@@ -487,7 +503,7 @@ export function usePersonalPreferences(
       if (!previous || checking || document.visibilityState !== 'visible')
         return;
       const controller = new AbortController();
-      const requestedGeneration = settingsLoginGeneration();
+      const loginRequest = beginSettingsLoginRequest();
       checking = controller;
       void readSettingsLogin(controller.signal, headers)
         .then((next) => {
@@ -496,7 +512,7 @@ export function usePersonalPreferences(
             (login.current ?? bootstrapLogin) !== previous
           )
             return;
-          if (!observeSettingsLogin(next, requestedGeneration)) {
+          if (!observeSettingsLogin(next, loginRequest)) {
             invalidate();
           } else if (sameSettingsLogin(previous, next)) {
             setConfirmedLogin(next);

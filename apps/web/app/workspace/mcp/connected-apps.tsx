@@ -18,8 +18,9 @@ import {
   observeSettingsLogin,
   onSettingsScopeLoss,
   publishSettingsLoginLoss,
+  publishSettingsWorkspaceLoss,
   sameSettingsLogin,
-  settingsLoginGeneration,
+  beginSettingsLoginRequest,
 } from '../../chatflow/use-personal-preferences';
 
 const scopeSchema = z.object({
@@ -121,7 +122,7 @@ function WorkspaceConnections({
       return;
     if (reading.current) return reading.current.result;
     const controller = new AbortController();
-    const requestedGeneration = settingsLoginGeneration();
+    const loginRequest = beginSettingsLoginRequest();
     const active = () =>
       lifetime.current === mounted &&
       !controller.signal.aborted &&
@@ -146,7 +147,9 @@ function WorkspaceConnections({
           if (!active()) return false;
           if ([401, 403, 404].includes(response.status)) {
             clear();
-            if (response.status === 401) publishSettingsLoginLoss(expected);
+            if (response.status === 401)
+              publishSettingsLoginLoss(expected, loginRequest);
+            else publishSettingsWorkspaceLoss(workspaceId);
             setError('请登录并确认这是你的应用连接。');
             setLoading(false);
             return false;
@@ -183,7 +186,7 @@ function WorkspaceConnections({
         } while (cursor);
         if (!active() || !expected) return false;
         expectedScope.current = expected;
-        if (!observeSettingsLogin(expected, requestedGeneration)) {
+        if (!observeSettingsLogin(expected, loginRequest)) {
           clear();
           setLoading(false);
           setError('登录已变化，请重新读取应用连接。');

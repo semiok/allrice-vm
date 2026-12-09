@@ -98,13 +98,14 @@ function Preferences() {
   return <><output aria-label="字号">{prefs.value.fontSize}</output><button onClick={prefs.reload}>读取偏好</button><button onClick={()=>prefs.setPreferences({fontSize: 20})}>保存偏好</button><button onClick={()=>setBootstrap({...workspace, preferences: {fontSize: 24}})}>收到工作区快照</button>{prefs.error && <p role="alert">{prefs.error}</p>}</>;
 }
 function Settings() {
-  const [panel, setPanel] = useState('apps');
-  const [visited, setVisited] = useState(['apps', 'prefs']);
+  const first = location.search.includes('first=work') ? 'work' : 'apps';
+  const [panel, setPanel] = useState(first);
+  const [visited, setVisited] = useState([first, 'prefs']);
   function open(next) {
     setVisited(prev => prev.includes(next) ? prev : [...prev, next]);
     setPanel(next);
   }
-  return <><button onClick={()=>open('apps')}>打开应用</button><button onClick={()=>open('work')}>打开工作方式</button><button onClick={()=>open('prefs')}>打开偏好</button><div hidden={panel !== 'apps'}><ConnectedApps workspaceId="${workspaceId}"/></div><div hidden={panel !== 'work'}>{visited.includes('work') && <WorkAutomationSettings workspaceId="${workspaceId}" capabilities={<CloudProjectDevelopmentSetting viewerId="${id(3)}"/>}/>}</div><div hidden={panel !== 'prefs'}>{visited.includes('prefs') && <Preferences/>}</div></>;
+  return <><button onClick={()=>open('apps')}>打开应用</button><button onClick={()=>open('work')}>打开工作方式</button><button onClick={()=>open('prefs')}>打开偏好</button><div hidden={panel !== 'apps'}>{visited.includes('apps') && <ConnectedApps workspaceId="${workspaceId}"/>}</div><div hidden={panel !== 'work'}>{visited.includes('work') && <WorkAutomationSettings workspaceId="${workspaceId}" capabilities={<CloudProjectDevelopmentSetting viewerId="${id(3)}"/>}/>}</div><div hidden={panel !== 'prefs'}>{visited.includes('prefs') && <Preferences/>}</div></>;
 }
 createRoot(document.getElementById('root')).render(location.pathname === '/prefs' ? <Preferences/> : location.pathname === '/settings' ? <Settings/> : <FolderRules workspaceId="${workspaceId}"/>);`,
           resolveDir: resolve('apps/web'),
@@ -342,31 +343,57 @@ createRoot(document.getElementById('root')).render(location.pathname === '/prefs
       }
     }, 15_000);
 
-    it.each(['preferences', 401, 403, 'different login'] as const)(
+    it.each([
+      'preferences',
+      401,
+      403,
+      'different login',
+      'overlapping logins',
+      'MCP 403',
+    ] as const)(
       'clears retained settings when another panel reports %s',
       async (check) => {
         const page = await browser.newPage();
         let current = login(3, 4);
         let deniedSessionStatus: number | undefined;
         let preferencesDenied = false;
+        let connectionsDenied = false;
+        const oldListStarted = gate(),
+          oldListReady = gate(),
+          nextLoginStarted = gate(),
+          nextLoginReady = gate();
         // Keep the original document inspectable after the real 401 redirect.
         await page.route('**/login?**', (route) =>
           route.fulfill({ status: 204 }),
         );
-        await page.route('**/api/v1/**', (route) => {
+        await page.route('**/api/v1/**', async (route) => {
+          const identity = current;
           switch (new URL(route.request().url()).pathname) {
             case '/api/v1/auth/session':
+              if (
+                check === 'overlapping logins' &&
+                identity.sessionId === id(6)
+              ) {
+                nextLoginStarted.release();
+                await nextLoginReady.pending;
+              }
               return deniedSessionStatus
                 ? route.fulfill({ status: deniedSessionStatus, json: {} })
-                : route.fulfill({ json: { context: current } });
+                : route.fulfill({ json: { context: identity } });
             case '/api/v1/connections':
+              if (connectionsDenied)
+                return route.fulfill({ status: 403, json: {} });
+              if (check === 'overlapping logins') {
+                oldListStarted.release();
+                await oldListReady.pending;
+              }
               return route.fulfill({
                 json: {
                   scope: {
                     workspaceId,
                     organizationId,
-                    sessionId: current.sessionId,
-                    viewerId: current.actor.id,
+                    sessionId: identity.sessionId,
+                    viewerId: identity.actor.id,
                   },
                   connections: [
                     {
@@ -424,17 +451,36 @@ createRoot(document.getElementById('root')).render(location.pathname === '/prefs
           }
         });
         try {
-          await page.goto(origin + '/settings');
+          await page.goto(
+            origin +
+              (check === 'MCP 403' ? '/settings?first=work' : '/settings'),
+          );
           const oldConnection = page.getByRole('heading', {
             name: '旧登录应用',
           });
-          await oldConnection.waitFor();
           const oldSwitch = page.getByRole('switch', { name: '云端自动工作' });
           const cloudDevelopment = page.getByRole('switch', {
             name: '云端项目开发',
             checked: true,
           });
-          if (check === 'preferences') {
+          if (check === 'overlapping logins') {
+            await oldListStarted.pending;
+            current = login(5, 6);
+            await page.getByRole('button', { name: '打开工作方式' }).click();
+            await nextLoginStarted.pending;
+            oldListReady.release();
+            await page
+              .getByText('旧登录应用', { exact: true })
+              .waitFor({ state: 'attached' });
+            nextLoginReady.release();
+            await oldSwitch.waitFor();
+          } else if (check === 'MCP 403') {
+            await oldSwitch.waitFor();
+            await cloudDevelopment.waitFor();
+            connectionsDenied = true;
+            await page.getByRole('button', { name: '打开应用' }).click();
+          } else if (check === 'preferences') {
+            await oldConnection.waitFor();
             await page.getByRole('button', { name: '打开工作方式' }).click();
             await oldSwitch.waitFor();
             await cloudDevelopment.waitFor();
@@ -447,22 +493,26 @@ createRoot(document.getElementById('root')).render(location.pathname === '/prefs
             await page.getByRole('button', { name: '读取偏好' }).click();
             expect((await signIn).status()).toBe(204);
           } else if (check === 'different login') {
+            await oldConnection.waitFor();
             current = login(5, 6);
             await page.getByRole('button', { name: '打开工作方式' }).click();
             await oldSwitch.waitFor();
           } else {
+            await oldConnection.waitFor();
             deniedSessionStatus = check;
             await page.getByRole('button', { name: '打开工作方式' }).click();
           }
-          if (check !== 'different login')
-            await page.getByRole('alert').waitFor();
+          const switched =
+            check === 'different login' || check === 'overlapping logins';
+          if (!switched) await page.getByRole('alert').waitFor();
           await page.getByRole('button', { name: '打开应用' }).click();
           expect(await oldConnection.count()).toBe(0);
           await page.getByRole('button', { name: '打开工作方式' }).click();
-          if (check !== 'different login')
-            expect(await oldSwitch.count()).toBe(0);
+          if (!switched) expect(await oldSwitch.count()).toBe(0);
           expect(await cloudDevelopment.count()).toBe(0);
         } finally {
+          oldListReady.release();
+          nextLoginReady.release();
           await page.close();
         }
       },
