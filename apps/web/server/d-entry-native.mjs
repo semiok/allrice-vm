@@ -577,6 +577,18 @@ export function createDEntryNativeGateway({
                   !publicationPeer ||
                   isAccountRevocation(message, binary)
                 ) {
+                  if (to === worker && deniedStreams.size > 0) {
+                    try {
+                      const incoming = JSON.parse(message.toString());
+                      if (
+                        incoming?.type === 'open' &&
+                        typeof incoming.streamId === 'string'
+                      )
+                        deniedStreams.delete(incoming.streamId);
+                    } catch {
+                      // Non-JSON or malformed browser frames follow normal Worker validation.
+                    }
+                  }
                   await send(message);
                   continue;
                 }
@@ -651,6 +663,20 @@ export function createDEntryNativeGateway({
                 )
                   throw Error('D_ENTRY_PUBLICATION_SCOPE');
                 if (streamId && deniedStreams.has(streamId)) continue;
+                if (!streamId && deniedStreams.size > 0) {
+                  try {
+                    const inner = JSON.parse(frames[0]);
+                    if (
+                      inner &&
+                      typeof inner === 'object' &&
+                      typeof inner.streamId === 'string' &&
+                      deniedStreams.has(inner.streamId)
+                    )
+                      continue;
+                  } catch {
+                    // Non-JSON frames proceed through normal publication.
+                  }
+                }
                 let sent;
                 try {
                   await publish(proof, token, abort.signal, () => {
@@ -681,8 +707,19 @@ export function createDEntryNativeGateway({
                     (error instanceof DEntryAccountPublicationSourceDenied ||
                       error instanceof DEntryA2WriteFrozenError)
                   ) {
-                    if (deniedStreams.size >= 256) deniedStreams.clear();
+                    if (deniedStreams.has(streamId))
+                      deniedStreams.delete(streamId);
+                    else if (deniedStreams.size >= 256) {
+                      const oldest = deniedStreams.values().next().value;
+                      if (oldest !== undefined) deniedStreams.delete(oldest);
+                    }
                     deniedStreams.add(streamId);
+                    if (worker.readyState === WebSocket.OPEN)
+                      worker.send(
+                        JSON.stringify({ type: 'cancel', streamId }),
+                        { binary: false },
+                        () => {},
+                      );
                     const errorFrame = JSON.stringify({
                       type: 'error',
                       streamId,

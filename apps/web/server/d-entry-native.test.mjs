@@ -624,9 +624,12 @@ it('isolates single-stream source denial on batched mux frames without closing t
 
   const received = [];
   browser.on('message', (body) => received.push(body.toString()));
+  const workerReceived = [];
+  peer.on('message', (body) => workerReceived.push(body.toString()));
 
-  // Single-stream source denial sends a single stream error with empty sources
-  // and keeps the shared account mux open for sibling streams.
+  // Single-stream source denial sends a single stream error with empty sources,
+  // sends upstream cancel to Worker, suppresses trailing batched AND single-frame
+  // error/end envelopes for that stream, and keeps the shared account mux open.
   f.publishAccount.mockRejectedValueOnce(
     new DEntryAccountPublicationSourceDenied(),
   );
@@ -638,13 +641,21 @@ it('isolates single-stream source denial on batched mux frames without closing t
       frames: ['{"type":"item","streamId":"term-revoked","value":"SECRET"}'],
     }),
   );
-  // Trailing frame for the same denied stream is dropped without publishing.
+  // Trailing batched item AND trailing Worker single-frame error/end are dropped.
   peer.send(
     JSON.stringify({
       peer: request.headers[accountPublicationPeerHeader],
       proof: makeProof([rootSource]),
       streamId: 'term-revoked',
       frames: ['{"type":"item","streamId":"term-revoked","value":"SECRET-2"}'],
+    }),
+  );
+  peer.send(
+    JSON.stringify({
+      peer: request.headers[accountPublicationPeerHeader],
+      proof: makeProof([]),
+      frame:
+        '{"type":"error","streamId":"term-revoked","error":{"code":"gateway/forbidden","message":"DUPLICATE","details":{}}}',
     }),
   );
   // Sibling stream continues cleanly over the same open socket.
@@ -656,7 +667,12 @@ it('isolates single-stream source denial on batched mux frames without closing t
       frames: ['{"type":"item","streamId":"term-survivor","value":"ALIVE"}'],
     }),
   );
-  await vi.waitFor(() => expect(received).toHaveLength(2));
+  await vi.waitFor(() => {
+    expect(received).toHaveLength(2);
+    expect(workerReceived).toContain(
+      '{"type":"cancel","streamId":"term-revoked"}',
+    );
+  });
   expect(JSON.parse(received[0])).toMatchObject({
     type: 'error',
     streamId: 'term-revoked',
@@ -666,7 +682,79 @@ it('isolates single-stream source denial on batched mux frames without closing t
     '{"type":"item","streamId":"term-survivor","value":"ALIVE"}',
   );
   expect(received.join('')).not.toContain('SECRET');
+  expect(received.join('')).not.toContain('DUPLICATE');
   expect(browser.readyState).toBe(WebSocket.OPEN);
+
+  // Reusing a previously denied streamId via a fresh browser open clears
+  // deniedStreams so the new stream is not permanently blackholed.
+  browser.send(
+    JSON.stringify({
+      type: 'open',
+      streamId: 'term-revoked',
+      endpoint: 'terminal/attach',
+      payload: { args: {} },
+    }),
+  );
+  await vi.waitFor(() =>
+    expect(workerReceived).toContain(
+      '{"type":"open","streamId":"term-revoked","endpoint":"terminal/attach","payload":{"args":{}}}',
+    ),
+  );
+  peer.send(
+    JSON.stringify({
+      peer: request.headers[accountPublicationPeerHeader],
+      proof: makeProof([]),
+      streamId: 'term-revoked',
+      frames: ['{"type":"item","streamId":"term-revoked","value":"REOPENED"}'],
+    }),
+  );
+  await vi.waitFor(() => expect(received).toHaveLength(3));
+  expect(received[2]).toBe(
+    '{"type":"item","streamId":"term-revoked","value":"REOPENED"}',
+  );
+
+  // FIFO eviction when >256 streams are denied preserves recently denied entries
+  // instead of wiping the entire set.
+  const basePublish = f.publishAccount.getMockImplementation();
+  f.publishAccount.mockImplementation(async (proof, token, signal, write) => {
+    if (proof.sources.length) throw new DEntryAccountPublicationSourceDenied();
+    return basePublish(proof, token, signal, write);
+  });
+  for (let i = 0; i < 260; i++) {
+    peer.send(
+      JSON.stringify({
+        peer: request.headers[accountPublicationPeerHeader],
+        proof: makeProof([rootSource]),
+        streamId: `fifo-${i}`,
+        frames: [`{"type":"item","streamId":"fifo-${i}","value":"DROP"}`],
+      }),
+    );
+  }
+  await vi.waitFor(() => expect(received).toHaveLength(3 + 260));
+  f.publishAccount.mockImplementation(basePublish);
+  peer.send(
+    JSON.stringify({
+      peer: request.headers[accountPublicationPeerHeader],
+      proof: makeProof([]),
+      streamId: 'fifo-259',
+      frames: ['{"type":"item","streamId":"fifo-259","value":"STILL_DENIED"}'],
+    }),
+  );
+  peer.send(
+    JSON.stringify({
+      peer: request.headers[accountPublicationPeerHeader],
+      proof: makeProof([]),
+      streamId: 'term-survivor',
+      frames: [
+        '{"type":"item","streamId":"term-survivor","value":"AFTER_FIFO"}',
+      ],
+    }),
+  );
+  await vi.waitFor(() => expect(received).toHaveLength(3 + 260 + 1));
+  expect(received.at(-1)).toBe(
+    '{"type":"item","streamId":"term-survivor","value":"AFTER_FIFO"}',
+  );
+  expect(received.join('')).not.toContain('STILL_DENIED');
 
   // Control-prefixed frames inside batched frames are rejected with zero delivery.
   const callsBeforeInvalid = f.publishAccount.mock.calls.length;
@@ -680,5 +768,5 @@ it('isolates single-stream source denial on batched mux frames without closing t
   );
   expect((await closed)[0]).toBe(1011);
   expect(f.publishAccount).toHaveBeenCalledTimes(callsBeforeInvalid);
-  expect(received).toHaveLength(2);
+  expect(received).toHaveLength(3 + 260 + 1);
 });

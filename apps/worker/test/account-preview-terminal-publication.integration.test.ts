@@ -24,6 +24,7 @@ import {
   createDEntryCutoverGateStore,
   createEmployeeInstance,
   createSession,
+  DataAccessError,
   dEntryReleasePolicyKey,
   pinDEntryEmployeeSession,
   publishDEntryAccountOutput,
@@ -577,15 +578,16 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         },
       );
 
-      const statements: { side: string; query: string }[] = [];
+      const statements: { side: string; connection: number; query: string }[] =
+        [];
       const stage = new AsyncLocalStorage<'worker' | 'web'>();
       function tracePool(side: 'worker' | 'web') {
         const pool = database.createDedicatedDatabase(
           {
             options: {
               ...db.options,
-              debug(_connection, query) {
-                statements.push({ side, query });
+              debug(connection, query) {
+                statements.push({ side, connection, query });
               },
             },
           },
@@ -625,6 +627,29 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           readImmutableGraphFor: async () => ({}),
           readImmutableBundleFor: async () => new Uint8Array(),
           readAccountPreview: guestPreviewReads,
+          readAccountControl: async (_secret: string, bodyJson: string) => {
+            const { command, args } = JSON.parse(bodyJson) as {
+              command: string;
+              args?: Record<string, unknown>;
+            };
+            if (
+              command === 'goal-command-plan' ||
+              command === 'goal-command-readonly'
+            ) {
+              const line = String(args?.line ?? '').trim();
+              if (line !== '/goal' && !line.startsWith('/goal '))
+                throw new DataAccessError('authorization_denied');
+              if (command === 'goal-command-plan')
+                return { value: { kind: 'native-result' } };
+              return {
+                value: {
+                  commandId: 'goal-command',
+                  result: { kind: 'success' },
+                },
+              };
+            }
+            throw new DataAccessError('authorization_denied');
+          },
         } as unknown as NonNullable<Entry['owner']>,
       };
       const entries = new Map([[personId, entry]]);
@@ -649,6 +674,27 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               assertDEntryAccountHostReader(tx, host, jobId, read.signal),
           );
         },
+        call: async (
+          e,
+          command,
+          args,
+          sig,
+          o,
+          assertCurrentOverride,
+          beforeSend,
+        ) => {
+          const check =
+            assertCurrentOverride ??
+            ((active: AbortSignal) => native.assertCarrier(e, o, active));
+          const raw = await o.readAccountControl(
+            e.secret,
+            JSON.stringify({ generation: e.host.generation, command, args }),
+            check,
+            sig,
+            beforeSend,
+          );
+          return (raw as { value: unknown }).value;
+        },
       };
       const openDocument = createAccountHostDocument(
         input,
@@ -665,6 +711,21 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             acquirePrincipal,
             readImmutableGraphFor: async () => ({}),
             readImmutableBundleFor: async () => new Uint8Array(),
+            sessions: {
+              inspect: async (
+                nativeSessionId: string,
+                nativeWorkspaceId: string,
+              ) => ({
+                nativeSessionId,
+                parentNativeSessionId: null,
+                cwd: root.cwd,
+                nativeWorkspaceId,
+                agentPreset: preset.agentPreset,
+                liveAgentPreset: preset.agentPreset,
+                started: true,
+                subagent: false,
+              }),
+            },
           }),
         } as unknown as Parameters<typeof createAccountHostDocument>[4],
       );
@@ -1073,6 +1134,9 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         const largeSelectCount = f.statements.filter((s) =>
           /^\s*(with|select)\b/i.test(s.query),
         ).length;
+        const smallConnections = new Set(
+          f.statements.map((s) => `${s.side}:${s.connection}`),
+        ).size;
         console.info(
           'W2_1_PREVIEW_COST',
           JSON.stringify({
@@ -1080,6 +1144,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             smallSqlCount,
             smallSelectCount,
             smallMs,
+            smallConnections,
             largeBytes: 20_012,
             largeSqlCount,
             largeSelectCount,
@@ -1092,7 +1157,8 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           }),
         );
         expect(smallSqlCount).toBeGreaterThan(0);
-        expect(smallSqlCount).toBeLessThanOrEqual(95);
+        expect(smallSqlCount).toBeLessThanOrEqual(85);
+        expect(smallConnections).toBeLessThanOrEqual(4);
         expect(largeSqlCount).toBeLessThanOrEqual(smallSqlCount + 1);
         // Zero FOR UPDATE exclusive locks on read-only file preview path.
         expect(
@@ -1386,7 +1452,8 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           },
         });
 
-        // 7. Root archival and login expiry between Worker read and Web send leak 0 bytes.
+        // 7. Root archival and login expiry between Worker read and Web send leak 0 bytes;
+        // officeToPdf/generation still returns explicit gateway/invocation-unavailable when selection is archived.
         f.setBeforeBrowserWrite(async () => {
           f.setBeforeBrowserWrite(undefined);
           await f.db`update allrice_chat_sessions set archived_at=clock_timestamp() where id=${f.root.threadId}`;
@@ -1400,6 +1467,14 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         expect(await archivedRoot.text()).not.toContain(
           'hello from account preview',
         );
+        const officeGenArchived = await f.rpc('officeToPdf/generation', {});
+        expect(officeGenArchived.status).toBe(200);
+        expect(await officeGenArchived.json()).toMatchObject({
+          result: {
+            ok: false,
+            error: { code: 'gateway/invocation-unavailable' },
+          },
+        });
         await f.db`update allrice_chat_sessions set archived_at=null where id=${f.root.threadId}`;
 
         f.setBeforeBrowserWrite(async () => {
@@ -1444,9 +1519,18 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             submittedAttachments: [],
           });
           expect(await deniedExec.json()).toMatchObject({
-            result: { ok: false },
+            result: { ok: false, error: { code: 'gateway/forbidden' } },
           });
         }
+        const allowedGoal = await f.rpc('commands/execute', {
+          agentId: f.root.nativeSessionId,
+          line: '/goal',
+          submittedAttachments: [],
+        });
+        expect(allowedGoal.status).toBe(200);
+        expect(await allowedGoal.json()).toMatchObject({
+          result: { ok: true },
+        });
       } finally {
         await f.close();
       }
@@ -1794,6 +1878,16 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           });
         });
 
+        // Idle terminal streams (both retain + attach open) must execute ZERO PG polling queries.
+        f.statements.length = 0;
+        await new Promise((resolve) => setTimeout(resolve, 2_200));
+        const idleSqlCount = f.statements.length;
+        console.info(
+          'W2_1_TERMINAL_IDLE_SQL',
+          JSON.stringify({ idleMs: 2_200, idleSqlCount }),
+        );
+        expect(idleSqlCount).toBe(0);
+
         // Burst 10 rapid PTY output chunks and verify exact sequence order with batched publication.
         const workerWritesBeforeBurst = f.getWorkerWrites();
         const webWritesBeforeBurst = f.getWebWrites();
@@ -2013,15 +2107,24 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           });
         }
         await vi.waitFor(() => {
-          expect(mux2.frames).toContainEqual(
-            expect.objectContaining({
-              type: 'error',
-              streamId: 'attach-revoke',
-            }),
-          );
+          expect(
+            mux2.frames.filter(
+              (frame) =>
+                frame.type === 'error' && frame.streamId === 'attach-revoke',
+            ),
+          ).toHaveLength(1);
           expect(f.guestTerminals.has('term-revoke')).toBe(false);
           expect(f.terminalOwnerClosed).toHaveBeenCalledTimes(4);
         });
+        // Give any racing Worker NOTIFY error frame time to arrive and confirm
+        // Web suppresses duplicates so browser receives strictly 1 error frame.
+        await new Promise((resolve) => setTimeout(resolve, 150));
+        expect(
+          mux2.frames.filter(
+            (frame) =>
+              frame.type === 'error' && frame.streamId === 'attach-revoke',
+          ),
+        ).toHaveLength(1);
         expect(JSON.stringify(mux2.frames)).not.toContain(
           'POST_REVOCATION_SECRET',
         );

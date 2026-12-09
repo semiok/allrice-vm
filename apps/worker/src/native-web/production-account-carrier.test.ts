@@ -2452,6 +2452,119 @@ describe('account command catalog, office preview, and publication terminal mux'
     }
   });
 
+  it('emits an error frame instead of silently hanging when terminal/attach uplink throws a non-RemoteError', async () => {
+    const f = await setupCarrier();
+    try {
+      expect(
+        await f.rpc('terminal/create', {
+          agentId: root.nativeSessionId,
+          request: { id: 'term-uplink-err', cols: 80, rows: 24 },
+        }),
+      ).toMatchObject({ ok: true });
+
+      const baseStreamPage = f.streamPage.getMockImplementation()!;
+      f.streamPage.mockImplementationOnce(
+        (
+          call: {
+            scopeId: string;
+            endpoint: string;
+            args: Record<string, unknown>;
+          },
+          signal: AbortSignal,
+        ) => {
+          const inner = baseStreamPage(call, signal);
+          return {
+            ...inner,
+            send() {
+              throw Error('PTY_TRANSPORT_BROKEN');
+            },
+          };
+        },
+      );
+
+      const sent: { frame: Record<string, unknown>; sources: unknown }[] = [];
+      const incomingQueue: Record<string, unknown>[] = [];
+      let wakeIncoming: (() => void) | undefined;
+      let incomingDone = false;
+      const pushIncoming = (msg: Record<string, unknown>) => {
+        incomingQueue.push(msg);
+        wakeIncoming?.();
+      };
+      const muxStop = new AbortController();
+      const muxDone = f.carrier
+        .mux({
+          signal: muxStop.signal,
+          publication: true,
+          current: async () => f.context,
+          incoming: {
+            async *[Symbol.asyncIterator]() {
+              while (!muxStop.signal.aborted) {
+                while (incomingQueue.length)
+                  yield incomingQueue.shift() as never;
+                if (incomingDone) return;
+                await new Promise<void>((resolve) => {
+                  wakeIncoming = resolve;
+                });
+              }
+            },
+          },
+          publish: async () => {},
+          async send(frame, _obs, _caller, _pub, sources) {
+            sent.push({ frame: JSON.parse(frame), sources });
+          },
+          async sendBatch(frames, _caller, sources) {
+            for (const raw of frames)
+              sent.push({ frame: JSON.parse(raw), sources });
+          },
+        })
+        .catch((error: unknown) => {
+          if (!muxStop.signal.aborted) throw error;
+        });
+
+      pushIncoming({
+        type: 'open',
+        streamId: 'attach-err',
+        endpoint: 'terminal/attach',
+        payload: {
+          args: { agentId: root.nativeSessionId, id: 'term-uplink-err' },
+        },
+      });
+      await vi.waitFor(() =>
+        expect(sent).toContainEqual(
+          expect.objectContaining({
+            frame: expect.objectContaining({
+              type: 'item',
+              streamId: 'attach-err',
+            }),
+          }),
+        ),
+      );
+      pushIncoming({
+        type: 'item',
+        streamId: 'attach-err',
+        value: { type: 'write', sequence: 1, data: 'boom\r' },
+      });
+      await vi.waitFor(() =>
+        expect(sent).toContainEqual(
+          expect.objectContaining({
+            frame: expect.objectContaining({
+              type: 'error',
+              streamId: 'attach-err',
+            }),
+            sources: [],
+          }),
+        ),
+      );
+
+      incomingDone = true;
+      muxStop.abort();
+      wakeIncoming?.();
+      await muxDone;
+    } finally {
+      await f.carrier.close();
+    }
+  });
+
   it('runs terminal/retain and terminal/attach over publication mux on the exact terminal owner scope', async () => {
     const f = await setupCarrier();
     try {

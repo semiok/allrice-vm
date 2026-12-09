@@ -2095,7 +2095,13 @@ export function createDEntryAccountWorkbenchHandlers(
                 return true;
               }
             }
-            await publishBody(checked, accountId, active, () => write());
+            await publishBody(
+              checked,
+              accountId,
+              active,
+              () => write(),
+              rpc.endpoint === 'officeToPdf/generation' ? [] : undefined,
+            );
           } else if (guard && 'publish' in guard)
             await guard.publish(write, active);
           else {
