@@ -78,7 +78,7 @@ export function FolderRules({ workspaceId }: { workspaceId?: string }) {
     <WorkspaceFolderRules
       key={`${workspaceId}/${snapshot?.login?.sessionId}`}
       workspaceId={workspaceId}
-      login={snapshot?.login}
+      login={snapshot?.login?.signal.aborted ? undefined : snapshot?.login}
       loginError={snapshot?.error}
       retryLogin={retry}
     />
@@ -98,11 +98,14 @@ function WorkspaceFolderRules({
 }) {
   const [rules, setRules] = useState<Automation[]>([]),
     [options, setOptions] = useState<Options | null>(null),
-    [history, setHistory] = useState<Record<string, History>>({}),
+    [history, setHistory] = useState<{
+      login?: ScopedSettingsLogin;
+      entries: Record<string, History>;
+    }>({ entries: {} }),
     [draft, setDraft] = useState<Automation | null | undefined>(undefined),
     [busy, setBusy] = useState(false),
     [failure, setError] = useState(''),
-    [loaded, setLoaded] = useState(false);
+    [loadedFor, setLoadedFor] = useState<ScopedSettingsLogin>();
   const [name, setName] = useState(''),
     [prompt, setPrompt] = useState(''),
     [employee, setEmployee] = useState(''),
@@ -112,6 +115,7 @@ function WorkspaceFolderRules({
     [extensions, setExtensions] = useState<string[]>(['pdf', 'xlsx', 'csv']),
     [ignore, setIgnore] = useState('成果');
   const error = loginError ?? failure;
+  const loaded = !!login && loadedFor === login;
   const query = `workspaceId=${encodeURIComponent(workspaceId ?? '')}`;
   const generation = useRef(0);
   const reading = useRef<AbortController | null>(null);
@@ -142,15 +146,15 @@ function WorkspaceFolderRules({
       if (id) {
         setRules((old) => old.filter((rule) => rule.id !== id));
         setHistory((old) => {
-          const next = { ...old };
-          delete next[id];
-          return next;
+          const entries = { ...old.entries };
+          delete entries[id];
+          return { ...old, entries };
         });
       } else {
         setRules([]);
         setOptions(null);
-        setHistory({});
-        setLoaded(false);
+        setHistory({ entries: {} });
+        setLoadedFor(undefined);
       }
     },
     [supersedeReads],
@@ -202,14 +206,23 @@ function WorkspaceFolderRules({
         return;
       }
       const visible = new Set(next.map((rule) => rule.id));
-      setHistory((old) =>
-        Object.fromEntries(
-          Object.entries(old).filter(([id]) => visible.has(id)),
-        ),
+      setHistory((old) => ({
+        login,
+        entries:
+          old.login === login
+            ? Object.fromEntries(
+                Object.entries(old.entries).filter(([id]) => visible.has(id)),
+              )
+            : {},
+      }));
+      setDraft((current) =>
+        !choices.editable || (current && !visible.has(current.id))
+          ? undefined
+          : current,
       );
       setRules(next);
       setOptions(choices);
-      setLoaded(true);
+      setLoadedFor(login);
     } catch (cause) {
       if (!active()) return;
       if (
@@ -375,7 +388,11 @@ function WorkspaceFolderRules({
         `/api/v1/automations/${rule.id}/folder-events?${query}`,
         { signal, headers: settingsLoginHeaders(login, workspaceId) },
       );
-      if (active()) setHistory((h) => ({ ...h, [rule.id]: value }));
+      if (active())
+        setHistory((old) => ({
+          login,
+          entries: { ...old.entries, [rule.id]: value },
+        }));
     } catch (cause) {
       if (!active()) return;
       if (
@@ -406,7 +423,7 @@ function WorkspaceFolderRules({
         <>
           <div className={styles.toolbar}>
             <Button
-              disabled={busy || !options?.editable}
+              disabled={busy || !loaded || !options?.editable}
               onClick={() => edit(null)}
             >
               添加文件夹规则
@@ -433,117 +450,122 @@ function WorkspaceFolderRules({
               </p>
             </div>
           ) : null}
-          {rules.map((rule) => {
-            const h = history[rule.id],
-              choice = options?.devices.find(
-                (d) => d.id === rule.folder?.deviceId,
-              );
-            const listening =
-              rule.status === 'enabled' &&
-              choice?.ready &&
-              h?.observation?.status === 'listening';
-            return (
-              <section
-                className={styles.card}
-                key={rule.id}
-                aria-label={`文件夹规则 ${rule.name}`}
-              >
-                <div className={styles.row}>
-                  <div>
-                    <h2>{rule.name}</h2>
-                    <p>
-                      {choice?.name ?? '我的电脑'} ·{' '}
-                      {choice?.grants.find(
-                        (g) => g.id === rule.folder?.folderGrantId,
-                      )?.label ?? '已授权文件夹'}
-                      {rule.folder?.relativePath !== '.'
-                        ? ` / ${rule.folder?.relativePath}`
-                        : ''}
-                    </p>
+          {loaded &&
+            rules.map((rule) => {
+              const h =
+                  history.login === login
+                    ? history.entries[rule.id]
+                    : undefined,
+                choice = options?.devices.find(
+                  (d) => d.id === rule.folder?.deviceId,
+                );
+              const listening =
+                rule.status === 'enabled' &&
+                choice?.ready &&
+                h?.observation?.status === 'listening';
+              return (
+                <section
+                  className={styles.card}
+                  key={rule.id}
+                  aria-label={`文件夹规则 ${rule.name}`}
+                >
+                  <div className={styles.row}>
+                    <div>
+                      <h2>{rule.name}</h2>
+                      <p>
+                        {choice?.name ?? '我的电脑'} ·{' '}
+                        {choice?.grants.find(
+                          (g) => g.id === rule.folder?.folderGrantId,
+                        )?.label ?? '已授权文件夹'}
+                        {rule.folder?.relativePath !== '.'
+                          ? ` / ${rule.folder?.relativePath}`
+                          : ''}
+                      </p>
+                    </div>
+                    <Switch
+                      label={`启用 ${rule.name}`}
+                      checked={rule.status === 'enabled'}
+                      disabled={
+                        busy ||
+                        (!options?.editable && rule.status !== 'enabled')
+                      }
+                      onChange={(v) => void change(rule, v)}
+                    />
                   </div>
-                  <Switch
-                    label={`启用 ${rule.name}`}
-                    checked={rule.status === 'enabled'}
-                    disabled={
-                      busy || (!options?.editable && rule.status !== 'enabled')
-                    }
-                    onChange={(v) => void change(rule, v)}
-                  />
-                </div>
-                <p className={styles.muted}>
-                  {rule.status === 'paused'
-                    ? '已暂停'
-                    : listening
-                      ? '正在监听'
-                      : choice?.ready
-                        ? '已启用，等待监听状态'
-                        : '等待电脑就绪'}{' '}
-                  ·{' '}
-                  {rule.folder?.extensions
-                    .map((v) => v.toUpperCase())
-                    .join(' / ')}
-                </p>
-                <p>{rule.prompt}</p>
-                <div className={styles.toolbar}>
-                  <Button
-                    variant="outline"
-                    disabled={busy || !options?.editable}
-                    onClick={() => edit(rule)}
-                  >
-                    编辑
-                  </Button>
-                  <Button
-                    variant="outline"
-                    disabled={busy}
-                    onClick={() => void showHistory(rule)}
-                  >
-                    最近处理
-                  </Button>
-                  <Button
-                    variant="outline"
-                    disabled={busy}
-                    onClick={() => void remove(rule)}
-                  >
-                    删除规则
-                  </Button>
-                </div>
-                {h ? (
-                  <div className={styles.history}>
-                    {!h.events.length ? (
-                      <p>还没有新文件版本。</p>
-                    ) : (
-                      h.events.map((e) => (
-                        <div className={styles.event} key={e.id}>
-                          <div>
-                            <strong>{e.path}</strong>
-                            <small>
-                              {new Date(e.observedAt).toLocaleString('zh-CN')}
-                            </small>
+                  <p className={styles.muted}>
+                    {rule.status === 'paused'
+                      ? '已暂停'
+                      : listening
+                        ? '正在监听'
+                        : choice?.ready
+                          ? '已启用，等待监听状态'
+                          : '等待电脑就绪'}{' '}
+                    ·{' '}
+                    {rule.folder?.extensions
+                      .map((v) => v.toUpperCase())
+                      .join(' / ')}
+                  </p>
+                  <p>{rule.prompt}</p>
+                  <div className={styles.toolbar}>
+                    <Button
+                      variant="outline"
+                      disabled={busy || !options?.editable}
+                      onClick={() => edit(rule)}
+                    >
+                      编辑
+                    </Button>
+                    <Button
+                      variant="outline"
+                      disabled={busy}
+                      onClick={() => void showHistory(rule)}
+                    >
+                      最近处理
+                    </Button>
+                    <Button
+                      variant="outline"
+                      disabled={busy}
+                      onClick={() => void remove(rule)}
+                    >
+                      删除规则
+                    </Button>
+                  </div>
+                  {h ? (
+                    <div className={styles.history}>
+                      {!h.events.length ? (
+                        <p>还没有新文件版本。</p>
+                      ) : (
+                        h.events.map((e) => (
+                          <div className={styles.event} key={e.id}>
+                            <div>
+                              <strong>{e.path}</strong>
+                              <small>
+                                {new Date(e.observedAt).toLocaleString('zh-CN')}
+                              </small>
+                            </div>
+                            <span>
+                              {e.runStatus
+                                ? (runLabel[e.runStatus] ?? '状态待核实')
+                                : e.state === 'blocked'
+                                  ? '未启动'
+                                  : e.state === 'received'
+                                    ? '等待导入'
+                                    : '正在校验原件'}
+                            </span>
+                            {e.runId && e.sessionId ? (
+                              <Link href={`/chatflow?session=${e.sessionId}`}>
+                                查看工作与成果
+                              </Link>
+                            ) : null}
+                            {e.errorMessage ? <p>{e.errorMessage}</p> : null}
                           </div>
-                          <span>
-                            {e.runStatus
-                              ? (runLabel[e.runStatus] ?? '状态待核实')
-                              : e.state === 'blocked'
-                                ? '未启动'
-                                : e.state === 'received'
-                                  ? '等待导入'
-                                  : '正在校验原件'}
-                          </span>
-                          {e.runId && e.sessionId ? (
-                            <Link href={`/chatflow?session=${e.sessionId}`}>
-                              查看工作与成果
-                            </Link>
-                          ) : null}
-                          {e.errorMessage ? <p>{e.errorMessage}</p> : null}
-                        </div>
-                      ))
-                    )}
-                  </div>
-                ) : null}
-              </section>
-            );
-          })}
-          {draft !== undefined ? (
+                        ))
+                      )}
+                    </div>
+                  ) : null}
+                </section>
+              );
+            })}
+          {loaded && draft !== undefined ? (
             <DshDialog
               ariaLabel={draft ? '编辑文件夹规则' : '添加文件夹规则'}
               onClose={() => {

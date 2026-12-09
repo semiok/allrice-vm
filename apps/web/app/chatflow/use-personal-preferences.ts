@@ -86,15 +86,15 @@ export function useSettingsLoginScope(workspaceId?: string) {
     let current: ScopedSettingsLogin | undefined;
     let lifetime: AbortController | undefined;
     let checking: AbortController | undefined;
-    function cancel() {
+    function cancel(keepLogin = false) {
       checking?.abort();
       checking = undefined;
       lifetime?.abort();
       lifetime = undefined;
-      current = undefined;
+      if (!keepLogin) current = undefined;
     }
     function check() {
-      if (checking) return;
+      if (checking || document.visibilityState === 'hidden') return;
       const request = new AbortController();
       checking = request;
       void readSettingsLogin(request.signal, {
@@ -103,7 +103,9 @@ export function useSettingsLoginScope(workspaceId?: string) {
         .then((login) => {
           if (
             request.signal.aborted ||
-            (current && sameSettingsLogin(current, login))
+            (current &&
+              !current.signal.aborted &&
+              sameSettingsLogin(current, login))
           )
             return;
           lifetime?.abort();
@@ -128,9 +130,14 @@ export function useSettingsLoginScope(workspaceId?: string) {
     }
     function visibilityChanged() {
       if (document.visibilityState === 'hidden') {
-        cancel();
-        setSnapshot(undefined);
+        cancel(true);
+        setSnapshot(
+          current ? { workspaceId: workspaceId!, login: current } : undefined,
+        );
       } else check();
+    }
+    function leave() {
+      cancel();
     }
     function restore(event: PageTransitionEvent) {
       if (event.persisted) {
@@ -141,12 +148,12 @@ export function useSettingsLoginScope(workspaceId?: string) {
     setSnapshot(undefined);
     check();
     document.addEventListener('visibilitychange', visibilityChanged);
-    window.addEventListener('pagehide', cancel);
+    window.addEventListener('pagehide', leave);
     window.addEventListener('pageshow', restore);
     return () => {
       cancel();
       document.removeEventListener('visibilitychange', visibilityChanged);
-      window.removeEventListener('pagehide', cancel);
+      window.removeEventListener('pagehide', leave);
       window.removeEventListener('pageshow', restore);
     };
   }, [workspaceId, revision]);
@@ -163,6 +170,7 @@ export function usePersonalPreferences(
   const viewerId = workspace?.viewerId;
   const organizationId = workspace?.organizationId;
   const loginSessionId = workspace?.loginSessionId;
+  const bootstrapPreferences = workspace?.preferences;
   const scope = `${organizationId}/${workspace?.workspaceId}/${viewerId}/${loginSessionId}`;
   const bootstrapLogin = useMemo(
     () =>
@@ -182,6 +190,9 @@ export function usePersonalPreferences(
   const [confirmedLogin, setConfirmedLogin] = useState<SettingsLogin | null>(
     null,
   );
+  const [confirmedBootstrap, setConfirmedBootstrap] =
+    useState<UserPreferences>();
+  const needsReadback = useRef(false);
   const [snapshot, setSnapshot] = useState<{
     scope: string;
     sessionId?: string;
@@ -301,6 +312,19 @@ export function usePersonalPreferences(
     void result.then(finish, finish);
     return result;
   }, [execute, scope]);
+  const latestReload = useRef(reload);
+  latestReload.current = reload;
+  useEffect(
+    () => () => {
+      request.current?.abort();
+      request.current = null;
+      reading.current = null;
+      login.current = null;
+      saving.current = false;
+      needsReadback.current = false;
+    },
+    [headers, scope],
+  );
   useEffect(() => {
     let checking: AbortController | undefined;
     function cancelRequests() {
@@ -314,6 +338,7 @@ export function usePersonalPreferences(
     function invalidate() {
       cancelRequests();
       login.current = null;
+      needsReadback.current = false;
       setConfirmedLogin(null);
       setSnapshot({
         scope,
@@ -335,8 +360,14 @@ export function usePersonalPreferences(
             (login.current ?? bootstrapLogin) !== previous
           )
             return;
-          if (sameSettingsLogin(previous, next)) setConfirmedLogin(next);
-          else invalidate();
+          if (sameSettingsLogin(previous, next)) {
+            setConfirmedLogin(next);
+            setConfirmedBootstrap(bootstrapPreferences);
+            if (needsReadback.current) {
+              needsReadback.current = false;
+              void latestReload.current();
+            }
+          } else invalidate();
         })
         .catch((cause: unknown) => {
           if (
@@ -353,6 +384,7 @@ export function usePersonalPreferences(
     }
     function visibilityChanged() {
       if (document.visibilityState === 'hidden') {
+        if (saving.current) needsReadback.current = true;
         cancelRequests();
         setConfirmedLogin(null);
         setSnapshot((current) =>
@@ -368,12 +400,11 @@ export function usePersonalPreferences(
     document.addEventListener('visibilitychange', visibilityChanged);
     window.addEventListener('pagehide', leave);
     return () => {
-      cancelRequests();
-      login.current = null;
+      checking?.abort();
       document.removeEventListener('visibilitychange', visibilityChanged);
       window.removeEventListener('pagehide', leave);
     };
-  }, [bootstrapLogin, headers, scope]);
+  }, [bootstrapLogin, bootstrapPreferences, headers, scope]);
   const confirmed =
     confirmedLogin?.viewerId === viewerId &&
     confirmedLogin?.organizationId === organizationId
@@ -382,6 +413,7 @@ export function usePersonalPreferences(
   const fromWorkspace =
     eligibleBootstrap &&
     confirmed &&
+    confirmedBootstrap === bootstrapPreferences &&
     sameSettingsLogin(confirmed, eligibleBootstrap);
   const fromRequest =
     confirmed && own?.sessionId === confirmed.sessionId
@@ -393,7 +425,7 @@ export function usePersonalPreferences(
   };
   // Each newly read or saved value is what the server holds: the theme follows.
   const appearance =
-    viewerId && (confirmed || own?.denied || !bootstrapLogin)
+    viewerId && (fromWorkspace || fromRequest || own?.denied || !bootstrapLogin)
       ? value.appearance
       : null;
   useEffect(() => {

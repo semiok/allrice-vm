@@ -73,7 +73,6 @@ import {
 } from '@allrice/contracts';
 
 import { DataAccessError } from '../data.ts';
-import { readContentPrincipal } from '../content-maintenance.ts';
 import {
   frozenPackageSkills,
   validateHistoricalFrozenSkill,
@@ -432,6 +431,14 @@ export async function listEmployeeHub(
     (await resolveWorkspaceId(context, workspaceIdInput));
   const sql = getDatabase();
   type HubSql = ReturnType<typeof getDatabase> | TransactionSql;
+  const visibleAssignment = (sql: HubSql) => sql`
+    a.organization_id = ${context.organizationId}
+    and a.workspace_id = ${workspaceId}
+    and a.user_id = ${userId(context)}
+    and a.active
+    and e.status = 'active'
+    and not exists(select 1 from allrice_platform_employee_tenant_assignments d where d.organization_id=a.organization_id
+      and d.workspace_id=a.workspace_id and d.tenant_employee_id=a.employee_id and not d.active)`;
   const readAssignments = (sql: HubSql) => sql<
     (EmployeeAssignmentRow & { general_missing: boolean })[]
   >`
@@ -444,13 +451,7 @@ export async function listEmployeeHub(
     join allrice_employees e on e.id = a.employee_id
     join allrice_employee_versions v on v.id = a.employee_version_id
     left join allrice_employee_instance_revisions r on r.instance_id=a.id and r.revision=1
-    where a.organization_id = ${context.organizationId}
-      and a.workspace_id = ${workspaceId}
-      and a.user_id = ${userId(context)}
-      and a.active
-      and e.status = 'active'
-      and not exists(select 1 from allrice_platform_employee_tenant_assignments d where d.organization_id=a.organization_id
-        and d.workspace_id=a.workspace_id and d.tenant_employee_id=a.employee_id and not d.active)
+    where ${visibleAssignment(sql)}
     order by a.is_default desc, e.name, a.id
   `;
   const assignments = await readAssignments(sql);
@@ -614,8 +615,16 @@ export async function listEmployeeHub(
         missingGeneralIds,
       );
       const hub = await project(tx, await readAssignments(tx), instances);
-      // Finish the cold response projection before releasing the pinned login.
-      if (!(await readContentPrincipal({ ...context, workspaceId }, tx)))
+      // Membership and login revocation are serialized by the identity locks.
+      // Time and the other assignments can still change during projection.
+      const ids = hub.assignments.map(({ id }) => id);
+      const [current] = await tx<{ count: number; live: boolean }[]>`
+        select count(*)::integer as count,exists(select 1 from allrice_sessions s
+          where s.id=${context.sessionId} and s.user_id=${context.actor.id}
+            and s.revoked_at is null and s.expires_at>clock_timestamp()) as live
+        from allrice_employee_assignments a join allrice_employees e on e.id=a.employee_id
+        where ${visibleAssignment(tx)} and a.id=any(${tx.array(ids)}::uuid[])`;
+      if (!current?.live || current.count !== ids.length)
         throw new DataAccessError('authorization_denied');
       return hub;
     });

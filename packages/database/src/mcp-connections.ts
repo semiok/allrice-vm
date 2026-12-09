@@ -255,16 +255,31 @@ export function createMcpStore(
     const [row] =
       await tx`select binding_id from allrice_mcp_binding_config where binding_id=${UuidSchema.parse(bindingId)} and organization_id=${scope.organizationId} and workspace_id=${scope.workspaceId} for update`;
     if (!row) throw new McpError('MCP_DENIED');
-    if (options.browserLoginSessionId) {
-      // The session SHARE lock serializes revocations; time can elapse while
-      // waiting for the binding lock.
+  }
+  async function writeConnection(
+    scope: McpScope,
+    write: (tx: Tx) => Promise<void>,
+  ) {
+    await db().begin(async (tx) => {
+      await write(tx);
+      if (!options.browserLoginSessionId) return;
+      // The scoped writer holds the session SHARE lock. The login may still
+      // expire during a later row-lock wait, so check before committing.
       const [live] = await tx`select id from allrice_sessions
         where id=${options.browserLoginSessionId} and user_id=${scope.actorId}
           and revoked_at is null and expires_at>clock_timestamp()`;
       if (!live) throw new McpError('MCP_DENIED');
-    }
+    });
   }
   async function publicConnection(scope: McpScope, bindingId: string) {
+    if (options.browserLoginSessionId) {
+      const [connection] = await readPublicConnections(scope, {
+        login: options.browserLoginSessionId,
+        bindingId: UuidSchema.parse(bindingId),
+      });
+      if (!connection) throw new McpError('MCP_DENIED');
+      return connection;
+    }
     const row = await read(scope, bindingId);
     const entries = await tools(scope, bindingId);
     return projectConnection(row, entries);
@@ -299,6 +314,71 @@ export function createMcpStore(
         risk: t.risk,
       })),
     });
+  }
+  async function readPublicConnections(
+    scope: McpScope,
+    {
+      login,
+      bindingId,
+      page,
+    }: {
+      login?: string | undefined;
+      bindingId?: string;
+      page?: { afterId: string | null; selectedId: string | null } | undefined;
+    },
+  ) {
+    const sql = db();
+    const allowed = login
+      ? sql`exists(${workspaceMemberQuery(sql, scope, false, login)})`
+      : sql`true`;
+    type Listed = (PublicConnectionRow & { tools: ToolRow[] }) | { id: null };
+    const rows = await sql<(Listed & { allowed: boolean })[]>`
+      with authorized as (select ${allowed} as allowed), visible as (
+        select b.id,b.connector_id as definition_id,b.workspace_id,d.name,
+          c.endpoint,c.revision,c.managed_by,c.auth_kind,c.oauth_stage,
+          coalesce(not m.connected,false) as disconnected,
+          coalesce(m.removed,false) as removed,
+          (b.enabled and d.enabled) as enabled,b.credential_reference,
+          c.discovery_state,c.discovery_code,c.checked_at
+        from allrice_mcp_binding_config c
+        join allrice_connector_bindings b on b.id=c.binding_id
+          and b.organization_id=c.organization_id and b.workspace_id=c.workspace_id
+        join allrice_connector_definitions d on d.id=b.connector_id
+        left join allrice_mcp_member_connections m on m.binding_id=c.binding_id
+          and m.user_id=${scope.actorId}
+        where c.transport='streamable_http' and c.organization_id=${scope.organizationId}
+          and c.workspace_id=${scope.workspaceId}
+          and (c.managed_by is null or c.managed_by=${scope.actorId})
+          and (select allowed from authorized)
+          ${bindingId ? sql`and c.binding_id=${bindingId}` : sql``}
+          ${
+            page
+              ? sql`and (${page.afterId}::uuid is null or c.binding_id>${page.afterId})
+            and (c.binding_id=${page.selectedId}
+              or (not coalesce(m.removed,false) and (c.managed_by is not null or (b.enabled and d.enabled))))
+            order by c.binding_id limit ${mcpConnectionPageSize + 1}`
+              : sql``
+          }
+      ), exposed as (
+        select g.binding_id,jsonb_agg(jsonb_build_object(
+          'id',r.id,'digest',r.digest,'definition',r.definition,
+          'available',g.available,'allowed',g.allowed,
+          'grant_revision',g.grant_revision,'risk',g.risk
+        ) order by g.tool_name) as tools
+        from visible v
+        join allrice_mcp_tool_grants g on g.binding_id=v.id
+          and g.organization_id=${scope.organizationId} and g.workspace_id=${scope.workspaceId}
+        join allrice_mcp_tool_revisions r on r.id=g.revision_id
+        group by g.binding_id
+      )
+      select a.allowed,v.*,coalesce(e.tools,'[]'::jsonb) as tools
+      from authorized a left join visible v on a.allowed left join exposed e on e.binding_id=v.id
+      order by v.id
+    `;
+    if (!rows[0]?.allowed) throw new McpError('MCP_DENIED');
+    return rows.flatMap((row) =>
+      row.id === null ? [] : [projectConnection(row, row.tools)],
+    );
   }
   async function assertAuthorized(
     scopeInput: McpScope,
@@ -352,7 +432,7 @@ export function createMcpStore(
         ? seal(creation.bearerToken, key(), aad(scope, bindingId, 1))
         : {};
       let existingId: string | undefined;
-      await db().begin(async (tx) => {
+      await writeConnection(scope, async (tx) => {
         if (options.browserLoginSessionId && options.memberManaged)
           await tx`select id from allrice_organizations where id=${scope.organizationId} for share`;
         await tx`select id from allrice_workspaces where id=${scope.workspaceId} and organization_id=${scope.organizationId} for update`;
@@ -385,62 +465,12 @@ export function createMcpStore(
       page?: { afterId: string | null; selectedId: string | null },
     ) {
       const scope = adminScope(context, workspaceId);
-      const sql = db();
       const login =
         options.memberManaged && !options.administration
           ? options.browserLoginSessionId
           : undefined;
-      if (!login) await currentAdmin(sql, scope, false);
-      const allowed = login
-        ? sql`exists(${workspaceMemberQuery(sql, scope, false, login)})`
-        : sql`true`;
-      type Listed = (PublicConnectionRow & { tools: ToolRow[] }) | { id: null };
-      const rows = await sql<(Listed & { allowed: boolean })[]>`
-        with authorized as (select ${allowed} as allowed), visible as (
-          select b.id,b.connector_id as definition_id,b.workspace_id,d.name,
-            c.endpoint,c.revision,c.managed_by,c.auth_kind,c.oauth_stage,
-            coalesce(not m.connected,false) as disconnected,
-            coalesce(m.removed,false) as removed,
-            (b.enabled and d.enabled) as enabled,b.credential_reference,
-            c.discovery_state,c.discovery_code,c.checked_at
-          from allrice_mcp_binding_config c
-          join allrice_connector_bindings b on b.id=c.binding_id
-            and b.organization_id=c.organization_id and b.workspace_id=c.workspace_id
-          join allrice_connector_definitions d on d.id=b.connector_id
-          left join allrice_mcp_member_connections m on m.binding_id=c.binding_id
-            and m.user_id=${scope.actorId}
-          where c.transport='streamable_http' and c.organization_id=${scope.organizationId}
-            and c.workspace_id=${scope.workspaceId}
-            and (c.managed_by is null or c.managed_by=${scope.actorId})
-            and (select allowed from authorized)
-            ${
-              page
-                ? sql`and (${page.afterId}::uuid is null or c.binding_id>${page.afterId})
-              and (c.binding_id=${page.selectedId}
-                or (not coalesce(m.removed,false) and (c.managed_by is not null or (b.enabled and d.enabled))))
-              order by c.binding_id limit ${mcpConnectionPageSize + 1}`
-                : sql``
-            }
-        ), exposed as (
-          select g.binding_id,jsonb_agg(jsonb_build_object(
-            'id',r.id,'digest',r.digest,'definition',r.definition,
-            'available',g.available,'allowed',g.allowed,
-            'grant_revision',g.grant_revision,'risk',g.risk
-          ) order by g.tool_name) as tools
-          from visible v
-          join allrice_mcp_tool_grants g on g.binding_id=v.id
-            and g.organization_id=${scope.organizationId} and g.workspace_id=${scope.workspaceId}
-          join allrice_mcp_tool_revisions r on r.id=g.revision_id
-          group by g.binding_id
-        )
-        select a.allowed,v.*,coalesce(e.tools,'[]'::jsonb) as tools
-        from authorized a left join visible v on a.allowed left join exposed e on e.binding_id=v.id
-        order by v.id
-      `;
-      if (!rows[0]?.allowed) throw new McpError('MCP_DENIED');
-      return rows.flatMap((row) =>
-        row.id === null ? [] : [projectConnection(row, row.tools)],
-      );
+      if (!login) await currentAdmin(db(), scope, false);
+      return readPublicConnections(scope, { login, page });
     },
     async rotate(
       context: RequestContext,
@@ -448,7 +478,7 @@ export function createMcpStore(
     ) {
       const scope = adminScope(context, input.workspaceId);
       const token = McpBearerSchema.parse(input.bearerToken);
-      await db().begin(async (tx) => {
+      await writeConnection(scope, async (tx) => {
         await currentAdmin(tx, scope);
         await lockConnection(scope, input.connectionId, tx);
         const row = await read(scope, input.connectionId, tx);
@@ -468,7 +498,7 @@ export function createMcpStore(
       input: { workspaceId: string; connectionId: string },
     ) {
       const scope = adminScope(context, input.workspaceId);
-      await db().begin(async (tx) => {
+      await writeConnection(scope, async (tx) => {
         await currentAdmin(tx, scope);
         await lockConnection(scope, input.connectionId, tx);
         const row = await read(scope, input.connectionId, tx);
@@ -485,7 +515,7 @@ export function createMcpStore(
       input: { workspaceId: string; connectionId: string },
     ) {
       const scope = adminScope(context, input.workspaceId);
-      await db().begin(async (tx) => {
+      await writeConnection(scope, async (tx) => {
         await currentAdmin(tx, scope);
         await lockConnection(scope, input.connectionId, tx);
         const row = await read(scope, input.connectionId, tx);
@@ -590,7 +620,7 @@ export function createMcpStore(
     async grant(context: RequestContext, input: unknown) {
       const grant = McpGrantInputSchema.parse(input);
       const scope = adminScope(context, grant.workspaceId);
-      await db().begin(async (tx) => {
+      await writeConnection(scope, async (tx) => {
         await currentAdmin(tx, scope);
         await lockConnection(scope, grant.connectionId, tx);
         const row = await read(scope, grant.connectionId, tx);
@@ -670,7 +700,7 @@ export function createMcpStore(
           ))
       )
         throw new McpError('MCP_DENIED');
-      await db().begin(async (tx) => {
+      await writeConnection(scope, async (tx) => {
         await currentMember(tx, scope);
         await lockConnection(scope, input.connectionId, tx);
         const row = await read(scope, input.connectionId, tx);
@@ -765,12 +795,8 @@ export function createMcpStore(
       connectionId: string,
     ) {
       const scope = workspaceAdminScope(context, workspaceId);
-      await currentMember(db(), scope, false);
       const row = await read(scope, connectionId);
-      const [live] =
-        await db()`select binding_id from allrice_mcp_binding_config where binding_id=${row.id} and oauth_expires_at>clock_timestamp()`;
       if (
-        !live ||
         !row.enabled ||
         row.disconnected ||
         row.managed_by !== scope.actorId ||
@@ -788,6 +814,20 @@ export function createMcpStore(
       const url = new URL(data.authorizationUrl!);
       if (url.protocol !== 'https:' || url.username || url.password)
         throw new McpError('MCP_DENIED');
+      const sql = db();
+      const [live] =
+        await sql`select c.binding_id from allrice_mcp_binding_config c
+        join allrice_connector_bindings b on b.id=c.binding_id and b.enabled
+        join allrice_connector_definitions d on d.id=b.connector_id and d.enabled
+        where c.binding_id=${row.id} and c.organization_id=${scope.organizationId}
+          and c.workspace_id=${scope.workspaceId} and c.managed_by=${scope.actorId}
+          and c.revision=${row.revision} and c.oauth_stage='redirect'
+          and c.oauth_expires_at>clock_timestamp()
+          and not exists(select 1 from allrice_mcp_member_connections m
+            where m.binding_id=c.binding_id and m.user_id=${scope.actorId}
+              and (not m.connected or m.removed))
+          and exists(${workspaceMemberQuery(sql, scope, false, options.browserLoginSessionId)})`;
+      if (!live) throw new McpError('MCP_DENIED');
       return url.href;
     },
     async completeOAuthCallback(
@@ -808,7 +848,7 @@ export function createMcpStore(
       if (!match) throw new McpError('MCP_DENIED');
       const scope = workspaceAdminScope(context, match.workspace_id);
       let returnSessionId: string | undefined;
-      await db().begin(async (tx) => {
+      await writeConnection(scope, async (tx) => {
         await currentMember(tx, scope);
         await lockConnection(scope, match.binding_id, tx);
         const row = await read(scope, match.binding_id, tx);
@@ -907,7 +947,7 @@ export function createMcpStore(
       },
     ) {
       const scope = workspaceAdminScope(context, input.workspaceId);
-      await db().begin(async (tx) => {
+      await writeConnection(scope, async (tx) => {
         await currentMember(tx, scope);
         await lockConnection(scope, input.connectionId, tx);
         const row = await read(scope, input.connectionId, tx);

@@ -79,14 +79,16 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
       const { build } = createRequire(require.resolve('tsx'))('esbuild');
       const assets = await build({
         stdin: {
-          contents: `import {createRoot} from 'react-dom/client';
+          contents: `import {useState} from 'react';
+import {createRoot} from 'react-dom/client';
 import {FolderRules} from './app/automation/folder-rules';
 import {usePersonalPreferences} from './app/chatflow/use-personal-preferences';
 const headers = {'x-allrice-organization-id': '${organizationId}', 'x-allrice-workspace-id':'${workspaceId}'};
 const workspace = { organizationId: '${organizationId}', workspaceId: '${workspaceId}', viewerId: '${id(3)}', loginSessionId: '${id(4)}', preferences: {fontSize: 21} };
 function Preferences() {
-  const prefs = usePersonalPreferences(workspace, headers);
-  return <><output aria-label="字号">{prefs.value.fontSize}</output><button onClick={prefs.reload}>读取偏好</button><button onClick={()=>prefs.setPreferences({fontSize: 20})}>保存偏好</button>{prefs.error && <p role="alert">{prefs.error}</p>}</>;
+  const [bootstrap, setBootstrap] = useState(workspace);
+  const prefs = usePersonalPreferences(bootstrap, headers);
+  return <><output aria-label="字号">{prefs.value.fontSize}</output><button onClick={prefs.reload}>读取偏好</button><button onClick={()=>prefs.setPreferences({fontSize: 20})}>保存偏好</button><button onClick={()=>setBootstrap({...workspace, preferences: {fontSize: 24}})}>收到工作区快照</button>{prefs.error && <p role="alert">{prefs.error}</p>}</>;
 }
 createRoot(document.getElementById('root')).render(location.pathname === '/prefs' ? <Preferences/> : <FolderRules workspaceId="${workspaceId}"/>);`,
           resolveDir: resolve('apps/web'),
@@ -233,6 +235,86 @@ createRoot(document.getElementById('root')).render(location.pathname === '/prefs
         await page.close();
       }
     }, 20_000);
+
+    it('loads a background folder tab only after checking the foreground login', async () => {
+      const page = await browser.newPage();
+      await page.addInitScript(() => {
+        Object.defineProperty(document, 'visibilityState', {
+          configurable: true,
+          value: 'hidden',
+        });
+      });
+      let currentLogin = login(3, 4);
+      const sessions: string[] = [];
+      await page.route('**/api/v1/**', (route) => {
+        const path = new URL(route.request().url()).pathname;
+        if (path.endsWith('auth/session')) {
+          sessions.push(currentLogin.sessionId);
+          return route.fulfill({ json: { context: currentLogin } });
+        }
+        if (path.endsWith('folder-options'))
+          return route.fulfill({
+            json: { workspaceId, editable: true, employees: [], devices: [] },
+          });
+        return route.fulfill({
+          json: {
+            automations: [rule(25, '前台打开的规则', currentLogin.actor.id)],
+          },
+        });
+      });
+      try {
+        await page.goto(origin);
+        await page.getByRole('status').waitFor();
+        currentLogin = login(5, 6);
+        await page.evaluate(() => {
+          Object.defineProperty(document, 'visibilityState', {
+            configurable: true,
+            value: 'visible',
+          });
+          document.dispatchEvent(new Event('visibilitychange'));
+        });
+        await page
+          .getByRole('region', { name: '文件夹规则 前台打开的规则' })
+          .waitFor();
+        expect(sessions).toEqual([id(6)]);
+      } finally {
+        await page.close();
+      }
+    });
+
+    it('requires fresh login proof before showing a later preferences bootstrap', async () => {
+      const page = await browser.newPage();
+      const started = gate();
+      const allowProof = gate();
+      let currentLogin = login(3, 4);
+      await page.route('**/api/v1/auth/session', async (route) => {
+        const context = currentLogin;
+        if (context.sessionId === id(6)) {
+          started.release();
+          await allowProof.pending;
+        }
+        return route.fulfill({ json: { context } }).catch(() => {});
+      });
+      try {
+        await page.goto(origin + '/prefs');
+        const size = page.getByLabel('字号');
+        await expect.poll(() => size.textContent()).toBe('21');
+        currentLogin = login(5, 6);
+        await page.getByRole('button', { name: '收到工作区快照' }).click();
+        await started.pending;
+        expect(await size.textContent()).toBe(
+          String(defaultUserPreferences.fontSize),
+        );
+        allowProof.release();
+        await page.getByRole('alert').waitFor();
+        expect(await size.textContent()).toBe(
+          String(defaultUserPreferences.fontSize),
+        );
+      } finally {
+        allowProof.release();
+        await page.close();
+      }
+    }, 15_000);
 
     it.each([403, 404])(
       'drops the saved and bootstrap personal preferences on %s and rebinds a new login',

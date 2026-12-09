@@ -143,7 +143,8 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         ).length,
         connectionListStatements: queries.filter(
           (value) =>
-            value.startsWith('with authorized as (') ||
+            (value.startsWith('with authorized as (') &&
+              !value.includes('and c.binding_id=')) ||
             value.startsWith(
               'select binding_id from allrice_mcp_binding_config where transport',
             ),

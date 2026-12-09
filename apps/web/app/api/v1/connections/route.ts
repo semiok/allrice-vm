@@ -87,6 +87,7 @@ export async function GET(request: Request) {
       memberManaged: true,
       browserLoginSessionId: context.sessionId,
     });
+    const oauthReady = await githubMcpOAuthReady();
     const rows = page
       ? await store.list(context, workspaceId, page)
       : await store.list(context, workspaceId);
@@ -106,7 +107,7 @@ export async function GET(request: Request) {
               : null,
         }),
         apps: {
-          github: { oauthReady: await githubMcpOAuthReady() },
+          github: { oauthReady },
           linear: { oauthReady: true },
         },
       },

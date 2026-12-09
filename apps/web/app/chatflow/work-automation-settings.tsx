@@ -52,7 +52,7 @@ export function WorkAutomationSettings({
   onCapabilitiesChange,
 }: Props) {
   const { snapshot, retry } = useSettingsLoginScope(workspaceId);
-  const login = snapshot?.login;
+  const login = snapshot?.login?.signal.aborted ? undefined : snapshot?.login;
   const [state, setState] = useState<WorkSettingsState>();
   const current = login && state?.login === login ? state : undefined;
   const view = current?.view;
