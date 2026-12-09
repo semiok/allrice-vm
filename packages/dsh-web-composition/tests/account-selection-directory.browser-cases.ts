@@ -709,7 +709,12 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             expect(sample.selection.opening).toBe(true);
             expect(sample.focusedEmployeeSelects).toBe(0);
             expect(shell.visible).toBe(true);
-            expect(await detail.locator(pendingPlugin).isVisible()).toBe(true);
+            await detail.waitFor({ state: 'hidden' });
+            expect(
+              await page
+                .locator(pendingPlugin)
+                .evaluate((element) => !!element.closest('[role="dialog"]')),
+            ).toBe(false);
             expect(
               await page.locator('[data-employee-brand-media]').count(),
             ).toBe(0);
@@ -717,7 +722,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             grant.resolve();
           }
           await page.locator(pendingPlugin).waitFor({ state: 'detached' });
-          await detail
+          await page
             .getByText('暂时无法打开品牌自媒体，请重试。', { exact: true })
             .waitFor();
           expect(
@@ -1320,6 +1325,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           );
           await brand.click();
           await held.requested;
+          await details.waitFor({ state: 'hidden' });
           denyFocus.resolve();
           await page.getByText('当前会话不可用。', { exact: true }).waitFor();
           expect(
@@ -1329,15 +1335,18 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             await page.evaluate(() => window.__f0Document.hasAuthority()),
           ).toBe(true);
           if (intent === 'close') {
-            const aborted = page.waitForEvent(
-              'requestfailed',
-              (request) =>
+            const aborted = page.waitForEvent('requestfailed', {
+              predicate: (request) =>
                 request.headers()['x-allrice-fixture-inventory-source'] ===
                 'opening',
-            );
-            await details
-              .getByRole('button', { name: '关闭', exact: true })
-              .click();
+              timeout: 5_000,
+            });
+            void aborted.catch(() => {});
+            await page
+              .locator('[data-employee-brand-media-opening]')
+              .getByRole('button', { name: '返回聊天', exact: true })
+              .click({ timeout: 5_000 });
+            await held.release();
             await aborted;
             await details.waitFor({ state: 'hidden' });
             expect(
@@ -1355,7 +1364,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             calls.filter((call) => call.employeeInstanceId === nextEmployee),
           ).toEqual([]);
           expect(brandCalls).toEqual([next.selection]);
-          await details
+          await page
             .getByText('暂时无法打开品牌自媒体，请重试。', {
               exact: true,
             })

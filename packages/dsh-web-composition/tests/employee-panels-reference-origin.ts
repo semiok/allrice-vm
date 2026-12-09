@@ -3,6 +3,7 @@ import { dirname } from 'node:path';
 import { crc32, deflateSync } from 'node:zlib';
 import type { Locator, Page } from 'playwright-core';
 import type { PanelsCausalSnapshot } from './employee-panels-causal-dom';
+import { approvedMemoryToolbarLayout } from './employee-panels-reference-style';
 import { screenshotPixels } from './sidebar-pixels';
 
 const referenceMemoryAvatarSelector = 'header > span[aria-hidden="true"]';
@@ -89,7 +90,7 @@ export async function readMemoryAvatarReferenceRegion(pane: Locator) {
 }
 
 /** Produce an independent paint control while preserving the archived frames. */
-export async function captureMemoryAvatarReference(
+async function captureMemoryAvatarReference(
   page: Page,
   pane: Locator,
   root: PanelsCausalSnapshot['root'],
@@ -121,6 +122,32 @@ export async function captureMemoryAvatarReference(
     writeFile(artifactPrefix + '-element.png', element),
   ]);
   return { frame, window, element };
+}
+
+export async function captureApprovedMemoryToolbarReference(
+  page: Page,
+  pane: Locator,
+  read: (page: Page) => Promise<PanelsCausalSnapshot>,
+  artifactPrefix: string,
+) {
+  const layout = await page.addStyleTag({
+    content: approvedMemoryToolbarLayout,
+  });
+  try {
+    const value = await read(page);
+    const frame = await page.screenshot({ fullPage: true });
+    const element = await pane.screenshot({ animations: 'disabled' });
+    const pngs = await captureMemoryAvatarReference(
+      page,
+      pane,
+      value.root,
+      { frame, element },
+      artifactPrefix,
+    );
+    return { value, pngs };
+  } finally {
+    await layout.evaluate((style) => style.remove());
+  }
 }
 
 type OriginCapture = 'formalElement' | 'fullFramePanelWindow';

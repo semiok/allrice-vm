@@ -1,13 +1,17 @@
 'use client';
 
 import {
+  createContext,
   useCallback,
+  useContext,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type ReactNode,
 } from 'react';
+import { createPortal } from 'react-dom';
 import type { ReferenceSelection } from '@allrice/contracts';
 import {
   Button,
@@ -35,6 +39,55 @@ import {
 } from '../../lib/chatflow/workbench-model';
 import css from './employee-profile-details.module.css';
 
+interface DetailsSubview {
+  title: string;
+  onBack: () => void;
+  opener?: HTMLElement | null;
+}
+
+const SubviewContext = createContext<{
+  outlet: HTMLDivElement | null;
+  setSubview: (view?: DetailsSubview) => void;
+} | null>(null);
+
+let captureOpener: ((opener: HTMLElement) => void) | undefined;
+
+export function closeEmployeeDetailsForHandoff(close: () => void) {
+  // The sidebar may wrap close for its mobile layout. Capture the opener
+  // only while the source dialog is being dismissed for the handoff.
+  let opener: HTMLElement | undefined;
+  const previous = captureOpener;
+  captureOpener = (element) => {
+    opener = element;
+  };
+  try {
+    close();
+    return opener;
+  } finally {
+    captureOpener = previous;
+  }
+}
+
+export function saveEmployeeDetailsOpener(opener?: HTMLElement) {
+  if (opener) captureOpener?.(opener);
+}
+
+export function EmployeeDetailsSubview({
+  title,
+  onBack,
+  opener,
+  children,
+}: DetailsSubview & { children: ReactNode }) {
+  const host = useContext(SubviewContext);
+  const setSubview = host?.setSubview;
+  useLayoutEffect(() => {
+    if (!setSubview) return;
+    setSubview({ title, onBack, opener });
+    return () => setSubview();
+  }, [setSubview, title, onBack, opener]);
+  return host?.outlet ? createPortal(children, host.outlet) : null;
+}
+
 export function EmployeeDetailsModal({
   ariaLabel,
   title,
@@ -59,10 +112,16 @@ export function EmployeeDetailsModal({
   const portal = useRef<HTMLDivElement>(null);
   const popup = useRef<HTMLDivElement>(null);
   const dismiss = useRef<HTMLButtonElement>(null);
+  const subviewBack = useRef<HTMLButtonElement>(null);
+  const previousSubview = useRef<DetailsSubview>(undefined);
+  const [subview, setSubview] = useState<DetailsSubview>();
+  const [outlet, setOutlet] = useState<HTMLDivElement | null>(null);
+  const subviewHost = useMemo(() => ({ outlet, setSubview }), [outlet]);
   const { ignoreEscape } = useEmployeeDialogKeyboard();
   const editing = !!onBack;
+  const dismissLayer = subview?.onBack ?? onClose;
   const setLayer = useEmployeeDialogLayer(() => {
-    if (!closeDisabled) onClose();
+    if (!closeDisabled) dismissLayer();
   });
   const setPopup = useCallback(
     (node: HTMLDivElement | null) => {
@@ -79,6 +138,14 @@ export function EmployeeDetailsModal({
       : dismiss.current;
     target?.focus({ preventScroll: true });
   }, [editing, focusEditor]);
+  useLayoutEffect(() => {
+    if (subview) subviewBack.current?.focus({ preventScroll: true });
+    else {
+      const opener = previousSubview.current?.opener;
+      if (opener?.isConnected) opener.focus({ preventScroll: true });
+    }
+    previousSubview.current = subview;
+  }, [subview]);
   return (
     <>
       <div ref={portal} />
@@ -89,12 +156,12 @@ export function EmployeeDetailsModal({
           if (open) return;
           if (closeDisabled || ignoreEscape(event.reason, event.event))
             event.cancel();
-          else onClose();
+          else dismissLayer();
         }}
       >
         <DialogContent
           aria-modal="true"
-          aria-label={ariaLabel}
+          aria-label={subview?.title ?? ariaLabel}
           aria-labelledby={undefined}
           ref={setPopup}
           container={portal}
@@ -108,7 +175,18 @@ export function EmployeeDetailsModal({
           }
         >
           <DialogHeader className={css.dialogHeader}>
-            {onBack && (
+            {subview ? (
+              <Button
+                ref={subviewBack}
+                type="button"
+                variant="ghost"
+                aria-label="返回员工详情"
+                startIcon={<IconChevronLeftOutlineRegular size={16} />}
+                onClick={() => subview.onBack()}
+              >
+                返回
+              </Button>
+            ) : onBack ? (
               <IconButton
                 ref={dismiss}
                 aria-label="返回员工详情"
@@ -117,8 +195,10 @@ export function EmployeeDetailsModal({
               >
                 <IconChevronLeftOutlineRegular size={16} />
               </IconButton>
-            )}
-            <DialogTitle className={css.dialogTitle}>{title}</DialogTitle>
+            ) : null}
+            <DialogTitle className={css.dialogTitle}>
+              {subview?.title ?? title}
+            </DialogTitle>
             {!onBack && (
               <IconButton ref={dismiss} aria-label="关闭" onClick={onClose}>
                 <IconCloseOutlineRegular size={16} />
@@ -128,7 +208,17 @@ export function EmployeeDetailsModal({
           {form ? (
             children
           ) : (
-            <DialogBody className={css.dialogBody}>{children}</DialogBody>
+            <DialogBody className={css.dialogBody}>
+              <SubviewContext.Provider value={subviewHost}>
+                <div
+                  hidden={!!subview}
+                  style={subview ? undefined : { display: 'contents' }}
+                >
+                  {children}
+                </div>
+                <div ref={setOutlet} hidden={!subview} />
+              </SubviewContext.Provider>
+            </DialogBody>
           )}
         </DialogContent>
       </Dialog>

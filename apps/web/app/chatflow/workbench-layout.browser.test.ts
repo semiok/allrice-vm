@@ -9372,17 +9372,20 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
               bottom: target.getBoundingClientRect().bottom,
             };
           }, bottom);
-          expect(
-            dimensions,
-            'creation content uses its own scroll surface',
-          ).not.toBeNull();
-          if (bottom) expect(dimensions!.scrollTop).toBeGreaterThan(0);
-          else expect(dimensions!.scrollTop).toEqual(pixelGeometry(0));
           const footer = dialog.locator('footer');
           const box = (await footer.boundingBox())!;
           expect(box.y).toBeGreaterThanOrEqual(0);
           expect(box.y + box.height).toBeLessThanOrEqual(height);
-          expect(box.y).toBeGreaterThanOrEqual(dimensions!.bottom - 1);
+          if (dimensions) {
+            if (bottom) expect(dimensions.scrollTop).toBeGreaterThan(0);
+            else expect(dimensions.scrollTop).toEqual(pixelGeometry(0));
+            expect(box.y).toBeGreaterThanOrEqual(dimensions.bottom - 1);
+          } else {
+            const expression = (await dialog
+              .getByRole('combobox', { name: '表达偏好' })
+              .boundingBox())!;
+            expect(expression.y + expression.height).toBeLessThanOrEqual(box.y);
+          }
           const dialogBox = (await dialog.boundingBox())!;
           const modalInset = await dialog.evaluate((node) => {
             const style = getComputedStyle(node);
@@ -9657,33 +9660,19 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
               .inputValue(),
           ).toBe('structured');
           expect(await dialog.locator('input[type="file"]').count()).toBe(0);
-          const parts = [
+          for (const title of [
             '人设',
+            '创建后在“详情”里添加',
             '技能 Skills',
             '工作场景 Workflow',
             '插件 Plugins',
             '记忆 Memory',
-          ];
-          for (const [index, title] of parts.entries()) {
-            const heading = dialog.getByRole('heading', {
-              name: title,
-              exact: true,
-            });
-            expect(await heading.isVisible()).toBe(true);
+          ]) {
             expect(
-              await heading
-                .locator('..')
-                .getByText(String(index + 1), { exact: true })
+              await dialog
+                .getByRole('heading', { name: title, exact: true })
                 .count(),
             ).toBe(0);
-            if (index > 0) {
-              const section = heading.locator('..').locator('..');
-              expect(
-                await section
-                  .locator('button, input, textarea, select')
-                  .count(),
-              ).toBe(0);
-            }
           }
           expect(
             await dialog.getByText('员', { exact: true }).evaluate((node) => {
@@ -9694,9 +9683,17 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
                 css.fontSize,
                 css.width,
                 css.height,
+                css.borderTopLeftRadius,
               ];
             }),
-          ).toEqual(['rgb(255, 255, 255)', '600', '16px', '40px', '40px']);
+          ).toEqual([
+            'rgb(255, 255, 255)',
+            '600',
+            '16px',
+            '44px',
+            '44px',
+            '10px',
+          ]);
           await capture('create-empty');
           const emptyScroll = await scrollForm(dialog, true);
           await capture('create-empty', '-bottom', {

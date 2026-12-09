@@ -216,6 +216,8 @@ type CaptureAccountBrandMedia = (
     | 'general-skill-detail'
     | 'team-task-detail'
     | 'brand-media-detail'
+    | 'brand-media-before-open'
+    | 'h3-waiting-shell'
     | 'employee-controls'
     | 'brand-topic'
     | 'brand-topic-details',
@@ -644,31 +646,36 @@ export async function exerciseAccountBrandMedia({
       modelRequests++;
   };
   void requested.catch(() => {});
+  const shell = page.locator(
+    '[data-allrice-plugin-pending] [data-employee-brand-media-opening]',
+  );
+  const catalog = page.locator('[data-allrice-vocational-catalog]');
+  const retryNotice = page.getByText('暂时无法打开品牌自媒体，请重试。', {
+    exact: true,
+  });
   try {
     await detailTrigger.click();
+    await capture('brand-media-before-open');
     await launch.click();
     await requested;
-    const shell = page.locator(
-      '[data-allrice-plugin-pending] [data-employee-brand-media-opening]',
-    );
+    await pluginDetails.waitFor({ state: 'hidden' });
     await shell.waitFor();
-    await page.locator('[data-allrice-vocational-catalog]').waitFor();
+    expect(
+      await shell.evaluate((node) => !!node.closest('[role="dialog"]')),
+    ).toBe(false);
+    await catalog.waitFor();
     const layer = shell.locator('xpath=..');
     const originalViewport = page.viewportSize()!;
     for (const width of [1440, 390]) {
       await page.setViewportSize({ ...originalViewport, width });
       await expect
         .poll(async () => {
-          const bounds = await pluginDetails.boundingBox();
-          const header = await pluginDetails
-            .locator('header')
-            .first()
-            .boundingBox();
+          const bounds = await catalog.boundingBox();
           const frame = await layer.boundingBox();
-          if (!bounds || !header || !frame) return Infinity;
+          if (!bounds || !frame) return Infinity;
           return Math.max(
             Math.abs(frame.x - bounds.x),
-            Math.abs(frame.y - header.y - header.height),
+            Math.abs(frame.y - bounds.y),
             Math.abs(frame.width - bounds.width),
             Math.abs(frame.y + frame.height - bounds.y - bounds.height),
           );
@@ -677,10 +684,14 @@ export async function exerciseAccountBrandMedia({
     }
     await page.setViewportSize(originalViewport);
     expect(
-      await pluginDetails
-        .locator('footer')
-        .evaluate((element: HTMLElement) => element.inert),
-    ).toBe(true);
+      await catalog.evaluate((element) => {
+        element.querySelector('button')?.focus({ preventScroll: true });
+        return {
+          inert: element.closest('[inert]') !== null,
+          containsFocus: element.contains(document.activeElement),
+        };
+      }),
+    ).toEqual({ inert: true, containsFocus: false });
     await capture('h3-waiting-shell');
     page.on('request', recordModelRequest);
     const readModels = page.evaluate(() =>
@@ -700,7 +711,9 @@ export async function exerciseAccountBrandMedia({
     // The native composer can resume its own queued catalog reads too.
     expect(modelRequests).toBeGreaterThan(0);
     await expect
-      .poll(() => launch.evaluate((node) => node === document.activeElement))
+      .poll(() =>
+        detailTrigger.evaluate((node) => node === document.activeElement),
+      )
       .toBe(true);
     expect(
       await shelf
@@ -710,6 +723,7 @@ export async function exerciseAccountBrandMedia({
         .count(),
     ).toBe(0);
     expect(await workspace.count()).toBe(0);
+    expect(await retryNotice.count()).toBe(0);
   } finally {
     page.off('request', recordModelRequest);
     resume.resolve();
@@ -725,20 +739,31 @@ export async function exerciseAccountBrandMedia({
   };
   await page.route(bootstrap, holdLaunch);
   try {
+    await detailTrigger.click();
     await launch.click();
     await launchRequested.promise;
-    await pluginDetails
-      .locator('[data-employee-brand-media-opening]')
-      .waitFor();
-    await pluginDetails
-      .getByRole('button', { name: '关闭', exact: true })
-      .click();
     await pluginDetails.waitFor({ state: 'hidden' });
+    await shell.getByRole('button', { name: '返回聊天' }).press('Escape');
+    await shell.waitFor({ state: 'hidden' });
     expect(await workspace.count()).toBe(0);
+    expect(await retryNotice.count()).toBe(0);
   } finally {
     releaseLaunch.resolve();
     await page.unroute(bootstrap, holdLaunch);
   }
+  await page.route(bootstrap, (route) => route.fulfill({ status: 503 }), {
+    times: 1,
+  });
+  await detailTrigger.click();
+  await launch.click();
+  await pluginDetails.waitFor({ state: 'hidden' });
+  await retryNotice.waitFor();
+  expect(await workspace.count()).toBe(0);
+  await expect
+    .poll(() =>
+      detailTrigger.evaluate((node) => node === document.activeElement),
+    )
+    .toBe(true);
   await back.click();
   expect(await editor.innerHTML()).toBe(before);
   await openFromCatalog(capture);

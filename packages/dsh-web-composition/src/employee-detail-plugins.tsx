@@ -1,4 +1,5 @@
 import {
+  useCallback,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -12,7 +13,6 @@ import {
   type BrandMediaCalendar,
   type BrandMediaOpeningSeed,
 } from './employee-brand-media-reads';
-import { createPortal } from 'react-dom';
 import type { Context } from '@deepseek-ai/cordis';
 import type { PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots';
 import { Button, CapabilityGrid } from '@allrice/ui/workbench';
@@ -26,6 +26,10 @@ import {
   type DEntrySelectionInput,
 } from '@allrice/contracts';
 import { teamTaskPlugin } from '@allrice/contracts/team-task-plugin';
+import {
+  closeEmployeeDetailsForHandoff,
+  EmployeeDetailsSubview,
+} from '../../../apps/web/app/chatflow/employee-details-modal';
 import { createBrandMediaModuleClient } from '../../../apps/web/app/chatflow/brand-media/frontend-module-entry';
 import type { AccountWorkbenchPrincipal } from '../../../apps/web/lib/d-entry/account-workbench';
 import type {
@@ -52,7 +56,7 @@ import {
 import type { NewSessionGuideSources } from './employee-new-session-guide-catalog';
 import { vocationalSkillHeaders } from './employee-vocational-skills-http';
 import { exampleInsertion } from './employee-plugin-example-insertion';
-import { renderEmployeeTeamTaskGuide } from './employee-team-task-guide';
+import { EmployeeTeamTaskGuide } from './employee-team-task-guide';
 import css from './employee-detail-plugins.module.css';
 
 const dockSlot = 'conversation.input.dock';
@@ -441,18 +445,19 @@ export function bindEmployeeDetailPlugins(
     >({});
     const [refresh, setRefresh] = useState(0);
     const [teamRoot, setTeamRoot] = useState<EmployeeAccountActiveRoot>();
-    const [teamLayer, setTeamLayer] = useState<HTMLDivElement | null>(null);
+    const teamOpener = useRef<HTMLButtonElement>(null);
     const [working, setWorking] = useState(false);
     const [error, setError] = useState('');
-    const brandDirectoryRevision = useRef(0);
-    const opening = useRef<{ plugin: Plugin; controller: AbortController }>(
-      undefined,
-    );
+    const opening = useRef<{
+      plugin: Plugin;
+      controller: AbortController;
+      handedOff: boolean;
+    }>(undefined);
     const guide = useRef<AbortController>(undefined);
 
     useLayoutEffect(
       () => () => {
-        opening.current?.controller.abort();
+        if (!opening.current?.handedOff) opening.current?.controller.abort();
         opening.current = undefined;
         guide.current?.abort();
         guide.current = undefined;
@@ -516,10 +521,7 @@ export function bindEmployeeDetailPlugins(
       // and let the scoped result decide whether this opening must stop.
       window.addEventListener(
         employeePluginDirectoryChanged,
-        () => {
-          brandDirectoryRevision.current++;
-          reload(brand, 'hint');
-        },
+        () => reload(brand, 'hint'),
         { signal },
       );
       window.addEventListener(
@@ -545,30 +547,35 @@ export function bindEmployeeDetailPlugins(
       ownsTeam &&
       teamState?.root === teamRoot &&
       (teamState.granted || teamState.busy || teamState.retryable);
-    useEffect(() => {
-      if (!teamRoot) return;
-      if (!ownsTeam) closeTeam();
-      else if (!canShowTeam || directory[team.id] === 'absent')
-        closeTeam('当前员工暂时无法使用团队任务。');
-    }, [teamRoot, ownsTeam, canShowTeam, directory]);
-
-    function closeTeam(message = '') {
+    const closeTeam = useCallback((message = '') => {
       guide.current?.abort();
       guide.current = undefined;
       setTeamRoot(undefined);
       setWorking(false);
       setError(message);
-    }
+    }, []);
+    useEffect(() => {
+      if (!teamRoot) return;
+      if (!ownsTeam) closeTeam();
+      else if (!canShowTeam || directory[team.id] === 'absent')
+        closeTeam('当前员工暂时无法使用团队任务。');
+    }, [teamRoot, ownsTeam, canShowTeam, directory, closeTeam]);
 
     async function open(plugin: Plugin, trigger: HTMLButtonElement) {
       if (working || opening.current || directory[plugin.id] !== 'enabled')
         return;
-      const attempt = { plugin, controller: new AbortController() };
+      const attempt = {
+        plugin,
+        controller: new AbortController(),
+        handedOff: false,
+      };
       opening.current = attempt;
       const caller = AbortSignal.any([lifetime, attempt.controller.signal]);
       let signal = caller;
       let openingBrand: BrandMediaOpening | undefined;
       let brandNavigation: AbortSignal | undefined;
+      let directoryRevision = 0;
+      const notices = new AbortController();
       setWorking(true);
       setError('');
       let restoreSelection:
@@ -583,13 +590,25 @@ export function bindEmployeeDetailPlugins(
             : undefined;
         if (plugin.id === brand.id) {
           if (!carrier) throw Error('Employee plugin carrier unavailable');
-          openingBrand = carrier.beginBrandMediaOpening(caller, trigger);
+          openingBrand = carrier.beginBrandMediaOpening(caller, trigger, () => {
+            attempt.handedOff = true;
+            return closeEmployeeDetailsForHandoff(onOpened);
+          });
           signal = openingBrand.signal;
+          const watch = { signal: AbortSignal.any([signal, notices.signal]) };
+          window.addEventListener(
+            employeePluginDirectoryChanged,
+            () => directoryRevision++,
+            watch,
+          );
+          window.addEventListener(
+            employeePluginGrantChanged(scope),
+            () => attempt.controller.abort(),
+            watch,
+          );
         }
-        let observedRevision = brandDirectoryRevision.current;
-        const currentRevision = () =>
-          plugin.id !== brand.id ||
-          brandDirectoryRevision.current === observedRevision;
+        let observedRevision = directoryRevision;
+        const currentRevision = () => directoryRevision === observedRevision;
         async function readCurrent(
           pending: AbortSignal,
           seed?: BrandMediaOpeningSeed,
@@ -600,7 +619,7 @@ export function bindEmployeeDetailPlugins(
           ]);
           let enabled: boolean;
           do {
-            observedRevision = brandDirectoryRevision.current;
+            observedRevision = directoryRevision;
             if (seed) {
               const target = seed.root;
               const grant = await readEmployeePluginGrant(
@@ -628,7 +647,11 @@ export function bindEmployeeDetailPlugins(
             const enabled = await readCurrent(pending);
             pending.throwIfAborted();
             if (enabled) return;
-            setDirectory((current) => ({ ...current, [plugin.id]: 'absent' }));
+            if (!attempt.handedOff)
+              setDirectory((current) => ({
+                ...current,
+                [plugin.id]: 'absent',
+              }));
             throw Error('Employee plugin grant withdrawn');
           },
           plugin.id === brand.id
@@ -653,6 +676,7 @@ export function bindEmployeeDetailPlugins(
             throw Error('Team task controller unavailable');
           if (!state.granted && !state.busy) teamDock.retry(owns);
           guide.current = new AbortController();
+          teamOpener.current = trigger;
           setTeamRoot(owns);
         } else {
           if (!carrier) throw Error('Employee plugin carrier unavailable');
@@ -673,12 +697,15 @@ export function bindEmployeeDetailPlugins(
           if (!signal.aborted && selection.getSnapshot() === owns) {
             selectedEmployee?.confirm?.();
             restoreSelection = undefined;
-            onOpened();
           }
         }
       } catch {
-        if (!signal.aborted) setError(`暂时无法打开${plugin.name}，请重试。`);
+        if (!signal.aborted && !brandNavigation?.aborted) {
+          if (attempt.handedOff) openingBrand?.showFailure();
+          else setError(`暂时无法打开${plugin.name}，请重试。`);
+        }
       } finally {
+        notices.abort();
         openingBrand?.close();
         const restored = restoreSelection?.(brandNavigation?.aborted ?? true);
         if (restored && openingBrand) {
@@ -846,31 +873,24 @@ export function bindEmployeeDetailPlugins(
           )}
           {error && !canShowTeam && <p role="alert">{error}</p>}
         </div>
-        {canShowTeam &&
-          teamState &&
-          createPortal(
-            <div ref={setTeamLayer} className={css.teamLayer}>
-              <div
-                className={css.teamMask}
-                aria-hidden="true"
-                onClick={() => closeTeam()}
-              />
-              {teamLayer &&
-                renderEmployeeTeamTaskGuide({
-                  container: teamLayer,
-                  state: teamState,
-                  enabled: teamEnabled,
-                  working,
-                  example: teamExample,
-                  error,
-                  close: closeTeam,
-                  change: (enabled) => void setTeamEnabled(enabled),
-                  retry: () => teamDock?.retry(teamRoot),
-                  insert: () => void insertTeamExample(),
-                })}
-            </div>,
-            document.body,
-          )}
+        {canShowTeam && teamState && (
+          <EmployeeDetailsSubview
+            title={team.name}
+            onBack={closeTeam}
+            opener={teamOpener.current}
+          >
+            <EmployeeTeamTaskGuide
+              state={teamState}
+              enabled={teamEnabled}
+              working={working}
+              example={teamExample}
+              error={error}
+              change={(enabled) => void setTeamEnabled(enabled)}
+              retry={() => teamDock?.retry(teamRoot)}
+              insert={() => void insertTeamExample()}
+            />
+          </EmployeeDetailsSubview>
+        )}
       </section>
     );
   };

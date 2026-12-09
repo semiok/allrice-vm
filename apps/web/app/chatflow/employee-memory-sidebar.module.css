@@ -30,17 +30,24 @@
   gap: 10px;
   flex: none;
   min-height: 72px;
-  padding: 16px;
+  padding: var(--ar-space-4);
   border-bottom: 1px solid var(--ar-border-subtle);
 }
-.avatar {
+:global([data-rightbar-col]) .header {
+  align-items: flex-start;
+  padding-block: var(--ar-space-5) var(--ar-space-3);
+}
+:global([data-rightbar-col]) .heading {
+  padding-block-start: var(--ar-space-1);
+}
+.header .avatar {
   display: grid;
   place-items: center;
   flex: none;
   width: 28px;
   height: 28px;
-  border-radius: 8px;
-  font-size: 13px;
+  border-radius: var(--ar-radius-sm);
+  font-size: var(--dsw-font-xs-13-font-size);
   font-weight: 600;
   line-height: inherit;
 }
@@ -414,6 +421,9 @@
   .header {
     min-height: 64px;
     padding: 14px;
+  }
+  :global([data-rightbar-col]) .header {
+    padding-block-end: var(--ar-space-2);
   }
   .heading small {
     font-size: 11px;

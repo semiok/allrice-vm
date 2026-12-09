@@ -23,7 +23,7 @@ import {
 } from './employee-panels-causal-network';
 import { compareSidebarPixels } from './sidebar-pixels';
 import {
-  captureMemoryAvatarReference,
+  captureApprovedMemoryToolbarReference,
   classifyPanelsOriginEffect,
   comparePanelsOriginContent,
   cropPanelsOriginFrame,
@@ -330,14 +330,13 @@ suite('diagnostic-only reverse reference origin; no acceptance claim', () => {
         path: join(out, label + '-element.png'),
         animations: 'disabled',
       });
-      const employeeAvatarReference =
+      const approvedToolbar =
         page === reference && label !== 'reference-restored'
-          ? await captureMemoryAvatarReference(
+          ? await captureApprovedMemoryToolbarReference(
               page,
               memory(page),
-              value.root,
-              { frame, element },
-              join(out, 'employee-avatar-reference', label),
+              snapshot,
+              join(out, 't6-memory-reference', label),
             )
           : null;
       const after = await snapshot(page);
@@ -359,7 +358,14 @@ suite('diagnostic-only reverse reference origin; no acceptance claim', () => {
         elementSha256: sha(element),
       };
       assertCausalInvariant(value, after);
-      return { value, frame, window, element, employeeAvatarReference };
+      return {
+        value,
+        frame,
+        window,
+        element,
+        employeeAvatarReference: approvedToolbar?.pngs,
+        approvedToolbarReference: approvedToolbar?.value,
+      };
     }
     try {
       const fixture = await writeEmployeePanelsFixture(out);
@@ -614,15 +620,26 @@ suite('diagnostic-only reverse reference origin; no acceptance claim', () => {
       ) => {
         const nativeValue = await snapshot(native!);
         assertCausalInvariant(start!.value, nativeValue);
-        const differences = comparePanelsOriginContent(
+        const rawDifferences = comparePanelsOriginContent(
           nativeValue,
           current.value,
+        );
+        const approvedToolbarReference = current.approvedToolbarReference;
+        if (!approvedToolbarReference)
+          throw Error(
+            'Missing reference snapshot for the approved memory toolbar',
+          );
+        const differences = comparePanelsOriginContent(
+          nativeValue,
+          approvedToolbarReference,
         );
         await save(label + '-content.json', {
           native: nativeValue,
           reference: current.value,
+          rawDifferences,
+          approvedToolbarReference,
           differences,
-          knownRawCornerTokenDifferences: differences.filter((entry) =>
+          knownRawCornerTokenDifferences: rawDifferences.filter((entry) =>
             entry.field.endsWith('.--dsw-corner-shape'),
           ),
         });
@@ -630,7 +647,7 @@ suite('diagnostic-only reverse reference origin; no acceptance claim', () => {
           phase: label,
           nativeRoot: nativeValue.root,
           referenceRoot: current.value.root,
-          allMeasuredDifferences: differences,
+          allMeasuredDifferences: rawDifferences,
         });
         expect(
           differences.filter(
@@ -669,8 +686,8 @@ suite('diagnostic-only reverse reference origin; no acceptance claim', () => {
         atZero: compareWithReference(start, zero),
         aligned: compareWithReference(start, aligned!),
         returned: compareWithReference(start, returned!),
-        referenceCaptures: 'employee-avatar-reference/',
-        note: 'Cross-side comparisons use the independently rendered avatar on the archived rev2 frame. Each panel window is a lossless crop of its respective full frame.',
+        referenceCaptures: 't6-memory-reference/',
+        note: 'Cross-side comparisons use the approved memory toolbar layout and avatar paint. Each panel window is a lossless crop of its respective full frame. The original captures remain separate.',
       });
       valid = true;
     } catch (error) {

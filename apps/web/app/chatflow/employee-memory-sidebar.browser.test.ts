@@ -38,8 +38,11 @@ suite('MET251 v10 memory sidebar presentation', () => {
       ]),
     );
     server = createServer((req, res) => {
-      const pathname = new URL(req.url!, 'http://localhost').pathname,
-        asset = assets.get(pathname);
+      const { pathname, searchParams } = new URL(req.url!, 'http://localhost');
+      const asset = assets.get(pathname);
+      const inRightbar =
+        !searchParams.has('manager-source-denied') &&
+        !searchParams.has('manager-late');
       res.setHeader(
         'Content-Type',
         asset
@@ -50,7 +53,7 @@ suite('MET251 v10 memory sidebar presentation', () => {
       );
       res.end(
         asset ??
-          '<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/employee-memory-sidebar-page.css"><div id="root"></div><script type="module" src="/employee-memory-sidebar-page.js"></script>',
+          `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/employee-memory-sidebar-page.css"><div id="root"${inRightbar ? ' data-rightbar-col' : ''}></div><script type="module" src="/employee-memory-sidebar-page.js"></script>`,
       );
     });
     await new Promise<void>((done) => server.listen(0, '127.0.0.1', done));
@@ -142,6 +145,15 @@ suite('MET251 v10 memory sidebar presentation', () => {
           name: 'Rice · 记忆',
           exact: true,
         });
+        expect(
+          await panel
+            .locator('header > span[aria-hidden="true"]')
+            .evaluate(
+              (avatar) =>
+                avatar.getBoundingClientRect().top -
+                avatar.closest('section')!.getBoundingClientRect().top,
+            ),
+        ).toBe(20);
         for (const text of [
           '管理员可以查看',
           '置顶',

@@ -57,21 +57,6 @@ export function createEmployeeProfile(values: EmployeeProfileFormValues) {
   });
 }
 
-const creationParts = [
-  [
-    '技能 Skills',
-    '它会的本事，干活时自己判断要不要用。',
-    '自带基础技能，可再添加',
-  ],
-  [
-    '工作场景 Workflow',
-    '安装一个 Workflow，它就能按固定流程干活。',
-    '默认没有，可添加',
-  ],
-  ['插件 Plugins', '带有独立界面的工具，点击打开新页面。', '默认没有，可添加'],
-  ['记忆 Memory', '工作中它提出想记住的内容，你确认后生效。', '最多 100 条'],
-] as const;
-
 /** Full-form access comes from the current owner projection, never the saved
  * values, instance kind or a mutable employee name. Missing capability is closed. */
 export function canEditEmployeePersona(profile: EmployeeDetailsProfile) {
@@ -274,14 +259,6 @@ export function EmployeeProfileForm({
       <DialogBody className={css.body}>
         <fieldset className={css.fields} disabled={locked}>
           <div>
-            {mode === 'create' && (
-              <div className={createCss.heading}>
-                <h3>人设</h3>
-                <span className={createCss.caption}>
-                  它是谁、怎么干活、怎么说话
-                </span>
-              </div>
-            )}
             <section aria-label="员工基本信息">
               <div className={css.nameRow}>
                 <EmployeeAvatar
@@ -319,8 +296,7 @@ export function EmployeeProfileForm({
                   />
                 </div>
               </div>
-              <fieldset className={css.colors}>
-                <legend>头像颜色</legend>
+              <fieldset className={css.colors} aria-label="头像颜色">
                 <div className={css.palette}>
                   {(
                     Object.keys(employeeColorPalette) as EmployeePaletteColor[]
@@ -399,22 +375,6 @@ export function EmployeeProfileForm({
               </div>
             </div>
           </div>
-          {mode === 'create' && (
-            <>
-              <h3 className={createCss.later}>创建后在“详情”里添加</h3>
-              <div className={createCss.parts}>
-                {creationParts.map(([title, description, status]) => (
-                  <section className={createCss.part} key={title}>
-                    <div className={createCss.heading}>
-                      <h3>{title}</h3>
-                    </div>
-                    <p>{description}</p>
-                    <div className={createCss.status}>{status}</div>
-                  </section>
-                ))}
-              </div>
-            </>
-          )}
         </fieldset>
         {error || submitError ? (
           <p role="alert">{error || submitError}</p>

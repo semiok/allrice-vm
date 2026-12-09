@@ -29,8 +29,8 @@
 }
 
 .nameRow .formAvatar {
-  inline-size: 40px;
-  block-size: 40px;
+  inline-size: 44px;
+  block-size: 44px;
 }
 
 .nameField {
@@ -39,8 +39,7 @@
 }
 
 .nameField label,
-.field label,
-.colors legend {
+.field label {
   display: block;
   margin: 0 0 var(--ar-space-2);
   padding: 0;
@@ -101,6 +100,7 @@
 .palette .swatch {
   inline-size: var(--ar-space-4);
   block-size: var(--ar-space-4);
+  border-radius: var(--ar-radius-xs);
   font: var(--ar-font-caption);
 }
 

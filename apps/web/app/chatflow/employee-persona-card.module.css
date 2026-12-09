@@ -17,15 +17,17 @@
 }
 
 .avatar {
-  display: grid;
-  place-items: center;
+  composes: initial from './employee-sidebar.module.css';
+  /* The composed shape shares the sidebar class. Keep the contrast of the
+     original profile avatar, regardless of CSS Modules emission order. */
+  color: var(--employee-avatar-foreground) !important;
+}
+
+span.avatar {
   flex: none;
   width: 44px;
   height: 44px;
-  border-radius: var(--ar-radius-pill);
   corner-shape: round;
-  background: var(--employee-start);
-  color: var(--employee-avatar-foreground);
   font: var(--ar-font-heading);
 }
 
@@ -68,7 +70,7 @@
     border-radius: var(--ar-radius-md);
   }
 
-  .avatar {
+  span.avatar {
     width: 40px;
     height: 40px;
   }

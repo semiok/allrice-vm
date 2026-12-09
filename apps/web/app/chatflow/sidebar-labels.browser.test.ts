@@ -347,29 +347,15 @@ suite('sidebar, create-employee dialog and workbench badge labels', () => {
             0,
           );
           for (const name of [
+            '创建后在“详情”里添加',
             '技能 Skills',
             '工作场景 Workflow',
             '插件 Plugins',
             '记忆 Memory',
           ])
-            await readable(
-              `${name} description heading`,
-              dialog.getByRole('heading', { name, exact: true }),
-            );
-          for (const [title, status] of [
-            ['技能 Skills', '自带基础技能，可再添加'],
-            ['工作场景 Workflow', '默认没有，可添加'],
-            ['插件 Plugins', '默认没有，可添加'],
-            ['记忆 Memory', '最多 100 条'],
-          ] as const)
-            await readable(
-              `${title} status`,
-              dialog
-                .getByRole('heading', { name: title, exact: true })
-                .locator('..')
-                .locator('..')
-                .getByText(status, { exact: true }),
-            );
+            expect(
+              await dialog.getByRole('heading', { name, exact: true }).count(),
+            ).toBe(0);
           const expression = dialog.getByRole('combobox', {
             name: '表达偏好',
             exact: true,

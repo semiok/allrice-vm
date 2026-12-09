@@ -67,6 +67,7 @@ import {
 } from './employee-panels-network-errors';
 import { readPanelsRenderingDiagnostics } from './employee-panels-rendering-diagnostics';
 import type {} from './fixtures/employee-panels/reference';
+import { approvedPanelToolbarLayout } from './employee-panels-reference-style';
 
 const suite =
   process.env.ALLRICE_RUN_BROWSER_INTEGRATION === '1'
@@ -1503,11 +1504,23 @@ suite('installed native employee panels with synthetic business owner', () => {
                 animations: 'disabled',
               });
               const referencePane = body(baseline, kind);
-              const historicalPng = await referencePane.screenshot({
+              const archivedPng = await referencePane.screenshot({
                 path: join(artifacts, `${prefix}-rev2.png`),
                 animations: 'disabled',
               });
-              let expectedPng = historicalPng;
+              await baseline.screenshot({
+                path: join(artifacts, `${prefix}-rev2-frame.png`),
+                fullPage: true,
+              });
+              await baseline.addStyleTag({
+                content: approvedPanelToolbarLayout,
+              });
+              await settle(baseline);
+              const toolbarReferencePng = await referencePane.screenshot({
+                path: join(artifacts, `${prefix}-rev2-t6-layout.png`),
+                animations: 'disabled',
+              });
+              let expectedPng = toolbarReferencePng;
               const negativeCaptures: { reason: string; png: Buffer }[] = [];
               const memoryAvatarRegion =
                 kind === 'experience'
@@ -1527,7 +1540,7 @@ suite('installed native employee panels with synthetic business owner', () => {
                     style: referenceMemoryAvatarPaint,
                   });
                   expectedPng = projectPanelReferenceRegion(
-                    historicalPng,
+                    toolbarReferencePng,
                     recolored,
                     memoryAvatarRegion,
                   );
@@ -1537,7 +1550,7 @@ suite('installed native employee panels with synthetic business owner', () => {
                   );
                   negativeCaptures.push({
                     reason: 'rejects the old avatar palette',
-                    png: historicalPng,
+                    png: toolbarReferencePng,
                   });
                 }
                 if (kind === 'files' && value === 'loading') {
@@ -1578,7 +1591,7 @@ suite('installed native employee panels with synthetic business owner', () => {
                       animations: 'disabled',
                     });
                     expectedPng = projectPanelReferenceRegion(
-                      historicalPng,
+                      toolbarReferencePng,
                       updated,
                       listRegion,
                     );
@@ -1680,7 +1693,7 @@ suite('installed native employee panels with synthetic business owner', () => {
                   // Repainting the old Host's alert can also rerasterize its
                   // untouched toolbar. Compare those areas to the original.
                   expectedPng = projectPanelReferenceRegion(
-                    historicalPng,
+                    toolbarReferencePng,
                     updated,
                     reloadAlert,
                   );
@@ -1696,7 +1709,7 @@ suite('installed native employee panels with synthetic business owner', () => {
                   negativeCaptures.push({
                     reason: 'missing danger paint',
                     png: projectPanelReferenceRegion(
-                      historicalPng,
+                      toolbarReferencePng,
                       noDangerPaint,
                       reloadAlert,
                     ),
@@ -1721,7 +1734,7 @@ suite('installed native employee panels with synthetic business owner', () => {
                     negativeCaptures.push({
                       reason: 'legacy reload button',
                       png: projectPanelReferenceRegion(
-                        historicalPng,
+                        toolbarReferencePng,
                         oldReload,
                         reloadAlert,
                       ),
@@ -1752,6 +1765,7 @@ suite('installed native employee panels with synthetic business owner', () => {
                 panel: kind,
                 expectedCapture: 'rev2-element',
                 actualCapture: 'native-element',
+                toolbarLayout: 't6',
               } as const;
               const rasterControls =
                 actual.rasterControls && expected.rasterControls
@@ -1775,6 +1789,10 @@ suite('installed native employee panels with synthetic business owner', () => {
                 expected,
                 pixels,
                 pixelApproval,
+                historicalSha256: createHash('sha256')
+                  .update(archivedPng)
+                  .digest('hex'),
+                approvedToolbarLayout: 'T6',
                 ...(nativeReloadReference && {
                   nativeReloadReference,
                   reloadAlert,
@@ -1783,11 +1801,9 @@ suite('installed native employee panels with synthetic business owner', () => {
                   memoryAvatarRegion,
                   referenceMemoryAvatarPalette,
                 }),
-                ...((nativeReloadReference || memoryAvatarRegion) && {
-                  historicalSha256: createHash('sha256')
-                    .update(historicalPng)
-                    .digest('hex'),
-                }),
+                toolbarReferenceSha256: createHash('sha256')
+                  .update(toolbarReferencePng)
+                  .digest('hex'),
                 pointer,
                 referenceCarrier: reference.metadataSha256,
                 referenceEvidence: await baseline.evaluate(() =>
@@ -1806,7 +1822,7 @@ suite('installed native employee panels with synthetic business owner', () => {
                 fullPage: true,
               });
               await baseline.screenshot({
-                path: join(artifacts, `${prefix}-rev2-frame.png`),
+                path: join(artifacts, `${prefix}-rev2-t6-layout-frame.png`),
                 fullPage: true,
               });
               if (kind === 'files') {

@@ -53,8 +53,9 @@ it('keeps the employee picker at its approved 126px when shared SelectField CSS 
   );
   const select = exportsOf('apps/web/components/select-field.module.css');
   const applicable = [
-    `.${panel.scopePicker}`,
-    `.${panel.toolbar} .${panel.scopePicker}`,
+    ...panel
+      .scopePicker!.split(' ')
+      .flatMap((name) => [`.${name}`, `.${panel.toolbar} .${name}`]),
     `.${select.field}`,
   ];
   const widths = [

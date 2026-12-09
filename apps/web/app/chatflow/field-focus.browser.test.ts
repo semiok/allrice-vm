@@ -324,8 +324,10 @@ suite('fields retain one native focus owner without a fill jump', () => {
             });
             expect(geometry.outerLabel).toBe(false);
             expect(geometry.appearance).not.toBe('none');
+            const expectedHeight =
+              name === 'deliverables' ? 38 : width > 700 ? 40 : 44;
             expect(
-              Math.abs(geometry.height - (width > 700 ? 40 : 44)),
+              Math.abs(geometry.height - expectedHeight),
             ).toBeLessThanOrEqual(0.5);
             for (const inset of geometry.contentInset)
               expect(Math.abs(inset - 12)).toBeLessThanOrEqual(0.5);

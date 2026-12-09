@@ -17,6 +17,7 @@ import {
   EmployeeArchiveDialog,
 } from '../employee-archive';
 import { EmployeeDetailsDialog } from '../employee-details-dialog';
+import { saveEmployeeDetailsOpener } from '../employee-details-modal';
 import { useEmployeeArchive } from '../use-employee-archive';
 import { useSessionArchive } from '../use-session-archive';
 
@@ -105,7 +106,10 @@ export function useEmployeeSidebarManagement(
   }>();
   const [confirmation, setConfirmation] = useState<EmployeeDetailsProfile>();
   const headers = management?.headers ?? noHeaders;
-  const dismissDetails = () => setDetails(undefined);
+  const dismissDetails = () => {
+    saveEmployeeDetailsOpener(details?.returnFocus);
+    setDetails(undefined);
+  };
   const closeDetails = () => {
     dismissDetails();
     const button = details?.returnFocus;
