@@ -524,6 +524,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           },
         };
         let workerRequests = 0;
+        let workerStatus: number | undefined;
         let workerWrites = 0;
         let webWrites = 0;
         const webErrors: unknown[] = [];
@@ -546,6 +547,9 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         const worker = await listen(
           createServer((request, response) => {
             workerRequests++;
+            response.once('finish', () => {
+              workerStatus = response.statusCode;
+            });
             void stage.run('worker', () => handlers!.handle(request, response));
           }),
         );
@@ -684,7 +688,19 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             threadId: root.threadId,
             statusIds: ids,
           });
-          expect(response.status).toBe(200);
+          expect(
+            response.status,
+            response.ok
+              ? undefined
+              : JSON.stringify({
+                  workerRequests,
+                  workerStatus,
+                  workerWrites,
+                  webWrites,
+                  problem: await response.clone().text(),
+                  statements: statements.slice(-12),
+                }),
+          ).toBe(200);
           const { statuses } = await response.json();
           const batch = cost();
           expect(workerRequests - calls).toBe(1);
