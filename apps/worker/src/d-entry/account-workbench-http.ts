@@ -855,10 +855,12 @@ export function createDEntryAccountWorkbenchHandlers(
       check.throwIfAborted();
       if (dependencies.owner() !== owner) throw unavailable();
       await dependencies.assertOpen(cancellableReads ? check : undefined);
-      const current = await read(check, () =>
+      const current = await (
         delegationWorkspace === document!.scope.workspaceId
-          ? Promise.resolve(login)
-          : context(token, org, document!.scope.workspaceId, check, options),
+          ? read(check, () => Promise.resolve(login))
+          : read(check, () =>
+              context(token, org, document!.scope.workspaceId, check, options),
+            )
       ).catch((error: unknown) => {
         if (
           error instanceof IdentityError &&
