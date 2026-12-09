@@ -1656,6 +1656,9 @@ export function createDEntryAccountWorkbenchHandlers(
               ? result.statuses.find((status) => status.id === input.id)
               : DEntryDelegationStatusesSchema.parse({
                   statuses: result.statuses,
+                  ...(result.retryableIds && {
+                    retryableIds: result.retryableIds,
+                  }),
                 });
           if (!view) throw denied();
           capture.delegation = 'status';

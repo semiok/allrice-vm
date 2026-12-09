@@ -116,6 +116,11 @@ export const DEntryDelegationStatusesSchema = z.strictObject({
   statuses: z
     .array(DEntryDelegationStatusSchema)
     .max(dEntryDelegationStatusBatchLimit),
+  retryableIds: z
+    .array(UuidSchema)
+    .min(1)
+    .max(dEntryDelegationStatusBatchLimit)
+    .optional(),
 });
 
 export const DEntryTaskQueueViewSchema = z.strictObject({

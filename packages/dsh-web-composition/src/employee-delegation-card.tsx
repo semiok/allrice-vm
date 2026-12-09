@@ -29,14 +29,13 @@ const definiteRefusals = new Set([
 ]);
 const terminal = new Set(['succeeded', 'failed', 'cancelled']);
 const subscribeNothing = () => () => {};
-const noObservation = () => undefined;
 
 type DelegationReader = ((
   id: string,
   signal: AbortSignal,
 ) => Promise<DEntryDelegationStatus>) & {
   subscribe?: (listener: () => void) => () => void;
-  getSnapshot?: () => AbortSignal;
+  getSnapshot?: (id: string) => AbortSignal;
 };
 
 export function bindEmployeeDelegationCard(
@@ -57,7 +56,7 @@ export function bindEmployeeDelegationCard(
     );
     const observation = useSyncExternalStore(
       read.subscribe ?? subscribeNothing,
-      read.getSnapshot ?? noObservation,
+      () => read.getSnapshot?.(id),
     );
     const [receipt, setReceipt] = useState<{
       status: DEntryDelegationStatus;
@@ -75,6 +74,11 @@ export function bindEmployeeDelegationCard(
         : undefined;
 
     useEffect(() => {
+      if (observation?.aborted) {
+        setReceipt(undefined);
+        setFailed(true);
+        return;
+      }
       const stop = new AbortController();
       const active = AbortSignal.any([
         stop.signal,
@@ -119,7 +123,7 @@ export function bindEmployeeDelegationCard(
     return (
       <div>
         <Tag>
-          {failed || (receipt && !visible)
+          {failed || observation?.aborted || (receipt && !visible)
             ? '暂时无法查看委派'
             : labels[visible?.state ?? 'queued']}
         </Tag>

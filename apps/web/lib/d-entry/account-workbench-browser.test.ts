@@ -571,6 +571,55 @@ describe('account workbench browser focus', () => {
     expect((await returning).id).toBe(missing);
   });
 
+  it('withdraws all copies of one receipt and allows a temporarily unavailable sibling to retry', async () => {
+    const { workbench, first, delegationBatches } = fixture();
+    const read = workbench.readDelegation! as NonNullable<
+      typeof workbench.readDelegation
+    > & {
+      getSnapshot(id: string): AbortSignal;
+      subscribe(listener: () => void): () => void;
+    };
+    const shared = crypto.randomUUID();
+    const sibling = crypto.randomUUID();
+    const readCard = (id: string) => read(id, new AbortController().signal);
+    const status = (id: string) => ({
+      id,
+      workspaceId: first.workspaceId,
+      employeeInstanceId: first.employeeInstanceId,
+      threadId: first.threadId,
+      state: 'succeeded',
+    });
+    const loaded = readCard(shared);
+    const retry = expect(readCard(sibling)).rejects.toThrow(
+      'Delegation result unavailable',
+    );
+    await vi.waitFor(() => expect(delegationBatches).toHaveLength(1));
+    delegationBatches[0]!.reply(
+      Response.json({ statuses: [status(shared)], retryableIds: [sibling] }),
+    );
+    await expect(loaded).resolves.toEqual(status(shared));
+    await retry;
+    const copies = [
+      vi.fn(() => read.getSnapshot(shared)),
+      vi.fn(() => read.getSnapshot(shared)),
+    ];
+    const unsubscribe = copies.map((copy) => read.subscribe(copy));
+    const withdrawn = expect(readCard(shared)).rejects.toMatchObject({
+      name: 'DelegationStatusUnavailable',
+    });
+    await vi.waitFor(() => expect(delegationBatches).toHaveLength(2));
+    delegationBatches[1]!.reply(new Response(null, { status: 404 }));
+    await withdrawn;
+    for (const copy of copies)
+      expect(copy.mock.results[0]?.value.aborted).toBe(true);
+    expect(read.getSnapshot(sibling).aborted).toBe(false);
+    const recovered = readCard(sibling);
+    await vi.waitFor(() => expect(delegationBatches).toHaveLength(3));
+    delegationBatches[2]!.reply(Response.json({ statuses: [status(sibling)] }));
+    await expect(recovered).resolves.toEqual(status(sibling));
+    unsubscribe.forEach((off) => off());
+  });
+
   it('rejects prompts during opening and detached prompts after commit', async () => {
     const { first, next, transport, requests, start, pending, commit } =
       fixture();

@@ -22,7 +22,7 @@ import {
   withDEntryAccountReadPublication,
 } from './d-entry-account-host.ts';
 import {
-  delegationA2Open,
+  lockDEntryDelegationPublicationSources,
   dEntryDelegationTeamDigest,
   readDEntryDelegationTeamMembers,
 } from './d-entry-delegation.ts';
@@ -372,7 +372,6 @@ export async function explainDEntryAccountBrowserDenial(
 async function lockSources(
   tx: TransactionSql,
   scope: DEntryAccountPublication,
-  workspaceIds: string[],
 ) {
   const { organizationId, workspaceId, personId, sources, owner } = scope;
   if (!sources.length) return;
@@ -382,14 +381,13 @@ async function lockSources(
   const employees = await tx<
     {
       id: string;
-      workspace_id: string;
       revision: number;
       version_id: string;
       archived: boolean;
       employee_row: string;
       assignment_row: string;
     }[]
-  >`select i.id,i.workspace_id,i.revision,a.employee_version_id as version_id,
+  >`select i.id,i.revision,a.employee_version_id as version_id,
       i.archived_at is not null as archived,i.xmin::text as employee_row,a.xmin::text as assignment_row
     from allrice_employee_instances i
     join allrice_employee_assignments a on a.id=i.assignment_id
@@ -397,14 +395,13 @@ async function lockSources(
     join allrice_employees e on e.id=a.employee_id and e.organization_id=a.organization_id
       and e.workspace_id=a.workspace_id and e.status='active'
     where i.id=any(${ids}::uuid[]) and i.organization_id=${organizationId}
-      and i.workspace_id=any(${workspaceIds}::uuid[]) and i.owner_id=${personId}
+      and i.workspace_id=${workspaceId} and i.owner_id=${personId}
     order by i.id for share of i,a,e`;
   const current = new Map(employees.map((employee) => [employee.id, employee]));
   for (const source of sources) {
     const employee = current.get(source.employeeInstanceId);
     if (
       !employee ||
-      employee.workspace_id !== (source.delegationWorkspaceId ?? workspaceId) ||
       employee.archived !== Boolean(source.employeeArchived) ||
       (source.employeeRowVersions !== undefined &&
         (source.employeeRowVersions[0] !== employee.employee_row ||
@@ -431,16 +428,11 @@ async function lockSources(
     ...new Set(threads.map((source) => source.threadId!)),
   ].sort();
   const rows = await tx<
-    {
-      id: string;
-      workspace_id: string;
-      employee_instance_id: string;
-      archived_at: Date | null;
-    }[]
+    { id: string; employee_instance_id: string; archived_at: Date | null }[]
   >`
-    select id,workspace_id,employee_instance_id,archived_at from allrice_chat_sessions
+    select id,employee_instance_id,archived_at from allrice_chat_sessions
     where id=any(${threadIds}::uuid[]) and organization_id=${organizationId}
-      and workspace_id=any(${workspaceIds}::uuid[]) and owner_id=${personId}
+      and workspace_id=${workspaceId} and owner_id=${personId}
       and visibility='private' and execution_generation='4.0'
     order by id for share`;
   const bindings = new Map(rows.map((row) => [row.id, row]));
@@ -448,7 +440,6 @@ async function lockSources(
     const binding = bindings.get(source.threadId!);
     if (
       binding?.employee_instance_id !== source.employeeInstanceId ||
-      binding.workspace_id !== (source.delegationWorkspaceId ?? workspaceId) ||
       (binding.archived_at?.toISOString() ?? null) !==
         (source.threadArchivedAt ?? null)
     )
@@ -462,16 +453,15 @@ async function lockSources(
   const native = await tx<
     {
       thread_id: string;
-      workspace_id: string;
       employee_instance_id: string;
       native_session_id: string;
       native_workspace_id: string;
       native_row: string;
     }[]
-  >`select thread_id,workspace_id,employee_instance_id,native_session_id,native_workspace_id,xmin::text as native_row
+  >`select thread_id,employee_instance_id,native_session_id,native_workspace_id,xmin::text as native_row
     from allrice_d_entry_employee_sessions
     where thread_id=any(${roots.map((root) => root.threadId!)}::uuid[]) and vm_id=${owner.vmId}
-      and organization_id=${organizationId} and person_id=${personId} and workspace_id=any(${workspaceIds}::uuid[])
+      and organization_id=${organizationId} and person_id=${personId} and workspace_id=${workspaceId}
       and parent_native_session_id is null order by thread_id for share`;
   const byThread = new Map(native.map((row) => [row.thread_id, row]));
   if (
@@ -480,7 +470,6 @@ async function lockSources(
       return (
         row?.native_session_id !== root.nativeSessionId ||
         row?.employee_instance_id !== root.employeeInstanceId ||
-        row?.workspace_id !== (root.delegationWorkspaceId ?? workspaceId) ||
         (root.nativeRowVersion !== undefined &&
           row?.native_row !== root.nativeRowVersion) ||
         (root.nativeWorkspaceId !== undefined &&
@@ -489,16 +478,6 @@ async function lockSources(
     })
   )
     return deny();
-  if (scope.delegation === 'status') {
-    // A revoker can commit a freeze without changing its locked instance or
-    // assignment row. Check after the pins with a fresh READ COMMITTED snapshot.
-    const [frozen] = await tx`
-      select 1 from allrice_employee_instances i
-      join allrice_employee_assignments a on a.id=i.assignment_id
-      where i.id=any(${ids}::uuid[]) and not ${delegationA2Open(tx)}
-      limit 1`;
-    if (frozen) return deny();
-  }
   let issue:
     DEntryAccountModelPolicyBusy | DEntryAccountPublicationStale | undefined;
   for (const source of roots) {
@@ -673,11 +652,17 @@ export async function publishDEntryAccountOutput(
           Math.min(portal.confirmedExpiredAt, confirmedLoginExpiry)
       )
         throw new DataAccessError('authentication_required');
-      const issue = await lockSources(
-        tx,
-        { ...scope, sources: targets },
-        workspaceIds,
-      ).catch((error: unknown) => {
+      const pins =
+        delegation && owner
+          ? lockDEntryDelegationPublicationSources(
+              tx,
+              { organizationId, workspaceId, personId, vmId: owner.vmId },
+              targets,
+              workspaceIds,
+              delegation === 'status',
+            )
+          : lockSources(tx, scope);
+      const issue = await pins.catch((error: unknown) => {
         if (isDenial(error)) throw new DEntryAccountPublicationSourceDenied();
         throw error;
       });

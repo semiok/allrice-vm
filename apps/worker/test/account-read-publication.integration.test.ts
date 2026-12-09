@@ -782,9 +782,10 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           statusIds: [changed.id, sibling.id],
         });
         expect(partial.status).toBe(200);
-        expect((await partial.json()).statuses).toMatchObject([
-          { id: sibling.id, result: guestResult },
-        ]);
+        expect(await partial.json()).toMatchObject({
+          statuses: [{ id: sibling.id, result: guestResult }],
+          retryableIds: [changed.id],
+        });
         unavailableNativeId = undefined;
         beforeBrowserWrite = async () => {
           beforeBrowserWrite = undefined;
@@ -845,7 +846,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             async () => {
               const waiting = await db`select pid from pg_stat_activity
               where ${writerPid}=any(pg_blocking_pids(pid))
-                and query like '%from allrice_employee_instances i%for share of i,a,e%'`;
+                and query like '%with assigned as materialized%order by i.id for share of i%'`;
               expect(waiting).toHaveLength(1);
             },
             { interval: 5, timeout: 400 },
@@ -865,7 +866,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         expect((await read({ threadId: root.threadId })).status).toBe(403);
         beforeBrowserWrite = async () => {
           beforeBrowserWrite = undefined;
-          await db`update allrice_sessions set expires_at=clock_timestamp()-interval '1 second'
+          await db`update allrice_sessions set expires_at=clock_timestamp()
             where id=${f.context.sessionId!}`;
         };
         expect((await read({ id: cards[1]!.id })).status).toBe(401);

@@ -132,6 +132,11 @@ export function createAccountWorkbenchBrowser(
   let teamReads = new AbortController();
   let delegationView = new AbortController();
   const delegationListeners = new Set<() => void>();
+  const unavailableDelegations = new Set<string>();
+  const delegationUnavailable = new DelegationStatusUnavailable(
+    'Delegation unavailable',
+  );
+  const unavailableDelegation = AbortSignal.abort(delegationUnavailable);
   type DelegationWaiter = (status: DEntryDelegationStatus | Error) => void;
   type DelegationBatch = {
     root: AccountWorkbenchRoot;
@@ -907,7 +912,14 @@ export function createAccountWorkbenchBrowser(
     delegationView = new AbortController();
     queuedDelegations = undefined;
     delegationRequests.clear();
+    unavailableDelegations.clear();
     previous.abort(new DOMException('Session unavailable', 'AbortError'));
+    delegationListeners.forEach((notify) => notify());
+  }
+
+  function withdrawDelegations(ids: string[]) {
+    if (!ids.length) return;
+    for (const id of ids) unavailableDelegations.add(id);
     delegationListeners.forEach((notify) => notify());
   }
 
@@ -938,6 +950,7 @@ export function createAccountWorkbenchBrowser(
     }
     const ids = [...waiters.keys()];
     const result = new Map<string, DEntryDelegationStatus>();
+    let retryable = new Set<string>();
     let problem: unknown;
     try {
       if (!ids.length) return;
@@ -951,16 +964,22 @@ export function createAccountWorkbenchBrowser(
         },
         active,
       );
-      if (reply.status === 403 || reply.status === 404)
-        throw new DelegationStatusUnavailable('Delegation unavailable');
+      if (reply.status === 403 || reply.status === 404) {
+        withdrawDelegations(ids);
+        throw delegationUnavailable;
+      }
       if (!reply.ok) throw Error('Delegation unavailable');
-      const { statuses } = DEntryDelegationStatusesSchema.parse(
+      const { statuses, retryableIds } = DEntryDelegationStatusesSchema.parse(
         await reply.json(),
       );
       active.throwIfAborted();
       if (!isHostSelectionCurrent(root.target))
         throw new DOMException('Session unavailable', 'AbortError');
       for (const view of statuses) result.set(view.id, view);
+      retryable = new Set(retryableIds);
+      withdrawDelegations(
+        ids.filter((id) => !result.has(id) && !retryable.has(id)),
+      );
     } catch (error) {
       problem = error;
     } finally {
@@ -970,7 +989,9 @@ export function createAccountWorkbenchBrowser(
           result.get(id) ??
           (problem instanceof Error
             ? problem
-            : new DelegationStatusUnavailable('Delegation unavailable'));
+            : retryable.has(id)
+              ? Error('Delegation result unavailable')
+              : delegationUnavailable);
         for (const notify of readers) notify(answer);
       }
     }
@@ -980,6 +1001,7 @@ export function createAccountWorkbenchBrowser(
     const id = requestedId.toLowerCase();
     return new Promise<DEntryDelegationStatus>((resolve, reject) => {
       caller.throwIfAborted();
+      if (unavailableDelegations.has(id)) throw delegationUnavailable;
       const root = knownRoot(catalogSelection);
       if (!root || signal.aborted || teamReads.signal.aborted)
         throw new DOMException('Session unavailable', 'AbortError');
@@ -1177,7 +1199,10 @@ export function createAccountWorkbenchBrowser(
         delegationListeners.add(listener);
         return () => delegationListeners.delete(listener);
       },
-      getSnapshot: () => delegationView.signal,
+      getSnapshot: (id: string) =>
+        unavailableDelegations.has(id)
+          ? unavailableDelegation
+          : delegationView.signal,
     }),
     async readDelegationTeam(root, caller) {
       const active = AbortSignal.any([

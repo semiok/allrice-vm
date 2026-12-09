@@ -12,6 +12,7 @@ import {
   type RequestContext,
 } from '@allrice/contracts';
 import type { Sql, TransactionSql } from 'postgres';
+import type { DEntryAccountPublicationSource } from './d-entry-account-publication.ts';
 import { readContentPrincipal } from './content-maintenance.ts';
 import { getDatabase } from './core/client.ts';
 import { DataAccessError } from './data.ts';
@@ -214,7 +215,7 @@ export type DEntryDelegationReadRoot = {
 };
 
 /** Uses the instance (i) and assignment (a) in the caller's authorized projection. */
-export function delegationA2Open(tx: TransactionSql) {
+function delegationA2Open(tx: TransactionSql) {
   return tx`not exists (
     select from allrice_d_entry_a2_revocation_freezes f
     where f.organization_id=i.organization_id and (
@@ -233,6 +234,114 @@ export function delegationA2Open(tx: TransactionSql) {
         )
     ))
   )`;
+}
+
+/** Delegations can bind several workspaces to the same exact account. The
+ * publisher already holds the VM, Host and all applicable memberships. */
+export async function lockDEntryDelegationPublicationSources(
+  tx: TransactionSql,
+  scope: Pick<DEntryAccountHostKey, 'organizationId' | 'personId' | 'vmId'> & {
+    workspaceId: string;
+  },
+  sources: readonly DEntryAccountPublicationSource[],
+  workspaceIds: string[],
+  checkFreeze: boolean,
+) {
+  const deny = () => new DataAccessError('authorization_denied');
+  if (
+    sources.some(
+      (source) =>
+        !source.threadId ||
+        !source.nativeSessionId ||
+        source.employeeArchived ||
+        source.threadArchivedAt,
+    )
+  )
+    throw deny();
+  const { organizationId, personId, vmId, workspaceId } = scope;
+  const ids = [
+    ...new Set(sources.map(({ employeeInstanceId }) => employeeInstanceId)),
+  ];
+  // Withdrawal updates assignments before committing any catalog change.
+  // Follow assignment -> instance, then read the live catalog after the pins.
+  const instances = await tx<{ id: string; workspace_id: string }[]>`
+    with assigned as materialized (
+      select a.id from allrice_employee_assignments a
+      where a.organization_id=${organizationId} and a.workspace_id=any(${workspaceIds}::uuid[])
+        and a.user_id=${personId} and a.active
+        and a.id in (select i.assignment_id from allrice_employee_instances i
+          where i.id=any(${ids}::uuid[]) and i.organization_id=a.organization_id
+            and i.workspace_id=a.workspace_id and i.owner_id=a.user_id)
+      order by a.id for share of a
+    )
+    select i.id,i.workspace_id from allrice_employee_instances i
+    join assigned a on a.id=i.assignment_id
+    where i.id=any(${ids}::uuid[]) and i.organization_id=${organizationId}
+      and i.workspace_id=any(${workspaceIds}::uuid[]) and i.owner_id=${personId} and i.archived_at is null
+    order by i.id for share of i`;
+  const employees = new Map(instances.map((row) => [row.id, row.workspace_id]));
+  if (
+    sources.some(
+      (source) =>
+        employees.get(source.employeeInstanceId) !==
+        (source.delegationWorkspaceId ?? workspaceId),
+    )
+  )
+    throw deny();
+  const roots = await tx<
+    {
+      thread_id: string;
+      employee_instance_id: string;
+      workspace_id: string;
+      native_session_id: string;
+      native_workspace_id: string;
+    }[]
+  >`
+    with sessions as materialized (
+      select s.id,s.workspace_id,s.employee_instance_id from allrice_chat_sessions s
+      join allrice_employee_instances i on i.id=s.employee_instance_id
+        and i.organization_id=s.organization_id and i.workspace_id=s.workspace_id and i.owner_id=s.owner_id
+      join allrice_employee_assignments a on a.id=i.assignment_id
+      join allrice_employees e on e.id=a.employee_id and e.organization_id=a.organization_id
+        and e.workspace_id=a.workspace_id and e.status='active'
+      where s.id=any(${[...new Set(sources.map(({ threadId }) => threadId!))]}::uuid[])
+        and s.organization_id=${organizationId} and s.workspace_id=any(${workspaceIds}::uuid[])
+        and s.owner_id=${personId} and s.employee_instance_id=any(${ids}::uuid[])
+        and s.visibility='private' and s.archived_at is null and s.execution_generation='4.0'
+        and not exists(select from allrice_platform_employee_tenant_assignments d
+          where d.organization_id=e.organization_id and d.workspace_id=e.workspace_id
+            and d.tenant_employee_id=e.id and not d.active)
+      order by s.id for share of s
+    )
+    select n.thread_id,n.employee_instance_id,n.workspace_id,n.native_session_id,n.native_workspace_id
+    from allrice_d_entry_employee_sessions n join sessions s on s.id=n.thread_id
+      and s.workspace_id=n.workspace_id and s.employee_instance_id=n.employee_instance_id
+    where n.vm_id=${vmId} and n.organization_id=${organizationId} and n.person_id=${personId}
+      and n.parent_native_session_id is null
+    order by n.thread_id for share of n`;
+  const current = new Map(roots.map((root) => [root.thread_id, root]));
+  for (const source of sources) {
+    const root = current.get(source.threadId!);
+    if (
+      !root ||
+      root.employee_instance_id !== source.employeeInstanceId ||
+      root.workspace_id !== (source.delegationWorkspaceId ?? workspaceId) ||
+      root.native_session_id !== source.nativeSessionId ||
+      (source.nativeWorkspaceId !== undefined &&
+        root.native_workspace_id !== source.nativeWorkspaceId)
+    )
+      throw deny();
+  }
+  if (checkFreeze) {
+    // A revoker can commit a freeze without changing the row it locked.
+    // This statement must take a new snapshot after the parent locks.
+    const [frozen] = await tx`
+      select 1 from allrice_employee_instances i
+      join allrice_employee_assignments a on a.id=i.assignment_id
+      where i.id=any(${ids}::uuid[]) and not ${delegationA2Open(tx)}
+      limit 1`;
+    if (frozen) throw deny();
+  }
 }
 
 function participantJoins(tx: TransactionSql) {
