@@ -187,7 +187,12 @@ function collectPluginNames(
   const names: string[] = [];
   for (const row of rows) {
     names.push(row.name);
-    if (row.name === 'cordis:group' && Array.isArray(row.config))
+    if (
+      (row.name === 'cordis:group' ||
+        row.name === '@deepseek-ai/cordis-plugin-group' ||
+        row.group === true) &&
+      Array.isArray(row.config)
+    )
       names.push(...collectPluginNames(row.config));
   }
   return names;

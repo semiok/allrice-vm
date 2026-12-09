@@ -805,7 +805,10 @@ it('withholds ask_user_question and exit_plan_mode in the staged production Gues
   ): string[] =>
     rows.flatMap((row) => [
       row.name,
-      ...(row.name === 'cordis:group' && Array.isArray(row.config)
+      ...((row.name === 'cordis:group' ||
+        row.name === '@deepseek-ai/cordis-plugin-group' ||
+        row.group === true) &&
+      Array.isArray(row.config)
         ? collectPlugins(row.config)
         : []),
     ]);
@@ -973,7 +976,26 @@ it('withholds ask_user_question and exit_plan_mode in the staged production Gues
       });
     }
     expect(askUserQuestion).not.toHaveBeenCalled();
-    expect(routes.has('/api/allrice-account/control')).toBe(true);
+    const controlRoute = routes.get('/api/allrice-account/control');
+    expect(controlRoute).toBeDefined();
+    const proveResponse = await controlRoute!(
+      new Request('http://127.0.0.1/api/allrice-account/control', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-allrice-account-control': secret,
+        },
+        body: JSON.stringify({
+          generation: host.generation,
+          command: 'prove',
+          args: {},
+        }),
+      }),
+    );
+    expect(proveResponse.status).toBe(200);
+    await expect(proveResponse.json()).resolves.toMatchObject({
+      value: { toolPrompt: 'account-employee-tool-prompt-v16' },
+    });
   } finally {
     await ctx.fiber.dispose();
     await rm(directory, { recursive: true, force: true });

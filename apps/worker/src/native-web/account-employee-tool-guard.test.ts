@@ -1326,8 +1326,19 @@ it('withholds ask_user_question and exit_plan_mode across root and child subagen
     );
     await h.ctx.plugin(SessionStore);
     const liveSession = h.ctx.sessions.create(SessionId(h.agent.id), {});
+    const childSession = h.ctx.sessions.create(SessionId(randomUUID()), {
+      meta: {
+        origin: 'subagent',
+        parentSession: liveSession.id,
+        delegationDepth: 1,
+      },
+    });
     const rootWithSession = { ...h.agent, session: liveSession } as Agent;
-    const childWithSession = { ...child, session: liveSession } as Agent;
+    const childWithSession = {
+      ...child,
+      id: childSession.id,
+      session: childSession,
+    } as Agent;
     const stockAskUser = await import(
       pathToFileURL(webRequire.resolve('@deepseek-ai/dsh-tool-ask-user')).href
     );
