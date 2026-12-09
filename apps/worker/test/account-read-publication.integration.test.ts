@@ -836,16 +836,8 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               ${f.fixture.employee},${f.fixture.version})`;
         });
         for (const freeze of [
-          {
-            kind: 'instance',
-            subjectId: sibling.employeeInstanceId,
-            lock: '%order by i.id for share of i%',
-          },
-          {
-            kind: 'assignment',
-            subjectId: f.fixture.employee,
-            lock: '%order by d.id for share of d%',
-          },
+          { kind: 'instance', subjectId: sibling.employeeInstanceId },
+          { kind: 'assignment', subjectId: f.fixture.employee },
         ]) {
           const freezeLocked = deferred<number>();
           const releaseFreeze = deferred<void>();
@@ -883,8 +875,8 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await vi.waitFor(
               async () => {
                 const waiting = await db`select pid from pg_stat_activity
-                where ${writerPid}=any(pg_blocking_pids(pid)) and query like ${freeze.lock}`;
-                expect(waiting).toHaveLength(1);
+                where ${writerPid}=any(pg_blocking_pids(pid)) and query like '%with deployed as materialized%'`;
+                expect(waiting, freeze.kind).toHaveLength(1);
               },
               { interval: 5, timeout: 400 },
             );
