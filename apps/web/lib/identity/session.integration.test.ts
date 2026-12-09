@@ -174,6 +174,7 @@ integration('Web session reads on the ordinary PostgreSQL pool', () => {
       const cancelledBeforeRelease = settled.get('abandoned') === 499;
       const liveWasQueued = !settled.has('live');
 
+      const releasedAt = performance.now();
       release(occupants[0]!.connection);
       const response = await survived;
       expect(response.status).toBe(200);
@@ -184,6 +185,9 @@ integration('Web session reads on the ordinary PostgreSQL pool', () => {
           workspaceId: live.account.workspaceId,
         },
       });
+      const releaseToLiveMs = Number(
+        (performance.now() - releasedAt).toFixed(2),
+      );
       await expect.poll(() => settled.size).toBe(2);
       const tokenSql = reads.map((read) => read.tokenSql);
       const sql = reads.map((read) => read.sql);
@@ -222,6 +226,7 @@ integration('Web session reads on the ordinary PostgreSQL pool', () => {
         sql,
         emptyQueries,
         liveStatus: response.status,
+        releaseToLiveMs,
         reused: reusedPids.length,
         openAfterClose: await open(),
       });

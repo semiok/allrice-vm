@@ -21,8 +21,6 @@ type OrdinaryPendingQuery = postgres.PendingQuery<postgres.Row[]> & {
   handler: (query: OrdinaryPendingQuery) => void;
   state: unknown;
   cancelled: boolean | null;
-  strings: readonly string[];
-  args: unknown[];
   reject(error: unknown): void;
 };
 
@@ -32,7 +30,6 @@ type OrdinaryPoolLifetime = {
 };
 
 const ordinaryReadSignals = new AsyncLocalStorage<readonly AbortSignal[]>();
-const emptyOrdinaryQuery = Object.freeze(['']);
 let ordinaryPoolLifetime: OrdinaryPoolLifetime | undefined;
 
 /** Applies queue cancellation to tagged and unsafe reads in this scope. */
@@ -56,13 +53,6 @@ export async function withQueuedDatabaseRead<T>(
   } finally {
     scope.abort(Error('DATABASE_ORDINARY_READ_SCOPE_CLOSED'));
   }
-}
-
-function emptyCancelledQuery(query: OrdinaryPendingQuery) {
-  query.strings = emptyOrdinaryQuery;
-  query.args = [];
-  query.cancelled = null;
-  query.simple();
 }
 
 function queueCancellableQuery(
@@ -93,10 +83,7 @@ function queueCancellableQuery(
         if (query.state !== null) return;
         detach();
         query.reject(reason);
-        query.cancel();
-        // A connection already starting can still hold the request as its
-        // initial query. Drain it with an empty message instead of SQL.
-        emptyCancelledQuery(query);
+        void query.cancel();
       };
       const listeners = signals.map((signal) =>
         addAbortListener(signal, () => cancel(signal.reason)),
@@ -124,8 +111,8 @@ function queueCancellableQuery(
           // Check the source again before postgres.js constructs the SQL.
           const stopped = signals.find((signal) => signal.aborted);
           if (stopped || pool.closed) {
+            query.cancelled = true;
             query.reject(stopped ? stopped.reason : pool.closed);
-            emptyCancelledQuery(query);
           }
         },
       });
@@ -133,6 +120,12 @@ function queueCancellableQuery(
     },
   });
   return query;
+}
+
+const unwrappedDatabases = new WeakMap<object, Database>();
+
+function isProcessDatabase(database: ReturnType<typeof postgres>): boolean {
+  return database === client || unwrappedDatabases.get(database) === client;
 }
 
 function queueCancellableDatabase(
@@ -153,7 +146,7 @@ function queueCancellableDatabase(
       pool,
     );
   };
-  return new Proxy<Database>(database, {
+  const proxy = new Proxy<Database>(database, {
     apply,
     get(sql, property, receiver) {
       if (property === 'unsafe')
@@ -161,6 +154,8 @@ function queueCancellableDatabase(
       return Reflect.get(sql, property, receiver);
     },
   });
+  unwrappedDatabases.set(proxy, database);
+  return proxy;
 }
 
 type ShortRead = NonNullable<Database['shortRead']>;
@@ -433,7 +428,12 @@ async function requireAccountPgReader(
 ) {
   const current = shortReads;
   const pool = current?.pools[purpose];
-  if (closingDatabase || database !== client || !pool || !current?.custody)
+  if (
+    closingDatabase ||
+    !isProcessDatabase(database) ||
+    !pool ||
+    !current?.custody
+  )
     throw Error(
       purpose === 'admission-binding'
         ? 'DATABASE_ADMISSION_BINDING_READER_CLOSED'
@@ -481,7 +481,7 @@ export function withAccountHostSnapshot<T>(
   const pools = shortReads?.pools;
   if (
     !closingDatabase &&
-    database === client &&
+    isProcessDatabase(database) &&
     pools?.['admission-binding'] &&
     !pools['account-dedicated']
   )
@@ -532,7 +532,7 @@ export function openDatabaseNotifications(
   receive: (channel: string, payload: string) => void,
   options: { onListen?(): void } = {},
 ) {
-  if (database !== client)
+  if (!isProcessDatabase(database))
     throw Error('Notification connection must use the process database');
   const parsed = database.options;
   const { host, port, ssl, target_session_attrs, keep_alive, connection } =
@@ -650,7 +650,6 @@ export function closeDatabase() {
 
 async function closeDatabaseOwners() {
   const database = client;
-  const ordinaryCloseReason = ordinaryPoolLifetime?.closed;
   const current = shortReads;
   const readers =
     current &&
@@ -699,15 +698,6 @@ async function closeDatabaseOwners() {
   }
   try {
     await database?.end({ timeout: 5 });
-    if (database && ordinaryCloseReason) {
-      // postgres.js can still run a reconnect timer after end() resolves.
-      // Fence dialing on this retired client before publishing the reopen.
-      Object.assign(database.options, {
-        socket() {
-          throw ordinaryCloseReason;
-        },
-      });
-    }
     if (client === database) {
       client = undefined;
       ordinaryPoolLifetime = undefined;
