@@ -1295,12 +1295,13 @@ it('binds the real same-ID steer and rejects a second claimed native input', asy
   }
 });
 
-it.each(['ordinary', 'memory-reference', 'memory-host'])(
+it.each(['ordinary', 'memory-reference', 'memory-host', 'memory-host-stale'])(
   'separates short circuit and sealed body for %s',
   async (mode) => {
     const memory = mode !== 'ordinary';
-    const inHost = mode === 'memory-host';
-    const ctx = inHost ? new Context() : null;
+    const staleWrite = mode === 'memory-host-stale';
+    const inHost = mode === 'memory-host' || staleWrite;
+    const ctx = memory ? new Context() : null;
     let runs = 0;
     const wrap = memory
       ? withNativeMemoryToolPublication
@@ -1373,6 +1374,7 @@ it.each(['ordinary', 'memory-reference', 'memory-host'])(
       const preflight = { ...actual, id: 'invalid-input' };
       const oversized = { ...actual, id: 'oversized-input' };
       const withdrawn = { ...actual, id: 'withdrawn-before-delivery' };
+      const mismatchedReply = { ...actual, id: 'mismatched-reference-reply' };
       const uncertain = { ...actual, id: 'unconfirmed-write' };
       const retry = { ...actual, id: 'blocked-retry' };
       const append = (type, seq, data) =>
@@ -1390,6 +1392,7 @@ it.each(['ordinary', 'memory-reference', 'memory-host'])(
             ...(inHost
               ? [preflight, oversized, withdrawn, uncertain, retry]
               : []),
+            ...(mode === 'memory-reference' ? [mismatchedReply] : []),
           ],
         },
       });
@@ -1428,52 +1431,63 @@ it.each(['ordinary', 'memory-reference', 'memory-host'])(
         await ctx.plugin(Tools);
         ctx.tools.register(tool);
         ctx.on('tools/execute', through);
+      }
+      const invokeNative = (block, args = {}) => {
+        append('tool/call', sequence++, {
+          callId: block.id,
+          name: block.name,
+          arguments: args,
+        });
+        return ctx.tools.execute({
+          callId: block.id,
+          name: block.name,
+          arguments: args,
+          agent: f.agent,
+          signal: f.lifetime.signal,
+        });
+      };
+      const reply = async (block, result, beforeReply = () => {}) => {
+        const frame = await f.next(reader);
+        expect(frame).toMatch(/^memory-call /);
+        const { ticket, fact, argumentsFromTool } = JSON.parse(frame.slice(12));
+        expect(fact.callId).toBe(block.id);
+        expect(argumentsFromTool !== undefined).toBe(inHost);
+        beforeReply();
+        expect(
+          f.observe(
+            {
+              ...request,
+              action: 'memory-call-result',
+              ticket,
+              nativeRequestRef: null,
+              ...(result && { result }),
+            },
+            { signal: f.lifetime.signal },
+          ).status,
+        ).toBe(200);
+      };
+      const reject = {
+        outcome: 'rejected',
+        code: 'TOOL_INPUT_INVALID',
+        text: 'summary 最多 40 个 Unicode 字符。',
+      };
+      const unavailable = {
+        isError: true,
+        error: { message: 'Native memory call unavailable' },
+        content: [
+          { type: 'text', text: 'Error: Native memory call unavailable' },
+        ],
+      };
+      if (inHost) {
         ctx.on('tools/execute', async (exec, next) => {
           const result = await next();
           if (exec.callId === withdrawn.id) registry.delete(tool.name);
           return result;
         });
         for (let i = 0; i < 3; i++) await f.next(reader);
-        const reject = {
-          outcome: 'rejected',
-          code: 'TOOL_INPUT_INVALID',
-          text: 'summary 最多 40 个 Unicode 字符。',
-        };
         const good = { outcome: 'result', text: '{"state":"pending"}' };
-        const invokeHost = (block, args = {}) => {
-          append('tool/call', sequence++, {
-            callId: block.id,
-            name: block.name,
-            arguments: args,
-          });
-          return ctx.tools.execute({
-            callId: block.id,
-            name: block.name,
-            arguments: args,
-            agent: f.agent,
-            signal: f.lifetime.signal,
-          });
-        };
-        const reply = async (block, result) => {
-          const frame = await f.next(reader);
-          expect(frame).toMatch(/^memory-call /);
-          const { ticket, fact } = JSON.parse(frame.slice(12));
-          expect(fact.callId).toBe(block.id);
-          expect(
-            f.observe(
-              {
-                ...request,
-                action: 'memory-call-result',
-                ticket,
-                nativeRequestRef: null,
-                ...(result && { result }),
-              },
-              { signal: f.lifetime.signal },
-            ).status,
-          ).toBe(200);
-        };
         await expect(
-          invokeHost(oversized, {
+          invokeNative(oversized, {
             summary: '合法标题',
             details: '中'.repeat(8500),
           }),
@@ -1484,39 +1498,48 @@ it.each(['ordinary', 'memory-reference', 'memory-host'])(
             info: { code: 'TOOL_INPUT_INVALID' },
           },
         });
-        const refused = invokeHost(preflight);
+        const refused = invokeNative(preflight);
         await reply(preflight, reject);
         expect(await refused).toMatchObject({
           isError: true,
           error: { message: reject.text, info: { code: reject.code } },
           content: [{ type: 'text', text: 'Error: ' + reject.text }],
         });
-        const stale = invokeHost(withdrawn);
+        const stale = invokeNative(withdrawn);
         await reply(withdrawn, reject);
-        expect(await stale).toEqual({
-          isError: true,
-          error: { message: 'Native memory call unavailable' },
-          content: [
-            { type: 'text', text: 'Error: Native memory call unavailable' },
-          ],
-        });
+        expect(await stale).toEqual(unavailable);
         registry.set(tool.name, tool);
-        const corrected = invokeHost(actual);
+        const corrected = invokeNative(actual);
         await reply(actual, good);
         expect(await corrected).toMatchObject({
           isError: false,
           value: good.text,
         });
-        const lost = invokeHost(uncertain);
-        await reply(uncertain, null);
+        const lost = invokeNative(uncertain);
+        if (staleWrite) {
+          await reply(
+            uncertain,
+            { outcome: 'unknown', text: 'Unconfirmed' },
+            () => {
+              registry.delete(tool.name);
+            },
+          );
+        } else await reply(uncertain, null);
         const unknown = {
           isError: false,
           value: expect.stringContaining('Do not retry.'),
         };
-        expect(await lost).toMatchObject(unknown);
-        expect(await invokeHost(retry)).toMatchObject(unknown);
+        expect(await lost).toMatchObject(staleWrite ? unavailable : unknown);
+        registry.set(tool.name, tool);
+        const nextFrame = f.next(reader);
+        expect(
+          await Promise.race([
+            invokeNative(retry).then((result) => ({ result })),
+            nextFrame.then((frame) => ({ frame })),
+          ]),
+        ).toMatchObject({ result: unknown });
         f.end(1);
-        expect(await f.next(reader)).toBe('ended');
+        expect(await nextFrame).toBe('ended');
         return;
       }
       const executed = invoke(actual, (exec) => tool.execute({}, exec));
@@ -1564,6 +1587,9 @@ it.each(['ordinary', 'memory-reference', 'memory-host'])(
       await executed;
       expect(runs).toBe(1);
       if (memory) {
+        const mismatch = invokeNative(mismatchedReply);
+        await reply(mismatchedReply, reject);
+        expect(await mismatch).toEqual(unavailable);
         const replacement = withNativeMemoryToolPublication(
           { ...tool },
           'fixture-release',

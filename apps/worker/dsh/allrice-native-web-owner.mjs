@@ -579,6 +579,8 @@ const unknownMemoryCandidate = Object.freeze({
   outcome: 'unknown',
   text: 'Memory candidate outcome is unconfirmed. Do not retry. Check Pending memories before taking further action.',
 });
+const isUnknownMemoryResult = (result) =>
+  result?.outcome !== 'result' && result?.outcome !== 'rejected';
 
 // Only the exact, sealed registration may opt in. A successful around-dispatch
 // result, on its own, cannot mark entry into the registered implementation.
@@ -1395,15 +1397,9 @@ export function observeNativePrompts(scope, lifetime, capture) {
                 inboxClaims.get(session) === claimed &&
                 currentMemoryTools(attempt.memoryToolWitness)
               ) {
-                if (
-                  remember &&
-                  ref?.outcome !== 'result' &&
-                  ref?.outcome !== 'rejected'
-                ) {
-                  observer.rememberOutcomeUnknown = true;
+                if (remember && isUnknownMemoryResult(ref))
                   return unknownMemoryCandidate;
-                }
-                return acceptReply(ref);
+                return inHost ? acceptReply(ref) : ref;
               }
               return null;
             });
@@ -1613,6 +1609,9 @@ export function observeNativePrompts(scope, lifetime, capture) {
           async publishMemoryCall(fact, nativeSignal, argumentsFromTool) {
             if (value.memoryCalls !== true) return null;
             const vocational = isVocationalTool(fact.name);
+            const remember =
+              argumentsFromTool !== undefined &&
+              fact.name === 'mcp__allrice__memory_remember';
             const ticket = randomUUID();
             const frame = JSON.stringify({ ticket, fact, argumentsFromTool });
             if (
@@ -1644,6 +1643,10 @@ export function observeNativePrompts(scope, lifetime, capture) {
               const finish = (ref) => {
                 if (!observer.memoryReplies.delete(ticket)) return false;
                 active.removeEventListener('abort', cancel);
+                // Tool registration changes can suppress a reply within the
+                // same turn. Record the dispatched write's status here.
+                if (remember && isUnknownMemoryResult(ref))
+                  observer.rememberOutcomeUnknown = true;
                 resolve(ref);
                 return true;
               };
