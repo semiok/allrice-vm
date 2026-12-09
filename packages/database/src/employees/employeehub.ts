@@ -485,7 +485,8 @@ export async function listEmployeeHub(
     order by a.is_default desc, e.name, a.id
   `;
   const assignments = await readAssignments(sql);
-  const { listEmployeeInstances } = await import('./employee-instances.ts');
+  const { ensureGeneralEmployeeInstances, listEmployeeInstances } =
+    await import('./employee-instances.ts');
   const missingGeneralIds = (
     assignments: Awaited<ReturnType<typeof readAssignments>>,
   ) =>
@@ -654,12 +655,14 @@ export async function listEmployeeHub(
   if (assignments.some((assignment) => assignment.general_missing)) {
     return sql.begin(async (tx) => {
       const assignments = await readAssignments(tx);
-      const instances = await listEmployeeInstances(
-        context,
-        workspaceId,
-        tx,
-        missingGeneralIds(assignments),
-      );
+      const missing = missingGeneralIds(assignments);
+      if (missing.length) {
+        await ensureGeneralEmployeeInstances(tx, missing, {
+          ...context,
+          workspaceId,
+        });
+      }
+      const instances = await listEmployeeInstances(context, workspaceId, tx);
       return publish(tx, await project(tx, assignments, instances));
     });
   }

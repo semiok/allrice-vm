@@ -423,11 +423,12 @@ suite('U1 mounted employee Workflow host', () => {
       updatedAt: now,
       archivedAt: null,
     };
-    function workspace(): Workspace {
+    function workspace(): Workspace & { loginSessionId: string } {
       return {
         organizationId: id(3),
         workspaceId: state.scope.workspaceId,
         viewerId: state.scope.viewerId,
+        loginSessionId: state.scope.viewerId,
         preferences,
         canAdminister: false,
         sessions: options.session ? [existing] : [],
@@ -1049,6 +1050,16 @@ suite('U1 mounted employee Workflow host', () => {
             },
           }),
         );
+      if (path === '/api/v1/auth/session' && method === 'GET')
+        return route.fulfill(
+          json({
+            context: {
+              sessionId: state.scope.viewerId,
+              organizationId: id(3),
+              actor: { type: 'user', id: state.scope.viewerId },
+            },
+          }),
+        );
       if (path === '/api/v1/me/preferences' && method === 'GET')
         return route.fulfill(
           json({ viewerId: state.scope.viewerId, preferences }),
@@ -1065,7 +1076,17 @@ suite('U1 mounted employee Workflow host', () => {
       if (path === '/api/v1/bridge/devices' && method === 'GET')
         return route.fulfill(json({ devices: [] }));
       if (path === '/api/v1/connections' && method === 'GET')
-        return route.fulfill(json({ connections: [] }));
+        return route.fulfill(
+          json({
+            scope: {
+              sessionId: state.scope.viewerId,
+              viewerId: state.scope.viewerId,
+              organizationId: id(3),
+              workspaceId: state.scope.workspaceId,
+            },
+            connections: [],
+          }),
+        );
       if (path === '/api/v1/workspace/monthly-quota' && method === 'GET')
         return route.fulfill(problem(404, 'RESOURCE_NOT_FOUND'));
       if (path === '/api/v1/workbench/updates' && method === 'GET')

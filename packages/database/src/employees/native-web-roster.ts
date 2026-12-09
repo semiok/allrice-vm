@@ -5,7 +5,7 @@ import { getDatabase } from '../core/client.ts';
 import { DataAccessError } from '../data.ts';
 import { PersonVmError } from '@allrice/person-vm';
 import {
-  ensureGeneralEmployeeInstance,
+  ensureGeneralEmployeeInstances,
   getEmployeeInstance,
   listEmployeeInstances,
   lockEmployeeInstanceAdmissionIdentity,
@@ -259,12 +259,13 @@ async function readRoster(
     // Lock the actual session and membership before the assignment rows.
     await lockEmployeeInstanceAdmissionIdentity(tx, scope);
     const assignments = await rosterAssignments(tx, owner, workspace.id, true);
-    for (const assignment of assignments) {
-      if (mode === 'prepare')
-        await ensureGeneralEmployeeInstance(tx, assignment.id);
-      else if (!assignment.materialized)
-        throw new PersonVmError('WEB_ENDPOINTS_PREPARING');
-    }
+    if (mode === 'prepare') {
+      const missing = assignments
+        .filter((assignment) => !assignment.materialized)
+        .map((assignment) => assignment.id);
+      if (missing.length) await ensureGeneralEmployeeInstances(tx, missing);
+    } else if (assignments.some((assignment) => !assignment.materialized))
+      throw new PersonVmError('WEB_ENDPOINTS_PREPARING');
     const allowed = new Set(assignments.map(({ id }) => id));
     for (const instance of await listEmployeeInstances(
       scope,
