@@ -133,6 +133,26 @@ export const EmployeeMemoryCountsSchema = z
 export const EmployeeMemoryListQuerySchema = z
   .object({ workspaceId: UuidSchema, instanceId: UuidSchema })
   .strict();
+export const employeeMemoryPendingPageSize = 20;
+const pendingCursorTimestamp = z.iso.datetime({ precision: 6 });
+const pendingCursor = z
+  .string()
+  .max(64)
+  .refine((value) => {
+    const [capturedAt, id, extra] = value.split('/');
+    return (
+      extra === undefined &&
+      pendingCursorTimestamp.safeParse(capturedAt).success &&
+      UuidSchema.safeParse(id).success
+    );
+  });
+export const EmployeeMemoryPendingPageQuerySchema = z.strictObject({
+  pendingCursor: pendingCursor.optional(),
+});
+export const EmployeeMemoryManageQuerySchema =
+  EmployeeMemoryListQuerySchema.extend(
+    EmployeeMemoryPendingPageQuerySchema.shape,
+  );
 export const EmployeeMemoryRowSchema = z
   .object({
     id: UuidSchema,
@@ -153,10 +173,18 @@ export const EmployeeMemoryListSchema = EmployeeMemoryListQuerySchema.extend({
   counts: EmployeeMemoryCountsSchema,
   active: z.array(EmployeeMemoryRowSchema).max(100),
   pending: z.array(EmployeeMemoryRowSchema),
+  nextPendingCursor: pendingCursor.nullable().optional(),
+  pendingCatalogVersion: z
+    .string()
+    .regex(/^[0-9a-f]{16}$/)
+    .optional(),
 }).refine(
   (page) =>
     page.active.length === page.counts.active &&
-    page.pending.length === page.counts.pending &&
+    (page.nextPendingCursor === undefined
+      ? page.pending.length === page.counts.pending
+      : page.pendingCatalogVersion !== undefined &&
+        page.pending.length <= page.counts.pending) &&
     page.active.every((row) => row.state === 'active') &&
     page.pending.every((row) => row.state === 'pending'),
 );

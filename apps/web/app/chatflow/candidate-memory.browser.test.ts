@@ -758,6 +758,98 @@ suite('candidate memory: real auth/API/PG + both product hosts', () => {
         ),
       identity.workspace,
     );
+
+  it('loads the next candidate page through real owner HTTP and removes it on revocation', async () => {
+    const instance = await isolatedInstance();
+    const rows: EmployeeMemoryRecord[] = [];
+    for (let ordinal = 1; ordinal <= 23; ordinal++)
+      rows.push(await pendingFor(instance, '分页候选 ' + ordinal));
+    const ui = await open('management', 'light', 390, instance);
+    try {
+      const candidates = ui.page.getByRole('region', {
+        name: '待确认',
+        exact: true,
+      });
+      const more = candidates.getByRole('button', {
+        name: '加载更多',
+        exact: true,
+      });
+      await more.waitFor();
+      expect(await candidates.getByRole('heading').textContent()).toContain(
+        '23',
+      );
+      expect(await candidates.locator('[data-memory-id]').count()).toBe(20);
+      expect(await card(ui.page, rows[0]!.id).count()).toBe(0);
+      await ui.page.route(
+        '**/api/v1/memories/manage?*pendingCursor=*',
+        (route) => route.fulfill({ status: 503, json: {} }),
+        { times: 1 },
+      );
+      await more.click();
+      await candidates.getByText('更多记忆读取失败').waitFor();
+      expect(await candidates.locator('[data-memory-id]').count()).toBe(20);
+      const retry = candidates.getByRole('button', {
+        name: '重试',
+        exact: true,
+      });
+      const confirm = candidates
+        .getByRole('button', { name: '确认', exact: true })
+        .last();
+      const appearance = (button: Element) => {
+        const style = getComputedStyle(button);
+        return [style.borderTop, style.borderRadius, style.font, style.height];
+      };
+      await ui.page.mouse.move(0, 0);
+      expect(await retry.evaluate(appearance)).toEqual(
+        await confirm.evaluate(appearance),
+      );
+      await f.db`update allrice_memories set archived_at=clock_timestamp()
+        where id=${rows.at(-1)!.id}`;
+      const replacement = await pendingFor(instance, '新分页候选');
+      await retry.click();
+      await card(ui.page, replacement.id).waitFor();
+      expect(await card(ui.page, rows.at(-1)!.id).count()).toBe(0);
+      expect(await candidates.getByRole('heading').textContent()).toContain(
+        '23',
+      );
+      await more.click();
+      await card(ui.page, rows[0]!.id).waitFor();
+      expect(await candidates.locator('[data-memory-id]').count()).toBe(23);
+      expect(await more.count()).toBe(0);
+      await card(ui.page, rows[0]!.id)
+        .getByRole('button', {
+          name: /分页候选 1/,
+        })
+        .first()
+        .click();
+      await ui.page
+        .getByRole('dialog')
+        .getByText('分页候选 1', { exact: true })
+        .waitFor();
+    } finally {
+      await ui.close();
+    }
+
+    const withdrawn = await open('management', 'dark', 390, instance);
+    try {
+      const more = withdrawn.page.getByRole('button', {
+        name: '加载更多',
+        exact: true,
+      });
+      await more.waitFor();
+      await f.db`update allrice_employee_instances set archived_at=clock_timestamp()
+        where id=${instance}`;
+      await more.click();
+      await withdrawn.page
+        .getByRole('alert')
+        .getByText('记忆读取失败，请重试。')
+        .waitFor();
+      expect(await withdrawn.page.locator('[data-memory-id]').count()).toBe(0);
+    } finally {
+      await withdrawn.close();
+    }
+  }, 30_000);
+
   it('reads an actual owner source from the production workbench and refuses unknown or crossed HTTP targets', async () => {
     const instance = await isolatedInstance();
     const memory = await createPair(

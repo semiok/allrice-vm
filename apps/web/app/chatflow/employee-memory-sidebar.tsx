@@ -42,6 +42,8 @@ type Props = {
   employeeName: string;
   employeeColor?: EmployeeAccentColor;
   rows: readonly MemorySidebarRow[];
+  pendingTotal?: number;
+  pendingPage?: { loading: boolean; error: boolean; load: () => void };
   revalidating?: boolean;
   active?: boolean;
   loading?: boolean;
@@ -144,12 +146,12 @@ function Sidebar(props: Props) {
 
   useLayoutEffect(() => {
     if (!available || props.active === false || restoredDraft.current) return;
-    restoredDraft.current = true;
     const draft = drafts.readDraft?.();
-    if (!draft) return;
-    const row = draft.row;
+    const row = draft?.row ?? null;
     const current = row && props.rows.find((entry) => entry.id === row.id);
     if (row && !current) return;
+    restoredDraft.current = true;
+    if (!draft) return;
     setDraftConflict(draftVersionChanged(row, current ?? null));
     editDraft.current = draft;
     setSelected(row);
@@ -364,14 +366,16 @@ function Sidebar(props: Props) {
             </button>
             {row.state === 'pending' && (
               <>
-                <button
+                <Button
                   type="button"
+                  variant="outline"
+                  size="sm"
                   className={css.confirm}
                   disabled={busy || full || !available}
                   onClick={() => void mutate(() => props.onConfirm(row))}
                 >
                   确认
-                </button>
+                </Button>
                 <button
                   type="button"
                   className={css.remove}
@@ -434,8 +438,34 @@ function Sidebar(props: Props) {
             {full && <p className={css.warning}>{fullMessage}</p>}
             {pending.length > 0 && (
               <section aria-label="待确认">
-                <h4 className={css.group}>待确认 {pending.length}</h4>
+                <h4 className={css.group}>
+                  待确认 {props.pendingTotal ?? pending.length}
+                </h4>
                 {renderRows(pending)}
+                {props.pendingPage && (
+                  <div className={css.pagination}>
+                    {props.pendingPage.error && (
+                      <span role="alert">更多记忆读取失败</span>
+                    )}
+                    <Button
+                      type="button"
+                      variant={props.pendingPage.error ? 'outline' : 'ghost'}
+                      size="sm"
+                      className={
+                        props.pendingPage.error ? css.confirm : undefined
+                      }
+                      disabled={busy || !available || props.pendingPage.loading}
+                      aria-busy={props.pendingPage.loading}
+                      onClick={props.pendingPage.load}
+                    >
+                      {props.pendingPage.loading
+                        ? '正在读取…'
+                        : props.pendingPage.error
+                          ? '重试'
+                          : '加载更多'}
+                    </Button>
+                  </div>
+                )}
               </section>
             )}
             {props.rows.length ? (
