@@ -16,7 +16,7 @@ const entry = vi.hoisted(() => ({
   find: vi.fn(),
   released: vi.fn(),
   createWorkspace: vi.fn(),
-  prepareRoster: vi.fn(),
+  prepareAssignments: vi.fn(),
   findThread: vi.fn(),
   first: vi.fn(),
   savedSelection: vi.fn(),
@@ -26,7 +26,7 @@ const entry = vi.hoisted(() => ({
 }));
 vi.mock('@allrice/database', async (importOriginal) => ({
   ...(await importOriginal<typeof Database>()),
-  preparePersonNativeWebRoster: entry.prepareRoster,
+  prepareDEntryEntryAssignments: entry.prepareAssignments,
   findExistingDEntryAccountThread: entry.findThread,
   isDEntryFirstEmployee: entry.first,
   requireDEntryNativeIdentity: entry.assertSelection,
@@ -147,7 +147,7 @@ describe('ChatFlow server local command capability', () => {
       organizationId: 'organization',
     });
     entry.find.mockResolvedValue(null);
-    entry.prepareRoster.mockResolvedValue({ entries: [] });
+    entry.prepareAssignments.mockResolvedValue(null);
     entry.createWorkspace
       .mockResolvedValueOnce('writable')
       .mockResolvedValueOnce(null);
@@ -172,7 +172,7 @@ describe('ChatFlow server local command capability', () => {
     };
     entry.context.mockResolvedValue(owner);
     entry.find.mockResolvedValue(null);
-    entry.prepareRoster.mockResolvedValue({ entries: [] });
+    entry.prepareAssignments.mockResolvedValue(null);
     entry.createWorkspace.mockResolvedValue('writable');
     entry.first.mockResolvedValueOnce(true).mockResolvedValueOnce(false);
     entry.startup.mockResolvedValue(['/sealed-account-entry']);
@@ -202,7 +202,7 @@ describe('ChatFlow server local command capability', () => {
       sessionId: 'login',
     });
     entry.find.mockResolvedValueOnce(null).mockResolvedValueOnce(selected);
-    entry.prepareRoster.mockResolvedValue({ entries: [] });
+    entry.prepareAssignments.mockResolvedValue(null);
     entry.createWorkspace.mockResolvedValue(selected.workspaceId);
     entry.first.mockResolvedValue(false);
     const threadId = '33333333-3333-4333-8333-333333333333';
@@ -262,16 +262,16 @@ describe('ChatFlow server local command capability', () => {
       workspaceId: selected.workspaceId,
     };
     entry.context.mockResolvedValue(owner);
-    entry.find.mockResolvedValueOnce(null).mockResolvedValueOnce(selected);
+    entry.find.mockResolvedValue(null);
     entry.createWorkspace.mockResolvedValue(selected.workspaceId);
-    entry.prepareRoster.mockResolvedValue({ entries: [selected] });
+    entry.prepareAssignments.mockResolvedValue(selected);
     const threadId = '33333333-3333-4333-8333-333333333333';
     entry.findThread.mockResolvedValue(threadId);
     entry.startup.mockResolvedValue(['/sealed-account-entry']);
     const page = await EmployeeNativeEntryPage({
       searchParams: Promise.resolve({}),
     });
-    expect(entry.prepareRoster).toHaveBeenCalledWith(owner);
+    expect(entry.prepareAssignments).toHaveBeenCalledWith(owner);
     expect(page.type).toBe(EmployeeAccountOpening);
     expect(page.props).toEqual({
       href:

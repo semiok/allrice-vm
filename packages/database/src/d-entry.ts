@@ -1,6 +1,8 @@
 import {
+  DEntryAccountWorkbenchRootSchema,
   DEntryIdentitySchema,
   DEntrySelectionInputSchema,
+  EmployeeInstanceProfileSchema,
   UuidSchema,
   hasDEntryPersonRelease,
   sameDEntryIdentity,
@@ -13,13 +15,11 @@ import { DataAccessError } from './data.ts';
 import {
   authorizeSessionHistoryOwner,
   authorizeSessionOwner,
-  getSessionExecutionGeneration,
   readDEntrySidebarSessionPage,
 } from './workspace/service.ts';
 import {
   getEmployeeInstance,
   getEmployeeInstanceForHistory,
-  listEmployeeInstances,
 } from './employees/employee-instances.ts';
 import type { SessionAuthorityRead } from './workspace/service.ts';
 import { requireCurrentWorkspaceWriteAuthority } from './identity.ts';
@@ -27,6 +27,208 @@ import { readDEntryReleasePolicy } from './d-entry-release-policy.ts';
 import { getDatabase } from './core/client.ts';
 import { readContentPrincipal } from './content-maintenance.ts';
 import { readDEntryCutoverState } from './d-entry-account-cutover.ts';
+import { accountBrandMediaRoot } from './brand-media/account-root.ts';
+import {
+  accountDelegationPrepared,
+  accountDelegationPublished,
+} from './d-entry-delegation.ts';
+import { personalInstanceNameSql } from './employees/employee-instance-policy.ts';
+import { readChatExecutionGeneration } from './conversation/execution-generation.ts';
+
+function activeDirectoryAssignments(sql: TransactionSql) {
+  return sql`
+    join allrice_employee_assignments a on a.id=i.assignment_id
+      and a.organization_id=i.organization_id and a.workspace_id=i.workspace_id
+      and a.user_id=i.owner_id and a.active
+    ${directoryAssignmentVersion(sql)}
+    where i.archived_at is null and ${activeDirectoryDeployment(sql)}`;
+}
+
+function directoryAssignmentVersion(sql: TransactionSql) {
+  return sql`
+    join allrice_employees e on e.id=a.employee_id
+      and e.organization_id=a.organization_id and e.workspace_id=a.workspace_id
+      and e.status='active'
+    join allrice_employee_versions v on v.id=a.employee_version_id
+      and v.employee_id=e.id and v.organization_id=a.organization_id
+      and v.workspace_id=a.workspace_id`;
+}
+
+function activeDirectoryDeployment(sql: TransactionSql) {
+  return sql`not exists(select 1 from allrice_platform_employee_tenant_assignments d
+        where d.organization_id=a.organization_id and d.workspace_id=a.workspace_id
+          and d.tenant_employee_id=a.employee_id and not d.active)`;
+}
+
+type EntryOwner = { organizationId: string; personId: string };
+
+function entryAssignmentCandidates(
+  sql: TransactionSql,
+  { organizationId, personId }: EntryOwner,
+) {
+  return sql`
+    from allrice_employee_assignments a
+    ${directoryAssignmentVersion(sql)}
+    where a.organization_id=${organizationId} and a.user_id=${personId}
+      and a.active and ${activeDirectoryDeployment(sql)}`;
+}
+
+/** First-employee admission has already proved the current organization and
+ * person. Count pending general instances as existing assignment intent. */
+export async function hasDEntryActiveAssignment(
+  sql: TransactionSql,
+  owner: EntryOwner,
+) {
+  const [row] = await sql`
+    select 1 ${entryAssignmentCandidates(sql, owner)}
+      and exists(select 1 from allrice_workspaces w
+        join allrice_memberships m on m.organization_id=w.organization_id
+          and m.user_id=a.user_id and m.active and m.role in ('admin','member')
+          and (m.workspace_id is null or m.workspace_id=w.id)
+        where w.id=a.workspace_id and w.organization_id=a.organization_id and w.archived_at is null)
+    limit 1`;
+  return Boolean(row);
+}
+
+/** Find the first current assignment for the original login in one read cut. */
+export async function findDEntryEmployee(context: RequestContext) {
+  if (context.actor.type !== 'user') return null;
+  const personId = context.actor.id;
+  return getDatabase().begin(
+    'isolation level repeatable read read only',
+    async (sql) => {
+      if (
+        !hasDEntryPersonRelease(await readDEntryReleasePolicy(sql), {
+          organizationId: context.organizationId,
+          personId,
+        })
+      )
+        return null;
+      return firstDEntryEmployee(sql, context, personId);
+    },
+  );
+}
+
+async function firstDEntryEmployee(
+  sql: TransactionSql,
+  context: RequestContext,
+  personId: string,
+) {
+  const [row] = await sql<{ id: string; workspace_id: string }[]>`
+        select i.id,i.workspace_id
+        from allrice_employee_instances i
+        join allrice_organizations o on o.id=i.organization_id and o.archived_at is null
+        join allrice_workspaces w on w.id=i.workspace_id
+          and w.organization_id=o.id and w.archived_at is null
+        join allrice_users u on u.id=i.owner_id and u.status='active'
+        join allrice_sessions s on s.id=${UuidSchema.parse(context.sessionId)}
+          and s.user_id=u.id and s.revoked_at is null and s.expires_at>clock_timestamp()
+        ${activeDirectoryAssignments(sql)}
+        and i.organization_id=${context.organizationId} and i.owner_id=${personId}
+        ${context.workspaceId ? sql`and i.workspace_id=${context.workspaceId}` : sql``}
+        and exists(select 1 from allrice_memberships m
+          where m.organization_id=o.id and m.user_id=u.id and m.active
+            and m.role in ('admin','member') and (m.workspace_id is null or m.workspace_id=w.id))
+        order by (i.kind='general') desc,i.created_at,i.id limit 1`;
+  return row
+    ? { workspaceId: row.workspace_id, employeeInstanceId: row.id }
+    : null;
+}
+
+/** Prepare the general instances already granted to this person. Web entry
+ * needs the selected employee only, so it does not build the Guest digest. */
+export async function prepareDEntryEntryAssignments(context: RequestContext) {
+  if (context.actor.type !== 'user')
+    throw new DataAccessError('authentication_required');
+  const organizationId = context.organizationId;
+  const personId = context.actor.id;
+  const sessionId = UuidSchema.parse(context.sessionId);
+  const owner = { organizationId, personId };
+  return getDatabase().begin(async (sql) => {
+    // Take organization and workspace locks before the person, login and
+    // memberships. Recheck the writer roles after obtaining those locks.
+    const workspaces = await sql<{ id: string }[]>`
+      select w.id from allrice_organizations o
+      join allrice_workspaces w on w.organization_id=o.id and w.archived_at is null
+      where o.id=${organizationId} and o.archived_at is null
+        and exists(select 1 from allrice_memberships m
+          where m.organization_id=o.id and m.user_id=${personId} and m.active
+            and m.role in ('admin','member') and (m.workspace_id is null or m.workspace_id=w.id))
+      order by w.id for share of o,w`;
+    const workspaceIds = workspaces.map(({ id }) => id);
+    const memberships = await sql<{ workspace_id: string | null }[]>`
+      with person as materialized (
+        select id from allrice_users where id=${personId} and status='active' for no key update
+      ), login as materialized (
+        select s.user_id from person u join allrice_sessions s on s.user_id=u.id
+        where s.id=${sessionId}
+          and s.revoked_at is null and s.expires_at>clock_timestamp()
+        for share of s
+      )
+      select m.workspace_id from login join allrice_memberships m on m.user_id=login.user_id
+      where m.organization_id=${organizationId} and m.active and m.role in ('admin','member')
+        and (m.workspace_id is null or m.workspace_id=any(${workspaceIds}::uuid[]))
+      order by m.id for share of m`;
+    const memberWorkspaces = new Set(
+      memberships.map(({ workspace_id }) => workspace_id),
+    );
+    const writable = workspaceIds.filter(
+      (id) => memberWorkspaces.has(null) || memberWorkspaces.has(id),
+    );
+    if (
+      !writable.length ||
+      (context.workspaceId !== null &&
+        !writable.includes(context.workspaceId.toLowerCase())) ||
+      !hasDEntryPersonRelease(await readDEntryReleasePolicy(sql, true), owner)
+    )
+      throw new DataAccessError('authorization_denied');
+    const assignments = await sql<{ id: string }[]>`
+      select a.id ${entryAssignmentCandidates(sql, owner)}
+        and a.workspace_id=any(${writable}::uuid[])
+      order by a.workspace_id,a.id for share of a nowait`;
+    const assigned = assignments.map(({ id }) => id);
+    if (!assigned.length) return null;
+    // The login row is locked, but its expiry can pass while taking the
+    // assignment locks. Use the database clock immediately before writing.
+    await assertDEntryEntryLogin(sql, personId, sessionId);
+    // Match the general-instance writer's ID and revision, and publish its
+    // usual scoped insert hint once per affected workspace in this commit.
+    await sql`
+      with inserted as (
+        insert into allrice_employee_instances
+          (id,organization_id,workspace_id,owner_id,assignment_id,kind,creation_version_id)
+        select a.id,a.organization_id,a.workspace_id,a.user_id,a.id,'general',a.employee_version_id
+        ${entryAssignmentCandidates(sql, owner)}
+          and a.id=any(${assigned}::uuid[])
+        order by a.workspace_id,a.id on conflict (id) do nothing
+        returning organization_id,workspace_id,owner_id
+      )
+      select pg_notify('allrice_d_entry_authority',jsonb_build_object(
+        'schema',current_schema(),'table','allrice_employee_instances','id',null,
+        'organizationId',organization_id::text,'workspaceId',workspace_id::text,'personId',owner_id::text
+      )::text) from (select distinct organization_id,workspace_id,owner_id from inserted) scopes`;
+    await sql`
+      insert into allrice_employee_instance_revisions(instance_id,revision,profile,operation)
+      select id,1,'{}'::jsonb,'create' from allrice_employee_instances
+      where id=any(${assigned}::uuid[]) on conflict (instance_id,revision) do nothing`;
+    const selection = await firstDEntryEmployee(sql, context, personId);
+    // An empty scope is valid. Expiry during materialization must roll back
+    // the new instances, initial revisions and transactional insert hints.
+    await assertDEntryEntryLogin(sql, personId, sessionId);
+    return selection;
+  });
+}
+
+async function assertDEntryEntryLogin(
+  sql: TransactionSql,
+  personId: string,
+  sessionId: string,
+) {
+  const [live] = await sql`select 1 from allrice_sessions
+    where id=${sessionId} and user_id=${personId}
+      and revoked_at is null and expires_at>clock_timestamp()`;
+  if (!live) throw new DataAccessError('authentication_required');
+}
 
 const identityServices = {
   authorizeSessionHistoryOwner,
@@ -121,12 +323,14 @@ export async function requireDEntryNativeIdentity(
   if (
     selectDEntryGeneration(policy, identity) !== '4.0' ||
     (identity.threadId &&
-      (await getSessionExecutionGeneration(
-        context,
-        identity.workspaceId,
-        identity.threadId,
-        ...proofArgs,
-      )) !== '4.0')
+      // resolveDEntryIdentity has already authorized this exact owner and
+      // thread. The birth generation is immutable for that business row.
+      (await readChatExecutionGeneration(proof?.tx ?? getDatabase(), {
+        organizationId: identity.organizationId,
+        workspaceId: identity.workspaceId,
+        ownerId: identity.personId,
+        sessionId: identity.threadId,
+      })) !== '4.0')
   )
     throw new DataAccessError('authorization_denied');
   return identity;
@@ -197,19 +401,212 @@ export function readDEntrySessionArchivePage(
   );
 }
 
-/** The document requires a pinned native root. The session-bound outer
- * directory may read before that root exists. Every page is from one snapshot. */
+type DirectoryOptions = {
+  allowEmployeeOnly?: boolean;
+  documentOnly?: boolean;
+  accountVmId?: string;
+  accountWorkspaceOnly?: boolean;
+  transaction?: TransactionSql;
+};
+
+type DirectoryIdentity = Pick<
+  DEntryIdentity,
+  | 'organizationId'
+  | 'workspaceId'
+  | 'personId'
+  | 'employeeInstanceId'
+  | 'threadId'
+>;
+
+async function readDirectoryEmployees(
+  sql: TransactionSql,
+  identity: DirectoryIdentity,
+  documentOnly?: boolean,
+) {
+  const rows = await sql<
+    {
+      id: string;
+      kind: string;
+      profile: unknown;
+      assignment_id: string;
+      employee_version_id: string;
+      employee_id: string;
+      name: string;
+      is_default: boolean;
+    }[]
+  >`
+    select i.id,i.kind,i.profile,a.id assignment_id,a.employee_version_id,
+      v.employee_id,v.name,a.is_default
+    from allrice_employee_instances i
+    ${activeDirectoryAssignments(sql)}
+    and i.organization_id=${identity.organizationId} and i.workspace_id=${identity.workspaceId}
+    and i.owner_id=${identity.personId}
+    ${documentOnly ? sql`and i.id=${identity.employeeInstanceId}` : sql``}
+    order by i.kind desc,i.created_at,i.id`;
+  return rows.map((row) => {
+    const profile = EmployeeInstanceProfileSchema.parse(row.profile);
+    const currentVersion = {
+      id: row.employee_version_id,
+      manifest: {
+        name: profile.name ?? row.name,
+        description: profile.description,
+        appearance: profile.appearance,
+      },
+    };
+    return {
+      id: row.assignment_id,
+      instanceId: row.id,
+      employeeId: row.employee_id,
+      isDefault: row.is_default && row.kind === 'general',
+      currentVersion,
+      versions: [currentVersion],
+    };
+  });
+}
+
+async function readAccountDirectorySessions(
+  sql: TransactionSql,
+  { organizationId, workspaceId, personId, threadId }: DirectoryIdentity,
+  vmId: string,
+  employeeIds: string[],
+) {
+  // The account protocol publishes the complete visible set for native
+  // routing. Select its exact business/native intersection in PG, including
+  // the activity projection and the same ordering as the cursor API.
+  const rows = await sql<
+    {
+      id: string;
+      employee_assignment_id: string;
+      employee_instance_id: string;
+      employee_version_id: string;
+      employee_name: string;
+      native_workspace_id: string;
+      native_session_id: string;
+      team_session: boolean;
+      title: string;
+      created_at: Date;
+      updated_at: Date;
+      pinned_at: Date | null;
+      active_run_ids: string[];
+      pending_approval: boolean;
+      pending_question: boolean;
+    }[]
+  >`
+    select s.id,s.employee_assignment_id,s.employee_instance_id,s.employee_version_id,
+      s.title,s.created_at,s.updated_at,s.pinned_at,n.native_workspace_id,n.native_session_id,
+      coalesce(case when ${personalInstanceNameSql(sql)} then i.profile->>'name' end,v.name) employee_name,
+      ${accountDelegationPrepared(sql)} team_session,
+      array(select er.run_id from allrice_employee_runs er join allrice_runs r on r.id=er.run_id
+        and r.organization_id=er.organization_id and r.workspace_id=er.workspace_id and r.owner_id=er.owner_id
+        where er.session_id=s.id and er.organization_id=s.organization_id and er.workspace_id=s.workspace_id
+          and r.state in ('queued','running') order by er.run_id) active_run_ids,
+      exists(select 1 from allrice_employee_runs er
+        join allrice_approval_requests a on a.run_id=er.run_id
+          and a.organization_id=er.organization_id and a.workspace_id=er.workspace_id
+        join allrice_runtime_operations op on op.id=a.resource_id
+          and op.organization_id=a.organization_id and op.workspace_id=a.workspace_id
+        where er.session_id=s.id and er.owner_id=${personId}
+          and a.runtime_request->>'respondentId'=${personId}
+          and a.status='pending' and a.runtime_response is null and a.runtime_revoked_at is null
+          and a.runtime_expires_at>now() and op.snapshot->>'status'='waiting_user') pending_approval,
+      exists(select 1 from allrice_employee_runs er join allrice_runs r on r.id=er.run_id
+        join allrice_task_questions q on q.run_id=er.run_id and q.pending
+        where er.session_id=s.id and er.owner_id=${personId} and r.state in ('queued','running')) pending_question
+    from allrice_chat_sessions s
+    join allrice_d_entry_employee_sessions n on n.thread_id=s.id and n.vm_id=${vmId}
+      and n.organization_id=s.organization_id and n.workspace_id=s.workspace_id
+      and n.person_id=s.owner_id and n.employee_instance_id=s.employee_instance_id
+      and n.parent_native_session_id is null
+    join allrice_employee_instances i on i.id=s.employee_instance_id
+    join allrice_employee_versions v on v.id=s.employee_version_id
+    where s.organization_id=${organizationId} and s.workspace_id=${workspaceId} and s.owner_id=${personId}
+      and s.employee_instance_id=any(${employeeIds}::uuid[])
+      and s.archived_at is null and s.visibility='private' and s.execution_generation='4.0'
+      ${threadId ? sql`and s.id=${threadId}` : sql``}
+      and not ${accountBrandMediaRoot(sql)} and ${accountDelegationPublished(sql)}
+    order by (s.pinned_at is not null) desc,s.updated_at desc,s.id desc`;
+  return {
+    sessions: rows.map((row) => ({
+      id: row.id,
+      organizationId,
+      workspaceId,
+      ownerId: personId,
+      employeeAssignmentId: row.employee_assignment_id,
+      employeeInstanceId: row.employee_instance_id,
+      employeeVersionId: row.employee_version_id,
+      employeeName: row.employee_name,
+      title: row.title,
+      visibility: 'private' as const,
+      createdAt: row.created_at.toISOString(),
+      updatedAt: row.updated_at.toISOString(),
+      archivedAt: null,
+      pinnedAt: row.pinned_at?.toISOString() ?? null,
+      activeRunIds: row.active_run_ids,
+      running: row.active_run_ids.length > 0,
+      pendingInteraction: row.pending_approval
+        ? ('approval' as const)
+        : row.pending_question
+          ? ('question' as const)
+          : undefined,
+      ...(row.team_session && { teamSession: true }),
+    })),
+    roots: rows.map((row) =>
+      DEntryAccountWorkbenchRootSchema.parse({
+        vmId,
+        organizationId,
+        workspaceId,
+        personId,
+        threadId: row.id,
+        employeeInstanceId: row.employee_instance_id,
+        nativeWorkspaceId: row.native_workspace_id,
+        nativeSessionId: row.native_session_id,
+      }),
+    ),
+  };
+}
+
+async function readLegacyDirectorySessions(
+  sql: TransactionSql,
+  scope: RequestContext,
+  employeeIds: string[],
+  threadId: string | null,
+  signal: AbortSignal,
+) {
+  const sessions = [];
+  let cursor: string | undefined;
+  do {
+    signal.throwIfAborted();
+    const page = await readDEntrySidebarSessionPage(
+      scope,
+      scope.workspaceId!,
+      employeeIds,
+      cursor,
+      sql,
+      threadId ? { threadId, includeTeamSessions: true } : {},
+    );
+    sessions.push(...page.sessions);
+    cursor = page.nextCursor ?? undefined;
+  } while (cursor);
+  return sessions;
+}
+
 export async function readDEntryEmployeeDirectory(
   context: RequestContext,
   input: unknown,
   signal: AbortSignal,
-  options: {
-    allowEmployeeOnly?: boolean;
-    documentOnly?: boolean;
-    accountVmId?: string;
-    accountWorkspaceOnly?: boolean;
-    transaction?: TransactionSql;
-  } = {},
+  options: DirectoryOptions = {},
+) {
+  return (
+    await readDEntryEmployeeDirectoryProjection(context, input, signal, options)
+  ).workspace;
+}
+
+/** Account sessions and native addresses are projected from one read cut. */
+export async function readDEntryEmployeeDirectoryProjection(
+  context: RequestContext,
+  input: unknown,
+  signal: AbortSignal,
+  options: DirectoryOptions,
 ) {
   const selection = DEntrySelectionInputSchema.parse(input);
   if (options.transaction && !options.accountWorkspaceOnly)
@@ -241,7 +638,9 @@ export async function readDEntryEmployeeDirectory(
     const policy = await readDEntryReleasePolicy(sql);
     if (!hasDEntryPersonRelease(policy, identity))
       throw new DataAccessError('authorization_denied');
-    if (!employee && !(await readContentPrincipal(scope, sql))) {
+    const principal = await readContentPrincipal(scope, sql);
+    if (!principal) {
+      if (employee) throw new DataAccessError('authorization_denied');
       // Classify the failed read inside the same snapshot. This check
       // supplies a close reason only and cannot authorize any content.
       const { actor, organizationId, workspaceId, sessionId } = scope;
@@ -255,97 +654,47 @@ export async function readDEntryEmployeeDirectory(
         throw new DataAccessError('authentication_required');
       throw new DataAccessError('authorization_denied');
     }
-    const instances = options.documentOnly
-      ? [await getEmployeeInstance(scope, identity.employeeInstanceId, sql)]
-      : await listEmployeeInstances(scope, identity.workspaceId, sql);
     if (
-      employee &&
-      !instances.some(({ id }) => id === identity.employeeInstanceId)
+      options.accountVmId &&
+      !scope.memberships.some(
+        (membership) =>
+          membership.active &&
+          membership.userId === identity.personId &&
+          membership.organizationId === identity.organizationId &&
+          (membership.workspaceId === null ||
+            membership.workspaceId === identity.workspaceId),
+      )
     )
       throw new DataAccessError('authorization_denied');
-    signal.throwIfAborted();
-    // The inventory already checked the owned live instances in this cut.
-    // Qualify the current assignments together using the same owner,
-    // employee, release and version predicates as the individual reads.
-    const versions = await sql<
-      {
-        assignment_id: string;
-        employee_version_id: string;
-        employee_id: string;
-        name: string;
-        is_default: boolean;
-      }[]
-    >`
-        select a.id assignment_id,a.employee_version_id,v.employee_id,v.name,a.is_default
-        from allrice_employee_assignments a
-        join allrice_employees e on e.id=a.employee_id
-          and e.organization_id=a.organization_id and e.workspace_id=a.workspace_id
-        join allrice_employee_versions v on v.id=a.employee_version_id
-          and v.organization_id=a.organization_id and v.workspace_id=a.workspace_id
-        where a.id in ${sql([...new Set(instances.map((row) => row.assignmentId))])}
-          and a.organization_id=${identity.organizationId}
-          and a.workspace_id=${identity.workspaceId} and a.user_id=${identity.personId}
-          and a.active and e.status='active'
-          and not exists(select 1 from allrice_platform_employee_tenant_assignments d
-            where d.organization_id=a.organization_id and d.workspace_id=a.workspace_id
-              and d.tenant_employee_id=a.employee_id and not d.active)`;
-    const assignments = new Map(
-      versions.map((row) => [row.assignment_id, row]),
+    if (options.documentOnly)
+      await getEmployeeInstance(scope, identity.employeeInstanceId, sql);
+    const employees = await readDirectoryEmployees(
+      sql,
+      identity,
+      options.documentOnly,
     );
-    const employees = instances.flatMap((instance) => {
-      const version = assignments.get(instance.assignmentId);
-      if (
-        !version ||
-        version.employee_version_id !== instance.source.employeeVersionId
-      )
-        return [];
-      const currentVersion = {
-        id: instance.source.employeeVersionId,
-        manifest: {
-          name: instance.profile.name ?? version.name,
-          description: instance.profile.description,
-          appearance: instance.profile.appearance,
-        },
-      };
-      return [
-        {
-          id: instance.assignmentId,
-          instanceId: instance.id,
-          employeeId: version.employee_id,
-          isDefault: version.is_default && instance.kind === 'general',
-          currentVersion,
-          versions: [currentVersion],
-        },
-      ];
-    });
     const employeeIds = employees.map(({ instanceId }) => instanceId);
     if (employee && !employeeIds.includes(identity.employeeInstanceId))
       throw new DataAccessError('authorization_denied');
-    const sessions = [];
-    let cursor: string | undefined;
-    do {
-      signal.throwIfAborted();
-      const page = await readDEntrySidebarSessionPage(
-        scope,
-        identity.workspaceId,
-        employeeIds,
-        cursor,
+    signal.throwIfAborted();
+    const threadId = options.documentOnly ? identity.threadId : null;
+    const account = options.accountVmId
+      ? await readAccountDirectorySessions(
+          sql,
+          { ...identity, threadId },
+          UuidSchema.parse(options.accountVmId),
+          employeeIds,
+        )
+      : undefined;
+    const sessions =
+      account?.sessions ??
+      (await readLegacyDirectorySessions(
         sql,
-        {
-          ...(options.documentOnly &&
-            identity.threadId && {
-              threadId: identity.threadId,
-              includeTeamSessions: true,
-            }),
-          ...(options.accountVmId && {
-            accountVmId: UuidSchema.parse(options.accountVmId),
-            includeTeamSessions: true,
-          }),
-        },
-      );
-      sessions.push(...page.sessions);
-      cursor = page.nextCursor ?? undefined;
-    } while (cursor);
+        scope,
+        employeeIds,
+        threadId,
+        signal,
+      ));
     if (
       identity.threadId &&
       !sessions.some(
@@ -356,7 +705,12 @@ export async function readDEntryEmployeeDirectory(
       )
     )
       throw new DataAccessError('not_found');
-    return { employees, sessions, revision: policy.revision };
+    return {
+      employees,
+      sessions,
+      roots: account?.roots ?? [],
+      revision: policy.revision,
+    };
   };
   const result = await (options.transaction
     ? read(options.transaction)
@@ -376,13 +730,16 @@ export async function readDEntryEmployeeDirectory(
   if (!current || currentPolicy.revision !== result.revision)
     throw new DataAccessError('authorization_denied');
   return {
-    organizationId: identity.organizationId,
-    workspaceId: identity.workspaceId,
-    viewerId: identity.personId,
-    employees: result.employees,
-    sessions: result.sessions,
-    ...(options.accountVmId && {
-      writable: currentPrincipal?.writable === true,
-    }),
+    workspace: {
+      organizationId: identity.organizationId,
+      workspaceId: identity.workspaceId,
+      viewerId: identity.personId,
+      employees: result.employees,
+      sessions: result.sessions,
+      ...(options.accountVmId && {
+        writable: currentPrincipal?.writable === true,
+      }),
+    },
+    roots: result.roots,
   };
 }
