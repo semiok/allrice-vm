@@ -65,6 +65,7 @@ import {
   type InteractionStatus,
   type ChatFlowEventEnvelope,
   type EmployeeAccentColor,
+  AutomationCatalogQuerySchema,
   type AutomationCatalogTask,
   type Appearance,
   type NativeSubagentSummary,
@@ -1097,6 +1098,7 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
       scheduledReads: [] as Array<{
         sessionId: string | null;
         cursor: string | null;
+        status?: 'active' | 'inactive';
       }>,
       workbenchMutations: [] as Array<{
         method: string;
@@ -1390,15 +1392,34 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
         path === '/api/v1/scheduled-tasks' &&
         route.request().method() === 'GET'
       ) {
-        const sessionId = url.searchParams.get('sessionId');
+        const { sessionId, cursor, status } =
+          AutomationCatalogQuerySchema.parse(
+            Object.fromEntries(url.searchParams),
+          );
         state.scheduledReads.push({
-          sessionId,
-          cursor: url.searchParams.get('cursor'),
+          sessionId: sessionId ?? null,
+          cursor: cursor ?? null,
+          status,
         });
         return answer({
-          tasks: state.scheduledTasks.filter(
-            (task) => !sessionId || task.sessionId === sessionId,
-          ),
+          tasks: state.scheduledTasks.filter((task) => {
+            if (sessionId && task.sessionId !== sessionId) return false;
+            if (!status) return true;
+            const { definition } = task;
+            const active = [
+              'preparing',
+              'enabled',
+              'pending',
+              'queued',
+              'running',
+              'awaiting_input',
+            ].includes(
+              definition.kind === 'legacy'
+                ? definition.status
+                : definition.task.status,
+            );
+            return active === (status === 'active');
+          }),
           nextCursor: null,
         });
       }
@@ -4178,16 +4199,22 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
     });
     try {
       const header = f.page.locator('main > section header');
-      await expect.poll(() => f.state.scheduledReads.length).toBeGreaterThan(0);
+      await expect
+        .poll(() =>
+          f.state.scheduledReads.some(
+            (r) => !r.sessionId && r.status === 'active',
+          ),
+        )
+        .toBe(true);
+      const scheduledRow = f.page.locator(`[data-row-key="session:${B}"]`);
+      await scheduledRow
+        .getByLabel('有启用中的自动化任务', { exact: true })
+        .waitFor();
       expect(
         await header
           .getByRole('button', { name: '当前对话的自动化任务', exact: true })
           .count(),
       ).toBe(0);
-      const scheduledRow = f.page.locator(`[data-row-key="session:${B}"]`);
-      await scheduledRow
-        .getByLabel('有启用中的自动化任务', { exact: true })
-        .waitFor();
       await scheduledRow.click();
       const clock = header.getByRole('button', {
         name: '当前对话的自动化任务',
@@ -4293,7 +4320,11 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
           .count(),
       ).toBe(0);
       expect(await f.page.getByRole('dialog').count()).toBe(0);
-      expect(f.state.scheduledReads.some((r) => r.sessionId === A)).toBe(true);
+      expect(
+        f.state.scheduledReads.some(
+          (r) => r.sessionId === A && r.status === 'active',
+        ),
+      ).toBe(true);
       await clock.click();
       expect(
         await f.panel
