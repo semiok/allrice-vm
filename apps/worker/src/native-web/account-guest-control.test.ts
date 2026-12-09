@@ -783,10 +783,18 @@ it('withholds ask_user_question and exit_plan_mode in the staged production Gues
       header: { id: binding.nativeSessionId, cwd: binding.cwd },
     },
   } as Agent;
+  const childId = randomUUID();
   const child = {
-    ...agent,
-    id: randomUUID(),
+    id: childId,
     options: { subagentDepth: 1 },
+    session: {
+      id: childId,
+      header: {
+        id: childId,
+        cwd: binding.cwd,
+        parentSession: binding.nativeSessionId,
+      },
+    },
   } as Agent;
   const secret = 'b'.repeat(64);
   const askUserQuestion = vi.fn();

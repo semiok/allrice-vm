@@ -1342,7 +1342,7 @@ it('withholds ask_user_question and exit_plan_mode across root and child subagen
     expect(h.ctx.tools.get('exit_plan_mode')).toBeDefined();
     expect(await assembleNames(rootWithSession)).toEqual(rootTurn1);
     expect(await assembleNames(childWithSession)).toEqual(childTurn1);
-    for (const target of [h.agent, child]) {
+    for (const target of [rootWithSession, childWithSession]) {
       expect(await h.call('ask_user_question', askArgs, target)).toMatchObject({
         isError: true,
         error: { message: 'D_ENTRY_ACCOUNT_EMPLOYEE_TOOL_UNAVAILABLE' },
@@ -1355,7 +1355,8 @@ it('withholds ask_user_question and exit_plan_mode across root and child subagen
     expect(h.askUserQuestion).not.toHaveBeenCalled();
 
     // $events/result and userQuestions/answer remain denied at native invocation
-    // boundaries while historical ask_user_question records stay readable.
+    // boundaries while historical timed ask_user_question projections (both DSH
+    // native `userQuestions` and `team-history.ts` reply attribution) stay intact.
     const authorize = vi.fn();
     const signal = new AbortController().signal;
     for (const endpoint of ['$events/result', 'userQuestions/answer']) {
@@ -1373,106 +1374,197 @@ it('withholds ask_user_question and exit_plan_mode across root and child subagen
     }
     expect(authorize).not.toHaveBeenCalled();
 
-    const historySession = h.ctx.sessions.create(SessionId(randomUUID()), {});
-    const pageAuthorize = vi.fn(async (nativeSessionId: string) => ({
-      nativeSessionId,
-      rootNativeSessionId: nativeSessionId,
-      parentNativeSessionId: null,
-      bindingRef: 'history-binding',
-    }));
-    await expect(
-      authorizeDEntryNativeInvocation(
-        pageAuthorize,
-        'session/page',
-        {
-          args: {
-            request: {
-              address: { kind: 'session', sessionId: historySession.id },
-              throughSeq: 10,
+    const historyCtx = new Context();
+    try {
+      await historyCtx.plugin(SessionStore);
+      await historyCtx.plugin(SessionProjectionRegistry);
+      const userQuestionsMod = await import(
+        pathToFileURL(webRequire.resolve('@deepseek-ai/dsh-user-questions'))
+          .href
+      );
+      await historyCtx.plugin(userQuestionsMod.default);
+      const historySession = historyCtx.sessions.create(
+        SessionId(randomUUID()),
+        {},
+      );
+      const pageAuthorize = vi.fn(async (nativeSessionId: string) => ({
+        nativeSessionId,
+        rootNativeSessionId: nativeSessionId,
+        parentNativeSessionId: null,
+        bindingRef: 'history-binding',
+      }));
+      await expect(
+        authorizeDEntryNativeInvocation(
+          pageAuthorize,
+          'session/page',
+          {
+            args: {
+              request: {
+                address: { kind: 'session', sessionId: historySession.id },
+                throughSeq: 10,
+              },
             },
           },
+          'http',
+          signal,
+        ),
+      ).resolves.toMatchObject({
+        endpoint: 'session/page',
+        nativeSessionId: historySession.id,
+      });
+      historyCtx.provide('sessionController', {
+        async inspect(id: SessionId) {
+          const found = historyCtx.sessions.get(id);
+          if (!found) throw Error('Missing session');
+          return {
+            meta: found.header,
+            inheritedEventCount: found.inheritedEventCount,
+            events: found.snapshotEvents(),
+          };
         },
-        'http',
-        signal,
-      ),
-    ).resolves.toMatchObject({
-      endpoint: 'session/page',
-      nativeSessionId: historySession.id,
-    });
-    h.ctx.provide('sessionController', {
-      async inspect(id: SessionId) {
-        const found = h.ctx.sessions.get(id);
-        if (!found) throw Error('Missing session');
-        return {
-          meta: found.header,
-          inheritedEventCount: found.inheritedEventCount,
-          events: found.snapshotEvents(),
-        };
-      },
-    } as Context['sessionController']);
-    const callId = ToolCallId('historical-question-call');
-    historySession.append('turn/start', { turn: 1 });
-    historySession.append('step/start', { turn: 1, step: 1 });
-    const askCall = createAssistantMessage({
-      source: { provider: 'openai', model: 'fixture' },
-      content: [
-        {
-          type: 'tool-call',
-          id: callId,
-          name: 'ask_user_question',
-          arguments: JSON.stringify(askArgs),
-        },
-      ],
-    });
-    historySession.append(
-      'assistant/message',
-      { message: askCall, turn: 1, step: 1, stream: [] },
-      { surfaceOp: 'append' },
-    );
-    historySession.append('tool/call', {
-      turn: 1,
-      step: 1,
-      callId,
-      name: 'ask_user_question',
-      arguments: JSON.stringify(askArgs),
-    });
-    historySession.append(
-      'tool/result',
-      {
-        turn: 1,
-        step: 1,
-        message: createToolResultMessage({
-          callId,
-          isError: false,
-          content: [
+      } as Context['sessionController']);
+      const callId = ToolCallId('historical-question-call');
+      const historicalTeamEpoch = randomUUID();
+      historySession.append('request/header', {
+        header: {
+          config: { provider: 'openai', model: 'fixture' },
+          tools: [
             {
-              type: 'text',
-              text: JSON.stringify({
-                answers: [{ id: 'q1', selected: ['Yes'] }],
-              }),
+              name: 'ask_user_question',
+              description: 'Historical timed question schema',
+              parameters: {
+                type: 'object',
+                properties: {
+                  questions: { type: 'array' },
+                  timeout: { type: 'integer' },
+                },
+              },
             },
           ],
-        }),
-      },
-      { surfaceOp: 'append' },
-    );
-    historySession.append('step/end', { turn: 1, step: 1 });
-    historySession.append('turn/end', {
-      turn: 1,
-      reason: { kind: 'completed' },
-    });
-    const readHistory = observeAccountTeamHistory(
-      h.ctx,
-      undefined,
-      () => undefined,
-    );
-    const observed = await readHistory(
-      historySession.id,
-      historySession,
-      signal,
-    );
-    expect(observed.hasHistory).toBe(false);
-    expect(observed.message(askCall.id)).toBeUndefined();
+        },
+        reason: 'initial',
+      });
+      historySession.append('turn/start', { turn: 1 });
+      const askStep = historySession.append('step/start', { turn: 1, step: 1 });
+      appendPluginRecord(historySession, accountHistoryRecord, {
+        phase: 'assistant',
+        anchor: askStep.seq,
+        claims: { teamEpoch: historicalTeamEpoch },
+      });
+      const askCall = createAssistantMessage({
+        source: { provider: 'openai', model: 'fixture' },
+        content: [
+          {
+            type: 'tool-call',
+            id: callId,
+            name: 'ask_user_question',
+            arguments: JSON.stringify(askArgs),
+          },
+        ],
+      });
+      historySession.append(
+        'assistant/message',
+        { message: askCall, turn: 1, step: 1, stream: [] },
+        { surfaceOp: 'append' },
+      );
+      historySession.append('tool/call', {
+        turn: 1,
+        step: 1,
+        callId,
+        name: 'ask_user_question',
+        arguments: JSON.stringify(askArgs),
+      });
+      historySession.append(
+        'tool/result',
+        {
+          turn: 1,
+          step: 1,
+          message: createToolResultMessage({
+            callId,
+            isError: false,
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  pending: true,
+                  callId,
+                  message: 'Timed out waiting for answer.',
+                }),
+              },
+            ],
+          }),
+        },
+        { surfaceOp: 'append' },
+      );
+      const continued = historyCtx.sessionProjections.stateOf(
+        historySession,
+        'userQuestions',
+      ) as {
+        questions: {
+          active: readonly { callId: string; state: string }[];
+          settled: readonly { callId: string }[];
+        };
+      };
+      expect(continued.questions.active).toMatchObject([
+        { callId, state: 'continued' },
+      ]);
+      const lateReply = createUserMessage({
+        source: { kind: 'user-question-reply', callId, outcome: 'answered' },
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify({
+              answers: [{ id: 'q1', selected: ['Yes'] }],
+            }),
+          },
+        ],
+      });
+      historySession.append('agent/inbox/spliced', {
+        target: 'next-step',
+        start: 0,
+        inserted: [lateReply],
+      });
+      historySession.append('user/message', lateReply, { surfaceOp: 'append' });
+      historySession.append('step/end', { turn: 1, step: 1 });
+      historySession.append('turn/end', {
+        turn: 1,
+        reason: { kind: 'completed' },
+      });
+
+      const settled = historyCtx.sessionProjections.stateOf(
+        historySession,
+        'userQuestions',
+      ) as {
+        questions: {
+          active: readonly unknown[];
+          settled: readonly {
+            callId: string;
+            answers: readonly { id: string; selected: readonly string[] }[];
+          }[];
+        };
+      };
+      expect(settled.questions.active).toEqual([]);
+      expect(settled.questions.settled).toEqual([
+        { callId, answers: [{ id: 'q1', selected: ['Yes'] }] },
+      ]);
+
+      const readHistory = observeAccountTeamHistory(
+        historyCtx,
+        undefined,
+        () => undefined,
+      );
+      const observed = await readHistory(
+        historySession.id,
+        historySession,
+        signal,
+      );
+      expect(observed.hasHistory).toBe(true);
+      expect(observed.message(lateReply.id)).toEqual({
+        teamEpoch: historicalTeamEpoch,
+      });
+    } finally {
+      await historyCtx.fiber.dispose();
+    }
   } finally {
     await h.close();
   }
@@ -1491,6 +1583,8 @@ it.each([
   'account-employee-tool-prompt-v10',
   'account-employee-tool-prompt-v11',
   'account-employee-tool-prompt-v13',
+  'account-employee-tool-prompt-v14',
+  'account-employee-tool-prompt-v15',
 ])(
   'joins a retained Guest that has current follow providers but old model tool prompts (%s)',
   async (oldToolPrompt) => {

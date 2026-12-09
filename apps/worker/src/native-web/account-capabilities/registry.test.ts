@@ -215,6 +215,40 @@ it('strips ask-user and nested plan-mode packages from the real standard preset 
   expect(filteredNames).not.toContain('@deepseek-ai/dsh-tool-bash');
   expect(filteredNames).toContain('@deepseek-ai/dsh-persona');
   expect(filteredNames).toContain('@deepseek-ai/dsh-time-context');
+
+  // Also strip withheld packages nested under `@deepseek-ai/cordis-plugin-group`
+  // or `group: true` carriers recognized by `@deepseek-ai/dsh-app-boot`.
+  const nestedGroups = accountEmployeePresetTools([
+    {
+      name: '@deepseek-ai/cordis-plugin-group',
+      config: [
+        { name: '@deepseek-ai/dsh-tool-ask-user' },
+        { name: '@deepseek-ai/dsh-time-context' },
+      ],
+    },
+    {
+      name: 'custom-group',
+      group: true,
+      config: [
+        {
+          name: '@deepseek-ai/dsh-plan-mode',
+          config: { section: 'Plan mode.' },
+        },
+        { name: '@deepseek-ai/dsh-persona' },
+      ],
+    } as PresetDefinition['plugins'][number],
+  ]);
+  expect(nestedGroups).toEqual([
+    {
+      name: '@deepseek-ai/cordis-plugin-group',
+      config: [{ name: '@deepseek-ai/dsh-time-context' }],
+    },
+    {
+      name: 'custom-group',
+      group: true,
+      config: [{ name: '@deepseek-ai/dsh-persona' }],
+    },
+  ]);
 });
 
 it('does not load or mount withheld ask_user_question or exit_plan_mode packages even when supplied in preset plugins', async () => {

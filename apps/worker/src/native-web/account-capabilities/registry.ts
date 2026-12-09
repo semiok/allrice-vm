@@ -82,6 +82,10 @@ export function accountEmployeePresetTools(
   // or re-mount this managed set.
 
   type Group = PresetDefinition['plugins'][number];
+  const isGroupRow = (row: Group) =>
+    row.name === 'cordis:group' ||
+    row.name === '@deepseek-ai/cordis-plugin-group' ||
+    (row as { group?: boolean }).group === true;
   function hostControls(rows: readonly Group[]): Group[] {
     return rows
       .filter(
@@ -93,7 +97,7 @@ export function accountEmployeePresetTools(
           name !== '@deepseek-ai/dsh-tool-fs-search',
       )
       .map((row) =>
-        row.name === 'cordis:group' && Array.isArray(row.config)
+        isGroupRow(row) && Array.isArray(row.config)
           ? { ...row, config: hostControls(row.config) }
           : row,
       );
