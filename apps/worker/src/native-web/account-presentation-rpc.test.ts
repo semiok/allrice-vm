@@ -10,6 +10,7 @@ import { expect, it, vi } from 'vitest';
 import { deferred } from '../d-entry/native-entry.fixture.js';
 import {
   accountPresentationMutationArgs,
+  joinsAccountPresentationWrite,
   renameAccountSession,
 } from './account-presentation-rpc.js';
 import { projectAccountCatalog } from './production-account-carrier.js';
@@ -19,7 +20,7 @@ vi.mock('@allrice/database', async (original) => ({
   writeDEntryAccountSessionMetadata: vi.fn(),
 }));
 
-it('permits only one native appearance preference change', () => {
+it('permits one native appearance preference change at a time', () => {
   const set = { op: 'set', path: ['preference'], value: 'light' };
   const args = { ns: 'ui-theme', ops: [set], expectedRevision: 2 };
   for (const value of ['light', 'dark', 'system']) {
@@ -37,6 +38,82 @@ it('permits only one native appearance preference change', () => {
     expect(accountPresentationMutationArgs.safeParse(change).success).toBe(
       false,
     );
+  }
+});
+
+it('validates native typography roles, ranges and the shortcut batch', () => {
+  const set = (field: string, value: unknown) => ({
+    op: 'set',
+    path: [field],
+    value,
+  });
+  const args = (ops: unknown[]) => ({
+    ns: 'ui-theme',
+    expectedRevision: 2,
+    ops,
+  });
+  for (const [field, max] of [
+    ['fontSize', 22],
+    ['codeFontSize', 16],
+    ['terminalFontSize', 20],
+  ] as const) {
+    for (const value of [10, max])
+      expect(
+        accountPresentationMutationArgs.parse(args([set(field, value)])),
+      ).toEqual(args([set(field, value)]));
+    for (const value of [9, max + 1, 14.5, '14', Infinity, NaN])
+      expect(
+        accountPresentationMutationArgs.safeParse(args([set(field, value)]))
+          .success,
+      ).toBe(false);
+  }
+  const shortcut = [
+    set('fontSize', 18),
+    set('codeFontSize', 13),
+    set('terminalFontSize', 16),
+  ];
+  const request = (ops: unknown[]) => ({
+    endpoint: 'settings/mutate',
+    envelope: JSON.stringify({
+      type: 'client-request',
+      method: 'settings/mutate',
+      rpcId: 'font-size-fixture',
+      payload: { args: args(ops) },
+    }),
+  });
+  expect(joinsAccountPresentationWrite(request(shortcut))).toBe(true);
+  expect(joinsAccountPresentationWrite(request(shortcut.slice(1)))).toBe(true);
+  for (const ops of [
+    [],
+    [shortcut[0], shortcut[0]],
+    [...shortcut, set('fontSize', 17)],
+    [shortcut[0], set('preference', 'light')],
+    [set('unknownFontSize', 18)],
+    [{ ...shortcut[0], path: ['fontSize', 'text'] }],
+    [{ ...shortcut[0], op: 'unset' }],
+  ])
+    expect(joinsAccountPresentationWrite(request(ops))).toBe(false);
+  for (const field of [
+    'textFontFamily',
+    'codeFontFamily',
+    'terminalFontFamily',
+  ]) {
+    expect(
+      joinsAccountPresentationWrite(
+        request([set(field, '"思源黑体", sans-serif')]),
+      ),
+    ).toBe(true);
+    expect(joinsAccountPresentationWrite(request([set(field, '')]))).toBe(true);
+    for (const value of [
+      'url(https://example.test/font)',
+      '"</script>"',
+      '"font\nname"',
+      '"font\\name"',
+      'a'.repeat(513),
+    ])
+      expect(joinsAccountPresentationWrite(request([set(field, value)]))).toBe(
+        false,
+      );
   }
 });
 
