@@ -1,11 +1,12 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 // Kept usable before dependencies/builds exist. The CI regression verifies
-// these fixed source budgets against the registered product profile.
+// files/fileBytes against the frozen product repair profile while CI totalBytes
+// is explicitly decoupled at 128 MB until sandbox repair capacity is expanded.
 export const repositoryGitMaterialLimits = Object.freeze({
   files: 8192,
   fileBytes: 2_000_000,
-  totalBytes: 64_000_000,
+  totalBytes: 128_000_000,
 });
 /** Shared operator/CI reader. Reads immutable tracked blobs, never credentials or build caches. */
 export function readRepositoryGitMaterial(root, sha) {

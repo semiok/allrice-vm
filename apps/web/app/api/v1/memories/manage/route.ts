@@ -1,4 +1,4 @@
-import { EmployeeMemoryListQuerySchema } from '@allrice/contracts';
+import { EmployeeMemoryManageQuerySchema } from '@allrice/contracts';
 import { DataAccessError } from '@allrice/database';
 import { getRequestContext } from '../../../../../lib/identity/session';
 import { storageErrorResponse } from '../../../../../lib/storage/responses';
@@ -8,7 +8,16 @@ export async function GET(request: Request) {
   try {
     const context = await getRequestContext(request);
     if (!context) throw new DataAccessError('authentication_required');
-    const query = EmployeeMemoryListQuerySchema.parse(
+    const expectedSession = request.headers.get(
+      'x-allrice-expected-session-id',
+    );
+    const expectedViewer = request.headers.get('x-allrice-expected-viewer-id');
+    if (
+      (expectedSession && expectedSession !== context.sessionId) ||
+      (expectedViewer && expectedViewer !== context.actor.id)
+    )
+      throw new DataAccessError('authentication_required');
+    const query = EmployeeMemoryManageQuerySchema.parse(
       Object.fromEntries(new URL(request.url).searchParams),
     );
     const result = await personalEmployeeMemory.list(

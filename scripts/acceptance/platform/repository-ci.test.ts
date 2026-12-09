@@ -85,12 +85,17 @@ it('registers a baseline against the matching 4.0 Web and Worker release', async
 });
 
 describe('immutable CI material capture and final production inventory', () => {
-  it('keeps CI and registered source bounds aligned, accepts the exact total bound and rejects overflow without omitting blobs', () => {
-    expect(repositoryGitMaterialLimits).toEqual({
-      files: repositorySourceLimits.files,
-      fileBytes: repositorySourceLimits.fileBytes,
-      totalBytes: repositorySourceLimits.totalBytes,
-    });
+  it('keeps CI files/fileBytes aligned with the frozen 64 MB repair profile while enforcing the decoupled 128 MB CI total bound', () => {
+    expect(repositoryGitMaterialLimits.files).toBe(
+      repositorySourceLimits.files,
+    );
+    expect(repositoryGitMaterialLimits.fileBytes).toBe(
+      repositorySourceLimits.fileBytes,
+    );
+    expect(repositoryGitMaterialLimits.totalBytes).toBe(128_000_000);
+    expect(repositoryGitMaterialLimits.totalBytes).toBeGreaterThanOrEqual(
+      repositorySourceLimits.totalBytes,
+    );
     expect(repositorySourceLimits.files).toBe(8192);
     expect(repositorySourceLimits.fileBytes).toBe(2_000_000);
     expect(repositorySourceLimits.totalBytes).toBe(64_000_000);
@@ -105,7 +110,9 @@ describe('immutable CI material capture and final production inventory', () => {
       git('config', 'user.email', 'fixture@example.test');
       const chunk = Buffer.alloc(repositorySourceLimits.fileBytes, 'x');
       const count = repositorySourceLimits.totalBytes / chunk.length;
+      const ciCount = repositoryGitMaterialLimits.totalBytes / chunk.length;
       expect(Number.isInteger(count)).toBe(true);
+      expect(Number.isInteger(ciCount)).toBe(true);
       const lock = Buffer.from('lockfileVersion: 9\n');
       writeFileSync(join(root, 'pnpm-lock.yaml'), lock);
       for (let i = 0; i < count; i++)
@@ -114,7 +121,7 @@ describe('immutable CI material capture and final production inventory', () => {
           i === 0 ? chunk.subarray(lock.length) : chunk,
         );
       git('add', '.');
-      git('commit', '-qm', 'exact source limit');
+      git('commit', '-qm', 'exact frozen repair source limit');
       const archive = readRepositoryGitMaterial(root, git('rev-parse', 'HEAD'));
       expect(archive.files).toHaveLength(count + 1);
       expect(archive.files.reduce((n, f) => n + f.sizeBytes, 0)).toBe(
@@ -179,27 +186,44 @@ describe('immutable CI material capture and final production inventory', () => {
           ).success,
         ).toBe(false);
       }
+      writeFileSync(join(root, 'over-sandbox.txt'), 'x');
+      git('add', '.');
+      git('commit', '-qm', 'one byte over frozen repair source limit');
+      const overSandbox = readRepositoryGitMaterial(
+        root,
+        git('rev-parse', 'HEAD'),
+      );
+      expect(overSandbox.files.reduce((n, f) => n + f.sizeBytes, 0)).toBe(
+        repositorySourceLimits.totalBytes + 1,
+      );
+      expect(() => validateRepositoryArchive(overSandbox)).toThrow(
+        'REPOSITORY_SOURCE_CHANGED',
+      );
+      rmSync(join(root, 'over-sandbox.txt'));
+      for (let i = count; i < ciCount; i++)
+        writeFileSync(join(root, `source-${i}.txt`), chunk);
+      git('add', '-A');
+      git('commit', '-qm', 'exact CI source limit');
+      const ciArchive = readRepositoryGitMaterial(
+        root,
+        git('rev-parse', 'HEAD'),
+      );
+      expect(ciArchive.files).toHaveLength(ciCount + 1);
+      expect(ciArchive.files.reduce((n, f) => n + f.sizeBytes, 0)).toBe(
+        repositoryGitMaterialLimits.totalBytes,
+      );
+      expect(ciMaterialDigest(ciArchive.files)).toBe(
+        repositoryMaterialDigest(ciArchive.files),
+      );
+      expect(() => validateRepositoryArchive(ciArchive)).toThrow(
+        'REPOSITORY_SOURCE_CHANGED',
+      );
       writeFileSync(join(root, 'overflow.txt'), 'x');
       git('add', '.');
-      git('commit', '-qm', 'one byte over source limit');
+      git('commit', '-qm', 'one byte over CI source limit');
       expect(() =>
         readRepositoryGitMaterial(root, git('rev-parse', 'HEAD')),
       ).toThrow('REPOSITORY_SOURCE_LIMIT');
-      expect(() =>
-        validateRepositoryArchive({
-          ...archive,
-          files: [
-            ...archive.files,
-            {
-              path: 'overflow.txt',
-              mode: '100644',
-              sizeBytes: 1,
-              checksum: repositoryDigest('x'),
-              contentBase64: Buffer.from('x').toString('base64'),
-            },
-          ],
-        }),
-      ).toThrow('REPOSITORY_SOURCE_CHANGED');
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

@@ -16,6 +16,7 @@ import {
 import {
   createEmployeeMemoryList,
   trackEmployeeMemoryTurn,
+  type EmployeeMemoryListSource,
 } from '../../../apps/web/lib/memory/employee-memory-list';
 import type {
   EmployeeAccountActiveRoot,
@@ -49,8 +50,10 @@ export function bindEmployeeAccountPanels(
         EmployeeAccountActiveRoot['root']['target'],
         'organizationId' | 'personId' | 'workspaceId' | 'employeeInstanceId'
       >;
+      lifetime: AbortController;
       drafts: ReturnType<typeof createEmployeeMemoryDrafts>;
       writes: MemoryWriteStore;
+      list: EmployeeMemoryListSource;
     }
   >();
   let fileKeys: string[] | undefined;
@@ -151,6 +154,20 @@ export function bindEmployeeAccountPanels(
     return employee?.currentVersion.manifest;
   }
 
+  function releaseMemory(key: string) {
+    const state = memoryState.get(key);
+    if (!state) return;
+    memoryState.delete(key);
+    state.lifetime.abort();
+    state.list.clear();
+    state.drafts.clear();
+    state.writes.clear();
+  }
+
+  function clearMemoryState() {
+    for (const key of memoryState.keys()) releaseMemory(key);
+  }
+
   function pruneMemoryState() {
     if (!memoryState.size) return;
     const workspace = signal.aborted
@@ -169,9 +186,7 @@ export function bindEmployeeAccountPanels(
         activeIds.has(target.employeeInstanceId)
       )
         continue;
-      state.drafts.clear();
-      state.writes.clear();
-      memoryState.delete(key);
+      releaseMemory(key);
     }
   }
 
@@ -254,48 +269,66 @@ export function bindEmployeeAccountPanels(
       scopeId: ownerKey,
       workspaceId,
       instanceId: employeeInstanceId,
-      headers,
+      headers: {
+        ...headers,
+        ...(loginSessionId && {
+          'x-allrice-expected-session-id': loginSessionId,
+        }),
+      },
     };
     let employee = memoryState.get(ownerKey);
     if (!employee) {
+      const lifetime = new AbortController();
+      const memorySignal = AbortSignal.any([signal, lifetime.signal]);
+      const drafts = createEmployeeMemoryDrafts();
+      const writes: MemoryWriteStore = new Map();
+      const client = employeeMemoryClient(memoryTarget, writes);
+      const list = createEmployeeMemoryList(async (reader, cursor) => {
+        try {
+          return await client.list(reader, cursor);
+        } catch (cause) {
+          if (!reader?.aborted && cause instanceof MemoryAccessLost) {
+            if (cause.status === 401) {
+              clearMemoryState();
+              requireSignIn();
+            } else {
+              drafts.clear();
+              // Keep unknown write identities for an authorized retry in
+              // this login. They carry no memory text or credential.
+            }
+          }
+          throw cause;
+        }
+      }, memorySignal);
+      const stopMemoryAccess = drafts.subscribeDrafts((change) => {
+        if (change.type === 'revoked') list.clear();
+        if (change.type === 'recheck-access')
+          void list.refresh(undefined, { recheckAccess: true });
+        if (change.type === 'refresh')
+          void list.refresh(undefined, { silent: false });
+      });
+      memorySignal.addEventListener('abort', stopMemoryAccess, { once: true });
+      window.addEventListener(
+        'allrice:memory-changed',
+        (event) => {
+          if ((event as CustomEvent).detail?.scopeId === ownerKey)
+            void list.refresh(undefined, { silent: false });
+        },
+        { signal: memorySignal },
+      );
       employee = {
         target: { organizationId, personId, workspaceId, employeeInstanceId },
-        drafts: createEmployeeMemoryDrafts(),
-        writes: new Map(),
+        lifetime,
+        drafts,
+        writes,
+        list,
       };
       memoryState.set(ownerKey, employee);
     }
-    const { drafts, writes } = employee;
-    const client = employeeMemoryClient(memoryTarget, writes);
-    const memory = createEmployeeMemoryList(async (reader) => {
-      try {
-        return await client.list(reader);
-      } catch (cause) {
-        if (!reader?.aborted && cause instanceof MemoryAccessLost) {
-          if (cause.status === 401) requireSignIn();
-          drafts.clear();
-        }
-        throw cause;
-      }
-    }, active);
-    const stopMemoryAccess = drafts.subscribeDrafts((change) => {
-      if (change.type === 'revoked') memory.clear();
-      if (change.type === 'recheck-access')
-        void memory.refresh(undefined, { recheckAccess: true });
-      if (change.type === 'refresh')
-        void memory.refresh(undefined, { silent: false });
-    });
-    active.addEventListener('abort', stopMemoryAccess, { once: true });
-    window.addEventListener(
-      'allrice:memory-changed',
-      (event) => {
-        if ((event as CustomEvent).detail?.scopeId === ownerKey)
-          void memory.refresh(undefined, { silent: false });
-      },
-      { signal: active },
-    );
-    void memory.refresh(undefined, { joinInitial: true });
-    const observeMemory = trackEmployeeMemoryTurn(() => void memory.refresh());
+    const { drafts, writes, list: memory } = employee;
+    if (loginSessionId) void memory.ensure();
+    else void memory.refresh(active, { recheckAccess: true });
+    const observeMemory = trackEmployeeMemoryTurn(memory.afterTurn);
     const observeTurn = () => {
       if (active.aborted) return;
       const catalog = ctx.sessions.list.getSnapshot();
@@ -364,11 +397,7 @@ export function bindEmployeeAccountPanels(
       offDirectory();
       signal.removeEventListener('abort', pruneMemoryState);
       listeners.clear();
-      for (const { drafts, writes } of memoryState.values()) {
-        drafts.clear();
-        writes.clear();
-      }
-      memoryState.clear();
+      clearMemoryState();
     };
   });
 

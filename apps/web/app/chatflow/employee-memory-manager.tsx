@@ -99,12 +99,17 @@ function Manager(props: Props & { writes: MemoryWriteStore }) {
     ownedDrafts.clear();
     props.pageWrites?.writeDraft?.(null);
   }, [ownedDrafts, props.pageWrites]);
+  function clearItemDraft(row: MemorySidebarRow) {
+    ownedDrafts.writeDraft(null, row);
+    const bridge = props.pageWrites;
+    if (bridge?.readDraft?.()?.row?.id === row.id) bridge.writeDraft?.(null);
+  }
   const list = useMemo(
     () =>
       props.listSource ??
-      createEmployeeMemoryList(async (signal) => {
+      createEmployeeMemoryList(async (signal, cursor) => {
         try {
-          return await client.list(signal);
+          return await client.list(signal, cursor);
         } catch (cause) {
           if (!signal?.aborted && cause instanceof MemoryAccessLost) {
             if (cause.status === 401) props.onSignInRequired?.();
@@ -127,6 +132,8 @@ function Manager(props: Props & { writes: MemoryWriteStore }) {
     loading,
     revalidating,
     recheckingAccess,
+    loadingMore,
+    moreFailed,
     accessRevision,
   } = useSyncExternalStore(list.subscribe, list.getSnapshot, list.getSnapshot);
   useEffect(() => {
@@ -171,7 +178,11 @@ function Manager(props: Props & { writes: MemoryWriteStore }) {
     [available, list, ownedDrafts, props.listSource],
   );
   useLayoutEffect(() => {
-    if (page && !recheckingAccess)
+    if (
+      page &&
+      !recheckingAccess &&
+      page.pending.length === page.counts.pending
+    )
       ownedDrafts.pruneDrafts(
         new Set([...page.active, ...page.pending].map(({ id }) => id)),
       );
@@ -204,10 +215,7 @@ function Manager(props: Props & { writes: MemoryWriteStore }) {
     };
   }, [accessRevision, available, list, ownedDrafts, props.pageWrites]);
   const load = useCallback(
-    (
-      signal?: AbortSignal,
-      options?: { silent?: boolean; joinInitial?: boolean },
-    ) => {
+    (signal?: AbortSignal, options?: { silent?: boolean }) => {
       if (available() && !signal?.aborted)
         return list.refresh(props.listSource ? undefined : signal, options);
     },
@@ -240,9 +248,12 @@ function Manager(props: Props & { writes: MemoryWriteStore }) {
   useEffect(() => {
     if (props.active === false) return;
     const controller = new AbortController();
-    void load(controller.signal, { joinInitial: Boolean(props.listSource) });
+    if (available()) {
+      if (props.listSource) void list.ensure();
+      else void load(controller.signal);
+    }
     return () => controller.abort();
-  }, [load, props.active, props.refreshKey, props.listSource]);
+  }, [available, list, load, props.active, props.refreshKey, props.listSource]);
   useEffect(() => {
     if (props.listSource) return;
     if (props.pageWrites)
@@ -279,6 +290,8 @@ function Manager(props: Props & { writes: MemoryWriteStore }) {
     } catch (cause) {
       // Only a verified 201/200/204 receipt resolves.
       if (cause instanceof MemoryAccessLost) {
+        // A denied mutation can leave the record readable. Recheck current
+        // access before dropping a draft the user can still edit.
         recheckItemAccess(cause, Boolean(intent.row));
       } else if (
         cause instanceof MemoryClientError &&
@@ -332,6 +345,18 @@ function Manager(props: Props & { writes: MemoryWriteStore }) {
         employeeName={props.employeeName ?? 'AI 员工'}
         employeeColor={props.employeeColor}
         rows={page && !signedOut ? [...page.pending, ...page.active] : []}
+        pendingTotal={signedOut ? undefined : page?.counts.pending}
+        pendingPage={
+          !signedOut && page?.nextPendingCursor
+            ? {
+                loading: loadingMore || revalidating,
+                error: moreFailed,
+                load() {
+                  if (available() && active.current) void list.loadMore();
+                },
+              }
+            : undefined
+        }
         loading={!signedOut && (loading || (recheckingAccess && revalidating))}
         revalidating={revalidating}
         error={signedOut ? memorySignInRequired : error}
@@ -347,8 +372,11 @@ function Manager(props: Props & { writes: MemoryWriteStore }) {
               available() &&
               !signal.aborted &&
               cause instanceof MemoryAccessLost
-            )
+            ) {
+              if (cause.status === 403 || cause.status === 404)
+                clearItemDraft(row);
               recheckItemAccess(cause);
+            }
             throw cause;
           }
         }}
