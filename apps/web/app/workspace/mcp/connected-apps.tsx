@@ -15,9 +15,11 @@ import {
   visibleConnection,
 } from '../../../lib/connection-status';
 import {
-  onSettingsLoginLoss,
+  observeSettingsLogin,
+  onSettingsScopeLoss,
   publishSettingsLoginLoss,
   sameSettingsLogin,
+  settingsLoginGeneration,
 } from '../../chatflow/use-personal-preferences';
 
 const scopeSchema = z.object({
@@ -119,6 +121,7 @@ function WorkspaceConnections({
       return;
     if (reading.current) return reading.current.result;
     const controller = new AbortController();
+    const requestedGeneration = settingsLoginGeneration();
     const active = () =>
       lifetime.current === mounted &&
       !controller.signal.aborted &&
@@ -180,6 +183,12 @@ function WorkspaceConnections({
         } while (cursor);
         if (!active() || !expected) return false;
         expectedScope.current = expected;
+        if (!observeSettingsLogin(expected, requestedGeneration)) {
+          clear();
+          setLoading(false);
+          setError('登录已变化，请重新读取应用连接。');
+          return false;
+        }
         setSnapshot({ connections, githubOAuthReady, scope: expected });
         return true;
       } catch (cause) {
@@ -225,20 +234,18 @@ function WorkspaceConnections({
       lifetime.current = Symbol();
       void refresh();
     }
-    const stop = onSettingsLoginLoss((lost) => {
-      if (
-        lost &&
-        expectedScope.current &&
-        !sameSettingsLogin(expectedScope.current, lost)
-      )
-        return;
-      writing.current?.abort();
-      writing.current = null;
-      clear();
-      setBusy(null);
-      setLoading(false);
-      setError('登录已变化，请重新读取应用连接。');
-    });
+    const stop = onSettingsScopeLoss(
+      workspaceId,
+      () => expectedScope.current,
+      () => {
+        writing.current?.abort();
+        writing.current = null;
+        clear();
+        setBusy(null);
+        setLoading(false);
+        setError('登录已变化，请重新读取应用连接。');
+      },
+    );
     document.addEventListener('visibilitychange', visibilityChanged);
     window.addEventListener('pagehide', leave);
     window.addEventListener('pageshow', restore);
@@ -249,7 +256,7 @@ function WorkspaceConnections({
       window.removeEventListener('pagehide', leave);
       window.removeEventListener('pageshow', restore);
     };
-  }, [abortRead, clear, refresh]);
+  }, [abortRead, clear, refresh, workspaceId]);
 
   // Keep cards mounted while queued/running discovery is refreshed.
   useEffect(() => {

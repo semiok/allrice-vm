@@ -3,7 +3,11 @@ import { once } from 'node:events';
 import { createRequire } from 'node:module';
 import { resolve } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { AutomationSchema, defaultUserPreferences } from '@allrice/contracts';
+import {
+  AutomationSchema,
+  cloudProjectCapabilityId,
+  defaultUserPreferences,
+} from '@allrice/contracts';
 import type { Browser } from '../../../worker/node_modules/playwright-core/index.js';
 
 const id = (value: number) =>
@@ -84,6 +88,7 @@ import {createRoot} from 'react-dom/client';
 import {FolderRules} from './app/automation/folder-rules';
 import {usePersonalPreferences} from './app/chatflow/use-personal-preferences';
 import {WorkAutomationSettings} from './app/chatflow/work-automation-settings';
+import {CloudProjectDevelopmentSetting} from './app/chatflow/cloud-project-development-setting';
 import {ConnectedApps} from './app/workspace/mcp/connected-apps';
 const headers = {'x-allrice-organization-id': '${organizationId}', 'x-allrice-workspace-id':'${workspaceId}'};
 const workspace = { organizationId: '${organizationId}', workspaceId: '${workspaceId}', viewerId: '${id(3)}', loginSessionId: '${id(4)}', preferences: {fontSize: 21} };
@@ -99,7 +104,7 @@ function Settings() {
     setVisited(prev => prev.includes(next) ? prev : [...prev, next]);
     setPanel(next);
   }
-  return <><button onClick={()=>open('apps')}>打开应用</button><button onClick={()=>open('work')}>打开工作方式</button><button onClick={()=>open('prefs')}>打开偏好</button><div hidden={panel !== 'apps'}><ConnectedApps workspaceId="${workspaceId}"/></div><div hidden={panel !== 'work'}>{visited.includes('work') && <WorkAutomationSettings workspaceId="${workspaceId}"/>}</div><div hidden={panel !== 'prefs'}>{visited.includes('prefs') && <Preferences/>}</div></>;
+  return <><button onClick={()=>open('apps')}>打开应用</button><button onClick={()=>open('work')}>打开工作方式</button><button onClick={()=>open('prefs')}>打开偏好</button><div hidden={panel !== 'apps'}><ConnectedApps workspaceId="${workspaceId}"/></div><div hidden={panel !== 'work'}>{visited.includes('work') && <WorkAutomationSettings workspaceId="${workspaceId}" capabilities={<CloudProjectDevelopmentSetting viewerId="${id(3)}"/>}/>}</div><div hidden={panel !== 'prefs'}>{visited.includes('prefs') && <Preferences/>}</div></>;
 }
 createRoot(document.getElementById('root')).render(location.pathname === '/prefs' ? <Preferences/> : location.pathname === '/settings' ? <Settings/> : <FolderRules workspaceId="${workspaceId}"/>);`,
           resolveDir: resolve('apps/web'),
@@ -337,12 +342,13 @@ createRoot(document.getElementById('root')).render(location.pathname === '/prefs
       }
     }, 15_000);
 
-    it.each(['preferences', 'first panel'] as const)(
-      'clears retained settings after a 401 from %s',
+    it.each(['preferences', 401, 403, 'different login'] as const)(
+      'clears retained settings when another panel reports %s',
       async (check) => {
         const page = await browser.newPage();
         let current = login(3, 4);
-        let sessionDenied = false;
+        let deniedSessionStatus: number | undefined;
+        let preferencesDenied = false;
         // Keep the original document inspectable after the real 401 redirect.
         await page.route('**/login?**', (route) =>
           route.fulfill({ status: 204 }),
@@ -350,8 +356,8 @@ createRoot(document.getElementById('root')).render(location.pathname === '/prefs
         await page.route('**/api/v1/**', (route) => {
           switch (new URL(route.request().url()).pathname) {
             case '/api/v1/auth/session':
-              return sessionDenied
-                ? route.fulfill({ status: 401, json: {} })
+              return deniedSessionStatus
+                ? route.fulfill({ status: deniedSessionStatus, json: {} })
                 : route.fulfill({ json: { context: current } });
             case '/api/v1/connections':
               return route.fulfill({
@@ -392,11 +398,29 @@ createRoot(document.getElementById('root')).render(location.pathname === '/prefs
                   editable: true,
                 },
               });
+            case '/api/v1/me/preferences':
+              return preferencesDenied
+                ? route.fulfill({
+                    status: 401,
+                    json: { error: { message: '登录已变化' } },
+                  })
+                : route.fulfill({
+                    json: {
+                      viewerId: current.actor.id,
+                      preferences: {
+                        ...defaultUserPreferences,
+                        capabilities: {
+                          ...defaultUserPreferences.capabilities,
+                          [cloudProjectCapabilityId]: {
+                            configVersion: 1,
+                            enabled: true,
+                          },
+                        },
+                      },
+                    },
+                  });
             default:
-              return route.fulfill({
-                status: 401,
-                json: { error: { message: '登录已变化' } },
-              });
+              return route.fulfill({ status: 404, json: {} });
           }
         });
         try {
@@ -406,25 +430,38 @@ createRoot(document.getElementById('root')).render(location.pathname === '/prefs
           });
           await oldConnection.waitFor();
           const oldSwitch = page.getByRole('switch', { name: '云端自动工作' });
+          const cloudDevelopment = page.getByRole('switch', {
+            name: '云端项目开发',
+            checked: true,
+          });
           if (check === 'preferences') {
             await page.getByRole('button', { name: '打开工作方式' }).click();
             await oldSwitch.waitFor();
+            await cloudDevelopment.waitFor();
             current = login(5, 6);
+            preferencesDenied = true;
             await page.getByRole('button', { name: '打开偏好' }).click();
             const signIn = page.waitForResponse(
               (response) => new URL(response.url()).pathname === '/login',
             );
             await page.getByRole('button', { name: '读取偏好' }).click();
             expect((await signIn).status()).toBe(204);
+          } else if (check === 'different login') {
+            current = login(5, 6);
+            await page.getByRole('button', { name: '打开工作方式' }).click();
+            await oldSwitch.waitFor();
           } else {
-            sessionDenied = true;
+            deniedSessionStatus = check;
             await page.getByRole('button', { name: '打开工作方式' }).click();
           }
-          await page.getByRole('alert').waitFor();
+          if (check !== 'different login')
+            await page.getByRole('alert').waitFor();
           await page.getByRole('button', { name: '打开应用' }).click();
           expect(await oldConnection.count()).toBe(0);
           await page.getByRole('button', { name: '打开工作方式' }).click();
-          expect(await oldSwitch.count()).toBe(0);
+          if (check !== 'different login')
+            expect(await oldSwitch.count()).toBe(0);
+          expect(await cloudDevelopment.count()).toBe(0);
         } finally {
           await page.close();
         }
