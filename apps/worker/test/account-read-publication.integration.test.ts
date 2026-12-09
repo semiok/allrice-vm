@@ -694,6 +694,13 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           statements.length = 0;
           const previous = await oldReads();
           const before = cost();
+          f.entry.delegationResults?.clear();
+          const guestBeforeCold = guestReads.mock.calls.length;
+          const cold = await read({ threadId: root.threadId, statusIds: ids });
+          expect(cold.status).toBe(200);
+          await cold.arrayBuffer();
+          const guestAfterCold = guestReads.mock.calls.length;
+          expect(guestAfterCold - guestBeforeCold).toBe(count);
           const calls = workerRequests;
           statements.length = 0;
           const response = await read({
@@ -728,6 +735,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             ),
           ).toBe(false);
           expect(workerRequests - calls).toBe(1);
+          expect(guestReads).toHaveBeenCalledTimes(guestAfterCold);
           expect(
             statuses.sort((a: { id: string }, b: { id: string }) =>
               a.id.localeCompare(b.id),
@@ -760,11 +768,13 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               batch,
               team: teamCost,
               batchHttp: 1,
+              hotGuestReads: 0,
+              coldGuestReads: guestAfterCold - guestBeforeCold,
             }),
           );
         }
-        expect(workerWrites).toBe(6);
-        expect(webWrites).toBe(6);
+        expect(workerWrites).toBe(9);
+        expect(webWrites).toBe(9);
         expect((await read({ id: cards[0]!.id.toUpperCase() })).status).toBe(
           200,
         );
