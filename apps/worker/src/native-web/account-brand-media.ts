@@ -369,15 +369,14 @@ export function createAccountBrandMedia(
         if (readerPublished.has(agent) || isAiRoot(agent)) return false;
         // On a cold automated turn, keep the last native header's matching
         // reader schema for presentation. No execution grant is installed.
-        const retained = agent.session
-          .requestHeader()
-          ?.tools?.some(
-            (schema) =>
-              schema.name === readTool.name &&
-              schema.description === readTool.description &&
-              !schema.deferLoading &&
-              isDeepStrictEqual(schema.parameters, readTool.parameters),
-          );
+        const retained = agent.session.requestHeader()?.tools?.some(
+          (schema) =>
+            schema.name === readTool.name &&
+            // r1-exempt(own-text): Compare the saved native tool description with this module's fixed schema.
+            schema.description === readTool.description &&
+            !schema.deferLoading &&
+            isDeepStrictEqual(schema.parameters, readTool.parameters),
+        );
         readerPublished.set(agent, Boolean(retained));
         return retained ? mount(agent) : false;
       }
