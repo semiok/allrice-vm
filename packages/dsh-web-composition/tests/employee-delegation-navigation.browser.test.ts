@@ -1246,6 +1246,7 @@ suite(
               let teamEnabled = true;
               const selects: unknown[] = [];
               const teamStatuses: number[] = [];
+              let delegationRequests = 0;
               const pageErrors: string[] = [];
               if (roster) {
                 page.on('pageerror', (error) => pageErrors.push(error.message));
@@ -1418,6 +1419,7 @@ suite(
                       threadId: first.threadId,
                       statusIds: [delegationId],
                     });
+                    delegationRequests++;
                     await route.fulfill({
                       json: {
                         statuses: [
@@ -1639,6 +1641,12 @@ suite(
                     );
                   },
                 );
+                if (mode === 'coldRootKnown') {
+                  const afterTerminal = delegationRequests;
+                  // Observe two of the former recheck intervals in the real card.
+                  await new Promise((resolve) => setTimeout(resolve, 4200));
+                  expect(delegationRequests).toBe(afterTerminal);
+                }
                 const inspect = () =>
                   page.evaluate(() => window.__delegationNavigation.inspect());
                 const events = () =>

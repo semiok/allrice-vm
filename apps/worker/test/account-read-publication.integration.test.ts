@@ -291,6 +291,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       const foreignEmployee = randomUUID();
       const foreignVersion = randomUUID();
       await db.begin(async (tx) => {
+        await tx`update person_virtual_machines set verified_web_slot_capacity=32 where person_id=${personId}`;
         await tx`insert into allrice_workspaces(id,organization_id,slug,name)
           values(${otherWorkspace},${organizationId},'team-recipient','Team recipient')`;
         await tx`insert into allrice_memberships(id,organization_id,workspace_id,user_id,role)
@@ -420,6 +421,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         createRequestStoreForAPI(request: IncomingMessage, url: URL): object;
       };
       const stop = new AbortController();
+      const previousWorkerUrl = process.env.ALLRICE_WORKER_INTERNAL_URL;
       const stage = new AsyncLocalStorage<'worker' | 'web'>();
       const statements: { connection: string; query: string }[] = [];
       function trace(side: 'worker' | 'web') {
@@ -538,7 +540,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             void stage.run('worker', () => handlers!.handle(request, response));
           }),
         );
-        vi.stubEnv('ALLRICE_WORKER_INTERNAL_URL', worker);
+        process.env.ALLRICE_WORKER_INTERNAL_URL = worker;
         const web = await listen(
           createServer((request, response) => {
             const url = new URL(request.url!, 'http://' + request.headers.host);
@@ -713,6 +715,14 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         expect(revoked.status).toBe(403);
         expect(await revoked.text()).not.toContain(guestResult);
         expect((await read({ id: changed.id })).ok).toBe(false);
+        const remaining = await read({
+          threadId: root.threadId,
+          statusIds: [changed.id, cards[1]!.id],
+        });
+        expect(remaining.status).toBe(200);
+        expect((await remaining.json()).statuses).toMatchObject([
+          { id: cards[1]!.id, result: guestResult },
+        ]);
         await db`update allrice_memberships set active=true where id=${foreignMembership}`;
         beforeBrowserWrite = async () => {
           beforeBrowserWrite = undefined;
@@ -729,7 +739,9 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         stop.abort();
         readSeal.mockRestore();
         holdSeal.mockRestore();
-        vi.unstubAllEnvs();
+        if (previousWorkerUrl === undefined)
+          delete process.env.ALLRICE_WORKER_INTERNAL_URL;
+        else process.env.ALLRICE_WORKER_INTERNAL_URL = previousWorkerUrl;
         useDatabase.mockReturnValue(db);
         await handlers?.close();
         await carrier?.close();
