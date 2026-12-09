@@ -32,6 +32,7 @@ import { expect, it, vi } from 'vitest';
 import { accountBrandMediaDescriptor } from './account-guest-artifacts.js';
 import {
   accountDisclosurePolicy,
+  brandMediaCompactionPolicy,
   accountHistoryRecord,
   brandMediaHistoryGrants,
   projectedBrandRequests,
@@ -469,10 +470,8 @@ it.each(['empty topics', 'empty calendar', 'records', 'file', 'reference'])(
           anchor: seq,
           claims: {},
           disclosurePolicy: accountDisclosurePolicy,
-          brandMediaGrant: {
-            ...brandMediaGrant,
-            ...(confirmed && { memoryDigest }),
-          },
+          brandMediaGrant,
+          ...(confirmed && { modelMemoryDigest: memoryDigest }),
         } as const;
         appendPluginRecord(session, accountHistoryRecord, proof);
       };
@@ -675,10 +674,8 @@ it.each(['empty topics', 'empty calendar', 'records', 'file', 'reference'])(
           anchor: seq,
           claims: {},
           disclosurePolicy: accountDisclosurePolicy,
-          brandMediaGrant: {
-            ...brandMediaHistoryGrants.get(live.request),
-            memoryDigest,
-          },
+          brandMediaGrant: brandMediaHistoryGrants.get(live.request),
+          modelMemoryDigest: memoryDigest,
         } as const;
         appendPluginRecord(session, accountHistoryRecord, continuationProof);
         session.append(
@@ -745,6 +742,156 @@ it.each(['empty topics', 'empty calendar', 'records', 'file', 'reference'])(
     }
   },
 );
+
+it('rechecks ordinary frames before BrandMedia use and drops unproved compaction history', async () => {
+  const ctx = new Context();
+  await ctx.plugin(ToolRuntime, {});
+  await ctx.plugin(SkillRegistry, {});
+  await ctx.plugin(SystemPrompt, {});
+  await ctx.plugin(SessionStore);
+  const session = ctx.sessions.create(SessionId('ordinary-before-brand'), {});
+  const agent = { id: session.id, session } as Agent;
+  Object.defineProperty(agent, 'ctx', { value: createScope(ctx, agent).ctx });
+  ctx.provide('sessionController', {
+    inspect: async () => ({ events: session.snapshotEvents() }),
+  } as unknown as Context['sessionController']);
+  const lifetime = new AbortController();
+  const signal = lifetime.signal;
+  const append = { surfaceOp: 'append' } as const;
+  const route = { provider: 'openai', model: 'fixture' };
+  const oldGrant = 'sha256:' + 'a'.repeat(64);
+  let grant: string | null = oldGrant;
+  let readable = true;
+  const user = (text: string) =>
+    createUserMessage({
+      source: { kind: 'user' },
+      content: [{ type: 'text', text }],
+    });
+  const first = user(
+    'https://allricevm.bplabs.xyz/r/' +
+      encodeReferenceShortId('a0000000-0000-4000-8000-000000000001'),
+  );
+  const next = user('请继续。');
+  const appendReply = (
+    step: number,
+    text: string,
+    receipt?: {
+      modelMemoryDigest: string;
+      brandMediaGrant?: {
+        version: 1;
+        sessionId: string;
+        grant: string;
+        human: boolean;
+        replayed: boolean;
+        history: BrandMediaHistoryProof[];
+      };
+    },
+  ) => {
+    const { seq } = session.append('step/start', { turn: 1, step });
+    if (receipt) {
+      const record = {
+        phase: 'assistant',
+        anchor: seq,
+        claims: {},
+        disclosurePolicy: accountDisclosurePolicy,
+        ...receipt,
+      } as const;
+      appendPluginRecord(session, accountHistoryRecord, record);
+    }
+    const callId = `regular-${step}` as ToolCallId;
+    const assistant = createAssistantMessage({
+      source: route,
+      content: [
+        { type: 'text', text },
+        {
+          type: 'tool-call',
+          id: callId,
+          name: 'schedule_list',
+          arguments: '{}',
+        },
+      ],
+    });
+    const result = createToolResultMessage({
+      callId,
+      content: [{ type: 'text', text: 'Result: ' + text }],
+      isError: false,
+    });
+    session.append(
+      'assistant/message',
+      { turn: 1, step, message: assistant, stream: [] },
+      append,
+    );
+    session.append('tool/result', { turn: 1, step, message: result }, append);
+    session.append('step/end', { turn: 1, step });
+    return [assistant, result] as const;
+  };
+  const brand = createAccountBrandMedia(
+    ctx,
+    {
+      input: () => next.id,
+      grant: async () => grant,
+      read: async (_agent, _grant, args) =>
+        readable && args && typeof args === 'object' && 'history' in args
+          ? args.history
+          : [],
+    },
+    signal,
+    accountBrandMediaDescriptor,
+  );
+  try {
+    session.append('turn/start', { turn: 1 });
+    session.append('user/message', first, append);
+    const ordinary = appendReply(1, '带资料与记忆来源的普通回复', {
+      modelMemoryDigest: 'sha256:' + 'b'.repeat(64),
+      brandMediaGrant: {
+        version: 1,
+        sessionId: agent.id,
+        grant: oldGrant,
+        human: true,
+        replayed: false,
+        history: [],
+      },
+    });
+    const legacy = appendReply(2, '缺少记忆记录的旧回复');
+    session.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
+    session.append('turn/start', { turn: 2 });
+    session.append('user/message', next, append);
+    const request = {
+      ...route,
+      sessionId: agent.id,
+      messages: [first, ...ordinary, next],
+      signal,
+    } satisfies GenerateOptions;
+    await brand.observe(agent, signal);
+    const live = await brand.prepare(request, joinContextSections);
+    expect(live.request.messages).toEqual(request.messages);
+    expect(live.history).toContainEqual(
+      expect.objectContaining({ kind: 'link' }),
+    );
+    readable = false;
+    const removedSource = await brand.prepare(request, joinContextSections);
+    expect(removedSource.request.messages).toEqual([first, next]);
+    expect(removedSource.history).toBeUndefined();
+    readable = true;
+    grant = null;
+    await brand.observe(agent, signal);
+    const removedGrant = await brand.prepare(request, joinContextSections);
+    expect(removedGrant.request.messages).toEqual([first, next]);
+    const compacted = await brand.prepare(
+      {
+        ...request,
+        purpose: 'compaction',
+        messages: [first, ...ordinary, ...legacy, next],
+      },
+      joinContextSections,
+    );
+    expect(compacted.request.messages).toEqual([first, next]);
+    expect(projectedBrandRequests.has(compacted.request)).toBe(true);
+  } finally {
+    lifetime.abort();
+    await ctx.fiber.dispose();
+  }
+});
 
 it('stops a model title for the hidden BrandMedia root before reference issuance', async () => {
   const ctx = new Context();
@@ -958,18 +1105,22 @@ it('withholds BrandMedia-derived history through native compaction and pruning',
       compactionId: ReturnType<typeof CompactionId>,
       turn: number,
       shadowedSeqs: SessionSeq[],
-      source: 'model' | 'static',
+      source: 'model' | 'static' | 'legacy-model',
     ) {
       const start = shadowedSeqs[0]!;
       const end = shadowedSeqs.at(-1)!;
       const opened = session.append('compaction/start', { compactionId, turn });
-      appendPluginRecord(session, accountHistoryRecord, {
+      const proof = {
         phase: 'compaction',
         anchor: opened.seq,
         claims: {},
         disclosurePolicy: accountDisclosurePolicy,
         protectedKinds: ['brand-media'],
-      });
+        ...(source !== 'legacy-model' && {
+          brandMediaCompaction: brandMediaCompactionPolicy,
+        }),
+      } as const;
+      appendPluginRecord(session, accountHistoryRecord, proof);
       const data = {
         compactionId,
         summary: [...message.content],
@@ -981,7 +1132,7 @@ it('withholds BrandMedia-derived history through native compaction and pruning',
         model: 'placeholder',
       };
       const summary =
-        source === 'model'
+        source !== 'static'
           ? session.append('compaction/summary', {
               ...data,
               llmStreamCall: true,
@@ -1006,7 +1157,13 @@ it('withholds BrandMedia-derived history through native compaction and pruning',
         { type: 'text', text: 'Private summary from the supplied index' },
       ],
     });
-    addAssistant(memorySummary, 1, 1);
+    const oldMemory = addAssistant(memorySummary, 1, 1);
+    const oldCompactionId = CompactionId('old-memory');
+    const oldCheckpoint = createUserMessage({
+      source: { kind: 'compact-checkpoint', compactionId: oldCompactionId },
+      content: [{ type: 'text', text: 'Old checkpoint repeated the memory' }],
+    });
+    compact(oldCheckpoint, oldCompactionId, 1, [oldMemory.seq], 'legacy-model');
     const publicCall = assistant('public_tool', 'Public material');
     addAssistant(publicCall, 1, 1);
     const publicResult = addResult('public_tool', 'Long public result', 1, 1);
@@ -1091,6 +1248,7 @@ it('withholds BrandMedia-derived history through native compaction and pruning',
           messages: [
             publicCall,
             pruned,
+            oldCheckpoint,
             checkpoint,
             priorReply,
             goal,

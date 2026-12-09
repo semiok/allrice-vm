@@ -2918,15 +2918,26 @@ export function createProductionNativeModelExecution(
         },
         readBrandMediaMemoryFrames(call) {
           const entry = calls.get(call.native.callId);
-          const frames = entry?.account?.brandMediaMemoryFrames;
-          if (!frames) return;
           if (
-            !entry?.delivery ||
+            !entry?.account ||
+            call.native.attemptKind !== 'assistant' ||
+            call.native.parentSessionId ||
+            call.native.scheduledMessageIds ||
+            call.native.scheduledOnly ||
+            call.native.goal ||
+            call.native.brandMediaAi ||
+            entry.account.rootRelay ||
+            call.context.actor.type !== 'user'
+          )
+            return;
+          if (
+            !entry.delivery ||
             !entry.persisted ||
             JSON.stringify(call) !== JSON.stringify(entry.call)
           )
             return reject();
-          return frames;
+          // An ordinary step can later be part of BrandMedia history.
+          return entry.account.brandMediaMemoryFrames ?? [];
         },
         teamModelDispatchGuard(call, signal) {
           const entry = calls.get(call.native.callId);

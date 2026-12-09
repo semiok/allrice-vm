@@ -61,6 +61,7 @@ import type { ReadAccountToolLease } from './account-capabilities/team-lease.js'
 import type { AccountScheduleWrite } from './account-host/wire.js';
 import {
   accountDisclosurePolicy,
+  brandMediaCompactionPolicy,
   brandMediaHistoryGrants,
   projectedBrandRequests,
   readAccountToolDisclosure,
@@ -2706,6 +2707,8 @@ export function installAccountEmployeeToolGuard(
               if (protectGoalHistory) protectedKinds.push('goal');
             }
             if (brandHistoryProjected) protectedKinds.push('brand-media');
+            const brandCompaction =
+              brandHistoryProjected && request.purpose === 'compaction';
             const recordDisclosure =
               protectedKinds.length > 0 ||
               brandMediaGrant ||
@@ -2724,15 +2727,15 @@ export function installAccountEmployeeToolGuard(
                     names: finalSubagent.map(({ name }) => name),
                   }
                 : undefined;
-            if (
-              !history.hasHistory &&
-              !admittedHistory?.teamEpoch &&
-              !admittedHistory?.subagentEpoch &&
-              !teamTools &&
-              !subagentTools &&
-              !recordDisclosure
-            )
-              return;
+            const recordsHistory =
+              history.hasHistory ||
+              admittedHistory?.teamEpoch ||
+              admittedHistory?.subagentEpoch ||
+              teamTools ||
+              subagentTools ||
+              recordDisclosure;
+            const recordsMemory = options.brandMedia && !request.purpose;
+            if (!recordsHistory && !recordsMemory) return;
             const record = history.prove(
               request.purpose ?? 'assistant',
               admittedHistory ?? {},
@@ -2747,14 +2750,19 @@ export function installAccountEmployeeToolGuard(
                       protectedKinds,
                       disclosurePolicy: accountDisclosurePolicy,
                       ...(brandMediaGrant && { brandMediaGrant }),
+                      ...(brandCompaction && {
+                        brandMediaCompaction: brandMediaCompactionPolicy,
+                      }),
                     } as const)
                   : record;
-              options.appendAccountHistory?.(session, proved);
-              if (record.phase === 'assistant' && brandMediaGrant)
-                appendBrandMediaMemory = (memoryDigest) => {
+              if (recordsHistory)
+                options.appendAccountHistory?.(session, proved);
+              if (record.phase === 'assistant' && recordsMemory)
+                appendBrandMediaMemory = (modelMemoryDigest) => {
                   const stamped = {
                     ...proved,
-                    brandMediaGrant: { ...brandMediaGrant, memoryDigest },
+                    disclosurePolicy: accountDisclosurePolicy,
+                    modelMemoryDigest,
                   };
                   options.appendAccountHistory?.(session, stamped);
                   appendBrandMediaMemory = undefined;

@@ -18,6 +18,7 @@ export type AccountToolDisclosure = Readonly<{
 }>;
 
 export type BrandMediaFrame = {
+  branded: boolean;
   history: BrandMediaHistoryProof[];
   sameGrant: boolean;
   replayed: boolean;
@@ -33,6 +34,7 @@ export function usesBrandMediaMemory(frame: BrandMediaFrame | undefined) {
 export type DisclosureKind = 'human-tools' | 'brand-media' | 'goal';
 export const accountHistoryRecord = 'plugin:allrice/account-history-proof';
 export const accountDisclosurePolicy = 2;
+export const brandMediaCompactionPolicy = 1;
 export const projectedBrandRequests = new WeakSet<GenerateOptions>();
 export function requiresHumanAccountInput(name: string) {
   return (
@@ -50,7 +52,6 @@ type BrandMediaHistoryGrant = BrandMediaHistoryIdentity & {
   human: boolean;
   replayed: boolean;
   history: BrandMediaHistoryProof[];
-  memoryDigest?: string;
 };
 export const brandMediaHistoryGrants = new WeakMap<
   GenerateOptions,
@@ -179,15 +180,35 @@ export function readAccountToolDisclosure(
         protectedKinds,
         disclosurePolicy,
         brandMediaGrant,
+        modelMemoryDigest,
+        brandMediaCompaction,
       } = pluginEvent.data as Record<string, unknown>;
       const projected =
         disclosurePolicy === accountDisclosurePolicy &&
         Array.isArray(protectedKinds) &&
         protectedKinds.includes(kind);
       if (phase === 'compaction' && compacting && anchor === compacting.anchor)
-        compacting.projected = projected;
+        compacting.projected =
+          projected &&
+          (kind !== 'brand-media' ||
+            brandMediaCompaction === brandMediaCompactionPolicy);
       if (phase === 'assistant' && step && anchor === step.anchor) {
         step.projected = projected;
+        const memoryDigest =
+          kind === 'brand-media' &&
+          disclosurePolicy === accountDisclosurePolicy &&
+          typeof modelMemoryDigest === 'string' &&
+          /^sha256:[a-f0-9]{64}$/u.test(modelMemoryDigest)
+            ? modelMemoryDigest
+            : undefined;
+        if (memoryDigest)
+          step.brandFrame = {
+            branded: false,
+            history: [],
+            sameGrant: false,
+            replayed: false,
+            memoryDigest,
+          };
         if (
           kind === 'brand-media' &&
           disclosurePolicy === accountDisclosurePolicy &&
@@ -218,19 +239,19 @@ export function readAccountToolDisclosure(
               brandMediaGrant.sessionId === brandMedia.sessionId &&
               brandMediaGrant.grant === brandMedia.grant,
             );
-            const memoryDigest =
-              'memoryDigest' in brandMediaGrant &&
-              typeof brandMediaGrant.memoryDigest === 'string' &&
-              /^sha256:[a-f0-9]{64}$/u.test(brandMediaGrant.memoryDigest)
-                ? brandMediaGrant.memoryDigest
-                : undefined;
             step.authorized =
               sameGrant &&
               brandMedia?.restoreHistory !== false &&
               brandMediaGrant.human === true &&
               memoryDigest !== undefined;
             const replayed = brandMediaGrant.replayed === true;
-            step.brandFrame = { history, sameGrant, replayed, memoryDigest };
+            step.brandFrame = {
+              branded: true,
+              history,
+              sameGrant,
+              replayed,
+              memoryDigest,
+            };
           }
         }
       }
@@ -335,7 +356,7 @@ export function readAccountToolDisclosure(
                   (seq) =>
                     restrictedSequences.has(seq) || memorySequences.has(seq),
                 )
-              : restrictedSequences.size > 0 || memorySequences.size > 0
+              : kind === 'brand-media' || restrictedSequences.size > 0
           )
             hide(id, event.seq);
         } else if (inputKind === 'tool-goal') {
@@ -367,7 +388,9 @@ export function readAccountToolDisclosure(
         const authorizedReply = currentStep?.authorized === true;
         const frame = currentStep?.brandFrame;
         let frameHistory: BrandMediaHistoryProof[] | undefined;
-        afterMemoryFrame = usesBrandMediaMemory(frame);
+        afterMemoryFrame =
+          kind === 'brand-media' &&
+          (!frame?.memoryDigest || usesBrandMediaMemory(frame));
         if (afterMemoryFrame) memorySequences.add(event.seq);
         if (frame) {
           const sources = new Map(turnSources);

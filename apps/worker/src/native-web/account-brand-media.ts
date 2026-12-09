@@ -567,22 +567,28 @@ export function createAccountBrandMedia(
         historyGrant && proof && proof.human && !automationInputId
           ? []
           : undefined;
+      const withoutMemoryAuthority =
+        Boolean(request.purpose || automationInputId) || !proof || !proof.human;
       const history =
         request.sessionId &&
         (automationInputId ||
           request.purpose ||
           (proof && turns.get(proof.agent)?.usedBrandMedia) ||
-          (memoryFrames &&
-            historyInput.some(({ role }) => role === 'assistant')) ||
           historyInput.some(
             (message) =>
-              hasBrandCall(message) ||
+              message.role === 'assistant' ||
               ['compact-checkpoint', 'goal', 'schedule'].includes(
                 message.source?.kind ?? '',
               ),
           )) &&
-        (await ctx.get('sessionController')?.inspect(request.sessionId, signal))
-          ?.events;
+        ((proof && proof.agent.id === request.sessionId
+          ? proof.agent.session?.snapshotEvents?.()
+          : undefined) ??
+          (
+            await ctx
+              .get('sessionController')
+              ?.inspect(request.sessionId, signal)
+          )?.events);
       signal.throwIfAborted();
       const disclosure = history
         ? readAccountToolDisclosure(
@@ -601,7 +607,7 @@ export function createAccountBrandMedia(
         : undefined;
       const sources = new Map<string, BrandMediaHistoryProof>();
       const currentResults = new Map<string, string>();
-      const currentFrames = new Map<string, BrandMediaFrame>();
+      const sourceFrames = new Map<string, BrandMediaFrame>();
       const withheldFrames = new Set<string>();
       let assistantId: string | undefined;
       let brandCallIds = new Set<string>();
@@ -615,16 +621,20 @@ export function createAccountBrandMedia(
         if (
           !memoryFrames &&
           message.role === 'assistant' &&
-          usesBrandMediaMemory(frame)
+          ((request.purpose && !frame?.memoryDigest) ||
+            ((withoutMemoryAuthority || frame?.branded) &&
+              usesBrandMediaMemory(frame)))
         )
           withheldFrames.add(message.id);
+        if (
+          message.role === 'assistant' &&
+          frame &&
+          (frame.branded || memoryFrames || withoutMemoryAuthority) &&
+          (frame.history.length || frame.replayed || frame.unproven)
+        )
+          sourceFrames.set(message.id, frame);
         if (index < currentInput) continue;
         if (message.role === 'assistant') {
-          if (
-            frame &&
-            (frame.history.length || frame.replayed || frame.unproven)
-          )
-            currentFrames.set(message.id, frame);
           assistantId = message.id;
           brandCallIds = new Set(
             message.content.flatMap((block) =>
@@ -648,8 +658,8 @@ export function createAccountBrandMedia(
             sources.set(brandMediaHistoryKey(pin), pin);
       }
       collect(currentResults.keys());
-      for (const frame of currentFrames.values())
-        if (frame.sameGrant)
+      for (const frame of sourceFrames.values())
+        if (memoryFrames && (!frame.branded || frame.sameGrant))
           for (const pin of frame.history)
             sources.set(brandMediaHistoryKey(pin), pin);
       collect(
@@ -704,9 +714,10 @@ export function createAccountBrandMedia(
           current(disclosure?.brandSources.get(id)),
         ),
       );
-      for (const [id, frame] of currentFrames)
+      for (const [id, frame] of sourceFrames)
         if (
-          !frame.sameGrant ||
+          !memoryFrames ||
+          (frame.branded && !frame.sameGrant) ||
           !frame.memoryDigest ||
           frame.unproven ||
           !current(frame.history)
@@ -720,7 +731,8 @@ export function createAccountBrandMedia(
           if (message.role !== 'assistant' || withheldFrames.has(message.id))
             continue;
           const frame = disclosure?.brandFrames.get(message.id);
-          if (!frame?.sameGrant || !frame.memoryDigest) continue;
+          if (!frame?.memoryDigest || (frame.branded && !frame.sameGrant))
+            continue;
           const memory = { messageId: message.id, digest: frame.memoryDigest };
           const bytes = Buffer.byteLength(JSON.stringify(memory)) + 1;
           if (memoryFrames.length === 128 || bytes > availableBytes) {
@@ -739,7 +751,7 @@ export function createAccountBrandMedia(
         (id) => !current(disclosure?.brandSources.get(id)),
       );
       const replayed =
-        [...currentFrames].some(
+        [...sourceFrames].some(
           ([id, frame]) => frame.replayed && !withheldFrames.has(id),
         ) ||
         request.messages.some(
@@ -754,19 +766,20 @@ export function createAccountBrandMedia(
         turn.usedBrandMedia = true;
         turn.replayed = true;
       }
+      const hasSourceHistory = [...sourceFrames].some(
+        ([id, frame]) => !withheldFrames.has(id) && frame.history.length > 0,
+      );
       const hideTransferTools =
         brandDerived ||
+        hasSourceHistory ||
         Boolean(turn && turn.input === input && turn.usedBrandMedia);
       const blockTransfer =
         (turn?.input === input && turn?.replayed === true) ||
-        (hideTransferTools &&
-          ((!dropCurrentBrand &&
-            retainedResults.some(
-              (id) => (disclosure?.brandSources.get(id)?.length ?? 0) > 0,
-            )) ||
-            [...currentFrames].some(
-              ([id, frame]) => !withheldFrames.has(id) && frame.history.length,
-            )));
+        hasSourceHistory ||
+        (!dropCurrentBrand &&
+          retainedResults.some(
+            (id) => (disclosure?.brandSources.get(id)?.length ?? 0) > 0,
+          ));
       // Search and schedule publish on a different boundary. Keep the
       // protected content inside the freshly authorized model request.
       if (proof && request.signal) {
@@ -792,13 +805,16 @@ export function createAccountBrandMedia(
           withheldFrames,
         },
       );
-      if (history && (!admitted || !hideTransferTools))
+      if (
+        (history || request.purpose === 'compaction') &&
+        (!admitted || !hideTransferTools)
+      )
         projectedBrandRequests.add(projected);
       const carried = new Map<string, BrandMediaHistoryProof>();
       for (const message of projected.messages) {
         const pins =
           message.role === 'assistant'
-            ? (currentFrames.get(message.id)?.history ??
+            ? (sourceFrames.get(message.id)?.history ??
               (authorized.has(message.id)
                 ? disclosure?.brandSources.get(message.id)
                 : undefined))
@@ -876,6 +892,13 @@ export function projectAccountBrandMediaRequest(
         !authorizedReply &&
         message.id &&
         projection.disclosure?.hidden.has(message.id)
+      )
+        return [];
+      if (
+        request.purpose === 'compaction' &&
+        !projection.disclosure &&
+        message.role === 'user' &&
+        source?.kind === 'compact-checkpoint'
       )
         return [];
       if (message.role === 'assistant') {
