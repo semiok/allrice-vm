@@ -1606,7 +1606,9 @@ export function observeNativePrompts(scope, lifetime, capture) {
                     code: 'TOOL_INPUT_INVALID',
                     text: vocational
                       ? '参数编码后过大。请缩短内容后再提交。'
-                      : '记忆参数编码后过大。请缩短 summary 或 details 后再提交。',
+                      : fact.name === 'mcp__allrice__memory_read'
+                        ? 'number 必须是本轮记忆索引里出现的 1–100 整数。'
+                        : '记忆参数编码后过大。请缩短 summary 或 details 后再提交。',
                   }
                 : null;
             const active = globalThis.AbortSignal.any([

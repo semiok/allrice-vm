@@ -18,6 +18,7 @@ import {
 } from '@allrice/database';
 import {
   BrowserActionSchema,
+  BrowserUrlSchema,
   CloudCommandInputSchema,
   ProjectWorkspaceCommandSchema,
   ProjectExecuteInputSchema,
@@ -116,6 +117,35 @@ export const dEntryReconciliationExportArguments = z.strictObject({
   artifactId: UuidSchema,
   fileName: z.string().trim().min(1).max(120),
   parentObjectId: UuidSchema.optional(),
+});
+
+// Match the private input parse in createDEntryBrowserRun. The native Run
+// and browser ledger still authorize the request.
+export const dEntryBrowserRunArguments = z.strictObject({
+  url: BrowserUrlSchema,
+  steps: z
+    .array(
+      z.discriminatedUnion('type', [
+        z.strictObject({
+          type: z.literal('waitFor'),
+          selector: z.string().trim().min(1).max(512),
+          timeoutMs: z.int().positive().max(30_000).optional(),
+        }),
+        z.strictObject({
+          type: z.literal('followLink'),
+          selector: z.string().trim().min(1).max(512),
+        }),
+        z.strictObject({
+          type: z.literal('scroll'),
+          direction: z.enum(['up', 'down']).optional(),
+          pixels: z.int().positive().max(5_000).optional(),
+        }),
+      ]),
+    )
+    .max(12)
+    .optional(),
+  captureScreenshot: z.boolean().optional(),
+  maxCharacters: z.int().positive().max(100_000).optional(),
 });
 
 type Dispatch = () => Promise<unknown>;

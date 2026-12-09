@@ -31,6 +31,7 @@ import { z } from 'zod';
 import { dEntryWorkspaceExportArguments } from '../tool-broker/handlers/delivery.js';
 import {
   DEntryVocationalInputError,
+  dEntryBrowserRunArguments,
   dEntryDocumentReadArguments,
   dEntryReconciliationExportArguments,
   dEntrySkillReadArguments,
@@ -70,7 +71,7 @@ type VocationalAccount = Pick<
 const vocationalToolSpecifications: Partial<
   Record<
     (typeof vocationalManagedToolNames)[number],
-    { description?: string; schema: z.ZodType }
+    { description?: string; schema: z.ZodType; publishSchema?: false }
   >
 > = {
   'workspace.export.create': {
@@ -85,9 +86,15 @@ const vocationalToolSpecifications: Partial<
   },
   'workspace.reconciliation.export': {
     schema: dEntryReconciliationExportArguments,
+    publishSchema: false,
   },
   'workspace.skill.read': {
     schema: dEntrySkillReadArguments,
+    publishSchema: false,
+  },
+  'browser.run': {
+    schema: dEntryBrowserRunArguments,
+    publishSchema: false,
   },
   'cloud.process.execute': {
     description:
@@ -140,9 +147,10 @@ export const vocationalTools: NonNullable<
       ref,
       name: 'mcp__allrice__vocational_' + manifest.dshWireName,
       description: spec?.description ?? definition.description,
-      parameters: spec
-        ? z.toJSONSchema(spec.schema, { io: 'input', unrepresentable: 'any' })
-        : definition.inputSchema,
+      parameters:
+        spec && spec.publishSchema !== false
+          ? z.toJSONSchema(spec.schema, { io: 'input', unrepresentable: 'any' })
+          : definition.inputSchema,
     };
     return { ...declaration, version: runtimePolicyDigest(declaration) };
   }),

@@ -275,6 +275,7 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
     ['browser', 'revoked'],
     ['browser', 'revoked_before_dispatch'],
     ['browser', 'late_grant_revoked'],
+    ['browser', 'native_input_rejection'],
     ['reconciliation', 'completed'],
     ['reconciliation', 'native_upload'],
     ['reconciliation', 'render_failed'],
@@ -718,42 +719,43 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
           },
         };
         const execution = { runId, executionId };
-        const admission =
-          outcome === 'native_ingress'
-            ? await prepareVocationalAdmission(
-                {
-                  context: f.context,
-                  session: f.a,
-                  memoryPrompt: { revoked: signal, register() {} },
-                  vocationalSource: {
-                    ...f.initial,
-                    taskId: runId,
-                    taskClaimId: armed.claimId,
-                    loginSessionId: f.context.sessionId!,
-                  },
-                  goal: undefined,
-                  messages: undefined,
-                  attempt: { delegated: false },
-                  execution,
-                  async lockVocationalAdmission(active, tx) {
-                    await assertDEntryAccountHostWriter(tx, f.initial, true);
-                    active.throwIfAborted();
-                  },
-                  async assertAdmission(active) {
-                    active.throwIfAborted();
-                  },
+        const nativeIngress =
+          outcome === 'native_ingress' || outcome === 'native_input_rejection';
+        const admission = nativeIngress
+          ? await prepareVocationalAdmission(
+              {
+                context: f.context,
+                session: f.a,
+                memoryPrompt: { revoked: signal, register() {} },
+                vocationalSource: {
+                  ...f.initial,
+                  taskId: runId,
+                  taskClaimId: armed.claimId,
+                  loginSessionId: f.context.sessionId!,
                 },
-                {
-                  request: null,
-                  human,
-                  proofState: 'adopted',
-                  vocationalToolVersions: vocationalTools
-                    .filter(({ ref }) => tools.has(ref))
-                    .map(({ name, version }) => ({ name, version })),
+                goal: undefined,
+                messages: undefined,
+                attempt: { delegated: false },
+                execution,
+                async lockVocationalAdmission(active, tx) {
+                  await assertDEntryAccountHostWriter(tx, f.initial, true);
+                  active.throwIfAborted();
                 },
-                signal,
-              )
-            : undefined;
+                async assertAdmission(active) {
+                  active.throwIfAborted();
+                },
+              },
+              {
+                request: null,
+                human,
+                proofState: 'adopted',
+                vocationalToolVersions: vocationalTools
+                  .filter(({ ref }) => tools.has(ref))
+                  .map(({ name, version }) => ({ name, version })),
+              },
+              signal,
+            )
+          : undefined;
         const observed = {
           executionId,
           nativeSessionId,
@@ -810,7 +812,7 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
                 ${tx.json({ ...observed, source: 'dsh-native-tool-operation-v1', kind: 'witness' })})`;
           },
         );
-        if (outcome === 'native_ingress') {
+        if (nativeIngress) {
           if (!admission) throw Error('Missing vocational admission');
           const call = {
             admission,
@@ -849,6 +851,25 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
             storageRoot: isolated.storageRoot,
             signal,
           };
+          if (outcome === 'native_input_rejection') {
+            await expect(
+              executeVocationalCall({
+                ...call,
+                args: {
+                  ...browserArgs,
+                  steps: [{ type: 'waitFor', selector: ' ' }],
+                },
+              }),
+            ).resolves.toMatchObject({
+              outcome: 'rejected',
+              code: 'TOOL_INPUT_INVALID',
+              text: expect.stringContaining('steps'),
+            });
+            expect(
+              await db`select id from allrice_runtime_operations where run_id=${runId}`,
+            ).toHaveLength(0);
+            return;
+          }
           const flushed = await executeVocationalCall(call);
           expect(flushed.outcome).toBe('result');
           const word = JSON.parse(flushed.text);
