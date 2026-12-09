@@ -4,7 +4,7 @@ import {
   type createAccountAntCollab,
 } from './account-ant-collab.js';
 import {
-  canTransferReplayedReply,
+  canTransferProtectedReply,
   type createAccountBrandMedia,
 } from './account-brand-media.js';
 import type { AccountBrandMediaGrantReceipt } from './account-capabilities/brand-media-wire.js';
@@ -1899,8 +1899,8 @@ export function installAccountEmployeeToolGuard(
     if (
       ((isAccountAntCollabTool(exec.name) || isSubagentTool(exec.name)) &&
         options.brandMedia?.hasProtectedContext(access.agent, previous)) ||
-      (canTransferReplayedReply(exec.name) &&
-        options.brandMedia?.blocksReplayedTransfer(access.agent, previous))
+      (canTransferProtectedReply(exec.name) &&
+        options.brandMedia?.blocksProtectedTransfer(access.agent, previous))
     )
       throw Error(unavailable);
     const assistant = assistants.get(access.agent.session);

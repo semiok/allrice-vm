@@ -44,6 +44,7 @@ import {
   type EmployeeFileMentionPin,
   type BrandMediaArticle,
   type BrandMediaHistoryProof,
+  type ContentPrincipal,
   type BrandMediaReadInput,
   type BrandMediaReadResult,
   type BrandMediaTopic,
@@ -1856,14 +1857,17 @@ export async function authorizeAccountBrandMediaHistory(
   employee: AccountBrandMediaEmployee & { threadId: string },
   history: readonly BrandMediaHistoryProof[],
   lock: boolean,
+  readLockedPrincipal?: () => Promise<ContentPrincipal | null>,
 ) {
   const scope = accountBrandMediaScope(employee);
   if (!history.length) return { allowed: [] };
-  const principal = await readContentPrincipal(
-    { ...context, workspaceId: scope.workspaceId },
-    tx,
-    lock,
-  );
+  const principal = await (lock && readLockedPrincipal
+    ? readLockedPrincipal()
+    : readContentPrincipal(
+        { ...context, workspaceId: scope.workspaceId },
+        tx,
+        lock,
+      ));
   if (
     principal?.userId !== scope.ownerId ||
     principal.organizationId !== scope.organizationId

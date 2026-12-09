@@ -4,6 +4,7 @@ import {
   PLATFORM_WORK_MODELS,
   PlatformModelConfigurationSchema,
   sameDEntryEmployeeSessionTarget,
+  type ContentPrincipal,
   type DEntryAccountHostKey,
   type DEntryEmployeeSessionBinding,
   type RequestContext,
@@ -24,6 +25,7 @@ import {
 const effort = PlatformModelConfigurationSchema.shape.reasoningEffort;
 const model = z.enum(PLATFORM_WORK_MODELS);
 type Sql = ReturnType<typeof getDatabase> | TransactionSql;
+type ReadLockedPrincipal = () => Promise<ContentPrincipal | null>;
 type ModelThread = Pick<
   DEntryEmployeeSessionBinding,
   | 'threadId'
@@ -365,9 +367,10 @@ export async function withDEntryAccountFirstModelDispatch(
   lockExecution?: (
     tx: Sql,
     active: AbortSignal,
+    readLockedPrincipal?: ReadLockedPrincipal,
   ) => Promise<void | (() => void)>,
 ) {
-  async function lockBrowser(tx: Sql, context: RequestContext) {
+  function lockBrowserPrincipal(tx: Sql, context: RequestContext) {
     if (
       !context.sessionId ||
       context.actor.type !== 'user' ||
@@ -376,11 +379,17 @@ export async function withDEntryAccountFirstModelDispatch(
       context.workspaceId !== target.workspaceId
     )
       throw deny();
+    return readContentPrincipal(context, tx, true);
+  }
+  async function lockBrowser(
+    tx: Sql,
+    context: RequestContext,
+    readLockedPrincipal: ReadLockedPrincipal,
+  ) {
     // Allow normal last-seen writes to finish without holding the provider
     // socket through a stalled identity transaction.
     await tx`set local lock_timeout = '250ms'`;
-    if (!(await readContentPrincipal(context, tx, true))?.writable)
-      throw deny();
+    if (!(await readLockedPrincipal())?.writable) throw deny();
     const deadline = await readDEntryLoginDispatchDeadline(tx, context);
     // Read the operative rows, so archive or unassignment either wins first
     // or waits for the owned write. Refuse a contended gate without blocking.
@@ -404,15 +413,29 @@ export async function withDEntryAccountFirstModelDispatch(
     };
   }
   async function locked(tx: Sql, active: AbortSignal) {
+    let principal: ReturnType<ReadLockedPrincipal> | undefined;
+    const readLockedPrincipal = context
+      ? () => {
+          active.throwIfAborted();
+          // The history gate can acquire the same browser principal before
+          // locking its sources. The read is shared only inside this writer.
+          return (principal ??= lockBrowserPrincipal(tx, context));
+        }
+      : undefined;
     let assertExecutionCurrent: void | (() => void) = undefined;
     if (lockExecution) {
       await tx`select set_config('lock_timeout', '500ms', true),
         set_config('statement_timeout', '1500ms', true)`;
-      assertExecutionCurrent = await lockExecution(tx, active);
+      assertExecutionCurrent = await lockExecution(
+        tx,
+        active,
+        readLockedPrincipal,
+      );
     }
-    const assertLoginCurrent = context
-      ? await lockBrowser(tx, context)
-      : undefined;
+    const assertLoginCurrent =
+      context && readLockedPrincipal
+        ? await lockBrowser(tx, context, readLockedPrincipal)
+        : undefined;
     if (target.codex) await lockNativeMemoryCodexDispatch(tx, target.codex);
     active.throwIfAborted();
     if (!assertLoginCurrent && !assertExecutionCurrent)

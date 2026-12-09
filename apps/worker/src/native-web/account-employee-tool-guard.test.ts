@@ -1003,7 +1003,7 @@ it('blocks schedule prompt writes from restored BrandMedia history before native
       expect(fixture.ctx.tools.get('schedule_create')).toBeDefined(),
     );
     const history = vi
-      .spyOn(fixture.brandMedia!, 'blocksReplayedTransfer')
+      .spyOn(fixture.brandMedia!, 'blocksProtectedTransfer')
       .mockReturnValue(true);
     const reminder = {
       prompt: fixture.reminder.prompt,

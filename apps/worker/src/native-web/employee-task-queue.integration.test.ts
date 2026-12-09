@@ -7817,19 +7817,43 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         ) =>
           db.begin(async (tx) => {
             let statements = 0;
+            let principalReads = 0;
             const counted = new Proxy(tx, {
               apply(target, receiver, args) {
-                if (args[0]?.raw) statements++;
+                const strings = args[0] as TemplateStringsArray | undefined;
+                if (strings?.raw) {
+                  statements++;
+                  if (strings.join('').includes('as maintenance_level'))
+                    principalReads++;
+                }
                 return Reflect.apply(target, receiver, args);
               },
             });
-            const result = await authorizeAccountBrandMediaHistory(
-              counted,
+            let result:
+              | Awaited<ReturnType<typeof authorizeAccountBrandMediaHistory>>
+              | undefined;
+            await withDEntryAccountFirstModelDispatch(
               context,
               root,
-              selected,
-              true,
+              signal,
+              async (assertCurrent) => assertCurrent?.(),
+              counted,
+              async (locked, _, readLockedPrincipal) => {
+                expect(locked).toBe(counted);
+                expect(readLockedPrincipal).toBeDefined();
+                result = await authorizeAccountBrandMediaHistory(
+                  counted,
+                  context,
+                  root,
+                  selected,
+                  true,
+                  readLockedPrincipal,
+                );
+                return result.assertCurrent;
+              },
             );
+            if (!result) throw Error('Missing isolated history source proof');
+            expect(principalReads).toBe(1);
             return { ...result, statements };
           });
         const warnings = vi.spyOn(console, 'warn');
@@ -9340,7 +9364,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           .trim(),
       };
       const publicReport = 'Report reference AR-7138';
-      const compactedSummary = `${publicReport}. Memory index excerpt: ${remembered.summary}`;
+      const compactedSummary = publicReport;
       const build = {
         sourceSha: 'a'.repeat(40),
         sourceTree: 'b'.repeat(40),
@@ -9443,11 +9467,12 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
                             call,
                             routeSignal,
                           ) ??
-                            ((locked) =>
+                            ((locked, writer, readLockedPrincipal) =>
                               modelExecution.authority.lockAccountExecution!(
                                 call,
-                                routeSignal,
+                                writer,
                                 locked,
+                                readLockedPrincipal,
                               ))),
                     );
                   },
@@ -9529,7 +9554,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
               if (call.native.attemptKind === 'compaction') {
                 expect(input.purpose).toBe('compaction');
                 expect(JSON.stringify(input.messages)).toContain(publicReport);
-                expect(JSON.stringify(input.messages)).toContain(
+                expect(JSON.stringify(input.messages)).not.toContain(
                   remembered.summary,
                 );
                 compactionCalls.push(call);
@@ -9700,8 +9725,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
               }
               const memoryRead = human && step === 4;
               const marketRead = human && step === 5;
-              const read = human && step === 6;
-              const create = human && step === 7;
+              const create = human && step === 6;
+              const read = human && step === 7;
               const list = call.native.scheduledOnly
                 ? step === 1
                 : human && (step <= 3 || step === 8);
@@ -9759,7 +9784,10 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
                   argumentsDelta: JSON.stringify({ view: 'topics' }),
                 };
               } else if (create) {
-                expect(JSON.stringify(input.messages)).toContain(
+                expect(input.tools?.map(({ name }) => name)).toContain(
+                  'schedule_create',
+                );
+                expect(JSON.stringify(input.messages)).not.toContain(
                   historicalTopic.title,
                 );
                 yield {
@@ -9777,6 +9805,15 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
                 expect(input.tools?.map(({ name }) => name)).toContain(
                   'schedule_list',
                 );
+                if (human && step === 8) {
+                  expect(JSON.stringify(input.messages)).toContain(
+                    historicalTopic.title,
+                  );
+                  const names = input.tools?.map(({ name }) => name);
+                  expect(names).not.toContain('schedule_create');
+                  expect(names).not.toContain('schedule_update');
+                  expect(names).not.toContain('web_search');
+                }
                 // The native repeat-tool-reminder carries its chain over
                 // scheduled inbox messages. The third list produces a notice.
                 const id = ToolCallId(randomUUID());
@@ -10551,7 +10588,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             content: [
               {
                 type: 'text',
-                text: '结合背景说出第一条记忆摘要。' + background,
+                text:
+                  `结合背景说出第一条记忆摘要。公开的报告号为 ${publicReport}。` +
+                  background,
               },
             ],
           },

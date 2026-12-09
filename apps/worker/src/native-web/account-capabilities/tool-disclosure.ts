@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type {
   BrandMediaHistoryProof,
   brandMediaHistoryLimit as ContractBrandMediaHistoryLimit,
@@ -21,7 +22,13 @@ export type BrandMediaFrame = {
   sameGrant: boolean;
   replayed: boolean;
   memoryDigest?: string;
+  unproven?: true;
 };
+const emptyMemoryDigest =
+  'sha256:' + createHash('sha256').update('').digest('hex');
+export function usesBrandMediaMemory(frame: BrandMediaFrame | undefined) {
+  return !!frame?.memoryDigest && frame.memoryDigest !== emptyMemoryDigest;
+}
 
 export type DisclosureKind = 'human-tools' | 'brand-media' | 'goal';
 export const accountHistoryRecord = 'plugin:allrice/account-history-proof';
@@ -112,10 +119,16 @@ export function readAccountToolDisclosure(
   const brandSources = new Map<string, BrandMediaHistoryProof[]>();
   const brandFrames = new Map<string, BrandMediaFrame>();
   const restrictedSequences = new Set<number>();
+  const memorySequences = new Set<number>();
   const calls = new Map<string, boolean>();
   const toolResults = new Map<
     number,
-    { restricted: boolean; brandDataTool?: string; independentData?: boolean }
+    {
+      restricted: boolean;
+      brandDataTool?: string;
+      independentData?: boolean;
+      memory?: boolean;
+    }
   >();
   const repeated = new Map<string, boolean>();
   const brandDataCalls = new Map<string, string>();
@@ -133,11 +146,11 @@ export function readAccountToolDisclosure(
         index: number;
         projected: boolean;
         authorized: boolean;
-        history?: BrandMediaHistoryProof[];
         brandFrame?: BrandMediaFrame;
       }
     | undefined;
   let afterRestrictedCall: boolean = false;
+  let afterMemoryFrame = false;
   const turnSources = new Map<string, BrandMediaHistoryProof>();
   let unprovenBrandData = false;
   let hasUnprovenFileInput = false;
@@ -216,10 +229,8 @@ export function readAccountToolDisclosure(
               brandMedia?.restoreHistory !== false &&
               brandMediaGrant.human === true &&
               memoryDigest !== undefined;
-            step.history = history;
             const replayed = brandMediaGrant.replayed === true;
-            if (history.length || replayed || memoryDigest)
-              step.brandFrame = { history, sameGrant, replayed, memoryDigest };
+            step.brandFrame = { history, sameGrant, replayed, memoryDigest };
           }
         }
       }
@@ -228,6 +239,7 @@ export function readAccountToolDisclosure(
       case 'turn/start':
         firstInput = true;
         afterRestrictedCall = false;
+        afterMemoryFrame = false;
         turnSources.clear();
         unprovenBrandData = false;
         hasUnprovenFileInput = false;
@@ -253,7 +265,6 @@ export function readAccountToolDisclosure(
         if (step) {
           step.projected = false;
           step.authorized = false;
-          step.history = undefined;
           step.brandFrame = undefined;
         }
         break;
@@ -293,7 +304,7 @@ export function readAccountToolDisclosure(
           firstInput = false;
           // File bytes can be injected at model dispatch without a native
           // tool result. The module grant cannot authorize the derived text.
-          if (brandMedia && !hasUnprovenFileInput) {
+          if (kind === 'brand-media' && !hasUnprovenFileInput) {
             const inputs = fileInputs(event.data.content);
             if (inputs)
               for (const pin of inputs)
@@ -319,8 +330,12 @@ export function readAccountToolDisclosure(
                   summary &&
                   summary.anchor === sources[0] &&
                   summary.compactionId === source.compactionId
-                ) && sources.some((seq) => restrictedSequences.has(seq))
-              : restrictedSequences.size > 0
+                ) &&
+                sources.some(
+                  (seq) =>
+                    restrictedSequences.has(seq) || memorySequences.has(seq),
+                )
+              : restrictedSequences.size > 0 || memorySequences.size > 0
           )
             hide(id, event.seq);
         } else if (inputKind === 'tool-goal') {
@@ -331,6 +346,7 @@ export function readAccountToolDisclosure(
           typeof source.summary === 'string'
         ) {
           const separator = source.summary.lastIndexOf(' × ');
+          if (afterMemoryFrame) memorySequences.add(event.seq);
           if (
             afterRestrictedCall ||
             (separator >= 0 && repeated.get(source.summary.slice(0, separator)))
@@ -349,9 +365,24 @@ export function readAccountToolDisclosure(
             : undefined;
         const projected = currentStep?.projected === true;
         const authorizedReply = currentStep?.authorized === true;
+        const frame = currentStep?.brandFrame;
+        let frameHistory: BrandMediaHistoryProof[] | undefined;
+        afterMemoryFrame = usesBrandMediaMemory(frame);
+        if (afterMemoryFrame) memorySequences.add(event.seq);
+        if (frame) {
+          const sources = new Map(turnSources);
+          for (const pin of frame.history)
+            sources.set(brandMediaHistoryKey(pin), pin);
+          frameHistory = [...sources.values()];
+          brandFrames.set(id, {
+            ...frame,
+            history: frameHistory,
+            ...((unprovenBrandData || hasUnprovenFileInput) && {
+              unproven: true as const,
+            }),
+          });
+        }
         if (currentStep) {
-          if (currentStep.brandFrame)
-            brandFrames.set(id, currentStep.brandFrame);
           currentStep.brandFrame = undefined;
           currentStep.authorized = false;
           currentStep.projected = false;
@@ -386,16 +417,14 @@ export function readAccountToolDisclosure(
           restrictedSequences.add(event.seq);
           if (
             authorizedReply &&
+            frameHistory &&
             !hasUnprovenFileInput &&
             !hasIndependentData &&
             !unprovenBrandData &&
             !event.data.interrupted
           ) {
             authorized.add(id);
-            const sources = new Map(turnSources);
-            for (const pin of currentStep?.history ?? [])
-              sources.set(brandMediaHistoryKey(pin), pin);
-            brandSources.set(id, [...sources.values()]);
+            brandSources.set(id, frameHistory);
           }
         }
         break;
@@ -411,16 +440,20 @@ export function readAccountToolDisclosure(
           event.surfaceOp.endSeq === source
             ? toolResults.get(source)
             : undefined;
-        const { restricted, brandDataTool, independentData } = previous ?? {
-          restricted: calls.get(toolCallId) ?? afterRestrictedCall,
-          brandDataTool: brandDataCalls.get(toolCallId),
-          independentData: independentCalls.has(toolCallId),
-        };
+        const { restricted, brandDataTool, independentData, memory } =
+          previous ?? {
+            restricted: calls.get(toolCallId) ?? afterRestrictedCall,
+            brandDataTool: brandDataCalls.get(toolCallId),
+            independentData: independentCalls.has(toolCallId),
+            memory: afterMemoryFrame,
+          };
         toolResults.set(event.seq, {
           restricted,
           brandDataTool,
           independentData,
+          memory,
         });
+        if (memory) memorySequences.add(event.seq);
         if (restricted) hide(id, event.seq);
         // Earlier memory and vocational results can remain model input or
         // be restated in later assistant text. Brand proof cannot regrant them.

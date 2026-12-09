@@ -21,6 +21,7 @@ import {
   projectedBrandRequests,
   readAccountToolDisclosure,
   readBrandMediaHistoryProof,
+  usesBrandMediaMemory,
   type AccountToolDisclosure,
   type BrandMediaFrame,
 } from './account-capabilities/tool-disclosure.js';
@@ -60,7 +61,7 @@ export function accountBrandMediaUnavailable(
 const isVocationalTool = (name: string) =>
   name.startsWith('mcp__allrice__vocational_');
 
-export function canTransferReplayedReply(name: string) {
+export function canTransferProtectedReply(name: string) {
   return (
     name === 'web_search' ||
     name === 'schedule_create' ||
@@ -166,7 +167,7 @@ export function createAccountBrandMedia(
   const permitted = new WeakMap<AbortSignal, { agent: Agent; grant: string }>();
   const protectedContext = new WeakMap<
     AbortSignal,
-    { agent: Agent; replayed: boolean }
+    { agent: Agent; blocksTransfer: boolean }
   >();
   const toolScope = new AsyncLocalStorage<{
     agent: Agent;
@@ -412,9 +413,9 @@ export function createAccountBrandMedia(
     hasProtectedContext(agent: Agent, signal: AbortSignal) {
       return protectedContext.get(signal)?.agent === agent;
     },
-    blocksReplayedTransfer(agent: Agent, signal: AbortSignal) {
+    blocksProtectedTransfer(agent: Agent, signal: AbortSignal) {
       const proof = protectedContext.get(signal);
-      return proof?.agent === agent && proof.replayed;
+      return proof?.agent === agent && proof.blocksTransfer;
     },
     async execute<T>(
       agent: Agent,
@@ -432,7 +433,8 @@ export function createAccountBrandMedia(
       if (turn?.grant === proof.grant) turn.usedBrandMedia = true;
       protectedContext.set(assembledSignal, {
         agent,
-        replayed: turn?.replayed === true,
+        blocksTransfer:
+          protectedContext.get(assembledSignal)?.blocksTransfer === true,
       });
       return toolScope.run(
         { ...proof, write: aiApprovals.has(assembledSignal) },
@@ -568,7 +570,7 @@ export function createAccountBrandMedia(
       const history =
         request.sessionId &&
         (automationInputId ||
-          request.purpose === 'compaction' ||
+          request.purpose ||
           (proof && turns.get(proof.agent)?.usedBrandMedia) ||
           (memoryFrames &&
             historyInput.some(({ role }) => role === 'assistant')) ||
@@ -598,8 +600,10 @@ export function createAccountBrandMedia(
           )
         : undefined;
       const sources = new Map<string, BrandMediaHistoryProof>();
-      const currentResults = new Set<string>();
+      const currentResults = new Map<string, string>();
       const currentFrames = new Map<string, BrandMediaFrame>();
+      const withheldFrames = new Set<string>();
+      let assistantId: string | undefined;
       let brandCallIds = new Set<string>();
       // The journal associates proof with stable result IDs, while native
       // call IDs need only be unique within one assistant message.
@@ -607,8 +611,14 @@ export function createAccountBrandMedia(
         if (index < currentInput) continue;
         if (message.role === 'assistant') {
           const frame = disclosure?.brandFrames.get(message.id);
-          if (frame && (frame.history.length || frame.replayed))
+          if (!memoryFrames && usesBrandMediaMemory(frame))
+            withheldFrames.add(message.id);
+          if (
+            frame &&
+            (frame.history.length || frame.replayed || frame.unproven)
+          )
             currentFrames.set(message.id, frame);
+          assistantId = message.id;
           brandCallIds = new Set(
             message.content.flatMap((block) =>
               block.type === 'tool-call' && toolNames.includes(block.name)
@@ -619,9 +629,10 @@ export function createAccountBrandMedia(
         } else if (
           message.role === 'tool' &&
           !message.isError &&
+          assistantId &&
           brandCallIds.has(message.toolCallId)
         ) {
-          currentResults.add(message.id);
+          currentResults.set(message.id, assistantId);
         }
       }
       function collect(ids: Iterable<string>) {
@@ -629,7 +640,7 @@ export function createAccountBrandMedia(
           for (const pin of disclosure?.brandSources.get(id) ?? [])
             sources.set(brandMediaHistoryKey(pin), pin);
       }
-      collect(currentResults);
+      collect(currentResults.keys());
       for (const frame of currentFrames.values())
         if (frame.sameGrant)
           for (const pin of frame.history)
@@ -676,7 +687,6 @@ export function createAccountBrandMedia(
           logAccountBrandMediaUnavailable('history-current-source');
         }
       }
-      const carried = new Map<string, BrandMediaHistoryProof>();
       function current(pins: BrandMediaHistoryProof[] | undefined) {
         return Boolean(
           pins?.every((pin) => live.has(brandMediaHistoryKey(pin))),
@@ -687,16 +697,13 @@ export function createAccountBrandMedia(
           current(disclosure?.brandSources.get(id)),
         ),
       );
-      const dropCurrentBrand = [...currentResults].some(
-        (id) => !current(disclosure?.brandSources.get(id)),
-      );
-      if (!dropCurrentBrand)
-        for (const id of currentResults)
-          for (const pin of disclosure?.brandSources.get(id) ?? [])
-            carried.set(brandMediaHistoryKey(pin), pin);
-      const withheldFrames = new Set<string>();
       for (const [id, frame] of currentFrames)
-        if (!frame.sameGrant || !frame.memoryDigest || !current(frame.history))
+        if (
+          !frame.sameGrant ||
+          !frame.memoryDigest ||
+          frame.unproven ||
+          !current(frame.history)
+        )
           withheldFrames.add(id);
       if (memoryFrames) {
         // Reserve the reference envelope for the newest proved frames.
@@ -718,10 +725,12 @@ export function createAccountBrandMedia(
           availableBytes -= bytes;
         }
       }
-      for (const [id, frame] of currentFrames)
-        if (!withheldFrames.has(id))
-          for (const pin of frame.history)
-            carried.set(brandMediaHistoryKey(pin), pin);
+      const retainedResults = [...currentResults]
+        .filter(([, owner]) => !withheldFrames.has(owner))
+        .map(([id]) => id);
+      const dropCurrentBrand = retainedResults.some(
+        (id) => !current(disclosure?.brandSources.get(id)),
+      );
       const replayed =
         [...currentFrames].some(
           ([id, frame]) => frame.replayed && !withheldFrames.has(id),
@@ -733,33 +742,31 @@ export function createAccountBrandMedia(
             message.content.some(({ type }) => type === 'text') &&
             authorized.has(message.id),
         );
-      for (const [index, message] of request.messages.entries()) {
-        if (
-          index >= currentInput ||
-          message.role !== 'assistant' ||
-          !authorized.has(message.id)
-        )
-          continue;
-        for (const pin of disclosure?.brandSources.get(message.id) ?? [])
-          carried.set(brandMediaHistoryKey(pin), pin);
-      }
-      const carriedHistory = carried.size ? [...carried.values()] : undefined;
       const turn = proof ? turns.get(proof.agent) : undefined;
       if (replayed && turn && turn.input === input) {
         turn.usedBrandMedia = true;
         turn.replayed = true;
       }
-      const blockTransfer = turn?.input === input && turn?.replayed === true;
       const hideTransferTools =
         brandDerived ||
         Boolean(turn && turn.input === input && turn.usedBrandMedia);
+      const blockTransfer =
+        (turn?.input === input && turn?.replayed === true) ||
+        (hideTransferTools &&
+          ((!dropCurrentBrand &&
+            retainedResults.some(
+              (id) => (disclosure?.brandSources.get(id)?.length ?? 0) > 0,
+            )) ||
+            [...currentFrames].some(
+              ([id, frame]) => !withheldFrames.has(id) && frame.history.length,
+            )));
       // Search and schedule publish on a different boundary. Keep the
       // restored content inside the freshly authorized model request.
       if (proof && request.signal) {
         if (hideTransferTools)
           protectedContext.set(request.signal, {
             agent: proof.agent,
-            replayed: blockTransfer,
+            blocksTransfer: blockTransfer,
           });
         else protectedContext.delete(request.signal);
       }
@@ -780,12 +787,27 @@ export function createAccountBrandMedia(
       );
       if (history && (!admitted || !hideTransferTools))
         projectedBrandRequests.add(projected);
+      const carried = new Map<string, BrandMediaHistoryProof>();
+      for (const message of projected.messages) {
+        const pins =
+          message.role === 'assistant'
+            ? (currentFrames.get(message.id)?.history ??
+              (authorized.has(message.id)
+                ? disclosure?.brandSources.get(message.id)
+                : undefined))
+            : message.role === 'tool' && currentResults.has(message.id)
+              ? disclosure?.brandSources.get(message.id)
+              : undefined;
+        for (const pin of pins ?? [])
+          carried.set(brandMediaHistoryKey(pin), pin);
+      }
+      const carriedHistory = carried.size ? [...carried.values()] : undefined;
       if (historyGrant && proof)
         brandMediaHistoryGrants.set(projected, {
           ...historyGrant,
           version: 1,
           human: proof.human,
-          replayed: blockTransfer,
+          replayed,
           history: carriedHistory ?? [],
         });
       return {
@@ -817,7 +839,7 @@ export function projectAccountBrandMediaRequest(
   const showReader = allowed && !projection.hideReader;
   const keep = ({ name }: { name: string }) =>
     (!hideTransferTools || !isVocationalTool(name)) &&
-    (!projection.blockTransfer || !canTransferReplayedReply(name)) &&
+    (!projection.blockTransfer || !canTransferProtectedReply(name)) &&
     (!toolNames.includes(name) || (showReader && name === readTool.name));
   const removedUpdates = new Set<string>();
   const revokedCalls = new Set<string>();
@@ -857,7 +879,10 @@ export function projectAccountBrandMediaRequest(
           (block) => block.type === 'tool-call',
         );
         if (projection.withheldFrames?.has(message.id)) {
-          for (const call of calls) revokedCalls.add(call.id);
+          for (const call of calls) {
+            revokedCalls.add(call.id);
+            redactedRepeatedTools.add(call.name);
+          }
           return [];
         }
         const isBrandCall = (call: (typeof calls)[number]) =>
@@ -929,7 +954,6 @@ export function projectAccountBrandMediaRequest(
       if (message.role === 'tool' && revokedCalls.has(message.toolCallId))
         return [];
       if (
-        !allowHistory &&
         message.role === 'user' &&
         source?.kind === 'repeat-tool-reminder' &&
         source.form === 'notice' &&
@@ -937,7 +961,7 @@ export function projectAccountBrandMediaRequest(
       ) {
         const separator = source.summary.lastIndexOf(' × ');
         if (
-          brandHistory ||
+          (!allowHistory && brandHistory) ||
           (separator >= 0 &&
             redactedRepeatedTools.has(source.summary.slice(0, separator)))
         )

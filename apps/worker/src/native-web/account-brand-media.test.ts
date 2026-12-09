@@ -4,6 +4,7 @@ import {
   encodeEmployeeFileMention,
   encodeReferenceShortId,
   PersonalSkillDefinitionSchema,
+  type BrandMediaHistoryProof,
 } from '@allrice/contracts';
 import { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
@@ -411,6 +412,7 @@ it.each(['empty topics', 'empty calendar', 'records', 'file', 'reference'])(
     let grant: string | null = oldGrant;
     let human = first;
     let readable = true;
+    let referenceReadable = true;
     const brand = createAccountBrandMedia(
       ctx,
       {
@@ -418,7 +420,9 @@ it.each(['empty topics', 'empty calendar', 'records', 'file', 'reference'])(
         grant: async () => grant,
         read: vi.fn(async (_agent, _grant, args) =>
           readable && args && typeof args === 'object' && 'history' in args
-            ? args.history
+            ? (args.history as BrandMediaHistoryProof[]).filter(
+                ({ kind }) => kind !== 'link' || referenceReadable,
+              )
             : [],
         ),
       },
@@ -476,6 +480,9 @@ it.each(['empty topics', 'empty calendar', 'records', 'file', 'reference'])(
       const call = createAssistantMessage({
         source,
         content: [
+          ...(sourceKind === 'reference'
+            ? [{ type: 'text' as const, text: '资料链接的可见正文' }]
+            : []),
           {
             type: 'tool-call',
             id: callId,
@@ -492,7 +499,7 @@ it.each(['empty topics', 'empty calendar', 'records', 'file', 'reference'])(
             text: JSON.stringify({
               view,
               items:
-                sourceKind === 'records'
+                sourceKind === 'records' || sourceKind === 'reference'
                   ? [
                       {
                         id: fileId,
@@ -533,7 +540,7 @@ it.each(['empty topics', 'empty calendar', 'records', 'file', 'reference'])(
         append,
       );
       session.append('step/end', { turn: 1, step: 1 });
-      if (sourceKind === 'records') {
+      if (sourceKind === 'records' || sourceKind === 'reference') {
         const resumeStep = () =>
           brand.prepare(
             {
@@ -544,9 +551,24 @@ it.each(['empty topics', 'empty calendar', 'records', 'file', 'reference'])(
           );
         const current = await resumeStep();
         expect(current.request.messages).toContainEqual(result);
-        expect(current.history).toEqual([
-          { kind: 'topic', id: fileId, revision: 1 },
+        expect(current.history).toEqual(
+          expect.arrayContaining([{ kind: 'topic', id: fileId, revision: 1 }]),
+        );
+        expect(current.request.tools?.map(({ name }) => name)).toEqual([
+          wire,
+          'schedule_list',
         ]);
+        expect(brand.blocksProtectedTransfer(agent, options.signal)).toBe(true);
+        if (sourceKind === 'reference') {
+          expect(current.history).toContainEqual(
+            expect.objectContaining({ kind: 'link' }),
+          );
+          referenceReadable = false;
+          const changed = await resumeStep();
+          expect(changed.request.messages).toEqual([first]);
+          expect(changed.history).toBeUndefined();
+          referenceReadable = true;
+        }
         // The installation stays mounted while the actual record is revoked.
         readable = false;
         const denied = await resumeStep();
@@ -598,7 +620,7 @@ it.each(['empty topics', 'empty calendar', 'records', 'file', 'reference'])(
       });
       expect(brand.searchGrant(agent, next.id)).toBe(oldGrant);
       expect(brand.hasProtectedContext(agent, live.request.signal!)).toBe(true);
-      expect(brand.blocksReplayedTransfer(agent, live.request.signal!)).toBe(
+      expect(brand.blocksProtectedTransfer(agent, live.request.signal!)).toBe(
         true,
       );
       expect(live.request.tools?.map(({ name }) => name)).toEqual([
@@ -671,9 +693,11 @@ it.each(['empty topics', 'empty calendar', 'records', 'file', 'reference'])(
         ]);
       }
       if (sourceKind === 'file' || sourceKind === 'reference')
-        expect(live.history).toMatchObject([
-          { kind: sourceKind === 'file' ? 'quote' : 'link' },
-        ]);
+        expect(live.history).toContainEqual(
+          expect.objectContaining({
+            kind: sourceKind === 'file' ? 'quote' : 'link',
+          }),
+        );
       if (live.history) {
         readable = false;
         expect((await send()).request.messages).toEqual([first, next]);

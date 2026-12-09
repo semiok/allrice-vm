@@ -49,13 +49,37 @@ function projectBrandMediaMemory(
   );
   if (!withheld.size) return messages;
   const withheldCalls = new Set<string>();
+  const withheldTools = new Set<string>();
   return messages.filter((message) => {
     if (message.role === 'assistant') {
       withheldCalls.clear();
-      if (!withheld.has(message.id)) return true;
-      for (const block of message.content)
-        if (block.type === 'tool-call') withheldCalls.add(block.id);
-      return false;
+      const remove = withheld.has(message.id);
+      for (const block of message.content) {
+        if (block.type !== 'tool-call') continue;
+        if (remove) {
+          withheldCalls.add(block.id);
+          withheldTools.add(block.name);
+        } else {
+          withheldTools.delete(block.name);
+        }
+      }
+      return !remove;
+    }
+    if (message.role === 'user') {
+      const source = message.source as
+        { kind: string; form?: string; summary?: string } | undefined;
+      if (
+        source?.kind === 'repeat-tool-reminder' &&
+        source.form === 'notice' &&
+        typeof source.summary === 'string'
+      ) {
+        const separator = source.summary.lastIndexOf(' × ');
+        if (
+          separator >= 0 &&
+          withheldTools.has(source.summary.slice(0, separator))
+        )
+          return false;
+      }
     }
     return message.role !== 'tool' || !withheldCalls.has(message.toolCallId);
   });

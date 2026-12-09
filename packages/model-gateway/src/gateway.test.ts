@@ -956,6 +956,15 @@ it.each(['current', 'revoked', 'changed before write'] as const)(
           ...messages,
           older,
           result('previous paired tool result'),
+          {
+            role: 'user',
+            source: {
+              kind: 'repeat-tool-reminder',
+              form: 'notice',
+              summary: 'lookup × 5',
+            },
+            content: [{ type: 'text', text: 'previous repeated arguments' }],
+          },
           safe,
           result('independent paired tool result'),
           ...messages,
@@ -979,9 +988,11 @@ it.each(['current', 'revoked', 'changed before write'] as const)(
     if (state === 'current') {
       expect(body).toContain('previous BrandMedia reply');
       expect(body).toContain('previous paired tool result');
+      expect(body).toContain('previous repeated arguments');
     } else {
       expect(body).not.toContain('previous BrandMedia reply');
       expect(body).not.toContain('previous paired tool result');
+      expect(body).not.toContain('previous repeated arguments');
     }
   },
 );

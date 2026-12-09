@@ -12,6 +12,7 @@ import {
   sameDEntryAccountVm,
   type BrandMediaHistoryProof,
   type BrandMediaMemoryFrames,
+  type ContentPrincipal,
   type DEntryGoalModelReceipt,
   type RequestContext,
 } from '@allrice/contracts';
@@ -903,6 +904,7 @@ export function createProductionAccountModel(
     async function assertPluginGrants(
       signal: AbortSignal,
       tx?: BusinessTransaction,
+      readLockedPrincipal?: () => Promise<ContentPrincipal | null>,
     ) {
       let assertSourcesCurrent: (() => void) | undefined;
       if (brandMediaAi) {
@@ -950,6 +952,7 @@ export function createProductionAccountModel(
               teamEmployee,
               wanted.brandMediaHistory,
               tx !== undefined,
+              readLockedPrincipal,
             );
             if (history.allowed.length !== wanted.brandMediaHistory.length)
               return denied();
@@ -1277,12 +1280,17 @@ export function createProductionAccountModel(
     async function lockPluginModelDispatch(
       signal: AbortSignal,
       tx: BusinessTransaction,
+      readLockedPrincipal?: () => Promise<ContentPrincipal | null>,
     ) {
       const pinned = wanted.managed ? firstWrite.getStore() : undefined;
       if (wanted.managed && (!pinned || pinned.attempt !== attempt))
         return denied();
       pinned?.signal.throwIfAborted();
-      const assertCurrent = await assertPluginGrants(signal, tx);
+      const assertCurrent = await assertPluginGrants(
+        signal,
+        tx,
+        readLockedPrincipal,
+      );
       if (teamReturnTask && !wanted.teamGrantEpoch)
         await assertFirstWriteRecipient(signal, tx);
       if (!pinned) return assertCurrent;
@@ -1291,11 +1299,19 @@ export function createProductionAccountModel(
         assertCurrent?.();
       };
     }
-    async function lockAdmission(signal: AbortSignal, tx: BusinessTransaction) {
+    async function lockAdmission(
+      signal: AbortSignal,
+      tx: BusinessTransaction,
+      readLockedPrincipal?: () => Promise<ContentPrincipal | null>,
+    ) {
       using authorization = createLinkedAbortSignal([signal, guest.revoked]);
       const active = authorization.signal;
       await lockVocationalAdmission(active, tx);
-      const assertCurrent = await lockPluginModelDispatch(active, tx);
+      const assertCurrent = await lockPluginModelDispatch(
+        active,
+        tx,
+        readLockedPrincipal,
+      );
       if (!assertCurrent) return;
       return () => {
         signal.throwIfAborted();
