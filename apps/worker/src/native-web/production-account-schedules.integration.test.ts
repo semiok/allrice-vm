@@ -15,6 +15,7 @@ import { createRunAuthorityFixture } from '../../../../packages/database/src/run
 import { createRuntimeFixtureDatabase } from '../../../../packages/database/src/runtime.fixture.ts';
 import { createEmployeeSessionAuthority } from './employee-session-authority.js';
 import type { NativeWebOwner } from './owner.js';
+import { deferredPromptFact } from './prompt-observation.js';
 import {
   lockAccountSchedule,
   readProductionAccountSchedule,
@@ -198,10 +199,10 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
 
     it('joins the shared first-write fence before offering, then awaits the Guest with no PG locks', async () => {
       const f = await setup();
-      const shared = Promise.withResolvers<void>();
-      const releaseShared = Promise.withResolvers<void>();
-      const offered = Promise.withResolvers<void>();
-      const confirm = Promise.withResolvers<void>();
+      const shared = deferredPromptFact<void>();
+      const releaseShared = deferredPromptFact<void>();
+      const offered = deferredPromptFact<void>();
+      const confirm = deferredPromptFact<void>();
       const priorWrite = f.db.begin(async (tx) => {
         expect(
           await lockAccountSchedule(
@@ -267,8 +268,8 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
 
     it('rechecks a revoked login after the Guest marker and before offering the exact mutation', async () => {
       const f = await setup();
-      const waiting = Promise.withResolvers<void>();
-      const acknowledge = Promise.withResolvers<void>();
+      const waiting = deferredPromptFact<void>();
+      const acknowledge = deferredPromptFact<void>();
       const nativeDelete = vi.fn(async () => true);
       const guest = owner(async () => {
         waiting.resolve();

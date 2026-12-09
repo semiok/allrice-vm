@@ -1231,7 +1231,7 @@ export async function openNativeWebOwner(input: {
     caller.throwIfAborted();
     const previous = scheduleWrites.get(key);
     if (previous?.pending) throw new PersonVmError('LEASE_CONFLICT');
-    if (previous) previous.current = false;
+    if (previous && !admitWrite) previous.current = false;
     const write = { pending: true, current: true, readers: 0 };
     scheduleWrites.set(key, write);
     const mark = (action: string, checking: AbortSignal) =>
@@ -1248,6 +1248,7 @@ export async function openNativeWebOwner(input: {
       );
     const pin = randomUUID();
     const uncertain = (error: unknown): never => {
+      if (previous) previous.current = false;
       fenceUnconfirmedAccountWrite(error);
       throw new DEntryScheduleJoinUnknown(error);
     };
@@ -1267,7 +1268,10 @@ export async function openNativeWebOwner(input: {
           (current) => mark('begin-schedule-write', current),
           { timeoutMs: 2_500 },
         ).catch(uncertain);
-        if (entered !== 'true') throw new PersonVmError('LEASE_LOST');
+        if (entered !== 'true') {
+          if (previous) previous.current = false;
+          throw new PersonVmError('LEASE_LOST');
+        }
       }
       try {
         current.throwIfAborted();
@@ -1275,6 +1279,9 @@ export async function openNativeWebOwner(input: {
         // mutation. Keep the same marker until the Guest proves settlement.
         await admitWrite?.(current);
         current.throwIfAborted();
+        // The short exclusive fence has joined earlier first writes. A
+        // pending marker blocks new guards without invalidating those writers.
+        if (previous) previous.current = false;
       } catch (error) {
         await settle().catch(uncertain);
         throw error;
@@ -1292,7 +1299,11 @@ export async function openNativeWebOwner(input: {
       }
     } finally {
       write.pending = false;
-      if (write.readers === 0) scheduleWrites.delete(key);
+      if (write.readers === 0) {
+        if (previous?.current && previous.readers > 0)
+          scheduleWrites.set(key, previous);
+        else scheduleWrites.delete(key);
+      }
     }
   }
   async function readOwnedSessions(
