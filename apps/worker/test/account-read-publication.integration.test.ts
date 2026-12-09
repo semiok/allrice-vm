@@ -529,13 +529,14 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         let webWrites = 0;
         const webErrors: unknown[] = [];
         let beforeBrowserWrite: (() => Promise<void>) | undefined;
+        const installed = {
+          lookup: (id: string) => (id === accountId ? document : undefined),
+          bootstrap: async () => {
+            throw Error('Unexpected bootstrap');
+          },
+        };
         handlers = createDEntryAccountWorkbenchHandlers(stop.signal, {
-          owner: () => ({
-            lookup: (id) => (id === accountId ? document : undefined),
-            bootstrap: async () => {
-              throw Error('Unexpected bootstrap');
-            },
-          }),
+          owner: () => installed,
           authenticate: authenticateSession,
           assertOpen: () => assertDEntryCutoverOpen('account'),
           publishAccount: (scope, token, active, write) =>
