@@ -249,10 +249,12 @@ async function lockBrowser(
   workspaceIds = [scope.workspaceId],
 ) {
   const started = performance.now();
-  const { organizationId, personId, loginSessionId } = scope;
+  const { organizationId, workspaceId, personId, loginSessionId } = scope;
   // Lock in the content-principal writer order. Each CTE depends on its
   // predecessor, including the stable tenant/workspace/user parents.
-  const [authorized] = await tx<{ remaining: number | null }[]>`
+  const [authorized] = await tx<
+    { remaining: number | null; all_workspaces: boolean }[]
+  >`
     with organization as materialized (
       select id from allrice_organizations where id=${organizationId} and archived_at is null for share
     ), workspace as materialized (
@@ -261,7 +263,7 @@ async function lockBrowser(
       order by w.id for share of w
     ), person as materialized (
       select u.id from allrice_users u where u.id=${personId} and u.status='active'
-        and (select count(*) from workspace)=${workspaceIds.length} for share of u
+        and exists(select from workspace where id=${workspaceId}) for share of u
     ), login as materialized (
       select authenticated.expires_at from person u left join lateral (
         select s.expires_at from allrice_sessions s
@@ -274,17 +276,17 @@ async function lockBrowser(
         and m.role in ('admin','member') and (m.workspace_id is null or m.workspace_id=any(${workspaceIds}::uuid[]))
       order by m.id ${workspaceIds.length === 1 ? tx`limit 1` : tx``} for share of m
     )
-    select (1000 * extract(epoch from (login.expires_at - clock_timestamp())))::float8 as remaining
-    from login where not exists (
-      select from workspace w where not exists (
+    select (1000 * extract(epoch from (login.expires_at - clock_timestamp())))::float8 as remaining,
+      (select count(*) from workspace w where exists (
         select from member m where m.workspace_id is null or m.workspace_id=w.id
-      )
-    )`;
+      ))=${workspaceIds.length} as all_workspaces
+    from login where exists(select from member m where m.workspace_id is null or m.workspace_id=${workspaceId})`;
   const received = performance.now();
   if (!authorized) throw new DEntryAccountBrowserRevoked();
-  const { remaining } = authorized;
+  const { remaining, all_workspaces } = authorized;
   if (remaining === null || remaining <= 0)
     return { publishBefore: -Infinity, confirmedExpiredAt: -Infinity };
+  if (!all_workspaces) throw new DEntryAccountPublicationSourceDenied();
   if (!Number.isFinite(remaining))
     throw Error('D_ENTRY_ACCOUNT_LOGIN_DEADLINE_UNAVAILABLE');
   // PG measured the remaining time between these two local observations.
@@ -396,7 +398,6 @@ async function lockSources(
       and e.workspace_id=a.workspace_id and e.status='active'
     where i.id=any(${ids}::uuid[]) and i.organization_id=${organizationId}
       and i.workspace_id=any(${workspaceIds}::uuid[]) and i.owner_id=${personId}
-      ${scope.delegation === 'status' ? tx`and ${delegationA2Open(tx)}` : tx``}
     order by i.id for share of i,a,e`;
   const current = new Map(employees.map((employee) => [employee.id, employee]));
   for (const source of sources) {
@@ -488,6 +489,16 @@ async function lockSources(
     })
   )
     return deny();
+  if (scope.delegation === 'status') {
+    // A revoker can commit a freeze without changing its locked instance or
+    // assignment row. Check after the pins with a fresh READ COMMITTED snapshot.
+    const [frozen] = await tx`
+      select 1 from allrice_employee_instances i
+      join allrice_employee_assignments a on a.id=i.assignment_id
+      where i.id=any(${ids}::uuid[]) and not ${delegationA2Open(tx)}
+      limit 1`;
+    if (frozen) return deny();
+  }
   let issue:
     DEntryAccountModelPolicyBusy | DEntryAccountPublicationStale | undefined;
   for (const source of roots) {

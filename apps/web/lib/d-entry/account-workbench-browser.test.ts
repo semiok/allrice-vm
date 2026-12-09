@@ -489,7 +489,7 @@ describe('account workbench browser focus', () => {
       const requests = ids.map((id) => read(id, new AbortController().signal));
       const sibling = new AbortController();
       const cancelled = expect(
-        read(ids[0]!, sibling.signal),
+        read(ids[0]!.toUpperCase(), sibling.signal),
       ).rejects.toMatchObject({ name: 'AbortError' });
       await vi.waitFor(() => expect(delegationBatches).toHaveLength(1));
       const batch = delegationBatches[0]!;
@@ -529,9 +529,6 @@ describe('account workbench browser focus', () => {
     await vi.waitFor(() => expect(delegationBatches).toHaveLength(2));
     delegationBatches[1]!.reply(new Response(null, { status: 403 }));
     await denied;
-    await expect(read()).rejects.toMatchObject({
-      name: 'DelegationStatusUnavailable',
-    });
     await publishDirectory([first]);
     const fresh = expect(read()).rejects.toMatchObject({
       name: 'DelegationStatusUnavailable',
@@ -539,6 +536,39 @@ describe('account workbench browser focus', () => {
     await vi.waitFor(() => expect(delegationBatches).toHaveLength(3));
     delegationBatches[2]!.reply(new Response(null, { status: 404 }));
     await fresh;
+  });
+
+  it('starts a new batch for a receipt whose only waiter cancelled before dispatch', async () => {
+    const { workbench, first, delegationBatches } = fixture();
+    const abandoned = new AbortController();
+    const read = workbench.readDelegation!;
+    const missing = crypto.randomUUID();
+    const sibling = crypto.randomUUID();
+    const lost = expect(read(missing, abandoned.signal)).rejects.toMatchObject({
+      name: 'AbortError',
+    });
+    const retained = read(sibling, new AbortController().signal);
+    abandoned.abort();
+    await lost;
+    await vi.waitFor(() => expect(delegationBatches).toHaveLength(1));
+    expect(delegationBatches[0]!.ids).toEqual([sibling]);
+    const returning = read(missing, new AbortController().signal);
+    await vi.waitFor(() => expect(delegationBatches).toHaveLength(2));
+    expect(delegationBatches[1]!.ids).toEqual([missing]);
+    for (const batch of delegationBatches)
+      batch.reply(
+        Response.json({
+          statuses: batch.ids.map((id) => ({
+            id,
+            workspaceId: first.workspaceId,
+            employeeInstanceId: first.employeeInstanceId,
+            threadId: first.threadId,
+            state: 'succeeded',
+          })),
+        }),
+      );
+    expect((await retained).id).toBe(sibling);
+    expect((await returning).id).toBe(missing);
   });
 
   it('rejects prompts during opening and detached prompts after commit', async () => {

@@ -371,14 +371,15 @@ export async function readAccountDelegationStatuses(
     },
   );
   signal.throwIfAborted();
-  if (!rows.length && typeof request === 'string') throw denied();
+  if (!rows.length) throw denied();
   const cache = ports.cache;
   const statuses: DEntryDelegationStatus[] = [];
   const roots = new Map<string, DEntryDelegationReadRoot>();
+  let firstFailure: PromiseRejectedResult | undefined;
   // Keep Guest reads outside PostgreSQL. The Worker and Web both pin the
   // exact source and recipient again before publishing these bytes.
   for (let offset = 0; offset < rows.length; offset += 4) {
-    const views = await Promise.all(
+    const views = await Promise.allSettled(
       rows
         .slice(offset, offset + 4)
         .map(async ({ task, issuer, recipient }) => {
@@ -410,9 +411,7 @@ export async function readAccountDelegationStatuses(
               }
             }
           }
-          roots.set(issuer.threadId, issuer);
-          roots.set(recipient.threadId, recipient);
-          return DEntryDelegationStatusSchema.parse({
+          const status = DEntryDelegationStatusSchema.parse({
             id: task.id,
             state: task.state,
             workspaceId: task.workspace_id,
@@ -420,10 +419,22 @@ export async function readAccountDelegationStatuses(
             threadId: task.thread_id,
             ...(result !== null && { result }),
           });
+          return { status, issuer, recipient };
         }),
     );
-    statuses.push(...views);
+    signal.throwIfAborted();
+    for (const view of views) {
+      if (view.status === 'rejected') {
+        firstFailure ??= view;
+        continue;
+      }
+      const { status, issuer, recipient } = view.value;
+      roots.set(issuer.threadId, issuer);
+      roots.set(recipient.threadId, recipient);
+      statuses.push(status);
+    }
   }
+  if (!statuses.length && firstFailure) throw firstFailure.reason;
   return { statuses, roots: [...roots.values()] };
 }
 

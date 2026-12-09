@@ -168,7 +168,7 @@ export function bindEmployeeDelegationCard(
       return readOnly ? (
         <Tag>已受理</Tag>
       ) : (
-        <Receipt key={id.data} id={id.data} />
+        <Receipt key={id.data.toLowerCase()} id={id.data.toLowerCase()} />
       );
     if (
       meta &&

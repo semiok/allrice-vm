@@ -1629,6 +1629,10 @@ export function createDEntryAccountWorkbenchHandlers(
         if (input.workspaceId !== document.scope.workspaceId) throw denied();
         const selected = capture.selection;
         const publishes = requestedPublication || Boolean(capture.owner);
+        const assertLive = () => {
+          active.throwIfAborted();
+          if (dependencies.owner() !== owner) throw unavailable();
+        };
         if (
           publishes &&
           (!capture.owner || !selected?.threadId || !selected.nativeSessionId)
@@ -1641,18 +1645,19 @@ export function createDEntryAccountWorkbenchHandlers(
           const result = await document.delegationStatus(
             login,
             'id' in input
-              ? input.id
+              ? selected?.threadId
+                ? { threadId: selected.threadId, statusIds: [input.id] }
+                : input.id
               : { threadId: input.threadId, statusIds: input.statusIds! },
             active,
           );
           const view =
             'id' in input
-              ? DEntryDelegationStatusSchema.parse(
-                  result.statuses.find((status) => status.id === input.id),
-                )
+              ? result.statuses.find((status) => status.id === input.id)
               : DEntryDelegationStatusesSchema.parse({
                   statuses: result.statuses,
                 });
+          if (!view) throw denied();
           capture.delegation = 'status';
           const sources: DEntryAccountPublicationSource[] = result.roots.map(
             ({ workspaceId, ...root }) => ({
@@ -1665,7 +1670,13 @@ export function createDEntryAccountWorkbenchHandlers(
             !sources.some((source) => source.threadId === selected.threadId)
           )
             sources.push(selected);
-          await publishJson(login, accountId, active, view, { sources });
+          await publishJson(
+            login,
+            accountId,
+            active,
+            'id' in input ? DEntryDelegationStatusSchema.parse(view) : view,
+            { sources, assertLive },
+          );
         } else {
           if (!document.delegationTeam) throw unavailable();
           if (publishes) {
@@ -1705,6 +1716,7 @@ export function createDEntryAccountWorkbenchHandlers(
             await publishJson(login, accountId, active, team, {
               sources,
               bodySources: members.map(source),
+              assertLive,
             });
             return true;
           }

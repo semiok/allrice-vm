@@ -333,7 +333,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           { executionGeneration: '4.0' },
         );
         const id = randomUUID();
-        await db.begin(async (tx) => {
+        const binding = await db.begin(async (tx) => {
           const preset = {
             agentPreset: dEntryEmployeeAgentPresetId(
               employee.id,
@@ -357,7 +357,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             ...preset,
             instructions: 'fixture',
           });
-          const binding = await pinDEntryEmployeeSession(tx, {
+          const seeded = await pinDEntryEmployeeSession(tx, {
             ...recipient,
             nativeSessionId: randomUUID(),
             preset,
@@ -367,7 +367,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               organization_id,workspace_id,employee_instance_id,thread_id,vm_id,native_session_id,
               source,request_id,login_session_id,input,state,native_message_id,native_cursor)
             values(${id},${position},${position},${personId},${organizationId},${workspaceId},
-              ${employee.id},${thread.id},${host.vmId},${binding.nativeSessionId},'delegation',
+              ${employee.id},${thread.id},${host.vmId},${seeded.nativeSessionId},'delegation',
               ${randomUUID()},${f.context.sessionId!},${tx.json({
                 delegation: {
                   runId: randomUUID(),
@@ -378,12 +378,14 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   content: [{ type: 'text', text: 'Delegated ' + position }],
                 },
               })},'succeeded',${randomUUID()},1)`;
+          return seeded;
         });
         return {
           id,
           workspaceId,
           threadId: thread.id,
           employeeInstanceId: employee.id,
+          binding,
         };
       }
 
@@ -430,9 +432,10 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         ]);
       const stop = new AbortController();
       const previousWorkerUrl = process.env.ALLRICE_WORKER_INTERNAL_URL;
-      const stage = new AsyncLocalStorage<'worker' | 'web'>();
+      type Side = 'worker' | 'web' | 'legacy';
+      const stage = new AsyncLocalStorage<Side>();
       const statements: { connection: string; query: string }[] = [];
-      function trace(side: 'worker' | 'web') {
+      function trace(side: Side) {
         return database.createDedicatedDatabase(
           {
             options: {
@@ -445,7 +448,11 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           { max: 4, lockTimeoutMs: 500, statementTimeoutMs: 1500 },
         );
       }
-      const pools = { worker: trace('worker'), web: trace('web') };
+      const pools = {
+        worker: trace('worker'),
+        web: trace('web'),
+        legacy: trace('legacy'),
+      };
       const released = new Set<Server>();
       async function listen(server: Server) {
         released.add(server);
@@ -455,6 +462,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       }
       const guestResult = 'Verified native delegation result';
       const guestReads = vi.fn(async () => guestResult);
+      let unavailableNativeId: string | undefined;
       f.entry.owner = { revoked: stop.signal } as NonNullable<Entry['owner']>;
       const native: typeof f.native = {
         ...f.native,
@@ -466,9 +474,11 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               assertDEntryAccountHostReader(tx, host, jobId, read.signal),
           );
         },
-        async call(_entry, command, _args, signal, _owner, check) {
+        async call(_entry, command, args, signal, _owner, check) {
           expect(command).toBe('read-delegation-result');
           await check?.(signal);
+          if ('id' in args && args.id === unavailableNativeId)
+            throw Error('Fixture recipient result unavailable');
           return guestReads();
         },
       };
@@ -657,11 +667,12 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           { messageId: string; result: string | null }
         >();
         let firstBudget: ReturnType<typeof cost> | undefined;
+        let firstTeamBudget: ReturnType<typeof cost> | undefined;
         for (const count of [1, 8, 20]) {
           while (cards.length < count) cards.push(await seed(cards.length + 1));
           const ids = cards.map(({ id }) => id);
           const oldReads = () =>
-            stage.run('worker', () =>
+            stage.run('legacy', () =>
               Promise.all(
                 ids.map((id) =>
                   readAccountDelegationStatus(
@@ -704,6 +715,18 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           ).toBe(200);
           const { statuses } = await response.json();
           const batch = cost();
+          expect(
+            statements.filter(({ query }) =>
+              query.includes(
+                "native_message_id,input->'delegation' as delegation",
+              ),
+            ),
+          ).toHaveLength(1);
+          expect(
+            statements.some(({ query }) =>
+              query.includes('select q.id,q.state,q.native_session_id'),
+            ),
+          ).toBe(false);
           expect(workerRequests - calls).toBe(1);
           expect(
             statuses.sort((a: { id: string }, b: { id: string }) =>
@@ -719,26 +742,50 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           firstBudget ??= batch;
           expect(batch.sql).toBeLessThanOrEqual(firstBudget.sql + 1);
           expect(batch.locks).toBeLessThanOrEqual(firstBudget.locks + 1);
+          expect(batch.connections).toBeLessThanOrEqual(2);
           statements.length = 0;
           const team = await read({ threadId: root.threadId });
           expect(team.status).toBe(200);
           expect((await team.json()).tasks).toHaveLength(count);
+          const teamCost = cost();
+          firstTeamBudget ??= teamCost;
+          expect(teamCost.sql).toBeLessThanOrEqual(firstTeamBudget.sql + 1);
+          expect(teamCost.locks).toBeLessThanOrEqual(firstTeamBudget.locks + 1);
+          expect(teamCost.connections).toBeLessThanOrEqual(2);
           console.info(
             'T3_DELEGATION_COST',
             JSON.stringify({
               count,
               oldStatus: before,
               batch,
-              team: cost(),
+              team: teamCost,
               batchHttp: 1,
             }),
           );
         }
         expect(workerWrites).toBe(6);
         expect(webWrites).toBe(6);
-        expect((await read({ id: cards[0]!.id })).status).toBe(200);
+        expect((await read({ id: cards[0]!.id.toUpperCase() })).status).toBe(
+          200,
+        );
         expect((await read({ id: cards[0]!.id }, randomUUID())).ok).toBe(false);
         const changed = cards[0]!;
+        const sibling = cards[1]!;
+        carrier.setSelection?.(sibling.binding);
+        expect((await read({ id: changed.id })).status).toBe(404);
+        carrier.setSelection?.(root);
+
+        f.entry.delegationResults?.delete(changed.id);
+        unavailableNativeId = changed.binding.nativeSessionId;
+        const partial = await read({
+          threadId: root.threadId,
+          statusIds: [changed.id, sibling.id],
+        });
+        expect(partial.status).toBe(200);
+        expect((await partial.json()).statuses).toMatchObject([
+          { id: sibling.id, result: guestResult },
+        ]);
+        unavailableNativeId = undefined;
         beforeBrowserWrite = async () => {
           beforeBrowserWrite = undefined;
           await db`update allrice_memberships set active=false where id=${foreignMembership}`;
@@ -750,6 +797,10 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         expect(revoked.status).toBe(403);
         expect(await revoked.text()).not.toContain(guestResult);
         expect((await read({ id: changed.id })).ok).toBe(false);
+        expect(
+          (await read({ threadId: root.threadId, statusIds: [changed.id] }))
+            .status,
+        ).toBe(404);
         const remaining = await read({
           threadId: root.threadId,
           statusIds: [changed.id, cards[1]!.id],
@@ -759,6 +810,54 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           { id: cards[1]!.id, result: guestResult },
         ]);
         await db`update allrice_memberships set active=true where id=${foreignMembership}`;
+
+        const freezeLocked = deferred<number>();
+        const releaseFreeze = deferred<void>();
+        let freezing: Promise<void> | undefined;
+        beforeBrowserWrite = async () => {
+          beforeBrowserWrite = undefined;
+          freezing = db.begin(async (tx) => {
+            await tx`select id from allrice_employee_instances where id=${sibling.employeeInstanceId} for update`;
+            const [backend] = await tx<
+              { pid: number }[]
+            >`select pg_backend_pid() as pid`;
+            freezeLocked.resolve(backend!.pid);
+            await releaseFreeze.promise;
+            await tx`insert into allrice_d_entry_a2_revocation_freezes(
+                organization_id,scope_kind,workspace_id,subject_id,cutoff,retry_until)
+              values(${organizationId},'instance',${sibling.workspaceId},${sibling.employeeInstanceId},
+                1,clock_timestamp()+interval '1 minute')`;
+          });
+          void freezing.catch(freezeLocked.reject);
+          await freezeLocked.promise;
+        };
+        const frozenRead = read({ id: sibling.id });
+        try {
+          const writerPid = await Promise.race([
+            freezeLocked.promise,
+            frozenRead.then(() => {
+              throw Error(
+                'Delegation settled before the freeze writer could lock',
+              );
+            }),
+          ]);
+          await vi.waitFor(
+            async () => {
+              const waiting = await db`select pid from pg_stat_activity
+              where ${writerPid}=any(pg_blocking_pids(pid))
+                and query like '%from allrice_employee_instances i%for share of i,a,e%'`;
+              expect(waiting).toHaveLength(1);
+            },
+            { interval: 5, timeout: 400 },
+          );
+        } finally {
+          releaseFreeze.resolve();
+          await freezing;
+        }
+        const frozenReply = await frozenRead;
+        expect(frozenReply.status).toBe(403);
+        expect(await frozenReply.text()).not.toContain(guestResult);
+        await db`delete from allrice_d_entry_a2_revocation_freezes where subject_id=${sibling.employeeInstanceId}`;
         beforeBrowserWrite = async () => {
           beforeBrowserWrite = undefined;
           await db`update allrice_chat_sessions set archived_at=clock_timestamp() where id=${changed.threadId}`;

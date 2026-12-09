@@ -348,7 +348,7 @@ export function bindEmployeeDelegationTeam(
             )
           )
             timer = window.setTimeout(refresh, 2000);
-        } catch {
+        } catch (error) {
           if (
             signal.aborted ||
             sidebar.grantGeneration(owner) !== generation ||
@@ -356,6 +356,11 @@ export function bindEmployeeDelegationTeam(
           )
             return;
           setReceipt({ owner, generation, directory });
+          if (!(
+            error instanceof Error &&
+            error.name === 'DelegationStatusUnavailable'
+          ))
+            timer = window.setTimeout(refresh, 2000);
         }
       }
       void refresh();
