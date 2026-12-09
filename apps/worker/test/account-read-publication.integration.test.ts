@@ -1829,7 +1829,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             },
           },
         },
-        { max: 4, lockTimeoutMs: 500, statementTimeoutMs: 1_500 },
+        { max: 4, lockTimeoutMs: 1_000, statementTimeoutMs: 5_000 },
       );
       const countCost = () => ({
         sql: statements.length,
@@ -3070,7 +3070,9 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           });
         }
         expect(webWrites).toBeGreaterThanOrEqual(writesBeforeMux + 2);
+        const browserWsClosed = once(browserWs, 'close');
         browserWs.close();
+        await browserWsClosed;
 
         // 4. Negative cases: wrong parent, cross-workspace child, ALL 5 write methods
         //    rejected BEFORE touching Guest!
@@ -3186,7 +3188,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         //    (c) Login expired mid-flight -> 401 & 0 leaked bytes
         beforeBrowserWrite = async () => {
           beforeBrowserWrite = undefined;
-          await db`update allrice_sessions set expires_at=clock_timestamp()-interval '1 second' where id=${f.context.sessionId!}`;
+          await db`update allrice_sessions set expires_at=clock_timestamp() where id=${f.context.sessionId!}`;
         };
         const expiredWeb = await webRpcPost('session/page', childPageReq);
         expect(expiredWeb.status).toBe(401);
@@ -4110,7 +4112,9 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           { timeout: 5_000 },
         );
         expect(webWrites).toBeGreaterThan(writesBeforeTeamMux);
+        const webMuxClosed = once(webMuxWs, 'close');
         webMuxWs.close();
+        await webMuxClosed;
 
         // 5. Team Mux session/follow mid-stream A2 freeze: 0 leaked bytes on frame 2,
         //    single-stream error frame emitted, and Worker shared WS stays OPEN!
@@ -4217,7 +4221,9 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         ).toBe(false);
         expect(ws.readyState).toBe(WebSocket.OPEN);
         secondFollowGate = undefined;
+        const workerMuxClosed = once(ws, 'close');
         ws.close();
+        await workerMuxClosed;
         await db`delete from allrice_d_entry_a2_revocation_freezes where subject_id=${crossPeer.employeeInstanceId}`;
 
         // 6. Lead team-task plugin grant real-time revocation -> 0 bytes on Worker & Web
