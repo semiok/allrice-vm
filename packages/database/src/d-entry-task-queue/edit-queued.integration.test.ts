@@ -404,6 +404,32 @@ suite('A4 single-transaction queued prompt editing (editQueued)', () => {
       },
       AbortSignal.timeout(5_000),
     );
+    // Non-array content and scalar/null array elements must never trigger PG 22023.
+    const exoticContents: (string | (number | null)[])[] = [
+      'scalar',
+      [123],
+      [null],
+    ];
+    const exoticIds: string[] = [];
+    for (let i = 0; i < exoticContents.length; i += 1) {
+      const exoticId = randomUUID();
+      exoticIds.push(exoticId);
+      await a.db`
+        insert into allrice_d_entry_task_queue
+          (id,position,dispatch_position,person_id,organization_id,workspace_id,employee_instance_id,thread_id,vm_id,
+           native_session_id,source,request_id,login_session_id,input,state)
+        values (${exoticId},${8990 + i},${8990 + i},${a.host.personId},${a.host.organizationId},${a.fixture.workspace},
+          ${a.instance.id},${binding.threadId},${a.host.vmId},${binding.nativeSessionId},
+          'prompt',${randomUUID()},${a.loginSessionId},
+          ${a.db.json({
+            request: {
+              requestId: randomUUID(),
+              sessionId: binding.nativeSessionId,
+              mode: 'queue',
+              content: exoticContents[i],
+            },
+          })},'queued')`;
+    }
     const scheduleTask = await a.queue.enqueueSchedule(
       binding,
       {
@@ -443,6 +469,11 @@ suite('A4 single-transaction queued prompt editing (editQueued)', () => {
     await expect(
       a.queue.editQueued(a.context, malformedTask.id, '改异常块'),
     ).resolves.toBe('not_editable');
+    for (const exoticId of exoticIds) {
+      await expect(
+        a.queue.editQueued(a.context, exoticId, '改异构块'),
+      ).resolves.toBe('not_editable');
+    }
     await expect(
       a.queue.editQueued(a.context, scheduleTask.id, '改定时'),
     ).resolves.toBe('not_editable');
@@ -630,9 +661,16 @@ suite('A4 single-transaction queued prompt editing (editQueued)', () => {
         await quotaHeld;
       });
       await lockReady;
+      const [{ pid: editPid } = { pid: 0 }] = await editDb<{ pid: number }[]>`
+        select pg_backend_pid() as pid`;
+      const [{ pid: reservePid } = { pid: 0 }] = await reserveDb<
+        { pid: number }[]
+      >`select pg_backend_pid() as pid`;
+      expect(editPid).toBeGreaterThan(0);
+      expect(reservePid).toBeGreaterThan(0);
       const editPromise = editQueue.editQueued(a.context, task.id, editedText);
       const reservePromise = reserveQueue.reserve(a.host);
-      // Wait until both connections are visibly blocked on the quota row lock.
+      // Wait until both exact test connections are blocked on the quota row lock.
       const deadline = Date.now() + 3_000;
       let waiting = 0;
       for (;;) {
@@ -640,14 +678,14 @@ suite('A4 single-transaction queued prompt editing (editQueued)', () => {
           select count(*)::int as waiting
           from pg_stat_activity
           where datname = current_database()
-            and pid <> pg_backend_pid()
+            and pid in ${a.db([editPid, reservePid])}
             and wait_event_type = 'Lock'
             and query like '%allrice_d_entry_task_quotas%'`;
         waiting = row?.waiting ?? 0;
         if (waiting >= 2 || Date.now() >= deadline) break;
         await new Promise((resolve) => setTimeout(resolve, 25));
       }
-      expect(waiting).toBeGreaterThanOrEqual(2);
+      expect(waiting).toBe(2);
       releaseQuotaLock();
       await holder;
       const [editOutcome, reserved] = await Promise.all([

@@ -55,17 +55,26 @@ function editableContentSql(tx: TransactionSql) {
       and q.source='prompt'
       and not (q.input ? 'brandMediaAi')
       and jsonb_typeof(q.input->'request')='object'
-      and jsonb_typeof(q.input->'request'->'content')='array'
-      and jsonb_array_length(q.input->'request'->'content')>0
-      and not exists (
-        select 1
-        from jsonb_array_elements(q.input->'request'->'content') elem
-        where jsonb_typeof(elem) is distinct from 'object'
-          or elem->>'type' is distinct from 'text'
-          or jsonb_typeof(elem->'text') is distinct from 'string'
-          or (select count(*) from jsonb_object_keys(elem))<>2
-      )
-    then q.input->'request'->'content'
+    then case
+      when jsonb_typeof(q.input->'request'->'content')='array'
+      then case
+        when jsonb_array_length(q.input->'request'->'content')>0
+          and not exists (
+            select 1
+            from jsonb_array_elements(q.input->'request'->'content') elem
+            where case
+              when jsonb_typeof(elem)='object'
+              then elem->>'type' is distinct from 'text'
+                or jsonb_typeof(elem->'text') is distinct from 'string'
+                or (select count(*) from jsonb_object_keys(elem))<>2
+              else true
+            end
+          )
+        then q.input->'request'->'content'
+        else null
+      end
+      else null
+    end
     else null
   end`;
 }

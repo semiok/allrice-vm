@@ -68,11 +68,13 @@ export function NativeTaskQueueStatus({
 
   function beginEdit(id: string, text: string) {
     if (writing) return;
+    queue.clearEditValidationError();
     setEditing({ id, threadId, text });
   }
 
   function cancelEdit(id: string) {
     if (writing) return;
+    queue.clearEditValidationError();
     restoreFocusId.current = id;
     setEditing(null);
   }

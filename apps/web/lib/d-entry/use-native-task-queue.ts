@@ -30,6 +30,7 @@ type Result = {
   error: {
     kind: 'cancel' | 'edit' | 'skip' | 'permission';
     message: string;
+    dismissible?: boolean;
   } | null;
   notice: string | null;
   readFailed: boolean;
@@ -80,6 +81,7 @@ export function useNativeTaskQueue(
     selection: typeof selection;
     mutate(id: string, action: 'cancel' | 'skip'): Promise<void>;
     edit(id: string, text: string): Promise<NativeTaskQueueEditResult>;
+    clearEditValidationError(): void;
     loadMore(): Promise<void>;
     retryRead(): Promise<void>;
   } | null>(null);
@@ -178,9 +180,14 @@ export function useNativeTaskQueue(
           }
           if (permitted && requestVersion === version) {
             if (first.skipSettled) awaitingSkip = null;
+            const clearStaleValidation =
+              tasks.length === 0 &&
+              current.error?.kind === 'edit' &&
+              current.error.dismissible;
             show({
               view: { ...first.view, tasks, nextCursor },
               readFailed: false,
+              ...(clearStaleValidation && { error: null }),
               ...(first.skipSettled && {
                 notice: '队列已恢复，后续消息会继续处理。',
               }),
@@ -311,6 +318,7 @@ export function useNativeTaskQueue(
             error: {
               kind: 'edit',
               message: '请输入非空且符合长度限制的排队消息内容。',
+              dismissible: true,
             },
           });
           return 'invalid';
@@ -455,7 +463,18 @@ export function useNativeTaskQueue(
     const visible = () => {
       if (document.visibilityState === 'visible') void poll();
     };
-    owner.current = { selection, mutate, edit, loadMore, retryRead };
+    function clearEditValidationError() {
+      if (current.error?.kind === 'edit' && current.error.dismissible)
+        show({ error: null });
+    }
+    owner.current = {
+      selection,
+      mutate,
+      edit,
+      clearEditValidationError,
+      loadMore,
+      retryRead,
+    };
     document.addEventListener('visibilitychange', visible, { signal });
     signal.addEventListener('abort', () => clearTimeout(timer), { once: true });
     void poll();
@@ -495,6 +514,12 @@ export function useNativeTaskQueue(
     [selection],
   );
 
+  const clearEditValidationError = useCallback(() => {
+    const active = owner.current;
+    if (active && active.selection === selection)
+      active.clearEditValidationError();
+  }, [selection]);
+
   const loadMore = useCallback(async () => {
     const active = owner.current;
     if (active && active.selection === selection) await active.loadMore();
@@ -505,5 +530,13 @@ export function useNativeTaskQueue(
     if (active && active.selection === selection) await active.retryRead();
   }, [selection]);
 
-  return { ...result, cancel, edit, skip, loadMore, retryRead };
+  return {
+    ...result,
+    cancel,
+    edit,
+    clearEditValidationError,
+    skip,
+    loadMore,
+    retryRead,
+  };
 }

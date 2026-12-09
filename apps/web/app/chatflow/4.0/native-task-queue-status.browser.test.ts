@@ -1078,7 +1078,18 @@ suite('A4 queue display with the real hook and native button', () => {
       expect(await editor.inputValue()).toBe('第一行\n第二行');
       expect(receivedPatchTexts).toEqual(['第一行\n第二行']);
 
-      // Plain Enter succeeds once server accepts.
+      // Cancelling edit clears the local 400 validation alert so it does not linger.
+      await queue
+        .getByRole('button', { name: '取消编辑', exact: true })
+        .click();
+      await editor.waitFor({ state: 'detached' });
+      expect(await queue.getByRole('alert').count()).toBe(0);
+
+      // Re-opening edit and pressing plain Enter succeeds once server accepts.
+      await queue.getByRole('button', { name: '编辑', exact: true }).click();
+      await editor.fill('第一行');
+      await editor.press('Shift+Enter');
+      await editor.type('第二行');
       patchMode = 'ok';
       await editor.press('Enter');
       await editor.waitFor({ state: 'detached' });
