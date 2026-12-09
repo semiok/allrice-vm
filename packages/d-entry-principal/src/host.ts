@@ -23,10 +23,11 @@ import type { JsonValue } from '@deepseek-ai/dsh-util-values';
 import type {} from '@deepseek-ai/dsh-client-connection';
 import type {} from '@deepseek-ai/dsh-api-gateway';
 import type {} from '@deepseek-ai/dsh-api-session-controller';
+import type {} from '@deepseek-ai/dsh-agent';
 import { TYPERT_REMOTE as Native } from '@deepseek-ai/dsh-api-session-controller/remote';
 import { API_REMOTE_FORWARDED_EVENTS } from '@deepseek-ai/dsh-api-remotes';
 import type { SessionSummary } from '@deepseek-ai/dsh-api-session-controller/types';
-import type { SessionId } from '@deepseek-ai/dsh-session/types';
+import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session/types';
 import { TYPERT_REMOTE as Access } from '@deepseek-ai/dsh-api-remote-access/remote';
 import {
   REMOTE_EVENT_STREAM_ENDPOINT,
@@ -80,6 +81,13 @@ const terminalCreate = z.object({
 });
 const terminalRef = z.object({ agentId: z.string().min(1), id: terminalId });
 const terminalList = z.array(z.object({ id: z.string() }));
+const cancel = Native.methods['session/cancel'];
+const cancelArgs = cancel.input({ strict: true }).create();
+const cancelReply = cancel.result.create();
+const accountCancelArgs = z.strictObject({
+  request: object,
+  allriceOccurrence: z.string().min(1).max(256),
+});
 type TerminalRef = z.infer<typeof terminalRef>;
 type TerminalReservation = {
   ref: TerminalRef;
@@ -1664,6 +1672,11 @@ class PrincipalService extends TypertRemoteService {
     return scope.own(async (): Promise<DEntryPageNativeResult> => {
       const active = AbortSignal.any([signal, scope.abort.signal]);
       return scope.current(async () => {
+        if (
+          Array.isArray(this.config.profile) &&
+          raw.endpoint === 'session/cancel'
+        )
+          return this.cancelAccountTurn(scope, raw.args, active);
         const { endpoint, args, descriptor } = this.pageMethod(
           scope,
           raw,
@@ -1810,6 +1823,81 @@ class PrincipalService extends TypertRemoteService {
         };
       }, active);
     });
+  }
+  private async cancelAccountTurn(
+    scope: Scope,
+    raw: unknown,
+    signal: AbortSignal,
+  ): Promise<DEntryPageNativeResult> {
+    const { request: rawRequest, allriceOccurrence } =
+      accountCancelArgs.parse(raw);
+    const { request } = cancelArgs.parse({ request: rawRequest });
+    const { sessionId } = request;
+    if (
+      scope.issue.access !== 'page' ||
+      scope.issue.root?.nativeSessionId !== sessionId
+    )
+      throw Error('PRINCIPAL_RESOURCE_DENIED');
+    const notCurrent = () =>
+      new RemoteError(
+        'session/not-found',
+        'The original turn is no longer active. Refresh the session status.',
+        { sessionId },
+      );
+    const agents = this.ctx.get('agents');
+    const agent = agents?.get(sessionId);
+    const query = this.ctx.get('sessionQuery') as
+      | {
+          observeSession(
+            id: SessionId,
+            options: { signal: AbortSignal; projectionMode: 'none' },
+          ): Promise<
+            Disposable & {
+              readonly source: 'live' | 'prepared';
+              readonly events: readonly SessionEvent[];
+            }
+          >;
+        }
+      | undefined;
+    const workspace = this.ctx.get('workspaceRegistry') as
+      FollowWorkspaceRegistry | undefined;
+    if (!agent || agent.status !== 'running' || !query || !workspace)
+      throw notCurrent();
+    using observed = await query.observeSession(sessionId, {
+      signal,
+      projectionMode: 'none',
+    });
+    if (observed.source !== 'live') throw notCurrent();
+    const events = observed.events;
+    const boundary = events.findLast(
+      (event) => event.type === 'turn/start' || event.type === 'turn/end',
+    );
+    // The journal links A4's accepted message to the open native turn.
+    // The final sequence/Agent check and native cancel share a synchronous
+    // step so this proof cannot stop a successor turn.
+    if (
+      boundary?.type !== 'turn/start' ||
+      !events
+        .slice(boundary.seq + 1)
+        .some(
+          (event) =>
+            event.type === 'user/message' &&
+            event.data.id === allriceOccurrence,
+        ) ||
+      agents?.get(sessionId) !== agent ||
+      agent.status !== 'running' ||
+      agent.session.seq !== events.length ||
+      workspace.archivedSessionIds.includes(sessionId)
+    )
+      throw notCurrent();
+    signal.throwIfAborted();
+    const value = this.ctx.sessionController.cancel(request);
+    return {
+      kind: 'page',
+      endpoint: 'session/cancel',
+      value: { accepted: cancelReply.parse(value).accepted },
+      attachments: [],
+    };
   }
   @Remote({ mode: 'stream' })
   async *streamScoped(

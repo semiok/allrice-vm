@@ -30,12 +30,15 @@ vi.mock('@allrice/database', async (original) => ({
   ...(await original<typeof database>()),
   assertDEntryAccountHostReader: vi.fn(),
   assertDEntryBrandMediaCutoverAdmission: vi.fn(),
+  authorizeSessionHistoryOwner: vi.fn(),
   findExistingDEntryAccountThread: vi.fn(),
   openDEntryAccountThread: vi.fn(),
   isDEntryFirstEmployee: vi.fn(),
   publishDEntryBrandMediaBootstrap: vi.fn(),
   requireDEntryNativeIdentity: vi.fn(),
   readDEntryAccountDirectory: vi.fn(),
+  readDEntrySessionPublicationSource: vi.fn(),
+  writeDEntryAccountSessionMetadata: vi.fn(),
 }));
 
 async function fixture(
@@ -187,6 +190,121 @@ async function fixture(
     ownerLifetime,
   };
 }
+
+it('sends the native archive shortcut through the same owned session writer', async () => {
+  const f = await fixture();
+  const archivedAt = new Date().toISOString();
+  const session = vi.mocked(database.authorizeSessionHistoryOwner);
+  const write = vi.mocked(database.writeDEntryAccountSessionMetadata);
+  const source = vi.mocked(database.readDEntrySessionPublicationSource);
+  const activity = [{ kind: 'turn' }];
+  let archived = false;
+  const history = {
+    readArchived: vi.fn(async () => archived),
+    archive: vi.fn(
+      async (_id: string, next: boolean, stopActivity: boolean) => {
+        if (!stopActivity)
+          throw Object.assign(Error('Turn running'), {
+            code: 'workspace/session-active',
+            details: { activity },
+          });
+        archived = next;
+      },
+    ),
+  };
+  f.runningControl.mockImplementation(async () => ({
+    host: f.host,
+    jobId: f.jobId,
+    history,
+  }));
+  source.mockImplementation(async () => ({
+    employeeInstanceId: f.root.employeeInstanceId,
+    threadId: f.root.threadId,
+    nativeSessionId: f.root.nativeSessionId,
+    nativeWorkspaceId: f.root.nativeWorkspaceId,
+    threadArchivedAt: archived ? archivedAt : null,
+  }));
+  const assignmentId = randomUUID();
+  session.mockImplementation(async () => ({
+    id: f.root.threadId,
+    organizationId: f.root.organizationId,
+    workspaceId: f.root.workspaceId,
+    ownerId: f.root.personId,
+    employeeInstanceId: f.root.employeeInstanceId,
+    employeeAssignmentId: assignmentId,
+    employeeVersionId: f.identity.employeeVersionId,
+    title: 'Session to archive',
+    visibility: 'private',
+    createdAt: archivedAt,
+    updatedAt: archivedAt,
+    archivedAt: archived ? archivedAt : null,
+  }));
+  const beforeNativeWrite = vi.fn(async () => {});
+  write.mockImplementation(
+    async (_next, _target, _host, _change, signal, invoke) => {
+      const result = await invoke(
+        f.root.nativeSessionId,
+        signal,
+        beforeNativeWrite,
+      );
+      return 'activity' in result ? result : null;
+    },
+  );
+  const shortcut = (id: string, stopActivity = false, context = f.context) =>
+    f.document.rpc(
+      context,
+      {
+        accountId: f.accountId,
+        endpoint: 'workspace/archiveSession',
+        envelope: JSON.stringify({
+          rpcId: 'archive-shortcut',
+          type: 'client-request',
+          method: 'workspace/archiveSession',
+          payload: { args: { request: { sessionId: id, stopActivity } } },
+        }),
+      },
+      f.lifetime,
+    );
+  try {
+    await expect(shortcut('foreign-root')).rejects.toThrow();
+    await expect(
+      shortcut(f.root.nativeSessionId, false, {
+        ...f.context,
+        organizationId: randomUUID(),
+      }),
+    ).rejects.toThrow();
+    expect(write).not.toHaveBeenCalled();
+    const active = await shortcut(f.root.nativeSessionId);
+    expect(await active.json()).toMatchObject({
+      result: {
+        ok: false,
+        error: { code: 'workspace/session-active', details: { activity } },
+      },
+    });
+    const completed = await shortcut(f.root.nativeSessionId, true);
+    expect(await completed.json()).toMatchObject({
+      result: {
+        ok: true,
+        value: { archivedSessionIds: [f.root.nativeSessionId] },
+      },
+    });
+    expect(history.archive).toHaveBeenLastCalledWith(
+      f.root.nativeSessionId,
+      true,
+      true,
+      expect.any(AbortSignal),
+    );
+    expect(write).toHaveBeenCalledTimes(2);
+    expect(beforeNativeWrite).toHaveBeenCalledTimes(2);
+    expect(f.rpc).not.toHaveBeenCalled();
+  } finally {
+    write.mockReset();
+    session.mockReset();
+    source.mockReset();
+    f.ownerLifetime.abort();
+    await f.owner.close();
+  }
+});
 
 it.each(['replacement', 'shutdown'] as const)(
   'withdraws the old document after Host %s as unavailable',

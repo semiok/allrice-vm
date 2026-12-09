@@ -156,7 +156,7 @@ it('permits only one supported presentation change at a time outside the theme n
   }
   for (const change of [
     { ...args, ns: 'agent-default-model' },
-    { ...args, ops: [{ ...set, path: ['transcriptView'] }] },
+    { ...args, ops: [{ ...set, path: ['transcriptView'], value: 'grid' }] },
     { ...args, ops: [{ ...set, path: ['performanceUsage', 'other'] }] },
     { ...args, ops: [{ ...set, value: 'verbose' }] },
     { ...args, ops: [{ op: 'unset', path: set.path }] },

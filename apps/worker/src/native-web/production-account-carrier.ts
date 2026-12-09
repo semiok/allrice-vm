@@ -42,6 +42,7 @@ import {
   saveDEntryAccountModelSelection,
   waitForDEntryAccountRead,
   watchDEntryIdentityAuthority,
+  watchDEntryPrincipalAuthority,
   withDatabaseShortRead,
   writeDEntryAccountSessionMetadata,
 } from '@allrice/database';
@@ -55,7 +56,10 @@ import { TYPERT_REMOTE as TYPERT_COMMANDS } from '@deepseek-ai/dsh-commands/remo
 import { TYPERT_REMOTE as TYPERT_GOAL } from '@deepseek-ai/dsh-goal/remote';
 import { TYPERT_REMOTE as TYPERT_SCHEDULE } from '@deepseek-ai/dsh-schedule/remote';
 import { clientRequestSchema } from '@deepseek-ai/dsh-client-connection';
-import { isRemoteJsonValue } from '@deepseek-ai/dsh-typert-protocol';
+import {
+  isRemoteJsonValue,
+  RemoteError,
+} from '@deepseek-ai/dsh-typert-protocol';
 import type { JsonValue } from '@deepseek-ai/dsh-util-values';
 import { z } from 'zod';
 import {
@@ -87,6 +91,7 @@ import {
 } from '../d-entry/released-profile.js';
 import { scheduleEndpoints } from '../d-entry/schedules.js';
 import type { BusinessTransaction } from '../person-vm/production-dentry-business.js';
+import { awaitAccountVmShortRead } from '../person-vm/model-authorization/authority-read.js';
 import { sameModelRoute } from '@allrice/model-gateway';
 import {
   accountModelSelectionEnabled,
@@ -100,6 +105,7 @@ import {
   accountRpcFailures,
   accountPresentationInvalidationArgs,
   accountPresentationMutationArgs,
+  accountPresentationNamespace,
   renameAccountSession,
   writeAccountPresentation,
 } from './account-presentation-rpc.js';
@@ -134,6 +140,11 @@ const ids = z.array(z.string());
 const jobList = JOB_REMOTE.methods['job/list'];
 const jobListArgs = jobList.input({ strict: true }).create();
 const jobListResult = jobList.result.create();
+const stopTurn = TYPERT_REMOTE.methods['session/cancel'];
+const stopTurnInput = stopTurn.input({ strict: true }).create();
+const stopTurnResult = stopTurn.result.create();
+const stopRequestId = z.string().min(1).max(128);
+const stopRequestLimit = 1024;
 const noArgs = z.strictObject({ args: z.strictObject({}) });
 const commandCatalogArgs = z.strictObject({
   agentId: z.string().min(1).max(256),
@@ -149,6 +160,13 @@ const localeMutationArgs = z.strictObject({
   ]),
   expectedRevision: z.int().nonnegative().optional(),
 });
+const presentationCorrection = {
+  'ui-theme': 'Use a supported appearance or typography setting.',
+  'ui-chat':
+    'Use compact, standard, detailed or verbose for transcriptView, completion or next-input for collapseTiming, or compact or detailed for performanceUsage.',
+  'ui-conversation': 'Set busyEnter to queue or steer.',
+  'ui-settings': 'Set enabled to a boolean.',
+};
 const goalCommandPlan = z.discriminatedUnion('kind', [
   z.strictObject({
     kind: z.literal('mutation'),
@@ -639,6 +657,10 @@ export function createProductionAccountCarrier(
     ]).signal;
     const operations = new Set<Promise<unknown>>();
     let selection = input.initial;
+    // The account document owns the RPC id across reconnects. An admitted
+    // stop cannot be re-bound to another A4 occurrence, even after a lost
+    // reply. Keep every marker until retirement instead of evicting old ids.
+    const admittedStops = new Set<string>();
     const teamProofKey = randomBytes(32);
     const teamRootProof = (sessionId: string, grantEpoch: string) =>
       createHmac('sha256', teamProofKey)
@@ -1589,7 +1611,19 @@ export function createProductionAccountCarrier(
       const presentation = renaming
         ? undefined
         : accountPresentationMutationArgs.safeParse(args);
-      if (presentation && !presentation.success) return;
+      if (presentation && !presentation.success) {
+        const ns = accountPresentationNamespace.safeParse(args.ns);
+        if (!ns.success) return;
+        await pin(context, selection, signal, true);
+        return rpcFailure(
+          rpcId,
+          new RemoteError(
+            'gateway/arguments-invalid',
+            presentationCorrection[ns.data],
+            { endpoint: 'settings/mutate', field: 'ops' },
+          ),
+        );
+      }
       const checked = renaming
         ? await invocation(context, method, payload, 'http', signal)
         : undefined;
@@ -1630,6 +1664,129 @@ export function createProductionAccountCarrier(
           });
         }
       });
+    }
+
+    async function cancelAccountTurn(
+      context: RequestContext,
+      payload: unknown,
+      rpcId: string,
+      signal: AbortSignal,
+    ) {
+      const target = selection;
+      const loginId = context.sessionId;
+      const { args } = DEntryPageRpcRequestSchema.shape.payload.parse(payload);
+      const { request } = stopTurnInput.parse(args);
+      stopRequestId.parse(rpcId);
+      if (
+        request.sessionId !== target.nativeSessionId ||
+        !loginId ||
+        loginId !== input.context.sessionId ||
+        context.actor.type !== 'user' ||
+        context.actor.id !== target.personId ||
+        context.organizationId !== target.organizationId ||
+        context.workspaceId !== target.workspaceId
+      )
+        throw denied();
+      signal.throwIfAborted();
+      if (admittedStops.has(rpcId))
+        throw new RemoteError(
+          'session/not-found',
+          'The original stop request was already admitted. Refresh the session status.',
+          { sessionId: request.sessionId },
+        );
+      if (admittedStops.size >= stopRequestLimit)
+        throw new RemoteError(
+          'gateway/service-unavailable',
+          'Reopen the workbench to issue another stop request.',
+          { endpoint: 'session/cancel' },
+        );
+      // Reserve the id before the first await. A concurrent copy must
+      // never sample an A4 successor while the original is still in flight.
+      admittedStops.add(rpcId);
+      using focus = createLinkedAbortSignal([signal, goalSelection.signal]);
+      const facts = await pin(context, target, focus.signal, true);
+      return await use(
+        context,
+        facts,
+        focus.signal,
+        async (scope, scopeId, active) => {
+          const authority = await watchDEntryPrincipalAuthority(
+            context,
+            {
+              workspaceId: target.workspaceId,
+              employeeInstanceId: target.employeeInstanceId,
+              threadId: target.threadId,
+            },
+            facts.identity,
+            'execute',
+            active,
+          );
+          try {
+            const observation = authority.observation;
+            if (!observation) throw denied();
+            const changed = new AbortController();
+            observation.subscribe(() => changed.abort(denied()));
+            const current = AbortSignal.any([
+              active,
+              authority.revoked,
+              changed.signal,
+            ]);
+            const messageId = await awaitAccountVmShortRead(current, () =>
+              withDatabaseShortRead(
+                current,
+                async (tx, checking) => {
+                  const [task] = await tx<{ native_message_id: string }[]>`
+                  select q.native_message_id from allrice_d_entry_task_queue q
+                  where q.organization_id=${target.organizationId}
+                    and q.person_id=${target.personId} and q.workspace_id=${target.workspaceId}
+                    and q.vm_id=${native.host.vmId} and q.thread_id=${target.threadId}
+                    and q.employee_instance_id=${target.employeeInstanceId}
+                    and q.native_session_id=${request.sessionId}
+                    and q.claim_generation=${native.host.generation}
+                    and q.claim_instance_id=${native.host.instanceId}
+                    and q.claim_epoch=${native.host.leaseEpoch}
+                    and q.source='prompt' and q.state='running'
+                    and q.login_session_id=${loginId}
+                    and q.native_generation=${native.host.generation}
+                    and q.native_message_id is not null and q.native_receipt_id is not null`;
+                  checking.throwIfAborted();
+                  return task?.native_message_id;
+                },
+                getDatabase(),
+              ),
+            );
+            if (!messageId)
+              throw new RemoteError(
+                'session/not-found',
+                'The current turn could not be confirmed. Refresh the session status.',
+                { sessionId: request.sessionId },
+              );
+            // Observe commits made during the A4 read. A pending authority
+            // recheck cannot let this already-pinned occurrence dispatch.
+            await authority.assertCurrent(current);
+            await observation.observeThroughCommit(current);
+            current.throwIfAborted();
+            const result = await scope.invokePage(
+              {
+                kind: 'page',
+                scopeId,
+                endpoint: 'session/cancel',
+                args: {
+                  request: { sessionId: request.sessionId },
+                  allriceOccurrence: messageId,
+                },
+              },
+              current,
+            );
+            current.throwIfAborted();
+            const { accepted } = stopTurnResult.parse(result.value);
+            return encodeResult(rpcId, { accepted }, []);
+          } finally {
+            await authority.close();
+          }
+        },
+        true,
+      );
     }
 
     return {
@@ -1816,6 +1973,14 @@ export function createProductionAccountCarrier(
               (request.teamThreadId && !delegationHistoryReads.has(method))
             )
               throw denied();
+            if (method === 'session/cancel') {
+              try {
+                return await cancelAccountTurn(context, payload, rpcId, signal);
+              } catch (error) {
+                signal.throwIfAborted();
+                return rpcFailure(rpcId, error);
+              }
+            }
             if (method === 'session/rename' || method === 'settings/mutate') {
               const presentation = await invokePresentation(
                 context,

@@ -100,7 +100,11 @@ export function joinsAccountPresentationWrite(request: {
   endpoint: string;
   envelope: string;
 }) {
-  if (request.endpoint === 'session/rename') return true;
+  if (
+    request.endpoint === 'session/rename' ||
+    request.endpoint === 'workspace/archiveSession'
+  )
+    return true;
   if (request.endpoint !== 'settings/mutate') return false;
   try {
     const message = clientRequestSchema.parse(JSON.parse(request.envelope));
@@ -117,8 +121,14 @@ export function joinsAccountPresentationWrite(request: {
   }
 }
 
+export const accountPresentationNamespace = z.enum([
+  'ui-theme',
+  'ui-chat',
+  'ui-conversation',
+  'ui-settings',
+]);
 export const accountPresentationInvalidationArgs = z.tuple([
-  z.enum(['ui-theme', 'ui-chat', 'ui-conversation', 'ui-settings']),
+  accountPresentationNamespace,
   z.number().int().nonnegative(),
 ]);
 
