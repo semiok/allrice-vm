@@ -288,7 +288,13 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         ],
         [
           `${employee.id}/large.txt`,
-          Buffer.from('A'.repeat(20_000) + '\nTAIL_MARKER'),
+          Buffer.from('A'.repeat(600_000) + '\nTAIL_MARKER'),
+        ],
+        [
+          `${employee.id}/large.bin`,
+          Buffer.from(
+            Array.from({ length: 600_000 }, (_, i) => (i * 31 + 7) & 0xff),
+          ),
         ],
         [
           `${employee.id}/pixel.bin`,
@@ -1112,6 +1118,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         ).length;
 
         const largeStart = performance.now();
+        const webWritesBeforeLarge = f.getWebWrites();
         f.statements.length = 0;
         const largeRead = await f.rpc('workspaceFiles/read', {
           workspaceFileScopeId: f.root.nativeSessionId,
@@ -1123,13 +1130,14 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           result: {
             ok: true,
             value: {
-              text: 'A'.repeat(20_000) + '\nTAIL_MARKER',
+              text: 'A'.repeat(600_000) + '\nTAIL_MARKER',
               lines: 2,
               eof: true,
             },
           },
         });
         const largeMs = Math.round(performance.now() - largeStart);
+        const largeWebWrites = f.getWebWrites() - webWritesBeforeLarge;
         const largeSqlCount = f.statements.length;
         const largeSelectCount = f.statements.filter((s) =>
           /^\s*(with|select)\b/i.test(s.query),
@@ -1137,6 +1145,42 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         const smallConnections = new Set(
           f.statements.map((s) => `${s.side}:${s.connection}`),
         ).size;
+
+        const largeBinStart = performance.now();
+        const webWritesBeforeLargeBin = f.getWebWrites();
+        f.statements.length = 0;
+        const largeBinRes = await f.rpc('workspaceFiles/readBytes', {
+          workspaceFileScopeId: f.root.nativeSessionId,
+          path: 'large.bin',
+          options: {},
+        });
+        expect(largeBinRes.status).toBe(200);
+        expect(largeBinRes.headers.get('content-type')).toMatch(
+          /^multipart\/form-data; boundary=/,
+        );
+        const largeBinForm = await largeBinRes.formData();
+        const largeBinMeta = JSON.parse(
+          String(largeBinForm.get('metadata')),
+        ) as {
+          result: { ok: boolean; value: { bytes: number; eof: boolean } };
+          attachments: { part: string }[];
+        };
+        expect(largeBinMeta.result).toMatchObject({
+          ok: true,
+          value: { bytes: 600_000, eof: true },
+        });
+        const largeBinBytes = new Uint8Array(
+          await (
+            largeBinForm.get(largeBinMeta.attachments[0]!.part) as Blob
+          ).arrayBuffer(),
+        );
+        expect(largeBinBytes.byteLength).toBe(600_000);
+        expect(largeBinBytes[0]).toBe(7);
+        expect(largeBinBytes[599_999]).toBe((599_999 * 31 + 7) & 0xff);
+        const largeBinMs = Math.round(performance.now() - largeBinStart);
+        const largeBinWebWrites = f.getWebWrites() - webWritesBeforeLargeBin;
+        const largeBinSqlCount = f.statements.length;
+
         console.info(
           'W2_1_PREVIEW_COST',
           JSON.stringify({
@@ -1145,10 +1189,15 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             smallSelectCount,
             smallMs,
             smallConnections,
-            largeBytes: 20_012,
+            largeBytes: 600_012,
             largeSqlCount,
             largeSelectCount,
+            largeWebWrites,
             largeMs,
+            largeBinBytes: 600_000,
+            largeBinSqlCount,
+            largeBinWebWrites,
+            largeBinMs,
             maxTxDuringGuestRead: Math.max(0, ...f.locksDuringGuestRead),
             maxTxNesting: f.getMaxTxNesting(),
             breakdown: [...smallBreakdown.entries()].sort(
@@ -1159,13 +1208,40 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         expect(smallSqlCount).toBeGreaterThan(0);
         expect(smallSqlCount).toBeLessThanOrEqual(85);
         expect(smallConnections).toBeLessThanOrEqual(4);
+        // Multi-chunk (>512 KB) text & binary previews must execute strictly 1 Web
+        // publishDEntryAccountOutput transaction (zero per-chunk DB amplification).
+        expect(largeWebWrites).toBe(1);
+        expect(largeBinWebWrites).toBe(1);
         expect(largeSqlCount).toBeLessThanOrEqual(smallSqlCount + 1);
+        expect(largeBinSqlCount).toBeLessThanOrEqual(smallSqlCount + 1);
         // Zero FOR UPDATE exclusive locks on read-only file preview path.
         expect(
           f.statements.some((s) => /\bfor\s+update\b/i.test(s.query)),
         ).toBe(false);
         // Zero PG transactions/locks held while Guest reads files.
         expect(f.locksDuringGuestRead.every((count) => count === 0)).toBe(true);
+
+        // 2-pre. Mid-flight A2 revocation freeze on 600 KB binary readBytes leaks strictly 0 bytes.
+        const webWritesBeforeLargeFreeze = f.getWebWrites();
+        f.setBeforeBrowserWrite(async () => {
+          f.setBeforeBrowserWrite(undefined);
+          await f.db`insert into allrice_d_entry_a2_revocation_freezes(
+              organization_id,scope_kind,workspace_id,subject_id,cutoff,retry_until)
+            values(${f.organizationId},'instance',${f.workspaceId},${f.employee.id},
+              1,clock_timestamp()+interval '1 minute')`;
+        });
+        try {
+          const midFrozenLargeBin = await f.rpc('workspaceFiles/readBytes', {
+            workspaceFileScopeId: f.root.nativeSessionId,
+            path: 'large.bin',
+            options: {},
+          });
+          expect(midFrozenLargeBin.ok).toBe(false);
+          expect(f.getWebWrites() - webWritesBeforeLargeFreeze).toBe(0);
+          expect((await midFrozenLargeBin.arrayBuffer()).byteLength).toBe(0);
+        } finally {
+          await f.db`delete from allrice_d_entry_a2_revocation_freezes where subject_id=${f.employee.id}`;
+        }
 
         // 2a. Verify concurrent FOR SHARE reader on account_hosts does not block preview.
         let releaseSharedHolder!: () => void;
