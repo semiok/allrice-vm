@@ -164,7 +164,7 @@ it.each([false, true])(
 );
 
 it(
-  'saves validated font settings through the real DSH settings RPC and reads them in a fresh scope',
+  'saves native presentation settings and reads them in a fresh scope',
   { timeout: 30_000 },
   async () => {
     const f = await setupNativeWebFixture(
@@ -221,12 +221,38 @@ it(
     await expect(call('settings/mutate', family)).resolves.toMatchObject({
       value: { ns: 'ui-theme', value: { ...sizes, textFontFamily } },
     });
+    for (const [ns, field, value] of [
+      ['ui-chat', 'transcriptView', 'verbose'],
+      ['ui-chat', 'collapseTiming', 'next-input'],
+      ['ui-conversation', 'busyEnter', 'steer'],
+      ['ui-settings', 'enabled', true],
+    ] as const) {
+      const mutation = accountPresentationMutationArgs.parse({
+        ns,
+        ops: [{ op: 'set', path: [field], value }],
+      });
+      await expect(call('settings/mutate', mutation)).resolves.toMatchObject({
+        value: { ns, value: { [field]: value } },
+      });
+    }
     await expect(call('settings/describe', {})).resolves.toMatchObject({
       value: {
         namespaces: expect.arrayContaining([
           expect.objectContaining({
             ns: 'ui-theme',
             value: expect.objectContaining({ ...sizes, textFontFamily }),
+          }),
+          expect.objectContaining({
+            ns: 'ui-chat',
+            value: { transcriptView: 'verbose', collapseTiming: 'next-input' },
+          }),
+          expect.objectContaining({
+            ns: 'ui-conversation',
+            value: { busyEnter: 'steer' },
+          }),
+          expect.objectContaining({
+            ns: 'ui-settings',
+            value: { enabled: true },
           }),
         ]),
       },
