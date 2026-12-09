@@ -248,6 +248,7 @@ function WorkspaceConnections({
         setLoading(false);
         setError('登录已变化，请重新读取应用连接。');
       },
+      { mcp: true },
     );
     document.addEventListener('visibilitychange', visibilityChanged);
     window.addEventListener('pagehide', leave);
@@ -326,6 +327,8 @@ function WorkspaceConnections({
       if ([401, 403, 404].includes(response.status)) {
         clear(response.status === 404 && method === 'PATCH' ? id : undefined);
         if (response.status === 401) publishSettingsLoginLoss(scope);
+        else if (response.status === 403 || method === 'POST')
+          publishSettingsWorkspaceLoss(workspaceId);
         setError('请登录并确认这是你的应用连接。');
         return;
       }

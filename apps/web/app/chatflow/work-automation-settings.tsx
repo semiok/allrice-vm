@@ -13,6 +13,7 @@ import {
 } from '@allrice/contracts';
 import type { z } from 'zod';
 import {
+  publishMcpAccessLoss,
   publishSettingsLoginLoss,
   publishSettingsWorkspaceLoss,
   settingsAccessLost,
@@ -94,7 +95,10 @@ export function WorkAutomationSettings({
         const value = WorkAutomationViewSchema.parse(body);
         if (value.workspaceId !== workspaceId)
           throw Error('工作区已变化，请重新打开设置。');
-        if (!signal.aborted) update({ view: value });
+        if (!signal.aborted) {
+          if (!value.editable) publishMcpAccessLoss(workspaceId, login);
+          update({ view: value });
+        }
       })
       .catch((cause) => {
         if (!signal.aborted)

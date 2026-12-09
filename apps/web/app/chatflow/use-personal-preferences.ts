@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   defaultUserPreferences,
+  MembershipSchema,
   UserPreferencesSchema,
   UuidSchema,
   type UserPreferences,
@@ -17,6 +18,8 @@ const loginContextSchema = z.object({
   sessionId: UuidSchema,
   organizationId: UuidSchema,
   actor: z.object({ id: UuidSchema, type: z.literal('user') }),
+  workspaceId: UuidSchema.nullish(),
+  memberships: MembershipSchema.array().optional(),
 });
 type SettingsLogin = {
   sessionId: string;
@@ -24,11 +27,13 @@ type SettingsLogin = {
   viewerId: string;
 };
 export type ScopedSettingsLogin = SettingsLogin & { signal: AbortSignal };
+type SettingsLoginProof = SettingsLogin & { mcpUnavailableIn?: string };
 const settingsAccessEvent = 'allrice:settings-access';
 type SettingsAccessUpdate =
   | { type: 'login_observed'; login: SettingsLogin }
   | { type: 'login_lost'; login: SettingsLogin | undefined }
-  | { type: 'workspace_lost'; workspaceId: string };
+  | { type: 'workspace_lost'; workspaceId: string }
+  | { type: 'mcp_access_lost'; workspaceId: string; login: SettingsLogin };
 let observedLogin: SettingsLogin | undefined;
 let nextLoginRequest = 0;
 let latestLoginDecision = 0;
@@ -49,17 +54,16 @@ export function beginSettingsLoginRequest() {
 
 // A delayed proof may agree with a newer login, but cannot replace it.
 export function observeSettingsLogin(
-  login: SettingsLogin,
+  login: SettingsLoginProof,
   loginRequest: number,
 ) {
-  if (observedLogin && sameBrowserLogin(observedLogin, login)) {
-    latestLoginDecision = Math.max(latestLoginDecision, loginRequest);
-    return true;
-  }
-  if (loginRequest < latestLoginDecision) return false;
+  const same = observedLogin && sameBrowserLogin(observedLogin, login);
+  if (loginRequest < latestLoginDecision) return !!same;
   observedLogin = login;
   latestLoginDecision = loginRequest;
-  publishSettingsAccess({ type: 'login_observed', login });
+  if (!same) publishSettingsAccess({ type: 'login_observed', login });
+  if (login.mcpUnavailableIn)
+    publishMcpAccessLoss(login.mcpUnavailableIn, login);
   return true;
 }
 
@@ -84,10 +88,18 @@ export function publishSettingsWorkspaceLoss(workspaceId: string) {
   publishSettingsAccess({ type: 'workspace_lost', workspaceId });
 }
 
+export function publishMcpAccessLoss(
+  workspaceId: string,
+  login: SettingsLogin,
+) {
+  publishSettingsAccess({ type: 'mcp_access_lost', workspaceId, login });
+}
+
 export function onSettingsScopeLoss(
   workspaceId: string | undefined,
   currentLogin: () => SettingsLogin | null | undefined,
   onLoss: () => void,
+  options?: { mcp: true },
 ) {
   function listener(event: Event) {
     if (!(event instanceof CustomEvent) || !event.detail) return;
@@ -95,6 +107,13 @@ export function onSettingsScopeLoss(
     const login = currentLogin();
     if (update.type === 'workspace_lost') {
       if (update.workspaceId === workspaceId) onLoss();
+    } else if (update.type === 'mcp_access_lost') {
+      if (
+        options?.mcp &&
+        update.workspaceId === workspaceId &&
+        (!login || sameBrowserLogin(login, update.login))
+      )
+        onLoss();
     } else if (update.type === 'login_observed') {
       if (login && !sameBrowserLogin(login, update.login)) onLoss();
     } else if (
@@ -134,18 +153,33 @@ class SettingsLoginError extends Error {
 async function readSettingsLogin(
   signal: AbortSignal,
   headers?: Record<string, string>,
-): Promise<SettingsLogin> {
+): Promise<SettingsLoginProof> {
   const response = await fetch('/api/v1/auth/session', {
     cache: 'no-store',
     signal,
     ...(headers && { headers }),
   });
   if (!response.ok) throw new SettingsLoginError(response.status);
-  const { sessionId, organizationId, actor } = loginContextSchema.parse(
-    (await response.json()).context,
-  );
+  const { sessionId, organizationId, actor, workspaceId, memberships } =
+    loginContextSchema.parse((await response.json()).context);
   signal.throwIfAborted();
-  return { sessionId, organizationId, viewerId: actor.id };
+  const mcpUnavailable =
+    workspaceId &&
+    memberships &&
+    !memberships.some(
+      (member) =>
+        member.active &&
+        member.userId === actor.id &&
+        member.organizationId === organizationId &&
+        (member.workspaceId === null || member.workspaceId === workspaceId) &&
+        (member.role === 'admin' || member.role === 'member'),
+    );
+  return {
+    sessionId,
+    organizationId,
+    viewerId: actor.id,
+    ...(mcpUnavailable && { mcpUnavailableIn: workspaceId }),
+  };
 }
 
 export function sameSettingsLogin(left: SettingsLogin, right: SettingsLogin) {

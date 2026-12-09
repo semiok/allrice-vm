@@ -353,6 +353,8 @@ createRoot(document.getElementById('root')).render(location.pathname === '/prefs
       'MCP 403',
       'work PATCH 403',
       'MCP second page failure',
+      'read-only work membership',
+      'MCP POST 403',
     ] as const)(
       'clears retained settings when another panel reports %s',
       async (check) => {
@@ -362,6 +364,8 @@ createRoot(document.getElementById('root')).render(location.pathname === '/prefs
         let preferencesDenied = false;
         let connectionsDenied = false;
         let workDenied = false;
+        let workReadOnly = false;
+        let creationDenied = false;
         const overlap =
           check === 'overlapping logins' || check === 'new proof first';
         const oldListStarted = gate(),
@@ -383,9 +387,31 @@ createRoot(document.getElementById('root')).render(location.pathname === '/prefs
               }
               return deniedSessionStatus
                 ? route.fulfill({ status: deniedSessionStatus, json: {} })
-                : route.fulfill({ json: { context: identity } });
+                : route.fulfill({
+                    json: {
+                      context: {
+                        ...identity,
+                        workspaceId,
+                        ...(workReadOnly && {
+                          memberships: [
+                            {
+                              id: id(65),
+                              userId: identity.actor.id,
+                              organizationId,
+                              workspaceId,
+                              active: true,
+                              role: 'viewer',
+                            },
+                          ],
+                        }),
+                      },
+                    },
+                  });
             case '/api/v1/connections':
-              if (connectionsDenied)
+              if (
+                connectionsDenied ||
+                (creationDenied && route.request().method() === 'POST')
+              )
                 return route.fulfill({ status: 403, json: {} });
               if (overlap) {
                 oldListStarted.release();
@@ -433,7 +459,7 @@ createRoot(document.getElementById('root')).render(location.pathname === '/prefs
                   workspaceId,
                   revision: 1,
                   settings: { cloud: true, computer: false },
-                  editable: true,
+                  editable: !workReadOnly,
                 },
               });
             case '/api/v1/me/preferences':
@@ -512,6 +538,19 @@ createRoot(document.getElementById('root')).render(location.pathname === '/prefs
             await oldSwitch.waitFor();
             workDenied = true;
             await oldSwitch.click();
+          } else if (check === 'read-only work membership') {
+            await oldConnection.waitFor();
+            workReadOnly = true;
+            await page.getByRole('button', { name: '打开工作方式' }).click();
+            await oldSwitch.waitFor();
+            expect(await oldSwitch.isEnabled()).toBe(false);
+          } else if (check === 'MCP POST 403') {
+            await oldConnection.waitFor();
+            await page.getByRole('button', { name: '打开工作方式' }).click();
+            await oldSwitch.waitFor();
+            creationDenied = true;
+            await page.getByRole('button', { name: '打开应用' }).click();
+            await page.getByRole('button', { name: '连接 Linear' }).click();
           } else if (check === 'preferences') {
             await oldConnection.waitFor();
             await page.getByRole('button', { name: '打开工作方式' }).click();
@@ -536,12 +575,14 @@ createRoot(document.getElementById('root')).render(location.pathname === '/prefs
             await page.getByRole('button', { name: '打开工作方式' }).click();
           }
           const switched = check === 'different login' || overlap;
-          if (!switched) await page.getByRole('alert').waitFor();
+          if (!switched && !workReadOnly)
+            await page.getByRole('alert').waitFor();
           await page.getByRole('button', { name: '打开应用' }).click();
           expect(await oldConnection.count()).toBe(0);
           await page.getByRole('button', { name: '打开工作方式' }).click();
-          if (!switched) expect(await oldSwitch.count()).toBe(0);
-          expect(await cloudDevelopment.count()).toBe(0);
+          if (switched || workReadOnly) await oldSwitch.waitFor();
+          else expect(await oldSwitch.count()).toBe(0);
+          if (!workReadOnly) expect(await cloudDevelopment.count()).toBe(0);
         } finally {
           oldListReady.release();
           nextLoginReady.release();
