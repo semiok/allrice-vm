@@ -2251,6 +2251,92 @@ it('preserves provably clean ordinary assistant replies for Goal rounds while ke
       expect(disclosure.hidden.has(followupReply.id), vector.label).toBe(true);
     }
 
+    // Round 5 P2-3: Within the same human turn, if u1 contains non-text input
+    // (setting hasUnprovenFileInput = true) and u2 contains a file locator
+    // token, u2.seq MUST still be added to restrictedSequences so a local
+    // compaction checkpoint citing only u2.seq remains hidden in Goal rounds.
+    {
+      const localSession = ctx.sessions.create(SessionId('goal-local-u2'), {});
+      localSession.append('turn/start', { turn: 1 });
+      localSession.append('step/start', { turn: 1, step: 1 });
+      localSession.append(
+        'user/message',
+        createUserMessage({
+          content: [
+            {
+              type: 'image',
+              source: {
+                type: 'base64',
+                mediaType: 'image/png',
+                data: 'iVBORw0KGgo=',
+              },
+            },
+          ] as never,
+          source: { kind: 'user' },
+        }),
+        append,
+      );
+      const u2Event = localSession.append(
+        'user/message',
+        createUserMessage({
+          content: [
+            {
+              type: 'text',
+              text: `Inspect [allrice-file:v1:${'e'.repeat(64)}:${'f'.repeat(64)}:64:report.pdf]`,
+            },
+          ],
+          source: { kind: 'user' },
+        }),
+        append,
+      );
+      localSession.append('step/end', { turn: 1, step: 1 });
+      localSession.append('turn/end', {
+        turn: 1,
+        reason: { kind: 'completed' },
+      });
+      localSession.append('turn/start', { turn: 2 });
+      const localCompactionId = CompactionId(randomUUID());
+      const compStart = localSession.append('compaction/start', {
+        compactionId: localCompactionId,
+        turn: 2,
+      });
+      appendPluginRecord(localSession, accountHistoryRecord, {
+        phase: 'compaction',
+        anchor: compStart.seq,
+        claims: {},
+        disclosurePolicy: accountDisclosurePolicy,
+        modelMemoryDigest: emptyMemoryDigest,
+        protectedKinds: ['goal'],
+      });
+      const checkpointMsg = createUserMessage({
+        content: [{ type: 'text', text: 'Compacted summary of u2 only' }],
+        source: { kind: 'compact-checkpoint' } as never,
+      });
+      localSession.append('user/message', checkpointMsg, {
+        surfaceOp: {
+          op: 'replace',
+          startSeq: u2Event.seq,
+          endSeq: u2Event.seq,
+        },
+        sourceEventSeqs: [u2Event.seq],
+      });
+      localSession.append('compaction/end', {
+        compactionId: localCompactionId,
+        turn: 2,
+      });
+      localSession.append('turn/end', {
+        turn: 2,
+        reason: { kind: 'completed' },
+      });
+
+      const localDisclosure = readAccountToolDisclosure(
+        localSession.snapshotEvents(),
+        (name) => name.startsWith('mcp__allrice__'),
+        'goal',
+      );
+      expect(localDisclosure.hidden.has(checkpointMsg.id)).toBe(true);
+    }
+
     lifetime.abort();
   } finally {
     await ctx.fiber.dispose();

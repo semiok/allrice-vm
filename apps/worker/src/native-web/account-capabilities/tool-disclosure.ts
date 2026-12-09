@@ -333,7 +333,7 @@ export function readAccountToolDisclosure(
         // a native reminder, without a corresponding tool result.
         if (
           (kind === 'brand-media' || kind === 'goal') &&
-          !hasUnprovenFileInput &&
+          (!hasUnprovenFileInput || kind === 'goal') &&
           (inputKind === 'user' || inputKind === 'schedule')
         ) {
           const inputs = fileInputs(
@@ -341,8 +341,10 @@ export function readAccountToolDisclosure(
             inputKind === 'schedule',
           );
           if (inputs) {
-            for (const pin of inputs)
-              turnSources.set(brandMediaHistoryKey(pin), pin);
+            if (!hasUnprovenFileInput) {
+              for (const pin of inputs)
+                turnSources.set(brandMediaHistoryKey(pin), pin);
+            }
             if (kind === 'goal' && inputs.length > 0)
               restrictedSequences.add(event.seq);
           } else {

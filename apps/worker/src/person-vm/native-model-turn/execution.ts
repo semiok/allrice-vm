@@ -1792,6 +1792,8 @@ export function createProductionNativeModelExecution(
           // if an account caller holds an open PG transaction without having
           // prepared its schedule outside PG via withFirstWritePreparation.
           const currentCall = calls.get(call.native.callId);
+          if (tx && currentCall?.business && !currentCall.account)
+            return reject();
           if (
             tx &&
             currentCall?.account &&
@@ -1895,7 +1897,8 @@ export function createProductionNativeModelExecution(
           };
           if (owned.business) {
             if (transaction && !tx) return reject();
-            if (!preparedSchedule && owned.account) {
+            if (!owned.account) return reject();
+            if (!preparedSchedule) {
               // Direct callers without an open PG tx prepare outside PG first.
               // Callers holding an open PG tx must have prepared via
               // withFirstWritePreparation so remote Guest I/O never runs in tx.

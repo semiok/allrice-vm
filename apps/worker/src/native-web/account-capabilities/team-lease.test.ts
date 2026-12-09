@@ -520,4 +520,33 @@ it('wakes a sleeping reconnect in ready(), throws AccountToolLeaseUnconfirmedErr
       await storm.leases.close();
     }
   }
+
+  // Round 5 P1-1: invalidate() zeroes readyThrough[kind] so ready() NEVER
+  // returns resolved while read(agent, kind) returns undefined (e.g. after
+  // binding mismatch or early expiry timer firing).
+  {
+    const invalidated = fixture();
+    try {
+      invalidated.send(invalidated.snapshot);
+      await invalidated.leases.ready(
+        invalidated.agent,
+        AbortSignal.timeout(2_000),
+      );
+      expect(invalidated.leases.read(invalidated.agent, 'team')?.epoch).toBe(
+        invalidated.snapshot.team,
+      );
+      // Trigger invalidate() via binding mismatch while expiresAt is still in
+      // the future; readyThrough.team MUST be zeroed so ready() does not
+      // falsely report ready with a missing team grant.
+      (invalidated.snapshot.binding as { cwd: string }).cwd = '/work/other';
+      expect(
+        invalidated.leases.read(invalidated.agent, 'team'),
+      ).toBeUndefined();
+      await expect(
+        invalidated.leases.ready(invalidated.agent, AbortSignal.timeout(2_000)),
+      ).rejects.toBeInstanceOf(AccountToolLeaseUnconfirmedError);
+    } finally {
+      await invalidated.leases.close();
+    }
+  }
 }, 25_000);

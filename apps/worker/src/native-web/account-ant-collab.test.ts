@@ -4770,3 +4770,286 @@ it('waits for returnNotices on cold start instead of silently stripping ordinary
     await rm(path, { recursive: true, force: true });
   }
 }, 20_000);
+
+it('keeps header-mounted subagent tools fail-closed across SSE outage with zero subagent history, converts TimeoutError/503 via coalescedLiveSubagent, and reuses renewed leases without extra RPCs (Round 5 P1-3)', async () => {
+  const ctx = new Context();
+  const path = await mkdtemp(join(tmpdir(), 'allrice-subagent-header-outage-'));
+  const lifetime = new AbortController();
+  const sessionId = SessionId(randomUUID());
+  const subagentEpoch = randomUUID();
+  const binding = {
+    organizationId: randomUUID(),
+    personId: randomUUID(),
+    vmId: randomUUID(),
+    threadId: randomUUID(),
+    workspaceId: randomUUID(),
+    employeeInstanceId: randomUUID(),
+    nativeWorkspaceId: randomUUID(),
+    nativeSessionId: sessionId,
+    parentNativeSessionId: null,
+    cwd: '/work/employees/subagent-header-outage',
+    preset: {
+      employeeRevision: 1,
+      employeeVersionId: randomUUID(),
+      agentPreset: 'fixture',
+    },
+  };
+  try {
+    await ctx.plugin(AgentRegistry);
+    await ctx.plugin(jsonl, { root: path, compression: 'none' });
+    await ctx.plugin(SessionStore);
+    await ctx.plugin(SessionProjectionRegistry);
+    await ctx.plugin(SystemPrompt, {});
+    await ctx.plugin(ToolRuntime, {});
+    await ctx.plugin(LlmRuntime);
+    await ctx.plugin(AgentLoop, {});
+    ctx.provide('sessionController', {
+      async inspect(id: SessionId) {
+        const session = ctx.sessions.get(id);
+        if (!session) throw Error('Missing session');
+        return {
+          meta: session.header,
+          inheritedEventCount: session.inheritedEventCount,
+          events: session.snapshotEvents(),
+        };
+      },
+    } as Context['sessionController']);
+
+    const listAgentsDef: ToolDefinition = {
+      name: 'list_agents',
+      description: 'List active subagents.',
+      parameters: { type: 'object', additionalProperties: false },
+      output: {
+        schema: { type: 'object' },
+        render: () => [{ type: 'text', text: '{"agents":[]}' }],
+      },
+      async execute() {
+        return { agents: [] };
+      },
+    };
+    ctx.tools.register(listAgentsDef);
+
+    let subagentLiveMode: 'grant' | 'timeout' | '503' | 'revoked' = 'grant';
+    const liveSubagentReads = vi.fn(async () => {
+      if (subagentLiveMode === 'timeout')
+        throw new DOMException('Subagent read timed out', 'TimeoutError');
+      if (subagentLiveMode === '503') throw Error('503 Service Unavailable');
+      if (subagentLiveMode === 'revoked') return null;
+      return subagentEpoch;
+    });
+    let subagentLease:
+      | {
+          epoch: string | null;
+          blocked: boolean;
+          signal: AbortSignal;
+          revocation?: AbortSignal;
+        }
+      | undefined;
+    const teamLeaseSignal = new AbortController().signal;
+    let leaseReadyMode: 'reject' | 'renew' | 'healthy' = 'healthy';
+    let waitForToolLeaseCalls = 0;
+
+    const prepareTeamModelRequest = installAccountEmployeeToolGuard(ctx, {
+      admitted: () => new Map([['list_agents', listAgentsDef]]),
+      delegationDepthOf: () => 0,
+      subagents: {
+        authority: {
+          readGrant: liveSubagentReads,
+          spawningEpoch: () => undefined,
+          childEpoch: () => undefined,
+          initialPrompt: () => undefined,
+          relay: () => undefined,
+          assertCurrent: async () => {},
+          createChild: async () => {
+            throw Error('unused');
+          },
+          assertChildTool: async () => {},
+          bindChild: () => {},
+        } as never,
+        definitions: new Map([[listAgentsDef.name, listAgentsDef]]),
+      },
+      joinContextSections,
+      readToolTurn: () => 'human',
+      appendAccountHistory: (session, record) => {
+        appendPluginRecord(session, accountHistoryRecord, record);
+      },
+      readToolLease: (agent, kind) => {
+        if (agent.id !== sessionId) return;
+        if (kind === 'team')
+          return { epoch: null, blocked: false, signal: teamLeaseSignal };
+        return subagentLease;
+      },
+      waitForToolLease: async () => {
+        waitForToolLeaseCalls += 1;
+        if (leaseReadyMode === 'reject')
+          throw new AccountToolLeaseUnconfirmedError();
+        if (leaseReadyMode === 'renew') {
+          subagentLease = {
+            epoch: subagentEpoch,
+            blocked: false,
+            signal: new AbortController().signal,
+          };
+        }
+      },
+      readCurrent: async () => ({
+        binding,
+        revoked: lifetime.signal,
+      }),
+      current: new AsyncLocalStorage(),
+      lifetime: lifetime.signal,
+    });
+    if (!prepareTeamModelRequest) throw Error('Missing tool guard');
+
+    const owner = await ctx.agents.create({
+      sessionId,
+      agentOptions: { provider: 'fixture', model: 'model' },
+    });
+    const agent = owner.agent;
+    try {
+      const listAgentsSchema = {
+        name: 'list_agents',
+        description: listAgentsDef.description,
+        parameters: listAgentsDef.parameters,
+      };
+      // Seed request/header with mounted list_agents tool and ZERO subagent history.
+      agent.session.append('request/header', {
+        header: {
+          config: { provider: 'fixture', model: 'model' },
+          tools: [listAgentsSchema],
+        },
+        reason: 'initial',
+      });
+
+      // Assemble prompt during SSE outage so confirmPromptLease falls back to
+      // coalescedLiveSubagent and stores subagentAssemblies with lease: undefined.
+      const assembleSignal = new AbortController().signal;
+      subagentLease = undefined;
+      leaseReadyMode = 'reject';
+      subagentLiveMode = 'grant';
+      const assembled = await ctx.systemPrompt.assemble({
+        agent,
+        scope: agent,
+        signal: assembleSignal,
+      } as never);
+      expect(assembled.tools.map(({ name }) => name)).toContain('list_agents');
+
+      // (a) TimeoutError during prepareTeamModelRequest with ZERO subagent
+      // history MUST throw AccountToolLeaseUnconfirmedError (NOT strip tools!).
+      subagentLiveMode = 'timeout';
+      liveSubagentReads.mockClear();
+      const waitsBeforeA = waitForToolLeaseCalls;
+      await expect(
+        prepareTeamModelRequest(
+          {
+            provider: 'fixture',
+            model: 'model',
+            sessionId,
+            messages: [],
+            tools: [listAgentsSchema],
+            signal: assembleSignal,
+          },
+          undefined,
+          { tools: true },
+        ),
+      ).rejects.toBeInstanceOf(AccountToolLeaseUnconfirmedError);
+      expect(liveSubagentReads).toHaveBeenCalledOnce();
+      expect(waitForToolLeaseCalls).toBe(waitsBeforeA);
+
+      // (b) 503 during prepareTeamModelRequest MUST convert via
+      // coalescedLiveSubagent to AccountToolLeaseUnconfirmedError (NOT raw 503).
+      subagentLiveMode = '503';
+      liveSubagentReads.mockClear();
+      await expect(
+        prepareTeamModelRequest(
+          {
+            provider: 'fixture',
+            model: 'model',
+            sessionId,
+            messages: [],
+            tools: [listAgentsSchema],
+            signal: assembleSignal,
+          },
+          undefined,
+          { tools: true },
+        ),
+      ).rejects.toBeInstanceOf(AccountToolLeaseUnconfirmedError);
+      expect(liveSubagentReads).toHaveBeenCalledOnce();
+
+      // (c) Explicit revocation (readGrant returns null) rejects immediately.
+      subagentLiveMode = 'revoked';
+      await expect(
+        prepareTeamModelRequest(
+          {
+            provider: 'fixture',
+            model: 'model',
+            sessionId,
+            messages: [],
+            tools: [listAgentsSchema],
+            signal: assembleSignal,
+          },
+          undefined,
+          { tools: true },
+        ),
+      ).rejects.toThrow(accountSubagentGrantRevoked);
+
+      // (d) Lease renewal via waitForToolLease leaves optionalSubagentLiveConfirmed
+      // false: assertCurrent reuses the renewed lease (0 extra readGrant RPCs),
+      // and a revocation before finalize() is caught immediately!
+      const initialLeaseStop = new AbortController();
+      subagentLease = {
+        epoch: subagentEpoch,
+        blocked: false,
+        signal: initialLeaseStop.signal,
+      };
+      leaseReadyMode = 'healthy';
+      const renewSignal = new AbortController().signal;
+      await ctx.systemPrompt.assemble({
+        agent,
+        scope: agent,
+        signal: renewSignal,
+      } as never);
+      // Drop initial lease right before prepare; waitForToolLease renews it.
+      subagentLease = undefined;
+      leaseReadyMode = 'renew';
+      liveSubagentReads.mockClear();
+      const renewedPrepared = await prepareTeamModelRequest(
+        {
+          provider: 'fixture',
+          model: 'model',
+          sessionId,
+          messages: [],
+          tools: [listAgentsSchema],
+          signal: renewSignal,
+        },
+        undefined,
+        { tools: true },
+      );
+      expect(renewedPrepared).toBeDefined();
+      expect(renewedPrepared!.request.tools?.map(({ name }) => name)).toContain(
+        'list_agents',
+      );
+      const finalizedRenewed = renewedPrepared!.finalize!(
+        renewedPrepared!.request,
+      );
+      expect(finalizedRenewed.subagentGrantEpoch).toBe(subagentEpoch);
+      await finalizedRenewed.assertCurrent!(new AbortController().signal);
+      expect(liveSubagentReads).not.toHaveBeenCalled();
+
+      // Revoking the renewed lease before finalize() throws immediately.
+      subagentLease = {
+        epoch: null,
+        blocked: false,
+        signal: new AbortController().signal,
+      };
+      expect(() =>
+        renewedPrepared!.finalize!(renewedPrepared!.request),
+      ).toThrow(accountSubagentGrantRevoked);
+    } finally {
+      await owner.dispose();
+    }
+  } finally {
+    lifetime.abort();
+    await ctx.fiber.dispose();
+    await rm(path, { recursive: true, force: true });
+  }
+}, 20_000);

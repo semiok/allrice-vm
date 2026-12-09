@@ -1576,7 +1576,10 @@ export function installAccountEmployeeToolGuard(
             }
             if (ant.mountGrant(agent)) return { status: 'unconfirmed' };
           }
-          revokedTeamAgents.add(agent);
+          // Do not unconditionally cache agent in revokedTeamAgents here: if
+          // liveGrant retired E1 due to Host rotation E1 -> E2 and the
+          // subsequent restoreAfterReadFailure hit a transient 503, caching
+          // revoked would hide E2 on subsequent outage calls.
           return { status: 'revoked' };
         }
         const restored = await ant.restoreAfterReadFailure(agent, active);
@@ -1589,7 +1592,8 @@ export function installAccountEmployeeToolGuard(
             return { status: 'granted', grant: fresh };
           }
           if (ant.mountGrant(agent)) return { status: 'unconfirmed' };
-          revokedTeamAgents.add(agent);
+          // Do not cache revoked here: a concurrent Host rotation can also
+          // retire the just-restored mount without revoking the newer epoch.
           return { status: 'revoked' };
         }
         // Only treat an unmounted session as revoked during an outage if we
@@ -1966,7 +1970,11 @@ export function installAccountEmployeeToolGuard(
             (!delegated || childEpoch) &&
             !readToolLease?.(agent, 'subagent')))
       ) {
+        const mountedBeforeRetry = options.antCollab?.definitions(agent);
         await confirmPromptLease(agent);
+        const mountedAfterRetry = options.antCollab?.definitions(agent);
+        if (mountedAfterRetry && mountedAfterRetry !== mountedBeforeRetry)
+          return ctx.systemPrompt.assemble(context);
       }
       const subagentLease = useLease && readToolLease?.(agent, 'subagent');
       const subagentGrant =
@@ -2830,7 +2838,14 @@ export function installAccountEmployeeToolGuard(
     const optionalSubagentLease = requiredSubagentEpoch
       ? undefined
       : subagentAssembly?.lease;
-    const optionalEpoch = optionalSubagentLease ? subagentEpoch : undefined;
+    const optionalEpoch =
+      optionalSubagentLease ||
+      (options.waitForToolLease !== undefined &&
+        !requiredSubagentEpoch &&
+        subagentAssembly &&
+        usesToolLease(subagentAssembly.agent))
+        ? subagentEpoch
+        : undefined;
     function optionalSubagentCurrent(epoch: string) {
       subagentAssembly?.revocation?.throwIfAborted();
       const agent = subagentAssembly?.agent;
@@ -2921,7 +2936,8 @@ export function installAccountEmployeeToolGuard(
               !refreshed.blocked &&
               refreshed.epoch === optionalEpoch
             ) {
-              optionalSubagentLiveConfirmed = true;
+              // Renewed via live lease; leave optionalSubagentLiveConfirmed
+              // false so finalize() and assertCurrent() keep checking the lease.
             } else if (refreshed && !refreshed.signal.aborted) {
               throw Error(accountSubagentGrantRevoked);
             } else {
@@ -3113,6 +3129,16 @@ export function installAccountEmployeeToolGuard(
         const currentSubagentLease = agent
           ? readToolLease?.(agent, 'subagent')
           : undefined;
+        if (
+          optionalEpoch !== undefined &&
+          optionalSubagentLiveConfirmed &&
+          subagentEpoch === optionalEpoch &&
+          currentSubagentLease &&
+          !currentSubagentLease.signal.aborted &&
+          (currentSubagentLease.blocked ||
+            currentSubagentLease.epoch !== optionalEpoch)
+        )
+          throw Error(accountSubagentGrantRevoked);
         const lostOptional =
           optionalEpoch !== undefined &&
           !optionalSubagentLiveConfirmed &&

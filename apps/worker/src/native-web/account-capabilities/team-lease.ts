@@ -180,6 +180,7 @@ export function createAccountToolLeases(input: {
   }
 
   function invalidate(root: Root, kind: AccountToolGrantKind) {
+    root.readyThrough[kind] = 0;
     const current = root.grants[kind];
     if (!current) return;
     delete root.grants[kind];
@@ -355,7 +356,7 @@ export function createAccountToolLeases(input: {
                 expiresAt,
                 timer: setTimeout(
                   () => invalidate(root, kind),
-                  Math.max(0, expiresAt - performance.now()),
+                  Math.ceil(Math.max(0, expiresAt - performance.now())),
                 ).unref(),
               };
               root.readyThrough[kind] = expiresAt;

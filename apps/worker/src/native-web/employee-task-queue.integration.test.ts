@@ -12827,6 +12827,208 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       expect(slow.catalogReads() - catalogBeforeDirectTx).toBe(0);
       expect(slow.attemptReads() - attemptBeforeDirectTx).toBe(0);
 
+      // Round 5 P1-2: owned.business without owned.account MUST fail closed
+      // (AUTHORIZATION_DENIED) in withScheduledDispatch both with and without
+      // an open PG transaction so scheduled dispatch can never bypass
+      // assertOwnerSchedule or lockAccountSchedule.
+      {
+        const f = accounts[0]!;
+        const businessOnlyDispatch = vi.fn(async () => {});
+        const businessOnlyExecution = createProductionNativeModelExecution(
+          undefined,
+          {
+            interactiveRoot: async () => null,
+            scheduledRoot: async () => ({
+              identity: {
+                organizationId: f.initial.organizationId,
+                personId: f.initial.personId,
+                vmId: f.initial.vmId,
+                workspaceId: f.a.workspaceId,
+                employeeInstanceId: f.a.employeeInstanceId,
+                employeeVersionId: f.a.preset.employeeVersionId,
+                threadId: f.a.threadId,
+                nativeSessionId: f.a.nativeSessionId,
+              },
+              forkedFromNativeSessionId: undefined,
+              rootOriginDigest: 'biz-only-root-digest',
+            }),
+            scheduledEmployee: async () => f.a.employeeInstanceId,
+            recover: async () => null,
+            child: async () => null,
+            async bind(call: unknown) {
+              return {
+                call,
+                recovering: false,
+                assertInherited() {},
+                root: {
+                  vmId: f.initial.vmId,
+                  rootNativeSessionId: f.a.nativeSessionId,
+                  rootOriginDigest: 'biz-only-root-digest',
+                },
+                persist: async (
+                  signal: AbortSignal,
+                  write: (tx: unknown, active: AbortSignal) => Promise<unknown>,
+                ) => pool.begin((innerTx) => write(innerTx, signal)),
+                assertCanIssue: async () => {},
+                assertCurrent: async () => {},
+                withDispatch: async (
+                  signal: AbortSignal,
+                  run: (tx: unknown, current: AbortSignal) => Promise<void>,
+                  existingTx?: unknown,
+                ) => {
+                  if (existingTx) {
+                    await run(existingTx, signal);
+                    return;
+                  }
+                  await pool.begin((innerTx) => run(innerTx, signal));
+                },
+                withReferences: async () => {
+                  throw Error('unused');
+                },
+              } as never;
+            },
+          } as never,
+        );
+        const businessCurrent = createProductionPersonVmAuthority(active);
+        close.push(() => businessCurrent.close());
+        const { catalog: bizCatalog, native: bizNative } = scheduleModelMessage(
+          f.a,
+          24,
+          1,
+        );
+        const bizAttempt = {
+          kind: 'assistant' as const,
+          id: randomUUID(),
+          turn: 1,
+          cursor: SessionSeq(45),
+          sourceTurn: 1,
+          rootSessionId: f.a.nativeSessionId,
+          delegated: false,
+          inheritedPromptIndexes: [],
+          observation: null,
+          recipient: 'f'.repeat(43),
+          prompts: [],
+          promptIds: [],
+          scheduled: [bizNative],
+        };
+        let capturedBizCall: typeof slow.call | undefined;
+        const bizReserve = vi.fn(async (call: typeof slow.call) => {
+          capturedBizCall = call;
+          return {
+            permit: { release: async () => {} },
+          };
+        });
+        const bizRoute = {
+          provider: 'openai-codex',
+          model: 'gpt-5.4',
+          transport: 'sse' as const,
+          classify: () => null,
+        };
+        const bizProfile = {
+          receipt: { binding: f.initial },
+          owner: {
+            modelAdapterId: 'b'.repeat(64),
+            nativeInstanceId: randomUUID(),
+            readScheduleCatalog: async () => bizCatalog,
+            readNativeAttemptFor: async () => bizAttempt,
+            readNativeDeliveryHistory: async () => [],
+          },
+          bindingRef: 'biz-only-binding',
+          revoked: active,
+          endpoint: {
+            employeeInstanceId: f.a.employeeInstanceId,
+            employeeRelease: f.a.preset.employeeVersionId,
+          },
+        };
+        const bizAttached = await businessOnlyExecution.attach(
+          {
+            lifetime: active,
+            current: businessCurrent,
+            issueReference: async (
+              _call: unknown,
+              signal: AbortSignal,
+              issue: (active: AbortSignal) => Promise<string>,
+            ) => issue(signal),
+            reserveNativeModelCall: bizReserve,
+            nativeMemory: {
+              ...createProductionNativeMemorySource(),
+              moduleConfigRevisionRef: 'sha256:' + 'b'.repeat(64),
+            },
+            providers: {
+              applicationBuild: { manifestDigest: 'fixture-build' },
+            },
+            startup: {
+              installModelAdapter: () => () => {},
+              installModelPromptObserver: () => () => {},
+              catalog: () => bizProfile,
+              runJournalOwners: () => [bizProfile],
+              hasLocalOwner: () => false,
+            },
+          } as unknown as Parameters<typeof businessOnlyExecution.attach>[0],
+          {
+            routeRevoked: active,
+            route: bizRoute,
+            assertRouteCurrent: async () => active,
+            bindReference() {},
+            issueCall: async () => 'biz-only-reference',
+            confirmTransportStopped: vi.fn(),
+            readModelMetadata: vi.fn(),
+          },
+        );
+        close.unshift(() => bizAttached.close());
+        const bizBody = Buffer.from(
+          JSON.stringify({
+            sessionId: f.a.nativeSessionId,
+            adapterId: 'b'.repeat(64),
+            recipient: bizAttempt.recipient,
+            provider: bizRoute.provider,
+            model: bizRoute.model,
+          }),
+        );
+        const bizReq = Object.assign(Readable.from([bizBody]), {
+          headers: {
+            'content-length': String(bizBody.length),
+            'content-type': 'application/json',
+          },
+          method: 'POST',
+          httpVersionMajor: 1,
+          httpVersionMinor: 1,
+        }) as IncomingMessage;
+        const bizRes = new ServerResponse(bizReq);
+        const bizRef = await bizAttached.references![0]!.resolve!(
+          bizReq,
+          f.initial,
+          active,
+        );
+        await bizRef.dispatch(bizRes, active);
+        expect(bizRes.statusCode).toBe(200);
+        expect(bizReserve).toHaveBeenCalledOnce();
+        const bizCall = capturedBizCall!;
+        bizAttached.redeem!(bizCall, active);
+        await expect(
+          businessOnlyExecution.authority.withScheduledDispatch!(
+            bizCall,
+            active,
+            businessOnlyDispatch,
+          ),
+        ).rejects.toMatchObject({ code: 'AUTHORIZATION_DENIED' });
+        await expect(
+          pool.begin((tx) =>
+            businessOnlyExecution.authority.withScheduledDispatch!(
+              bizCall,
+              active,
+              businessOnlyDispatch,
+              tx as unknown as Parameters<
+                NonNullable<
+                  typeof businessOnlyExecution.authority.withScheduledDispatch
+                >
+              >[3],
+            ),
+          ),
+        ).rejects.toMatchObject({ code: 'AUTHORIZATION_DENIED' });
+        expect(businessOnlyDispatch).not.toHaveBeenCalled();
+      }
+
       for (const { execution, call, carrierReads } of turns) {
         const scheduledDispatch = execution.authority.withScheduledDispatch!;
         const prepareTurn = execution.authority.withFirstWritePreparation!;
