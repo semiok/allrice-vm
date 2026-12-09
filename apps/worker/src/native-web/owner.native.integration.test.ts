@@ -1251,6 +1251,24 @@ it
           cancelScheduleBeforeOffer = undefined;
           expect(scheduleUpdates).toBe(0);
           expect(f.owner.revoked.aborted).toBe(false);
+          const previousGuard = guard();
+          const rejected = new Error('Current schedule admission was revoked');
+          await expect(
+            f.owner.runSchedule(
+              'schedule/update',
+              updateArgs,
+              assertCurrent,
+              signal,
+              async () => {
+                expect(guard()()).toBe(false);
+                expect(previousGuard()).toBe(true);
+                throw rejected;
+              },
+            ),
+          ).rejects.toBe(rejected);
+          expect(scheduleUpdates).toBe(0);
+          expect(f.owner.revoked.aborted).toBe(false);
+          expect(previousGuard()).toBe(true);
           const beforeUpdate = guard();
           expect(beforeUpdate()).toBe(true);
           holdScheduleUpdate = true;
@@ -1259,6 +1277,13 @@ it
             updateArgs,
             assertCurrent,
             signal,
+            async (checking, offer) => {
+              checking.throwIfAborted();
+              expect(guard()()).toBe(false);
+              expect(beforeUpdate()).toBe(true);
+              expect(scheduleUpdates).toBe(0);
+              offer();
+            },
           );
           let pendingUpdate!: () => boolean;
           try {

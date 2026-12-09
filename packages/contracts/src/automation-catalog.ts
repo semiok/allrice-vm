@@ -48,6 +48,7 @@ export const AutomationCatalogQuerySchema = z
     query: z.string().trim().max(160).optional(),
     employeeId: UuidSchema.optional(),
     sessionId: UuidSchema.optional(),
+    status: z.enum(['active', 'inactive']).optional(),
     cursor: z.string().min(1).max(4096).optional(),
   })
   .strict();

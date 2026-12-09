@@ -1214,20 +1214,28 @@ export async function openNativeWebOwner(input: {
       clearTimeout(timer);
     }
   }
+  const scheduleSelector = z.object({
+    request: z.object({ sessionId: z.string(), id: z.string() }),
+  });
+  type ScheduleWriteAdmission = (
+    signal: AbortSignal,
+    offer: () => void,
+  ) => Promise<void>;
   async function mutateSchedule<T>(
-    inputArgs: unknown,
+    { sessionId, id }: z.infer<typeof scheduleSelector>['request'],
     caller: AbortSignal,
     deadline: AbortSignal,
+    current: AbortSignal,
     read: (signal: AbortSignal) => Promise<T>,
+    admitWrite?: ScheduleWriteAdmission,
   ) {
-    const { sessionId, id } = z
-      .object({ request: z.object({ sessionId: z.string(), id: z.string() }) })
-      .parse(inputArgs).request;
+    if (admitWrite && !writeCarrierReady)
+      throw new PersonVmError('RUNTIME_NOT_READY');
     const key = JSON.stringify([sessionId, id]);
     caller.throwIfAborted();
     const previous = scheduleWrites.get(key);
     if (previous?.pending) throw new PersonVmError('LEASE_CONFLICT');
-    if (previous) previous.current = false;
+    if (previous && !admitWrite) previous.current = false;
     const write = { pending: true, current: true, readers: 0 };
     scheduleWrites.set(key, write);
     const mark = (action: string, checking: AbortSignal) =>
@@ -1244,6 +1252,7 @@ export async function openNativeWebOwner(input: {
       );
     const pin = randomUUID();
     const uncertain = (error: unknown): never => {
+      if (previous) previous.current = false;
       fenceUnconfirmedAccountWrite(error);
       throw new DEntryScheduleJoinUnknown(error);
     };
@@ -1256,6 +1265,26 @@ export async function openNativeWebOwner(input: {
       );
       if (joined !== 'true') throw new PersonVmError('RUNTIME_NOT_READY');
     };
+    let offered: Promise<T> | undefined;
+    const offer = () => {
+      current.throwIfAborted();
+      if (offered) throw new PersonVmError('LEASE_CONFLICT');
+      if (previous) previous.current = false;
+      offered = readAfterDispatch(caller, input.cleanupTimeoutMs, (active) =>
+        withLinkedAbortSignal([active, deadline], read),
+      );
+      // Admission may still be committing while the exact reply arrives.
+      void offered.catch(() => {});
+    };
+    const finish = async (reply: Promise<T>) => {
+      try {
+        const result = await reply;
+        await settle();
+        return result;
+      } catch (error) {
+        return uncertain(error);
+      }
+    };
     try {
       if (writeCarrierReady) {
         const entered = await withLinkedAbortSignal(
@@ -1263,27 +1292,31 @@ export async function openNativeWebOwner(input: {
           (current) => mark('begin-schedule-write', current),
           { timeoutMs: 2_500 },
         ).catch(uncertain);
-        if (entered !== 'true') throw new PersonVmError('LEASE_LOST');
-      }
-      if (caller.aborted) {
-        // The Guest mutation has not been sent. Retire only the marker.
-        await settle().catch(uncertain);
-        caller.throwIfAborted();
+        if (entered !== 'true') {
+          if (previous) previous.current = false;
+          throw new PersonVmError('LEASE_LOST');
+        }
       }
       try {
-        const reply = await readAfterDispatch(
-          caller,
-          input.cleanupTimeoutMs,
-          (active) => withLinkedAbortSignal([active, deadline], read),
-        );
-        await settle();
-        return reply;
+        current.throwIfAborted();
+        // The admission owns the synchronous offer. Join the exact reply
+        // after admission ends and keep the marker through that join.
+        if (admitWrite) await admitWrite(current, offer);
+        else offer();
+        if (!offered) throw new PersonVmError('RUNTIME_NOT_READY');
       } catch (error) {
-        return uncertain(error);
+        if (offered) await finish(offered);
+        else await settle().catch(uncertain);
+        throw error;
       }
+      return await finish(offered);
     } finally {
       write.pending = false;
-      if (write.readers === 0) scheduleWrites.delete(key);
+      if (write.readers === 0) {
+        if (previous?.current && previous.readers > 0)
+          scheduleWrites.set(key, previous);
+        else scheduleWrites.delete(key);
+      }
     }
   }
   async function readOwnedSessions(
@@ -2304,9 +2337,14 @@ export async function openNativeWebOwner(input: {
         args: Record<string, unknown>,
         assertCurrent: (signal: AbortSignal) => Promise<void>,
         caller: AbortSignal,
+        admitWrite?: ScheduleWriteAdmission,
       ) {
         const method = SCHEDULE_REMOTE.methods[endpoint];
         const parsed = method.input({ strict: true }).create().parse(args);
+        const selector =
+          endpoint === 'schedule/catalog'
+            ? undefined
+            : scheduleSelector.parse(parsed).request;
         const write =
           endpoint === 'schedule/update' || endpoint === 'schedule/delete';
         using deadlineLink = createLinkedAbortSignal([], {
@@ -2316,17 +2354,29 @@ export async function openNativeWebOwner(input: {
         using currentLink = createLinkedAbortSignal([caller, deadline]);
         const current = currentLink.signal;
         return await readCurrent(current, assertCurrent, async (active) => {
-          const read = (signal: AbortSignal) =>
-            readUnaryReply(endpoint, parsed, signal, nativePageRpcByteLimit);
-          const result = write
-            ? await mutateSchedule(parsed, caller, deadline, read)
-            : await read(active);
-          return result.ok
-            ? {
-                ok: true as const,
-                value: method.result.create().parse(result.value),
-              }
-            : result;
+          const read = async (signal: AbortSignal) => {
+            const reply = await readUnaryReply(
+              endpoint,
+              parsed,
+              signal,
+              nativePageRpcByteLimit,
+            );
+            if (!reply.ok) return reply;
+            const value = method.result.create().parse(reply.value);
+            if (selector && 'id' in value && value.id !== selector.id)
+              throw new PersonVmError('PROVIDER_FAILED');
+            return { ok: true as const, value };
+          };
+          return write
+            ? mutateSchedule(
+                selector!,
+                caller,
+                deadline,
+                active,
+                read,
+                admitWrite,
+              )
+            : read(active);
         });
       },
       scheduleWriteGuard(

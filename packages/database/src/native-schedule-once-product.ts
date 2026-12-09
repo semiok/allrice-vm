@@ -234,57 +234,62 @@ export async function lockNativeOnceAdmissions(
   return result;
 }
 
+export type OnceTaskProjectionState = {
+  status: OnceTask['status'];
+  run_id: string | null;
+  model_failure_category: string | null;
+  error_code: string | null;
+  error_message: string | null;
+  result_session_id: string | null;
+};
+
+/** A lateral projection of the exact revision of an automation aliased as a. */
+export function onceTaskStateSql(tx: Tx) {
+  return tx`
+    select r.id run_id,j.last_error_code error_code,j.last_error_message error_message,
+      ar.session_id result_session_id,${terminalModelFailureCategorySql(tx)} model_failure_category,
+      case when r.id is not null then
+        case r.state
+          when 'succeeded' then 'succeeded'
+          when 'failed' then 'failed'
+          when 'canceled' then 'canceled'
+          when 'waiting_approval' then 'awaiting_input'
+          when 'waiting_input' then 'awaiting_input'
+          when 'running' then 'running'
+          else 'queued'
+        end
+        when a.native_once_cancelled_at is not null then 'canceled'
+        when o.outbox_state='blocked' or c.snapshot->'control'->'command'->>'status'='blocked' then 'not_executed'
+        when c.snapshot->'task' <> 'null'::jsonb or c.snapshot->'control'->'command'->>'status'='confirmed' then 'pending'
+        else 'preparing'
+      end as status
+    from allrice_native_once_controls c
+    left join allrice_native_once_occurrences o on o.partition_id=c.partition_id and o.control_id=c.control_id and o.occurrence_id=c.occurrence_id
+    left join allrice_automation_runs ar on ar.native_once_occurrence_id=o.occurrence_id and ar.automation_id=c.automation_id
+    left join allrice_runs r on r.id=ar.run_id and r.organization_id=a.organization_id and r.workspace_id=a.workspace_id and r.owner_id=a.owner_id
+    left join allrice_jobs j on j.run_id=r.id
+    where a.clock_owner='native_once' and c.automation_id=a.id and c.revision=a.revision`;
+}
+
 export async function readOnceTaskProjection(
   tx: Tx,
   p: Plan,
 ): Promise<OnceTask> {
-  const [state] = await tx<
-    {
-      command_status: string | null;
-      task: unknown;
-      outbox_state: string | null;
-      outbox_reason: string | null;
-      run_id: string | null;
-      run_state: string | null;
-      job_status: string | null;
-      model_failure_category: string | null;
-      error_code: string | null;
-      error_message: string | null;
-      result_session_id: string | null;
-    }[]
-  >`
-    select c.snapshot->'control'->'command'->>'status' command_status,c.snapshot->'task' task,
-      o.outbox_state,o.outbox_reason,r.id run_id,r.state run_state,j.status job_status,j.last_error_code error_code,j.last_error_message error_message,ar.session_id result_session_id,
-      ${terminalModelFailureCategorySql(tx)} model_failure_category
-    from allrice_native_once_controls c
-    left join allrice_native_once_occurrences o on o.partition_id=c.partition_id and o.control_id=c.control_id
-    left join allrice_automation_runs ar on ar.native_once_occurrence_id=o.occurrence_id and ar.automation_id=c.automation_id
-    left join allrice_runs r on r.id=ar.run_id and r.organization_id=${p.organization_id} and r.workspace_id=${p.workspace_id} and r.owner_id=${p.owner_id}
-    left join allrice_jobs j on j.run_id=r.id
-    where c.automation_id=${p.id} and c.revision=${p.revision}`;
-  let status: OnceTask['status'] = 'preparing';
-  if (state?.run_id) {
-    const value = state.run_state;
-    status =
-      value === 'succeeded'
-        ? 'succeeded'
-        : value === 'failed'
-          ? 'failed'
-          : value === 'canceled'
-            ? 'canceled'
-            : value === 'waiting_approval' || value === 'waiting_input'
-              ? 'awaiting_input'
-              : value === 'running'
-                ? 'running'
-                : 'queued';
-  } else if (p.native_once_cancelled_at) status = 'canceled';
-  else if (
-    state?.outbox_state === 'blocked' ||
-    state?.command_status === 'blocked'
-  )
-    status = 'not_executed';
-  else if (state?.task || state?.command_status === 'confirmed')
-    status = 'pending';
+  const [state] = await tx<OnceTaskProjectionState[]>`
+    select state.* from (select ${p.id}::uuid id,${p.revision}::bigint revision,
+      ${p.organization_id}::uuid organization_id,${p.workspace_id}::uuid workspace_id,
+      ${p.owner_id}::uuid owner_id,${p.native_once_cancelled_at}::timestamptz native_once_cancelled_at,
+      'native_once'::text clock_owner) a
+    cross join lateral (${onceTaskStateSql(tx)}) state`;
+  return onceTaskProjection(p, state);
+}
+
+export function onceTaskProjection(
+  p: Plan,
+  state: OnceTaskProjectionState | null | undefined,
+): OnceTask {
+  const status =
+    state?.status ?? (p.native_once_cancelled_at ? 'canceled' : 'preparing');
   return OnceTaskSchema.parse({
     id: p.id,
     clientRequestId: p.native_once_request_id,

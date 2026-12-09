@@ -309,28 +309,29 @@ async function currentWrite(
     throw new NativeRecurringProductError('disabled');
   return { scope, principal, target };
 }
-export async function readRecurringOccurrenceRows(
+type OccurrenceProjectionRow = {
+  occurrence_id: string;
+  revision: number;
+  scheduled_at: Date;
+  cursor_at: string;
+  outbox_state: string;
+  outbox_reason: string | null;
+  run_id: string | null;
+  run_state: string | null;
+  model_failure_category: string | null;
+  error_code: string | null;
+  error_message: string | null;
+  session_id: string | null;
+};
+
+/** The catalog's lateral query binds a to just the authorized page IDs. */
+function recurringOccurrenceRowsSql(
   tx: Tx,
-  p: Plan,
   before: ReturnType<typeof cursor>,
   limit: number,
+  plan?: Plan,
 ) {
-  return tx<
-    {
-      occurrence_id: string;
-      revision: number;
-      scheduled_at: Date;
-      cursor_at: string;
-      outbox_state: string;
-      outbox_reason: string | null;
-      run_id: string | null;
-      run_state: string | null;
-      model_failure_category?: string | null;
-      error_code?: string | null;
-      error_message: string | null;
-      session_id: string | null;
-    }[]
-  >`
+  return tx`
     select o.occurrence_id,o.revision,coalesce(p.business_scheduled_for,o.scheduled_at) scheduled_at,
       to_char(coalesce(p.business_scheduled_for,o.scheduled_at) at time zone 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') cursor_at,
       o.outbox_state,o.outbox_reason,r.id run_id,r.state run_state,j.last_error_code error_code,j.last_error_message error_message,ar.session_id,
@@ -339,15 +340,25 @@ export async function readRecurringOccurrenceRows(
     left join allrice_native_calendar_periods p on p.period_id=o.calendar_period_id
     left join allrice_automation_runs ar on ar.native_recurring_occurrence_id=o.occurrence_id and ar.automation_id=o.automation_id
       and ar.folder_event_id is null and ar.manual_request_id is null
-    left join allrice_runs r on r.id=ar.run_id and r.organization_id=${p.organization_id} and r.workspace_id=${p.workspace_id} and r.owner_id=${p.owner_id}
+    left join allrice_runs r on r.id=ar.run_id and r.organization_id=${plan ? tx`${plan.organization_id}` : tx`a.organization_id`} and r.workspace_id=${plan ? tx`${plan.workspace_id}` : tx`a.workspace_id`} and r.owner_id=${plan ? tx`${plan.owner_id}` : tx`a.owner_id`}
     left join allrice_jobs j on j.run_id=r.id
-    where o.automation_id=${p.id}
+    where o.automation_id=${plan ? tx`${plan.id}` : tx`a.id`}
       ${before ? tx`and (coalesce(p.business_scheduled_for,o.scheduled_at),o.occurrence_id)<(${before.at}::text::timestamptz,${before.id}::uuid)` : tx``}
     order by coalesce(p.business_scheduled_for,o.scheduled_at) desc,o.occurrence_id desc limit ${limit}`;
 }
+export async function readRecurringOccurrenceRows(
+  tx: Tx,
+  plan: Plan,
+  before: ReturnType<typeof cursor>,
+  limit: number,
+) {
+  return tx<
+    OccurrenceProjectionRow[]
+  >`${recurringOccurrenceRowsSql(tx, before, limit, plan)}`;
+}
 export function recurringOccurrenceProjection(
   p: Plan,
-  o: Awaited<ReturnType<typeof readRecurringOccurrenceRows>>[number],
+  o: OccurrenceProjectionRow,
 ): RecurringOccurrence {
   const status = o.run_id
     ? o.run_state === 'succeeded'
@@ -392,74 +403,104 @@ export function recurringOccurrenceProjection(
           ),
   });
 }
+type RecurringProjectionRow = {
+  automation_id: string;
+  snapshot: ControlRow['snapshot'] | null;
+  delete_status: OperationRow['status'] | null;
+  native_at: Date | null;
+  native_task_id: string | null;
+} & (OccurrenceProjectionRow | { occurrence_id: null });
+
+export async function readRecurringTaskProjections<P extends Plan>(
+  tx: Tx,
+  plans: readonly P[],
+  canManage: (plan: P) => boolean,
+): Promise<RecurringTask[]> {
+  if (!plans.length) return [];
+  const sources = plans.map((p) => ({
+    id: p.id,
+    organization_id: p.organization_id,
+    workspace_id: p.workspace_id,
+    owner_id: p.owner_id,
+    native_revision: p.native_recurring_revision,
+    deleted: !!p.deleted_at,
+  }));
+  const states = await tx<RecurringProjectionRow[]>`
+    select a.id automation_id,c.snapshot,deletion.status delete_status,
+      arm.native_at,arm.native_task_id,latest.*
+    from jsonb_to_recordset(${tx.json(sources)}) as a(
+      id uuid, organization_id uuid, workspace_id uuid, owner_id uuid,
+      native_revision bigint, deleted boolean
+    )
+    left join allrice_native_recurring_controls c on c.automation_id=a.id
+    left join lateral (
+      select status from allrice_native_recurring_operations
+      where a.deleted and c.snapshot->'control'->>'kind'='calendar' and automation_id=a.id
+        and request->>'action'='delete' and status in ('pending','applied')
+      order by created_at desc,operation_id desc limit 1
+    ) deletion on true
+    left join allrice_native_calendar_plans b on b.partition_id=c.partition_id and b.control_id=c.control_id
+      and b.revision=a.native_revision and b.closed_decision_id is null
+      and c.snapshot->'control'->>'kind'='calendar'
+    left join allrice_native_calendar_periods np on np.period_id=b.period_id and np.plan_id=b.period_id
+    left join allrice_native_calendar_arms arm on arm.arm_id=np.current_arm_id and arm.period_id=np.period_id
+    left join lateral (${recurringOccurrenceRowsSql(tx, null, 1)}) latest on true`;
+  const byId = new Map(states.map((state) => [state.automation_id, state]));
+  return plans.map((p) =>
+    recurringTaskProjection(p, byId.get(p.id)!, canManage(p)),
+  );
+}
+
 export async function readRecurringTaskProjection(
   tx: Tx,
-  p: Plan,
+  plan: Plan,
   canManage: boolean,
-): Promise<RecurringTask> {
-  const [c] = await tx<
-    ControlRow[]
-  >`select partition_id,control_id,snapshot from allrice_native_recurring_controls where automation_id=${p.id}`;
-  const control = c?.snapshot.control,
-    native = c?.snapshot.task as { record?: { scheduledAt?: string } } | null;
+) {
+  const [task] = await readRecurringTaskProjections(
+    tx,
+    [plan],
+    () => canManage,
+  );
+  return task!;
+}
+
+function recurringTaskProjection(
+  p: Plan,
+  state: RecurringProjectionRow,
+  canManage: boolean,
+): RecurringTask {
+  const control = state.snapshot?.control;
+  let status: RecurringTask['status'];
+  let nextRunAt: string | null;
   if (control?.kind === 'calendar') {
-    const calendar = ordinaryMonthlyControl(control);
-    const [op] = await tx<
-      { status: string; action: string }[]
-    >`select status,request->>'action' action from allrice_native_recurring_operations
-      where automation_id=${p.id} and request->>'action'='delete' and status in ('pending','applied')
-      order by created_at desc,operation_id desc limit 1`;
-    const [current] = await tx<
-      { native_at: Date; native_task_id: string | null }[]
-    >`select arm.native_at,arm.native_task_id
-      from allrice_native_calendar_plans b join allrice_native_calendar_periods np on np.plan_id=b.period_id
-      join allrice_native_calendar_arms arm on arm.arm_id=np.current_arm_id and arm.period_id=np.period_id
-      where b.control_id=${calendar.controlId} and b.closed_decision_id is null and b.revision=${p.native_recurring_revision}`;
-    const status = p.deleted_at
-      ? op?.action === 'delete' && op.status === 'applied'
+    ordinaryMonthlyControl(control);
+    status = p.deleted_at
+      ? state.delete_status === 'applied'
         ? 'deleted'
         : 'deleting'
       : p.status === 'paused'
         ? 'paused'
-        : current?.native_task_id
+        : state.native_task_id
           ? 'enabled'
           : 'preparing';
-    const [latest] = await readRecurringOccurrenceRows(tx, p, null, 1);
-    return RecurringTaskSchema.parse({
-      id: p.id,
-      clientRequestId: p.native_recurring_request_id,
-      sessionId: p.session_id,
-      conversationMode: p.conversation_mode,
-      name: p.name,
-      prompt: p.prompt,
-      rule: p.schedule.rule,
-      revision: Number(p.revision),
-      status,
-      nextRunAt:
-        status === 'enabled'
-          ? (current?.native_at.toISOString() ?? null)
-          : null,
-      errorMessage: null,
-      createdAt: p.created_at.toISOString(),
-      updatedAt: p.updated_at.toISOString(),
-      canManage: canManage && ['enabled', 'paused'].includes(status),
-      latestOccurrence: latest
-        ? recurringOccurrenceProjection(p, latest)
-        : null,
-    });
+    nextRunAt = state.native_at?.toISOString() ?? null;
+  } else {
+    const native = state.snapshot?.task as {
+      record?: { scheduledAt?: string };
+    } | null;
+    status = p.deleted_at
+      ? control?.taskDeleted || control?.command.status === 'confirmed'
+        ? 'deleted'
+        : 'deleting'
+      : p.status === 'paused'
+        ? 'paused'
+        : control?.command.status === 'blocked'
+          ? 'failed'
+          : control?.command.status !== 'confirmed'
+            ? 'preparing'
+            : 'enabled';
+    nextRunAt = native?.record?.scheduledAt ?? null;
   }
-  const status = p.deleted_at
-    ? control?.taskDeleted || control?.command.status === 'confirmed'
-      ? 'deleted'
-      : 'deleting'
-    : p.status === 'paused'
-      ? 'paused'
-      : control?.command.status === 'blocked'
-        ? 'failed'
-        : control?.command.status !== 'confirmed'
-          ? 'preparing'
-          : 'enabled';
-  const [latest] = await readRecurringOccurrenceRows(tx, p, null, 1);
   return RecurringTaskSchema.parse({
     id: p.id,
     clientRequestId: p.native_recurring_request_id,
@@ -470,14 +511,15 @@ export async function readRecurringTaskProjection(
     rule: p.schedule.rule,
     revision: Number(p.revision),
     status,
-    nextRunAt:
-      status === 'enabled' ? (native?.record?.scheduledAt ?? null) : null,
+    nextRunAt: status === 'enabled' ? nextRunAt : null,
     errorMessage:
       status === 'failed' ? '定时任务准备失败，请查看诊断后重新安排。' : null,
     createdAt: p.created_at.toISOString(),
     updatedAt: p.updated_at.toISOString(),
     canManage: canManage && ['enabled', 'paused'].includes(status),
-    latestOccurrence: latest ? recurringOccurrenceProjection(p, latest) : null,
+    latestOccurrence: state.occurrence_id
+      ? recurringOccurrenceProjection(p, state)
+      : null,
   });
 }
 async function originalRequest(
@@ -530,6 +572,20 @@ async function readOperation(
     errorMessage: op.error_message,
     task: await readRecurringTaskProjection(tx, p, canManage),
   });
+}
+export async function readRecurringTaskOperation(
+  tx: Tx,
+  plan: Plan,
+  operationId: string,
+  canManage: boolean,
+) {
+  const [op] = await tx<OperationRow[]>`
+    select * from allrice_native_recurring_operations where organization_id=${plan.organization_id}
+      and owner_id=${plan.owner_id} and operation_id=${operationId}
+      and automation_id=${plan.id}`;
+  return {
+    operation: op ? await readOperation(tx, op, plan, canManage) : null,
+  };
 }
 export async function createRecurringTask(
   contextInput: RequestContext,
@@ -827,9 +883,7 @@ export async function listRecurringTasks(
     const page = rows.slice(0, 50),
       last = page.at(-1);
     return {
-      tasks: await Promise.all(
-        page.map((p) => readRecurringTaskProjection(tx, p, canManage)),
-      ),
+      tasks: await readRecurringTaskProjections(tx, page, () => canManage),
       request:
         query.clientRequestId && page[0]
           ? await originalRequest(tx, page[0])
@@ -863,15 +917,8 @@ export async function getRecurringTask(
     >`select * from allrice_automations where id=${taskId} and organization_id=${scope.organizationId}
       and workspace_id=${scope.workspaceId} and owner_id=${scope.ownerId} and session_id=${sessionId} and clock_owner='native_recurring'`;
     if (!p) throw new DataAccessError('not_found');
-    if (query.operationId) {
-      const [op] = await tx<
-        OperationRow[]
-      >`select * from allrice_native_recurring_operations where organization_id=${scope.organizationId}
-        and owner_id=${scope.ownerId} and operation_id=${query.operationId} and automation_id=${p.id}`;
-      return {
-        operation: op ? await readOperation(tx, op, p, canManage) : null,
-      };
-    }
+    if (query.operationId)
+      return readRecurringTaskOperation(tx, p, query.operationId, canManage);
     const rows = await readRecurringOccurrenceRows(tx, p, before, 51),
       page = rows.slice(0, 50),
       last = page.at(-1);

@@ -22,9 +22,11 @@ import {
   OnceTaskSchema,
   type AutomationCatalogTask,
   type ChangeRecurringTaskInput,
+  type RecurringTask,
 } from '@allrice/contracts';
 import {
   clearRecurringIntent,
+  mergeRecurringTasks,
   parseRecurringIntent,
   recurringContent,
   recurringEditRequest,
@@ -64,6 +66,7 @@ const resultUnknown = '结果待确认。';
 const unreadable = '暂时读不到这个任务，请稍后刷新再试。';
 const changeUnknown =
   '操作结果待确认，请点「检查操作结果」查看，不会重复提交。';
+const operationReadUnavailable = '暂时查不到操作结果，连接恢复后会再查。';
 const detailStale = '任务详情暂时没有刷新，请稍后点「刷新状态」。';
 const time = (value: string, timeZone?: string) =>
   shortDateTime(value, { timeZone });
@@ -101,8 +104,8 @@ export function automationStatus(entry: AutomationCatalogTask) {
   return labels[status] ?? status;
 }
 function active(entry: AutomationCatalogTask) {
-  const d = entry.definition,
-    status = d.kind === 'legacy' ? d.status : d.task.status;
+  const d = entry.definition;
+  const status = d.kind === 'legacy' ? d.status : d.task.status;
   return [
     'preparing',
     'enabled',
@@ -149,11 +152,108 @@ async function read(response: Response) {
   if (!response.ok) throw responseError(response.status, body);
   return body;
 }
+function scopeDenied(status: number) {
+  return status === 401 || status === 403 || status === 404;
+}
+const catalogDenialEvent = 'allrice:automation-scope-denied';
+type ScopeDenial = {
+  scope: string;
+  workspaceId: string;
+  status: number;
+  taskId?: string;
+  source?: AbortSignal;
+};
+function denyCatalogScope(detail: ScopeDenial) {
+  window.dispatchEvent(new CustomEvent(catalogDenialEvent, { detail }));
+}
+function watchCatalogDenial(
+  scope: string,
+  workspaceId: string,
+  invalidate: (denial: ScopeDenial) => void,
+) {
+  const onDenial = (event: Event) => {
+    const denial = (event as CustomEvent<ScopeDenial>).detail;
+    if (denial?.scope === scope && denial.workspaceId === workspaceId)
+      invalidate(denial);
+  };
+  window.addEventListener(catalogDenialEvent, onDenial);
+  return () => window.removeEventListener(catalogDenialEvent, onDenial);
+}
 function useHeaders(headers: Record<string, string>) {
   const key = JSON.stringify(
     Object.entries(headers).sort(([a], [b]) => a.localeCompare(b)),
   );
   return useMemo(() => JSON.parse(key) as [string, string][], [key]);
+}
+
+type CatalogRead = {
+  controller: AbortController;
+  readers: number;
+  result: Promise<
+    | { page: ReturnType<typeof AutomationCatalogSchema.parse>; error?: never }
+    | { page?: never; error: Error }
+  >;
+};
+const catalogReads = new Map<string, CatalogRead>();
+const broadcastCatalogReads = new WeakMap<Event, typeof catalogReads>();
+
+async function readCatalog(
+  scope: string,
+  credentials: ReturnType<typeof useHeaders>,
+  query: URLSearchParams,
+  signal: AbortSignal,
+  broadcast?: Event,
+) {
+  signal.throwIfAborted();
+  // A new refresh event can follow a write. Its readers share fresh work.
+  let reads = broadcast ? broadcastCatalogReads.get(broadcast) : catalogReads;
+  if (!reads) {
+    reads = new Map();
+    broadcastCatalogReads.set(broadcast!, reads);
+  }
+  const url = '/api/v1/scheduled-tasks?' + query;
+  const key = JSON.stringify([scope, credentials, url]);
+  let pending = reads.get(key);
+  if (!pending) {
+    const controller = new AbortController();
+    pending = {
+      controller,
+      readers: 0,
+      result: fetch(url, {
+        headers: Object.fromEntries(credentials),
+        cache: 'no-store',
+        signal: controller.signal,
+      }).then(async (response) => {
+        if (scopeDenied(response.status)) {
+          if (!controller.signal.aborted)
+            denyCatalogScope({
+              scope,
+              workspaceId: query.get('workspaceId')!,
+              status: response.status,
+            });
+          return { error: responseError(response.status, null) };
+        }
+        return { page: AutomationCatalogSchema.parse(await read(response)) };
+      }),
+    };
+    reads.set(key, pending);
+  }
+  const entry = pending;
+  entry.readers++;
+  const leave = () => {
+    if (--entry.readers || reads.get(key) !== entry) return;
+    reads.delete(key);
+    entry.controller.abort();
+  };
+  signal.addEventListener('abort', leave, { once: true });
+  try {
+    const result = await entry.result;
+    signal.throwIfAborted();
+    return result;
+  } finally {
+    signal.removeEventListener('abort', leave);
+    if (!signal.aborted) leave();
+  }
 }
 
 /** Flat catalog across employees and conversations. Host SQL owns its scope. */
@@ -169,10 +269,16 @@ export function AutomationTaskList(
   const [query, setQuery] = useState(''),
     [employeeId, setEmployeeId] = useState('');
   const [filter, setFilter] = useState('all');
+  const status = props.sessionId
+    ? 'active'
+    : filter === 'all'
+      ? undefined
+      : filter;
   const [result, setResult] = useState<{
+    generation: string;
     tasks: AutomationCatalogTask[];
     nextCursor: string | null;
-  }>({ tasks: [], nextCursor: null });
+  } | null>(null);
   const [loading, setLoading] = useState(false),
     [error, setError] = useState('');
   const credentials = useHeaders(props.headers);
@@ -184,11 +290,12 @@ export function AutomationTaskList(
     query,
     employeeId,
     props.sessionId,
+    status,
   ]);
   const current = useRef(generation);
   current.current = generation;
   const load = useCallback(
-    async (cursor?: string) => {
+    async (cursor?: string, broadcast?: Event) => {
       request.current?.abort();
       const controller = new AbortController();
       request.current = controller;
@@ -199,25 +306,33 @@ export function AutomationTaskList(
         ...(props.sessionId ? { sessionId: props.sessionId } : {}),
         ...(query ? { query } : {}),
         ...(employeeId ? { employeeId } : {}),
+        ...(status ? { status } : {}),
         ...(cursor ? { cursor } : {}),
       });
       try {
-        const response = await fetch('/api/v1/scheduled-tasks?' + qs, {
-          headers: Object.fromEntries(credentials),
-          cache: 'no-store',
-          signal: controller.signal,
-        });
-        const data = AutomationCatalogSchema.parse(await read(response));
+        const { page, error } = await readCatalog(
+          props.scope,
+          credentials,
+          qs,
+          controller.signal,
+          broadcast,
+        );
         if (controller.signal.aborted || current.current !== generation) return;
+        if (error) {
+          setResult(null);
+          throw error;
+        }
         setResult((previous) => ({
-          tasks: cursor
-            ? [
-                ...new Map(
-                  [...previous.tasks, ...data.tasks].map((t) => [t.id, t]),
-                ).values(),
-              ]
-            : data.tasks,
-          nextCursor: data.nextCursor,
+          generation,
+          tasks:
+            cursor && previous?.generation === generation
+              ? [
+                  ...new Map(
+                    [...previous.tasks, ...page.tasks].map((t) => [t.id, t]),
+                  ).values(),
+                ]
+              : page.tasks,
+          nextCursor: page.nextCursor,
         }));
       } catch (cause) {
         if (!controller.signal.aborted && current.current === generation)
@@ -234,38 +349,64 @@ export function AutomationTaskList(
     },
     [
       props.workspaceId,
+      props.scope,
       props.sessionId,
       credentials,
       query,
       employeeId,
+      status,
       generation,
     ],
   );
   useEffect(() => {
-    setResult({ tasks: [], nextCursor: null });
+    setResult(null);
     const timer = setTimeout(() => void load(), 180);
     return () => {
       clearTimeout(timer);
       request.current?.abort();
     };
   }, [load]);
+  useEffect(
+    () =>
+      watchCatalogDenial(
+        props.scope,
+        props.workspaceId,
+        ({ status, taskId }) => {
+          request.current?.abort();
+          request.current = null;
+          setLoading(false);
+          if (taskId) {
+            setResult(
+              (previous) =>
+                previous && {
+                  ...previous,
+                  tasks: previous.tasks.filter((task) => task.id !== taskId),
+                },
+            );
+          } else {
+            setResult(null);
+            setError(
+              userFacingMessage(responseError(status, null), unreadable),
+            );
+          }
+        },
+      ),
+    [props.scope, props.workspaceId],
+  );
   useEffect(() => {
-    const refresh = () => {
+    const refresh = (event: Event) => {
       if (
         document.visibilityState === 'visible' &&
         !request.current?.signal.aborted
       )
-        void load();
+        void load(undefined, event);
     };
     window.addEventListener('allrice:automation-changed', refresh);
     return () =>
       window.removeEventListener('allrice:automation-changed', refresh);
   }, [load]);
-  const tasks = result.tasks.filter(
-    (t) =>
-      (!props.sessionId || active(t)) &&
-      (filter === 'all' || (filter === 'active' ? active(t) : !active(t))),
-  );
+  const shown = result?.generation === generation ? result : null;
+  const tasks = shown?.tasks ?? [];
   return (
     <section
       className={`${native.page} ${css.catalog}`}
@@ -340,7 +481,7 @@ export function AutomationTaskList(
                 {error}
               </p>
             )}
-            {loading && !result.tasks.length ? (
+            {loading && !tasks.length ? (
               <p role="status" className={native.empty}>
                 正在加载任务…
               </p>
@@ -353,8 +494,7 @@ export function AutomationTaskList(
                     <h2>这个对话没有进行中的自动化任务</h2>
                     <p>已暂停或已结束的任务，可以在「自动化任务」页查看。</p>
                   </>
-                ) : !result.tasks.length &&
-                  !result.nextCursor &&
+                ) : !shown?.nextCursor &&
                   !query &&
                   !employeeId &&
                   filter === 'all' ? (
@@ -365,7 +505,7 @@ export function AutomationTaskList(
                 ) : (
                   <>
                     <h2>
-                      {result.nextCursor
+                      {shown?.nextCursor
                         ? '当前已加载任务中没有匹配项'
                         : '没有匹配的自动化任务'}
                     </h2>
@@ -409,12 +549,12 @@ export function AutomationTaskList(
                 </li>
               ))}
             </ul>
-            {result.nextCursor && (
+            {shown?.nextCursor && (
               <Button
                 variant="outline"
                 size="sm"
                 disabled={loading}
-                onClick={() => void load(result.nextCursor!)}
+                onClick={() => void load(shown.nextCursor!)}
               >
                 {loading ? '正在加载…' : '加载更多'}
               </Button>
@@ -443,6 +583,22 @@ export function AutomationTaskDetail(
   ]);
   const headers = useMemo(() => Object.fromEntries(credentials), [credentials]);
   return <AutomationDetailBody key={identity} {...props} headers={headers} />;
+}
+function projectRecurringReceipt(
+  entry: AutomationCatalogTask,
+  task: RecurringTask,
+): AutomationCatalogTask {
+  const deleted = task.status === 'deleting' || task.status === 'deleted';
+  return {
+    ...entry,
+    name: task.name,
+    prompt: task.prompt,
+    revision: task.revision,
+    nextRunAt: task.nextRunAt,
+    canStop: entry.canStop && !deleted,
+    canRunNow: entry.canRunNow && !deleted,
+    definition: { kind: 'recurring', task },
+  };
 }
 function AutomationDetailBody({
   workspaceId,
@@ -483,6 +639,9 @@ function AutomationDetailBody({
   const stopWriting = useRef(false);
   const mounted = useRef(true),
     controller = useRef<AbortController | null>(null);
+  const operationRead = useRef<AbortController | null>(null);
+  const operationWrite = useRef<AbortController | null>(null);
+  const receiptTask = useRef<RecurringTask | null>(null);
   const pendingRef = useRef(pending);
   pendingRef.current = pending;
   const task = detail?.task,
@@ -503,42 +662,95 @@ function AutomationDetailBody({
     encodeURIComponent(taskId) +
     '?workspaceId=' +
     encodeURIComponent(workspaceId);
+  const clearScope = useCallback(
+    (status: number, source?: AbortSignal) => {
+      denyCatalogScope({
+        scope,
+        workspaceId,
+        status,
+        source,
+        ...(status === 404 && { taskId }),
+      });
+    },
+    [scope, taskId, workspaceId],
+  );
+  const clearDetail = useCallback(() => {
+    operationRead.current?.abort();
+    operationWrite.current?.abort();
+    pendingRef.current = null;
+    receiptTask.current = null;
+    setPending(null);
+    setRestored(false);
+    setDetail(null);
+    setDraft(null);
+    setConfirm(null);
+    setBusy(false);
+    setNotice('');
+    setError(unreadable);
+  }, []);
+  useEffect(
+    () =>
+      watchCatalogDenial(scope, workspaceId, (denial) => {
+        if (denial.taskId && denial.taskId !== taskId) return;
+        if (controller.current?.signal !== denial.source)
+          controller.current?.abort();
+        clearDetail();
+      }),
+    [scope, workspaceId, taskId, clearDetail],
+  );
   const load = useCallback(
     async (cursor?: string, replaceDraft = false) => {
-      const data = AutomationCatalogHistorySchema.parse(
-        await read(
-          await fetch(
-            url + (cursor ? '&cursor=' + encodeURIComponent(cursor) : ''),
-            { headers, cache: 'no-store' },
-          ),
-        ),
-      );
       if (!mounted.current) return;
-      setDetail((previous) =>
-        cursor && previous
-          ? {
-              ...data,
-              occurrences: [
-                ...new Map(
-                  [...previous.occurrences, ...data.occurrences].map((o) => [
-                    o.id,
-                    o,
-                  ]),
-                ).values(),
-              ],
-            }
-          : data,
-      );
-      if (replaceDraft) {
-        setDraft(
-          data.task.definition.kind === 'recurring'
-            ? recurringDraft(data.task.definition.task)
-            : null,
+      controller.current?.abort();
+      const reading = new AbortController();
+      controller.current = reading;
+      try {
+        const response = await fetch(
+          url + (cursor ? '&cursor=' + encodeURIComponent(cursor) : ''),
+          { headers, cache: 'no-store', signal: reading.signal },
         );
+        if (reading.signal.aborted) return;
+        if (scopeDenied(response.status))
+          clearScope(response.status, reading.signal);
+        const data = AutomationCatalogHistorySchema.parse(await read(response));
+        if (reading.signal.aborted) return;
+        if (data.task.definition.kind === 'recurring' && receiptTask.current) {
+          const task = mergeRecurringTasks(
+            [data.task.definition.task],
+            [receiptTask.current],
+          )[0]!;
+          data.task = projectRecurringReceipt(data.task, task);
+        }
+        setDetail((previous) =>
+          cursor && previous
+            ? {
+                ...data,
+                occurrences: [
+                  ...new Map(
+                    [...previous.occurrences, ...data.occurrences].map((o) => [
+                      o.id,
+                      o,
+                    ]),
+                  ).values(),
+                ],
+              }
+            : data,
+        );
+        if (replaceDraft) {
+          setDraft(
+            data.task.definition.kind === 'recurring'
+              ? recurringDraft(data.task.definition.task)
+              : null,
+          );
+        }
+        return data;
+      } catch (error) {
+        if (!reading.signal.aborted) throw error;
+      } finally {
+        if (controller.current === reading) controller.current = null;
       }
-      return data;
     },
-    [url, headers],
+    [url, headers, clearScope],
   );
   // A confirmed result stays on screen even when the follow-up read fails.
   const refreshAfter = useCallback(
@@ -558,6 +770,8 @@ function AutomationDetailBody({
     return () => {
       mounted.current = false;
       controller.current?.abort();
+      operationRead.current?.abort();
+      operationWrite.current?.abort();
     };
   }, []);
   useEffect(() => {
@@ -609,32 +823,56 @@ function AutomationDetailBody({
     }
   }, [task, definition, restored, storageKey, taskId]);
   const settle = useCallback(
-    async (intent: RecurringTaskIntent, response: Response) => {
+    async (
+      intent: RecurringTaskIntent,
+      response: Response,
+      signal: AbortSignal,
+    ) => {
+      if (signal.aborted || !mounted.current || pendingRef.current !== intent)
+        return;
+      if (scopeDenied(response.status)) {
+        clearScope(response.status);
+        return;
+      }
       const body: unknown = await response.json();
       const result = resolveRecurringIntent(intent, {
         source: 'readback',
         status: response.status,
         body,
       });
-      if (
-        !mounted.current ||
-        intent.kind !== 'change' ||
-        pendingRef.current?.kind !== 'change' ||
-        pendingRef.current.body.operationId !== intent.body.operationId
-      )
+      if (signal.aborted || !mounted.current || pendingRef.current !== intent)
         return;
       if (result.state === 'unconfirmed') {
         setNotice(changeUnknown);
         return;
       }
+      const latest = result.task;
+      if (latest) {
+        receiptTask.current = mergeRecurringTasks(
+          [latest],
+          receiptTask.current ? [receiptTask.current] : [],
+        )[0]!;
+        setDetail((previous) => {
+          if (previous?.task.definition.kind !== 'recurring') return previous;
+          const task = mergeRecurringTasks(
+            [latest],
+            [previous.task.definition.task],
+          )[0]!;
+          return {
+            ...previous,
+            task: projectRecurringReceipt(previous.task, task),
+          };
+        });
+      }
       if (result.state === 'pending') {
         setNotice('已保存，等待调度确认。');
-        await refreshAfter(setNotice);
         return;
       }
       clearRecurringIntent(sessionStorage, intent);
       setPending(null);
       pendingRef.current = null;
+      operationWrite.current?.abort();
+      setBusy(false);
       setNotice(
         result.outcome === 'rejected'
           ? (result.errorMessage ?? '任务已变化，请核对最新规则。')
@@ -643,34 +881,52 @@ function AutomationDetailBody({
       await refreshAfter(setNotice, true);
       window.dispatchEvent(new Event('allrice:automation-changed'));
     },
-    [refreshAfter],
+    [clearScope, refreshAfter],
   );
   const check = useCallback(async () => {
     const intent = pendingRef.current;
     if (
+      !mounted.current ||
       !visible ||
+      (operationRead.current && !operationRead.current.signal.aborted) ||
       !intent ||
       intent.kind !== 'change' ||
       document.visibilityState !== 'visible'
     )
       return;
+    const reading = new AbortController();
+    operationRead.current = reading;
+    const deadline = setTimeout(() => {
+      reading.abort();
+      if (mounted.current && pendingRef.current === intent)
+        setNotice(operationReadUnavailable);
+    }, 5_000);
     try {
       await settle(
         intent,
         await fetch(url + '&operationId=' + intent.body.operationId, {
           headers,
           cache: 'no-store',
+          signal: reading.signal,
         }),
+        reading.signal,
       );
     } catch {
-      if (mounted.current) setNotice('暂时查不到操作结果，连接恢复后会再查。');
+      if (mounted.current && !reading.signal.aborted)
+        setNotice(operationReadUnavailable);
+    } finally {
+      clearTimeout(deadline);
+      if (operationRead.current === reading) operationRead.current = null;
     }
   }, [visible, url, headers, settle]);
   useEffect(() => {
     if (!pending || !visible) return;
     void check();
     const timer = setInterval(() => void check(), 4000);
-    return () => clearInterval(timer);
+    return () => {
+      clearInterval(timer);
+      operationRead.current?.abort();
+    };
   }, [check, pending, visible]);
   const change = async (
     action: Exclude<ChangeRecurringTaskInput['action'], 'conversation'>,
@@ -686,7 +942,8 @@ function AutomationDetailBody({
     )
       return;
     setError('');
-    let sent = false;
+    let sentIntent: RecurringTaskIntent | undefined;
+    const writing = new AbortController();
     try {
       const content =
         action === 'update' ? recurringContent(draft!, nativeTask.rule) : null;
@@ -712,13 +969,16 @@ function AutomationDetailBody({
       setBusy(true);
       setConfirm(null);
       // Exact write acknowledgement is verified by the same receipt checker.
-      sent = true;
+      sentIntent = intent;
+      operationWrite.current = writing;
       const response = await fetch(url, {
         method: 'PATCH',
         headers: { ...headers, 'content-type': 'application/json' },
         body: JSON.stringify(body),
+        signal: writing.signal,
       });
       const payload: unknown = await response.json();
+      if (!mounted.current || pendingRef.current !== intent) return;
       const result = resolveRecurringIntent(intent, {
         source: 'write',
         status: response.status,
@@ -731,14 +991,22 @@ function AutomationDetailBody({
       // Readback includes the exact original operation, including a rejection.
       await check();
     } catch (e) {
-      setError(
-        userFacingMessage(
-          e,
-          sent ? '操作结果待确认，请刷新查看。' : requestNotSent,
-        ),
-      );
+      if (
+        mounted.current &&
+        !writing.signal.aborted &&
+        (!sentIntent || pendingRef.current === sentIntent)
+      )
+        setError(
+          userFacingMessage(
+            e,
+            sentIntent ? '操作结果待确认，请刷新查看。' : requestNotSent,
+          ),
+        );
     } finally {
-      if (mounted.current) setBusy(false);
+      if (operationWrite.current === writing) {
+        operationWrite.current = null;
+        if (mounted.current) setBusy(false);
+      }
     }
   };
   const cancel = async () => {
@@ -908,7 +1176,8 @@ function AutomationDetailBody({
     );
   const refresh = () =>
     void load(undefined, true)
-      .then(() => {
+      .then((data) => {
+        if (!data) return;
         setLegacyUnknown(false);
         setError('');
       })
@@ -1541,27 +1810,21 @@ export function useSessionAutomations(
   input: Identity & { enabled: boolean; refreshKey: string },
 ) {
   const credentials = useHeaders(input.headers);
-  const [revision, setRevision] = useState(0);
   const [snapshot, setSnapshot] = useState<{
     key: string;
     tasks: AutomationCatalogTask[];
   } | null>(null);
   const key = JSON.stringify([input.scope, input.workspaceId, credentials]);
   useEffect(() => {
-    const refresh = () => {
-      if (document.visibilityState === 'visible') setRevision((n) => n + 1);
-    };
-    window.addEventListener('allrice:automation-changed', refresh);
-    window.addEventListener('focus', refresh);
-    return () => {
-      window.removeEventListener('allrice:automation-changed', refresh);
-      window.removeEventListener('focus', refresh);
-    };
-  }, []);
-  useEffect(() => {
-    if (!input.enabled || !input.workspaceId) return;
-    const controller = new AbortController();
-    const timer = setTimeout(() => {
+    if (!input.enabled || !input.workspaceId) {
+      setSnapshot(null);
+      return;
+    }
+    let request: AbortController | undefined;
+    const load = (event?: Event) => {
+      request?.abort();
+      const controller = new AbortController();
+      request = controller;
       void (async () => {
         let cursor: string | null = null;
         const tasks: AutomationCatalogTask[] = [],
@@ -1569,18 +1832,18 @@ export function useSessionAutomations(
         do {
           const qs = new URLSearchParams({
             workspaceId: input.workspaceId,
+            status: 'active',
             ...(cursor ? { cursor } : {}),
           });
-          const page = AutomationCatalogSchema.parse(
-            await read(
-              await fetch('/api/v1/scheduled-tasks?' + qs, {
-                headers: Object.fromEntries(credentials),
-                cache: 'no-store',
-                signal: controller.signal,
-              }),
-            ),
+          const { page, error } = await readCatalog(
+            input.scope,
+            credentials,
+            qs,
+            controller.signal,
+            event,
           );
-          tasks.push(...page.tasks.filter(active));
+          if (error) throw error;
+          tasks.push(...page.tasks);
           cursor = page.nextCursor;
           if (cursor && seen.has(cursor))
             throw Error('INVALID_AUTOMATION_CURSOR');
@@ -1590,18 +1853,45 @@ export function useSessionAutomations(
       })().catch(() => {
         if (!controller.signal.aborted) setSnapshot(null);
       });
-    }, 180);
-    return () => {
-      controller.abort();
+    };
+    const timer = setTimeout(load, 180);
+    const stopDenied = watchCatalogDenial(
+      input.scope,
+      input.workspaceId,
+      ({ taskId }) => {
+        clearTimeout(timer);
+        request?.abort();
+        setSnapshot((previous) =>
+          taskId && previous
+            ? {
+                ...previous,
+                tasks: previous.tasks.filter((task) => task.id !== taskId),
+              }
+            : null,
+        );
+      },
+    );
+    const refresh = (event: Event) => {
+      if (document.visibilityState !== 'visible') return;
       clearTimeout(timer);
+      load(event);
+    };
+    window.addEventListener('allrice:automation-changed', refresh);
+    window.addEventListener('focus', refresh);
+    return () => {
+      request?.abort();
+      clearTimeout(timer);
+      stopDenied();
+      window.removeEventListener('allrice:automation-changed', refresh);
+      window.removeEventListener('focus', refresh);
     };
   }, [
     key,
     input.enabled,
     input.workspaceId,
+    input.scope,
     credentials,
     input.refreshKey,
-    revision,
   ]);
-  return snapshot?.key === key ? snapshot.tasks : [];
+  return input.enabled && snapshot?.key === key ? snapshot.tasks : [];
 }

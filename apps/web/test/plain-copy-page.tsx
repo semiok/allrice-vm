@@ -7,6 +7,7 @@ import type {
   WorkspaceReadiness,
 } from '@allrice/contracts';
 import {
+  AutomationCatalogQuerySchema,
   cloudProjectCapabilityId,
   defaultUserPreferences,
   workspaceCapabilityIds,
@@ -185,7 +186,7 @@ const task = (
     },
   }) as AutomationCatalogTask;
 // Workspace IDs select what the synthetic catalog returns.
-const catalogs: Record<string, () => Response> = {
+const catalogs: Record<string, (status?: 'active' | 'inactive') => Response> = {
   [id(31)]: () => Response.json({ tasks: [], nextCursor: null }),
   [id(32)]: () =>
     Response.json({
@@ -215,15 +216,18 @@ const catalogs: Record<string, () => Response> = {
     }),
   [id(34)]: () => Response.json({ tasks: [{ unexpected: true }] }),
   // A conversation whose only task is paused.
-  [id(35)]: () =>
+  [id(35)]: (status) =>
     Response.json({
-      tasks: [
-        task(
-          42,
-          { kind: 'daily', time: '09:00:00', timezone: 'Asia/Shanghai' },
-          'paused',
-        ),
-      ],
+      tasks:
+        status === 'active'
+          ? []
+          : [
+              task(
+                42,
+                { kind: 'daily', time: '09:00:00', timezone: 'Asia/Shanghai' },
+                'paused',
+              ),
+            ],
       nextCursor: null,
     }),
 };
@@ -248,7 +252,10 @@ window.fetch = async (input, init) => {
   if (url.pathname === '/api/v1/auth/password')
     throw new TypeError('Failed to fetch');
   return url.pathname === '/api/v1/scheduled-tasks' && catalog
-    ? catalog()
+    ? catalog(
+        AutomationCatalogQuerySchema.parse(Object.fromEntries(url.searchParams))
+          .status,
+      )
     : realFetch(input, init);
 };
 

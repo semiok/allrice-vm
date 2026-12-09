@@ -84,12 +84,13 @@ suite(
         stdin: {
           contents: `
       import React,{StrictMode,useState} from 'react';import {createRoot} from 'react-dom/client';
-      import {AutomationTaskList,AutomationTaskDetail,AutomationTaskCard} from './app/chatflow/automation-tasks';
+      import {AutomationTaskList,AutomationTaskDetail,AutomationTaskCard,useSessionAutomations} from './app/chatflow/automation-tasks';
       import {AutomationTrigger} from './app/chatflow/automation-trigger';
       import {AutomationRunTaskCards} from './app/chatflow/automation-run-task-cards';
       function Fixture(){const [selected,setSelected]=useState(null),[opened,setOpened]=useState(''),[hide,setHide]=useState(false),[mode,setMode]=useState('list');
         const [identity,setIdentity]=useState({organizationId:'${ORG}',workspaceId:'${WORKSPACE}',viewerId:'${VIEWER}',taskId:null});
         const scope=[identity.organizationId,identity.workspaceId,identity.viewerId].join('/'),headers={'x-fixture-organization':identity.organizationId,'x-fixture-viewer':identity.viewerId,'x-test-secret':'never-persist'};
+        const markers=useSessionAutomations({enabled:new URL(location.href).searchParams.has('markers'),workspaceId:identity.workspaceId,scope,headers,refreshKey:''});
         return <><button onClick={()=>setHide(v=>!v)}>显示或隐藏右栏</button><button onClick={()=>setMode('list')}>返回任务列表</button>
         <button onClick={()=>setIdentity(v=>({...v,organizationId:'${OTHER_ORG}'}))}>切换组织</button>
         <button onClick={()=>setIdentity(v=>({...v,workspaceId:'${OTHER_WORKSPACE}'}))}>切换工作区</button>
@@ -101,7 +102,7 @@ suite(
           {mode==='receipt'&&<AutomationRunTaskCards taskIds={['${TASK}']} workspaceId={identity.workspaceId} headers={headers} onOpen={id=>setSelected({id})}/>}
           {mode==='new'&&<p>说明时间和工作内容，创建新的任务</p>}
           {selected&&!hide&&<aside className="detail"><AutomationTaskDetail taskId={identity.taskId??selected.id} active={!hide} workspaceId={identity.workspaceId} scope={scope} headers={headers} onOpenSession={setOpened}/></aside>}
-        </div><output aria-label="原会话">{opened}</output>
+        </div><output aria-label="原会话">{opened}</output><output aria-label="会话任务">{markers.map(t=>t.name).join('、')}</output>
         </>;
       } createRoot(document.getElementById('root')).render(<StrictMode><Fixture/></StrictMode>);
     `,
@@ -177,6 +178,7 @@ suite(
         running?: boolean;
         storageFailure?: boolean;
         manual?: boolean;
+        markers?: boolean;
       } = {},
     ) {
       const page = await browser.newPage({ viewport: { width, height: 900 } }),
@@ -248,10 +250,18 @@ suite(
         dropManualAck: false,
         holdManual: null as 'POST' | 'GET' | null,
         failDetailRead: false,
+        keepOperationPending: false,
+        denyExact: null as 401 | 403 | 404 | null,
+        holdNextExact: false,
+        holdNextPatchAck: false,
+        denyCatalog: false,
+        denyDetail: false,
+        holdNextActive: false,
       };
       const heldStops: Array<{ method: string; respond: () => Promise<void> }> =
         [];
       const heldManual: Array<{ respond: () => Promise<void> }> = [];
+      const heldCatalog: Array<() => Promise<void>> = [];
       const errors: string[] = [];
       page.on('pageerror', (e) => errors.push(e.message));
       // A real browser and real component, with no request outside this fixture.
@@ -450,11 +460,19 @@ suite(
             operationId: body.operationId,
             taskId: TASK,
             request: body,
-            status: rejected ? 'rejected' : 'applied',
+            status: rejected
+              ? 'rejected'
+              : state.keepOperationPending
+                ? 'pending'
+                : 'applied',
             errorMessage: rejected ? '已被其他页面修改' : null,
             task: structuredClone(current),
           };
           operations.set(body.operationId, operation);
+          if (state.holdNextPatchAck) {
+            state.holdNextPatchAck = false;
+            return;
+          }
           if (state.dropAck) {
             state.dropAck = false;
             await route.abort();
@@ -467,6 +485,12 @@ suite(
           return;
         }
         if (operationId) {
+          if (state.denyExact)
+            return route.fulfill({ status: state.denyExact, json: {} });
+          if (state.holdNextExact) {
+            state.holdNextExact = false;
+            return;
+          }
           const operation = operations.get(operationId);
           await route.fulfill({
             json: {
@@ -492,6 +516,7 @@ suite(
           return;
         }
         if (url.pathname.endsWith(TASK) || url.pathname.endsWith(OTHER_TASK)) {
+          if (state.denyDetail) return route.fulfill({ status: 403, json: {} });
           const displayed = structuredClone(task);
           if (url.pathname.endsWith(OTHER_TASK)) {
             displayed.id = OTHER_TASK;
@@ -522,10 +547,26 @@ suite(
           return;
         }
         const filter = url.searchParams.get('query') ?? '';
-        await route.fulfill({
+        const requestedStatus = url.searchParams.get('status');
+        const status =
+          task.definition.kind === 'legacy'
+            ? task.definition.status
+            : task.definition.task.status;
+        const active = [
+          'preparing',
+          'enabled',
+          'pending',
+          'queued',
+          'running',
+          'awaiting_input',
+        ].includes(status);
+
+        if (state.denyCatalog) return route.fulfill({ status: 403, json: {} });
+        const pageData = {
           json: {
             tasks:
               task.name.includes(filter) &&
+              (!requestedStatus || active === (requestedStatus === 'active')) &&
               (task.definition.kind === 'recurring'
                 ? task.definition.task.status !== 'deleted'
                 : task.definition.kind === 'legacy' &&
@@ -534,9 +575,16 @@ suite(
                 : [],
             nextCursor: null,
           },
-        });
+        };
+        if (state.holdNextActive && requestedStatus === 'active') {
+          state.holdNextActive = false;
+          const frozen = structuredClone(pageData);
+          heldCatalog.push(() => route.fulfill(frozen));
+          return;
+        }
+        await route.fulfill(pageData);
       });
-      await page.goto(origin);
+      await page.goto(options.markers ? origin + '/?markers=1' : origin);
       await page.getByRole('button', { name: /喝水/ }).waitFor();
       const open = async () => {
         await page.getByRole('button', { name: /喝水/ }).click();
@@ -552,6 +600,7 @@ suite(
         errors,
         heldStops,
         heldManual,
+        heldCatalog,
         manualRequests: (method?: string) =>
           requests.filter(
             (r) =>
@@ -1071,6 +1120,212 @@ suite(
         }
       },
     );
+    it('requests the selected status before paging the catalog', async () => {
+      const f = await fixture();
+      try {
+        const filtered = (status: string) =>
+          f.page.waitForResponse((response) => {
+            const url = new URL(response.url());
+            return (
+              url.pathname === '/api/v1/scheduled-tasks' &&
+              url.searchParams.get('status') === status
+            );
+          });
+        const active = filtered('active');
+        await f.page
+          .getByRole('button', { name: '进行中', exact: true })
+          .click();
+        expect((await active).ok()).toBe(true);
+        await f.page.getByRole('button', { name: /喝水/ }).waitFor();
+        const inactive = filtered('inactive');
+        await f.page
+          .getByRole('button', { name: '已暂停 / 已结束', exact: true })
+          .click();
+        expect((await inactive).ok()).toBe(true);
+        await f.page
+          .getByRole('button', { name: /喝水/ })
+          .waitFor({ state: 'hidden' });
+      } finally {
+        await f.close();
+      }
+    });
+    it('polls just the exact receipt while the edit is pending', async () => {
+      const f = await fixture();
+      try {
+        await f.open();
+        const detailReads = () =>
+          f.requests.filter(
+            (request) =>
+              request.method === 'GET' &&
+              !request.operationId &&
+              new URL(request.url).pathname ===
+                '/api/v1/scheduled-tasks/' + TASK,
+          ).length;
+        const before = detailReads();
+        f.state.keepOperationPending = true;
+        await f.page
+          .getByRole('button', { name: '暂停任务', exact: true })
+          .click();
+        await f.page
+          .getByText('已保存，等待调度确认。', { exact: true })
+          .waitFor();
+        await f.page
+          .getByLabel('自动化任务详情：喝水', { exact: true })
+          .getByText('已暂停', { exact: true })
+          .waitFor();
+        expect(f.requests.some((request) => request.operationId !== null)).toBe(
+          true,
+        );
+        expect(detailReads()).toBe(before);
+      } finally {
+        await f.close();
+      }
+    });
+    it('shares a fresh active catalog page between the list and session markers after a change', async () => {
+      const f = await fixture(1280, { markers: true });
+      try {
+        const activeReads = () =>
+          f.requests.filter((r) => {
+            const url = new URL(r.url);
+            return (
+              url.pathname === '/api/v1/scheduled-tasks' &&
+              url.searchParams.get('status') === 'active'
+            );
+          }).length;
+        const markers = f.page.getByLabel('会话任务', { exact: true });
+        await expect.poll(() => markers.textContent()).toBe('喝水');
+        await f.page
+          .getByRole('button', { name: '进行中', exact: true })
+          .click();
+        await f.page.getByRole('button', { name: /喝水/ }).waitFor();
+        const before = activeReads();
+        f.task.name = '喝水提醒';
+        await f.page.evaluate(() => {
+          window.dispatchEvent(new Event('allrice:automation-changed'));
+        });
+        await f.page.getByRole('button', { name: /喝水提醒/ }).waitFor();
+        await expect.poll(() => markers.textContent()).toBe('喝水提醒');
+        expect(activeReads() - before).toBe(1);
+      } finally {
+        await f.close();
+      }
+    });
+    it('drops an older active page when another reader gets a workspace denial', async () => {
+      const f = await fixture(1280, { markers: true });
+      try {
+        const markers = f.page.getByLabel('会话任务', { exact: true });
+        await expect.poll(() => markers.textContent()).toBe('喝水');
+        f.state.holdNextActive = true;
+        await f.page
+          .getByRole('button', { name: '进行中', exact: true })
+          .click();
+        await expect.poll(() => f.heldCatalog.length).toBe(1);
+        f.state.denyCatalog = true;
+        await f.page.evaluate(() => window.dispatchEvent(new Event('focus')));
+        await f.page.getByRole('alert').waitFor();
+        await expect.poll(() => markers.textContent()).toBe('');
+        await f.heldCatalog[0]!().catch(() => {});
+        expect(await f.page.getByRole('button', { name: /喝水/ }).count()).toBe(
+          0,
+        );
+      } finally {
+        await f.close();
+      }
+    });
+    it('propagates a detail denial to the active list and session markers', async () => {
+      const f = await fixture(1280, { markers: true });
+      try {
+        await f.open();
+        const markers = f.page.getByLabel('会话任务', { exact: true });
+        await expect.poll(() => markers.textContent()).toBe('喝水');
+        f.state.holdNextActive = true;
+        await f.page
+          .getByRole('button', { name: '进行中', exact: true })
+          .click();
+        await expect.poll(() => f.heldCatalog.length).toBe(1);
+        f.state.denyDetail = true;
+        await f.page
+          .getByRole('button', { name: '刷新状态', exact: true })
+          .click();
+        await f.page
+          .getByRole('button', { name: '重试', exact: true })
+          .waitFor();
+        await expect.poll(() => markers.textContent()).toBe('');
+        await f.heldCatalog[0]!().catch(() => {});
+        expect(await f.page.getByRole('button', { name: /喝水/ }).count()).toBe(
+          0,
+        );
+      } finally {
+        await f.close();
+      }
+    });
+    it.each([401, 403, 404] as const)(
+      'clears the detail and stops exact polling after a %i',
+      async (status) => {
+        const f = await fixture();
+        try {
+          await f.open();
+          f.state.denyExact = status;
+          await f.page
+            .getByRole('button', { name: '暂停任务', exact: true })
+            .click();
+          await f.page
+            .getByRole('button', { name: '重试', exact: true })
+            .waitFor();
+          expect(
+            await f.page.getByRole('textbox', { name: '任务内容' }).count(),
+          ).toBe(0);
+          expect(f.requests.filter((r) => r.method === 'PATCH')).toHaveLength(
+            1,
+          );
+          expect(f.requests.filter((r) => r.operationId)).toHaveLength(1);
+        } finally {
+          await f.close();
+        }
+      },
+    );
+    it('allows another exact receipt check after the prior GET stalls', async () => {
+      const f = await fixture();
+      try {
+        await f.open();
+        f.state.holdNextExact = true;
+        await f.page
+          .getByRole('button', { name: '暂停任务', exact: true })
+          .click();
+        await f.page
+          .getByText('暂时查不到操作结果，连接恢复后会再查。', { exact: true })
+          .waitFor();
+        await f.page
+          .getByRole('button', { name: '检查操作结果', exact: true })
+          .click();
+        await f.page.getByText('设置已更新。', { exact: true }).waitFor();
+        expect(f.requests.filter((r) => r.operationId)).toHaveLength(2);
+        expect(f.requests.filter((r) => r.method === 'PATCH')).toHaveLength(1);
+      } finally {
+        await f.close();
+      }
+    });
+    it('unlocks the editor when the exact receipt settles ahead of the PATCH response', async () => {
+      const f = await fixture();
+      try {
+        await f.open();
+        f.state.holdNextPatchAck = true;
+        await f.page
+          .getByRole('button', { name: '暂停任务', exact: true })
+          .click();
+        await f.page.getByText('设置已更新。', { exact: true }).waitFor();
+        await expect
+          .poll(() =>
+            f.page
+              .getByRole('button', { name: '恢复任务', exact: true })
+              .isEnabled(),
+          )
+          .toBe(true);
+        expect(f.requests.filter((r) => r.method === 'PATCH')).toHaveLength(1);
+      } finally {
+        await f.close();
+      }
+    });
     it('recovers a lost write acknowledgement from the exact receipt, without repeating PATCH', async () => {
       const f = await fixture();
       try {
