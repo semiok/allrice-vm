@@ -522,10 +522,25 @@ suite(
           return;
         }
         const filter = url.searchParams.get('query') ?? '';
+        const requestedStatus = url.searchParams.get('status');
+        const status =
+          task.definition.kind === 'legacy'
+            ? task.definition.status
+            : task.definition.task.status;
+        const active = [
+          'preparing',
+          'enabled',
+          'pending',
+          'queued',
+          'running',
+          'awaiting_input',
+        ].includes(status);
+
         await route.fulfill({
           json: {
             tasks:
               task.name.includes(filter) &&
+              (!requestedStatus || active === (requestedStatus === 'active')) &&
               (task.definition.kind === 'recurring'
                 ? task.definition.task.status !== 'deleted'
                 : task.definition.kind === 'legacy' &&
@@ -1071,6 +1086,35 @@ suite(
         }
       },
     );
+    it('requests the selected status before paging the catalog', async () => {
+      const f = await fixture();
+      try {
+        const filtered = (status: string) =>
+          f.page.waitForResponse((response) => {
+            const url = new URL(response.url());
+            return (
+              url.pathname === '/api/v1/scheduled-tasks' &&
+              url.searchParams.get('status') === status
+            );
+          });
+        const active = filtered('active');
+        await f.page
+          .getByRole('button', { name: '进行中', exact: true })
+          .click();
+        expect((await active).ok()).toBe(true);
+        await f.page.getByRole('button', { name: /喝水/ }).waitFor();
+        const inactive = filtered('inactive');
+        await f.page
+          .getByRole('button', { name: '已暂停 / 已结束', exact: true })
+          .click();
+        expect((await inactive).ok()).toBe(true);
+        await f.page
+          .getByRole('button', { name: /喝水/ })
+          .waitFor({ state: 'hidden' });
+      } finally {
+        await f.close();
+      }
+    });
     it('recovers a lost write acknowledgement from the exact receipt, without repeating PATCH', async () => {
       const f = await fixture();
       try {
