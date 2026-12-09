@@ -1,7 +1,4 @@
 import { randomUUID } from 'node:crypto';
-import { createRequire } from 'node:module';
-import { rm } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
 import {
   dEntryEmployeeAgentPresetId,
   sameDEntryAccountHost,
@@ -11,7 +8,6 @@ import {
 import {
   authenticateSession,
   claimDEntryEmployeeSessionRoot,
-  closeDEntryAuthorityFeeds,
   createChatSession,
   createDEntryAccountHostStore,
   createDEntryCutoverGateStore,
@@ -31,11 +27,6 @@ import { summary } from '../../../packages/d-entry-principal/test/host-fixture.j
 import { deferred } from '../src/d-entry/native-entry.fixture.js';
 import * as profile from '../src/d-entry/released-profile.js';
 import type { BusinessTransaction } from '../src/person-vm/production-dentry-business.js';
-import {
-  accountPresentationMutationArgs,
-  writeAccountPresentation,
-} from '../src/native-web/account-presentation-rpc.js';
-import { setupNativeWebFixture } from '../src/native-web/owner.native.fixture.js';
 import { createProductionAccountCarrier } from '../src/native-web/production-account-carrier.js';
 
 async function accountResource(
@@ -132,7 +123,7 @@ async function accountResource(
     });
     return root;
   }
-  return { context, login, host, jobId, identity, createRoot };
+  return { context, login, host, jobId, createRoot };
 }
 
 it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
@@ -584,131 +575,5 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         await fixture.close();
       }
     }
-  },
-);
-
-it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
-  'saves validated font settings through the real DSH settings RPC and reads them in a fresh scope',
-  { timeout: 60_000 },
-  async ({ onTestFinished }) => {
-    const fixture = await createRuntimeFixtureDatabase({ ownDatabase: true });
-    const databaseMock = vi
-      .spyOn(database, 'getDatabase')
-      .mockReturnValue(fixture.db);
-    const roots: string[] = [];
-    const cleanup: (() => Promise<void>)[] = [];
-    onTestFinished(async () => {
-      try {
-        const closed = await Promise.allSettled(
-          cleanup.reverse().map((close) => close()),
-        );
-        await Promise.all(
-          roots.map((root) => rm(root, { recursive: true, force: true })),
-        );
-        for (const result of closed)
-          if (result.status === 'rejected') throw result.reason;
-      } finally {
-        try {
-          await closeDEntryAuthorityFeeds();
-        } finally {
-          vi.unstubAllEnvs();
-          databaseMock.mockRestore();
-          await fixture.close();
-        }
-      }
-    });
-    vi.stubEnv('DATABASE_URL', fixture.databaseUrl);
-    const { context, host, identity, createRoot } = await accountResource(
-      fixture.db,
-    );
-    const { threadId } = await createRoot();
-    const requireDsh = createRequire(
-      new URL(
-        '../../../packages/dsh-web-composition/package.json',
-        import.meta.url,
-      ),
-    );
-    const cli = join(
-      dirname(requireDsh.resolve('@deepseek-ai/dsh/package.json')),
-      'lib/bin.js',
-    );
-    const native = await setupNativeWebFixture(cli, roots, cleanup, undefined, {
-      accountHost: true,
-      accountHostKey: host,
-      identity,
-      loginSessionId: context.sessionId,
-      startupTimeoutMs: 20_000,
-    });
-    const signal = AbortSignal.timeout(15_000);
-    const withPage = async <T>(
-      use: (
-        page: Awaited<
-          ReturnType<ReturnType<typeof native.owner.acquirePrincipal>['run']>
-        >,
-        scopeId: string,
-      ) => Promise<T>,
-    ) => {
-      const scopeId = randomUUID();
-      const activity = native.owner.acquirePrincipal(
-        {
-          scopeId,
-          access: 'page',
-          identity: { ...identity, threadId: null },
-        },
-        signal,
-        native.context,
-      );
-      try {
-        return await use(await activity.run(signal), scopeId);
-      } finally {
-        await activity.close();
-      }
-    };
-    const changes = accountPresentationMutationArgs.parse({
-      ns: 'ui-theme',
-      ops: [
-        { op: 'set', path: ['fontSize'], value: 18 },
-        { op: 'set', path: ['codeFontSize'], value: 13 },
-        { op: 'set', path: ['terminalFontSize'], value: 16 },
-      ],
-    });
-    const saved = {
-      ns: 'ui-theme',
-      value: { fontSize: 18, codeFontSize: 13, terminalFontSize: 16 },
-    };
-    await expect(
-      withPage((page, scopeId) =>
-        writeAccountPresentation(
-          context,
-          { ...identity, threadId },
-          changes,
-          page,
-          scopeId,
-          signal,
-        ),
-      ),
-    ).resolves.toMatchObject({ value: saved });
-    await expect(
-      withPage((page, scopeId) =>
-        page.invokePage(
-          {
-            kind: 'page',
-            scopeId,
-            endpoint: 'settings/describe',
-            args: {},
-          },
-          signal,
-        ),
-      ),
-    ).resolves.toMatchObject({
-      value: {
-        namespaces: expect.arrayContaining([
-          expect.objectContaining({
-            ns: saved.ns,
-            value: expect.objectContaining(saved.value),
-          }),
-        ]),
-      },
-    });
   },
 );

@@ -12,12 +12,14 @@ import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import { DEntryProfileGraphSchema } from '@allrice/contracts';
+import type { DEntryPageNativeCall } from '@allrice/d-entry-principal/types';
 import { nativeWebAuthArtifact } from '@allrice/person-vm';
 import {
   holdReleasedProfile,
   readReleasedGuestProfile,
 } from '../d-entry/released-profile.js';
 import { accountOpenAiSolHighModelInfo } from '../person-vm/production-openai-runtime.js';
+import { accountPresentationMutationArgs } from './account-presentation-rpc.js';
 import { setupNativeWebFixture } from './owner.native.fixture.js';
 import * as NativeTransport from './transport.js';
 
@@ -158,6 +160,77 @@ it.each([false, true])(
     } finally {
       await native.close();
     }
+  },
+);
+
+it(
+  'saves validated font settings through the real DSH settings RPC and reads them in a fresh scope',
+  { timeout: 30_000 },
+  async () => {
+    const f = await setupNativeWebFixture(
+      releasedCli(),
+      roots,
+      cleanup,
+      undefined,
+      { accountHost: true, startupTimeoutMs: sealedStartupTimeoutMs },
+    );
+    const signal = AbortSignal.timeout(15_000);
+    async function call(endpoint: string, args: DEntryPageNativeCall['args']) {
+      const scopeId = randomUUID();
+      const activity = f.owner.acquirePrincipal(
+        {
+          scopeId,
+          access: 'page',
+          identity: {
+            ...f.principalProfile,
+            organizationId: f.owner.binding.organizationId,
+            personId: f.owner.binding.personId,
+            threadId: null,
+          },
+        },
+        signal,
+        f.context,
+      );
+      try {
+        const page = await activity.run(signal);
+        return await page.invokePage(
+          { kind: 'page', scopeId, endpoint, args },
+          signal,
+        );
+      } finally {
+        await activity.close();
+      }
+    }
+    const sizes = { fontSize: 18, codeFontSize: 13, terminalFontSize: 16 };
+    const textFontFamily = '"Noto Sans", sans-serif';
+    const changes = accountPresentationMutationArgs.parse({
+      ns: 'ui-theme',
+      ops: Object.entries(sizes).map(([field, value]) => ({
+        op: 'set',
+        path: [field],
+        value,
+      })),
+    });
+    await expect(call('settings/mutate', changes)).resolves.toMatchObject({
+      value: { ns: 'ui-theme', value: sizes },
+    });
+    const family = accountPresentationMutationArgs.parse({
+      ns: 'ui-theme',
+      ops: [{ op: 'set', path: ['textFontFamily'], value: textFontFamily }],
+    });
+    await expect(call('settings/mutate', family)).resolves.toMatchObject({
+      value: { ns: 'ui-theme', value: { ...sizes, textFontFamily } },
+    });
+    await expect(call('settings/describe', {})).resolves.toMatchObject({
+      value: {
+        namespaces: expect.arrayContaining([
+          expect.objectContaining({
+            ns: 'ui-theme',
+            value: expect.objectContaining({ ...sizes, textFontFamily }),
+          }),
+        ]),
+      },
+    });
   },
 );
 
