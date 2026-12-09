@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto';
+import { mkdir } from 'node:fs/promises';
 import { createServer, type Server } from 'node:http';
 import { createRequire } from 'node:module';
+import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { Browser } from '../../../../worker/node_modules/playwright-core/index.js';
 
@@ -47,7 +49,7 @@ suite('A4 queue display with the real hook and native button', () => {
       }
       response.setHeader('Content-Type', 'text/html');
       response.end(
-        '<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="stylesheet" href="/native-task-queue-page.css"><div id="root"></div><script type="module" src="/native-task-queue-page.js"></script>',
+        '<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="stylesheet" href="/native-task-queue-page.css"><style>body{margin:0;padding:16px;background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-primary);}</style><div id="root"></div><script type="module" src="/native-task-queue-page.js"></script>',
       );
     });
     await new Promise<void>((resolve) =>
@@ -549,4 +551,582 @@ suite('A4 queue display with the real hook and native button', () => {
     },
     30_000,
   );
+
+  for (const width of [1440, 390])
+    for (const theme of ['light', 'dark']) {
+      it(`edits a pure-text queued prompt inline, restores focus, and fits ${width}px in ${theme}`, async () => {
+        const page = await browser.newPage({
+          viewport: { width, height: 800 },
+        });
+        const ids = {
+          thread: randomUUID(),
+          login: randomUUID(),
+          viewer: randomUUID(),
+          other: randomUUID(),
+          organization: randomUUID(),
+        };
+        const editableId = randomUUID();
+        const attachmentId = randomUUID();
+        const scheduleId = randomUUID();
+        let currentText =
+          '请先汇总本月华东区客户续费数据与异常波动明细，并输出带结论的 Markdown 表格';
+        let patches = 0;
+        let finishPatch!: () => void;
+        const heldPatch = new Promise<void>((resolve) => {
+          finishPatch = resolve;
+        });
+        const screenshotDir = process.env.ALLRICE_QUEUE_SCREENSHOT_DIR;
+        try {
+          await page.route('**/api/v1/me/native-task-queue*', async (route) => {
+            const request = route.request();
+            const url = new URL(request.url());
+            if (request.method() === 'PATCH') {
+              expect(url.searchParams.get('id')).toBe(editableId);
+              expect(request.headers()['x-allrice-expected-session-id']).toBe(
+                ids.login,
+              );
+              const payload = request.postDataJSON() as { text: string };
+              patches++;
+              await heldPatch;
+              currentText = payload.text;
+              await route.fulfill({ json: { outcome: 'edited' } });
+              return;
+            }
+            expect(request.method()).toBe('GET');
+            await route.fulfill({
+              json: {
+                activeLimit: 4,
+                nextCursor: null,
+                tasks: [
+                  {
+                    id: editableId,
+                    workspaceId: randomUUID(),
+                    employeeInstanceId: randomUUID(),
+                    threadId: ids.thread,
+                    source: 'prompt',
+                    state: 'queued',
+                    enqueuedAt: '2026-12-08T00:00:00.000Z',
+                    editableText: currentText,
+                  },
+                  {
+                    id: attachmentId,
+                    workspaceId: randomUUID(),
+                    employeeInstanceId: randomUUID(),
+                    threadId: ids.thread,
+                    source: 'prompt',
+                    state: 'queued',
+                    enqueuedAt: '2026-12-08T00:01:00.000Z',
+                  },
+                  {
+                    id: scheduleId,
+                    workspaceId: randomUUID(),
+                    employeeInstanceId: randomUUID(),
+                    threadId: ids.thread,
+                    source: 'schedule',
+                    state: 'queued',
+                    enqueuedAt: '2026-12-08T00:02:00.000Z',
+                  },
+                ],
+              },
+            });
+          });
+          await page.goto(
+            origin + '/?' + new URLSearchParams({ ...ids, theme }),
+          );
+          const queue = page.getByRole('group', { name: '任务队列' });
+          await queue.getByText(currentText, { exact: true }).waitFor();
+
+          // Only the pure-text prompt exposes an Edit button; attachment & schedule rows do not.
+          expect(
+            await queue
+              .getByRole('button', { name: '编辑', exact: true })
+              .count(),
+          ).toBe(1);
+          expect(
+            await queue
+              .getByRole('button', { name: '取消', exact: true })
+              .count(),
+          ).toBe(3);
+
+          // Verify no horizontal overflow at both 1440px and 390px.
+          expect(
+            await page.evaluate(() => document.documentElement.scrollWidth),
+          ).toBeLessThanOrEqual(width);
+          if (screenshotDir) {
+            await mkdir(screenshotDir, { recursive: true });
+            await page.evaluate(() => document.fonts.ready);
+            await page.screenshot({
+              path: join(screenshotDir, `queue-preview-${width}-${theme}.png`),
+              animations: 'disabled',
+            });
+          }
+
+          // Enter edit mode, cancel via Escape, verify focus returns and 0 PATCHes sent.
+          const editButton = queue.getByRole('button', {
+            name: '编辑',
+            exact: true,
+          });
+          await editButton.click();
+          const editor = queue.getByRole('textbox', {
+            name: '编辑排队消息',
+            exact: true,
+          });
+          await editor.waitFor();
+          expect(await editor.inputValue()).toBe(currentText);
+          await page.keyboard.press('Escape');
+          await editor.waitFor({ state: 'detached' });
+          expect(patches).toBe(0);
+          expect(
+            await editButton.evaluate(
+              (node) => document.activeElement === node,
+            ),
+          ).toBe(true);
+
+          // Open edit mode again, verify blank text disables Save, then edit & save.
+          await editButton.click();
+          await editor.waitFor();
+          if (screenshotDir) {
+            await page.screenshot({
+              path: join(screenshotDir, `queue-editing-${width}-${theme}.png`),
+              animations: 'disabled',
+            });
+          }
+          expect(
+            await page.evaluate(() => document.documentElement.scrollWidth),
+          ).toBeLessThanOrEqual(width);
+
+          const saveButton = queue.getByRole('button', {
+            name: '保存',
+            exact: true,
+          });
+          await editor.fill('   ');
+          expect(await saveButton.isDisabled()).toBe(true);
+
+          const updated = '改为汇总华南区续费数据\n并附前三客户名单';
+          await editor.fill(updated);
+          expect(await saveButton.isDisabled()).toBe(false);
+          await saveButton.click();
+          const saving = queue.getByRole('button', {
+            name: '正在保存…',
+            exact: true,
+          });
+          await saving.waitFor();
+          expect(await saving.isDisabled()).toBe(true);
+          finishPatch();
+          await editor.waitFor({ state: 'detached' });
+          await queue.getByText(updated, { exact: true }).waitFor();
+          expect(patches).toBe(1);
+          expect(
+            await queue
+              .getByRole('button', { name: '编辑', exact: true })
+              .evaluate((node) => document.activeElement === node),
+          ).toBe(true);
+          if (screenshotDir) {
+            await page.screenshot({
+              path: join(screenshotDir, `queue-saved-${width}-${theme}.png`),
+              animations: 'disabled',
+            });
+          }
+        } finally {
+          finishPatch();
+          await page.close();
+        }
+      });
+    }
+
+  it('handles already_started, 503 failure draft preservation, and 403 revocation during inline edit', async () => {
+    const page = await browser.newPage({
+      viewport: { width: 390, height: 800 },
+    });
+    const ids = {
+      thread: randomUUID(),
+      login: randomUUID(),
+      viewer: randomUUID(),
+      organization: randomUUID(),
+    };
+    const taskId = randomUUID();
+    let mode: 'fail503' | 'started' | 'forbidden' = 'fail503';
+    try {
+      await page.route('**/api/v1/me/native-task-queue*', async (route) => {
+        const request = route.request();
+        if (request.method() === 'PATCH') {
+          if (mode === 'fail503')
+            return route.fulfill({ status: 503, json: {} });
+          if (mode === 'started')
+            return route.fulfill({ json: { outcome: 'already_started' } });
+          return route.fulfill({
+            status: 403,
+            json: { error: { code: 'forbidden' } },
+          });
+        }
+        return route.fulfill({
+          json: {
+            activeLimit: 4,
+            nextCursor: null,
+            tasks: [
+              {
+                id: taskId,
+                workspaceId: randomUUID(),
+                employeeInstanceId: randomUUID(),
+                threadId: ids.thread,
+                source: 'prompt',
+                state: 'queued',
+                enqueuedAt: '2026-12-08T00:00:00.000Z',
+                editableText: '原排队消息',
+              },
+            ],
+          },
+        });
+      });
+      await page.goto(
+        origin + '/?' + new URLSearchParams({ ...ids, theme: 'light' }),
+      );
+      const queue = page.getByRole('group', { name: '任务队列' });
+      await queue.getByRole('button', { name: '编辑', exact: true }).click();
+      const editor = queue.getByRole('textbox', {
+        name: '编辑排队消息',
+        exact: true,
+      });
+      await editor.fill('未保存草稿');
+      await queue.getByRole('button', { name: '保存', exact: true }).click();
+      await queue
+        .getByRole('alert')
+        .getByText('暂时无法确认修改是否保存，请重试。')
+        .waitFor();
+      // Draft stays open and intact on transient error.
+      expect(await editor.isVisible()).toBe(true);
+      expect(await editor.inputValue()).toBe('未保存草稿');
+
+      mode = 'started';
+      await queue.getByRole('button', { name: '保存', exact: true }).click();
+      await queue
+        .getByRole('alert')
+        .getByText('任务已开始，无法编辑。')
+        .waitFor();
+      await editor.waitFor({ state: 'detached' });
+
+      mode = 'forbidden';
+      await queue.getByRole('button', { name: '编辑', exact: true }).click();
+      await editor.fill('撤权测试');
+      await queue.getByRole('button', { name: '保存', exact: true }).click();
+      await queue
+        .getByRole('alert')
+        .getByText('登录或权限已变化，请刷新工作台。')
+        .waitFor();
+      expect(await queue.getByRole('list').count()).toBe(0);
+    } finally {
+      await page.close();
+    }
+  });
+
+  it('keeps editor locked until post-PATCH GET refresh completes and clears stale rows when post-PATCH GET fails', async () => {
+    const page = await browser.newPage({
+      viewport: { width: 390, height: 800 },
+    });
+    const ids = {
+      thread: randomUUID(),
+      login: randomUUID(),
+      viewer: randomUUID(),
+      organization: randomUUID(),
+    };
+    const firstId = randomUUID();
+    const secondId = randomUUID();
+    let patchCount = 0;
+    let holdNextGet = false;
+    let failGet503 = false;
+    let releaseGet!: () => void;
+    let getReached!: () => void;
+    const getHeld = new Promise<void>((resolve) => {
+      releaseGet = resolve;
+    });
+    const getSeen = new Promise<void>((resolve) => {
+      getReached = resolve;
+    });
+    let patchOutcome: 'edited' | 'already_started' | 'not_editable' = 'edited';
+    let firstText = '初始第一条';
+    const secondText = '初始第二条';
+    try {
+      await page.route('**/api/v1/me/native-task-queue*', async (route) => {
+        const request = route.request();
+        if (request.method() === 'PATCH') {
+          patchCount += 1;
+          if (patchOutcome === 'edited') {
+            firstText = (request.postDataJSON() as { text: string }).text;
+            holdNextGet = true;
+          } else {
+            failGet503 = true;
+          }
+          await route.fulfill({ json: { outcome: patchOutcome } });
+          return;
+        }
+        if (holdNextGet) {
+          holdNextGet = false;
+          getReached();
+          await getHeld;
+        }
+        if (failGet503) {
+          await route.fulfill({ status: 503, json: {} });
+          return;
+        }
+        await route.fulfill({
+          json: {
+            activeLimit: 4,
+            nextCursor: null,
+            tasks: [
+              {
+                id: firstId,
+                workspaceId: randomUUID(),
+                employeeInstanceId: randomUUID(),
+                threadId: ids.thread,
+                source: 'prompt',
+                state: 'queued',
+                enqueuedAt: '2026-12-08T00:00:00.000Z',
+                editableText: firstText,
+              },
+              {
+                id: secondId,
+                workspaceId: randomUUID(),
+                employeeInstanceId: randomUUID(),
+                threadId: ids.thread,
+                source: 'prompt',
+                state: 'queued',
+                enqueuedAt: '2026-12-08T00:00:01.000Z',
+                editableText: secondText,
+              },
+            ],
+          },
+        });
+      });
+      await page.goto(
+        origin + '/?' + new URLSearchParams({ ...ids, theme: 'light' }),
+      );
+      const queue = page.getByRole('group', { name: '任务队列' });
+      const firstRow = queue
+        .getByRole('listitem')
+        .filter({ hasText: '初始第一条' });
+      await firstRow.getByRole('button', { name: '编辑', exact: true }).click();
+      const editor = queue.getByRole('textbox', {
+        name: '编辑排队消息',
+        exact: true,
+      });
+      await editor.fill('保存中防重发');
+      await queue.getByRole('button', { name: '保存', exact: true }).click();
+
+      // Wait until PATCH settled and post-PATCH GET refresh is held in flight.
+      await getSeen;
+      const saving = queue.getByRole('button', {
+        name: '正在保存…',
+        exact: true,
+      });
+      expect(await saving.isDisabled()).toBe(true);
+      expect(
+        await queue
+          .getByRole('button', { name: '取消编辑', exact: true })
+          .isDisabled(),
+      ).toBe(true);
+      await editor.focus();
+      await editor.pressSequentially('额外输入');
+      await editor.press('Enter');
+      await editor.press('Escape');
+      expect(await editor.isVisible()).toBe(true);
+      expect(await editor.inputValue()).toBe('保存中防重发');
+      expect(patchCount).toBe(1);
+
+      // Releasing post-PATCH GET closes editor and restores focus without double PATCH.
+      releaseGet();
+      await editor.waitFor({ state: 'detached' });
+      expect(patchCount).toBe(1);
+      await queue.getByText('保存中防重发', { exact: true }).waitFor();
+
+      // already_started + 503 refresh optimistically removes the stale queued row.
+      patchOutcome = 'already_started';
+      await queue
+        .getByRole('listitem')
+        .filter({ hasText: '保存中防重发' })
+        .getByRole('button', { name: '编辑', exact: true })
+        .click();
+      await editor.fill('已开始编辑');
+      await queue.getByRole('button', { name: '保存', exact: true }).click();
+      await queue
+        .getByRole('alert')
+        .getByText('任务已开始，无法编辑。')
+        .waitFor();
+      await editor.waitFor({ state: 'detached' });
+      expect(
+        await queue
+          .getByRole('listitem')
+          .filter({ hasText: '保存中防重发' })
+          .count(),
+      ).toBe(0);
+
+      // not_editable + 503 refresh clears editableText immediately so stale edit button disappears.
+      patchOutcome = 'not_editable';
+      const secondRow = queue
+        .getByRole('listitem')
+        .filter({ hasText: '初始第二条' });
+      await secondRow
+        .getByRole('button', { name: '编辑', exact: true })
+        .click();
+      await editor.fill('不可编辑更新');
+      await queue.getByRole('button', { name: '保存', exact: true }).click();
+      await queue
+        .getByRole('alert')
+        .getByText('这条排队消息不支持编辑。')
+        .waitFor();
+      await editor.waitFor({ state: 'detached' });
+      expect(
+        await queue.getByRole('button', { name: '编辑', exact: true }).count(),
+      ).toBe(0);
+      expect(
+        await queue.getByRole('button', { name: '取消', exact: true }).count(),
+      ).toBe(1);
+    } finally {
+      releaseGet();
+      await page.close();
+    }
+  });
+
+  it('supports Shift+Enter newline + Enter save, preserves draft on 400 invalid_text, and alerts on thread-scoped 404', async () => {
+    const page = await browser.newPage({
+      viewport: { width: 390, height: 800 },
+    });
+    const ids = {
+      thread: randomUUID(),
+      login: randomUUID(),
+      viewer: randomUUID(),
+      organization: randomUUID(),
+    };
+    const taskId = randomUUID();
+    let patchMode: 'invalid' | 'invalid_then_running' | 'ok' | 'not_found' =
+      'invalid';
+    let currentText = '键盘测试初始文案';
+    let taskState: 'queued' | 'running' = 'queued';
+    const receivedPatchTexts: string[] = [];
+    try {
+      await page.route('**/api/v1/me/native-task-queue*', async (route) => {
+        const request = route.request();
+        if (request.method() === 'PATCH') {
+          const body = request.postDataJSON() as { text: string };
+          receivedPatchTexts.push(body.text);
+          if (patchMode === 'invalid' || patchMode === 'invalid_then_running') {
+            if (patchMode === 'invalid_then_running') taskState = 'running';
+            await route.fulfill({
+              status: 400,
+              json: {
+                error: {
+                  code: 'invalid_text',
+                  field: 'text',
+                  maxBytes: 512 * 1024,
+                },
+              },
+            });
+            return;
+          }
+          if (patchMode === 'not_found') {
+            await route.fulfill({
+              status: 404,
+              json: { error: { code: 'not_found' } },
+            });
+            return;
+          }
+          currentText = body.text;
+          await route.fulfill({ json: { outcome: 'edited' } });
+          return;
+        }
+        await route.fulfill({
+          json: {
+            activeLimit: 4,
+            nextCursor: null,
+            tasks:
+              patchMode === 'not_found'
+                ? []
+                : [
+                    {
+                      id: taskId,
+                      workspaceId: randomUUID(),
+                      employeeInstanceId: randomUUID(),
+                      threadId: ids.thread,
+                      source: 'prompt',
+                      state: taskState,
+                      enqueuedAt: '2026-12-08T00:00:00.000Z',
+                      ...(taskState === 'queued'
+                        ? { editableText: currentText }
+                        : {}),
+                    },
+                  ],
+          },
+        });
+      });
+      await page.goto(
+        origin + '/?' + new URLSearchParams({ ...ids, theme: 'light' }),
+      );
+      const queue = page.getByRole('group', { name: '任务队列' });
+      await queue.getByRole('button', { name: '编辑', exact: true }).click();
+      const editor = queue.getByRole('textbox', {
+        name: '编辑排队消息',
+        exact: true,
+      });
+      // Shift+Enter inserts newline without submitting; plain Enter submits.
+      await editor.fill('第一行');
+      await editor.press('Shift+Enter');
+      await editor.type('第二行');
+      expect(receivedPatchTexts).toEqual([]);
+      expect(await editor.inputValue()).toBe('第一行\n第二行');
+
+      // 400 invalid_text shows alert and preserves draft intact.
+      await editor.press('Enter');
+      await queue
+        .getByRole('alert')
+        .getByText('请输入非空且符合长度限制的排队消息内容。')
+        .waitFor();
+      expect(await editor.isVisible()).toBe(true);
+      expect(await editor.inputValue()).toBe('第一行\n第二行');
+      expect(receivedPatchTexts).toEqual(['第一行\n第二行']);
+
+      // Cancelling edit clears the local 400 validation alert so it does not linger.
+      await queue
+        .getByRole('button', { name: '取消编辑', exact: true })
+        .click();
+      await editor.waitFor({ state: 'detached' });
+      expect(await queue.getByRole('alert').count()).toBe(0);
+
+      // Re-opening edit and pressing plain Enter succeeds once server accepts.
+      await queue.getByRole('button', { name: '编辑', exact: true }).click();
+      await editor.fill('第一行');
+      await editor.press('Shift+Enter');
+      await editor.type('第二行');
+      patchMode = 'ok';
+      await editor.press('Enter');
+      await editor.waitFor({ state: 'detached' });
+      await queue.getByText('第一行\n第二行', { exact: true }).waitFor();
+
+      // If target transitions to running (non-empty tasks) after 400 invalid_text,
+      // both editor and validation alert must clear automatically.
+      await queue.getByRole('button', { name: '编辑', exact: true }).click();
+      await editor.fill('领取前非法草稿');
+      patchMode = 'invalid_then_running';
+      await editor.press('Enter');
+      await editor.waitFor({ state: 'detached' });
+      await queue.waitFor({ state: 'detached' });
+      taskState = 'queued';
+      await page.evaluate(() =>
+        document.dispatchEvent(new Event('visibilitychange')),
+      );
+      await queue.getByRole('button', { name: '编辑', exact: true }).waitFor();
+
+      // Thread-scoped 404 clears stale list and alerts instead of silently vanishing.
+      patchMode = 'not_found';
+      await queue.getByRole('button', { name: '编辑', exact: true }).click();
+      await editor.fill('已归档线程修改');
+      await editor.press('Enter');
+      await queue
+        .getByRole('alert')
+        .getByText('登录或权限已变化，请刷新工作台。')
+        .waitFor();
+      await editor.waitFor({ state: 'detached' });
+      expect(await queue.getByRole('list').count()).toBe(0);
+    } finally {
+      await page.close();
+    }
+  });
 });

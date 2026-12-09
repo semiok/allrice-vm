@@ -4,6 +4,7 @@ import {
   D_ENTRY_DEFAULT_ACTIVE_TASK_LIMIT,
   DEntryDelegationOriginSchema,
   DEntryTaskActiveLimitSchema,
+  DEntryTaskEditTextSchema,
   DEntryTaskEnqueueSchema,
   DEntryTaskQueueCursorSchema,
   DEntryTaskQueueViewSchema,
@@ -11,6 +12,7 @@ import {
   type DEntryAccountHostKey,
   type DEntryEmployeeSessionAddress,
   type DEntryEmployeeSessionBinding,
+  type DEntryTaskEditOutcome,
   type DEntryTaskEnqueue,
   type DEntryTaskQueueState,
   type RequestContext,
@@ -46,6 +48,55 @@ import type {
 import { stageDEntryTaskWake } from './wakeups.ts';
 
 const ownerSkipKey = 'ownerSkipRequest';
+
+function editableContentSql(tx: TransactionSql) {
+  return tx`case
+    when q.state=${sqlState(tx, queueTransitions.edit.from[0])}
+      and q.source='prompt'
+      and not (q.input ? 'brandMediaAi')
+      and jsonb_typeof(q.input->'request')='object'
+    then case
+      when jsonb_typeof(q.input->'request'->'content')='array'
+      then case
+        when jsonb_array_length(q.input->'request'->'content')>0
+          and not exists (
+            select 1
+            from jsonb_array_elements(q.input->'request'->'content') elem
+            where case
+              when jsonb_typeof(elem)='object'
+              then elem->>'type' is distinct from 'text'
+                or jsonb_typeof(elem->'text') is distinct from 'string'
+                or (select count(*) from jsonb_object_keys(elem))<>2
+              else true
+            end
+          )
+        then q.input->'request'->'content'
+        else null
+      end
+      else null
+    end
+    else null
+  end`;
+}
+
+function extractEditableContent(content: unknown): string | null {
+  if (!Array.isArray(content) || content.length === 0) return null;
+  const parts: string[] = [];
+  for (const block of content) {
+    if (!block || typeof block !== 'object' || Array.isArray(block))
+      return null;
+    const record = block as Record<string, unknown>;
+    if (
+      Object.keys(record).length !== 2 ||
+      record.type !== 'text' ||
+      typeof record.text !== 'string'
+    )
+      return null;
+    parts.push(record.text);
+  }
+  const text = parts.join('');
+  return text.trim().length > 0 ? text : null;
+}
 
 function readOwnerSkipRequest(task: Row) {
   const request = task.input[ownerSkipKey];
@@ -774,7 +825,7 @@ export function createIntakeMethods(
         const [quota] = await tx<{ active_limit: number }[]>`select active_limit
           from allrice_d_entry_task_quotas where person_id=${context.actor.id}`;
         const tasks = await tx<
-          Pick<
+          (Pick<
             Row,
             | 'id'
             | 'workspace_id'
@@ -784,9 +835,10 @@ export function createIntakeMethods(
             | 'state'
             | 'enqueued_at'
             | 'position'
-          >[]
+          > & { editable_content: unknown })[]
         >`
-          select id,workspace_id,employee_instance_id,thread_id,source,state,enqueued_at,position
+          select id,workspace_id,employee_instance_id,thread_id,source,state,enqueued_at,position,
+            case when ${thread}::uuid is not null then ${editableContentSql(tx)} else null end as editable_content
           from allrice_d_entry_task_queue q where ${visible(tx, context)}
             and (${thread}::uuid is null or q.thread_id=${thread})
             and q.state in ${tx(['queued', ...active])} and q.position>${after}::bigint
@@ -812,15 +864,22 @@ export function createIntakeMethods(
         const page = tasks.slice(0, 100);
         const view = DEntryTaskQueueViewSchema.parse({
           activeLimit: quota?.active_limit ?? D_ENTRY_DEFAULT_ACTIVE_TASK_LIMIT,
-          tasks: page.map((row) => ({
-            id: row.id,
-            workspaceId: row.workspace_id,
-            employeeInstanceId: row.employee_instance_id,
-            threadId: row.thread_id,
-            source: row.source,
-            state: row.state,
-            enqueuedAt: row.enqueued_at.toISOString(),
-          })),
+          tasks: page.map((row) => {
+            const editableText =
+              thread !== null
+                ? extractEditableContent(row.editable_content)
+                : null;
+            return {
+              id: row.id,
+              workspaceId: row.workspace_id,
+              employeeInstanceId: row.employee_instance_id,
+              threadId: row.thread_id,
+              source: row.source,
+              state: row.state,
+              enqueuedAt: row.enqueued_at.toISOString(),
+              ...(editableText !== null && { editableText }),
+            };
+          }),
           nextCursor: tasks.length > 100 ? page.at(-1)!.position : null,
         });
         if (!skip) return view;
@@ -880,6 +939,68 @@ export function createIntakeMethods(
           taskId,
         });
         return 'cancelled' as const;
+      });
+    },
+
+    async editQueued(
+      context: RequestContext,
+      id: string,
+      text: string,
+    ): Promise<DEntryTaskEditOutcome> {
+      if (!context.sessionId || context.actor.type !== 'user') return deny();
+      const taskId = UuidSchema.parse(id);
+      const nextText = DEntryTaskEditTextSchema.parse(text);
+      return transaction(async (tx) => {
+        const [target] = await tx<
+          { workspace_id: string }[]
+        >`select workspace_id
+          from allrice_d_entry_task_queue q where q.id=${taskId} and ${visible(tx, context)}`;
+        if (!target) throw new DataAccessError('not_found');
+        if (
+          !(
+            await readContentPrincipal(
+              { ...context, workspaceId: target.workspace_id },
+              tx,
+              true,
+            )
+          )?.writable
+        )
+          return deny();
+        if ((await lockQuota(tx, context.actor.id)) === null)
+          throw new DataAccessError('not_found');
+        const [row] = await tx<
+          {
+            state: DEntryTaskQueueState;
+            source: Source;
+            editable_content: unknown;
+          }[]
+        >`select q.state, q.source, ${editableContentSql(tx)} as editable_content
+          from allrice_d_entry_task_queue q
+          where q.id=${taskId} and ${visible(tx, context)}
+          for update of q`;
+        if (!row) throw new DataAccessError('not_found');
+        if (row.state !== queueTransitions.edit.from[0])
+          return 'already_started' as const;
+        if (row.source !== 'prompt') return 'not_editable' as const;
+        const currentText = extractEditableContent(row.editable_content);
+        if (currentText === null) return 'not_editable' as const;
+        if (currentText === nextText) return 'edited' as const;
+        const [updated] = await tx<{ id: string }[]>`
+          update allrice_d_entry_task_queue
+          set input=jsonb_set(
+                input,
+                '{request,content}',
+                ${tx.json([{ type: 'text', text: nextText }])},
+                false
+              ),
+              updated_at=clock_timestamp()
+          where id=${taskId}
+            and state=${sqlState(tx, queueTransitions.edit.from[0])}
+            and source='prompt'
+            and not (input ? 'brandMediaAi')
+          returning id`;
+        if (!updated) return 'already_started' as const;
+        return 'edited' as const;
       });
     },
 

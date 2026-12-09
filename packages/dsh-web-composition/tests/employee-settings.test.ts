@@ -721,4 +721,192 @@ describe('public native settings assembly', () => {
     expect(output).not.toContain('aria-label="流式输出"');
     expect(output).toContain('当前设置不可用');
   });
+
+  it('hides composer-enter in workbench settings, normalizes legacy steer once per revision, and keeps other native items', async () => {
+    const ctx = new Context();
+    contexts.push(ctx);
+    const renderer = nativeClientModule(
+      '@deepseek-ai/dsh-client-ui-renderer',
+    ) as { apply: (ctx: Context) => void };
+    renderer.apply(ctx);
+    const listeners = new Set<() => void>();
+    let snapshot: {
+      value?: { busyEnter?: string };
+      revision?: number;
+      writable: boolean;
+    } = { value: { busyEnter: 'steer' }, revision: 3, writable: false };
+    const set = vi.fn(async (_field: string, value: string) => {
+      snapshot = { value: { busyEnter: value }, revision: 4, writable: true };
+      for (const listener of listeners) listener();
+      return true;
+    });
+    const configForms = {
+      get: vi.fn((ns: string) => {
+        expect(ns).toBe('ui-conversation');
+        return {
+          getSnapshot: () => snapshot,
+          subscribe: (listener: () => void) => {
+            listeners.add(listener);
+            return () => listeners.delete(listener);
+          },
+          set,
+        };
+      }),
+    };
+    ctx.provide('configForms' as never, configForms as never);
+    const owner = () => createElement('div');
+    ctx.slots.register(
+      {
+        name: 'root',
+        children: {
+          'settings.general.item': { kind: 'list', scope: 'root' },
+          'settings.action': { kind: 'list', scope: 'root' },
+        },
+      },
+      owner,
+    );
+    const native = () => createElement('span', {}, 'native');
+    for (const id of [
+      'appearance',
+      'font-size',
+      'transcript-view',
+      'composer-enter',
+      'permission',
+      'developer-tools',
+    ])
+      ctx.slots.register({ name: 'settings.general.item', id }, native);
+    const plugin = ctx.plugin(
+      { name: 'allrice-employee-settings-workbench', inject: ['slots'], apply },
+      { workbench: true },
+    );
+    await plugin;
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    const nativeIds = () =>
+      ctx.slots
+        .entriesOfSlot('settings.general.item')
+        .filter((entry) => entry.component === native)
+        .map((entry) => entry.options.id);
+    expect(nativeIds()).toEqual(['appearance', 'font-size', 'transcript-view']);
+    // Read-only / loading host must not issue a doomed settings/mutate write.
+    expect(set).not.toHaveBeenCalled();
+
+    // Once writable, legacy steer normalizes to queue once.
+    snapshot = { value: { busyEnter: 'steer' }, revision: 3, writable: true };
+    for (const listener of listeners) listener();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(set).toHaveBeenCalledExactlyOnceWith('busyEnter', 'queue');
+    expect(snapshot).toEqual({
+      value: { busyEnter: 'queue' },
+      revision: 4,
+      writable: true,
+    });
+
+    // Failed write at a fixed revision must not trigger a retry loop.
+    set.mockClear();
+    set.mockImplementation(async () => {
+      for (const listener of listeners) listener();
+      return false;
+    });
+    snapshot = { value: { busyEnter: 'steer' }, revision: 9, writable: true };
+    for (const listener of listeners) listener();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(set).toHaveBeenCalledExactlyOnceWith('busyEnter', 'queue');
+
+    await plugin.dispose();
+    expect(nativeIds()).toContain('composer-enter');
+  });
+
+  it('hides native QueueDock only when Account Workbench owns the queue dock', async () => {
+    const scope = globalThis as typeof globalThis & {
+      window?: { __ALLRICE_ACCOUNT_WORKBENCH__?: { loginSessionId?: string } };
+    };
+    const previousWindow = scope.window;
+    scope.window = {
+      __ALLRICE_ACCOUNT_WORKBENCH__: { loginSessionId: 'login-1' },
+    };
+    try {
+      const ctx = new Context();
+      contexts.push(ctx);
+      const renderer = nativeClientModule(
+        '@deepseek-ai/dsh-client-ui-renderer',
+      ) as { apply: (ctx: Context) => void };
+      renderer.apply(ctx);
+      ctx.slots.register(
+        {
+          name: 'root',
+          children: {
+            'conversation.input.dock': { kind: 'list', scope: 'session' },
+            'settings.general.item': { kind: 'list', scope: 'root' },
+            'settings.action': { kind: 'list', scope: 'root' },
+          },
+        },
+        () => createElement('div'),
+      );
+      const nativeQueue = () => createElement('div', {}, 'native-queue');
+      const allriceQueue = () => createElement('div', {}, 'allrice-queue');
+      ctx.slots.register(
+        { name: 'conversation.input.dock', id: 'queue', order: 20 },
+        nativeQueue,
+      );
+      ctx.slots.register(
+        {
+          name: 'conversation.input.dock',
+          id: 'allrice-account-task-queue',
+          order: 1,
+        },
+        allriceQueue,
+      );
+      const plugin = ctx.plugin(
+        {
+          name: 'allrice-employee-settings-account-queue',
+          inject: ['slots'],
+          apply,
+        },
+        { workbench: true },
+      );
+      await plugin;
+      const dockById = () =>
+        new Map(
+          ctx.slots
+            .entriesOfSlot('conversation.input.dock')
+            .map((entry) => [entry.options.id, entry.component]),
+        );
+      expect(dockById().get('allrice-account-task-queue')).toBe(allriceQueue);
+      expect(dockById().get('queue')).not.toBe(nativeQueue);
+      expect((dockById().get('queue') as () => null)()).toBeNull();
+      await plugin.dispose();
+      expect(dockById().get('queue')).toBe(nativeQueue);
+
+      // Without loginSessionId, allrice-account-task-queue does not mount so native QueueDock stays intact.
+      scope.window.__ALLRICE_ACCOUNT_WORKBENCH__ = {};
+      const missingLogin = ctx.plugin(
+        {
+          name: 'allrice-employee-settings-no-login-queue',
+          inject: ['slots'],
+          apply,
+        },
+        { workbench: true },
+      );
+      await missingLogin;
+      expect(dockById().get('queue')).toBe(nativeQueue);
+      await missingLogin.dispose();
+
+      // Without Account Workbench active, native QueueDock stays intact.
+      delete scope.window.__ALLRICE_ACCOUNT_WORKBENCH__;
+      const nonAccount = ctx.plugin(
+        {
+          name: 'allrice-employee-settings-non-account-queue',
+          inject: ['slots'],
+          apply,
+        },
+        { workbench: true },
+      );
+      await nonAccount;
+      expect(dockById().get('queue')).toBe(nativeQueue);
+      await nonAccount.dispose();
+    } finally {
+      if (previousWindow === undefined) delete scope.window;
+      else scope.window = previousWindow;
+    }
+  });
 });

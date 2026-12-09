@@ -5,6 +5,7 @@ const mocks = vi.hoisted(() => ({
   context: vi.fn(),
   workspace: vi.fn(),
   preferences: vi.fn(),
+  projection: vi.fn(),
   directory: vi.fn(),
 }));
 vi.mock('../../../../lib/identity/session', () => ({
@@ -14,6 +15,7 @@ vi.mock('@allrice/database', async (original) => ({
   ...(await original<typeof Database>()),
   getEmployeeWorkspace: mocks.workspace,
   getUserPreferences: mocks.preferences,
+  assertEmployeeHubProjection: mocks.projection,
   readDEntryEmployeeDirectory: mocks.directory,
 }));
 import { GET } from './route';
@@ -29,11 +31,13 @@ describe('workspace viewer identity for layout preferences', () => {
       workspaceId: 'workspace',
       canAdminister: false,
       organizationId: 'organization',
+      employees: [],
     });
   });
   it('uses the authenticated user, never a request-provided preference identity, and is uncacheable', async () => {
     const context = {
       actor: { type: 'user', id: 'authenticated-user' },
+      sessionId: randomUUID(),
       organizationId: 'organization',
       memberships: [],
     };
@@ -50,7 +54,9 @@ describe('workspace viewer identity for layout preferences', () => {
         workspaceId: 'workspace',
         organizationId: 'organization',
         viewerId: 'authenticated-user',
+        loginSessionId: context.sessionId,
         canAdminister: false,
+        employees: [],
         // The saved appearance reaches the workspace page as stored.
         preferences: {
           streamingOutput: false,
@@ -60,6 +66,7 @@ describe('workspace viewer identity for layout preferences', () => {
       },
     });
     expect(mocks.workspace).toHaveBeenCalledWith(context, undefined, undefined);
+    expect(mocks.projection).toHaveBeenCalledWith(context, 'workspace', []);
   });
   it('does not create a shared identity for non-user actors and still rejects missing authentication', async () => {
     mocks.context.mockResolvedValue({

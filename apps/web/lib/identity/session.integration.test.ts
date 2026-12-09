@@ -42,19 +42,25 @@ integration('Web session reads on the ordinary PostgreSQL pool', () => {
       signal.addEventListener('abort', () => disconnected.add(label), {
         once: true,
       });
+      const headers = new Headers({
+        host: incoming.headers.host ?? '',
+        cookie: incoming.headers.cookie ?? '',
+        'x-allrice-organization-id':
+          (incoming.headers['x-allrice-organization-id'] as string) ?? '',
+        'x-allrice-workspace-id':
+          (incoming.headers['x-allrice-workspace-id'] as string) ?? '',
+      });
+      for (const name of [
+        'x-allrice-settings-scope',
+        'x-allrice-expected-session-id',
+        'x-allrice-expected-viewer-id',
+      ]) {
+        const value = incoming.headers[name];
+        if (typeof value === 'string') headers.set(name, value);
+      }
       const request = new NextRequest(
         new URL(incoming.url ?? '/', `http://${incoming.headers.host}`),
-        {
-          headers: new Headers({
-            host: incoming.headers.host ?? '',
-            cookie: incoming.headers.cookie ?? '',
-            'x-allrice-organization-id':
-              (incoming.headers['x-allrice-organization-id'] as string) ?? '',
-            'x-allrice-workspace-id':
-              (incoming.headers['x-allrice-workspace-id'] as string) ?? '',
-          }),
-          signal,
-        },
+        { headers, signal },
       );
       entered.add(label);
       void requestCookies.run(request.cookies, async () => {
@@ -148,6 +154,7 @@ integration('Web session reads on the ordinary PostgreSQL pool', () => {
         label: string,
         { account, login }: typeof live,
         signal: AbortSignal,
+        extraHeaders?: Record<string, string>,
       ) =>
         fetch(url, {
           signal,
@@ -156,6 +163,7 @@ integration('Web session reads on the ordinary PostgreSQL pool', () => {
             cookie: `allrice_session=${login.token}`,
             'x-allrice-organization-id': account.organizationId,
             'x-allrice-workspace-id': account.workspaceId,
+            ...extraHeaders,
           },
         });
       const stop = new AbortController();
@@ -198,12 +206,89 @@ integration('Web session reads on the ordinary PostgreSQL pool', () => {
       );
       expect(wrongScope.status).toBe(403);
       await wrongScope.body?.cancel();
+      const scopedMatch = await send(
+        'scoped-match',
+        live,
+        AbortSignal.timeout(5_000),
+        {
+          'x-allrice-settings-scope': '1',
+          'x-allrice-expected-session-id': live.login.id,
+          'x-allrice-expected-viewer-id': live.account.user.id,
+        },
+      );
+      expect(scopedMatch.status).toBe(200);
+      expect(await scopedMatch.json()).toMatchObject({
+        context: {
+          sessionId: live.login.id,
+          actor: { id: live.account.user.id },
+          workspaceId: live.account.workspaceId,
+        },
+      });
+      const scopedStaleSession = await send(
+        'scoped-stale-session',
+        live,
+        AbortSignal.timeout(5_000),
+        {
+          'x-allrice-settings-scope': '1',
+          'x-allrice-expected-session-id': randomUUID(),
+          'x-allrice-expected-viewer-id': live.account.user.id,
+        },
+      );
+      expect(scopedStaleSession.status).toBe(401);
+      await scopedStaleSession.body?.cancel();
+      const scopedWrongViewer = await send(
+        'scoped-wrong-viewer',
+        live,
+        AbortSignal.timeout(5_000),
+        {
+          'x-allrice-settings-scope': '1',
+          'x-allrice-expected-session-id': live.login.id,
+          'x-allrice-expected-viewer-id': randomUUID(),
+        },
+      );
+      expect(scopedWrongViewer.status).toBe(401);
+      await scopedWrongViewer.body?.cancel();
+      const scopedWrongWorkspace = await send(
+        'scoped-wrong-workspace',
+        { ...live, account: { ...live.account, workspaceId: randomUUID() } },
+        AbortSignal.timeout(5_000),
+        {
+          'x-allrice-settings-scope': '1',
+          'x-allrice-expected-session-id': live.login.id,
+          'x-allrice-expected-viewer-id': live.account.user.id,
+        },
+      );
+      expect(scopedWrongWorkspace.status).toBe(401);
+      await scopedWrongWorkspace.body?.cancel();
+      const refill = await pool.reserve();
+      held.add(refill);
+      const stopScoped = new AbortController();
+      const scopedAbandoned = send(
+        'scoped-abandoned',
+        abandoned,
+        stopScoped.signal,
+        {
+          'x-allrice-settings-scope': '1',
+          'x-allrice-expected-session-id': abandoned.login.id,
+          'x-allrice-expected-viewer-id': abandoned.account.user.id,
+        },
+      ).catch((error: unknown) => error);
+      await expect.poll(() => entered.has('scoped-abandoned')).toBe(true);
+      stopScoped.abort();
+      expect(await scopedAbandoned).toMatchObject({ name: 'AbortError' });
+      await expect.poll(() => disconnected.has('scoped-abandoned')).toBe(true);
+      await expect.poll(() => settled.get('scoped-abandoned')).toBe(499);
+      expect(reads[0]!.sql).toBe(0);
+      expect(reads[0]!.tokenSql).toBe(0);
+      release(refill);
       await revokeSession(live.login.token);
       const revoked = await send('revoked', live, AbortSignal.timeout(5_000));
       expect(revoked.status).toBe(401);
       await revoked.body?.cancel();
       for (const connection of held) release(connection);
       await pingDatabase();
+      expect(reads[0]!.sql).toBe(0);
+      expect(reads[0]!.tokenSql).toBe(0);
       const reused = await borrowAll();
       const originalPids = occupants.map(({ pid }) => pid);
       const reusedPids = reused.map(({ pid }) => pid);

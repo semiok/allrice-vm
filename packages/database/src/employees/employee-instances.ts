@@ -759,21 +759,87 @@ export async function ensureGeneralEmployeeInstance(
   sql: Sql,
   assignmentId: string,
 ) {
-  const [inserted] = await sql<
-    { organization_id: string; workspace_id: string; owner_id: string }[]
+  await ensureGeneralEmployeeInstances(sql, [assignmentId]);
+}
+
+/** Batch lock-free materialization of missing general instances and their
+ * initial revision 1 in deterministic ascending assignment/instance ID order.
+ * Callers on GET paths must never take explicit row locks (MET-210 #4); when
+ * `scope` is supplied, live principal and assignment eligibility are verified
+ * before and within the idempotent inserts, and callers revalidate before commit. */
+export async function ensureGeneralEmployeeInstances(
+  sql: Sql,
+  assignmentIds: readonly string[],
+  scope?: Identity,
+) {
+  if (!assignmentIds.length) return;
+  const resolvedScope = scope
+    ? { ...scope, workspaceId: UuidSchema.parse(scope.workspaceId) }
+    : undefined;
+  if (resolvedScope) await authority(resolvedScope, sql);
+  // Hub batches belong to one workspace and owner. Other callers supply one ID.
+  const ids = sql.array([...assignmentIds]);
+  const livePrincipal = resolvedScope
+    ? sql`and exists(
+        select 1 from allrice_users u
+        join allrice_organizations o on o.id=${resolvedScope.organizationId} and o.archived_at is null
+        join allrice_workspaces w on w.id=${resolvedScope.workspaceId} and w.organization_id=o.id and w.archived_at is null
+        where u.id=${actorId(resolvedScope)} and u.status='active'
+          and exists(select 1 from allrice_memberships m
+            where m.organization_id=o.id and m.user_id=u.id and m.active
+              and (m.workspace_id is null or m.workspace_id=w.id))
+          and (${resolvedScope.sessionId ?? null}::uuid is null or exists(
+            select 1 from allrice_sessions s
+            where s.id=${resolvedScope.sessionId ?? null} and s.user_id=u.id
+              and s.revoked_at is null and s.expires_at>clock_timestamp()))
+      )`
+    : sql``;
+  const eligible = resolvedScope
+    ? sql`and a.organization_id=${resolvedScope.organizationId} and a.workspace_id=${resolvedScope.workspaceId}
+        and a.user_id=${actorId(resolvedScope)} and ${activeAssignmentPredicate(sql)} ${livePrincipal}`
+    : sql``;
+  const inserted = await sql<
+    {
+      id: string;
+      organization_id: string;
+      workspace_id: string;
+      owner_id: string;
+    }[]
   >`insert into allrice_employee_instances
     (id,organization_id,workspace_id,owner_id,assignment_id,kind,creation_version_id)
-    select id,organization_id,workspace_id,user_id,id,'general',employee_version_id
-    from allrice_employee_assignments where id=${assignmentId}
-    on conflict(id) do nothing returning organization_id,workspace_id,owner_id`;
-  await sql`insert into allrice_employee_instance_revisions(instance_id,revision,profile,operation)
-    select id,1,'{}'::jsonb,'create' from allrice_employee_instances where id=${assignmentId}
-    on conflict(instance_id,revision) do nothing`;
-  if (inserted)
+    select a.id,a.organization_id,a.workspace_id,a.user_id,a.id,'general',a.employee_version_id
+    from allrice_employee_assignments a
+    join allrice_employees e on e.id=a.employee_id
+    where a.id=any(${ids}::uuid[]) ${eligible}
+    order by a.id
+    on conflict(id) do nothing returning id,organization_id,workspace_id,owner_id`;
+  const owned = resolvedScope
+    ? sql`and i.organization_id=${resolvedScope.organizationId} and i.workspace_id=${resolvedScope.workspaceId}
+        and i.owner_id=${actorId(resolvedScope)} and i.kind='general'`
+    : sql``;
+  const assignment = resolvedScope
+    ? sql`join allrice_employee_assignments a on a.id=i.assignment_id
+    join allrice_employees e on e.id=a.employee_id`
+    : sql``;
+  const revisions = await sql<
+    { instance_id: string }[]
+  >`insert into allrice_employee_instance_revisions(instance_id,revision,profile,operation)
+    select i.id,1,'{}'::jsonb,'create' from allrice_employee_instances i
+    ${assignment}
+    where i.id=any(${ids}::uuid[]) ${owned} ${eligible}
+    order by i.id
+    on conflict(instance_id,revision) do nothing returning instance_id`;
+  if (resolvedScope) {
+    const initialized = new Set(revisions.map((row) => row.instance_id));
+    if (inserted.some((row) => !initialized.has(row.id)))
+      throw new DataAccessError('authorization_denied');
+  }
+  const [owner] = inserted;
+  if (owner)
     await notifyNativeRosterInsert(sql, 'allrice_employee_instances', {
-      organizationId: inserted.organization_id,
-      workspaceId: inserted.workspace_id,
-      personId: inserted.owner_id,
+      organizationId: owner.organization_id,
+      workspaceId: owner.workspace_id,
+      personId: owner.owner_id,
     });
 }
 

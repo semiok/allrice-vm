@@ -1,4 +1,5 @@
 import type * as DatabaseClient from '../../../../packages/database/src/core/client.ts';
+import { randomUUID } from 'node:crypto';
 import { createServer, type Server } from 'node:http';
 import { once } from 'node:events';
 import { createRequire } from 'node:module';
@@ -11,6 +12,7 @@ import type { RequestContext } from '@allrice/contracts';
 import { createRuntimeFixtureDatabase } from '../../../../packages/database/src/runtime.fixture';
 import { createCloudExecutionFixture } from '../../../../packages/database/src/cloud-execution.fixture';
 import { GET, PATCH } from '../api/v1/me/work-automation/route';
+import { GET as login } from '../api/v1/auth/session/route';
 
 let fixture: Awaited<ReturnType<typeof createRuntimeFixtureDatabase>>;
 let context: RequestContext | null;
@@ -87,14 +89,18 @@ suite('member work settings: real browser, route and PostgreSQL', () => {
           res.end(js);
           return;
         }
-        if (path !== '/api/v1/me/work-automation') {
+        if (
+          path !== '/api/v1/me/work-automation' &&
+          path !== '/api/v1/auth/session'
+        ) {
           res.statusCode = 404;
           res.end();
           return;
         }
         const chunks: Buffer[] = [];
         for await (const chunk of req) chunks.push(Buffer.from(chunk));
-        if (req.method === 'GET') gets++;
+        if (path === '/api/v1/me/work-automation' && req.method === 'GET')
+          gets++;
         const headers = new Headers();
         for (const [key, value] of Object.entries(req.headers))
           if (value)
@@ -104,7 +110,13 @@ suite('member work settings: real browser, route and PostgreSQL', () => {
           headers,
           ...(req.method === 'PATCH' ? { body: Buffer.concat(chunks) } : {}),
         });
-        const response = await (req.method === 'PATCH' ? PATCH : GET)(request);
+        const response = await (
+          path === '/api/v1/auth/session'
+            ? login
+            : req.method === 'PATCH'
+              ? PATCH
+              : GET
+        )(request);
         res.statusCode = response.status;
         response.headers.forEach((v, k) => res.setHeader(k, v));
         res.end(await response.text());
@@ -258,4 +270,57 @@ suite('member work settings: real browser, route and PostgreSQL', () => {
       ).status,
     ).toBe(403);
   });
+  it('clears a denied saved view and binds the visible switches to the replacement login in the same workspace', async () => {
+    const page = await browser.newPage();
+    const original = context!;
+    const ownerId = original.actor.id;
+    await fixture.db`update allrice_memberships set role='member' where user_id=${ownerId}`;
+    await fixture.db`insert into allrice_member_work_automation
+      (organization_id,workspace_id,user_id,revision,settings)
+      values(${original.organizationId},${workspaceId},${ownerId},7,'{"cloud":false,"computer":false}')
+      on conflict(organization_id,workspace_id,user_id) do update
+        set revision=excluded.revision,settings=excluded.settings`;
+    const nextViewer = randomUUID();
+    await fixture.db`insert into allrice_users(id,email,display_name,password_hash)
+      values(${nextViewer},${nextViewer + '@example.test'},'Replacement viewer','not-a-password')`;
+    await fixture.db`insert into allrice_memberships(organization_id,workspace_id,user_id,role)
+      values(${original.organizationId},${workspaceId},${nextViewer},'member')`;
+    try {
+      await page.goto(origin);
+      const cloud = page.getByRole('switch', { name: '云端自动工作' });
+      await cloud.waitFor();
+      expect(await cloud.getAttribute('aria-checked')).toBe('false');
+      await fixture.db`update allrice_memberships set role='viewer' where user_id=${ownerId}`;
+      await cloud.click();
+      await page.getByRole('alert').waitFor();
+      expect(await page.getByRole('switch').count()).toBe(0);
+      const [saved] =
+        await fixture.db`select settings,revision from allrice_member_work_automation
+        where organization_id=${original.organizationId} and workspace_id=${workspaceId} and user_id=${ownerId}`;
+      expect(saved).toMatchObject({
+        revision: 7,
+        settings: { cloud: false, computer: false },
+      });
+      context = {
+        ...original,
+        actor: { type: 'user', id: nextViewer },
+        sessionId: randomUUID(),
+      };
+      const settingsRequest = page.waitForRequest(
+        (request) =>
+          request.url().includes('/api/v1/me/work-automation') &&
+          request.headers()['x-allrice-expected-viewer-id'] === nextViewer,
+      );
+      await page.evaluate(() =>
+        document.dispatchEvent(new Event('visibilitychange')),
+      );
+      await settingsRequest;
+      await cloud.waitFor();
+      expect(await cloud.getAttribute('aria-checked')).toBe('true');
+    } finally {
+      context = original;
+      await fixture.db`update allrice_memberships set role='member' where user_id=${ownerId}`;
+      await page.close();
+    }
+  }, 20000);
 });

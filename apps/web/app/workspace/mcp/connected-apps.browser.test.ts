@@ -11,6 +11,12 @@ const suite =
     : describe.skip;
 const workspaceId = '22222222-2222-4222-8222-222222222222';
 const connectionId = '33333333-3333-4333-8333-333333333333';
+const loginScope = {
+  workspaceId,
+  viewerId: '11111111-1111-4111-8111-111111111111',
+  sessionId: '44444444-4444-4444-8444-444444444444',
+  organizationId: '55555555-5555-4555-8555-555555555555',
+};
 suite('member connected-apps page', () => {
   let browser: Browser, server: Server, origin: string;
   beforeAll(async () => {
@@ -73,6 +79,64 @@ suite('member connected-apps page', () => {
     server?.closeAllConnections();
     if (server) await new Promise<void>((done) => server.close(() => done()));
   });
+  it('waits for a foreground login before listing connections and pins the manual OAuth handoff', async () => {
+    const page = await browser.newPage();
+    await page.addInitScript(() => {
+      Object.defineProperty(document, 'visibilityState', {
+        configurable: true,
+        value: 'hidden',
+      });
+    });
+    const otherLogin = {
+      ...loginScope,
+      sessionId: '77777777-7777-4777-8777-777777777777',
+    };
+    let scope = loginScope;
+    const reads: string[] = [];
+    const connection = McpConnectionSchema.parse({
+      id: connectionId,
+      definitionId: connectionId,
+      workspaceId,
+      name: '前台应用',
+      endpoint: 'https://mcp.linear.app/mcp',
+      enabled: true,
+      revision: 1,
+      credentialConfigured: false,
+      credentialReference: 'synthetic',
+      loginState: 'redirect',
+      managed: true,
+      shared: false,
+      discoveryState: 'ready',
+      discoveryCode: null,
+      checkedAt: null,
+      tools: [],
+    });
+    await page.route('**/api/v1/connections?**', (route) => {
+      reads.push(scope.sessionId);
+      return route.fulfill({ json: { scope, connections: [connection] } });
+    });
+    try {
+      await page.goto(origin);
+      await page.getByText('正在读取应用连接…').waitFor();
+      scope = otherLogin;
+      await page.evaluate(() => {
+        Object.defineProperty(document, 'visibilityState', {
+          configurable: true,
+          value: 'visible',
+        });
+        document.dispatchEvent(new Event('visibilitychange'));
+      });
+      const link = page.getByRole('link', { name: '继续账号登录' });
+      await link.waitFor();
+      expect(reads).toEqual([otherLogin.sessionId]);
+      const href = new URL((await link.getAttribute('href'))!, origin);
+      expect(href.searchParams.get('expectedSessionId')).toBe(
+        otherLogin.sessionId,
+      );
+    } finally {
+      await page.close();
+    }
+  });
   it('keeps cards mounted during connection, never sends credentials to chat, and deletes the connection', async () => {
     const context = await browser.newContext();
     const page = await context.newPage();
@@ -117,7 +181,9 @@ suite('member connected-apps page', () => {
         await route.fulfill({ json: { connection } });
       } else {
         reads++;
-        await route.fulfill({ json: { connections: [connection] } });
+        await route.fulfill({
+          json: { scope: loginScope, connections: [connection] },
+        });
       }
     });
     try {
@@ -239,6 +305,7 @@ suite('member connected-apps page', () => {
       } else
         await route.fulfill({
           json: {
+            scope: loginScope,
             connections,
             apps: {
               github: { oauthReady: false },
@@ -292,4 +359,174 @@ suite('member connected-apps page', () => {
       await context.close();
     }
   }, 20000);
+  it.each([401, 403])(
+    'joins list revalidation, removes one missing card, and purges the login on %s',
+    async (denial) => {
+      const context = await browser.newContext();
+      const page = await context.newPage();
+      const connections = [
+        { id: connectionId, name: '待移除连接' },
+        { id: loginScope.viewerId, name: '仍可用连接' },
+      ].map(({ id, name }) =>
+        McpConnectionSchema.parse({
+          id,
+          name,
+          definitionId: id,
+          workspaceId,
+          endpoint: 'https://mcp.example.test/mcp',
+          enabled: true,
+          managed: true,
+          shared: false,
+          revision: 1,
+          credentialConfigured: false,
+          credentialReference: 'synthetic',
+          discoveryState: 'idle',
+          discoveryCode: null,
+          checkedAt: null,
+          tools: [],
+        }),
+      );
+      let reads = 0;
+      let status = 200;
+      let releaseLate!: () => void;
+      const late = new Promise<void>((resolve) => {
+        releaseLate = resolve;
+      });
+      await page.route('**/api/v1/connections**', async (route) => {
+        const request = route.request();
+        if (request.method() === 'PATCH') {
+          expect(request.headers()['x-allrice-expected-session-id']).toBe(
+            loginScope.sessionId,
+          );
+          await route.fulfill({ status: 404, json: {} });
+          return;
+        }
+        reads++;
+        if (reads > 1)
+          expect(request.headers()['x-allrice-expected-viewer-id']).toBe(
+            loginScope.viewerId,
+          );
+        if (reads === 2) await late;
+        await route
+          .fulfill({ status, json: { scope: loginScope, connections } })
+          .catch(() => {});
+      });
+      try {
+        await page.goto(origin);
+        await expect
+          .poll(() => page.getByText('待移除连接', { exact: true }).count())
+          .toBe(1);
+        await page.evaluate(() => {
+          document.dispatchEvent(new Event('visibilitychange'));
+          document.dispatchEvent(new Event('visibilitychange'));
+        });
+        await expect.poll(() => reads).toBe(2);
+        const missingCard = page
+          .locator('article')
+          .filter({ hasText: '待移除连接' });
+        await missingCard.getByText('管理连接', { exact: true }).click();
+        const aborted = page.waitForEvent('requestfailed', {
+          predicate: (request) =>
+            request.method() === 'GET' &&
+            request.url().includes('/api/v1/connections?'),
+        });
+        await missingCard.getByRole('button', { name: '删除连接' }).click();
+        await aborted;
+        await expect.poll(() => missingCard.count()).toBe(0);
+        releaseLate();
+        expect(
+          await page.getByText('仍可用连接', { exact: true }).count(),
+        ).toBe(1);
+        expect(reads).toBe(2);
+        status = denial;
+        await page.getByRole('button', { name: '刷新连接状态' }).click();
+        await expect.poll(() => page.locator('article').count()).toBe(0);
+        expect(await page.locator('[aria-label="默认应用"]').count()).toBe(0);
+      } finally {
+        releaseLate();
+        await context.close();
+      }
+    },
+    20_000,
+  );
+  it('drops a late OAuth write receipt and its navigation after returning to a different login', async () => {
+    const page = await browser.newPage();
+    let began!: () => void, release!: () => void;
+    const dispatched = new Promise<void>((resolve) => {
+      began = resolve;
+    });
+    const blocked = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let loginReplaced = false;
+    let navigationRequests = 0;
+    await page.route('**/api/v1/connections**', async (route) => {
+      const request = route.request();
+      if (request.url().includes('/authorize?')) {
+        navigationRequests++;
+        return route.fulfill({ body: 'Unexpected OAuth navigation' });
+      }
+      if (request.method() === 'POST') {
+        began();
+        await blocked;
+        return route
+          .fulfill({
+            json: {
+              connection: McpConnectionSchema.parse({
+                id: connectionId,
+                definitionId: connectionId,
+                workspaceId,
+                name: 'Linear',
+                endpoint: 'https://mcp.linear.app/mcp',
+                enabled: true,
+                revision: 1,
+                credentialConfigured: false,
+                credentialReference: 'synthetic',
+                managed: true,
+                shared: false,
+                discoveryState: 'ready',
+                loginState: 'redirect',
+                discoveryCode: null,
+                checkedAt: null,
+                tools: [],
+              }),
+            },
+          })
+          .catch(() => {});
+      }
+      return route.fulfill({
+        status: loginReplaced ? 401 : 200,
+        json: { scope: loginScope, connections: [] },
+      });
+    });
+    try {
+      await page.goto(origin);
+      await page
+        .getByRole('button', { name: '连接 Linear', exact: true })
+        .click();
+      await dispatched;
+      await page.evaluate(() => {
+        Object.defineProperty(document, 'visibilityState', {
+          configurable: true,
+          value: 'hidden',
+        });
+        document.dispatchEvent(new Event('visibilitychange'));
+      });
+      loginReplaced = true;
+      await page.evaluate(() => {
+        Object.defineProperty(document, 'visibilityState', {
+          configurable: true,
+          value: 'visible',
+        });
+        document.dispatchEvent(new Event('visibilitychange'));
+      });
+      await page.getByRole('alert').waitFor();
+      release();
+      expect(await page.locator('[aria-label="默认应用"]').count()).toBe(0);
+      expect(navigationRequests).toBe(0);
+    } finally {
+      release();
+      await page.close();
+    }
+  }, 20_000);
 });

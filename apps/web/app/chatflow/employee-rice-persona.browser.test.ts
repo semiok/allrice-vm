@@ -447,6 +447,7 @@ suite('U1 Rice full persona from the real employee entry', () => {
               organizationId: id(3),
               workspaceId: id(4),
               viewerId: id(5),
+              loginSessionId: id(5),
               preferences,
               canAdminister: false,
               sessions: [],
@@ -504,6 +505,16 @@ suite('U1 Rice full persona from the real employee entry', () => {
             },
           }),
         );
+      if (path === '/api/v1/auth/session' && request.method() === 'GET')
+        return route.fulfill(
+          json({
+            context: {
+              sessionId: id(5),
+              organizationId: id(3),
+              actor: { type: 'user', id: id(5) },
+            },
+          }),
+        );
       if (path === '/api/v1/me/preferences')
         return route.fulfill(json({ viewerId: id(5), preferences }));
       if (path === '/api/v1/sessions' && request.method() === 'GET')
@@ -527,7 +538,17 @@ suite('U1 Rice full persona from the real employee entry', () => {
           }),
         );
       if (path === '/api/v1/connections')
-        return route.fulfill(json({ connections: [] }));
+        return route.fulfill(
+          json({
+            scope: {
+              sessionId: id(5),
+              viewerId: id(5),
+              organizationId: id(3),
+              workspaceId: id(4),
+            },
+            connections: [],
+          }),
+        );
       // The real workbench reads these projections even when no session exists.
       // Keep their member/workspace scope and shared response contracts; other
       // methods, targets and unknown APIs still reach the unexpected gate.

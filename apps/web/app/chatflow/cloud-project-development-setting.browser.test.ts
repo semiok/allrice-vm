@@ -185,6 +185,17 @@ createRoot(document.getElementById('root')).render(<App/>);`,
       completedReads: 0,
       writes: [] as unknown[],
     };
+    await page.context().route('**/api/v1/auth/session', (route) =>
+      route.fulfill({
+        json: {
+          context: {
+            sessionId: '00000000-0000-4000-8000-000000000071',
+            organizationId: '00000000-0000-4000-8000-000000000072',
+            actor: { type: 'user', id: '00000000-0000-4000-8000-000000000073' },
+          },
+        },
+      }),
+    );
     await page.context().route('**/api/v1/me/work-automation?*', (route) =>
       route.fulfill({
         json: {

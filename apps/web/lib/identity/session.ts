@@ -6,6 +6,7 @@ import {
   readAuthenticatedSession,
   authenticatePlatformSession,
   DataAccessError,
+  IdentityError,
   isPlatformAdmin,
   withQueuedDatabaseRead,
 } from '@allrice/database';
@@ -53,13 +54,38 @@ export async function getRequestContext(
   signal?: AbortSignal,
 ) {
   const cookieStore = await cookies();
-  return authenticateRequest(
-    request.headers,
-    cookieStore.get(sessionCookieName)?.value,
-    cookieStore.get(portalSessionCookieName)?.value,
-    target,
-    signal,
-  );
+  const scopedSettings =
+    request.headers.get('x-allrice-settings-scope') === '1';
+  try {
+    const context = await authenticateRequest(
+      request.headers,
+      cookieStore.get(sessionCookieName)?.value,
+      cookieStore.get(portalSessionCookieName)?.value,
+      target,
+      signal,
+    );
+    if (!scopedSettings || !context) return context;
+    const workspace = request.headers.get('x-allrice-workspace-id');
+    // These preconditions apply to the cookie identity selected by this request.
+    if (
+      context.actor.type !== 'user' ||
+      context.sessionId !==
+        request.headers.get('x-allrice-expected-session-id') ||
+      context.actor.id !==
+        request.headers.get('x-allrice-expected-viewer-id') ||
+      (workspace !== null && workspace !== context.workspaceId)
+    )
+      return null;
+    return context;
+  } catch (error) {
+    if (
+      scopedSettings &&
+      !(signal?.aborted && error === signal.reason) &&
+      error instanceof IdentityError
+    )
+      return null;
+    throw error;
+  }
 }
 
 async function authenticateRequest(
