@@ -5561,11 +5561,14 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             }
             await openTeamGuide();
             await retry.waitFor();
-            failTeamRead = false;
+            // A background renewal can replace retry with the example action.
+            // Let the click finish before recovering the fixture reads.
             await retry.click();
+            failTeamRead = false;
             await antToggle
               .and(page.locator(':not([aria-disabled="true"])'))
               .waitFor();
+            expect(antPreferences.size).toBe(0);
             await closeTeamGuide();
             await appsCard.click();
             await captureNewSessionGuide(page, browser.version(), 'team');
