@@ -100,7 +100,7 @@ function Preferences() {
 function Settings() {
   const first = location.search.includes('first=work') ? 'work' : 'apps';
   const [panel, setPanel] = useState(first);
-  const [visited, setVisited] = useState([first, 'prefs']);
+  const [visited, setVisited] = useState(location.search.includes('noPrefs=1') ? [first] : [first, 'prefs']);
   function open(next) {
     setVisited(prev => prev.includes(next) ? prev : [...prev, next]);
     setPanel(next);
@@ -349,7 +349,10 @@ createRoot(document.getElementById('root')).render(location.pathname === '/prefs
       403,
       'different login',
       'overlapping logins',
+      'new proof first',
       'MCP 403',
+      'work PATCH 403',
+      'MCP second page failure',
     ] as const)(
       'clears retained settings when another panel reports %s',
       async (check) => {
@@ -358,6 +361,9 @@ createRoot(document.getElementById('root')).render(location.pathname === '/prefs
         let deniedSessionStatus: number | undefined;
         let preferencesDenied = false;
         let connectionsDenied = false;
+        let workDenied = false;
+        const overlap =
+          check === 'overlapping logins' || check === 'new proof first';
         const oldListStarted = gate(),
           oldListReady = gate(),
           nextLoginStarted = gate(),
@@ -368,12 +374,10 @@ createRoot(document.getElementById('root')).render(location.pathname === '/prefs
         );
         await page.route('**/api/v1/**', async (route) => {
           const identity = current;
-          switch (new URL(route.request().url()).pathname) {
+          const url = new URL(route.request().url());
+          switch (url.pathname) {
             case '/api/v1/auth/session':
-              if (
-                check === 'overlapping logins' &&
-                identity.sessionId === id(6)
-              ) {
+              if (overlap && identity.sessionId === id(6)) {
                 nextLoginStarted.release();
                 await nextLoginReady.pending;
               }
@@ -383,10 +387,12 @@ createRoot(document.getElementById('root')).render(location.pathname === '/prefs
             case '/api/v1/connections':
               if (connectionsDenied)
                 return route.fulfill({ status: 403, json: {} });
-              if (check === 'overlapping logins') {
+              if (overlap) {
                 oldListStarted.release();
                 await oldListReady.pending;
               }
+              if (url.searchParams.has('afterId'))
+                return route.fulfill({ status: 503, json: {} });
               return route.fulfill({
                 json: {
                   scope: {
@@ -414,9 +420,14 @@ createRoot(document.getElementById('root')).render(location.pathname === '/prefs
                       tools: [],
                     },
                   ],
+                  ...(check === 'MCP second page failure' && {
+                    nextCursor: id(42),
+                  }),
                 },
               });
             case '/api/v1/me/work-automation':
+              if (workDenied && route.request().method() === 'PATCH')
+                return route.fulfill({ status: 403, json: {} });
               return route.fulfill({
                 json: {
                   workspaceId,
@@ -451,10 +462,13 @@ createRoot(document.getElementById('root')).render(location.pathname === '/prefs
           }
         });
         try {
-          await page.goto(
-            origin +
-              (check === 'MCP 403' ? '/settings?first=work' : '/settings'),
-          );
+          const query =
+            check === 'MCP 403' || check === 'MCP second page failure'
+              ? '?first=work'
+              : overlap
+                ? '?noPrefs=1'
+                : '';
+          await page.goto(origin + '/settings' + query);
           const oldConnection = page.getByRole('heading', {
             name: '旧登录应用',
           });
@@ -463,22 +477,41 @@ createRoot(document.getElementById('root')).render(location.pathname === '/prefs
             name: '云端项目开发',
             checked: true,
           });
-          if (check === 'overlapping logins') {
+          if (overlap) {
             await oldListStarted.pending;
             current = login(5, 6);
             await page.getByRole('button', { name: '打开工作方式' }).click();
             await nextLoginStarted.pending;
-            oldListReady.release();
-            await page
-              .getByText('旧登录应用', { exact: true })
-              .waitFor({ state: 'attached' });
-            nextLoginReady.release();
-            await oldSwitch.waitFor();
+            if (check === 'overlapping logins') {
+              oldListReady.release();
+              await page
+                .getByText('旧登录应用', { exact: true })
+                .waitFor({ state: 'attached' });
+              nextLoginReady.release();
+              await oldSwitch.waitFor();
+            } else {
+              nextLoginReady.release();
+              await oldSwitch.waitFor();
+              oldListReady.release();
+              await page.getByRole('button', { name: '打开应用' }).click();
+              await page.getByRole('alert').waitFor();
+            }
           } else if (check === 'MCP 403') {
             await oldSwitch.waitFor();
             await cloudDevelopment.waitFor();
             connectionsDenied = true;
             await page.getByRole('button', { name: '打开应用' }).click();
+          } else if (check === 'MCP second page failure') {
+            await oldSwitch.waitFor();
+            await cloudDevelopment.waitFor();
+            current = login(5, 6);
+            await page.getByRole('button', { name: '打开应用' }).click();
+          } else if (check === 'work PATCH 403') {
+            await oldConnection.waitFor();
+            await page.getByRole('button', { name: '打开工作方式' }).click();
+            await oldSwitch.waitFor();
+            workDenied = true;
+            await oldSwitch.click();
           } else if (check === 'preferences') {
             await oldConnection.waitFor();
             await page.getByRole('button', { name: '打开工作方式' }).click();
@@ -502,8 +535,7 @@ createRoot(document.getElementById('root')).render(location.pathname === '/prefs
             deniedSessionStatus = check;
             await page.getByRole('button', { name: '打开工作方式' }).click();
           }
-          const switched =
-            check === 'different login' || check === 'overlapping logins';
+          const switched = check === 'different login' || overlap;
           if (!switched) await page.getByRole('alert').waitFor();
           await page.getByRole('button', { name: '打开应用' }).click();
           expect(await oldConnection.count()).toBe(0);

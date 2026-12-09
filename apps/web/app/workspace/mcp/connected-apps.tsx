@@ -174,6 +174,13 @@ function WorkspaceConnections({
             return false;
           }
           expected = scope;
+          expectedScope.current = scope;
+          if (!observeSettingsLogin(scope, loginRequest)) {
+            clear();
+            setLoading(false);
+            setError('登录已变化，请重新读取应用连接。');
+            return false;
+          }
           if (!cursor)
             githubOAuthReady = body.apps?.github?.oauthReady === true;
           connections.push(
@@ -185,13 +192,6 @@ function WorkspaceConnections({
           cursor = next;
         } while (cursor);
         if (!active() || !expected) return false;
-        expectedScope.current = expected;
-        if (!observeSettingsLogin(expected, loginRequest)) {
-          clear();
-          setLoading(false);
-          setError('登录已变化，请重新读取应用连接。');
-          return false;
-        }
         setSnapshot({ connections, githubOAuthReady, scope: expected });
         return true;
       } catch (cause) {

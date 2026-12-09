@@ -345,10 +345,15 @@ export function usePersonalPreferences(
       const timeout = window.setTimeout(() => controller.abort(), 10_000);
       let denied = false;
       try {
-        const identity =
-          login.current ??
-          eligibleBootstrap ??
-          (await readSettingsLogin(controller.signal, headers));
+        let identity = login.current ?? eligibleBootstrap;
+        if (!identity) {
+          identity = await readSettingsLogin(controller.signal, headers);
+          if (!current() || controller.signal.aborted) return false;
+          if (!observeSettingsLogin(identity, loginRequest)) {
+            denied = true;
+            throw Error('登录已变化，请重新读取个人偏好。');
+          }
+        }
         if (!current() || controller.signal.aborted) return false;
         if (
           identity.viewerId !== viewerId ||
@@ -385,12 +390,12 @@ export function usePersonalPreferences(
           denied = true;
           throw Error('账号已变化，请刷新后重试');
         }
-        const preferences = UserPreferencesSchema.parse(result.preferences);
         if (current() && !controller.signal.aborted) {
           if (!observeSettingsLogin(identity, loginRequest)) {
             denied = true;
             throw Error('登录已变化，请重新读取个人偏好。');
           }
+          const preferences = UserPreferencesSchema.parse(result.preferences);
           if (currentBootstrap.current === bootstrapPreferences) {
             setConfirmedLogin(identity);
             setConfirmedBootstrap(bootstrapPreferences);

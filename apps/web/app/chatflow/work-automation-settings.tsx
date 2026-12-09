@@ -14,6 +14,7 @@ import {
 import type { z } from 'zod';
 import {
   publishSettingsLoginLoss,
+  publishSettingsWorkspaceLoss,
   settingsAccessLost,
   settingsLoginHeaders,
   useSettingsLoginScope,
@@ -84,6 +85,8 @@ export function WorkAutomationSettings({
       .then(async (response) => {
         if (signal.aborted) return;
         if (response.status === 401) publishSettingsLoginLoss(login);
+        else if (settingsAccessLost(response.status))
+          publishSettingsWorkspaceLoss(workspaceId);
         if (settingsAccessLost(response.status)) update({ view: null });
         const body = await response.json();
         if (!response.ok)
@@ -128,6 +131,8 @@ export function WorkAutomationSettings({
       });
       if (signal.aborted) return;
       if (response.status === 401) publishSettingsLoginLoss(login);
+      else if (settingsAccessLost(response.status))
+        publishSettingsWorkspaceLoss(workspaceId);
       if (settingsAccessLost(response.status)) update({ view: null });
       const body = await response.json();
       if (!response.ok)
