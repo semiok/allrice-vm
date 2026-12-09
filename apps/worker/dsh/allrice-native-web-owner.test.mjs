@@ -10,9 +10,25 @@ import { URL } from 'node:url';
 import { promisify, TextDecoder } from 'node:util';
 import { selectScopedModel } from '@allrice/model-gateway';
 import { Context } from '@deepseek-ai/cordis';
+import AgentRegistry from '@deepseek-ai/dsh-agent';
+import AgentLoop from '@deepseek-ai/dsh-agent-loop';
+import BasicCompaction from '@deepseek-ai/dsh-compaction-basic';
+import LlmRuntime, {
+  LlmAdapter,
+  createUserMessage,
+  isAgentLoopRequest,
+} from '@deepseek-ai/dsh-llm';
+import SessionStore, { SessionId } from '@deepseek-ai/dsh-session';
+import * as jsonl from '@deepseek-ai/dsh-session-persistence-jsonl';
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection';
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
+import TokenMeter from '@deepseek-ai/dsh-token-meter';
 import Tools from '@deepseek-ai/dsh-tools';
+import { nativeEventView } from '../src/harness/dsh/event-projector.ts';
+import { nativeInboxFacts } from '../src/native-web/account-capabilities/native-proof.ts';
+import { findDEntryNativeRunTerminal } from './allrice-native-run-journal.mjs';
 import {
+  installDeferredAutomationCompaction,
   managedModelRequest,
   managedModelPrompt,
   nativePromptOccurrence,
@@ -1897,28 +1913,465 @@ it('gives ordinary subagents the authenticated root route or an explicit child p
   expect(read).not.toHaveBeenCalled();
 });
 
-it('proves pure schedule and mixed human+schedule pre-step compaction via spliced receipts and detects pending Goal pre-step', async () => {
-  const signal = new globalThis.AbortController().signal;
-  const scheduleMessage = (id, scheduleId) => ({
-    id,
-    source: { kind: 'schedule' },
-    content: [
-      {
-        type: 'text',
-        text: `Schedule\nreminder\nreminders_json: [{"schedule_id":"${scheduleId}"}]`,
-      },
-    ],
-  });
-  const goalMessage = (id, round = 1) => ({
-    id,
-    source: { kind: 'goal', goalId: 'goal-1', revision: 2, round },
-    content: [{ type: 'text', text: 'Continue goal' }],
+it('defers pre-step compaction for pure Schedule, mixed Human+Schedule, and Goal turns through real AgentLoop + BasicCompaction with native A4/A5 convergence', async () => {
+  const scheduleMessage = (scheduleId, text = 'Remind me') =>
+    createUserMessage({
+      source: { kind: 'schedule' },
+      content: [
+        {
+          type: 'text',
+          text: `Schedule\n${text}\nreminders_json: [{"schedule_id":"${scheduleId}"}]`,
+        },
+      ],
+    });
+  const goalMessage = (goalId, round = 1) =>
+    createUserMessage({
+      source: { kind: 'goal', goalId, revision: 2, round },
+      content: [{ type: 'text', text: `Continue goal round ${round}` }],
+    });
+  const humanMessage = (rpcId, text) =>
+    createUserMessage({
+      source: { kind: 'user', rpcId, principal },
+      content: [{ type: 'text', text }],
+    });
+
+  async function runScenario({
+    name,
+    largeRuntimeContext = false,
+    sendAutomation,
+    onCompactionCall,
+    afterRun,
+  }) {
+    const dir = await mkdtemp(
+      join(tmpdir(), `allrice-deferred-compaction-${name}-`),
+    );
+    const lifetime = new globalThis.AbortController();
+    const ctx = new Context();
+    const calls = [];
+    const compactionOrigins = [];
+    let currentSession;
+    let delegations;
+    let compactionOpenings;
+    class FixtureAdapter extends LlmAdapter {
+      async resolveModel(provider, model) {
+        return {
+          provider,
+          id: model,
+          name: model,
+          context: { contextWindow: 1200 },
+          defaultMaxTokens: 200,
+        };
+      }
+      async *stream(options) {
+        const origin =
+          options.purpose === 'compaction'
+            ? await observePromptOrigins(
+                ctx,
+                currentSession,
+                currentSession.seq - 1,
+                delegations.turn(currentSession),
+                'compaction',
+                delegations,
+                options.signal ?? lifetime.signal,
+                () => false,
+              )
+            : null;
+        const call = {
+          purpose: options.purpose ?? 'assistant',
+          isAgentLoop: isAgentLoopRequest(options),
+          messageCount: options.messages.length,
+          cursorAtCall: currentSession.seq - 1,
+          origin,
+          options,
+        };
+        calls.push(call);
+        if (options.purpose === 'compaction') {
+          compactionOrigins.push({
+            cursor: compactionOpenings.get(currentSession)?.cursor,
+            compactionId: compactionOpenings.get(currentSession)?.id,
+            turn: delegations.turn(currentSession),
+            origin,
+          });
+          if (onCompactionCall) await onCompactionCall(options);
+          const summary = 'Short summary.';
+          yield { type: 'block-start', index: 0, blockType: 'text' };
+          yield { type: 'text-delta', index: 0, text: summary };
+          yield {
+            type: 'block-end',
+            index: 0,
+            block: { type: 'text', text: summary },
+          };
+          yield { type: 'finish', reason: { kind: 'stop' } };
+          return;
+        }
+        const reply = `Reply ${calls.length}: ${'detail '.repeat(45)}`;
+        yield { type: 'block-start', index: 0, blockType: 'text' };
+        yield { type: 'text-delta', index: 0, text: reply };
+        yield {
+          type: 'block-end',
+          index: 0,
+          block: { type: 'text', text: reply },
+        };
+        yield { type: 'finish', reason: { kind: 'stop' } };
+      }
+    }
+    try {
+      await ctx.plugin(jsonl, { root: dir, compression: 'none' });
+      await ctx.plugin(LlmRuntime);
+      await ctx.plugin(SessionStore);
+      await ctx.plugin(SessionProjectionRegistry);
+      await ctx.plugin(SystemPrompt, {});
+      await ctx.plugin(Tools, {});
+      await ctx.plugin(AgentRegistry);
+      await ctx.plugin(TokenMeter);
+      await ctx.plugin(BasicCompaction, {
+        auto: true,
+        thresholdRatio: 0.45,
+        headroomTokens: 100,
+        retainTokens: 100,
+      });
+      await ctx.plugin(AgentLoop, {});
+      ctx.provide('sessionQuery', {
+        async observeSession(id) {
+          const live = ctx.sessions.get(id);
+          return {
+            source: 'live',
+            header: live.header,
+            events: live.snapshotEvents(),
+            inheritedEventCount: live.inheritedEventCount,
+            cursor: live.seq - 1,
+            [Symbol.dispose]() {},
+          };
+        },
+      });
+      ctx.llm.registerAdapter(['fixture'], new FixtureAdapter());
+      delegations = observeDelegatedInputs(ctx);
+      compactionOpenings = new WeakMap();
+      ctx.on(
+        'session/event',
+        (session, event) => {
+          if (event.type === 'compaction/start') {
+            compactionOpenings.set(session, {
+              id: event.data.compactionId,
+              turn: event.data.turn,
+              cursor: event.seq,
+            });
+          } else if (event.type === 'compaction/end') {
+            if (compactionOpenings.get(session)?.id === event.data.compactionId)
+              compactionOpenings.delete(session);
+          }
+        },
+        { global: true },
+      );
+      const stopDeferred = installDeferredAutomationCompaction(
+        ctx,
+        delegations,
+        compactionOpenings,
+        lifetime.signal,
+        () => false,
+      );
+      const sessionId = SessionId(randomUUID());
+      let runtimeContextOn = false;
+      const handle = await ctx.agents.create({
+        sessionId,
+        agentOptions: { provider: 'fixture', model: 'fixture-model' },
+        setup(agentCtx) {
+          if (largeRuntimeContext) {
+            agentCtx.systemPrompt.context({
+              name: 'fixture:huge-context',
+              order: 0,
+              text: () =>
+                runtimeContextOn ? 'HUGE_RUNTIME_CTX '.repeat(120) : '',
+            });
+          }
+        },
+      });
+      const { agent } = handle;
+      currentSession = agent.session;
+      try {
+        // Seed 2 turns so Turn 2 pre-step stays below the 450-token pressure
+        // threshold while Turn 3 (our automation turn) starts strictly above it.
+        agent.send(
+          humanMessage('seed-1', `Seed turn 1: ${'alpha '.repeat(60)}`),
+          'next-turn',
+          true,
+        );
+        await agent.whenIdle();
+        agent.send(
+          humanMessage('seed-2', `Seed turn 2: ${'beta '.repeat(280)}`),
+          'next-turn',
+          true,
+        );
+        await agent.whenIdle();
+        expect(calls.filter((c) => c.purpose === 'compaction')).toHaveLength(0);
+        calls.length = 0;
+        compactionOrigins.length = 0;
+        runtimeContextOn = largeRuntimeContext;
+        const sent = await sendAutomation(agent);
+        await afterRun({
+          agent,
+          session: currentSession,
+          calls,
+          compactionOrigins,
+          sent,
+        });
+      } finally {
+        stopDeferred();
+        await handle.dispose();
+      }
+    } finally {
+      lifetime.abort();
+      await ctx.fiber.dispose();
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+
+  // Case 1: Pure Schedule over pressure threshold + huge runtime-context.
+  await runScenario({
+    name: 'pure-schedule',
+    largeRuntimeContext: true,
+    async sendAutomation(agent) {
+      const msg = scheduleMessage('sched-1', 'Daily digest');
+      agent.send(msg, 'next-turn', true);
+      await agent.whenIdle();
+      return { msg };
+    },
+    async afterRun({ session, calls, compactionOrigins, sent }) {
+      const events = session.snapshotEvents();
+      const lastTurnStart = events.findLast((e) => e.type === 'turn/start');
+      const turn = lastTurnStart.data.turn;
+      // Zero pre-step calls reached the adapter; exactly 1 deferred compaction + 1 assistant call ran.
+      expect(calls.map((c) => c.purpose)).toEqual(['compaction', 'assistant']);
+      expect(compactionOrigins).toHaveLength(1);
+      expect(compactionOrigins[0].origin).toMatchObject({
+        turn,
+        prompts: [],
+        scheduled: [{ messageId: sent.msg.id, scheduleIds: ['sched-1'] }],
+        rootSessionId: session.id,
+        delegated: false,
+      });
+      // Durable user/message(schedule) precedes deferred compaction/start and remains on surface!
+      const schedEvent = events.find(
+        (e) => e.type === 'user/message' && e.data.id === sent.msg.id,
+      );
+      expect(schedEvent).toBeDefined();
+      expect(compactionOrigins[0].cursor).toBeGreaterThan(schedEvent.seq);
+      expect(session.surface.nodes).toContain(schedEvent.seq);
+      // Compaction summary strictly shadowed seqs < turnStartSeq.
+      const summary = events.findLast((e) => e.type === 'compaction/summary');
+      expect(summary.data.shadowedRange.end).toBeLessThan(lastTurnStart.seq);
+      // Retried assistant request has startsSeries: true, valid markAgentLoopRequest, and cursor > compaction/end.
+      const compactionEnd = events.findLast(
+        (e) => e.type === 'compaction/end' && !e.data.error,
+      );
+      const retryHeader = events.findLast((e) => e.type === 'request/header');
+      expect(retryHeader.seq).toBeGreaterThan(compactionEnd.seq);
+      expect(retryHeader.data.reason).toBe('series');
+      expect(calls[1].isAgentLoop).toBe(true);
+      expect(calls[1].cursorAtCall).toBeGreaterThan(compactionEnd.seq);
+      // Zero spurious modelFailure / '模型调用未完成' from synthetic deferred abort!
+      for (const attempt of events.filter(
+        (e) => e.type === 'assistant/attempt',
+      )) {
+        expect(nativeEventView(attempt)).toBeNull();
+      }
+      // Real A4 & A5 terminal convergence!
+      const inboxFacts = nativeInboxFacts(
+        { events, inheritedEventCount: session.inheritedEventCount },
+        { source: 'schedule', messageId: sent.msg.id },
+      );
+      expect(inboxFacts?.terminal).toBe('succeeded');
+      const runTerminal = findDEntryNativeRunTerminal(
+        {
+          sessionId: session.id,
+          nativeRequestId: sent.msg.id,
+          cursor: compactionOrigins[0].cursor,
+          turn,
+          purpose: 'compaction',
+          scheduledMessageIds: [sent.msg.id],
+          nativeAttemptId: compactionOrigins[0].compactionId,
+        },
+        {
+          header: session.header,
+          events,
+          inheritedEventCount: session.inheritedEventCount,
+        },
+      );
+      expect(runTerminal).toMatchObject({ turn, reason: 'completed' });
+    },
   });
 
-  function setup(events, inheritedEventCount = 0) {
+  // Case 2: Mixed Human + Schedule over pressure threshold.
+  await runScenario({
+    name: 'mixed-human-schedule',
+    async sendAutomation(agent) {
+      const human = humanMessage('mixed-rpc-1', 'Check status now');
+      const sched = scheduleMessage('sched-mixed', 'Scheduled sync');
+      agent.send(sched, 'next-step', false);
+      agent.send(human, 'next-turn', true);
+      await agent.whenIdle();
+      return { human, sched };
+    },
+    async afterRun({ session, calls, compactionOrigins, sent }) {
+      const events = session.snapshotEvents();
+      const turn = events.findLast((e) => e.type === 'turn/start').data.turn;
+      expect(calls.map((c) => c.purpose)).toEqual(['compaction', 'assistant']);
+      expect(compactionOrigins[0].origin).toMatchObject({
+        turn,
+        prompts: [
+          expect.objectContaining({
+            requestId: 'mixed-rpc-1',
+            messageId: sent.human.id,
+          }),
+        ],
+        scheduled: [{ messageId: sent.sched.id, scheduleIds: ['sched-mixed'] }],
+      });
+      const humanEvent = events.find(
+        (e) => e.type === 'user/message' && e.data.id === sent.human.id,
+      );
+      const schedEvent = events.find(
+        (e) => e.type === 'user/message' && e.data.id === sent.sched.id,
+      );
+      expect(session.surface.nodes).toContain(humanEvent.seq);
+      expect(session.surface.nodes).toContain(schedEvent.seq);
+      expect(calls[1].isAgentLoop).toBe(true);
+    },
+  });
+
+  // Case 3: Goal round over pressure threshold + huge runtime-context.
+  await runScenario({
+    name: 'goal-round',
+    largeRuntimeContext: true,
+    async sendAutomation(agent) {
+      const goal = goalMessage('goal-42', 1);
+      agent.send(goal, 'next-turn', true);
+      await agent.whenIdle();
+      return { goal };
+    },
+    async afterRun({ session, calls, compactionOrigins, sent }) {
+      const events = session.snapshotEvents();
+      const lastTurnStart = events.findLast((e) => e.type === 'turn/start');
+      const turn = lastTurnStart.data.turn;
+      const goalEvent = events.find(
+        (e) => e.type === 'user/message' && e.data.id === sent.goal.id,
+      );
+      expect(goalEvent).toBeDefined();
+      expect(calls.map((c) => c.purpose)).toEqual(['compaction', 'assistant']);
+      expect(compactionOrigins[0].cursor).toBeGreaterThan(goalEvent.seq);
+      expect(compactionOrigins[0].origin).toMatchObject({
+        turn,
+        prompts: [],
+        goal: {
+          goalId: 'goal-42',
+          revision: 2,
+          round: 1,
+          messageId: sent.goal.id,
+          cursor: goalEvent.seq,
+        },
+      });
+      expect(session.surface.nodes).toContain(goalEvent.seq);
+      const summary = events.findLast((e) => e.type === 'compaction/summary');
+      expect(summary.data.shadowedRange.end).toBeLessThan(lastTurnStart.seq);
+      expect(calls[1].isAgentLoop).toBe(true);
+      const runTerminal = findDEntryNativeRunTerminal(
+        {
+          sessionId: session.id,
+          nativeRequestId: sent.goal.id,
+          cursor: compactionOrigins[0].cursor,
+          turn,
+          purpose: 'compaction',
+          nativeAttemptId: compactionOrigins[0].compactionId,
+          goal: {
+            goalId: 'goal-42',
+            revision: 2,
+            round: 1,
+            messageId: sent.goal.id,
+            cursor: goalEvent.seq,
+            nativeTurn: turn,
+            nativeTurnStartSequence: lastTurnStart.seq,
+          },
+        },
+        {
+          header: session.header,
+          events,
+          inheritedEventCount: session.inheritedEventCount,
+        },
+      );
+      expect(runTerminal).toMatchObject({ turn, reason: 'completed' });
+    },
+  });
+
+  // Case 4 (P0 #3 proof): Cancellation mid-compaction on Pure Schedule converges
+  // BOTH real nativeInboxFacts (A4 -> 'failed') AND findDEntryNativeRunTerminal (A5 -> 'aborted').
+  let abortAgentRef;
+  await runScenario({
+    name: 'schedule-cancel-mid-compaction',
+    async sendAutomation(agent) {
+      abortAgentRef = agent;
+      const msg = scheduleMessage('sched-cancel', 'Cancel during compaction');
+      agent.send(msg, 'next-turn', true);
+      await agent.whenIdle();
+      return { msg };
+    },
+    async onCompactionCall() {
+      abortAgentRef.cancel({ kind: 'user' });
+      throw new globalThis.DOMException('Aborted', 'AbortError');
+    },
+    async afterRun({ session, calls, compactionOrigins, sent }) {
+      const events = session.snapshotEvents();
+      const turn = events.findLast((e) => e.type === 'turn/start').data.turn;
+      expect(calls.map((c) => c.purpose)).toEqual(['compaction']);
+      const inboxFacts = nativeInboxFacts(
+        { events, inheritedEventCount: session.inheritedEventCount },
+        { source: 'schedule', messageId: sent.msg.id },
+      );
+      expect(inboxFacts?.terminal).toBe('failed');
+      const runTerminal = findDEntryNativeRunTerminal(
+        {
+          sessionId: session.id,
+          nativeRequestId: sent.msg.id,
+          cursor: compactionOrigins[0].cursor,
+          turn,
+          purpose: 'compaction',
+          scheduledMessageIds: [sent.msg.id],
+          nativeAttemptId: compactionOrigins[0].compactionId,
+        },
+        {
+          header: session.header,
+          events,
+          inheritedEventCount: session.inheritedEventCount,
+        },
+      );
+      expect(runTerminal).toMatchObject({ turn, reason: 'aborted' });
+    },
+  });
+
+  // Case 5: Non-abort error during deferred compaction logs warning and still completes Step 1!
+  await runScenario({
+    name: 'schedule-non-abort-compaction-error',
+    async sendAutomation(agent) {
+      const msg = scheduleMessage('sched-err', 'Compaction error fallback');
+      agent.send(msg, 'next-turn', true);
+      await agent.whenIdle();
+      return { msg };
+    },
+    async onCompactionCall() {
+      throw Error('Transient summarizer outage');
+    },
+    async afterRun({ session, calls }) {
+      expect(calls.map((c) => c.purpose)).toEqual(['compaction', 'assistant']);
+      const end = session
+        .snapshotEvents()
+        .findLast((e) => e.type === 'turn/end');
+      expect(end.data.reason.kind).toBe('completed');
+    },
+  });
+
+  // Case 6 (P1 #5): Unknown claimed source or mixed Goal+Schedule blocks deferred pre-step!
+  {
     const emitter = new EventEmitter();
-    const agents = new Map();
     const sessions = new Map();
+    const agents = new Map();
     const scope = {
       agents,
       sessions,
@@ -1926,244 +2379,45 @@ it('proves pure schedule and mixed human+schedule pre-step compaction via splice
         emitter.on(event, handler);
         return () => emitter.off(event, handler);
       },
-      sessionQuery: {
-        async observeSession(id) {
-          const live = sessions.get(id);
-          return {
-            source: 'live',
-            header: live.header,
-            events: [...live.events],
-            inheritedEventCount: live.inheritedEventCount,
-            cursor: live.events.length - 1,
-            [Symbol.dispose]() {},
-          };
-        },
-      },
     };
     const delegations = observeDelegatedInputs(scope);
-    const session = {
-      id: 'root',
-      header: { id: 'root' },
-      events: events.map((event, seq) => ({ ...event, seq })),
-      inheritedEventCount,
-    };
-    sessions.set('root', session);
+    const session = { id: 'root', header: { id: 'root' }, events: [] };
     const agent = { id: 'root', session };
+    sessions.set('root', session);
     agents.set('root', agent);
-    const append = (type, data) => {
+    const emitEvent = (type, data) => {
       const event = { seq: session.events.length, type, data };
       session.events.push(event);
       emitter.emit('session/event', session, event);
-      return event;
     };
-    return { scope, delegations, session, agent, emitter, append };
-  }
-
-  // Case 1: Pure schedule pre-step compaction with exact agent/inbox/spliced proof.
-  {
-    const sched = scheduleMessage('sched-msg-1', 'sched-a');
-    const f = setup([]);
-    f.append('turn/start', { turn: 1 });
-    f.append('agent/inbox/spliced', { inserted: [sched] });
-    f.emitter.emit('agent/inbox/claimed', {
-      agent: f.agent,
-      message: sched,
+    // Unknown non-runtime source blocks pre-step deferral.
+    emitEvent('turn/start', { turn: 1 });
+    emitter.emit('agent/inbox/claimed', {
+      agent,
+      message: scheduleMessage('sched-x'),
       turn: 1,
     });
-    const compactStart = f.append('compaction/start', {
-      compactionId: 'cmp-sched',
+    expect(delegations.isDeferredPreStepCompaction(session, 1)).toBe(true);
+    emitter.emit('agent/inbox/claimed', {
+      agent,
+      message: { id: 'unknown-1', source: { kind: 'custom-unknown' } },
       turn: 1,
     });
-    expect(f.delegations.pendingCompactionSchedule(f.session, 1)).toMatchObject(
-      {
-        prompts: [],
-        scheduled: [{ messageId: 'sched-msg-1', scheduleIds: ['sched-a'] }],
-      },
-    );
-    expect(f.delegations.isPendingGoalPreStep(f.session, 1)).toBe(false);
-    const origin = await observePromptOrigins(
-      f.scope,
-      f.session,
-      compactStart.seq,
-      1,
-      'compaction',
-      f.delegations,
-      signal,
-      () => true,
-    );
-    expect(origin).toMatchObject({
-      turn: 1,
-      prompts: [],
-      scheduled: [{ messageId: 'sched-msg-1', scheduleIds: ['sched-a'] }],
-      rootSessionId: 'root',
-      delegated: false,
-    });
+    expect(delegations.isDeferredPreStepCompaction(session, 1)).toBe(false);
 
-    // Negative: wrong turn or post-step/start closes pre-step schedule claim.
-    expect(f.delegations.pendingCompactionSchedule(f.session, 2)).toBeNull();
-    f.append('step/start', { turn: 1, step: 1 });
-    expect(f.delegations.pendingCompactionSchedule(f.session, 1)).toBeNull();
-  }
-
-  // Case 2: Mixed human + schedule pre-step compaction succeeds only when human passes canCompactBeforeStep and schedule is spliced.
-  {
-    const human = userPrompt('mixed-req');
-    const sched = scheduleMessage('sched-msg-2', 'sched-b');
-    const f = setup([]);
-    f.append('turn/start', { turn: 2 });
-    f.append('agent/inbox/spliced', { inserted: [sched] });
-    f.emitter.emit('agent/inbox/claimed', {
-      agent: f.agent,
-      message: human,
-      turn: 2,
-    });
-    f.emitter.emit('agent/inbox/claimed', {
-      agent: f.agent,
-      message: sched,
-      turn: 2,
-    });
-    const compactStart = f.append('compaction/start', {
-      compactionId: 'cmp-mixed',
-      turn: 2,
-    });
-    const allowed = await observePromptOrigins(
-      f.scope,
-      f.session,
-      compactStart.seq,
-      2,
-      'compaction',
-      f.delegations,
-      signal,
-      () => true,
-    );
-    expect(allowed).toMatchObject({
-      turn: 2,
-      prompts: [expect.objectContaining({ requestId: 'mixed-req' })],
-      scheduled: [{ messageId: 'sched-msg-2', scheduleIds: ['sched-b'] }],
-    });
-    // Negative: human prompt without allowPreStepCompaction is rejected.
-    const deniedHuman = await observePromptOrigins(
-      f.scope,
-      f.session,
-      compactStart.seq,
-      2,
-      'compaction',
-      f.delegations,
-      signal,
-      () => false,
-    );
-    expect(deniedHuman).toBeNull();
-  }
-
-  // Case 3: Negative — unspliced or inherited schedule claim cannot prove pre-step compaction.
-  {
-    const sched = scheduleMessage('sched-unspliced', 'sched-c');
-    const f = setup(
-      [{ type: 'agent/inbox/spliced', data: { inserted: [sched] } }],
-      1, // inheritedEventCount = 1 excludes index 0
-    );
-    f.append('turn/start', { turn: 1 });
-    f.emitter.emit('agent/inbox/claimed', {
-      agent: f.agent,
-      message: sched,
-      turn: 1,
-    });
-    const compactStart = f.append('compaction/start', {
-      compactionId: 'cmp-inherited',
-      turn: 1,
-    });
-    const denied = await observePromptOrigins(
-      f.scope,
-      f.session,
-      compactStart.seq,
-      1,
-      'compaction',
-      f.delegations,
-      signal,
-      () => true,
-    );
-    expect(denied).toBeNull();
-  }
-
-  // Case 4: Goal pre-step detection defers cleanly, then post-input compaction proves exact Goal receipt.
-  {
-    const goal = goalMessage('goal-msg-1', 1);
-    const f = setup([]);
-    f.append('turn/start', { turn: 3 });
-    f.emitter.emit('agent/inbox/claimed', {
-      agent: f.agent,
-      message: goal,
-      turn: 3,
-    });
-    expect(f.delegations.isPendingGoalPreStep(f.session, 3)).toBe(true);
-    expect(f.delegations.pendingCompactionSchedule(f.session, 3)).toBeNull();
-    // Pre-step compaction (before user/message(goal)) has no Goal proof yet.
-    const preStepStart = f.append('compaction/start', {
-      compactionId: 'cmp-goal-pre',
-      turn: 3,
-    });
-    expect(
-      await observePromptOrigins(
-        f.scope,
-        f.session,
-        preStepStart.seq,
-        3,
-        'compaction',
-        f.delegations,
-        signal,
-        () => true,
-      ),
-    ).toBeNull();
-    f.append('compaction/end', { compactionId: 'cmp-goal-pre', turn: 3 });
-
-    // Once Step 1 starts and appends user/message(goal), pre-step closes and post-input compaction is proved!
-    f.append('step/start', { turn: 3, step: 1 });
-    expect(f.delegations.isPendingGoalPreStep(f.session, 3)).toBe(false);
-    const goalEvent = f.append('user/message', goal);
-    const postInputStart = f.append('compaction/start', {
-      compactionId: 'cmp-goal-post',
-      turn: 3,
-    });
-    const goalOrigin = await observePromptOrigins(
-      f.scope,
-      f.session,
-      postInputStart.seq,
-      3,
-      'compaction',
-      f.delegations,
-      signal,
-      () => true,
-    );
-    expect(goalOrigin).toMatchObject({
-      turn: 3,
-      prompts: [],
-      goal: {
-        goalId: 'goal-1',
-        revision: 2,
-        round: 1,
-        messageId: 'goal-msg-1',
-        cursor: goalEvent.seq,
-      },
-    });
-
-    // Negative: mixed Goal + schedule claim is rejected for both Goal pre-step and Schedule pre-step.
-    const fMixed = setup([]);
-    fMixed.append('turn/start', { turn: 1 });
-    fMixed.emitter.emit('agent/inbox/claimed', {
-      agent: fMixed.agent,
+    // Mixed Goal + Schedule blocks pre-step deferral.
+    emitEvent('turn/start', { turn: 2 });
+    emitter.emit('agent/inbox/claimed', {
+      agent,
       message: goalMessage('goal-mixed', 1),
-      turn: 1,
+      turn: 2,
     });
-    fMixed.emitter.emit('agent/inbox/claimed', {
-      agent: fMixed.agent,
-      message: scheduleMessage('sched-mixed', 'sched-d'),
-      turn: 1,
+    expect(delegations.isDeferredPreStepCompaction(session, 2)).toBe(true);
+    emitter.emit('agent/inbox/claimed', {
+      agent,
+      message: scheduleMessage('sched-mixed-2'),
+      turn: 2,
     });
-    expect(fMixed.delegations.isPendingGoalPreStep(fMixed.session, 1)).toBe(
-      false,
-    );
-    expect(
-      fMixed.delegations.pendingCompactionSchedule(fMixed.session, 1),
-    ).toBeNull();
+    expect(delegations.isDeferredPreStepCompaction(session, 2)).toBe(false);
   }
-});
+}, 25_000);

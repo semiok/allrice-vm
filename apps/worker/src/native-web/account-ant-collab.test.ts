@@ -3560,6 +3560,23 @@ it('preserves same-epoch Team history and tools across lease renewal gaps, fails
       expect(calls.at(-1)?.tools?.map(({ name }) => name) ?? []).not.toContain(
         DEntryDelegationToolName,
       );
+
+      // Turn 7 (P1 #2 regression): After Team is already revoked/unmounted, a
+      // subsequent lease stream outage + liveGrant timeout does NOT permanently
+      // block ordinary chat — revoked Team history stays stripped and chat runs.
+      liveMode = 'timeout';
+      streamMode = 'outage';
+      currentController?.close();
+      nextReply =
+        'Ordinary chat succeeds despite outage when Team is already revoked';
+      await runTurn('Ordinary chat while revoked during lease outage');
+      expect(calls).toHaveLength(beforeOutageCalls + 3);
+      expect(JSON.stringify(calls.at(-1)?.messages)).not.toContain(
+        secretColleague,
+      );
+      expect(calls.at(-1)?.tools?.map(({ name }) => name) ?? []).not.toContain(
+        DEntryDelegationToolName,
+      );
     } finally {
       await toolLeases.close();
       await ant.close();
@@ -3572,4 +3589,439 @@ it('preserves same-epoch Team history and tools across lease renewal gaps, fails
     await ctx.fiber.dispose();
     await rm(path, { recursive: true, force: true });
   }
-}, 15_000);
+}, 20_000);
+
+it('handles partial lease frames per capability, isolates concurrent coalesced waiter aborts, and rejects teamHistory exclusion drift at assertCurrent', async () => {
+  const ctx = new Context();
+  const path = await mkdtemp(join(tmpdir(), 'allrice-account-partial-lease-'));
+  const lifetime = new AbortController();
+  const sessionId = SessionId(randomUUID());
+  const teamEpoch = randomUUID();
+  const subagentEpoch = randomUUID();
+  const colleagueId = randomUUID();
+  const secretColleague = 'PARTIAL_FRAME_COLLEAGUE';
+  const secretSubagent = 'PARTIAL_FRAME_SUBAGENT';
+  const binding = {
+    organizationId: randomUUID(),
+    personId: randomUUID(),
+    vmId: randomUUID(),
+    threadId: randomUUID(),
+    workspaceId: randomUUID(),
+    employeeInstanceId: randomUUID(),
+    nativeWorkspaceId: randomUUID(),
+    nativeSessionId: sessionId,
+    parentNativeSessionId: null,
+    cwd: '/work/employees/partial-lease',
+    preset: {
+      employeeRevision: 1,
+      employeeVersionId: randomUUID(),
+      agentPreset: 'fixture',
+    },
+  };
+  try {
+    await ctx.plugin(AgentRegistry);
+    await ctx.plugin(jsonl, { root: path, compression: 'none' });
+    await ctx.plugin(SessionStore);
+    await ctx.plugin(SessionProjectionRegistry);
+    await ctx.plugin(SystemPrompt, {});
+    await ctx.plugin(ToolRuntime, {});
+    await ctx.plugin(LlmRuntime);
+    await ctx.plugin(AgentLoop, {});
+    ctx.provide('sessionController', {
+      async inspect(id: SessionId) {
+        const session = ctx.sessions.get(id);
+        if (!session) throw Error('Missing session');
+        return {
+          meta: session.header,
+          inheritedEventCount: session.inheritedEventCount,
+          events: session.snapshotEvents(),
+        };
+      },
+    } as Context['sessionController']);
+
+    let toolContext: Context | undefined;
+    const releaseToolContext = ctx.inject(['tools', 'agents'], (scope) => {
+      toolContext = scope;
+    });
+    await releaseToolContext;
+    if (!toolContext) throw Error('Missing tool scope');
+
+    let teamLiveMode: 'granted' | 'timeout' = 'granted';
+    const liveTeamReads = vi.fn(async (rootId: string) => {
+      if (rootId !== sessionId) return null;
+      if (teamLiveMode === 'timeout')
+        throw new DOMException('live team read timed out', 'TimeoutError');
+      return teamEpoch;
+    });
+    let subagentLiveMode: 'granted' | 'blocked-503' = 'granted';
+    let subagentWaiterGate: ReturnType<typeof deferred<void>> | undefined;
+    let subagentReadStarted: ReturnType<typeof deferred<void>> | undefined;
+    const liveSubagentReads = vi.fn(async (rootId: string) => {
+      if (rootId !== sessionId) return null;
+      if (subagentLiveMode === 'blocked-503') {
+        subagentReadStarted?.resolve();
+        await subagentWaiterGate?.promise;
+        throw Error('HTTP 503 authority unavailable');
+      }
+      return subagentEpoch;
+    });
+
+    const records = new Map<string, ReturnType<AntCollabStore['get']>>();
+    const store: AntCollabStore = {
+      available: () => true,
+      ensureAvailable: async () => {},
+      isUnconfirmed: () => false,
+      reconcile: async () => {},
+      get: (key) => records.get(key) ?? { enabled: false, revision: 0 },
+      hasEnabled: (key) => records.get(key)?.enabled === true,
+      compareAndSet: async (_sid, key, expected, next) => {
+        const current = records.get(key) ?? { enabled: false, revision: 0 };
+        if (current.revision !== expected)
+          throw Error('ANT_COLLAB_REVISION_CHANGED');
+        records.set(key, next);
+      },
+    };
+    const ant = createAccountAntCollab(
+      toolContext,
+      {
+        createScope,
+        delegationTool: (installedEpoch) => ({
+          name: DEntryDelegationToolName,
+          description: 'List colleagues before delegating.',
+          parameters: { type: 'object', additionalProperties: true },
+          output: {
+            schema: { type: 'object' },
+            render: (_args, value) => [
+              { type: 'text', text: JSON.stringify(value) },
+            ],
+            presentationMeta: (_args, value) =>
+              accountTeamResultMeta(value, installedEpoch, [colleagueId], true),
+          },
+          async execute() {
+            return { colleagues: [{ id: colleagueId, name: secretColleague }] };
+          },
+        }),
+      },
+      store,
+      { signal: lifetime.signal, readGrant: liveTeamReads },
+    );
+
+    const nativeList = defineTool({
+      name: 'list_agents',
+      description: 'List ordinary native subagents.',
+      parameters: {},
+      output: {
+        schema: { type: 'string' },
+        render: (_args, value) => [{ type: 'text', text: value }],
+      },
+      async execute() {
+        return secretSubagent;
+      },
+    });
+    const removeNativeList = ctx.tools.register(nativeList);
+    const subagentAuthority = createAccountSubagentAuthority(
+      ctx,
+      liveSubagentReads,
+    );
+
+    let teamLeasePresent = true;
+    let teamLeaseController = new AbortController();
+    let subagentLeasePresent = true;
+    let leaseReadyReject = false;
+    let teamHistoryExclusion: AccountTeamHistoryExclusion | undefined;
+    const prepareTeamModelRequest = installAccountEmployeeToolGuard(ctx, {
+      admitted: () => new Map(),
+      delegationDepthOf: () => 0,
+      antCollab: ant,
+      subagents: {
+        authority: subagentAuthority,
+        definitions: new Map([[nativeList.name, nativeList]]),
+      },
+      joinContextSections,
+      readToolTurn: () => 'human',
+      appendAccountHistory: (session, record) => {
+        appendPluginRecord(session, accountHistoryRecord, record);
+      },
+      readToolLease: (agent, kind) => {
+        if (agent.id !== sessionId) return;
+        if (kind === 'team') {
+          if (!teamLeasePresent) return;
+          return {
+            epoch: teamEpoch,
+            blocked: false,
+            signal: teamLeaseController.signal,
+            teamHistory: teamHistoryExclusion,
+          };
+        }
+        if (!subagentLeasePresent) return;
+        return {
+          epoch: subagentEpoch,
+          blocked: false,
+          signal: lifetime.signal,
+        };
+      },
+      waitForToolLease: async () => {
+        if (leaseReadyReject) throw new AccountToolLeaseUnconfirmedError();
+      },
+      readCurrent: async () => ({
+        binding,
+        revoked: lifetime.signal,
+      }),
+      current: new AsyncLocalStorage(),
+      lifetime: lifetime.signal,
+    });
+    if (!prepareTeamModelRequest) throw Error('Missing tool guard');
+
+    const calls: GatewayModelInput[] = [];
+    let nextTools: { id: ToolCallId; name: string; arguments: string }[] = [];
+    let nextReply = 'ok';
+    let onFinalize: (() => void) | undefined;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url, init) => {
+        calls.push(JSON.parse(init.body));
+        if (nextTools.length) {
+          const batch = nextTools;
+          nextTools = [];
+          const chunks = batch.flatMap((call, index) => [
+            { type: 'block-start', index, blockType: 'tool-call' },
+            {
+              type: 'tool-call-delta',
+              index,
+              id: call.id,
+              name: call.name,
+              argumentsDelta: call.arguments,
+            },
+            {
+              type: 'block-end',
+              index,
+              block: { type: 'tool-call', ...call },
+            },
+          ]);
+          chunks.push({
+            type: 'finish',
+            reason: { kind: 'tool-calls' },
+          } as never);
+          return new Response(
+            chunks.map((item) => JSON.stringify(item)).join('\n') + '\n',
+          );
+        }
+        const text = nextReply;
+        return new Response(
+          [
+            { type: 'block-start', index: 0, blockType: 'text' },
+            { type: 'text-delta', index: 0, text },
+            { type: 'block-end', index: 0, block: { type: 'text', text } },
+            { type: 'finish', reason: { kind: 'stop' } },
+          ]
+            .map((item) => JSON.stringify(item))
+            .join('\n') + '\n',
+        );
+      }),
+    );
+    ctx.llm.registerAdapter(
+      ['fixture'],
+      new GatewayLlmAdapter('http://fixture.invalid/v1/stream', 'test', {
+        provider: 'fixture',
+        model: 'model',
+        modelInfo: {
+          provider: 'fixture',
+          id: 'model',
+          name: 'Fixture',
+          toolUpdate: 'in-history',
+        },
+        lifetime: lifetime.signal,
+        prepareTeamModelRequest: async (request) => {
+          const prepared = await prepareTeamModelRequest(request, undefined, {
+            tools: true,
+          });
+          if (!prepared || !onFinalize) return prepared;
+          const hook = onFinalize;
+          onFinalize = undefined;
+          return {
+            ...prepared,
+            finalize: prepared.finalize
+              ? (final) => {
+                  const finalized = prepared.finalize!(final);
+                  if (!finalized) return finalized;
+                  return {
+                    ...finalized,
+                    async assertCurrent(signal: AbortSignal) {
+                      hook();
+                      await finalized.assertCurrent?.(signal);
+                    },
+                  };
+                }
+              : undefined,
+          };
+        },
+        resolveCallReference: async () => 'a'.repeat(43),
+      }),
+    );
+
+    const owner = await ctx.agents.create({
+      sessionId,
+      agentOptions: { provider: 'fixture', model: 'model' },
+    });
+    const agent = owner.agent;
+    const runTurn = async (text: string) => {
+      agent.send(
+        createUserMessage({
+          content: [{ type: 'text', text }],
+          source: { kind: 'user', rpcId: randomUUID() as SessionRequestId },
+        }),
+        'next-turn',
+        true,
+      );
+      await agent.whenIdle();
+    };
+
+    try {
+      await ant.set(sessionId, { enabled: true, revision: 0 }, teamEpoch);
+
+      // Turn 1: Execute BOTH Team tool and Subagent tool to seed protected history.
+      nextTools = [
+        {
+          id: ToolCallId(randomUUID()),
+          name: DEntryDelegationToolName,
+          arguments: '{"operation":"list"}',
+        },
+        {
+          id: ToolCallId(randomUUID()),
+          name: 'list_agents',
+          arguments: '{}',
+        },
+      ];
+      nextReply = `Combined ${secretColleague} and ${secretSubagent}`;
+      await runTurn('Seed both team and subagent history');
+      expect(calls).toHaveLength(2);
+      expect(JSON.stringify(calls[1]?.messages)).toContain(secretColleague);
+      expect(JSON.stringify(calls[1]?.messages)).toContain(secretSubagent);
+
+      // Turn 2 (P0 #2): Partial frame where subagent is omitted while team is healthy ->
+      // Team stays from live lease (0 team live reads), subagent recovers via coalesced fallback,
+      // BOTH histories and tools survive!
+      liveTeamReads.mockClear();
+      liveSubagentReads.mockClear();
+      teamLeasePresent = true;
+      subagentLeasePresent = false;
+      leaseReadyReject = true;
+      nextReply = 'Preserved both under subagent-partial frame';
+      await runTurn('Continue with subagent omitted in partial frame');
+      expect(calls).toHaveLength(3);
+      expect(liveTeamReads).not.toHaveBeenCalled();
+      expect(liveSubagentReads).toHaveBeenCalled();
+      expect(JSON.stringify(calls[2]?.messages)).toContain(secretColleague);
+      expect(JSON.stringify(calls[2]?.messages)).toContain(secretSubagent);
+      expect(calls[2]?.tools?.map(({ name }) => name)).toContain(
+        DEntryDelegationToolName,
+      );
+      expect(calls[2]?.tools?.map(({ name }) => name)).toContain('list_agents');
+
+      // Turn 3 (P0 #2): Partial frame where team is omitted while subagent is healthy ->
+      // Subagent stays from live lease (0 subagent live reads), team recovers via coalesced fallback!
+      liveTeamReads.mockClear();
+      liveSubagentReads.mockClear();
+      teamLeasePresent = false;
+      subagentLeasePresent = true;
+      leaseReadyReject = true;
+      nextReply = 'Preserved both under team-partial frame';
+      await runTurn('Continue with team omitted in partial frame');
+      expect(calls).toHaveLength(4);
+      expect(liveSubagentReads).not.toHaveBeenCalled();
+      expect(liveTeamReads).toHaveBeenCalled();
+      expect(JSON.stringify(calls[3]?.messages)).toContain(secretColleague);
+      expect(JSON.stringify(calls[3]?.messages)).toContain(secretSubagent);
+
+      // Direct preparation checks for P1 #2 (multi-waiter abort isolation) & P2 #1 (teamHistory drift):
+      // 1) Two concurrent waiters on failing coalesced subagent live read: caller A aborts,
+      // caller B STILL receives clean AccountToolLeaseUnconfirmedError (not raw 503).
+      teamLeasePresent = true;
+      subagentLeasePresent = false;
+      leaseReadyReject = true;
+      subagentLiveMode = 'blocked-503';
+      subagentWaiterGate = deferred<void>();
+      subagentReadStarted = deferred<void>();
+      liveSubagentReads.mockClear();
+      const baseMessages = [...agent.session.deriveMessages()];
+      const callerA = new AbortController();
+      const callerB = new AbortController();
+      const reqA = prepareTeamModelRequest({
+        provider: 'fixture',
+        model: 'model',
+        sessionId,
+        messages: baseMessages,
+        tools: [],
+        signal: callerA.signal,
+        purpose: 'compaction',
+      });
+      const reqB = prepareTeamModelRequest({
+        provider: 'fixture',
+        model: 'model',
+        sessionId,
+        messages: baseMessages,
+        tools: [],
+        signal: callerB.signal,
+        purpose: 'compaction',
+      });
+      await subagentReadStarted.promise;
+      callerA.abort(Error('caller-a-aborted'));
+      subagentWaiterGate.resolve();
+      await expect(reqA).rejects.toThrow('caller-a-aborted');
+      await expect(reqB).rejects.toBeInstanceOf(
+        AccountToolLeaseUnconfirmedError,
+      );
+      expect(liveSubagentReads).toHaveBeenCalledTimes(1);
+
+      // 1b) P1 #2: Internal liveGrant TimeoutError is converted to AccountToolLeaseUnconfirmedError
+      // instead of leaking bare TimeoutError while caller signal is still alive.
+      teamLiveMode = 'timeout';
+      teamLeasePresent = false;
+      subagentLeasePresent = true;
+      leaseReadyReject = true;
+      await expect(
+        prepareTeamModelRequest({
+          provider: 'fixture',
+          model: 'model',
+          sessionId,
+          messages: baseMessages,
+          tools: [],
+          signal: new AbortController().signal,
+          purpose: 'compaction',
+        }),
+      ).rejects.toBeInstanceOf(AccountToolLeaseUnconfirmedError);
+      teamLiveMode = 'granted';
+
+      // 2) P2 #1: teamHistory exclusion changes between prepareTeamModelRequest and
+      // assertCurrent() -> assertCurrent rejects instead of permitting stale unredacted history.
+      subagentLiveMode = 'granted';
+      teamLeasePresent = true;
+      subagentLeasePresent = true;
+      leaseReadyReject = false;
+      teamHistoryExclusion = undefined;
+      const beforeDriftCalls = calls.length;
+      onFinalize = () => {
+        const previous = teamLeaseController;
+        teamLeaseController = new AbortController();
+        teamHistoryExclusion = { subjects: [colleagueId], returns: [] };
+        previous.abort();
+      };
+      await runTurn('Trigger teamHistory exclusion drift before assertCurrent');
+      expect(calls).toHaveLength(beforeDriftCalls);
+      const driftTurnEnd = agent.session
+        .snapshotEvents()
+        .findLast(({ type }) => type === 'turn/end')?.data;
+      expect(driftTurnEnd).toMatchObject({ reason: { kind: 'error' } });
+    } finally {
+      removeNativeList();
+      await ant.close();
+      await owner.dispose();
+      await releaseToolContext.dispose();
+    }
+  } finally {
+    vi.unstubAllGlobals();
+    lifetime.abort();
+    await ctx.fiber.dispose();
+    await rm(path, { recursive: true, force: true });
+  }
+}, 20_000);

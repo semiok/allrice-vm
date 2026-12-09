@@ -306,7 +306,8 @@ export function createAccountVocationalTools(
       const explicitlyRevoked =
         lifetime.aborted ||
         (error instanceof Error &&
-          error.message === 'D_ENTRY_ACCOUNT_GUEST_REVOKED');
+          (error.message === 'D_ENTRY_ACCOUNT_GUEST_REVOKED' ||
+            error.message === 'PRINCIPAL_EMPLOYEE_SESSION_DENIED'));
       if (explicitlyRevoked && ownsMount() && sequence >= order.applied) {
         order.applied = sequence;
         releaseVocational(agent);

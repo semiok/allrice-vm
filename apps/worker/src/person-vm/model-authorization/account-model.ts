@@ -1356,10 +1356,14 @@ export function createProductionAccountModel(
               if (prepared.scheduleWriteCurrent?.() === false)
                 throw new AccountAuthorityLeaseBusy();
               await assertHostCurrent(activeLink.signal, tx);
+            } else if (tx) {
+              // Never perform remote Guest schedule/catalog or history I/O
+              // inside an open PG transaction.
+              throw new AccountAuthorityLeaseBusy();
             } else {
               await assertOwnerSchedule(
                 guest,
-                (active) => assertHostCurrent(active, tx),
+                (active) => assertHostCurrent(active),
                 session.nativeSessionId,
                 messages,
                 signal,

@@ -1140,14 +1140,19 @@ export function installAccountGoalGuest(
         return refuse();
       }
       const decision = await next();
-      if (decision.kind !== 'enter') return decision;
+      if (decision.kind !== 'enter') {
+        await releaseTools(state, turn)?.catch(() => {});
+        return decision;
+      }
       if (
         decision.messages.filter((item) => item === message).length !== 1 ||
         decision.messages.some(
           (item) => item !== message && !contextInput(item),
         )
-      )
+      ) {
+        await releaseTools(state, turn)?.catch(() => {});
         return refuse();
+      }
       if (active.aborted || ctx.agents.get(agent.id) !== agent) {
         await releaseTools(state, turn)?.catch(() => {});
         return refuse();

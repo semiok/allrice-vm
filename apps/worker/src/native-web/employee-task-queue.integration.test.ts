@@ -12803,30 +12803,50 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       }
       await fenced;
 
+      // Direct withScheduledDispatch(..., tx) without prior withFirstWritePreparation
+      // must fail closed immediately with LEASE_CONFLICT and ZERO in-tx Guest I/O.
+      const catalogBeforeDirectTx = slow.catalogReads();
+      await expect(
+        pool.begin((tx) =>
+          slow.execution.authority.withScheduledDispatch!(
+            slow.call,
+            active,
+            writeSchedule,
+            tx as unknown as Parameters<
+              NonNullable<typeof slow.execution.authority.withScheduledDispatch>
+            >[3],
+          ),
+        ),
+      ).rejects.toMatchObject({ code: 'LEASE_CONFLICT' });
+      expect(slow.catalogReads() - catalogBeforeDirectTx).toBe(0);
+
       for (const { execution, call, carrierReads } of turns) {
         const scheduledDispatch = execution.authority.withScheduledDispatch!;
+        const prepareTurn = execution.authority.withFirstWritePreparation!;
         writes.push(
-          pool.begin(async (tx) => {
-            const [connection] = await tx<
-              { pid: number }[]
-            >`select pg_backend_pid() as pid`;
-            occupied.add(connection!.pid);
-            if (occupied.size === poolSize) allOccupied.resolve();
-            // Every first write must reuse its held transaction, even when
-            // there are no spare connections for the Run and A4 reads.
-            await allOccupied.promise;
-            active.throwIfAborted();
-            await scheduledDispatch(
-              call,
-              active,
-              async (allowed) => {
-                allowed.throwIfAborted();
-                expect(carrierReads.has(tx)).toBe(true);
-                delivered.push(call.execution.runId);
-              },
-              tx as unknown as Parameters<typeof scheduledDispatch>[3],
-            );
-          }),
+          prepareTurn(call, active, () =>
+            pool.begin(async (tx) => {
+              const [connection] = await tx<
+                { pid: number }[]
+              >`select pg_backend_pid() as pid`;
+              occupied.add(connection!.pid);
+              if (occupied.size === poolSize) allOccupied.resolve();
+              // Every first write must reuse its held transaction, even when
+              // there are no spare connections for the Run and A4 reads.
+              await allOccupied.promise;
+              active.throwIfAborted();
+              await scheduledDispatch(
+                call,
+                active,
+                async (allowed) => {
+                  allowed.throwIfAborted();
+                  expect(carrierReads.has(tx)).toBe(true);
+                  delivered.push(call.execution.runId);
+                },
+                tx as unknown as Parameters<typeof scheduledDispatch>[3],
+              );
+            }),
+          ),
         );
       }
       await Promise.race([
@@ -12854,6 +12874,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       const { execution, call, runtimeStop } = turns[0]!;
       const write = vi.fn(async () => {});
       const scheduledDispatch = execution.authority.withScheduledDispatch!;
+      const prepareFirst = execution.authority.withFirstWritePreparation!;
 
       const rollback = Error('restore the persisted evidence');
       const dispatchWith = (tx: TransactionSql) =>
@@ -12864,55 +12885,63 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           tx as unknown as Parameters<typeof scheduledDispatch>[3],
         );
       await expect(
-        db.begin(async (tx) => {
-          await tx`update allrice_runs
-            set execution_spec=execution_spec || ${tx.json({ rootSessionId: randomUUID() })}
-            where id=${call.execution.runId}`;
-          await expect(dispatchWith(tx)).rejects.toMatchObject({
-            code: 'AUTHORIZATION_DENIED',
-          });
-          throw rollback;
-        }),
+        prepareFirst(call, active, () =>
+          db.begin(async (tx) => {
+            await tx`update allrice_runs
+              set execution_spec=execution_spec || ${tx.json({ rootSessionId: randomUUID() })}
+              where id=${call.execution.runId}`;
+            await expect(dispatchWith(tx)).rejects.toMatchObject({
+              code: 'AUTHORIZATION_DENIED',
+            });
+            throw rollback;
+          }),
+        ),
       ).rejects.toBe(rollback);
       await expect(
-        db.begin(async (tx) => {
-          await tx`update allrice_run_events
-            set payload=payload || ${tx.json({ cursor: 45 })}
-            where run_id=${call.execution.runId} and id=${call.execution.executionId}`;
-          await expect(dispatchWith(tx)).rejects.toMatchObject({
-            code: 'AUTHORIZATION_DENIED',
-          });
-          throw rollback;
-        }),
+        prepareFirst(call, active, () =>
+          db.begin(async (tx) => {
+            await tx`update allrice_run_events
+              set payload=payload || ${tx.json({ cursor: 45 })}
+              where run_id=${call.execution.runId} and id=${call.execution.executionId}`;
+            await expect(dispatchWith(tx)).rejects.toMatchObject({
+              code: 'AUTHORIZATION_DENIED',
+            });
+            throw rollback;
+          }),
+        ),
       ).rejects.toBe(rollback);
       await expect(
-        db.begin(async (tx) => {
-          await tx`update allrice_d_entry_account_hosts set job_id=${randomUUID()}
-            where person_id=${call.vm.personId}`;
-          await expect(dispatchWith(tx)).rejects.toMatchObject({
-            code: 'RUNTIME_NOT_READY',
-          });
-          throw rollback;
-        }),
+        prepareFirst(call, active, () =>
+          db.begin(async (tx) => {
+            await tx`update allrice_d_entry_account_hosts set job_id=${randomUUID()}
+              where person_id=${call.vm.personId}`;
+            await expect(dispatchWith(tx)).rejects.toMatchObject({
+              code: 'RUNTIME_NOT_READY',
+            });
+            throw rollback;
+          }),
+        ),
       ).rejects.toBe(rollback);
 
       const stopped = Error('fixture account runtime stopped');
       await expect(
-        pool.begin(async (tx) => {
-          await scheduledDispatch(
-            call,
-            active,
-            async (beforeWire) => {
-              // The SQL and native proof are complete. The task runtime can
-              // still stop while transport is about to write its first bytes.
-              runtimeStop.abort(stopped);
-              expect(active.aborted).toBe(false);
-              beforeWire.throwIfAborted();
-              await write();
-            },
-            tx as unknown as Parameters<typeof scheduledDispatch>[3],
-          );
-        }),
+        prepareFirst(call, active, () =>
+          pool.begin(async (tx) => {
+            await scheduledDispatch(
+              call,
+              active,
+              async (beforeWire) => {
+                // The SQL and native proof are complete. The task runtime can
+                // still stop while transport is about to write its first bytes.
+                runtimeStop.abort(stopped);
+                expect(active.aborted).toBe(false);
+                beforeWire.throwIfAborted();
+                await write();
+              },
+              tx as unknown as Parameters<typeof scheduledDispatch>[3],
+            );
+          }),
+        ),
       ).rejects.toBe(stopped);
       expect(write).not.toHaveBeenCalled();
     } finally {

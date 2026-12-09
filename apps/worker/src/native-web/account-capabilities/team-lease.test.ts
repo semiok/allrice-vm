@@ -332,4 +332,39 @@ it('wakes a sleeping reconnect in ready(), throws AccountToolLeaseUnconfirmedErr
   } finally {
     await outage.leases.close();
   }
-});
+
+  // Partial frames with one capability omitted (undefined) do NOT advance the
+  // missing capability's readyThrough window; ready() throws unconfirmed instead
+  // of silently treating it as revoked/absent.
+  for (const omitted of ['subagent', 'team'] as const) {
+    const partial = fixture();
+    try {
+      const frame = { ...partial.snapshot };
+      delete frame[omitted];
+      partial.send(frame);
+      const present = omitted === 'team' ? 'subagent' : 'team';
+      await vi.waitFor(() =>
+        expect(partial.leases.read(partial.agent, present)?.epoch).toBe(
+          partial.snapshot[present],
+        ),
+      );
+      expect(partial.leases.read(partial.agent, omitted)).toBeUndefined();
+      await expect(
+        partial.leases.ready(partial.agent, AbortSignal.timeout(3_000)),
+      ).rejects.toBeInstanceOf(AccountToolLeaseUnconfirmedError);
+      // Sending a complete frame confirms both capabilities immediately.
+      partial.send({
+        ...partial.snapshot,
+        expiresAt: performance.now() + 2_500,
+      });
+      await expect(
+        partial.leases.ready(partial.agent, AbortSignal.timeout(2_000)),
+      ).resolves.toBeUndefined();
+      expect(partial.leases.read(partial.agent, omitted)?.epoch).toBe(
+        partial.snapshot[omitted],
+      );
+    } finally {
+      await partial.leases.close();
+    }
+  }
+}, 15_000);

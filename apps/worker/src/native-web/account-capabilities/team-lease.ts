@@ -146,7 +146,7 @@ export function createAccountToolLeases(input: {
     {
       stop: AbortController;
       changed: AbortController;
-      readyThrough: number;
+      readyThrough: Record<AccountToolGrantKind, number>;
       terminal: boolean;
       waiters: number;
       transientFailures: number;
@@ -162,6 +162,15 @@ export function createAccountToolLeases(input: {
   const kinds = ['team', 'subagent'] as const;
   const lost = () => Error('D_ENTRY_ACCOUNT_TOOL_LEASE_LOST');
   const observers = new Set<Promise<void>>();
+
+  function isReady(root: Root) {
+    const now = performance.now();
+    return (
+      !root.mounting &&
+      root.readyThrough.team > now &&
+      root.readyThrough.subagent > now
+    );
+  }
 
   function wake(root: Root) {
     const current = root.changed;
@@ -293,8 +302,12 @@ export function createAccountToolLeases(input: {
               const epoch = frame[kind];
               if (epoch === undefined) {
                 // A failed renewal keeps at most the old proof's remaining
-                // lifetime. A confirmed delegation suspends it immediately.
-                if (frame.delegationActive) invalidate(root, kind);
+                // lifetime and never advances this capability's ready window.
+                // A confirmed delegation suspends it immediately.
+                if (frame.delegationActive) {
+                  invalidate(root, kind);
+                  root.readyThrough[kind] = expiresAt;
+                }
                 continue;
               }
               const blocked = frame.delegationActive;
@@ -332,10 +345,10 @@ export function createAccountToolLeases(input: {
                   Math.max(0, expiresAt - performance.now()),
                 ).unref(),
               };
+              root.readyThrough[kind] = expiresAt;
             }
             mountTeam(agent, root);
             root.transientFailures = 0;
-            root.readyThrough = expiresAt;
             wake(root);
           }
         }
@@ -349,7 +362,8 @@ export function createAccountToolLeases(input: {
       connection.abort();
       root.binding = undefined;
       root.returnNotices = undefined;
-      root.readyThrough = 0;
+      root.readyThrough.team = 0;
+      root.readyThrough.subagent = 0;
       for (const kind of kinds) invalidate(root, kind);
       wake(root);
     }
@@ -380,12 +394,7 @@ export function createAccountToolLeases(input: {
       caller.throwIfAborted();
       input.lifetime.throwIfAborted();
       const root = roots.get(agent);
-      if (
-        !root ||
-        root.terminal ||
-        root.stop.signal.aborted ||
-        (root.readyThrough > performance.now() && !root.mounting)
-      )
+      if (!root || root.terminal || root.stop.signal.aborted || isReady(root))
         return;
       const windowMs = 1_500;
       const deadline = AbortSignal.any([
@@ -399,11 +408,7 @@ export function createAccountToolLeases(input: {
       try {
         // Timed-out calls detach from the state change signal immediately.
         while (!deadline.aborted) {
-          if (
-            root.terminal ||
-            (root.readyThrough > performance.now() && !root.mounting)
-          )
-            return;
+          if (root.terminal || isReady(root)) return;
           await delay(windowMs, undefined, {
             signal: AbortSignal.any([deadline, root.changed.signal]),
             ref: false,
@@ -414,12 +419,7 @@ export function createAccountToolLeases(input: {
       }
       caller.throwIfAborted();
       input.lifetime.throwIfAborted();
-      if (
-        root.stop.signal.aborted ||
-        root.terminal ||
-        (root.readyThrough > performance.now() && !root.mounting)
-      )
-        return;
+      if (root.stop.signal.aborted || root.terminal || isReady(root)) return;
       throw new AccountToolLeaseUnconfirmedError();
     },
     watch(agent: Agent) {
@@ -436,7 +436,7 @@ export function createAccountToolLeases(input: {
       const root: Root = {
         stop: new AbortController(),
         changed: new AbortController(),
-        readyThrough: 0,
+        readyThrough: { team: 0, subagent: 0 },
         terminal: false,
         waiters: 0,
         transientFailures: 0,

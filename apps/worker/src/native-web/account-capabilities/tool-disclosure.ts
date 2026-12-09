@@ -332,7 +332,7 @@ export function readAccountToolDisclosure(
         // File bytes can enter at model dispatch through a human input or
         // a native reminder, without a corresponding tool result.
         if (
-          kind === 'brand-media' &&
+          (kind === 'brand-media' || kind === 'goal') &&
           !hasUnprovenFileInput &&
           (inputKind === 'user' || inputKind === 'schedule')
         ) {
@@ -340,10 +340,22 @@ export function readAccountToolDisclosure(
             event.data.content,
             inputKind === 'schedule',
           );
-          if (inputs)
+          if (inputs) {
             for (const pin of inputs)
               turnSources.set(brandMediaHistoryKey(pin), pin);
-          else hasUnprovenFileInput = true;
+            if (kind === 'goal' && inputs.length > 0)
+              restrictedSequences.add(event.seq);
+          } else {
+            hasUnprovenFileInput = true;
+            if (kind === 'goal') restrictedSequences.add(event.seq);
+          }
+        } else if (
+          kind === 'goal' &&
+          source.kind !== 'compact-checkpoint' &&
+          event.data.content.some((block) => block.type !== 'text')
+        ) {
+          hasUnprovenFileInput = true;
+          restrictedSequences.add(event.seq);
         }
         if (inputKind === 'schedule' || inputKind === 'goal') {
           if (firstInput) boundaries.add(id);
@@ -424,7 +436,9 @@ export function readAccountToolDisclosure(
         afterMemoryFrame =
           kind === 'brand-media'
             ? !frame?.memoryDigest || usesBrandMediaMemory(frame)
-            : usesMemory || (!projected && !cleanMemory);
+            : kind === 'goal'
+              ? usesMemory || (!projected && !cleanMemory)
+              : false;
         if (afterMemoryFrame) memorySequences.add(event.seq);
         if (frame) {
           const sources = new Map(turnSources);
@@ -449,16 +463,21 @@ export function readAccountToolDisclosure(
           projectedReplies.add(id);
         }
         // Older model calls can have received Host memory without a native
-        // tool call. Retain ordinary replies only when they prove empty Host
-        // memory and no prior restricted or memory-tainted context.
+        // tool call. Goal rounds retain ordinary replies only when they prove
+        // empty Host memory and zero prior restricted, file/non-text, or
+        // memory-tainted inputs; human-tools rounds remain strictly projected.
         const derived: boolean =
           kind === 'brand-media'
             ? !projected && restrictedSequences.size > 0
-            : (!projected &&
-                (!cleanMemory ||
-                  restrictedSequences.size > 0 ||
-                  memorySequences.size > 0)) ||
-              usesMemory;
+            : kind === 'goal'
+              ? (!projected &&
+                  (!cleanMemory ||
+                    restrictedSequences.size > 0 ||
+                    memorySequences.size > 0 ||
+                    hasUnprovenFileInput ||
+                    turnSources.size > 0)) ||
+                usesMemory
+              : !projected;
         if (derived) hide(id, event.seq);
         calls.clear();
         brandDataCalls.clear();

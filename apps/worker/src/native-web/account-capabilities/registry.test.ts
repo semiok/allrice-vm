@@ -69,7 +69,13 @@ it('keeps vocational tools registered on transient short-read failures and immed
   );
   const ref = 'vocational:skill-author';
   const toolName = 'mcp__allrice__vocational_skill_author';
-  let mode: 'allow' | 'timeout' | 'unavailable' | 'revoked' | 'empty' = 'allow';
+  let mode:
+    | 'allow'
+    | 'timeout'
+    | 'unavailable'
+    | 'revoked'
+    | 'session-denied'
+    | 'empty' = 'allow';
   const agent = { id: 'vocational-root' } as unknown as Agent;
   const vocational = createAccountVocationalTools(
     toolContext,
@@ -82,6 +88,8 @@ it('keeps vocational tools registered on transient short-read failures and immed
         throw new DOMException('short read timed out', 'TimeoutError');
       if (mode === 'unavailable')
         throw Error('D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE');
+      if (mode === 'session-denied')
+        throw Error('PRINCIPAL_EMPLOYEE_SESSION_DENIED');
       throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
     },
   );
@@ -131,6 +139,19 @@ it('keeps vocational tools registered on transient short-read failures and immed
     await expect(
       vocational.registration.refresh(agent, lifetime.signal),
     ).rejects.toThrow('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+    expect(vocational.registration.definition(agent, toolName)).toBeUndefined();
+    expect(ctx.tools.get(toolName, agent)).toBeUndefined();
+
+    // Explicit session-binding denial immediately unregisters the vocational tool.
+    mode = 'allow';
+    await expect(
+      vocational.registration.refresh(agent, lifetime.signal),
+    ).resolves.toBe(true);
+    expect(vocational.registration.definition(agent, toolName)).toBeDefined();
+    mode = 'session-denied';
+    await expect(
+      vocational.registration.refresh(agent, lifetime.signal),
+    ).rejects.toThrow('PRINCIPAL_EMPLOYEE_SESSION_DENIED');
     expect(vocational.registration.definition(agent, toolName)).toBeUndefined();
     expect(ctx.tools.get(toolName, agent)).toBeUndefined();
 

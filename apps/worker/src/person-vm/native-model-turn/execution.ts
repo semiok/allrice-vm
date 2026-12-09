@@ -1851,7 +1851,7 @@ export function createProductionNativeModelExecution(
             current: AbortSignal,
             tx?: BusinessTransaction,
             directGuard?: () => boolean,
-            recheckCatalogInDispatch = false,
+            recheckLegacyCatalog = false,
           ) => {
             const scheduleReading = new AbortController();
             try {
@@ -1881,7 +1881,7 @@ export function createProductionNativeModelExecution(
                   throw new AccountAuthorityLeaseBusy();
               }
               const observe = (checking: AbortSignal) => verify(checking, tx);
-              if (recheckCatalogInDispatch) {
+              if (recheckLegacyCatalog) {
                 await assertOwnerSchedule(
                   profile.owner,
                   observe,
@@ -1908,43 +1908,24 @@ export function createProductionNativeModelExecution(
           if (owned.business) {
             if (transaction && !tx) return reject();
             if (!preparedSchedule && owned.account) {
-              // Direct callers that skipped withFirstWritePreparation still
-              // decouple remote Guest schedule/catalog I/O from the PG
-              // advisory lock (and from the PG transaction when tx is absent).
-              if (!tx && owned.account.withPreparedScheduleWrite) {
-                await owned.account.withPreparedScheduleWrite(locked, () =>
-                  owned.business!.withDispatch(
-                    locked,
-                    (innerTx, current) =>
-                      verifyAndDispatch(
-                        current,
-                        innerTx,
-                        owned.account?.readPreparedScheduleWrite?.()
-                          ?.scheduleWriteCurrent,
-                      ),
-                    undefined,
-                  ),
-                );
-                return;
-              }
-              const directGuardLife = new AbortController();
-              try {
-                const directGuard = owned.account.guest.scheduleWriteGuard?.(
-                  call.native.sessionId,
-                  ids,
-                  directGuardLife.signal,
-                );
-                if (directGuard?.() === false)
-                  throw new AccountAuthorityLeaseBusy();
-                await owned.business.withDispatch(
+              // Direct callers without an open PG tx prepare outside PG first.
+              // Callers holding an open PG tx must have prepared via
+              // withFirstWritePreparation so remote Guest I/O never runs in tx.
+              if (tx || !owned.account.withPreparedScheduleWrite)
+                throw new AccountAuthorityLeaseBusy();
+              await owned.account.withPreparedScheduleWrite(locked, () =>
+                owned.business!.withDispatch(
                   locked,
                   (innerTx, current) =>
-                    verifyAndDispatch(current, innerTx, directGuard),
-                  tx,
-                );
-              } finally {
-                directGuardLife.abort();
-              }
+                    verifyAndDispatch(
+                      current,
+                      innerTx,
+                      owned.account?.readPreparedScheduleWrite?.()
+                        ?.scheduleWriteCurrent,
+                    ),
+                  undefined,
+                ),
+              );
               return;
             }
             await owned.business.withDispatch(
@@ -1955,15 +1936,10 @@ export function createProductionNativeModelExecution(
             return;
           }
           if (!profile.endpoint) return reject();
-          if (!transaction) {
-            await assertOwnerSchedule(
-              profile.owner,
-              (checking) => verify(checking),
-              call.native.sessionId,
-              owned.scheduled,
-              locked,
-            );
-          }
+          // Legacy non-account D-Entry scheduled path (no PG advisory lock
+          // `lockAccountSchedule`; holds row-level FOR SHARE via
+          // `withDEntryScheduledRootAuthority` to fence `allrice_chat_sessions`
+          // archival during the final native catalog check).
           await withDEntryScheduledRootAuthority(
             call.vm,
             profile.endpoint,
@@ -1977,12 +1953,7 @@ export function createProductionNativeModelExecution(
                     owned.scope.scheduled.rootOriginDigest)
               )
                 return reject();
-              await verifyAndDispatch(
-                current,
-                undefined,
-                undefined,
-                Boolean(transaction),
-              );
+              await verifyAndDispatch(current, undefined, undefined, true);
             },
             {
               transaction,

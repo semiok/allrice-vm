@@ -2115,6 +2115,141 @@ it('preserves provably clean ordinary assistant replies for Goal rounds while ke
       cleanReply2.id,
       goalInput.id,
     ]);
+
+    // Scheduled / human-tools disclosure remains strictly projected (never
+    // exposes ordinary unprojected human replies).
+    const scheduledDisclosure = readAccountToolDisclosure(
+      session.snapshotEvents(),
+      (name) => name.startsWith('mcp__allrice__'),
+      'human-tools',
+    );
+    expect(scheduledDisclosure.hidden.has(cleanReply1.id)).toBe(true);
+    expect(scheduledDisclosure.hidden.has(cleanReply2.id)).toBe(true);
+
+    // Negative 3 (P0 #1): Even with empty personal memory digest, any file
+    // mention, share link, reference revision link, or non-text attachment in
+    // a human turn taints that reply and all subsequent unprojected replies
+    // for Goal disclosure.
+    const vectors = [
+      {
+        label: 'file-quote',
+        content: [
+          {
+            type: 'text' as const,
+            text: '[allrice-file:v1:%7B%22id%22%3A%22secret-doc%22%7D]',
+          },
+        ],
+      },
+      {
+        label: 'share-link',
+        content: [
+          {
+            type: 'text' as const,
+            text: 'Check https://allrice.example/r/AbCdEfGhIjKlMnOpQrStUv',
+          },
+        ],
+      },
+      {
+        label: 'reference-link',
+        content: [
+          {
+            type: 'text' as const,
+            text: 'See https://allrice.example/chatflow?referenceRevision=1&referenceSource=library&workspaceId=ws-1',
+          },
+        ],
+      },
+      {
+        label: 'non-text-attachment',
+        content: [
+          {
+            type: 'image' as const,
+            source: {
+              type: 'base64' as const,
+              mediaType: 'image/png',
+              data: 'AA==',
+            },
+          },
+        ],
+      },
+    ];
+    for (const vector of vectors) {
+      const isolatedSession = ctx.sessions.create(
+        SessionId(`goal-file-taint-${vector.label}`),
+        {},
+      );
+      isolatedSession.append('turn/start', { turn: 1 });
+      const s1 = isolatedSession.append('step/start', { turn: 1, step: 1 });
+      isolatedSession.append(
+        'user/message',
+        createUserMessage({
+          content: vector.content as never,
+          source: { kind: 'user' },
+        }),
+        append,
+      );
+      appendPluginRecord(isolatedSession, accountHistoryRecord, {
+        phase: 'assistant',
+        anchor: s1.seq,
+        claims: {},
+        disclosurePolicy: accountDisclosurePolicy,
+        modelMemoryDigest: emptyMemoryDigest,
+      });
+      const taintedReply = createAssistantMessage({
+        source: { provider: 'openai', model: 'fixture' },
+        content: [{ type: 'text', text: `Summary of ${vector.label}` }],
+      });
+      isolatedSession.append(
+        'assistant/message',
+        { message: taintedReply, turn: 1, step: 1, stream: [] },
+        append,
+      );
+      isolatedSession.append('step/end', { turn: 1, step: 1 });
+      isolatedSession.append('turn/end', {
+        turn: 1,
+        reason: { kind: 'completed' },
+      });
+
+      isolatedSession.append('turn/start', { turn: 2 });
+      const s2 = isolatedSession.append('step/start', { turn: 2, step: 1 });
+      isolatedSession.append(
+        'user/message',
+        createUserMessage({
+          content: [{ type: 'text', text: 'Follow-up plain text question' }],
+          source: { kind: 'user' },
+        }),
+        append,
+      );
+      appendPluginRecord(isolatedSession, accountHistoryRecord, {
+        phase: 'assistant',
+        anchor: s2.seq,
+        claims: {},
+        disclosurePolicy: accountDisclosurePolicy,
+        modelMemoryDigest: emptyMemoryDigest,
+      });
+      const followupReply = createAssistantMessage({
+        source: { provider: 'openai', model: 'fixture' },
+        content: [{ type: 'text', text: 'Follow-up after file input' }],
+      });
+      isolatedSession.append(
+        'assistant/message',
+        { message: followupReply, turn: 2, step: 1, stream: [] },
+        append,
+      );
+      isolatedSession.append('step/end', { turn: 2, step: 1 });
+      isolatedSession.append('turn/end', {
+        turn: 2,
+        reason: { kind: 'completed' },
+      });
+
+      const disclosure = readAccountToolDisclosure(
+        isolatedSession.snapshotEvents(),
+        (name) => name.startsWith('mcp__allrice__'),
+        'goal',
+      );
+      expect(disclosure.hidden.has(taintedReply.id), vector.label).toBe(true);
+      expect(disclosure.hidden.has(followupReply.id), vector.label).toBe(true);
+    }
+
     lifetime.abort();
   } finally {
     await ctx.fiber.dispose();
