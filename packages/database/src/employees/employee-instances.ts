@@ -773,30 +773,48 @@ async function materializeGeneralInstances(
     ? sql`and a.organization_id=${scope.organizationId} and a.workspace_id=${scope.workspaceId}
         and a.user_id=${actorId(scope)} and ${activeAssignmentPredicate(sql)}`
     : sql``;
-  const [inserted] = await sql<
-    { organization_id: string; workspace_id: string; owner_id: string }[]
+  const inserted = await sql<
+    {
+      id: string;
+      organization_id: string;
+      workspace_id: string;
+      owner_id: string;
+    }[]
   >`insert into allrice_employee_instances
     (id,organization_id,workspace_id,owner_id,assignment_id,kind,creation_version_id)
     select a.id,a.organization_id,a.workspace_id,a.user_id,a.id,'general',a.employee_version_id
     from allrice_employee_assignments a
     join allrice_employees e on e.id=a.employee_id
     where a.id=any(${ids}::uuid[]) ${eligible}
-    order by a.id
-    on conflict(id) do nothing returning organization_id,workspace_id,owner_id`;
+    order by a.id ${scope ? sql`for share of a` : sql``}
+    on conflict(id) do nothing returning id,organization_id,workspace_id,owner_id`;
   const owned = scope
     ? sql`and i.organization_id=${scope.organizationId} and i.workspace_id=${scope.workspaceId}
         and i.owner_id=${actorId(scope)} and i.kind='general'`
     : sql``;
-  await sql`insert into allrice_employee_instance_revisions(instance_id,revision,profile,operation)
+  const assignment = scope
+    ? sql`join allrice_employee_assignments a on a.id=i.assignment_id
+    join allrice_employees e on e.id=a.employee_id`
+    : sql``;
+  const revisions = await sql<
+    { instance_id: string }[]
+  >`insert into allrice_employee_instance_revisions(instance_id,revision,profile,operation)
     select i.id,1,'{}'::jsonb,'create' from allrice_employee_instances i
-    where i.id=any(${ids}::uuid[]) ${owned}
+    ${assignment}
+    where i.id=any(${ids}::uuid[]) ${owned} ${eligible}
     order by i.id
-    on conflict(instance_id,revision) do nothing`;
-  if (inserted)
+    on conflict(instance_id,revision) do nothing returning instance_id`;
+  if (scope) {
+    const initialized = new Set(revisions.map((row) => row.instance_id));
+    if (inserted.some((row) => !initialized.has(row.id)))
+      throw new DataAccessError('authorization_denied');
+  }
+  const [owner] = inserted;
+  if (owner)
     await notifyNativeRosterInsert(sql, 'allrice_employee_instances', {
-      organizationId: inserted.organization_id,
-      workspaceId: inserted.workspace_id,
-      personId: inserted.owner_id,
+      organizationId: owner.organization_id,
+      workspaceId: owner.workspace_id,
+      personId: owner.owner_id,
     });
 }
 

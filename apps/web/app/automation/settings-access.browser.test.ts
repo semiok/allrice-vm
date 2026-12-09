@@ -262,7 +262,7 @@ createRoot(document.getElementById('root')).render(location.pathname === '/prefs
         try {
           await page.goto(origin + '/prefs');
           const size = page.getByLabel('字号');
-          expect(await size.textContent()).toBe('21');
+          await expect.poll(() => size.textContent()).toBe('21');
           currentLogin = login(3, 8);
           await page.evaluate(() =>
             document.dispatchEvent(new Event('visibilitychange')),

@@ -127,7 +127,10 @@ export function useSettingsLoginScope(workspaceId?: string) {
         });
     }
     function visibilityChanged() {
-      if (document.visibilityState === 'visible') check();
+      if (document.visibilityState === 'hidden') {
+        cancel();
+        setSnapshot(undefined);
+      } else check();
     }
     function restore(event: PageTransitionEvent) {
       if (event.persisted) {
@@ -176,6 +179,9 @@ export function usePersonalPreferences(
   );
   const login = useRef<SettingsLogin | null>(null);
   const saving = useRef(false);
+  const [confirmedLogin, setConfirmedLogin] = useState<SettingsLogin | null>(
+    null,
+  );
   const [snapshot, setSnapshot] = useState<{
     scope: string;
     sessionId?: string;
@@ -232,6 +238,7 @@ export function usePersonalPreferences(
         denied = settingsAccessLost(response.status) || response.status === 409;
         if (denied) {
           login.current = null;
+          setConfirmedLogin(null);
           setSnapshot({ scope, pending: false, denied: true });
         }
         const result = await readJson<{
@@ -244,6 +251,7 @@ export function usePersonalPreferences(
         }
         const preferences = UserPreferencesSchema.parse(result.preferences);
         if (current() && !controller.signal.aborted) {
+          setConfirmedLogin(identity);
           setSnapshot({
             scope,
             sessionId: identity.sessionId,
@@ -257,7 +265,10 @@ export function usePersonalPreferences(
           denied ||=
             error instanceof SettingsLoginError &&
             settingsAccessLost(error.status);
-          if (denied) login.current = null;
+          if (denied) {
+            login.current = null;
+            setConfirmedLogin(null);
+          }
           setSnapshot((previous) => ({
             ...(!denied && previous?.scope === scope ? previous : {}),
             ...(denied && { denied }),
@@ -292,15 +303,18 @@ export function usePersonalPreferences(
   }, [execute, scope]);
   useEffect(() => {
     let checking: AbortController | undefined;
-    function clear() {
+    function cancelRequests() {
+      checking?.abort();
+      checking = undefined;
       request.current?.abort();
       request.current = null;
       reading.current = null;
-      login.current = null;
       saving.current = false;
     }
     function invalidate() {
-      clear();
+      cancelRequests();
+      login.current = null;
+      setConfirmedLogin(null);
       setSnapshot({
         scope,
         pending: false,
@@ -317,11 +331,12 @@ export function usePersonalPreferences(
       void readSettingsLogin(controller.signal, headers)
         .then((next) => {
           if (
-            !controller.signal.aborted &&
-            (login.current ?? bootstrapLogin) === previous &&
-            !sameSettingsLogin(previous, next)
+            controller.signal.aborted ||
+            (login.current ?? bootstrapLogin) !== previous
           )
-            invalidate();
+            return;
+          if (sameSettingsLogin(previous, next)) setConfirmedLogin(next);
+          else invalidate();
         })
         .catch((cause: unknown) => {
           if (
@@ -336,27 +351,51 @@ export function usePersonalPreferences(
           if (checking === controller) checking = undefined;
         });
     }
-    function leave() {
-      checking?.abort();
-      checking = undefined;
-      if (login.current || bootstrapLogin) invalidate();
-      else clear();
+    function visibilityChanged() {
+      if (document.visibilityState === 'hidden') {
+        cancelRequests();
+        setConfirmedLogin(null);
+        setSnapshot((current) =>
+          current?.scope === scope ? { ...current, pending: false } : current,
+        );
+      } else recheck();
     }
-    document.addEventListener('visibilitychange', recheck);
+    function leave() {
+      if (login.current || bootstrapLogin) invalidate();
+      else cancelRequests();
+    }
+    recheck();
+    document.addEventListener('visibilitychange', visibilityChanged);
     window.addEventListener('pagehide', leave);
     return () => {
-      checking?.abort();
-      clear();
-      document.removeEventListener('visibilitychange', recheck);
+      cancelRequests();
+      login.current = null;
+      document.removeEventListener('visibilitychange', visibilityChanged);
       window.removeEventListener('pagehide', leave);
     };
   }, [bootstrapLogin, headers, scope]);
-  const value = own?.preferences ?? {
+  const confirmed =
+    confirmedLogin?.viewerId === viewerId &&
+    confirmedLogin?.organizationId === organizationId
+      ? confirmedLogin
+      : null;
+  const fromWorkspace =
+    eligibleBootstrap &&
+    confirmed &&
+    sameSettingsLogin(confirmed, eligibleBootstrap);
+  const fromRequest =
+    confirmed && own?.sessionId === confirmed.sessionId
+      ? own.preferences
+      : undefined;
+  const value = fromRequest ?? {
     ...defaultUserPreferences,
-    ...(eligibleBootstrap && workspace?.preferences),
+    ...(fromWorkspace && workspace?.preferences),
   };
   // Each newly read or saved value is what the server holds: the theme follows.
-  const appearance = viewerId ? value.appearance : null;
+  const appearance =
+    viewerId && (confirmed || own?.denied || !bootstrapLogin)
+      ? value.appearance
+      : null;
   useEffect(() => {
     if (appearance) setAppearance(appearance);
   }, [appearance]);
@@ -368,7 +407,7 @@ export function usePersonalPreferences(
     value,
     pending: own?.pending ?? false,
     error: own?.error,
-    available: !!viewerId && !own?.denied,
+    available: !!viewerId && !own?.denied && (!bootstrapLogin || !!confirmed),
     reload,
     setPreferences: (value: UserPreferencesInput) => execute(value),
     setStreamingOutput: (value: boolean) => execute({ streamingOutput: value }),

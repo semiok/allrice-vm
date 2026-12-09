@@ -103,6 +103,24 @@ function workspaceAdminScope(
     actorId: context.actor.id,
   });
 }
+function workspaceMemberQuery(
+  tx: Database | Tx,
+  scope: McpScope,
+  lock: boolean,
+  loginSessionId?: string,
+) {
+  const session = loginSessionId
+    ? tx`join allrice_sessions s on s.id=${loginSessionId} and s.user_id=u.id
+        and s.revoked_at is null and s.expires_at>clock_timestamp()`
+    : tx``;
+  return tx`select m.id from allrice_memberships m join allrice_users u on u.id=m.user_id
+    join allrice_organizations o on o.id=m.organization_id join allrice_workspaces w on w.id=${scope.workspaceId} and w.organization_id=o.id
+    ${session}
+    where m.organization_id=${scope.organizationId} and m.user_id=${scope.actorId} and m.active and m.role in ('admin','member')
+    and (m.workspace_id is null or m.workspace_id=${scope.workspaceId}) and u.status='active' and o.archived_at is null and w.archived_at is null
+    ${lock ? tx`for share of m,u,o,w${loginSessionId ? tx`,s` : tx``}` : tx``}`;
+}
+
 async function workspaceCurrentAdmin(
   tx: Database | Tx,
   scope: McpScope,
@@ -110,17 +128,7 @@ async function workspaceCurrentAdmin(
   lock = true,
   loginSessionId?: string,
 ) {
-  const session = loginSessionId
-    ? tx`join allrice_sessions s on s.id=${loginSessionId} and s.user_id=u.id
-        and s.revoked_at is null and s.expires_at>clock_timestamp()`
-    : tx``;
-  const [row] =
-    await tx`select m.id from allrice_memberships m join allrice_users u on u.id=m.user_id
-    join allrice_organizations o on o.id=m.organization_id join allrice_workspaces w on w.id=${scope.workspaceId} and w.organization_id=o.id
-    ${session}
-    where m.organization_id=${scope.organizationId} and m.user_id=${scope.actorId} and m.active and m.role in ('admin','member')
-    and (m.workspace_id is null or m.workspace_id=${scope.workspaceId}) and u.status='active' and o.archived_at is null and w.archived_at is null
-    ${lock ? tx`for share of m,u,o,w${loginSessionId ? tx`,s` : tx``}` : tx``}`;
+  const [row] = await workspaceMemberQuery(tx, scope, lock, loginSessionId);
   if (
     !row ||
     (!member &&
@@ -247,6 +255,14 @@ export function createMcpStore(
     const [row] =
       await tx`select binding_id from allrice_mcp_binding_config where binding_id=${UuidSchema.parse(bindingId)} and organization_id=${scope.organizationId} and workspace_id=${scope.workspaceId} for update`;
     if (!row) throw new McpError('MCP_DENIED');
+    if (options.browserLoginSessionId) {
+      // The session SHARE lock serializes revocations; time can elapse while
+      // waiting for the binding lock.
+      const [live] = await tx`select id from allrice_sessions
+        where id=${options.browserLoginSessionId} and user_id=${scope.actorId}
+          and revoked_at is null and expires_at>clock_timestamp()`;
+      if (!live) throw new McpError('MCP_DENIED');
+    }
   }
   async function publicConnection(scope: McpScope, bindingId: string) {
     const row = await read(scope, bindingId);
@@ -337,6 +353,8 @@ export function createMcpStore(
         : {};
       let existingId: string | undefined;
       await db().begin(async (tx) => {
+        if (options.browserLoginSessionId && options.memberManaged)
+          await tx`select id from allrice_organizations where id=${scope.organizationId} for share`;
         await tx`select id from allrice_workspaces where id=${scope.workspaceId} and organization_id=${scope.organizationId} for update`;
         await currentAdmin(tx, scope);
         if (requireGithubOAuth && !(await githubMcpOAuthReady(tx)))
@@ -368,9 +386,17 @@ export function createMcpStore(
     ) {
       const scope = adminScope(context, workspaceId);
       const sql = db();
-      await currentAdmin(sql, scope, false);
-      const rows = await sql<(PublicConnectionRow & { tools: ToolRow[] })[]>`
-        with visible as (
+      const login =
+        options.memberManaged && !options.administration
+          ? options.browserLoginSessionId
+          : undefined;
+      if (!login) await currentAdmin(sql, scope, false);
+      const allowed = login
+        ? sql`exists(${workspaceMemberQuery(sql, scope, false, login)})`
+        : sql`true`;
+      type Listed = (PublicConnectionRow & { tools: ToolRow[] }) | { id: null };
+      const rows = await sql<(Listed & { allowed: boolean })[]>`
+        with authorized as (select ${allowed} as allowed), visible as (
           select b.id,b.connector_id as definition_id,b.workspace_id,d.name,
             c.endpoint,c.revision,c.managed_by,c.auth_kind,c.oauth_stage,
             coalesce(not m.connected,false) as disconnected,
@@ -386,6 +412,7 @@ export function createMcpStore(
           where c.transport='streamable_http' and c.organization_id=${scope.organizationId}
             and c.workspace_id=${scope.workspaceId}
             and (c.managed_by is null or c.managed_by=${scope.actorId})
+            and (select allowed from authorized)
             ${
               page
                 ? sql`and (${page.afterId}::uuid is null or c.binding_id>${page.afterId})
@@ -406,11 +433,14 @@ export function createMcpStore(
           join allrice_mcp_tool_revisions r on r.id=g.revision_id
           group by g.binding_id
         )
-        select v.*,coalesce(e.tools,'[]'::jsonb) as tools
-        from visible v left join exposed e on e.binding_id=v.id
+        select a.allowed,v.*,coalesce(e.tools,'[]'::jsonb) as tools
+        from authorized a left join visible v on a.allowed left join exposed e on e.binding_id=v.id
         order by v.id
       `;
-      return rows.map((row) => projectConnection(row, row.tools));
+      if (!rows[0]?.allowed) throw new McpError('MCP_DENIED');
+      return rows.flatMap((row) =>
+        row.id === null ? [] : [projectConnection(row, row.tools)],
+      );
     },
     async rotate(
       context: RequestContext,
@@ -420,7 +450,7 @@ export function createMcpStore(
       const token = McpBearerSchema.parse(input.bearerToken);
       await db().begin(async (tx) => {
         await currentAdmin(tx, scope);
-        await tx`select binding_id from allrice_mcp_binding_config where binding_id=${UuidSchema.parse(input.connectionId)} and organization_id=${scope.organizationId} and workspace_id=${scope.workspaceId} for update`;
+        await lockConnection(scope, input.connectionId, tx);
         const row = await read(scope, input.connectionId, tx);
         if (options.memberManaged && row.managed_by !== scope.actorId)
           throw new McpError('MCP_DENIED');

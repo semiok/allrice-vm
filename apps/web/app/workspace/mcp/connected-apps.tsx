@@ -230,11 +230,15 @@ function WorkspaceConnections({
   useEffect(() => {
     if (!pendingLogin || document.visibilityState !== 'visible') return;
     const connection = connections.find((c) => c.id === pendingLogin);
-    if (connection?.loginState === 'redirect') {
+    const scope = expectedScope.current;
+    if (connection?.loginState === 'redirect' && scope) {
       setPendingLogin(null);
-      window.location.assign(
-        `/api/v1/connections/authorize?workspaceId=${workspaceId}&connectionId=${connection.id}`,
-      );
+      const query = new URLSearchParams({
+        workspaceId,
+        connectionId: connection.id,
+        expectedSessionId: scope.sessionId,
+      });
+      window.location.assign(`/api/v1/connections/authorize?${query}`);
     } else if (
       connection?.loginState === 'error' ||
       connection?.discoveryState === 'error'

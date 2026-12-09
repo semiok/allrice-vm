@@ -11,6 +11,12 @@ export async function GET(request: Request) {
   try {
     const context = await requireRequestContext(request);
     const query = new URL(request.url).searchParams;
+    const expectedLogin = query.get('expectedSessionId');
+    if (expectedLogin !== null && expectedLogin !== context.sessionId)
+      return new Response('登录已变化，请返回已连接应用继续。', {
+        status: 403,
+        headers,
+      });
     const location = await createMcpStore({
       browserLoginSessionId: context.sessionId,
     }).oauthAuthorizationUrl(

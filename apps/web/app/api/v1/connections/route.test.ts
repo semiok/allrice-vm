@@ -216,6 +216,15 @@ it('uses server-side owner-bound redirects and consumes OAuth callback without r
     workspaceId,
     connectionId,
   );
+  mocks.oauthAuthorizationUrl.mockClear();
+  const stale = await authorize(
+    new Request(
+      `https://allrice.test/api/v1/connections/authorize?workspaceId=${workspaceId}&connectionId=${connectionId}&expectedSessionId=${randomUUID()}`,
+    ),
+  );
+  expect(stale.status).toBe(403);
+  expect(stale.headers.has('location')).toBe(false);
+  expect(mocks.oauthAuthorizationUrl).not.toHaveBeenCalled();
   mocks.completeOAuthCallback.mockResolvedValue({ workspaceId, connectionId });
   const resumed = await callback(
     new Request(

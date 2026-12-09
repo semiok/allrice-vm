@@ -114,7 +114,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         connections.add(connection);
         if (
           explain &&
-          (statement.startsWith('with visible as (') ||
+          (statement.startsWith('with authorized as (') ||
             statement.startsWith(
               'select binding_id from allrice_mcp_binding_config',
             ))
@@ -143,7 +143,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         ).length,
         connectionListStatements: queries.filter(
           (value) =>
-            value.startsWith('with visible as (') ||
+            value.startsWith('with authorized as (') ||
             value.startsWith(
               'select binding_id from allrice_mcp_binding_config where transport',
             ),
@@ -472,6 +472,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       for (const counts of reports) {
         expect(counts.inserts, counts.label).toBe(0);
         expect(counts.queries, counts.label).toBe(reports[0]?.queries);
+        expect(counts.queries, counts.label).toBeLessThanOrEqual(20);
         expect(counts.connections, counts.label).toBeLessThanOrEqual(
           member.db.options.max,
         );
