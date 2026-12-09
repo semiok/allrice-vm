@@ -29,18 +29,20 @@ import type {
 import {
   accountDirectoryPublicationSources,
   accountPublicationPinMaxMs,
+  assertDEntryAccountActiveRootOpen,
   createDEntryAccountReadBudget,
   DataAccessError,
+  DEntryA2WriteFrozenError,
   type DEntryAccountPublicationSource,
   DEntryDelegationHistoryUnavailable,
   getDatabase,
+  hasDEntryAccountSourcesA2Freeze,
   readDEntryAccountDirectory,
   readDEntryAccountModelSelection,
   readDEntryDelegationTeam,
   publishDEntryAccountHistoryCatalog,
   readDEntryEmployeeSessionOrigin,
   requireDEntryAccountSessionChangeRoot,
-  requireDEntryNativeIdentity,
   saveDEntryAccountModelSelection,
   waitForDEntryAccountRead,
   watchDEntryNativeAuthority,
@@ -120,7 +122,6 @@ import {
 } from './account-terminal-rpc.js';
 import {
   accountOfficePreviewRequest,
-  accountPreviewPath,
   accountPreviewRequest,
   accountPreviewResult,
   isAccountOfficePreviewEndpoint,
@@ -655,6 +656,7 @@ export function createProductionAccountCarrier(
       scopeId: string;
       identity: DEntryIdentity;
       authorityRevoked: AbortSignal;
+      isClosing(): boolean;
       operations: number;
       revision: number;
       owned: Set<string>;
@@ -665,12 +667,21 @@ export function createProductionAccountCarrier(
   // A replacement can authenticate the same Host generation. The original
   // carrier's unresolved scopes cannot authorize work on its replacement.
   const terminalScopesByOwner = new WeakMap<AbortSignal, TerminalScopes>();
+  const terminalScopeRetiringByOwner = new WeakMap<
+    AbortSignal,
+    Map<string, Promise<void>>
+  >();
   const activePreviews = new Map<string, number>();
   return async (input) => {
     const native = await openNativeDocument(input);
     const terminalScopes: TerminalScopes =
       terminalScopesByOwner.get(native.revoked) ?? new Map();
     terminalScopesByOwner.set(native.revoked, terminalScopes);
+    const terminalScopeRetiring: Map<
+      string,
+      Promise<void>
+    > = terminalScopeRetiringByOwner.get(native.revoked) ?? new Map();
+    terminalScopeRetiringByOwner.set(native.revoked, terminalScopeRetiring);
     const closing = new AbortController();
     const revoked = createLinkedAbortSignal([
       native.revoked,
@@ -814,6 +825,7 @@ export function createProductionAccountCarrier(
       >,
       signal: AbortSignal,
       checkCarrier?: true,
+      options?: { a2WriteOpen?: true; captureSource?: boolean },
     ) {
       const check: [] | [(tx: BusinessTransaction) => Promise<void>] =
         checkCarrier ? [(tx) => native.assertCurrent(context, signal, tx)] : [];
@@ -826,13 +838,15 @@ export function createProductionAccountCarrier(
       signal.throwIfAborted();
       if (!facts || facts.rootNativeSessionId !== target.nativeSessionId)
         throw denied();
-      captureDEntryAccountPublicationSource(() => ({
-        employeeInstanceId: facts.identity.employeeInstanceId,
-        employeeRevision: facts.identity.employeeRevision,
-        employeeVersionId: facts.identity.employeeVersionId,
-        threadId: target.threadId,
-        nativeSessionId: facts.rootNativeSessionId,
-      }));
+      if (options?.captureSource !== false)
+        captureDEntryAccountPublicationSource(() => ({
+          employeeInstanceId: facts.identity.employeeInstanceId,
+          employeeRevision: facts.identity.employeeRevision,
+          employeeVersionId: facts.identity.employeeVersionId,
+          threadId: target.threadId,
+          nativeSessionId: facts.rootNativeSessionId,
+          ...(options?.a2WriteOpen && { a2WriteOpen: true as const }),
+        }));
       return facts;
     }
 
@@ -1259,6 +1273,7 @@ export function createProductionAccountCarrier(
       sessionId: string,
       signal: AbortSignal,
       checkCarrier?: true,
+      options?: { a2WriteOpen?: true; captureSource?: boolean },
     ) {
       const found = await sessionOrigin(sessionId, signal);
       if (
@@ -1266,14 +1281,12 @@ export function createProductionAccountCarrier(
         found.parentNativeSessionId !== null
       )
         throw denied();
-      const identity = await requireDEntryNativeIdentity(context, {
-        workspaceId: found.workspaceId,
-        employeeInstanceId: found.employeeInstanceId,
-        threadId: found.threadId,
-      });
+      await assertDEntryAccountActiveRootOpen(
+        found,
+        Boolean(options?.a2WriteOpen),
+      );
       signal.throwIfAborted();
-      const proof = await pin(context, found, signal, checkCarrier);
-      if (!sameDEntryIdentity(proof.identity, identity)) throw denied();
+      const proof = await pin(context, found, signal, checkCarrier, options);
       return {
         proof,
         target: found,
@@ -1284,78 +1297,22 @@ export function createProductionAccountCarrier(
       };
     }
 
-    async function authorizePreviewTarget(
-      context: RequestContext,
-      sessionId: string,
-      path: string,
-      baseFile: string | undefined,
-      signal: AbortSignal,
-    ) {
-      const found = await sessionOrigin(sessionId, signal);
-      if (
-        found.workspaceId !== input.workspaceId ||
-        found.parentNativeSessionId !== null
-      )
-        throw denied();
-      const identity = await requireDEntryNativeIdentity(context, {
-        workspaceId: found.workspaceId,
-        employeeInstanceId: found.employeeInstanceId,
-        threadId: found.threadId,
-      });
-      signal.throwIfAborted();
-      const resolved = accountPreviewPath(found.cwd, path, baseFile);
-      const targetEmployeeId = resolved.relative.split('/')[0]!;
-      let colleague:
-        | {
-            employeeInstanceId: string;
-            employeeVersionId: string;
-            employeeRevision: number;
-          }
-        | undefined;
-      if (targetEmployeeId !== found.employeeInstanceId) {
-        const employee = await requireDEntryNativeIdentity(context, {
-          workspaceId: input.workspaceId,
-          employeeInstanceId: targetEmployeeId,
-        });
-        signal.throwIfAborted();
-        colleague = {
-          employeeInstanceId: employee.employeeInstanceId,
-          employeeVersionId: employee.employeeVersionId,
-          employeeRevision: employee.employeeRevision,
-        };
-      }
-      captureDEntryAccountPublicationSource(() => ({
-        employeeInstanceId: identity.employeeInstanceId,
-        employeeRevision: identity.employeeRevision,
-        employeeVersionId: identity.employeeVersionId,
-        threadId: found.threadId,
-        nativeSessionId: found.nativeSessionId,
-        a2WriteOpen: true,
-      }));
-      if (colleague)
-        captureDEntryAccountPublicationSource(() => ({
-          ...colleague,
-          a2WriteOpen: true,
-        }));
-      return {
-        identity,
-        target: found,
-        rootNativeSessionId: found.nativeSessionId,
-        resolved,
-      };
-    }
-
     async function authorizeTerminal(
       context: RequestContext,
       id: string,
       signal: AbortSignal,
       checkCarrier?: true,
+      options?: { captureSource?: boolean },
     ) {
       const target = await authorizeActiveRoot(
         context,
         id,
         signal,
         checkCarrier,
+        {
+          a2WriteOpen: true,
+          captureSource: options?.captureSource,
+        },
       );
       if (!checkCarrier)
         await awaitAccountAuthorityRead(signal, () =>
@@ -1386,8 +1343,9 @@ export function createProductionAccountCarrier(
       const key = terminalKey(context, target);
       const existing = terminalScopes.get(key);
       if (existing) return existing;
-      let fresh = false;
+      const prior = terminalScopeRetiring.get(key);
       const opening = Promise.resolve().then(async () => {
+        if (prior) await prior;
         const authority = await watchDEntryNativeAuthority(
           context,
           {
@@ -1401,11 +1359,18 @@ export function createProductionAccountCarrier(
           native.revoked,
           undefined,
           (checking) =>
-            awaitAccountAuthorityRead(checking, () =>
-              native.assertCurrent(context, checking),
-            ),
+            awaitAccountAuthorityRead(checking, async () => {
+              await native.assertCurrent(context, checking);
+              if (
+                await hasDEntryAccountSourcesA2Freeze(
+                  getDatabase(),
+                  proof.identity,
+                  [proof.identity.employeeInstanceId],
+                )
+              )
+                throw new DEntryA2WriteFrozenError();
+            }),
         );
-        fresh = true;
         const scopeId = randomUUID();
         const issue: DEntryScopeIssue = {
           scopeId,
@@ -1424,7 +1389,11 @@ export function createProductionAccountCarrier(
         let closing: Promise<void> | undefined;
         let timer: ReturnType<typeof setInterval> | undefined;
         function close() {
-          return (closing ??= (async () => {
+          if (closing) return closing;
+          // Detach synchronously so a concurrent terminal/create waits on the
+          // retiring promise instead of dispatching into a dying scope.
+          if (terminalScopes.get(key) === opening) terminalScopes.delete(key);
+          const retiring = (async () => {
             if (timer) clearInterval(timer);
             authority.revoked.removeEventListener('abort', lost);
             scope?.revoked.removeEventListener('abort', lost);
@@ -1434,8 +1403,20 @@ export function createProductionAccountCarrier(
             ]);
             if (settled.some(({ status }) => status === 'rejected'))
               throw Error('D_ENTRY_ACCOUNT_TERMINAL_JOIN_UNKNOWN');
-            if (terminalScopes.get(key) === opening) terminalScopes.delete(key);
-          })());
+          })();
+          closing = retiring;
+          terminalScopeRetiring.set(key, retiring);
+          void retiring.then(
+            () => {
+              if (terminalScopeRetiring.get(key) === retiring)
+                terminalScopeRetiring.delete(key);
+            },
+            () => {
+              // Keep join-unknown failures in terminalScopeRetiring so same
+              // Host generation fails closed instead of leaking an unjoined PTY.
+            },
+          );
+          return retiring;
         }
         function lost() {
           void close().catch(() => {
@@ -1462,6 +1443,7 @@ export function createProductionAccountCarrier(
             scopeId,
             identity: proof.identity,
             authorityRevoked: authority.revoked,
+            isClosing: () => Boolean(closing),
             operations: 0,
             revision: 0,
             owned: new Set<string>(),
@@ -1520,11 +1502,7 @@ export function createProductionAccountCarrier(
       });
       terminalScopes.set(key, opening);
       void opening.catch(() => {
-        if (
-          terminalScopes.get(key) === opening &&
-          (!fresh || native.revoked.aborted)
-        )
-          terminalScopes.delete(key);
+        if (terminalScopes.get(key) === opening) terminalScopes.delete(key);
       });
       return opening;
     }
@@ -2047,7 +2025,10 @@ export function createProductionAccountCarrier(
       },
       async close() {
         closing.abort();
-        await Promise.allSettled([...operations]);
+        await Promise.allSettled([
+          ...operations,
+          ...terminalScopeRetiring.values(),
+        ]);
       },
       bundle: ({ reference, revision }, signal) =>
         own(
@@ -2471,18 +2452,17 @@ export function createProductionAccountCarrier(
                   sessionId,
                   signal,
                   true,
+                  { captureSource: true },
                 );
                 const invoke = async (
                   scope: DEntryPrincipalControlScope,
                   scopeId: string,
                   active: AbortSignal,
                 ) => {
-                  await authorizeTerminal(context, sessionId, active, true);
                   const result = await scope.invokePage(
                     { kind: 'page', scopeId, endpoint: method, args },
                     active,
                   );
-                  await authorizeTerminal(context, sessionId, active, true);
                   return encodeResult(rpcId, result.value, result.attachments);
                 };
                 if (method === 'terminal/list') {
@@ -2490,8 +2470,9 @@ export function createProductionAccountCarrier(
                     terminalKey(context, target),
                   );
                   if (!owner) return encodeResult(rpcId, [], []);
-                  const record = await owner;
+                  const record = await waitForDEntryAccountRead(owner, signal);
                   if (
+                    record.isClosing() ||
                     record.scope.revoked.aborted ||
                     record.authorityRevoked.aborted ||
                     !sameDEntryIdentity(record.identity, target.proof.identity)
@@ -2506,13 +2487,13 @@ export function createProductionAccountCarrier(
                   const active = activeLink.signal;
                   record.operations++;
                   record.revision++;
+                  const revision = record.revision;
+                  let liveIds: Set<string> | undefined;
                   try {
-                    await authorizeTerminal(context, sessionId, active, true);
                     const result = await scope.invokePage(
                       { kind: 'page', scopeId, endpoint: method, args },
                       active,
                     );
-                    await authorizeTerminal(context, sessionId, active, true);
                     const filtered = Array.isArray(result.value)
                       ? result.value.filter(
                           (entry) =>
@@ -2523,19 +2504,37 @@ export function createProductionAccountCarrier(
                             record.owned.has(entry.id),
                         )
                       : result.value;
+                    if (Array.isArray(result.value)) {
+                      liveIds = new Set(
+                        result.value.flatMap((entry) =>
+                          entry &&
+                          typeof entry === 'object' &&
+                          'id' in entry &&
+                          typeof entry.id === 'string'
+                            ? [entry.id]
+                            : [],
+                        ),
+                      );
+                    }
                     return encodeResult(rpcId, filtered, result.attachments);
                   } finally {
                     record.operations--;
-                    await withLinkedAbortSignal(
-                      [native.revoked, scope.revoked, record.authorityRevoked],
-                      record.sweep,
-                      { timeoutMs: 5_000 },
-                    );
+                    if (
+                      liveIds &&
+                      !record.operations &&
+                      record.revision === revision &&
+                      !record.isClosing()
+                    ) {
+                      for (const id of record.owned)
+                        if (!liveIds.has(id)) record.owned.delete(id);
+                      if (!record.owned.size)
+                        await record.close().catch(() => {});
+                    }
                   }
                 }
                 const requiresOwned =
                   method === 'terminal/close' || method === 'terminal/rename';
-                const owner =
+                let owner =
                   method === 'terminal/create'
                     ? terminalScope(context, target)
                     : requiresOwned
@@ -2548,8 +2547,18 @@ export function createProductionAccountCarrier(
                     {},
                   );
                 if (owner) {
-                  const record = await owner;
+                  let record = await waitForDEntryAccountRead(owner, signal);
                   if (
+                    method === 'terminal/create' &&
+                    (record.isClosing() || record.scope.revoked.aborted) &&
+                    !record.authorityRevoked.aborted
+                  ) {
+                    await waitForDEntryAccountRead(record.close(), signal);
+                    owner = terminalScope(context, target);
+                    record = await waitForDEntryAccountRead(owner, signal);
+                  }
+                  if (
+                    record.isClosing() ||
                     record.scope.revoked.aborted ||
                     record.authorityRevoked.aborted ||
                     !sameDEntryIdentity(
@@ -2559,11 +2568,13 @@ export function createProductionAccountCarrier(
                     (requiresOwned &&
                       (!terminalId || !record.owned.has(terminalId)))
                   )
-                    throw new RemoteError(
-                      'terminal/unavailable',
-                      'Terminal no longer exists in this Session',
-                      {},
-                    );
+                    throw record.authorityRevoked.aborted
+                      ? denied()
+                      : new RemoteError(
+                          'terminal/unavailable',
+                          'Terminal no longer exists in this Session',
+                          {},
+                        );
                   const { scope, scopeId } = record;
                   using activeLink = createLinkedAbortSignal([
                     signal,
@@ -2592,11 +2603,23 @@ export function createProductionAccountCarrier(
                     throw error;
                   } finally {
                     record.operations--;
-                    await withLinkedAbortSignal(
-                      [native.revoked, scope.revoked, record.authorityRevoked],
-                      record.sweep,
-                      { timeoutMs: 5_000 },
-                    );
+                    if (!record.operations && !record.owned.size) {
+                      await waitForDEntryAccountRead(
+                        record.close(),
+                        signal,
+                      ).catch(() => {});
+                    } else {
+                      await withLinkedAbortSignal(
+                        [
+                          signal,
+                          native.revoked,
+                          scope.revoked,
+                          record.authorityRevoked,
+                        ],
+                        record.sweep,
+                        { timeoutMs: 5_000 },
+                      );
+                    }
                   }
                 }
                 return await use(context, target.proof, signal, invoke);
@@ -2611,16 +2634,19 @@ export function createProductionAccountCarrier(
                 if (office.method === 'officeToPdf/generation') {
                   await pin(context, selection, signal, true);
                 } else {
-                  await authorizePreviewTarget(
+                  const authorized = await native.authorizePreview(
                     context,
                     office.sessionId,
-                    office.path,
-                    undefined,
+                    accountPreviewRequest('workspaceFiles/stat', {
+                      args: {
+                        workspaceFileScopeId: office.sessionId,
+                        path: office.path,
+                      },
+                    }),
                     signal,
                   );
-                  await awaitAccountAuthorityRead(signal, () =>
-                    native.assertCurrent(context, signal),
-                  );
+                  for (const s of authorized.sources ?? [])
+                    captureDEntryAccountPublicationSource(() => s);
                 }
                 return rpcFailure(
                   rpcId,
@@ -2660,20 +2686,30 @@ export function createProductionAccountCarrier(
                   else activePreviews.delete(key);
                 };
                 const preview = accountPreviewRequest(method, payload);
-                const target = await authorizePreviewTarget(
-                  context,
-                  preview.sessionId,
-                  preview.path,
-                  preview.baseFile,
-                  signal,
-                );
+                let capturedByNative = false;
                 const snapshot = await native.readWorkspacePreview(
                   context,
-                  target.rootNativeSessionId,
+                  preview.sessionId,
                   preview,
                   signal,
-                  { verifyAfterRead: false },
+                  {
+                    verifyAfterRead: false,
+                    onAuthorized: (sources) => {
+                      capturedByNative = true;
+                      for (const s of sources)
+                        captureDEntryAccountPublicationSource(() => s);
+                    },
+                  },
                 );
+                if (!capturedByNative) {
+                  await authorizeActiveRoot(
+                    context,
+                    preview.sessionId,
+                    signal,
+                    true,
+                    { a2WriteOpen: true, captureSource: true },
+                  );
+                }
                 const result = accountPreviewResult(rpcId, preview, snapshot);
                 accountResponseGuard.set(result, {
                   verify: async (active) => {
@@ -2685,7 +2721,7 @@ export function createProductionAccountCarrier(
                     const final = finalLink.signal;
                     const next = await native.authorizePreview(
                       context,
-                      target.rootNativeSessionId,
+                      preview.sessionId,
                       preview,
                       final,
                     );
@@ -3226,6 +3262,7 @@ export function createProductionAccountCarrier(
                       sessionId,
                       child,
                       socket.publication,
+                      { captureSource: false },
                     );
                     source = [
                       {
@@ -3234,6 +3271,7 @@ export function createProductionAccountCarrier(
                           target.proof.identity.employeeVersionId,
                         employeeRevision:
                           target.proof.identity.employeeRevision,
+                        a2WriteOpen: true,
                       },
                     ];
                     const owner = terminalScopes.get(
@@ -3250,6 +3288,7 @@ export function createProductionAccountCarrier(
                       child,
                     );
                     if (
+                      terminalRecord.isClosing() ||
                       terminalRecord.scope.revoked.aborted ||
                       terminalRecord.authorityRevoked.aborted ||
                       !sameDEntryIdentity(
@@ -3268,10 +3307,11 @@ export function createProductionAccountCarrier(
                     terminalRecord.revision++;
                     let terminalAuthorityLost = false;
                     const isTerminalAuthorityLoss = (error: unknown) =>
-                      error instanceof DataAccessError &&
-                      (error.code === 'authorization_denied' ||
-                        error.code === 'authentication_required' ||
-                        error.code === 'not_found');
+                      error instanceof DEntryA2WriteFrozenError ||
+                      (error instanceof DataAccessError &&
+                        (error.code === 'authorization_denied' ||
+                          error.code === 'authentication_required' ||
+                          error.code === 'not_found'));
                     const loseTerminalAuthority = (error: unknown) => {
                       record.reportLoss = true;
                       streamStop.abort(error);
@@ -3304,6 +3344,7 @@ export function createProductionAccountCarrier(
                             sessionId,
                             checking,
                             socket.publication,
+                            { captureSource: false },
                           );
                           if (
                             next.bindingRef !== target.bindingRef ||
@@ -3373,6 +3414,8 @@ export function createProductionAccountCarrier(
                             } catch (error) {
                               if (isTerminalAuthorityLoss(error))
                                 loseTerminalAuthority(error);
+                              else if (error instanceof RemoteError)
+                                record.reportLoss = true;
                               if (
                                 stream.failed?.aborted &&
                                 delivery.reason === stream.failed.reason
@@ -3440,7 +3483,8 @@ export function createProductionAccountCarrier(
                                   notifyConsumer();
                                 }
                               } catch (error) {
-                                batchStop.abort(error);
+                                if (isTerminalAuthorityLoss(error))
+                                  batchStop.abort(error);
                                 throw error;
                               } finally {
                                 sourceDone = true;
@@ -3470,6 +3514,7 @@ export function createProductionAccountCarrier(
                                     batch,
                                     delivery,
                                     source,
+                                    streamId,
                                   ).catch((error: unknown) => {
                                     if (!browserCancel.signal.aborted)
                                       throw error;
@@ -3557,7 +3602,12 @@ export function createProductionAccountCarrier(
                         );
                       }
                     }
-                    await send({ type: 'end', streamId });
+                    await send(
+                      { type: 'end', streamId },
+                      undefined,
+                      undefined,
+                      [],
+                    );
                     return;
                   }
                   if (endpoint === 'workspaceFiles/changes') {

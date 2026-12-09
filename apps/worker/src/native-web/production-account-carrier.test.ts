@@ -9,6 +9,7 @@ import { deferred } from '../../../../packages/d-entry-principal/test/host-fixtu
 import * as profile from '../d-entry/released-profile.js';
 import type { BusinessTransaction } from '../person-vm/production-dentry-business.js';
 import { accountResponseGuard } from './account-response-guard.js';
+import { accountPreviewPath } from './account-workspace-preview.js';
 import {
   createProductionAccountCarrier,
   projectAccountCatalog,
@@ -1470,10 +1471,9 @@ it('opens a fresh terminal scope for the same login after a lost close acknowled
       ReturnType<typeof database.requireDEntryAccountSessionChangeRoot>
     >,
   );
-  vi.spyOn(database, 'requireDEntryNativeIdentity').mockResolvedValue(
-    root as unknown as Awaited<
-      ReturnType<typeof database.requireDEntryNativeIdentity>
-    >,
+  vi.spyOn(database, 'assertDEntryAccountActiveRootOpen').mockResolvedValue();
+  vi.spyOn(database, 'hasDEntryAccountSourcesA2Freeze').mockResolvedValue(
+    false,
   );
   vi.spyOn(database, 'watchDEntryNativeAuthority').mockImplementation(
     async (_context, _input, _identity, signal) =>
@@ -1814,44 +1814,33 @@ describe('account command catalog, office preview, and publication terminal mux'
             >)
           : null,
     );
-    vi.spyOn(database, 'requireDEntryNativeIdentity').mockImplementation(
-      async (_ctx, input) => {
-        const sel = input as {
-          workspaceId: string;
-          employeeInstanceId: string;
-          threadId?: string;
-        };
-        if (
-          sel.workspaceId !== root.workspaceId ||
-          sel.employeeInstanceId !== employeeInstanceId
-        )
-          throw new database.DataAccessError('authorization_denied');
-        return {
-          ...rootIdentity,
-          threadId: sel.threadId ?? null,
-        } as unknown as Awaited<
-          ReturnType<typeof database.requireDEntryNativeIdentity>
-        >;
-      },
-    );
-    vi.spyOn(
-      database,
-      'requireDEntryAccountSessionChangeRoot',
-    ).mockResolvedValue({
-      identity: rootIdentity,
-      rootNativeSessionId: root.nativeSessionId,
-      rootOriginDigest: 'root-origin-digest',
-      rootBindingRef: 'root-binding-ref',
-    } as unknown as Awaited<
-      ReturnType<typeof database.requireDEntryAccountSessionChangeRoot>
-    >);
+    const assertRootOpen = vi
+      .spyOn(database, 'assertDEntryAccountActiveRootOpen')
+      .mockResolvedValue();
+    const hasA2Freeze = vi
+      .spyOn(database, 'hasDEntryAccountSourcesA2Freeze')
+      .mockResolvedValue(false);
+    const pinRoot = vi
+      .spyOn(database, 'requireDEntryAccountSessionChangeRoot')
+      .mockResolvedValue({
+        identity: rootIdentity,
+        rootNativeSessionId: root.nativeSessionId,
+        rootOriginDigest: 'root-origin-digest',
+        rootBindingRef: 'root-binding-ref',
+      } as unknown as Awaited<
+        ReturnType<typeof database.requireDEntryAccountSessionChangeRoot>
+      >);
     const authorityRevoke = new AbortController();
+    let capturedVerifyRevision:
+      ((signal: AbortSignal) => Promise<void>) | undefined;
     vi.spyOn(database, 'watchDEntryNativeAuthority').mockImplementation(
-      async (_context, _input, _identity, signal) =>
-        ({
+      async (_context, _input, _identity, signal, _feed, verifyRevision) => {
+        capturedVerifyRevision = verifyRevision;
+        return {
           revoked: AbortSignal.any([signal, authorityRevoke.signal]),
           async close() {},
-        }) as Awaited<ReturnType<typeof database.watchDEntryNativeAuthority>>,
+        } as Awaited<ReturnType<typeof database.watchDEntryNativeAuthority>>;
+      },
     );
     vi.spyOn(database, 'subscribeDEntryScopedChanges').mockImplementation(
       async () => ({
@@ -1999,6 +1988,34 @@ describe('account command catalog, office preview, and publication terminal mux'
       host,
       jobId: 'carrier-job',
       assertCurrent: vi.fn(async () => {}),
+      authorizePreview: vi.fn(
+        async (
+          _ctx: RequestContext,
+          sessionId: string,
+          request: { path: string; baseFile?: string },
+        ) => {
+          if (sessionId !== root.nativeSessionId)
+            throw new database.DataAccessError('authorization_denied');
+          const resolved = accountPreviewPath(
+            origin.cwd,
+            request.path,
+            request.baseFile,
+          );
+          return {
+            ...resolved,
+            sources: [
+              {
+                employeeInstanceId,
+                employeeVersionId: '00000000-0000-4000-8000-000000000099',
+                employeeRevision: 2,
+                threadId: root.threadId,
+                nativeSessionId: root.nativeSessionId,
+                a2WriteOpen: true as const,
+              },
+            ],
+          };
+        },
+      ),
       revoked: life.signal,
       owner: { acquirePrincipal },
       ...(options.goalEnabled && {
@@ -2060,6 +2077,11 @@ describe('account command catalog, office preview, and publication terminal mux'
       rpc,
       rpcWithContext,
       readDirectory,
+      pinRoot,
+      assertRootOpen,
+      hasA2Freeze,
+      getVerifyRevision: () => capturedVerifyRevision,
+      invokePage,
       acquirePrincipal,
       streamPage,
       closeScope,
@@ -2167,10 +2189,20 @@ describe('account command catalog, office preview, and publication terminal mux'
       ).toMatchObject({ ok: true, value: { id: 'term-owned' } });
       expect(f.readDirectory).not.toHaveBeenCalled();
 
-      // Same-login owner can list and rename without opening a second scope.
+      // Single-authorization check: create/list/rename each run pinRoot ONCE
+      // and terminal/list calls Guest terminal/list ONCE (no second sync sweep).
+      f.pinRoot.mockClear();
+      f.invokePage.mockClear();
       expect(
         await f.rpc('terminal/list', { sessionId: root.nativeSessionId }),
       ).toEqual({ ok: true, value: [{ id: 'term-owned' }] });
+      expect(f.pinRoot).toHaveBeenCalledTimes(1);
+      expect(
+        f.invokePage.mock.calls.filter(
+          ([call]) => call.endpoint === 'terminal/list',
+        ),
+      ).toHaveLength(1);
+      f.pinRoot.mockClear();
       expect(
         await f.rpc('terminal/rename', {
           agentId: root.nativeSessionId,
@@ -2181,7 +2213,14 @@ describe('account command catalog, office preview, and publication terminal mux'
         ok: true,
         value: { id: 'term-owned', title: 'Build shell' },
       });
+      expect(f.pinRoot).toHaveBeenCalledTimes(1);
       expect(f.acquirePrincipal).toHaveBeenCalledTimes(1);
+
+      // Verify terminalScope's native authority watcher rejects active A2 freeze.
+      f.hasA2Freeze.mockResolvedValueOnce(true);
+      await expect(
+        f.getVerifyRevision()!(AbortSignal.timeout(5_000)),
+      ).rejects.toBeInstanceOf(database.DEntryA2WriteFrozenError);
 
       // A different login session for the same user cannot see, rename, or close it.
       const otherLogin: RequestContext = {
@@ -2221,6 +2260,61 @@ describe('account command catalog, office preview, and publication terminal mux'
         new database.DataAccessError('authorization_denied'),
       );
       await vi.waitFor(() => expect(f.closeScope).toHaveBeenCalledOnce());
+    } finally {
+      await f.carrier.close();
+    }
+  });
+
+  it('waits for a closing terminalScope before opening a fresh scope on concurrent terminal/create', async () => {
+    const f = await setupCarrier();
+    try {
+      expect(
+        await f.rpc('terminal/create', {
+          agentId: root.nativeSessionId,
+          request: { id: 'term-1', cols: 80, rows: 24 },
+        }),
+      ).toMatchObject({ ok: true, value: { id: 'term-1' } });
+      expect(f.acquirePrincipal).toHaveBeenCalledTimes(1);
+
+      let releaseOldClose!: () => void;
+      let oldCloseStarted!: () => void;
+      const oldCloseHeld = new Promise<void>((resolve) => {
+        oldCloseStarted = resolve;
+      });
+      f.closeScope.mockImplementationOnce(async () => {
+        oldCloseStarted();
+        await new Promise<void>((resolve) => {
+          releaseOldClose = resolve;
+        });
+      });
+
+      const closing = f.rpc('terminal/close', {
+        agentId: root.nativeSessionId,
+        id: 'term-1',
+      });
+      await oldCloseHeld;
+
+      // Fire terminal/create while the previous scope's close() is still in flight.
+      let createdSettled = false;
+      const creating = f
+        .rpc('terminal/create', {
+          agentId: root.nativeSessionId,
+          request: { id: 'term-2', cols: 80, rows: 24 },
+        })
+        .finally(() => {
+          createdSettled = true;
+        });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(createdSettled).toBe(false);
+
+      releaseOldClose();
+      expect(await closing).toMatchObject({ ok: true });
+      expect(await creating).toMatchObject({
+        ok: true,
+        value: { id: 'term-2' },
+      });
+      expect(f.acquirePrincipal).toHaveBeenCalledTimes(2);
     } finally {
       await f.carrier.close();
     }
@@ -2455,6 +2549,7 @@ describe('account command catalog, office preview, and publication terminal mux'
                 employeeRevision: 2,
                 threadId: root.threadId,
                 nativeSessionId: root.nativeSessionId,
+                a2WriteOpen: true,
               }),
             ],
           }),

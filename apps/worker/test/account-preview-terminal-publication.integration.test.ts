@@ -278,6 +278,10 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       const stop = new AbortController();
       const files = new Map<string, Buffer>([
         [
+          `${employee.id}/nested/page.md`,
+          Buffer.from('markdown with relative link'),
+        ],
+        [
           `${employee.id}/small.txt`,
           Buffer.from('hello from account preview\nline two'),
         ],
@@ -427,6 +431,18 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               if (call.endpoint === 'terminal/rename') {
                 return {
                   value: { id: call.args.id, title: call.args.title },
+                  attachments: [],
+                };
+              }
+              if (call.endpoint === 'terminal/environment') {
+                return {
+                  value: { platform: 'linux', shell: '/bin/bash' },
+                  attachments: [],
+                };
+              }
+              if (call.endpoint === 'terminal/shells') {
+                return {
+                  value: [{ path: '/bin/bash', name: 'bash' }],
                   attachments: [],
                 };
               }
@@ -1076,7 +1092,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           }),
         );
         expect(smallSqlCount).toBeGreaterThan(0);
-        expect(smallSqlCount).toBeLessThanOrEqual(130);
+        expect(smallSqlCount).toBeLessThanOrEqual(95);
         expect(largeSqlCount).toBeLessThanOrEqual(smallSqlCount + 1);
         // Zero FOR UPDATE exclusive locks on read-only file preview path.
         expect(
@@ -1160,6 +1176,27 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         );
         expect(bytes).toEqual([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0x02, 0xff]);
 
+        // 3b. baseFile relative resolution succeeds within the same employee and
+        // rejects cross-employee traversal before Guest reads the target.
+        const baseOk = await f.rpc('workspaceFiles/readBytes', {
+          workspaceFileScopeId: f.root.nativeSessionId,
+          path: '../small.txt',
+          options: { baseFile: 'nested/page.md' },
+        });
+        expect(baseOk.status).toBe(200);
+        const guestCallsBeforeCrossBase = f.guestPreviewReads.mock.calls.length;
+        const baseCrossEmp = await f.rpc('workspaceFiles/readBytes', {
+          workspaceFileScopeId: f.root.nativeSessionId,
+          path: `../../${f.colleague.id}/shared.txt`,
+          options: { baseFile: 'nested/page.md' },
+        });
+        expect(await baseCrossEmp.json()).toMatchObject({
+          result: { ok: false, error: { code: 'gateway/forbidden' } },
+        });
+        expect(f.guestPreviewReads).toHaveBeenCalledTimes(
+          guestCallsBeforeCrossBase,
+        );
+
         // 4. Same-workspace colleague file succeeds, and revoking or A2-freezing colleague
         // (both before Guest read and between Worker read and Web send) leaks 0 bytes.
         const colleaguePath = `/work/employees/${f.colleague.id}/shared.txt`;
@@ -1206,10 +1243,11 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             path: colleaguePath,
             range: { offset: 1, limit: 10 },
           });
-          expect(preFrozenColleague.ok).toBe(false);
-          expect(await preFrozenColleague.text()).not.toContain(
-            'same-workspace colleague file',
-          );
+          const preFrozenBody = await preFrozenColleague.text();
+          expect(preFrozenBody).not.toContain('same-workspace colleague file');
+          expect(JSON.parse(preFrozenBody)).toMatchObject({
+            result: { ok: false, error: { code: 'gateway/forbidden' } },
+          });
           expect(f.guestPreviewReads).toHaveBeenCalledTimes(
             guestCallsBeforeColleagueFreeze,
           );
@@ -1445,7 +1483,21 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         });
         expect(forkRes.status).toBe(404);
 
-        // 2. Create terminal via production HTTP publication RPC.
+        // 2. Create terminal via production HTTP publication RPC + check environment/shells.
+        const envRes = await f.rpc('terminal/environment', {
+          agentId: f.root.nativeSessionId,
+        });
+        expect(envRes.status).toBe(200);
+        expect(await envRes.json()).toMatchObject({
+          result: { ok: true, value: { shell: '/bin/bash' } },
+        });
+        const shellsRes = await f.rpc('terminal/shells', {
+          agentId: f.root.nativeSessionId,
+        });
+        expect(shellsRes.status).toBe(200);
+        expect(await shellsRes.json()).toMatchObject({
+          result: { ok: true, value: [{ name: 'bash' }] },
+        });
         const created = await f.rpc('terminal/create', {
           agentId: f.root.nativeSessionId,
           request: { id: 'term-loop', cols: 80, rows: 24 },
@@ -1823,7 +1875,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         );
 
         // 6. Idle terminal revocation (ZERO active attach/retain streams):
-        // archiving the root thread in PG immediately closes the terminalOwner scope and reaps the PTY.
+        // (a) archiving the root thread in PG immediately closes the terminalOwner scope and reaps the PTY.
         const idleRoot = await f.seedExtraRoot(
           f.employee,
           'Idle terminal root',
@@ -1840,10 +1892,53 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           expect(f.terminalOwnerClosed).toHaveBeenCalledTimes(2);
         });
 
-        // 7. Single-root archival isolation on a shared production Mux WS:
-        // open sibling streams on f.root AND siblingRoot; archiving siblingRoot sends a
-        // single-stream error frame and reaps siblingRoot's PTY WITHOUT closing the Mux WS
-        // or breaking f.root's active terminal stream.
+        // (b) A2 revocation freeze on an employee with an idle terminal immediately reaps the PTY
+        // and blocks terminal RPCs without waiting for Guest polling.
+        const a2IdleRoot = await f.seedExtraRoot(
+          f.colleague,
+          'A2 idle terminal root',
+        );
+        expect(
+          (
+            await f.rpc('terminal/create', {
+              agentId: a2IdleRoot.nativeSessionId,
+              request: { id: 'term-a2-idle', cols: 80, rows: 24 },
+            })
+          ).status,
+        ).toBe(200);
+        expect(f.guestTerminals.has('term-a2-idle')).toBe(true);
+        await f.db`insert into allrice_d_entry_a2_revocation_freezes(
+            organization_id,scope_kind,workspace_id,subject_id,cutoff,retry_until)
+          values(${f.organizationId},'instance',${f.workspaceId},${f.colleague.id},
+            1,clock_timestamp()+interval '1 minute')`;
+        try {
+          await vi.waitFor(() => {
+            expect(f.guestTerminals.has('term-a2-idle')).toBe(false);
+            expect(f.terminalOwnerClosed).toHaveBeenCalledTimes(3);
+          });
+          const frozenCreate = await f.rpc('terminal/create', {
+            agentId: a2IdleRoot.nativeSessionId,
+            request: { id: 'term-a2-blocked', cols: 80, rows: 24 },
+          });
+          expect(await frozenCreate.json()).toMatchObject({
+            result: { ok: false, error: { code: 'gateway/forbidden' } },
+          });
+          expect(f.guestTerminals.has('term-a2-blocked')).toBe(false);
+          const frozenList = await f.rpc('terminal/list', {
+            sessionId: a2IdleRoot.nativeSessionId,
+          });
+          expect(await frozenList.json()).toMatchObject({
+            result: { ok: false, error: { code: 'gateway/forbidden' } },
+          });
+        } finally {
+          await f.db`delete from allrice_d_entry_a2_revocation_freezes where subject_id=${f.colleague.id}`;
+        }
+
+        // 7. Single-root archival isolation on a shared production Mux WS DURING ACTIVE PTY OUTPUT
+        // + Web publication window: open sibling streams on f.root AND siblingRoot; archive
+        // siblingRoot inside beforeBrowserWrite while PTY output is actively streaming ->
+        // 0 leaked bytes, single-stream error delivered, siblingRoot's PTY reaped, AND
+        // shared account Mux WS stays OPEN with sibling stream continuing interactive I/O!
         const siblingRoot = await f.seedExtraRoot(
           f.colleague,
           'Sibling terminal root',
@@ -1904,7 +1999,19 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           );
         });
 
-        await f.db`update allrice_chat_sessions set archived_at=clock_timestamp() where id=${siblingRoot.threadId}`;
+        f.setBeforeBrowserWrite(async () => {
+          f.setBeforeBrowserWrite(undefined);
+          await f.db`update allrice_chat_sessions set archived_at=clock_timestamp() where id=${siblingRoot.threadId}`;
+        });
+        for (const stream of (
+          f.terminalStreams.get('term-revoke') ?? []
+        ).filter((s) => s.endpoint === 'terminal/attach')) {
+          stream.push({
+            type: 'output',
+            sequence: 99,
+            data: 'POST_REVOCATION_SECRET',
+          });
+        }
         await vi.waitFor(() => {
           expect(mux2.frames).toContainEqual(
             expect.objectContaining({
@@ -1913,16 +2020,8 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             }),
           );
           expect(f.guestTerminals.has('term-revoke')).toBe(false);
-          expect(f.terminalOwnerClosed).toHaveBeenCalledTimes(3);
+          expect(f.terminalOwnerClosed).toHaveBeenCalledTimes(4);
         });
-        // Post-revocation secret output from Guest never reaches browser.
-        for (const stream of f.terminalStreams.get('term-revoke') ?? []) {
-          stream.push({
-            type: 'output',
-            sequence: 99,
-            data: 'POST_REVOCATION_SECRET',
-          });
-        }
         expect(JSON.stringify(mux2.frames)).not.toContain(
           'POST_REVOCATION_SECRET',
         );
@@ -1946,6 +2045,39 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             },
           }),
         );
+
+        // 8. Active terminal stream cut off immediately by A2 revocation freeze with 0 leaked bytes.
+        await f.db`insert into allrice_d_entry_a2_revocation_freezes(
+            organization_id,scope_kind,workspace_id,subject_id,cutoff,retry_until)
+          values(${f.organizationId},'instance',${f.workspaceId},${f.employee.id},
+            1,clock_timestamp()+interval '1 minute')`;
+        try {
+          for (const stream of (
+            f.terminalStreams.get('term-survivor') ?? []
+          ).filter((s) => s.endpoint === 'terminal/attach')) {
+            stream.push({
+              type: 'output',
+              sequence: 2,
+              data: 'POST_A2_FREEZE_SECRET',
+            });
+          }
+          await vi.waitFor(() => {
+            expect(mux2.frames).toContainEqual(
+              expect.objectContaining({
+                type: 'error',
+                streamId: 'attach-survivor',
+              }),
+            );
+            expect(f.guestTerminals.has('term-survivor')).toBe(false);
+            expect(f.terminalOwnerClosed).toHaveBeenCalledTimes(5);
+          });
+          expect(JSON.stringify(mux2.frames)).not.toContain(
+            'POST_A2_FREEZE_SECRET',
+          );
+          expect(mux2.ws.readyState).toBe(WebSocket.OPEN);
+        } finally {
+          await f.db`delete from allrice_d_entry_a2_revocation_freezes where subject_id=${f.employee.id}`;
+        }
       } finally {
         await f.close();
       }

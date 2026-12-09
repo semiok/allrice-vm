@@ -507,6 +507,7 @@ export interface DEntryAccountDocument {
       frames: readonly string[],
       caller?: AbortSignal,
       sources?: DEntryAccountPublicationSource[],
+      streamId?: string,
     ): Promise<void>;
     sendPinned?(
       sources: DEntryAccountPublicationSource[],
@@ -2589,6 +2590,7 @@ export function createDEntryAccountWorkbenchHandlers(
         frame: string | readonly string[] | FrameClaim,
         delivery: AbortSignal,
         sources: DEntryAccountPublicationSource[],
+        streamId?: string,
       ) {
         const proof = browserPublication(
           initial,
@@ -2612,6 +2614,7 @@ export function createDEntryAccountWorkbenchHandlers(
                   peer: publicationPeer,
                   proof,
                   frames: frame,
+                  ...(streamId && { streamId }),
                 }
               : {
                   peer: publicationPeer,
@@ -2639,9 +2642,19 @@ export function createDEntryAccountWorkbenchHandlers(
           });
           await sent;
         } catch (error) {
-          // A rejected or uncertain send terminates this delivery. Do not
-          // silently drop a terminal or retry a frame with a new proof.
-          if (!delivery.aborted && ws.readyState === WebSocket.OPEN) {
+          const isolatedStreamLoss =
+            Boolean(streamId) &&
+            sent === undefined &&
+            (error instanceof DEntryAccountPublicationSourceDenied ||
+              error instanceof DEntryA2WriteFrozenError);
+          // A rejected or uncertain send terminates this delivery unless a
+          // single isolated stream lost only its own source before any bytes
+          // were written to the shared account socket.
+          if (
+            !isolatedStreamLoss &&
+            !delivery.aborted &&
+            ws.readyState === WebSocket.OPEN
+          ) {
             closePeer(ws, muxFailureStatus(error), admitted.revoked);
             stop.abort(error);
           }
@@ -2660,6 +2673,7 @@ export function createDEntryAccountWorkbenchHandlers(
         frames: readonly string[],
         caller?: AbortSignal,
         sources?: DEntryAccountPublicationSource[],
+        streamId?: string,
       ) {
         using deliveryLink = caller
           ? createLinkedAbortSignal([active, caller])
@@ -2668,7 +2682,7 @@ export function createDEntryAccountWorkbenchHandlers(
         if (!sources || !frames.length || frames.length > 64) throw denied();
         for (const frame of frames)
           if (frame.startsWith(accountFramePrefix)) throw denied();
-        await publishFrame(frames, delivery, sources);
+        await publishFrame(frames, delivery, sources, streamId);
       }
       async function publish(
         value: DEntryAccountDirectory | Promise<DEntryAccountDirectory>,

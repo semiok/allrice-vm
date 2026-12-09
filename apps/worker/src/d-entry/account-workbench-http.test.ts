@@ -2404,18 +2404,48 @@ it('publishes batched mux frames through one publishAccount transaction and reje
     ],
     undefined,
     [source],
+    's1',
   );
   await vi.waitFor(() => expect(received).toHaveLength(initialCount + 1));
   expect(publishSpy).toHaveBeenCalledTimes(1);
   expect(JSON.parse(received.at(-1)!)).toMatchObject({
     peer,
+    streamId: 's1',
     frames: [
       '{"type":"item","streamId":"s1","value":1}',
       '{"type":"item","streamId":"s1","value":2}',
     ],
   });
 
+  // Single-stream source denial or A2 freeze on an isolated stream batch rejects
+  // only that stream without closing the shared account mux WebSocket.
+  publishSpy.mockRejectedValueOnce(
+    new database.DEntryAccountPublicationSourceDenied(),
+  );
+  await expect(
+    capturedSocket!.sendBatch!(
+      ['{"type":"item","streamId":"s1","value":3}'],
+      undefined,
+      [source],
+      's1',
+    ),
+  ).rejects.toBeInstanceOf(database.DEntryAccountPublicationSourceDenied);
+  expect(ws.readyState).toBe(WebSocket.OPEN);
+  await capturedSocket!.sendBatch!(
+    ['{"type":"item","streamId":"s2","value":"still-open"}'],
+    undefined,
+    [source],
+    's2',
+  );
+  await vi.waitFor(() => expect(received).toHaveLength(initialCount + 2));
+  expect(JSON.parse(received.at(-1)!)).toMatchObject({
+    peer,
+    streamId: 's2',
+    frames: ['{"type":"item","streamId":"s2","value":"still-open"}'],
+  });
+
   // Account-frame-prefixed or empty batches are rejected without calling publishAccount.
+  const publishCallsBeforeInvalid = publishSpy.mock.calls.length;
   await expect(
     capturedSocket!.sendBatch!([], undefined, [source]),
   ).rejects.toThrow();
@@ -2426,6 +2456,6 @@ it('publishes batched mux frames through one publishAccount transaction and reje
       [source],
     ),
   ).rejects.toThrow();
-  expect(publishSpy).toHaveBeenCalledTimes(1);
+  expect(publishSpy).toHaveBeenCalledTimes(publishCallsBeforeInvalid);
   ws.close();
 });

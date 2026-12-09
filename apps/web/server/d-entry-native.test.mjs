@@ -10,6 +10,7 @@ import {
 import {
   accountPublicationPeerHeader,
   DataAccessError,
+  DEntryAccountPublicationSourceDenied,
 } from '@allrice/database';
 import { WebSocket, WebSocketServer } from 'ws';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -562,4 +563,122 @@ it('publishes batched account mux frames under one proof transaction and leaks z
   );
   expect((await closed)[0]).toBe(4403);
   expect(received).toEqual(['batch-1', 'batch-2', 'batch-3']);
+});
+
+it('isolates single-stream source denial on batched mux frames without closing the shared socket and rejects control-prefixed frames', async () => {
+  const f = await fixture();
+  const worker = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  await once(worker, 'listening');
+  cleanups.push(async () => {
+    for (const peer of worker.clients) peer.terminate();
+    await new Promise((resolve) => worker.close(resolve));
+  });
+  vi.stubEnv(
+    'ALLRICE_WORKER_INTERNAL_URL',
+    'http://127.0.0.1:' + worker.address().port,
+  );
+  f.probe.mockImplementationOnce(
+    async () => new Response(null, { status: 204 }),
+  );
+  const query = new URLSearchParams({
+    accountId: '9cb1d03d-297f-4d77-86fc-a02649d9156c',
+    organizationId: f.worker.identity.organizationId,
+    workspaceId: f.worker.identity.workspaceId,
+  });
+  const joined = once(worker, 'connection');
+  const browser = new WebSocket(
+    f.origin.replace('http:', 'ws:') + '/api/v1/d-entry/account-mux?' + query,
+    {
+      headers: {
+        cookie: 'allrice_session=original_browser_session_token',
+        origin: f.origin,
+      },
+    },
+  );
+  cleanups.push(() => browser.terminate());
+  const opened = once(browser, 'open');
+  const [peer, request] = await joined;
+  await opened;
+
+  const rootSource = {
+    employeeInstanceId: randomUUID(),
+    threadId: randomUUID(),
+    nativeSessionId: randomUUID(),
+    a2WriteOpen: true,
+  };
+  const makeProof = (sources) => ({
+    personId: f.worker.identity.personId,
+    organizationId: query.get('organizationId'),
+    workspaceId: query.get('workspaceId'),
+    loginSessionId: randomUUID(),
+    owner: {
+      accountId: query.get('accountId'),
+      vmId: randomUUID(),
+      instanceId: randomUUID(),
+      leaseEpoch: 1,
+      generation: randomUUID(),
+      jobId: 'fixture-account-job',
+    },
+    sources,
+  });
+
+  const received = [];
+  browser.on('message', (body) => received.push(body.toString()));
+
+  // Single-stream source denial sends a single stream error with empty sources
+  // and keeps the shared account mux open for sibling streams.
+  f.publishAccount.mockRejectedValueOnce(
+    new DEntryAccountPublicationSourceDenied(),
+  );
+  peer.send(
+    JSON.stringify({
+      peer: request.headers[accountPublicationPeerHeader],
+      proof: makeProof([rootSource]),
+      streamId: 'term-revoked',
+      frames: ['{"type":"item","streamId":"term-revoked","value":"SECRET"}'],
+    }),
+  );
+  // Trailing frame for the same denied stream is dropped without publishing.
+  peer.send(
+    JSON.stringify({
+      peer: request.headers[accountPublicationPeerHeader],
+      proof: makeProof([rootSource]),
+      streamId: 'term-revoked',
+      frames: ['{"type":"item","streamId":"term-revoked","value":"SECRET-2"}'],
+    }),
+  );
+  // Sibling stream continues cleanly over the same open socket.
+  peer.send(
+    JSON.stringify({
+      peer: request.headers[accountPublicationPeerHeader],
+      proof: makeProof([]),
+      streamId: 'term-survivor',
+      frames: ['{"type":"item","streamId":"term-survivor","value":"ALIVE"}'],
+    }),
+  );
+  await vi.waitFor(() => expect(received).toHaveLength(2));
+  expect(JSON.parse(received[0])).toMatchObject({
+    type: 'error',
+    streamId: 'term-revoked',
+    error: { code: 'gateway/forbidden' },
+  });
+  expect(received[1]).toBe(
+    '{"type":"item","streamId":"term-survivor","value":"ALIVE"}',
+  );
+  expect(received.join('')).not.toContain('SECRET');
+  expect(browser.readyState).toBe(WebSocket.OPEN);
+
+  // Control-prefixed frames inside batched frames are rejected with zero delivery.
+  const callsBeforeInvalid = f.publishAccount.mock.calls.length;
+  const closed = once(browser, 'close');
+  peer.send(
+    JSON.stringify({
+      peer: request.headers[accountPublicationPeerHeader],
+      proof: makeProof([]),
+      frames: ['allrice-account-v1 {"type":"revoked"}'],
+    }),
+  );
+  expect((await closed)[0]).toBe(1011);
+  expect(f.publishAccount).toHaveBeenCalledTimes(callsBeforeInvalid);
+  expect(received).toHaveLength(2);
 });

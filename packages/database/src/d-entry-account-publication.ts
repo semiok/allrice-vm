@@ -5,6 +5,7 @@ import {
   BrandMediaWorkspaceBootstrapResultSchema,
   DEntryAccountWorkbenchRootSchema,
   hasDEntryPersonRelease,
+  selectDEntryGeneration,
   type DEntryAccountDirectory,
   UuidSchema,
 } from '@allrice/contracts';
@@ -16,6 +17,7 @@ import {
 } from './brand-media/server-wiring.ts';
 import { getDatabase } from './core/client.ts';
 import { DataAccessError } from './data.ts';
+import { DEntryA2WriteFrozenError } from './d-entry-a2-write-revocation.ts';
 import { assertDEntryCutoverAdmission } from './d-entry-account-cutover.ts';
 import {
   assertDEntryAccountHostReader,
@@ -375,7 +377,7 @@ export async function explainDEntryAccountBrowserDenial(
  * concurrent revoker that committed a freeze without modifying parent rows is
  * observed before bytes leave Worker or Web. */
 export async function hasDEntryAccountSourcesA2Freeze(
-  tx: TransactionSql,
+  tx: TransactionSql | ReturnType<typeof getDatabase>,
   scope: { organizationId: string; workspaceId: string; personId: string },
   employeeInstanceIds: readonly string[],
 ): Promise<boolean> {
@@ -408,6 +410,231 @@ export async function hasDEntryAccountSourcesA2Freeze(
       )
     limit 1`;
   return Boolean(frozen);
+}
+
+/** Verify an active (unarchived) root thread and optional A2 write-open state
+ * in one O(1) query without repeating full identity resolution. */
+export async function assertDEntryAccountActiveRootOpen(
+  root: {
+    organizationId: string;
+    workspaceId: string;
+    personId: string;
+    employeeInstanceId: string;
+    threadId: string;
+  },
+  checkA2Freeze: boolean,
+  sql: TransactionSql | ReturnType<typeof getDatabase> = getDatabase(),
+): Promise<void> {
+  const [row] = await sql<{ active: boolean; frozen: boolean }[]>`
+    select
+      exists (
+        select 1 from allrice_chat_sessions s
+        where s.id=${root.threadId}
+          and s.organization_id=${root.organizationId}
+          and s.workspace_id=${root.workspaceId}
+          and s.owner_id=${root.personId}
+          and s.employee_instance_id=${root.employeeInstanceId}
+          and s.archived_at is null
+          and s.visibility='private'
+          and s.execution_generation='4.0'
+      ) as active,
+      (${checkA2Freeze} and exists (
+        select 1 from allrice_employee_instances i
+        join allrice_employee_assignments a on a.id=i.assignment_id
+        where i.id=${root.employeeInstanceId}
+          and i.organization_id=${root.organizationId}
+          and i.workspace_id=${root.workspaceId}
+          and i.owner_id=${root.personId}
+          and exists (
+            select 1 from allrice_d_entry_a2_revocation_freezes f
+            where f.organization_id=i.organization_id and (
+              (f.scope_kind='instance' and f.workspace_id=i.workspace_id and f.subject_id=i.id)
+              or (f.scope_kind='assignment' and f.workspace_id=i.workspace_id and f.subject_id=a.employee_id)
+              or (f.scope_kind='member' and f.subject_id=i.owner_id
+                and (f.workspace_id is null or f.workspace_id=i.workspace_id))
+            ) and (f.retry_until>clock_timestamp() or exists (
+              select 1 from allrice_d_entry_a2_write_operations w
+              where w.organization_id=f.organization_id and w.finished_at is null
+                and w.registration_seq<=f.cutoff and (
+                  (f.scope_kind='instance' and w.workspace_id=f.workspace_id and w.employee_instance_id=f.subject_id)
+                  or (f.scope_kind='assignment' and w.workspace_id=f.workspace_id and w.employee_id=f.subject_id)
+                  or (f.scope_kind='member' and w.person_id=f.subject_id
+                    and (f.workspace_id is null or w.workspace_id=f.workspace_id))
+                )
+            ))
+          )
+      )) as frozen`;
+  if (!row?.active) return deny();
+  if (row.frozen) throw new DEntryA2WriteFrozenError();
+}
+
+/** Single-transaction canonical FOR SHARE NOWAIT authorization for account
+ * workspace file preview (root + optional same-workspace colleague).
+ * Follows the exact publishDEntryAccountOutput lock order:
+ *   Host (caller) -> org/workspace/user/session/membership -> release policy
+ *   -> sorted employeeIds (assignments/instances/employees/deployments NOWAIT)
+ *   -> chat_session -> fresh-snapshot A2 freeze check. */
+export async function authorizeDEntryAccountPreviewTransaction(
+  tx: TransactionSql,
+  input: {
+    organizationId: string;
+    workspaceId: string;
+    personId: string;
+    loginSessionId: string;
+    rootEmployeeInstanceId: string;
+    rootThreadId: string;
+    rootNativeSessionId: string;
+    employeeIds: readonly string[];
+  },
+  signal: AbortSignal,
+): Promise<{ sources: DEntryAccountPublicationSource[] }> {
+  const {
+    organizationId,
+    workspaceId,
+    personId,
+    loginSessionId,
+    rootEmployeeInstanceId,
+    rootThreadId,
+    rootNativeSessionId,
+  } = input;
+  const ids = [...new Set(input.employeeIds)].sort();
+  if (!ids.length || !ids.includes(rootEmployeeInstanceId)) return deny();
+
+  const [principal] = await tx<{ ok: boolean }[]>`
+    with organization as materialized (
+      select id from allrice_organizations where id=${organizationId} and archived_at is null for share
+    ), workspace as materialized (
+      select w.id from organization o join allrice_workspaces w on w.organization_id=o.id
+      where w.id=${workspaceId} and w.archived_at is null for share of w
+    ), person as materialized (
+      select u.id from allrice_users u where u.id=${personId} and u.status='active'
+        and exists(select from workspace) for share of u
+    ), login as materialized (
+      select s.id from person u join allrice_sessions s on s.user_id=u.id
+      where s.id=${loginSessionId} and s.revoked_at is null
+        and s.expires_at>clock_timestamp() for share of s
+    ), member as materialized (
+      select m.id from login cross join allrice_memberships m
+      where m.organization_id=${organizationId} and m.user_id=${personId} and m.active
+        and m.role in ('admin','member')
+        and (m.workspace_id is null or m.workspace_id=${workspaceId})
+      order by m.id limit 1 for share of m
+    )
+    select exists(select from member) as ok`;
+  signal.throwIfAborted();
+  if (!principal?.ok) return deny();
+
+  const policy = await readDEntryReleasePolicy(tx, true, signal);
+  signal.throwIfAborted();
+  if (!hasDEntryPersonRelease(policy, { organizationId, personId }))
+    return deny();
+
+  const employees = await tx<
+    { id: string; revision: number; version_id: string }[]
+  >`
+    with assigned as materialized (
+      select a.id,a.employee_version_id
+      from allrice_employee_assignments a
+      where a.organization_id=${organizationId} and a.workspace_id=${workspaceId}
+        and a.user_id=${personId} and a.active
+        and a.id in (select i.assignment_id from allrice_employee_instances i
+          where i.id=any(${ids}::uuid[]) and i.organization_id=a.organization_id
+            and i.workspace_id=a.workspace_id and i.owner_id=a.user_id)
+      order by a.id for share of a nowait
+    ), locked as materialized (
+      select i.id,i.assignment_id,i.revision
+      from allrice_employee_instances i
+      where i.assignment_id=any(array(select id from assigned))
+        and i.id=any(${ids}::uuid[]) and i.organization_id=${organizationId}
+        and i.workspace_id=${workspaceId} and i.owner_id=${personId}
+        and i.archived_at is null
+      order by i.id for share of i
+    )
+    select i.id,i.revision,a.employee_version_id as version_id
+    from locked i join assigned a on a.id=i.assignment_id`;
+  signal.throwIfAborted();
+  if (employees.length !== ids.length) return deny();
+  const byId = new Map(employees.map((row) => [row.id, row]));
+  for (const id of ids) {
+    const row = byId.get(id);
+    if (
+      !row ||
+      selectDEntryGeneration(policy, {
+        organizationId,
+        workspaceId,
+        personId,
+        employeeInstanceId: id,
+        employeeRevision: row.revision,
+        employeeVersionId: row.version_id,
+        threadId: null,
+      }) !== '4.0'
+    )
+      return deny();
+  }
+
+  const [admitted] = await tx<{ eligible: boolean; thread_ok: boolean }[]>`
+    with catalog as materialized (
+      select e.id,e.organization_id,e.workspace_id,e.status
+      from allrice_employee_instances i
+      join allrice_employee_assignments a on a.id=i.assignment_id
+      join allrice_employees e on e.id=a.employee_id
+        and e.organization_id=a.organization_id and e.workspace_id=a.workspace_id
+      where i.id=any(${ids}::uuid[])
+      order by e.id for share of e nowait
+    ), deployments as materialized (
+      select d.active from catalog e join allrice_platform_employee_tenant_assignments d
+        on d.tenant_employee_id=e.id and d.organization_id=e.organization_id
+        and d.workspace_id=e.workspace_id
+      order by d.id for share of d nowait
+    ), admission as materialized (
+      select (select bool_and(status='active') from catalog) is true
+        and (select coalesce(bool_and(active),true) from deployments) as eligible
+    ), thread as materialized (
+      select s.id from allrice_chat_sessions s
+      where (select eligible from admission)
+        and s.id=${rootThreadId} and s.organization_id=${organizationId}
+        and s.workspace_id=${workspaceId} and s.owner_id=${personId}
+        and s.employee_instance_id=${rootEmployeeInstanceId}
+        and s.archived_at is null and s.visibility='private'
+        and s.execution_generation='4.0'
+      for share of s
+    )
+    select admission.eligible, exists(select from thread) as thread_ok
+    from admission`;
+  signal.throwIfAborted();
+  if (!admitted?.eligible || !admitted.thread_ok) return deny();
+
+  if (
+    await hasDEntryAccountSourcesA2Freeze(
+      tx,
+      { organizationId, workspaceId, personId },
+      ids,
+    )
+  )
+    throw new DEntryA2WriteFrozenError();
+
+  const rootEmployee = byId.get(rootEmployeeInstanceId)!;
+  const sources: DEntryAccountPublicationSource[] = [
+    {
+      employeeInstanceId: rootEmployeeInstanceId,
+      employeeVersionId: rootEmployee.version_id,
+      employeeRevision: rootEmployee.revision,
+      threadId: rootThreadId,
+      nativeSessionId: rootNativeSessionId,
+      a2WriteOpen: true,
+    },
+  ];
+  for (const id of ids) {
+    if (id === rootEmployeeInstanceId) continue;
+    const colleague = byId.get(id)!;
+    sources.push({
+      employeeInstanceId: id,
+      employeeVersionId: colleague.version_id,
+      employeeRevision: colleague.revision,
+      a2WriteOpen: true,
+    });
+  }
+  return { sources };
 }
 
 async function lockSources(
