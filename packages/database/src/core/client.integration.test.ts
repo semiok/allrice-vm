@@ -30,6 +30,7 @@ import {
   closeDatabase,
   createDedicatedDatabase,
   getDatabase,
+  openDatabaseNotifications,
   pingDatabase,
   projectPersonVmAdmissionBinding,
   registerDatabaseCloseHook,
@@ -1514,6 +1515,162 @@ suite('cancellable admission to the ordinary PostgreSQL pool', () => {
       const closed = once(sslServer, 'close');
       sslServer.close();
       await closed;
+    }
+  }, 15_000);
+
+  it('bounds sql.end({ timeout }) on authenticated half-open and readOnly sockets while keeping delayed onclose', async () => {
+    const url = fixtureUrl();
+    const openSockets = new Set<Socket>();
+    const releaseFin: (() => void)[] = [];
+    const proxy = createServer({ allowHalfOpen: true }, (clientSocket) => {
+      openSockets.add(clientSocket);
+      clientSocket.on('close', () => openSockets.delete(clientSocket));
+      const upstream = createConnection({
+        host: url.hostname,
+        port: Number(url.port),
+        allowHalfOpen: true,
+      });
+      openSockets.add(upstream);
+      upstream.on('close', () => openSockets.delete(upstream));
+      const finGate = deferred<void>();
+      releaseFin.push(() => finGate.resolve());
+      let holdReplies = false;
+      clientSocket.on('data', (chunk) => {
+        if (chunk.includes(Buffer.from('hold_half_open'))) holdReplies = true;
+        if (!upstream.destroyed) upstream.write(chunk);
+      });
+      upstream.on('data', (chunk) => {
+        if (!holdReplies && !clientSocket.destroyed) clientSocket.write(chunk);
+      });
+      clientSocket.once('end', () => upstream.end());
+      upstream.once('end', () => {
+        void finGate.promise.then(() => {
+          if (!clientSocket.destroyed) clientSocket.end();
+        });
+      });
+      clientSocket.on('error', () => upstream.destroy());
+      upstream.on('error', () => clientSocket.end());
+    });
+    proxy.listen(0, '127.0.0.1');
+    await once(proxy, 'listening');
+    const address = proxy.address();
+    if (!address || typeof address === 'string')
+      throw Error('Missing half-open proxy port');
+    const proxyUrl = new URL(url.href);
+    proxyUrl.hostname = '127.0.0.1';
+    proxyUrl.port = String(address.port);
+
+    try {
+      // Case 1: busy authenticated query + sql.end({ timeout: 0 }) must return immediately
+      // without destroying the half-open socket, then fire onclose once peer FIN arrives.
+      let oncloseA = 0;
+      const poolA = postgres(proxyUrl.href, {
+        max: 1,
+        fetch_types: false,
+        onclose: () => {
+          oncloseA += 1;
+        },
+      });
+      expect(await poolA`select 1 as warm_a`).toEqual([{ warm_a: 1 }]);
+      const stalledA = poolA`select 1 as hold_half_open`
+        .execute()
+        .catch((error: unknown) => error);
+      await delay(30);
+      const tA = Date.now();
+      await poolA.end({ timeout: 0 });
+      expect(Date.now() - tA).toBeLessThan(350);
+      expect(await stalledA).toMatchObject({ code: 'CONNECTION_DESTROYED' });
+      expect(oncloseA).toBe(0);
+      releaseFin.shift()?.();
+      await expect.poll(() => oncloseA).toBe(1);
+
+      // Case 2: authenticated socket half-closed via sql.close() (readyState === 'readOnly')
+      // must still respect subsequent sql.end({ timeout: 0.1 }) instead of hanging.
+      let oncloseB = 0;
+      const poolB = postgres(proxyUrl.href, {
+        max: 1,
+        fetch_types: false,
+        onclose: () => {
+          oncloseB += 1;
+        },
+      });
+      expect(await poolB`select 2 as warm_b`).toEqual([{ warm_b: 2 }]);
+      const closingB = (poolB as unknown as { close(): Promise<void> }).close();
+      await delay(30);
+      const tB = Date.now();
+      await poolB.end({ timeout: 0.1 });
+      await closingB;
+      expect(Date.now() - tB).toBeLessThan(500);
+      expect(oncloseB).toBe(0);
+      releaseFin.shift()?.();
+      await expect.poll(() => oncloseB).toBe(1);
+    } finally {
+      for (const resolve of releaseFin) resolve();
+      for (const socket of openSockets) socket.destroy();
+      const closed = once(proxy, 'close');
+      proxy.close();
+      await closed;
+    }
+  }, 15_000);
+
+  it('stops processing coalesced startup frames after synchronous cancelInitial without killing queued live queries', async () => {
+    const url = fixtureUrl();
+    let cancelled = false;
+    let firstQuery: ReturnType<ReturnType<typeof postgres>> | undefined;
+    const pool = postgres(url.href, {
+      max: 1,
+      fetch_types: false,
+      onparameter() {
+        if (!cancelled && firstQuery) {
+          cancelled = true;
+          void firstQuery.cancel();
+        }
+      },
+    });
+    try {
+      firstQuery = pool`select 1 as coalesced_cancel`;
+      const q1 = firstQuery.execute().catch((error: unknown) => error);
+      const q2 = pool`select 2 as coalesced_live`.execute();
+      expect(await q1).toMatchObject({ code: '57014' });
+      expect(await q2).toEqual([{ coalesced_live: 2 }]);
+    } finally {
+      await pool.end({ timeout: 2 });
+    }
+  }, 15_000);
+
+  it('notifies onclose when sql.end(0) interrupts an async custom socket factory and rejects foreign clients in openDatabaseNotifications when closed', async () => {
+    const url = fixtureUrl();
+    const gate = deferred<Socket>();
+    let oncloseCount = 0;
+    const pool = postgres(url.href, {
+      max: 1,
+      fetch_types: false,
+      onclose: () => {
+        oncloseCount += 1;
+      },
+      socket: () => gate.promise,
+    } as unknown as Parameters<typeof postgres>[1]);
+    const lateSocket = new Socket();
+    lateSocket.on('error', () => {});
+    const pending = pool`select 1 as async_socket_end`
+      .execute()
+      .catch((error: unknown) => error);
+    await delay(20);
+    await pool.end({ timeout: 0 });
+    expect(await pending).toMatchObject({ code: 'CONNECTION_DESTROYED' });
+    gate.resolve(lateSocket);
+    await expect.poll(() => lateSocket.destroyed).toBe(true);
+    await expect.poll(() => oncloseCount).toBe(1);
+
+    // P2-2: openDatabaseNotifications must reject foreign clients even when process pool is closed (client === undefined).
+    await closeDatabase();
+    const foreign = postgres(url.href, { max: 1, fetch_types: false });
+    try {
+      expect(() =>
+        openDatabaseNotifications(foreign, ['test_channel'], () => {}),
+      ).toThrow('Notification connection must use the process database');
+    } finally {
+      await foreign.end({ timeout: 2 });
     }
   }, 15_000);
 });

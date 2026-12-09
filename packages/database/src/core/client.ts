@@ -125,7 +125,10 @@ function queueCancellableQuery(
 const unwrappedDatabases = new WeakMap<object, Database>();
 
 function isProcessDatabase(database: ReturnType<typeof postgres>): boolean {
-  return database === client || unwrappedDatabases.get(database) === client;
+  return (
+    client !== undefined &&
+    (database === client || unwrappedDatabases.get(database) === client)
+  );
 }
 
 function queueCancellableDatabase(
