@@ -51,6 +51,7 @@ export const accountPublicationClaimPrefix = 'allrice-account-claim-v1 ';
 export const accountPublicationPinMaxMs = 1_000;
 export const accountNavigationClaimPrefix = 'allrice-navigation-claim-v1 ';
 export const accountNavigationReceiptPrefix = 'allrice-navigation-receipt-v1 ';
+export const accountNavigationReleasePrefix = 'allrice-navigation-release-v1 ';
 
 const modelRouteSchema = z.object({
   connectionId: UuidSchema,

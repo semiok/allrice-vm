@@ -3,7 +3,6 @@ import { createHash, randomUUID } from 'node:crypto';
 import { on } from 'node:events';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Duplex } from 'node:stream';
-import { setTimeout as delay } from 'node:timers/promises';
 import {
   BrandMediaAiRunSchema,
   BrandMediaAiTicketSchema,
@@ -52,6 +51,7 @@ import {
   accountInjectedRelayHeader,
   accountNavigationClaimPrefix,
   accountNavigationReceiptPrefix,
+  accountNavigationReleasePrefix,
   accountPublicationClaimPrefix,
   accountPublicationHeader,
   accountPublicationKindHeader,
@@ -821,31 +821,81 @@ export function createDEntryAccountWorkbenchHandlers(
   const peers = new Map<string, WebSocket>();
   let peerEpoch = 0;
   const peerEpochs = new WeakMap<DEntryAccountDocument, number>();
-  const navigationPeers = new WeakMap<
-    WebSocket,
-    {
-      signal: AbortSignal;
-      connectionId: string;
-      scope: Scope;
-      document: DEntryAccountDocument;
-      loginDigest: string;
-      portalExpiresAt: number | undefined;
-      publicationPeer: string | undefined;
-      publicationDeadline: number;
-      sequence: number;
-      requestedSequence: number;
+  type NavigationGrant = {
+    signal: AbortSignal;
+    owner: DEntryAccountWorkbenchOwner;
+    connectionId: string;
+    scope: Scope;
+    document: DEntryAccountDocument;
+    loginDigest: string;
+    portalExpiresAt: number | undefined;
+    publicationPeer: string | undefined;
+    claims: Map<string, number>;
+    waiters: Set<() => void>;
+    sequence: number;
+    requestedSequence: number;
+  };
+  const navigationPeers = new WeakMap<WebSocket, NavigationGrant>();
+
+  function pruneNavigationClaims(
+    grant: Pick<NavigationGrant, 'claims'>,
+    now = performance.now(),
+  ) {
+    let maxDeadline = 0;
+    for (const [id, deadline] of grant.claims) {
+      if (deadline <= now) grant.claims.delete(id);
+      else if (deadline > maxDeadline) maxDeadline = deadline;
     }
-  >();
+    return maxDeadline;
+  }
+
+  function wakeNavigationWaiters(grant: Pick<NavigationGrant, 'waiters'>) {
+    if (grant.waiters.size === 0) return;
+    const waiting = [...grant.waiters];
+    grant.waiters.clear();
+    for (const wake of waiting) wake();
+  }
 
   async function waitForNavigationPublication(
-    grant: { publicationDeadline: number },
+    grant: Pick<NavigationGrant, 'claims' | 'waiters'>,
     signal?: AbortSignal,
   ) {
     for (;;) {
       signal?.throwIfAborted();
-      const remaining = grant.publicationDeadline - performance.now();
-      if (remaining <= 0) return;
-      await delay(Math.ceil(remaining), undefined, { signal });
+      const now = performance.now();
+      const maxDeadline = pruneNavigationClaims(grant, now);
+      if (grant.claims.size === 0) return;
+      const remaining = maxDeadline - now;
+      if (remaining <= 0) continue;
+      await new Promise<void>((resolve, reject) => {
+        let settled = false;
+        const cleanup = () => {
+          clearTimeout(timer);
+          grant.waiters.delete(onWake);
+          signal?.removeEventListener('abort', onAbort);
+        };
+        const onWake = () => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          resolve();
+        };
+        const onAbort = () => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(signal!.reason);
+        };
+        const timer = setTimeout(onWake, Math.ceil(remaining));
+        grant.waiters.add(onWake);
+        if (signal) {
+          if (signal.aborted) {
+            onAbort();
+            return;
+          }
+          signal.addEventListener('abort', onAbort, { once: true });
+        }
+      });
     }
   }
 
@@ -1290,6 +1340,7 @@ export function createDEntryAccountWorkbenchHandlers(
           !grant ||
           peer.readyState !== WebSocket.OPEN ||
           grant.signal.aborted ||
+          dependencies.owner() !== grant.owner ||
           grant.connectionId !== navigation.connectionId ||
           grant.scope.organizationId !== organizationId ||
           grant.scope.workspaceId !== selection.workspaceId ||
@@ -1306,6 +1357,7 @@ export function createDEntryAccountWorkbenchHandlers(
           const latest = peers.get(accountId);
           if (
             grant.sequence !== navigation.sequence ||
+            dependencies.owner() !== grant.owner ||
             (latest && latest !== peer)
           )
             throw denied();
@@ -1318,17 +1370,32 @@ export function createDEntryAccountWorkbenchHandlers(
         };
         return {
           signal: grant.signal,
+          document: grant.document,
           ...(grant.publicationPeer && {
             proof: { ...navigation, accountId, peer: grant.publicationPeer },
           }),
           async activate() {
-            if (performance.now() < grant.publicationDeadline)
-              await waitForNavigationPublication(grant, bootstrapSignal);
+            if (grant.claims.size > 0) {
+              using waiting = createLinkedAbortSignal([
+                bootstrapSignal,
+                grant.signal,
+              ]);
+              await waitForNavigationPublication(grant, waiting.signal).catch(
+                (error: unknown) => {
+                  if (grant.signal.aborted && !bootstrapSignal.aborted)
+                    throw denied();
+                  throw error;
+                },
+              );
+            }
             bootstrapSignal.throwIfAborted();
+            assertPortal();
+            assertPortalDeadline(grant.portalExpiresAt);
             if (
               peer.readyState !== WebSocket.OPEN ||
               peers.get(accountId) !== peer ||
               grant.signal.aborted ||
+              dependencies.owner() !== grant.owner ||
               grant.requestedSequence !== navigation.sequence
             )
               throw denied();
@@ -1670,6 +1737,7 @@ export function createDEntryAccountWorkbenchHandlers(
       );
       const { document, current, active, renew, explainAuthorityDenial } =
         admission;
+      if (intent && document !== intent.document) throw denied();
       statusBound =
         operation === 'status' &&
         requestedWorkspace === document.scope.workspaceId;
@@ -2509,13 +2577,15 @@ export function createDEntryAccountWorkbenchHandlers(
             if (brandMediaConnectionId)
               navigationPeers.set(opened, {
                 signal: active,
+                owner,
                 connectionId: brandMediaConnectionId,
                 scope,
                 document: admitted,
                 loginDigest: createHash('sha256').update(token).digest('hex'),
                 portalExpiresAt,
                 publicationPeer,
-                publicationDeadline: 0,
+                claims: new Map(),
+                waiters: new Set(),
                 sequence: 0,
                 requestedSequence: 0,
               });
@@ -2644,9 +2714,11 @@ export function createDEntryAccountWorkbenchHandlers(
           const [id, connectionId, sequence, extra] = claim
             .slice(accountNavigationClaimPrefix.length)
             .split(' ');
+          const parsedId = UuidSchema.safeParse(id);
           if (
             !grant ||
             grant.signal.aborted ||
+            dependencies.owner() !== owner ||
             peers.get(scope.accountId) !== ws ||
             ws.readyState !== WebSocket.OPEN ||
             grant.connectionId !== connectionId ||
@@ -2654,15 +2726,41 @@ export function createDEntryAccountWorkbenchHandlers(
             grant.sequence !== grant.requestedSequence ||
             String(grant.sequence) !== sequence ||
             extra !== undefined ||
-            !UuidSchema.safeParse(id).success ||
+            !parsedId.success ||
             (portalExpiresAt !== undefined && portalExpiresAt <= Date.now())
           )
             return;
-          grant.publicationDeadline =
-            performance.now() + navigationPublicationMs;
+          const claimId = parsedId.data;
+          const now = performance.now();
+          pruneNavigationClaims(grant, now);
+          if (grant.claims.has(claimId)) return;
+          grant.claims.set(claimId, now + navigationPublicationMs);
           ws.pong(
-            accountNavigationReceiptPrefix + id + ' ' + navigationPublicationMs,
+            accountNavigationReceiptPrefix +
+              claimId +
+              ' ' +
+              navigationPublicationMs,
           );
+          return;
+        }
+        if (claim.startsWith(accountNavigationReleasePrefix)) {
+          const grant = navigationPeers.get(ws);
+          const [id, extra] = claim
+            .slice(accountNavigationReleasePrefix.length)
+            .split(' ');
+          const parsedId = UuidSchema.safeParse(id);
+          if (
+            !grant ||
+            grant.signal.aborted ||
+            peers.get(scope.accountId) !== ws ||
+            ws.readyState !== WebSocket.OPEN ||
+            extra !== undefined ||
+            !parsedId.success
+          )
+            return;
+          if (!grant.claims.delete(parsedId.data)) return;
+          pruneNavigationClaims(grant);
+          wakeNavigationWaiters(grant);
           return;
         }
         if (!claim.startsWith(accountPublicationClaimPrefix)) return;

@@ -25,6 +25,8 @@ import {
   type RequestContext,
 } from '@allrice/contracts';
 import {
+  accountNavigationClaimPrefix,
+  accountNavigationReleasePrefix,
   accountPublicationKindHeader,
   accountPublicationPeerHeader,
   addEmployeeInstanceModule,
@@ -226,6 +228,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         vi.importActual<{
           createDEntryNativeGateway(input: {
             port: number;
+            connect?: (url: URL, options: object) => WsClient;
             publishAccount: Emit;
           }): RealtimeGateway;
         }>('../../web/server/d-entry-native.mjs'),
@@ -2440,6 +2443,674 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       await carrier?.close();
       await principal?.close();
       await guest?.close();
+      if (web) await closeServer(web);
+      if (worker) await closeServer(worker);
+      databaseMock.mockRestore();
+      vi.unstubAllEnvs();
+      await fixture.close();
+    }
+  },
+);
+
+it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
+  'releases navigation publication leases on write completion and upholds all six race boundaries with real PG',
+  { timeout: 60_000 },
+  async () => {
+    const fixture = await createRuntimeFixtureDatabase({ ownSchemaOnly: true });
+    const { db } = fixture;
+    const databaseMock = vi.spyOn(database, 'getDatabase').mockReturnValue(db);
+    const stop = new AbortController();
+    const peers = new Set<WsClient>();
+    let worker: Server | undefined;
+    let web: RelayServer | undefined;
+    let handlers:
+      ReturnType<typeof createDEntryAccountWorkbenchHandlers> | undefined;
+    let pingSpy: ReturnType<typeof vi.spyOn> | undefined;
+    try {
+      const [
+        { AllRiceHttpServer, handleDEntryBrowserHttp },
+        { claimDEntryBrowserNavigation, createDEntryNativeGateway },
+        { controlAccountWorkbench, probeAccountWorkbench },
+      ] = await Promise.all([
+        vi.importActual<{
+          AllRiceHttpServer: new () => RelayServer;
+          handleDEntryBrowserHttp(
+            request: IncomingMessage,
+            response: ServerResponse,
+            work: () => Promise<void>,
+            publish: Emit,
+          ): Promise<void>;
+        }>('../../web/server.mjs'),
+        vi.importActual<{
+          claimDEntryBrowserNavigation(
+            scope: DEntryAccountPublication,
+            token: string,
+            signal: AbortSignal,
+          ): Promise<{ assert(): void; release(): void }>;
+          createDEntryNativeGateway(input: {
+            port: number;
+            connect?: (url: URL, options: object) => WsClient;
+            publishAccount: Emit;
+          }): RealtimeGateway;
+        }>('../../web/server/d-entry-native.mjs'),
+        vi.importActual<{
+          controlAccountWorkbench(
+            request: Request,
+            operation: string,
+          ): Promise<Response>;
+          probeAccountWorkbench(request: Request): Promise<Response>;
+        }>('../../web/lib/d-entry/account-workbench-http.ts'),
+      ]);
+
+      const policy = createDEntryCutoverGateStore(db);
+      const plan = {
+        cutoverId: randomUUID(),
+        generation: '41',
+        fence: randomUUID(),
+        plan: 'c'.repeat(64),
+      };
+      await policy.freeze(plan);
+      await policy.openOnce(plan, 'd'.repeat(64), async () => 'd'.repeat(64));
+      const {
+        org: organizationId,
+        user: personId,
+        workspace: workspaceId,
+      } = await createRunAuthorityFixture(db, { configure: false });
+      await db`insert into allrice_settings(scope_type,key,value)
+        values ('system', ${dEntryReleasePolicyKey}, ${db.json({
+          revision: randomUUID(),
+          defaultGeneration: '3.x',
+          selections: [{ organizationId, personId }],
+        })}) on conflict (scope_type,scope_id,key) do update set value=excluded.value`;
+
+      const login = await createSession(personId);
+      const otherLogin = await createSession(personId);
+      const context = await authenticateSession(login.token, {
+        organizationId,
+        workspaceId,
+      });
+      if (!context) throw Error('fixture login');
+
+      const employeeA = await createEmployeeInstance(context, {
+        expectedOwnerId: personId,
+        workspaceId,
+        requestId: randomUUID(),
+        profile: { name: 'Nav Employee A' },
+      });
+      const employeeB = await createEmployeeInstance(context, {
+        expectedOwnerId: personId,
+        workspaceId,
+        requestId: randomUUID(),
+        profile: { name: 'Nav Employee B' },
+      });
+      const threadA = await createChatSession(
+        context,
+        {
+          workspaceId,
+          employeeInstanceId: employeeA.id,
+          title: 'Nav Thread A',
+        },
+        { executionGeneration: '4.0' },
+      );
+      const threadB = await createChatSession(
+        context,
+        {
+          workspaceId,
+          employeeInstanceId: employeeB.id,
+          title: 'Nav Thread B',
+        },
+        { executionGeneration: '4.0' },
+      );
+      const identityA = await requireEmployeePanelsAccess(context, {
+        workspaceId,
+        employeeInstanceId: employeeA.id,
+      });
+      const identityB = await requireEmployeePanelsAccess(context, {
+        workspaceId,
+        employeeInstanceId: employeeB.id,
+      });
+      const host: DEntryAccountHostKey = {
+        organizationId,
+        personId,
+        vmId: randomUUID(),
+        instanceId: randomUUID(),
+        generation: randomUUID(),
+        leaseEpoch: 1,
+      };
+      const jobId = randomUUID();
+      const rootA = DEntryAccountWorkbenchRootSchema.parse({
+        organizationId,
+        personId,
+        vmId: host.vmId,
+        workspaceId,
+        employeeInstanceId: employeeA.id,
+        threadId: threadA.id,
+        nativeWorkspaceId: randomUUID(),
+        nativeSessionId: randomUUID(),
+      });
+      const rootB = DEntryAccountWorkbenchRootSchema.parse({
+        organizationId,
+        personId,
+        vmId: host.vmId,
+        workspaceId,
+        employeeInstanceId: employeeB.id,
+        threadId: threadB.id,
+        nativeWorkspaceId: randomUUID(),
+        nativeSessionId: randomUUID(),
+      });
+      await db.begin(async (tx) => {
+        await tx`insert into person_virtual_machines
+          (person_id,vm_id,organization_id,phase,disk_tier,native_created,instance_id,lease_epoch,egress_receipt)
+          values (${personId},${host.vmId},${organizationId},'running','warm',true,
+            ${host.instanceId},${host.leaseEpoch},'{}')`;
+        await tx`insert into allrice_d_entry_account_hosts
+          (person_id,organization_id,vm_id,instance_id,lease_epoch,generation,phase,job_id,last_activity_at)
+          values (${personId},${organizationId},${host.vmId},${host.instanceId},${host.leaseEpoch},
+            ${host.generation},'running',${jobId},clock_timestamp())`;
+        for (const [entryRoot, entryIdentity, empId] of [
+          [rootA, identityA, employeeA.id],
+          [rootB, identityB, employeeB.id],
+        ] as const) {
+          const entryPreset = {
+            agentPreset: dEntryEmployeeAgentPresetId(
+              empId,
+              entryIdentity.employeeRevision,
+              entryIdentity.employeeVersionId,
+            ),
+            employeeRevision: entryIdentity.employeeRevision,
+            employeeVersionId: entryIdentity.employeeVersionId,
+          };
+          const entryWithCwd = {
+            ...entryRoot,
+            cwd: `/work/employees/${empId}`,
+          };
+          await claimDEntryEmployeeSessionRoot(tx, entryWithCwd, {
+            ...entryPreset,
+            instructions: 'Nav fixture',
+          });
+          await pinDEntryEmployeeSession(tx, {
+            ...entryWithCwd,
+            parentNativeSessionId: null,
+            preset: entryPreset,
+          });
+        }
+      });
+
+      const sourceA: DEntryAccountPublicationSource = {
+        employeeInstanceId: rootA.employeeInstanceId,
+        threadId: rootA.threadId,
+        nativeWorkspaceId: rootA.nativeWorkspaceId,
+        nativeSessionId: rootA.nativeSessionId,
+      };
+      const accountA = randomUUID();
+      const accountB = randomUUID();
+      const directory: DEntryAccountDirectory = {
+        revision: 1,
+        workspace: {
+          organizationId,
+          workspaceId,
+          viewerId: personId,
+          employees: [],
+          sessions: [],
+        },
+        roots: [rootA, rootB],
+      };
+
+      let selectCalls = 0;
+      const makeDoc = (accountId: string): DEntryAccountDocument => ({
+        scope: { accountId, organizationId, workspaceId },
+        personId,
+        loginSessionId: login.id,
+        vmId: host.vmId,
+        revoked: stop.signal,
+        browserPresence: {
+          assertEligible: assertDEntryAccountBrowserRelease,
+          track: async (_active, _checking, proof) => {
+            await proof;
+          },
+        },
+        assertCurrent: async (_caller, signal) => {
+          signal.throwIfAborted();
+          captureDEntryAccountPublicationOwner({ host, jobId }, sourceA);
+        },
+        directory: async () => directory,
+        select: async (_ctx, input, _signal, publish) => {
+          selectCalls++;
+          const targetThreadId =
+            input.selection.employeeInstanceId === employeeB.id
+              ? threadB.id
+              : threadA.id;
+          const result = { directory, threadId: targetThreadId };
+          await publish?.(result, () => {});
+          return result;
+        },
+        rpc: async () => Response.json({ ok: true }),
+        bundle: async () => Buffer.alloc(0),
+        mux: async ({ incoming }) => {
+          for await (const frame of incoming) expect(frame).toBeDefined();
+        },
+      });
+
+      const docs = new Map<string, DEntryAccountDocument>([
+        [accountA, makeDoc(accountA)],
+        [accountB, makeDoc(accountB)],
+      ]);
+      const primaryOwner = {
+        bootstrap: async () => {
+          throw Error('unused');
+        },
+        lookup: (id: string) => docs.get(id),
+      };
+      const replacementOwner = {
+        bootstrap: async () => {
+          throw Error('unused');
+        },
+        lookup: (id: string) => docs.get(id),
+      };
+      let activeOwner = primaryOwner;
+
+      handlers = createDEntryAccountWorkbenchHandlers(stop.signal, {
+        owner: () => activeOwner,
+        authenticate: authenticateSession,
+        assertOpen: async () => {},
+        publishAccount: (proof, token, signal, write) =>
+          publishDEntryAccountOutput(proof, token, signal, write, db),
+      });
+      worker = createServer((req, res) => {
+        void handlers!.handle(req, res).then((matched) => {
+          if (!matched && !res.writableEnded) res.writeHead(404).end();
+        });
+      });
+      worker.on('upgrade', (req, socket, head) => {
+        void handlers!.upgrade(req, socket, head);
+      });
+      const workerOrigin = await listen(worker);
+      vi.stubEnv('ALLRICE_WORKER_INTERNAL_URL', workerOrigin);
+
+      web = new AllRiceHttpServer();
+      const origin = await listen(web);
+      const workerSockets = new Map<string, WsClient>();
+      const connectWorker = (url: URL, options: object) => {
+        const socket = new WsClient(url, options);
+        const accountId = url.searchParams.get('accountId');
+        if (accountId) workerSockets.set(accountId, socket);
+        return socket;
+      };
+      let holdNextPublication:
+        | {
+            reached: ReturnType<typeof deferred<DEntryAccountPublication>>;
+            resume: ReturnType<typeof deferred<void>>;
+          }
+        | undefined;
+      let retryAfterRelease: { error?: unknown } | undefined;
+      let observedNavScope: DEntryAccountPublication | undefined;
+      const realPublish: Emit = async (proof, token, signal, write) => {
+        if (proof.navigation) observedNavScope = proof;
+        if (proof.navigation && holdNextPublication) {
+          const held = holdNextPublication;
+          holdNextPublication = undefined;
+          held.reached.resolve(proof);
+          await held.resume.promise;
+        }
+        await publishDEntryAccountOutput(
+          proof,
+          token,
+          signal,
+          () => {
+            write();
+            if (proof.navigation && retryAfterRelease) {
+              const probe = retryAfterRelease;
+              retryAfterRelease = undefined;
+              try {
+                write();
+              } catch (error) {
+                probe.error = error;
+              }
+            }
+          },
+          db,
+        );
+      };
+
+      web.dEntryNativeGateway = createDEntryNativeGateway({
+        port: Number(new URL(origin).port),
+        connect: connectWorker,
+        publishAccount: realPublish,
+      });
+      web.on('upgrade', (_req, socket) => socket.destroy());
+      web.on('request', (req, res) => {
+        void handleDEntryBrowserHttp(
+          req,
+          res,
+          async () => {
+            const url = new URL(req.url!, origin);
+            const headers = new Headers();
+            for (const [key, value] of Object.entries(req.headers)) {
+              if (typeof value === 'string') headers.set(key, value);
+            }
+            const chunks: Buffer[] = [];
+            for await (const chunk of req) chunks.push(Buffer.from(chunk));
+            const input = new Request(url, {
+              method: req.method,
+              headers,
+              ...(chunks.length && { body: Buffer.concat(chunks) }),
+            });
+            const result = await workAsyncStorage.run(
+              { route: url.pathname },
+              () =>
+                workUnitAsyncStorage.run(
+                  createRequestStoreForAPI(req, url),
+                  () =>
+                    req.method === 'GET'
+                      ? probeAccountWorkbench(input)
+                      : controlAccountWorkbench(
+                          input,
+                          url.pathname.split('/').at(-1)!,
+                        ),
+                ),
+            );
+            res.statusCode = result.status;
+            result.headers.forEach((value, key) => res.setHeader(key, value));
+            if (result.body) await pipeToNodeResponse(result.body, res);
+            else res.end();
+          },
+          realPublish,
+        );
+      });
+
+      const openNavSocket = async (accountId: string) => {
+        const socket = new WsClient(
+          origin.replace('http:', 'ws:') +
+            '/api/v1/d-entry/account-mux?' +
+            new URLSearchParams({
+              accountId,
+              organizationId,
+              workspaceId,
+              brandMedia: '1',
+            }),
+          { headers: { origin, cookie: 'allrice_session=' + login.token } },
+        );
+        peers.add(socket);
+        const [initial] = await once(socket, 'message', {
+          signal: AbortSignal.timeout(5_000),
+        });
+        const frame = JSON.parse(
+          initial.toString().slice('allrice-account-v1 '.length),
+        );
+        return { socket, connectionId: String(frame.brandMediaConnectionId) };
+      };
+
+      const navA = await openNavSocket(accountA);
+      const navB = await openNavSocket(accountB);
+
+      const postSelect = (
+        sequence: number,
+        target: 'A' | 'B',
+        options: {
+          accountId?: string;
+          connectionId?: string;
+          session?: { id: string; token: string };
+        } = {},
+      ) => {
+        const activeLogin = options.session ?? login;
+        return fetch(origin + '/api/v1/d-entry/account/select', {
+          method: 'POST',
+          headers: {
+            origin,
+            cookie: 'allrice_session=' + activeLogin.token,
+            'content-type': 'application/json',
+            'x-allrice-expected-viewer-id': personId,
+            'x-allrice-expected-session-id': activeLogin.id,
+            'x-allrice-organization-id': organizationId,
+            'x-allrice-workspace-id': workspaceId,
+          },
+          body: JSON.stringify({
+            accountId: options.accountId ?? accountA,
+            selection: {
+              workspaceId,
+              employeeInstanceId: target === 'B' ? employeeB.id : employeeA.id,
+              threadId: target === 'B' ? threadB.id : threadA.id,
+            },
+            navigation: {
+              connectionId: options.connectionId ?? navA.connectionId,
+              sequence,
+            },
+          }),
+        });
+      };
+
+      // Quantified real-PG hot switches (A receipt completes -> immediate switch to B):
+      // Every switch must complete well below 750ms (event-driven release hit rate = 100%).
+      let seq = 1;
+      const firstReply = await postSelect(seq++, 'A');
+      expect(firstReply.status).toBe(200);
+      expect(await firstReply.json()).toMatchObject({ threadId: threadA.id });
+      const hotSwitchMs: number[] = [];
+      for (let i = 0; i < 6; i++) {
+        const target = i % 2 === 0 ? 'B' : 'A';
+        const expectedThread = target === 'B' ? threadB.id : threadA.id;
+        const t0 = performance.now();
+        const res = await postSelect(seq++, target);
+        const body = await res.json();
+        const elapsed = performance.now() - t0;
+        expect(res.status).toBe(200);
+        expect(body).toMatchObject({ threadId: expectedThread });
+        expect(elapsed).toBeLessThan(500);
+        hotSwitchMs.push(elapsed);
+      }
+      const sorted = [...hotSwitchMs].sort((a, b) => a - b);
+      console.info(
+        '[navigation-lease-real-pg]',
+        JSON.stringify({
+          runs: hotSwitchMs.length,
+          p50Ms: Number(sorted[Math.ceil(0.5 * sorted.length) - 1]!.toFixed(2)),
+          p95Ms: Number(
+            sorted[Math.ceil(0.95 * sorted.length) - 1]!.toFixed(2),
+          ),
+          maxMs: Number(sorted.at(-1)!.toFixed(2)),
+        }),
+      );
+
+      // Negative #2 (real PG): attempting a second write on the same claim after
+      // writeNative returns throws D_ENTRY_NAVIGATION_RETIRED and writes 0 extra bytes.
+      const reuseProbe: { error?: unknown } = {};
+      retryAfterRelease = reuseProbe;
+      const singleWrite = await postSelect(seq++, 'A');
+      expect(singleWrite.status).toBe(200);
+      expect(await singleWrite.json()).toMatchObject({ threadId: threadA.id });
+      expect(reuseProbe.error).toBeInstanceOf(Error);
+      expect((reuseProbe.error as Error).message).toBe(
+        'D_ENTRY_NAVIGATION_RETIRED',
+      );
+
+      // Negative #1 (real PG): if release ping is dropped, next switch waits out the
+      // 750ms ceiling (never releases early, never hangs permanently).
+      const realPing = WsClient.prototype.ping;
+      let dropReleases = true;
+      let droppedClaimId: string | undefined;
+      pingSpy = vi
+        .spyOn(WsClient.prototype, 'ping')
+        .mockImplementation(function (
+          this: WsClient,
+          data?: unknown,
+          mask?: unknown,
+          cb?: unknown,
+        ) {
+          if (
+            dropReleases &&
+            typeof data === 'string' &&
+            data.startsWith(accountNavigationReleasePrefix)
+          ) {
+            droppedClaimId = data.slice(accountNavigationReleasePrefix.length);
+            return;
+          }
+          return realPing.call(this, data, mask as boolean, cb as () => void);
+        });
+      const droppedA = await postSelect(seq++, 'A');
+      expect(droppedA.status).toBe(200);
+      await droppedA.json();
+      expect(droppedClaimId).toBeTypeOf('string');
+      dropReleases = false;
+      const lostStart = performance.now();
+      const afterLost = await postSelect(seq++, 'B');
+      const lostElapsed = performance.now() - lostStart;
+      expect(afterLost.status).toBe(200);
+      expect(await afterLost.json()).toMatchObject({ threadId: threadB.id });
+      expect(lostElapsed).toBeGreaterThanOrEqual(700);
+      expect(lostElapsed).toBeLessThan(2_500);
+      pingSpy.mockRestore();
+      pingSpy = undefined;
+
+      // Negative #3 + #4 + #5 (real PG): two in-flight claims on sequence N;
+      // releasing only one, forged release, or release from another account's ws
+      // must NOT wake N+1; claiming for old N after N+1 starts must be rejected.
+      const capturedClaims: string[] = [];
+      const capturePing = WsClient.prototype.ping;
+      pingSpy = vi
+        .spyOn(WsClient.prototype, 'ping')
+        .mockImplementation(function (
+          this: WsClient,
+          data?: unknown,
+          mask?: unknown,
+          cb?: unknown,
+        ) {
+          if (
+            typeof data === 'string' &&
+            data.startsWith(accountNavigationClaimPrefix)
+          ) {
+            const [claimId] = data
+              .slice(accountNavigationClaimPrefix.length)
+              .split(' ');
+            if (claimId) capturedClaims.push(claimId);
+          }
+          return capturePing.call(
+            this,
+            data,
+            mask as boolean,
+            cb as () => void,
+          );
+        });
+      const heldN = {
+        reached: deferred<DEntryAccountPublication>(),
+        resume: deferred<void>(),
+      };
+      holdNextPublication = heldN;
+      const seqN = seq++;
+      const reqN = postSelect(seqN, 'A');
+      const scopeN = await heldN.reached.promise;
+      const firstClaimId = capturedClaims[0];
+      expect(firstClaimId).toBeTypeOf('string');
+      // Second concurrent claim on the exact same active sequence N.
+      const secondGuard = await claimDEntryBrowserNavigation(
+        scopeN,
+        login.token,
+        stop.signal,
+      );
+      pingSpy.mockRestore();
+      pingSpy = undefined;
+      const callsBeforeNext = selectCalls;
+      const reqNext = postSelect(seq++, 'B');
+      await new Promise((resolve) => setTimeout(resolve, 40));
+
+      // Negative #4: claiming old sequence N after N+1 started must fail.
+      await expect(
+        claimDEntryBrowserNavigation(
+          scopeN,
+          login.token,
+          AbortSignal.timeout(150),
+        ),
+      ).rejects.toThrow();
+
+      // Negative #3: releasing only secondGuard must keep reqNext waiting.
+      secondGuard.release();
+      expect(() => secondGuard.assert()).toThrow('D_ENTRY_NAVIGATION_RETIRED');
+      // Negative #5: forged claimId on wsA and the exact real firstClaimId sent
+      // on wsB (different account's Worker ws) must both be ignored.
+      const foreignNavScope = observedNavScope!;
+      expect(foreignNavScope.navigation?.sequence).toBe(seqN);
+      const wsA = workerSockets.get(accountA)!;
+      const wsB = workerSockets.get(accountB)!;
+      wsA.ping(accountNavigationReleasePrefix + randomUUID());
+      wsB.ping(accountNavigationReleasePrefix + firstClaimId);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(selectCalls).toBe(callsBeforeNext);
+
+      // Releasing the first in-flight write wakes reqNext immediately.
+      const unholdAt = performance.now();
+      heldN.resume.resolve();
+      const [resN, resNext] = await Promise.all([reqN, reqNext]);
+      expect(resN.status).toBe(200);
+      expect(resNext.status).toBe(200);
+      expect(await resNext.json()).toMatchObject({ threadId: threadB.id });
+      expect(performance.now() - unholdAt).toBeLessThan(450);
+
+      // Negative #6 (real PG): account/login switch rejected; owner replaced during wait
+      // rejected with 0 protected bytes; peer close during wait rejected with 0 bytes.
+      const wrongAccount = await postSelect(seq, 'A', {
+        accountId: accountB,
+        connectionId: navA.connectionId,
+      });
+      expect(wrongAccount.status).toBe(404);
+      const wrongLogin = await postSelect(seq, 'A', { session: otherLogin });
+      expect(wrongLogin.status).toBe(404);
+
+      const heldOwner = {
+        reached: deferred<DEntryAccountPublication>(),
+        resume: deferred<void>(),
+      };
+      holdNextPublication = heldOwner;
+      const reqBeforeOwnerSwap = postSelect(seq++, 'A');
+      await heldOwner.reached.promise;
+      const callsBeforeOwnerSwap = selectCalls;
+      const waitingOwnerSwap = postSelect(seq++, 'B');
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      activeOwner = replacementOwner;
+      heldOwner.resume.resolve();
+      const [resBeforeOwnerSwap, resAfterOwnerSwap] = await Promise.all([
+        reqBeforeOwnerSwap,
+        waitingOwnerSwap,
+      ]);
+      expect(resBeforeOwnerSwap.status).toBe(200);
+      expect(resAfterOwnerSwap.status).toBe(404);
+      expect(await resAfterOwnerSwap.text()).not.toContain(threadB.id);
+      expect(selectCalls).toBe(callsBeforeOwnerSwap);
+
+      // Peer close while waiting on an in-flight claim rejects promptly with 0 protected bytes.
+      activeOwner = primaryOwner;
+      const navBSeq1 = await postSelect(1, 'A', {
+        accountId: accountB,
+        connectionId: navB.connectionId,
+      });
+      expect(navBSeq1.status).toBe(200);
+      const heldPeerClose = {
+        reached: deferred<DEntryAccountPublication>(),
+        resume: deferred<void>(),
+      };
+      holdNextPublication = heldPeerClose;
+      const reqBeforeClose = postSelect(2, 'A', {
+        accountId: accountB,
+        connectionId: navB.connectionId,
+      });
+      await heldPeerClose.reached.promise;
+      const waitingPeerClose = postSelect(3, 'B', {
+        accountId: accountB,
+        connectionId: navB.connectionId,
+      });
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      navB.socket.close();
+      heldPeerClose.resume.resolve();
+      const [, resAfterClose] = await Promise.all([
+        reqBeforeClose,
+        waitingPeerClose,
+      ]);
+      expect([403, 404, 503]).toContain(resAfterClose.status);
+      expect(await resAfterClose.text()).not.toContain(threadB.id);
+    } finally {
+      pingSpy?.mockRestore();
+      stop.abort();
+      peers.forEach((peer) => peer.terminate());
+      await web?.dEntryNativeGateway?.close();
+      await handlers?.close();
       if (web) await closeServer(web);
       if (worker) await closeServer(worker);
       databaseMock.mockRestore();

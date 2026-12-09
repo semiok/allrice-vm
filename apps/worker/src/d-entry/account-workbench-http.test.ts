@@ -3,12 +3,19 @@ import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { createServer, request } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { setImmediate as nextTurn } from 'node:timers/promises';
+import {
+  setImmediate as nextTurn,
+  setTimeout as delay,
+} from 'node:timers/promises';
 import type {
   BrandMediaWorkspaceBootstrapResult,
   RequestContext,
 } from '@allrice/contracts';
 import {
+  accountNavigationClaimPrefix,
+  accountNavigationReceiptPrefix,
+  accountNavigationReleasePrefix,
+  accountPublicationPeerHeader,
   DataAccessError,
   DEntryA2WriteFrozenError,
   DEntryAccountBrowserRevoked,
@@ -2974,4 +2981,519 @@ it('reports hasDEntryAccountPublicationCapture false when capture.owner is unset
   expect(withOwner.status).toBe(200);
   expect(capturedWithOwner).toBe(true);
   expect(publishSpy).toHaveBeenCalledTimes(1);
+});
+
+async function claimNavigationOnPeer(
+  peer: WebSocket,
+  connectionId: string,
+  sequence: number,
+  claimId: string = randomUUID(),
+  timeoutMs = 300,
+) {
+  return new Promise<{ claimId: string; ttlMs: number } | null>((resolve) => {
+    const onPong = (payload: Buffer) => {
+      const text = payload.toString();
+      if (!text.startsWith(accountNavigationReceiptPrefix)) return;
+      const [id, ttl, extra] = text
+        .slice(accountNavigationReceiptPrefix.length)
+        .split(' ');
+      if (id !== claimId || extra !== undefined) return;
+      clearTimeout(timer);
+      peer.off('pong', onPong);
+      resolve({ claimId, ttlMs: Number(ttl) });
+    };
+    const timer = setTimeout(() => {
+      peer.off('pong', onPong);
+      resolve(null);
+    }, timeoutMs);
+    peer.on('pong', onPong);
+    peer.ping(
+      accountNavigationClaimPrefix +
+        claimId +
+        ' ' +
+        connectionId +
+        ' ' +
+        sequence,
+    );
+  });
+}
+
+async function publishedBrandMediaFixture(
+  t: Parameters<typeof fixture>[0],
+  options: { mutableOwner?: boolean } = {},
+) {
+  const scope = {
+    accountId: randomUUID(),
+    organizationId: randomUUID(),
+    workspaceId: randomUUID(),
+  };
+  const original: RequestContext = {
+    requestId: randomUUID(),
+    sessionId: randomUUID(),
+    organizationId: scope.organizationId,
+    workspaceId: scope.workspaceId,
+    actor: { type: 'user', id: randomUUID() },
+    memberships: [],
+    authenticatedAt: new Date().toISOString(),
+  };
+  const bearer = 'Bearer fixture-published-nav-session';
+  const revoke = new AbortController();
+  const selection = {
+    workspaceId: scope.workspaceId,
+    employeeInstanceId: randomUUID(),
+    threadId: randomUUID(),
+  };
+  const vmId = randomUUID();
+  const view: BrandMediaWorkspaceBootstrapResult = {
+    identity: {
+      ...selection,
+      personId: original.actor.id,
+      organizationId: scope.organizationId,
+      employeeRevision: 1,
+      employeeVersionId: randomUUID(),
+    },
+    bindingRevision: 1,
+    context: {
+      brands: [],
+      truncated: false,
+      publicationPlatforms: ['wechat'],
+    },
+    calendar: { view: 'calendar', items: [], complete: true },
+    root: {
+      ...selection,
+      personId: original.actor.id,
+      organizationId: scope.organizationId,
+      vmId,
+      nativeWorkspaceId: 'nw',
+      nativeSessionId: 'ns',
+    },
+  };
+  const pubOwner = {
+    host: {
+      organizationId: scope.organizationId,
+      personId: original.actor.id,
+      vmId,
+      instanceId: randomUUID(),
+      leaseEpoch: 1,
+      generation: randomUUID(),
+    },
+    jobId: 'published-nav-job',
+  };
+  const rootSource = {
+    employeeInstanceId: selection.employeeInstanceId,
+    threadId: selection.threadId,
+    nativeWorkspaceId: 'nw',
+    nativeSessionId: 'ns',
+  };
+  const directory = {
+    revision: 1,
+    workspace: {
+      organizationId: scope.organizationId,
+      workspaceId: scope.workspaceId,
+      viewerId: original.actor.id,
+      employees: [],
+      sessions: [],
+    },
+    roots: [],
+  };
+  const bootstrap = vi.fn<
+    NonNullable<DEntryAccountDocument['brandMediaBootstrap']>
+  >(async (_ctx, _input, _sig, publish) => publish(view, () => {}));
+  const document: DEntryAccountDocument = {
+    scope,
+    personId: original.actor.id,
+    loginSessionId: original.sessionId!,
+    vmId,
+    revoked: revoke.signal,
+    assertCurrent: async () => {
+      captureDEntryAccountPublicationOwner(pubOwner, rootSource);
+    },
+    directory: async () => directory,
+    bundle: async () => new Uint8Array(),
+    select: async () => ({ threadId: selection.threadId, directory }),
+    rpc: async () => Response.json({ ok: true }),
+    brandMediaBootstrap: bootstrap,
+    mux: async ({ incoming }) => {
+      for await (const message of incoming) expect(message).toBeDefined();
+    },
+  };
+  const initialOwner: DEntryAccountWorkbenchOwner = {
+    bootstrap: async () => {
+      throw Error('unexpected');
+    },
+    lookup: (id) => (id === scope.accountId ? document : undefined),
+  };
+  let currentOwner = initialOwner;
+  const route = createDEntryAccountWorkbenchHandlers(
+    new AbortController().signal,
+    {
+      owner: () => (options.mutableOwner ? currentOwner : initialOwner),
+      authenticate: async (token) =>
+        token === bearer.slice(7)
+          ? original
+          : { ...original, sessionId: randomUUID() },
+      assertOpen: async () => {},
+      publishAccount: async (_proof, _token, _signal, write) => {
+        write();
+      },
+    },
+  );
+  const server = createServer(async (req, res) => {
+    if (!(await route.handle(req, res))) res.writeHead(404).end();
+  });
+  server.on('upgrade', (req, socket, head) => {
+    void route.upgrade(req, socket, head);
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const host = '127.0.0.1:' + (server.address() as AddressInfo).port;
+  const connectPeer = (accountId = scope.accountId) =>
+    new WebSocket(
+      'ws://' +
+        host +
+        '/internal/d-entry/account/mux?' +
+        new URLSearchParams({
+          ...scope,
+          accountId,
+          brandMedia: '1',
+        }),
+      {
+        headers: {
+          authorization: bearer,
+          [accountPublicationPeerHeader]: randomUUID(),
+        },
+      },
+    );
+  const peer = connectPeer();
+  t.onTestFinished(async () => {
+    peer.terminate();
+    await route.close();
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+  const initial = once(peer, 'message');
+  await once(peer, 'open');
+  const [encoded] = await initial;
+  const { frame } = JSON.parse(String(encoded)) as { frame: string };
+  const { brandMediaConnectionId } = JSON.parse(
+    frame.slice(accountFramePrefix.length),
+  );
+  expect(brandMediaConnectionId).toMatch(/^[a-f0-9-]{36}$/);
+  const input = {
+    selection,
+    navigation: { connectionId: brandMediaConnectionId as string, sequence: 1 },
+    calendar: { month: '2026-11', timezone: 'UTC' },
+  };
+  const post = (
+    op: string,
+    body: object,
+    authorization = bearer,
+    accountId = scope.accountId,
+  ) =>
+    fetch('http://' + host + '/internal/d-entry/account/' + op, {
+      method: 'POST',
+      headers: { authorization, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        organizationId: scope.organizationId,
+        accountId,
+        ...body,
+      }),
+    });
+  return {
+    scope,
+    original,
+    bearer,
+    selection,
+    document,
+    owner: initialOwner,
+    setOwner: (next: DEntryAccountWorkbenchOwner) => {
+      currentOwner = next;
+    },
+    bootstrap,
+    peer,
+    connectPeer,
+    input,
+    post,
+  };
+}
+
+it('wakes waiting navigation immediately on claim release and enforces the 750ms ceiling when release is lost', async (t) => {
+  const f = await publishedBrandMediaFixture(t);
+  expect((await f.post('brand-media-bootstrap', f.input)).status).toBe(200);
+  expect(f.bootstrap).toHaveBeenCalledTimes(1);
+
+  // Positive: active claim blocks N+1 until release arrives, then wakes immediately.
+  const firstClaim = await claimNavigationOnPeer(
+    f.peer,
+    f.input.navigation.connectionId,
+    1,
+  );
+  expect(firstClaim).toEqual({ claimId: expect.any(String), ttlMs: 750 });
+
+  const switch2Start = performance.now();
+  const switch2 = f.post('brand-media-bootstrap', {
+    ...f.input,
+    navigation: { ...f.input.navigation, sequence: 2 },
+  });
+  await delay(40);
+  expect(f.bootstrap).toHaveBeenCalledTimes(1);
+  f.peer.ping(accountNavigationReleasePrefix + firstClaim!.claimId);
+  const reply2 = await switch2;
+  const switch2Ms = performance.now() - switch2Start;
+  expect(reply2.status).toBe(200);
+  expect(f.bootstrap).toHaveBeenCalledTimes(2);
+  expect(switch2Ms).toBeLessThan(400);
+
+  // Negative #1: lost release falls back to the 750ms ceiling (never releases early, never hangs).
+  const lostClaim = await claimNavigationOnPeer(
+    f.peer,
+    f.input.navigation.connectionId,
+    2,
+  );
+  expect(lostClaim).toEqual({ claimId: expect.any(String), ttlMs: 750 });
+  const switch3Start = performance.now();
+  const reply3 = await f.post('brand-media-bootstrap', {
+    ...f.input,
+    navigation: { ...f.input.navigation, sequence: 3 },
+  });
+  const switch3Ms = performance.now() - switch3Start;
+  expect(reply3.status).toBe(200);
+  expect(f.bootstrap).toHaveBeenCalledTimes(3);
+  expect(switch3Ms).toBeGreaterThanOrEqual(700);
+  expect(switch3Ms).toBeLessThan(2_500);
+});
+
+it('keeps waiting when only one of two in-flight navigation claims releases and rejects duplicate or stale claims', async (t) => {
+  const f = await publishedBrandMediaFixture(t);
+  expect((await f.post('brand-media-bootstrap', f.input)).status).toBe(200);
+  expect(f.bootstrap).toHaveBeenCalledTimes(1);
+
+  const claimA = await claimNavigationOnPeer(
+    f.peer,
+    f.input.navigation.connectionId,
+    1,
+  );
+  const claimB = await claimNavigationOnPeer(
+    f.peer,
+    f.input.navigation.connectionId,
+    1,
+  );
+  expect(claimA?.ttlMs).toBe(750);
+  expect(claimB?.ttlMs).toBe(750);
+
+  // Duplicate live claimId must be ignored (no receipt pong).
+  expect(
+    await claimNavigationOnPeer(
+      f.peer,
+      f.input.navigation.connectionId,
+      1,
+      claimA!.claimId,
+      120,
+    ),
+  ).toBeNull();
+
+  // Start switching to N+1 (sequence = 2).
+  const switch2 = f.post('brand-media-bootstrap', {
+    ...f.input,
+    navigation: { ...f.input.navigation, sequence: 2 },
+  });
+  await delay(30);
+
+  // Negative #4 (during switch): stale N claim after requestedSequence moved to N+1 must be rejected.
+  expect(
+    await claimNavigationOnPeer(
+      f.peer,
+      f.input.navigation.connectionId,
+      1,
+      randomUUID(),
+      120,
+    ),
+  ).toBeNull();
+
+  // Negative #3: releasing only claimA must NOT wake sequence 2 while claimB is still in flight.
+  f.peer.ping(accountNavigationReleasePrefix + claimA!.claimId);
+  await delay(100);
+  expect(f.bootstrap).toHaveBeenCalledTimes(1);
+
+  // Releasing claimB now drains the map and wakes sequence 2 immediately.
+  const releaseBAt = performance.now();
+  f.peer.ping(accountNavigationReleasePrefix + claimB!.claimId);
+  expect((await switch2).status).toBe(200);
+  expect(performance.now() - releaseBAt).toBeLessThan(350);
+  expect(f.bootstrap).toHaveBeenCalledTimes(2);
+
+  // Negative #4 (after switch): claiming for old sequence 1 after switching to 2 is strictly rejected.
+  expect(
+    await claimNavigationOnPeer(
+      f.peer,
+      f.input.navigation.connectionId,
+      1,
+      randomUUID(),
+      120,
+    ),
+  ).toBeNull();
+  expect(
+    (
+      await f.post('brand-media-bootstrap', {
+        ...f.input,
+        navigation: { ...f.input.navigation, sequence: 1 },
+      })
+    ).status,
+  ).toBe(404);
+});
+
+it('ignores forged claimId releases and cross-websocket releases while protecting active navigation claims', async (t) => {
+  const f = await publishedBrandMediaFixture(t);
+  const otherAccountId = randomUUID();
+  const otherScope = { ...f.scope, accountId: otherAccountId };
+  const otherRevoke = new AbortController();
+  const otherDoc: DEntryAccountDocument = {
+    ...f.document,
+    scope: otherScope,
+    revoked: otherRevoke.signal,
+  };
+  const originalLookup = f.owner.lookup;
+  f.owner.lookup = (id) =>
+    id === otherAccountId ? otherDoc : originalLookup(id);
+
+  // Open a second BrandMedia websocket for another account on the same handler instance.
+  const otherPeer = f.connectPeer(otherAccountId);
+  t.onTestFinished(async () => {
+    otherPeer.terminate();
+  });
+  const otherInitial = once(otherPeer, 'message');
+  await once(otherPeer, 'open');
+  await otherInitial;
+
+  expect((await f.post('brand-media-bootstrap', f.input)).status).toBe(200);
+  expect(f.bootstrap).toHaveBeenCalledTimes(1);
+
+  const realClaim = await claimNavigationOnPeer(
+    f.peer,
+    f.input.navigation.connectionId,
+    1,
+  );
+  expect(realClaim?.ttlMs).toBe(750);
+
+  const switch2 = f.post('brand-media-bootstrap', {
+    ...f.input,
+    navigation: { ...f.input.navigation, sequence: 2 },
+  });
+  await delay(30);
+
+  // Negative #5: forged claimId, malformed payload, and release from another ws MUST be ignored.
+  f.peer.ping(accountNavigationReleasePrefix + randomUUID());
+  f.peer.ping(accountNavigationReleasePrefix + realClaim!.claimId + ' extra');
+  f.peer.ping(accountNavigationReleasePrefix + 'not-a-uuid');
+  otherPeer.ping(accountNavigationReleasePrefix + realClaim!.claimId);
+  await delay(100);
+  expect(f.bootstrap).toHaveBeenCalledTimes(1);
+
+  // Genuine release on the owning peer wakes sequence 2 promptly.
+  const releaseAt = performance.now();
+  f.peer.ping(accountNavigationReleasePrefix + realClaim!.claimId);
+  expect((await switch2).status).toBe(200);
+  expect(performance.now() - releaseAt).toBeLessThan(350);
+  expect(f.bootstrap).toHaveBeenCalledTimes(2);
+});
+
+it('rejects waiting navigation when owner is replaced, peer closes, or account/login switches', async (t) => {
+  // Subcase 6a + 6c: owner replaced during navigation lease wait & switched account/login/workspace.
+  {
+    const f = await publishedBrandMediaFixture(t, { mutableOwner: true });
+    expect((await f.post('brand-media-bootstrap', f.input)).status).toBe(200);
+    expect(f.bootstrap).toHaveBeenCalledTimes(1);
+
+    // Subcase 6c: switched account / login / workspace is strictly rejected.
+    expect(
+      (
+        await f.post(
+          'brand-media-bootstrap',
+          {
+            ...f.input,
+            navigation: { ...f.input.navigation, sequence: 2 },
+          },
+          f.bearer,
+          randomUUID(),
+        )
+      ).status,
+    ).toBe(404);
+    expect(
+      (
+        await f.post(
+          'brand-media-bootstrap',
+          {
+            ...f.input,
+            navigation: { ...f.input.navigation, sequence: 2 },
+          },
+          'Bearer another-login-session',
+        )
+      ).status,
+    ).toBe(404);
+    expect(
+      (
+        await f.post('brand-media-bootstrap', {
+          ...f.input,
+          selection: { ...f.selection, workspaceId: randomUUID() },
+          navigation: { ...f.input.navigation, sequence: 2 },
+        })
+      ).status,
+    ).toBe(404);
+    expect(f.bootstrap).toHaveBeenCalledTimes(1);
+
+    // Subcase 6a: hold a claim on sequence 1, start sequence 2, then replace owner before releasing.
+    const heldClaim = await claimNavigationOnPeer(
+      f.peer,
+      f.input.navigation.connectionId,
+      1,
+    );
+    expect(heldClaim?.ttlMs).toBe(750);
+    const waiting = f.post('brand-media-bootstrap', {
+      ...f.input,
+      navigation: { ...f.input.navigation, sequence: 2 },
+    });
+    await delay(30);
+    f.setOwner({
+      bootstrap: async () => {
+        throw Error('unexpected');
+      },
+      lookup: (id) => (id === f.scope.accountId ? f.document : undefined),
+    });
+    f.peer.ping(accountNavigationReleasePrefix + heldClaim!.claimId);
+    expect((await waiting).status).toBe(404);
+    expect(f.bootstrap).toHaveBeenCalledTimes(1);
+    // Subsequent claim after owner replacement must also be ignored.
+    expect(
+      await claimNavigationOnPeer(
+        f.peer,
+        f.input.navigation.connectionId,
+        1,
+        randomUUID(),
+        120,
+      ),
+    ).toBeNull();
+  }
+
+  // Subcase 6b: peer closes while sequence 2 is waiting on an unreleased claim.
+  {
+    const f = await publishedBrandMediaFixture(t);
+    expect((await f.post('brand-media-bootstrap', f.input)).status).toBe(200);
+    expect(f.bootstrap).toHaveBeenCalledTimes(1);
+    const heldClaim = await claimNavigationOnPeer(
+      f.peer,
+      f.input.navigation.connectionId,
+      1,
+    );
+    expect(heldClaim?.ttlMs).toBe(750);
+    const switch2Start = performance.now();
+    const waiting = f.post('brand-media-bootstrap', {
+      ...f.input,
+      navigation: { ...f.input.navigation, sequence: 2 },
+    });
+    await delay(30);
+    f.peer.terminate();
+    const reply = await waiting;
+    expect(reply.status).toBe(404);
+    expect(performance.now() - switch2Start).toBeLessThan(500);
+    expect(f.bootstrap).toHaveBeenCalledTimes(1);
+  }
 });

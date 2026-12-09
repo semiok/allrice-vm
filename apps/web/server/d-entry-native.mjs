@@ -22,6 +22,7 @@ import {
 import {
   accountNavigationClaimPrefix,
   accountNavigationReceiptPrefix,
+  accountNavigationReleasePrefix,
   accountPublicationClaimPrefix,
   accountPublicationKindHeader,
   accountPublicationPinMaxMs,
@@ -99,6 +100,23 @@ function registerNavigationRelay(id, token, selectors, worker, ready, signal) {
       stop = addAbortListener(checking, () => reject(checking.reason));
     });
     const started = globalThis.performance.now();
+    let sent = false;
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      if (sent && !signal.aborted && worker.readyState === WebSocket.OPEN) {
+        try {
+          worker.ping(
+            accountNavigationReleasePrefix + claimId,
+            undefined,
+            () => {},
+          );
+        } catch {
+          // Worker retires the claim at its 750ms deadline or socket close.
+        }
+      }
+    };
     try {
       worker.ping(
         accountNavigationClaimPrefix +
@@ -108,13 +126,21 @@ function registerNavigationRelay(id, token, selectors, worker, ready, signal) {
           ' ' +
           navigation.sequence,
       );
+      sent = true;
       const deadline = started + (await duration);
       checking.throwIfAborted();
-      return () => {
-        checking.throwIfAborted();
-        if (!ready() || globalThis.performance.now() >= deadline)
-          throw Error('D_ENTRY_NAVIGATION_RETIRED');
+      return {
+        assert() {
+          if (released) throw Error('D_ENTRY_NAVIGATION_RETIRED');
+          checking.throwIfAborted();
+          if (!ready() || globalThis.performance.now() >= deadline)
+            throw Error('D_ENTRY_NAVIGATION_RETIRED');
+        },
+        release,
       };
+    } catch (error) {
+      release();
+      throw error;
     } finally {
       stop[Symbol.dispose]();
       pending.delete(claimId);
