@@ -248,6 +248,7 @@ suite(
         dropManualAck: false,
         holdManual: null as 'POST' | 'GET' | null,
         failDetailRead: false,
+        keepOperationPending: false,
       };
       const heldStops: Array<{ method: string; respond: () => Promise<void> }> =
         [];
@@ -450,7 +451,11 @@ suite(
             operationId: body.operationId,
             taskId: TASK,
             request: body,
-            status: rejected ? 'rejected' : 'applied',
+            status: rejected
+              ? 'rejected'
+              : state.keepOperationPending
+                ? 'pending'
+                : 'applied',
             errorMessage: rejected ? '已被其他页面修改' : null,
             task: structuredClone(current),
           };
@@ -1111,6 +1116,34 @@ suite(
         await f.page
           .getByRole('button', { name: /喝水/ })
           .waitFor({ state: 'hidden' });
+      } finally {
+        await f.close();
+      }
+    });
+    it('polls just the exact receipt while the edit is pending', async () => {
+      const f = await fixture();
+      try {
+        await f.open();
+        const detailReads = () =>
+          f.requests.filter(
+            (request) =>
+              request.method === 'GET' &&
+              !request.operationId &&
+              new URL(request.url).pathname ===
+                '/api/v1/scheduled-tasks/' + TASK,
+          ).length;
+        const before = detailReads();
+        f.state.keepOperationPending = true;
+        await f.page
+          .getByRole('button', { name: '暂停任务', exact: true })
+          .click();
+        await f.page
+          .getByText('已保存，等待调度确认。', { exact: true })
+          .waitFor();
+        expect(f.requests.some((request) => request.operationId !== null)).toBe(
+          true,
+        );
+        expect(detailReads()).toBe(before);
       } finally {
         await f.close();
       }

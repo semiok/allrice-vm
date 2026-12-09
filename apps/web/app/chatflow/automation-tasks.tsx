@@ -100,6 +100,18 @@ export function automationStatus(entry: AutomationCatalogTask) {
   };
   return labels[status] ?? status;
 }
+function active(entry: AutomationCatalogTask) {
+  const d = entry.definition;
+  const status = d.kind === 'legacy' ? d.status : d.task.status;
+  return [
+    'preparing',
+    'enabled',
+    'pending',
+    'queued',
+    'running',
+    'awaiting_input',
+  ].includes(status);
+}
 export function automationFrequency(entry: AutomationCatalogTask) {
   const d = entry.definition;
   if (d.kind === 'once')
@@ -163,9 +175,10 @@ export function AutomationTaskList(
       ? undefined
       : filter;
   const [result, setResult] = useState<{
+    generation: string;
     tasks: AutomationCatalogTask[];
     nextCursor: string | null;
-  }>({ tasks: [], nextCursor: null });
+  } | null>(null);
   const [loading, setLoading] = useState(false),
     [error, setError] = useState('');
   const credentials = useHeaders(props.headers);
@@ -207,17 +220,19 @@ export function AutomationTaskList(
           !controller.signal.aborted &&
           current.current === generation
         )
-          setResult({ tasks: [], nextCursor: null });
+          setResult(null);
         const data = AutomationCatalogSchema.parse(await read(response));
         if (controller.signal.aborted || current.current !== generation) return;
         setResult((previous) => ({
-          tasks: cursor
-            ? [
-                ...new Map(
-                  [...previous.tasks, ...data.tasks].map((t) => [t.id, t]),
-                ).values(),
-              ]
-            : data.tasks,
+          generation,
+          tasks:
+            cursor && previous?.generation === generation
+              ? [
+                  ...new Map(
+                    [...previous.tasks, ...data.tasks].map((t) => [t.id, t]),
+                  ).values(),
+                ]
+              : data.tasks,
           nextCursor: data.nextCursor,
         }));
       } catch (cause) {
@@ -244,7 +259,7 @@ export function AutomationTaskList(
     ],
   );
   useEffect(() => {
-    setResult({ tasks: [], nextCursor: null });
+    setResult(null);
     const timer = setTimeout(() => void load(), 180);
     return () => {
       clearTimeout(timer);
@@ -263,7 +278,8 @@ export function AutomationTaskList(
     return () =>
       window.removeEventListener('allrice:automation-changed', refresh);
   }, [load]);
-  const tasks = result.tasks;
+  const shown = result?.generation === generation ? result : null;
+  const tasks = shown?.tasks ?? [];
   return (
     <section
       className={`${native.page} ${css.catalog}`}
@@ -338,7 +354,7 @@ export function AutomationTaskList(
                 {error}
               </p>
             )}
-            {loading && !result.tasks.length ? (
+            {loading && !tasks.length ? (
               <p role="status" className={native.empty}>
                 正在加载任务…
               </p>
@@ -351,8 +367,7 @@ export function AutomationTaskList(
                     <h2>这个对话没有进行中的自动化任务</h2>
                     <p>已暂停或已结束的任务，可以在「自动化任务」页查看。</p>
                   </>
-                ) : !result.tasks.length &&
-                  !result.nextCursor &&
+                ) : !shown?.nextCursor &&
                   !query &&
                   !employeeId &&
                   filter === 'all' ? (
@@ -363,7 +378,7 @@ export function AutomationTaskList(
                 ) : (
                   <>
                     <h2>
-                      {result.nextCursor
+                      {shown?.nextCursor
                         ? '当前已加载任务中没有匹配项'
                         : '没有匹配的自动化任务'}
                     </h2>
@@ -407,12 +422,12 @@ export function AutomationTaskList(
                 </li>
               ))}
             </ul>
-            {result.nextCursor && (
+            {shown?.nextCursor && (
               <Button
                 variant="outline"
                 size="sm"
                 disabled={loading}
-                onClick={() => void load(result.nextCursor!)}
+                onClick={() => void load(shown.nextCursor!)}
               >
                 {loading ? '正在加载…' : '加载更多'}
               </Button>
@@ -481,6 +496,7 @@ function AutomationDetailBody({
   const stopWriting = useRef(false);
   const mounted = useRef(true),
     controller = useRef<AbortController | null>(null);
+  const operationRead = useRef<AbortController | null>(null);
   const pendingRef = useRef(pending);
   pendingRef.current = pending;
   const task = detail?.task,
@@ -607,7 +623,11 @@ function AutomationDetailBody({
     }
   }, [task, definition, restored, storageKey, taskId]);
   const settle = useCallback(
-    async (intent: RecurringTaskIntent, response: Response) => {
+    async (
+      intent: RecurringTaskIntent,
+      response: Response,
+      signal: AbortSignal,
+    ) => {
       const body: unknown = await response.json();
       const result = resolveRecurringIntent(intent, {
         source: 'readback',
@@ -615,6 +635,7 @@ function AutomationDetailBody({
         body,
       });
       if (
+        signal.aborted ||
         !mounted.current ||
         intent.kind !== 'change' ||
         pendingRef.current?.kind !== 'change' ||
@@ -627,7 +648,6 @@ function AutomationDetailBody({
       }
       if (result.state === 'pending') {
         setNotice('已保存，等待调度确认。');
-        await refreshAfter(setNotice);
         return;
       }
       clearRecurringIntent(sessionStorage, intent);
@@ -647,28 +667,39 @@ function AutomationDetailBody({
     const intent = pendingRef.current;
     if (
       !visible ||
+      (operationRead.current && !operationRead.current.signal.aborted) ||
       !intent ||
       intent.kind !== 'change' ||
       document.visibilityState !== 'visible'
     )
       return;
+    const reading = new AbortController();
+    operationRead.current = reading;
     try {
       await settle(
         intent,
         await fetch(url + '&operationId=' + intent.body.operationId, {
           headers,
           cache: 'no-store',
+          signal: reading.signal,
         }),
+        reading.signal,
       );
     } catch {
-      if (mounted.current) setNotice('暂时查不到操作结果，连接恢复后会再查。');
+      if (mounted.current && !reading.signal.aborted)
+        setNotice('暂时查不到操作结果，连接恢复后会再查。');
+    } finally {
+      if (operationRead.current === reading) operationRead.current = null;
     }
   }, [visible, url, headers, settle]);
   useEffect(() => {
     if (!pending || !visible) return;
     void check();
     const timer = setInterval(() => void check(), 4000);
-    return () => clearInterval(timer);
+    return () => {
+      clearInterval(timer);
+      operationRead.current?.abort();
+    };
   }, [check, pending, visible]);
   const change = async (
     action: Exclude<ChangeRecurringTaskInput['action'], 'conversation'>,

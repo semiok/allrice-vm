@@ -264,7 +264,7 @@ export function onceTaskStateSql(tx: Tx) {
         else 'preparing'
       end as status
     from allrice_native_once_controls c
-    left join allrice_native_once_occurrences o on o.partition_id=c.partition_id and o.control_id=c.control_id
+    left join allrice_native_once_occurrences o on o.partition_id=c.partition_id and o.control_id=c.control_id and o.occurrence_id=c.occurrence_id
     left join allrice_automation_runs ar on ar.native_once_occurrence_id=o.occurrence_id and ar.automation_id=c.automation_id
     left join allrice_runs r on r.id=ar.run_id and r.organization_id=a.organization_id and r.workspace_id=a.workspace_id and r.owner_id=a.owner_id
     left join allrice_jobs j on j.run_id=r.id

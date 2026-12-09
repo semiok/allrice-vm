@@ -121,7 +121,7 @@ async function rows(
 ) {
   // A single tenant/owner catalog, not one request for every employee/chat.
   // Privileged background consumers and folder watchers retain their own UIs.
-  const page = tx`select a.*,
+  const page = tx<Row[]>`select a.*,
     coalesce(case when i.kind='custom' then i.profile->>'name' end,v.name,e.name,'AI 员工') employee_name,
     coalesce(s.employee_instance_id,s.employee_assignment_id,a.employee_assignment_id) instance_id,
     s.title source_title,(s.archived_at is not null) source_archived,(s.id is not null) source_present,
@@ -159,7 +159,7 @@ async function rows(
       }
       ${before ? tx`and (a.created_at,a.id)<(${before.at}::text::timestamptz,${before.id}::uuid)` : tx``}
     order by a.created_at desc,a.id desc limit ${taskId ? 1 : 51}`;
-  if (!projectOnce || query.status) return tx<Row[]>`${page}`;
+  if (!projectOnce || query.status) return page;
   return tx<Row[]>`select a.*,row_to_json(once_state) once_state
     from (${page}) a
     left join lateral (${onceTaskStateSql(tx)}) once_state on true
