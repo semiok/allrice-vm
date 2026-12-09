@@ -1,12 +1,15 @@
 import postgres, { type Sql } from 'postgres';
 import { createHash, randomUUID } from 'node:crypto';
+import type { BrandMediaMemoryFrames } from '@allrice/contracts';
 import { LlmError } from '@deepseek-ai/dsh-llm';
 import type { StreamChunk } from '@deepseek-ai/dsh-llm';
 import {
   ModelGatewayError,
+  MODEL_BRAND_MEDIA_MEMORY_HEADER,
   MODEL_GATEWAY_CONTRACT_VERSION,
 } from '../contract.ts';
 import type {
+  GatewayModelInput,
   ModelCallBinding,
   ModelGatewayAuthority,
   ModelGatewayPort,
@@ -30,6 +33,34 @@ import {
 
 type SealPhase = 'pre' | 'reader' | 'post';
 type ReadSealedContext = () => Promise<string | undefined>;
+const memoryDigest = (document: string) =>
+  'sha256:' + createHash('sha256').update(document).digest('hex');
+const emptyMemoryDigest = memoryDigest('');
+
+function projectBrandMediaMemory(
+  messages: GatewayModelInput['messages'],
+  frames: Readonly<BrandMediaMemoryFrames>,
+  sealed: string,
+) {
+  const withheld = new Set(
+    frames
+      .filter(({ digest }) => digest !== emptyMemoryDigest && digest !== sealed)
+      .map(({ messageId }) => messageId),
+  );
+  if (!withheld.size) return messages;
+  const withheldCalls = new Set<string>();
+  return messages.filter((message) => {
+    if (message.role === 'assistant') {
+      withheldCalls.clear();
+      if (!withheld.has(message.id)) return true;
+      for (const block of message.content)
+        if (block.type === 'tool-call') withheldCalls.add(block.id);
+      return false;
+    }
+    return message.role !== 'tool' || !withheldCalls.has(message.toolCallId);
+  });
+}
+
 type TrustedContextReader = NonNullable<
   ModelGatewayOptions['readTrustedContext']
 > & {
@@ -408,14 +439,23 @@ export function createModelTurnHandler(
               await measure('post', () => assertDelivery(signal, false));
               sealPhase = undefined;
             }
+            const brandMemoryFrames =
+              options.authority.readBrandMediaMemoryFrames?.(binding);
+            const sealedMemory = brandMemoryFrames
+              ? memoryDigest(trustedContext ?? '')
+              : undefined;
+            const messages =
+              brandMemoryFrames && sealedMemory
+                ? projectBrandMediaMemory(
+                    received.messages,
+                    brandMemoryFrames,
+                    sealedMemory,
+                  )
+                : received.messages;
             requestStage = 'file-references';
             const references = received.purpose
               ? undefined
-              : await options.prepareReferences?.(
-                  binding,
-                  received.messages,
-                  signal,
-                );
+              : await options.prepareReferences?.(binding, messages, signal);
             if (references) await assertDelivery(signal, false);
             signal.throwIfAborted();
             requestStage = 'compose-input';
@@ -427,9 +467,10 @@ export function createModelTurnHandler(
                     : trustedContext,
                 }
               : received;
-            const input = references
-              ? { ...withSystem, messages: references.messages }
-              : withSystem;
+            const input = {
+              ...withSystem,
+              messages: references?.messages ?? messages,
+            };
             const serialized = JSON.stringify(input);
             if (
               (trustedContext || references) &&
@@ -604,6 +645,9 @@ export function createModelTurnHandler(
             response.writeHead(200, {
               'content-type': 'application/x-ndjson',
               'cache-control': 'no-store',
+              ...(sealedMemory && {
+                [MODEL_BRAND_MEDIA_MEMORY_HEADER]: sealedMemory,
+              }),
               'x-allrice-model-contract': String(
                 MODEL_GATEWAY_CONTRACT_VERSION,
               ),

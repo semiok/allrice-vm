@@ -1,7 +1,7 @@
 import {
   DEntryDelegationToolInputSchema,
   BrandMediaToolReadSchema,
-  BrandMediaAiOutputSchema,
+  BrandMediaHistoryReadSchema,
   DEntryGoalMutationReceiptSchema,
   DEntryGoalMutationSchema,
   DEntryGoalScopeSchema,
@@ -75,6 +75,16 @@ const nativeBrandMediaReadInput = z.preprocess((value) => {
     ),
   );
 }, BrandMediaToolReadSchema);
+const brandMediaReadInput = z.unknown().transform((input, context) => {
+  const schema =
+    input && typeof input === 'object' && 'history' in input
+      ? BrandMediaHistoryReadSchema
+      : nativeBrandMediaReadInput;
+  const parsed = schema.safeParse(input);
+  if (parsed.success) return parsed.data;
+  for (const issue of parsed.error.issues) context.addIssue({ ...issue });
+  return z.NEVER;
+});
 export const reverseRequest = z.discriminatedUnion('command', [
   z.strictObject({
     command: z.literal('delegate'),
@@ -143,7 +153,9 @@ export const reverseRequest = z.discriminatedUnion('command', [
       requestId: nativeId,
       messageId: nativeId,
       cursor: z.int().nonnegative(),
-      output: BrandMediaAiOutputSchema.optional(),
+      // The authenticated capability reports tool-argument errors separately
+      // from envelope and authority failures.
+      output: z.unknown().optional(),
     }),
   }),
   z.strictObject({
@@ -161,7 +173,7 @@ export const reverseRequest = z.discriminatedUnion('command', [
       cursor: z.int().nonnegative(),
       read: z.strictObject({
         grant: z.string().regex(/^sha256:[a-f0-9]{64}$/u),
-        input: nativeBrandMediaReadInput,
+        input: brandMediaReadInput,
       }),
     }),
   }),

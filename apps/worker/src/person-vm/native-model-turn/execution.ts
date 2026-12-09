@@ -134,6 +134,9 @@ type Installed = Awaited<
   assertCall: ModelGatewayAuthority['assertCall'];
   hasAccountAttribution(call: ModelCallBinding): boolean;
   requiresCompleteModelRequest(call: ModelCallBinding): boolean;
+  readBrandMediaMemoryFrames: NonNullable<
+    ModelGatewayAuthority['readBrandMediaMemoryFrames']
+  >;
   teamModelDispatchGuard: NonNullable<
     ProductionNativeModelExecution['authority']['teamModelDispatchGuard']
   >;
@@ -203,6 +206,9 @@ export function createProductionNativeModelExecution(
       },
       requiresCompleteModelRequest(call) {
         return installed?.requiresCompleteModelRequest(call) ?? false;
+      },
+      readBrandMediaMemoryFrames(call) {
+        return installed?.readBrandMediaMemoryFrames(call);
       },
       lockAccountExecution(call, signal, transaction) {
         if (!installed) return reject();
@@ -2904,6 +2910,18 @@ export function createProductionNativeModelExecution(
           return Boolean(
             calls.get(call.native.callId)?.account?.brandMediaGrant,
           );
+        },
+        readBrandMediaMemoryFrames(call) {
+          const entry = calls.get(call.native.callId);
+          const frames = entry?.account?.brandMediaMemoryFrames;
+          if (!frames) return;
+          if (
+            !entry?.delivery ||
+            !entry.persisted ||
+            JSON.stringify(call) !== JSON.stringify(entry.call)
+          )
+            return reject();
+          return frames;
         },
         teamModelDispatchGuard(call, signal) {
           const entry = calls.get(call.native.callId);

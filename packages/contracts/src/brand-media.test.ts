@@ -1,8 +1,13 @@
 import {
   brandMediaTools,
+  brandMediaNativeParameters,
   BrandMediaCandidatesResultSchema,
   BrandMediaArticleResultSchema,
 } from './brand-media-tools.ts';
+import {
+  BrandMediaAiOutputSchema,
+  BrandMediaAiToolOutputSchema,
+} from './brand-media-ai.ts';
 import {
   brandMediaModuleV010,
   brandMediaModule,
@@ -39,6 +44,39 @@ import {
 const id = (n: number) =>
   `a0000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
 const scope = { workspaceId: id(1), instanceId: id(2) };
+
+it('accepts only the selected result in strict BrandMedia tool arguments', () => {
+  const candidates = [{ title: '敦煌当代美术馆', summary: '从展品与观众切入' }];
+  const draft = { title: '展馆的一天', text: '观众从一幅壁画前经过。' };
+  for (const [input, output] of [
+    [{ candidates, draft: null, image: null }, { candidates }],
+    [{ candidates: null, draft, image: null }, { draft }],
+    [{ candidates: null, draft: null, image: true }, { image: true }],
+  ]) {
+    expect(BrandMediaAiToolOutputSchema.parse(input)).toEqual(output);
+    expect(BrandMediaAiOutputSchema.safeParse(input).success).toBe(false);
+  }
+  for (const value of [
+    null,
+    { candidates: null, draft: null, image: null },
+    { candidates, draft },
+    { candidates: [] },
+    { draft: { title: '', text: '正文' } },
+    { draft, image: false },
+    { candidates, workspaceId: null },
+  ]) {
+    expect(BrandMediaAiToolOutputSchema.safeParse(value).success).toBe(false);
+  }
+  expect(brandMediaNativeParameters(BrandMediaAiOutputSchema)).toMatchObject({
+    image: { type: 'boolean', const: true },
+  });
+  expect(brandMediaNativeParameters(brandMediaTools[0].input)).toMatchObject({
+    view: {
+      enum: ['topics', 'articles', 'article', 'calendar'],
+      required: true,
+    },
+  });
+});
 const file = {
   objectId: id(3),
   versionId: id(4),

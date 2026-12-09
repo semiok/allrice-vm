@@ -17,6 +17,7 @@ import {
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm';
 import {
   ModelGatewayError,
+  MODEL_BRAND_MEDIA_MEMORY_HEADER,
   MODEL_GATEWAY_CONTRACT_VERSION,
 } from './contract.ts';
 import { runGatewayAdmission } from './admission.ts';
@@ -878,6 +879,110 @@ it.each([
     expect([...store.rows.values()]).toMatchObject([
       { dispatchObserved: false, outcome: 'failed', httpStatus: null },
     ]);
+  },
+);
+it.each(['current', 'revoked', 'changed before write'] as const)(
+  'replays BrandMedia frames only with their sealed memory context (%s)',
+  async (state) => {
+    const upstream = await upstreamFixture();
+    cleanup.push(upstream.close);
+    const provider = await memoryProvider(upstream.url);
+    const originalIndex = 'personal summary from the previous step';
+    const index =
+      state === 'revoked' ? 'current personal summary' : originalIndex;
+    const digest = (document: string) =>
+      'sha256:' + createHash('sha256').update(document).digest('hex');
+    const callId = ToolCallId('brand-memory-lookup');
+    const source = { provider: 'openai', model: 'fixture-model' };
+    const reply = (body: string, lookup = false) =>
+      createAssistantMessage({
+        source,
+        content: [
+          { type: 'text', text: body },
+          ...(lookup
+            ? [
+                {
+                  type: 'tool-call' as const,
+                  id: callId,
+                  name: 'lookup',
+                  arguments: '{}',
+                },
+              ]
+            : []),
+        ],
+      });
+    const older = reply('previous BrandMedia reply', true);
+    const safe = reply('BrandMedia reply formed without personal memory', true);
+    const result = (value: string) =>
+      createToolResultMessage({
+        callId,
+        content: [{ type: 'text', text: value }],
+        isError: false,
+      });
+    const f = await gatewayFixture({
+      provider,
+      authority: {
+        async assertCall(_call, active) {
+          active.throwIfAborted();
+        },
+        async authorizeUsage(context) {
+          return {
+            personId: context.actor.id,
+            organizationId: context.organizationId,
+          };
+        },
+        async confirmOwnerStopped() {
+          throw new ModelGatewayError('AUTHORIZATION_DENIED');
+        },
+        readBrandMediaMemoryFrames: () => [
+          { messageId: older.id, digest: digest(originalIndex) },
+          { messageId: safe.id, digest: digest('') },
+        ],
+      },
+      readTrustedContext: async () => index,
+      withTrustedContext: async (_call, _active, _authority, dispatch) =>
+        dispatch(state === 'changed before write' ? '' : index),
+    });
+    cleanup.push(f.close);
+    const { messages, tools } = f.input();
+    const response = await fetch(f.url + '/v1/stream', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-allrice-model-contract': String(MODEL_GATEWAY_CONTRACT_VERSION),
+      },
+      body: JSON.stringify({
+        messages: [
+          ...messages,
+          older,
+          result('previous paired tool result'),
+          safe,
+          result('independent paired tool result'),
+          ...messages,
+        ],
+        tools,
+      }),
+    });
+    await response.text();
+    const body = JSON.stringify(upstream.requests[0]?.body);
+    if (state === 'changed before write') {
+      expect(upstream.requests).toHaveLength(0);
+      return;
+    }
+    expect(response.headers.get(MODEL_BRAND_MEDIA_MEMORY_HEADER)).toBe(
+      digest(index),
+    );
+    expect(upstream.requests).toHaveLength(1);
+    expect(body).toContain(index);
+    expect(body).toContain('BrandMedia reply formed without personal memory');
+    expect(body).toContain('independent paired tool result');
+    if (state === 'current') {
+      expect(body).toContain('previous BrandMedia reply');
+      expect(body).toContain('previous paired tool result');
+    } else {
+      expect(body).not.toContain('previous BrandMedia reply');
+      expect(body).not.toContain('previous paired tool result');
+    }
   },
 );
 it.each([false, true])(

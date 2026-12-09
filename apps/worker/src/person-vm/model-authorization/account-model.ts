@@ -7,8 +7,11 @@ import {
   DEntryDelegationOriginSchema,
   DEntryGoalModelReceiptSchema,
   DEntryTeamReturnAuthorizationSchema,
+  decodeEmployeeFileMention,
   sameDEntryAccountHost,
   sameDEntryAccountVm,
+  type BrandMediaHistoryProof,
+  type BrandMediaMemoryFrames,
   type DEntryGoalModelReceipt,
   type RequestContext,
 } from '@allrice/contracts';
@@ -16,6 +19,7 @@ import {
   assertDEntryBusinessRunOrigin,
   assertDEntryAccountHostWriter,
   assertBrandMediaAiTicket,
+  authorizeAccountBrandMediaHistory,
   lockBrandMediaAiSettlement,
   readBrandMediaAiSourceDeadline,
   createApplicationBuiltinModuleAuthority,
@@ -141,6 +145,8 @@ export function createProductionAccountModel(
       teamHistoryReturns?: TeamHistoryReturn[];
       subagentGrantEpoch?: string;
       brandMediaGrant?: string;
+      brandMediaHistory?: BrandMediaHistoryProof[];
+      brandMediaMemoryFrames?: BrandMediaMemoryFrames;
     },
     kind: NativeModelAttemptKind,
     caller: AbortSignal,
@@ -823,6 +829,44 @@ export function createProductionAccountModel(
       );
     }
     const brandMediaAi = task.input.brandMediaAi;
+    const brandMediaHistoryScope =
+      wanted.brandMediaGrant &&
+      request.source.kind === 'human' &&
+      task.input.teamReturnToLead !== true &&
+      !brandMediaAi &&
+      !parent &&
+      !rootRelay &&
+      !messages &&
+      !goalInput &&
+      kind === 'assistant';
+    if (
+      (wanted.brandMediaHistory || wanted.brandMediaMemoryFrames?.length) &&
+      !brandMediaHistoryScope
+    )
+      return denied();
+    const mentions = new Set(
+      wanted.brandMediaHistory?.flatMap((proof) => {
+        if (proof.kind === 'link') return ['material'];
+        if (proof.kind !== 'quote') return [];
+        try {
+          const mention = decodeEmployeeFileMention(proof.encoded);
+          if (mention) return [mention.pin.kind];
+        } catch {
+          return denied();
+        }
+        return denied();
+      }),
+    );
+    if (mentions.has('material'))
+      await modules.require(
+        { moduleId: 'enterprise-materials', context, identity },
+        active,
+      );
+    if (mentions.has('deliverable'))
+      await modules.require(
+        { moduleId: 'deliverables', context, identity },
+        active,
+      );
     if (
       brandMediaAi &&
       (!wanted.brandMediaGrant ||
@@ -831,8 +875,13 @@ export function createProductionAccountModel(
         messages ||
         goalInput ||
         kind !== 'assistant')
-    )
+    ) {
+      console.warn('[person-vm] BrandMedia AI model authorization denied', {
+        purpose: kind,
+        hasBrandMediaGrant: Boolean(wanted.brandMediaGrant),
+      });
       return denied();
+    }
     async function assertTask(signal: AbortSignal, tx?: BusinessTransaction) {
       const current = await readAdmission(tx);
       if (current?.id !== exactTaskId || current.claimId !== exactClaimId)
@@ -894,6 +943,18 @@ export function createProductionAccountModel(
             tx !== undefined,
           );
           if (grant !== wanted.brandMediaGrant) return denied();
+          if (wanted.brandMediaHistory) {
+            const history = await authorizeAccountBrandMediaHistory(
+              sql,
+              context,
+              teamEmployee,
+              wanted.brandMediaHistory,
+              tx !== undefined,
+            );
+            if (history.allowed.length !== wanted.brandMediaHistory.length)
+              return denied();
+            assertSourcesCurrent = history.assertCurrent;
+          }
           active.throwIfAborted();
         }
         if (wanted.subagentGrantEpoch) {
@@ -1448,6 +1509,9 @@ export function createProductionAccountModel(
           }
         : undefined,
       brandMediaGrant: wanted.brandMediaGrant,
+      brandMediaMemoryFrames: brandMediaHistoryScope
+        ? wanted.brandMediaMemoryFrames
+        : undefined,
       brandMediaAi: Boolean(brandMediaAi),
       session,
       root: root.binding,

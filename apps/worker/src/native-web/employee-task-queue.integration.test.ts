@@ -47,6 +47,7 @@ import {
   commandBrandMediaUser,
   readAccountBrandMediaGrant,
   readAccountBrandMediaTool,
+  authorizeAccountBrandMediaHistory,
   readBrandMedia,
   readBrandMediaAiRuns,
   readArtifact,
@@ -7797,6 +7798,40 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           read: { grant, input: { view: 'topics' } },
         };
         const readNative = () => reverse.request('brand-media', request);
+        const history = [
+          {
+            kind: 'topic' as const,
+            id: result.topic.id,
+            revision: result.topic.revision,
+          },
+        ];
+        const readHistory = () =>
+          reverse.request('brand-media', {
+            ...request,
+            read: { grant, input: { history } },
+          });
+        const pinHistory = (
+          selected: Parameters<
+            typeof authorizeAccountBrandMediaHistory
+          >[3] = history,
+        ) =>
+          db.begin(async (tx) => {
+            let statements = 0;
+            const counted = new Proxy(tx, {
+              apply(target, receiver, args) {
+                if (args[0]?.raw) statements++;
+                return Reflect.apply(target, receiver, args);
+              },
+            });
+            const result = await authorizeAccountBrandMediaHistory(
+              counted,
+              context,
+              root,
+              selected,
+              true,
+            );
+            return { ...result, statements };
+          });
         const warnings = vi.spyOn(console, 'warn');
         try {
           await expect(
@@ -7895,6 +7930,28 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           status: 200,
           body: { result: { view: 'topics', items: [] } },
         });
+        await expect(readHistory()).resolves.toMatchObject({
+          status: 200,
+          body: { result: history },
+        });
+        const one = await pinHistory();
+        expect(one.allowed).toEqual(history);
+        const many = [
+          ...history,
+          ...(
+            await db<{ id: string; revision: number }[]>`
+            insert into allrice_brand_media_topics
+              (id,organization_id,workspace_id,owner_id,instance_id,candidate,direction,reference_pins,source_run_id)
+            select gen_random_uuid(),organization_id,workspace_id,owner_id,instance_id,candidate,direction,reference_pins,source_run_id
+            from allrice_brand_media_topics cross join generate_series(1,7) where id=${result.topic.id}
+            returning id,revision
+          `
+          ).map((pin) => ({ kind: 'topic' as const, ...pin })),
+        ];
+        await expect(pinHistory(many)).resolves.toMatchObject({
+          allowed: many,
+          statements: one.statements,
+        });
         const orphan = randomUUID();
         await db.begin(async (tx) => {
           await tx`insert into allrice_runs (id,organization_id,workspace_id,owner_id,state,execution_spec,input)
@@ -7909,6 +7966,16 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         });
         await db`delete from allrice_brand_media_topics where source_run_id=${orphan}`;
         await enterprise.revoke();
+        await expect(readGrant(root)).resolves.toEqual({
+          status: 200,
+          body: { grant },
+        });
+        await expect(readHistory()).resolves.toMatchObject({
+          status: 200,
+          body: { result: [] },
+        });
+        await expect(pinHistory()).resolves.toMatchObject({ allowed: [] });
+        await expect(pinHistory(many)).resolves.toMatchObject({ allowed: [] });
         await expect(readNative()).rejects.toMatchObject({
           code: 'REFERENCE_UNAVAILABLE',
         });
@@ -9254,6 +9321,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       const accountReads: { command: string; id: string; vocational?: true }[] =
         [];
       const brandRoot: { binding?: DEntryEmployeeSessionBinding } = {};
+      let titleReferences = 0;
       let brandRelay: Awaited<ReturnType<typeof openBrandMediaControlFixture>>;
       const candidate = {
         title: '隔离账号的原生选题',
@@ -9509,7 +9577,11 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
                     index: 0,
                     id: ToolCallId(randomUUID()),
                     name: brandMediaAiTool,
-                    argumentsDelta: JSON.stringify({ candidates: [candidate] }),
+                    argumentsDelta: JSON.stringify({
+                      candidates: [candidate],
+                      draft: null,
+                      image: null,
+                    }),
                   };
                 } else {
                   expect(input.tools ?? []).toEqual([]);
@@ -9586,6 +9658,19 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
                 if (!previous) throw Error('Missing earlier automation result');
                 expect(JSON.stringify(input.messages)).not.toContain(
                   historicalTopic.title,
+                );
+                expect(input.messages).not.toContainEqual(
+                  expect.objectContaining({
+                    role: 'assistant',
+                    content: [
+                      {
+                        type: 'text',
+                        text:
+                          'A later reply repeats the previous memory: ' +
+                          remembered.details,
+                      },
+                    ],
+                  }),
                 );
                 expect(input.messages).toContainEqual(
                   expect.objectContaining({
@@ -9815,6 +9900,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             ({ path }) => path === request.url,
           );
           if (service?.resolve) {
+            if (request.url === '/v1/reference/session-title')
+              titleReferences++;
             if (
               armed &&
               (request.url === '/v1/reference' ||
@@ -10940,21 +11027,13 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           select input from allrice_d_entry_task_queue where id=${ai.id}
         `;
         if (!pendingAi) throw Error('Missing BrandMedia A4 input');
+        const previousTitleReferences = titleReferences;
         await submitPrompt(ai.id, aiSession, aiInput.requestId, {
           request: pendingAi.input.request,
         });
-        // DSH generates a title independently on the first prompt.
-        // The hidden root only grants an assistant attempt for the panel job.
-        await expect
-          .poll(() => diagnostics, { timeout: 5_000 })
-          .toEqual([
-            expect.objectContaining({
-              message: 'Isolated native endpoint /v1/reference/session-title',
-              cause: expect.objectContaining({ code: 'AUTHORIZATION_DENIED' }),
-            }),
-          ]);
-        diagnostics.length = 0;
         await finishRun(ai.id);
+        expect(titleReferences).toBe(previousTitleReferences);
+        expect(diagnostics).toEqual([]);
         expect(stepsByRun.get(ai.id)).toBe(2);
         expect(
           accountReads.filter(

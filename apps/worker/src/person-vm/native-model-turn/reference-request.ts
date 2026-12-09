@@ -2,6 +2,10 @@ import { type AccountModelAdmissionStage } from '../production-account-model.js'
 import { accountControlDiagnostic } from '../../native-web/startup-diagnostic.js';
 import type { IncomingMessage } from 'node:http';
 import { z } from 'zod';
+import {
+  BrandMediaHistoryReadSchema,
+  BrandMediaMemoryFramesSchema,
+} from '@allrice/contracts';
 import { DataAccessError, IdentityError } from '@allrice/database';
 import { EgressError } from '@allrice/egress-gateway';
 import { ModelGatewayError } from '@allrice/model-gateway';
@@ -32,10 +36,15 @@ const wireSelection = z
       .string()
       .regex(/^sha256:[a-f0-9]{64}$/u)
       .optional(),
+    brandMediaHistory: BrandMediaHistoryReadSchema.shape.history.optional(),
+    brandMediaMemoryFrames: BrandMediaMemoryFramesSchema.optional(),
   })
   .strict()
   .refine(({ teamGrantEpoch, teamHistorySubjects, teamHistoryReturns }) =>
     Boolean(teamGrantEpoch || (!teamHistorySubjects && !teamHistoryReturns)),
+  )
+  .refine(({ brandMediaGrant, brandMediaHistory, brandMediaMemoryFrames }) =>
+    Boolean(brandMediaGrant || (!brandMediaHistory && !brandMediaMemoryFrames)),
   );
 
 export async function readSelection(
@@ -74,7 +83,9 @@ export async function readSelection(
       if (
         size > 1024 &&
         !selection.teamHistorySubjects &&
-        !selection.teamHistoryReturns
+        !selection.teamHistoryReturns &&
+        !selection.brandMediaHistory &&
+        !selection.brandMediaMemoryFrames
       )
         throw new EgressError('DENIED');
       return selection;
