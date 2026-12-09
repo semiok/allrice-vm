@@ -1,3 +1,5 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { addAbortListener } from 'node:events';
 import { isDeepStrictEqual } from 'node:util';
 import { UuidSchema } from '@allrice/contracts';
 import { types as pgTypes } from 'pg';
@@ -15,6 +17,150 @@ import { createAccountPgReaderCustody } from './account-pg-reader-custody.ts';
 import { openPostgresNotifications } from './notification-client.ts';
 
 type Database = ReturnType<PersonVmSqlFactory>;
+type OrdinaryPendingQuery = postgres.PendingQuery<postgres.Row[]> & {
+  handler: (query: OrdinaryPendingQuery) => void;
+  state: unknown;
+  cancelled: boolean | null;
+  reject(error: unknown): void;
+};
+
+type OrdinaryPoolLifetime = {
+  pending: Set<(reason: unknown) => void>;
+  closed?: Error;
+};
+
+const ordinaryReadSignals = new AsyncLocalStorage<readonly AbortSignal[]>();
+let ordinaryPoolLifetime: OrdinaryPoolLifetime | undefined;
+
+/** Applies queue cancellation to tagged and unsafe reads in this scope. */
+export async function withQueuedDatabaseRead<T>(
+  signal: AbortSignal,
+  read: () => Promise<T>,
+): Promise<T> {
+  const scope = new AbortController();
+  const signals = [
+    ...new Set([
+      ...(ordinaryReadSignals.getStore() ?? []),
+      signal,
+      scope.signal,
+    ]),
+  ];
+  try {
+    for (const source of signals) source.throwIfAborted();
+    const result = await ordinaryReadSignals.run(signals, read);
+    for (const source of signals) source.throwIfAborted();
+    return result;
+  } finally {
+    scope.abort(Error('DATABASE_ORDINARY_READ_SCOPE_CLOSED'));
+  }
+}
+
+function queueCancellableQuery(
+  result: unknown,
+  signals: readonly AbortSignal[],
+  pool: OrdinaryPoolLifetime,
+) {
+  if (!(result instanceof Promise)) return result;
+  const query = result as OrdinaryPendingQuery;
+  // postgres.js 3.4.9 constructs lazy queries. Its handler is the first
+  // admission to the pool, and state is set before the query can be written.
+  const state = Object.getOwnPropertyDescriptor(query, 'state');
+  if (
+    typeof query.handler !== 'function' ||
+    !state?.configurable ||
+    state.value !== null
+  )
+    throw Error('DATABASE_ORDINARY_QUERY_UNSUPPORTED');
+  query.handler = new Proxy(query.handler, {
+    apply(handler, receiver, args) {
+      query.handler = handler;
+      const aborted = signals.find((signal) => signal.aborted);
+      if (aborted || pool.closed) {
+        query.reject(aborted ? aborted.reason : pool.closed);
+        return;
+      }
+      const cancel = (reason: unknown) => {
+        if (query.state !== null) return;
+        detach();
+        query.reject(reason);
+        void query.cancel();
+      };
+      const listeners = signals.map((signal) =>
+        addAbortListener(signal, () => cancel(signal.reason)),
+      );
+      const detach = () => {
+        pool.pending.delete(cancel);
+        for (const listener of listeners) listener[Symbol.dispose]();
+        listeners.length = 0;
+      };
+      pool.pending.add(cancel);
+      void query.then(detach, detach);
+      Object.defineProperty(query, 'state', {
+        configurable: true,
+        enumerable: true,
+        get: () => null,
+        set(value: unknown) {
+          Object.defineProperty(query, 'state', {
+            configurable: true,
+            enumerable: true,
+            writable: true,
+            value,
+          });
+          detach();
+          // Another abort listener can release a connection synchronously.
+          // Check the source again before postgres.js constructs the SQL.
+          const stopped = signals.find((signal) => signal.aborted);
+          if (stopped || pool.closed) {
+            query.cancelled = true;
+            query.reject(stopped ? stopped.reason : pool.closed);
+          }
+        },
+      });
+      return Reflect.apply(handler, receiver, args);
+    },
+  });
+  return query;
+}
+
+const unwrappedDatabases = new WeakMap<object, Database>();
+
+function isProcessDatabase(database: ReturnType<typeof postgres>): boolean {
+  return (
+    client !== undefined &&
+    (database === client || unwrappedDatabases.get(database) === client)
+  );
+}
+
+function queueCancellableDatabase(
+  database: Database,
+  signals: readonly AbortSignal[],
+  pool: OrdinaryPoolLifetime,
+): Database {
+  const apply = (
+    sql: (...args: never[]) => unknown,
+    receiver: unknown,
+    args: unknown[],
+  ) => {
+    for (const signal of signals) signal.throwIfAborted();
+    if (pool.closed) throw pool.closed;
+    return queueCancellableQuery(
+      Reflect.apply(sql, receiver, args),
+      signals,
+      pool,
+    );
+  };
+  const proxy = new Proxy<Database>(database, {
+    apply,
+    get(sql, property, receiver) {
+      if (property === 'unsafe')
+        return new Proxy<Database['unsafe']>(sql.unsafe, { apply });
+      return Reflect.get(sql, property, receiver);
+    },
+  });
+  unwrappedDatabases.set(proxy, database);
+  return proxy;
+}
+
 type ShortRead = NonNullable<Database['shortRead']>;
 const readerKinds = [
   'shortRead',
@@ -178,7 +324,16 @@ function shortReadBinding(databaseUrl: string, database: Database) {
   };
 }
 
-export function getDatabase() {
+export function getDatabase(): Database {
+  const database = getProcessDatabase();
+  const signals = ordinaryReadSignals.getStore();
+  if (!signals) return database;
+  if (closingDatabase) throw Error('DATABASE_ORDINARY_READS_CLOSED');
+  const pool = (ordinaryPoolLifetime ??= { pending: new Set() });
+  return queueCancellableDatabase(database, signals, pool);
+}
+
+function getProcessDatabase() {
   const databaseUrl = process.env.DATABASE_URL;
   if (!databaseUrl) {
     throw new Error('DATABASE_URL is required');
@@ -276,7 +431,12 @@ async function requireAccountPgReader(
 ) {
   const current = shortReads;
   const pool = current?.pools[purpose];
-  if (closingDatabase || database !== client || !pool || !current?.custody)
+  if (
+    closingDatabase ||
+    !isProcessDatabase(database) ||
+    !pool ||
+    !current?.custody
+  )
     throw Error(
       purpose === 'admission-binding'
         ? 'DATABASE_ADMISSION_BINDING_READER_CLOSED'
@@ -324,7 +484,7 @@ export function withAccountHostSnapshot<T>(
   const pools = shortReads?.pools;
   if (
     !closingDatabase &&
-    database === client &&
+    isProcessDatabase(database) &&
     pools?.['admission-binding'] &&
     !pools['account-dedicated']
   )
@@ -375,7 +535,7 @@ export function openDatabaseNotifications(
   receive: (channel: string, payload: string) => void,
   options: { onListen?(): void } = {},
 ) {
-  if (database !== client)
+  if (!isProcessDatabase(database))
     throw Error('Notification connection must use the process database');
   const parsed = database.options;
   const { host, port, ssl, target_session_attrs, keep_alive, connection } =
@@ -476,11 +636,19 @@ export function getDiagnosticsDatabase() {
 }
 
 export function closeDatabase() {
-  return (closingDatabase ??= Promise.resolve()
-    .then(closeDatabaseOwners)
-    .finally(() => {
-      closingDatabase = undefined;
-    }));
+  if (!closingDatabase) {
+    closingDatabase = Promise.resolve()
+      .then(closeDatabaseOwners)
+      .finally(() => {
+        closingDatabase = undefined;
+      });
+    if (ordinaryPoolLifetime) {
+      const reason = Error('DATABASE_ORDINARY_READS_CLOSED');
+      ordinaryPoolLifetime.closed = reason;
+      for (const cancel of ordinaryPoolLifetime.pending) cancel(reason);
+    }
+  }
+  return closingDatabase;
 }
 
 async function closeDatabaseOwners() {
@@ -535,6 +703,7 @@ async function closeDatabaseOwners() {
     await database?.end({ timeout: 5 });
     if (client === database) {
       client = undefined;
+      ordinaryPoolLifetime = undefined;
       shortReads = undefined;
     }
   } catch (error) {

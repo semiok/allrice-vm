@@ -15,7 +15,7 @@ patchedDependencies:
     hash: 5c271ca6e6c099a69a31bf99c1e046ed5523623a0102fff23f6ed2b45122ce49
     path: patches/next@16.2.1.patch
   postgres@3.4.9:
-    hash: f9bca71933311f0af8f94caa67a9dbe4cf22aec0944ab8a2643c2331ddd5179c
+    hash: f024fc45d8aafcdd5b83654784faa91e551b87eeef560a844d8136c6b6ec6eea
     path: patches/postgres@3.4.9.patch
 
 importers:
@@ -745,7 +745,7 @@ importers:
         version: 1.30.0(zod@4.4.3)
       postgres:
         specifier: ^3.4.7
-        version: 3.4.9(patch_hash=f9bca71933311f0af8f94caa67a9dbe4cf22aec0944ab8a2643c2331ddd5179c)
+        version: 3.4.9(patch_hash=f024fc45d8aafcdd5b83654784faa91e551b87eeef560a844d8136c6b6ec6eea)
       zod:
         specifier: ^4.4.3
         version: 4.4.3
@@ -854,7 +854,7 @@ importers:
         version: 8.23.1
       postgres:
         specifier: ^3.4.7
-        version: 3.4.9(patch_hash=f9bca71933311f0af8f94caa67a9dbe4cf22aec0944ab8a2643c2331ddd5179c)
+        version: 3.4.9(patch_hash=f024fc45d8aafcdd5b83654784faa91e551b87eeef560a844d8136c6b6ec6eea)
       zod:
         specifier: ^4.4.3
         version: 4.4.3
@@ -1068,7 +1068,7 @@ importers:
         version: link:../model-gateway
       postgres:
         specifier: 3.4.9
-        version: 3.4.9(patch_hash=f9bca71933311f0af8f94caa67a9dbe4cf22aec0944ab8a2643c2331ddd5179c)
+        version: 3.4.9(patch_hash=f024fc45d8aafcdd5b83654784faa91e551b87eeef560a844d8136c6b6ec6eea)
 
   packages/file-archives:
     dependencies:
@@ -1099,7 +1099,7 @@ importers:
         version: 0.2.1-rc.2(@deepseek-ai/cordis@4.0.5)
       postgres:
         specifier: ^3.4.7
-        version: 3.4.9(patch_hash=f9bca71933311f0af8f94caa67a9dbe4cf22aec0944ab8a2643c2331ddd5179c)
+        version: 3.4.9(patch_hash=f024fc45d8aafcdd5b83654784faa91e551b87eeef560a844d8136c6b6ec6eea)
       undici:
         specifier: 7.29.0
         version: 7.29.0
@@ -1148,7 +1148,7 @@ importers:
         version: link:../contracts
       postgres:
         specifier: 3.4.9
-        version: 3.4.9(patch_hash=f9bca71933311f0af8f94caa67a9dbe4cf22aec0944ab8a2643c2331ddd5179c)
+        version: 3.4.9(patch_hash=f024fc45d8aafcdd5b83654784faa91e551b87eeef560a844d8136c6b6ec6eea)
 
   packages/project-runtime:
     dependencies:
@@ -14831,7 +14831,7 @@ snapshots:
     dependencies:
       xtend: 4.0.2
 
-  postgres@3.4.9(patch_hash=f9bca71933311f0af8f94caa67a9dbe4cf22aec0944ab8a2643c2331ddd5179c): {}
+  postgres@3.4.9(patch_hash=f024fc45d8aafcdd5b83654784faa91e551b87eeef560a844d8136c6b6ec6eea): {}
 
   powershell-utils@0.2.1: {}
 

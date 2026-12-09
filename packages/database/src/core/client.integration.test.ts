@@ -30,11 +30,14 @@ import {
   closeDatabase,
   createDedicatedDatabase,
   getDatabase,
+  openDatabaseNotifications,
+  pingDatabase,
   projectPersonVmAdmissionBinding,
   registerDatabaseCloseHook,
   withAccountHostSnapshot,
   withDedicatedAccountRead,
   withDatabaseShortRead,
+  withQueuedDatabaseRead,
 } from './client.ts';
 
 const suite =
@@ -316,6 +319,1361 @@ async function tlsPostgresProxy(
     },
   };
 }
+
+suite('cancellable admission to the ordinary PostgreSQL pool', () => {
+  afterEach(async () => {
+    try {
+      await closeDatabase();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it.each([
+    { releaseDuringAbort: false, order: 'before release' },
+    { releaseDuringAbort: true, order: 'during release' },
+  ])(
+    'preserves health and the transaction when the last waiter aborts $order',
+    async ({ releaseDuringAbort }) => {
+      vi.stubEnv('DATABASE_URL', fixtureUrl().href);
+      vi.stubEnv('ALLRICE_SERVICE_ROLE', 'web');
+      const pool = getDatabase();
+      const held = await Promise.all(
+        Array.from({ length: 4 }, () => pool.reserve()),
+      );
+      const entered = deferred();
+      const finish = deferred();
+      const transaction = pool.begin(async (tx) => {
+        const [before] = await tx`select pg_backend_pid() as pid`;
+        entered.resolve();
+        await finish.promise;
+        const [after] = await tx`select pg_backend_pid() as pid`;
+        expect(after).toEqual(before);
+      });
+      const stop = new AbortController();
+      const release = () => held.pop()!.release();
+      if (releaseDuringAbort)
+        stop.signal.addEventListener('abort', release, { once: true });
+      const sent = vi.fn();
+      const emptyQueries = vi.fn();
+      const queued = deferred();
+      pool.options.debug = (_connection, statement) => {
+        if (!statement.trim()) emptyQueries();
+        if (statement.includes('abandoned_health')) sent();
+      };
+      try {
+        await entered.promise;
+        const pending = withQueuedDatabaseRead(stop.signal, () =>
+          withQueuedDatabaseRead(new AbortController().signal, async () => {
+            const query = getDatabase()`select 1 as abandoned_health`.execute();
+            queued.resolve();
+            return query;
+          }),
+        );
+        const rejected = expect(pending).rejects.toBeInstanceOf(DOMException);
+        await queued.promise;
+        expect(getEventListeners(stop.signal, 'abort')).toHaveLength(
+          releaseDuringAbort ? 2 : 1,
+        );
+        stop.abort();
+        await rejected;
+        expect(getEventListeners(stop.signal, 'abort')).toHaveLength(0);
+        const health = pingDatabase();
+        if (!releaseDuringAbort) release();
+        await health;
+        expect(sent).not.toHaveBeenCalled();
+        expect(emptyQueries).not.toHaveBeenCalled();
+      } finally {
+        held.forEach((connection) => connection.release());
+        finish.resolve();
+        await transaction;
+      }
+    },
+  );
+
+  it('uses a cold ordinary connection and fences the next read when its scope aborts', async () => {
+    vi.stubEnv('DATABASE_URL', fixtureUrl().href);
+    vi.stubEnv('ALLRICE_SERVICE_ROLE', 'web');
+    const pool = getDatabase();
+    const stop = new AbortController();
+    const reason = new DOMException('test request disconnected', 'AbortError');
+    const followUp = vi.fn();
+    pool.options.debug = (_connection, statement) => {
+      if (statement.includes('after_abort')) followUp();
+    };
+    await expect(
+      withQueuedDatabaseRead(stop.signal, async () => {
+        const read = getDatabase();
+        const [row] = await read`select 1 as ready`;
+        expect(row).toMatchObject({ ready: 1 });
+        expect(getEventListeners(stop.signal, 'abort')).toHaveLength(0);
+        stop.abort(reason);
+        await read`select 1 as after_abort`;
+      }),
+    ).rejects.toBe(reason);
+    expect(followUp).not.toHaveBeenCalled();
+    await pingDatabase();
+    expect(getDatabase()).toBe(pool);
+  });
+
+  it.each([
+    { fetchTypes: false, label: 'disabled' },
+    { fetchTypes: true, label: 'enabled' },
+  ])(
+    'releases a cancelled cold checkout without SQL or type discovery when fetch_types is $label',
+    async ({ fetchTypes }) => {
+      const url = fixtureUrl();
+      const dialled = deferred();
+      const resume = deferred();
+      const finish = deferred();
+      const sockets = new Set<Socket>();
+      const proxy = createServer((client) => {
+        sockets.add(client);
+        client.once('close', () => sockets.delete(client));
+        client.on('error', () => client.destroy());
+        dialled.resolve();
+        void resume.promise.then(() => {
+          if (client.destroyed) return;
+          const upstream = createConnection({
+            host: url.hostname,
+            port: Number(url.port),
+          });
+          sockets.add(upstream);
+          upstream.once('close', () => {
+            sockets.delete(upstream);
+            client.destroy();
+          });
+          upstream.on('error', () => upstream.destroy());
+          client.once('close', () => upstream.destroy());
+          client.pipe(upstream).pipe(client);
+        });
+      });
+      proxy.listen(0, '127.0.0.1');
+      await once(proxy, 'listening');
+      let holders: Promise<unknown> | undefined;
+      try {
+        const address = proxy.address();
+        if (!address || typeof address === 'string')
+          throw Error('Proxy port missing');
+        const endpoint = new URL(url);
+        endpoint.port = String(address.port);
+        if (!fetchTypes) endpoint.searchParams.set('fetch_types', 'false');
+        endpoint.searchParams.set('sslmode', 'disable');
+        vi.stubEnv('DATABASE_URL', endpoint.href);
+        vi.stubEnv('ALLRICE_SERVICE_ROLE', 'web');
+        const pool = getDatabase();
+        expect(pool.options.fetch_types).toBe(fetchTypes);
+        const statements: string[] = [];
+        pool.options.debug = (_connection, statement) =>
+          statements.push(statement);
+        const stop = new AbortController();
+        const pending = withQueuedDatabaseRead(
+          stop.signal,
+          async () => getDatabase()`select ${'discarded_cold_lookup'}`,
+        );
+        const cancelled = expect(pending).rejects.toBeInstanceOf(DOMException);
+        await dialled.promise;
+        stop.abort();
+        await cancelled;
+        resume.resolve();
+        await delay(50);
+        expect(statements).toEqual([]);
+
+        const pids = new Set<number>();
+        holders = Promise.all(
+          Array.from({ length: 5 }, () =>
+            pool.begin(async (tx) => {
+              const [row] = await tx<
+                { pid: number }[]
+              >`select pg_backend_pid() as pid`;
+              pids.add(row!.pid);
+              await finish.promise;
+            }),
+          ),
+        );
+        await expect.poll(() => pids.size).toBe(5);
+        expect(statements).not.toContain('select $1');
+        expect(
+          statements.every((statement) => statement.trim().length > 0),
+        ).toBe(true);
+      } finally {
+        resume.resolve();
+        finish.resolve();
+        try {
+          await holders;
+          await closeDatabase();
+        } finally {
+          const closed = once(proxy, 'close');
+          proxy.close();
+          for (const socket of sockets) socket.destroy();
+          await closed;
+        }
+      }
+    },
+    15_000,
+  );
+
+  it('releases all five cold slots without redialing after clean EOF before ReadyForQuery', async () => {
+    const url = fixtureUrl();
+    const sockets = new Set<Socket>();
+    const initialClients: Socket[] = [];
+    const fiveStartups = deferred();
+    let dials = 0;
+    let startups = 0;
+    let allowUpstream = false;
+    const proxy = createServer((client) => {
+      const index = ++dials;
+      sockets.add(client);
+      client.once('close', () => sockets.delete(client));
+      client.on('error', () => client.destroy());
+      if (!allowUpstream && index <= 5) {
+        initialClients.push(client);
+        client.once('data', () => {
+          if (++startups === 5) fiveStartups.resolve();
+        });
+        return;
+      }
+      const upstream = createConnection({
+        host: url.hostname,
+        port: Number(url.port),
+      });
+      sockets.add(upstream);
+      upstream.once('close', () => {
+        sockets.delete(upstream);
+        client.destroy();
+      });
+      upstream.on('error', () => upstream.destroy());
+      client.once('close', () => upstream.destroy());
+      client.pipe(upstream).pipe(client);
+    });
+    proxy.listen(0, '127.0.0.1');
+    await once(proxy, 'listening');
+    try {
+      const address = proxy.address();
+      if (!address || typeof address === 'string')
+        throw Error('Proxy port missing');
+      const endpoint = new URL(url);
+      endpoint.port = String(address.port);
+      endpoint.searchParams.set('sslmode', 'disable');
+      vi.stubEnv('DATABASE_URL', endpoint.href);
+      vi.stubEnv('ALLRICE_SERVICE_ROLE', 'web');
+      const pool = getDatabase();
+      const statements: string[] = [];
+      pool.options.debug = (_connection, statement) =>
+        statements.push(statement);
+
+      const controllers = Array.from(
+        { length: 5 },
+        () => new AbortController(),
+      );
+      const cold = controllers.map((controller, i) =>
+        withQueuedDatabaseRead(controller.signal, () =>
+          getDatabase()`select ${i} as abandoned_cold_slot`.execute(),
+        ),
+      );
+      const coldSettled = cold.map((p) => p.catch((error: unknown) => error));
+      const survivorQueued = deferred();
+      const survivor = withQueuedDatabaseRead(
+        AbortSignal.timeout(8_000),
+        async () => {
+          const query = getDatabase()`select 42 as cold_survivor`.execute();
+          survivorQueued.resolve();
+          return query;
+        },
+      );
+      await Promise.all([fiveStartups.promise, survivorQueued.promise]);
+      allowUpstream = true;
+      for (const controller of controllers) controller.abort();
+      for (const client of initialClients) {
+        if (!client.destroyed) client.end();
+      }
+      const errors = await Promise.all(coldSettled);
+      for (const error of errors) {
+        expect(error).toBeInstanceOf(DOMException);
+      }
+      expect(await survivor).toEqual([{ cold_survivor: 42 }]);
+      const dialsAfterSurvivor = dials;
+      await delay(150);
+      expect(dials).toBe(dialsAfterSurvivor);
+      expect(dials).toBe(6);
+      expect(
+        statements.some((statement) =>
+          statement.includes('abandoned_cold_slot'),
+        ),
+      ).toBe(false);
+      expect(statements.every((statement) => statement.trim().length > 0)).toBe(
+        true,
+      );
+      await pingDatabase();
+    } finally {
+      try {
+        await closeDatabase();
+      } finally {
+        const closed = once(proxy, 'close');
+        proxy.close();
+        for (const socket of sockets) socket.destroy();
+        await closed;
+      }
+    }
+  }, 15_000);
+
+  it('rejects a live cold query on single-host clean EOF before ReadyForQuery without redialing', async () => {
+    const url = fixtureUrl();
+    const sockets = new Set<Socket>();
+    let dials = 0;
+    const server = createServer((client) => {
+      dials++;
+      sockets.add(client);
+      client.once('close', () => sockets.delete(client));
+      client.on('error', () => client.destroy());
+      client.once('data', () => client.end());
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    try {
+      const address = server.address();
+      if (!address || typeof address === 'string')
+        throw Error('EOF port missing');
+      const endpoint = new URL(url);
+      endpoint.port = String(address.port);
+      endpoint.searchParams.set('sslmode', 'disable');
+      vi.stubEnv('DATABASE_URL', endpoint.href);
+      vi.stubEnv('ALLRICE_SERVICE_ROLE', 'web');
+      await expect(
+        getDatabase()`select 1 as clean_eof_cold`,
+      ).rejects.toMatchObject({ code: 'CONNECTION_CLOSED' });
+      await delay(150);
+      expect(dials).toBe(1);
+    } finally {
+      try {
+        await closeDatabase();
+      } finally {
+        const closed = once(server, 'close');
+        server.close();
+        for (const socket of sockets) socket.destroy();
+        await closed;
+      }
+    }
+  }, 15_000);
+
+  it('handles ECONNRESET during default pg_type discovery without unhandled rejections', async () => {
+    const url = fixtureUrl();
+    const sockets = new Set<Socket>();
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on('unhandledRejection', onUnhandled);
+    let droppedTypeQuery = false;
+    const proxy = createServer((client) => {
+      sockets.add(client);
+      client.once('close', () => sockets.delete(client));
+      const upstream = createConnection({
+        host: url.hostname,
+        port: Number(url.port),
+      });
+      sockets.add(upstream);
+      client.on('error', () => upstream.destroy());
+      upstream.on('error', () => client.destroy());
+      client.once('close', () => upstream.destroy());
+      upstream.once('close', () => {
+        sockets.delete(upstream);
+        client.destroy();
+      });
+      upstream.pipe(client);
+      client.on('data', (chunk) => {
+        if (
+          !droppedTypeQuery &&
+          chunk.toString('utf8').includes('pg_catalog.pg_type')
+        ) {
+          droppedTypeQuery = true;
+          client.resetAndDestroy();
+          return;
+        }
+        if (!upstream.destroyed) upstream.write(chunk);
+      });
+    });
+    proxy.listen(0, '127.0.0.1');
+    await once(proxy, 'listening');
+    try {
+      const address = proxy.address();
+      if (!address || typeof address === 'string')
+        throw Error('Proxy port missing');
+      const endpoint = new URL(url);
+      endpoint.port = String(address.port);
+      endpoint.searchParams.set('sslmode', 'disable');
+      vi.stubEnv('DATABASE_URL', endpoint.href);
+      vi.stubEnv('ALLRICE_SERVICE_ROLE', 'web');
+      const pool = getDatabase();
+      expect(pool.options.fetch_types).toBe(true);
+      await expect(
+        withQueuedDatabaseRead(
+          new AbortController().signal,
+          () => getDatabase()`select 1 as first_attempt`,
+        ),
+      ).rejects.toMatchObject({
+        code: expect.stringMatching(/^(ECONNRESET|CONNECTION_CLOSED)$/u),
+      });
+      await delay(50);
+      expect(droppedTypeQuery).toBe(true);
+      expect(unhandled).toEqual([]);
+      const [row] = await withQueuedDatabaseRead(
+        new AbortController().signal,
+        () => getDatabase()`select 7 as recovered`,
+      );
+      expect(row).toEqual({ recovered: 7 });
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+      try {
+        await closeDatabase();
+      } finally {
+        const closed = once(proxy, 'close');
+        proxy.close();
+        for (const socket of sockets) socket.destroy();
+        await closed;
+      }
+    }
+  }, 15_000);
+
+  it('runs the surviving queued read after an occupied backend disconnects', async () => {
+    const url = fixtureUrl();
+    vi.stubEnv('DATABASE_URL', url.href);
+    vi.stubEnv('ALLRICE_SERVICE_ROLE', 'web');
+    const pool = getDatabase();
+    const inspector = postgres(url.href, { max: 1 });
+    const occupied = deferred<number>();
+    const finish = deferred();
+    const othersReady = deferred();
+    let waiting = 0;
+    const others = Promise.all(
+      Array.from({ length: 4 }, () =>
+        pool.begin(async (tx) => {
+          await tx`select 1`;
+          if (++waiting === 4) othersReady.resolve();
+          await finish.promise;
+        }),
+      ),
+    );
+    const sent = vi.fn();
+    pool.options.debug = (_connection, statement) => {
+      if (statement.includes('surviving_lookup')) sent();
+    };
+    const read = pool.begin(async (tx) => {
+      const [row] = await tx<{ pid: number }[]>`select pg_backend_pid() as pid`;
+      occupied.resolve(row!.pid);
+      await tx`select pg_sleep(8)`;
+    });
+    const lost = read.catch((error: unknown) => error);
+    try {
+      const [pid] = await Promise.all([occupied.promise, othersReady.promise]);
+      await expect
+        .poll(async () => {
+          const [state] = await inspector<{ event: string }[]>`
+          select wait_event as event from pg_stat_activity where pid=${pid}
+        `;
+          return state?.event;
+        })
+        .toBe('PgSleep');
+      const queued = deferred();
+      const survives = withQueuedDatabaseRead(
+        AbortSignal.timeout(4_000),
+        async () => {
+          const query = getDatabase()`select 1 as surviving_lookup`.execute();
+          queued.resolve();
+          return query;
+        },
+      );
+      const delivered = survives.catch((error: unknown) => error);
+      await queued.promise;
+      expect(sent).not.toHaveBeenCalled();
+      await inspector`select pg_terminate_backend(${pid})`;
+      expect(await lost).toMatchObject({
+        code: expect.stringMatching(/^(CONNECTION_CLOSED|ECONNRESET|57P01)$/u),
+      });
+      expect(await delivered).toEqual([{ surviving_lookup: 1 }]);
+      expect(sent).toHaveBeenCalledTimes(1);
+      await pingDatabase();
+    } finally {
+      finish.resolve();
+      await Promise.all([others, inspector.end({ timeout: 1 })]);
+    }
+  }, 15_000);
+
+  it('withdraws a queued read before closing the ordinary pool', async () => {
+    const url = fixtureUrl();
+    const application = `w2-e-close-${randomUUID()}`;
+    url.searchParams.set('application_name', application);
+    vi.stubEnv('DATABASE_URL', url.href);
+    vi.stubEnv('ALLRICE_SERVICE_ROLE', 'web');
+    const pool = getDatabase();
+    const inspector = postgres(fixtureUrl().href, { max: 1 });
+    const holders = await Promise.all(
+      Array.from({ length: 5 }, () => pool.reserve()),
+    );
+    const sent = vi.fn();
+    pool.options.debug = (_connection, statement) => {
+      if (statement.includes('after_pool_close')) sent();
+    };
+    try {
+      const queued = deferred();
+      const query = withQueuedDatabaseRead(
+        new AbortController().signal,
+        async () => {
+          const pending = getDatabase()`select 1 as after_pool_close`.execute();
+          queued.resolve();
+          return pending;
+        },
+      );
+      const closed = expect(query).rejects.toThrow(
+        'DATABASE_ORDINARY_READS_CLOSED',
+      );
+      await queued.promise;
+      const ending = closeDatabase();
+      while (holders.length) holders.pop()!.release();
+      await closed;
+      await ending;
+      expect(sent).not.toHaveBeenCalled();
+      await expect
+        .poll(async () => {
+          const [row] = await inspector<{ count: number }[]>`
+          select count(*)::int as count from pg_stat_activity
+          where application_name=${application}
+        `;
+          return row!.count;
+        })
+        .toBe(0);
+    } finally {
+      for (const connection of holders) connection.release();
+      await inspector.end({ timeout: 1 });
+    }
+  }, 15_000);
+
+  it('rejects a lazy scoped query awaited after its scope ends', async () => {
+    vi.stubEnv('DATABASE_URL', fixtureUrl().href);
+    vi.stubEnv('ALLRICE_SERVICE_ROLE', 'web');
+    const pool = getDatabase();
+    const sent = vi.fn();
+    pool.options.debug = (_connection, statement) => {
+      if (statement.includes('after_scope')) sent();
+    };
+    const { lazy } = await withQueuedDatabaseRead(
+      new AbortController().signal,
+      async () => ({ lazy: getDatabase().unsafe('select 1 as after_scope') }),
+    );
+    await expect(lazy).rejects.toThrow('DATABASE_ORDINARY_READ_SCOPE_CLOSED');
+    expect(sent).not.toHaveBeenCalled();
+    await pingDatabase();
+  });
+
+  it.each([
+    {
+      backoffSeconds: 1.5,
+      abortBeforeClose: true,
+      label: 'cancelled before close, backoff 1.5s',
+    },
+    {
+      backoffSeconds: 1.5,
+      abortBeforeClose: false,
+      label: 'pending during close, backoff 1.5s',
+    },
+    {
+      backoffSeconds: 7,
+      abortBeforeClose: true,
+      label: 'cancelled before close, backoff 7s',
+    },
+  ])(
+    'cancels a scheduled cold redial ($label) before the ordinary pool finishes closing',
+    async ({ backoffSeconds, abortBeforeClose }) => {
+      const url = fixtureUrl();
+      const sockets = new Set<Socket>();
+      let dials = 0;
+      const server = createServer((socket) => {
+        dials++;
+        sockets.add(socket);
+        socket.once('close', () => sockets.delete(socket));
+        socket.on('error', () => socket.destroy());
+        socket.once('data', () => socket.resetAndDestroy());
+      });
+      server.listen(0, '127.0.0.1');
+      await once(server, 'listening');
+      try {
+        const address = server.address();
+        if (!address || typeof address === 'string')
+          throw Error('Dial port missing');
+        const endpoint = new URL(url);
+        endpoint.port = String(address.port);
+        endpoint.searchParams.set('sslmode', 'disable');
+        endpoint.searchParams.set('backoff', String(backoffSeconds));
+        vi.stubEnv('DATABASE_URL', endpoint.href);
+        vi.stubEnv('ALLRICE_SERVICE_ROLE', 'web');
+        const pool = getDatabase();
+        const retired = deferred();
+        let retiredCount = 0;
+        pool.options.onclose = () => {
+          if (++retiredCount === 5) retired.resolve();
+        };
+        const failures = await Promise.allSettled(
+          Array.from({ length: 5 }, () => pool`select 1`.execute()),
+        );
+        expect(failures.every(({ status }) => status === 'rejected')).toBe(
+          true,
+        );
+        await retired.promise;
+        expect(dials).toBe(5);
+
+        const beforeClose = performance.now();
+        if (abortBeforeClose) {
+          const stop = new AbortController();
+          const queued = deferred();
+          const pending = withQueuedDatabaseRead(stop.signal, async () => {
+            const query = getDatabase()`select 1 as cancelled_redial`.execute();
+            queued.resolve();
+            return query;
+          });
+          const cancelled =
+            expect(pending).rejects.toBeInstanceOf(DOMException);
+          await queued.promise;
+          stop.abort();
+          await cancelled;
+        } else {
+          // Exercise a raw unscoped query waiting in the driver's reconnect timer.
+          const pending = pool`select 1 as pending_redial`.execute();
+          const closedErr = pending.catch((error: unknown) => error);
+          await delay(30);
+          const closeStart = performance.now();
+          await closeDatabase();
+          expect(performance.now() - closeStart).toBeLessThan(1_000);
+          expect(await closedErr).toMatchObject({ code: 'CONNECTION_ENDED' });
+          await delay(
+            Math.max(
+              0,
+              backoffSeconds * 1_000 + 400 - (performance.now() - beforeClose),
+            ),
+          );
+          expect(dials).toBe(5);
+          vi.stubEnv('DATABASE_URL', url.href);
+          await pingDatabase();
+          expect(getDatabase()).not.toBe(pool);
+          return;
+        }
+        const closeStart = performance.now();
+        await closeDatabase();
+        expect(performance.now() - closeStart).toBeLessThan(1_000);
+        // Observe past the backoff window to confirm the timer was cancelled.
+        await delay(
+          Math.max(
+            0,
+            backoffSeconds * 1_000 + 400 - (performance.now() - beforeClose),
+          ),
+        );
+        expect(dials).toBe(5);
+
+        vi.stubEnv('DATABASE_URL', url.href);
+        await pingDatabase();
+        expect(getDatabase()).not.toBe(pool);
+      } finally {
+        try {
+          await closeDatabase();
+        } finally {
+          const closed = once(server, 'close');
+          server.close();
+          for (const socket of sockets) socket.destroy();
+          await closed;
+        }
+      }
+    },
+    20_000,
+  );
+
+  it('destroys in-flight opening and sslmode=prefer handshakes before pool end returns', async () => {
+    const url = fixtureUrl();
+    const sockets = new Set<Socket>();
+    const sslReceived = deferred();
+    let poolEnded = false;
+    let bytesAfterEnd = 0;
+    const server = createServer((socket) => {
+      sockets.add(socket);
+      socket.once('close', () => sockets.delete(socket));
+      socket.on('error', () => socket.destroy());
+      socket.on('data', (chunk) => {
+        if (poolEnded) {
+          bytesAfterEnd += chunk.length;
+          return;
+        }
+        sslReceived.resolve();
+        // Reply 'N' after pool.end({ timeout: 0.2 }) finishes to ensure no late StartupMessage.
+        setTimeout(() => {
+          if (!socket.destroyed) socket.write('N');
+        }, 350);
+      });
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+
+    const origConnect = Socket.prototype.connect;
+    const openingSockets: Socket[] = [];
+    let openingClosed = false;
+    try {
+      const address = server.address();
+      if (!address || typeof address === 'string')
+        throw Error('Handshake port missing');
+      const sslEndpoint = new URL(url);
+      sslEndpoint.port = String(address.port);
+      sslEndpoint.searchParams.set('sslmode', 'prefer');
+      const sslPool = postgres(sslEndpoint.href, {
+        max: 1,
+        connect_timeout: 5,
+      });
+      const sslQuery = sslPool`select 1 as late_ssl`.catch(
+        (error: unknown) => error,
+      );
+      await sslReceived.promise;
+      await sslPool.end({ timeout: 0.2 });
+      poolEnded = true;
+      expect(await sslQuery).toMatchObject({ code: 'CONNECTION_DESTROYED' });
+      await delay(450);
+      expect(bytesAfterEnd).toBe(0);
+
+      // Verify a socket still in readyState='opening' is destroyed and closed before end() returns.
+      const blackholePort = await unusedLoopbackPort();
+      vi.spyOn(Socket.prototype, 'connect').mockImplementation(function (
+        this: Socket,
+        ...args: unknown[]
+      ) {
+        if (args[0] === blackholePort) {
+          openingSockets.push(this);
+          Object.defineProperty(this, 'readyState', {
+            configurable: true,
+            get() {
+              return this.destroyed ? 'closed' : 'opening';
+            },
+          });
+          this.once('close', () => {
+            openingClosed = true;
+          });
+          return this;
+        }
+        return Reflect.apply(origConnect, this, args) as Socket;
+      });
+      const openingEndpoint = new URL(url);
+      openingEndpoint.port = String(blackholePort);
+      openingEndpoint.searchParams.set('sslmode', 'prefer');
+      const openingPool = postgres(openingEndpoint.href, {
+        max: 1,
+        connect_timeout: 5,
+      });
+      const openingQuery = openingPool`select 1 as still_opening`.catch(
+        (error: unknown) => error,
+      );
+      await expect.poll(() => openingSockets[0]?.readyState).toBe('opening');
+      await openingPool.end({ timeout: 0.2 });
+      expect(openingSockets[0]?.destroyed).toBe(true);
+      expect(openingClosed).toBe(true);
+      expect(await openingQuery).toMatchObject({
+        code: 'CONNECTION_DESTROYED',
+      });
+    } finally {
+      vi.restoreAllMocks();
+      const closed = once(server, 'close');
+      server.close();
+      for (const socket of sockets) socket.destroy();
+      await closed;
+    }
+  }, 15_000);
+
+  it('preserves retained options for independent dedicated clients after closing the ordinary pool', async () => {
+    vi.stubEnv('DATABASE_URL', fixtureUrl().href);
+    vi.stubEnv('ALLRICE_SERVICE_ROLE', 'web');
+    const pool = getDatabase();
+    const originalSocketOption: unknown = Reflect.get(pool.options, 'socket');
+    const [scoped] = await withQueuedDatabaseRead(
+      new AbortController().signal,
+      () => getDatabase()`select 1 as scoped_ok`,
+    );
+    expect(scoped).toEqual({ scoped_ok: 1 });
+    const retainedOptions = pool.options;
+    await closeDatabase();
+    expect(Reflect.get(retainedOptions, 'socket')).toBe(originalSocketOption);
+
+    const dedicated = createDedicatedDatabase({ options: retainedOptions });
+    try {
+      const [row] = await dedicated`select 2 as dedicated_ok`;
+      expect(row).toEqual({ dedicated_ok: 2 });
+    } finally {
+      await dedicated.end({ timeout: 2 });
+    }
+  });
+
+  it('settles end(0) when a custom socket factory returns an already-closed socket', async () => {
+    const url = fixtureUrl();
+    const closedSocket = new Socket();
+    closedSocket.on('error', () => {});
+    const closedEvent = once(closedSocket, 'close');
+    closedSocket.destroy();
+    await closedEvent;
+    expect(closedSocket.closed).toBe(true);
+
+    // Case 1: already-closed socket returned while query is active, followed by end({ timeout: 0 }).
+    const poolA = postgres(url.href, {
+      max: 1,
+      fetch_types: false,
+      socket: () => Promise.resolve(closedSocket),
+    } as Parameters<typeof postgres>[1]);
+    const errA = await poolA`select 1 as closed_sock_a`.catch(
+      (error: unknown) => error,
+    );
+    expect(errA).toMatchObject({ code: 'CONNECTION_CLOSED' });
+    await poolA.end({ timeout: 0 });
+
+    // Case 2: end({ timeout: 0 }) arrives while custom socket factory is still pending,
+    // then the factory resolves with an already-closed socket (closedPermanently branch).
+    const releaseSockB = deferred<Socket>();
+    const poolB = postgres(url.href, {
+      max: 1,
+      fetch_types: false,
+      socket: () => releaseSockB.promise,
+    } as Parameters<typeof postgres>[1]);
+    const pendingB = poolB`select 1 as closed_sock_b`.catch(
+      (error: unknown) => error,
+    );
+    await delay(20);
+    const endingB = poolB.end({ timeout: 0 });
+    releaseSockB.resolve(closedSocket);
+    await endingB;
+    expect(await pendingB).toMatchObject({
+      code: expect.stringMatching(
+        /^(CONNECTION_CLOSED|CONNECTION_ENDED|CONNECTION_DESTROYED)$/u,
+      ),
+    });
+
+    // Case 3: end({ timeout: 0 }) destroys before factory resolves with an already-closed socket
+    // (discardStaleSocket branch).
+    const releaseSockC = deferred<Socket>();
+    const poolC = postgres(url.href, {
+      max: 1,
+      fetch_types: false,
+      socket: () => releaseSockC.promise,
+    } as Parameters<typeof postgres>[1]);
+    const pendingC = poolC`select 1 as closed_sock_c`.catch(
+      (error: unknown) => error,
+    );
+    await delay(20);
+    await poolC.end({ timeout: 0 });
+    expect(await pendingC).toMatchObject({ code: 'CONNECTION_DESTROYED' });
+    releaseSockC.resolve(closedSocket);
+    await delay(20);
+  }, 10_000);
+
+  it('retires busy connections on sql.close() and keeps unused slots reusable', async () => {
+    const url = fixtureUrl();
+    const pool = postgres(url.href, { max: 2, fetch_types: false });
+    const closePool = () =>
+      (pool as unknown as { close(): Promise<void> }).close();
+    const seen: { connection: number; statement: string }[] = [];
+    pool.options.debug = (connection, statement) =>
+      seen.push({ connection, statement });
+    try {
+      // Warm only slot 1; slot 2 stays unused with socket === null.
+      const [warm] = await pool`select 1 as warm_slot`;
+      expect(warm).toEqual({ warm_slot: 1 });
+      const firstConn = seen.at(-1)!.connection;
+
+      // Put slot 1 onto queues.busy while sql.close() runs.
+      const slow = pool`select pg_sleep(0.25), 1 as slow_one`.execute();
+      await expect
+        .poll(() => seen.some((entry) => entry.statement.includes('slow_one')))
+        .toBe(true);
+      const closing = closePool();
+      // A new query after sql.close() must NOT pipeline onto the retiring busy connection.
+      const afterClose = pool`select 2 as fresh_slot`.execute();
+      await Promise.all([slow, closing, afterClose]);
+      const freshEntry = seen.find((e) => e.statement.includes('fresh_slot'));
+      expect(freshEntry).toBeDefined();
+      expect(freshEntry!.connection).not.toBe(firstConn);
+
+      // Calling sql.close() again while slots have socket === null must keep them reusable.
+      await closePool();
+      await closePool();
+      const [reused] = await pool`select 3 as after_double_close`;
+      expect(reused).toEqual({ after_double_close: 3 });
+    } finally {
+      await pool.end({ timeout: 2 });
+    }
+  }, 15_000);
+
+  it('honors connect_timeout during default sql.end() and long-timeout sql.end()', async () => {
+    const url = fixtureUrl();
+    const accepted = new Set<Socket>();
+    const silent = createServer((socket) => {
+      accepted.add(socket);
+      socket.resume();
+      socket.on('close', () => accepted.delete(socket));
+    });
+    silent.listen(0, '127.0.0.1');
+    await once(silent, 'listening');
+    const address = silent.address();
+    if (!address || typeof address === 'string')
+      throw Error('Missing silent server port');
+    const silentUrl = new URL(url.href);
+    silentUrl.hostname = '127.0.0.1';
+    silentUrl.port = String(address.port);
+
+    try {
+      // Case 1: default sql.end() (timeout: null) must not swallow connect_timeout.
+      const poolDefault = postgres(silentUrl.href, {
+        max: 1,
+        connect_timeout: 0.15,
+        fetch_types: false,
+      });
+      const startedDefault = Date.now();
+      const queryDefault = poolDefault`select 1 as silent_default`
+        .execute()
+        .catch((error: unknown) => error);
+      await expect.poll(() => accepted.size).toBe(1);
+      await poolDefault.end();
+      const elapsedDefault = Date.now() - startedDefault;
+      expect(await queryDefault).toMatchObject({ code: 'CONNECT_TIMEOUT' });
+      expect(elapsedDefault).toBeLessThan(1500);
+      await expect.poll(() => accepted.size).toBe(0);
+
+      // Case 2: sql.end({ timeout }) longer than connect_timeout must settle on CONNECT_TIMEOUT.
+      const poolLong = postgres(silentUrl.href, {
+        max: 1,
+        connect_timeout: 0.15,
+        fetch_types: false,
+      });
+      const startedLong = Date.now();
+      const queryLong = poolLong`select 1 as silent_long`
+        .execute()
+        .catch((error: unknown) => error);
+      await expect.poll(() => accepted.size).toBe(1);
+      await poolLong.end({ timeout: 2 });
+      const elapsedLong = Date.now() - startedLong;
+      expect(await queryLong).toMatchObject({ code: 'CONNECT_TIMEOUT' });
+      expect(elapsedLong).toBeLessThan(1200);
+      await expect.poll(() => accepted.size).toBe(0);
+    } finally {
+      for (const socket of accepted) socket.destroy();
+      const closed = once(silent, 'close');
+      silent.close();
+      await closed;
+    }
+  }, 15_000);
+
+  it('resets multihost failover retries after cancelling a cold startup query', async () => {
+    const url = fixtureUrl();
+    const badPort = await unusedLoopbackPort();
+    const goodSockets = new Set<Socket>();
+    let goodDials = 0;
+    const goodProxy = createServer((clientSocket) => {
+      goodDials += 1;
+      goodSockets.add(clientSocket);
+      clientSocket.on('close', () => goodSockets.delete(clientSocket));
+      if (goodDials === 1) {
+        // Hold dial #1 in startup handshake so q1 cancels after failing over from badPort.
+        return;
+      }
+      const upstream = createConnection({
+        host: url.hostname,
+        port: Number(url.port),
+      });
+      goodSockets.add(upstream);
+      upstream.on('close', () => goodSockets.delete(upstream));
+      clientSocket.pipe(upstream);
+      upstream.pipe(clientSocket);
+      clientSocket.on('error', () => upstream.destroy());
+      upstream.on('error', () => clientSocket.destroy());
+    });
+    goodProxy.listen(0, '127.0.0.1');
+    await once(goodProxy, 'listening');
+    const address = goodProxy.address();
+    if (!address || typeof address === 'string')
+      throw Error('Missing multihost proxy port');
+
+    const pool = postgres(url.href, {
+      host: ['127.0.0.1', '127.0.0.1'],
+      port: [badPort, address.port],
+      max: 1,
+      fetch_types: false,
+    } as unknown as Parameters<typeof postgres>[1]);
+
+    try {
+      const q1 = pool`select 1 as failover_cancelled`;
+      const q1Result = q1.execute().catch((error: unknown) => error);
+      await expect.poll(() => goodDials).toBe(1);
+
+      await q1.cancel();
+      expect(await q1Result).toMatchObject({ code: '57014' });
+
+      // hostIndex wrapped back to badPort (index 0); q2 must still fail over to goodProxy.
+      const [q2] = await pool`select 2 as failover_recovered`;
+      expect(q2).toEqual({ failover_recovered: 2 });
+      expect(goodDials).toBe(2);
+    } finally {
+      await pool.end({ timeout: 2 });
+      for (const socket of goodSockets) socket.destroy();
+      const closed = once(goodProxy, 'close');
+      goodProxy.close();
+      await closed;
+    }
+  }, 15_000);
+
+  it('resolves sql.close() across cold-start cancel, backoff cancel, and custom socket failures without stale ending state', async () => {
+    const url = fixtureUrl();
+    const proxySockets = new Set<Socket>();
+    let mode: 'hold' | 'eof' | 'forward' = 'hold';
+    let proxyDials = 0;
+    const proxy = createServer((clientSocket) => {
+      proxyDials += 1;
+      proxySockets.add(clientSocket);
+      clientSocket.on('close', () => proxySockets.delete(clientSocket));
+      if (mode === 'hold') return;
+      if (mode === 'eof') {
+        clientSocket.end();
+        return;
+      }
+      const upstream = createConnection({
+        host: url.hostname,
+        port: Number(url.port),
+      });
+      proxySockets.add(upstream);
+      upstream.on('close', () => proxySockets.delete(upstream));
+      clientSocket.pipe(upstream);
+      upstream.pipe(clientSocket);
+      clientSocket.on('error', () => upstream.destroy());
+      upstream.on('error', () => clientSocket.destroy());
+    });
+    proxy.listen(0, '127.0.0.1');
+    await once(proxy, 'listening');
+    const address = proxy.address();
+    if (!address || typeof address === 'string')
+      throw Error('Missing proxy port');
+    const proxyUrl = new URL(url.href);
+    proxyUrl.hostname = '127.0.0.1';
+    proxyUrl.port = String(address.port);
+
+    // Subcase A: sql.close() while handshaking + cancelInitial must resolve and leave slot clean.
+    const poolA = postgres(proxyUrl.href, { max: 1, fetch_types: false });
+    const closePoolA = () =>
+      (poolA as unknown as { close(): Promise<void> }).close();
+    try {
+      const q1 = poolA`select 1 as close_handshake`;
+      const q1Err = q1.execute().catch((error: unknown) => error);
+      await expect.poll(() => proxyDials).toBe(1);
+
+      const closingA = closePoolA();
+      await q1.cancel();
+      expect(await q1Err).toMatchObject({ code: '57014' });
+      await closingA;
+
+      mode = 'forward';
+      const [firstLive] = await poolA`select pg_backend_pid() as pid`;
+      const [secondLive] = await poolA`select pg_backend_pid() as pid`;
+      expect(secondLive?.pid).toBe(firstLive?.pid);
+    } finally {
+      await poolA.end({ timeout: 2 });
+    }
+
+    // Subcase B: sql.close() during reconnectTimer backoff + cancelInitial must resolve immediately.
+    mode = 'eof';
+    const poolB = postgres(proxyUrl.href, {
+      max: 1,
+      fetch_types: false,
+      backoff: () => 5,
+    });
+    const closePoolB = () =>
+      (poolB as unknown as { close(): Promise<void> }).close();
+    try {
+      // Trigger closedTime + 5s backoff delay with one failed startup attempt.
+      const failed = await poolB`select 1 as trigger_backoff`.catch(
+        (error: unknown) => error,
+      );
+      expect(failed).toMatchObject({ code: 'CONNECTION_CLOSED' });
+
+      const dialsBeforeBackoff = proxyDials;
+      const qBackoff = poolB`select 2 as backoff_cancel`;
+      const qBackoffErr = qBackoff.execute().catch((error: unknown) => error);
+      await delay(30);
+      expect(proxyDials).toBe(dialsBeforeBackoff);
+
+      const startedCloseB = Date.now();
+      const closingB = closePoolB();
+      await qBackoff.cancel();
+      expect(await qBackoffErr).toMatchObject({ code: '57014' });
+      await closingB;
+      expect(Date.now() - startedCloseB).toBeLessThan(1500);
+    } finally {
+      await poolB.end({ timeout: 2 });
+    }
+
+    // Subcase C: sql.close() while custom options.socket() rejects or returns an already-closed socket.
+    let attemptIndex = 0;
+    const gateThrow = deferred<void>();
+    const gateClosed = deferred<void>();
+    const closedSocket = new Socket();
+    closedSocket.on('error', () => {});
+    const closedSocketEvent = once(closedSocket, 'close');
+    closedSocket.destroy();
+    await closedSocketEvent;
+
+    const poolC = postgres(url.href, {
+      max: 1,
+      fetch_types: false,
+      backoff: () => 0,
+      socket: async () => {
+        attemptIndex += 1;
+        if (attemptIndex === 1) {
+          await gateThrow.promise;
+          throw Error('CUSTOM_SOCKET_BOOM');
+        }
+        if (attemptIndex === 2) {
+          await gateClosed.promise;
+          return closedSocket;
+        }
+        const live = createConnection({
+          host: url.hostname,
+          port: Number(url.port),
+        });
+        await once(live, 'connect');
+        return live;
+      },
+    } as unknown as Parameters<typeof postgres>[1]);
+    const closePoolC = () =>
+      (poolC as unknown as { close(): Promise<void> }).close();
+    try {
+      const qThrow = poolC`select 1 as socket_throw`
+        .execute()
+        .catch((error: unknown) => error);
+      await expect.poll(() => attemptIndex).toBe(1);
+      const closingThrow = closePoolC();
+      gateThrow.resolve();
+      expect(await qThrow).toMatchObject({ message: 'CUSTOM_SOCKET_BOOM' });
+      await closingThrow;
+
+      const qClosed = poolC`select 2 as socket_closed`
+        .execute()
+        .catch((error: unknown) => error);
+      await expect.poll(() => attemptIndex).toBe(2);
+      const closingClosed = closePoolC();
+      gateClosed.resolve();
+      expect(await qClosed).toMatchObject({ code: 'CONNECTION_CLOSED' });
+      await closingClosed;
+
+      const [ok1] = await poolC`select pg_backend_pid() as pid`;
+      const [ok2] = await poolC`select pg_backend_pid() as pid`;
+      expect(ok2?.pid).toBe(ok1?.pid);
+    } finally {
+      await poolC.end({ timeout: 2 });
+      for (const socket of proxySockets) socket.destroy();
+      const closed = once(proxy, 'close');
+      proxy.close();
+      await closed;
+    }
+  }, 15_000);
+
+  it('catches synchronous tls.connect errors without unhandled rejections or hanging sql.end()', async () => {
+    const url = fixtureUrl();
+    const serverSockets = new Set<Socket>();
+    const sslServer = createServer((socket) => {
+      serverSockets.add(socket);
+      socket.on('close', () => serverSockets.delete(socket));
+      socket.once('data', () => {
+        socket.write('S');
+      });
+    });
+    sslServer.listen(0, '127.0.0.1');
+    await once(sslServer, 'listening');
+    const address = sslServer.address();
+    if (!address || typeof address === 'string')
+      throw Error('Missing SSL test server port');
+    const sslUrl = new URL(url.href);
+    sslUrl.hostname = '127.0.0.1';
+    sslUrl.port = String(address.port);
+
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on('unhandledRejection', onUnhandled);
+
+    const pool = postgres(sslUrl.href, {
+      max: 1,
+      fetch_types: false,
+      ssl: { cert: 'NOT-A-VALID-PEM' },
+    });
+    try {
+      const err = await pool`select 1 as bad_tls`.catch(
+        (error: unknown) => error,
+      );
+      expect(err).toBeInstanceOf(Error);
+      const startedEnd = Date.now();
+      await pool.end({ timeout: 0.5 });
+      expect(Date.now() - startedEnd).toBeLessThan(450);
+      await expect.poll(() => serverSockets.size).toBe(0);
+      await delay(30);
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+      for (const socket of serverSockets) socket.destroy();
+      const closed = once(sslServer, 'close');
+      sslServer.close();
+      await closed;
+    }
+  }, 15_000);
+
+  it('bounds sql.end({ timeout }) on authenticated half-open and readOnly sockets while keeping delayed onclose', async () => {
+    const url = fixtureUrl();
+    const openSockets = new Set<Socket>();
+    const releaseFin: (() => void)[] = [];
+    const proxy = createServer({ allowHalfOpen: true }, (clientSocket) => {
+      openSockets.add(clientSocket);
+      clientSocket.on('close', () => openSockets.delete(clientSocket));
+      const upstream = createConnection({
+        host: url.hostname,
+        port: Number(url.port),
+        allowHalfOpen: true,
+      });
+      openSockets.add(upstream);
+      upstream.on('close', () => openSockets.delete(upstream));
+      const finGate = deferred<void>();
+      releaseFin.push(() => finGate.resolve());
+      let holdReplies = false;
+      clientSocket.on('data', (chunk) => {
+        if (chunk.includes(Buffer.from('hold_half_open'))) holdReplies = true;
+        if (!upstream.destroyed) upstream.write(chunk);
+      });
+      upstream.on('data', (chunk) => {
+        if (!holdReplies && !clientSocket.destroyed) clientSocket.write(chunk);
+      });
+      clientSocket.once('end', () => upstream.end());
+      upstream.once('end', () => {
+        void finGate.promise.then(() => {
+          if (!clientSocket.destroyed) clientSocket.end();
+        });
+      });
+      clientSocket.on('error', () => upstream.destroy());
+      upstream.on('error', () => clientSocket.end());
+    });
+    proxy.listen(0, '127.0.0.1');
+    await once(proxy, 'listening');
+    const address = proxy.address();
+    if (!address || typeof address === 'string')
+      throw Error('Missing half-open proxy port');
+    const proxyUrl = new URL(url.href);
+    proxyUrl.hostname = '127.0.0.1';
+    proxyUrl.port = String(address.port);
+
+    try {
+      // Case 1: busy authenticated query + sql.end({ timeout: 0 }) must return immediately
+      // without destroying the half-open socket, then fire onclose once peer FIN arrives.
+      let oncloseA = 0;
+      const poolA = postgres(proxyUrl.href, {
+        max: 1,
+        fetch_types: false,
+        onclose: () => {
+          oncloseA += 1;
+        },
+      });
+      expect(await poolA`select 1 as warm_a`).toEqual([{ warm_a: 1 }]);
+      const stalledA = poolA`select 1 as hold_half_open`
+        .execute()
+        .catch((error: unknown) => error);
+      await delay(30);
+      const tA = Date.now();
+      await poolA.end({ timeout: 0 });
+      expect(Date.now() - tA).toBeLessThan(350);
+      expect(await stalledA).toMatchObject({ code: 'CONNECTION_DESTROYED' });
+      expect(oncloseA).toBe(0);
+      releaseFin.shift()?.();
+      await expect.poll(() => oncloseA).toBe(1);
+
+      // Case 2: authenticated socket half-closed via sql.close() (readyState === 'readOnly')
+      // must still respect subsequent sql.end({ timeout: 0.1 }) instead of hanging.
+      let oncloseB = 0;
+      const poolB = postgres(proxyUrl.href, {
+        max: 1,
+        fetch_types: false,
+        onclose: () => {
+          oncloseB += 1;
+        },
+      });
+      expect(await poolB`select 2 as warm_b`).toEqual([{ warm_b: 2 }]);
+      const closingB = (poolB as unknown as { close(): Promise<void> }).close();
+      await delay(30);
+      const tB = Date.now();
+      await poolB.end({ timeout: 0.1 });
+      await closingB;
+      expect(Date.now() - tB).toBeLessThan(500);
+      expect(oncloseB).toBe(0);
+      releaseFin.shift()?.();
+      await expect.poll(() => oncloseB).toBe(1);
+    } finally {
+      for (const resolve of releaseFin) resolve();
+      for (const socket of openSockets) socket.destroy();
+      const closed = once(proxy, 'close');
+      proxy.close();
+      await closed;
+    }
+  }, 15_000);
+
+  it('stops processing coalesced startup frames after synchronous cancelInitial without killing queued live queries', async () => {
+    const url = fixtureUrl();
+    let cancelled = false;
+    let firstQuery: ReturnType<ReturnType<typeof postgres>> | undefined;
+    const pool = postgres(url.href, {
+      max: 1,
+      fetch_types: false,
+      onparameter() {
+        if (!cancelled && firstQuery) {
+          cancelled = true;
+          void firstQuery.cancel();
+        }
+      },
+    });
+    try {
+      firstQuery = pool`select 1 as coalesced_cancel`;
+      const q1 = firstQuery.execute().catch((error: unknown) => error);
+      const q2 = pool`select 2 as coalesced_live`.execute();
+      expect(await q1).toMatchObject({ code: '57014' });
+      expect(await q2).toEqual([{ coalesced_live: 2 }]);
+    } finally {
+      await pool.end({ timeout: 2 });
+    }
+  }, 15_000);
+
+  it('notifies onclose when sql.end(0) interrupts an async custom socket factory and rejects foreign clients in openDatabaseNotifications when closed', async () => {
+    const url = fixtureUrl();
+    const gate = deferred<Socket>();
+    let oncloseCount = 0;
+    const pool = postgres(url.href, {
+      max: 1,
+      fetch_types: false,
+      onclose: () => {
+        oncloseCount += 1;
+      },
+      socket: () => gate.promise,
+    } as unknown as Parameters<typeof postgres>[1]);
+    const lateSocket = new Socket();
+    lateSocket.on('error', () => {});
+    const pending = pool`select 1 as async_socket_end`
+      .execute()
+      .catch((error: unknown) => error);
+    await delay(20);
+    await pool.end({ timeout: 0 });
+    expect(await pending).toMatchObject({ code: 'CONNECTION_DESTROYED' });
+    gate.resolve(lateSocket);
+    await expect.poll(() => lateSocket.destroyed).toBe(true);
+    await expect.poll(() => oncloseCount).toBe(1);
+
+    // P2-2: openDatabaseNotifications must reject foreign clients even when process pool is closed (client === undefined).
+    await closeDatabase();
+    const foreign = postgres(url.href, { max: 1, fetch_types: false });
+    try {
+      expect(() =>
+        openDatabaseNotifications(foreign, ['test_channel'], () => {}),
+      ).toThrow('Notification connection must use the process database');
+    } finally {
+      await foreign.end({ timeout: 2 });
+    }
+  }, 15_000);
+});
 
 suite('short reads on real PostgreSQL', () => {
   afterEach(async () => {

@@ -8,6 +8,7 @@ import {
   DataAccessError,
   IdentityError,
   isPlatformAdmin,
+  withQueuedDatabaseRead,
 } from '@allrice/database';
 
 import {
@@ -50,6 +51,7 @@ export function bindRequestContext(request: Request) {
 export async function getRequestContext(
   request: Request,
   target?: RequestTarget,
+  signal?: AbortSignal,
 ) {
   const cookieStore = await cookies();
   const scopedSettings =
@@ -60,6 +62,7 @@ export async function getRequestContext(
       cookieStore.get(sessionCookieName)?.value,
       cookieStore.get(portalSessionCookieName)?.value,
       target,
+      signal,
     );
     if (!scopedSettings || !context) return context;
     const workspace = request.headers.get('x-allrice-workspace-id');
@@ -75,7 +78,12 @@ export async function getRequestContext(
       return null;
     return context;
   } catch (error) {
-    if (scopedSettings && error instanceof IdentityError) return null;
+    if (
+      scopedSettings &&
+      !(signal?.aborted && error === signal.reason) &&
+      error instanceof IdentityError
+    )
+      return null;
     throw error;
   }
 }
@@ -85,8 +93,12 @@ async function authenticateRequest(
   token: string | undefined,
   portalToken: string | undefined,
   target?: RequestTarget,
+  signal?: AbortSignal,
 ) {
+  signal?.throwIfAborted();
   if (!token) return null;
+  const read = <T>(authenticate: () => Promise<T>) =>
+    signal ? withQueuedDatabaseRead(signal, authenticate) : authenticate();
   const host = headers.get('host');
   if (portalAuthEnabled() && !isUnifiedPortalHost(host)) {
     const portal = resolvePortal(host);
@@ -99,54 +111,58 @@ async function authenticateRequest(
         target.workspaceId !== portalSession.workspaceId)
     )
       return null;
+    return read(async () => {
+      const context =
+        portal.kind === 'platform_admin'
+          ? await authenticatePlatformSession(token)
+          : await readAuthenticatedSession(
+              token,
+              {
+                organizationId: portalSession.organizationId,
+                workspaceId: portalSession.workspaceId,
+              },
+              'employee',
+            );
+      if (
+        context?.actor.type !== 'user' ||
+        context.actor.id !== portalSession.subject
+      )
+        return null;
+      const admin = await isPlatformAdmin(context);
+      return admin === (portal.kind === 'platform_admin') ? context : null;
+    });
+  }
+  const kind = portalAccountKind(host);
+  return read(async () => {
     const context =
-      portal.kind === 'platform_admin'
+      kind === 'platform_admin'
         ? await authenticatePlatformSession(token)
         : await readAuthenticatedSession(
             token,
             {
-              organizationId: portalSession.organizationId,
-              workspaceId: portalSession.workspaceId,
+              organizationId:
+                headers.get('x-allrice-organization-id') ??
+                target?.organizationId,
+              workspaceId:
+                headers.get('x-allrice-workspace-id') ??
+                target?.workspaceId ??
+                undefined,
             },
-            'employee',
+            kind === 'employee' ? 'employee' : undefined,
           );
+    if (context && kind) {
+      const admin = await isPlatformAdmin(context);
+      if (admin !== (kind === 'platform_admin')) return null;
+    }
     if (
-      context?.actor.type !== 'user' ||
-      context.actor.id !== portalSession.subject
+      context &&
+      target &&
+      (context.organizationId !== target.organizationId ||
+        context.workspaceId !== target.workspaceId)
     )
       return null;
-    const admin = await isPlatformAdmin(context);
-    return admin === (portal.kind === 'platform_admin') ? context : null;
-  }
-  const kind = portalAccountKind(host);
-  const context =
-    kind === 'platform_admin'
-      ? await authenticatePlatformSession(token)
-      : await readAuthenticatedSession(
-          token,
-          {
-            organizationId:
-              headers.get('x-allrice-organization-id') ??
-              target?.organizationId,
-            workspaceId:
-              headers.get('x-allrice-workspace-id') ??
-              target?.workspaceId ??
-              undefined,
-          },
-          kind === 'employee' ? 'employee' : undefined,
-        );
-  if (context && kind) {
-    const admin = await isPlatformAdmin(context);
-    if (admin !== (kind === 'platform_admin')) return null;
-  }
-  if (
-    context &&
-    target &&
-    (context.organizationId !== target.organizationId ||
-      context.workspaceId !== target.workspaceId)
-  )
-    return null;
-  return context;
+    return context;
+  });
 }
 
 /**
