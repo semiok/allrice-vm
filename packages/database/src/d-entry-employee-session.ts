@@ -43,18 +43,11 @@ type OriginRow = {
   instructions: string;
 };
 
-/** Trusted Host lookup. The record identifies the resource; it is not a grant. */
-export async function readDEntryEmployeeSessionOrigin(
-  address: DEntryEmployeeSessionAddress,
-  sql: ReturnType<typeof getDatabase> | TransactionSql = getDatabase(),
-) {
-  const [row] = await sql<OriginRow[]>`
-    select s.*,p.employee_revision,p.employee_version_id,p.instructions
-    from allrice_d_entry_employee_sessions s
-    join allrice_d_entry_employee_presets p on p.id=s.preset_id
-    where s.vm_id=${address.vmId} and s.native_session_id=${address.nativeSessionId}
-      and s.organization_id=${address.organizationId} and s.person_id=${address.personId}`;
-  if (!row) return null;
+type OriginWithRootRow = OriginRow & {
+  root_native_session_id: string | null;
+};
+
+function parseOriginRow(row: OriginRow) {
   const binding = DEntryEmployeeSessionBindingSchema.parse({
     organizationId: row.organization_id,
     personId: row.person_id,
@@ -76,6 +69,90 @@ export async function readDEntryEmployeeSessionOrigin(
     binding,
     preset: { ...binding.preset, instructions: row.instructions },
   };
+}
+
+/** Trusted Host lookup. The record identifies the resource; it is not a grant. */
+export async function readDEntryEmployeeSessionOrigin(
+  address: DEntryEmployeeSessionAddress,
+  sql: ReturnType<typeof getDatabase> | TransactionSql = getDatabase(),
+) {
+  const [row] = await sql<OriginRow[]>`
+    select s.*,p.employee_revision,p.employee_version_id,p.instructions
+    from allrice_d_entry_employee_sessions s
+    join allrice_d_entry_employee_presets p on p.id=s.preset_id
+    where s.vm_id=${address.vmId} and s.native_session_id=${address.nativeSessionId}
+      and s.organization_id=${address.organizationId} and s.person_id=${address.personId}`;
+  return row ? parseOriginRow(row) : null;
+}
+
+/** Trusted Host lookup that resolves both the session origin and its immutable
+ * thread root in one O(1) indexed query. Migration 0262 enforces immutability,
+ * single-root-per-thread (one_root unique index), and composite self-FK equality
+ * on (vm_id, thread_id, native_workspace_id, preset_id). */
+export async function readDEntryEmployeeSessionOriginWithRoot(
+  address: DEntryEmployeeSessionAddress,
+  sql: ReturnType<typeof getDatabase> | TransactionSql = getDatabase(),
+) {
+  const [row] = await sql<OriginWithRootRow[]>`
+    select s.*,p.employee_revision,p.employee_version_id,p.instructions,
+      r.native_session_id as root_native_session_id
+    from allrice_d_entry_employee_sessions s
+    join allrice_d_entry_employee_presets p on p.id=s.preset_id
+    left join allrice_d_entry_employee_sessions r
+      on r.thread_id=s.thread_id
+     and r.vm_id=s.vm_id
+     and r.organization_id=s.organization_id
+     and r.person_id=s.person_id
+     and r.workspace_id=s.workspace_id
+     and r.employee_instance_id=s.employee_instance_id
+     and r.native_workspace_id=s.native_workspace_id
+     and r.preset_id=s.preset_id
+     and r.parent_native_session_id is null
+    where s.vm_id=${address.vmId} and s.native_session_id=${address.nativeSessionId}
+      and s.organization_id=${address.organizationId} and s.person_id=${address.personId}`;
+  return row
+    ? {
+        ...parseOriginRow(row),
+        rootNativeSessionId: row.root_native_session_id,
+      }
+    : null;
+}
+
+/** Batch variant of readDEntryEmployeeSessionOriginWithRoot using = any($1::text[]). */
+export async function readDEntryEmployeeSessionOriginsWithRoots(
+  scope: Omit<DEntryEmployeeSessionAddress, 'nativeSessionId'>,
+  nativeSessionIds: readonly string[],
+  sql: ReturnType<typeof getDatabase> | TransactionSql = getDatabase(),
+) {
+  const unique = [...new Set(nativeSessionIds)];
+  const results = new Map<
+    string,
+    ReturnType<typeof parseOriginRow> & { rootNativeSessionId: string | null }
+  >();
+  if (!unique.length) return results;
+  const rows = await sql<OriginWithRootRow[]>`
+    select s.*,p.employee_revision,p.employee_version_id,p.instructions,
+      r.native_session_id as root_native_session_id
+    from allrice_d_entry_employee_sessions s
+    join allrice_d_entry_employee_presets p on p.id=s.preset_id
+    left join allrice_d_entry_employee_sessions r
+      on r.thread_id=s.thread_id
+     and r.vm_id=s.vm_id
+     and r.organization_id=s.organization_id
+     and r.person_id=s.person_id
+     and r.workspace_id=s.workspace_id
+     and r.employee_instance_id=s.employee_instance_id
+     and r.native_workspace_id=s.native_workspace_id
+     and r.preset_id=s.preset_id
+     and r.parent_native_session_id is null
+    where s.vm_id=${scope.vmId} and s.native_session_id=any(${unique}::text[])
+      and s.organization_id=${scope.organizationId} and s.person_id=${scope.personId}`;
+  for (const row of rows)
+    results.set(row.native_session_id, {
+      ...parseOriginRow(row),
+      rootNativeSessionId: row.root_native_session_id,
+    });
+  return results;
 }
 
 /** Run only a bounded Host admission or native inbox ACK in this callback.
@@ -189,17 +266,14 @@ export async function readDEntryEmployeeSessionRoot(
   tx: TransactionSql,
   target: DEntryEmployeeSessionTarget,
 ) {
-  const [row] = await tx<{ native_session_id: string }[]>`
-    select native_session_id from allrice_d_entry_employee_sessions
-    where thread_id=${target.threadId} and vm_id=${target.vmId}
-      and organization_id=${target.organizationId} and person_id=${target.personId}
-      and parent_native_session_id is null`;
-  return row
-    ? readDEntryEmployeeSessionOrigin(
-        { ...target, nativeSessionId: row.native_session_id },
-        tx,
-      )
-    : null;
+  const [row] = await tx<OriginRow[]>`
+    select s.*,p.employee_revision,p.employee_version_id,p.instructions
+    from allrice_d_entry_employee_sessions s
+    join allrice_d_entry_employee_presets p on p.id=s.preset_id
+    where s.thread_id=${target.threadId} and s.vm_id=${target.vmId}
+      and s.organization_id=${target.organizationId} and s.person_id=${target.personId}
+      and s.parent_native_session_id is null`;
+  return row ? parseOriginRow(row) : null;
 }
 
 /** The caller receives its exclusive dispatch right only after commit ACK. */

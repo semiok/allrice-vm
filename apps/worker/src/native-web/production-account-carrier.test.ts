@@ -194,23 +194,47 @@ it.each(['source', 'target', 'same-workspace source'] as const)(
         };
       },
     );
-    vi.spyOn(database, 'readDEntryEmployeeSessionOrigin').mockImplementation(
-      async ({ nativeSessionId }) =>
-        ({
-          binding: {
-            ...(nativeSessionId === child.sessionId
-              ? { ...root, nativeSessionId }
-              : [root, peer, unrelated].find(
-                  (candidate) => candidate.nativeSessionId === nativeSessionId,
-                )),
-            parentNativeSessionId:
-              nativeSessionId === child.sessionId ? root.nativeSessionId : null,
-            preset: { agentPreset: 'fixture' },
-          },
-        }) as Awaited<
-          ReturnType<typeof database.readDEntryEmployeeSessionOrigin>
-        >,
-    );
+    const resolveOriginWithRoot = async ({
+      nativeSessionId,
+    }: {
+      nativeSessionId: string;
+    }) => {
+      const target =
+        nativeSessionId === child.sessionId
+          ? { ...root, nativeSessionId }
+          : [root, peer, unrelated].find(
+              (candidate) => candidate.nativeSessionId === nativeSessionId,
+            );
+      return {
+        binding: {
+          ...target,
+          parentNativeSessionId:
+            nativeSessionId === child.sessionId ? root.nativeSessionId : null,
+          preset: { agentPreset: 'fixture' },
+        },
+        rootNativeSessionId:
+          nativeSessionId === child.sessionId
+            ? root.nativeSessionId
+            : (target?.nativeSessionId ?? nativeSessionId),
+      } as Awaited<
+        ReturnType<typeof database.readDEntryEmployeeSessionOriginWithRoot>
+      >;
+    };
+    vi.spyOn(
+      database,
+      'readDEntryEmployeeSessionOriginWithRoot',
+    ).mockImplementation(resolveOriginWithRoot);
+    vi.spyOn(
+      database,
+      'readDEntryEmployeeSessionOriginsWithRoots',
+    ).mockImplementation(async (_scope, ids) => {
+      const result = new Map();
+      for (const id of ids) {
+        const entry = await resolveOriginWithRoot({ nativeSessionId: id });
+        if (entry) result.set(id, entry);
+      }
+      return result;
+    });
     const pin = vi
       .spyOn(database, 'requireDEntryAccountSessionChangeRoot')
       .mockImplementation(async (context, supplied) => {
@@ -872,46 +896,65 @@ describe('account browser directory', () => {
             ReturnType<typeof database.readDEntryAccountDirectory>
           >,
       );
-    vi.spyOn(database, 'readDEntryEmployeeSessionOrigin').mockImplementation(
-      async ({ nativeSessionId }) => {
-        if (
-          nativeSessionId === withdrawnChild.sessionId ||
-          nativeSessionId === lateWithdrawalId ||
-          nativeSessionId === colleague.nativeSessionId
-        ) {
-          const isChild = nativeSessionId !== colleague.nativeSessionId;
-          if (nativeSessionId === withdrawnChild.sessionId) roots = [root];
-          return {
-            binding: {
-              ...colleague,
-              nativeSessionId,
-              parentNativeSessionId: isChild ? colleague.nativeSessionId : null,
-              preset: { agentPreset: 'employee-v2' },
-            },
-          } as Awaited<
-            ReturnType<typeof database.readDEntryEmployeeSessionOrigin>
-          >;
-        }
-        if (
-          (nativeSessionId !== childId || !childRegistered) &&
-          nativeSessionId !== root.nativeSessionId
-        )
-          return null;
-        if (nativeSessionId === childId && withdrawDuringChildProof)
-          roots = [root];
+    const resolveOriginWithRoot = async ({
+      nativeSessionId,
+    }: {
+      nativeSessionId: string;
+    }) => {
+      if (
+        nativeSessionId === withdrawnChild.sessionId ||
+        nativeSessionId === lateWithdrawalId ||
+        nativeSessionId === colleague.nativeSessionId
+      ) {
+        const isChild = nativeSessionId !== colleague.nativeSessionId;
+        if (nativeSessionId === withdrawnChild.sessionId) roots = [root];
         return {
           binding: {
-            ...root,
+            ...colleague,
             nativeSessionId,
-            parentNativeSessionId:
-              nativeSessionId === childId ? root.nativeSessionId : null,
-            preset: { agentPreset: 'employee-v1' },
+            parentNativeSessionId: isChild ? colleague.nativeSessionId : null,
+            preset: { agentPreset: 'employee-v2' },
           },
+          rootNativeSessionId: colleague.nativeSessionId,
         } as Awaited<
-          ReturnType<typeof database.readDEntryEmployeeSessionOrigin>
+          ReturnType<typeof database.readDEntryEmployeeSessionOriginWithRoot>
         >;
-      },
-    );
+      }
+      if (
+        (nativeSessionId !== childId || !childRegistered) &&
+        nativeSessionId !== root.nativeSessionId
+      )
+        return null;
+      if (nativeSessionId === childId && withdrawDuringChildProof)
+        roots = [root];
+      return {
+        binding: {
+          ...root,
+          nativeSessionId,
+          parentNativeSessionId:
+            nativeSessionId === childId ? root.nativeSessionId : null,
+          preset: { agentPreset: 'employee-v1' },
+        },
+        rootNativeSessionId: root.nativeSessionId,
+      } as Awaited<
+        ReturnType<typeof database.readDEntryEmployeeSessionOriginWithRoot>
+      >;
+    };
+    vi.spyOn(
+      database,
+      'readDEntryEmployeeSessionOriginWithRoot',
+    ).mockImplementation(resolveOriginWithRoot);
+    vi.spyOn(
+      database,
+      'readDEntryEmployeeSessionOriginsWithRoots',
+    ).mockImplementation(async (_scope, ids) => {
+      const result = new Map();
+      for (const id of ids) {
+        const entry = await resolveOriginWithRoot({ nativeSessionId: id });
+        if (entry) result.set(id, entry);
+      }
+      return result;
+    });
     const pin = vi
       .spyOn(database, 'requireDEntryAccountSessionChangeRoot')
       .mockImplementation(
@@ -1320,7 +1363,7 @@ it('rejects an owned child Job catalog in the account mux before acquiring a Gue
   vi.spyOn(database, 'readDEntryAccountDirectory').mockResolvedValue(
     allowed as Awaited<ReturnType<typeof database.readDEntryAccountDirectory>>,
   );
-  const origins = vi.spyOn(database, 'readDEntryEmployeeSessionOrigin');
+  const origins = vi.spyOn(database, 'readDEntryEmployeeSessionOriginWithRoot');
   origins.mockImplementation(
     async ({ nativeSessionId }) =>
       ({
@@ -1330,8 +1373,9 @@ it('rejects an owned child Job catalog in the account mux before acquiring a Gue
           parentNativeSessionId:
             nativeSessionId === childId ? root.nativeSessionId : null,
         },
+        rootNativeSessionId: root.nativeSessionId,
       }) as Awaited<
-        ReturnType<typeof database.readDEntryEmployeeSessionOrigin>
+        ReturnType<typeof database.readDEntryEmployeeSessionOriginWithRoot>
       >,
   );
   const pin = vi
@@ -1368,7 +1412,7 @@ it('rejects an owned child Job catalog in the account mux before acquiring a Gue
     ).rejects.toMatchObject({ name: 'AbortError' });
     expect(
       origins.mock.calls.map(([address]) => address.nativeSessionId),
-    ).toEqual([childId, root.nativeSessionId]);
+    ).toEqual([childId]);
     expect(pin).toHaveBeenCalledOnce();
     expect(acquirePrincipal).not.toHaveBeenCalled();
     expect(JSON.parse(send.mock.calls[0]![0])).toMatchObject({
@@ -1458,9 +1502,15 @@ it('opens a fresh terminal scope for the same login after a lost close acknowled
   vi.spyOn(database, 'readDEntryAccountDirectory').mockResolvedValue(
     allowed as Awaited<ReturnType<typeof database.readDEntryAccountDirectory>>,
   );
-  vi.spyOn(database, 'readDEntryEmployeeSessionOrigin').mockResolvedValue({
+  vi.spyOn(
+    database,
+    'readDEntryEmployeeSessionOriginWithRoot',
+  ).mockResolvedValue({
     binding: { ...root, parentNativeSessionId: null },
-  } as Awaited<ReturnType<typeof database.readDEntryEmployeeSessionOrigin>>);
+    rootNativeSessionId: root.nativeSessionId,
+  } as Awaited<
+    ReturnType<typeof database.readDEntryEmployeeSessionOriginWithRoot>
+  >);
   vi.spyOn(database, 'requireDEntryAccountSessionChangeRoot').mockResolvedValue(
     {
       identity: root,
@@ -1594,9 +1644,15 @@ describe('sealed account Goal RPC', () => {
         ReturnType<typeof database.readDEntryAccountDirectory>
       >,
     );
-    vi.spyOn(database, 'readDEntryEmployeeSessionOrigin').mockResolvedValue({
+    vi.spyOn(
+      database,
+      'readDEntryEmployeeSessionOriginWithRoot',
+    ).mockResolvedValue({
       binding: origin,
-    } as Awaited<ReturnType<typeof database.readDEntryEmployeeSessionOrigin>>);
+      rootNativeSessionId: root.nativeSessionId,
+    } as Awaited<
+      ReturnType<typeof database.readDEntryEmployeeSessionOriginWithRoot>
+    >);
     vi.spyOn(
       database,
       'requireDEntryAccountSessionChangeRoot',
@@ -1806,13 +1862,18 @@ describe('account command catalog, office preview, and publication terminal mux'
       employeeVersionId: '00000000-0000-4000-8000-000000000099',
       threadId: root.threadId,
     };
-    vi.spyOn(database, 'readDEntryEmployeeSessionOrigin').mockImplementation(
-      async ({ nativeSessionId }) =>
-        nativeSessionId === root.nativeSessionId
-          ? ({ binding: origin } as unknown as Awaited<
-              ReturnType<typeof database.readDEntryEmployeeSessionOrigin>
-            >)
-          : null,
+    vi.spyOn(
+      database,
+      'readDEntryEmployeeSessionOriginWithRoot',
+    ).mockImplementation(async ({ nativeSessionId }) =>
+      nativeSessionId === root.nativeSessionId
+        ? ({
+            binding: origin,
+            rootNativeSessionId: root.nativeSessionId,
+          } as unknown as Awaited<
+            ReturnType<typeof database.readDEntryEmployeeSessionOriginWithRoot>
+          >)
+        : null,
     );
     const assertRootOpen = vi
       .spyOn(database, 'assertDEntryAccountActiveRootOpen')

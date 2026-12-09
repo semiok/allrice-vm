@@ -14,6 +14,9 @@ import {
   type DEntryAccountHostKey,
 } from '@allrice/contracts';
 import {
+  accountPublicationClaimPrefix,
+  accountPublicationHeader,
+  accountPublicationPeerHeader,
   authenticateSession,
   assertDEntryAccountHostReader,
   assertDEntryCutoverOpen,
@@ -25,13 +28,20 @@ import {
   createEmployeeInstance,
   createSession,
   DEntryAccountHostFenceError,
+  DEntryAccountPublicationSchema,
+  DEntryAccountPublicationSourceDenied,
   dEntryReleasePolicyKey,
   pinDEntryEmployeeSession,
   publishDEntryAccountOutput,
   publishDEntryAccountHistoryCatalog,
+  readDEntryAccountDirectory,
+  readDEntryActiveDelegationSessions,
   readDEntryDelegationTeam,
+  readDEntryEmployeeSessionOriginsWithRoots,
+  readDEntryEmployeeSessionOriginWithRoot,
   withDEntryAccountReadPublication,
 } from '@allrice/database';
+import { WebSocket } from 'ws';
 import { changeSubagentPlugin } from '@allrice/database/subagent-plugin';
 import { teamTaskPluginSettingKey } from '@allrice/database/team-task-plugin';
 import {
@@ -56,7 +66,10 @@ import { admissionFixture } from '../../../packages/egress-gateway/src/admission
 import { deferred } from '../../../packages/model-gateway/src/gateway.fixture.ts';
 import { createAccountHostCapabilityHandler } from '../src/native-web/account-host/capabilities.js';
 import { createAccountHostDocument } from '../src/native-web/account-host/document.js';
-import { readAccountDelegationStatus } from '../src/native-web/account-host/delegation.js';
+import {
+  readAccountDelegationStatus,
+  readAccountDelegationStatuses,
+} from '../src/native-web/account-host/delegation.js';
 import { createAccountHostNative } from '../src/native-web/account-host/native.js';
 import { createAccountHostReverseService } from '../src/native-web/account-host/reverse-envelope.js';
 import type {
@@ -462,6 +475,9 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       }
       const guestResult = 'Verified native delegation result';
       const guestReads = vi.fn(async () => guestResult);
+      let batchGuestCalls = 0;
+      let legacyGuestCalls = 0;
+      let simulateLegacyGuest = false;
       let unavailableNativeId: string | undefined;
       f.entry.owner = { revoked: stop.signal } as NonNullable<Entry['owner']>;
       const native: typeof f.native = {
@@ -475,8 +491,21 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           );
         },
         async call(_entry, command, args, signal, _owner, check) {
-          expect(command).toBe('read-delegation-result');
           await check?.(signal);
+          if (command === 'read-delegation-results') {
+            if (simulateLegacyGuest) return undefined;
+            batchGuestCalls++;
+            const items = (args as { items: { id: string }[] }).items;
+            return {
+              results: items.map((item) =>
+                item.id === unavailableNativeId
+                  ? { ok: false, error: 'unavailable' }
+                  : { ok: true, result: guestResult },
+              ),
+            };
+          }
+          expect(command).toBe('read-delegation-result');
+          legacyGuestCalls++;
           if ('id' in args && args.id === unavailableNativeId)
             throw Error('Fixture recipient result unavailable');
           return guestReads();
@@ -695,12 +724,17 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           const previous = await oldReads();
           const before = cost();
           f.entry.delegationResults?.clear();
-          const guestBeforeCold = guestReads.mock.calls.length;
+          const batchBeforeCold = batchGuestCalls;
+          const legacyBeforeCold = legacyGuestCalls;
+          statements.length = 0;
           const cold = await read({ threadId: root.threadId, statusIds: ids });
           expect(cold.status).toBe(200);
           await cold.arrayBuffer();
-          const guestAfterCold = guestReads.mock.calls.length;
-          expect(guestAfterCold - guestBeforeCold).toBe(count);
+          const coldCost = cost();
+          const batchDelta = batchGuestCalls - batchBeforeCold;
+          const legacyDelta = legacyGuestCalls - legacyBeforeCold;
+          expect(batchDelta).toBe(1);
+          expect(legacyDelta).toBe(0);
           const calls = workerRequests;
           statements.length = 0;
           const response = await read({
@@ -735,7 +769,8 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             ),
           ).toBe(false);
           expect(workerRequests - calls).toBe(1);
-          expect(guestReads).toHaveBeenCalledTimes(guestAfterCold);
+          expect(batchGuestCalls).toBe(batchBeforeCold + 1);
+          expect(legacyGuestCalls).toBe(legacyBeforeCold);
           expect(
             statuses.sort((a: { id: string }, b: { id: string }) =>
               a.id.localeCompare(b.id),
@@ -765,11 +800,13 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             JSON.stringify({
               count,
               oldStatus: before,
+              coldBatch: coldCost,
               batch,
               team: teamCost,
               batchHttp: 1,
               hotGuestReads: 0,
-              coldGuestReads: guestAfterCold - guestBeforeCold,
+              coldGuestReads: batchDelta,
+              legacyFallbackReads: legacyDelta,
             }),
           );
         }
@@ -796,6 +833,21 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           statuses: [{ id: sibling.id, result: guestResult }],
           retryableIds: [changed.id],
         });
+        // Retained older Guest returning 404 (undefined) for read-delegation-results
+        // transparently falls back to legacy read-delegation-result.
+        unavailableNativeId = undefined;
+        f.entry.delegationResults?.delete(changed.id);
+        f.entry.delegationResults?.delete(sibling.id);
+        simulateLegacyGuest = true;
+        const legacyBefore = legacyGuestCalls;
+        const fallbackReply = await read({
+          threadId: root.threadId,
+          statusIds: [changed.id, sibling.id],
+        });
+        simulateLegacyGuest = false;
+        expect(fallbackReply.status).toBe(200);
+        expect(legacyGuestCalls - legacyBefore).toBe(2);
+        expect((await fallbackReply.json()).statuses).toHaveLength(2);
         beforeBrowserWrite = async () => {
           beforeBrowserWrite = undefined;
           await db`update allrice_memberships set active=false where id=${foreignMembership}`;
@@ -1739,5 +1791,1592 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         transactions.mockRestore();
       }
     });
+
+    it('quantifies real reverse read-sessions and ancestor-chain O(1) SQL across 0/1/8/50 entries with zero FOR UPDATE locks and denial isolation', async () => {
+      const f = await setup();
+      const { db, host, root } = f;
+      const { organizationId, personId } = host;
+      const workspaceId = root.workspaceId;
+      const statements: string[] = [];
+      const traced = database.createDedicatedDatabase(
+        {
+          options: {
+            ...db.options,
+            debug(_connection, query) {
+              statements.push(query);
+            },
+          },
+        },
+        { max: 4, lockTimeoutMs: 500, statementTimeoutMs: 1_500 },
+      );
+      const countCost = () => ({
+        sql: statements.length,
+        locks: statements.filter((query) =>
+          /\bfor\s+(?:no key update|key share|share|update)\b|pg_(?:try_)?advisory/i.test(
+            query,
+          ),
+        ).length,
+      });
+
+      const colleagueIds: string[] = [];
+      const colleagueThreads: string[] = [];
+      const colleagueEmployees: string[] = [];
+      const childIds: string[] = [];
+      const taskIds: string[] = [];
+      await db`update person_virtual_machines set verified_web_slot_capacity=64 where person_id=${personId}`;
+      await db`insert into allrice_d_entry_task_quotas(person_id) values(${personId}) on conflict do nothing`;
+      for (let i = 0; i < 50; i++) {
+        const emp = await createEmployeeInstance(f.context, {
+          expectedOwnerId: personId,
+          workspaceId,
+          requestId: randomUUID(),
+          profile: { name: `Scale Colleague ${i}` },
+        });
+        const thread = await createChatSession(
+          f.context,
+          { workspaceId, employeeInstanceId: emp.id, title: `Scale ${i}` },
+          { executionGeneration: '4.0' },
+        );
+        const preset = {
+          agentPreset: dEntryEmployeeAgentPresetId(
+            emp.id,
+            emp.revision,
+            emp.source.employeeVersionId,
+          ),
+          employeeRevision: emp.revision,
+          employeeVersionId: emp.source.employeeVersionId,
+        };
+        const target = {
+          organizationId,
+          personId,
+          workspaceId,
+          vmId: host.vmId,
+          employeeInstanceId: emp.id,
+          threadId: thread.id,
+          nativeWorkspaceId: randomUUID(),
+          cwd: '/work/employees/' + emp.id,
+        };
+        const taskId = randomUUID();
+        const seeded = await db.begin(async (tx) => {
+          await claimDEntryEmployeeSessionRoot(tx, target, {
+            ...preset,
+            instructions: 'fixture',
+          });
+          const s = await pinDEntryEmployeeSession(tx, {
+            ...target,
+            nativeSessionId: randomUUID(),
+            parentNativeSessionId: null,
+            preset,
+          });
+          await tx`insert into allrice_d_entry_task_queue(id,position,dispatch_position,person_id,
+              organization_id,workspace_id,employee_instance_id,thread_id,vm_id,native_session_id,
+              source,request_id,login_session_id,input,state,native_message_id,native_cursor)
+            values(${taskId},${i + 1},${i + 1},${personId},${organizationId},${workspaceId},
+              ${emp.id},${thread.id},${host.vmId},${s.nativeSessionId},'delegation',
+              ${randomUUID()},${f.context.sessionId!},${tx.json({
+                delegation: {
+                  runId: randomUUID(),
+                  nativeSessionId: root.nativeSessionId,
+                  callId: randomUUID(),
+                },
+                request: { content: [{ type: 'text', text: `Task ${i}` }] },
+              })},'succeeded',${randomUUID()},1)`;
+          return s;
+        });
+        colleagueIds.push(seeded.nativeSessionId);
+        colleagueThreads.push(thread.id);
+        colleagueEmployees.push(emp.id);
+        taskIds.push(taskId);
+        // Also seed 50 direct child subagents under root for batch origin SQL proof.
+        const childSession = await db.begin((tx) =>
+          pinDEntryEmployeeSession(tx, {
+            ...root,
+            nativeSessionId: randomUUID(),
+            parentNativeSessionId: root.nativeSessionId,
+            preset: root.preset,
+          }),
+        );
+        childIds.push(childSession.nativeSessionId);
+      }
+      // Seed a multi-hop depth-3 descendant to prove single-SQL recursive ancestor resolution.
+      const depth2 = await db.begin((tx) =>
+        pinDEntryEmployeeSession(tx, {
+          ...root,
+          nativeSessionId: randomUUID(),
+          parentNativeSessionId: childIds[0]!,
+          preset: root.preset,
+        }),
+      );
+      const depth3 = await db.begin((tx) =>
+        pinDEntryEmployeeSession(tx, {
+          ...root,
+          nativeSessionId: randomUUID(),
+          parentNativeSessionId: depth2.nativeSessionId,
+          preset: root.preset,
+        }),
+      );
+
+      // Seed negative isolation fixtures: archived root, A2-frozen employee, foreign tenant.
+      const archivedEmp = colleagueEmployees[48]!;
+      const archivedThread = colleagueThreads[48]!;
+      const archivedNativeId = colleagueIds[48]!;
+      const frozenEmp = colleagueEmployees[49]!;
+      const frozenNativeId = colleagueIds[49]!;
+      const activePool = colleagueIds.slice(0, 48);
+
+      const callReverseReadSessions = async (ids: string[]) => {
+        const req = new IncomingMessage(new Socket());
+        req.headers = { 'x-allrice-account-control': f.entry.secret };
+        req.push(
+          JSON.stringify({
+            command: 'read-sessions',
+            generation: host.generation,
+            args: { ids },
+          }),
+        );
+        req.push(null);
+        const signal = new AbortController().signal;
+        const resolved = await f.service.resolve(req, host, signal);
+        await resolved.assertCurrent(signal);
+        const res = new ServerResponse(req);
+        let body = '';
+        vi.spyOn(res, 'end').mockImplementation(((chunk?: unknown) => {
+          if (chunk) body += String(chunk);
+          return res;
+        }) as typeof res.end);
+        await resolved.dispatch(res, signal);
+        expect(res.statusCode).toBe(200);
+        return JSON.parse(body) as { allowedIds: string[] };
+      };
+
+      try {
+        useDatabase.mockReturnValue(traced);
+        const metrics: Record<string, unknown>[] = [];
+        let firstReverseSql: number | undefined;
+        let firstBatchOriginSql: number | undefined;
+        let firstStatusBatchSql: number | undefined;
+
+        for (const n of [0, 1, 8, 50]) {
+          // 1. Reverse read-sessions O(1) SQL & 0 FOR UPDATE locks.
+          statements.length = 0;
+          const targetIds = colleagueIds.slice(0, n);
+          if (n === 0) {
+            await expect(callReverseReadSessions([])).rejects.toThrow();
+            const emptyDirect = await traced.begin(
+              'isolation level repeatable read read only',
+              (tx) => readDEntryActiveDelegationSessions(tx, host, []),
+            );
+            expect(emptyDirect).toEqual([]);
+          } else {
+            const reply = await callReverseReadSessions(targetIds);
+            expect(reply.allowedIds).toHaveLength(n);
+          }
+          const revCost = countCost();
+          expect(revCost.locks).toBe(0);
+          if (n > 0) {
+            firstReverseSql ??= revCost.sql;
+            expect(revCost.sql).toBe(firstReverseSql);
+          }
+
+          // 2. Sidebar batch child-origin resolution O(1) SQL & 0 FOR UPDATE locks.
+          statements.length = 0;
+          const origins = await readDEntryEmployeeSessionOriginsWithRoots(
+            { organizationId, personId, vmId: host.vmId },
+            childIds.slice(0, n),
+            traced,
+          );
+          const originCost = countCost();
+          expect(origins.size).toBe(n);
+          expect(originCost.locks).toBe(0);
+          if (n === 0) expect(originCost.sql).toBe(0);
+          else {
+            firstBatchOriginSql ??= originCost.sql;
+            expect(originCost.sql).toBe(1);
+            expect(originCost.sql).toBe(firstBatchOriginSql);
+          }
+
+          // 3. Cold readAccountDelegationStatusBatch (0/1/8/50) with single batch Guest call -> O(1) SQL!
+          let batchCallCount = 0;
+          let singleCallCount = 0;
+          statements.length = 0;
+          if (n > 0) {
+            const batchResult = await readAccountDelegationStatuses(
+              host,
+              f.context,
+              { threadId: root.threadId, statusIds: taskIds.slice(0, n) },
+              new AbortController().signal,
+              {
+                readResult: async () => {
+                  singleCallCount++;
+                  return 'legacy';
+                },
+                readResults: async ({ items }) => {
+                  batchCallCount++;
+                  return {
+                    results: items.map(() => ({
+                      ok: true as const,
+                      result: 'batch-ok',
+                    })),
+                  };
+                },
+              },
+            );
+            const statusCost = countCost();
+            expect(batchResult.statuses).toHaveLength(n);
+            expect(batchCallCount).toBe(1);
+            expect(singleCallCount).toBe(0);
+            expect(statusCost.locks).toBe(0);
+            firstStatusBatchSql ??= statusCost.sql;
+            expect(statusCost.sql).toBe(firstStatusBatchSql);
+            metrics.push({
+              n,
+              reverseReadSessions: revCost,
+              sidebarBatchOrigins: originCost,
+              coldStatusBatch: statusCost,
+              guestBatchCalls: batchCallCount,
+              guestLegacyFallbacks: singleCallCount,
+            });
+          } else {
+            metrics.push({
+              n,
+              reverseReadSessions: revCost,
+              sidebarBatchOrigins: originCost,
+            });
+          }
+        }
+        console.info('W2_2_O1_SQL_PROOF', JSON.stringify(metrics));
+
+        // 4. Depth-1, depth-2, depth-3 ancestor walk all take exactly 1 SQL and 0 locks!
+        for (const id of [
+          childIds[0]!,
+          depth2.nativeSessionId,
+          depth3.nativeSessionId,
+        ]) {
+          statements.length = 0;
+          const resolved = await readDEntryEmployeeSessionOriginWithRoot(
+            { organizationId, personId, vmId: host.vmId, nativeSessionId: id },
+            traced,
+          );
+          const walkCost = countCost();
+          expect(resolved?.rootNativeSessionId).toBe(root.nativeSessionId);
+          expect(walkCost).toEqual({ sql: 1, locks: 0 });
+        }
+
+        // 5. Mixed batch denial isolation in read-sessions:
+        //    archive 1 colleague + freeze 1 colleague + include 1 child + 1 foreign/unknown ID.
+        await db`update allrice_chat_sessions set archived_at=clock_timestamp() where id=${archivedThread}`;
+        await db`insert into allrice_d_entry_a2_revocation_freezes(
+            organization_id,scope_kind,workspace_id,subject_id,cutoff,retry_until)
+          values(${organizationId},'instance',${workspaceId},${frozenEmp},1,clock_timestamp()+interval '1 minute')`;
+        const validThree = activePool.slice(0, 3);
+        const mixed = await callReverseReadSessions([
+          ...validThree,
+          archivedNativeId,
+          frozenNativeId,
+          childIds[0]!,
+          'foreign-unknown-session',
+        ]);
+        expect(new Set(mixed.allowedIds)).toEqual(new Set(validThree));
+        // Also verify direct DB helper returns same exact set with 0 locks.
+        statements.length = 0;
+        const direct = await traced.begin(
+          'isolation level repeatable read read only',
+          (tx) =>
+            readDEntryActiveDelegationSessions(tx, host, [
+              ...validThree,
+              archivedNativeId,
+              frozenNativeId,
+              childIds[0]!,
+            ]),
+        );
+        expect(new Set(direct)).toEqual(new Set(validThree));
+        expect(countCost().locks).toBe(0);
+        // Clean up freeze so afterAll stays tidy.
+        await db`delete from allrice_d_entry_a2_revocation_freezes where subject_id=${frozenEmp}`;
+        expect(archivedEmp).toBeTruthy();
+      } finally {
+        useDatabase.mockReturnValue(db);
+        await traced.end({ timeout: 2 });
+      }
+    }, 60_000);
+
+    it('publishes read-only child subagent HTTP and mux history under root proof and rejects unauthorized, write, and revoked access', async () => {
+      const f = await setup();
+      const { db, host, root, jobId } = f;
+      const { organizationId, personId } = host;
+      const workspaceId = root.workspaceId;
+      const otherWorkspace = randomUUID();
+      const otherEmployee = randomUUID();
+      const otherVersion = randomUUID();
+      await db.begin(async (tx) => {
+        await tx`update person_virtual_machines set verified_web_slot_capacity=64 where person_id=${personId}`;
+        await tx`insert into allrice_workspaces(id,organization_id,slug,name)
+          values(${otherWorkspace},${organizationId},'child-foreign-ws','Child foreign')`;
+        await tx`insert into allrice_memberships(id,organization_id,workspace_id,user_id,role)
+          values(${randomUUID()},${organizationId},${otherWorkspace},${personId},'member')`;
+        await tx`insert into allrice_employees(id,organization_id,workspace_id,employee_key,name)
+          select ${otherEmployee},organization_id,${otherWorkspace},employee_key,name
+          from allrice_employees where id=${f.fixture.employee}`;
+        await tx`insert into allrice_employee_versions(id,organization_id,workspace_id,employee_id,
+            version,name,model,system_prompt,capabilities,config_checksum,manifest,provider_snapshot)
+          select ${otherVersion},organization_id,${otherWorkspace},${otherEmployee},
+            version,name,model,system_prompt,capabilities,config_checksum,manifest,provider_snapshot
+          from allrice_employee_versions where id=${f.fixture.version}`;
+        await tx`insert into allrice_employee_assignments(organization_id,workspace_id,
+            employee_id,employee_version_id,user_id,is_default)
+          values(${organizationId},${otherWorkspace},${otherEmployee},${otherVersion},${personId},false)`;
+      });
+      const foreignCtx = await authenticateSession(f.login.token, {
+        organizationId,
+        workspaceId: otherWorkspace,
+      });
+      if (!foreignCtx) throw Error('Missing foreign context');
+      const otherWsEmp = await createEmployeeInstance(foreignCtx, {
+        expectedOwnerId: personId,
+        workspaceId: otherWorkspace,
+        requestId: randomUUID(),
+        profile: { name: 'Foreign WS Root' },
+      });
+      const otherWsThread = await createChatSession(
+        foreignCtx,
+        {
+          workspaceId: otherWorkspace,
+          employeeInstanceId: otherWsEmp.id,
+          title: 'Foreign root',
+        },
+        { executionGeneration: '4.0' },
+      );
+      const otherWsPreset = {
+        agentPreset: dEntryEmployeeAgentPresetId(
+          otherWsEmp.id,
+          otherWsEmp.revision,
+          otherWsEmp.source.employeeVersionId,
+        ),
+        employeeRevision: otherWsEmp.revision,
+        employeeVersionId: otherWsEmp.source.employeeVersionId,
+      };
+      const otherWsRoot = await db.begin(async (tx) => {
+        const target = {
+          organizationId,
+          personId,
+          workspaceId: otherWorkspace,
+          vmId: host.vmId,
+          employeeInstanceId: otherWsEmp.id,
+          threadId: otherWsThread.id,
+          nativeWorkspaceId: randomUUID(),
+          cwd: '/work/employees/' + otherWsEmp.id,
+        };
+        await claimDEntryEmployeeSessionRoot(tx, target, {
+          ...otherWsPreset,
+          instructions: 'fixture',
+        });
+        return pinDEntryEmployeeSession(tx, {
+          ...target,
+          nativeSessionId: randomUUID(),
+          parentNativeSessionId: null,
+          preset: otherWsPreset,
+        });
+      });
+
+      const directChild = await db.begin((tx) =>
+        pinDEntryEmployeeSession(tx, {
+          ...root,
+          nativeSessionId: randomUUID(),
+          parentNativeSessionId: root.nativeSessionId,
+          preset: root.preset,
+        }),
+      );
+      const grandChild = await db.begin((tx) =>
+        pinDEntryEmployeeSession(tx, {
+          ...root,
+          nativeSessionId: randomUUID(),
+          parentNativeSessionId: directChild.nativeSessionId,
+          preset: root.preset,
+        }),
+      );
+      const foreignWsChild = await db.begin((tx) =>
+        pinDEntryEmployeeSession(tx, {
+          ...otherWsRoot,
+          nativeSessionId: randomUUID(),
+          parentNativeSessionId: otherWsRoot.nativeSessionId,
+          preset: otherWsPreset,
+        }),
+      );
+
+      const stop = new AbortController();
+      const guestInvocations: { endpoint: string; args: unknown }[] = [];
+      const guestStreams: { endpoint: string; args: unknown }[] = [];
+      const readSeal = vi
+        .spyOn(releasedProfile, 'readWorkerEmployeeWebSeal')
+        .mockResolvedValue({ directory: 'child-fixture' } as Awaited<
+          ReturnType<typeof releasedProfile.readWorkerEmployeeWebSeal>
+        >);
+      const holdSeal = vi
+        .spyOn(releasedProfile, 'holdReleasedProfile')
+        .mockResolvedValue({ injections: [] } as unknown as Awaited<
+          ReturnType<typeof releasedProfile.holdReleasedProfile>
+        >);
+      const childPagePayload = {
+        events: [{ seq: 1, type: 'text', text: 'CHILD_SECRET_HISTORY' }],
+        hasMore: false,
+      };
+      const fakeOwner = {
+        revoked: stop.signal,
+        acquirePrincipal: () => ({
+          async run() {
+            return {
+              opened: { followWithdrawals: true },
+              revoked: stop.signal,
+              async invoke(call: { endpoint: string; args: unknown }) {
+                guestInvocations.push(call);
+                return {
+                  ok: true as const,
+                  value: {
+                    kind: 'attachment',
+                    mimeType: 'text/plain',
+                    data: Buffer.from('CHILD_ATTACHMENT').toString('base64'),
+                  },
+                };
+              },
+              async invokePage(call: { endpoint: string; args: unknown }) {
+                guestInvocations.push(call);
+                if (call.endpoint === 'allrice/follow-publication') {
+                  return {
+                    endpoint: call.endpoint,
+                    value: {
+                      validForMs: 500,
+                      value: {
+                        type: 'snapshot',
+                        events: ['CHILD_FOLLOW_FRAME'],
+                      },
+                    },
+                    attachments: [],
+                  };
+                }
+                return {
+                  endpoint: call.endpoint,
+                  value: childPagePayload,
+                  attachments: [],
+                };
+              },
+              async *streamPage(call: {
+                endpoint: string;
+                args: unknown;
+                scopeId: string;
+              }) {
+                guestStreams.push(call);
+                yield {
+                  scopeId: call.scopeId,
+                  value: { allriceFollowFrame: randomUUID() },
+                };
+              },
+              async *stream() {},
+            };
+          },
+          async close() {},
+        }),
+      };
+      const openNative = async () =>
+        ({
+          host,
+          jobId,
+          revoked: stop.signal,
+          assertCurrent: async (_ctx: unknown, active: AbortSignal) => {
+            await withDEntryAccountReadPublication(db, active, (tx, read) =>
+              assertDEntryAccountHostReader(tx, host, jobId, read.signal),
+            );
+          },
+          owner: fakeOwner,
+        }) as unknown as Awaited<
+          ReturnType<Parameters<typeof createProductionAccountCarrier>[0]>
+        >;
+
+      const carrier = await createProductionAccountCarrier(openNative)({
+        context: f.context,
+        host,
+        jobId,
+        workspaceId,
+        signal: stop.signal,
+        initial: root,
+      });
+      const accountId = randomUUID();
+      const doc: DEntryAccountDocument = {
+        ...carrier,
+        scope: { accountId, organizationId, workspaceId },
+        personId,
+        vmId: host.vmId,
+        loginSessionId: f.context.sessionId!,
+        directory: async (ctx, active) => ({
+          revision: 1,
+          ...(await readDEntryAccountDirectory(
+            ctx,
+            {
+              workspaceId,
+              employeeInstanceId: root.employeeInstanceId,
+              threadId: root.threadId,
+            },
+            host.vmId,
+            active,
+          )),
+        }),
+        select: async () => {
+          throw Error('Unexpected select');
+        },
+      };
+      const installed = {
+        lookup: (id: string) => (id === accountId ? doc : undefined),
+        bootstrap: async () => {
+          throw Error('Unexpected bootstrap');
+        },
+      };
+      const handlers = createDEntryAccountWorkbenchHandlers(stop.signal, {
+        owner: () => installed,
+        authenticate: authenticateSession,
+        assertOpen: () => assertDEntryCutoverOpen('account'),
+        publishAccount: publishDEntryAccountOutput,
+      });
+      const server = createServer((req, res) => {
+        void handlers.handle(req, res);
+      });
+      server.on('upgrade', (req, sock, head) => {
+        void handlers.upgrade(req, sock, head);
+      });
+      server.listen(0, '127.0.0.1');
+      await once(server, 'listening');
+      const port = (server.address() as AddressInfo).port;
+      const origin = `http://127.0.0.1:${port}`;
+      const rpcPost = async (method: string, args: Record<string, unknown>) => {
+        const res = await fetch(`${origin}/internal/d-entry/account/rpc`, {
+          method: 'POST',
+          headers: {
+            authorization: `Bearer ${f.login.token}`,
+            'content-type': 'application/json',
+            [accountPublicationHeader]: '1',
+          },
+          body: JSON.stringify({
+            organizationId,
+            accountId,
+            endpoint: method,
+            envelope: JSON.stringify({
+              type: 'client-request',
+              rpcId: randomUUID(),
+              method,
+              payload: { args },
+            }),
+          }),
+        });
+        const header = res.headers.get(accountPublicationHeader);
+        const proof = header
+          ? DEntryAccountPublicationSchema.parse(
+              JSON.parse(Buffer.from(header, 'base64url').toString('utf8')),
+            )
+          : undefined;
+        return { res, proof };
+      };
+
+      try {
+        // 1. Direct child & multi-hop grandchild HTTP session/page -> 200 with ROOT proof (never child ID!).
+        for (const [child, parent] of [
+          [directChild.nativeSessionId, root.nativeSessionId],
+          [grandChild.nativeSessionId, directChild.nativeSessionId],
+        ] as const) {
+          const { res, proof } = await rpcPost('session/page', {
+            request: {
+              address: {
+                kind: 'subagent',
+                childSessionId: child,
+                parentSessionId: parent,
+                mode: 'one-shot',
+              },
+              throughSeq: 10,
+            },
+          });
+          expect(res.status, await res.clone().text()).toBe(200);
+          expect(proof).toBeDefined();
+          expect(proof!.sources).toHaveLength(1);
+          expect(proof!.sources[0]!.nativeSessionId).toBe(root.nativeSessionId);
+          expect(proof!.sources[0]!.threadId).toBe(root.threadId);
+          // Re-verify through real Web publishDEntryAccountOutput!
+          let webDelivered = false;
+          await publishDEntryAccountOutput(
+            proof!,
+            f.login.token,
+            stop.signal,
+            () => {
+              webDelivered = true;
+            },
+          );
+          expect(webDelivered).toBe(true);
+          expect(await res.json()).toMatchObject({
+            result: { ok: true, value: childPagePayload },
+          });
+        }
+
+        // 2. Child Mux session/follow -> 200 under publication mode (uses sendPinned with root source + allriceFollowPublication: true).
+        const peer = randomUUID();
+        const ws = new WebSocket(
+          `ws://127.0.0.1:${port}/internal/d-entry/account/mux?` +
+            new URLSearchParams({ accountId, organizationId, workspaceId }),
+          {
+            headers: {
+              authorization: `Bearer ${f.login.token}`,
+              [accountPublicationPeerHeader]: peer,
+            },
+          },
+        );
+        const muxFrames: { frame: Record<string, unknown>; proof: unknown }[] =
+          [];
+        ws.on('message', (data) => {
+          const parsed = JSON.parse(String(data)) as {
+            type?: string;
+            id?: string;
+            frame?: string;
+            proof?: unknown;
+          };
+          if (parsed.type === 'follow-publication-offer' && parsed.id) {
+            ws.ping(accountPublicationClaimPrefix + parsed.id);
+            return;
+          }
+          if (
+            parsed.frame &&
+            parsed.proof &&
+            !parsed.frame.startsWith('allrice-account-v1 ')
+          )
+            muxFrames.push({
+              frame: JSON.parse(parsed.frame),
+              proof: parsed.proof,
+            });
+        });
+        await once(ws, 'open');
+        ws.send(
+          JSON.stringify({
+            type: 'open',
+            streamId: 'child-follow-1',
+            endpoint: 'session/follow',
+            payload: {
+              args: {
+                request: {
+                  address: {
+                    kind: 'subagent',
+                    childSessionId: directChild.nativeSessionId,
+                    parentSessionId: root.nativeSessionId,
+                    mode: 'one-shot',
+                  },
+                },
+              },
+            },
+          }),
+        );
+        await vi.waitFor(() =>
+          expect(
+            muxFrames.some(
+              (entry) =>
+                entry.frame.type === 'item' &&
+                entry.frame.streamId === 'child-follow-1',
+            ),
+          ).toBe(true),
+        );
+        const followFrame = muxFrames.find(
+          (entry) =>
+            entry.frame.type === 'item' &&
+            entry.frame.streamId === 'child-follow-1',
+        )!;
+        const followProof = DEntryAccountPublicationSchema.parse(
+          followFrame.proof,
+        );
+        expect(followProof.sources).toHaveLength(1);
+        expect(followProof.sources[0]!.nativeSessionId).toBe(
+          root.nativeSessionId,
+        );
+        // Real Web verification of mux proof succeeds!
+        let muxWebSent = false;
+        await publishDEntryAccountOutput(
+          followProof,
+          f.login.token,
+          stop.signal,
+          () => {
+            muxWebSent = true;
+          },
+        );
+        expect(muxWebSent).toBe(true);
+        // Confirm carrier passed allriceFollowPublication: true to Guest.
+        expect(guestStreams.at(-1)?.args).toMatchObject({
+          allriceFollowPublication: true,
+        });
+        ws.close();
+
+        // 3. Negative cases: wrong parent, cross-workspace child, write methods (all fail closed before Guest!).
+        const callsBeforeNeg = guestInvocations.length;
+        const wrongParent = await rpcPost('session/page', {
+          request: {
+            address: {
+              kind: 'subagent',
+              childSessionId: directChild.nativeSessionId,
+              parentSessionId: otherWsRoot.nativeSessionId,
+              mode: 'one-shot',
+            },
+            throughSeq: 10,
+          },
+        });
+        expect(wrongParent.res.status).toBe(404);
+        const crossWs = await rpcPost('session/page', {
+          request: {
+            address: {
+              kind: 'subagent',
+              childSessionId: foreignWsChild.nativeSessionId,
+              parentSessionId: otherWsRoot.nativeSessionId,
+              mode: 'one-shot',
+            },
+            throughSeq: 10,
+          },
+        });
+        expect(crossWs.res.status).toBe(404);
+        const writeChild = await rpcPost('session/rename', {
+          request: {
+            sessionId: directChild.nativeSessionId,
+            title: 'Should Fail',
+          },
+        });
+        expect(writeChild.res.status).toBe(404);
+        expect(guestInvocations.length).toBe(callsBeforeNeg);
+
+        // 4. Revoked login blocks Web publication with 0 bytes!
+        const okBeforeRevoke = await rpcPost('session/page', {
+          request: {
+            address: {
+              kind: 'subagent',
+              childSessionId: directChild.nativeSessionId,
+              parentSessionId: root.nativeSessionId,
+              mode: 'one-shot',
+            },
+            throughSeq: 10,
+          },
+        });
+        expect(okBeforeRevoke.res.status).toBe(200);
+        await db`update allrice_sessions set revoked_at=clock_timestamp() where id=${f.context.sessionId!}`;
+        let leakedAfterRevoke = false;
+        await expect(
+          publishDEntryAccountOutput(
+            okBeforeRevoke.proof!,
+            f.login.token,
+            stop.signal,
+            () => {
+              leakedAfterRevoke = true;
+            },
+          ),
+        ).rejects.toThrow();
+        expect(leakedAfterRevoke).toBe(false);
+      } finally {
+        stop.abort();
+        readSeal.mockRestore();
+        holdSeal.mockRestore();
+        await handlers.close();
+        await carrier.close();
+        server.closeAllConnections();
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
+    }, 30_000);
+
+    it('publishes Team read-only downstream history over HTTP and mux with O(1) SQL across 1/8/50 members and cuts off on revocation or A2 freeze', async () => {
+      const f = await setup();
+      const { db, host, root, jobId } = f;
+      const { organizationId, personId } = host;
+      const workspaceId = root.workspaceId;
+      const otherWorkspace = randomUUID();
+      const foreignMembership = randomUUID();
+      const foreignEmployee = randomUUID();
+      const foreignVersion = randomUUID();
+      await db.begin(async (tx) => {
+        await tx`update person_virtual_machines set verified_web_slot_capacity=64 where person_id=${personId}`;
+        await tx`insert into allrice_workspaces(id,organization_id,slug,name)
+          values(${otherWorkspace},${organizationId},'team-history-ws','Team history ws')`;
+        await tx`insert into allrice_memberships(id,organization_id,workspace_id,user_id,role)
+          values(${foreignMembership},${organizationId},${otherWorkspace},${personId},'member')`;
+        await tx`insert into allrice_employees(id,organization_id,workspace_id,employee_key,name)
+          select ${foreignEmployee},organization_id,${otherWorkspace},employee_key,name
+          from allrice_employees where id=${f.fixture.employee}`;
+        await tx`insert into allrice_employee_versions(id,organization_id,workspace_id,employee_id,
+            version,name,model,system_prompt,capabilities,config_checksum,manifest,provider_snapshot)
+          select ${foreignVersion},organization_id,${otherWorkspace},${foreignEmployee},
+            version,name,model,system_prompt,capabilities,config_checksum,manifest,provider_snapshot
+          from allrice_employee_versions where id=${f.fixture.version}`;
+        await tx`insert into allrice_employee_assignments(organization_id,workspace_id,
+            employee_id,employee_version_id,user_id,is_default)
+          values(${organizationId},${otherWorkspace},${foreignEmployee},${foreignVersion},${personId},false)`;
+        await tx`insert into allrice_d_entry_task_quotas(person_id) values(${personId}) on conflict do nothing`;
+      });
+      const foreignCtx = await authenticateSession(f.login.token, {
+        organizationId,
+        workspaceId: otherWorkspace,
+      });
+      if (!foreignCtx) throw Error('Missing foreign workspace context');
+
+      async function seedMember(position: number, crossWs: boolean) {
+        const ctx = crossWs ? foreignCtx! : f.context;
+        const wsId = ctx.workspaceId!;
+        const emp = await createEmployeeInstance(ctx, {
+          expectedOwnerId: personId,
+          workspaceId: wsId,
+          requestId: randomUUID(),
+          profile: { name: `Team Member ${position}` },
+        });
+        const thread = await createChatSession(
+          ctx,
+          {
+            workspaceId: wsId,
+            employeeInstanceId: emp.id,
+            title: `Member ${position}`,
+          },
+          { executionGeneration: '4.0' },
+        );
+        const preset = {
+          agentPreset: dEntryEmployeeAgentPresetId(
+            emp.id,
+            emp.revision,
+            emp.source.employeeVersionId,
+          ),
+          employeeRevision: emp.revision,
+          employeeVersionId: emp.source.employeeVersionId,
+        };
+        const target = {
+          organizationId,
+          personId,
+          workspaceId: wsId,
+          vmId: host.vmId,
+          employeeInstanceId: emp.id,
+          threadId: thread.id,
+          nativeWorkspaceId: randomUUID(),
+          cwd: '/work/employees/' + emp.id,
+        };
+        const binding = await db.begin(async (tx) => {
+          await claimDEntryEmployeeSessionRoot(tx, target, {
+            ...preset,
+            instructions: 'fixture',
+          });
+          const pinned = await pinDEntryEmployeeSession(tx, {
+            ...target,
+            nativeSessionId: randomUUID(),
+            parentNativeSessionId: null,
+            preset,
+          });
+          await tx`insert into allrice_d_entry_task_queue(id,position,dispatch_position,person_id,
+              organization_id,workspace_id,employee_instance_id,thread_id,vm_id,native_session_id,
+              source,request_id,login_session_id,input,state,native_message_id,native_cursor)
+            values(${randomUUID()},${position},${position},${personId},${organizationId},${wsId},
+              ${emp.id},${thread.id},${host.vmId},${pinned.nativeSessionId},'delegation',
+              ${randomUUID()},${f.context.sessionId!},${tx.json({
+                delegation: {
+                  runId: randomUUID(),
+                  nativeSessionId: root.nativeSessionId,
+                  callId: randomUUID(),
+                },
+                request: {
+                  content: [{ type: 'text', text: `Delegated ${position}` }],
+                },
+              })},'succeeded',${randomUUID()},1)`;
+          return pinned;
+        });
+        return {
+          binding,
+          employeeInstanceId: emp.id,
+          threadId: thread.id,
+          workspaceId: wsId,
+        };
+      }
+
+      // Seed an UNDELEGATED colleague in the same workspace for negative rejection proof.
+      const undelegatedEmp = await createEmployeeInstance(f.context, {
+        expectedOwnerId: personId,
+        workspaceId,
+        requestId: randomUUID(),
+        profile: { name: 'Undelegated Stranger' },
+      });
+      const undelegatedThread = await createChatSession(
+        f.context,
+        {
+          workspaceId,
+          employeeInstanceId: undelegatedEmp.id,
+          title: 'Undelegated',
+        },
+        { executionGeneration: '4.0' },
+      );
+      const undelegatedPreset = {
+        agentPreset: dEntryEmployeeAgentPresetId(
+          undelegatedEmp.id,
+          undelegatedEmp.revision,
+          undelegatedEmp.source.employeeVersionId,
+        ),
+        employeeRevision: undelegatedEmp.revision,
+        employeeVersionId: undelegatedEmp.source.employeeVersionId,
+      };
+      const undelegated = await db.begin(async (tx) => {
+        const t = {
+          organizationId,
+          personId,
+          workspaceId,
+          vmId: host.vmId,
+          employeeInstanceId: undelegatedEmp.id,
+          threadId: undelegatedThread.id,
+          nativeWorkspaceId: randomUUID(),
+          cwd: '/work/employees/' + undelegatedEmp.id,
+        };
+        await claimDEntryEmployeeSessionRoot(tx, t, {
+          ...undelegatedPreset,
+          instructions: 'fixture',
+        });
+        return pinDEntryEmployeeSession(tx, {
+          ...t,
+          nativeSessionId: randomUUID(),
+          parentNativeSessionId: null,
+          preset: undelegatedPreset,
+        });
+      });
+
+      const statements: string[] = [];
+      const traced = database.createDedicatedDatabase(
+        {
+          options: {
+            ...db.options,
+            debug(_connection, query) {
+              statements.push(query);
+            },
+          },
+        },
+        { max: 4, lockTimeoutMs: 500, statementTimeoutMs: 1_500 },
+      );
+
+      const stop = new AbortController();
+      const guestInvocations: { endpoint: string; args: unknown }[] = [];
+      const readSeal = vi
+        .spyOn(releasedProfile, 'readWorkerEmployeeWebSeal')
+        .mockResolvedValue({ directory: 'team-fixture' } as Awaited<
+          ReturnType<typeof releasedProfile.readWorkerEmployeeWebSeal>
+        >);
+      const holdSeal = vi
+        .spyOn(releasedProfile, 'holdReleasedProfile')
+        .mockResolvedValue({ injections: [] } as unknown as Awaited<
+          ReturnType<typeof releasedProfile.holdReleasedProfile>
+        >);
+      const members: Awaited<ReturnType<typeof seedMember>>[] = [];
+      const fakeOwner = {
+        revoked: stop.signal,
+        acquirePrincipal: () => ({
+          async run() {
+            return {
+              opened: { followWithdrawals: true },
+              revoked: stop.signal,
+              async invoke(call: { endpoint: string; args: unknown }) {
+                guestInvocations.push(call);
+                return {
+                  ok: true as const,
+                  value: {
+                    kind: 'attachment',
+                    mimeType: 'text/plain',
+                    data: Buffer.from('TEAM_ATTACHMENT_BYTES').toString(
+                      'base64',
+                    ),
+                  },
+                };
+              },
+              async invokePage(call: { endpoint: string; args: unknown }) {
+                guestInvocations.push(call);
+                if (call.endpoint === 'allrice/follow-publication') {
+                  return {
+                    endpoint: call.endpoint,
+                    value: {
+                      validForMs: 500,
+                      value: {
+                        type: 'snapshot',
+                        events: ['TEAM_FOLLOW_SECRET'],
+                      },
+                    },
+                    attachments: [],
+                  };
+                }
+                if (call.endpoint === 'session/list') {
+                  return {
+                    endpoint: call.endpoint,
+                    value: {
+                      items: [
+                        {
+                          sessionId: root.nativeSessionId,
+                          running: false,
+                          agentAvailable: true,
+                          blank: false,
+                          updatedAt: 1,
+                        },
+                        ...members.slice(0, 2).map((m) => ({
+                          sessionId: m.binding.nativeSessionId,
+                          running: false,
+                          agentAvailable: true,
+                          blank: false,
+                          updatedAt: 1,
+                        })),
+                        {
+                          sessionId: 'hidden-subagent-item',
+                          origin: 'subagent',
+                          parentSessionId: root.nativeSessionId,
+                          running: true,
+                          agentAvailable: true,
+                          blank: false,
+                          updatedAt: 1,
+                        },
+                      ],
+                    },
+                    attachments: [],
+                  };
+                }
+                return {
+                  endpoint: call.endpoint,
+                  value: {
+                    events: [{ seq: 1, text: 'TEAM_COLLEAGUE_HISTORY' }],
+                    hasMore: false,
+                  },
+                  attachments: [],
+                };
+              },
+              async *streamPage(call: {
+                endpoint: string;
+                args: unknown;
+                scopeId: string;
+              }) {
+                yield {
+                  scopeId: call.scopeId,
+                  value: { allriceFollowFrame: randomUUID() },
+                };
+              },
+              async *stream() {},
+            };
+          },
+          async close() {},
+        }),
+      };
+      const openNative = async () =>
+        ({
+          host,
+          jobId,
+          revoked: stop.signal,
+          assertCurrent: async (_ctx: unknown, active: AbortSignal) => {
+            await withDEntryAccountReadPublication(
+              database.getDatabase(),
+              active,
+              (tx, read) =>
+                assertDEntryAccountHostReader(tx, host, jobId, read.signal),
+            );
+          },
+          owner: fakeOwner,
+        }) as unknown as Awaited<
+          ReturnType<Parameters<typeof createProductionAccountCarrier>[0]>
+        >;
+
+      const carrier = await createProductionAccountCarrier(openNative)({
+        context: f.context,
+        host,
+        jobId,
+        workspaceId,
+        signal: stop.signal,
+        initial: root,
+      });
+      const accountId = randomUUID();
+      const doc: DEntryAccountDocument = {
+        ...carrier,
+        scope: { accountId, organizationId, workspaceId },
+        personId,
+        vmId: host.vmId,
+        loginSessionId: f.context.sessionId!,
+        directory: async (ctx, active) => ({
+          revision: 1,
+          ...(await readDEntryAccountDirectory(
+            ctx,
+            {
+              workspaceId,
+              employeeInstanceId: root.employeeInstanceId,
+              threadId: root.threadId,
+            },
+            host.vmId,
+            active,
+          )),
+        }),
+        select: async () => {
+          throw Error('Unexpected select');
+        },
+      };
+      const installed = {
+        lookup: (id: string) => (id === accountId ? doc : undefined),
+        bootstrap: async () => {
+          throw Error('Unexpected bootstrap');
+        },
+      };
+      const handlers = createDEntryAccountWorkbenchHandlers(stop.signal, {
+        owner: () => installed,
+        authenticate: authenticateSession,
+        assertOpen: () => assertDEntryCutoverOpen('account'),
+        publishAccount: publishDEntryAccountOutput,
+      });
+      const server = createServer((req, res) => {
+        void handlers.handle(req, res);
+      });
+      server.on('upgrade', (req, sock, head) => {
+        void handlers.upgrade(req, sock, head);
+      });
+      server.listen(0, '127.0.0.1');
+      await once(server, 'listening');
+      const port = (server.address() as AddressInfo).port;
+      const origin = `http://127.0.0.1:${port}`;
+      const postRpc = async (
+        method: string,
+        args: Record<string, unknown>,
+        teamThreadId?: string,
+      ) => {
+        const res = await fetch(`${origin}/internal/d-entry/account/rpc`, {
+          method: 'POST',
+          headers: {
+            authorization: `Bearer ${f.login.token}`,
+            'content-type': 'application/json',
+            [accountPublicationHeader]: '1',
+          },
+          body: JSON.stringify({
+            organizationId,
+            accountId,
+            endpoint: method,
+            ...(teamThreadId && { teamThreadId }),
+            envelope: JSON.stringify({
+              type: 'client-request',
+              rpcId: randomUUID(),
+              method,
+              payload: { args },
+            }),
+          }),
+        });
+        const header = res.headers.get(accountPublicationHeader);
+        const proof = header
+          ? DEntryAccountPublicationSchema.parse(
+              JSON.parse(Buffer.from(header, 'base64url').toString('utf8')),
+            )
+          : undefined;
+        return { res, proof };
+      };
+      const primeTeamBoard = async (threadId: string) => {
+        const res = await fetch(
+          `${origin}/internal/d-entry/account/delegation`,
+          {
+            method: 'POST',
+            headers: {
+              authorization: `Bearer ${f.login.token}`,
+              'content-type': 'application/json',
+              [accountPublicationHeader]: '1',
+            },
+            body: JSON.stringify({
+              organizationId,
+              accountId,
+              workspaceId,
+              threadId,
+            }),
+          },
+        );
+        expect(res.status, await res.clone().text()).toBe(200);
+        return res.json();
+      };
+
+      try {
+        useDatabase.mockReturnValue(traced);
+        let firstWebTeamSql: number | undefined;
+        let firstWorkerTeamSql: number | undefined;
+        const teamMetrics: Record<string, unknown>[] = [];
+        for (const count of [1, 8, 50]) {
+          // Ensure member[0] is cross-workspace, member[1] is same-workspace, rest alternate.
+          while (members.length < count)
+            members.push(
+              await seedMember(members.length + 1, members.length % 2 === 0),
+            );
+          await primeTeamBoard(root.threadId);
+          const crossPeer = members[0]!;
+          statements.length = 0;
+          const { res, proof } = await postRpc(
+            'session/page',
+            {
+              request: {
+                address: {
+                  kind: 'session',
+                  sessionId: crossPeer.binding.nativeSessionId,
+                },
+                throughSeq: 10,
+              },
+            },
+            root.threadId,
+          );
+          const workerSql = statements.length;
+          expect(res.status, await res.clone().text()).toBe(200);
+          expect(proof?.delegation).toBe('team-with-grant');
+          expect(proof?.delegationTeam?.targetThreadId).toBe(
+            crossPeer.threadId,
+          );
+          expect(proof?.sources).toHaveLength(1);
+          expect(proof?.sources[0]?.a2WriteOpen).toBe(true);
+
+          // Real Web publishDEntryAccountOutput must also be O(1) SQL across 1/8/50!
+          statements.length = 0;
+          let webSent = false;
+          await publishDEntryAccountOutput(
+            proof!,
+            f.login.token,
+            stop.signal,
+            () => {
+              webSent = true;
+            },
+          );
+          const webSql = statements.length;
+          expect(webSent).toBe(true);
+          firstWorkerTeamSql ??= workerSql;
+          firstWebTeamSql ??= webSql;
+          expect(workerSql).toBeLessThanOrEqual(firstWorkerTeamSql + 2);
+          expect(webSql).toBe(firstWebTeamSql);
+          teamMetrics.push({ count, workerSql, webSql });
+        }
+        console.info('W2_2_TEAM_HISTORY_O1_SQL', JSON.stringify(teamMetrics));
+
+        // 2. Cross-workspace session/list in publication mode includes cross-workspace peer
+        //    while still filtering out origin === 'subagent'.
+        const listReply = await postRpc('session/list', {});
+        expect(listReply.res.status, await listReply.res.clone().text()).toBe(
+          200,
+        );
+        const listJson = await listReply.res.json();
+        const listedIds = listJson.result.value.items.map(
+          (item: { sessionId: string }) => item.sessionId,
+        );
+        expect(listedIds).toContain(root.nativeSessionId);
+        expect(listedIds).toContain(members[0]!.binding.nativeSessionId);
+        expect(listedIds).not.toContain('hidden-subagent-item');
+        // Verify Web edge accepts the session/list publication proof too.
+        let listWebSent = false;
+        await publishDEntryAccountOutput(
+          listReply.proof!,
+          f.login.token,
+          stop.signal,
+          () => {
+            listWebSent = true;
+          },
+        );
+        expect(listWebSent).toBe(true);
+
+        // 3. Team Mux session/follow -> 200 with sendPinnedDelegation + Web publishDEntryAccountOutput!
+        const crossPeer = members[0]!;
+        const peer = randomUUID();
+        const ws = new WebSocket(
+          `ws://127.0.0.1:${port}/internal/d-entry/account/mux?` +
+            new URLSearchParams({ accountId, organizationId, workspaceId }),
+          {
+            headers: {
+              authorization: `Bearer ${f.login.token}`,
+              [accountPublicationPeerHeader]: peer,
+            },
+          },
+        );
+        const muxDelivered: {
+          frame: Record<string, unknown>;
+          proof: unknown;
+          raw: Record<string, unknown>;
+        }[] = [];
+        ws.on('message', (data) => {
+          const parsed = JSON.parse(String(data)) as {
+            type?: string;
+            id?: string;
+            frame?: string;
+            proof?: unknown;
+          };
+          if (parsed.type === 'follow-publication-offer' && parsed.id) {
+            ws.ping(accountPublicationClaimPrefix + parsed.id);
+            return;
+          }
+          if (
+            parsed.frame &&
+            parsed.proof &&
+            !parsed.frame.startsWith('allrice-account-v1 ')
+          )
+            muxDelivered.push({
+              frame: JSON.parse(parsed.frame),
+              proof: parsed.proof,
+              raw: parsed,
+            });
+        });
+        await once(ws, 'open');
+        ws.send(
+          JSON.stringify({
+            type: 'open',
+            streamId: 'team-follow-1',
+            endpoint: 'session/follow',
+            payload: {
+              teamThreadId: root.threadId,
+              args: {
+                request: {
+                  address: {
+                    kind: 'session',
+                    sessionId: crossPeer.binding.nativeSessionId,
+                  },
+                },
+              },
+            },
+          }),
+        );
+        await vi.waitFor(() =>
+          expect(
+            muxDelivered.some(
+              (entry) =>
+                entry.frame.type === 'item' &&
+                entry.frame.streamId === 'team-follow-1',
+            ),
+          ).toBe(true),
+        );
+        const teamMuxItem = muxDelivered.find(
+          (entry) =>
+            entry.frame.type === 'item' &&
+            entry.frame.streamId === 'team-follow-1',
+        )!;
+        expect(teamMuxItem.raw.streamId).toBeUndefined();
+        const teamMuxProof = DEntryAccountPublicationSchema.parse(
+          teamMuxItem.proof,
+        );
+        expect(teamMuxProof.delegation).toBe('team-with-grant');
+        expect(teamMuxProof.delegationTeam?.targetThreadId).toBe(
+          crossPeer.threadId,
+        );
+        let teamMuxWebSent = false;
+        await publishDEntryAccountOutput(
+          teamMuxProof,
+          f.login.token,
+          stop.signal,
+          () => {
+            teamMuxWebSent = true;
+          },
+        );
+        expect(teamMuxWebSent).toBe(true);
+        ws.close();
+
+        // 4. Colleague -> Lead AND Colleague -> Sibling (same-workspace selected colleague members[1]!).
+        const sameWsColleague = members[1]!;
+        const siblingPeer = members[0]!;
+        carrier.setSelection?.(sameWsColleague.binding);
+        await primeTeamBoard(sameWsColleague.threadId);
+        for (const target of [
+          { label: 'lead', binding: root, threadId: root.threadId },
+          {
+            label: 'sibling',
+            binding: siblingPeer.binding,
+            threadId: siblingPeer.threadId,
+          },
+        ]) {
+          const colRead = await postRpc(
+            'session/page',
+            {
+              request: {
+                address: {
+                  kind: 'session',
+                  sessionId: target.binding.nativeSessionId,
+                },
+                throughSeq: 10,
+              },
+            },
+            sameWsColleague.threadId,
+          );
+          expect(
+            colRead.res.status,
+            `${target.label}: ${await colRead.res.clone().text()}`,
+          ).toBe(200);
+          expect(colRead.proof?.delegation).toBe('team');
+          let webColOk = false;
+          await publishDEntryAccountOutput(
+            colRead.proof!,
+            f.login.token,
+            stop.signal,
+            () => {
+              webColOk = true;
+            },
+          );
+          expect(webColOk).toBe(true);
+        }
+
+        // 5. Forged delegation: 'team' proof for an undelegated employee MUST be rejected by PG!
+        const forgedProof = DEntryAccountPublicationSchema.parse({
+          organizationId,
+          workspaceId,
+          personId,
+          loginSessionId: f.context.sessionId!,
+          owner: {
+            accountId,
+            vmId: host.vmId,
+            instanceId: host.instanceId,
+            generation: host.generation,
+            leaseEpoch: host.leaseEpoch,
+            jobId,
+          },
+          delegation: 'team',
+          sources: [
+            {
+              employeeInstanceId: undelegated.employeeInstanceId,
+              threadId: undelegated.threadId,
+              nativeSessionId: undelegated.nativeSessionId,
+              a2WriteOpen: true,
+            },
+            {
+              delegationWorkspaceId: workspaceId,
+              employeeInstanceId: root.employeeInstanceId,
+              threadId: root.threadId,
+              nativeSessionId: root.nativeSessionId,
+              a2WriteOpen: true,
+            },
+          ],
+        });
+        await expect(
+          publishDEntryAccountOutput(
+            forgedProof,
+            f.login.token,
+            stop.signal,
+            () => {
+              throw Error('Forged delegation must never publish');
+            },
+          ),
+        ).rejects.toBeInstanceOf(DEntryAccountPublicationSourceDenied);
+
+        // 6. Negative & real-time revocation cases (switch back to Lead).
+        carrier.setSelection?.(root);
+        await primeTeamBoard(root.threadId);
+        const callsBeforeNeg = guestInvocations.length;
+        // Non-delegated colleague rejected before Guest.
+        expect(
+          (
+            await postRpc(
+              'session/page',
+              {
+                request: {
+                  address: {
+                    kind: 'session',
+                    sessionId: undelegated.nativeSessionId,
+                  },
+                  throughSeq: 10,
+                },
+              },
+              root.threadId,
+            )
+          ).res.status,
+        ).toBe(404);
+        // Write method on Team colleague rejected before Guest (both with and without teamThreadId).
+        expect(
+          (
+            await postRpc(
+              'session/rename',
+              {
+                request: {
+                  sessionId: crossPeer.binding.nativeSessionId,
+                  title: 'No Writes',
+                },
+              },
+              root.threadId,
+            )
+          ).res.status,
+        ).toBe(400);
+        expect(
+          (
+            await postRpc('session/rename', {
+              request: {
+                sessionId: crossPeer.binding.nativeSessionId,
+                title: 'No Writes',
+              },
+            })
+          ).res.status,
+        ).toBe(404);
+        expect(guestInvocations.length).toBe(callsBeforeNeg);
+
+        // A2 freeze on target colleague blocks BOTH Worker and Web send (0 bytes!).
+        const preFreeze = await postRpc(
+          'session/page',
+          {
+            request: {
+              address: {
+                kind: 'session',
+                sessionId: crossPeer.binding.nativeSessionId,
+              },
+              throughSeq: 10,
+            },
+          },
+          root.threadId,
+        );
+        expect(preFreeze.res.status).toBe(200);
+        await db`insert into allrice_d_entry_a2_revocation_freezes(
+            organization_id,scope_kind,workspace_id,subject_id,cutoff,retry_until)
+          values(${organizationId},'instance',${crossPeer.workspaceId},${crossPeer.employeeInstanceId},
+            1,clock_timestamp()+interval '1 minute')`;
+        let frozenLeaked = false;
+        await expect(
+          publishDEntryAccountOutput(
+            preFreeze.proof!,
+            f.login.token,
+            stop.signal,
+            () => {
+              frozenLeaked = true;
+            },
+          ),
+        ).rejects.toBeInstanceOf(DEntryAccountPublicationSourceDenied);
+        expect(frozenLeaked).toBe(false);
+        const frozenWorker = await postRpc(
+          'session/page',
+          {
+            request: {
+              address: {
+                kind: 'session',
+                sessionId: crossPeer.binding.nativeSessionId,
+              },
+              throughSeq: 10,
+            },
+          },
+          root.threadId,
+        );
+        expect(frozenWorker.res.status).toBe(404);
+        expect(await frozenWorker.res.text()).not.toContain(
+          'TEAM_COLLEAGUE_HISTORY',
+        );
+        await db`delete from allrice_d_entry_a2_revocation_freezes where subject_id=${crossPeer.employeeInstanceId}`;
+
+        // Cross-workspace membership revocation blocks Web & Worker immediately (0 bytes!).
+        await db`update allrice_memberships set active=false where id=${foreignMembership}`;
+        let revokedWsLeaked = false;
+        await expect(
+          publishDEntryAccountOutput(
+            preFreeze.proof!,
+            f.login.token,
+            stop.signal,
+            () => {
+              revokedWsLeaked = true;
+            },
+          ),
+        ).rejects.toBeInstanceOf(DEntryAccountPublicationSourceDenied);
+        expect(revokedWsLeaked).toBe(false);
+        const revokedWsWorker = await postRpc(
+          'session/page',
+          {
+            request: {
+              address: {
+                kind: 'session',
+                sessionId: crossPeer.binding.nativeSessionId,
+              },
+              throughSeq: 10,
+            },
+          },
+          root.threadId,
+        );
+        expect(revokedWsWorker.res.status).toBe(404);
+        await db`update allrice_memberships set active=true where id=${foreignMembership}`;
+      } finally {
+        stop.abort();
+        useDatabase.mockReturnValue(db);
+        readSeal.mockRestore();
+        holdSeal.mockRestore();
+        await handlers.close();
+        await carrier.close();
+        server.closeAllConnections();
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+        await traced.end({ timeout: 2 });
+      }
+    }, 60_000);
   },
 );

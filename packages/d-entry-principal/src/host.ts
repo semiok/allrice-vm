@@ -318,27 +318,35 @@ function installFollowPublicationPins(ctx: Context) {
     for (const entry of roots.values()) clearTimeout(entry.timer);
     roots.clear();
   });
-  return (id: SessionId) => {
+  return (ids: SessionId | Iterable<SessionId>) => {
+    const targets = typeof ids === 'string' ? [ids] : [...new Set(ids)];
     if (
       closed ||
+      !targets.length ||
       !installed(
         ctx.get('workspaceRegistry') as FollowWorkspaceRegistry | undefined,
-      ) ||
-      registry.archivedSessionIds.includes(id)
+      )
     )
       throw followDenied();
-    const entry = root(id);
-    if (entry.writers) throw followDenied();
-    entry.deadline = performance.now() + followPublicationMs;
-    clearTimeout(entry.timer);
-    const retire = () => {
-      if (entry.writers || roots.get(id) !== entry) return;
-      const left = entry.deadline - performance.now();
-      if (left <= 0) roots.delete(id);
-      else entry.timer = setTimeout(retire, Math.ceil(left)).unref();
-    };
-    entry.timer = setTimeout(retire, followPublicationMs).unref();
-    return entry.deadline;
+    for (const id of targets) {
+      if (registry.archivedSessionIds.includes(id)) throw followDenied();
+      const entry = root(id);
+      if (entry.writers) throw followDenied();
+    }
+    const deadline = performance.now() + followPublicationMs;
+    for (const id of targets) {
+      const entry = root(id);
+      entry.deadline = Math.max(entry.deadline, deadline);
+      clearTimeout(entry.timer);
+      const retire = () => {
+        if (entry.writers || roots.get(id) !== entry) return;
+        const left = entry.deadline - performance.now();
+        if (left <= 0) roots.delete(id);
+        else entry.timer = setTimeout(retire, Math.ceil(left)).unref();
+      };
+      entry.timer = setTimeout(retire, followPublicationMs).unref();
+    }
+    return deadline;
   };
 }
 
@@ -856,7 +864,7 @@ class Scope implements Projection {
     active.throwIfAborted();
     if (publication.offer !== offer || this.archivedFollow(follow.chain))
       throw followDenied();
-    const deadline = this.host.holdFollowPublication(publication.root);
+    const deadline = this.host.holdFollowPublication(follow.chain.keys());
     publication.offer = undefined;
     offer.resolve();
     return { deadline, value: offer.value };
@@ -874,8 +882,8 @@ class Scope implements Projection {
       publish &&
       (!followId ||
         this.deliveryFollow(followId) ||
-        address.kind !== 'session' ||
-        address.sessionId !== this.issue.root?.nativeSessionId)
+        (address.kind === 'session' &&
+          address.sessionId !== this.issue.root?.nativeSessionId))
     )
       throw followDenied();
     const chain = new Map<SessionId, SessionSummary>();
@@ -889,12 +897,19 @@ class Scope implements Projection {
       (address.kind === 'subagent' &&
         (item.origin !== 'subagent' ||
           item.parentSessionId !== address.parentSessionId))
-    )
+    ) {
+      if (publish) throw followDenied();
       return;
+    }
     while (item && !chain.has(item.sessionId)) {
       chain.set(item.sessionId, { ...item });
       if (item.origin !== 'subagent') {
-        if (publish && (chain.size !== 1 || item.parentSessionId))
+        if (
+          publish &&
+          (item.parentSessionId ||
+            item.sessionId !== this.issue.root?.nativeSessionId ||
+            (address.kind === 'session' ? chain.size !== 1 : chain.size < 2))
+        )
           throw followDenied();
         const publication: PublishedFollow | undefined = publish
           ? { root: item.sessionId }
@@ -939,6 +954,7 @@ class Scope implements Projection {
         ? this.sessions.get(item.parentSessionId)
         : undefined;
     }
+    if (publish) throw followDenied();
   }
   private rememberPageEvents(ids: readonly SessionId[]) {
     const count = this.eventSessions.size;
@@ -1049,9 +1065,9 @@ class PrincipalService extends TypertRemoteService {
   private readonly holdPublication: ReturnType<
     typeof installFollowPublicationPins
   >;
-  holdFollowPublication(root: SessionId) {
+  holdFollowPublication(ids: SessionId | Iterable<SessionId>) {
     if (!this.holdPublication) throw followDenied();
-    return this.holdPublication(root);
+    return this.holdPublication(ids);
   }
   constructor(
     private readonly hostContext: Context,

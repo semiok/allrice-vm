@@ -13,6 +13,7 @@ import {
   prepareActiveOfficialSkillRead,
   readActiveOfficialSkills,
   readCurrentPersonVmWakeEmployee,
+  readDEntryActiveDelegationSessions,
   readDEntryEmployeeSessionOrigin,
   withDatabaseShortRead,
 } from '@allrice/database';
@@ -257,6 +258,21 @@ export function prepareAccountGuestVocationalRead(
   return adapter?.vocationalTools?.length
     ? prepareActiveOfficialSkillRead(signal, vocationalManagedTools)
     : undefined;
+}
+
+export async function readCurrentAccountGuestDelegationSessions(
+  host: DEntryAccountHostKey,
+  nativeSessionIds: readonly string[],
+  signal: AbortSignal,
+  transaction: Transaction,
+) {
+  signal.throwIfAborted();
+  return readDEntryActiveDelegationSessions(
+    transaction,
+    host,
+    nativeSessionIds,
+    signal,
+  );
 }
 
 export function currentOrigin(

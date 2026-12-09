@@ -548,6 +548,15 @@ export function createAccountHostDocument(
           linked.signal,
           {
             cache: (entry.delegationResults ??= new Map()),
+            readResults: (wanted, active) =>
+              call(
+                entry,
+                'read-delegation-results',
+                wanted,
+                active,
+                owner,
+                assertLive,
+              ),
             readResult: (wanted, active) =>
               call(
                 entry,

@@ -481,6 +481,7 @@ it('withholds the recovered Host until its mismatched picker job has joined', as
 
 it.each([
   { command: 'read-session', pinsJob: true },
+  { command: 'read-sessions', pinsJob: true },
   { command: 'read-ant-collab-grant', pinsJob: true },
   { command: 'read-subagent-grant', pinsJob: true },
   { command: 'watch-tool-grants', pinsJob: true },
@@ -512,7 +513,7 @@ it.each([
       JSON.stringify({
         command,
         generation: current.host.generation,
-        args: { id },
+        args: command === 'read-sessions' ? { ids: [id] } : { id },
       }),
     );
     request.push(null);
@@ -520,21 +521,47 @@ it.each([
     await expect(service.resolve(request, current.host, signal)).rejects.toBe(
       rejected,
     );
+    const sharedShortRead =
+      command === 'watch-tool-grants' ||
+      command === 'read-session' ||
+      command === 'read-sessions';
     expect(assertExact).toHaveBeenCalledExactlyOnceWith(
       current,
       expect.any(AbortSignal),
       true,
       pinsJob ? current.job!.jobId : undefined,
-      command === 'watch-tool-grants' || command === 'read-session'
-        ? { transaction }
-        : { shortRead: true },
+      sharedShortRead ? { transaction } : { shortRead: true },
     );
-    expect(snapshot).toHaveBeenCalledTimes(
-      command === 'watch-tool-grants' || command === 'read-session' ? 1 : 0,
-    );
+    expect(snapshot).toHaveBeenCalledTimes(sharedShortRead ? 1 : 0);
     expect(dispatch).not.toHaveBeenCalled();
   },
 );
+
+it('rejects read-sessions payloads exceeding the batch cap before touching PG', async () => {
+  const current = entry();
+  const assertExact = vi.fn();
+  const dispatch = vi.fn();
+  const service = createAccountHostReverseService(
+    new Map([[current.host.personId, current]]),
+    { assertExact },
+    dispatch,
+  );
+  const request = new IncomingMessage(new Socket());
+  request.headers = { 'x-allrice-account-control': current.secret };
+  request.push(
+    JSON.stringify({
+      command: 'read-sessions',
+      generation: current.host.generation,
+      args: { ids: Array.from({ length: 65 }, (_, i) => `session-${i}`) },
+    }),
+  );
+  request.push(null);
+  await expect(
+    service.resolve(request, current.host, new AbortController().signal),
+  ).rejects.toThrow();
+  expect(assertExact).not.toHaveBeenCalled();
+  expect(dispatch).not.toHaveBeenCalled();
+});
 
 it('keeps a reverse grant proof off the short-read queue during its Team preference write', async () => {
   const current = entry();

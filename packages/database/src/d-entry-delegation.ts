@@ -4,6 +4,7 @@ import {
   DEntryDelegationTeamSchema,
   EmployeeAccentColorSchema,
   hasDEntryPersonRelease,
+  selectDEntryGeneration,
   type DEntryAccountDirectory,
   type DEntryAccountHostKey,
   type DEntryDelegationOrigin,
@@ -417,6 +418,97 @@ export async function readDEntryDelegationRoots(
   return new Map(
     rows.map((row) => [row.nativeSessionId, participantView(row)]),
   );
+}
+
+/** Batch O(1) read-only verification of root delegation sessions for Guest
+ * reverse `read-sessions`, enforcing every predicate of single-session origin +
+ * wake-roster + A2 freeze + 4.0 release policy without taking row locks. */
+export async function readDEntryActiveDelegationSessions(
+  tx: TransactionSql,
+  host: Pick<DEntryAccountHostKey, 'vmId' | 'personId' | 'organizationId'>,
+  nativeIds: readonly string[],
+  signal?: AbortSignal,
+): Promise<string[]> {
+  const unique = [...new Set(nativeIds)];
+  if (!unique.length) return [];
+  signal?.throwIfAborted();
+  const rows = await tx<
+    {
+      native_session_id: string;
+      workspace_id: string;
+      employee_instance_id: string;
+      revision: number;
+      version_id: string;
+    }[]
+  >`
+    select n.native_session_id,n.workspace_id,n.employee_instance_id,
+      i.revision,a.employee_version_id as version_id
+    from allrice_d_entry_employee_sessions n
+    join allrice_chat_sessions s on s.id=n.thread_id and s.owner_id=n.person_id
+      and s.organization_id=n.organization_id and s.workspace_id=n.workspace_id
+      and s.employee_instance_id=n.employee_instance_id and s.archived_at is null
+      and s.visibility='private' and s.execution_generation='4.0'
+    join allrice_employee_instances i on i.id=n.employee_instance_id
+      and i.owner_id=n.person_id and i.organization_id=n.organization_id
+      and i.workspace_id=n.workspace_id and i.archived_at is null
+    join allrice_employee_assignments a on a.id=i.assignment_id and a.active
+      and a.user_id=i.owner_id and a.organization_id=i.organization_id and a.workspace_id=i.workspace_id
+    join allrice_employees e on e.id=a.employee_id and e.status='active'
+      and e.organization_id=i.organization_id and e.workspace_id=i.workspace_id
+    join allrice_users u on u.id=i.owner_id and u.status='active'
+    join allrice_organizations o on o.id=i.organization_id and o.archived_at is null
+    join allrice_workspaces w on w.id=n.workspace_id and w.organization_id=o.id and w.archived_at is null
+    where ${currentParticipant(tx, host)}
+      and n.native_session_id=any(${unique}::text[])
+      and ${delegationA2Open(tx)}`;
+  signal?.throwIfAborted();
+  if (!rows.length) return [];
+  const policy = await readDEntryReleasePolicy(tx, false, signal);
+  signal?.throwIfAborted();
+  return rows
+    .filter(
+      (row) =>
+        selectDEntryGeneration(policy, {
+          organizationId: host.organizationId,
+          personId: host.personId,
+          workspaceId: row.workspace_id,
+          employeeInstanceId: row.employee_instance_id,
+          employeeRevision: row.revision,
+          employeeVersionId: row.version_id,
+          threadId: null,
+        }) === '4.0',
+    )
+    .map((row) => row.native_session_id);
+}
+
+/** Verify in one O(1) query that a selected colleague root was genuinely
+ * delegated from the claimed lead session within the same account Host. */
+export async function hasDEntryDelegationLink(
+  tx: TransactionSql,
+  scope: Pick<DEntryAccountHostKey, 'vmId' | 'personId' | 'organizationId'> & {
+    workspaceId: string;
+  },
+  selected: Pick<
+    DEntryAccountPublicationSource,
+    'employeeInstanceId' | 'threadId' | 'nativeSessionId'
+  >,
+  leadNativeSessionId: string,
+): Promise<boolean> {
+  if (!selected.threadId || !selected.nativeSessionId) return false;
+  const [row] = await tx`
+    select 1 from allrice_d_entry_task_queue q
+    where q.source='delegation'
+      and q.thread_id=${selected.threadId}
+      and q.native_session_id=${selected.nativeSessionId}
+      and q.employee_instance_id=${selected.employeeInstanceId}
+      and q.workspace_id=${scope.workspaceId}
+      and q.vm_id=${scope.vmId}
+      and q.person_id=${scope.personId}
+      and q.organization_id=${scope.organizationId}
+      and q.input->>'teamReturnToLead' is distinct from 'true'
+      and q.input->'delegation'->>'nativeSessionId'=${leadNativeSessionId}
+    limit 1`;
+  return Boolean(row);
 }
 
 export type DEntryDelegationTeamRoot = Omit<

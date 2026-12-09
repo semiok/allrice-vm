@@ -289,8 +289,12 @@ export function createAccountHostNative(
       : send());
     const active = nativeSessionActiveFailure.safeParse(raw);
     if (active.success) throw active.data;
-    // A retained Guest can still serve the original exact preference read.
-    if (raw === null && command === 'read-ant-collab-return-ready')
+    // A retained Guest can still serve the original exact commands.
+    if (
+      raw === null &&
+      (command === 'read-ant-collab-return-ready' ||
+        command === 'read-delegation-results')
+    )
       return undefined;
     if (
       z.object({ code: z.literal('session/not-found') }).safeParse(raw).success

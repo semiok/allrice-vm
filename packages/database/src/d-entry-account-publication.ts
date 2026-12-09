@@ -24,6 +24,7 @@ import {
   withDEntryAccountReadPublication,
 } from './d-entry-account-host.ts';
 import {
+  hasDEntryDelegationLink,
   lockDEntryDelegationPublicationSources,
   dEntryDelegationTeamDigest,
   readDEntryDelegationTeamMembers,
@@ -99,6 +100,7 @@ export const DEntryAccountPublicationSchema = z.strictObject({
       leadNativeSessionId: z.string().min(1),
       firstTaskId: UuidSchema,
       digest: z.string().regex(/^[a-f0-9]{64}$/u),
+      targetThreadId: UuidSchema.optional(),
     })
     .optional(),
   navigation: BrandMediaWorkspaceBootstrapInputSchema.shape.navigation
@@ -867,6 +869,36 @@ export async function publishDEntryAccountOutput(
     sources.some((source) => source.delegationWorkspaceId !== undefined)
   )
     return deny();
+  const teamDelegation =
+    delegation === 'team' || delegation === 'team-with-grant';
+  if (teamDelegation) {
+    const selected = sources[0];
+    if (
+      !selected ||
+      !selected.threadId ||
+      !selected.nativeSessionId ||
+      selected.delegationWorkspaceId !== undefined
+    )
+      return deny();
+    if (
+      delegation === 'team-with-grant' &&
+      delegationTeam &&
+      selected.nativeSessionId !== delegationTeam.leadNativeSessionId
+    )
+      return deny();
+    if (
+      delegation === 'team-with-grant' &&
+      !delegationTeam &&
+      sources.some((source) => source.delegationWorkspaceId !== undefined)
+    )
+      return deny();
+    if (
+      delegationTeam?.targetThreadId &&
+      (delegationTeam.targetThreadId === selected.threadId ||
+        sources.length !== (delegation === 'team' ? 2 : 1))
+    )
+      return deny();
+  }
   let confirmedLoginExpiry = Infinity;
   let confirmedDenial: DataAccessError | undefined;
   const isDenial = (error: unknown): error is DataAccessError =>
@@ -890,63 +922,120 @@ export async function publishDEntryAccountOutput(
         );
       else await assertDEntryCutoverAdmission(tx, 'account', active);
       let targets = sources;
-      if (delegationTeam && owner) {
-        const { leadNativeSessionId, firstTaskId, digest } = delegationTeam;
-        const isTask = ({
-          threadId,
-          nativeSessionId,
-        }: Pick<
-          DEntryAccountPublicationSource,
-          'threadId' | 'nativeSessionId'
-        >) =>
-          threadId !== sources[0]?.threadId &&
-          nativeSessionId !== leadNativeSessionId;
-        const included = sources.filter(isTask).map((source) => {
+      if (teamDelegation && owner) {
+        const selected = sources[0]!;
+        let leadNativeSessionId = delegationTeam?.leadNativeSessionId;
+        if (delegation === 'team') {
+          const delegatedSources = sources
+            .slice(1)
+            .filter((source) => source.delegationWorkspaceId !== undefined);
+          const leadSource = leadNativeSessionId
+            ? delegatedSources.find(
+                (source) =>
+                  source.nativeSessionId === leadNativeSessionId &&
+                  source.threadId !== selected.threadId,
+              )
+            : delegatedSources.length === 1
+              ? delegatedSources[0]
+              : undefined;
           if (
-            !source.threadId ||
-            !source.nativeSessionId ||
-            !source.delegationWorkspaceId
+            !leadSource ||
+            !leadSource.threadId ||
+            !leadSource.nativeSessionId ||
+            leadSource.threadId === selected.threadId ||
+            leadSource.nativeSessionId === selected.nativeSessionId
           )
-            return deny();
-          return {
-            workspaceId: source.delegationWorkspaceId,
-            employeeInstanceId: source.employeeInstanceId,
-            threadId: source.threadId,
-            nativeSessionId: source.nativeSessionId,
-          };
-        });
-        // Worker already has these roots from its board projection. The Web
-        // edge expands the compact receipt under the same publication transaction.
-        if (!included.length) {
-          const tasks = (
-            await readDEntryDelegationTeamMembers(
-              tx,
-              { vmId: owner.vmId, organizationId, personId },
-              leadNativeSessionId,
-              { firstTaskId },
-              () => active.throwIfAborted(),
-            )
-          ).filter(isTask);
-          if (dEntryDelegationTeamDigest(tasks) !== digest)
             throw new DEntryAccountPublicationSourceDenied();
-          targets = [
-            ...sources,
-            ...tasks.map(
-              ({
-                workspaceId,
-                employeeInstanceId,
-                threadId,
-                nativeSessionId,
-              }) => ({
-                delegationWorkspaceId: workspaceId,
-                employeeInstanceId,
-                threadId,
-                nativeSessionId,
-              }),
-            ),
-          ];
-        } else if (dEntryDelegationTeamDigest(included) !== digest)
-          throw new DEntryAccountPublicationSourceDenied();
+          leadNativeSessionId ??= leadSource.nativeSessionId;
+          if (
+            !(await hasDEntryDelegationLink(
+              tx,
+              { vmId: owner.vmId, organizationId, personId, workspaceId },
+              selected,
+              leadNativeSessionId,
+            ))
+          )
+            throw new DEntryAccountPublicationSourceDenied();
+        }
+        if (delegationTeam) {
+          const { firstTaskId, digest, targetThreadId } = delegationTeam;
+          const teamLeadId = delegationTeam.leadNativeSessionId;
+          const isTaskRoot = ({
+            threadId,
+            nativeSessionId,
+          }: Pick<
+            DEntryAccountPublicationSource,
+            'threadId' | 'nativeSessionId'
+          >) =>
+            threadId !== selected.threadId && nativeSessionId !== teamLeadId;
+          const included = sources
+            .filter(
+              (source) =>
+                source.delegationWorkspaceId !== undefined &&
+                isTaskRoot(source),
+            )
+            .map((source) => {
+              if (
+                !source.threadId ||
+                !source.nativeSessionId ||
+                !source.delegationWorkspaceId
+              )
+                return deny();
+              return {
+                workspaceId: source.delegationWorkspaceId,
+                employeeInstanceId: source.employeeInstanceId,
+                threadId: source.threadId,
+                nativeSessionId: source.nativeSessionId,
+              };
+            });
+          if (targetThreadId && included.length)
+            throw new DEntryAccountPublicationSourceDenied();
+          // Worker already has these roots from its board projection. The Web
+          // edge expands the compact receipt under the same publication transaction.
+          if (!included.length) {
+            const tasks = (
+              await readDEntryDelegationTeamMembers(
+                tx,
+                { vmId: owner.vmId, organizationId, personId },
+                teamLeadId,
+                {
+                  firstTaskId,
+                  ...(targetThreadId && { targetThreadId }),
+                },
+                () => active.throwIfAborted(),
+              )
+            ).filter(isTaskRoot);
+            if (
+              (targetThreadId && !tasks.length) ||
+              dEntryDelegationTeamDigest(tasks) !== digest
+            )
+              throw new DEntryAccountPublicationSourceDenied();
+            const uniqueTasks = new Map(
+              tasks.map((task) => [task.threadId, task]),
+            );
+            const a2WriteOpen = sources.some(
+              (source) => source.a2WriteOpen === true,
+            );
+            targets = [
+              ...sources,
+              ...[...uniqueTasks.values()].map(
+                ({
+                  workspaceId,
+                  employeeInstanceId,
+                  threadId,
+                  nativeSessionId,
+                }) => ({
+                  delegationWorkspaceId: workspaceId,
+                  employeeInstanceId,
+                  threadId,
+                  nativeSessionId,
+                  ...(a2WriteOpen && { a2WriteOpen: true as const }),
+                }),
+              ),
+            ];
+          } else if (dEntryDelegationTeamDigest(included) !== digest)
+            throw new DEntryAccountPublicationSourceDenied();
+        }
       }
       const workspaceIds = [
         ...new Set([
@@ -968,6 +1057,10 @@ export async function publishDEntryAccountOutput(
           Math.min(portal.confirmedExpiredAt, confirmedLoginExpiry)
       )
         throw new DataAccessError('authentication_required');
+      const checkFreeze =
+        delegation === 'status' ||
+        Boolean(delegationTeam?.targetThreadId) ||
+        targets.some((source) => source.a2WriteOpen === true);
       const pins =
         delegation && owner
           ? lockDEntryDelegationPublicationSources(
@@ -975,7 +1068,7 @@ export async function publishDEntryAccountOutput(
               { organizationId, workspaceId, personId, vmId: owner.vmId },
               targets,
               workspaceIds,
-              delegation === 'status',
+              checkFreeze,
             )
           : lockSources(tx, scope);
       const issue = await pins.catch((error: unknown) => {

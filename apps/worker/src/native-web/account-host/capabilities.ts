@@ -79,6 +79,7 @@ import {
   readAccountGuestSession,
   readAccountGuestSubagentGrant,
   readAccountGuestTeamGrant,
+  readCurrentAccountGuestDelegationSessions,
 } from './sessions.js';
 import {
   denied,
@@ -737,6 +738,42 @@ export function createAccountHostCapabilityHandler(
           [accountTurnProtocolHeader]: '1',
         })
         .end(JSON.stringify(projection));
+      return;
+    }
+    if (body.command === 'read-sessions') {
+      let stage: 'exact-host' | 'projection' = 'exact-host';
+      const allowedIds = await readWithCurrentHost(active, (checking) =>
+        withDatabaseShortRead(
+          checking,
+          async (transaction, current) => {
+            stage = 'exact-host';
+            await assertExact(entry, current, true, job.jobId, {
+              shortRead: true,
+              transaction,
+            });
+            stage = 'projection';
+            return readCurrentAccountGuestDelegationSessions(
+              entry.host,
+              body.args.ids,
+              current,
+              transaction,
+            );
+          },
+          getDatabase(),
+          { repeatableRead: true },
+        ),
+      ).catch((error: unknown) => {
+        logGuestReadFailure(stage, error, active);
+        throw guestReadFailure(error);
+      });
+      entry.stop.signal.throwIfAborted();
+      active.throwIfAborted();
+      response
+        .writeHead(200, {
+          'content-type': 'application/json',
+          'cache-control': 'no-store',
+        })
+        .end(JSON.stringify({ allowedIds }));
       return;
     }
     await verify(active);

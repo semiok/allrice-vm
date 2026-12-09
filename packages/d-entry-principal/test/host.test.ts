@@ -1558,4 +1558,247 @@ describe('public rc.2 Host issuer, generated faces and real in-process Node carr
     );
     dispose();
   });
+
+  it('publishes pinned child and multi-hop subagent follows under allriceFollowPublication and pins the full chain', async () => {
+    const fixture = await setup(issue(), false);
+    const root = SessionId('root');
+    const child = SessionId('child');
+    const grandchild = SessionId('grandchild');
+    const other = SessionId('other');
+    const otherChild = SessionId('other-child');
+    fixture.catalog.items = [
+      summary(root),
+      summary(child, root),
+      summary(grandchild, child),
+      summary(other),
+      summary(otherChild, other),
+    ];
+    const worker = createRequire(
+      new URL('../../../apps/worker/package.json', import.meta.url),
+    );
+    const { WorkspaceRegistry } = await import(
+      pathToFileURL(worker.resolve('@deepseek-ai/dsh-workspace')).href
+    );
+    let state = {
+      initialized: true,
+      workspaceIds: [],
+      archivedSessionIds: [] as SessionId[],
+      pinnedSessionIds: [],
+    };
+    const store = vi.fn(async (next: typeof state) => {
+      state = next;
+    });
+    fixture.host.provide('storageDomain', {
+      open: async () => ({
+        table: () => new Map(),
+        global: { get: () => state, set: store },
+        close: async () => {},
+      }),
+    });
+    fixture.host.provide('sessionPersistence', {
+      list: async () => [
+        { header: { id: root, cwd: '/tmp', createdAt: 1 } },
+        {
+          header: { id: child, cwd: '/tmp', createdAt: 2, parentSession: root },
+        },
+        {
+          header: {
+            id: grandchild,
+            cwd: '/tmp',
+            createdAt: 3,
+            parentSession: child,
+          },
+        },
+        { header: { id: other, cwd: '/tmp', createdAt: 4 } },
+      ],
+    });
+    await fixture.host.plugin(WorkspaceRegistry);
+    fixture.host.provide('allriceAccountWorkspaceScope', {
+      permits: async () => true,
+    });
+    await fixture.host.plugin(PrincipalHost, {
+      ...fixture.config,
+      profile: [fixture.config.profile],
+    });
+    const observer = fixture.host.allricePrincipal.observeProfileGraph({
+      graph: () => ({ rev: 'fixture-subagent-follow-publication' }),
+      onGraphChanged: () => () => {},
+    });
+    fixture.host.effect(() => observer.close);
+    await observer.ready;
+
+    const scopeId = fixture.selected.scopeId;
+    const control = TYPERT_REMOTE.methods['allricePrincipal/openScope'].invoke(
+      fixture.node.remote,
+      { issue: { ...fixture.selected, access: 'page' } },
+    );
+    const controlFrames = control[Symbol.asyncIterator]();
+    expect(await controlFrames.next()).toMatchObject({
+      value: { type: 'opened' },
+    });
+
+    const claim = (followId: string, frameId: string) =>
+      TYPERT_REMOTE.methods['allricePrincipal/invokeScoped'].invoke(
+        fixture.node.remote,
+        {
+          call: {
+            kind: 'page',
+            scopeId,
+            endpoint: 'allrice/follow-publication',
+            args: { followId, frameId },
+          },
+        },
+      );
+
+    // 1. Direct child subagent succeeds under allriceFollowPublication: true,
+    //    and holds archive on BOTH child and root during the pin window.
+    const directFollowId = randomUUID();
+    const direct = TYPERT_REMOTE.methods[
+      'allricePrincipal/streamScoped'
+    ].invoke(fixture.node.remote, {
+      call: {
+        kind: 'page',
+        scopeId,
+        endpoint: 'session/follow',
+        followId: directFollowId,
+        args: {
+          allriceFollowPublication: true,
+          request: {
+            address: {
+              kind: 'subagent',
+              childSessionId: child,
+              parentSessionId: root,
+              mode: 'one-shot',
+            },
+          },
+        },
+      },
+    });
+    const directFrames = direct[Symbol.asyncIterator]();
+    const firstOffer = await directFrames.next();
+    expect(firstOffer).toMatchObject({
+      done: false,
+      value: {
+        type: 'page-item',
+        value: { allriceFollowFrame: expect.any(String) },
+      },
+    });
+    const frameId = (
+      firstOffer.value as { value: { allriceFollowFrame: string } }
+    ).value.allriceFollowFrame;
+    const claimed = await claim(directFollowId, frameId);
+    expect(claimed).toMatchObject({
+      ok: true,
+      value: {
+        kind: 'page',
+        value: { validForMs: expect.any(Number), value: { type: 'snapshot' } },
+      },
+    });
+    // Archiving the child while pinned must wait for the hold window to expire.
+    const childArchive = fixture.host.workspaceRegistry.archiveSession(child, {
+      stopActivity: true,
+    });
+    await nextTurn();
+    expect(store).not.toHaveBeenCalled();
+    await close(direct, directFrames);
+    await childArchive;
+    expect(store).toHaveBeenCalledOnce();
+    await fixture.host.workspaceRegistry.unarchiveSession(child);
+    store.mockClear();
+
+    // 2. Multi-hop grandchild subagent succeeds and denies claim if an ancestor is archived.
+    const deepFollowId = randomUUID();
+    const deep = TYPERT_REMOTE.methods['allricePrincipal/streamScoped'].invoke(
+      fixture.node.remote,
+      {
+        call: {
+          kind: 'page',
+          scopeId,
+          endpoint: 'session/follow',
+          followId: deepFollowId,
+          args: {
+            allriceFollowPublication: true,
+            request: {
+              address: {
+                kind: 'subagent',
+                childSessionId: grandchild,
+                parentSessionId: child,
+                mode: 'one-shot',
+              },
+            },
+          },
+        },
+      },
+    );
+    const deepFrames = deep[Symbol.asyncIterator]();
+    const deepOffer = await deepFrames.next();
+    expect(deepOffer).toMatchObject({
+      done: false,
+      value: {
+        type: 'page-item',
+        value: { allriceFollowFrame: expect.any(String) },
+      },
+    });
+    const deepFrameId = (
+      deepOffer.value as { value: { allriceFollowFrame: string } }
+    ).value.allriceFollowFrame;
+    await fixture.host.workspaceRegistry.archiveSession(child, {
+      stopActivity: true,
+    });
+    expect(await claim(deepFollowId, deepFrameId)).toMatchObject({ ok: false });
+    await close(deep, deepFrames);
+
+    // 3. Fail-closed negative cases: wrong parent, cross-root, unbound, or
+    //    address.kind === 'session' targeting child.
+    await fixture.host.workspaceRegistry.unarchiveSession(child);
+    const rejectedAddresses = [
+      {
+        kind: 'subagent' as const,
+        childSessionId: child,
+        parentSessionId: other,
+        mode: 'one-shot' as const,
+      },
+      {
+        kind: 'subagent' as const,
+        childSessionId: otherChild,
+        parentSessionId: other,
+        mode: 'one-shot' as const,
+      },
+      {
+        kind: 'subagent' as const,
+        childSessionId: SessionId('unbound-child'),
+        parentSessionId: root,
+        mode: 'one-shot' as const,
+      },
+      {
+        kind: 'session' as const,
+        sessionId: child,
+      },
+    ];
+    for (const address of rejectedAddresses) {
+      const denied = TYPERT_REMOTE.methods[
+        'allricePrincipal/streamScoped'
+      ].invoke(fixture.node.remote, {
+        call: {
+          kind: 'page',
+          scopeId,
+          endpoint: 'session/follow',
+          followId: randomUUID(),
+          args: { allriceFollowPublication: true, request: { address } },
+        },
+      });
+      const deniedFrames = denied[Symbol.asyncIterator]();
+      const outcome = await deniedFrames.next();
+      expect(outcome).toMatchObject({
+        done: false,
+        value: { type: 'page-error' },
+      });
+      expect(await deniedFrames.next()).toMatchObject({
+        done: false,
+        value: { type: 'closed' },
+      });
+      expect(await deniedFrames.next()).toMatchObject({ done: true });
+    }
+    await close(control, controlFrames);
+  });
 });

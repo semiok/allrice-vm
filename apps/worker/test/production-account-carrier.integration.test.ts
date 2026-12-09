@@ -377,20 +377,22 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       );
       expect(wrongTenant.ok).toBe(false);
       await wrongTenant.arrayBuffer();
-      const invalidSetting = await post('settings/mutate', {
-        ns: 'ui-conversation',
-        ops: [{ op: 'set', path: ['busyEnter'], value: 'interrupt' }],
-      });
-      expect(await invalidSetting.json()).toMatchObject({
-        result: {
-          ok: false,
-          error: {
-            code: 'gateway/arguments-invalid',
-            message: 'Set busyEnter to queue or steer.',
-            details: { field: 'ops' },
+      for (const value of ['interrupt', 'steer']) {
+        const invalidSetting = await post('settings/mutate', {
+          ns: 'ui-conversation',
+          ops: [{ op: 'set', path: ['busyEnter'], value }],
+        });
+        expect(await invalidSetting.json()).toMatchObject({
+          result: {
+            ok: false,
+            error: {
+              code: 'gateway/arguments-invalid',
+              message: 'Set busyEnter to queue.',
+              details: { field: 'ops' },
+            },
           },
-        },
-      });
+        });
+      }
       expect(invokePage).not.toHaveBeenCalled();
 
       const document = (await owner.lookup(accountId))!;

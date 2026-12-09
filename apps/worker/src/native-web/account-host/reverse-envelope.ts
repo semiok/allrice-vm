@@ -226,7 +226,8 @@ export function createAccountHostReverseService(
           (historyBytes > 0 &&
             historyBytes <= accountTeamHistoryReferenceLimit &&
             bytes - historyBytes <= 4096) ||
-          (body.command === 'authorize-goal' && bytes <= 16384)
+          (body.command === 'authorize-goal' && bytes <= 16384) ||
+          (body.command === 'read-sessions' && bytes <= 24576)
         )
       )
         throw denied();
@@ -236,7 +237,9 @@ export function createAccountHostReverseService(
       const turnRead =
         body.command === 'read-turn-prep' ||
         body.command === 'read-turn-dispatch';
-      const sessionRead = turnRead || body.command === 'read-session';
+      const batchSessionRead = body.command === 'read-sessions';
+      const sessionRead =
+        turnRead || body.command === 'read-session' || batchSessionRead;
       const watchesToolGrants = body.command === 'watch-tool-grants';
       const pluginGrantRead =
         body.command === 'read-ant-collab-grant' ||
@@ -405,7 +408,9 @@ export function createAccountHostReverseService(
             ? body.args.scope.nativeSessionId
             : body.command === 'register-child'
               ? body.args.parent
-              : body.args.id;
+              : body.command === 'read-sessions'
+                ? ''
+                : body.args.id;
         const { personId, organizationId } = entry.host;
         const lookupOrigin = (checking: AbortSignal) =>
           currentOrigin(
@@ -439,6 +444,7 @@ export function createAccountHostReverseService(
                       await assertExact(entry, active, true, job.jobId, {
                         transaction,
                       });
+                      if (batchSessionRead) return null;
                       lookupStage = 'root-origin';
                       return currentOrigin(entry, id, active, { transaction });
                     },
@@ -475,7 +481,7 @@ export function createAccountHostReverseService(
             });
         const bindingPending = lookupResult === accountTurnBindingBlocked;
         const origin = bindingPending ? null : lookupResult;
-        if (!finishing && !origin && !bindingPending) {
+        if (!finishing && !batchSessionRead && !origin && !bindingPending) {
           if (brandRead) logBrandMediaReadFailure('root-origin');
           if (brandAi) logBrandMediaAiFailure('root-origin');
           if (waitsForReadAuthority) throw rejectGuestRead('root-origin');

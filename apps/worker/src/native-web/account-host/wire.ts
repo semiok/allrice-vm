@@ -46,6 +46,8 @@ const scheduleWrite = z.strictObject({
   callCursor: z.int().positive(),
 });
 export type AccountScheduleWrite = z.infer<typeof scheduleWrite>;
+export const accountDelegationBatchLimit = 64;
+
 export const AccountGuestReadSessionRequestSchema = z.strictObject({
   command: z.literal('read-session'),
   generation: z.uuid(),
@@ -58,6 +60,13 @@ export const AccountGuestReadSessionRequestSchema = z.strictObject({
         .optional(),
     })
     .refine(({ peers, vocational }) => vocational !== 'projection' || !peers),
+});
+export const AccountGuestReadSessionsRequestSchema = z.strictObject({
+  command: z.literal('read-sessions'),
+  generation: z.uuid(),
+  args: z.strictObject({
+    ids: z.array(nativeId).min(1).max(accountDelegationBatchLimit),
+  }),
 });
 const brandMediaOptionalToolFields = new Set([
   'articleId',
@@ -121,6 +130,7 @@ export const reverseRequest = z.discriminatedUnion('command', [
     }),
   }),
   AccountGuestReadSessionRequestSchema,
+  AccountGuestReadSessionsRequestSchema,
   ...accountTurnContextCommands(z),
   z.strictObject({
     command: z.literal('watch-tool-grants'),
