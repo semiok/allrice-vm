@@ -645,6 +645,7 @@ suite('U1 employee archive lifecycle', () => {
               organizationId: id(3),
               workspaceId: id(4),
               viewerId: id(5),
+              loginSessionId: id(5),
               preferences,
               canAdminister: false,
               sessions: [currentSession(17), currentSession(7)].filter(
@@ -692,6 +693,16 @@ suite('U1 employee archive lifecycle', () => {
               surfaces: ['chatflow'],
               actions: [],
               features: { chatFlowV3: true, nativeHarnessEvents: true },
+            },
+          }),
+        );
+      if (path === '/api/v1/auth/session' && request.method() === 'GET')
+        return route.fulfill(
+          json({
+            context: {
+              sessionId: id(5),
+              organizationId: id(3),
+              actor: { type: 'user', id: id(5) },
             },
           }),
         );

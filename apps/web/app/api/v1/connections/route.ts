@@ -10,6 +10,9 @@ import {
   createMcpStore,
   DataAccessError,
   githubMcpOAuthReady,
+  GithubMcpOAuthUnavailable,
+  IdentityError,
+  mcpConnectionPageSize,
 } from '@allrice/database';
 import { requireRequestContext } from '../../../../lib/identity/session';
 import { sameOriginBrowserWrite } from '../../../../lib/identity/request-origin';
@@ -18,18 +21,31 @@ export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 const headers = { 'Cache-Control': 'private, no-store' };
 function failure(error: unknown) {
+  if (error instanceof GithubMcpOAuthUnavailable)
+    return Response.json(
+      {
+        error: {
+          message: 'GitHub 账号登录尚未配置，请先使用个人访问令牌连接。',
+        },
+      },
+      { status: 409, headers },
+    );
   const status =
     error instanceof DataAccessError
       ? error.code === 'authentication_required'
         ? 401
         : 403
-      : error instanceof McpError && error.code === 'MCP_DENIED'
-        ? 403
-        : error instanceof McpError && error.code === 'MCP_LIMIT'
-          ? 413
-          : isMcpInputValidationError(error) || error instanceof SyntaxError
-            ? 400
-            : 503;
+      : error instanceof IdentityError
+        ? error.code === 'authentication_failed'
+          ? 401
+          : 403
+        : error instanceof McpError && error.code === 'MCP_DENIED'
+          ? 403
+          : error instanceof McpError && error.code === 'MCP_LIMIT'
+            ? 413
+            : isMcpInputValidationError(error) || error instanceof SyntaxError
+              ? 400
+              : 503;
   return Response.json(
     {
       error: {
@@ -42,20 +58,56 @@ function failure(error: unknown) {
     { status, headers },
   );
 }
+
+async function memberContext(request: Request) {
+  const context = await requireRequestContext(request);
+  const session = request.headers.get('x-allrice-expected-session-id');
+  const viewer = request.headers.get('x-allrice-expected-viewer-id');
+  if (
+    (session !== null && session !== context.sessionId) ||
+    (viewer !== null && viewer !== context.actor.id)
+  )
+    throw new DataAccessError('authentication_required');
+  return context;
+}
+
 export async function GET(request: Request) {
   try {
-    const context = await requireRequestContext(request);
-    const workspaceId = UuidSchema.parse(
-      new URL(request.url).searchParams.get('workspaceId'),
-    );
+    const context = await memberContext(request);
+    const query = new URL(request.url).searchParams;
+    const workspaceId = UuidSchema.parse(query.get('workspaceId'));
+    const page =
+      query.get('view') === 'visible'
+        ? {
+            afterId: UuidSchema.nullable().parse(query.get('afterId')),
+            selectedId: UuidSchema.nullable().parse(query.get('connectionId')),
+          }
+        : undefined;
+    const store = createMcpStore({
+      memberManaged: true,
+      browserLoginSessionId: context.sessionId,
+    });
+    const oauthReady = await githubMcpOAuthReady();
+    const rows = page
+      ? await store.list(context, workspaceId, page)
+      : await store.list(context, workspaceId);
     return Response.json(
       {
-        connections: await createMcpStore({ memberManaged: true }).list(
-          context,
+        scope: {
+          sessionId: context.sessionId,
+          viewerId: context.actor.id,
+          organizationId: context.organizationId,
           workspaceId,
-        ),
+        },
+        connections: page ? rows.slice(0, mcpConnectionPageSize) : rows,
+        ...(page && {
+          nextCursor:
+            rows.length > mcpConnectionPageSize
+              ? rows[mcpConnectionPageSize - 1]!.id
+              : null,
+        }),
         apps: {
-          github: { oauthReady: await githubMcpOAuthReady() },
+          github: { oauthReady },
           linear: { oauthReady: true },
         },
       },
@@ -72,11 +124,14 @@ export async function PATCH(request: Request) {
       request.headers.get('content-type')?.split(';')[0] !== 'application/json'
     )
       throw new McpError('MCP_DENIED');
-    const context = await requireRequestContext(request);
+    const context = await memberContext(request);
     const input = MemberConnectionMutationSchema.parse(
       await readInput(request),
     );
-    const store = createMcpStore({ memberManaged: true });
+    const store = createMcpStore({
+      memberManaged: true,
+      browserLoginSessionId: context.sessionId,
+    });
     const connection =
       input.action === 'login'
         ? await store.beginOAuth(context, {
@@ -128,30 +183,25 @@ export async function POST(request: Request) {
       request.headers.get('content-type')?.split(';')[0] !== 'application/json'
     )
       throw new McpError('MCP_DENIED');
-    const context = await requireRequestContext(request);
+    const context = await memberContext(request);
     const input = ConnectMcpAppSchema.parse(await readInput(request));
-    const store = createMcpStore({ memberManaged: true });
-    const app = MCP_APPS[input.appId];
-    // Check readiness before creating an unusable GitHub OAuth connection.
-    await store.list(context, input.workspaceId);
-    if (
-      input.method === 'oauth' &&
-      input.appId === 'github' &&
-      !(await githubMcpOAuthReady())
-    )
-      return Response.json(
-        {
-          error: {
-            message: 'GitHub 账号登录尚未配置，请先使用个人访问令牌连接。',
-          },
-        },
-        { status: 409, headers },
-      );
-    let connection = await store.create(context, {
-      workspaceId: input.workspaceId,
-      name: app.name,
-      endpoint: app.endpoint,
+    const store = createMcpStore({
+      memberManaged: true,
+      browserLoginSessionId: context.sessionId,
     });
+    const app = MCP_APPS[input.appId];
+    let connection = await store.create(
+      context,
+      {
+        workspaceId: input.workspaceId,
+        name: app.name,
+        endpoint: app.endpoint,
+      },
+      {
+        requireGithubOAuth:
+          input.method === 'oauth' && input.appId === 'github',
+      },
+    );
     const target = {
       workspaceId: input.workspaceId,
       connectionId: connection.id,

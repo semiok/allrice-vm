@@ -421,174 +421,253 @@ export function redactEmployeeSecrets<T>(value: T): T {
   ) as T;
 }
 
+type HubSql = ReturnType<typeof getDatabase> | TransactionSql;
+function visibleHubAssignments(
+  sql: HubSql,
+  context: RequestContext,
+  workspaceId: string,
+) {
+  return sql`
+    a.organization_id = ${context.organizationId}
+    and a.workspace_id = ${workspaceId}
+    and a.user_id = ${userId(context)}
+    and a.active
+    and e.status = 'active'
+    and not exists(select 1 from allrice_platform_employee_tenant_assignments d where d.organization_id=a.organization_id
+      and d.workspace_id=a.workspace_id and d.tenant_employee_id=a.employee_id and not d.active)`;
+}
+
+export async function assertEmployeeHubProjection(
+  context: RequestContext,
+  workspaceId: string,
+  ids: readonly string[],
+  sql: HubSql = getDatabase(),
+) {
+  const [current] = await sql<{ count: number; live: boolean }[]>`
+    select count(*)::integer as count, exists(
+      select 1 from allrice_sessions s
+      join allrice_users u on u.id=s.user_id and u.status='active'
+      join allrice_organizations o on o.id=${context.organizationId} and o.archived_at is null
+      join allrice_workspaces w on w.id=${workspaceId} and w.organization_id=o.id and w.archived_at is null
+      where s.id=${context.sessionId} and s.user_id=${context.actor.id}
+        and s.revoked_at is null and s.expires_at>clock_timestamp()
+        and exists(select 1 from allrice_memberships m where m.organization_id=o.id and m.user_id=u.id
+          and m.active and (m.workspace_id is null or m.workspace_id=w.id))
+    ) as live
+    from allrice_employee_assignments a join allrice_employees e on e.id=a.employee_id
+    where ${visibleHubAssignments(sql, context, workspaceId)} and a.id=any(${sql.array([...ids])}::uuid[])`;
+  if (!current?.live || current.count !== ids.length)
+    throw new DataAccessError('authorization_denied');
+}
+
 export async function listEmployeeHub(
   context: RequestContext,
   workspaceIdInput?: string,
 ) {
-  const workspaceId = await resolveWorkspaceId(context, workspaceIdInput);
-  await ensureDefaultEmployee(context, workspaceId);
-  const canAdminister = await canAdministerEmployees(context, workspaceId);
+  const provisioned = await ensureDefaultEmployee(context, workspaceIdInput);
+  const workspaceId =
+    provisioned?.workspaceId ??
+    (await resolveWorkspaceId(context, workspaceIdInput));
   const sql = getDatabase();
-  const assignments = await sql<EmployeeAssignmentRow[]>`
+  const readAssignments = (sql: HubSql) => sql<
+    (EmployeeAssignmentRow & { general_missing: boolean })[]
+  >`
     select
       a.id as assignment_id, a.user_id, a.organization_id, a.workspace_id,
       a.is_default, a.active, a.assigned_by, a.assigned_at, e.employee_key,
+      (r.instance_id is null) as general_missing,
       v.*
     from allrice_employee_assignments a
     join allrice_employees e on e.id = a.employee_id
     join allrice_employee_versions v on v.id = a.employee_version_id
-    where a.organization_id = ${context.organizationId}
-      and a.workspace_id = ${workspaceId}
-      and a.user_id = ${userId(context)}
-      and a.active
-      and e.status = 'active'
-      and not exists(select 1 from allrice_platform_employee_tenant_assignments d where d.organization_id=a.organization_id
-        and d.workspace_id=a.workspace_id and d.tenant_employee_id=a.employee_id and not d.active)
+    left join allrice_employee_instance_revisions r on r.instance_id=a.id and r.revision=1
+    where ${visibleHubAssignments(sql, context, workspaceId)}
     order by a.is_default desc, e.name, a.id
   `;
-  const employeeIds = [...new Set(assignments.map((row) => row.employee_id))];
-  const { ensureGeneralEmployeeInstance, listEmployeeInstances } =
+  const assignments = await readAssignments(sql);
+  const { ensureGeneralEmployeeInstances, listEmployeeInstances } =
     await import('./employee-instances.ts');
-  for (const row of assignments)
-    await ensureGeneralEmployeeInstance(sql, row.assignment_id);
+  const missingGeneralIds = (
+    assignments: Awaited<ReturnType<typeof readAssignments>>,
+  ) =>
+    assignments.flatMap((row) =>
+      row.general_missing ? [row.assignment_id] : [],
+    );
+  async function project(
+    sql: HubSql,
+    assignments: Awaited<ReturnType<typeof readAssignments>>,
+    instances: Awaited<ReturnType<typeof listEmployeeInstances>>,
+  ) {
+    const employeeIds = [...new Set(assignments.map((row) => row.employee_id))];
+    const canAdminister = await isPlatformAdmin(context, sql);
+    const versions =
+      employeeIds.length === 0
+        ? []
+        : await sql<EmployeeVersionRow[]>`
+            select * from allrice_employee_versions
+            where organization_id = ${context.organizationId}
+              and workspace_id = ${workspaceId}
+              and employee_id in ${sql(employeeIds)}
+            order by employee_id, version desc
+          `;
+    const skills = await sql<
+      {
+        installation_id: string;
+        skill_version_id: string;
+        name: string;
+        version: string;
+        enabled: boolean;
+      }[]
+    >`
+      select id as installation_id, id as skill_version_id,
+        name, 'native'::text as version, enabled
+      from allrice_dsh_skills
+      where organization_id = ${context.organizationId}
+        and workspace_id = ${workspaceId}
+      order by name, id
+    `;
+    const memoryCounts = await sql<{ employee_id: string; count: number }[]>`
+      select employee_id, count(*)::integer
+      from allrice_memories
+      where organization_id = ${context.organizationId}
+        and workspace_id = ${workspaceId}
+        and employee_id is not null
+        and owner_id=${userId(context)}
+        and instance_id in (select i.id from allrice_employee_instances i
+          join allrice_employee_assignments a on a.id=i.assignment_id
+          where i.organization_id=${context.organizationId} and i.workspace_id=${workspaceId}
+            and i.owner_id=${userId(context)} and i.archived_at is null and a.active)
+        and summary is not null
+        and archived_at is null
+      group by employee_id
+    `;
+    const memoryCountByEmployee = new Map(
+      memoryCounts.map((row) => [row.employee_id, row.count]),
+    );
+    const directory = canAdminister
+      ? await sql<EmployeeDirectoryRow[]>`
+          select distinct on (e.id)
+            v.*, e.employee_key, e.status,
+            coalesce((
+              select array_agg(a.user_id order by a.user_id)
+              from allrice_employee_assignments a
+              where a.organization_id = e.organization_id
+                and a.workspace_id = e.workspace_id
+                and a.employee_id = e.id and a.active
+            ), array[]::uuid[]) as assigned_user_ids
+          from allrice_employees e
+          join allrice_employee_versions v on v.employee_id = e.id
+          where e.organization_id = ${context.organizationId}
+            and e.workspace_id = ${workspaceId}
+          order by e.id, v.version desc
+        `
+      : [];
+    const members = canAdminister
+      ? await sql<
+          {
+            user_id: string;
+            email: string;
+            display_name: string;
+            role: 'admin' | 'member' | 'viewer';
+          }[]
+        >`
+          select distinct on (u.id)
+            u.id as user_id, u.email, u.display_name, m.role
+          from allrice_users u
+          join allrice_memberships m on m.user_id = u.id
+          where m.organization_id = ${context.organizationId}
+            and (m.workspace_id is null or m.workspace_id = ${workspaceId})
+            and m.active and u.status = 'active'
+          order by u.id,
+            case m.role when 'admin' then 0 when 'member' then 1 else 2 end
+        `
+      : [];
+    return {
+      organizationId: context.organizationId,
+      workspaceId,
+      canAdminister,
+      assignments: assignments.map((assignment) =>
+        redactEmployeeSecrets(
+          EmployeeHubAssignmentSchema.parse({
+            id: assignment.assignment_id,
+            employeeId: assignment.employee_id,
+            employeeKey: assignment.employee_key,
+            userId: assignment.user_id,
+            organizationId: assignment.organization_id,
+            workspaceId: assignment.workspace_id,
+            isDefault: assignment.is_default,
+            active: assignment.active,
+            assignedBy: assignment.assigned_by,
+            assignedAt: assignment.assigned_at.toISOString(),
+            memoryCount: memoryCountByEmployee.get(assignment.employee_id) ?? 0,
+            instances: instances.filter(
+              (instance) => instance.assignmentId === assignment.assignment_id,
+            ),
+            currentVersion: publicVersionSnapshot(assignment),
+            versions: versions
+              .filter(
+                (version) => version.employee_id === assignment.employee_id,
+              )
+              .map(publicVersionSnapshot),
+          }),
+        ),
+      ),
+      availableSkills: (canAdminister ? skills : []).map((skill) => ({
+        installationId: skill.installation_id,
+        skillVersionId: skill.skill_version_id,
+        name: skill.name,
+        version: skill.version,
+        enabled: skill.enabled,
+      })),
+      directory: directory.map((entry) =>
+        redactEmployeeSecrets(
+          EmployeeAdminDirectoryEntrySchema.parse({
+            employeeId: entry.employee_id,
+            employeeKey: entry.employee_key,
+            status: entry.status,
+            currentVersion: publicVersionSnapshot(entry),
+            assignedUserIds: entry.assigned_user_ids,
+          }),
+        ),
+      ),
+      members: members.map((member) =>
+        EmployeeAdminMemberSchema.parse({
+          userId: member.user_id,
+          email: member.email,
+          displayName: member.display_name,
+          role: member.role,
+        }),
+      ),
+    };
+  }
+  async function publish(
+    sql: HubSql,
+    hub: Awaited<ReturnType<typeof project>>,
+  ) {
+    await assertEmployeeHubProjection(
+      context,
+      workspaceId,
+      hub.assignments.map(({ id }) => id),
+      sql,
+    );
+    return hub;
+  }
+  if (assignments.some((assignment) => assignment.general_missing)) {
+    return sql.begin(async (tx) => {
+      const assignments = await readAssignments(tx);
+      const missing = missingGeneralIds(assignments);
+      if (missing.length) {
+        await ensureGeneralEmployeeInstances(tx, missing, {
+          ...context,
+          workspaceId,
+        });
+      }
+      const instances = await listEmployeeInstances(context, workspaceId, tx);
+      return publish(tx, await project(tx, assignments, instances));
+    });
+  }
   const instances = await listEmployeeInstances(context, workspaceId, sql);
-  const versions =
-    employeeIds.length === 0
-      ? []
-      : await sql<EmployeeVersionRow[]>`
-          select * from allrice_employee_versions
-          where organization_id = ${context.organizationId}
-            and workspace_id = ${workspaceId}
-            and employee_id in ${sql(employeeIds)}
-          order by employee_id, version desc
-        `;
-  const skills = await sql<
-    {
-      installation_id: string;
-      skill_version_id: string;
-      name: string;
-      version: string;
-      enabled: boolean;
-    }[]
-  >`
-    select id as installation_id, id as skill_version_id,
-      name, 'native'::text as version, enabled
-    from allrice_dsh_skills
-    where organization_id = ${context.organizationId}
-      and workspace_id = ${workspaceId}
-    order by name, id
-  `;
-  const memoryCounts = await sql<{ employee_id: string; count: number }[]>`
-    select employee_id, count(*)::integer
-    from allrice_memories
-    where organization_id = ${context.organizationId}
-      and workspace_id = ${workspaceId}
-      and employee_id is not null
-      and owner_id=${userId(context)}
-      and instance_id in (select i.id from allrice_employee_instances i
-        join allrice_employee_assignments a on a.id=i.assignment_id
-        where i.organization_id=${context.organizationId} and i.workspace_id=${workspaceId}
-          and i.owner_id=${userId(context)} and i.archived_at is null and a.active)
-      and summary is not null
-      and archived_at is null
-    group by employee_id
-  `;
-  const memoryCountByEmployee = new Map(
-    memoryCounts.map((row) => [row.employee_id, row.count]),
-  );
-  const directory = canAdminister
-    ? await sql<EmployeeDirectoryRow[]>`
-        select distinct on (e.id)
-          v.*, e.employee_key, e.status,
-          coalesce((
-            select array_agg(a.user_id order by a.user_id)
-            from allrice_employee_assignments a
-            where a.organization_id = e.organization_id
-              and a.workspace_id = e.workspace_id
-              and a.employee_id = e.id and a.active
-          ), array[]::uuid[]) as assigned_user_ids
-        from allrice_employees e
-        join allrice_employee_versions v on v.employee_id = e.id
-        where e.organization_id = ${context.organizationId}
-          and e.workspace_id = ${workspaceId}
-        order by e.id, v.version desc
-      `
-    : [];
-  const members = canAdminister
-    ? await sql<
-        {
-          user_id: string;
-          email: string;
-          display_name: string;
-          role: 'admin' | 'member' | 'viewer';
-        }[]
-      >`
-        select distinct on (u.id)
-          u.id as user_id, u.email, u.display_name, m.role
-        from allrice_users u
-        join allrice_memberships m on m.user_id = u.id
-        where m.organization_id = ${context.organizationId}
-          and (m.workspace_id is null or m.workspace_id = ${workspaceId})
-          and m.active and u.status = 'active'
-        order by u.id,
-          case m.role when 'admin' then 0 when 'member' then 1 else 2 end
-      `
-    : [];
-  return {
-    organizationId: context.organizationId,
-    workspaceId,
-    canAdminister,
-    assignments: assignments.map((assignment) =>
-      redactEmployeeSecrets(
-        EmployeeHubAssignmentSchema.parse({
-          id: assignment.assignment_id,
-          employeeId: assignment.employee_id,
-          employeeKey: assignment.employee_key,
-          userId: assignment.user_id,
-          organizationId: assignment.organization_id,
-          workspaceId: assignment.workspace_id,
-          isDefault: assignment.is_default,
-          active: assignment.active,
-          assignedBy: assignment.assigned_by,
-          assignedAt: assignment.assigned_at.toISOString(),
-          memoryCount: memoryCountByEmployee.get(assignment.employee_id) ?? 0,
-          instances: instances.filter(
-            (instance) => instance.assignmentId === assignment.assignment_id,
-          ),
-          currentVersion: publicVersionSnapshot(assignment),
-          versions: versions
-            .filter((version) => version.employee_id === assignment.employee_id)
-            .map(publicVersionSnapshot),
-        }),
-      ),
-    ),
-    availableSkills: (canAdminister ? skills : []).map((skill) => ({
-      installationId: skill.installation_id,
-      skillVersionId: skill.skill_version_id,
-      name: skill.name,
-      version: skill.version,
-      enabled: skill.enabled,
-    })),
-    directory: directory.map((entry) =>
-      redactEmployeeSecrets(
-        EmployeeAdminDirectoryEntrySchema.parse({
-          employeeId: entry.employee_id,
-          employeeKey: entry.employee_key,
-          status: entry.status,
-          currentVersion: publicVersionSnapshot(entry),
-          assignedUserIds: entry.assigned_user_ids,
-        }),
-      ),
-    ),
-    members: members.map((member) =>
-      EmployeeAdminMemberSchema.parse({
-        userId: member.user_id,
-        email: member.email,
-        displayName: member.display_name,
-        role: member.role,
-      }),
-    ),
-  };
+  return publish(sql, await project(sql, assignments, instances));
 }
 
 export async function createEmployee(context: RequestContext, input: unknown) {

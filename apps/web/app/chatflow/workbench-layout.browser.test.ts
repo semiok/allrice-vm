@@ -1828,6 +1828,15 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
         }
         return answer({ skills: state.personalSkills });
       }
+      if (path === '/api/v1/auth/session') {
+        return answer({
+          context: {
+            sessionId: state.viewer,
+            organizationId: org,
+            actor: { type: 'user', id: state.viewer },
+          },
+        });
+      }
       if (path === '/api/v1/me/work-automation') {
         expect(route.request().method()).toBe('GET');
         return answer({
@@ -2052,7 +2061,15 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
         state.connectionReads++;
         if (state.connectionError)
           return answer({ error: { message: 'connection failed' } }, 503);
-        return answer({ connections: state.connections });
+        return answer({
+          scope: {
+            sessionId: state.viewer,
+            viewerId: state.viewer,
+            organizationId: org,
+            workspaceId: state.workspace,
+          },
+          connections: state.connections,
+        });
       }
       if (
         path.startsWith('/api/v1/sessions/') &&
@@ -2509,6 +2526,7 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
             organizationId: org,
             workspaceId: state.workspace,
             viewerId: state.viewer,
+            loginSessionId: state.viewer,
             preferences:
               state.preferences[state.viewer] ?? defaultUserPreferences,
             canAdminister: false,
