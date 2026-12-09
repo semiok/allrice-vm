@@ -314,10 +314,18 @@ export function createAccountToolLeases(input: {
               if (epoch === undefined) {
                 // A failed renewal keeps at most the old proof's remaining
                 // lifetime and never advances this capability's ready window.
-                // A confirmed delegation suspends it immediately.
+                // A confirmed delegation suspends it immediately; once
+                // delegation ends, a stale blocked, absent, or expired grant
+                // must not keep readyThrough alive while the unblocked read failed.
                 if (frame.delegationActive) {
                   invalidate(root, kind);
                   root.readyThrough[kind] = expiresAt;
+                } else if (
+                  !root.grants[kind] ||
+                  root.grants[kind].grant.blocked ||
+                  root.grants[kind].expiresAt <= performance.now()
+                ) {
+                  invalidate(root, kind);
                 }
                 continue;
               }

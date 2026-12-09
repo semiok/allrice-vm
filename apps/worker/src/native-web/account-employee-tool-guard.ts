@@ -1690,6 +1690,15 @@ export function installAccountEmployeeToolGuard(
       lease?: AbortSignal;
     }
   >();
+  const reassembledPrompts = new WeakMap<
+    object,
+    {
+      leaseUnconfirmed: boolean;
+      fallbackTeam?: TeamProjection;
+      fallbackSubagentEpoch?: string | null;
+      vocationalDone: boolean;
+    }
+  >();
   type TeamDispatch = {
     epoch: string;
     agent: Agent;
@@ -1837,7 +1846,10 @@ export function installAccountEmployeeToolGuard(
           ?.tools?.some(({ name }) =>
             name.startsWith('mcp__allrice__vocational_'),
           );
+      const carriedPrompt = reassembledPrompts.get(context);
+      if (carriedPrompt) reassembledPrompts.delete(context);
       if (
+        !carriedPrompt?.vocationalDone &&
         agent &&
         scope === agent &&
         (humanTools || returningVocational) &&
@@ -1862,9 +1874,11 @@ export function installAccountEmployeeToolGuard(
           return false;
         });
       }
-      let leaseUnconfirmed = false;
-      let fallbackTeam: TeamProjection | undefined;
-      let fallbackSubagentEpoch: string | null | undefined;
+      let leaseUnconfirmed = carriedPrompt?.leaseUnconfirmed ?? false;
+      let fallbackTeam: TeamProjection | undefined =
+        carriedPrompt?.fallbackTeam;
+      let fallbackSubagentEpoch: string | null | undefined =
+        carriedPrompt?.fallbackSubagentEpoch;
       async function confirmPromptLease(target: Agent) {
         if (!options?.waitForToolLease) return;
         try {
@@ -1936,11 +1950,18 @@ export function installAccountEmployeeToolGuard(
           }
         }
       }
-      if (agent && !special && usesToolLease(agent)) {
+      if (agent && !special && usesToolLease(agent) && !carriedPrompt) {
         await confirmPromptLease(agent);
         const mounted = options.antCollab?.definitions(agent);
-        if (mounted && mounted !== before)
+        if (mounted && mounted !== before) {
+          reassembledPrompts.set(context, {
+            leaseUnconfirmed,
+            fallbackTeam,
+            fallbackSubagentEpoch,
+            vocationalDone: true,
+          });
           return ctx.systemPrompt.assemble(context);
+        }
       }
       // A failed cold restore may recover while the native prompt already
       // holds a tool snapshot. Reassemble once after the mount is published.
@@ -1973,8 +1994,15 @@ export function installAccountEmployeeToolGuard(
         const mountedBeforeRetry = options.antCollab?.definitions(agent);
         await confirmPromptLease(agent);
         const mountedAfterRetry = options.antCollab?.definitions(agent);
-        if (mountedAfterRetry && mountedAfterRetry !== mountedBeforeRetry)
+        if (mountedAfterRetry && mountedAfterRetry !== mountedBeforeRetry) {
+          reassembledPrompts.set(context, {
+            leaseUnconfirmed,
+            fallbackTeam,
+            fallbackSubagentEpoch,
+            vocationalDone: true,
+          });
           return ctx.systemPrompt.assemble(context);
+        }
       }
       const subagentLease = useLease && readToolLease?.(agent, 'subagent');
       const subagentGrant =
@@ -1984,12 +2012,12 @@ export function installAccountEmployeeToolGuard(
         !special &&
         (!delegated || childEpoch)
           ? useLease
-            ? leaseUnconfirmed
-              ? (fallbackSubagentEpoch ?? null)
-              : subagentLease &&
-                  !subagentLease.blocked &&
-                  !subagentLease.signal.aborted
+            ? subagentLease && !subagentLease.signal.aborted
+              ? !subagentLease.blocked
                 ? subagentLease.epoch
+                : null
+              : leaseUnconfirmed
+                ? (fallbackSubagentEpoch ?? null)
                 : null
             : await subagents
                 .readGrant(agent.id, signal)
@@ -2025,10 +2053,19 @@ export function installAccountEmployeeToolGuard(
           });
         } else subagentAssemblies.delete(signal);
       }
+      const liveTeamState = useLease ? observeTeamLease(agent) : undefined;
       const live = special
         ? undefined
-        : leaseUnconfirmed
-          ? fallbackTeam
+        : useLease
+          ? liveTeamState?.confirmed
+            ? leasedTeam(agent)
+            : leaseUnconfirmed
+              ? !liveTeamState?.raw ||
+                (!liveTeamState.raw.blocked &&
+                  liveTeamState.raw.epoch === fallbackTeam?.epoch)
+                ? fallbackTeam
+                : undefined
+              : leasedTeam(agent)
           : await teamDisclosure(agent, active);
       const grant = useLease || before === live?.definitions ? live : undefined;
       const team = grant?.definitions;
@@ -2806,7 +2843,9 @@ export function installAccountEmployeeToolGuard(
     const authorizedHistory =
       historyOwner &&
       history?.hasHistory &&
-      (leasedTeam(historyOwner) ?? fallbackHistoryTeam);
+      (observeTeamLease(historyOwner).confirmed
+        ? leasedTeam(historyOwner)
+        : (leasedTeam(historyOwner) ?? fallbackHistoryTeam));
     const historyProof = historyOwner &&
       authorizedHistory && {
         ...authorizedHistory,
@@ -3002,12 +3041,16 @@ export function installAccountEmployeeToolGuard(
       request.purpose !== 'session-title'
         ? readToolLease?.(agent, 'subagent')
         : undefined;
+    const ownerSubagentLease =
+      historyOwner && historyOwner !== agent
+        ? readToolLease?.(historyOwner, 'subagent')
+        : historySubagentLease;
     const historyLeaseEpoch =
-      (historySubagentLease &&
-      !historySubagentLease.blocked &&
-      !historySubagentLease.signal.aborted
-        ? (historySubagentLease.epoch ?? undefined)
-        : undefined) ?? fallbackHistorySubagentEpoch;
+      ownerSubagentLease && !ownerSubagentLease.signal.aborted
+        ? !ownerSubagentLease.blocked
+          ? (ownerSubagentLease.epoch ?? undefined)
+          : undefined
+        : fallbackHistorySubagentEpoch;
     const currentTeamReturn =
       !special && request.purpose !== 'session-title' && agent
         ? (teamReturn ?? readTeamReturn?.(agent))

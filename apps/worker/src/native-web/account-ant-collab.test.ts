@@ -4170,7 +4170,9 @@ it('fails closed without silent tool-removal or history loss on cold-start unmou
       );
 
     let ant = makeAnt();
-    let leaseMode: 'healthy' | 'outage' | 'slow-mounting' = 'healthy';
+    let leaseMode: 'healthy' | 'outage' | 'slow-mounting' | 'revoked' =
+      'healthy';
+    let coldWaitCalls = 0;
     const teamLeaseSignal = new AbortController().signal;
     const subagentLeaseSignal = new AbortController().signal;
     const prepareTeamModelRequest = installAccountEmployeeToolGuard(ctx, {
@@ -4201,14 +4203,15 @@ it('fails closed without silent tool-removal or history loss on cold-start unmou
         }
         if (leaseMode === 'outage') return;
         return {
-          epoch: currentTeamEpoch,
+          epoch: leaseMode === 'revoked' ? null : currentTeamEpoch,
           blocked: false,
           signal: teamLeaseSignal,
           mounting: () => leaseMode === 'slow-mounting',
         };
       },
       waitForToolLease: async () => {
-        if (leaseMode !== 'healthy')
+        coldWaitCalls += 1;
+        if (leaseMode !== 'healthy' && leaseMode !== 'revoked')
           throw new AccountToolLeaseUnconfirmedError();
       },
       readCurrent: async () => ({
@@ -4362,6 +4365,54 @@ it('fails closed without silent tool-removal or history loss on cold-start unmou
           error: { message: new AccountToolLeaseUnconfirmedError().message },
         },
       });
+
+      // Round 6 P2-2: Cold-unmounted session + SSE outage + healthy liveGrant ->
+      // confirmPromptLease restores Team and re-enters systemPrompt.assemble,
+      // carrying the confirmed fallback without triggering a second 1500ms wait.
+      leaseMode = 'outage';
+      liveMode = 'granted';
+      const waitsBeforeColdRestore = coldWaitCalls;
+      const coldRestoredPrompt = await ctx.systemPrompt.assemble({
+        agent,
+        scope: agent,
+        signal: new AbortController().signal,
+      } as never);
+      expect(coldWaitCalls - waitsBeforeColdRestore).toBe(1);
+      expect(ant.mountGrant(agent)?.epoch).toBe(teamEpoch);
+      expect(coldRestoredPrompt.tools.map(({ name }) => name)).toContain(
+        DEntryDelegationToolName,
+      );
+
+      // Round 6 P1-2 (Team): If SSE reconnects with explicit revocation
+      // (`epoch: null`) during async `await next()` after confirmPromptLease
+      // fell back to fallbackTeam, Team tools are immediately stripped!
+      let onTeamNext: (() => void) | undefined;
+      const disposeTeamAssemble = ctx.on(
+        'system-prompt/assemble',
+        async (_assembly, _c, next) => {
+          const result = await next();
+          onTeamNext?.();
+          return result;
+        },
+      );
+      try {
+        leaseMode = 'outage';
+        liveMode = 'granted';
+        onTeamNext = () => {
+          leaseMode = 'revoked';
+        };
+        const revokedPrompt = await ctx.systemPrompt.assemble({
+          agent,
+          scope: agent,
+          signal: new AbortController().signal,
+        } as never);
+        expect(revokedPrompt.tools.map(({ name }) => name)).not.toContain(
+          DEntryDelegationToolName,
+        );
+      } finally {
+        onTeamNext = undefined;
+        disposeTeamAssemble();
+      }
 
       // Recovery: mount finishes and lease becomes healthy -> full Team history
       // and tools resume with ZERO tool-removal/re-addition churn!
@@ -4850,7 +4901,7 @@ it('keeps header-mounted subagent tools fail-closed across SSE outage with zero 
     let waitForToolLeaseCalls = 0;
 
     const prepareTeamModelRequest = installAccountEmployeeToolGuard(ctx, {
-      admitted: () => new Map([['list_agents', listAgentsDef]]),
+      admitted: () => new Map(),
       delegationDepthOf: () => 0,
       subagents: {
         authority: {
@@ -5044,6 +5095,44 @@ it('keeps header-mounted subagent tools fail-closed across SSE outage with zero 
       expect(() =>
         renewedPrepared!.finalize!(renewedPrepared!.request),
       ).toThrow(accountSubagentGrantRevoked);
+
+      // (e) Round 6 P1-2: If SSE reconnects during async `await next()` inside
+      // system-prompt/assemble and delivers an explicit revocation (`epoch: null`)
+      // or delegation block (`blocked: true`), prompt assembly MUST immediately
+      // honor the live revocation instead of reusing stale fallbackSubagentEpoch!
+      let onNextAssemble: (() => void) | undefined;
+      const disposeAssembleHook = ctx.on(
+        'system-prompt/assemble',
+        async (_assembly, _c, next) => {
+          const res = await next();
+          onNextAssemble?.();
+          return res;
+        },
+      );
+      try {
+        subagentLease = undefined;
+        leaseReadyMode = 'reject';
+        subagentLiveMode = 'grant';
+        onNextAssemble = () => {
+          subagentLease = {
+            epoch: null,
+            blocked: false,
+            signal: new AbortController().signal,
+          };
+        };
+        const revokedMidAssembleSignal = new AbortController().signal;
+        const revokedAssembled = await ctx.systemPrompt.assemble({
+          agent,
+          scope: agent,
+          signal: revokedMidAssembleSignal,
+        } as never);
+        expect(revokedAssembled.tools.map(({ name }) => name)).not.toContain(
+          'list_agents',
+        );
+      } finally {
+        onNextAssemble = undefined;
+        disposeAssembleHook();
+      }
     } finally {
       await owner.dispose();
     }

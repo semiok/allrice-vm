@@ -2251,10 +2251,13 @@ it('preserves provably clean ordinary assistant replies for Goal rounds while ke
       expect(disclosure.hidden.has(followupReply.id), vector.label).toBe(true);
     }
 
-    // Round 5 P2-3: Within the same human turn, if u1 contains non-text input
-    // (setting hasUnprovenFileInput = true) and u2 contains a file locator
-    // token, u2.seq MUST still be added to restrictedSequences so a local
-    // compaction checkpoint citing only u2.seq remains hidden in Goal rounds.
+    // Round 5 P2-3 + Round 6 P2-1: Within the same human turn, if u1 contains
+    // non-text input (setting hasUnprovenFileInput = true) and u2 contains a
+    // file locator token, u2.seq MUST still be added to restrictedSequences so
+    // a genuine native compaction checkpoint (passing isNativeCompactionRecord,
+    // with non-empty compactionId and 3-element sourceEventSeqs) citing ONLY
+    // u2.seq remains hidden in Goal rounds — while an identical valid native
+    // checkpoint citing ONLY a clean plain-text message u3 stays visible.
     {
       const localSession = ctx.sessions.create(SessionId('goal-local-u2'), {});
       localSession.append('turn/start', { turn: 1 });
@@ -2282,9 +2285,17 @@ it('preserves provably clean ordinary assistant replies for Goal rounds while ke
           content: [
             {
               type: 'text',
-              text: `Inspect [allrice-file:v1:${'e'.repeat(64)}:${'f'.repeat(64)}:64:report.pdf]`,
+              text: `[allrice-file:v1:${'e'.repeat(64)}:${'f'.repeat(64)}:64:report.pdf]\nInspect this file`,
             },
           ],
+          source: { kind: 'user' },
+        }),
+        append,
+      );
+      const u3CleanEvent = localSession.append(
+        'user/message',
+        createUserMessage({
+          content: [{ type: 'text', text: 'Plain clean text note' }],
           source: { kind: 'user' },
         }),
         append,
@@ -2295,22 +2306,22 @@ it('preserves provably clean ordinary assistant replies for Goal rounds while ke
         reason: { kind: 'completed' },
       });
       localSession.append('turn/start', { turn: 2 });
-      const localCompactionId = CompactionId(randomUUID());
+      const u2CompactionId = CompactionId(randomUUID());
       const compStart = localSession.append('compaction/start', {
-        compactionId: localCompactionId,
+        compactionId: u2CompactionId,
         turn: 2,
       });
-      appendPluginRecord(localSession, accountHistoryRecord, {
-        phase: 'compaction',
-        anchor: compStart.seq,
-        claims: {},
-        disclosurePolicy: accountDisclosurePolicy,
-        modelMemoryDigest: emptyMemoryDigest,
-        protectedKinds: ['goal'],
-      });
+      const u2Summary = localSession.append('compaction/summary', {
+        compactionId: u2CompactionId,
+        turn: 2,
+        summary: 'Summary of u2 file locator',
+      } as never);
       const checkpointMsg = createUserMessage({
         content: [{ type: 'text', text: 'Compacted summary of u2 only' }],
-        source: { kind: 'compact-checkpoint' } as never,
+        source: {
+          kind: 'compact-checkpoint',
+          compactionId: u2CompactionId,
+        } as never,
       });
       localSession.append('user/message', checkpointMsg, {
         surfaceOp: {
@@ -2318,10 +2329,44 @@ it('preserves provably clean ordinary assistant replies for Goal rounds while ke
           startSeq: u2Event.seq,
           endSeq: u2Event.seq,
         },
-        sourceEventSeqs: [u2Event.seq],
+        sourceEventSeqs: [compStart.seq, u2Summary.seq, u2Event.seq],
       });
       localSession.append('compaction/end', {
-        compactionId: localCompactionId,
+        compactionId: u2CompactionId,
+        turn: 2,
+      });
+
+      const cleanCompactionId2 = CompactionId(randomUUID());
+      const cleanCompStart = localSession.append('compaction/start', {
+        compactionId: cleanCompactionId2,
+        turn: 2,
+      });
+      const cleanSummary = localSession.append('compaction/summary', {
+        compactionId: cleanCompactionId2,
+        turn: 2,
+        summary: 'Summary of clean u3 only',
+      } as never);
+      const cleanCheckpointMsg = createUserMessage({
+        content: [{ type: 'text', text: 'Compacted summary of clean u3' }],
+        source: {
+          kind: 'compact-checkpoint',
+          compactionId: cleanCompactionId2,
+        } as never,
+      });
+      localSession.append('user/message', cleanCheckpointMsg, {
+        surfaceOp: {
+          op: 'replace',
+          startSeq: u3CleanEvent.seq,
+          endSeq: u3CleanEvent.seq,
+        },
+        sourceEventSeqs: [
+          cleanCompStart.seq,
+          cleanSummary.seq,
+          u3CleanEvent.seq,
+        ],
+      });
+      localSession.append('compaction/end', {
+        compactionId: cleanCompactionId2,
         turn: 2,
       });
       localSession.append('turn/end', {
@@ -2335,6 +2380,7 @@ it('preserves provably clean ordinary assistant replies for Goal rounds while ke
         'goal',
       );
       expect(localDisclosure.hidden.has(checkpointMsg.id)).toBe(true);
+      expect(localDisclosure.hidden.has(cleanCheckpointMsg.id)).toBe(false);
     }
 
     lifetime.abort();

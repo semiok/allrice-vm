@@ -549,4 +549,65 @@ it('wakes a sleeping reconnect in ready(), throws AccountToolLeaseUnconfirmedErr
       await invalidated.leases.close();
     }
   }
+
+  // Round 6 P1-1: After delegation ends (delegationActive: false), a partial
+  // frame omitting team/subagent MUST invalidate any stale blocked: true or
+  // absent grant and zero readyThrough[kind] so ready() waits/throws
+  // AccountToolLeaseUnconfirmedError instead of silently stripping history/tools.
+  for (const kind of ['team', 'subagent'] as const) {
+    const postDelegation = fixture();
+    try {
+      // Frame 1: Delegation active with a blocked grant on `kind`.
+      postDelegation.send({
+        ...postDelegation.snapshot,
+        delegationActive: true,
+      });
+      await postDelegation.leases.ready(
+        postDelegation.agent,
+        AbortSignal.timeout(2_000),
+      );
+      expect(
+        postDelegation.leases.read(postDelegation.agent, kind)?.blocked,
+      ).toBe(true);
+
+      // Frame 2: Delegation ended (delegationActive: false), but `kind` read
+      // transiently failed (`kind: undefined`). Must invalidate stale blocked
+      // grant and zero readyThrough[kind].
+      const partialUnblocked = {
+        ...postDelegation.snapshot,
+        delegationActive: false,
+      };
+      delete partialUnblocked[kind];
+      postDelegation.send(partialUnblocked);
+      await vi.waitFor(() =>
+        expect(
+          postDelegation.leases.read(postDelegation.agent, kind),
+        ).toBeUndefined(),
+      );
+      await expect(
+        postDelegation.leases.ready(
+          postDelegation.agent,
+          AbortSignal.timeout(2_000),
+        ),
+      ).rejects.toBeInstanceOf(AccountToolLeaseUnconfirmedError);
+
+      // Frame 3: Complete unblocked frame arrives -> ready() resolves cleanly!
+      postDelegation.send({
+        ...postDelegation.snapshot,
+        delegationActive: false,
+        expiresAt: postDelegation.snapshot.expiresAt + 1_600,
+      });
+      await expect(
+        postDelegation.leases.ready(
+          postDelegation.agent,
+          AbortSignal.timeout(2_000),
+        ),
+      ).resolves.toBeUndefined();
+      expect(
+        postDelegation.leases.read(postDelegation.agent, kind)?.blocked,
+      ).toBe(false);
+    } finally {
+      await postDelegation.leases.close();
+    }
+  }
 }, 25_000);
