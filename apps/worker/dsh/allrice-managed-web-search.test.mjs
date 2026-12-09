@@ -192,6 +192,7 @@ it('runs native web_search with the unchanged DeepSeek provider selection and ou
     for (const [query, limit] of [
       ['😀'.repeat(1_000) + 'x', '2000'],
       ['\u0001'.repeat(2_000), '8192'],
+      [settings.capability, 'credential'],
     ]) {
       const refused = await attempt('invalid-' + limit, ['test', query]);
       expect(refused).toMatchObject({
@@ -199,6 +200,7 @@ it('runs native web_search with the unchanged DeepSeek provider selection and ou
         error: { message: expect.stringContaining(limit) },
       });
       expect(fetch).not.toHaveBeenCalled();
+      expect(refused.error.message).not.toContain(settings.capability);
     }
     const outcome = await attempt('corrected', ['test']);
     expect(outcome.isError).toBe(false);

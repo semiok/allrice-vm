@@ -2,11 +2,12 @@ import { Buffer } from 'node:buffer';
 import { renameSync, write } from 'node:fs';
 import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { Agent, request } from 'node:http';
+import { createRequire } from 'node:module';
 import { isIP } from 'node:net';
 import { dirname } from 'node:path';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { ReadableStream } from 'node:stream/web';
-import { URL } from 'node:url';
+import { pathToFileURL, URL } from 'node:url';
 import { isDeepStrictEqual, TextEncoder } from 'node:util';
 import {
   createNativeRunTerminalAttestations,
@@ -578,9 +579,9 @@ const unknownMemoryCandidate = Object.freeze({
   text: 'Memory candidate outcome is unconfirmed. Do not retry. Check Pending memories before taking further action.',
 });
 
-function throwIfToolInputRejected(result) {
+function throwIfToolInputRejected(result, HarnessError) {
   if (result.outcome === 'rejected')
-    throw Error(`${result.code}: ${result.text}`);
+    throw new HarnessError(result.text, result.code);
 }
 
 // Only the exact, sealed registration may opt in. A successful around-dispatch
@@ -601,7 +602,7 @@ export function withNativeToolEvidence(tool, version) {
   return wrapped;
 }
 
-function withVocationalToolPublication(tool, version) {
+function withVocationalToolPublication(tool, version, HarnessError) {
   if (!isVocationalTool(tool.name) || !/^sha256:[a-f0-9]{64}$/.test(version))
     throw Error('Invalid native vocational tool registration');
   const wrapped = {
@@ -616,7 +617,7 @@ function withVocationalToolPublication(tool, version) {
       exec.signal.throwIfAborted();
       if (typeof result?.text !== 'string')
         throw Error('Native vocational call unavailable');
-      throwIfToolInputRejected(result);
+      throwIfToolInputRejected(result, HarnessError);
       return result.text;
     },
   };
@@ -654,6 +655,7 @@ export function withNativeMemoryToolPublication(
   tool,
   version,
   executeInHost = false,
+  HarnessError,
 ) {
   if (
     !['mcp__allrice__memory_read', 'mcp__allrice__memory_remember'].includes(
@@ -661,7 +663,8 @@ export function withNativeMemoryToolPublication(
     ) ||
     typeof version !== 'string' ||
     !version ||
-    version.length > 256
+    version.length > 256 ||
+    (executeInHost && typeof HarnessError !== 'function')
   )
     throw Error('Invalid native memory tool registration');
   const execute = tool.execute.bind(tool);
@@ -679,7 +682,7 @@ export function withNativeMemoryToolPublication(
         executeInHost ? typeof ref?.text !== 'string' : typeof ref !== 'string'
       )
         throw Error('Native memory call unavailable');
-      if (executeInHost) throwIfToolInputRejected(ref);
+      if (executeInHost) throwIfToolInputRejected(ref, HarnessError);
       return execute(args, exec, ref);
     },
   };
@@ -689,7 +692,7 @@ export function withNativeMemoryToolPublication(
   return wrapped;
 }
 
-export function installNativeMemoryTools(scope, definitions) {
+export function installNativeMemoryTools(scope, definitions, HarnessError) {
   if (
     !Array.isArray(definitions) ||
     definitions.length !== 2 ||
@@ -717,6 +720,7 @@ export function installNativeMemoryTools(scope, definitions) {
         },
         version,
         true,
+        HarnessError,
       ),
     );
   }
@@ -1596,7 +1600,15 @@ export function observeNativePrompts(scope, lifetime, capture) {
                   ? 24 * 1024
                   : 2500)
             )
-              return null;
+              return argumentsFromTool
+                ? {
+                    outcome: 'rejected',
+                    code: 'TOOL_INPUT_INVALID',
+                    text: vocational
+                      ? '参数编码后过大。请缩短内容后再提交。'
+                      : '记忆参数编码后过大。请缩短 summary 或 details 后再提交。',
+                  }
+                : null;
             const active = globalThis.AbortSignal.any([
               nativeSignal,
               signal,
@@ -2775,6 +2787,17 @@ export function applyNativeWebOwner(
           if (scoped && typeof select !== 'function')
             throw Error('Native managed model policy is unavailable');
           const promptFacts = observeNativePrompts(scope, signal, current);
+          const { HarnessError } =
+            modelAdapter.vocationalTools?.length || modelAdapter.memoryTools
+              ? await import(
+                  pathToFileURL(
+                    createRequire(modelAdapter.cliPath).resolve(
+                      '@deepseek-ai/dsh-llm',
+                    ),
+                  ).href
+                )
+              : {};
+          signal.throwIfAborted();
           if (modelAdapter.vocationalTools?.length) {
             if (!account?.setVocationalTools)
               throw Error(
@@ -2782,7 +2805,8 @@ export function applyNativeWebOwner(
               );
             const disposeVocational = await account.setVocationalTools(
               modelAdapter.vocationalTools,
-              withVocationalToolPublication,
+              (tool, version) =>
+                withVocationalToolPublication(tool, version, HarnessError),
             );
             scope.on('dispose', disposeVocational);
           }
@@ -2790,6 +2814,7 @@ export function applyNativeWebOwner(
             const definitions = installNativeMemoryTools(
               scope,
               modelAdapter.memoryTools,
+              HarnessError,
             );
             account?.admitMemoryTools(definitions);
           }

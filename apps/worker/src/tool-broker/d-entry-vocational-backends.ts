@@ -49,7 +49,9 @@ import { exportDEntryWorkspaceData } from './handlers/delivery.js';
 import { exportDEntryReconciliation } from './handlers/reconciliation.js';
 import { managedBrowserUntrustedContent } from './managed-browser-input.js';
 import { executeResearchTool } from './handlers/research.js';
+import { stringValue } from './input-values.js';
 import { maximumDocumentBytes, parseDocument } from '../document-reader.js';
+import { validateWechatArticleUrl } from '../wechat-articles.js';
 import { z } from 'zod';
 
 export const dEntryPythonArguments = z.strictObject({
@@ -103,12 +105,25 @@ export const dEntryDocumentReadArguments = z.strictObject({
   location: z.enum(['auto', 'cloud']).optional(),
 });
 
+export const dEntrySkillReadArguments = z.strictObject({
+  skill: z.string().min(1).max(128),
+  path: z.string().min(1).max(512),
+});
+
+// Match the input parse in createDEntryReconciliationExport. Its transaction
+// remains the authority for the selected artifact and optional parent.
+export const dEntryReconciliationExportArguments = z.strictObject({
+  artifactId: UuidSchema,
+  fileName: z.string().trim().min(1).max(120),
+  parentObjectId: UuidSchema.optional(),
+});
+
 type Dispatch = () => Promise<unknown>;
 
 /** Produced only by checks that precede the backend operation. */
 export class DEntryVocationalInputError extends HandlerError {
-  constructor(message: string) {
-    super('TOOL_INPUT_INVALID', message, false);
+  constructor(message: string, code = 'TOOL_INPUT_INVALID') {
+    super(code, message, false);
   }
 }
 
@@ -184,22 +199,34 @@ export async function prepareDEntryVocationalBackend(
           returning id`;
         if (!saved) throw Error('D_ENTRY_VOCATIONAL_TOOL_UNAVAILABLE');
       });
+    function search() {
+      if (tool === 'wechat.article.read') {
+        try {
+          validateWechatArticleUrl(stringValue(args.url, 'url'));
+        } catch (error) {
+          if (error instanceof HandlerError)
+            throw new DEntryVocationalInputError(error.message, error.code);
+          throw error;
+        }
+      }
+      return executeResearchTool({ name: tool, arguments: args, signal });
+    }
     return async () => {
       await authorize();
-      const result = await executeResearchTool({
-        name: tool,
-        arguments: args,
-        signal,
-      }).catch(async (error: unknown) => {
+      let result: Awaited<ReturnType<typeof search>>;
+      try {
+        result = await search();
+      } catch (error) {
+        await record(signal.aborted ? 'canceled' : 'failed');
         if (
+          !signal.aborted &&
           error instanceof HandlerError &&
           error.code === 'TOOL_INPUT_INVALID' &&
           researchInputMessages.has(error.message)
         )
           throw new DEntryVocationalInputError(error.message);
-        await record(signal.aborted ? 'canceled' : 'failed');
         throw error;
-      });
+      }
       await record('succeeded', result.itemCount);
       await authorize();
       return result.modelContent;
@@ -248,12 +275,7 @@ export async function prepareDEntryVocationalBackend(
     };
   }
   if (claim.tool === 'workspace.skill.read') {
-    const args = z
-      .strictObject({
-        skill: z.string().min(1).max(128),
-        path: z.string().min(1).max(512),
-      })
-      .parse(input.arguments);
+    const args = dEntrySkillReadArguments.parse(input.arguments);
     return () =>
       db.begin((tx) =>
         withDEntryDataAction(

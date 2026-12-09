@@ -16,7 +16,9 @@ const maxQueryLength = 2_000;
 const maxRequestBytes = 8_192;
 const placeholderTicket = '00000000-0000-4000-8000-000000000000';
 
-function searchInputProblem(queries, request) {
+function searchInputProblem(queries, request, capability) {
+  if (queries.some((query) => query.includes(capability)))
+    return 'Search query contains a credential';
   if (queries.some((query) => query.length > maxQueryLength))
     return `queries 中每条查询最多 ${maxQueryLength} 个 UTF-16 字符，请缩短后重试。`;
   if (
@@ -97,7 +99,7 @@ export function observeManagedSearchCalls(
       try {
         return await calls.run(
           {
-            issue(query, maxResults, signal, requestedAdapter) {
+            issue(query, maxResults, signal, requestedAdapter, capability) {
               const index = queries.indexOf(query);
               if (
                 index === -1 ||
@@ -118,7 +120,11 @@ export function observeManagedSearchCalls(
               // DSH fans out the native batch using the same maxResults for
               // every query. Validate the whole batch before its first ticket.
               if (!checked) {
-                const problem = searchInputProblem(queries, request);
+                const problem = searchInputProblem(
+                  queries,
+                  request,
+                  capability,
+                );
                 if (problem) return { problem };
                 checked = true;
               }
@@ -214,7 +220,7 @@ export async function apply(
         );
       const ticket = calls
         .getStore()
-        ?.issue(query, maxResults, signal, adapterId);
+        ?.issue(query, maxResults, signal, adapterId, capability);
       if (!ticket)
         throw new WebError(
           'Search needs an active conversation',

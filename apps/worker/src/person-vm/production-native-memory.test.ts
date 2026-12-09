@@ -41,10 +41,18 @@ it('returns correctable Unicode bounds before invoking the native memory writer'
       input,
       signal,
     );
-  expect(productionNativeMemoryToolDefinitions()[1]?.parameters).toMatchObject({
+  const schema = productionNativeMemoryToolDefinitions()[1]?.parameters;
+  expect(schema).toMatchObject({
     properties: {
-      summary: { minLength: 1, maxLength: 40 },
-      details: { maxLength: 2_000 },
+      summary: {
+        anyOf: [
+          { minLength: 1, maxLength: 40 },
+          { pattern: expect.any(String) },
+        ],
+      },
+      details: {
+        anyOf: [{ type: 'null' }, { maxLength: 2_000 }, { pattern: '^\\s*$' }],
+      },
     },
   });
   expect(
@@ -56,7 +64,9 @@ it('returns correctable Unicode bounds before invoking the native memory writer'
   });
   expect(remember).not.toHaveBeenCalled();
   const corrected = { summary: '😀'.repeat(40), details: '😀'.repeat(2_000) };
-  expect(await call(corrected)).toEqual({
+  expect(
+    await call({ ...corrected, summary: ' ' + corrected.summary + '\n' }),
+  ).toEqual({
     outcome: 'result',
     text: JSON.stringify(receipt),
   });

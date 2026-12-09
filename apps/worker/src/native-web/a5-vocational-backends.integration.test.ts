@@ -856,21 +856,38 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
             fileName: 'summary.docx',
             objectId: expect.any(String),
           });
-          const readTool = vocationalTools.find(
-            ({ ref }) => ref === 'workspace.document.read',
-          )!;
-          const documentCall = (args: Record<string, unknown>) => ({
-            ...call,
-            args,
-            fact: {
-              ...call.fact,
-              callId: randomUUID(),
-              name: readTool.name,
-              dispatch: {
-                kind: 'sealed-handler' as const,
-                version: readTool.version,
+          const callTool = (
+            reference: string,
+            args: Record<string, unknown>,
+          ) => {
+            const tool = vocationalTools.find(({ ref }) => ref === reference)!;
+            return {
+              ...call,
+              args,
+              fact: {
+                ...call.fact,
+                callId: randomUUID(),
+                name: tool.name,
+                dispatch: {
+                  kind: 'sealed-handler' as const,
+                  version: tool.version,
+                },
               },
-            },
+            };
+          };
+          const documentCall = (args: Record<string, unknown>) =>
+            callTool('workspace.document.read', args);
+          await expect(
+            executeVocationalCall(
+              callTool('workspace.skill.read', {
+                skill: 'scientific-analysis',
+                path: '',
+              }),
+            ),
+          ).resolves.toMatchObject({
+            outcome: 'rejected',
+            code: 'TOOL_INPUT_INVALID',
+            text: expect.stringContaining('path'),
           });
           const readStorage = vi.spyOn(LocalStorageAdapter.prototype, 'get');
           try {

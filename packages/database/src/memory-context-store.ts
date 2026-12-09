@@ -357,6 +357,8 @@ export async function readMemoryContextStorageOrdinal(
     return unavailable();
   const pair = pairs[number - 1];
   const pin = state.pins[number - 1];
+  // An empty issued document never exposed an index to this Run.
+  if (state.pins.length === 0) return unavailable();
   if (!pair || !pin) throw new MemoryOrdinalOutsideIndexError();
   const text = renderPinnedMemoryDetailV2(pin, pair, row.document);
   const bytes = Buffer.byteLength(text, 'utf8');

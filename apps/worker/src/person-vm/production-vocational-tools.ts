@@ -32,6 +32,8 @@ import { dEntryWorkspaceExportArguments } from '../tool-broker/handlers/delivery
 import {
   DEntryVocationalInputError,
   dEntryDocumentReadArguments,
+  dEntryReconciliationExportArguments,
+  dEntrySkillReadArguments,
   dEntryPythonArguments,
   dEntryProjectArguments,
   dEntryBrowserWorkspaceArguments,
@@ -68,7 +70,7 @@ type VocationalAccount = Pick<
 const vocationalToolSpecifications: Partial<
   Record<
     (typeof vocationalManagedToolNames)[number],
-    { description: string; schema: z.ZodType }
+    { description?: string; schema: z.ZodType }
   >
 > = {
   'workspace.export.create': {
@@ -80,6 +82,12 @@ const vocationalToolSpecifications: Partial<
     description:
       '读取本次用户已选文件或同一次执行的成果。返回有界正文；Office 可用 includeStructure 检查结构，PDF 可按页读取。',
     schema: dEntryDocumentReadArguments,
+  },
+  'workspace.reconciliation.export': {
+    schema: dEntryReconciliationExportArguments,
+  },
+  'workspace.skill.read': {
+    schema: dEntrySkillReadArguments,
   },
   'cloud.process.execute': {
     description:
@@ -203,6 +211,23 @@ export function logVocationalToolFailure(
 }
 
 const unavailable = () => Error(vocationalToolUnavailable);
+function hasInputField(schema: unknown, field: string): boolean {
+  if (!schema || typeof schema !== 'object') return false;
+  if (
+    'properties' in schema &&
+    schema.properties &&
+    typeof schema.properties === 'object' &&
+    Object.hasOwn(schema.properties, field)
+  )
+    return true;
+  const branches =
+    'oneOf' in schema ? schema.oneOf : 'anyOf' in schema ? schema.anyOf : null;
+  return (
+    Array.isArray(branches) &&
+    branches.some((branch) => hasInputField(branch, field))
+  );
+}
+
 type Declaration = { version: string; schemaDigest: string };
 type SkillPin = { id: string; revision: string };
 
@@ -450,7 +475,6 @@ export async function executeVocationalCall(input: {
     const parsed = inputSchema?.safeParse(args);
     if (parsed && !parsed.success) {
       // Zod fields are only reflected if they are in the published contract.
-      const properties = tool.parameters.properties;
       const fields = [
         ...new Set(
           parsed.error.issues
@@ -458,8 +482,7 @@ export async function executeVocationalCall(input: {
             .filter(
               (field): field is string =>
                 typeof field === 'string' &&
-                !!properties &&
-                Object.hasOwn(properties, field),
+                hasInputField(tool.parameters, field),
             ),
         ),
       ];

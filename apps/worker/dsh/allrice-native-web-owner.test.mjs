@@ -3,6 +3,7 @@ import { EventEmitter } from 'node:events';
 import { createHash, randomUUID } from 'node:crypto';
 import { TextDecoder } from 'node:util';
 import { selectScopedModel } from '@allrice/model-gateway';
+import { HarnessError } from '@deepseek-ai/dsh-llm';
 import {
   managedModelRequest,
   managedModelPrompt,
@@ -1286,6 +1287,7 @@ it.each(['ordinary', 'memory-reference', 'memory-host'])(
       },
       'fixture-release',
       inHost,
+      HarnessError,
     );
     const sameName = withNativeToolEvidence({ ...tool }, 'different-release');
     const registry = new Map([[tool.name, tool]]);
@@ -1332,6 +1334,7 @@ it.each(['ordinary', 'memory-reference', 'memory-host'])(
       const actual = { id: 'real-body', name: tool.name, type: 'tool-call' };
       const replaced = { ...actual, id: 'replacement-body' };
       const preflight = { ...actual, id: 'invalid-input' };
+      const oversized = { ...actual, id: 'oversized-input' };
       const uncertain = { ...actual, id: 'unconfirmed-write' };
       const retry = { ...actual, id: 'blocked-retry' };
       const append = (type, seq, data) =>
@@ -1346,7 +1349,7 @@ it.each(['ordinary', 'memory-reference', 'memory-host'])(
             faked,
             actual,
             replaced,
-            ...(inHost ? [preflight, uncertain, retry] : []),
+            ...(inHost ? [preflight, oversized, uncertain, retry] : []),
           ],
         },
       });
@@ -1388,8 +1391,8 @@ it.each(['ordinary', 'memory-reference', 'memory-host'])(
           text: 'summary 最多 40 个 Unicode 字符。',
         };
         const good = { outcome: 'result', text: '{"state":"pending"}' };
-        const invokeHost = (block) =>
-          invoke(block, (exec) => tool.execute({}, exec));
+        const invokeHost = (block, args = {}) =>
+          invoke(block, (exec) => tool.execute(args, exec));
         const reply = async (block, result) => {
           const frame = await f.next(reader);
           expect(frame).toMatch(/^memory-call /);
@@ -1408,9 +1411,19 @@ it.each(['ordinary', 'memory-reference', 'memory-host'])(
             ).status,
           ).toBe(200);
         };
-        const refused = expect(invokeHost(preflight)).rejects.toThrow(
-          'summary 最多 40',
-        );
+        await expect(
+          invokeHost(oversized, {
+            summary: '合法标题',
+            details: '中'.repeat(8500),
+          }),
+        ).rejects.toMatchObject({
+          code: 'TOOL_INPUT_INVALID',
+          message: expect.stringContaining('参数编码后过大'),
+        });
+        const refused = expect(invokeHost(preflight)).rejects.toMatchObject({
+          code: 'TOOL_INPUT_INVALID',
+          message: reject.text,
+        });
         await reply(preflight, reject);
         await refused;
         const corrected = invokeHost(actual);

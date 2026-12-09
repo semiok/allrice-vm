@@ -36,12 +36,29 @@ export const PersonalMemoryPairSchema = z
 export const RememberPersonalMemoryInputSchema =
   PersonalMemoryPairSchema.extend({
     summary: PersonalMemorySummarySchema.meta({
-      minLength: 1,
-      maxLength: personalMemorySummaryMaximum,
+      anyOf: [
+        {
+          type: 'string',
+          minLength: 1,
+          maxLength: personalMemorySummaryMaximum,
+          pattern: '\\S',
+        },
+        // The writer measures the normalized summary, excluding outer space.
+        {
+          type: 'string',
+          pattern: `^\\s*\\S(?:[\\s\\S]{0,${personalMemorySummaryMaximum - 2}}\\S)?\\s*$`,
+        },
+      ],
     }),
-    details: PersonalMemoryDetailsSchema.optional().default(null).meta({
-      maxLength: personalMemoryDetailsMaximum,
-    }),
+    details: PersonalMemoryDetailsSchema.optional()
+      .default(null)
+      .meta({
+        anyOf: [
+          { type: 'null' },
+          { type: 'string', maxLength: personalMemoryDetailsMaximum },
+          { type: 'string', pattern: '^\\s*$' },
+        ],
+      }),
     memoryClass: MemoryClassSchema.default('work_note'),
   }).strict();
 export const CreateRememberedMemoryCandidateInputSchema =
