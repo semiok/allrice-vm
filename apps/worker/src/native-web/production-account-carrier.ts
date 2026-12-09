@@ -657,6 +657,9 @@ export function createProductionAccountCarrier(
       scopeId: string;
       identity: DEntryIdentity;
       authorityRevoked: AbortSignal;
+      observation?: Awaited<
+        ReturnType<typeof watchDEntryNativeAuthority>
+      >['observation'];
       isClosing(): boolean;
       operations: number;
       revision: number;
@@ -1444,6 +1447,7 @@ export function createProductionAccountCarrier(
             scopeId,
             identity: proof.identity,
             authorityRevoked: authority.revoked,
+            observation: authority.observation,
             isClosing: () => Boolean(closing),
             operations: 0,
             revision: 0,
@@ -3435,7 +3439,6 @@ export function createProductionAccountCarrier(
                             );
                         };
                         if (record.uplink) {
-                          let uplinkVerifiedUntil = performance.now() + 950;
                           record.input = async (frame) => {
                             try {
                               if (authority) {
@@ -3450,13 +3453,31 @@ export function createProductionAccountCarrier(
                               } else {
                                 delivery.throwIfAborted();
                                 assertOwned();
-                                if (performance.now() >= uplinkVerifiedUntil) {
-                                  await verifyTerminalStream(delivery);
-                                  uplinkVerifiedUntil = performance.now() + 950;
+                                let observedChange = false;
+                                const unsubscribe =
+                                  terminalRecord.observation?.subscribe(() => {
+                                    observedChange = true;
+                                  });
+                                try {
+                                  for (
+                                    let attempt = 0;
+                                    attempt < 2;
+                                    attempt++
+                                  ) {
+                                    observedChange = false;
+                                    await verifyTerminalStream(delivery);
+                                    await terminalRecord.observation?.observeThroughCommit(
+                                      delivery,
+                                    );
+                                    delivery.throwIfAborted();
+                                    assertOwned();
+                                    if (!observedChange) break;
+                                    if (attempt === 1) throw denied();
+                                  }
+                                  stream.send(frame);
+                                } finally {
+                                  unsubscribe?.();
                                 }
-                                delivery.throwIfAborted();
-                                assertOwned();
-                                stream.send(frame);
                               }
                             } catch (error) {
                               if (isTerminalAuthorityLoss(error))
@@ -3581,10 +3602,17 @@ export function createProductionAccountCarrier(
                               produce,
                               consume,
                             ]);
-                            for (const result of settled) {
-                              if (result.status === 'rejected')
-                                throw result.reason;
-                            }
+                            const rejected = settled.flatMap((result) =>
+                              result.status === 'rejected'
+                                ? [result.reason]
+                                : [],
+                            );
+                            const authorityError = rejected.find(
+                              isTerminalAuthorityLoss,
+                            );
+                            if (authorityError !== undefined)
+                              throw authorityError;
+                            if (rejected.length) throw rejected[0];
                           } finally {
                             delivery.removeEventListener('abort', onAbort);
                           }

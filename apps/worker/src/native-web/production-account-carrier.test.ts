@@ -1838,8 +1838,14 @@ describe('account command catalog, office preview, and publication terminal mux'
         capturedVerifyRevision = verifyRevision;
         return {
           revoked: AbortSignal.any([signal, authorityRevoke.signal]),
+          observation: {
+            subscribe: () => () => {},
+            observeThroughCommit: async () => {},
+          },
           async close() {},
-        } as Awaited<ReturnType<typeof database.watchDEntryNativeAuthority>>;
+        } as unknown as Awaited<
+          ReturnType<typeof database.watchDEntryNativeAuthority>
+        >;
       },
     );
     vi.spyOn(database, 'subscribeDEntryScopedChanges').mockImplementation(
@@ -2386,67 +2392,74 @@ describe('account command catalog, office preview, and publication terminal mux'
           if (!muxStop.signal.aborted) throw error;
         });
 
-      // Push open AND an immediate uplink write back-to-back before open settles.
-      pushIncoming({
-        type: 'open',
-        streamId: 'attach-early',
-        endpoint: 'terminal/attach',
-        payload: { args: { agentId: root.nativeSessionId, id: 'term-burst' } },
-      });
-      pushIncoming({
-        type: 'item',
-        streamId: 'attach-early',
-        value: { type: 'write', sequence: 1, data: 'early\r' },
-      });
+      try {
+        // Push open AND an immediate uplink write back-to-back before open settles.
+        pushIncoming({
+          type: 'open',
+          streamId: 'attach-early',
+          endpoint: 'terminal/attach',
+          payload: {
+            args: { agentId: root.nativeSessionId, id: 'term-burst' },
+          },
+        });
+        pushIncoming({
+          type: 'item',
+          streamId: 'attach-early',
+          value: { type: 'write', sequence: 1, data: 'early\r' },
+        });
 
-      await firstBatchHeld;
-      // Push a burst of 6 output frames while the first sendBatch is in flight.
-      const ctrl = f.terminalStreamControllers.at(-1)!;
-      for (let seq = 2; seq <= 7; seq++) {
-        ctrl.push({ type: 'output', sequence: seq, data: `line-${seq}\n` });
-      }
-      releaseFirstBatch();
+        await firstBatchHeld;
+        // Push a burst of 6 output frames while the first sendBatch is in flight.
+        const ctrl = f.terminalStreamControllers.at(-1)!;
+        for (let seq = 2; seq <= 7; seq++) {
+          ctrl.push({ type: 'output', sequence: seq, data: `line-${seq}\n` });
+        }
+        // Allow the stream producer to drain the burst into the pending batch
+        // while the first sendBatch is still in flight.
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        releaseFirstBatch();
 
-      await vi.waitFor(() =>
-        expect(
-          sent.filter(
-            (entry) =>
-              entry.frame.type === 'item' &&
-              entry.frame.streamId === 'attach-early' &&
-              (entry.frame.value as { type?: string }).type === 'output',
-          ),
-        ).toHaveLength(7),
-      );
-      // Early write was queued and delivered once inputReady resolved.
-      expect(f.terminalInputs).toContainEqual({
-        type: 'input',
-        value: { type: 'write', sequence: 1, data: 'early\r' },
-      });
-      // Burst frames were coalesced into a multi-frame batch (fewer sendBatch calls than frames).
-      expect(batchSizes.some((size) => size > 1)).toBe(true);
+        await vi.waitFor(() =>
+          expect(
+            sent.filter(
+              (entry) =>
+                entry.frame.type === 'item' &&
+                entry.frame.streamId === 'attach-early' &&
+                (entry.frame.value as { type?: string }).type === 'output',
+            ),
+          ).toHaveLength(7),
+        );
+        // Early write was queued and delivered once inputReady resolved.
+        expect(f.terminalInputs).toContainEqual({
+          type: 'input',
+          value: { type: 'write', sequence: 1, data: 'early\r' },
+        });
+        // Burst frames were coalesced into a multi-frame batch (fewer sendBatch calls than frames).
+        expect(batchSizes.some((size) => size > 1)).toBe(true);
 
-      // Revoking the terminal root sends a single-stream error frame with
-      // sources: [] (account-level proof) so the mux WS itself is not crashed.
-      f.authorityRevoke.abort(
-        new database.DataAccessError('authorization_denied'),
-      );
-      await vi.waitFor(() =>
-        expect(sent).toContainEqual(
-          expect.objectContaining({
-            frame: expect.objectContaining({
-              type: 'error',
-              streamId: 'attach-early',
+        // Revoking the terminal root sends a single-stream error frame with
+        // sources: [] (account-level proof) so the mux WS itself is not crashed.
+        f.authorityRevoke.abort(
+          new database.DataAccessError('authorization_denied'),
+        );
+        await vi.waitFor(() =>
+          expect(sent).toContainEqual(
+            expect.objectContaining({
+              frame: expect.objectContaining({
+                type: 'error',
+                streamId: 'attach-early',
+              }),
+              sources: [],
             }),
-            sources: [],
-          }),
-        ),
-      );
-      expect(f.readDirectory).not.toHaveBeenCalled();
-
-      incomingDone = true;
-      muxStop.abort();
-      wakeIncoming?.();
-      await muxDone;
+          ),
+        );
+        expect(f.readDirectory).not.toHaveBeenCalled();
+      } finally {
+        incomingDone = true;
+        muxStop.abort();
+        wakeIncoming?.();
+        await muxDone;
+      }
     } finally {
       await f.carrier.close();
     }

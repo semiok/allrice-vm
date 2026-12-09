@@ -277,6 +277,24 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       }
 
       const stop = new AbortController();
+      // Pseudo-random non-repetitive payloads so gzip output stays well above
+      // Next.js compression's 16 KiB chunk size (~350 KiB compressed for large.txt,
+      // ~180 KiB compressed for the JS bundle).
+      let seed = 0x12345678;
+      const nextChunk = (len: number) => {
+        const chars =
+          'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_';
+        let out = '';
+        for (let i = 0; i < len; i++) {
+          seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+          out += chars[seed >>> 26]!;
+        }
+        return out;
+      };
+      const largeTextContent = nextChunk(600_000) + '\nTAIL_MARKER';
+      const largeBundleBytes = new TextEncoder().encode(
+        `export const payload = "${nextChunk(260_000)}";\n`,
+      );
       const files = new Map<string, Buffer>([
         [
           `${employee.id}/nested/page.md`,
@@ -286,10 +304,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           `${employee.id}/small.txt`,
           Buffer.from('hello from account preview\nline two'),
         ],
-        [
-          `${employee.id}/large.txt`,
-          Buffer.from('A'.repeat(600_000) + '\nTAIL_MARKER'),
-        ],
+        [`${employee.id}/large.txt`, Buffer.from(largeTextContent)],
         [
           `${employee.id}/large.bin`,
           Buffer.from(
@@ -631,7 +646,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           revoked: stop.signal,
           acquirePrincipal,
           readImmutableGraphFor: async () => ({}),
-          readImmutableBundleFor: async () => new Uint8Array(),
+          readImmutableBundleFor: async () => largeBundleBytes,
           readAccountPreview: guestPreviewReads,
           readAccountControl: async (_secret: string, bodyJson: string) => {
             const { command, args } = JSON.parse(bodyJson) as {
@@ -750,6 +765,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           manifestSha256: 'a'.repeat(64),
           graph: {},
           injections: [],
+          readReference: async () => ({ data: largeBundleBytes }),
         } as unknown as Awaited<
           ReturnType<typeof releasedProfile.holdReleasedProfile>
         >);
@@ -777,6 +793,12 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           response: ServerResponse,
         ): Promise<void>;
       };
+      const compression = loadNext('next/dist/compiled/compression') as () => (
+        request: IncomingMessage,
+        response: ServerResponse,
+        next: () => void,
+      ) => void;
+      const compressMiddleware = compression();
       const [
         { AllRiceHttpServer, handleDEntryBrowserHttp },
         { createDEntryNativeGateway },
@@ -897,8 +919,17 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               req,
               res,
               async () => {
+                // Run Next.js's real compression middleware inside
+                // handleDEntryBrowserHttp, mirroring production next.config.ts
+                // (compress: true).
+                await new Promise<void>((resolve) =>
+                  compressMiddleware(req, res, resolve),
+                );
                 const chunks: Buffer[] = [];
                 for await (const chunk of req) chunks.push(Buffer.from(chunk));
+                const operation = url.pathname.endsWith('/bundle')
+                  ? 'bundle'
+                  : 'rpc';
                 const result = await workAsyncStorage.run(
                   { route: url.pathname },
                   () =>
@@ -911,7 +942,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                             headers,
                             body: Buffer.concat(chunks),
                           }),
-                          'rpc',
+                          operation,
                         ),
                     ),
                 );
@@ -962,7 +993,11 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       const rpc = (
         endpoint: string,
         args: Record<string, unknown>,
-        overrides: { org?: string; cookie?: string } = {},
+        overrides: {
+          org?: string;
+          cookie?: string;
+          acceptEncoding?: string;
+        } = {},
       ) =>
         fetch(webOrigin + '/api/v1/d-entry/account/rpc', {
           method: 'POST',
@@ -970,6 +1005,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             origin: webOrigin,
             cookie: overrides.cookie ?? 'allrice_session=' + login.token,
             'content-type': 'application/json',
+            'accept-encoding': overrides.acceptEncoding ?? 'gzip, deflate',
             'x-allrice-organization-id': overrides.org ?? organizationId,
             'x-allrice-workspace-id': workspaceId,
             'x-allrice-expected-viewer-id': personId,
@@ -984,6 +1020,25 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               payload: { args },
             }),
           }),
+        });
+
+      const bundle = (
+        reference: string,
+        revision: string,
+        overrides: { acceptEncoding?: string } = {},
+      ) =>
+        fetch(webOrigin + '/api/v1/d-entry/account/bundle', {
+          method: 'POST',
+          headers: {
+            origin: webOrigin,
+            cookie: 'allrice_session=' + login.token,
+            'content-type': 'application/json',
+            'accept-encoding': overrides.acceptEncoding ?? 'gzip, deflate',
+            'x-allrice-organization-id': organizationId,
+            'x-allrice-workspace-id': workspaceId,
+            'x-allrice-expected-viewer-id': personId,
+          },
+          body: JSON.stringify({ accountId, reference, revision }),
         });
 
       const connectMux = (overrides: { org?: string } = {}) => {
@@ -1043,8 +1098,17 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         colleague,
         foreignWorkspaceEmployee,
         root,
+        largeTextContent,
+        largeBundleBytes,
+        accountId,
+        webOrigin,
+        controlAccountWorkbench,
+        workAsyncStorage,
+        workUnitAsyncStorage,
+        createRequestStoreForAPI,
         seedExtraRoot,
         rpc,
+        bundle,
         connectMux,
         statements,
         locksDuringGuestRead,
@@ -1120,17 +1184,25 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         const largeStart = performance.now();
         const webWritesBeforeLarge = f.getWebWrites();
         f.statements.length = 0;
-        const largeRead = await f.rpc('workspaceFiles/read', {
-          workspaceFileScopeId: f.root.nativeSessionId,
-          path: 'large.txt',
-          range: { offset: 1, limit: 10 },
-        });
+        const largeRead = await f.rpc(
+          'workspaceFiles/read',
+          {
+            workspaceFileScopeId: f.root.nativeSessionId,
+            path: 'large.txt',
+            range: { offset: 1, limit: 10 },
+          },
+          { acceptEncoding: 'gzip' },
+        );
         expect(largeRead.status).toBe(200);
+        expect(largeRead.headers.get('cache-control')).toContain(
+          'no-transform',
+        );
+        expect(largeRead.headers.get('content-encoding')).toBeNull();
         expect(await largeRead.json()).toMatchObject({
           result: {
             ok: true,
             value: {
-              text: 'A'.repeat(600_000) + '\nTAIL_MARKER',
+              text: f.largeTextContent,
               lines: 2,
               eof: true,
             },
@@ -1145,6 +1217,39 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         const smallConnections = new Set(
           f.statements.map((s) => `${s.side}:${s.connection}`),
         ).size;
+
+        // Also verify Accept-Encoding: deflate (no gzip) does not get re-chunked by Next compression.
+        const webWritesBeforeDeflate = f.getWebWrites();
+        const deflateRead = await f.rpc(
+          'workspaceFiles/read',
+          {
+            workspaceFileScopeId: f.root.nativeSessionId,
+            path: 'large.txt',
+            range: { offset: 1, limit: 10 },
+          },
+          { acceptEncoding: 'deflate' },
+        );
+        expect(deflateRead.status).toBe(200);
+        expect(deflateRead.headers.get('content-encoding')).toBeNull();
+        expect(await deflateRead.json()).toMatchObject({
+          result: { ok: true, value: { text: f.largeTextContent } },
+        });
+        expect(f.getWebWrites() - webWritesBeforeDeflate).toBe(1);
+
+        // Verify operation === 'bundle' (260 KB JS with Accept-Encoding: gzip) publishes in 1 Web tx.
+        const webWritesBeforeBundle = f.getWebWrites();
+        const bundleRes = await f.bundle('plugins/test.js', 'rev-1', {
+          acceptEncoding: 'gzip',
+        });
+        expect(bundleRes.status).toBe(200);
+        expect(bundleRes.headers.get('cache-control')).toContain(
+          'no-transform',
+        );
+        expect(bundleRes.headers.get('content-encoding')).toBeNull();
+        expect(await bundleRes.text()).toBe(
+          new TextDecoder().decode(f.largeBundleBytes),
+        );
+        expect(f.getWebWrites() - webWritesBeforeBundle).toBe(1);
 
         const largeBinStart = performance.now();
         const webWritesBeforeLargeBin = f.getWebWrites();
@@ -1221,7 +1326,33 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         // Zero PG transactions/locks held while Guest reads files.
         expect(f.locksDuringGuestRead.every((count) => count === 0)).toBe(true);
 
-        // 2-pre. Mid-flight A2 revocation freeze on 600 KB binary readBytes leaks strictly 0 bytes.
+        // 2-pre. Mid-flight A2 revocation freeze on 600 KB gzip JSON read AND 600 KB binary
+        // readBytes leaks strictly 0 bytes under Next.js compression middleware.
+        const webWritesBeforeLargeJsonFreeze = f.getWebWrites();
+        f.setBeforeBrowserWrite(async () => {
+          f.setBeforeBrowserWrite(undefined);
+          await f.db`insert into allrice_d_entry_a2_revocation_freezes(
+              organization_id,scope_kind,workspace_id,subject_id,cutoff,retry_until)
+            values(${f.organizationId},'instance',${f.workspaceId},${f.employee.id},
+              1,clock_timestamp()+interval '1 minute')`;
+        });
+        try {
+          const midFrozenLargeJson = await f.rpc(
+            'workspaceFiles/read',
+            {
+              workspaceFileScopeId: f.root.nativeSessionId,
+              path: 'large.txt',
+              range: { offset: 1, limit: 10 },
+            },
+            { acceptEncoding: 'gzip' },
+          );
+          expect(midFrozenLargeJson.ok).toBe(false);
+          expect(f.getWebWrites() - webWritesBeforeLargeJsonFreeze).toBe(0);
+          expect((await midFrozenLargeJson.arrayBuffer()).byteLength).toBe(0);
+        } finally {
+          await f.db`delete from allrice_d_entry_a2_revocation_freezes where subject_id=${f.employee.id}`;
+        }
+
         const webWritesBeforeLargeFreeze = f.getWebWrites();
         f.setBeforeBrowserWrite(async () => {
           f.setBeforeBrowserWrite(undefined);
@@ -1241,6 +1372,157 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           expect((await midFrozenLargeBin.arrayBuffer()).byteLength).toBe(0);
         } finally {
           await f.db`delete from allrice_d_entry_a2_revocation_freezes where subject_id=${f.employee.id}`;
+        }
+
+        // 2-cap. Bounded buffering enforces 34 MiB cap on regular RPCs (rejecting oversize
+        // content-length, oversize chunked streams, and aborted requests) while permitting
+        // >34 MiB (up to 52 MiB) for session/attachment downloads.
+        let stubMode:
+          | 'oversize-header'
+          | 'attachment-35m-body'
+          | 'attachment-53m-header'
+          | 'oversize-chunked'
+          | 'hang' = 'oversize-header';
+        let chunkedCancelled = false;
+        const capStub = createServer((req, res) => {
+          req.resume();
+          if (stubMode === 'oversize-header') {
+            res.writeHead(200, {
+              'content-type': 'application/octet-stream',
+              'content-length': String(35 * 1024 * 1024),
+            });
+            res.end();
+            return;
+          }
+          if (stubMode === 'attachment-35m-body') {
+            // 35 MiB (> 34 MiB preview cap, < 52 MiB attachment cap):
+            // must succeed with HTTP 200 and full 35 MiB intact.
+            const payload = Buffer.alloc(35 * 1024 * 1024, 0x61);
+            res.writeHead(200, {
+              'content-type': 'application/octet-stream',
+              'content-length': String(payload.byteLength),
+            });
+            res.end(payload);
+            return;
+          }
+          if (stubMode === 'attachment-53m-header') {
+            res.writeHead(200, {
+              'content-type': 'application/octet-stream',
+              'content-length': String(53 * 1024 * 1024),
+            });
+            res.end();
+            return;
+          }
+          if (stubMode === 'oversize-chunked') {
+            res.writeHead(200, { 'content-type': 'application/octet-stream' });
+            const mega = Buffer.alloc(1024 * 1024, 0x41);
+            let sent = 0;
+            const pump = () => {
+              while (sent < 40 && !res.destroyed) {
+                sent++;
+                if (!res.write(mega)) {
+                  res.once('drain', pump);
+                  return;
+                }
+              }
+            };
+            res.on('close', () => {
+              chunkedCancelled = true;
+            });
+            pump();
+            return;
+          }
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.write('{"partial":');
+        });
+        capStub.listen(0, '127.0.0.1');
+        await once(capStub, 'listening');
+        const capStubOrigin =
+          'http://127.0.0.1:' + (capStub.address() as AddressInfo).port;
+        const savedWorkerOrigin = process.env.ALLRICE_WORKER_INTERNAL_URL;
+        process.env.ALLRICE_WORKER_INTERNAL_URL = capStubOrigin;
+        const callCapRpc = async (
+          endpoint: string,
+          signal?: AbortSignal,
+        ): Promise<Response> => {
+          const url = new URL(f.webOrigin + '/api/v1/d-entry/account/rpc');
+          const reqHeaders = new Headers({
+            origin: f.webOrigin,
+            cookie: 'allrice_session=' + f.login.token,
+            'content-type': 'application/json',
+            'x-allrice-organization-id': f.organizationId,
+            'x-allrice-workspace-id': f.workspaceId,
+            'x-allrice-expected-viewer-id': f.personId,
+          });
+          const bodyText = JSON.stringify({
+            accountId: f.accountId,
+            endpoint,
+            envelope: JSON.stringify({
+              type: 'client-request',
+              rpcId: randomUUID(),
+              method: endpoint,
+              payload: { args: {} },
+            }),
+          });
+          const fakeReq = {
+            headers: Object.fromEntries(reqHeaders.entries()),
+            url: url.pathname,
+            method: 'POST',
+          } as unknown as IncomingMessage;
+          return f.workAsyncStorage.run({ route: url.pathname }, () =>
+            f.workUnitAsyncStorage.run(
+              f.createRequestStoreForAPI(fakeReq, url),
+              () =>
+                f.controlAccountWorkbench(
+                  new Request(url, {
+                    method: 'POST',
+                    headers: reqHeaders,
+                    body: bodyText,
+                    signal,
+                  }),
+                  'rpc',
+                ),
+            ),
+          );
+        };
+        try {
+          stubMode = 'oversize-header';
+          const tooBigPreview = await callCapRpc('workspaceFiles/readBytes');
+          expect(tooBigPreview.status).toBe(503);
+
+          // 35 MiB session/attachment (> 34 MiB preview cap, < 52 MiB attachment cap) succeeds with HTTP 200!
+          stubMode = 'attachment-35m-body';
+          const att35m = await callCapRpc('session/attachment');
+          expect(att35m.status).toBe(200);
+          expect((await att35m.arrayBuffer()).byteLength).toBe(
+            35 * 1024 * 1024,
+          );
+
+          // 53 MiB session/attachment (> 52 MiB attachment cap) is rejected with 503.
+          stubMode = 'attachment-53m-header';
+          const att53m = await callCapRpc('session/attachment');
+          expect(att53m.status).toBe(503);
+
+          // Oversize chunked stream exceeding 34 MiB is cancelled and rejected with 503.
+          stubMode = 'oversize-chunked';
+          const tooBigChunked = await callCapRpc('workspaceFiles/readBytes');
+          expect(tooBigChunked.status).toBe(503);
+          await vi.waitFor(() => expect(chunkedCancelled).toBe(true));
+
+          // Client abort mid-read returns 503 cleanly without leaking a bound reply.
+          stubMode = 'hang';
+          const abortCtrl = new AbortController();
+          const abortedPromise = callCapRpc(
+            'workspaceFiles/read',
+            abortCtrl.signal,
+          );
+          setTimeout(() => abortCtrl.abort(Error('CLIENT_GONE')), 50);
+          const abortedRes = await abortedPromise;
+          expect(abortedRes.status).toBe(503);
+        } finally {
+          process.env.ALLRICE_WORKER_INTERNAL_URL = savedWorkerOrigin;
+          capStub.closeAllConnections();
+          await new Promise<void>((resolve) => capStub.close(() => resolve()));
         }
 
         // 2a. Verify concurrent FOR SHARE reader on account_hosts does not block preview.
@@ -2257,6 +2539,136 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         } finally {
           await f.db`delete from allrice_d_entry_a2_revocation_freezes where subject_id=${f.employee.id}`;
         }
+
+        // 9. Immediate (<100ms after attach) uplink write cutoff on A2 freeze & root archival:
+        // zero blind window — shell input must NEVER reach Guest terminalInputs!
+        const uplinkA2Root = await f.seedExtraRoot(
+          f.colleague,
+          'Immediate uplink A2 root',
+        );
+        expect(
+          (
+            await f.rpc('terminal/create', {
+              agentId: uplinkA2Root.nativeSessionId,
+              request: { id: 'term-uplink-a2', cols: 80, rows: 24 },
+            })
+          ).status,
+        ).toBe(200);
+        mux2.ws.send(
+          JSON.stringify({
+            type: 'open',
+            streamId: 'attach-uplink-a2',
+            endpoint: 'terminal/attach',
+            payload: {
+              args: {
+                agentId: uplinkA2Root.nativeSessionId,
+                id: 'term-uplink-a2',
+              },
+            },
+          }),
+        );
+        await vi.waitFor(() =>
+          expect(mux2.frames).toContainEqual(
+            expect.objectContaining({
+              type: 'item',
+              streamId: 'attach-uplink-a2',
+              value: expect.objectContaining({ type: 'snapshot' }),
+            }),
+          ),
+        );
+        await f.db`insert into allrice_d_entry_a2_revocation_freezes(
+            organization_id,scope_kind,workspace_id,subject_id,cutoff,retry_until)
+          values(${f.organizationId},'instance',${f.workspaceId},${f.colleague.id},
+            1,clock_timestamp()+interval '1 minute')`;
+        try {
+          // Send immediately (<50ms after attach) without waiting for any 950ms window.
+          mux2.ws.send(
+            JSON.stringify({
+              type: 'item',
+              streamId: 'attach-uplink-a2',
+              value: {
+                type: 'write',
+                sequence: 1,
+                data: 'FORBIDDEN_A2_UPLINK\r',
+              },
+            }),
+          );
+          await vi.waitFor(() =>
+            expect(mux2.frames).toContainEqual(
+              expect.objectContaining({
+                type: 'error',
+                streamId: 'attach-uplink-a2',
+              }),
+            ),
+          );
+          expect(
+            f.terminalInputs.some((entry) =>
+              JSON.stringify(entry).includes('FORBIDDEN_A2_UPLINK'),
+            ),
+          ).toBe(false);
+        } finally {
+          await f.db`delete from allrice_d_entry_a2_revocation_freezes where subject_id=${f.colleague.id}`;
+        }
+
+        const uplinkArchiveRoot = await f.seedExtraRoot(
+          f.colleague,
+          'Immediate uplink archive root',
+        );
+        expect(
+          (
+            await f.rpc('terminal/create', {
+              agentId: uplinkArchiveRoot.nativeSessionId,
+              request: { id: 'term-uplink-archive', cols: 80, rows: 24 },
+            })
+          ).status,
+        ).toBe(200);
+        mux2.ws.send(
+          JSON.stringify({
+            type: 'open',
+            streamId: 'attach-uplink-archive',
+            endpoint: 'terminal/attach',
+            payload: {
+              args: {
+                agentId: uplinkArchiveRoot.nativeSessionId,
+                id: 'term-uplink-archive',
+              },
+            },
+          }),
+        );
+        await vi.waitFor(() =>
+          expect(mux2.frames).toContainEqual(
+            expect.objectContaining({
+              type: 'item',
+              streamId: 'attach-uplink-archive',
+              value: expect.objectContaining({ type: 'snapshot' }),
+            }),
+          ),
+        );
+        await f.db`update allrice_chat_sessions set archived_at=clock_timestamp() where id=${uplinkArchiveRoot.threadId}`;
+        mux2.ws.send(
+          JSON.stringify({
+            type: 'item',
+            streamId: 'attach-uplink-archive',
+            value: {
+              type: 'write',
+              sequence: 1,
+              data: 'FORBIDDEN_ARCHIVE_UPLINK\r',
+            },
+          }),
+        );
+        await vi.waitFor(() =>
+          expect(mux2.frames).toContainEqual(
+            expect.objectContaining({
+              type: 'error',
+              streamId: 'attach-uplink-archive',
+            }),
+          ),
+        );
+        expect(
+          f.terminalInputs.some((entry) =>
+            JSON.stringify(entry).includes('FORBIDDEN_ARCHIVE_UPLINK'),
+          ),
+        ).toBe(false);
       } finally {
         await f.close();
       }
