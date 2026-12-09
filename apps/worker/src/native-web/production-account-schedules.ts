@@ -141,7 +141,7 @@ export async function readProductionAccountSchedule(
 
   let revision:
     Pick<DEntryIdentity, 'employeeRevision' | 'employeeVersionId'> | undefined;
-  const prove = async (active: AbortSignal, write = false) => {
+  const prove = async (active: AbortSignal, offer?: () => void) => {
     await assertCurrent(active);
     return withDEntryEmployeeSessionAuthority(
       context,
@@ -165,15 +165,17 @@ export async function readProductionAccountSchedule(
             and ${accountDelegationPublished(tx)}`;
         if (!visible || (await isAccountBrandMediaAiRoot(tx, origin)))
           throw denied();
-        // The local and Guest write markers are already live. Join an earlier
-        // provider first write, then release all PG locks before the native RPC.
-        let deadline: number | undefined;
-        if (write) {
+        // Join an earlier first write and hand off the local request while
+        // authority is pinned. Only the owner awaits the Guest reply.
+        if (offer) {
           await lockAccountSchedule(tx, host, sessionId, id, true);
-          deadline = await readDEntryLoginDispatchDeadline(tx, context);
+          const deadline = await readDEntryLoginDispatchDeadline(tx, context);
+          checking.throwIfAborted();
+          if (performance.now() >= deadline) throw denied();
+          offer();
         }
         checking.throwIfAborted();
-        return { current, deadline };
+        return current;
       },
     );
   };
@@ -185,18 +187,14 @@ export async function readProductionAccountSchedule(
     endpoint,
     parsed,
     async (active) => {
-      const { current } = await prove(active);
+      const current = await prove(active);
       revision ??= current;
     },
     signal,
     endpoint === 'schedule/history'
       ? undefined
-      : async (active) => {
-          const { deadline } = await prove(active, true);
-          return () => {
-            if (deadline === undefined || performance.now() >= deadline)
-              throw denied();
-          };
+      : async (active, offer) => {
+          await prove(active, offer);
         },
   );
   if (!revision) throw denied();

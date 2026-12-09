@@ -1217,7 +1217,10 @@ export async function openNativeWebOwner(input: {
   const scheduleSelector = z.object({
     request: z.object({ sessionId: z.string(), id: z.string() }),
   });
-  type ScheduleWriteAdmission = (signal: AbortSignal) => Promise<() => void>;
+  type ScheduleWriteAdmission = (
+    signal: AbortSignal,
+    offer: () => void,
+  ) => Promise<void>;
   async function mutateSchedule<T>(
     { sessionId, id }: z.infer<typeof scheduleSelector>['request'],
     caller: AbortSignal,
@@ -1262,6 +1265,26 @@ export async function openNativeWebOwner(input: {
       );
       if (joined !== 'true') throw new PersonVmError('RUNTIME_NOT_READY');
     };
+    let offered: Promise<T> | undefined;
+    const offer = () => {
+      current.throwIfAborted();
+      if (offered) throw new PersonVmError('LEASE_CONFLICT');
+      if (previous) previous.current = false;
+      offered = readAfterDispatch(caller, input.cleanupTimeoutMs, (active) =>
+        withLinkedAbortSignal([active, deadline], read),
+      );
+      // Admission may still be committing while the exact reply arrives.
+      void offered.catch(() => {});
+    };
+    const finish = async (reply: Promise<T>) => {
+      try {
+        const result = await reply;
+        await settle();
+        return result;
+      } catch (error) {
+        return uncertain(error);
+      }
+    };
     try {
       if (writeCarrierReady) {
         const entered = await withLinkedAbortSignal(
@@ -1276,29 +1299,17 @@ export async function openNativeWebOwner(input: {
       }
       try {
         current.throwIfAborted();
-        // Admission completes on the host before sending the exact native
-        // mutation. Keep the same marker until the Guest proves settlement.
-        const assertAdmitted = await admitWrite?.(current);
-        current.throwIfAborted();
-        assertAdmitted?.();
-        // The short exclusive fence has joined earlier first writes. A
-        // pending marker blocks new guards without invalidating those writers.
-        if (previous) previous.current = false;
+        // The admission owns the synchronous offer. Join the exact reply
+        // after admission ends and keep the marker through that join.
+        if (admitWrite) await admitWrite(current, offer);
+        else offer();
+        if (!offered) throw new PersonVmError('RUNTIME_NOT_READY');
       } catch (error) {
-        await settle().catch(uncertain);
+        if (offered) await finish(offered);
+        else await settle().catch(uncertain);
         throw error;
       }
-      try {
-        const reply = await readAfterDispatch(
-          caller,
-          input.cleanupTimeoutMs,
-          (active) => withLinkedAbortSignal([active, deadline], read),
-        );
-        await settle();
-        return reply;
-      } catch (error) {
-        return uncertain(error);
-      }
+      return await finish(offered);
     } finally {
       write.pending = false;
       if (write.readers === 0) {

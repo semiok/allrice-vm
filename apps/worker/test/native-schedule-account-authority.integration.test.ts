@@ -155,6 +155,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
     function owner(
       afterMarker: () => Promise<void>,
       nativeDelete: () => Promise<boolean>,
+      afterAdmission: () => void | Promise<void> = () => {},
     ) {
       return {
         runSchedule: vi.fn<NativeWebOwner['runSchedule']>(
@@ -165,10 +166,15 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               );
             await current(caller);
             await afterMarker();
-            const assertAdmitted = await admit(caller);
-            caller.throwIfAborted();
-            assertAdmitted();
-            const deleted = await nativeDelete();
+            let offered: Promise<boolean> | undefined;
+            await admit(caller, () => {
+              expect(offered).toBeUndefined();
+              offered = nativeDelete();
+              void offered.catch(() => {});
+            });
+            await afterAdmission();
+            expect(offered).toBeDefined();
+            const deleted = await offered!;
             const { request } = TYPERT_REMOTE.methods[endpoint]
               .input()
               .create()
@@ -235,13 +241,14 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       const f = await setup();
       const { priorWrite, releaseShared } = await holdSharedFirstWrite(f);
       const offered = deferredPromptFact<void>();
+      const admitted = deferredPromptFact<void>();
       const confirm = deferredPromptFact<void>();
       const nativeDelete = vi.fn(async () => {
         offered.resolve();
         await confirm.promise;
         return true;
       });
-      const guest = owner(async () => {}, nativeDelete);
+      const guest = owner(async () => {}, nativeDelete, admitted.resolve);
       const result = readProductionAccountSchedule(
         {
           ...f,
@@ -260,6 +267,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         releaseShared.resolve();
         await priorWrite;
         await offered.promise;
+        await Promise.race([admitted.promise, result]);
         await noGuestWaitLocks(f.db, 'waiting for exact delete');
         expect(f.directory).not.toHaveBeenCalled();
         expect(guest.runSchedule.mock.calls.map(([method]) => method)).toEqual([
@@ -354,6 +362,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
     it('withholds publication when the employee revision changes while awaiting the native receipt', async () => {
       const f = await setup();
       const offered = deferredPromptFact<void>();
+      const admitted = deferredPromptFact<void>();
       const confirm = deferredPromptFact<void>();
       const nativeDelete = vi.fn(async () => {
         offered.resolve();
@@ -363,7 +372,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       const result = readProductionAccountSchedule(
         {
           ...f,
-          owner: owner(async () => {}, nativeDelete),
+          owner: owner(async () => {}, nativeDelete, admitted.resolve),
           assertCurrent: async (active) => active.throwIfAborted(),
         },
         'schedule/delete',
@@ -373,6 +382,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       void result.catch(offered.reject);
       try {
         await offered.promise;
+        await Promise.race([admitted.promise, result]);
         await noGuestWaitLocks(f.db, 'awaiting receipt before revision change');
         const edited = await updateEmployeeInstance(f.context, f.employee.id, {
           workspaceId: f.employee.workspaceId,
@@ -383,6 +393,73 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         expect(edited.revision).not.toBe(f.employee.revision);
       } finally {
         confirm.resolve();
+      }
+      await expect(result).rejects.toMatchObject({
+        code: 'authorization_denied',
+      });
+      expect(nativeDelete).toHaveBeenCalledOnce();
+    });
+
+    it('offers under the login fence before a waiting revocation can commit', async () => {
+      const f = await setup();
+      const { priorWrite, releaseShared } = await holdSharedFirstWrite(f);
+      const offered = deferredPromptFact<void>();
+      const confirm = deferredPromptFact<void>();
+      let revoked = false;
+      let revoke: Promise<void> | undefined;
+      const nativeDelete = vi.fn(async () => {
+        expect(revoked).toBe(false);
+        offered.resolve();
+        await confirm.promise;
+        return true;
+      });
+      const guest = owner(
+        async () => {},
+        nativeDelete,
+        () => revoke,
+      );
+      const result = readProductionAccountSchedule(
+        {
+          ...f,
+          owner: guest,
+          assertCurrent: async (active) => active.throwIfAborted(),
+        },
+        'schedule/delete',
+        { request: f.selector },
+        signal,
+      );
+      void result.catch(offered.reject);
+      void offered.promise.catch(() => {});
+      try {
+        await observeExclusiveWait(f.db);
+        revoke = f.db`/* t4 queued login revocation */ update allrice_sessions
+          set revoked_at=clock_timestamp() where id=${f.context.sessionId}`.then(
+          () => {
+            revoked = true;
+          },
+        );
+        void revoke.catch(offered.reject);
+        await vi.waitFor(
+          async () => {
+            const [waiting] = await f.db<{ waiting: boolean }[]>`
+            select exists (select 1 from pg_stat_activity where datname=current_database()
+              and wait_event_type='Lock' and query like '/* t4 queued login revocation */%') waiting`;
+            expect(waiting?.waiting).toBe(true);
+          },
+          { timeout: 2_000, interval: 10 },
+        );
+        releaseShared.resolve();
+        await offered.promise;
+        await revoke;
+        await noGuestWaitLocks(
+          f.db,
+          'awaiting accepted delete after revocation',
+        );
+      } finally {
+        releaseShared.resolve();
+        confirm.resolve();
+        await priorWrite;
+        await revoke;
       }
       await expect(result).rejects.toMatchObject({
         code: 'authorization_denied',

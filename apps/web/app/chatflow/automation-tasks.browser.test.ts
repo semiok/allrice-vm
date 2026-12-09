@@ -253,10 +253,14 @@ suite(
         keepOperationPending: false,
         denyExact: null as 401 | 403 | 404 | null,
         holdNextExact: false,
+        holdNextPatchAck: false,
+        denyCatalog: false,
+        holdNextActive: false,
       };
       const heldStops: Array<{ method: string; respond: () => Promise<void> }> =
         [];
       const heldManual: Array<{ respond: () => Promise<void> }> = [];
+      const heldCatalog: Array<() => Promise<void>> = [];
       const errors: string[] = [];
       page.on('pageerror', (e) => errors.push(e.message));
       // A real browser and real component, with no request outside this fixture.
@@ -464,6 +468,10 @@ suite(
             task: structuredClone(current),
           };
           operations.set(body.operationId, operation);
+          if (state.holdNextPatchAck) {
+            state.holdNextPatchAck = false;
+            return;
+          }
           if (state.dropAck) {
             state.dropAck = false;
             await route.abort();
@@ -551,7 +559,8 @@ suite(
           'awaiting_input',
         ].includes(status);
 
-        await route.fulfill({
+        if (state.denyCatalog) return route.fulfill({ status: 403, json: {} });
+        const pageData = {
           json: {
             tasks:
               task.name.includes(filter) &&
@@ -564,7 +573,14 @@ suite(
                 : [],
             nextCursor: null,
           },
-        });
+        };
+        if (state.holdNextActive && requestedStatus === 'active') {
+          state.holdNextActive = false;
+          const frozen = structuredClone(pageData);
+          heldCatalog.push(() => route.fulfill(frozen));
+          return;
+        }
+        await route.fulfill(pageData);
       });
       await page.goto(options.markers ? origin + '/?markers=1' : origin);
       await page.getByRole('button', { name: /喝水/ }).waitFor();
@@ -582,6 +598,7 @@ suite(
         errors,
         heldStops,
         heldManual,
+        heldCatalog,
         manualRequests: (method?: string) =>
           requests.filter(
             (r) =>
@@ -1191,6 +1208,28 @@ suite(
         await f.close();
       }
     });
+    it('drops an older active page when another reader gets a workspace denial', async () => {
+      const f = await fixture(1280, { markers: true });
+      try {
+        const markers = f.page.getByLabel('会话任务', { exact: true });
+        await expect.poll(() => markers.textContent()).toBe('喝水');
+        f.state.holdNextActive = true;
+        await f.page
+          .getByRole('button', { name: '进行中', exact: true })
+          .click();
+        await expect.poll(() => f.heldCatalog.length).toBe(1);
+        f.state.denyCatalog = true;
+        await f.page.evaluate(() => window.dispatchEvent(new Event('focus')));
+        await f.page.getByRole('alert').waitFor();
+        await expect.poll(() => markers.textContent()).toBe('');
+        await f.heldCatalog[0]!().catch(() => {});
+        expect(await f.page.getByRole('button', { name: /喝水/ }).count()).toBe(
+          0,
+        );
+      } finally {
+        await f.close();
+      }
+    });
     it.each([401, 403, 404] as const)(
       'clears the detail and stops exact polling after a %i',
       async (status) => {
@@ -1232,6 +1271,27 @@ suite(
           .click();
         await f.page.getByText('设置已更新。', { exact: true }).waitFor();
         expect(f.requests.filter((r) => r.operationId)).toHaveLength(2);
+        expect(f.requests.filter((r) => r.method === 'PATCH')).toHaveLength(1);
+      } finally {
+        await f.close();
+      }
+    });
+    it('unlocks the editor when the exact receipt settles ahead of the PATCH response', async () => {
+      const f = await fixture();
+      try {
+        await f.open();
+        f.state.holdNextPatchAck = true;
+        await f.page
+          .getByRole('button', { name: '暂停任务', exact: true })
+          .click();
+        await f.page.getByText('设置已更新。', { exact: true }).waitFor();
+        await expect
+          .poll(() =>
+            f.page
+              .getByRole('button', { name: '恢复任务', exact: true })
+              .isEnabled(),
+          )
+          .toBe(true);
         expect(f.requests.filter((r) => r.method === 'PATCH')).toHaveLength(1);
       } finally {
         await f.close();
