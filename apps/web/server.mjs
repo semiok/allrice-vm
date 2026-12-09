@@ -206,18 +206,26 @@ export function handleDEntryBrowserHttp(
           if (!scope || !token) throw Error('D_ENTRY_PUBLICATION_SCOPE');
           if (response.writableNeedDrain)
             await once(response, 'drain', { signal: stop.signal });
-          const assertNavigation = scope.navigation
+          const navigation = scope.navigation
             ? await claimNavigation(scope)
             : undefined;
           let ready = false;
-          await publish(scope, token, stop.signal, () => {
-            stop.signal.throwIfAborted();
-            if (response.destroyed || response.writableEnded)
-              throw Error('D_ENTRY_PUBLICATION_CLOSED');
-            assertNavigation?.();
-            ready = writeNative(write);
-            handedOff = true;
-          });
+          try {
+            await publish(scope, token, stop.signal, () => {
+              stop.signal.throwIfAborted();
+              navigation?.assert();
+              if (response.destroyed || response.writableEnded)
+                throw Error('D_ENTRY_PUBLICATION_CLOSED');
+              try {
+                ready = writeNative(write);
+                handedOff = true;
+              } finally {
+                navigation?.release();
+              }
+            });
+          } finally {
+            navigation?.release();
+          }
           if (notifyDrain && ready && !response.destroyed)
             response.emit('drain');
         })

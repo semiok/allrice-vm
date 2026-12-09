@@ -8,14 +8,21 @@ import {
   accountPortalDeadlineHeader,
 } from '@allrice/contracts';
 import {
+  accountNavigationClaimPrefix,
+  accountNavigationReceiptPrefix,
+  accountNavigationReleasePrefix,
   accountPublicationPeerHeader,
+  bindDEntryAccountHttpPublication,
   DataAccessError,
   DEntryAccountPublicationSourceDenied,
 } from '@allrice/database';
 import { WebSocket, WebSocketServer } from 'ws';
 import { afterEach, expect, it, vi } from 'vitest';
-import { AllRiceHttpServer } from '../server.mjs';
-import { createDEntryNativeGateway } from './d-entry-native.mjs';
+import { AllRiceHttpServer, handleDEntryBrowserHttp } from '../server.mjs';
+import {
+  claimDEntryBrowserNavigation,
+  createDEntryNativeGateway,
+} from './d-entry-native.mjs';
 import {
   nativeEntryServer,
   deferred,
@@ -769,4 +776,205 @@ it('isolates single-stream source denial on batched mux frames without closing t
   expect((await closed)[0]).toBe(1011);
   expect(f.publishAccount).toHaveBeenCalledTimes(callsBeforeInvalid);
   expect(received).toHaveLength(3 + 260 + 1);
+});
+
+it('invalidates navigation guard locally before sending release ping and blocks post-release writes with zero extra bytes', async () => {
+  let upstream;
+  const f = await fixture((url, options) => {
+    upstream = new WebSocket(url, options);
+    return upstream;
+  });
+  const worker = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  await once(worker, 'listening');
+  cleanups.push(async () => {
+    for (const peer of worker.clients) peer.terminate();
+    await new Promise((resolve) => worker.close(resolve));
+  });
+  vi.stubEnv(
+    'ALLRICE_WORKER_INTERNAL_URL',
+    'http://127.0.0.1:' + worker.address().port,
+  );
+  f.probe.mockImplementationOnce(
+    async () => new Response(null, { status: 204 }),
+  );
+  const accountId = '9cb1d03d-297f-4d77-86fc-a02649d9156c';
+  const query = new URLSearchParams({
+    accountId,
+    organizationId: f.worker.identity.organizationId,
+    workspaceId: f.worker.identity.workspaceId,
+    brandMedia: '1',
+  });
+  const token = 'original_browser_session_token';
+  const joined = once(worker, 'connection');
+  const browser = new WebSocket(
+    f.origin.replace('http:', 'ws:') + '/api/v1/d-entry/account-mux?' + query,
+    {
+      headers: {
+        cookie: 'allrice_session=' + token,
+        origin: f.origin,
+      },
+    },
+  );
+  cleanups.push(() => browser.terminate());
+  const opened = once(browser, 'open');
+  const [peer, request] = await joined;
+  await opened;
+  const publicationPeer = request.headers[accountPublicationPeerHeader];
+  expect(publicationPeer).toBeTypeOf('string');
+
+  const connectionId = randomUUID();
+  const claims = [];
+  const releases = [];
+  let holdReceipt = false;
+  peer.on('ping', (payload) => {
+    const text = payload.toString();
+    if (text.startsWith(accountNavigationClaimPrefix)) {
+      const [claimId, connId, seq] = text
+        .slice(accountNavigationClaimPrefix.length)
+        .split(' ');
+      claims.push({ claimId, connId, seq });
+      if (!holdReceipt)
+        peer.pong(accountNavigationReceiptPrefix + claimId + ' 750');
+    } else if (text.startsWith(accountNavigationReleasePrefix)) {
+      releases.push(text.slice(accountNavigationReleasePrefix.length));
+    }
+  });
+
+  const navScope = (sequence) => ({
+    organizationId: f.worker.identity.organizationId,
+    personId: f.worker.identity.personId,
+    workspaceId: f.worker.identity.workspaceId,
+    loginSessionId: randomUUID(),
+    sources: [],
+    navigation: {
+      accountId,
+      peer: publicationPeer,
+      connectionId,
+      sequence,
+    },
+  });
+
+  // 1. Direct guard lifecycle: assert passes before release, local guard is ALREADY
+  //    invalidated BEFORE worker.ping(release) is invoked, throws immediately after
+  //    release, and repeated release() is idempotent (only one release ping sent).
+  const guard = await claimDEntryBrowserNavigation(
+    navScope(1),
+    token,
+    new globalThis.AbortController().signal,
+  );
+  expect(() => guard.assert()).not.toThrow();
+  let retiredBeforePing = false;
+  const originalPing = upstream.ping.bind(upstream);
+  const pingSpy = vi
+    .spyOn(upstream, 'ping')
+    .mockImplementation((data, mask, cb) => {
+      if (
+        typeof data === 'string' &&
+        data.startsWith(accountNavigationReleasePrefix)
+      ) {
+        try {
+          guard.assert();
+        } catch (error) {
+          retiredBeforePing = error?.message === 'D_ENTRY_NAVIGATION_RETIRED';
+        }
+      }
+      return originalPing(data, mask, cb);
+    });
+  try {
+    guard.release();
+  } finally {
+    pingSpy.mockRestore();
+  }
+  expect(retiredBeforePing).toBe(true);
+  expect(() => guard.assert()).toThrow('D_ENTRY_NAVIGATION_RETIRED');
+  guard.release();
+  await vi.waitFor(() => expect(releases).toEqual([claims[0].claimId]));
+
+  // 2. Aborting while awaiting claim receipt still releases any claim Worker may have granted.
+  holdReceipt = true;
+  const aborting = new globalThis.AbortController();
+  const pendingClaim = claimDEntryBrowserNavigation(
+    navScope(2),
+    token,
+    aborting.signal,
+  );
+  await vi.waitFor(() => expect(claims).toHaveLength(2));
+  aborting.abort(Error('caller cancelled'));
+  await expect(pendingClaim).rejects.toThrow('caller cancelled');
+  await vi.waitFor(() =>
+    expect(releases).toEqual([claims[0].claimId, claims[1].claimId]),
+  );
+  holdReceipt = false;
+
+  // 3. HTTP handleDEntryBrowserHttp: reusing the same claim after writeNative returns
+  //    (while response is still open!) throws D_ENTRY_NAVIGATION_RETIRED and writes 0 extra bytes.
+  let secondAttemptError;
+  let httpNativeWriteCount = 0;
+  let publishMode = 'reuse-after-release';
+  const finishOpenChunk = deferred();
+  f.server.on('request', (req, res) => {
+    const originalWrite = res.write.bind(res);
+    res.write = (...args) => {
+      httpNativeWriteCount++;
+      return originalWrite(...args);
+    };
+    void handleDEntryBrowserHttp(
+      req,
+      res,
+      async () => {
+        bindDEntryAccountHttpPublication(
+          navScope(publishMode === 'reuse-after-release' ? 3 : 4),
+        );
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.write('{"chunk":1}');
+        if (publishMode === 'reuse-after-release') {
+          await finishOpenChunk.promise;
+        }
+        res.end();
+      },
+      async (_proof, _token, signal, enqueue) => {
+        signal.throwIfAborted();
+        if (publishMode === 'deny-before-write')
+          throw new DEntryAccountPublicationSourceDenied();
+        enqueue();
+        if (secondAttemptError === undefined) {
+          try {
+            enqueue();
+          } catch (error) {
+            secondAttemptError = error;
+          }
+          finishOpenChunk.resolve();
+        }
+      },
+    );
+  });
+
+  const reusedReply = await globalThis.fetch(
+    f.origin + '/api/v1/d-entry/account/select',
+    {
+      method: 'POST',
+      headers: { cookie: 'allrice_session=' + token },
+    },
+  );
+  expect(reusedReply.status).toBe(200);
+  expect(await reusedReply.text()).toBe('{"chunk":1}');
+  expect(httpNativeWriteCount).toBe(1);
+  expect(secondAttemptError).toBeInstanceOf(Error);
+  expect(secondAttemptError.message).toBe('D_ENTRY_NAVIGATION_RETIRED');
+  await vi.waitFor(() => expect(releases).toContain(claims[2].claimId));
+
+  // 4. Failed publication still releases the claimed lease via finally and delivers 0 body bytes.
+  publishMode = 'deny-before-write';
+  httpNativeWriteCount = 0;
+  const deniedReply = await globalThis.fetch(
+    f.origin + '/api/v1/d-entry/account/select',
+    {
+      method: 'POST',
+      headers: { cookie: 'allrice_session=' + token },
+    },
+  );
+  expect(deniedReply.status).toBe(403);
+  expect(await deniedReply.text()).toBe('');
+  expect(httpNativeWriteCount).toBe(0);
+  await vi.waitFor(() => expect(releases).toContain(claims[3].claimId));
 });
