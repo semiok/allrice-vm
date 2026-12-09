@@ -2452,6 +2452,35 @@ function extractPreTurnCompactionRange(session, messages) {
   return null;
 }
 
+function resolveDeferredCompactionSpan(session, pending, turn) {
+  const surfaceNodes = session.surface?.nodes ?? [];
+  const expected = pending.shadowedSeqs;
+  if (!expected?.length || surfaceNodes.length < expected.length) return null;
+  const firstEvent = session.eventAt(surfaceNodes[0]);
+  const startIdx = firstEvent?.type === 'system/message' ? 1 : 0;
+  const endIdx = startIdx + expected.length - 1;
+  if (endIdx >= surfaceNodes.length) return null;
+  for (let offset = 0; offset < expected.length; offset += 1) {
+    const actualSeq = surfaceNodes[startIdx + offset];
+    const oldSeq = expected[offset];
+    if (actualSeq === oldSeq) continue;
+    // Under systemPromptUpdate: 'in-history', dsh-agent-loop step() clears
+    // prior in-history system/message nodes in place when startsSeries is true.
+    const replaced = session.eventAt(actualSeq);
+    if (
+      replaced?.type !== 'system/message' ||
+      replaced.data?.turn !== turn ||
+      replaced.surfaceOp?.op !== 'replace' ||
+      replaced.surfaceOp.startSeq !== oldSeq ||
+      replaced.surfaceOp.endSeq !== oldSeq ||
+      replaced.sourceEventSeqs?.length !== 1 ||
+      replaced.sourceEventSeqs[0] !== oldSeq
+    )
+      return null;
+  }
+  return { start: surfaceNodes[startIdx], end: surfaceNodes[endIdx] };
+}
+
 /** Defer pre-step pressure compaction for Goal and Schedule (including mixed
  * human+schedule) turns until after DSH appends the durable turn user/message,
  * then execute compaction via DSH's public agent/request-error retry loop so
@@ -2554,30 +2583,15 @@ export function installDeferredAutomationCompaction(
           active,
           canCompactBeforeStep,
         ));
-      const surfaceNodes = session.surface?.nodes ?? [];
-      const startIdx = surfaceNodes.indexOf(pending.start);
-      const endIdx = surfaceNodes.indexOf(pending.end);
-      const spanMatches =
-        startIdx !== -1 &&
-        endIdx !== -1 &&
-        startIdx <= endIdx &&
-        endIdx - startIdx + 1 === pending.shadowedSeqs.length &&
-        pending.shadowedSeqs.every(
-          (seq, offset) => surfaceNodes[startIdx + offset] === seq,
-        );
+      const span = resolveDeferredCompactionSpan(session, pending, turn);
       if (
         compaction &&
         origin &&
         (origin.goal || origin.scheduled?.length) &&
-        spanMatches
+        span
       ) {
         try {
-          await compaction.compactRegion(
-            pending.start,
-            pending.end,
-            agent,
-            active,
-          );
+          await compaction.compactRegion(span.start, span.end, agent, active);
         } catch (error) {
           if (active.aborted) return undefined;
           scope.logger?.warn?.(

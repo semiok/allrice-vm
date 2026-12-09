@@ -1281,7 +1281,8 @@ export function installAccountEmployeeToolGuard(
       | 'isRelay'
       | 'restoreAfterReadFailure'
       | 'executeTool'
-    >;
+    > &
+      Partial<Pick<ReturnType<typeof createAccountAntCollab>, 'read'>>;
     joinContextSections?: typeof joinContextSections;
     vocational?: VocationalRegistration;
     readToolLease?: ReadAccountToolLease;
@@ -1511,9 +1512,25 @@ export function installAccountEmployeeToolGuard(
       }
     }
   }
+  function teamHistoryLocallyDisabled(
+    agent: Agent,
+    epochs: ReadonlySet<string> | undefined,
+  ) {
+    const read = options?.antCollab?.read;
+    if (!read || !epochs?.size) return false;
+    try {
+      for (const epoch of epochs) {
+        if (read(agent.id, epoch, true).enabled) return false;
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
   function coalescedLiveTeam(
     agent: Agent,
     caller: AbortSignal,
+    historyEpochs?: ReadonlySet<string>,
   ): Promise<CoalescedTeamCheck> {
     return runCoalescedCheck(teamLiveChecks, agent, caller, async (active) => {
       const leased = leasedTeam(agent);
@@ -1532,6 +1549,19 @@ export function installAccountEmployeeToolGuard(
             return { status: 'granted', grant: fresh };
           }
           if (ant.mountGrant(agent)) return { status: 'unconfirmed' };
+          // Old mount was retired by liveGrant (either Host revoked OR rotated
+          // to a newer epoch). Attempt restore once before concluding revoked.
+          const rotated = await ant.restoreAfterReadFailure(agent, active);
+          active.throwIfAborted();
+          if (rotated) {
+            const nextGrant = await ant.liveGrant(agent, active);
+            active.throwIfAborted();
+            if (nextGrant) {
+              revokedTeamAgents.delete(agent);
+              return { status: 'granted', grant: nextGrant };
+            }
+            if (ant.mountGrant(agent)) return { status: 'unconfirmed' };
+          }
           revokedTeamAgents.add(agent);
           return { status: 'revoked' };
         }
@@ -1549,10 +1579,11 @@ export function installAccountEmployeeToolGuard(
           return { status: 'revoked' };
         }
         // Only treat an unmounted session as revoked during an outage if we
-        // already observed an explicit Host revocation; cold-start/unmounted
-        // sessions with Team history fail closed so transient 503/timeout
-        // errors never silently strip tools or history.
-        return revokedTeamAgents.has(agent)
+        // already observed an explicit Host revocation OR every Team history
+        // epoch is locally disabled in durable preferences; otherwise fail
+        // closed so transient 503/timeout errors never silently strip history.
+        return revokedTeamAgents.has(agent) ||
+          teamHistoryLocallyDisabled(agent, historyEpochs)
           ? { status: 'revoked' }
           : { status: 'unconfirmed' };
       } catch (error) {
@@ -1601,10 +1632,15 @@ export function installAccountEmployeeToolGuard(
   ) {
     let team = false;
     let subagent = false;
-    if (!history?.hasHistory || !messages) return { team, subagent };
+    const teamEpochs = new Set<string>();
+    if (!history?.hasHistory || !messages)
+      return { team, subagent, teamEpochs };
     const note = (source: AccountHistorySource) => {
       if (!source || typeof source !== 'object') return;
-      if (source.teamEpoch) team = true;
+      if (source.teamEpoch) {
+        team = true;
+        teamEpochs.add(source.teamEpoch);
+      }
       if (source.subagentEpoch) subagent = true;
     };
     for (const message of messages) {
@@ -1615,9 +1651,8 @@ export function installAccountEmployeeToolGuard(
             note(history.call(message.id, block.id));
         }
       }
-      if (team && subagent) break;
     }
-    return { team, subagent };
+    return { team, subagent, teamEpochs };
   }
   const assemblies = new WeakMap<
     AbortSignal,
@@ -1831,7 +1866,11 @@ export function installAccountEmployeeToolGuard(
               headerProtected.team ||
               historyProtected.team)
           ) {
-            const liveTeam = await coalescedLiveTeam(target, active);
+            const liveTeam = await coalescedLiveTeam(
+              target,
+              active,
+              historyProtected.teamEpochs,
+            );
             if (liveTeam.status === 'granted') fallbackTeam = liveTeam.grant;
             else if (liveTeam.status === 'unconfirmed') throw error;
           }
@@ -2641,7 +2680,11 @@ export function installAccountEmployeeToolGuard(
       ctx.agents.isOwnedBy(agent.id, parent)
         ? parent
         : (ordinaryCompaction ??
-          (!special && agent && usesToolLease(agent) && options.waitForToolLease
+          (!special &&
+          request.purpose !== 'session-title' &&
+          agent &&
+          usesToolLease(agent) &&
+          options.waitForToolLease
             ? agent
             : undefined));
     let fallbackHistoryTeam: TeamProjection | undefined;
@@ -2677,7 +2720,11 @@ export function installAccountEmployeeToolGuard(
             options.antCollab &&
             !observeTeamLease(historyOwner).confirmed
           ) {
-            const liveTeam = await coalescedLiveTeam(historyOwner, signal);
+            const liveTeam = await coalescedLiveTeam(
+              historyOwner,
+              signal,
+              historyProtected.teamEpochs,
+            );
             if (liveTeam.status === 'granted')
               fallbackHistoryTeam = liveTeam.grant;
             else if (liveTeam.status === 'unconfirmed') throw error;
@@ -3191,7 +3238,7 @@ export function installAccountEmployeeToolGuard(
               let teamStillLeased = Boolean(
                 proof.lease && !proof.lease.aborted,
               );
-              if (proof.lease && !teamStillLeased) {
+              if (!teamStillLeased) {
                 const renewed = readToolLease?.(proof.agent, 'team');
                 if (
                   renewed &&
@@ -3204,7 +3251,9 @@ export function installAccountEmployeeToolGuard(
                     !isDeepStrictEqual(renewed.teamHistory, excludedTeamHistory)
                   )
                     throw Error(unavailable);
-                  teamStillLeased = options.waitForToolLease !== undefined;
+                  teamStillLeased = Boolean(
+                    proof.lease && options.waitForToolLease !== undefined,
+                  );
                 }
               }
               const current = teamStillLeased
@@ -3234,8 +3283,7 @@ export function installAccountEmployeeToolGuard(
               return;
             const protectedKinds: DisclosureKind[] = [];
             if (protectedHistory) {
-              protectedKinds.push('human-tools');
-              if (protectGoalHistory) protectedKinds.push('goal');
+              protectedKinds.push(protectGoalHistory ? 'goal' : 'human-tools');
             }
             if (brandHistoryProjected) protectedKinds.push('brand-media');
             const brandCompaction =
@@ -3341,7 +3389,8 @@ export async function installAccountEmployeeTools(
       | 'isRelay'
       | 'restoreAfterReadFailure'
       | 'executeTool'
-    >;
+    > &
+      Partial<Pick<ReturnType<typeof createAccountAntCollab>, 'read'>>;
   } & AssemblyReads,
 ) {
   const current = new AsyncLocalStorage<ShellAuthority>();

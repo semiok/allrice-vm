@@ -12307,6 +12307,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         let scheduleRevision = 0;
         let historyReads = 0;
         let catalogReads = 0;
+        let attemptReads = 0;
         let attemptKind: 'assistant' | 'compaction' = 'assistant';
         const attempt = {
           kind: 'assistant' as const,
@@ -12335,6 +12336,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             verify?: (signal: AbortSignal) => Promise<void>,
           ) {
             if (!verify) throw Error('Missing fixture Guest authority');
+            attemptReads += 1;
             await verify(signal);
             const resolved = kind ?? attemptKind;
             if (resolved === 'compaction')
@@ -12493,6 +12495,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           },
           historyReads: () => historyReads,
           catalogReads: () => catalogReads,
+          attemptReads: () => attemptReads,
         });
       }
       const slow = turns[0]!;
@@ -12805,8 +12808,10 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       await fenced;
 
       // Direct withScheduledDispatch(..., tx) without prior withFirstWritePreparation
-      // must fail closed immediately with LEASE_CONFLICT and ZERO in-tx Guest I/O.
+      // must fail closed immediately with LEASE_CONFLICT and ZERO in-tx Guest I/O
+      // (both readScheduleCatalog AND readNativeAttemptFor === 0).
       const catalogBeforeDirectTx = slow.catalogReads();
+      const attemptBeforeDirectTx = slow.attemptReads();
       await expect(
         pool.begin((tx) =>
           slow.execution.authority.withScheduledDispatch!(
@@ -12820,6 +12825,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         ),
       ).rejects.toMatchObject({ code: 'LEASE_CONFLICT' });
       expect(slow.catalogReads() - catalogBeforeDirectTx).toBe(0);
+      expect(slow.attemptReads() - attemptBeforeDirectTx).toBe(0);
 
       for (const { execution, call, carrierReads } of turns) {
         const scheduledDispatch = execution.authority.withScheduledDispatch!;

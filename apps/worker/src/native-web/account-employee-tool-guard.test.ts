@@ -1990,7 +1990,7 @@ it('preserves provably clean ordinary assistant replies for Goal rounds while ke
       anchor: goalStep.seq,
       claims: {},
       disclosurePolicy: accountDisclosurePolicy,
-      protectedKinds: ['human-tools', 'goal'],
+      protectedKinds: ['goal'],
     });
     session.append(
       'assistant/message',
@@ -2125,6 +2125,7 @@ it('preserves provably clean ordinary assistant replies for Goal rounds while ke
     );
     expect(scheduledDisclosure.hidden.has(cleanReply1.id)).toBe(true);
     expect(scheduledDisclosure.hidden.has(cleanReply2.id)).toBe(true);
+    expect(scheduledDisclosure.hidden.has(goalReply.id)).toBe(true);
 
     // Negative 3 (P0 #1): Even with empty personal memory digest, any file
     // mention, share link, reference revision link, or non-text attachment in

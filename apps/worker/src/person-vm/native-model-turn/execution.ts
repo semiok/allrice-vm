@@ -62,7 +62,6 @@ import type {
 import {
   assertOwnerSchedule,
   scheduledRunId,
-  withPreparedOwnerSchedule,
 } from '../production-scheduled-model.js';
 import {
   deferredPromptFact,
@@ -1736,18 +1735,8 @@ export function createProductionNativeModelExecution(
               return account.withTeamFirstWrite?.(current, send) ?? send();
             };
             if (!owned.scheduled) return await write();
-            if (account.withPreparedScheduleWrite) {
-              await account.withPreparedScheduleWrite(current, write);
-              return;
-            }
-            await withPreparedOwnerSchedule(
-              account.guest,
-              (checking) => account.assertHostCurrent(checking),
-              call.native.sessionId,
-              owned.scheduled,
-              current,
-              write,
-            );
+            if (!account.withPreparedScheduleWrite) return reject();
+            await account.withPreparedScheduleWrite(current, write);
           });
 
       const withGoalDispatch: Installed['withGoalDispatch'] = (
@@ -1799,6 +1788,16 @@ export function createProductionNativeModelExecution(
             typeof transaction.savepoint === 'function'
               ? (transaction as unknown as BusinessTransaction)
               : undefined;
+          // Fail closed before any in-tx SQL or Guest readNativeAttemptFor RPC
+          // if an account caller holds an open PG transaction without having
+          // prepared its schedule outside PG via withFirstWritePreparation.
+          const currentCall = calls.get(call.native.callId);
+          if (
+            tx &&
+            currentCall?.account &&
+            !currentCall.account.readPreparedScheduleWrite?.()
+          )
+            throw new AccountAuthorityLeaseBusy();
           if (tx) await boundBusinessFirstWrite(tx);
           using readingLink = createLinkedAbortSignal([active], {
             timeoutMs: 5_000,

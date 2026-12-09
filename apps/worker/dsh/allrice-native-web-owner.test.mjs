@@ -2696,9 +2696,8 @@ it('defers pre-step compaction for pure Schedule, mixed Human+Schedule, and Goal
             e.seq > lastTurnStart.seq &&
             e.surfaceOp?.op === 'replace',
         );
-        if (prunedReplace) {
-          expect(summary.data.shadowedSeqs).toContain(prunedReplace.seq);
-        }
+        expect(prunedReplace).toBeDefined();
+        expect(summary.data.shadowedSeqs).toContain(prunedReplace.seq);
         const goalEvent = events.find(
           (e) => e.type === 'user/message' && e.data.id === goal.id,
         );
@@ -2712,6 +2711,238 @@ it('defers pre-step compaction for pure Schedule, mixed Human+Schedule, and Goal
             messageId: goal.id,
           },
         });
+      } finally {
+        stopDeferred();
+        await handle.dispose();
+      }
+    } finally {
+      lifetime.abort();
+      await ctx.fiber.dispose();
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+
+  // Case 9 (P1-1): Production systemPromptUpdate: 'in-history' route with a
+  // historical in-history system/message (index >= 1). When startsSeries is
+  // true on Step 1, dsh-agent-loop clears that in-history system/message in
+  // place before llm/stream; resolveDeferredCompactionSpan maps the replaced
+  // slot cleanly so deferred compaction STILL executes instead of skipping!
+  {
+    const dir = await mkdtemp(
+      join(tmpdir(), 'allrice-deferred-compaction-inhistory-'),
+    );
+    const lifetime = new globalThis.AbortController();
+    const ctx = new Context();
+    const calls = [];
+    const compactionOrigins = [];
+    let currentSession;
+    let delegations;
+    let compactionOpenings;
+    let promptRevision = 'v1';
+    class InHistoryAdapter extends LlmAdapter {
+      async resolveModel(provider, model) {
+        return {
+          provider,
+          id: model,
+          name: model,
+          systemPromptUpdate: 'in-history',
+          context: { contextWindow: 1200 },
+          defaultMaxTokens: 200,
+        };
+      }
+      async *stream(options) {
+        const origin =
+          options.purpose === 'compaction'
+            ? await observePromptOrigins(
+                ctx,
+                currentSession,
+                currentSession.seq - 1,
+                delegations.turn(currentSession),
+                'compaction',
+                delegations,
+                options.signal ?? lifetime.signal,
+                () => false,
+              )
+            : null;
+        calls.push({ purpose: options.purpose ?? 'assistant', origin });
+        if (options.purpose === 'compaction') {
+          compactionOrigins.push({
+            cursor: compactionOpenings.get(currentSession)?.cursor,
+            compactionId: compactionOpenings.get(currentSession)?.id,
+            origin,
+          });
+          yield { type: 'block-start', index: 0, blockType: 'text' };
+          yield { type: 'text-delta', index: 0, text: 'In-history summary.' };
+          yield {
+            type: 'block-end',
+            index: 0,
+            block: { type: 'text', text: 'In-history summary.' },
+          };
+          yield { type: 'finish', reason: { kind: 'stop' } };
+          return;
+        }
+        const reply = `Reply: ${'omega '.repeat(50)}`;
+        yield { type: 'block-start', index: 0, blockType: 'text' };
+        yield { type: 'text-delta', index: 0, text: reply };
+        yield {
+          type: 'block-end',
+          index: 0,
+          block: { type: 'text', text: reply },
+        };
+        yield { type: 'finish', reason: { kind: 'stop' } };
+      }
+    }
+    try {
+      await ctx.plugin(jsonl, { root: dir, compression: 'none' });
+      await ctx.plugin(LlmRuntime);
+      await ctx.plugin(SessionStore);
+      await ctx.plugin(SessionProjectionRegistry);
+      await ctx.plugin(SystemPrompt, {});
+      await ctx.plugin(Tools, {});
+      await ctx.plugin(AgentRegistry);
+      await ctx.plugin(TokenMeter);
+      await ctx.plugin(BasicCompaction, {
+        auto: true,
+        thresholdRatio: 0.45,
+        headroomTokens: 100,
+        retainTokens: 100,
+      });
+      await ctx.plugin(AgentLoop, {});
+      ctx.provide('sessionQuery', {
+        async observeSession(id) {
+          const live = ctx.sessions.get(id);
+          return {
+            source: 'live',
+            header: live.header,
+            events: live.snapshotEvents(),
+            inheritedEventCount: live.inheritedEventCount,
+            cursor: live.seq - 1,
+            [Symbol.dispose]() {},
+          };
+        },
+      });
+      ctx.llm.registerAdapter(['fixture'], new InHistoryAdapter());
+      delegations = observeDelegatedInputs(ctx);
+      compactionOpenings = new WeakMap();
+      ctx.on(
+        'session/event',
+        (session, event) => {
+          if (event.type === 'compaction/start') {
+            compactionOpenings.set(session, {
+              id: event.data.compactionId,
+              turn: event.data.turn,
+              cursor: event.seq,
+            });
+          } else if (event.type === 'compaction/end') {
+            if (compactionOpenings.get(session)?.id === event.data.compactionId)
+              compactionOpenings.delete(session);
+          }
+        },
+        { global: true },
+      );
+      const stopDeferred = installDeferredAutomationCompaction(
+        ctx,
+        delegations,
+        compactionOpenings,
+        lifetime.signal,
+        () => false,
+      );
+      const handle = await ctx.agents.create({
+        sessionId: SessionId(randomUUID()),
+        agentOptions: { provider: 'fixture', model: 'fixture-model' },
+        setup(agentCtx) {
+          agentCtx.systemPrompt.section({
+            name: 'fixture:dynamic-system',
+            order: 10,
+            text: () => `Dynamic system section ${promptRevision}`,
+          });
+        },
+      });
+      const { agent } = handle;
+      currentSession = agent.session;
+      try {
+        // Turn 1: initial system prompt v1.
+        agent.send(
+          humanMessage('ih-1', `Turn 1: ${'alpha '.repeat(50)}`),
+          'next-turn',
+          true,
+        );
+        await agent.whenIdle();
+        // Turn 2: change system prompt to v2 -> under systemPromptUpdate: 'in-history',
+        // dsh-agent-loop appends a second system/message at surface index >= 1!
+        promptRevision = 'v2';
+        agent.send(
+          humanMessage('ih-2', `Turn 2: ${'beta '.repeat(280)}`),
+          'next-turn',
+          true,
+        );
+        await agent.whenIdle();
+        const inHistorySystemBefore = currentSession.surface.nodes
+          .slice(1)
+          .find(
+            (seq) => currentSession.eventAt(seq)?.type === 'system/message',
+          );
+        expect(inHistorySystemBefore).toBeDefined();
+        calls.length = 0;
+        compactionOrigins.length = 0;
+
+        // Turn 3 (Goal + tool change -> startsSeries: true): Step 1 replaces
+        // inHistorySystemBefore in place with empty system/message BEFORE
+        // llm/stream triggers deferred compaction. Deferred compaction MUST
+        // resolve the replaced slot and compact cleanly!
+        promptRevision = 'v3';
+        const removeGoalTool = ctx.tools.register(
+          defineTool({
+            name: 'goal_probe_tool',
+            description: 'Changes tool list to force startsSeries=true.',
+            parameters: {},
+            output: {
+              schema: { type: 'string' },
+              render: (_args, text) => [{ type: 'text', text }],
+            },
+            execute: async () => 'ok',
+          }),
+        );
+        try {
+          const goal = goalMessage('goal-inhistory', 1);
+          agent.send(goal, 'next-turn', true);
+          await agent.whenIdle();
+          const events = currentSession.snapshotEvents();
+          const lastTurnStart = events.findLast((e) => e.type === 'turn/start');
+          // Verify Step 1 actually replaced the historical system/message in place.
+          const replacedSystem = events.find(
+            (e) =>
+              e.type === 'system/message' &&
+              e.seq > lastTurnStart.seq &&
+              e.surfaceOp?.op === 'replace' &&
+              e.surfaceOp.startSeq === inHistorySystemBefore,
+          );
+          expect(replacedSystem).toBeDefined();
+          expect(calls.map((c) => c.purpose)).toEqual([
+            'compaction',
+            'assistant',
+          ]);
+          const summary = events.findLast(
+            (e) => e.type === 'compaction/summary',
+          );
+          expect(summary).toBeDefined();
+          expect(summary.data.shadowedSeqs).toContain(replacedSystem.seq);
+          const goalEvent = events.find(
+            (e) => e.type === 'user/message' && e.data.id === goal.id,
+          );
+          expect(goalEvent).toBeDefined();
+          expect(currentSession.surface.nodes).toContain(goalEvent.seq);
+          expect(compactionOrigins[0].origin).toMatchObject({
+            goal: {
+              goalId: 'goal-inhistory',
+              revision: 2,
+              round: 1,
+              messageId: goal.id,
+            },
+          });
+        } finally {
+          removeGoalTool();
+        }
       } finally {
         stopDeferred();
         await handle.dispose();

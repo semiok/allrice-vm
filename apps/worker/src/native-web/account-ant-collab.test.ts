@@ -4012,6 +4012,27 @@ it('handles partial lease frames per capability, isolates concurrent coalesced w
         .snapshotEvents()
         .findLast(({ type }) => type === 'turn/end')?.data;
       expect(driftTurnEnd).toMatchObject({ reason: { kind: 'error' } });
+
+      // 3) P2-2: Even when proof came from SSE fallback (proof.lease === undefined),
+      // a newly arrived renewed lease with drifted teamHistory exclusions is
+      // immediately rejected by assertCurrent().
+      teamLeasePresent = false;
+      subagentLeasePresent = true;
+      leaseReadyReject = true;
+      teamHistoryExclusion = undefined;
+      onFinalize = () => {
+        teamLeaseController = new AbortController();
+        teamHistoryExclusion = { subjects: [colleagueId], returns: [] };
+        teamLeasePresent = true;
+      };
+      await runTurn(
+        'Trigger teamHistory drift during SSE fallback assertCurrent',
+      );
+      expect(calls).toHaveLength(beforeDriftCalls);
+      const fallbackDriftEnd = agent.session
+        .snapshotEvents()
+        .findLast(({ type }) => type === 'turn/end')?.data;
+      expect(fallbackDriftEnd).toMatchObject({ reason: { kind: 'error' } });
     } finally {
       removeNativeList();
       await ant.close();
@@ -4142,6 +4163,7 @@ it('fails closed without silent tool-removal or history loss on cold-start unmou
       admitted: () => new Map(),
       delegationDepthOf: () => 0,
       antCollab: {
+        read: (r, e, s) => ant.read(r, e, s),
         definition: (a, n) => ant.definition(a, n),
         definitions: (a) => ant.definitions(a),
         liveDefinitions: (a, s) => ant.liveDefinitions(a, s),
@@ -4338,6 +4360,48 @@ it('fails closed without silent tool-removal or history loss on cold-start unmou
       expect(toolChurnEvents()).toEqual([]);
       expect(JSON.stringify(calls.at(-1)?.messages)).toContain(secretColleague);
       expect(calls.at(-1)?.tools?.map(({ name }) => name)).toContain(
+        DEntryDelegationToolName,
+      );
+
+      // P2-1: purpose: 'session-title' carrying historical Team message IDs
+      // MUST strip Team history and NEVER output grantEpoch.
+      const titlePrepared = await prepareTeamModelRequest({
+        provider: 'fixture',
+        model: 'model',
+        sessionId,
+        messages: [...agent.session.deriveMessages()],
+        tools: [],
+        signal: new AbortController().signal,
+        purpose: 'session-title',
+      });
+      expect(titlePrepared).toBeDefined();
+      expect(JSON.stringify(titlePrepared!.request.messages)).not.toContain(
+        secretColleague,
+      );
+      const titleFinal = titlePrepared!.finalize?.(titlePrepared!.request);
+      expect(titleFinal?.grantEpoch).toBeUndefined();
+
+      // P1-2 (a): User explicitly disables Team locally (enabled: false) and
+      // then SSE goes into 503 outage -> ordinary chat MUST succeed with
+      // Team history stripped (NOT blocked by AccountToolLeaseUnconfirmedError).
+      const currentPref = ant.read(sessionId, teamEpoch);
+      await ant.set(
+        sessionId,
+        { enabled: false, revision: currentPref.revision },
+        teamEpoch,
+      );
+      expect(ant.mountGrant(agent)).toBeUndefined();
+      leaseMode = 'outage';
+      liveMode = 'timeout';
+      const beforeDisabledOutage = calls.length;
+      nextReply =
+        'Ordinary chat succeeds while locally disabled during SSE 503';
+      await runTurn('Chat after locally disabling Team during SSE 503');
+      expect(calls).toHaveLength(beforeDisabledOutage + 1);
+      expect(JSON.stringify(calls.at(-1)?.messages)).not.toContain(
+        secretColleague,
+      );
+      expect(calls.at(-1)?.tools?.map(({ name }) => name) ?? []).not.toContain(
         DEntryDelegationToolName,
       );
     } finally {
