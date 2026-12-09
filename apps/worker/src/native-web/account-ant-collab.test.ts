@@ -3380,7 +3380,7 @@ it('preserves same-epoch Team history and tools across lease renewal gaps, fails
       appendAccountHistory: (session, record) => {
         appendPluginRecord(session, accountHistoryRecord, record);
       },
-      readToolLease: toolLeases.read,
+      readToolLease: (agent, kind) => toolLeases.read(agent, kind),
       waitForToolLease: (agent, signal) => {
         waitForToolLeaseCalls += 1;
         return toolLeases.ready(agent, signal);
@@ -5628,6 +5628,253 @@ it('P1-13 Round 8 P2-1 & P2-3: SSE-fallback Team dispatch honors mid-flight SSE 
       await expect(
         gapFinalized.assertCurrent!(new AbortController().signal),
       ).rejects.toThrow('D_ENTRY_ACCOUNT_EMPLOYEE_TOOL_UNAVAILABLE');
+
+      // (e) Round 10 P1-2: Cold-start SSE gap BEFORE any prior observeTeamLease
+      // (lastKnownTeamHistory is empty) using the EXACT account-guest-control.ts
+      // plain arrow-function wrapper `(agent, kind) => delegationFence.blocks(agent)
+      // ? undefined : toolLeases.read(agent, kind)` against real createAccountToolLeases.
+      {
+        const coldCtx = new Context();
+        const coldPath = await mkdtemp(join(tmpdir(), 'allrice-cold-history-'));
+        const coldLifetime = new AbortController();
+        try {
+          await coldCtx.plugin(AgentRegistry);
+          await coldCtx.plugin(jsonl, { root: coldPath, compression: 'none' });
+          await coldCtx.plugin(SessionStore);
+          await coldCtx.plugin(SessionProjectionRegistry);
+          await coldCtx.plugin(SystemPrompt, {});
+          await coldCtx.plugin(ToolRuntime, {});
+          await coldCtx.plugin(LlmRuntime);
+          await coldCtx.plugin(AgentLoop, {});
+          coldCtx.provide('sessionController', {
+            async inspect(id: SessionId) {
+              const session = coldCtx.sessions.get(id);
+              if (!session) throw Error('Missing session');
+              return {
+                meta: session.header,
+                inheritedEventCount: session.inheritedEventCount,
+                events: session.snapshotEvents(),
+              };
+            },
+          } as Context['sessionController']);
+
+          const coldEpoch = randomUUID();
+          const coldExcludedSubject = randomUUID();
+          const coldExclusion: AccountTeamHistoryExclusion = {
+            subjects: [coldExcludedSubject],
+            returns: [],
+          };
+          const coldGeneration = randomUUID();
+          const coldSessionId = SessionId(randomUUID());
+          const coldBinding = {
+            ...binding,
+            nativeSessionId: coldSessionId,
+            cwd: coldPath,
+          };
+          const coldFence = createAccountDelegationToolFence();
+          let coldStreamController:
+            ReadableStreamDefaultController<Uint8Array> | undefined;
+          let coldOutage = false;
+          let coldFrameHistory: AccountTeamHistoryExclusion | undefined =
+            coldExclusion;
+          const sendColdFrame = (
+            controller: ReadableStreamDefaultController<Uint8Array>,
+            history: AccountTeamHistoryExclusion | undefined,
+          ) => {
+            controller.enqueue(
+              new TextEncoder().encode(
+                `${JSON.stringify({
+                  type: 'snapshot',
+                  generation: coldGeneration,
+                  binding: {
+                    nativeSessionId: coldBinding.nativeSessionId,
+                    parentNativeSessionId: coldBinding.parentNativeSessionId,
+                    cwd: coldBinding.cwd,
+                    preset: coldBinding.preset,
+                  },
+                  expiresAt: 10_000 + accountToolLeaseMs,
+                  team: coldEpoch,
+                  teamHistory: history,
+                  subagent: null,
+                  delegationActive: false,
+                })}\n`,
+              ),
+            );
+          };
+          const coldLeases = createAccountToolLeases({
+            generation: coldGeneration,
+            z,
+            lifetime: coldLifetime.signal,
+            matches: (a, b) => a.id === b.nativeSessionId,
+            teamChanged: () => {},
+            async open(_id, signal) {
+              if (coldOutage) return new Response(null, { status: 503 });
+              return new Response(
+                new ReadableStream<Uint8Array>({
+                  start(controller) {
+                    coldStreamController = controller;
+                    sendColdFrame(controller, coldFrameHistory);
+                    signal.addEventListener(
+                      'abort',
+                      () => {
+                        try {
+                          controller.error(signal.reason);
+                        } catch {
+                          // Already closed.
+                        }
+                      },
+                      { once: true },
+                    );
+                  },
+                }),
+                {
+                  status: 200,
+                  headers: {
+                    'content-type': accountToolLeaseContent,
+                    [accountToolLeaseClock]: '10000',
+                  },
+                },
+              );
+            },
+          });
+          const coldMountGrant = () => ({
+            epoch: coldEpoch,
+            signal: coldLifetime.signal,
+            definitions: teamDefs,
+          });
+          const coldPrepare = installAccountEmployeeToolGuard(coldCtx, {
+            admitted: () => new Map(),
+            delegationDepthOf: () => 0,
+            antCollab: {
+              read: () => ({ enabled: true, revision: 1 }),
+              definition: (a, name) =>
+                a.id === coldSessionId ? teamDefs.get(name) : undefined,
+              definitions: (a) =>
+                a.id === coldSessionId ? teamDefs : undefined,
+              liveDefinitions: async () => teamDefs,
+              liveGrant: async (a) =>
+                a.id === coldSessionId ? coldMountGrant() : undefined,
+              mountGrant: (a) =>
+                a.id === coldSessionId ? coldMountGrant() : undefined,
+              allowsReturnHistory: () => false,
+              isRelay: () => false,
+              restoreAfterReadFailure: async () => false,
+              executeTool: async () => {
+                throw Error('unused');
+              },
+            },
+            joinContextSections,
+            readToolTurn: () => 'human',
+            // Exact production wrapper shape from account-guest-control.ts:942-945.
+            readToolLease: (a, kind) =>
+              coldFence.blocks(a) ? undefined : coldLeases.read(a, kind),
+            waitForToolLease: async (a, signal) => {
+              if (!coldFence.blocks(a)) await coldLeases.ready(a, signal);
+            },
+            readCurrent: async () => ({
+              binding: coldBinding,
+              revoked: coldLifetime.signal,
+            }),
+            current: new AsyncLocalStorage(),
+            lifetime: coldLifetime.signal,
+          });
+          const coldOwner = await coldCtx.agents.create({
+            sessionId: coldSessionId,
+            agentOptions: { provider: 'cold-fixture', model: 'model' },
+          });
+          const coldAgent = coldOwner.agent;
+          coldCtx.tools.register(teamToolDef);
+          let coldPrepared: Awaited<
+            ReturnType<NonNullable<typeof coldPrepare>>
+          >;
+          class ColdStreamAdapter extends LlmAdapter {
+            async *stream(req: Parameters<NonNullable<typeof coldPrepare>>[0]) {
+              coldPrepared = await coldPrepare!(req);
+              yield {
+                type: 'finish' as const,
+                reason: { kind: 'stop' as const },
+              };
+            }
+          }
+          coldCtx.llm.registerAdapter(
+            ['cold-fixture'],
+            new ColdStreamAdapter(),
+          );
+          try {
+            // Frame 1 delivers team + non-empty teamHistory exclusion, with NO
+            // prior model request (lastKnownTeamHistory is completely empty).
+            coldLeases.watch(coldAgent);
+            await coldLeases.ready(coldAgent, AbortSignal.timeout(2_000));
+            expect(coldLeases.read(coldAgent, 'team')?.teamHistory).toEqual(
+              coldExclusion,
+            );
+
+            // Disconnect SSE into a 503 gap BEFORE any model request runs.
+            coldOutage = true;
+            coldStreamController?.close();
+            await vi.waitFor(() =>
+              expect(coldLeases.read(coldAgent, 'team')).toBeUndefined(),
+            );
+
+            // First-ever model request runs during the cold SSE gap.
+            const coldSignal = new AbortController().signal;
+            await coldCtx.systemPrompt.assemble({
+              agent: coldAgent,
+              scope: coldAgent,
+              signal: coldSignal,
+            } as never);
+            for await (const _chunk of coldCtx.llm.stream({
+              provider: 'cold-fixture',
+              model: 'model',
+              sessionId: coldBinding.nativeSessionId,
+              messages: [],
+              tools: fallbackTools,
+              signal: coldSignal,
+            })) {
+              void _chunk;
+            }
+            const coldFinalized = coldPrepared!.finalize!(
+              coldPrepared!.request,
+            );
+            expect(coldFinalized.grantEpoch).toBe(coldEpoch);
+
+            // Reconnect SSE with the IDENTICAL exclusion set -> assertCurrent
+            // succeeds (proving excludedTeamHistory came through the plain arrow
+            // wrapper via 'team-last-history', NOT undefined!).
+            coldOutage = false;
+            coldFrameHistory = {
+              subjects: [coldExcludedSubject],
+              returns: [],
+            };
+            await coldLeases.ready(coldAgent, AbortSignal.timeout(2_000));
+            await expect(
+              coldFinalized.assertCurrent!(new AbortController().signal),
+            ).resolves.toBeUndefined();
+
+            // A newly excluded subject still fails closed immediately.
+            sendColdFrame(coldStreamController!, {
+              subjects: [coldExcludedSubject, randomUUID()],
+              returns: [],
+            });
+            await vi.waitFor(() =>
+              expect(
+                coldLeases.read(coldAgent, 'team')?.teamHistory?.subjects
+                  .length,
+              ).toBe(2),
+            );
+            await expect(
+              coldFinalized.assertCurrent!(new AbortController().signal),
+            ).rejects.toThrow('D_ENTRY_ACCOUNT_EMPLOYEE_TOOL_UNAVAILABLE');
+          } finally {
+            await coldOwner.dispose();
+            await coldLeases.close();
+          }
+        } finally {
+          coldLifetime.abort();
+          await coldCtx.fiber.dispose();
+          await rm(coldPath, { recursive: true, force: true });
+        }
+      }
     } finally {
       await owner.dispose();
     }

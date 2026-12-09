@@ -13065,6 +13065,263 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         expect(prefCheckReadyCalls).toBe(0);
       }
 
+      // MET-304 P2-5: direct non-transactional fallback (`!tx && !preparedSchedule`)
+      // reuses the prepared inspect snapshot (1 inspect RPC total, not 2).
+      {
+        const inspectBeforeDirect = slow.inspectCalls();
+        const attemptBeforeDirect = slow.attemptReads();
+        const directWrite = vi.fn(async () => {});
+        await slow.execution.authority.withScheduledDispatch!(
+          slow.call,
+          active,
+          directWrite,
+        );
+        expect(directWrite).toHaveBeenCalledOnce();
+        expect(slow.inspectCalls() - inspectBeforeDirect).toBe(1);
+        expect(slow.attemptReads() - attemptBeforeDirect).toBe(0);
+      }
+
+      // MET-304 P2-5 / PG 红线①: multi-schedule scale check (8 scheduleIds vs 1):
+      // Guest RPC count (1 catalog + 1 inspect, 0 in-tx) and in-tx Host proof
+      // reads (8) stay strictly constant O(1) regardless of schedule count, with
+      // 0 idle_in_tx, 0 advisory locks during slow Guest I/O, and pgTx < 250ms.
+      {
+        getDatabase.mockReturnValue(db);
+        const scaleHost = await setup();
+        const scaleSchedule = scheduleModelMessage(scaleHost.a, 25, 8);
+        getDatabase.mockReturnValue(pool);
+        const scaleEntry = {
+          host: scaleHost.initial,
+          job: { jobId: scaleHost.jobId },
+          stop: lifetime,
+        } as Entry;
+        entries.set(scaleHost.initial.personId, scaleEntry);
+        const scaleExec = createProductionNativeModelExecution();
+        const scaleCurrent = createProductionPersonVmAuthority(active);
+        close.push(() => scaleCurrent.close());
+        let scaleWaitCatalog: (() => Promise<void>) | undefined;
+        let scaleCatalogReads = 0;
+        let scaleInspectCalls = 0;
+        let scaleAttemptReads = 0;
+        let scaleInTxCurrentModelCalls = 0;
+        const scaleAttempt = {
+          kind: 'assistant' as const,
+          id: randomUUID(),
+          turn: 1,
+          cursor: SessionSeq(45),
+          sourceTurn: 1,
+          rootSessionId: scaleHost.a.nativeSessionId,
+          delegated: false,
+          inheritedPromptIndexes: [],
+          observation: null,
+          recipient: 'f'.repeat(43),
+          prompts: [],
+          promptIds: [],
+          scheduled: [scaleSchedule.native],
+        };
+        const scaleGuest = {
+          modelAdapterId: 'b'.repeat(64),
+          nativeInstanceId: randomUUID(),
+          revoked: active,
+          async readNativeAttemptFor(
+            _context: unknown,
+            _target: unknown,
+            signal: AbortSignal,
+            _kind?: 'assistant' | 'compaction' | 'session-title',
+            verify?: (signal: AbortSignal) => Promise<void>,
+          ) {
+            scaleAttemptReads += 1;
+            await verify?.(signal);
+            return scaleAttempt;
+          },
+          async withNativeModelFirstWrite(
+            _address: unknown,
+            _opening: unknown,
+            signal: AbortSignal,
+            write: (fenced?: AbortSignal) => Promise<void>,
+          ) {
+            signal.throwIfAborted();
+            await write(signal);
+          },
+          async readScheduleCatalog(
+            verify: (signal: AbortSignal) => Promise<void>,
+            signal: AbortSignal,
+          ) {
+            scaleCatalogReads += 1;
+            await scaleWaitCatalog?.();
+            await verify(signal);
+            return scaleSchedule.catalog;
+          },
+          scheduleWriteGuard: () => () => true,
+          async readScheduleDelivery() {
+            return {
+              ...scaleSchedule.catalog[0]!.lastDelivery!,
+              prompt: scaleSchedule.catalog[0]!.prompt,
+            };
+          },
+          async readManagedModelImageFor() {
+            throw Error('No image in scale fixture');
+          },
+        };
+        const scaleReserve =
+          vi.fn<
+            Parameters<typeof scaleExec.attach>[0]['reserveNativeModelCall']
+          >();
+        const scaleIssueReference: Parameters<
+          typeof scaleExec.attach
+        >[0]['issueReference'] = async (_call, signal, issue) => issue(signal);
+        const scaleCurrentModel: ProductionAccountModelOwner['currentModel'] =
+          async (_binding, signal, transaction) => {
+            await carrier.assertExact(
+              scaleEntry,
+              signal,
+              false,
+              undefined,
+              transaction ? { transaction } : { shortRead: true },
+            );
+            if (transaction) scaleInTxCurrentModelCalls += 1;
+            return {
+              key: scaleHost.initial,
+              guest: scaleGuest,
+              taskRuntimeRevoked: active,
+              sessions: {
+                ...scaleHost.sessionNative,
+                async inspect(id, workspace, checking, verify) {
+                  scaleInspectCalls += 1;
+                  await verify?.(checking);
+                  return scaleHost.sessionNative.inspect(
+                    id,
+                    workspace,
+                    checking,
+                  );
+                },
+              },
+              readAcceptedMessage: async (_id: string, id: string) =>
+                id === scaleSchedule.receipt.messageId
+                  ? scaleSchedule.receipt
+                  : null,
+            };
+          };
+        const scaleAttached = await scaleExec.attach(
+          {
+            lifetime: active,
+            current: scaleCurrent,
+            issueReference: scaleIssueReference,
+            reserveNativeModelCall: scaleReserve,
+            nativeMemory: {
+              ...createProductionNativeMemorySource(),
+              moduleConfigRevisionRef: 'sha256:' + 'a'.repeat(64),
+            },
+            providers: {
+              applicationBuild: { manifestDigest: 'scale-build' },
+            },
+            account: {
+              runJournalOwners: () => [],
+              currentModel: scaleCurrentModel,
+            },
+          } as unknown as Parameters<typeof scaleExec.attach>[0],
+          {
+            routeRevoked: active,
+            route: { ...route, classify: () => null },
+            assertRouteCurrent: async () => active,
+            bindReference() {},
+            issueCall: async () => 'scale-schedule-reference',
+            confirmTransportStopped: vi.fn(),
+            readModelMetadata: vi.fn(),
+          },
+        );
+        close.unshift(() => scaleAttached.close());
+        const scaleBody = Buffer.from(
+          JSON.stringify({
+            sessionId: scaleHost.a.nativeSessionId,
+            adapterId: scaleGuest.modelAdapterId,
+            recipient: scaleAttempt.recipient,
+            provider: route.provider,
+            model: route.model,
+          }),
+        );
+        const scaleReq = Object.assign(Readable.from([scaleBody]), {
+          headers: {
+            'content-length': String(scaleBody.length),
+            'content-type': 'application/json',
+          },
+          method: 'POST',
+          httpVersionMajor: 1,
+          httpVersionMinor: 1,
+        }) as IncomingMessage;
+        const scaleRes = new ServerResponse(scaleReq);
+        const scaleRef = await scaleAttached.references![0]!.resolve!(
+          scaleReq,
+          scaleHost.initial,
+          active,
+        );
+        await scaleRef.dispatch(scaleRes, active);
+        expect(scaleRes.statusCode).toBe(200);
+        const [scaleCall] = scaleReserve.mock.calls[0]!;
+        scaleAttached.redeem!(scaleCall, active);
+
+        const scaleWrite = vi.fn(async () => {});
+        const catalogBeforeScale = scaleCatalogReads;
+        const inspectBeforeScale = scaleInspectCalls;
+        const attemptBeforeScale = scaleAttemptReads;
+        const inTxBeforeScale = scaleInTxCurrentModelCalls;
+        let scalePgTxMs = 0;
+        await withPeers((write) =>
+          whileGuestIsSlow(
+            active,
+            async (block, checking) => {
+              scaleWaitCatalog = block;
+              await scaleExec.authority.withFirstWritePreparation!(
+                scaleCall,
+                checking,
+                async () => {
+                  const started = performance.now();
+                  await pool.begin((tx) =>
+                    scaleExec.authority.withScheduledDispatch!(
+                      scaleCall,
+                      checking,
+                      scaleWrite,
+                      tx as unknown as Parameters<
+                        NonNullable<
+                          typeof scaleExec.authority.withScheduledDispatch
+                        >
+                      >[3],
+                    ),
+                  );
+                  scalePgTxMs = performance.now() - started;
+                },
+              );
+            },
+            async (checking) => {
+              await assertZeroPgLocksAndIdleTx();
+              // All 8 schedule advisory locks remain completely uncontested while
+              // Guest schedule/catalog I/O is slow outside PG.
+              await db.begin(async (tx) => {
+                await tx`set local lock_timeout = '50ms'`;
+                for (const id of [...scaleSchedule.native.scheduleIds].sort()) {
+                  await lockAccountSchedule(
+                    tx,
+                    scaleCall.vm,
+                    scaleCall.native.sessionId,
+                    id,
+                    true,
+                  );
+                }
+              });
+              await write(checking);
+            },
+          ),
+        );
+        scaleWaitCatalog = undefined;
+        expect(scaleWrite).toHaveBeenCalledOnce();
+        expect(scaleCatalogReads - catalogBeforeScale).toBe(1);
+        expect(scaleInspectCalls - inspectBeforeScale).toBe(1);
+        expect(scaleAttemptReads - attemptBeforeScale).toBe(0);
+        // Constant O(1) in-tx Host proof reads (8 for 8 schedules === 8 for 1 schedule).
+        expect(scaleInTxCurrentModelCalls - inTxBeforeScale).toBe(8);
+        expect(scalePgTxMs).toBeLessThan(250);
+      }
+
       // Cancellation while blocked in remote Guest schedule/catalog leaves 0 locks.
       const cancelCatalog = new AbortController();
       const catalogBlocked = deferred();

@@ -2583,7 +2583,7 @@ export function installDeferredAutomationCompaction(
           session,
           session.seq - 1,
           turn,
-          'assistant',
+          'compaction',
           delegations,
           active,
           canCompactBeforeStep,

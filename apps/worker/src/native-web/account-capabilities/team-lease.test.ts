@@ -611,49 +611,111 @@ it('wakes a sleeping reconnect in ready(), throws AccountToolLeaseUnconfirmedErr
     }
   }
 
-  // Round 9 P2-2: Retain the latest confirmed teamHistory exclusion set across
-  // transient SSE invalidation for the same epoch, clear on explicit revocation
-  // or epoch rotation.
+  // Round 9 P2-2 + Round 10 P1-2: Retain the latest confirmed teamHistory
+  // exclusion set across transient SSE disconnects/gaps via read(agent,
+  // 'team-last-history') so plain arrow-function wrappers like
+  // account-guest-control.ts:942-945 forward it without dropping properties,
+  // while binding mismatch, delegation fence, explicit revocation (`team: null`),
+  // and terminal 403/404 clear or block it.
   {
     const retained = fixture();
     const revokedSubject = randomUUID();
     const historyExclusion = { subjects: [revokedSubject], returns: [] };
     const epoch = retained.snapshot.team!;
+    let delegationBlocked = false;
+    const wrappedRead: Parameters<
+      typeof retained.leases.read
+    >[1] extends infer Kind
+      ? (
+          agent: typeof retained.agent,
+          kind: Kind,
+        ) => ReturnType<typeof retained.leases.read>
+      : never = (agent, kind) =>
+      delegationBlocked ? undefined : retained.leases.read(agent, kind);
     try {
       retained.send({
         ...retained.snapshot,
         teamHistory: historyExclusion,
       });
       await retained.leases.ready(retained.agent, AbortSignal.timeout(2_000));
-      expect(retained.leases.read(retained.agent, 'team')?.teamHistory).toEqual(
+      expect(wrappedRead(retained.agent, 'team')?.teamHistory).toEqual(
         historyExclusion,
       );
 
-      // Force invalidation (simulating SSE gap / expiry).
-      const originalCwd = retained.snapshot.binding.cwd;
-      (retained.snapshot.binding as { cwd: string }).cwd = '/work/gap';
-      expect(retained.leases.read(retained.agent, 'team')).toBeUndefined();
-      // Same-epoch lastTeamHistory is retained across the transient gap.
-      expect(
-        retained.leases.read.lastTeamHistory?.(retained.agent, epoch),
-      ).toEqual(historyExclusion);
-      expect(
-        retained.leases.read.lastTeamHistory?.(retained.agent, randomUUID()),
-      ).toBeUndefined();
-
-      // Explicit revocation (`team: null`) clears lastTeamHistory.
-      (retained.snapshot.binding as { cwd: string }).cwd = originalCwd;
-      retained.send({
-        ...retained.snapshot,
-        team: null,
-        expiresAt: retained.snapshot.expiresAt + 100,
-      });
+      // Simulate transient SSE disconnect (closes stream, clears root.binding
+      // and grants, reconnect returns 503 during gap).
+      retained.open.mockResolvedValue(new Response(null, { status: 503 }));
+      retained.close();
       await vi.waitFor(() =>
-        expect(retained.leases.read(retained.agent, 'team')?.epoch).toBeNull(),
+        expect(wrappedRead(retained.agent, 'team')).toBeUndefined(),
       );
+      // Same-epoch retained history survives SSE disconnect through the plain
+      // arrow-function wrapper!
+      const duringGap = wrappedRead(retained.agent, 'team-last-history');
+      expect(duringGap?.retainedHistory).toBe(true);
+      expect(duringGap?.epoch).toBe(epoch);
+      expect(duringGap?.teamHistory).toEqual(historyExclusion);
+
+      // Delegation fence still blocks 'team-last-history' through the wrapper.
+      delegationBlocked = true;
+      expect(wrappedRead(retained.agent, 'team-last-history')).toBeUndefined();
+      delegationBlocked = false;
+
+      // Binding mismatch rejects 'team-last-history'.
+      const originalCwd = retained.snapshot.binding.cwd;
+      (retained.snapshot.binding as { cwd: string }).cwd = '/work/mismatch';
+      expect(wrappedRead(retained.agent, 'team-last-history')).toBeUndefined();
+      (retained.snapshot.binding as { cwd: string }).cwd = originalCwd;
       expect(
-        retained.leases.read.lastTeamHistory?.(retained.agent, epoch),
-      ).toBeUndefined();
+        wrappedRead(retained.agent, 'team-last-history')?.teamHistory,
+      ).toEqual(historyExclusion);
+
+      // SSE reconnects and delivers explicit revocation (`team: null`) -> clears.
+      let reconnectStream!: ReadableStreamDefaultController<Uint8Array>;
+      retained.open.mockImplementationOnce(
+        async (_id: string, signal: AbortSignal) =>
+          new Response(
+            new ReadableStream<Uint8Array>({
+              start(controller) {
+                reconnectStream = controller;
+                signal.addEventListener(
+                  'abort',
+                  () => {
+                    try {
+                      controller.error(signal.reason);
+                    } catch {
+                      // Already closed.
+                    }
+                  },
+                  { once: true },
+                );
+              },
+            }),
+            {
+              headers: {
+                'content-type': accountToolLeaseContent,
+                [accountToolLeaseClock]: '0',
+              },
+            },
+          ),
+      );
+      void retained.leases
+        .ready(retained.agent, AbortSignal.timeout(1_500))
+        .catch(() => {});
+      await vi.waitFor(() => expect(reconnectStream).toBeDefined());
+      reconnectStream.enqueue(
+        new TextEncoder().encode(
+          `${JSON.stringify({
+            ...retained.snapshot,
+            team: null,
+            expiresAt: 2_000,
+          })}\n`,
+        ),
+      );
+      await vi.waitFor(() =>
+        expect(wrappedRead(retained.agent, 'team')?.epoch).toBeNull(),
+      );
+      expect(wrappedRead(retained.agent, 'team-last-history')).toBeUndefined();
     } finally {
       await retained.leases.close();
     }

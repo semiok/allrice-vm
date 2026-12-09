@@ -3145,13 +3145,19 @@ export function installAccountEmployeeToolGuard(
           history: liveTeamLease.teamHistory,
         });
     }
+    const retainedTeamHistory =
+      team && !(liveTeamLease && !liveTeamLease.signal.aborted)
+        ? readToolLease?.(team.agent, 'team-last-history')
+        : undefined;
     const excludedTeamHistory = team
       ? liveTeamLease && !liveTeamLease.signal.aborted
         ? liveTeamLease.teamHistory
-        : (readToolLease?.lastTeamHistory?.(team.agent, team.epoch) ??
-          (lastKnownTeamHistory.get(team.agent)?.epoch === team.epoch
+        : retainedTeamHistory?.retainedHistory &&
+            retainedTeamHistory.epoch === team.epoch
+          ? retainedTeamHistory.teamHistory
+          : lastKnownTeamHistory.get(team.agent)?.epoch === team.epoch
             ? lastKnownTeamHistory.get(team.agent)?.history
-            : undefined))
+            : undefined
       : undefined;
     const historyProjection = history && {
       journal: history,

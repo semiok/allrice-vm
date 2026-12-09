@@ -24,19 +24,16 @@ type Grant = Readonly<{
   epoch: string | null;
   blocked: boolean;
   teamHistory?: AccountTeamHistoryExclusion;
+  retainedHistory?: true;
   signal: AbortSignal;
   revocation?: AbortSignal;
   mounting?: () => boolean;
 }>;
-export type ReadAccountToolLease = ((
+export type AccountToolLeaseQuery = AccountToolGrantKind | 'team-last-history';
+export type ReadAccountToolLease = (
   agent: Agent,
-  grant: AccountToolGrantKind,
-) => Grant | undefined) & {
-  lastTeamHistory?: (
-    agent: Agent,
-    epoch: string,
-  ) => AccountTeamHistoryExclusion | undefined;
-};
+  grant: AccountToolLeaseQuery,
+) => Grant | undefined;
 
 export function createAccountDelegationToolFence() {
   const pending = new Map<
@@ -161,6 +158,7 @@ export function createAccountToolLeases(input: {
       binding?: AccountToolLeaseBinding;
       returnNotices?: TeamReturnNotice[];
       lastTeamHistory?: {
+        binding: AccountToolLeaseBinding;
         epoch: string;
         history: AccountTeamHistoryExclusion | undefined;
       };
@@ -197,32 +195,36 @@ export function createAccountToolLeases(input: {
     current.stop.abort(lost());
   }
 
-  const read: ReadAccountToolLease = Object.assign(
-    (agent: Agent, kind: AccountToolGrantKind) => {
-      const root = roots.get(agent);
-      if (!root || root.stop.signal.aborted || input.lifetime.aborted) return;
-      const current = root.grants[kind];
-      if (!current) return;
+  function read(agent: Agent, kind: AccountToolLeaseQuery): Grant | undefined {
+    const root = roots.get(agent);
+    if (!root || root.stop.signal.aborted || input.lifetime.aborted) return;
+    if (kind === 'team-last-history') {
       if (
-        performance.now() >= current.expiresAt ||
-        !root.binding ||
-        !input.matches(agent, root.binding)
-      ) {
-        invalidate(root, kind);
+        root.terminal ||
+        !root.lastTeamHistory ||
+        !input.matches(agent, root.lastTeamHistory.binding)
+      )
         return;
-      }
-      return current.grant;
-    },
-    {
-      lastTeamHistory(agent: Agent, epoch: string) {
-        const root = roots.get(agent);
-        if (!root || root.stop.signal.aborted || input.lifetime.aborted) return;
-        return root.lastTeamHistory?.epoch === epoch
-          ? root.lastTeamHistory.history
-          : undefined;
-      },
-    },
-  );
+      return {
+        epoch: root.lastTeamHistory.epoch,
+        blocked: false,
+        teamHistory: root.lastTeamHistory.history,
+        retainedHistory: true,
+        signal: root.stop.signal,
+      };
+    }
+    const current = root.grants[kind];
+    if (!current) return;
+    if (
+      performance.now() >= current.expiresAt ||
+      !root.binding ||
+      !input.matches(agent, root.binding)
+    ) {
+      invalidate(root, kind);
+      return;
+    }
+    return current.grant;
+  }
 
   function mountTeam(agent: Agent, root: Root) {
     if (root.mounting) return;
@@ -357,7 +359,9 @@ export function createAccountToolLeases(input: {
                 // transient SSE renewal gaps for the same epoch so coalesced
                 // fallback neither leaks excluded history nor trips false drift.
                 root.lastTeamHistory =
-                  epoch !== null ? { epoch, history: teamHistory } : undefined;
+                  epoch !== null
+                    ? { binding: frame.binding, epoch, history: teamHistory }
+                    : undefined;
               }
               let current = root.grants[kind];
               if (
@@ -423,6 +427,7 @@ export function createAccountToolLeases(input: {
     if (!root) return;
     roots.delete(agent);
     root.stop.abort();
+    root.lastTeamHistory = undefined;
     root.subagentAuthority?.stop.abort(lost());
     for (const kind of kinds) invalidate(root, kind);
   }

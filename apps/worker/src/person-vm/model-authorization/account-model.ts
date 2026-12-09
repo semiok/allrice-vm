@@ -1410,10 +1410,31 @@ export function createProductionAccountModel(
         assertCurrent();
       };
     }
+    const dispatchProofSessions: typeof sessions = messages
+      ? {
+          ...proofSessions,
+          async inspect(id, workspaceId, signal) {
+            const prepared = preparedScheduleWrite.getStore();
+            if (
+              prepared?.attempt === attempt &&
+              prepared.inspectedSession &&
+              prepared.inspectedSession.id === id &&
+              prepared.inspectedSession.workspaceId === workspaceId
+            ) {
+              using linked = createLinkedAbortSignal([signal, prepared.signal]);
+              await assertHostCurrent(linked.signal);
+              if (prepared.scheduleWriteCurrent?.() === false)
+                throw new AccountAuthorityLeaseBusy();
+              return prepared.inspectedSession.observation;
+            }
+            return proofSessions.inspect(id, workspaceId, signal);
+          },
+        }
+      : proofSessions;
     const business = createProductionDEntryBusiness({
       host: binding,
       lifetime: guest.revoked,
-      session: proofSessions,
+      session: dispatchProofSessions,
       sessionForDispatch: (tx) => ({
         ...sessions,
         async inspect(id, workspaceId, signal) {
