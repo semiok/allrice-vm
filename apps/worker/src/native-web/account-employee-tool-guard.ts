@@ -206,7 +206,7 @@ function withoutHumanAccountTools(
 }
 
 export const accountEmployeeToolPromptProof =
-  'account-employee-tool-prompt-v15';
+  'account-employee-tool-prompt-v16';
 export const accountWebSearchProof = 'account-managed-web-search-v1';
 
 /** An ordinary activation carries its original grant only for the lifetime
