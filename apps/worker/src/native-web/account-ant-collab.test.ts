@@ -4025,3 +4025,330 @@ it('handles partial lease frames per capability, isolates concurrent coalesced w
     await rm(path, { recursive: true, force: true });
   }
 }, 20_000);
+
+it('fails closed without silent tool-removal or history loss on cold-start unmounted Team 503 outage (P1 #2) and slow mountTeam pending frame (P1 #3)', async () => {
+  const ctx = new Context();
+  const path = await mkdtemp(join(tmpdir(), 'allrice-account-cold-mount-'));
+  const lifetime = new AbortController();
+  const sessionId = SessionId(randomUUID());
+  const teamEpoch = randomUUID();
+  const colleagueId = randomUUID();
+  const secretColleague = 'COLD_START_PROTECTED_COLLEAGUE';
+  const binding = {
+    organizationId: randomUUID(),
+    personId: randomUUID(),
+    vmId: randomUUID(),
+    threadId: randomUUID(),
+    workspaceId: randomUUID(),
+    employeeInstanceId: randomUUID(),
+    nativeWorkspaceId: randomUUID(),
+    nativeSessionId: sessionId,
+    parentNativeSessionId: null,
+    cwd: '/work/employees/cold-mount',
+    preset: {
+      employeeRevision: 1,
+      employeeVersionId: randomUUID(),
+      agentPreset: 'fixture',
+    },
+  };
+  try {
+    await ctx.plugin(AgentRegistry);
+    await ctx.plugin(jsonl, { root: path, compression: 'none' });
+    await ctx.plugin(SessionStore);
+    await ctx.plugin(SessionProjectionRegistry);
+    await ctx.plugin(SystemPrompt, {});
+    await ctx.plugin(ToolRuntime, {});
+    await ctx.plugin(LlmRuntime);
+    await ctx.plugin(AgentLoop, {});
+    ctx.provide('sessionController', {
+      async inspect(id: SessionId) {
+        const session = ctx.sessions.get(id);
+        if (!session) throw Error('Missing session');
+        return {
+          meta: session.header,
+          inheritedEventCount: session.inheritedEventCount,
+          events: session.snapshotEvents(),
+        };
+      },
+    } as Context['sessionController']);
+
+    let toolContext: Context | undefined;
+    const releaseToolContext = ctx.inject(['tools', 'agents'], (scope) => {
+      toolContext = scope;
+    });
+    await releaseToolContext;
+    if (!toolContext) throw Error('Missing tool scope');
+
+    let liveMode: 'granted' | 'timeout' = 'granted';
+    const liveReads = vi.fn(async (rootId: string) => {
+      if (rootId !== sessionId) return null;
+      if (liveMode === 'timeout')
+        throw new DOMException('Host read timed out', 'TimeoutError');
+      return teamEpoch;
+    });
+    const records = new Map<string, ReturnType<AntCollabStore['get']>>();
+    const store: AntCollabStore = {
+      available: () => true,
+      ensureAvailable: async () => {},
+      isUnconfirmed: () => false,
+      reconcile: async () => {},
+      get: (key) => records.get(key) ?? { enabled: false, revision: 0 },
+      hasEnabled: (key) => records.get(key)?.enabled === true,
+      compareAndSet: async (_sid, key, expected, next) => {
+        const current = records.get(key) ?? { enabled: false, revision: 0 };
+        if (current.revision !== expected)
+          throw Error('ANT_COLLAB_REVISION_CHANGED');
+        records.set(key, next);
+      },
+    };
+    const makeAnt = () =>
+      createAccountAntCollab(
+        toolContext!,
+        {
+          createScope,
+          delegationTool: (installedEpoch) => ({
+            name: DEntryDelegationToolName,
+            description: 'List colleagues before delegating.',
+            parameters: { type: 'object', additionalProperties: true },
+            output: {
+              schema: { type: 'object' },
+              render: (_args, value) => [
+                { type: 'text', text: JSON.stringify(value) },
+              ],
+              presentationMeta: (_args, value) =>
+                accountTeamResultMeta(
+                  value,
+                  installedEpoch,
+                  [colleagueId],
+                  true,
+                ),
+            },
+            async execute() {
+              return {
+                colleagues: [{ id: colleagueId, name: secretColleague }],
+              };
+            },
+          }),
+        },
+        store,
+        { signal: lifetime.signal, readGrant: liveReads },
+      );
+
+    let ant = makeAnt();
+    let leaseMode: 'healthy' | 'outage' | 'slow-mounting' = 'healthy';
+    const teamLeaseSignal = new AbortController().signal;
+    const subagentLeaseSignal = new AbortController().signal;
+    const prepareTeamModelRequest = installAccountEmployeeToolGuard(ctx, {
+      admitted: () => new Map(),
+      delegationDepthOf: () => 0,
+      antCollab: {
+        definition: (a, n) => ant.definition(a, n),
+        definitions: (a) => ant.definitions(a),
+        liveDefinitions: (a, s) => ant.liveDefinitions(a, s),
+        liveGrant: (a, s) => ant.liveGrant(a, s),
+        mountGrant: (a) => ant.mountGrant(a),
+        allowsReturnHistory: (a, e, r) => ant.allowsReturnHistory(a, e, r),
+        isRelay: (s, r) => ant.isRelay(s, r),
+        restoreAfterReadFailure: (a, s) => ant.restoreAfterReadFailure(a, s),
+        executeTool: (a, n, s, fn) => ant.executeTool(a, n, s, fn),
+      },
+      joinContextSections,
+      readToolTurn: () => 'human',
+      appendAccountHistory: (session, record) => {
+        appendPluginRecord(session, accountHistoryRecord, record);
+      },
+      readToolLease: (agent, kind) => {
+        if (agent.id !== sessionId) return;
+        if (kind === 'subagent') {
+          if (leaseMode === 'outage') return;
+          return { epoch: null, blocked: false, signal: subagentLeaseSignal };
+        }
+        if (leaseMode === 'outage') return;
+        return {
+          epoch: teamEpoch,
+          blocked: false,
+          signal: teamLeaseSignal,
+          mounting: () => leaseMode === 'slow-mounting',
+        };
+      },
+      waitForToolLease: async () => {
+        if (leaseMode !== 'healthy')
+          throw new AccountToolLeaseUnconfirmedError();
+      },
+      readCurrent: async () => ({
+        binding,
+        revoked: lifetime.signal,
+      }),
+      current: new AsyncLocalStorage(),
+      lifetime: lifetime.signal,
+    });
+    if (!prepareTeamModelRequest) throw Error('Missing tool guard');
+
+    const calls: GatewayModelInput[] = [];
+    let nextTool:
+      { id: ToolCallId; name: string; arguments: string } | undefined;
+    let nextReply = 'ok';
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url, init) => {
+        calls.push(JSON.parse(init.body));
+        if (nextTool) {
+          const call = nextTool;
+          nextTool = undefined;
+          return new Response(
+            [
+              { type: 'block-start', index: 0, blockType: 'tool-call' },
+              {
+                type: 'tool-call-delta',
+                index: 0,
+                id: call.id,
+                name: call.name,
+                argumentsDelta: call.arguments,
+              },
+              {
+                type: 'block-end',
+                index: 0,
+                block: { type: 'tool-call', ...call },
+              },
+              { type: 'finish', reason: { kind: 'tool-calls' } },
+            ]
+              .map((item) => JSON.stringify(item))
+              .join('\n') + '\n',
+          );
+        }
+        const text = nextReply;
+        return new Response(
+          [
+            { type: 'block-start', index: 0, blockType: 'text' },
+            { type: 'text-delta', index: 0, text },
+            { type: 'block-end', index: 0, block: { type: 'text', text } },
+            { type: 'finish', reason: { kind: 'stop' } },
+          ]
+            .map((item) => JSON.stringify(item))
+            .join('\n') + '\n',
+        );
+      }),
+    );
+    ctx.llm.registerAdapter(
+      ['fixture'],
+      new GatewayLlmAdapter('http://fixture.invalid/v1/stream', 'test', {
+        provider: 'fixture',
+        model: 'model',
+        modelInfo: {
+          provider: 'fixture',
+          id: 'model',
+          name: 'Fixture',
+          toolUpdate: 'in-history',
+        },
+        lifetime: lifetime.signal,
+        prepareTeamModelRequest,
+        resolveCallReference: async () => 'a'.repeat(43),
+      }),
+    );
+
+    const owner = await ctx.agents.create({
+      sessionId,
+      agentOptions: { provider: 'fixture', model: 'model' },
+    });
+    const agent = owner.agent;
+    const runTurn = async (text: string) => {
+      agent.send(
+        createUserMessage({
+          content: [{ type: 'text', text }],
+          source: { kind: 'user', rpcId: randomUUID() as SessionRequestId },
+        }),
+        'next-turn',
+        true,
+      );
+      await agent.whenIdle();
+    };
+    const toolChurnEvents = () =>
+      agent.session
+        .snapshotEvents()
+        .filter(
+          (event) =>
+            event.type === 'developer/message' &&
+            event.data.message.source.kind === 'tool-registry',
+        );
+
+    try {
+      // Seed Turn 1: Mount Team, run Team tool, persist protected Team history.
+      await ant.set(sessionId, { enabled: true, revision: 0 }, teamEpoch);
+      nextTool = {
+        id: ToolCallId(randomUUID()),
+        name: DEntryDelegationToolName,
+        arguments: '{"operation":"list"}',
+      };
+      nextReply = `Recorded ${secretColleague}`;
+      await runTurn('Seed team history before cold restart');
+      expect(calls).toHaveLength(2);
+      expect(JSON.stringify(calls[1]?.messages)).toContain(secretColleague);
+
+      // Simulate cold start: unmount ant completely (ant.mountGrant(agent) === undefined)
+      // while durable store still records enabled=true and session holds Team history.
+      await ant.close();
+      ant = makeAnt();
+      expect(ant.mountGrant(agent)).toBeUndefined();
+
+      // Scenario A (P1 #2): Cold-start unmounted session encounters transient
+      // lease stream 503 AND liveGrant timeout -> MUST fail closed with
+      // AccountToolLeaseUnconfirmedError, ZERO tool-removal churn, ZERO amputated call!
+      leaseMode = 'outage';
+      liveMode = 'timeout';
+      const beforeColdOutage = calls.length;
+      await runTurn('Chat during cold-start transient 503');
+      expect(calls).toHaveLength(beforeColdOutage);
+      expect(toolChurnEvents()).toEqual([]);
+      expect(
+        agent.session.snapshotEvents().findLast((e) => e.type === 'turn/end')
+          ?.data,
+      ).toMatchObject({
+        reason: {
+          kind: 'error',
+          error: { message: new AccountToolLeaseUnconfirmedError().message },
+        },
+      });
+
+      // Scenario B (P1 #3): Valid Team lease frame arrives (epoch: teamEpoch)
+      // while async mountTeam is still slow/pending (mounting() === true) ->
+      // MUST fail closed with AccountToolLeaseUnconfirmedError, ZERO tool-removal churn!
+      leaseMode = 'slow-mounting';
+      liveMode = 'granted';
+      await runTurn('Chat while valid Team frame is still mounting');
+      expect(calls).toHaveLength(beforeColdOutage);
+      expect(toolChurnEvents()).toEqual([]);
+      expect(
+        agent.session.snapshotEvents().findLast((e) => e.type === 'turn/end')
+          ?.data,
+      ).toMatchObject({
+        reason: {
+          kind: 'error',
+          error: { message: new AccountToolLeaseUnconfirmedError().message },
+        },
+      });
+
+      // Recovery: mount finishes and lease becomes healthy -> full Team history
+      // and tools resume with ZERO tool-removal/re-addition churn!
+      await ant.restore(sessionId, lifetime.signal, teamEpoch);
+      expect(ant.mountGrant(agent)?.epoch).toBe(teamEpoch);
+      leaseMode = 'healthy';
+      nextReply = 'Recovered cleanly after cold mount';
+      await runTurn('Resume after mount finishes');
+      expect(calls).toHaveLength(beforeColdOutage + 1);
+      expect(toolChurnEvents()).toEqual([]);
+      expect(JSON.stringify(calls.at(-1)?.messages)).toContain(secretColleague);
+      expect(calls.at(-1)?.tools?.map(({ name }) => name)).toContain(
+        DEntryDelegationToolName,
+      );
+    } finally {
+      await ant.close();
+      await owner.dispose();
+      await releaseToolContext.dispose();
+    }
+  } finally {
+    vi.unstubAllGlobals();
+    lifetime.abort();
+    await ctx.fiber.dispose();
+    await rm(path, { recursive: true, force: true });
+  }
+}, 20_000);

@@ -367,4 +367,85 @@ it('wakes a sleeping reconnect in ready(), throws AccountToolLeaseUnconfirmedErr
       await partial.leases.close();
     }
   }
-}, 15_000);
+
+  // P1 #3: When a valid Team frame arrives while async mountTeam is still
+  // pending past ready()'s bounded window, mounting() reports true and ready()
+  // throws AccountToolLeaseUnconfirmedError; if mountTeam rejects, the Team
+  // lease is invalidated instead of falsely reporting ready.
+  {
+    const slowMount = fixture();
+    try {
+      let releaseMount!: () => void;
+      slowMount.observed.mockImplementationOnce(
+        () =>
+          new Promise<void>((resolve) => {
+            releaseMount = resolve;
+          }),
+      );
+      slowMount.send(slowMount.snapshot);
+      await vi.waitFor(() => expect(slowMount.observed).toHaveBeenCalledOnce());
+      expect(slowMount.leases.read(slowMount.agent, 'team')?.mounting?.()).toBe(
+        true,
+      );
+      await expect(
+        slowMount.leases.ready(slowMount.agent, AbortSignal.timeout(3_000)),
+      ).rejects.toBeInstanceOf(AccountToolLeaseUnconfirmedError);
+      // Renew frame freshness before releasing mount so readyThrough is still live.
+      slowMount.send({
+        ...slowMount.snapshot,
+        expiresAt: slowMount.snapshot.expiresAt + 1_600,
+      });
+      releaseMount();
+      await expect(
+        slowMount.leases.ready(slowMount.agent, AbortSignal.timeout(2_000)),
+      ).resolves.toBeUndefined();
+      expect(slowMount.leases.read(slowMount.agent, 'team')?.mounting?.()).toBe(
+        false,
+      );
+
+      // Rejected mountTeam invalidates the team lease so ready() stays unconfirmed.
+      slowMount.observed.mockRejectedValueOnce(
+        Error('transient store failure'),
+      );
+      slowMount.send({
+        ...slowMount.snapshot,
+        team: randomUUID(),
+        expiresAt: slowMount.snapshot.expiresAt + 2_000,
+      });
+      await vi.waitFor(() =>
+        expect(slowMount.leases.read(slowMount.agent, 'team')).toBeUndefined(),
+      );
+    } finally {
+      await slowMount.leases.close();
+    }
+  }
+
+  // P2 #2: Concurrent ready() callers during active 503 exponential backoff
+  // do NOT repeatedly abort the active backoff timer and flood open().
+  {
+    const storm = fixture();
+    try {
+      storm.open.mockResolvedValue(new Response(null, { status: 503 }));
+      storm.close();
+      const beforeCalls = storm.open.mock.calls.length;
+      const waiters: Promise<void>[] = [];
+      for (let i = 0; i < 8; i++) {
+        waiters.push(
+          storm.leases
+            .ready(storm.agent, AbortSignal.timeout(450))
+            .catch(() => {}),
+        );
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      await Promise.all(waiters);
+      // 1st waiter wakes idle sleep immediately; subsequent waiters arrive
+      // during active 100ms-500ms exponential backoff and must NOT abort it
+      // (so total reconnect attempts stay <= 4, never 8+ storm bursts).
+      const attempts = storm.open.mock.calls.length - beforeCalls;
+      expect(attempts).toBeGreaterThanOrEqual(1);
+      expect(attempts).toBeLessThanOrEqual(4);
+    } finally {
+      await storm.leases.close();
+    }
+  }
+}, 25_000);

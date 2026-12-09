@@ -26,6 +26,7 @@ type Grant = Readonly<{
   teamHistory?: AccountTeamHistoryExclusion;
   signal: AbortSignal;
   revocation?: AbortSignal;
+  mounting?: () => boolean;
 }>;
 export type ReadAccountToolLease = (
   agent: Agent,
@@ -151,7 +152,7 @@ export function createAccountToolLeases(input: {
       waiters: number;
       transientFailures: number;
       mounting?: Promise<void>;
-      reconnect?: AbortController;
+      reconnect?: { stop: AbortController; idle: boolean };
       binding?: AccountToolLeaseBinding;
       returnNotices?: TeamReturnNotice[];
       subagentAuthority?: { epoch: string | null; stop: AbortController };
@@ -208,17 +209,24 @@ export function createAccountToolLeases(input: {
     const mounting = input.teamChanged(agent);
     if (!mounting) return;
     root.mounting = mounting;
-    const settled = () => {
+    const settled = (failed: boolean) => {
       if (roots.get(agent) !== root || root.mounting !== mounting) return;
       root.mounting = undefined;
+      if (failed) {
+        invalidate(root, 'team');
+        root.readyThrough.team = 0;
+      }
       // A replacement proof must complete its own mount before ready().
       try {
-        if (grant !== read(agent, 'team')) mountTeam(agent, root);
+        if (!failed && grant !== read(agent, 'team')) mountTeam(agent, root);
       } finally {
         wake(root);
       }
     };
-    void mounting.then(settled, settled).catch(() => {});
+    void mounting.then(
+      () => settled(false),
+      () => settled(true),
+    );
   }
 
   async function observe(agent: Agent, root: Root, lifetime: AbortSignal) {
@@ -338,6 +346,9 @@ export function createAccountToolLeases(input: {
                   teamHistory,
                   signal: stop.signal,
                   ...(revocation && { revocation }),
+                  ...(kind === 'team' && {
+                    mounting: () => Boolean(root.mounting),
+                  }),
                 },
                 expiresAt,
                 timer: setTimeout(
@@ -404,7 +415,7 @@ export function createAccountToolLeases(input: {
         root.stop.signal,
       ]);
       root.waiters += 1;
-      root.reconnect?.abort();
+      if (root.reconnect?.idle) root.reconnect.stop.abort();
       try {
         // Timed-out calls detach from the state change signal immediately.
         while (!deadline.aborted) {
@@ -430,7 +441,7 @@ export function createAccountToolLeases(input: {
         return;
       const existing = roots.get(agent);
       if (existing) {
-        existing.reconnect?.abort();
+        if (existing.reconnect?.idle) existing.reconnect.stop.abort();
         return;
       }
       const root: Root = {
@@ -456,15 +467,15 @@ export function createAccountToolLeases(input: {
               return;
             }
             root.transientFailures += 1;
-            const retryMs =
-              root.waiters > 0
-                ? Math.min(
-                    500,
-                    100 * 2 ** Math.min(root.transientFailures - 1, 3),
-                  )
-                : accountToolLeaseMs;
-            root.reconnect = new AbortController();
-            const retry = root.reconnect;
+            const idle = root.waiters === 0;
+            const retryMs = idle
+              ? accountToolLeaseMs
+              : Math.min(
+                  500,
+                  100 * 2 ** Math.min(root.transientFailures - 1, 3),
+                );
+            const retry = new AbortController();
+            root.reconnect = { stop: retry, idle };
             try {
               await delay(retryMs, undefined, {
                 signal: AbortSignal.any([signal, retry.signal]),
@@ -473,7 +484,7 @@ export function createAccountToolLeases(input: {
             } catch {
               signal.throwIfAborted();
             } finally {
-              root.reconnect = undefined;
+              if (root.reconnect?.stop === retry) root.reconnect = undefined;
             }
           }
         } finally {

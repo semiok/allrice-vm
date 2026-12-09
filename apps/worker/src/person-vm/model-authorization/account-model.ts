@@ -1595,7 +1595,8 @@ export function createProductionAccountModel(
                 ids,
                 guardLife.signal,
               );
-              if (scheduleWriteCurrent?.() === false)
+              if (!scheduleWriteCurrent) denied();
+              if (scheduleWriteCurrent() === false)
                 throw new AccountAuthorityLeaseBusy();
               await withPreparedOwnerSchedule(
                 guest,
@@ -1604,7 +1605,7 @@ export function createProductionAccountModel(
                 messages,
                 signal,
                 async () => {
-                  if (scheduleWriteCurrent?.() === false)
+                  if (scheduleWriteCurrent() === false)
                     throw new AccountAuthorityLeaseBusy();
                   await preparedScheduleWrite.run(
                     { attempt, scheduleWriteCurrent, signal },

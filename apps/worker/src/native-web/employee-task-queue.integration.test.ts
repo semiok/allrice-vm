@@ -11664,6 +11664,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             ...second.catalog,
           ],
         ),
+        scheduleWriteGuard: () => () => true,
         readScheduleDelivery: vi.fn(async () => undefined),
         readManagedModelImageFor: vi.fn(async () => {
           throw Error('No image in the fixture');

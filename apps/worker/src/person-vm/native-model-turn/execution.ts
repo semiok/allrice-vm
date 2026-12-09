@@ -1853,57 +1853,46 @@ export function createProductionNativeModelExecution(
             directGuard?: () => boolean,
             recheckLegacyCatalog = false,
           ) => {
-            const scheduleReading = new AbortController();
-            try {
-              let scheduleWriteCurrent: (() => boolean) | undefined =
-                preparedSchedule?.scheduleWriteCurrent ?? directGuard;
-              if (owned.account) {
-                if (!tx) return reject();
-                for (const id of [...ids].sort())
-                  if (
-                    !(await lockAccountSchedule(
-                      tx,
-                      call.vm,
-                      call.native.sessionId,
-                      id,
-                    ))
-                  )
-                    throw new AccountAuthorityLeaseBusy();
-                if (!scheduleWriteCurrent) {
-                  scheduleWriteCurrent =
-                    owned.account.guest.scheduleWriteGuard?.(
-                      call.native.sessionId,
-                      ids,
-                      scheduleReading.signal,
-                    );
-                }
-                if (scheduleWriteCurrent?.() === false)
+            const scheduleWriteCurrent: (() => boolean) | undefined =
+              preparedSchedule?.scheduleWriteCurrent ?? directGuard;
+            if (owned.account) {
+              if (!tx) return reject();
+              for (const id of [...ids].sort())
+                if (
+                  !(await lockAccountSchedule(
+                    tx,
+                    call.vm,
+                    call.native.sessionId,
+                    id,
+                  ))
+                )
                   throw new AccountAuthorityLeaseBusy();
-              }
-              const observe = (checking: AbortSignal) => verify(checking, tx);
-              if (recheckLegacyCatalog) {
-                await assertOwnerSchedule(
-                  profile.owner,
-                  observe,
-                  call.native.sessionId,
-                  owned.scheduled!,
-                  current,
-                );
-              }
-              await observe(current);
-              const lockTeam = owned.account?.lockPluginModelDispatch;
-              if (lockTeam && !tx) return reject();
-              const assertPluginCurrent = await (tx && lockTeam?.(current, tx));
-              const assertCurrent = () => {
-                if (scheduleWriteCurrent?.() === false)
-                  throw new AccountAuthorityLeaseBusy();
-                assertPluginCurrent?.();
-              };
-              assertCurrent();
-              await dispatch(current, assertCurrent);
-            } finally {
-              scheduleReading.abort();
+              // Pre-lock scheduleWriteGuard registered before outside-PG
+              // schedule/catalog is mandatory; fail closed if absent or stale.
+              if (!scheduleWriteCurrent || scheduleWriteCurrent() === false)
+                throw new AccountAuthorityLeaseBusy();
             }
+            const observe = (checking: AbortSignal) => verify(checking, tx);
+            if (recheckLegacyCatalog) {
+              await assertOwnerSchedule(
+                profile.owner,
+                observe,
+                call.native.sessionId,
+                owned.scheduled!,
+                current,
+              );
+            }
+            await observe(current);
+            const lockTeam = owned.account?.lockPluginModelDispatch;
+            if (lockTeam && !tx) return reject();
+            const assertPluginCurrent = await (tx && lockTeam?.(current, tx));
+            const assertCurrent = () => {
+              if (scheduleWriteCurrent?.() === false)
+                throw new AccountAuthorityLeaseBusy();
+              assertPluginCurrent?.();
+            };
+            assertCurrent();
+            await dispatch(current, assertCurrent);
           };
           if (owned.business) {
             if (transaction && !tx) return reject();

@@ -1889,11 +1889,6 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
     );
   }
 
-  function turnStartSeq(session, turn) {
-    const state = turns.get(original(session));
-    return state?.turn === turn ? state.startSeq : null;
-  }
-
   function pendingSubagentPrompts(session, turn) {
     const claims = pendingRelays(session, turn);
     const epoch = claims?.[0]?.subagentEpoch;
@@ -2162,7 +2157,6 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
         turns.get(session)?.stop.abort();
         turns.set(session, {
           turn: event.data.turn,
-          startSeq: event.seq,
           stop: new globalThis.AbortController(),
           claimed: new Map(),
           inputs: [],
@@ -2361,7 +2355,6 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
     isTeamRelay,
     pendingCompactionPrompt,
     isDeferredPreStepCompaction,
-    turnStartSeq,
     pendingTeamPrompts,
     pendingSubagentPrompts,
     claimedSubagentEpoch: (session, message, turn) =>
@@ -2423,16 +2416,14 @@ function accountModelOwner(select, rules, session, isManagedSubagent) {
 const DEFERRED_AUTOMATION_COMPACTION_CODE =
   'ALLRICE_DEFERRED_AUTOMATION_COMPACTION';
 
-function extractPreTurnCompactionRange(session, messages, turnStartSeq) {
+function extractPreTurnCompactionRange(session, messages) {
   const surfaceNodes = session.surface?.nodes;
   if (!Array.isArray(surfaceNodes) || !surfaceNodes.length) return null;
-  if (!Number.isSafeInteger(turnStartSeq)) return null;
   const firstEvent = session.eventAt(surfaceNodes[0]);
   const hasSystemHead = firstEvent?.type === 'system/message';
   const firstIdx = hasSystemHead ? 1 : 0;
   if (firstIdx >= surfaceNodes.length) return null;
   const start = surfaceNodes[firstIdx];
-  if (start >= turnStartSeq) return null;
   const systemMessage = hasSystemHead
     ? session.deriveEventMessage(firstEvent)
     : null;
@@ -2441,16 +2432,21 @@ function extractPreTurnCompactionRange(session, messages, turnStartSeq) {
     ? messages.slice(regionStart, -1)
     : [];
   if (!regionMessages.length) return null;
+  // Surface replacements (prior compact-checkpoint or tool-result-pruner) can
+  // make visible seqs non-monotonic; match strictly by surface position index.
   let matched = 0;
   for (let index = firstIdx; index < surfaceNodes.length; index += 1) {
     const seq = surfaceNodes[index];
-    if (seq >= turnStartSeq) break;
     const derived = session.deriveEventMessage(session.eventAt(seq));
     if (derived === null) continue;
     if (!isDeepStrictEqual(derived, regionMessages[matched])) return null;
     matched += 1;
     if (matched === regionMessages.length) {
-      return seq >= start ? { start, end: seq } : null;
+      return {
+        start,
+        end: seq,
+        shadowedSeqs: surfaceNodes.slice(firstIdx, index + 1),
+      };
     }
   }
   return null;
@@ -2502,12 +2498,7 @@ export function installDeferredAutomationCompaction(
         delegations.isDeferredPreStepCompaction(session, turn) &&
         compactionOpenings.get(session)?.turn === turn
       ) {
-        const startSeq = delegations.turnStartSeq(session, turn);
-        const range = extractPreTurnCompactionRange(
-          session,
-          request.messages,
-          startSeq,
-        );
+        const range = extractPreTurnCompactionRange(session, request.messages);
         if (range) deferred.set(session, { turn, ...range });
         throw Error(
           'Deferred pre-step compaction until durable turn input is recorded',
@@ -2551,10 +2542,8 @@ export function installDeferredAutomationCompaction(
         : lifetime;
       if (active.aborted) return undefined;
       const compaction = scope.get?.('compaction');
-      const startSeq = delegations.turnStartSeq(session, turn);
       const origin =
         compaction &&
-        startSeq != null &&
         (await observePromptOrigins(
           scope,
           session,
@@ -2566,15 +2555,21 @@ export function installDeferredAutomationCompaction(
           canCompactBeforeStep,
         ));
       const surfaceNodes = session.surface?.nodes ?? [];
+      const startIdx = surfaceNodes.indexOf(pending.start);
+      const endIdx = surfaceNodes.indexOf(pending.end);
+      const spanMatches =
+        startIdx !== -1 &&
+        endIdx !== -1 &&
+        startIdx <= endIdx &&
+        endIdx - startIdx + 1 === pending.shadowedSeqs.length &&
+        pending.shadowedSeqs.every(
+          (seq, offset) => surfaceNodes[startIdx + offset] === seq,
+        );
       if (
         compaction &&
         origin &&
         (origin.goal || origin.scheduled?.length) &&
-        startSeq != null &&
-        pending.start <= pending.end &&
-        pending.end < startSeq &&
-        surfaceNodes.includes(pending.start) &&
-        surfaceNodes.includes(pending.end)
+        spanMatches
       ) {
         try {
           await compaction.compactRegion(
