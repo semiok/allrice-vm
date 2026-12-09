@@ -60,9 +60,9 @@ function editableContentSql(tx: TransactionSql) {
       and not exists (
         select 1
         from jsonb_array_elements(q.input->'request'->'content') elem
-        where jsonb_typeof(elem)<>'object'
-          or elem->>'type'<>'text'
-          or jsonb_typeof(elem->'text')<>'string'
+        where jsonb_typeof(elem) is distinct from 'object'
+          or elem->>'type' is distinct from 'text'
+          or jsonb_typeof(elem->'text') is distinct from 'string'
           or (select count(*) from jsonb_object_keys(elem))<>2
       )
     then q.input->'request'->'content'

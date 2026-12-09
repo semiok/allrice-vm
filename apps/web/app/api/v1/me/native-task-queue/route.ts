@@ -42,7 +42,9 @@ async function readEditBody(request: Request): Promise<unknown> {
       const chunk = await reader.read();
       if (chunk.done)
         return JSON.parse(
-          Buffer.concat(chunks, bytes).toString('utf8'),
+          new TextDecoder('utf-8', { fatal: true }).decode(
+            Buffer.concat(chunks, bytes),
+          ),
         ) as unknown;
       bytes += chunk.value.byteLength;
       if (bytes > editBodyLimit) {

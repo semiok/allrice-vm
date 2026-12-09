@@ -392,6 +392,18 @@ suite('A4 single-transaction queued prompt editing (editQueued)', () => {
       },
       AbortSignal.timeout(5_000),
     );
+    const malformedReq = randomUUID();
+    const malformedTask = await a.queue.enqueuePrompt(
+      a.context,
+      binding,
+      {
+        requestId: malformedReq,
+        input: a.promptInput(binding.nativeSessionId, malformedReq, [
+          { foo: 1, text: '缺失type键' },
+        ]),
+      },
+      AbortSignal.timeout(5_000),
+    );
     const scheduleTask = await a.queue.enqueueSchedule(
       binding,
       {
@@ -427,6 +439,9 @@ suite('A4 single-transaction queued prompt editing (editQueued)', () => {
     ).resolves.toBe('not_editable');
     await expect(
       a.queue.editQueued(a.context, fileTask.id, '改文件'),
+    ).resolves.toBe('not_editable');
+    await expect(
+      a.queue.editQueued(a.context, malformedTask.id, '改异常块'),
     ).resolves.toBe('not_editable');
     await expect(
       a.queue.editQueued(a.context, scheduleTask.id, '改定时'),

@@ -295,9 +295,15 @@ export function useNativeTaskQueue(
           signal,
           cache: 'no-store',
         });
-        if (withdrawn(response, false)) return 'permission';
+        if (withdrawn(response, Boolean(threadId))) return 'permission';
         if (response.status === 404) {
           removeTask(id);
+          show({
+            error: {
+              kind: 'edit',
+              message: '这条排队消息已不存在或当前无法编辑。',
+            },
+          });
           return 'not_found';
         }
         if (response.status === 400) {

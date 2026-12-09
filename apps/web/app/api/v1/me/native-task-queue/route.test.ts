@@ -268,6 +268,31 @@ describe('current account queue HTTP adapter', () => {
       error: { code: 'invalid_text', field: 'text' },
     });
     expect(streamCancelled).toBe(true);
+    // Invalid raw UTF-8 bytes must fail decoding instead of silently turning into U+FFFD.
+    const invalidUtf8Request = new Request(
+      'https://app.example/api/v1/me/native-task-queue' + query,
+      {
+        method: 'PATCH',
+        headers: {
+          origin: 'https://app.example',
+          'sec-fetch-site': 'same-origin',
+          'content-type': 'application/json',
+          'x-allrice-expected-viewer-id': context.actor.id,
+          'x-allrice-expected-session-id': context.sessionId,
+          'x-allrice-expected-organization-id': context.organizationId,
+          'x-allrice-expected-workspace-id': context.workspaceId ?? '',
+        },
+        body: new Uint8Array([
+          0x7b, 0x22, 0x74, 0x65, 0x78, 0x74, 0x22, 0x3a, 0x22, 0xff, 0xfe,
+          0x22, 0x7d,
+        ]),
+      },
+    );
+    const rejectedUtf8 = await PATCH(invalidUtf8Request);
+    expect(rejectedUtf8.status).toBe(400);
+    expect(await rejectedUtf8.json()).toMatchObject({
+      error: { code: 'invalid_text', field: 'text' },
+    });
     expect(ports.editQueued).not.toHaveBeenCalled();
 
     ports.editQueued.mockResolvedValueOnce('edited');

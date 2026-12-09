@@ -985,4 +985,118 @@ suite('A4 queue display with the real hook and native button', () => {
       await page.close();
     }
   });
+
+  it('supports Shift+Enter newline + Enter save, preserves draft on 400 invalid_text, and alerts on thread-scoped 404', async () => {
+    const page = await browser.newPage({
+      viewport: { width: 390, height: 800 },
+    });
+    const ids = {
+      thread: randomUUID(),
+      login: randomUUID(),
+      viewer: randomUUID(),
+      organization: randomUUID(),
+    };
+    const taskId = randomUUID();
+    let patchMode: 'invalid' | 'ok' | 'not_found' = 'invalid';
+    let currentText = '键盘测试初始文案';
+    const receivedPatchTexts: string[] = [];
+    try {
+      await page.route('**/api/v1/me/native-task-queue*', async (route) => {
+        const request = route.request();
+        if (request.method() === 'PATCH') {
+          const body = request.postDataJSON() as { text: string };
+          receivedPatchTexts.push(body.text);
+          if (patchMode === 'invalid') {
+            await route.fulfill({
+              status: 400,
+              json: {
+                error: {
+                  code: 'invalid_text',
+                  field: 'text',
+                  maxBytes: 512 * 1024,
+                },
+              },
+            });
+            return;
+          }
+          if (patchMode === 'not_found') {
+            await route.fulfill({
+              status: 404,
+              json: { error: { code: 'not_found' } },
+            });
+            return;
+          }
+          currentText = body.text;
+          await route.fulfill({ json: { outcome: 'edited' } });
+          return;
+        }
+        await route.fulfill({
+          json: {
+            activeLimit: 4,
+            nextCursor: null,
+            tasks:
+              patchMode === 'not_found'
+                ? []
+                : [
+                    {
+                      id: taskId,
+                      workspaceId: randomUUID(),
+                      employeeInstanceId: randomUUID(),
+                      threadId: ids.thread,
+                      source: 'prompt',
+                      state: 'queued',
+                      enqueuedAt: '2026-12-08T00:00:00.000Z',
+                      editableText: currentText,
+                    },
+                  ],
+          },
+        });
+      });
+      await page.goto(
+        origin + '/?' + new URLSearchParams({ ...ids, theme: 'light' }),
+      );
+      const queue = page.getByRole('group', { name: '任务队列' });
+      await queue.getByRole('button', { name: '编辑', exact: true }).click();
+      const editor = queue.getByRole('textbox', {
+        name: '编辑排队消息',
+        exact: true,
+      });
+      // Shift+Enter inserts newline without submitting; plain Enter submits.
+      await editor.fill('第一行');
+      await editor.press('Shift+Enter');
+      await editor.type('第二行');
+      expect(receivedPatchTexts).toEqual([]);
+      expect(await editor.inputValue()).toBe('第一行\n第二行');
+
+      // 400 invalid_text shows alert and preserves draft intact.
+      await editor.press('Enter');
+      await queue
+        .getByRole('alert')
+        .getByText('请输入非空且符合长度限制的排队消息内容。')
+        .waitFor();
+      expect(await editor.isVisible()).toBe(true);
+      expect(await editor.inputValue()).toBe('第一行\n第二行');
+      expect(receivedPatchTexts).toEqual(['第一行\n第二行']);
+
+      // Plain Enter succeeds once server accepts.
+      patchMode = 'ok';
+      await editor.press('Enter');
+      await editor.waitFor({ state: 'detached' });
+      await queue.getByText('第一行\n第二行', { exact: true }).waitFor();
+
+      // Thread-scoped 404 clears stale list and alerts instead of silently vanishing.
+      patchMode = 'not_found';
+      await queue.getByRole('button', { name: '编辑', exact: true }).click();
+      await editor.fill('已归档线程修改');
+      await editor.press('Enter');
+      await queue
+        .getByRole('alert')
+        .getByText('登录或权限已变化，请刷新工作台。')
+        .waitFor();
+      await editor.waitFor({ state: 'detached' });
+      expect(await queue.getByRole('list').count()).toBe(0);
+    } finally {
+      await page.close();
+    }
+  });
 });
