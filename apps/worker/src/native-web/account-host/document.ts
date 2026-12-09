@@ -29,7 +29,10 @@ import {
   accountDirectoryReply,
   accountDirectoryPath,
 } from '../account-workspace-sidebar.js';
-import { delegationStatus } from './delegation.js';
+import {
+  readAccountDelegationStatuses,
+  type AccountDelegationStatusRead,
+} from './delegation.js';
 import type { AccountHostInbox } from './inbox.js';
 import type { AccountHostNative } from './native.js';
 import { currentOrigin } from './sessions.js';
@@ -78,11 +81,7 @@ export function createAccountHostDocument(
       ));
     if (!entry?.owner || !guest?.revoked) throw unavailable();
     const owner = entry.owner;
-    const assertCurrent = async (
-      context: RequestContext,
-      signal: AbortSignal,
-      transaction?: BusinessTransaction,
-    ) => {
+    const assertContext = (context: RequestContext) => {
       if (
         context.actor.type !== 'user' ||
         context.actor.id !== entry.host.personId ||
@@ -91,6 +90,13 @@ export function createAccountHostDocument(
         context.workspaceId !== args.workspaceId
       )
         throw denied();
+    };
+    const assertCurrent = async (
+      context: RequestContext,
+      signal: AbortSignal,
+      transaction?: BusinessTransaction,
+    ) => {
+      assertContext(context);
       using checkingLink = createLinkedAbortSignal([
         owner.revoked,
         entry.stop.signal,
@@ -462,20 +468,45 @@ export function createAccountHostDocument(
       },
       async delegationStatus(
         context: RequestContext,
-        id: string,
+        request: AccountDelegationStatusRead,
         signal: AbortSignal,
       ) {
-        await assertCurrent(context, signal);
-        const status = await delegationStatus(
-          native,
-          entry,
-          owner,
-          context,
-          id,
+        assertContext(context);
+        using linked = createLinkedAbortSignal([
           signal,
+          entry.stop.signal,
+          owner.revoked,
+        ]);
+        const assertLive = async (active: AbortSignal) => {
+          active.throwIfAborted();
+          if (
+            entries.get(entry.host.personId) !== entry ||
+            entry.owner !== owner ||
+            entry.job?.jobId !== args.jobId
+          )
+            throw denied();
+        };
+        await assertLive(linked.signal);
+        const result = await readAccountDelegationStatuses(
+          entry.host,
+          context,
+          request,
+          linked.signal,
+          {
+            cache: (entry.delegationResults ??= new Map()),
+            readResult: (wanted, active) =>
+              call(
+                entry,
+                'read-delegation-result',
+                wanted,
+                active,
+                owner,
+                assertLive,
+              ),
+          },
         );
-        await assertCurrent(context, signal);
-        return status;
+        await assertLive(linked.signal);
+        return result;
       },
       task: taskRuntime(entry, guest, owner),
       assertCurrent,

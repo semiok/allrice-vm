@@ -1246,6 +1246,7 @@ suite(
               let teamEnabled = true;
               const selects: unknown[] = [];
               const teamStatuses: number[] = [];
+              let delegationRequests = 0;
               const pageErrors: string[] = [];
               if (roster) {
                 page.on('pageerror', (error) => pageErrors.push(error.message));
@@ -1369,7 +1370,7 @@ suite(
                   '**/api/v1/d-entry/account/delegation',
                   async (route) => {
                     const request = route.request().postDataJSON();
-                    if (roster && request.threadId) {
+                    if (roster && request.threadId && !request.statusIds) {
                       expect(request.threadId).toBe(first.threadId);
                       const removeColleague = reads.removeColleague;
                       if (restoring) {
@@ -1415,14 +1416,20 @@ suite(
                     expect(request).toEqual({
                       accountId: bootstrap.accountId,
                       workspaceId: target.workspaceId,
-                      id: delegationId,
+                      threadId: first.threadId,
+                      statusIds: [delegationId],
                     });
+                    delegationRequests++;
                     await route.fulfill({
                       json: {
-                        ...selection,
-                        id: delegationId,
-                        state: 'succeeded',
-                        result: resultText,
+                        statuses: [
+                          {
+                            ...selection,
+                            id: delegationId,
+                            state: 'succeeded',
+                            result: resultText,
+                          },
+                        ],
                       },
                     });
                   },
@@ -1634,6 +1641,12 @@ suite(
                     );
                   },
                 );
+                if (mode === 'coldRootKnown') {
+                  const afterTerminal = delegationRequests;
+                  // Observe two of the former recheck intervals in the real card.
+                  await new Promise((resolve) => setTimeout(resolve, 4200));
+                  expect(delegationRequests).toBe(afterTerminal);
+                }
                 const inspect = () =>
                   page.evaluate(() => window.__delegationNavigation.inspect());
                 const events = () =>

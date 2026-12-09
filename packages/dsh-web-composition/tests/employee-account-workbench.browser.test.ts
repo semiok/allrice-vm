@@ -1069,11 +1069,15 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
             .getByText('同事完成了独立会话中的任务', { exact: true })
             .waitFor();
           await page.evaluate(() => window.__a6AdvanceDelegation());
+          await page.getByRole('button', { name: '打开同事的会话' }).click();
           await page.getByText('暂时无法查看委派', { exact: true }).waitFor();
           await page
             .getByText('同事完成了独立会话中的任务', { exact: true })
             .waitFor({ state: 'hidden' });
-          await page.evaluate(() => window.__a6AdvanceDelegation());
+          await page.evaluate(() => {
+            window.__a6AdvanceDelegation();
+            window.__a6PrepareDelegationTarget();
+          });
           await page.getByRole('button', { name: '打开同事的会话' }).click();
           await editor(b.referenceNativeSessionId).waitFor();
           await page.setViewportSize({ width: 1440, height: 900 });
@@ -5559,11 +5563,14 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             }
             await openTeamGuide();
             await retry.waitFor();
-            failTeamRead = false;
+            // A background renewal can replace retry with the example action.
+            // Let the click finish before recovering the fixture reads.
             await retry.click();
+            failTeamRead = false;
             await antToggle
               .and(page.locator(':not([aria-disabled="true"])'))
               .waitFor();
+            expect(antPreferences.size).toBe(0);
             await closeTeamGuide();
             await appsCard.click();
             await captureNewSessionGuide(page, browser.version(), 'team');

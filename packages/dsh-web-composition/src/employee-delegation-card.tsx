@@ -27,10 +27,20 @@ const definiteRefusals = new Set([
   'Error: D_ENTRY_DELEGATION_SOURCE_DENIED',
   'Error: D_ENTRY_DELEGATION_ORIGIN_DENIED',
 ]);
+const terminal = new Set(['succeeded', 'failed', 'cancelled']);
+const subscribeNothing = () => () => {};
+
+type DelegationReader = ((
+  id: string,
+  signal: AbortSignal,
+) => Promise<DEntryDelegationStatus>) & {
+  subscribe?: (listener: () => void) => () => void;
+  getSnapshot?: (id: string) => AbortSignal;
+};
 
 export function bindEmployeeDelegationCard(
   ctx: Context,
-  read: (id: string, signal: AbortSignal) => Promise<DEntryDelegationStatus>,
+  read: DelegationReader,
   open: (target: DEntryDelegationStatus) => void,
   lifetime: AbortSignal,
   directory: {
@@ -40,37 +50,66 @@ export function bindEmployeeDelegationCard(
   },
 ) {
   function Receipt({ id }: { id: string }) {
-    const [status, setStatus] = useState<DEntryDelegationStatus>();
+    const snapshot = useSyncExternalStore(
+      directory.subscribe,
+      directory.getSnapshot,
+    );
+    const observation = useSyncExternalStore(
+      read.subscribe ?? subscribeNothing,
+      () => read.getSnapshot?.(id),
+    );
+    const [receipt, setReceipt] = useState<{
+      status: DEntryDelegationStatus;
+      snapshot: unknown;
+      observation: AbortSignal | undefined;
+    }>();
     const [failed, setFailed] = useState(false);
-    useSyncExternalStore(directory.subscribe, directory.getSnapshot);
-    const visible = status && directory.canShow(status) ? status : undefined;
+    const visible =
+      receipt?.snapshot === snapshot &&
+      receipt?.observation === observation &&
+      receipt &&
+      !observation?.aborted &&
+      directory.canShow(receipt.status)
+        ? receipt.status
+        : undefined;
 
     useEffect(() => {
+      if (observation?.aborted) {
+        setReceipt(undefined);
+        setFailed(true);
+        return;
+      }
       const stop = new AbortController();
-      const active = AbortSignal.any([stop.signal, lifetime]);
+      const active = AbortSignal.any([
+        stop.signal,
+        lifetime,
+        ...(observation ? [observation] : []),
+      ]);
       let timer: number | undefined;
       let retry = 1500;
       async function refresh() {
         if (active.aborted) return;
         try {
-          const before = directory.getSnapshot();
           const current = await read(id, active);
-          if (active.aborted || current.id !== id) return;
-          if (before !== directory.getSnapshot()) {
-            timer = window.setTimeout(refresh, 0);
+          if (
+            active.aborted ||
+            current.id !== id ||
+            snapshot !== directory.getSnapshot()
+          )
             return;
-          }
-          setStatus(current);
+          setReceipt({ status: current, snapshot, observation });
           setFailed(false);
           retry = 1500;
-          // Terminal cards still need current authority, including for targets
-          // outside the active document's directory.
-          if (['succeeded', 'failed', 'cancelled'].includes(current.state))
-            retry = 2000;
-        } catch {
+          if (terminal.has(current.state)) return;
+        } catch (error) {
           if (active.aborted) return;
-          setStatus(undefined);
+          setReceipt(undefined);
           setFailed(true);
+          if (
+            error instanceof Error &&
+            error.name === 'DelegationStatusUnavailable'
+          )
+            return;
           retry = Math.min(retry * 2, 15_000);
         }
         timer = window.setTimeout(refresh, retry);
@@ -80,11 +119,11 @@ export function bindEmployeeDelegationCard(
         stop.abort();
         window.clearTimeout(timer);
       };
-    }, [id]);
+    }, [id, observation, snapshot]);
     return (
       <div>
         <Tag>
-          {failed || (status && !visible)
+          {failed || observation?.aborted || (receipt && !visible)
             ? '暂时无法查看委派'
             : labels[visible?.state ?? 'queued']}
         </Tag>
@@ -93,19 +132,21 @@ export function bindEmployeeDelegationCard(
           <Button
             size="sm"
             onClick={async () => {
+              const active = observation
+                ? AbortSignal.any([lifetime, observation])
+                : lifetime;
               try {
-                const before = directory.getSnapshot();
-                const target = await read(id, lifetime);
+                const target = await read(id, active);
                 if (
-                  before === directory.getSnapshot() &&
-                  !lifetime.aborted &&
+                  snapshot === directory.getSnapshot() &&
+                  !active.aborted &&
                   target.id === id &&
                   directory.canShow(target)
                 )
                   open(target);
               } catch {
-                if (!lifetime.aborted) {
-                  setStatus(undefined);
+                if (!active.aborted && snapshot === directory.getSnapshot()) {
+                  setReceipt(undefined);
                   setFailed(true);
                 }
               }
@@ -131,7 +172,7 @@ export function bindEmployeeDelegationCard(
       return readOnly ? (
         <Tag>已受理</Tag>
       ) : (
-        <Receipt key={id.data} id={id.data} />
+        <Receipt key={id.data.toLowerCase()} id={id.data.toLowerCase()} />
       );
     if (
       meta &&

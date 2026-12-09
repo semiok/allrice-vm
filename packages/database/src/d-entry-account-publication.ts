@@ -22,6 +22,11 @@ import {
   withDEntryAccountReadPublication,
 } from './d-entry-account-host.ts';
 import {
+  lockDEntryDelegationPublicationSources,
+  dEntryDelegationTeamDigest,
+  readDEntryDelegationTeamMembers,
+} from './d-entry-delegation.ts';
+import {
   DEntryAccountModelPolicyBusy,
   lockDEntryAccountModelSelection,
   readDEntryAccountModelPool,
@@ -30,6 +35,7 @@ import {
 import { readDEntryReleasePolicy } from './d-entry-release-policy.ts';
 import { hashOpaqueToken } from './identity.ts';
 import { isPlatformAdmin } from './platform-authority.ts';
+import { readTeamTaskPluginGrant } from './team-task-plugin.ts';
 
 export const accountPublicationHeader = 'x-allrice-account-publication';
 export const accountInjectedRelayHeader = 'x-allrice-injected-account-relay';
@@ -51,6 +57,7 @@ const modelRouteSchema = z.object({
 });
 
 const sourceSchema = z.object({
+  delegationWorkspaceId: UuidSchema.optional(),
   employeeInstanceId: UuidSchema,
   employeeVersionId: UuidSchema.optional(),
   employeeRevision: z.int().nonnegative().optional(),
@@ -83,6 +90,14 @@ export const DEntryAccountPublicationSchema = z.strictObject({
     })
     .optional(),
   sources: z.array(sourceSchema),
+  delegation: z.enum(['status', 'team', 'team-with-grant']).optional(),
+  delegationTeam: z
+    .strictObject({
+      leadNativeSessionId: z.string().min(1),
+      firstTaskId: UuidSchema,
+      digest: z.string().regex(/^[a-f0-9]{64}$/u),
+    })
+    .optional(),
   navigation: BrandMediaWorkspaceBootstrapInputSchema.shape.navigation
     .extend({ accountId: UuidSchema, peer: UuidSchema })
     .optional(),
@@ -231,20 +246,24 @@ async function lockBrowser(
     'organizationId' | 'workspaceId' | 'personId' | 'loginSessionId'
   >,
   token: string,
+  workspaceIds = [scope.workspaceId],
 ) {
   const started = performance.now();
   const { organizationId, workspaceId, personId, loginSessionId } = scope;
   // Lock in the content-principal writer order. Each CTE depends on its
   // predecessor, including the stable tenant/workspace/user parents.
-  const [authorized] = await tx<{ remaining: number | null }[]>`
+  const [authorized] = await tx<
+    { remaining: number | null; all_workspaces: boolean }[]
+  >`
     with organization as materialized (
       select id from allrice_organizations where id=${organizationId} and archived_at is null for share
     ), workspace as materialized (
       select w.id from organization o join allrice_workspaces w on w.organization_id=o.id
-      where w.id=${workspaceId} and w.archived_at is null for share of w
+      where w.id=any(${workspaceIds}::uuid[]) and w.archived_at is null
+      order by w.id for share of w
     ), person as materialized (
-      select u.id from workspace cross join allrice_users u
-      where u.id=${personId} and u.status='active' for share of u
+      select u.id from allrice_users u where u.id=${personId} and u.status='active'
+        and exists(select from workspace where id=${workspaceId}) for share of u
     ), login as materialized (
       select authenticated.expires_at from person u left join lateral (
         select s.expires_at from allrice_sessions s
@@ -252,18 +271,22 @@ async function lockBrowser(
           and s.revoked_at is null and s.expires_at>clock_timestamp() for share of s
       ) authenticated on true
     ), member as materialized (
-      select login.expires_at from login cross join allrice_memberships m
+      select m.workspace_id from login cross join allrice_memberships m
       where m.organization_id=${organizationId} and m.user_id=${personId} and m.active
-        and m.role in ('admin','member') and (m.workspace_id is null or m.workspace_id=${workspaceId})
-      order by m.id limit 1 for share of m
+        and m.role in ('admin','member') and (m.workspace_id is null or m.workspace_id=any(${workspaceIds}::uuid[]))
+      order by m.id ${workspaceIds.length === 1 ? tx`limit 1` : tx``} for share of m
     )
-    select (1000 * extract(epoch from (member.expires_at - clock_timestamp())))::float8 as remaining
-    from member`;
+    select (1000 * extract(epoch from (login.expires_at - clock_timestamp())))::float8 as remaining,
+      (select count(*) from workspace w where exists (
+        select from member m where m.workspace_id is null or m.workspace_id=w.id
+      ))=${workspaceIds.length} as all_workspaces
+    from login where exists(select from member m where m.workspace_id is null or m.workspace_id=${workspaceId})`;
   const received = performance.now();
   if (!authorized) throw new DEntryAccountBrowserRevoked();
-  const { remaining } = authorized;
+  const { remaining, all_workspaces } = authorized;
   if (remaining === null || remaining <= 0)
     return { publishBefore: -Infinity, confirmedExpiredAt: -Infinity };
+  if (!all_workspaces) throw new DEntryAccountPublicationSourceDenied();
   if (!Number.isFinite(remaining))
     throw Error('D_ENTRY_ACCOUNT_LOGIN_DEADLINE_UNAVAILABLE');
   // PG measured the remaining time between these two local observations.
@@ -548,6 +571,18 @@ export async function publishDEntryAccountOutput(
   const portalExpired = () =>
     scope.portalExpiresAt !== undefined && Date.now() >= scope.portalExpiresAt;
   const { organizationId, workspaceId, personId, owner, brandMedia } = scope;
+  const { delegation, delegationTeam, sources } = scope;
+  if (delegation && (!owner || !sources.length)) return deny();
+  if (
+    delegationTeam &&
+    (!owner || (delegation !== 'team' && delegation !== 'team-with-grant'))
+  )
+    return deny();
+  if (
+    !delegation &&
+    sources.some((source) => source.delegationWorkspaceId !== undefined)
+  )
+    return deny();
   let confirmedLoginExpiry = Infinity;
   let confirmedDenial: DataAccessError | undefined;
   const isDenial = (error: unknown): error is DataAccessError =>
@@ -570,7 +605,74 @@ export async function publishDEntryAccountOutput(
           active,
         );
       else await assertDEntryCutoverAdmission(tx, 'account', active);
-      const login = await lockBrowser(tx, scope, token);
+      let targets = sources;
+      if (delegationTeam && owner) {
+        const { leadNativeSessionId, firstTaskId, digest } = delegationTeam;
+        const isTask = ({
+          threadId,
+          nativeSessionId,
+        }: Pick<
+          DEntryAccountPublicationSource,
+          'threadId' | 'nativeSessionId'
+        >) =>
+          threadId !== sources[0]?.threadId &&
+          nativeSessionId !== leadNativeSessionId;
+        const included = sources.filter(isTask).map((source) => {
+          if (
+            !source.threadId ||
+            !source.nativeSessionId ||
+            !source.delegationWorkspaceId
+          )
+            return deny();
+          return {
+            workspaceId: source.delegationWorkspaceId,
+            employeeInstanceId: source.employeeInstanceId,
+            threadId: source.threadId,
+            nativeSessionId: source.nativeSessionId,
+          };
+        });
+        // Worker already has these roots from its board projection. The Web
+        // edge expands the compact receipt under the same publication transaction.
+        if (!included.length) {
+          const tasks = (
+            await readDEntryDelegationTeamMembers(
+              tx,
+              { vmId: owner.vmId, organizationId, personId },
+              leadNativeSessionId,
+              { firstTaskId },
+              () => active.throwIfAborted(),
+            )
+          ).filter(isTask);
+          if (dEntryDelegationTeamDigest(tasks) !== digest)
+            throw new DEntryAccountPublicationSourceDenied();
+          targets = [
+            ...sources,
+            ...tasks.map(
+              ({
+                workspaceId,
+                employeeInstanceId,
+                threadId,
+                nativeSessionId,
+              }) => ({
+                delegationWorkspaceId: workspaceId,
+                employeeInstanceId,
+                threadId,
+                nativeSessionId,
+              }),
+            ),
+          ];
+        } else if (dEntryDelegationTeamDigest(included) !== digest)
+          throw new DEntryAccountPublicationSourceDenied();
+      }
+      const workspaceIds = [
+        ...new Set([
+          workspaceId,
+          ...targets.map(
+            (source) => source.delegationWorkspaceId ?? workspaceId,
+          ),
+        ]),
+      ].sort();
+      const login = await lockBrowser(tx, scope, token, workspaceIds);
       confirmedLoginExpiry = Math.min(
         confirmedLoginExpiry,
         login.confirmedExpiredAt,
@@ -582,10 +684,34 @@ export async function publishDEntryAccountOutput(
           Math.min(portal.confirmedExpiredAt, confirmedLoginExpiry)
       )
         throw new DataAccessError('authentication_required');
-      const issue = await lockSources(tx, scope).catch((error: unknown) => {
+      const pins =
+        delegation && owner
+          ? lockDEntryDelegationPublicationSources(
+              tx,
+              { organizationId, workspaceId, personId, vmId: owner.vmId },
+              targets,
+              workspaceIds,
+              delegation === 'status',
+            )
+          : lockSources(tx, scope);
+      const issue = await pins.catch((error: unknown) => {
         if (isDenial(error)) throw new DEntryAccountPublicationSourceDenied();
         throw error;
       });
+      if (
+        delegation === 'team-with-grant' &&
+        !(await readTeamTaskPluginGrant(
+          tx,
+          {
+            organizationId,
+            personId,
+            workspaceId,
+            employeeInstanceId: sources[0]!.employeeInstanceId,
+          },
+          true,
+        ))
+      )
+        throw new DEntryAccountPublicationSourceDenied();
       return { publishBefore: login.publishBefore, issue };
     } catch (error) {
       if (isDenial(error)) confirmedDenial = error;
