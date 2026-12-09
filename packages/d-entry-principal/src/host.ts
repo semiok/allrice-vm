@@ -330,8 +330,7 @@ function installFollowPublicationPins(ctx: Context) {
       throw followDenied();
     for (const id of targets) {
       if (registry.archivedSessionIds.includes(id)) throw followDenied();
-      const entry = root(id);
-      if (entry.writers) throw followDenied();
+      if (roots.get(id)?.writers) throw followDenied();
     }
     const deadline = performance.now() + followPublicationMs;
     for (const id of targets) {

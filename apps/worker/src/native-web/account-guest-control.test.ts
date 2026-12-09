@@ -2224,6 +2224,7 @@ it('batches read-delegation-results over one reverse read-sessions call, rejects
   const reverseCalls: { command: string; args: unknown }[] = [];
   const allowedSession = SessionId('delegation-allowed');
   const deniedSession = SessionId('delegation-denied');
+  const frozenSession = SessionId('delegation-frozen');
   const missingSession = SessionId('delegation-missing');
   const reverse = createServer((req, res) => {
     const chunks: Buffer[] = [];
@@ -2239,7 +2240,10 @@ it('batches read-delegation-results over one reverse read-sessions call, rejects
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end(
           JSON.stringify({
-            allowedIds: ids.filter((id) => id !== deniedSession),
+            allowedIds: ids.filter(
+              (id) => id !== deniedSession && id !== frozenSession,
+            ),
+            frozenIds: ids.filter((id) => id === frozenSession),
           }),
         );
         return;
@@ -2397,7 +2401,7 @@ it('batches read-delegation-results over one reverse read-sessions call, rejects
         }),
       );
 
-    // 1. Batch of 3 (allowed + denied + missing) makes exactly ONE reverse read-sessions call.
+    // 1. Batch of 4 (allowed + denied + A2-frozen + missing) makes exactly ONE reverse read-sessions call.
     const batchRes = await callControl('read-delegation-results', {
       items: [
         {
@@ -2407,6 +2411,11 @@ it('batches read-delegation-results over one reverse read-sessions call, rejects
         },
         {
           id: deniedSession,
+          messageId: prompt.id,
+          requestId: original.requestId,
+        },
+        {
+          id: frozenSession,
           messageId: prompt.id,
           requestId: original.requestId,
         },
@@ -2423,6 +2432,7 @@ it('batches read-delegation-results over one reverse read-sessions call, rejects
         results: [
           { ok: true, result: 'Batch delegation reply' },
           { ok: false, error: 'D_ENTRY_DELEGATION_DENIED' },
+          { ok: false, error: 'unavailable' },
           { ok: false, error: 'session/not-found' },
         ],
       },

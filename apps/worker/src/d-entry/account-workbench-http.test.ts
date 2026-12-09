@@ -35,6 +35,7 @@ import {
   captureDEntryAccountPublicationOwner,
   captureDEntryAccountPublicationSource,
   createDEntryAccountWorkbenchHandlers,
+  hasDEntryAccountPublicationCapture,
   type DEntryAccountDocument,
   type DEntryAccountWorkbenchOwner,
 } from './account-workbench-http.js';
@@ -2848,4 +2849,129 @@ it('publishes Team follow frames via sendPinnedDelegation without wire streamId 
   ).rejects.toBeInstanceOf(DEntryA2WriteFrozenError);
   expect(ws.readyState).toBe(WebSocket.OPEN);
   ws.close();
+});
+
+it('reports hasDEntryAccountPublicationCapture false when capture.owner is unset and true only after owner capture', async () => {
+  const f = await fixture({ onTestFinished });
+  const publishSpy = vi.fn(
+    async (
+      _proof: unknown,
+      _token: string,
+      signal: AbortSignal,
+      write: () => void,
+    ): Promise<undefined> => {
+      signal.throwIfAborted();
+      write();
+      return undefined;
+    },
+  );
+  const doc: DEntryAccountDocument = {
+    scope: f.scope,
+    personId: f.original.actor.id,
+    loginSessionId: f.original.sessionId,
+    vmId: f.vmId,
+    revoked: f.revoke.signal,
+    assertCurrent: f.assertCurrent,
+    directory: f.readDirectory,
+    select: async () => {
+      throw Error('Unexpected select');
+    },
+    rpc: f.rpc,
+    bundle: async () => {
+      throw Error('Unexpected bundle');
+    },
+    mux: async () => {},
+  };
+  const installed: DEntryAccountWorkbenchOwner = {
+    lookup: (id: string) => (id === f.scope.accountId ? doc : undefined),
+    bootstrap: async () => {
+      throw Error('Unexpected bootstrap');
+    },
+  };
+  const handlers = createDEntryAccountWorkbenchHandlers(
+    new AbortController().signal,
+    {
+      owner: () => installed,
+      authenticate: f.authenticate,
+      assertOpen: f.assertOpen,
+      publishAccount: publishSpy,
+    },
+  );
+  const server = createServer((req, res) => {
+    void handlers.handle(req, res);
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  onTestFinished(async () => {
+    await handlers.close();
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+  const origin = 'http://127.0.0.1:' + (server.address() as AddressInfo).port;
+  const postRpc = (rpcId: string) =>
+    fetch(origin + '/internal/d-entry/account/rpc', {
+      method: 'POST',
+      headers: {
+        authorization: f.bearer,
+        'content-type': 'application/json',
+        [database.accountPublicationHeader]: '1',
+      },
+      body: JSON.stringify({
+        organizationId: f.scope.organizationId,
+        accountId: f.scope.accountId,
+        endpoint: 'session/list',
+        envelope: JSON.stringify({
+          type: 'client-request',
+          rpcId,
+          method: 'session/list',
+          payload: { args: {} },
+        }),
+      }),
+    });
+
+  let capturedWithoutOwner: boolean | undefined;
+  f.rpc.mockImplementationOnce(async () => {
+    capturedWithoutOwner = hasDEntryAccountPublicationCapture();
+    return Response.json({
+      type: 'server-response',
+      rpcId: 'no-owner',
+      result: { ok: true, value: { items: [] } },
+    });
+  });
+  const withoutOwner = await postRpc('no-owner');
+  expect(withoutOwner.status).toBe(200);
+  expect(capturedWithoutOwner).toBe(false);
+  expect(publishSpy).not.toHaveBeenCalled();
+
+  let capturedWithOwner: boolean | undefined;
+  const owner = {
+    host: {
+      organizationId: f.scope.organizationId,
+      personId: f.original.actor.id,
+      vmId: f.vmId,
+      instanceId: randomUUID(),
+      leaseEpoch: 1,
+      generation: randomUUID(),
+    },
+    jobId: 'owner-job',
+  };
+  f.assertCurrent.mockImplementationOnce(async () => {
+    captureDEntryAccountPublicationOwner(owner, {
+      employeeInstanceId: randomUUID(),
+      threadId: randomUUID(),
+      nativeSessionId: 'owner-root',
+    });
+  });
+  f.rpc.mockImplementationOnce(async () => {
+    capturedWithOwner = hasDEntryAccountPublicationCapture();
+    return Response.json({
+      type: 'server-response',
+      rpcId: 'with-owner',
+      result: { ok: true, value: { items: [] } },
+    });
+  });
+  const withOwner = await postRpc('with-owner');
+  expect(withOwner.status).toBe(200);
+  expect(capturedWithOwner).toBe(true);
+  expect(publishSpy).toHaveBeenCalledTimes(1);
 });

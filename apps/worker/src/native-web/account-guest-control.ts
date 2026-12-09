@@ -482,7 +482,8 @@ export async function apply(ctx: Context, config: Configuration) {
   async function readDelegationSessions(
     ids: readonly string[],
     signal: AbortSignal,
-  ): Promise<Set<string>> {
+  ): Promise<{ allowed: Set<string>; frozen: Set<string> }> {
+    if (!ids.length) return { allowed: new Set(), frozen: new Set() };
     signal.throwIfAborted();
     closing.signal.throwIfAborted();
     const active = new AbortController();
@@ -512,13 +513,17 @@ export async function apply(ctx: Context, config: Configuration) {
               throw Error('D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE');
             throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
           }
-          const { allowedIds } = z
+          const { allowedIds, frozenIds } = z
             .strictObject({
               allowedIds: z.array(z.string().min(1).max(256)),
+              frozenIds: z.array(z.string().min(1).max(256)).optional(),
             })
             .parse(await response.json());
           active.signal.throwIfAborted();
-          return new Set(allowedIds);
+          return {
+            allowed: new Set(allowedIds),
+            frozen: new Set(frozenIds ?? []),
+          };
         } catch (error) {
           active.signal.throwIfAborted();
           const cause = error instanceof TypeError ? error.cause : undefined;
@@ -1555,7 +1560,7 @@ export async function apply(ctx: Context, config: Configuration) {
         .safeParse(args);
       if (!parsed.success) throw new AccountDelegationBatchArgumentError();
       const { items } = parsed.data;
-      const allowed = await readDelegationSessions(
+      const { allowed, frozen } = await readDelegationSessions(
         [...new Set(items.map((item) => item.id))],
         signal,
       );
@@ -1573,6 +1578,7 @@ export async function apply(ctx: Context, config: Configuration) {
         const batch = await Promise.all(
           page.map(async (item): Promise<BatchEntry> => {
             signal.throwIfAborted();
+            if (frozen.has(item.id)) return { ok: false, error: 'unavailable' };
             if (!allowed.has(item.id))
               return { ok: false, error: 'D_ENTRY_DELEGATION_DENIED' };
             try {

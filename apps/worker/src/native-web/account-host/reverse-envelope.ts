@@ -32,7 +32,10 @@ import {
 import type { ProductionAccountControlService } from '../../person-vm/production-account-model.js';
 import { accountControlDiagnostic } from '../startup-diagnostic.js';
 import type { AccountHostNative } from './native.js';
-import { currentOrigin } from './sessions.js';
+import {
+  currentOrigin,
+  readCurrentAccountGuestDelegationSessions,
+} from './sessions.js';
 import { denied, unavailable, type Entry } from './state.js';
 import { readAccountToolLease } from './team-lease.js';
 import {
@@ -137,6 +140,7 @@ export type AccountHostReverseCall = {
   job: PersonVmManagedJob;
   body: AccountHostReverseCommand;
   origin: Awaited<ReturnType<typeof currentOrigin>>;
+  batchSessions?: { allowedIds: string[]; frozenIds: string[] };
   context: RequestContext;
   id: string;
   personId: string;
@@ -353,7 +357,20 @@ export function createAccountHostReverseService(
             ? PostgresPersonVmStore.withDedicatedReads(authorize)
             : authorize());
         };
+        let batchSessions:
+          { allowedIds: string[]; frozenIds: string[] } | undefined;
         const verify = async (active: AbortSignal, delivering?: true) => {
+          if (batchSessionRead && batchSessions !== undefined) {
+            // The single REPEATABLE READ short-read transaction in resolve()
+            // already verified the exact Host + job and projected batchSessions
+            // in the same snapshot; recheck in-memory liveness only.
+            active.throwIfAborted();
+            signal.throwIfAborted();
+            entry.stop.signal.throwIfAborted();
+            if (entries.get(entry.host.personId) !== entry || entry.job !== job)
+              throw denied();
+            return;
+          }
           if (waitsForReadAuthority) {
             using readingLink = grantBudget
               ? createLinkedAbortSignal([active, grantBudget.signal])
@@ -419,7 +436,8 @@ export function createAccountHostReverseService(
             checking,
             grantBudget && { businessPool: true },
           );
-        let lookupStage: 'exact-host' | 'root-origin' = 'root-origin';
+        let lookupStage: 'exact-host' | 'root-origin' | 'projection' =
+          'root-origin';
         const lookup = async () => {
           if (waitsForReadAuthority) {
             const reading = grantBudget?.signal ?? signal;
@@ -444,7 +462,17 @@ export function createAccountHostReverseService(
                       await assertExact(entry, active, true, job.jobId, {
                         transaction,
                       });
-                      if (batchSessionRead) return null;
+                      if (batchSessionRead) {
+                        lookupStage = 'projection';
+                        batchSessions =
+                          await readCurrentAccountGuestDelegationSessions(
+                            entry.host,
+                            body.args.ids,
+                            active,
+                            transaction,
+                          );
+                        return null;
+                      }
                       lookupStage = 'root-origin';
                       return currentOrigin(entry, id, active, { transaction });
                     },
@@ -544,6 +572,7 @@ export function createAccountHostReverseService(
                 job,
                 body,
                 origin,
+                ...(batchSessions && { batchSessions }),
                 context,
                 id,
                 personId,

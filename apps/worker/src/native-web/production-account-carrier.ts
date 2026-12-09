@@ -1065,15 +1065,13 @@ export function createProductionAccountCarrier(
           const origin = origins.get(item.sessionId);
           if (!origin || origin.binding.workspaceId !== input.workspaceId)
             continue;
-          const root = current.roots.find(
-            (candidate) =>
-              candidate.employeeInstanceId ===
-                origin.binding.employeeInstanceId &&
-              candidate.threadId === origin.binding.threadId,
-          );
+          const root = origin.rootNativeSessionId
+            ? parents.get(origin.rootNativeSessionId)
+            : undefined;
           if (
             root &&
-            origin.rootNativeSessionId === root.nativeSessionId &&
+            root.employeeInstanceId === origin.binding.employeeInstanceId &&
+            root.threadId === origin.binding.threadId &&
             origin.binding.parentNativeSessionId === root.nativeSessionId &&
             origin.binding.parentNativeSessionId === item.parentSessionId
           )
@@ -3047,6 +3045,7 @@ export function createProductionAccountCarrier(
                             buildDEntryAccountDelegationTeamPublication(
                               rootSource(selectedRoot),
                               board,
+                              { a2WriteOpen: true },
                             ),
                           );
                         }

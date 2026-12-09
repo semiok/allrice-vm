@@ -308,17 +308,29 @@ export async function lockDEntryDelegationPublicationSources(
       native_workspace_id: string;
     }[]
   >`
-    with sessions as materialized (
+    with catalog as materialized (
+      select e.id,e.organization_id,e.workspace_id,e.status
+      from allrice_employee_instances i
+      join allrice_employee_assignments a on a.id=i.assignment_id
+      join allrice_employees e on e.id=a.employee_id
+        and e.organization_id=a.organization_id and e.workspace_id=a.workspace_id
+      where i.id=any(${ids}::uuid[]) and i.organization_id=${organizationId}
+        and i.workspace_id=any(${workspaceIds}::uuid[]) and i.owner_id=${personId}
+      order by e.id for share of e nowait
+    ), sessions as materialized (
       select s.id,s.workspace_id,s.employee_instance_id from allrice_chat_sessions s
       join allrice_employee_instances i on i.id=s.employee_instance_id
         and i.organization_id=s.organization_id and i.workspace_id=s.workspace_id and i.owner_id=s.owner_id
       join allrice_employee_assignments a on a.id=i.assignment_id
-      join allrice_employees e on e.id=a.employee_id and e.organization_id=a.organization_id
-        and e.workspace_id=a.workspace_id and e.status='active'
       where s.id=any(${[...new Set(sources.map(({ threadId }) => threadId!))]}::uuid[])
         and s.organization_id=${organizationId} and s.workspace_id=any(${workspaceIds}::uuid[])
         and s.owner_id=${personId} and s.employee_instance_id=any(${ids}::uuid[])
         and s.visibility='private' and s.archived_at is null and s.execution_generation='4.0'
+        and exists (
+          select from catalog e where e.id=a.employee_id
+            and e.organization_id=a.organization_id and e.workspace_id=a.workspace_id
+            and e.status='active'
+        )
       order by s.id for share of s
     )
     select n.thread_id,n.employee_instance_id,n.workspace_id,n.native_session_id,n.native_workspace_id
@@ -422,15 +434,17 @@ export async function readDEntryDelegationRoots(
 
 /** Batch O(1) read-only verification of root delegation sessions for Guest
  * reverse `read-sessions`, enforcing every predicate of single-session origin +
- * wake-roster + A2 freeze + 4.0 release policy without taking row locks. */
+ * wake-roster + A2 freeze + 4.0 release policy without taking row locks.
+ * Separates transient A2 write freezes (`frozenIds`) from permanent denials so
+ * callers retain retryable semantics during A2 freeze windows. */
 export async function readDEntryActiveDelegationSessions(
   tx: TransactionSql,
   host: Pick<DEntryAccountHostKey, 'vmId' | 'personId' | 'organizationId'>,
   nativeIds: readonly string[],
   signal?: AbortSignal,
-): Promise<string[]> {
+): Promise<{ allowedIds: string[]; frozenIds: string[] }> {
   const unique = [...new Set(nativeIds)];
-  if (!unique.length) return [];
+  if (!unique.length) return { allowedIds: [], frozenIds: [] };
   signal?.throwIfAborted();
   const rows = await tx<
     {
@@ -439,10 +453,12 @@ export async function readDEntryActiveDelegationSessions(
       employee_instance_id: string;
       revision: number;
       version_id: string;
+      a2_open: boolean;
     }[]
   >`
     select n.native_session_id,n.workspace_id,n.employee_instance_id,
-      i.revision,a.employee_version_id as version_id
+      i.revision,a.employee_version_id as version_id,
+      (${delegationA2Open(tx)}) as a2_open
     from allrice_d_entry_employee_sessions n
     join allrice_chat_sessions s on s.id=n.thread_id and s.owner_id=n.person_id
       and s.organization_id=n.organization_id and s.workspace_id=n.workspace_id
@@ -459,26 +475,30 @@ export async function readDEntryActiveDelegationSessions(
     join allrice_organizations o on o.id=i.organization_id and o.archived_at is null
     join allrice_workspaces w on w.id=n.workspace_id and w.organization_id=o.id and w.archived_at is null
     where ${currentParticipant(tx, host)}
-      and n.native_session_id=any(${unique}::text[])
-      and ${delegationA2Open(tx)}`;
+      and n.native_session_id=any(${unique}::text[])`;
   signal?.throwIfAborted();
-  if (!rows.length) return [];
+  if (!rows.length) return { allowedIds: [], frozenIds: [] };
   const policy = await readDEntryReleasePolicy(tx, false, signal);
   signal?.throwIfAborted();
-  return rows
-    .filter(
-      (row) =>
-        selectDEntryGeneration(policy, {
-          organizationId: host.organizationId,
-          personId: host.personId,
-          workspaceId: row.workspace_id,
-          employeeInstanceId: row.employee_instance_id,
-          employeeRevision: row.revision,
-          employeeVersionId: row.version_id,
-          threadId: null,
-        }) === '4.0',
+  const allowedIds: string[] = [];
+  const frozenIds: string[] = [];
+  for (const row of rows) {
+    if (
+      selectDEntryGeneration(policy, {
+        organizationId: host.organizationId,
+        personId: host.personId,
+        workspaceId: row.workspace_id,
+        employeeInstanceId: row.employee_instance_id,
+        employeeRevision: row.revision,
+        employeeVersionId: row.version_id,
+        threadId: null,
+      }) !== '4.0'
     )
-    .map((row) => row.native_session_id);
+      continue;
+    if (row.a2_open) allowedIds.push(row.native_session_id);
+    else frozenIds.push(row.native_session_id);
+  }
+  return { allowedIds, frozenIds };
 }
 
 /** Verify in one O(1) query that a selected colleague root was genuinely
@@ -573,6 +593,16 @@ export async function readDEntryDelegationTeamMembers(
       }
     order by q.position desc`;
   const tasks: DEntryDelegationTeam['tasks'] = [];
+  if (options.targetThreadId) {
+    const page = await query;
+    check?.();
+    for (const row of page)
+      tasks.push({
+        ...participantView(row),
+        description: row.description.slice(0, 1000),
+      });
+    return tasks;
+  }
   for await (const page of query.cursor(64)) {
     check?.();
     for (const row of page)

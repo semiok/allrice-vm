@@ -174,7 +174,7 @@ export function requireDEntryAccountMutablePublication() {
 }
 
 export function hasDEntryAccountPublicationCapture() {
-  return publicationCapture.getStore() !== undefined;
+  return publicationCapture.getStore()?.owner !== undefined;
 }
 
 export type DEntryAccountDelegationTeamPublication = Readonly<{
