@@ -2,6 +2,7 @@
 
 import {
   DEntryTaskCancellationSchema,
+  DEntryTaskEditSchema,
   DEntryTaskQueueViewSchema,
   type DEntryTaskQueueView,
 } from '@allrice/contracts';
@@ -14,13 +15,27 @@ export type NativeTaskQueueScope = Readonly<{
   loginSessionId: string;
 }>;
 
+export type NativeTaskQueueEditResult =
+  | 'edited'
+  | 'already_started'
+  | 'not_editable'
+  | 'not_found'
+  | 'invalid'
+  | 'permission'
+  | 'failed'
+  | 'ignored';
+
 type Result = {
   view: DEntryTaskQueueView | null;
-  error: { kind: 'cancel' | 'skip' | 'permission'; message: string } | null;
+  error: {
+    kind: 'cancel' | 'edit' | 'skip' | 'permission';
+    message: string;
+  } | null;
   notice: string | null;
   readFailed: boolean;
   retrying: boolean;
   cancelling: string | null;
+  editing: string | null;
   skipping: string | null;
   loadingMore: boolean;
 };
@@ -32,6 +47,7 @@ const empty: Result = {
   readFailed: false,
   retrying: false,
   cancelling: null,
+  editing: null,
   skipping: null,
   loadingMore: false,
 };
@@ -63,6 +79,7 @@ export function useNativeTaskQueue(
   const owner = useRef<{
     selection: typeof selection;
     mutate(id: string, action: 'cancel' | 'skip'): Promise<void>;
+    edit(id: string, text: string): Promise<NativeTaskQueueEditResult>;
     loadMore(): Promise<void>;
     retryRead(): Promise<void>;
   } | null>(null);
@@ -221,6 +238,91 @@ export function useNativeTaskQueue(
           },
         });
     }
+    function updateTaskText(id: string, text: string) {
+      if (current.view)
+        show({
+          view: {
+            ...current.view,
+            tasks: current.view.tasks.map((task) =>
+              task.id === id ? { ...task, editableText: text } : task,
+            ),
+          },
+        });
+    }
+
+    async function edit(
+      id: string,
+      text: string,
+    ): Promise<NativeTaskQueueEditResult> {
+      if (!permitted || signal.aborted || mutating) return 'ignored';
+      mutating = true;
+      version++;
+      show({
+        editing: id,
+        error: null,
+        notice: null,
+      });
+      try {
+        const params = new URLSearchParams({ id });
+        const response = await fetch(endpoint + '?' + params, {
+          method: 'PATCH',
+          headers: {
+            ...requestHeaders,
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify({ text }),
+          signal,
+          cache: 'no-store',
+        });
+        if (withdrawn(response, false)) return 'permission';
+        if (response.status === 404) {
+          removeTask(id);
+          return 'not_found';
+        }
+        if (response.status === 400) {
+          show({
+            error: {
+              kind: 'edit',
+              message: '请输入非空且符合长度限制的排队消息内容。',
+            },
+          });
+          return 'invalid';
+        }
+        if (!response.ok) throw Error('queue_edit_failed');
+        const payload: unknown = await response.json();
+        if (!permitted || signal.aborted) return 'ignored';
+        const { outcome } = DEntryTaskEditSchema.parse(payload);
+        if (outcome === 'edited') {
+          updateTaskText(id, text);
+          return 'edited';
+        }
+        if (outcome === 'already_started') {
+          show({
+            error: { kind: 'edit', message: '任务已开始，无法编辑。' },
+          });
+          return 'already_started';
+        }
+        show({
+          error: { kind: 'edit', message: '这条排队消息不支持编辑。' },
+        });
+        return 'not_editable';
+      } catch {
+        if (permitted)
+          show({
+            error: {
+              kind: 'edit',
+              message: '暂时无法确认修改是否保存，请重试。',
+            },
+          });
+        return 'failed';
+      } finally {
+        version++;
+        mutating = false;
+        show({ editing: null });
+        await pending;
+        await refresh();
+      }
+    }
 
     async function mutate(id: string, action: 'cancel' | 'skip') {
       if (!permitted || signal.aborted || mutating) return;
@@ -318,7 +420,7 @@ export function useNativeTaskQueue(
     const visible = () => {
       if (document.visibilityState === 'visible') void poll();
     };
-    owner.current = { selection, mutate, loadMore, retryRead };
+    owner.current = { selection, mutate, edit, loadMore, retryRead };
     document.addEventListener('visibilitychange', visible, { signal });
     signal.addEventListener('abort', () => clearTimeout(timer), { once: true });
     void poll();
@@ -348,6 +450,16 @@ export function useNativeTaskQueue(
     [selection],
   );
 
+  const edit = useCallback(
+    async (id: string, text: string): Promise<NativeTaskQueueEditResult> => {
+      const active = owner.current;
+      if (active && active.selection === selection)
+        return active.edit(id, text);
+      return 'ignored';
+    },
+    [selection],
+  );
+
   const loadMore = useCallback(async () => {
     const active = owner.current;
     if (active && active.selection === selection) await active.loadMore();
@@ -358,5 +470,5 @@ export function useNativeTaskQueue(
     if (active && active.selection === selection) await active.retryRead();
   }, [selection]);
 
-  return { ...result, cancel, skip, loadMore, retryRead };
+  return { ...result, cancel, edit, skip, loadMore, retryRead };
 }

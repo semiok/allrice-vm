@@ -123,6 +123,63 @@ export const DEntryDelegationStatusesSchema = z.strictObject({
     .optional(),
 });
 
+export const D_ENTRY_TASK_EDIT_MAX_BYTES = 512 * 1024;
+let utf8Encoder: TextEncoder | null = null;
+const utf8ByteLength = (value: string): number => {
+  if (typeof TextEncoder === 'function') {
+    utf8Encoder ??= new TextEncoder();
+    return utf8Encoder.encode(value).byteLength;
+  }
+  let bytes = 0;
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x7f) {
+      bytes += 1;
+    } else if (code <= 0x7ff) {
+      bytes += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < value.length) {
+      const next = value.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        i += 1;
+      } else {
+        bytes += 3;
+      }
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+};
+
+export const DEntryTaskEditTextSchema = z
+  .string()
+  .refine((value) => !value.includes('\u0000'), {
+    message: 'Queued text must not contain NUL bytes',
+  })
+  .refine((value) => value.trim().length > 0, {
+    message: 'Queued text must include non-whitespace content',
+  })
+  .refine((value) => utf8ByteLength(value) <= D_ENTRY_TASK_EDIT_MAX_BYTES, {
+    message: 'Queued text exceeds maximum allowed size',
+  });
+
+export const DEntryTaskEditRequestSchema = z.strictObject({
+  text: DEntryTaskEditTextSchema,
+});
+export type DEntryTaskEditRequest = z.infer<typeof DEntryTaskEditRequestSchema>;
+
+export const DEntryTaskEditOutcomeSchema = z.enum([
+  'edited',
+  'already_started',
+  'not_editable',
+]);
+export type DEntryTaskEditOutcome = z.infer<typeof DEntryTaskEditOutcomeSchema>;
+
+export const DEntryTaskEditSchema = z.strictObject({
+  outcome: DEntryTaskEditOutcomeSchema,
+});
+
 export const DEntryTaskQueueViewSchema = z.strictObject({
   activeLimit: DEntryTaskActiveLimitSchema,
   tasks: z.array(
@@ -134,6 +191,7 @@ export const DEntryTaskQueueViewSchema = z.strictObject({
       source: DEntryTaskSourceSchema.exclude(['goal']),
       state: DEntryTaskQueueStateSchema,
       enqueuedAt: TimestampSchema,
+      editableText: z.string().min(1).optional(),
     }),
   ),
   nextCursor: DEntryTaskQueueCursorSchema.nullable(),

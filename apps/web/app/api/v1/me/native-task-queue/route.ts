@@ -1,4 +1,9 @@
-import { DEntryTaskQueueCursorSchema, UuidSchema } from '@allrice/contracts';
+import {
+  D_ENTRY_TASK_EDIT_MAX_BYTES,
+  DEntryTaskEditRequestSchema,
+  DEntryTaskQueueCursorSchema,
+  UuidSchema,
+} from '@allrice/contracts';
 import {
   createDEntryTaskQueue,
   DataAccessError,
@@ -14,10 +19,16 @@ export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
 const headers = { 'Cache-Control': 'private, no-store' };
-const errorResponse = (status: number, code: string) =>
-  Response.json({ error: { code } }, { status, headers });
+const errorResponse = (
+  status: number,
+  code: string,
+  details?: Record<string, unknown>,
+) => Response.json({ error: { code, ...details } }, { status, headers });
 
-async function handle(request: Request, action: 'read' | 'cancel' | 'skip') {
+async function handle(
+  request: Request,
+  action: 'read' | 'cancel' | 'edit' | 'skip',
+) {
   if (action !== 'read' && !sameOriginBrowserWrite(request))
     return errorResponse(403, 'forbidden');
   try {
@@ -56,6 +67,30 @@ async function handle(request: Request, action: 'read' | 'cancel' | 'skip') {
           { headers, status: outcome === 'requested' ? 202 : 200 },
         );
       }
+      if (action === 'edit') {
+        const contentLength = Number(request.headers.get('content-length'));
+        if (
+          Number.isFinite(contentLength) &&
+          contentLength > D_ENTRY_TASK_EDIT_MAX_BYTES * 6 + 64
+        )
+          return errorResponse(400, 'invalid_text', {
+            field: 'text',
+            maxBytes: D_ENTRY_TASK_EDIT_MAX_BYTES,
+          });
+        const body = await request.json().catch(() => null);
+        const parsed = DEntryTaskEditRequestSchema.safeParse(body);
+        if (!parsed.success)
+          return errorResponse(400, 'invalid_text', {
+            field: 'text',
+            maxBytes: D_ENTRY_TASK_EDIT_MAX_BYTES,
+          });
+        const outcome = await createDEntryTaskQueue().editQueued(
+          context,
+          id.data,
+          parsed.data.text,
+        );
+        return Response.json({ outcome }, { headers });
+      }
       const outcome = await createDEntryTaskQueue().cancel(context, id.data);
       return Response.json({ outcome }, { headers });
     }
@@ -90,4 +125,5 @@ async function handle(request: Request, action: 'read' | 'cancel' | 'skip') {
 
 export const GET = (request: Request) => handle(request, 'read');
 export const DELETE = (request: Request) => handle(request, 'cancel');
+export const PATCH = (request: Request) => handle(request, 'edit');
 export const POST = (request: Request) => handle(request, 'skip');

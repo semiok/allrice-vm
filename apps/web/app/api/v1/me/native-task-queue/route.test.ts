@@ -2,12 +2,13 @@ import { randomUUID } from 'node:crypto';
 import type { RequestContext } from '@allrice/contracts';
 import * as database from '@allrice/database';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { DELETE, GET, POST } from './route';
+import { DELETE, GET, PATCH, POST } from './route';
 
 const ports = vi.hoisted(() => ({
   authenticate: vi.fn(),
   read: vi.fn(),
   cancel: vi.fn(),
+  editQueued: vi.fn(),
   skip: vi.fn(),
 }));
 vi.mock('../../../../../lib/identity/session', () => ({
@@ -19,6 +20,7 @@ vi.mock('@allrice/database', async (importOriginal) => ({
   createDEntryTaskQueue: () => ({
     read: ports.read,
     cancel: ports.cancel,
+    editQueued: ports.editQueued,
     skipUncertain: ports.skip,
   }),
 }));
@@ -37,6 +39,7 @@ function request(
   query = '',
   method = 'GET',
   overrides: Record<string, string> = {},
+  body?: string,
 ) {
   return new Request(
     'https://staff.example/api/v1/me/native-task-queue' + query,
@@ -44,12 +47,14 @@ function request(
       method,
       headers: {
         origin: 'https://staff.example',
+        ...(body !== undefined && { 'content-type': 'application/json' }),
         'x-allrice-expected-viewer-id': context.actor.id,
         'x-allrice-expected-session-id': context.sessionId,
         'x-allrice-expected-organization-id': context.organizationId,
         'x-allrice-expected-workspace-id': context.workspaceId ?? '',
         ...overrides,
       },
+      ...(body !== undefined && { body }),
     },
   );
 }
@@ -164,5 +169,111 @@ describe('current account queue HTTP adapter', () => {
       threadId,
       skipTaskId,
     );
+  });
+
+  it('edits a queued pure-text prompt via same-origin PATCH and rejects invalid inputs before PG', async () => {
+    const id = randomUUID();
+    const query = '?id=' + id;
+    expect(
+      (
+        await PATCH(
+          request(
+            query,
+            'PATCH',
+            { origin: 'https://other.example' },
+            JSON.stringify({ text: '已修改' }),
+          ),
+        )
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await PATCH(
+          request(
+            query,
+            'PATCH',
+            { 'x-allrice-expected-session-id': randomUUID() },
+            JSON.stringify({ text: '已修改' }),
+          ),
+        )
+      ).status,
+    ).toBe(409);
+    expect(
+      (
+        await PATCH(
+          request(
+            '?id=not-a-uuid',
+            'PATCH',
+            {},
+            JSON.stringify({ text: '已修改' }),
+          ),
+        )
+      ).status,
+    ).toBe(400);
+    for (const invalidBody of [
+      '{',
+      JSON.stringify({}),
+      JSON.stringify({ text: '' }),
+      JSON.stringify({ text: '   \n\t ' }),
+      JSON.stringify({ text: 'hello\u0000world' }),
+      JSON.stringify({ text: 'a'.repeat(512 * 1024 + 1) }),
+      JSON.stringify({ text: 'ok', extra: true }),
+    ]) {
+      const rejected = await PATCH(request(query, 'PATCH', {}, invalidBody));
+      expect(rejected.status).toBe(400);
+      expect(await rejected.json()).toMatchObject({
+        error: { code: 'invalid_text', field: 'text' },
+      });
+    }
+    expect(ports.editQueued).not.toHaveBeenCalled();
+
+    ports.editQueued.mockResolvedValueOnce('edited');
+    const ok = await PATCH(
+      request(query, 'PATCH', {}, JSON.stringify({ text: '修改后的内容' })),
+    );
+    expect(ok.status).toBe(200);
+    expect(ok.headers.get('cache-control')).toBe('private, no-store');
+    expect(await ok.json()).toEqual({ outcome: 'edited' });
+    expect(ports.editQueued).toHaveBeenCalledExactlyOnceWith(
+      context,
+      id,
+      '修改后的内容',
+    );
+
+    ports.editQueued.mockResolvedValueOnce('already_started');
+    const started = await PATCH(
+      request(query, 'PATCH', {}, JSON.stringify({ text: '再改一次' })),
+    );
+    expect(started.status).toBe(200);
+    expect(await started.json()).toEqual({ outcome: 'already_started' });
+
+    ports.editQueued.mockResolvedValueOnce('not_editable');
+    const unsupported = await PATCH(
+      request(query, 'PATCH', {}, JSON.stringify({ text: '再改一次' })),
+    );
+    expect(unsupported.status).toBe(200);
+    expect(await unsupported.json()).toEqual({ outcome: 'not_editable' });
+
+    ports.editQueued.mockRejectedValueOnce(
+      new database.DataAccessError('not_found'),
+    );
+    expect(
+      (
+        await PATCH(
+          request(query, 'PATCH', {}, JSON.stringify({ text: '再改一次' })),
+        )
+      ).status,
+    ).toBe(404);
+
+    ports.editQueued.mockRejectedValueOnce(
+      new database.DataAccessError('authorization_denied'),
+    );
+    expect(
+      (
+        await PATCH(
+          request(query, 'PATCH', {}, JSON.stringify({ text: '再改一次' })),
+        )
+      ).status,
+    ).toBe(403);
   });
 });

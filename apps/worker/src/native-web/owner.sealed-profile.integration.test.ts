@@ -229,10 +229,16 @@ it(
     await expect(call('settings/mutate', family)).resolves.toMatchObject({
       value: { ns: 'ui-theme', value: { ...sizes, textFontFamily } },
     });
+    expect(
+      accountPresentationMutationArgs.safeParse({
+        ns: 'ui-conversation',
+        ops: [{ op: 'set', path: ['busyEnter'], value: 'steer' }],
+      }).success,
+    ).toBe(false);
     for (const [ns, field, value] of [
       ['ui-chat', 'transcriptView', 'verbose'],
       ['ui-chat', 'collapseTiming', 'next-input'],
-      ['ui-conversation', 'busyEnter', 'steer'],
+      ['ui-conversation', 'busyEnter', 'queue'],
       ['ui-settings', 'enabled', true],
     ] as const) {
       const mutation = accountPresentationMutationArgs.parse({
@@ -259,7 +265,7 @@ it(
           }),
           expect.objectContaining({
             ns: 'ui-conversation',
-            value: expect.objectContaining({ busyEnter: 'steer' }),
+            value: expect.objectContaining({ busyEnter: 'queue' }),
           }),
           expect.objectContaining({
             ns: 'ui-settings',

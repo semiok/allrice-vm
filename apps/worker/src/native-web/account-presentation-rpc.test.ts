@@ -38,6 +38,17 @@ it('permits one native appearance preference change at a time', () => {
     expect(accountPresentationMutationArgs.safeParse(change).success).toBe(
       false,
     );
+    expect(
+      joinsAccountPresentationWrite({
+        endpoint: 'settings/mutate',
+        envelope: JSON.stringify({
+          type: 'client-request',
+          method: 'settings/mutate',
+          rpcId: 'presentation-write-rejected',
+          payload: { args: change },
+        }),
+      }),
+    ).toBe(false);
   }
 });
 
@@ -132,7 +143,6 @@ it('permits only one supported presentation change at a time outside the theme n
       ['ui-chat', 'collapseTiming', 'completion'],
       ['ui-chat', 'collapseTiming', 'next-input'],
       ['ui-conversation', 'busyEnter', 'queue'],
-      ['ui-conversation', 'busyEnter', 'steer'],
       ['ui-settings', 'enabled', true],
       ['ui-settings', 'enabled', false],
     ].map(([ns, path, value]) => ({
@@ -165,6 +175,7 @@ it('permits only one supported presentation change at a time outside the theme n
       ['ui-chat', 'transcriptView', 'normal'],
       ['ui-chat', 'transcriptView', 'expanded'],
       ['ui-chat', 'collapseTiming', 'immediate'],
+      ['ui-conversation', 'busyEnter', 'steer'],
       ['ui-conversation', 'busyEnter', 'send'],
       ['ui-conversation', 'enabled', true],
       ['ui-settings', 'enabled', 'true'],
@@ -178,6 +189,17 @@ it('permits only one supported presentation change at a time outside the theme n
     expect(accountPresentationMutationArgs.safeParse(change).success).toBe(
       false,
     );
+    expect(
+      joinsAccountPresentationWrite({
+        endpoint: 'settings/mutate',
+        envelope: JSON.stringify({
+          type: 'client-request',
+          method: 'settings/mutate',
+          rpcId: 'presentation-write-rejected',
+          payload: { args: change },
+        }),
+      }),
+    ).toBe(false);
   }
 });
 
