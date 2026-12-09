@@ -12711,11 +12711,16 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       expect(writeSchedule).toHaveBeenCalledTimes(3);
       expect(slow.inspectCalls() - inspectBeforeSlow).toBe(1);
       expect(slow.attemptReads() - attemptBeforeSlowInspect).toBe(0);
-      // Exact constant O(1) in-tx Host proof reads (8, reduced from 12 before
-      // dedup in sessionForDispatch & proof.assertSource) and bounded PG
-      // transaction duration (< 250ms) despite slow Guest I/O.
-      expect(slow.inTxCurrentModelCalls() - inTxModelBeforeSlow).toBe(8);
+      // Exact constant O(1) in-tx Host proof reads (1 per PG transaction via
+      // FOR SHARE row-lock reuse across the same tx, down from 12 before MET-304
+      // dedup) and bounded PG transaction duration (< 250ms) despite slow Guest I/O.
+      expect(slow.inTxCurrentModelCalls() - inTxModelBeforeSlow).toBe(1);
       expect(pgTxElapsedMs).toBeLessThan(250);
+      // Round 12 [P1-内-1]: Pure scheduled root turns seal emptyMemoryDigest so
+      // BrandMedia compaction retains scheduled replies & tool results.
+      expect(
+        slow.execution.authority.recordsBrandMediaMemory?.(slow.call),
+      ).toBe(true);
 
       // MET-304 P1-2: slow remote Guest begin-first-write runs completely outside PG tx.
       const firstWriteBeforeSlow = slow.firstWriteCalls();
@@ -13063,13 +13068,17 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         ).rejects.toMatchObject({ code: 'AUTHORIZATION_DENIED' });
         expect(mixedWrite).toHaveBeenCalledOnce();
         expect(prefCheckReadyCalls).toBe(0);
+        // Round 12 [P1-内-1]: Mixed human+schedule root turns also seal emptyMemoryDigest.
+        expect(mixedExec.authority.recordsBrandMediaMemory?.(mixedCall)).toBe(
+          true,
+        );
       }
 
       // MET-304 P2-5: direct non-transactional fallback (`!tx && !preparedSchedule`)
-      // runs readAuthorizedCall (1 out-of-tx inspect) + withPreparedScheduleWrite
-      // (1 out-of-tx inspect), and withDispatch reuses the prepared inspect
-      // snapshot (2 inspect RPCs total instead of 3; production withFirstWritePreparation
-      // + tx runs 1 total).
+      // runs readAuthorizedCall (1 out-of-tx inspect + 1 out-of-tx readAttempt) +
+      // withPreparedScheduleWrite (1 out-of-tx inspect), and withDispatch reuses
+      // the prepared inspect snapshot (2 inspect RPCs total instead of 3; 0 in-tx
+      // Guest RPCs; production withFirstWritePreparation + tx runs 1 inspect total).
       {
         const inspectBeforeDirect = slow.inspectCalls();
         const attemptBeforeDirect = slow.attemptReads();
@@ -13081,7 +13090,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         );
         expect(directWrite).toHaveBeenCalledOnce();
         expect(slow.inspectCalls() - inspectBeforeDirect).toBe(2);
-        expect(slow.attemptReads() - attemptBeforeDirect).toBe(0);
+        expect(slow.attemptReads() - attemptBeforeDirect).toBe(1);
       }
 
       // MET-304 scale check (8 scheduleIds vs 1 scheduleId):
@@ -13323,8 +13332,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         expect(scaleCatalogReads - catalogBeforeScale).toBe(1);
         expect(scaleInspectCalls - inspectBeforeScale).toBe(1);
         expect(scaleAttemptReads - attemptBeforeScale).toBe(0);
-        // Constant O(1) in-tx Host proof reads (8 for 8 schedules === 8 for 1 schedule).
-        expect(scaleInTxCurrentModelCalls - inTxBeforeScale).toBe(8);
+        // Constant O(1) in-tx Host proof reads (1 for 8 schedules === 1 for 1 schedule).
+        expect(scaleInTxCurrentModelCalls - inTxBeforeScale).toBe(1);
         expect(scalePgTxMs).toBeLessThan(250);
       }
 

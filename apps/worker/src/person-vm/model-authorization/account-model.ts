@@ -284,6 +284,7 @@ export function createProductionAccountModel(
       assertLocalHostLifetime(signal);
     }
 
+    const pinnedHostTx = new WeakSet<BusinessTransaction>();
     async function assertHostCurrent(
       signal: AbortSignal,
       tx?: BusinessTransaction,
@@ -292,10 +293,22 @@ export function createProductionAccountModel(
         if (!ordinaryHuman) return assertReadyHost(signal);
         return readHostEvidence(signal, async () => {});
       }
+      if (messages) {
+        const prepared = preparedScheduleWrite.getStore();
+        if (prepared?.attempt === attempt && pinnedHostTx.has(tx)) {
+          using activeLink = createLinkedAbortSignal([signal, prepared.signal]);
+          assertLocalHostLifetime(activeLink.signal);
+          if (prepared.scheduleWriteCurrent?.() === false)
+            throw new AccountAuthorityLeaseBusy();
+          return;
+        }
+      }
       // The VM and Host rows, followed by the exact local job, use the
       // caller's locked transaction. There is no nested connection checkout.
       await assertDEntryAccountHostWriter(tx, key, true);
       await assertReadyHost(signal, tx);
+      if (messages && preparedScheduleWrite.getStore()?.attempt === attempt)
+        pinnedHostTx.add(tx);
     }
 
     function readHostEvidence<T>(
@@ -785,7 +798,8 @@ export function createProductionAccountModel(
       write: () => Promise<void>,
       warm = true,
     ) {
-      if (warm) await prepareTeamReturn(signal);
+      if (warm && !(messages && readTeamReturnPreference))
+        await prepareTeamReturn(signal);
       if (!guest.withNativeModelFirstWrite || kind === 'session-title') {
         if (messages) return denied();
         return wanted.managed ? denied() : write();

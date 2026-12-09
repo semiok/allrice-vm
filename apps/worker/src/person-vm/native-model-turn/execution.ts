@@ -2952,13 +2952,15 @@ export function createProductionNativeModelExecution(
         },
         recordsBrandMediaMemory(call) {
           const entry = calls.get(call.native.callId);
+          // Root Goal, pure Schedule, and mixed Human+Schedule assistant turns
+          // never receive Host personal memory (memory-context.ts:405-413), so
+          // sealing emptyMemoryDigest lets BrandMedia compaction retain their
+          // replies and paired tool results instead of treating them as legacy
+          // unproven frames.
           if (
             !entry?.account ||
             call.native.attemptKind !== 'assistant' ||
             call.native.parentSessionId ||
-            call.native.scheduledMessageIds ||
-            call.native.scheduledOnly ||
-            call.native.goal ||
             call.native.brandMediaAi ||
             entry.account.rootRelay ||
             call.context.actor.type !== 'user'

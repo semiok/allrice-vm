@@ -2494,6 +2494,16 @@ export function installDeferredAutomationCompaction(
   canCompactBeforeStep = () => false,
 ) {
   const deferred = new WeakMap();
+  const activeAssistantTurn = new WeakMap();
+  const stopAssistantStream = scope.on(
+    'agent/assistant-stream',
+    ({ agent, frame }) => {
+      const session = original(agent.session);
+      if (frame.type === 'start') activeAssistantTurn.set(session, frame.turn);
+      else if (frame.type === 'end') activeAssistantTurn.delete(session);
+    },
+    { global: true },
+  );
   const stopEvents = scope.on(
     'session/event',
     (subject, event) => {
@@ -2501,13 +2511,17 @@ export function installDeferredAutomationCompaction(
       const session = original(subject);
       if (deferred.get(session)?.turn === event.data.turn)
         deferred.delete(session);
+      if (activeAssistantTurn.get(session) === event.data.turn)
+        activeAssistantTurn.delete(session);
     },
     { global: true },
   );
   const stopDisposed = scope.on(
     'agent/disposed',
     ({ agent }) => {
-      deferred.delete(original(agent.session));
+      const session = original(agent.session);
+      deferred.delete(session);
+      activeAssistantTurn.delete(session);
     },
     { global: true },
   );
@@ -2544,6 +2558,7 @@ export function installDeferredAutomationCompaction(
         !lifetime.aborted &&
         session &&
         turn != null &&
+        activeAssistantTurn.get(session) === turn &&
         deferred.get(session)?.turn === turn
       ) {
         yield {
@@ -2613,6 +2628,7 @@ export function installDeferredAutomationCompaction(
     { global: true, prepend: true },
   );
   return () => {
+    stopAssistantStream();
     stopEvents();
     stopDisposed();
     stopStream();

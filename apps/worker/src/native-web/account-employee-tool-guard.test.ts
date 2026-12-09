@@ -31,7 +31,9 @@ import SessionStore, {
 } from '@deepseek-ai/dsh-session';
 import SkillRegistry from '@deepseek-ai/dsh-skill';
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection';
-import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
+import SystemPrompt, {
+  joinContextSections,
+} from '@deepseek-ai/dsh-system-prompt';
 import ToolRuntime, {
   defineTool,
   type ToolExecutionInput,
@@ -2615,6 +2617,237 @@ it('preserves provably clean ordinary assistant replies for Goal rounds while ke
         'goal',
       );
       expect(goalAfterLegacySched.hidden.has(legacySchedReply.id)).toBe(true);
+    }
+
+    // Round 12 [P1-内-1]: Real createAccountBrandMedia compaction projection
+    // retains prior Goal & Schedule assistant replies + paired tool results
+    // when gateway seals emptyMemoryDigest on Goal/Schedule turns, while still
+    // withholding legacy unproven (no digest) and personal-memory-tainted turns.
+    {
+      const brandCtx = new Context();
+      const brandLifetime = new AbortController();
+      try {
+        await brandCtx.plugin(SessionStore);
+        await brandCtx.plugin(SessionProjectionRegistry);
+        await brandCtx.plugin(ToolRuntime);
+        await brandCtx.plugin(SkillRegistry);
+        brandCtx.provide('sessionController', {
+          async inspect(id: SessionId) {
+            const found = brandCtx.sessions.get(id);
+            if (!found) throw Error('Missing session');
+            return {
+              meta: found.header,
+              inheritedEventCount: found.inheritedEventCount,
+              events: found.snapshotEvents(),
+            };
+          },
+        } as Context['sessionController']);
+        const brandSession = brandCtx.sessions.create(
+          SessionId('goal-schedule-brand-compaction'),
+          {},
+        );
+        const brandAgent = {
+          id: brandSession.id,
+          session: brandSession,
+          ctx: brandCtx,
+        } as unknown as Agent;
+        const appendOp = { surfaceOp: 'append' as const };
+        const toolCallId = ToolCallId('call-goal-bash-1');
+        // Turn 1: Goal round with tool call + emptyMemoryDigest stamped by gateway.
+        brandSession.append('turn/start', { turn: 1 });
+        const s1 = brandSession.append('step/start', { turn: 1, step: 1 });
+        const goalInput = createUserMessage({
+          content: [{ type: 'text', text: 'Goal round 1: inspect workspace' }],
+          source: {
+            kind: 'goal',
+            goalId: GoalId('goal-brand-1'),
+            revision: 1,
+            round: 1,
+          } as never,
+        });
+        brandSession.append('user/message', goalInput, appendOp);
+        appendPluginRecord(brandSession, accountHistoryRecord, {
+          phase: 'assistant',
+          anchor: s1.seq,
+          claims: {},
+          protectedKinds: ['goal'],
+          disclosurePolicy: accountDisclosurePolicy,
+          modelMemoryDigest: emptyMemoryDigest,
+        });
+        const goalToolReply = createAssistantMessage({
+          source: { provider: 'openai', model: 'fixture' },
+          content: [
+            {
+              type: 'tool-call',
+              id: toolCallId,
+              name: 'bash',
+              arguments: '{"command":"ls"}',
+            },
+          ],
+        });
+        brandSession.append(
+          'assistant/message',
+          { message: goalToolReply, turn: 1, step: 1, stream: [] },
+          appendOp,
+        );
+        const goalToolResult = createToolResultMessage({
+          callId: toolCallId,
+          content: [{ type: 'text', text: 'GOAL_TOOL_OUTPUT_MARKER' }],
+          isError: false,
+        });
+        brandSession.append(
+          'tool/result',
+          { message: goalToolResult, turn: 1, step: 1 },
+          appendOp,
+        );
+        brandSession.append('step/end', { turn: 1, step: 1 });
+        const s1b = brandSession.append('step/start', { turn: 1, step: 2 });
+        appendPluginRecord(brandSession, accountHistoryRecord, {
+          phase: 'assistant',
+          anchor: s1b.seq,
+          claims: {},
+          protectedKinds: ['goal'],
+          disclosurePolicy: accountDisclosurePolicy,
+          modelMemoryDigest: emptyMemoryDigest,
+        });
+        const goalFinalReply = createAssistantMessage({
+          source: { provider: 'openai', model: 'fixture' },
+          content: [{ type: 'text', text: 'GOAL_SUMMARY_MARKER' }],
+        });
+        brandSession.append(
+          'assistant/message',
+          { message: goalFinalReply, turn: 1, step: 2, stream: [] },
+          appendOp,
+        );
+        brandSession.append('step/end', { turn: 1, step: 2 });
+        brandSession.append('turn/end', {
+          turn: 1,
+          reason: { kind: 'completed' },
+        });
+
+        // Turn 2: Scheduled turn with emptyMemoryDigest stamped by gateway.
+        brandSession.append('turn/start', { turn: 2 });
+        const s2 = brandSession.append('step/start', { turn: 2, step: 1 });
+        const schedInput = createUserMessage({
+          content: [
+            {
+              type: 'text',
+              text: 'Recurring reminder\n\nreminders_json: [{"reminder_prompt":"Check build"}]',
+            },
+          ],
+          source: { kind: 'schedule' } as never,
+        });
+        brandSession.append('user/message', schedInput, appendOp);
+        appendPluginRecord(brandSession, accountHistoryRecord, {
+          phase: 'assistant',
+          anchor: s2.seq,
+          claims: {},
+          protectedKinds: ['human-tools'],
+          disclosurePolicy: accountDisclosurePolicy,
+          modelMemoryDigest: emptyMemoryDigest,
+        });
+        const schedReply = createAssistantMessage({
+          source: { provider: 'openai', model: 'fixture' },
+          content: [{ type: 'text', text: 'SCHEDULE_REPLY_MARKER' }],
+        });
+        brandSession.append(
+          'assistant/message',
+          { message: schedReply, turn: 2, step: 1, stream: [] },
+          appendOp,
+        );
+        brandSession.append('step/end', { turn: 2, step: 1 });
+        brandSession.append('turn/end', {
+          turn: 2,
+          reason: { kind: 'completed' },
+        });
+
+        // Turn 3 (negative control): Legacy unproven Goal reply without modelMemoryDigest.
+        brandSession.append('turn/start', { turn: 3 });
+        const s3 = brandSession.append('step/start', { turn: 3, step: 1 });
+        const legacyInput = createUserMessage({
+          content: [{ type: 'text', text: 'Legacy unproven round' }],
+          source: { kind: 'user' },
+        });
+        brandSession.append('user/message', legacyInput, appendOp);
+        appendPluginRecord(brandSession, accountHistoryRecord, {
+          phase: 'assistant',
+          anchor: s3.seq,
+          claims: {},
+          protectedKinds: ['goal'],
+          disclosurePolicy: accountDisclosurePolicy,
+        });
+        const legacyUnprovenReply = createAssistantMessage({
+          source: { provider: 'openai', model: 'fixture' },
+          content: [{ type: 'text', text: 'LEGACY_UNPROVEN_SECRET' }],
+        });
+        brandSession.append(
+          'assistant/message',
+          { message: legacyUnprovenReply, turn: 3, step: 1, stream: [] },
+          appendOp,
+        );
+        brandSession.append('step/end', { turn: 3, step: 1 });
+        brandSession.append('turn/end', {
+          turn: 3,
+          reason: { kind: 'completed' },
+        });
+
+        // Turn 4: New Goal round triggers compaction under real createAccountBrandMedia.
+        brandSession.append('turn/start', { turn: 4 });
+        const goalRound2Input = createUserMessage({
+          content: [{ type: 'text', text: 'Goal round 2' }],
+          source: {
+            kind: 'goal',
+            goalId: GoalId('goal-brand-1'),
+            revision: 1,
+            round: 2,
+          } as never,
+        });
+        brandSession.append('user/message', goalRound2Input, appendOp);
+        const brandMedia = createAccountBrandMedia(
+          brandCtx,
+          {
+            input: () => goalRound2Input.id,
+            grant: async () => null,
+            read: async () => ({ view: 'topics', items: [], nextCursor: null }),
+          },
+          brandLifetime.signal,
+          accountBrandMediaDescriptor,
+        );
+        const compactionRequest: GenerateOptions = {
+          provider: 'openai',
+          model: 'fixture',
+          sessionId: brandSession.id,
+          purpose: 'compaction',
+          signal: brandLifetime.signal,
+          messages: [
+            goalInput,
+            goalToolReply,
+            goalToolResult,
+            goalFinalReply,
+            schedInput,
+            schedReply,
+            legacyInput,
+            legacyUnprovenReply,
+            goalRound2Input,
+          ],
+        };
+        const prepared = await brandMedia.prepare(
+          compactionRequest,
+          joinContextSections,
+        );
+        const outbound = JSON.stringify(
+          (prepared?.request ?? compactionRequest).messages,
+        );
+        expect(outbound).toContain('GOAL_TOOL_OUTPUT_MARKER');
+        expect(outbound).toContain('GOAL_SUMMARY_MARKER');
+        expect(outbound).toContain('SCHEDULE_REPLY_MARKER');
+        // Legacy unproven reply (no modelMemoryDigest) stays strictly withheld!
+        expect(outbound).not.toContain('LEGACY_UNPROVEN_SECRET');
+        void brandAgent;
+      } finally {
+        brandLifetime.abort();
+        await brandCtx.fiber.dispose();
+      }
     }
 
     lifetime.abort();
