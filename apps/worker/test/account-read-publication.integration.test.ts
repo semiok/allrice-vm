@@ -387,6 +387,29 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         };
       }
 
+      const loadNext = createRequire(
+        new URL('../../web/package.json', import.meta.url),
+      );
+      loadNext('next/dist/server/node-environment-baseline.js');
+      const { workAsyncStorage } = loadNext(
+        'next/dist/server/app-render/work-async-storage.external.js',
+      ) as { workAsyncStorage: AsyncLocalStorage<{ route: string }> };
+      const { workUnitAsyncStorage } = loadNext(
+        'next/dist/server/app-render/work-unit-async-storage.external.js',
+      ) as { workUnitAsyncStorage: AsyncLocalStorage<object> };
+      const { createRequestStoreForAPI } = loadNext(
+        'next/dist/server/async-storage/request-store.js',
+      ) as {
+        createRequestStoreForAPI(request: IncomingMessage, url: URL): object;
+      };
+      const { pipeToNodeResponse } = loadNext(
+        'next/dist/server/pipe-readable.js',
+      ) as {
+        pipeToNodeResponse(
+          body: ReadableStream<Uint8Array>,
+          response: ServerResponse,
+        ): Promise<void>;
+      };
       type Publisher = typeof publishDEntryAccountOutput;
       const [{ handleDEntryBrowserHttp }, { controlAccountWorkbench }] =
         await Promise.all([
@@ -405,21 +428,6 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             ): Promise<Response>;
           }>('../../web/lib/d-entry/account-workbench-http.ts'),
         ]);
-      const loadNext = createRequire(
-        new URL('../../web/package.json', import.meta.url),
-      );
-      loadNext('next/dist/server/node-environment-baseline.js');
-      const { workAsyncStorage } = loadNext(
-        'next/dist/server/app-render/work-async-storage.external.js',
-      ) as { workAsyncStorage: AsyncLocalStorage<{ route: string }> };
-      const { workUnitAsyncStorage } = loadNext(
-        'next/dist/server/app-render/work-unit-async-storage.external.js',
-      ) as { workUnitAsyncStorage: AsyncLocalStorage<object> };
-      const { createRequestStoreForAPI } = loadNext(
-        'next/dist/server/async-storage/request-store.js',
-      ) as {
-        createRequestStoreForAPI(request: IncomingMessage, url: URL): object;
-      };
       const stop = new AbortController();
       const previousWorkerUrl = process.env.ALLRICE_WORKER_INTERNAL_URL;
       const stage = new AsyncLocalStorage<'worker' | 'web'>();
@@ -518,6 +526,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         let workerRequests = 0;
         let workerWrites = 0;
         let webWrites = 0;
+        const webErrors: unknown[] = [];
         let beforeBrowserWrite: (() => Promise<void>) | undefined;
         handlers = createDEntryAccountWorkbenchHandlers(stop.signal, {
           owner: () => ({
@@ -575,7 +584,9 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     response.statusCode = result.status;
                     for (const [key, value] of result.headers)
                       response.setHeader(key, value);
-                    response.end(Buffer.from(await result.arrayBuffer()));
+                    if (result.body)
+                      await pipeToNodeResponse(result.body, response);
+                    else response.end();
                   },
                   async (scope, token, active, write) => {
                     await beforeBrowserWrite?.();
@@ -591,7 +602,10 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   },
                 ),
               )
-              .catch(() => response.destroy());
+              .catch((error: unknown) => {
+                webErrors.push(error);
+                response.destroy();
+              });
           }),
         );
         const path = '/api/v1/d-entry/account/delegation';
@@ -610,6 +624,10 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               'x-allrice-expected-viewer-id': personId,
             },
             body: JSON.stringify({ accountId, workspaceId, ...fields }),
+          }).catch((error: unknown) => {
+            throw new Error('Delegation loopback disconnected', {
+              cause: webErrors.at(-1) ?? error,
+            });
           });
         }
         function cost() {

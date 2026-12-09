@@ -371,7 +371,7 @@ export async function readAccountDelegationStatuses(
     },
   );
   signal.throwIfAborted();
-  if (!rows.length) throw denied();
+  if (!rows.length && typeof request === 'string') throw denied();
   const cache = ports.cache;
   const statuses: DEntryDelegationStatus[] = [];
   const roots = new Map<string, DEntryDelegationReadRoot>();

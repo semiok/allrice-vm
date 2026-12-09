@@ -358,7 +358,9 @@ export async function readDEntryDelegationTeamMembers(
       ${
         options.firstTaskId
           ? tx`and q.position<=(select position from allrice_d_entry_task_queue
-        where id=${options.firstTaskId} and person_id=${host.personId} and organization_id=${host.organizationId})`
+        where id=${options.firstTaskId} and person_id=${host.personId}
+          and organization_id=${host.organizationId} and vm_id=${host.vmId} and source='delegation'
+          and input->'delegation'->>'nativeSessionId'=${leadNativeSessionId})`
           : tx``
       }
     order by q.position desc`;
