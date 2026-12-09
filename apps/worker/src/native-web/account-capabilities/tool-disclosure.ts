@@ -146,7 +146,9 @@ export function readAccountToolDisclosure(
         turn: number;
         index: number;
         projected: boolean;
+        humanToolsProjected: boolean;
         authorized: boolean;
+        memoryDigest?: string;
         brandFrame?: BrandMediaFrame;
       }
     | undefined;
@@ -187,6 +189,10 @@ export function readAccountToolDisclosure(
         disclosurePolicy === accountDisclosurePolicy &&
         Array.isArray(protectedKinds) &&
         protectedKinds.includes(kind);
+      const humanToolsProjected =
+        disclosurePolicy === accountDisclosurePolicy &&
+        Array.isArray(protectedKinds) &&
+        protectedKinds.includes('human-tools');
       if (phase === 'compaction' && compacting && anchor === compacting.anchor)
         compacting.projected =
           projected &&
@@ -194,6 +200,7 @@ export function readAccountToolDisclosure(
             brandMediaCompaction === brandMediaCompactionPolicy);
       if (phase === 'assistant' && step && anchor === step.anchor) {
         step.projected = projected;
+        step.humanToolsProjected = humanToolsProjected;
         const legacyDigest =
           brandMediaGrant &&
           typeof brandMediaGrant === 'object' &&
@@ -202,20 +209,22 @@ export function readAccountToolDisclosure(
             : undefined;
         const recordedMemory = modelMemoryDigest ?? legacyDigest;
         const memoryDigest =
-          kind === 'brand-media' &&
           disclosurePolicy === accountDisclosurePolicy &&
           typeof recordedMemory === 'string' &&
           /^sha256:[a-f0-9]{64}$/u.test(recordedMemory)
             ? recordedMemory
             : undefined;
-        if (memoryDigest)
-          step.brandFrame = {
-            branded: false,
-            history: [],
-            sameGrant: false,
-            replayed: false,
-            memoryDigest,
-          };
+        if (memoryDigest) {
+          step.memoryDigest = memoryDigest;
+          if (kind === 'brand-media')
+            step.brandFrame = {
+              branded: false,
+              history: [],
+              sameGrant: false,
+              replayed: false,
+              memoryDigest,
+            };
+        }
         if (
           kind === 'brand-media' &&
           disclosurePolicy === accountDisclosurePolicy &&
@@ -282,6 +291,7 @@ export function readAccountToolDisclosure(
           turn: event.data.turn,
           index: event.data.step,
           projected: false,
+          humanToolsProjected: false,
           authorized: false,
         };
         break;
@@ -292,7 +302,9 @@ export function readAccountToolDisclosure(
       case 'assistant/attempt':
         if (step) {
           step.projected = false;
+          step.humanToolsProjected = false;
           step.authorized = false;
+          step.memoryDigest = undefined;
           step.brandFrame = undefined;
         }
         break;
@@ -328,18 +340,32 @@ export function readAccountToolDisclosure(
         // File bytes can enter at model dispatch through a human input or
         // a native reminder, without a corresponding tool result.
         if (
-          kind === 'brand-media' &&
-          !hasUnprovenFileInput &&
+          (kind === 'brand-media' || kind === 'goal') &&
+          (!hasUnprovenFileInput || kind === 'goal') &&
           (inputKind === 'user' || inputKind === 'schedule')
         ) {
           const inputs = fileInputs(
             event.data.content,
             inputKind === 'schedule',
           );
-          if (inputs)
-            for (const pin of inputs)
-              turnSources.set(brandMediaHistoryKey(pin), pin);
-          else hasUnprovenFileInput = true;
+          if (inputs) {
+            if (!hasUnprovenFileInput) {
+              for (const pin of inputs)
+                turnSources.set(brandMediaHistoryKey(pin), pin);
+            }
+            if (kind === 'goal' && inputs.length > 0)
+              restrictedSequences.add(event.seq);
+          } else {
+            hasUnprovenFileInput = true;
+            if (kind === 'goal') restrictedSequences.add(event.seq);
+          }
+        } else if (
+          kind === 'goal' &&
+          source.kind !== 'compact-checkpoint' &&
+          event.data.content.some((block) => block.type !== 'text')
+        ) {
+          hasUnprovenFileInput = true;
+          restrictedSequences.add(event.seq);
         }
         if (inputKind === 'schedule' || inputKind === 'goal') {
           if (firstInput) boundaries.add(id);
@@ -370,7 +396,7 @@ export function readAccountToolDisclosure(
                   (seq) =>
                     restrictedSequences.has(seq) || memorySequences.has(seq),
                 )
-              : kind === 'brand-media' || restrictedSequences.size > 0
+              : true
           )
             hide(id, event.seq);
         } else if (inputKind === 'tool-goal') {
@@ -400,6 +426,7 @@ export function readAccountToolDisclosure(
             : undefined;
         const projected = currentStep?.projected === true;
         const authorizedReply = currentStep?.authorized === true;
+        const memoryDigest = currentStep?.memoryDigest;
         const unprovenSource = unprovenBrandData || hasUnprovenFileInput;
         const frame =
           currentStep?.brandFrame ??
@@ -413,9 +440,24 @@ export function readAccountToolDisclosure(
               }
             : undefined);
         let frameHistory: BrandMediaHistoryProof[] | undefined;
+        const usesMemory =
+          memoryDigest !== undefined && memoryDigest !== emptyMemoryDigest;
+        // human-tools projected turns (schedule, mixed, brandMediaAi) never
+        // receive Host personal memory (memory-context.ts:406-410); brandMediaAi
+        // and pre-digest historical records may omit the memory digest header.
+        // Treat them as cleanMemory for Goal replay while leaving projected = false
+        // so file/non-text/restricted input checks still strictly isolate tainted reminders.
+        const cleanMemory =
+          memoryDigest === emptyMemoryDigest ||
+          (kind === 'goal' &&
+            memoryDigest === undefined &&
+            currentStep?.humanToolsProjected === true);
         afterMemoryFrame =
-          kind === 'brand-media' &&
-          (!frame?.memoryDigest || usesBrandMediaMemory(frame));
+          kind === 'brand-media'
+            ? !frame?.memoryDigest || usesBrandMediaMemory(frame)
+            : kind === 'goal'
+              ? usesMemory || (!projected && !cleanMemory)
+              : false;
         if (afterMemoryFrame) memorySequences.add(event.seq);
         if (frame) {
           const sources = new Map(turnSources);
@@ -431,18 +473,31 @@ export function readAccountToolDisclosure(
           });
         }
         if (currentStep) {
+          currentStep.memoryDigest = undefined;
           currentStep.brandFrame = undefined;
           currentStep.authorized = false;
           currentStep.projected = false;
+          currentStep.humanToolsProjected = false;
         }
         if (projected) {
           projectedReplies.add(id);
         }
         // Older model calls can have received Host memory without a native
-        // tool call. Brand information can be repeated after its first read.
+        // tool call. Goal rounds retain ordinary replies only when they prove
+        // empty Host memory and zero prior restricted, file/non-text, or
+        // memory-tainted inputs; human-tools rounds remain strictly projected.
         const derived: boolean =
-          !projected &&
-          (kind !== 'brand-media' || restrictedSequences.size > 0);
+          kind === 'brand-media'
+            ? !projected && restrictedSequences.size > 0
+            : kind === 'goal'
+              ? (!projected &&
+                  (!cleanMemory ||
+                    restrictedSequences.size > 0 ||
+                    memorySequences.size > 0 ||
+                    hasUnprovenFileInput ||
+                    turnSources.size > 0)) ||
+                usesMemory
+              : !projected;
         if (derived) hide(id, event.seq);
         calls.clear();
         brandDataCalls.clear();

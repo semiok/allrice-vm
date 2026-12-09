@@ -457,7 +457,7 @@ export function readPromptOrigins(
   };
 }
 
-async function observePromptOrigins(
+export async function observePromptOrigins(
   scope,
   live,
   cursor,
@@ -509,11 +509,12 @@ async function observePromptOrigins(
       purpose === 'compaction' &&
       origin &&
       !origin.prompts.length &&
+      !origin.scheduled &&
+      !origin.goal &&
       isNativeOrdinaryRoot(header)
     ) {
-      // rc.2 can compact in pre-step after the inbox claims the current
-      // prompt and before it writes user/message. A4 still requires the
-      // current acceptance of this exact occurrence.
+      // rc.2 can compact in pre-step after the inbox claims a single human
+      // prompt or delegated relay and before it writes user/message.
       const bracket = observed.events[cursor];
       const claimed =
         bracket?.type === 'compaction/start' && bracket.data.turn === turn
@@ -1868,6 +1869,26 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
     return state && state.turn === turn ? (state.preStepPrompt ?? null) : null;
   }
 
+  function isDeferredPreStepCompaction(session, turn) {
+    const state = turns.get(original(session));
+    if (
+      state?.turn !== turn ||
+      !state.preStepOpen ||
+      state.preStepBlocked ||
+      state.inputs.length ||
+      state.claimed.size ||
+      state.unprovenClaim
+    )
+      return false;
+    if (state.preStepGoal)
+      return !state.preStepScheduled.length && !state.directClaims.size;
+    return (
+      state.preStepScheduled.length > 0 &&
+      state.preStepScheduled.length <= 64 &&
+      state.directClaims.size <= 64
+    );
+  }
+
   function pendingSubagentPrompts(session, turn) {
     const claims = pendingRelays(session, turn);
     const epoch = claims?.[0]?.subagentEpoch;
@@ -2068,13 +2089,41 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
       const direct = nativePromptOccurrence(session, message, turn);
       // An undefined slot has seen no claim. Any competing input closes it.
       state.preStepPrompt = state.preStepPrompt === undefined ? direct : null;
+      const schedule = readScheduledMessage(message);
+      if (state.preStepOpen) {
+        if (message.source?.kind === 'schedule') {
+          if (
+            schedule &&
+            !state.preStepGoal &&
+            state.preStepScheduled.length < 64
+          )
+            state.preStepScheduled.push(schedule);
+          else state.preStepBlocked = true;
+        } else if (message.source?.kind === 'goal') {
+          if (
+            state.preStepGoal ||
+            state.preStepScheduled.length ||
+            state.directClaims.size ||
+            state.claimed.size ||
+            state.unprovenClaim
+          )
+            state.preStepBlocked = true;
+          else state.preStepGoal = true;
+        } else if (direct) {
+          if (state.preStepGoal) state.preStepBlocked = true;
+        } else if (
+          nativeOriginInput(message.source) ||
+          !isNativeRuntimeContext(message.source, { data: message })
+        ) {
+          state.preStepBlocked = true;
+        }
+      }
       if (message.source?.kind === 'schedule') {
         state.brandMediaBlocked = true;
         state.automatedInput = 'schedule';
       } else if (message.source?.kind === 'goal') {
         state.automatedInput ??= 'goal';
       }
-      const schedule = readScheduledMessage(message);
       if (schedule || message.source?.kind === 'goal') {
         if (state.firstInput === undefined) {
           state.firstInput = schedule ? 'schedule' : 'goal';
@@ -2112,13 +2161,19 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
           claimed: new Map(),
           inputs: [],
           directClaims: new Map(),
+          preStepOpen: true,
+          preStepScheduled: [],
+          preStepGoal: false,
+          preStepBlocked: false,
         });
         return;
       }
       const state = turns.get(session);
       if (!state) return;
-      if (event.type === 'step/start' && event.data.turn === state.turn)
+      if (event.type === 'step/start' && event.data.turn === state.turn) {
         state.preStepPrompt = null;
+        state.preStepOpen = false;
+      }
       if (event.type === 'turn/end') {
         if (event.data.turn === state.turn) {
           state.stop.abort();
@@ -2299,6 +2354,7 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
     claimed,
     isTeamRelay,
     pendingCompactionPrompt,
+    isDeferredPreStepCompaction,
     pendingTeamPrompts,
     pendingSubagentPrompts,
     claimedSubagentEpoch: (session, message, turn) =>
@@ -2355,6 +2411,229 @@ function accountModelOwner(select, rules, session, isManagedSubagent) {
   );
   if (pin.provider) return undefined;
   return child ? session.header.parentSession : session.id;
+}
+
+const DEFERRED_AUTOMATION_COMPACTION_CODE =
+  'ALLRICE_DEFERRED_AUTOMATION_COMPACTION';
+
+function extractPreTurnCompactionRange(session, messages) {
+  const surfaceNodes = session.surface?.nodes;
+  if (!Array.isArray(surfaceNodes) || !surfaceNodes.length) return null;
+  const firstEvent = session.eventAt(surfaceNodes[0]);
+  const hasSystemHead = firstEvent?.type === 'system/message';
+  const firstIdx = hasSystemHead ? 1 : 0;
+  if (firstIdx >= surfaceNodes.length) return null;
+  const start = surfaceNodes[firstIdx];
+  const systemMessage = hasSystemHead
+    ? session.deriveEventMessage(firstEvent)
+    : null;
+  const regionStart = systemMessage !== null ? 1 : 0;
+  const regionMessages = Array.isArray(messages)
+    ? messages.slice(regionStart, -1)
+    : [];
+  if (!regionMessages.length) return null;
+  // Surface replacements (prior compact-checkpoint or tool-result-pruner) can
+  // make visible seqs non-monotonic; match strictly by surface position index.
+  let matched = 0;
+  for (let index = firstIdx; index < surfaceNodes.length; index += 1) {
+    const seq = surfaceNodes[index];
+    const derived = session.deriveEventMessage(session.eventAt(seq));
+    if (derived === null) continue;
+    if (!isDeepStrictEqual(derived, regionMessages[matched])) return null;
+    matched += 1;
+    if (matched === regionMessages.length) {
+      return {
+        start,
+        end: seq,
+        shadowedSeqs: surfaceNodes.slice(firstIdx, index + 1),
+      };
+    }
+  }
+  return null;
+}
+
+function resolveDeferredCompactionSpan(session, pending, turn) {
+  const surfaceNodes = session.surface?.nodes ?? [];
+  const expected = pending.shadowedSeqs;
+  if (!expected?.length || surfaceNodes.length < expected.length) return null;
+  const firstEvent = session.eventAt(surfaceNodes[0]);
+  const startIdx = firstEvent?.type === 'system/message' ? 1 : 0;
+  const endIdx = startIdx + expected.length - 1;
+  if (endIdx >= surfaceNodes.length) return null;
+  for (let offset = 0; offset < expected.length; offset += 1) {
+    const actualSeq = surfaceNodes[startIdx + offset];
+    const oldSeq = expected[offset];
+    if (actualSeq === oldSeq) continue;
+    // Under systemPromptUpdate: 'in-history', dsh-agent-loop step() clears
+    // prior in-history system/message nodes in place when startsSeries is true.
+    const replaced = session.eventAt(actualSeq);
+    if (
+      replaced?.type !== 'system/message' ||
+      replaced.data?.turn !== turn ||
+      replaced.surfaceOp?.op !== 'replace' ||
+      replaced.surfaceOp.startSeq !== oldSeq ||
+      replaced.surfaceOp.endSeq !== oldSeq ||
+      replaced.sourceEventSeqs?.length !== 1 ||
+      replaced.sourceEventSeqs[0] !== oldSeq
+    )
+      return null;
+  }
+  return { start: surfaceNodes[startIdx], end: surfaceNodes[endIdx] };
+}
+
+/** Defer pre-step pressure compaction for Goal and Schedule (including mixed
+ * human+schedule) turns until after DSH appends the durable turn user/message,
+ * then execute compaction via DSH's public agent/request-error retry loop so
+ * request/header startsSeries, markAgentLoopRequest, assistant cursor ordering,
+ * A4/A5 terminal convergence, and current-turn input retention stay intact. */
+export function installDeferredAutomationCompaction(
+  scope,
+  delegations,
+  compactionOpenings,
+  lifetime,
+  canCompactBeforeStep = () => false,
+) {
+  const deferred = new WeakMap();
+  const activeAssistantTurn = new WeakMap();
+  const stopAssistantStream = scope.on(
+    'agent/assistant-stream',
+    ({ agent, frame }) => {
+      const session = original(agent.session);
+      if (frame.type === 'start') activeAssistantTurn.set(session, frame.turn);
+      else if (frame.type === 'end') activeAssistantTurn.delete(session);
+    },
+    { global: true },
+  );
+  const stopEvents = scope.on(
+    'session/event',
+    (subject, event) => {
+      if (event.type !== 'turn/end') return;
+      const session = original(subject);
+      if (deferred.get(session)?.turn === event.data.turn)
+        deferred.delete(session);
+      if (activeAssistantTurn.get(session) === event.data.turn)
+        activeAssistantTurn.delete(session);
+    },
+    { global: true },
+  );
+  const stopDisposed = scope.on(
+    'agent/disposed',
+    ({ agent }) => {
+      const session = original(agent.session);
+      deferred.delete(session);
+      activeAssistantTurn.delete(session);
+    },
+    { global: true },
+  );
+  const stopStream = scope.on(
+    'llm/stream',
+    async function* (request, next) {
+      const session = request.sessionId
+        ? original(scope.sessions.get(request.sessionId))
+        : undefined;
+      const turn = session ? delegations.turn(session) : null;
+      if (
+        request.purpose === 'compaction' &&
+        !request.signal?.aborted &&
+        !lifetime.aborted &&
+        session &&
+        turn != null &&
+        delegations.isDeferredPreStepCompaction(session, turn) &&
+        compactionOpenings.get(session)?.turn === turn
+      ) {
+        const range = extractPreTurnCompactionRange(session, request.messages);
+        if (range) deferred.set(session, { turn, ...range });
+        else
+          scope.logger?.warn?.(
+            'Deferred automation compaction skipped: pre-turn compaction range unavailable',
+            { turn },
+          );
+        throw Error(
+          'Deferred pre-step compaction until durable turn input is recorded',
+        );
+      }
+      if (
+        !request.purpose &&
+        !request.signal?.aborted &&
+        !lifetime.aborted &&
+        session &&
+        turn != null &&
+        activeAssistantTurn.get(session) === turn &&
+        deferred.get(session)?.turn === turn
+      ) {
+        yield {
+          type: 'finish',
+          reason: {
+            kind: 'aborted',
+            failure: {
+              code: DEFERRED_AUTOMATION_COMPACTION_CODE,
+              message:
+                'Running deferred pressure compaction after durable turn input',
+            },
+          },
+        };
+        return;
+      }
+      yield* next();
+    },
+    { global: true, prepend: true },
+  );
+  const stopRequestError = scope.on(
+    'agent/request-error',
+    async ({ agent, turn, failure, signal: reqSignal }, next) => {
+      if (failure?.code !== DEFERRED_AUTOMATION_COMPACTION_CODE) return next();
+      const session = original(agent.session);
+      const pending = deferred.get(session);
+      if (!pending || pending.turn !== turn) return undefined;
+      deferred.delete(session);
+      const active = reqSignal
+        ? globalThis.AbortSignal.any([reqSignal, lifetime])
+        : lifetime;
+      if (active.aborted) return undefined;
+      const compaction = scope.get?.('compaction');
+      const origin =
+        compaction &&
+        (await observePromptOrigins(
+          scope,
+          session,
+          session.seq - 1,
+          turn,
+          'compaction',
+          delegations,
+          active,
+          canCompactBeforeStep,
+        ));
+      const span = resolveDeferredCompactionSpan(session, pending, turn);
+      if (
+        compaction &&
+        origin &&
+        (origin.goal || origin.scheduled?.length) &&
+        span
+      ) {
+        try {
+          await compaction.compactRegion(span.start, span.end, agent, active);
+        } catch (error) {
+          if (active.aborted) return undefined;
+          scope.logger?.warn?.(
+            'Deferred automation compaction failed; continuing the turn',
+            {
+              error: error instanceof Error ? error.message : String(error),
+            },
+          );
+        }
+      }
+      if (active.aborted) return undefined;
+      return { kind: 'retry' };
+    },
+    { global: true, prepend: true },
+  );
+  return () => {
+    stopAssistantStream();
+    stopEvents();
+    stopDisposed();
+    stopStream();
+    stopRequestError();
+  };
 }
 
 export function managedModelRequest(
@@ -2872,6 +3151,16 @@ export function applyNativeWebOwner(
           const terminalAttestations = createNativeRunTerminalAttestations();
           const currentSession = (sessionId) =>
             original(scope.sessions.get(sessionId));
+          if (account) {
+            const stopDeferredCompaction = installDeferredAutomationCompaction(
+              scope,
+              delegations,
+              compactionOpenings,
+              signal,
+              promptFacts.canCompactBeforeStep,
+            );
+            scope.effect(() => stopDeferredCompaction);
+          }
           scope.on(
             'session/created',
             (session) => terminalAttestations.attach(original(session)),
@@ -3627,6 +3916,7 @@ export function applyNativeWebOwner(
                             request.purpose ?? 'assistant',
                             delegations,
                             active,
+                            promptFacts.canCompactBeforeStep,
                           ));
                         const projected =
                           (await account.prepareVocationalModelRequest?.(
@@ -3654,6 +3944,7 @@ export function applyNativeWebOwner(
                                 'compaction',
                                 delegations,
                                 proofSignal,
+                                promptFacts.canCompactBeforeStep,
                               );
                               return origin?.teamRelay === true;
                             },

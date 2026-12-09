@@ -62,7 +62,6 @@ import type {
 import {
   assertOwnerSchedule,
   scheduledRunId,
-  withPreparedOwnerSchedule,
 } from '../production-scheduled-model.js';
 import {
   deferredPromptFact,
@@ -1736,14 +1735,8 @@ export function createProductionNativeModelExecution(
               return account.withTeamFirstWrite?.(current, send) ?? send();
             };
             if (!owned.scheduled) return await write();
-            await withPreparedOwnerSchedule(
-              account.guest,
-              (checking) => account.assertHostCurrent(checking),
-              call.native.sessionId,
-              owned.scheduled,
-              current,
-              write,
-            );
+            if (!account.withPreparedScheduleWrite) return reject();
+            await account.withPreparedScheduleWrite(current, write);
           });
 
       const withGoalDispatch: Installed['withGoalDispatch'] = (
@@ -1795,6 +1788,18 @@ export function createProductionNativeModelExecution(
             typeof transaction.savepoint === 'function'
               ? (transaction as unknown as BusinessTransaction)
               : undefined;
+          // Fail closed before any in-tx SQL or Guest readNativeAttemptFor RPC
+          // if an account caller holds an open PG transaction without having
+          // prepared its schedule outside PG via withFirstWritePreparation.
+          const currentCall = calls.get(call.native.callId);
+          if (tx && currentCall?.business && !currentCall.account)
+            return reject();
+          if (
+            tx &&
+            currentCall?.account &&
+            !currentCall.account.readPreparedScheduleWrite?.()
+          )
+            throw new AccountAuthorityLeaseBusy();
           if (tx) await boundBusinessFirstWrite(tx);
           using readingLink = createLinkedAbortSignal([active], {
             timeoutMs: 5_000,
@@ -1839,37 +1844,38 @@ export function createProductionNativeModelExecution(
             )
               return reject();
           };
+          const preparedSchedule = owned.account?.readPreparedScheduleWrite?.();
+          const ids = new Set(
+            owned.scheduled.flatMap(({ scheduleIds }) => scheduleIds),
+          );
           const verifyAndDispatch = async (
             current: AbortSignal,
             tx?: BusinessTransaction,
+            directGuard?: () => boolean,
+            recheckLegacyCatalog = false,
           ) => {
-            const scheduleReading = new AbortController();
-            try {
-              let scheduleWriteCurrent: (() => boolean) | undefined;
-              if (owned.account) {
-                if (!tx) return reject();
-                const ids = new Set(
-                  owned.scheduled!.flatMap(({ scheduleIds }) => scheduleIds),
-                );
-                for (const id of [...ids].sort())
-                  if (
-                    !(await lockAccountSchedule(
-                      tx,
-                      call.vm,
-                      call.native.sessionId,
-                      id,
-                    ))
-                  )
-                    throw new AccountAuthorityLeaseBusy();
-                scheduleWriteCurrent = owned.account.guest.scheduleWriteGuard?.(
-                  call.native.sessionId,
-                  ids,
-                  scheduleReading.signal,
-                );
-                if (scheduleWriteCurrent?.() === false)
+            const scheduleWriteCurrent: (() => boolean) | undefined =
+              preparedSchedule?.scheduleWriteCurrent ?? directGuard;
+            if (owned.account) {
+              if (!tx) return reject();
+              for (const id of [...ids].sort())
+                if (
+                  !(await lockAccountSchedule(
+                    tx,
+                    call.vm,
+                    call.native.sessionId,
+                    id,
+                  ))
+                )
                   throw new AccountAuthorityLeaseBusy();
-              }
-              const observe = (checking: AbortSignal) => verify(checking, tx);
+              // Pre-lock scheduleWriteGuard registered before outside-PG
+              // schedule/catalog is mandatory; fail closed if absent or stale.
+              if (scheduleWriteCurrent?.() === false)
+                throw new AccountAuthorityLeaseBusy();
+              if (!scheduleWriteCurrent) throw new AccountAuthorityLeaseBusy();
+            }
+            const observe = (checking: AbortSignal) => verify(checking, tx);
+            if (recheckLegacyCatalog) {
               await assertOwnerSchedule(
                 profile.owner,
                 observe,
@@ -1877,31 +1883,60 @@ export function createProductionNativeModelExecution(
                 owned.scheduled!,
                 current,
               );
-              await observe(current);
-              const lockTeam = owned.account?.lockPluginModelDispatch;
-              if (lockTeam && !tx) return reject();
-              const assertPluginCurrent = await (tx && lockTeam?.(current, tx));
-              const assertCurrent = () => {
-                if (scheduleWriteCurrent?.() === false)
-                  throw new AccountAuthorityLeaseBusy();
-                assertPluginCurrent?.();
-              };
-              assertCurrent();
-              await dispatch(current, assertCurrent);
-            } finally {
-              scheduleReading.abort();
             }
+            await observe(current);
+            const lockTeam = owned.account?.lockPluginModelDispatch;
+            if (lockTeam && !tx) return reject();
+            const assertPluginCurrent = await (tx && lockTeam?.(current, tx));
+            const assertCurrent = () => {
+              if (scheduleWriteCurrent?.() === false)
+                throw new AccountAuthorityLeaseBusy();
+              assertPluginCurrent?.();
+            };
+            assertCurrent();
+            await dispatch(current, assertCurrent);
           };
           if (owned.business) {
             if (transaction && !tx) return reject();
+            if (!owned.account) return reject();
+            if (!preparedSchedule) {
+              // Direct callers without an open PG tx prepare outside PG first.
+              // Callers holding an open PG tx must have prepared via
+              // withFirstWritePreparation so remote Guest I/O never runs in tx.
+              if (tx || !owned.account.withPreparedScheduleWrite)
+                throw new AccountAuthorityLeaseBusy();
+              const runDispatch = () =>
+                owned.business!.withDispatch(
+                  locked,
+                  (innerTx, current) =>
+                    verifyAndDispatch(
+                      current,
+                      innerTx,
+                      owned.account?.readPreparedScheduleWrite?.()
+                        ?.scheduleWriteCurrent,
+                    ),
+                  undefined,
+                );
+              await owned.account.withPreparedScheduleWrite(
+                locked,
+                () =>
+                  owned.account?.withTeamFirstWrite?.(locked, runDispatch) ??
+                  runDispatch(),
+              );
+              return;
+            }
             await owned.business.withDispatch(
               locked,
-              (tx, current) => verifyAndDispatch(current, tx),
+              (innerTx, current) => verifyAndDispatch(current, innerTx),
               tx,
             );
             return;
           }
           if (!profile.endpoint) return reject();
+          // Legacy non-account D-Entry scheduled path (no PG advisory lock
+          // `lockAccountSchedule`; holds row-level FOR SHARE via
+          // `withDEntryScheduledRootAuthority` to fence `allrice_chat_sessions`
+          // archival during the final native catalog check).
           await withDEntryScheduledRootAuthority(
             call.vm,
             profile.endpoint,
@@ -1915,7 +1950,7 @@ export function createProductionNativeModelExecution(
                     owned.scope.scheduled.rootOriginDigest)
               )
                 return reject();
-              await verifyAndDispatch(current);
+              await verifyAndDispatch(current, undefined, undefined, true);
             },
             {
               transaction,
@@ -2918,13 +2953,15 @@ export function createProductionNativeModelExecution(
         },
         recordsBrandMediaMemory(call) {
           const entry = calls.get(call.native.callId);
+          // Root Goal, pure Schedule, and mixed Human+Schedule assistant turns
+          // never receive Host personal memory (memory-context.ts:405-413), so
+          // sealing emptyMemoryDigest lets BrandMedia compaction retain their
+          // replies and paired tool results instead of treating them as legacy
+          // unproven frames.
           if (
             !entry?.account ||
             call.native.attemptKind !== 'assistant' ||
             call.native.parentSessionId ||
-            call.native.scheduledMessageIds ||
-            call.native.scheduledOnly ||
-            call.native.goal ||
             call.native.brandMediaAi ||
             entry.account.rootRelay ||
             call.context.actor.type !== 'user'

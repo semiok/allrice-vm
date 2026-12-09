@@ -24,12 +24,15 @@ type Grant = Readonly<{
   epoch: string | null;
   blocked: boolean;
   teamHistory?: AccountTeamHistoryExclusion;
+  retainedHistory?: true;
   signal: AbortSignal;
   revocation?: AbortSignal;
+  mounting?: () => boolean;
 }>;
+export type AccountToolLeaseQuery = AccountToolGrantKind | 'team-last-history';
 export type ReadAccountToolLease = (
   agent: Agent,
-  grant: AccountToolGrantKind,
+  grant: AccountToolLeaseQuery,
 ) => Grant | undefined;
 
 export function createAccountDelegationToolFence() {
@@ -118,6 +121,20 @@ type Snapshot = {
   timer: NodeJS.Timeout;
 };
 
+export const accountToolLeaseUnconfirmed =
+  'D_ENTRY_ACCOUNT_TOOL_LEASE_UNCONFIRMED';
+
+export class AccountToolLeaseUnconfirmedError extends Error {
+  readonly code = accountToolLeaseUnconfirmed;
+
+  constructor() {
+    super(
+      'Account tool authorization could not be confirmed within the bounded wait. Retry once the Host connection recovers.',
+    );
+    this.name = 'AccountToolLeaseUnconfirmedError';
+  }
+}
+
 export function createAccountToolLeases(input: {
   lifetime: AbortSignal;
   generation: string;
@@ -132,11 +149,19 @@ export function createAccountToolLeases(input: {
     {
       stop: AbortController;
       changed: AbortController;
-      readyThrough: number;
+      readyThrough: Record<AccountToolGrantKind, number>;
+      terminal: boolean;
+      waiters: number;
+      transientFailures: number;
       mounting?: Promise<void>;
-      reconnect?: AbortController;
+      reconnect?: { stop: AbortController; idle: boolean };
       binding?: AccountToolLeaseBinding;
       returnNotices?: TeamReturnNotice[];
+      lastTeamHistory?: {
+        binding: AccountToolLeaseBinding;
+        epoch: string;
+        history: AccountTeamHistoryExclusion | undefined;
+      };
       subagentAuthority?: { epoch: string | null; stop: AbortController };
       grants: Partial<Record<AccountToolGrantKind, Snapshot>>;
     }
@@ -146,6 +171,15 @@ export function createAccountToolLeases(input: {
   const lost = () => Error('D_ENTRY_ACCOUNT_TOOL_LEASE_LOST');
   const observers = new Set<Promise<void>>();
 
+  function isReady(root: Root) {
+    const now = performance.now();
+    return (
+      !root.mounting &&
+      root.readyThrough.team > now &&
+      root.readyThrough.subagent > now
+    );
+  }
+
   function wake(root: Root) {
     const current = root.changed;
     root.changed = new AbortController();
@@ -153,6 +187,7 @@ export function createAccountToolLeases(input: {
   }
 
   function invalidate(root: Root, kind: AccountToolGrantKind) {
+    root.readyThrough[kind] = 0;
     const current = root.grants[kind];
     if (!current) return;
     delete root.grants[kind];
@@ -160,9 +195,24 @@ export function createAccountToolLeases(input: {
     current.stop.abort(lost());
   }
 
-  const read: ReadAccountToolLease = (agent, kind) => {
+  function read(agent: Agent, kind: AccountToolLeaseQuery): Grant | undefined {
     const root = roots.get(agent);
     if (!root || root.stop.signal.aborted || input.lifetime.aborted) return;
+    if (kind === 'team-last-history') {
+      if (
+        root.terminal ||
+        !root.lastTeamHistory ||
+        !input.matches(agent, root.lastTeamHistory.binding)
+      )
+        return;
+      return {
+        epoch: root.lastTeamHistory.epoch,
+        blocked: false,
+        teamHistory: root.lastTeamHistory.history,
+        retainedHistory: true,
+        signal: root.stop.signal,
+      };
+    }
     const current = root.grants[kind];
     if (!current) return;
     if (
@@ -174,7 +224,7 @@ export function createAccountToolLeases(input: {
       return;
     }
     return current.grant;
-  };
+  }
 
   function mountTeam(agent: Agent, root: Root) {
     if (root.mounting) return;
@@ -182,17 +232,26 @@ export function createAccountToolLeases(input: {
     const mounting = input.teamChanged(agent);
     if (!mounting) return;
     root.mounting = mounting;
-    const settled = () => {
+    const settled = (failed: boolean) => {
       if (roots.get(agent) !== root || root.mounting !== mounting) return;
       root.mounting = undefined;
+      const current = read(agent, 'team');
+      if (failed && current === grant) {
+        invalidate(root, 'team');
+        root.readyThrough.team = 0;
+      }
       // A replacement proof must complete its own mount before ready().
       try {
-        if (grant !== read(agent, 'team')) mountTeam(agent, root);
+        if (current !== grant && (!failed || current !== undefined))
+          mountTeam(agent, root);
       } finally {
         wake(root);
       }
     };
-    void mounting.then(settled, settled).catch(() => {});
+    void mounting.then(
+      () => settled(false),
+      () => settled(true),
+    );
   }
 
   async function observe(agent: Agent, root: Root, lifetime: AbortSignal) {
@@ -276,13 +335,34 @@ export function createAccountToolLeases(input: {
               const epoch = frame[kind];
               if (epoch === undefined) {
                 // A failed renewal keeps at most the old proof's remaining
-                // lifetime. A confirmed delegation suspends it immediately.
-                if (frame.delegationActive) invalidate(root, kind);
+                // lifetime and never advances this capability's ready window.
+                // A confirmed delegation suspends it immediately; once
+                // delegation ends, a stale blocked, absent, or expired grant
+                // must not keep readyThrough alive while the unblocked read failed.
+                if (frame.delegationActive) {
+                  invalidate(root, kind);
+                  root.readyThrough[kind] = expiresAt;
+                } else if (
+                  !root.grants[kind] ||
+                  root.grants[kind].grant.blocked ||
+                  root.grants[kind].expiresAt <= performance.now()
+                ) {
+                  invalidate(root, kind);
+                }
                 continue;
               }
               const blocked = frame.delegationActive;
               const teamHistory =
                 kind === 'team' ? frame.teamHistory : undefined;
+              if (kind === 'team') {
+                // Retain the latest confirmed teamHistory exclusion set across
+                // transient SSE renewal gaps for the same epoch so coalesced
+                // fallback neither leaks excluded history nor trips false drift.
+                root.lastTeamHistory =
+                  epoch !== null
+                    ? { binding: frame.binding, epoch, history: teamHistory }
+                    : undefined;
+              }
               let current = root.grants[kind];
               if (
                 current &&
@@ -308,16 +388,20 @@ export function createAccountToolLeases(input: {
                   teamHistory,
                   signal: stop.signal,
                   ...(revocation && { revocation }),
+                  ...(kind === 'team' && {
+                    mounting: () => Boolean(root.mounting),
+                  }),
                 },
                 expiresAt,
                 timer: setTimeout(
                   () => invalidate(root, kind),
-                  Math.max(0, expiresAt - performance.now()),
+                  Math.ceil(Math.max(0, expiresAt - performance.now())),
                 ).unref(),
               };
+              root.readyThrough[kind] = expiresAt;
             }
             mountTeam(agent, root);
-            root.readyThrough = expiresAt;
+            root.transientFailures = 0;
             wake(root);
           }
         }
@@ -331,7 +415,8 @@ export function createAccountToolLeases(input: {
       connection.abort();
       root.binding = undefined;
       root.returnNotices = undefined;
-      root.readyThrough = 0;
+      root.readyThrough.team = 0;
+      root.readyThrough.subagent = 0;
       for (const kind of kinds) invalidate(root, kind);
       wake(root);
     }
@@ -342,6 +427,7 @@ export function createAccountToolLeases(input: {
     if (!root) return;
     roots.delete(agent);
     root.stop.abort();
+    root.lastTeamHistory = undefined;
     root.subagentAuthority?.stop.abort(lost());
     for (const kind of kinds) invalidate(root, kind);
   }
@@ -360,26 +446,35 @@ export function createAccountToolLeases(input: {
     },
     async ready(agent: Agent, caller: AbortSignal) {
       caller.throwIfAborted();
+      input.lifetime.throwIfAborted();
       const root = roots.get(agent);
-      if (!root || (root.readyThrough > performance.now() && !root.mounting))
+      if (!root || root.terminal || root.stop.signal.aborted || isReady(root))
         return;
-      const windowMs = 950;
+      const windowMs = 1_500;
       const deadline = AbortSignal.any([
         AbortSignal.timeout(windowMs),
         caller,
         input.lifetime,
         root.stop.signal,
       ]);
-      // Timed-out calls detach from the state change signal immediately.
-      while (!deadline.aborted) {
-        if (root.readyThrough > performance.now() && !root.mounting) return;
-        await delay(windowMs, undefined, {
-          signal: AbortSignal.any([deadline, root.changed.signal]),
-          ref: false,
-        }).catch(() => {});
+      root.waiters += 1;
+      if (root.reconnect?.idle) root.reconnect.stop.abort();
+      try {
+        // Timed-out calls detach from the state change signal immediately.
+        while (!deadline.aborted) {
+          if (root.terminal || isReady(root)) return;
+          await delay(windowMs, undefined, {
+            signal: AbortSignal.any([deadline, root.changed.signal]),
+            ref: false,
+          }).catch(() => {});
+        }
+      } finally {
+        root.waiters -= 1;
       }
       caller.throwIfAborted();
       input.lifetime.throwIfAborted();
+      if (root.stop.signal.aborted || root.terminal || isReady(root)) return;
+      throw new AccountToolLeaseUnconfirmedError();
     },
     watch(agent: Agent) {
       if (
@@ -389,13 +484,16 @@ export function createAccountToolLeases(input: {
         return;
       const existing = roots.get(agent);
       if (existing) {
-        existing.reconnect?.abort();
+        if (existing.reconnect?.idle) existing.reconnect.stop.abort();
         return;
       }
       const root: Root = {
         stop: new AbortController(),
         changed: new AbortController(),
-        readyThrough: 0,
+        readyThrough: { team: 0, subagent: 0 },
+        terminal: false,
+        waiters: 0,
+        transientFailures: 0,
         grants: {},
       };
       roots.set(agent, root);
@@ -406,18 +504,30 @@ export function createAccountToolLeases(input: {
             const reconnect = await observe(agent, root, signal).catch(
               () => true,
             );
-            if (!reconnect) return;
-            root.reconnect = new AbortController();
-            const retry = root.reconnect;
+            if (!reconnect) {
+              root.terminal = true;
+              wake(root);
+              return;
+            }
+            root.transientFailures += 1;
+            const idle = root.waiters === 0;
+            const retryMs = idle
+              ? accountToolLeaseMs
+              : Math.min(
+                  500,
+                  100 * 2 ** Math.min(root.transientFailures - 1, 3),
+                );
+            const retry = new AbortController();
+            root.reconnect = { stop: retry, idle };
             try {
-              await delay(accountToolLeaseMs, undefined, {
+              await delay(retryMs, undefined, {
                 signal: AbortSignal.any([signal, retry.signal]),
                 ref: false,
               });
             } catch {
               signal.throwIfAborted();
             } finally {
-              root.reconnect = undefined;
+              if (root.reconnect?.stop === retry) root.reconnect = undefined;
             }
           }
         } finally {

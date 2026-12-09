@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { spawn } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { Writable } from 'node:stream';
 import { finished } from 'node:stream/promises';
 import {
@@ -31,7 +31,9 @@ import SessionStore, {
 } from '@deepseek-ai/dsh-session';
 import SkillRegistry from '@deepseek-ai/dsh-skill';
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection';
-import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
+import SystemPrompt, {
+  joinContextSections,
+} from '@deepseek-ai/dsh-system-prompt';
 import ToolRuntime, {
   defineTool,
   type ToolExecutionInput,
@@ -1817,5 +1819,1039 @@ it('denies a foreign cwd, forged calling agent, revoked worker, and scoped nativ
     expect(h.shell).not.toHaveBeenCalled();
   } finally {
     await h.close();
+  }
+});
+
+it('preserves provably clean ordinary assistant replies for Goal rounds while keeping memory-tainted, restricted, and legacy replies hidden', async () => {
+  const { ctx } = await createToolRuntime();
+  try {
+    await ctx.plugin(SessionStore);
+    const session = ctx.sessions.create(
+      SessionId('goal-history-preservation'),
+      {},
+    );
+    const agent = { id: session.id, session } as unknown as Agent;
+    ctx.provide('agents', {
+      get: (id: SessionId) => (id === agent.id ? agent : undefined),
+    } as unknown as Context['agents']);
+    ctx.provide('sessionController', {
+      inspect: async (id: SessionId) =>
+        id === session.id
+          ? { events: session.snapshotEvents(), inheritedEventCount: 0 }
+          : undefined,
+    } as unknown as Context['sessionController']);
+    let currentTurn: 'human' | 'goal' = 'human';
+    const lifetime = new AbortController();
+    const prepare = installAccountEmployeeToolGuard(ctx, {
+      admitted: () => new Map(),
+      delegationDepthOf: () => 0,
+      joinContextSections: () => '',
+      readCurrent: async () => ({
+        binding: {} as DEntryEmployeeSessionBinding,
+        revoked: lifetime.signal,
+      }),
+      readToolTurn: () => currentTurn,
+      subagents: {
+        authority: {
+          readGrant: async () => null,
+          childEpoch: () => undefined,
+          spawningEpoch: () => undefined,
+          relay: () => undefined,
+          initialPrompt: () => undefined,
+          execute: (_agent, _epoch, _tool, run) => run(),
+        },
+        definitions: new Map(),
+      },
+      appendAccountHistory: (target, record) => {
+        appendPluginRecord(target, accountHistoryRecord, record);
+      },
+      current: new AsyncLocalStorage(),
+      lifetime: lifetime.signal,
+    })!;
+    const append = { surfaceOp: 'append' as const };
+    const emptyMemoryDigest =
+      'sha256:' + createHash('sha256').update('').digest('hex');
+    const personalMemoryDigest =
+      'sha256:' +
+      createHash('sha256').update('private personal memory').digest('hex');
+
+    const user1 = createUserMessage({
+      content: [{ type: 'text', text: 'First normal question' }],
+      source: { kind: 'user' },
+    });
+    const cleanReply1 = createAssistantMessage({
+      source: { provider: 'openai', model: 'fixture' },
+      content: [{ type: 'text', text: 'Clean ordinary reply 1' }],
+    });
+    const user2 = createUserMessage({
+      content: [{ type: 'text', text: 'Second normal question' }],
+      source: { kind: 'user' },
+    });
+    const cleanReply2 = createAssistantMessage({
+      source: { provider: 'openai', model: 'fixture' },
+      content: [{ type: 'text', text: 'Clean ordinary reply 2' }],
+    });
+
+    // Turn 1: ordinary human reply records modelMemoryDigest even without BrandMedia configured.
+    session.append('turn/start', { turn: 1 });
+    session.append('step/start', { turn: 1, step: 1 });
+    session.append('user/message', user1, append);
+    currentTurn = 'human';
+    const humanPrepared1 = await prepare({
+      provider: 'openai',
+      model: 'fixture',
+      sessionId: session.id,
+      messages: [user1],
+      signal: lifetime.signal,
+    });
+    const humanFinal1 = humanPrepared1?.finalize?.(humanPrepared1.request);
+    humanFinal1?.recordDispatch();
+    humanFinal1?.recordBrandMediaMemory(emptyMemoryDigest);
+    const reply1Event = session.append(
+      'assistant/message',
+      { message: cleanReply1, turn: 1, step: 1, stream: [] },
+      append,
+    );
+    session.append('step/end', { turn: 1, step: 1 });
+    session.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
+
+    // Turn 2: second ordinary human reply also records emptyMemoryDigest.
+    session.append('turn/start', { turn: 2 });
+    session.append('step/start', { turn: 2, step: 1 });
+    session.append('user/message', user2, append);
+    const humanPrepared2 = await prepare({
+      provider: 'openai',
+      model: 'fixture',
+      sessionId: session.id,
+      messages: [user1, cleanReply1, user2],
+      signal: lifetime.signal,
+    });
+    const humanFinal2 = humanPrepared2?.finalize?.(humanPrepared2.request);
+    humanFinal2?.recordDispatch();
+    humanFinal2?.recordBrandMediaMemory(emptyMemoryDigest);
+    session.append(
+      'assistant/message',
+      { message: cleanReply2, turn: 2, step: 1, stream: [] },
+      append,
+    );
+    session.append('step/end', { turn: 2, step: 1 });
+    session.append('turn/end', { turn: 2, reason: { kind: 'completed' } });
+
+    // Clean native compaction replacing only clean ordinary turns stays visible.
+    const cleanCompactionId = CompactionId('clean-ordinary');
+    const cleanCheckpoint = createUserMessage({
+      source: { kind: 'compact-checkpoint', compactionId: cleanCompactionId },
+      content: [{ type: 'text', text: 'Clean summary of turn 1' }],
+    });
+    session.append('turn/start', { turn: 3 });
+    const opened = session.append('compaction/start', {
+      compactionId: cleanCompactionId,
+      turn: 3,
+    });
+    const summary = session.append('compaction/summary', {
+      compactionId: cleanCompactionId,
+      summary: [...cleanCheckpoint.content],
+      rawOutput: [...cleanCheckpoint.content],
+      llmStreamCall: true,
+      shadowedRange: { start: reply1Event.seq, end: reply1Event.seq },
+      shadowedSeqs: [reply1Event.seq],
+      shadowedTokenCount: 1,
+      provider: 'openai',
+      model: 'fixture',
+    });
+    session.append('user/message', cleanCheckpoint, {
+      surfaceOp: {
+        op: 'replace',
+        startSeq: reply1Event.seq,
+        endSeq: reply1Event.seq,
+      },
+      sourceEventSeqs: [opened.seq, summary.seq, reply1Event.seq],
+    });
+    session.append('compaction/end', {
+      compactionId: cleanCompactionId,
+      turn: 3,
+    });
+
+    const goalInput = createUserMessage({
+      content: [{ type: 'text', text: 'Start goal round 1' }],
+      source: {
+        kind: 'goal',
+        goalId: GoalId('goal-preserve'),
+        round: 1,
+        revision: 1,
+      },
+    });
+    const goalStep = session.append('step/start', { turn: 3, step: 1 });
+    session.append('user/message', goalInput, append);
+    const goalReply = createAssistantMessage({
+      source: { provider: 'openai', model: 'fixture' },
+      content: [{ type: 'text', text: 'Goal round 1 reply' }],
+    });
+    appendPluginRecord(session, accountHistoryRecord, {
+      phase: 'assistant',
+      anchor: goalStep.seq,
+      claims: {},
+      disclosurePolicy: accountDisclosurePolicy,
+      protectedKinds: ['goal'],
+    });
+    session.append(
+      'assistant/message',
+      { message: goalReply, turn: 3, step: 1, stream: [] },
+      append,
+    );
+    session.append('step/end', { turn: 3, step: 1 });
+    session.append('turn/end', { turn: 3, reason: { kind: 'completed' } });
+
+    const cleanDisclosure = readAccountToolDisclosure(
+      session.snapshotEvents(),
+      (name) => name.startsWith('mcp__allrice__'),
+      'goal',
+    );
+    expect(cleanDisclosure.hidden.has(cleanReply1.id)).toBe(false);
+    expect(cleanDisclosure.hidden.has(cleanReply2.id)).toBe(false);
+    expect(cleanDisclosure.hidden.has(cleanCheckpoint.id)).toBe(false);
+    expect(cleanDisclosure.hidden.has(goalReply.id)).toBe(false);
+
+    currentTurn = 'goal';
+    const goalPrepared = await prepare({
+      provider: 'openai',
+      model: 'fixture',
+      sessionId: session.id,
+      messages: [user1, cleanReply1, user2, cleanReply2, goalInput],
+      signal: lifetime.signal,
+    });
+    expect(goalPrepared?.request.messages.map(({ id }) => id)).toEqual([
+      user1.id,
+      cleanReply1.id,
+      user2.id,
+      cleanReply2.id,
+      goalInput.id,
+    ]);
+
+    // Negative 1: non-empty Host personal memory taints this reply and later unprojected replies.
+    session.append('turn/start', { turn: 4 });
+    const memStep = session.append('step/start', { turn: 4, step: 1 });
+    const memoryReply = createAssistantMessage({
+      source: { provider: 'openai', model: 'fixture' },
+      content: [{ type: 'text', text: 'Reply with personal memory' }],
+    });
+    appendPluginRecord(session, accountHistoryRecord, {
+      phase: 'assistant',
+      anchor: memStep.seq,
+      claims: {},
+      disclosurePolicy: accountDisclosurePolicy,
+      modelMemoryDigest: personalMemoryDigest,
+    });
+    session.append(
+      'assistant/message',
+      { message: memoryReply, turn: 4, step: 1, stream: [] },
+      append,
+    );
+    session.append('step/end', { turn: 4, step: 1 });
+    session.append('turn/end', { turn: 4, reason: { kind: 'completed' } });
+
+    session.append('turn/start', { turn: 5 });
+    const afterMemStep = session.append('step/start', { turn: 5, step: 1 });
+    const replyAfterMemory = createAssistantMessage({
+      source: { provider: 'openai', model: 'fixture' },
+      content: [{ type: 'text', text: 'Later reply that saw memory reply' }],
+    });
+    appendPluginRecord(session, accountHistoryRecord, {
+      phase: 'assistant',
+      anchor: afterMemStep.seq,
+      claims: {},
+      disclosurePolicy: accountDisclosurePolicy,
+      modelMemoryDigest: emptyMemoryDigest,
+    });
+    session.append(
+      'assistant/message',
+      { message: replyAfterMemory, turn: 5, step: 1, stream: [] },
+      append,
+    );
+    session.append('step/end', { turn: 5, step: 1 });
+    session.append('turn/end', { turn: 5, reason: { kind: 'completed' } });
+
+    // Negative 2: legacy checkpoint without sourceEventSeqs stays hidden.
+    const legacyCheckpoint = createUserMessage({
+      source: {
+        kind: 'compact-checkpoint',
+        compactionId: CompactionId('legacy-no-sources'),
+      },
+      content: [{ type: 'text', text: 'Legacy unproven checkpoint' }],
+    });
+    session.append('user/message', legacyCheckpoint, append);
+
+    const taintedDisclosure = readAccountToolDisclosure(
+      session.snapshotEvents(),
+      (name) => name.startsWith('mcp__allrice__'),
+      'goal',
+    );
+    expect(taintedDisclosure.hidden.has(cleanReply1.id)).toBe(false);
+    expect(taintedDisclosure.hidden.has(cleanReply2.id)).toBe(false);
+    expect(taintedDisclosure.hidden.has(goalReply.id)).toBe(false);
+    expect(taintedDisclosure.hidden.has(memoryReply.id)).toBe(true);
+    expect(taintedDisclosure.hidden.has(replyAfterMemory.id)).toBe(true);
+    expect(taintedDisclosure.hidden.has(legacyCheckpoint.id)).toBe(true);
+
+    // End-to-end projection under Goal strips tainted/legacy replies while preserving clean ordinary ones.
+    const goalAfterTaint = await prepare({
+      provider: 'openai',
+      model: 'fixture',
+      sessionId: session.id,
+      messages: [
+        user1,
+        cleanReply1,
+        user2,
+        cleanReply2,
+        memoryReply,
+        replyAfterMemory,
+        legacyCheckpoint,
+        goalInput,
+      ],
+      signal: lifetime.signal,
+    });
+    expect(goalAfterTaint?.request.messages.map(({ id }) => id)).toEqual([
+      user1.id,
+      cleanReply1.id,
+      user2.id,
+      cleanReply2.id,
+      goalInput.id,
+    ]);
+
+    // Scheduled / human-tools disclosure remains strictly projected (never
+    // exposes ordinary unprojected human replies).
+    const scheduledDisclosure = readAccountToolDisclosure(
+      session.snapshotEvents(),
+      (name) => name.startsWith('mcp__allrice__'),
+      'human-tools',
+    );
+    expect(scheduledDisclosure.hidden.has(cleanReply1.id)).toBe(true);
+    expect(scheduledDisclosure.hidden.has(cleanReply2.id)).toBe(true);
+    expect(scheduledDisclosure.hidden.has(goalReply.id)).toBe(true);
+
+    // Negative 3 (P0 #1): Even with empty personal memory digest, any file
+    // mention, share link, reference revision link, or non-text attachment in
+    // a human turn taints that reply and all subsequent unprojected replies
+    // for Goal disclosure.
+    const vectors = [
+      {
+        label: 'file-quote',
+        content: [
+          {
+            type: 'text' as const,
+            text: '[allrice-file:v1:%7B%22id%22%3A%22secret-doc%22%7D]',
+          },
+        ],
+      },
+      {
+        label: 'share-link',
+        content: [
+          {
+            type: 'text' as const,
+            text: 'Check https://allrice.example/r/AbCdEfGhIjKlMnOpQrStUv',
+          },
+        ],
+      },
+      {
+        label: 'reference-link',
+        content: [
+          {
+            type: 'text' as const,
+            text: 'See https://allrice.example/chatflow?referenceRevision=1&referenceSource=library&workspaceId=ws-1',
+          },
+        ],
+      },
+      {
+        label: 'non-text-attachment',
+        content: [
+          {
+            type: 'image' as const,
+            source: {
+              type: 'base64' as const,
+              mediaType: 'image/png',
+              data: 'AA==',
+            },
+          },
+        ],
+      },
+    ];
+    for (const vector of vectors) {
+      const isolatedSession = ctx.sessions.create(
+        SessionId(`goal-file-taint-${vector.label}`),
+        {},
+      );
+      isolatedSession.append('turn/start', { turn: 1 });
+      const s1 = isolatedSession.append('step/start', { turn: 1, step: 1 });
+      isolatedSession.append(
+        'user/message',
+        createUserMessage({
+          content: vector.content as never,
+          source: { kind: 'user' },
+        }),
+        append,
+      );
+      appendPluginRecord(isolatedSession, accountHistoryRecord, {
+        phase: 'assistant',
+        anchor: s1.seq,
+        claims: {},
+        disclosurePolicy: accountDisclosurePolicy,
+        modelMemoryDigest: emptyMemoryDigest,
+      });
+      const taintedReply = createAssistantMessage({
+        source: { provider: 'openai', model: 'fixture' },
+        content: [{ type: 'text', text: `Summary of ${vector.label}` }],
+      });
+      isolatedSession.append(
+        'assistant/message',
+        { message: taintedReply, turn: 1, step: 1, stream: [] },
+        append,
+      );
+      isolatedSession.append('step/end', { turn: 1, step: 1 });
+      isolatedSession.append('turn/end', {
+        turn: 1,
+        reason: { kind: 'completed' },
+      });
+
+      isolatedSession.append('turn/start', { turn: 2 });
+      const s2 = isolatedSession.append('step/start', { turn: 2, step: 1 });
+      isolatedSession.append(
+        'user/message',
+        createUserMessage({
+          content: [{ type: 'text', text: 'Follow-up plain text question' }],
+          source: { kind: 'user' },
+        }),
+        append,
+      );
+      appendPluginRecord(isolatedSession, accountHistoryRecord, {
+        phase: 'assistant',
+        anchor: s2.seq,
+        claims: {},
+        disclosurePolicy: accountDisclosurePolicy,
+        modelMemoryDigest: emptyMemoryDigest,
+      });
+      const followupReply = createAssistantMessage({
+        source: { provider: 'openai', model: 'fixture' },
+        content: [{ type: 'text', text: 'Follow-up after file input' }],
+      });
+      isolatedSession.append(
+        'assistant/message',
+        { message: followupReply, turn: 2, step: 1, stream: [] },
+        append,
+      );
+      isolatedSession.append('step/end', { turn: 2, step: 1 });
+      isolatedSession.append('turn/end', {
+        turn: 2,
+        reason: { kind: 'completed' },
+      });
+
+      const disclosure = readAccountToolDisclosure(
+        isolatedSession.snapshotEvents(),
+        (name) => name.startsWith('mcp__allrice__'),
+        'goal',
+      );
+      expect(disclosure.hidden.has(taintedReply.id), vector.label).toBe(true);
+      expect(disclosure.hidden.has(followupReply.id), vector.label).toBe(true);
+    }
+
+    // Round 5 P2-3 + Round 6 P2-1: Within the same human turn, if u1 contains
+    // non-text input (setting hasUnprovenFileInput = true) and u2 contains a
+    // file locator token, u2.seq MUST still be added to restrictedSequences so
+    // a genuine native compaction checkpoint (passing isNativeCompactionRecord,
+    // with non-empty compactionId and 3-element sourceEventSeqs) citing ONLY
+    // u2.seq remains hidden in Goal rounds — while an identical valid native
+    // checkpoint citing ONLY a clean plain-text message u3 stays visible.
+    {
+      const localSession = ctx.sessions.create(SessionId('goal-local-u2'), {});
+      localSession.append('turn/start', { turn: 1 });
+      localSession.append('step/start', { turn: 1, step: 1 });
+      localSession.append(
+        'user/message',
+        createUserMessage({
+          content: [
+            {
+              type: 'image',
+              source: {
+                type: 'base64',
+                mediaType: 'image/png',
+                data: 'iVBORw0KGgo=',
+              },
+            },
+          ] as never,
+          source: { kind: 'user' },
+        }),
+        append,
+      );
+      const u2Event = localSession.append(
+        'user/message',
+        createUserMessage({
+          content: [
+            {
+              type: 'text',
+              text: `[allrice-file:v1:${'e'.repeat(64)}:${'f'.repeat(64)}:64:report.pdf]\nInspect this file`,
+            },
+          ],
+          source: { kind: 'user' },
+        }),
+        append,
+      );
+      const u3CleanEvent = localSession.append(
+        'user/message',
+        createUserMessage({
+          content: [{ type: 'text', text: 'Plain clean text note' }],
+          source: { kind: 'user' },
+        }),
+        append,
+      );
+      localSession.append('step/end', { turn: 1, step: 1 });
+      localSession.append('turn/end', {
+        turn: 1,
+        reason: { kind: 'completed' },
+      });
+      localSession.append('turn/start', { turn: 2 });
+      const u2CompactionId = CompactionId(randomUUID());
+      const compStart = localSession.append('compaction/start', {
+        compactionId: u2CompactionId,
+        turn: 2,
+      });
+      const u2Summary = localSession.append('compaction/summary', {
+        compactionId: u2CompactionId,
+        turn: 2,
+        summary: 'Summary of u2 file locator',
+      } as never);
+      const checkpointMsg = createUserMessage({
+        content: [{ type: 'text', text: 'Compacted summary of u2 only' }],
+        source: {
+          kind: 'compact-checkpoint',
+          compactionId: u2CompactionId,
+        } as never,
+      });
+      localSession.append('user/message', checkpointMsg, {
+        surfaceOp: {
+          op: 'replace',
+          startSeq: u2Event.seq,
+          endSeq: u2Event.seq,
+        },
+        sourceEventSeqs: [compStart.seq, u2Summary.seq, u2Event.seq],
+      });
+      localSession.append('compaction/end', {
+        compactionId: u2CompactionId,
+        turn: 2,
+      });
+
+      const cleanCompactionId2 = CompactionId(randomUUID());
+      const cleanCompStart = localSession.append('compaction/start', {
+        compactionId: cleanCompactionId2,
+        turn: 2,
+      });
+      const cleanSummary = localSession.append('compaction/summary', {
+        compactionId: cleanCompactionId2,
+        turn: 2,
+        summary: 'Summary of clean u3 only',
+      } as never);
+      const cleanCheckpointMsg = createUserMessage({
+        content: [{ type: 'text', text: 'Compacted summary of clean u3' }],
+        source: {
+          kind: 'compact-checkpoint',
+          compactionId: cleanCompactionId2,
+        } as never,
+      });
+      localSession.append('user/message', cleanCheckpointMsg, {
+        surfaceOp: {
+          op: 'replace',
+          startSeq: u3CleanEvent.seq,
+          endSeq: u3CleanEvent.seq,
+        },
+        sourceEventSeqs: [
+          cleanCompStart.seq,
+          cleanSummary.seq,
+          u3CleanEvent.seq,
+        ],
+      });
+      localSession.append('compaction/end', {
+        compactionId: cleanCompactionId2,
+        turn: 2,
+      });
+      localSession.append('turn/end', {
+        turn: 2,
+        reason: { kind: 'completed' },
+      });
+
+      const localDisclosure = readAccountToolDisclosure(
+        localSession.snapshotEvents(),
+        (name) => name.startsWith('mcp__allrice__'),
+        'goal',
+      );
+      expect(localDisclosure.hidden.has(checkpointMsg.id)).toBe(true);
+      expect(localDisclosure.hidden.has(cleanCheckpointMsg.id)).toBe(false);
+    }
+
+    // Round 9 P1-1: A clean plain-text scheduled turn (`protectedKinds: ['human-tools']`,
+    // no `modelMemoryDigest` header, no file/non-text inputs) MUST NOT taint
+    // subsequent clean ordinary human replies when switching to a Goal round;
+    // whereas a scheduled turn carrying file/non-text input or lacking
+    // `accountDisclosurePolicy` MUST still strictly isolate both itself and
+    // subsequent replies.
+    {
+      const schedClean = ctx.sessions.create(
+        SessionId('goal-after-plain-schedule'),
+        {},
+      );
+      schedClean.append('turn/start', { turn: 1 });
+      const st1 = schedClean.append('step/start', { turn: 1, step: 1 });
+      schedClean.append(
+        'user/message',
+        createUserMessage({
+          content: [
+            {
+              type: 'text',
+              text:
+                '[schedule]\nmeta\nreminders_json: ' +
+                JSON.stringify([
+                  { reminder_prompt: 'Daily plain text reminder' },
+                ]),
+            },
+          ],
+          source: { kind: 'schedule' } as never,
+        }),
+        append,
+      );
+      appendPluginRecord(schedClean, accountHistoryRecord, {
+        phase: 'assistant',
+        anchor: st1.seq,
+        claims: {},
+        protectedKinds: ['human-tools'],
+        disclosurePolicy: accountDisclosurePolicy,
+      });
+      const schedReply = createAssistantMessage({
+        source: { provider: 'openai', model: 'fixture' },
+        content: [{ type: 'text', text: 'Reminder acknowledged cleanly.' }],
+      });
+      schedClean.append(
+        'assistant/message',
+        { message: schedReply, turn: 1, step: 1, stream: [] },
+        append,
+      );
+      schedClean.append('step/end', { turn: 1, step: 1 });
+      schedClean.append('turn/end', {
+        turn: 1,
+        reason: { kind: 'completed' },
+      });
+
+      schedClean.append('turn/start', { turn: 2 });
+      const st2 = schedClean.append('step/start', { turn: 2, step: 1 });
+      schedClean.append(
+        'user/message',
+        createUserMessage({
+          content: [{ type: 'text', text: 'Ordinary follow-up question' }],
+          source: { kind: 'user' },
+        }),
+        append,
+      );
+      appendPluginRecord(schedClean, accountHistoryRecord, {
+        phase: 'assistant',
+        anchor: st2.seq,
+        claims: {},
+        disclosurePolicy: accountDisclosurePolicy,
+        modelMemoryDigest: emptyMemoryDigest,
+      });
+      const ordinaryAfterSched = createAssistantMessage({
+        source: { provider: 'openai', model: 'fixture' },
+        content: [
+          { type: 'text', text: 'Clean ordinary reply after schedule.' },
+        ],
+      });
+      schedClean.append(
+        'assistant/message',
+        { message: ordinaryAfterSched, turn: 2, step: 1, stream: [] },
+        append,
+      );
+      schedClean.append('step/end', { turn: 2, step: 1 });
+      schedClean.append('turn/end', {
+        turn: 2,
+        reason: { kind: 'completed' },
+      });
+
+      const goalAfterCleanSched = readAccountToolDisclosure(
+        schedClean.snapshotEvents(),
+        (name) => name.startsWith('mcp__allrice__'),
+        'goal',
+      );
+      expect(goalAfterCleanSched.hidden.has(schedReply.id)).toBe(false);
+      expect(goalAfterCleanSched.hidden.has(ordinaryAfterSched.id)).toBe(false);
+      // human-tools projection still keeps schedReply visible and hides unprojected ordinary reply.
+      const humanToolsView = readAccountToolDisclosure(
+        schedClean.snapshotEvents(),
+        (name) => name.startsWith('mcp__allrice__'),
+        'human-tools',
+      );
+      expect(humanToolsView.hidden.has(schedReply.id)).toBe(false);
+      expect(humanToolsView.hidden.has(ordinaryAfterSched.id)).toBe(true);
+
+      // Negative 1: Scheduled reminder containing a file locator MUST still hide
+      // both the scheduled reply and any subsequent ordinary reply in Goal.
+      const schedFile = ctx.sessions.create(
+        SessionId('goal-after-file-schedule'),
+        {},
+      );
+      schedFile.append('turn/start', { turn: 1 });
+      const sf1 = schedFile.append('step/start', { turn: 1, step: 1 });
+      schedFile.append(
+        'user/message',
+        createUserMessage({
+          content: [
+            {
+              type: 'text',
+              text:
+                '[schedule]\nmeta\nreminders_json: ' +
+                JSON.stringify([
+                  {
+                    reminder_prompt: `[allrice-file:v1:${'a'.repeat(64)}:${'b'.repeat(64)}:32:secret.txt]\nCheck attachment`,
+                  },
+                ]),
+            },
+          ],
+          source: { kind: 'schedule' } as never,
+        }),
+        append,
+      );
+      appendPluginRecord(schedFile, accountHistoryRecord, {
+        phase: 'assistant',
+        anchor: sf1.seq,
+        claims: {},
+        protectedKinds: ['human-tools'],
+        disclosurePolicy: accountDisclosurePolicy,
+      });
+      const taintedSchedReply = createAssistantMessage({
+        source: { provider: 'openai', model: 'fixture' },
+        content: [{ type: 'text', text: 'Summarized scheduled file' }],
+      });
+      schedFile.append(
+        'assistant/message',
+        { message: taintedSchedReply, turn: 1, step: 1, stream: [] },
+        append,
+      );
+      schedFile.append('step/end', { turn: 1, step: 1 });
+      schedFile.append('turn/end', {
+        turn: 1,
+        reason: { kind: 'completed' },
+      });
+      schedFile.append('turn/start', { turn: 2 });
+      const sf2 = schedFile.append('step/start', { turn: 2, step: 1 });
+      schedFile.append(
+        'user/message',
+        createUserMessage({
+          content: [{ type: 'text', text: 'Plain follow-up' }],
+          source: { kind: 'user' },
+        }),
+        append,
+      );
+      appendPluginRecord(schedFile, accountHistoryRecord, {
+        phase: 'assistant',
+        anchor: sf2.seq,
+        claims: {},
+        disclosurePolicy: accountDisclosurePolicy,
+        modelMemoryDigest: emptyMemoryDigest,
+      });
+      const followupAfterTaintedSched = createAssistantMessage({
+        source: { provider: 'openai', model: 'fixture' },
+        content: [{ type: 'text', text: 'Follow-up after tainted schedule' }],
+      });
+      schedFile.append(
+        'assistant/message',
+        { message: followupAfterTaintedSched, turn: 2, step: 1, stream: [] },
+        append,
+      );
+      schedFile.append('step/end', { turn: 2, step: 1 });
+      schedFile.append('turn/end', {
+        turn: 2,
+        reason: { kind: 'completed' },
+      });
+      const goalAfterTaintedSched = readAccountToolDisclosure(
+        schedFile.snapshotEvents(),
+        (name) => name.startsWith('mcp__allrice__'),
+        'goal',
+      );
+      expect(goalAfterTaintedSched.hidden.has(taintedSchedReply.id)).toBe(true);
+      expect(
+        goalAfterTaintedSched.hidden.has(followupAfterTaintedSched.id),
+      ).toBe(true);
+
+      // Negative 2: Legacy schedule record lacking `accountDisclosurePolicy` fails closed.
+      const schedLegacy = ctx.sessions.create(
+        SessionId('goal-after-legacy-schedule'),
+        {},
+      );
+      schedLegacy.append('turn/start', { turn: 1 });
+      const sl1 = schedLegacy.append('step/start', { turn: 1, step: 1 });
+      schedLegacy.append(
+        'user/message',
+        createUserMessage({
+          content: [{ type: 'text', text: 'Legacy reminder' }],
+          source: { kind: 'schedule' } as never,
+        }),
+        append,
+      );
+      appendPluginRecord(schedLegacy, accountHistoryRecord, {
+        phase: 'assistant',
+        anchor: sl1.seq,
+        claims: {},
+        protectedKinds: ['human-tools'],
+      });
+      const legacySchedReply = createAssistantMessage({
+        source: { provider: 'openai', model: 'fixture' },
+        content: [{ type: 'text', text: 'Legacy scheduled reply' }],
+      });
+      schedLegacy.append(
+        'assistant/message',
+        { message: legacySchedReply, turn: 1, step: 1, stream: [] },
+        append,
+      );
+      schedLegacy.append('step/end', { turn: 1, step: 1 });
+      schedLegacy.append('turn/end', {
+        turn: 1,
+        reason: { kind: 'completed' },
+      });
+      const goalAfterLegacySched = readAccountToolDisclosure(
+        schedLegacy.snapshotEvents(),
+        (name) => name.startsWith('mcp__allrice__'),
+        'goal',
+      );
+      expect(goalAfterLegacySched.hidden.has(legacySchedReply.id)).toBe(true);
+    }
+
+    // Round 12 [P1-内-1]: Real createAccountBrandMedia compaction projection
+    // retains prior Goal & Schedule assistant replies + paired tool results
+    // when gateway seals emptyMemoryDigest on Goal/Schedule turns, while still
+    // withholding legacy unproven (no digest) and personal-memory-tainted turns.
+    {
+      const brandCtx = new Context();
+      const brandLifetime = new AbortController();
+      try {
+        await brandCtx.plugin(SessionStore);
+        await brandCtx.plugin(SessionProjectionRegistry);
+        await brandCtx.plugin(ToolRuntime);
+        await brandCtx.plugin(SkillRegistry);
+        brandCtx.provide('sessionController', {
+          async inspect(id: SessionId) {
+            const found = brandCtx.sessions.get(id);
+            if (!found) throw Error('Missing session');
+            return {
+              meta: found.header,
+              inheritedEventCount: found.inheritedEventCount,
+              events: found.snapshotEvents(),
+            };
+          },
+        } as Context['sessionController']);
+        const brandSession = brandCtx.sessions.create(
+          SessionId('goal-schedule-brand-compaction'),
+          {},
+        );
+        const brandAgent = {
+          id: brandSession.id,
+          session: brandSession,
+          ctx: brandCtx,
+        } as unknown as Agent;
+        const appendOp = { surfaceOp: 'append' as const };
+        const toolCallId = ToolCallId('call-goal-bash-1');
+        // Turn 1: Goal round with tool call + emptyMemoryDigest stamped by gateway.
+        brandSession.append('turn/start', { turn: 1 });
+        const s1 = brandSession.append('step/start', { turn: 1, step: 1 });
+        const goalInput = createUserMessage({
+          content: [{ type: 'text', text: 'Goal round 1: inspect workspace' }],
+          source: {
+            kind: 'goal',
+            goalId: GoalId('goal-brand-1'),
+            revision: 1,
+            round: 1,
+          } as never,
+        });
+        brandSession.append('user/message', goalInput, appendOp);
+        appendPluginRecord(brandSession, accountHistoryRecord, {
+          phase: 'assistant',
+          anchor: s1.seq,
+          claims: {},
+          protectedKinds: ['goal'],
+          disclosurePolicy: accountDisclosurePolicy,
+          modelMemoryDigest: emptyMemoryDigest,
+        });
+        const goalToolReply = createAssistantMessage({
+          source: { provider: 'openai', model: 'fixture' },
+          content: [
+            {
+              type: 'tool-call',
+              id: toolCallId,
+              name: 'bash',
+              arguments: '{"command":"ls"}',
+            },
+          ],
+        });
+        brandSession.append(
+          'assistant/message',
+          { message: goalToolReply, turn: 1, step: 1, stream: [] },
+          appendOp,
+        );
+        const goalToolResult = createToolResultMessage({
+          callId: toolCallId,
+          content: [{ type: 'text', text: 'GOAL_TOOL_OUTPUT_MARKER' }],
+          isError: false,
+        });
+        brandSession.append(
+          'tool/result',
+          { message: goalToolResult, turn: 1, step: 1 },
+          appendOp,
+        );
+        brandSession.append('step/end', { turn: 1, step: 1 });
+        const s1b = brandSession.append('step/start', { turn: 1, step: 2 });
+        appendPluginRecord(brandSession, accountHistoryRecord, {
+          phase: 'assistant',
+          anchor: s1b.seq,
+          claims: {},
+          protectedKinds: ['goal'],
+          disclosurePolicy: accountDisclosurePolicy,
+          modelMemoryDigest: emptyMemoryDigest,
+        });
+        const goalFinalReply = createAssistantMessage({
+          source: { provider: 'openai', model: 'fixture' },
+          content: [{ type: 'text', text: 'GOAL_SUMMARY_MARKER' }],
+        });
+        brandSession.append(
+          'assistant/message',
+          { message: goalFinalReply, turn: 1, step: 2, stream: [] },
+          appendOp,
+        );
+        brandSession.append('step/end', { turn: 1, step: 2 });
+        brandSession.append('turn/end', {
+          turn: 1,
+          reason: { kind: 'completed' },
+        });
+
+        // Turn 2: Scheduled turn with emptyMemoryDigest stamped by gateway.
+        brandSession.append('turn/start', { turn: 2 });
+        const s2 = brandSession.append('step/start', { turn: 2, step: 1 });
+        const schedInput = createUserMessage({
+          content: [
+            {
+              type: 'text',
+              text: 'Recurring reminder\n\nreminders_json: [{"reminder_prompt":"Check build"}]',
+            },
+          ],
+          source: { kind: 'schedule' } as never,
+        });
+        brandSession.append('user/message', schedInput, appendOp);
+        appendPluginRecord(brandSession, accountHistoryRecord, {
+          phase: 'assistant',
+          anchor: s2.seq,
+          claims: {},
+          protectedKinds: ['human-tools'],
+          disclosurePolicy: accountDisclosurePolicy,
+          modelMemoryDigest: emptyMemoryDigest,
+        });
+        const schedReply = createAssistantMessage({
+          source: { provider: 'openai', model: 'fixture' },
+          content: [{ type: 'text', text: 'SCHEDULE_REPLY_MARKER' }],
+        });
+        brandSession.append(
+          'assistant/message',
+          { message: schedReply, turn: 2, step: 1, stream: [] },
+          appendOp,
+        );
+        brandSession.append('step/end', { turn: 2, step: 1 });
+        brandSession.append('turn/end', {
+          turn: 2,
+          reason: { kind: 'completed' },
+        });
+
+        // Turn 3 (negative control): Legacy unproven Goal reply without modelMemoryDigest.
+        brandSession.append('turn/start', { turn: 3 });
+        const s3 = brandSession.append('step/start', { turn: 3, step: 1 });
+        const legacyInput = createUserMessage({
+          content: [{ type: 'text', text: 'Legacy unproven round' }],
+          source: { kind: 'user' },
+        });
+        brandSession.append('user/message', legacyInput, appendOp);
+        appendPluginRecord(brandSession, accountHistoryRecord, {
+          phase: 'assistant',
+          anchor: s3.seq,
+          claims: {},
+          protectedKinds: ['goal'],
+          disclosurePolicy: accountDisclosurePolicy,
+        });
+        const legacyUnprovenReply = createAssistantMessage({
+          source: { provider: 'openai', model: 'fixture' },
+          content: [{ type: 'text', text: 'LEGACY_UNPROVEN_SECRET' }],
+        });
+        brandSession.append(
+          'assistant/message',
+          { message: legacyUnprovenReply, turn: 3, step: 1, stream: [] },
+          appendOp,
+        );
+        brandSession.append('step/end', { turn: 3, step: 1 });
+        brandSession.append('turn/end', {
+          turn: 3,
+          reason: { kind: 'completed' },
+        });
+
+        // Turn 4: New Goal round triggers compaction under real createAccountBrandMedia.
+        brandSession.append('turn/start', { turn: 4 });
+        const goalRound2Input = createUserMessage({
+          content: [{ type: 'text', text: 'Goal round 2' }],
+          source: {
+            kind: 'goal',
+            goalId: GoalId('goal-brand-1'),
+            revision: 1,
+            round: 2,
+          } as never,
+        });
+        brandSession.append('user/message', goalRound2Input, appendOp);
+        const brandMedia = createAccountBrandMedia(
+          brandCtx,
+          {
+            input: () => goalRound2Input.id,
+            grant: async () => null,
+            read: async () => ({ view: 'topics', items: [], nextCursor: null }),
+          },
+          brandLifetime.signal,
+          accountBrandMediaDescriptor,
+        );
+        const compactionRequest: GenerateOptions = {
+          provider: 'openai',
+          model: 'fixture',
+          sessionId: brandSession.id,
+          purpose: 'compaction',
+          signal: brandLifetime.signal,
+          messages: [
+            goalInput,
+            goalToolReply,
+            goalToolResult,
+            goalFinalReply,
+            schedInput,
+            schedReply,
+            legacyInput,
+            legacyUnprovenReply,
+            goalRound2Input,
+          ],
+        };
+        const prepared = await brandMedia.prepare(
+          compactionRequest,
+          joinContextSections,
+        );
+        const outbound = JSON.stringify(
+          (prepared?.request ?? compactionRequest).messages,
+        );
+        expect(outbound).toContain('GOAL_TOOL_OUTPUT_MARKER');
+        expect(outbound).toContain('GOAL_SUMMARY_MARKER');
+        expect(outbound).toContain('SCHEDULE_REPLY_MARKER');
+        // Legacy unproven reply (no modelMemoryDigest) stays strictly withheld!
+        expect(outbound).not.toContain('LEGACY_UNPROVEN_SECRET');
+        void brandAgent;
+      } finally {
+        brandLifetime.abort();
+        await brandCtx.fiber.dispose();
+      }
+    }
+
+    lifetime.abort();
+  } finally {
+    await ctx.fiber.dispose();
   }
 });

@@ -1113,15 +1113,6 @@ export function installAccountGoalGuest(
         message.source.round > admission.maxRounds
       )
         return refuse();
-      const decision = await next();
-      if (decision.kind !== 'enter') return decision;
-      if (
-        decision.messages.filter((item) => item === message).length !== 1 ||
-        decision.messages.some(
-          (item) => item !== message && !contextInput(item),
-        )
-      )
-        return refuse();
       const active = AbortSignal.any([
         signal,
         state.stop.signal,
@@ -1131,17 +1122,51 @@ export function installAccountGoalGuest(
         active.throwIfAborted();
         await input.authorizeRound(state.scope, active);
       } catch {
+        await releaseTools(state, turn)?.catch(() => {});
         return refuse();
       }
-      if (active.aborted || ctx.agents.get(agent.id) !== agent) return refuse();
+      if (active.aborted || ctx.agents.get(agent.id) !== agent) {
+        await releaseTools(state, turn)?.catch(() => {});
+        return refuse();
+      }
+      const beforeNext = ctx.goals.get(agent);
+      if (
+        beforeNext?.activation !== 'armed' ||
+        beforeNext.id !== goal.id ||
+        beforeNext.revision !== goal.revision ||
+        beforeNext.roundsStarted !== goal.roundsStarted
+      ) {
+        await releaseTools(state, turn)?.catch(() => {});
+        return refuse();
+      }
+      const decision = await next();
+      if (decision.kind !== 'enter') {
+        await releaseTools(state, turn)?.catch(() => {});
+        return decision;
+      }
+      if (
+        decision.messages.filter((item) => item === message).length !== 1 ||
+        decision.messages.some(
+          (item) => item !== message && !contextInput(item),
+        )
+      ) {
+        await releaseTools(state, turn)?.catch(() => {});
+        return refuse();
+      }
+      if (active.aborted || ctx.agents.get(agent.id) !== agent) {
+        await releaseTools(state, turn)?.catch(() => {});
+        return refuse();
+      }
       const current = ctx.goals.get(agent);
       if (
         current?.activation !== 'armed' ||
         current.id !== goal.id ||
         current.revision !== goal.revision ||
         current.roundsStarted !== goal.roundsStarted
-      )
+      ) {
+        await releaseTools(state, turn)?.catch(() => {});
         return refuse();
+      }
       if (
         active.aborted ||
         currentActivation(agent.id) !== state ||

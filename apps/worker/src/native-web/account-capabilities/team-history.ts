@@ -89,6 +89,7 @@ export type AccountHistoryRecord =
       subagentTools?: OfferedTools;
       protectedKinds?: readonly DisclosureKind[];
       disclosurePolicy?: typeof accountDisclosurePolicy;
+      modelMemoryDigest?: string;
     }
   | {
       phase: 'relay';
@@ -375,6 +376,7 @@ function teamReturnNotice(message: UserMessage): TeamReturnNotice | undefined {
 function journal(
   confirmedReturns: ReadonlySet<string> = new Set(),
   childStartAt?: number,
+  originsUnconfirmed = false,
 ) {
   const messages = new Map<string, Exclude<AccountHistorySource, undefined>>();
   const sources = new Map<number, Exclude<AccountHistorySource, undefined>>();
@@ -823,6 +825,9 @@ function journal(
     get hasHistory() {
       return exposure !== undefined;
     },
+    get waitingForOrigins() {
+      return originsUnconfirmed;
+    },
     get pendingInitialChildMessage() {
       return initialChildMessage;
     },
@@ -961,17 +966,21 @@ export function observeAccountTeamHistory(
           return [notice.messageId];
         return [];
       });
+      const originsUnconfirmed = Boolean(
+        readReturnNotices && !known && confirmed.length,
+      );
       const index = journal(
         new Set(confirmed),
         restored.meta.parentSession === undefined
           ? undefined
           : restored.inheritedEventCount,
+        originsUnconfirmed,
       );
       for (const event of restored.events) index.accept(event);
       for (const event of pending) index.accept(event);
       if (session) {
         sessions.set(session, index);
-        if (!known && confirmed.length) waitingForOrigins.set(session, root);
+        if (originsUnconfirmed) waitingForOrigins.set(session, root);
         else {
           waitingForOrigins.delete(session);
           primed.add(session);

@@ -6,6 +6,7 @@ import { expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { deferred } from '../../../../../packages/model-gateway/src/gateway.fixture.ts';
 import {
+  AccountToolLeaseUnconfirmedError,
   createAccountDelegationToolFence,
   createAccountToolLeases,
 } from './team-lease.js';
@@ -286,3 +287,437 @@ it('blocks only the exact A4 delegated turn even when it claims more input', () 
   fence.finished(agent, 5);
   expect(fence.blocks(agent)).toBe(false);
 });
+
+it('wakes a sleeping reconnect in ready(), throws AccountToolLeaseUnconfirmedError on bounded outage, and stops immediately on 403/404', async () => {
+  const f = fixture();
+  try {
+    f.send(f.snapshot);
+    await vi.waitFor(() =>
+      expect(f.leases.read(f.agent, 'team')?.epoch).toBe(f.snapshot.team),
+    );
+    // Transient EOF puts the watcher into its 3000ms idle backoff.
+    f.close();
+    await vi.waitFor(() =>
+      expect(f.leases.read(f.agent, 'team')).toBeUndefined(),
+    );
+    // ready() immediately wakes reconnect without requiring another watch().
+    const recovered = f.leases.ready(f.agent, AbortSignal.timeout(2_000));
+    await vi.waitFor(() => expect(f.open).toHaveBeenCalledTimes(2));
+    f.send({ ...f.snapshot, expiresAt: performance.now() + 2_500 });
+    await recovered;
+    expect(f.leases.read(f.agent, 'team')?.epoch).toBe(f.snapshot.team);
+
+    // Explicit 403 terminates the stream and ready() resolves without throwing unconfirmed.
+    f.open.mockResolvedValueOnce(new Response(null, { status: 403 }));
+    f.close();
+    await vi.waitFor(() =>
+      expect(f.leases.read(f.agent, 'team')).toBeUndefined(),
+    );
+    await expect(
+      f.leases.ready(f.agent, AbortSignal.timeout(2_000)),
+    ).resolves.toBeUndefined();
+    expect(f.leases.read(f.agent, 'team')).toBeUndefined();
+  } finally {
+    await f.leases.close();
+  }
+
+  // Persistent transient 503 outage exceeds ready()'s bounded window and throws unconfirmed.
+  const outage = fixture();
+  try {
+    outage.open.mockResolvedValue(new Response(null, { status: 503 }));
+    outage.close();
+    await expect(
+      outage.leases.ready(outage.agent, AbortSignal.timeout(3_000)),
+    ).rejects.toBeInstanceOf(AccountToolLeaseUnconfirmedError);
+  } finally {
+    await outage.leases.close();
+  }
+
+  // Partial frames with one capability omitted (undefined) do NOT advance the
+  // missing capability's readyThrough window; ready() throws unconfirmed instead
+  // of silently treating it as revoked/absent.
+  for (const omitted of ['subagent', 'team'] as const) {
+    const partial = fixture();
+    try {
+      const frame = { ...partial.snapshot };
+      delete frame[omitted];
+      partial.send(frame);
+      const present = omitted === 'team' ? 'subagent' : 'team';
+      await vi.waitFor(() =>
+        expect(partial.leases.read(partial.agent, present)?.epoch).toBe(
+          partial.snapshot[present],
+        ),
+      );
+      expect(partial.leases.read(partial.agent, omitted)).toBeUndefined();
+      await expect(
+        partial.leases.ready(partial.agent, AbortSignal.timeout(3_000)),
+      ).rejects.toBeInstanceOf(AccountToolLeaseUnconfirmedError);
+      // Sending a complete frame confirms both capabilities immediately.
+      partial.send({
+        ...partial.snapshot,
+        expiresAt: performance.now() + 2_500,
+      });
+      await expect(
+        partial.leases.ready(partial.agent, AbortSignal.timeout(2_000)),
+      ).resolves.toBeUndefined();
+      expect(partial.leases.read(partial.agent, omitted)?.epoch).toBe(
+        partial.snapshot[omitted],
+      );
+    } finally {
+      await partial.leases.close();
+    }
+  }
+
+  // P1 #3: When a valid Team frame arrives while async mountTeam is still
+  // pending past ready()'s bounded window, mounting() reports true and ready()
+  // throws AccountToolLeaseUnconfirmedError; if mountTeam rejects, the Team
+  // lease is invalidated instead of falsely reporting ready.
+  {
+    const slowMount = fixture();
+    try {
+      let releaseMount!: () => void;
+      slowMount.observed.mockImplementationOnce(
+        () =>
+          new Promise<void>((resolve) => {
+            releaseMount = resolve;
+          }),
+      );
+      slowMount.send(slowMount.snapshot);
+      await vi.waitFor(() => expect(slowMount.observed).toHaveBeenCalledOnce());
+      expect(slowMount.leases.read(slowMount.agent, 'team')?.mounting?.()).toBe(
+        true,
+      );
+      await expect(
+        slowMount.leases.ready(slowMount.agent, AbortSignal.timeout(3_000)),
+      ).rejects.toBeInstanceOf(AccountToolLeaseUnconfirmedError);
+      // Renew frame freshness before releasing mount so readyThrough is still live.
+      slowMount.send({
+        ...slowMount.snapshot,
+        expiresAt: slowMount.snapshot.expiresAt + 1_600,
+      });
+      releaseMount();
+      await expect(
+        slowMount.leases.ready(slowMount.agent, AbortSignal.timeout(2_000)),
+      ).resolves.toBeUndefined();
+      expect(slowMount.leases.read(slowMount.agent, 'team')?.mounting?.()).toBe(
+        false,
+      );
+
+      // Rejected mountTeam invalidates the team lease so ready() stays unconfirmed.
+      slowMount.observed.mockRejectedValueOnce(
+        Error('transient store failure'),
+      );
+      slowMount.send({
+        ...slowMount.snapshot,
+        team: randomUUID(),
+        expiresAt: slowMount.snapshot.expiresAt + 2_000,
+      });
+      await vi.waitFor(() =>
+        expect(slowMount.leases.read(slowMount.agent, 'team')).toBeUndefined(),
+      );
+    } finally {
+      await slowMount.leases.close();
+    }
+  }
+
+  // P1-1: If a newer Team grant (G2) replaces G1 while G1's mountTeam is
+  // still in flight and G1's mount rejects (e.g. ANT_COLLAB_UNAVAILABLE
+  // after leasedEpoch sees G2 !== G1), G2 must NOT be invalidated and
+  // mountTeam must automatically run for G2.
+  {
+    const replaceMount = fixture();
+    try {
+      const epoch1 = randomUUID();
+      const epoch2 = randomUUID();
+      let rejectMount1!: (error: Error) => void;
+      let resolveMount2!: () => void;
+      const mount2Started = new Promise<void>((resolve) => {
+        replaceMount.observed
+          .mockImplementationOnce(
+            () =>
+              new Promise<void>((_res, reject) => {
+                rejectMount1 = reject;
+              }),
+          )
+          .mockImplementationOnce(() => {
+            resolve();
+            return new Promise<void>((res) => {
+              resolveMount2 = res;
+            });
+          });
+      });
+      replaceMount.send({
+        ...replaceMount.snapshot,
+        team: epoch1,
+      });
+      await vi.waitFor(() =>
+        expect(
+          replaceMount.leases.read(replaceMount.agent, 'team')?.epoch,
+        ).toBe(epoch1),
+      );
+      // Frame #2 replaces G1 with G2 before mount1 settles.
+      replaceMount.send({
+        ...replaceMount.snapshot,
+        team: epoch2,
+      });
+      await vi.waitFor(() =>
+        expect(
+          replaceMount.leases.read(replaceMount.agent, 'team')?.epoch,
+        ).toBe(epoch2),
+      );
+      // G1's stale mount rejects; G2 must stay intact and trigger mount2.
+      rejectMount1(Error('ANT_COLLAB_UNAVAILABLE'));
+      await mount2Started;
+      expect(replaceMount.leases.read(replaceMount.agent, 'team')?.epoch).toBe(
+        epoch2,
+      );
+      expect(
+        replaceMount.leases.read(replaceMount.agent, 'team')?.mounting?.(),
+      ).toBe(true);
+      resolveMount2();
+      await expect(
+        replaceMount.leases.ready(
+          replaceMount.agent,
+          AbortSignal.timeout(2_000),
+        ),
+      ).resolves.toBeUndefined();
+      expect(replaceMount.leases.read(replaceMount.agent, 'team')?.epoch).toBe(
+        epoch2,
+      );
+      expect(
+        replaceMount.leases.read(replaceMount.agent, 'team')?.mounting?.(),
+      ).toBe(false);
+    } finally {
+      await replaceMount.leases.close();
+    }
+  }
+
+  // P2 #2: Concurrent ready() callers during active 503 exponential backoff
+  // do NOT repeatedly abort the active backoff timer and flood open().
+  {
+    const storm = fixture();
+    try {
+      storm.open.mockResolvedValue(new Response(null, { status: 503 }));
+      storm.close();
+      const beforeCalls = storm.open.mock.calls.length;
+      const waiters: Promise<void>[] = [];
+      for (let i = 0; i < 8; i++) {
+        waiters.push(
+          storm.leases
+            .ready(storm.agent, AbortSignal.timeout(450))
+            .catch(() => {}),
+        );
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      await Promise.all(waiters);
+      // 1st waiter wakes idle sleep immediately; subsequent waiters arrive
+      // during active 100ms-500ms exponential backoff and must NOT abort it
+      // (so total reconnect attempts stay <= 4, never 8+ storm bursts).
+      const attempts = storm.open.mock.calls.length - beforeCalls;
+      expect(attempts).toBeGreaterThanOrEqual(1);
+      expect(attempts).toBeLessThanOrEqual(4);
+    } finally {
+      await storm.leases.close();
+    }
+  }
+
+  // Round 5 P1-1: invalidate() zeroes readyThrough[kind] so ready() NEVER
+  // returns resolved while read(agent, kind) returns undefined (e.g. after
+  // binding mismatch or early expiry timer firing).
+  {
+    const invalidated = fixture();
+    try {
+      invalidated.send(invalidated.snapshot);
+      await invalidated.leases.ready(
+        invalidated.agent,
+        AbortSignal.timeout(2_000),
+      );
+      expect(invalidated.leases.read(invalidated.agent, 'team')?.epoch).toBe(
+        invalidated.snapshot.team,
+      );
+      // Trigger invalidate() via binding mismatch while expiresAt is still in
+      // the future; readyThrough.team MUST be zeroed so ready() does not
+      // falsely report ready with a missing team grant.
+      (invalidated.snapshot.binding as { cwd: string }).cwd = '/work/other';
+      expect(
+        invalidated.leases.read(invalidated.agent, 'team'),
+      ).toBeUndefined();
+      await expect(
+        invalidated.leases.ready(invalidated.agent, AbortSignal.timeout(2_000)),
+      ).rejects.toBeInstanceOf(AccountToolLeaseUnconfirmedError);
+    } finally {
+      await invalidated.leases.close();
+    }
+  }
+
+  // Round 6 P1-1: After delegation ends (delegationActive: false), a partial
+  // frame omitting team/subagent MUST invalidate any stale blocked: true or
+  // absent grant and zero readyThrough[kind] so ready() waits/throws
+  // AccountToolLeaseUnconfirmedError instead of silently stripping history/tools.
+  for (const kind of ['team', 'subagent'] as const) {
+    const postDelegation = fixture();
+    try {
+      // Frame 1: Delegation active with a blocked grant on `kind`.
+      postDelegation.send({
+        ...postDelegation.snapshot,
+        delegationActive: true,
+      });
+      await postDelegation.leases.ready(
+        postDelegation.agent,
+        AbortSignal.timeout(2_000),
+      );
+      expect(
+        postDelegation.leases.read(postDelegation.agent, kind)?.blocked,
+      ).toBe(true);
+
+      // Frame 2: Delegation ended (delegationActive: false), but `kind` read
+      // transiently failed (`kind: undefined`). Must invalidate stale blocked
+      // grant and zero readyThrough[kind].
+      const partialUnblocked = {
+        ...postDelegation.snapshot,
+        delegationActive: false,
+      };
+      delete partialUnblocked[kind];
+      postDelegation.send(partialUnblocked);
+      await vi.waitFor(() =>
+        expect(
+          postDelegation.leases.read(postDelegation.agent, kind),
+        ).toBeUndefined(),
+      );
+      await expect(
+        postDelegation.leases.ready(
+          postDelegation.agent,
+          AbortSignal.timeout(2_000),
+        ),
+      ).rejects.toBeInstanceOf(AccountToolLeaseUnconfirmedError);
+
+      // Frame 3: Complete unblocked frame arrives -> ready() resolves cleanly!
+      postDelegation.send({
+        ...postDelegation.snapshot,
+        delegationActive: false,
+        expiresAt: postDelegation.snapshot.expiresAt + 1_600,
+      });
+      await expect(
+        postDelegation.leases.ready(
+          postDelegation.agent,
+          AbortSignal.timeout(2_000),
+        ),
+      ).resolves.toBeUndefined();
+      expect(
+        postDelegation.leases.read(postDelegation.agent, kind)?.blocked,
+      ).toBe(false);
+    } finally {
+      await postDelegation.leases.close();
+    }
+  }
+
+  // Round 9 P2-2 + Round 10 P1-2: Retain the latest confirmed teamHistory
+  // exclusion set across transient SSE disconnects/gaps via read(agent,
+  // 'team-last-history') so plain arrow-function wrappers like
+  // account-guest-control.ts:942-945 forward it without dropping properties,
+  // while binding mismatch, delegation fence, explicit revocation (`team: null`),
+  // and terminal 403/404 clear or block it.
+  {
+    const retained = fixture();
+    const revokedSubject = randomUUID();
+    const historyExclusion = { subjects: [revokedSubject], returns: [] };
+    const epoch = retained.snapshot.team!;
+    let delegationBlocked = false;
+    const wrappedRead: Parameters<
+      typeof retained.leases.read
+    >[1] extends infer Kind
+      ? (
+          agent: typeof retained.agent,
+          kind: Kind,
+        ) => ReturnType<typeof retained.leases.read>
+      : never = (agent, kind) =>
+      delegationBlocked ? undefined : retained.leases.read(agent, kind);
+    try {
+      retained.send({
+        ...retained.snapshot,
+        teamHistory: historyExclusion,
+      });
+      await retained.leases.ready(retained.agent, AbortSignal.timeout(2_000));
+      expect(wrappedRead(retained.agent, 'team')?.teamHistory).toEqual(
+        historyExclusion,
+      );
+
+      // Simulate transient SSE disconnect (closes stream, clears root.binding
+      // and grants, reconnect returns 503 during gap).
+      retained.open.mockResolvedValue(new Response(null, { status: 503 }));
+      retained.close();
+      await vi.waitFor(() =>
+        expect(wrappedRead(retained.agent, 'team')).toBeUndefined(),
+      );
+      // Same-epoch retained history survives SSE disconnect through the plain
+      // arrow-function wrapper!
+      const duringGap = wrappedRead(retained.agent, 'team-last-history');
+      expect(duringGap?.retainedHistory).toBe(true);
+      expect(duringGap?.epoch).toBe(epoch);
+      expect(duringGap?.teamHistory).toEqual(historyExclusion);
+
+      // Delegation fence still blocks 'team-last-history' through the wrapper.
+      delegationBlocked = true;
+      expect(wrappedRead(retained.agent, 'team-last-history')).toBeUndefined();
+      delegationBlocked = false;
+
+      // Binding mismatch rejects 'team-last-history'.
+      const originalCwd = retained.snapshot.binding.cwd;
+      (retained.snapshot.binding as { cwd: string }).cwd = '/work/mismatch';
+      expect(wrappedRead(retained.agent, 'team-last-history')).toBeUndefined();
+      (retained.snapshot.binding as { cwd: string }).cwd = originalCwd;
+      expect(
+        wrappedRead(retained.agent, 'team-last-history')?.teamHistory,
+      ).toEqual(historyExclusion);
+
+      // SSE reconnects and delivers explicit revocation (`team: null`) -> clears.
+      let reconnectStream!: ReadableStreamDefaultController<Uint8Array>;
+      retained.open.mockImplementationOnce(
+        async (_id: string, signal: AbortSignal) =>
+          new Response(
+            new ReadableStream<Uint8Array>({
+              start(controller) {
+                reconnectStream = controller;
+                signal.addEventListener(
+                  'abort',
+                  () => {
+                    try {
+                      controller.error(signal.reason);
+                    } catch {
+                      // Already closed.
+                    }
+                  },
+                  { once: true },
+                );
+              },
+            }),
+            {
+              headers: {
+                'content-type': accountToolLeaseContent,
+                [accountToolLeaseClock]: '0',
+              },
+            },
+          ),
+      );
+      void retained.leases
+        .ready(retained.agent, AbortSignal.timeout(1_500))
+        .catch(() => {});
+      await vi.waitFor(() => expect(reconnectStream).toBeDefined());
+      reconnectStream.enqueue(
+        new TextEncoder().encode(
+          `${JSON.stringify({
+            ...retained.snapshot,
+            team: null,
+            expiresAt: 2_000,
+          })}\n`,
+        ),
+      );
+      await vi.waitFor(() =>
+        expect(wrappedRead(retained.agent, 'team')?.epoch).toBeNull(),
+      );
+      expect(wrappedRead(retained.agent, 'team-last-history')).toBeUndefined();
+    } finally {
+      await retained.leases.close();
+    }
+  }
+}, 25_000);

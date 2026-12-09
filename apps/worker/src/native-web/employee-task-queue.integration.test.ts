@@ -11664,6 +11664,18 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             ...second.catalog,
           ],
         ),
+        withNativeModelFirstWrite: vi.fn(
+          async (
+            _address: unknown,
+            _opening: unknown,
+            checking: AbortSignal,
+            write: (fenced?: AbortSignal) => Promise<void>,
+          ) => {
+            checking.throwIfAborted();
+            await write(checking);
+          },
+        ),
+        scheduleWriteGuard: () => () => true,
         readScheduleDelivery: vi.fn(async () => undefined),
         readManagedModelImageFor: vi.fn(async () => {
           throw Error('No image in the fixture');
@@ -12046,7 +12058,11 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
                   locked,
                 ),
             );
-          await isolated.db.begin(grant);
+          await execution.authority.withFirstWritePreparation!(
+            modelCall,
+            redeemed.signal,
+            () => isolated.db.begin(grant),
+          );
           expect(write).toHaveBeenCalledOnce();
           if (teamGrantEpoch) {
             const firstWire = vi.fn(async () => {
@@ -12070,14 +12086,19 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           }
           const rollback = Error('restore the exact fixture fence');
           await expect(
-            isolated.db.begin(async (tx) => {
-              await tx`delete from allrice_d_entry_account_execution_fences
-                where execution_id=${runId}`;
-              await expect(grant(tx)).rejects.toMatchObject({
-                code: 'AUTHORIZATION_DENIED',
-              });
-              throw rollback;
-            }),
+            execution.authority.withFirstWritePreparation!(
+              modelCall,
+              redeemed.signal,
+              () =>
+                isolated.db.begin(async (tx) => {
+                  await tx`delete from allrice_d_entry_account_execution_fences
+                    where execution_id=${runId}`;
+                  await expect(grant(tx)).rejects.toMatchObject({
+                    code: 'AUTHORIZATION_DENIED',
+                  });
+                  throw rollback;
+                }),
+            ),
           ).rejects.toBe(rollback);
           expect(write).toHaveBeenCalledOnce();
         } finally {
@@ -12300,9 +12321,20 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           messageId: MessageId(randomUUID()),
         };
         let waitForHistory: (() => Promise<void>) | undefined;
+        let waitForCatalog: (() => Promise<void>) | undefined;
+        let waitForInspect: (() => Promise<void>) | undefined;
+        let waitForFirstWrite: (() => Promise<void>) | undefined;
+        let fenceFirstWrite = true;
         let scheduleRemoved = false;
         let pendingEdit = false;
+        let scheduleRevision = 0;
         let historyReads = 0;
+        let catalogReads = 0;
+        let attemptReads = 0;
+        let inspectCalls = 0;
+        let firstWriteCalls = 0;
+        let inTxCurrentModelCalls = 0;
+        let attemptKind: 'assistant' | 'compaction' = 'assistant';
         const attempt = {
           kind: 'assistant' as const,
           id: randomUUID(),
@@ -12326,17 +12358,38 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             _context: unknown,
             _target: unknown,
             signal: AbortSignal,
-            _kind?: unknown,
+            kind?: 'assistant' | 'compaction' | 'session-title',
             verify?: (signal: AbortSignal) => Promise<void>,
           ) {
             if (!verify) throw Error('Missing fixture Guest authority');
+            attemptReads += 1;
             await verify(signal);
-            return attempt;
+            const resolved = kind ?? attemptKind;
+            if (resolved === 'compaction')
+              return { ...attempt, kind: 'compaction' as const };
+            return { ...attempt, kind: 'assistant' as const };
+          },
+          async withNativeModelFirstWrite(
+            address: unknown,
+            _opening: unknown,
+            signal: AbortSignal,
+            write: (fenced?: AbortSignal) => Promise<void>,
+          ) {
+            expect(address).toEqual({
+              kind: 'session',
+              sessionId: f.a.nativeSessionId,
+            });
+            firstWriteCalls += 1;
+            await waitForFirstWrite?.();
+            signal.throwIfAborted();
+            await write(fenceFirstWrite ? signal : undefined);
           },
           async readScheduleCatalog(
             verify: (signal: AbortSignal) => Promise<void>,
             signal: AbortSignal,
           ) {
+            catalogReads += 1;
+            await waitForCatalog?.();
             await verify(signal);
             if (scheduleRemoved) return [];
             return waitForHistory
@@ -12344,7 +12397,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
               : catalog;
           },
           scheduleWriteGuard() {
-            return () => !pendingEdit;
+            const seen = scheduleRevision;
+            return () => !pendingEdit && scheduleRevision === seen;
           },
           async readScheduleDelivery() {
             historyReads += 1;
@@ -12369,7 +12423,10 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
               undefined,
               transaction ? { transaction } : { shortRead: true },
             );
-            if (transaction) carrierReads.add(transaction);
+            if (transaction) {
+              carrierReads.add(transaction);
+              inTxCurrentModelCalls += 1;
+            }
             return {
               key: f.initial,
               guest,
@@ -12377,7 +12434,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
               sessions: {
                 ...f.sessionNative,
                 async inspect(id, workspace, active, verify, liveModel) {
+                  inspectCalls += 1;
                   if (verify) expect(liveModel).toBe(true);
+                  await waitForInspect?.();
                   await verify?.(active);
                   return f.sessionNative.inspect(id, workspace, active);
                 },
@@ -12457,18 +12516,44 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           scheduleId: String(catalog[0]!.id),
           execution,
           call,
+          attached,
+          reserve,
+          guest,
+          attempt,
+          route,
           runtimeStop,
           carrierReads,
           waitForHistory(block: (() => Promise<void>) | undefined) {
             waitForHistory = block;
           },
+          waitForCatalog(block: (() => Promise<void>) | undefined) {
+            waitForCatalog = block;
+          },
+          waitForInspect(block: (() => Promise<void>) | undefined) {
+            waitForInspect = block;
+          },
+          waitForFirstWrite(block: (() => Promise<void>) | undefined) {
+            waitForFirstWrite = block;
+          },
+          setFenceFirstWrite(enabled: boolean) {
+            fenceFirstWrite = enabled;
+          },
           removeSchedule(removed: boolean) {
             scheduleRemoved = removed;
+            scheduleRevision += 1;
           },
           markScheduleEdit(pending: boolean) {
             pendingEdit = pending;
           },
+          setAttemptKind(kind: 'assistant' | 'compaction') {
+            attemptKind = kind;
+          },
           historyReads: () => historyReads,
+          catalogReads: () => catalogReads,
+          attemptReads: () => attemptReads,
+          inspectCalls: () => inspectCalls,
+          firstWriteCalls: () => firstWriteCalls,
+          inTxCurrentModelCalls: () => inTxCurrentModelCalls,
         });
       }
       const slow = turns[0]!;
@@ -12540,6 +12625,813 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       );
       expect(writeSchedule).toHaveBeenCalledOnce();
       expect(slow.historyReads()).toBe(1);
+
+      // MET-304 real-PG quantification: remote Guest schedule/catalog, inspect-session,
+      // and begin-first-write I/O ALL run completely outside PG transactions and locks.
+      async function assertZeroPgLocksAndIdleTx() {
+        await provePoolFree();
+        const [txStats] = await db<{ idle_in_tx: string }[]>`
+          select count(*)::text as idle_in_tx
+          from pg_stat_activity
+          where datname = current_database()
+            and state = 'idle in transaction'
+            and pid <> pg_backend_pid()`;
+        expect(Number(txStats!.idle_in_tx)).toBe(0);
+        const [lockStats] = await db<{ advisory: string }[]>`
+          select count(*)::text as advisory
+          from pg_locks
+          where locktype = 'advisory'
+            and granted = true
+            and pid <> pg_backend_pid()`;
+        expect(Number(lockStats!.advisory)).toBe(0);
+        // Concurrent exclusive schedule lock acquires immediately with 0 wait.
+        await db.begin(async (tx) => {
+          await tx`set local lock_timeout = '50ms'`;
+          await lockAccountSchedule(
+            tx,
+            slow.call.vm,
+            slow.call.native.sessionId,
+            slow.scheduleId,
+            true,
+          );
+        });
+      }
+      slow.waitForHistory(undefined);
+      const catalogBeforeDecoupled = slow.catalogReads();
+      const inspectBeforeDecoupled = slow.inspectCalls();
+      const attemptBeforeDecoupled = slow.attemptReads();
+      await withPeers((write) =>
+        whileGuestIsSlow(
+          active,
+          async (block, checking) => {
+            slow.waitForCatalog(block);
+            await prepareSchedule(slow.call, checking, () =>
+              dispatchSchedule(writeSchedule, checking),
+            );
+          },
+          async (checking) => {
+            await assertZeroPgLocksAndIdleTx();
+            await write(checking);
+          },
+        ),
+      );
+      slow.waitForCatalog(undefined);
+      expect(writeSchedule).toHaveBeenCalledTimes(2);
+      // Exactly 1 schedule/catalog RPC and 1 inspect-session RPC (both outside PG),
+      // and 0 readNativeAttemptFor RPCs inside PG tx.
+      expect(slow.catalogReads() - catalogBeforeDecoupled).toBe(1);
+      expect(slow.inspectCalls() - inspectBeforeDecoupled).toBe(1);
+      expect(slow.attemptReads() - attemptBeforeDecoupled).toBe(0);
+
+      // MET-304 P1-2 & P2-5: slow remote Guest inspect-session runs completely
+      // outside PG tx; in-tx currentModel/Host auth reads stay strictly bounded
+      // (deduped in sessionForDispatch & proof.assertSource) and tx latency stays O(1).
+      const inspectBeforeSlow = slow.inspectCalls();
+      const attemptBeforeSlowInspect = slow.attemptReads();
+      const inTxModelBeforeSlow = slow.inTxCurrentModelCalls();
+      let pgTxElapsedMs = 0;
+      await withPeers((write) =>
+        whileGuestIsSlow(
+          active,
+          async (block, checking) => {
+            slow.waitForInspect(block);
+            await prepareSchedule(slow.call, checking, async () => {
+              const started = performance.now();
+              await dispatchSchedule(writeSchedule, checking);
+              pgTxElapsedMs = performance.now() - started;
+            });
+          },
+          async (checking) => {
+            await assertZeroPgLocksAndIdleTx();
+            await write(checking);
+          },
+        ),
+      );
+      slow.waitForInspect(undefined);
+      expect(writeSchedule).toHaveBeenCalledTimes(3);
+      expect(slow.inspectCalls() - inspectBeforeSlow).toBe(1);
+      expect(slow.attemptReads() - attemptBeforeSlowInspect).toBe(0);
+      // Exact constant O(1) in-tx Host proof reads (1 per PG transaction via
+      // FOR SHARE row-lock reuse across the same tx, down from 12 before MET-304
+      // dedup) and bounded PG transaction duration (< 250ms) despite slow Guest I/O.
+      expect(slow.inTxCurrentModelCalls() - inTxModelBeforeSlow).toBe(1);
+      expect(pgTxElapsedMs).toBeLessThan(250);
+      // Round 12 [P1-内-1]: Pure scheduled root turns seal emptyMemoryDigest so
+      // BrandMedia compaction retains scheduled replies & tool results.
+      expect(
+        slow.execution.authority.recordsBrandMediaMemory?.(slow.call),
+      ).toBe(true);
+
+      // MET-304 P1-2: slow remote Guest begin-first-write runs completely outside PG tx.
+      const firstWriteBeforeSlow = slow.firstWriteCalls();
+      const attemptBeforeSlowFirstWrite = slow.attemptReads();
+      await withPeers((write) =>
+        whileGuestIsSlow(
+          active,
+          async (block, checking) => {
+            slow.waitForFirstWrite(block);
+            await prepareSchedule(slow.call, checking, () =>
+              dispatchSchedule(writeSchedule, checking),
+            );
+          },
+          async (checking) => {
+            await assertZeroPgLocksAndIdleTx();
+            await write(checking);
+          },
+        ),
+      );
+      slow.waitForFirstWrite(undefined);
+      expect(writeSchedule).toHaveBeenCalledTimes(4);
+      expect(slow.firstWriteCalls() - firstWriteBeforeSlow).toBe(1);
+      expect(slow.attemptReads() - attemptBeforeSlowFirstWrite).toBe(0);
+
+      // MET-304 P1-2 & P2-4: permanently unfenced Guest (no firstWrite pin)
+      // fails fast with AUTHORIZATION_DENIED BEFORE opening PG tx (no 100ms
+      // retry spin) and makes 0 in-tx readNativeAttemptFor RPCs.
+      const attemptBeforeUnfenced = slow.attemptReads();
+      slow.setFenceFirstWrite(false);
+      await expect(
+        prepareSchedule(slow.call, active, () =>
+          dispatchSchedule(writeSchedule, active),
+        ),
+      ).rejects.toMatchObject({ code: 'AUTHORIZATION_DENIED' });
+      slow.setFenceFirstWrite(true);
+      expect(slow.attemptReads() - attemptBeforeUnfenced).toBe(0);
+
+      // MET-304 P1-2: mixed human + schedule + Team first-write runs remote
+      // readTeamReturnPreference & pinWritePreference outside PG, with ZERO
+      // remote Guest RPCs while holding PG tx / lockAccountSchedule / lockTeamTaskEmployee.
+      {
+        getDatabase.mockReturnValue(db);
+        const mixedHost = await setup();
+        const mixedQueue = createDEntryTaskQueue(db, mixedHost.hostStore);
+        await mixedQueue.configureAccount(mixedHost.initial.personId, 1);
+        const mixedEmployee = await requireEmployeePanelsAccess(
+          mixedHost.context,
+          {
+            workspaceId: mixedHost.a.workspaceId,
+            employeeInstanceId: mixedHost.a.employeeInstanceId,
+          },
+          db,
+        );
+        await changeTeamTaskPlugin(
+          mixedHost.context,
+          mixedEmployee,
+          {
+            operation: 'install',
+            revision: 0,
+            employeeIds: [mixedHost.a.employeeInstanceId],
+          },
+          active,
+          db,
+        );
+        const mixedTeamEpoch = await db.begin((tx) =>
+          readTeamTaskPluginGrant(tx, mixedHost.a),
+        );
+        if (!mixedTeamEpoch) throw Error('Missing mixed Team grant');
+        const mixedPromptRequestId = randomUUID();
+        const mixedPrompt = await mixedQueue.enqueuePrompt(
+          mixedHost.context,
+          mixedHost.a,
+          {
+            requestId: mixedPromptRequestId,
+            input: { text: 'Run mixed human+schedule with Team' },
+          },
+          active,
+        );
+        const mixedClaim = await mixedQueue.reserve(mixedHost.initial);
+        expect(mixedClaim?.id).toBe(mixedPrompt.id);
+        const mixedArmed = (await mixedQueue.arm(
+          mixedHost.initial,
+          mixedClaim!,
+          'dispatch',
+        ))!;
+        const mixedAccepted = acceptance(mixedArmed);
+        expect(
+          await mixedQueue.accepted(
+            mixedHost.initial,
+            mixedArmed,
+            mixedAccepted,
+          ),
+        ).toBe(true);
+        const mixedSchedule = scheduleModelMessage(mixedHost.a, 24, 1);
+        getDatabase.mockReturnValue(pool);
+
+        const mixedEntry = {
+          host: mixedHost.initial,
+          job: { jobId: mixedHost.jobId },
+          stop: lifetime,
+        } as Entry;
+        entries.set(mixedHost.initial.personId, mixedEntry);
+        const mixedExec = createProductionNativeModelExecution();
+        const mixedCurrent = createProductionPersonVmAuthority(active);
+        close.push(() => mixedCurrent.close());
+
+        let prefState = { enabled: true, revision: 1 };
+        let waitForPref: (() => Promise<void>) | undefined;
+        let prefReadCalls = 0;
+        let prefCheckReadyCalls = 0;
+        let mixedInspectCalls = 0;
+        let mixedAttemptReads = 0;
+        let pinnedTeamPreference: unknown;
+        const mixedAttempt = {
+          kind: 'assistant' as const,
+          id: randomUUID(),
+          turn: 1,
+          cursor: SessionSeq(44),
+          sourceTurn: 1,
+          rootSessionId: mixedHost.a.nativeSessionId,
+          delegated: false,
+          inheritedPromptIndexes: [],
+          observation: null,
+          recipient: 'c'.repeat(43),
+          prompts: [
+            {
+              sessionId: mixedHost.a.nativeSessionId,
+              messageId: mixedAccepted.messageId,
+              requestId: mixedPromptRequestId,
+              scopeId: randomUUID(),
+              turn: 1,
+            },
+          ],
+          promptIds: [mixedPromptRequestId],
+          scheduled: [mixedSchedule.native],
+        };
+        const mixedGuest = {
+          modelAdapterId: 'a'.repeat(64),
+          nativeInstanceId: randomUUID(),
+          revoked: active,
+          async readNativeAttemptFor(
+            _context: unknown,
+            _target: unknown,
+            signal: AbortSignal,
+            _kind?: 'assistant' | 'compaction' | 'session-title',
+            verify?: (signal: AbortSignal) => Promise<void>,
+          ) {
+            mixedAttemptReads += 1;
+            await verify?.(signal);
+            return mixedAttempt;
+          },
+          async withNativeModelFirstWrite(
+            _address: unknown,
+            _opening: unknown,
+            signal: AbortSignal,
+            write: (fenced?: AbortSignal) => Promise<void>,
+            teamPreference?: {
+              rootSessionId: string;
+              grantEpoch: string;
+              revision: number;
+              legacy: boolean;
+            },
+          ) {
+            pinnedTeamPreference = teamPreference;
+            if (
+              teamPreference &&
+              (!prefState.enabled ||
+                prefState.revision !== teamPreference.revision)
+            )
+              throw new ModelGatewayError('AUTHORIZATION_DENIED');
+            signal.throwIfAborted();
+            await write(signal);
+          },
+          async readScheduleCatalog(
+            verify: (signal: AbortSignal) => Promise<void>,
+            signal: AbortSignal,
+          ) {
+            await verify(signal);
+            return mixedSchedule.catalog;
+          },
+          scheduleWriteGuard: () => () => true,
+          async readScheduleDelivery() {
+            return undefined;
+          },
+          async readManagedModelImageFor() {
+            throw Error('No image in the fixture');
+          },
+        };
+        const readPref = Object.assign(
+          async () => {
+            prefReadCalls += 1;
+            await waitForPref?.();
+            return prefState;
+          },
+          {
+            checkReady: async () => {
+              prefCheckReadyCalls += 1;
+              return prefState;
+            },
+          },
+        );
+        const mixedReserve = vi.fn();
+        const mixedCurrentModel: ProductionAccountModelOwner['currentModel'] =
+          async (_binding, signal, transaction) => {
+            await carrier.assertExact(
+              mixedEntry,
+              signal,
+              false,
+              undefined,
+              transaction ? { transaction } : { shortRead: true },
+            );
+            return {
+              key: mixedHost.initial,
+              guest: mixedGuest,
+              readTeamReturnPreference: readPref,
+              sessions: {
+                ...mixedHost.sessionNative,
+                async inspect(id, workspace, checking, verify, liveModel) {
+                  mixedInspectCalls += 1;
+                  if (verify) expect(liveModel).toBe(true);
+                  await verify?.(checking);
+                  return mixedHost.sessionNative.inspect(
+                    id,
+                    workspace,
+                    checking,
+                  );
+                },
+              },
+              readAcceptedMessage: async (_id: string, id: string) =>
+                id === mixedSchedule.receipt.messageId
+                  ? mixedSchedule.receipt
+                  : null,
+            };
+          };
+        const mixedAttached = await mixedExec.attach(
+          {
+            lifetime: active,
+            current: mixedCurrent,
+            issueReference: async (
+              _call: unknown,
+              signal: AbortSignal,
+              issue: (checking: AbortSignal) => Promise<string>,
+            ) => issue(signal),
+            reserveNativeModelCall: mixedReserve,
+            nativeMemory: {
+              ...createProductionNativeMemorySource(),
+              moduleConfigRevisionRef: 'sha256:' + 'c'.repeat(64),
+            },
+            providers: {
+              applicationBuild: { manifestDigest: 'fixture-build' },
+            },
+            account: {
+              runJournalOwners: () => [],
+              currentModel: mixedCurrentModel,
+            },
+          } as unknown as Parameters<typeof mixedExec.attach>[0],
+          {
+            routeRevoked: active,
+            route: { ...route, classify: () => null },
+            assertRouteCurrent: async () => active,
+            bindReference() {},
+            issueCall: async () => 'mixed-team-reference',
+            confirmTransportStopped: vi.fn(),
+            readModelMetadata: vi.fn(),
+          },
+        );
+        close.unshift(() => mixedAttached.close());
+        const mixedBody = Buffer.from(
+          JSON.stringify({
+            sessionId: mixedHost.a.nativeSessionId,
+            adapterId: mixedGuest.modelAdapterId,
+            recipient: mixedAttempt.recipient,
+            teamGrantEpoch: mixedTeamEpoch,
+            provider: route.provider,
+            model: route.model,
+          }),
+        );
+        const mixedReq = Object.assign(Readable.from([mixedBody]), {
+          headers: {
+            'content-length': String(mixedBody.length),
+            'content-type': 'application/json',
+          },
+          method: 'POST',
+          httpVersionMajor: 1,
+          httpVersionMinor: 1,
+        }) as IncomingMessage;
+        const mixedRes = new ServerResponse(mixedReq);
+        const mixedRef = await mixedAttached.references![0]!.resolve!(
+          mixedReq,
+          mixedHost.initial,
+          active,
+        );
+        await mixedRef.dispatch(mixedRes, active);
+        expect(mixedRes.statusCode).toBe(200);
+        const [mixedCall] = mixedReserve.mock.calls[0]!;
+        mixedAttached.redeem!(mixedCall, active);
+
+        const mixedWrite = vi.fn(async () => {});
+        const mixedPrepare = mixedExec.authority.withFirstWritePreparation!;
+        const mixedDispatch = (checking = active) =>
+          pool.begin((tx) =>
+            mixedExec.authority.withScheduledDispatch!(
+              mixedCall,
+              checking,
+              mixedWrite,
+              tx as unknown as Parameters<
+                NonNullable<typeof mixedExec.authority.withScheduledDispatch>
+              >[3],
+            ),
+          );
+        const inspectBeforeMixed = mixedInspectCalls;
+        const attemptBeforeMixed = mixedAttemptReads;
+        await withPeers((write) =>
+          whileGuestIsSlow(
+            active,
+            async (block, checking) => {
+              waitForPref = block;
+              await mixedPrepare(mixedCall, checking, () =>
+                mixedDispatch(checking),
+              );
+            },
+            async (checking) => {
+              await assertZeroPgLocksAndIdleTx();
+              await write(checking);
+            },
+          ),
+        );
+        waitForPref = undefined;
+        expect(mixedWrite).toHaveBeenCalledOnce();
+        // Zero in-tx checkReady RPCs under lockAccountSchedule + lockTeamTaskEmployee!
+        expect(prefReadCalls).toBe(1);
+        expect(prefCheckReadyCalls).toBe(0);
+        expect(mixedInspectCalls - inspectBeforeMixed).toBe(1);
+        expect(mixedAttemptReads - attemptBeforeMixed).toBe(0);
+        expect(pinnedTeamPreference).toEqual({
+          rootSessionId: mixedHost.a.nativeSessionId,
+          grantEpoch: mixedTeamEpoch,
+          revision: 1,
+          legacy: false,
+        });
+        // Negative: Team preference toggled OFF rejects outside PG before opening tx.
+        prefState = { enabled: false, revision: 2 };
+        await expect(
+          mixedPrepare(mixedCall, active, () => mixedDispatch(active)),
+        ).rejects.toMatchObject({ code: 'AUTHORIZATION_DENIED' });
+        expect(mixedWrite).toHaveBeenCalledOnce();
+        expect(prefCheckReadyCalls).toBe(0);
+        // Round 12 [P1-内-1]: Mixed human+schedule root turns also seal emptyMemoryDigest.
+        expect(mixedExec.authority.recordsBrandMediaMemory?.(mixedCall)).toBe(
+          true,
+        );
+      }
+
+      // MET-304 P2-5: direct non-transactional fallback (`!tx && !preparedSchedule`)
+      // runs readAuthorizedCall (1 out-of-tx inspect + 1 out-of-tx readAttempt) +
+      // withPreparedScheduleWrite (1 out-of-tx inspect), and withDispatch reuses
+      // the prepared inspect snapshot (2 inspect RPCs total instead of 3; 0 in-tx
+      // Guest RPCs; production withFirstWritePreparation + tx runs 1 inspect total).
+      {
+        const inspectBeforeDirect = slow.inspectCalls();
+        const attemptBeforeDirect = slow.attemptReads();
+        const directWrite = vi.fn(async () => {});
+        await slow.execution.authority.withScheduledDispatch!(
+          slow.call,
+          active,
+          directWrite,
+        );
+        expect(directWrite).toHaveBeenCalledOnce();
+        expect(slow.inspectCalls() - inspectBeforeDirect).toBe(2);
+        expect(slow.attemptReads() - attemptBeforeDirect).toBe(1);
+      }
+
+      // MET-304 scale check (8 scheduleIds vs 1 scheduleId):
+      // Out-of-PG Guest RPCs (1 catalog + 1 inspect, 0 in-tx Guest RPCs) and
+      // in-tx Host proof reads (8) stay strictly O(1) regardless of schedule
+      // count, with 0 idle_in_tx, 0 advisory locks during slow Guest I/O, and
+      // pgTx < 250ms. (Existing out-of-boundary single-row `lockAccountSchedule`
+      // in `production-account-schedules.ts` executes N <= 64 bounded advisory
+      // lock statements inside PG and is tracked for follow-up batching.)
+      {
+        getDatabase.mockReturnValue(db);
+        const scaleHost = await setup();
+        const scaleSchedule = scheduleModelMessage(scaleHost.a, 25, 8);
+        getDatabase.mockReturnValue(pool);
+        const scaleEntry = {
+          host: scaleHost.initial,
+          job: { jobId: scaleHost.jobId },
+          stop: lifetime,
+        } as Entry;
+        entries.set(scaleHost.initial.personId, scaleEntry);
+        const scaleExec = createProductionNativeModelExecution();
+        const scaleCurrent = createProductionPersonVmAuthority(active);
+        close.push(() => scaleCurrent.close());
+        let scaleWaitCatalog: (() => Promise<void>) | undefined;
+        let scaleCatalogReads = 0;
+        let scaleInspectCalls = 0;
+        let scaleAttemptReads = 0;
+        let scaleInTxCurrentModelCalls = 0;
+        const scaleAttempt = {
+          kind: 'assistant' as const,
+          id: randomUUID(),
+          turn: 1,
+          cursor: SessionSeq(45),
+          sourceTurn: 1,
+          rootSessionId: scaleHost.a.nativeSessionId,
+          delegated: false,
+          inheritedPromptIndexes: [],
+          observation: null,
+          recipient: 'f'.repeat(43),
+          prompts: [],
+          promptIds: [],
+          scheduled: [scaleSchedule.native],
+        };
+        const scaleGuest = {
+          modelAdapterId: 'b'.repeat(64),
+          nativeInstanceId: randomUUID(),
+          revoked: active,
+          async readNativeAttemptFor(
+            _context: unknown,
+            _target: unknown,
+            signal: AbortSignal,
+            _kind?: 'assistant' | 'compaction' | 'session-title',
+            verify?: (signal: AbortSignal) => Promise<void>,
+          ) {
+            scaleAttemptReads += 1;
+            await verify?.(signal);
+            return scaleAttempt;
+          },
+          async withNativeModelFirstWrite(
+            _address: unknown,
+            _opening: unknown,
+            signal: AbortSignal,
+            write: (fenced?: AbortSignal) => Promise<void>,
+          ) {
+            signal.throwIfAborted();
+            await write(signal);
+          },
+          async readScheduleCatalog(
+            verify: (signal: AbortSignal) => Promise<void>,
+            signal: AbortSignal,
+          ) {
+            scaleCatalogReads += 1;
+            await scaleWaitCatalog?.();
+            await verify(signal);
+            return scaleSchedule.catalog;
+          },
+          scheduleWriteGuard: () => () => true,
+          async readScheduleDelivery() {
+            return {
+              ...scaleSchedule.catalog[0]!.lastDelivery!,
+              prompt: scaleSchedule.catalog[0]!.prompt,
+            };
+          },
+          async readManagedModelImageFor() {
+            throw Error('No image in scale fixture');
+          },
+        };
+        const scaleReserve =
+          vi.fn<
+            Parameters<typeof scaleExec.attach>[0]['reserveNativeModelCall']
+          >();
+        const scaleIssueReference: Parameters<
+          typeof scaleExec.attach
+        >[0]['issueReference'] = async (_call, signal, issue) => issue(signal);
+        const scaleCurrentModel: ProductionAccountModelOwner['currentModel'] =
+          async (_binding, signal, transaction) => {
+            await carrier.assertExact(
+              scaleEntry,
+              signal,
+              false,
+              undefined,
+              transaction ? { transaction } : { shortRead: true },
+            );
+            if (transaction) scaleInTxCurrentModelCalls += 1;
+            return {
+              key: scaleHost.initial,
+              guest: scaleGuest,
+              taskRuntimeRevoked: active,
+              sessions: {
+                ...scaleHost.sessionNative,
+                async inspect(id, workspace, checking, verify) {
+                  scaleInspectCalls += 1;
+                  await verify?.(checking);
+                  return scaleHost.sessionNative.inspect(
+                    id,
+                    workspace,
+                    checking,
+                  );
+                },
+              },
+              readAcceptedMessage: async (_id: string, id: string) =>
+                id === scaleSchedule.receipt.messageId
+                  ? scaleSchedule.receipt
+                  : null,
+            };
+          };
+        const scaleAttached = await scaleExec.attach(
+          {
+            lifetime: active,
+            current: scaleCurrent,
+            issueReference: scaleIssueReference,
+            reserveNativeModelCall: scaleReserve,
+            nativeMemory: {
+              ...createProductionNativeMemorySource(),
+              moduleConfigRevisionRef: 'sha256:' + 'a'.repeat(64),
+            },
+            providers: {
+              applicationBuild: { manifestDigest: 'scale-build' },
+            },
+            account: {
+              runJournalOwners: () => [],
+              currentModel: scaleCurrentModel,
+            },
+          } as unknown as Parameters<typeof scaleExec.attach>[0],
+          {
+            routeRevoked: active,
+            route: { ...route, classify: () => null },
+            assertRouteCurrent: async () => active,
+            bindReference() {},
+            issueCall: async () => 'scale-schedule-reference',
+            confirmTransportStopped: vi.fn(),
+            readModelMetadata: vi.fn(),
+          },
+        );
+        close.unshift(() => scaleAttached.close());
+        const scaleBody = Buffer.from(
+          JSON.stringify({
+            sessionId: scaleHost.a.nativeSessionId,
+            adapterId: scaleGuest.modelAdapterId,
+            recipient: scaleAttempt.recipient,
+            provider: route.provider,
+            model: route.model,
+          }),
+        );
+        const scaleReq = Object.assign(Readable.from([scaleBody]), {
+          headers: {
+            'content-length': String(scaleBody.length),
+            'content-type': 'application/json',
+          },
+          method: 'POST',
+          httpVersionMajor: 1,
+          httpVersionMinor: 1,
+        }) as IncomingMessage;
+        const scaleRes = new ServerResponse(scaleReq);
+        const scaleRef = await scaleAttached.references![0]!.resolve!(
+          scaleReq,
+          scaleHost.initial,
+          active,
+        );
+        await scaleRef.dispatch(scaleRes, active);
+        expect(scaleRes.statusCode).toBe(200);
+        const [scaleCall] = scaleReserve.mock.calls[0]!;
+        scaleAttached.redeem!(scaleCall, active);
+
+        const scaleWrite = vi.fn(async () => {});
+        const catalogBeforeScale = scaleCatalogReads;
+        const inspectBeforeScale = scaleInspectCalls;
+        const attemptBeforeScale = scaleAttemptReads;
+        const inTxBeforeScale = scaleInTxCurrentModelCalls;
+        let scalePgTxMs = 0;
+        await withPeers((write) =>
+          whileGuestIsSlow(
+            active,
+            async (block, checking) => {
+              scaleWaitCatalog = block;
+              await scaleExec.authority.withFirstWritePreparation!(
+                scaleCall,
+                checking,
+                async () => {
+                  const started = performance.now();
+                  await pool.begin((tx) =>
+                    scaleExec.authority.withScheduledDispatch!(
+                      scaleCall,
+                      checking,
+                      scaleWrite,
+                      tx as unknown as Parameters<
+                        NonNullable<
+                          typeof scaleExec.authority.withScheduledDispatch
+                        >
+                      >[3],
+                    ),
+                  );
+                  scalePgTxMs = performance.now() - started;
+                },
+              );
+            },
+            async (checking) => {
+              await assertZeroPgLocksAndIdleTx();
+              // All 8 schedule advisory locks remain completely uncontested while
+              // Guest schedule/catalog I/O is slow outside PG.
+              await db.begin(async (tx) => {
+                await tx`set local lock_timeout = '50ms'`;
+                for (const id of [...scaleSchedule.native.scheduleIds].sort()) {
+                  await lockAccountSchedule(
+                    tx,
+                    scaleCall.vm,
+                    scaleCall.native.sessionId,
+                    id,
+                    true,
+                  );
+                }
+              });
+              await write(checking);
+            },
+          ),
+        );
+        scaleWaitCatalog = undefined;
+        expect(scaleWrite).toHaveBeenCalledOnce();
+        expect(scaleCatalogReads - catalogBeforeScale).toBe(1);
+        expect(scaleInspectCalls - inspectBeforeScale).toBe(1);
+        expect(scaleAttemptReads - attemptBeforeScale).toBe(0);
+        // Constant O(1) in-tx Host proof reads (1 for 8 schedules === 1 for 1 schedule).
+        expect(scaleInTxCurrentModelCalls - inTxBeforeScale).toBe(1);
+        expect(scalePgTxMs).toBeLessThan(250);
+      }
+
+      // Cancellation while blocked in remote Guest schedule/catalog leaves 0 locks.
+      const cancelCatalog = new AbortController();
+      const catalogBlocked = deferred();
+      slow.waitForCatalog(async () => {
+        catalogBlocked.resolve();
+        await new Promise<never>((_resolve, reject) => {
+          cancelCatalog.signal.addEventListener(
+            'abort',
+            () => reject(cancelCatalog.signal.reason),
+            { once: true },
+          );
+        });
+      });
+      const cancelledDispatch = prepareSchedule(
+        slow.call,
+        cancelCatalog.signal,
+        () => dispatchSchedule(writeSchedule, cancelCatalog.signal),
+      );
+      await waitForPromptFact(catalogBlocked.promise, active);
+      const cancelReason = Error(
+        'cancelled while awaiting remote schedule/catalog',
+      );
+      cancelCatalog.abort(cancelReason);
+      await expect(cancelledDispatch).rejects.toBe(cancelReason);
+      slow.waitForCatalog(undefined);
+      await provePoolFree();
+
+      // P1-17 real-PG scheduled compaction check: pre-step compaction resolves
+      // /v1/reference/compaction under live schedule authority and fails closed on deletion.
+      const compactionService = slow.attached.references!.find(({ path }) =>
+        path.endsWith('/compaction'),
+      )!;
+      const makeCompactionReq = () => {
+        const body = Buffer.from(
+          JSON.stringify({
+            sessionId: slow.fixture.a.nativeSessionId,
+            adapterId: slow.guest.modelAdapterId,
+            recipient: slow.attempt.recipient,
+            provider: slow.route.provider,
+            model: slow.route.model,
+          }),
+        );
+        const req = Object.assign(Readable.from([body]), {
+          headers: {
+            'content-length': String(body.length),
+            'content-type': 'application/json',
+          },
+          method: 'POST',
+          httpVersionMajor: 1,
+          httpVersionMinor: 1,
+        }) as IncomingMessage;
+        return { req, res: new ServerResponse(req) };
+      };
+      slow.setAttemptKind('compaction');
+      const prevReserveCount = slow.reserve.mock.calls.length;
+      const compactionCallReq = makeCompactionReq();
+      const compactionRef = await compactionService.resolve!(
+        compactionCallReq.req,
+        slow.fixture.initial,
+        active,
+      );
+      await compactionRef.dispatch(compactionCallReq.res, active);
+      expect(compactionCallReq.res.statusCode).toBe(200);
+      expect(slow.reserve.mock.calls.length).toBe(prevReserveCount + 1);
+      const [compactionCall] = slow.reserve.mock.calls.at(-1)!;
+      slow.attached.redeem!(compactionCall, active);
+      const compactionWrite = vi.fn(async () => {});
+      await prepareSchedule(compactionCall, active, () =>
+        pool.begin((tx) =>
+          slow.execution.authority.withScheduledDispatch!(
+            compactionCall,
+            active,
+            compactionWrite,
+            tx as unknown as Parameters<
+              NonNullable<typeof slow.execution.authority.withScheduledDispatch>
+            >[3],
+          ),
+        ),
+      );
+      expect(compactionWrite).toHaveBeenCalledOnce();
+      // Negative: deleted/revoked schedule rejects compaction reference with AUTHORIZATION_DENIED.
+      slow.removeSchedule(true);
+      await expect(
+        compactionService.resolve!(
+          makeCompactionReq().req,
+          slow.fixture.initial,
+          active,
+        ),
+      ).rejects.toMatchObject({ code: 'AUTHORIZATION_DENIED' });
+      slow.removeSchedule(false);
+      slow.setAttemptKind('assistant');
+
+      // Concurrent deletion after prepareSchedule invalidates scheduleWriteGuard
+      // before first-write without re-reading schedule/catalog inside PG tx.
+      const catalogBeforeRace = slow.catalogReads();
       await expect(
         prepareSchedule(slow.call, active, async () => {
           await db.begin(async (tx) => {
@@ -12554,9 +13446,14 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           });
           return dispatchSchedule();
         }),
+      ).rejects.toMatchObject({ code: 'LEASE_CONFLICT' });
+      expect(slow.catalogReads() - catalogBeforeRace).toBe(1);
+      // Retry outside PG immediately rejects with AUTHORIZATION_DENIED.
+      await expect(
+        prepareSchedule(slow.call, active, () => dispatchSchedule()),
       ).rejects.toMatchObject({ code: 'AUTHORIZATION_DENIED' });
-      expect(writeSchedule).toHaveBeenCalledOnce();
-      expect(slow.historyReads()).toBe(2);
+      expect(writeSchedule).toHaveBeenCalledTimes(4);
+      expect(slow.historyReads()).toBe(1);
       slow.removeSchedule(false);
       slow.waitForHistory(undefined);
       const editing = gatewayDeferred<number>();
@@ -12588,7 +13485,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         await expect(
           prepareSchedule(slow.call, active, () => dispatchSchedule()),
         ).rejects.toMatchObject({ code: 'LEASE_CONFLICT' });
-        expect(writeSchedule).toHaveBeenCalledOnce();
+        expect(writeSchedule).toHaveBeenCalledTimes(4);
       } finally {
         slow.markScheduleEdit(false);
         releaseEdit.resolve();
@@ -12630,30 +13527,255 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       }
       await fenced;
 
+      // Direct withScheduledDispatch(..., tx) without prior withFirstWritePreparation
+      // must fail closed immediately with LEASE_CONFLICT and ZERO in-tx Guest I/O
+      // (both readScheduleCatalog AND readNativeAttemptFor === 0).
+      const catalogBeforeDirectTx = slow.catalogReads();
+      const attemptBeforeDirectTx = slow.attemptReads();
+      await expect(
+        pool.begin((tx) =>
+          slow.execution.authority.withScheduledDispatch!(
+            slow.call,
+            active,
+            writeSchedule,
+            tx as unknown as Parameters<
+              NonNullable<typeof slow.execution.authority.withScheduledDispatch>
+            >[3],
+          ),
+        ),
+      ).rejects.toMatchObject({ code: 'LEASE_CONFLICT' });
+      expect(slow.catalogReads() - catalogBeforeDirectTx).toBe(0);
+      expect(slow.attemptReads() - attemptBeforeDirectTx).toBe(0);
+
+      // Round 5 P1-2: owned.business without owned.account MUST fail closed
+      // (AUTHORIZATION_DENIED) in withScheduledDispatch both with and without
+      // an open PG transaction so scheduled dispatch can never bypass
+      // assertOwnerSchedule or lockAccountSchedule.
+      {
+        const f = accounts[0]!;
+        const businessOnlyDispatch = vi.fn(async () => {});
+        const businessOnlyExecution = createProductionNativeModelExecution(
+          undefined,
+          {
+            interactiveRoot: async () => null,
+            scheduledRoot: async () => ({
+              identity: {
+                organizationId: f.initial.organizationId,
+                personId: f.initial.personId,
+                vmId: f.initial.vmId,
+                workspaceId: f.a.workspaceId,
+                employeeInstanceId: f.a.employeeInstanceId,
+                employeeVersionId: f.a.preset.employeeVersionId,
+                threadId: f.a.threadId,
+                nativeSessionId: f.a.nativeSessionId,
+              },
+              forkedFromNativeSessionId: undefined,
+              rootOriginDigest: 'biz-only-root-digest',
+            }),
+            scheduledEmployee: async () => f.a.employeeInstanceId,
+            recover: async () => null,
+            child: async () => null,
+            async bind(call: unknown) {
+              return {
+                call,
+                recovering: false,
+                assertInherited() {},
+                root: {
+                  vmId: f.initial.vmId,
+                  rootNativeSessionId: f.a.nativeSessionId,
+                  rootOriginDigest: 'biz-only-root-digest',
+                },
+                persist: async (
+                  signal: AbortSignal,
+                  write: (tx: unknown, active: AbortSignal) => Promise<unknown>,
+                ) => pool.begin((innerTx) => write(innerTx, signal)),
+                assertCanIssue: async () => {},
+                assertCurrent: async () => {},
+                withDispatch: async (
+                  signal: AbortSignal,
+                  run: (tx: unknown, current: AbortSignal) => Promise<void>,
+                  existingTx?: unknown,
+                ) => {
+                  if (existingTx) {
+                    await run(existingTx, signal);
+                    return;
+                  }
+                  await pool.begin((innerTx) => run(innerTx, signal));
+                },
+                withReferences: async () => {
+                  throw Error('unused');
+                },
+              } as never;
+            },
+          } as never,
+        );
+        const businessCurrent = createProductionPersonVmAuthority(active);
+        close.push(() => businessCurrent.close());
+        const { catalog: bizCatalog, native: bizNative } = scheduleModelMessage(
+          f.a,
+          24,
+          1,
+        );
+        const bizAttempt = {
+          kind: 'assistant' as const,
+          id: randomUUID(),
+          turn: 1,
+          cursor: SessionSeq(45),
+          sourceTurn: 1,
+          rootSessionId: f.a.nativeSessionId,
+          delegated: false,
+          inheritedPromptIndexes: [],
+          observation: null,
+          recipient: 'f'.repeat(43),
+          prompts: [],
+          promptIds: [],
+          scheduled: [bizNative],
+        };
+        let capturedBizCall: typeof slow.call | undefined;
+        const bizReserve = vi.fn(async (call: typeof slow.call) => {
+          capturedBizCall = call;
+          return {
+            permit: { release: async () => {} },
+          };
+        });
+        const bizRoute = {
+          provider: 'openai-codex',
+          model: 'gpt-5.4',
+          transport: 'sse' as const,
+          classify: () => null,
+        };
+        const bizProfile = {
+          receipt: { binding: f.initial },
+          owner: {
+            modelAdapterId: 'b'.repeat(64),
+            nativeInstanceId: randomUUID(),
+            readScheduleCatalog: async () => bizCatalog,
+            readNativeAttemptFor: async () => bizAttempt,
+            readNativeDeliveryHistory: async () => [],
+          },
+          bindingRef: 'biz-only-binding',
+          revoked: active,
+          endpoint: {
+            employeeInstanceId: f.a.employeeInstanceId,
+            employeeRelease: f.a.preset.employeeVersionId,
+          },
+        };
+        const bizAttached = await businessOnlyExecution.attach(
+          {
+            lifetime: active,
+            current: businessCurrent,
+            issueReference: async (
+              _call: unknown,
+              signal: AbortSignal,
+              issue: (active: AbortSignal) => Promise<string>,
+            ) => issue(signal),
+            reserveNativeModelCall: bizReserve,
+            nativeMemory: {
+              ...createProductionNativeMemorySource(),
+              moduleConfigRevisionRef: 'sha256:' + 'b'.repeat(64),
+            },
+            providers: {
+              applicationBuild: { manifestDigest: 'fixture-build' },
+            },
+            startup: {
+              installModelAdapter: () => () => {},
+              installModelPromptObserver: () => () => {},
+              catalog: () => bizProfile,
+              runJournalOwners: () => [bizProfile],
+              hasLocalOwner: () => false,
+            },
+          } as unknown as Parameters<typeof businessOnlyExecution.attach>[0],
+          {
+            routeRevoked: active,
+            route: bizRoute,
+            assertRouteCurrent: async () => active,
+            bindReference() {},
+            issueCall: async () => 'biz-only-reference',
+            confirmTransportStopped: vi.fn(),
+            readModelMetadata: vi.fn(),
+          },
+        );
+        close.unshift(() => bizAttached.close());
+        const bizBody = Buffer.from(
+          JSON.stringify({
+            sessionId: f.a.nativeSessionId,
+            adapterId: 'b'.repeat(64),
+            recipient: bizAttempt.recipient,
+            provider: bizRoute.provider,
+            model: bizRoute.model,
+          }),
+        );
+        const bizReq = Object.assign(Readable.from([bizBody]), {
+          headers: {
+            'content-length': String(bizBody.length),
+            'content-type': 'application/json',
+          },
+          method: 'POST',
+          httpVersionMajor: 1,
+          httpVersionMinor: 1,
+        }) as IncomingMessage;
+        const bizRes = new ServerResponse(bizReq);
+        const bizRef = await bizAttached.references![0]!.resolve!(
+          bizReq,
+          f.initial,
+          active,
+        );
+        await bizRef.dispatch(bizRes, active);
+        expect(bizRes.statusCode).toBe(200);
+        expect(bizReserve).toHaveBeenCalledOnce();
+        const bizCall = capturedBizCall!;
+        bizAttached.redeem!(bizCall, active);
+        await expect(
+          businessOnlyExecution.authority.withScheduledDispatch!(
+            bizCall,
+            active,
+            businessOnlyDispatch,
+          ),
+        ).rejects.toMatchObject({ code: 'AUTHORIZATION_DENIED' });
+        await expect(
+          pool.begin((tx) =>
+            businessOnlyExecution.authority.withScheduledDispatch!(
+              bizCall,
+              active,
+              businessOnlyDispatch,
+              tx as unknown as Parameters<
+                NonNullable<
+                  typeof businessOnlyExecution.authority.withScheduledDispatch
+                >
+              >[3],
+            ),
+          ),
+        ).rejects.toMatchObject({ code: 'AUTHORIZATION_DENIED' });
+        expect(businessOnlyDispatch).not.toHaveBeenCalled();
+      }
+
       for (const { execution, call, carrierReads } of turns) {
         const scheduledDispatch = execution.authority.withScheduledDispatch!;
+        const prepareTurn = execution.authority.withFirstWritePreparation!;
         writes.push(
-          pool.begin(async (tx) => {
-            const [connection] = await tx<
-              { pid: number }[]
-            >`select pg_backend_pid() as pid`;
-            occupied.add(connection!.pid);
-            if (occupied.size === poolSize) allOccupied.resolve();
-            // Every first write must reuse its held transaction, even when
-            // there are no spare connections for the Run and A4 reads.
-            await allOccupied.promise;
-            active.throwIfAborted();
-            await scheduledDispatch(
-              call,
-              active,
-              async (allowed) => {
-                allowed.throwIfAborted();
-                expect(carrierReads.has(tx)).toBe(true);
-                delivered.push(call.execution.runId);
-              },
-              tx as unknown as Parameters<typeof scheduledDispatch>[3],
-            );
-          }),
+          prepareTurn(call, active, () =>
+            pool.begin(async (tx) => {
+              const [connection] = await tx<
+                { pid: number }[]
+              >`select pg_backend_pid() as pid`;
+              occupied.add(connection!.pid);
+              if (occupied.size === poolSize) allOccupied.resolve();
+              // Every first write must reuse its held transaction, even when
+              // there are no spare connections for the Run and A4 reads.
+              await allOccupied.promise;
+              active.throwIfAborted();
+              await scheduledDispatch(
+                call,
+                active,
+                async (allowed) => {
+                  allowed.throwIfAborted();
+                  expect(carrierReads.has(tx)).toBe(true);
+                  delivered.push(call.execution.runId);
+                },
+                tx as unknown as Parameters<typeof scheduledDispatch>[3],
+              );
+            }),
+          ),
         );
       }
       await Promise.race([
@@ -12681,6 +13803,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       const { execution, call, runtimeStop } = turns[0]!;
       const write = vi.fn(async () => {});
       const scheduledDispatch = execution.authority.withScheduledDispatch!;
+      const prepareFirst = execution.authority.withFirstWritePreparation!;
 
       const rollback = Error('restore the persisted evidence');
       const dispatchWith = (tx: TransactionSql) =>
@@ -12691,55 +13814,63 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           tx as unknown as Parameters<typeof scheduledDispatch>[3],
         );
       await expect(
-        db.begin(async (tx) => {
-          await tx`update allrice_runs
-            set execution_spec=execution_spec || ${tx.json({ rootSessionId: randomUUID() })}
-            where id=${call.execution.runId}`;
-          await expect(dispatchWith(tx)).rejects.toMatchObject({
-            code: 'AUTHORIZATION_DENIED',
-          });
-          throw rollback;
-        }),
+        prepareFirst(call, active, () =>
+          db.begin(async (tx) => {
+            await tx`update allrice_runs
+              set execution_spec=execution_spec || ${tx.json({ rootSessionId: randomUUID() })}
+              where id=${call.execution.runId}`;
+            await expect(dispatchWith(tx)).rejects.toMatchObject({
+              code: 'AUTHORIZATION_DENIED',
+            });
+            throw rollback;
+          }),
+        ),
       ).rejects.toBe(rollback);
       await expect(
-        db.begin(async (tx) => {
-          await tx`update allrice_run_events
-            set payload=payload || ${tx.json({ cursor: 45 })}
-            where run_id=${call.execution.runId} and id=${call.execution.executionId}`;
-          await expect(dispatchWith(tx)).rejects.toMatchObject({
-            code: 'AUTHORIZATION_DENIED',
-          });
-          throw rollback;
-        }),
+        prepareFirst(call, active, () =>
+          db.begin(async (tx) => {
+            await tx`update allrice_run_events
+              set payload=payload || ${tx.json({ cursor: 45 })}
+              where run_id=${call.execution.runId} and id=${call.execution.executionId}`;
+            await expect(dispatchWith(tx)).rejects.toMatchObject({
+              code: 'AUTHORIZATION_DENIED',
+            });
+            throw rollback;
+          }),
+        ),
       ).rejects.toBe(rollback);
       await expect(
-        db.begin(async (tx) => {
-          await tx`update allrice_d_entry_account_hosts set job_id=${randomUUID()}
-            where person_id=${call.vm.personId}`;
-          await expect(dispatchWith(tx)).rejects.toMatchObject({
-            code: 'RUNTIME_NOT_READY',
-          });
-          throw rollback;
-        }),
+        prepareFirst(call, active, () =>
+          db.begin(async (tx) => {
+            await tx`update allrice_d_entry_account_hosts set job_id=${randomUUID()}
+              where person_id=${call.vm.personId}`;
+            await expect(dispatchWith(tx)).rejects.toMatchObject({
+              code: 'RUNTIME_NOT_READY',
+            });
+            throw rollback;
+          }),
+        ),
       ).rejects.toBe(rollback);
 
       const stopped = Error('fixture account runtime stopped');
       await expect(
-        pool.begin(async (tx) => {
-          await scheduledDispatch(
-            call,
-            active,
-            async (beforeWire) => {
-              // The SQL and native proof are complete. The task runtime can
-              // still stop while transport is about to write its first bytes.
-              runtimeStop.abort(stopped);
-              expect(active.aborted).toBe(false);
-              beforeWire.throwIfAborted();
-              await write();
-            },
-            tx as unknown as Parameters<typeof scheduledDispatch>[3],
-          );
-        }),
+        prepareFirst(call, active, () =>
+          pool.begin(async (tx) => {
+            await scheduledDispatch(
+              call,
+              active,
+              async (beforeWire) => {
+                // The SQL and native proof are complete. The task runtime can
+                // still stop while transport is about to write its first bytes.
+                runtimeStop.abort(stopped);
+                expect(active.aborted).toBe(false);
+                beforeWire.throwIfAborted();
+                await write();
+              },
+              tx as unknown as Parameters<typeof scheduledDispatch>[3],
+            );
+          }),
+        ),
       ).rejects.toBe(stopped);
       expect(write).not.toHaveBeenCalled();
     } finally {
