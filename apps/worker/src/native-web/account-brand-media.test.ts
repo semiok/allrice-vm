@@ -776,7 +776,7 @@ it('rechecks ordinary frames before BrandMedia use and drops unproved compaction
     step: number,
     text: string,
     receipt?: {
-      modelMemoryDigest: string;
+      modelMemoryDigest?: string;
       brandMediaGrant?: {
         version: 1;
         sessionId: string;
@@ -784,6 +784,7 @@ it('rechecks ordinary frames before BrandMedia use and drops unproved compaction
         human: boolean;
         replayed: boolean;
         history: BrandMediaHistoryProof[];
+        memoryDigest?: string;
       };
     },
   ) => {
@@ -852,7 +853,22 @@ it('rechecks ordinary frames before BrandMedia use and drops unproved compaction
         history: [],
       },
     });
-    const legacy = appendReply(2, '缺少记忆记录的旧回复');
+    const legacy = appendReply(2, '合并输入步骤未记录来源的回复');
+    const unbranded = appendReply(3, '无品牌安装时读到的资料正文', {
+      modelMemoryDigest: 'sha256:' + 'c'.repeat(64),
+    });
+    const olderDigest = 'sha256:' + 'd'.repeat(64);
+    const older = appendReply(4, '旧步骤证明中的记忆内容', {
+      brandMediaGrant: {
+        version: 1,
+        sessionId: agent.id,
+        grant: oldGrant,
+        human: true,
+        replayed: false,
+        history: [],
+        memoryDigest: olderDigest,
+      },
+    });
     session.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
     session.append('turn/start', { turn: 2 });
     session.append('user/message', next, append);
@@ -868,6 +884,17 @@ it('rechecks ordinary frames before BrandMedia use and drops unproved compaction
     expect(live.history).toContainEqual(
       expect.objectContaining({ kind: 'link' }),
     );
+    expect(
+      readAccountToolDisclosure(
+        session.snapshotEvents(),
+        () => false,
+      ).brandFrames.get(older[0].id)?.memoryDigest,
+    ).toBe(olderDigest);
+    const unproved = await brand.prepare(
+      { ...request, messages: [first, ...legacy, next] },
+      joinContextSections,
+    );
+    expect(unproved.request.messages).toEqual([first, next]);
     readable = false;
     const removedSource = await brand.prepare(request, joinContextSections);
     expect(removedSource.request.messages).toEqual([first, next]);
@@ -877,6 +904,11 @@ it('rechecks ordinary frames before BrandMedia use and drops unproved compaction
     await brand.observe(agent, signal);
     const removedGrant = await brand.prepare(request, joinContextSections);
     expect(removedGrant.request.messages).toEqual([first, next]);
+    const withoutModule = await brand.prepare(
+      { ...request, messages: [first, ...unbranded, next] },
+      joinContextSections,
+    );
+    expect(withoutModule.request.messages).toEqual([first, next]);
     const compacted = await brand.prepare(
       {
         ...request,

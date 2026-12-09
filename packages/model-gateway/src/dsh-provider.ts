@@ -16,6 +16,7 @@ import type {
 } from '@allrice/contracts';
 import {
   isModelCallReference,
+  MODEL_BRAND_MEDIA_MEMORY_FIELD,
   MODEL_BRAND_MEDIA_MEMORY_HEADER,
   MODEL_CALL_REFERENCE_HEADER,
   MODEL_CALL_RECIPIENT_HEADER,
@@ -79,7 +80,6 @@ type ManagedGuestModelCall = {
         subagentGrantEpoch?: string;
         brandMediaGrant?: string;
         brandMediaHistory?: readonly BrandMediaHistoryProof[];
-        brandMediaMemoryFrames?: BrandMediaMemoryFrames;
       } & TeamHistory
     >,
     signal: AbortSignal,
@@ -307,9 +307,6 @@ export class GatewayLlmAdapter extends LlmAdapter {
           }),
           ...(brand?.grant && { brandMediaGrant: brand.grant }),
           ...(brand?.history?.length && { brandMediaHistory: brand.history }),
-          ...(brand?.memoryFrames && {
-            brandMediaMemoryFrames: brand.memoryFrames,
-          }),
         };
         const issued = this.managed.managedStream
           ? await this.managed.resolveCallReference(
@@ -343,6 +340,24 @@ export class GatewayLlmAdapter extends LlmAdapter {
         team?.recordDispatch?.();
         validateToolCallIds = team?.validateToolCallIds;
         recordBrandMediaMemory = team?.recordBrandMediaMemory;
+        if (brand?.memoryFrames?.length) {
+          const frames = new Map(
+            brand.memoryFrames.map(({ messageId, digest }) => [
+              messageId,
+              digest,
+            ]),
+          );
+          options = {
+            ...options,
+            messages: options.messages.map((message) => {
+              const digest =
+                message.role === 'assistant' && frames.get(message.id);
+              return digest
+                ? { ...message, [MODEL_BRAND_MEDIA_MEMORY_FIELD]: digest }
+                : message;
+            }),
+          };
+        }
       }
       yield* this.streamRequest(
         options,

@@ -1,5 +1,4 @@
 import type {
-  BrandMediaMemoryFrames,
   ExecutionContext,
   RequestContext,
   RuntimeRunUsage,
@@ -19,6 +18,7 @@ export const MODEL_STREAMS_PER_PERSON = 8 as const;
 export const MODEL_CALL_REFERENCE_HEADER = 'x-allrice-model-call-reference';
 export const MODEL_CALL_RECIPIENT_HEADER = 'x-allrice-model-call-recipient';
 export const MODEL_BRAND_MEDIA_MEMORY_HEADER = 'x-allrice-brand-media-memory';
+export const MODEL_BRAND_MEDIA_MEMORY_FIELD = 'brandMediaMemoryDigest';
 export const isModelCallReference = (value: unknown): value is string =>
   typeof value === 'string' && /^[A-Za-z0-9_-]{43}$/.test(value);
 
@@ -115,11 +115,8 @@ export interface ModelGatewayAuthority {
   /** Holds live browser authority and applicable model-pool grants through the
    * first write, joining the trusted-context transaction if present. */
   requiresCompleteModelRequest?(binding: ModelCallBinding): boolean;
-  /** Guest history candidates owned by this exact admitted call. An empty
-   * array requests a receipt for the sealed context of the new step. */
-  readBrandMediaMemoryFrames?(
-    binding: ModelCallBinding,
-  ): Readonly<BrandMediaMemoryFrames> | undefined;
+  /** The admitted ordinary account call can attest its actual memory input. */
+  recordsBrandMediaMemory?(binding: ModelCallBinding): boolean;
   withAccountModelDispatch?(
     binding: ModelCallBinding,
     signal: AbortSignal,

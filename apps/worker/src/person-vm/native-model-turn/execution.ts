@@ -134,8 +134,8 @@ type Installed = Awaited<
   assertCall: ModelGatewayAuthority['assertCall'];
   hasAccountAttribution(call: ModelCallBinding): boolean;
   requiresCompleteModelRequest(call: ModelCallBinding): boolean;
-  readBrandMediaMemoryFrames: NonNullable<
-    ModelGatewayAuthority['readBrandMediaMemoryFrames']
+  recordsBrandMediaMemory: NonNullable<
+    ModelGatewayAuthority['recordsBrandMediaMemory']
   >;
   teamModelDispatchGuard: NonNullable<
     ProductionNativeModelExecution['authority']['teamModelDispatchGuard']
@@ -207,8 +207,8 @@ export function createProductionNativeModelExecution(
       requiresCompleteModelRequest(call) {
         return installed?.requiresCompleteModelRequest(call) ?? false;
       },
-      readBrandMediaMemoryFrames(call) {
-        return installed?.readBrandMediaMemoryFrames(call);
+      recordsBrandMediaMemory(call) {
+        return installed?.recordsBrandMediaMemory(call) ?? false;
       },
       lockAccountExecution(call, signal, transaction, readLockedPrincipal) {
         if (!installed) return reject();
@@ -2916,7 +2916,7 @@ export function createProductionNativeModelExecution(
             calls.get(call.native.callId)?.account?.brandMediaGrant,
           );
         },
-        readBrandMediaMemoryFrames(call) {
+        recordsBrandMediaMemory(call) {
           const entry = calls.get(call.native.callId);
           if (
             !entry?.account ||
@@ -2929,15 +2929,14 @@ export function createProductionNativeModelExecution(
             entry.account.rootRelay ||
             call.context.actor.type !== 'user'
           )
-            return;
+            return false;
           if (
             !entry.delivery ||
             !entry.persisted ||
             JSON.stringify(call) !== JSON.stringify(entry.call)
           )
             return reject();
-          // An ordinary step can later be part of BrandMedia history.
-          return entry.account.brandMediaMemoryFrames ?? [];
+          return true;
         },
         teamModelDispatchGuard(call, signal) {
           const entry = calls.get(call.native.callId);

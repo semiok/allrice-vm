@@ -564,11 +564,13 @@ export function createAccountBrandMedia(
             }
           : undefined;
       const memoryFrames: BrandMediaMemoryFrames | undefined =
-        historyGrant && proof && proof.human && !automationInputId
+        proof &&
+        proof.human &&
+        proof.agent.id === request.sessionId &&
+        currentInput >= 0 &&
+        !automationInputId
           ? []
           : undefined;
-      const withoutMemoryAuthority =
-        Boolean(request.purpose || automationInputId) || !proof || !proof.human;
       const history =
         request.sessionId &&
         (automationInputId ||
@@ -619,17 +621,15 @@ export function createAccountBrandMedia(
             ? disclosure?.brandFrames.get(message.id)
             : undefined;
         if (
-          !memoryFrames &&
           message.role === 'assistant' &&
           ((request.purpose && !frame?.memoryDigest) ||
-            ((withoutMemoryAuthority || frame?.branded) &&
+            ((!memoryFrames || (frame?.branded && !frame.sameGrant)) &&
               usesBrandMediaMemory(frame)))
         )
           withheldFrames.add(message.id);
         if (
           message.role === 'assistant' &&
           frame &&
-          (frame.branded || memoryFrames || withoutMemoryAuthority) &&
           (frame.history.length || frame.replayed || frame.unproven)
         )
           sourceFrames.set(message.id, frame);
@@ -659,7 +659,7 @@ export function createAccountBrandMedia(
       }
       collect(currentResults.keys());
       for (const frame of sourceFrames.values())
-        if (memoryFrames && (!frame.branded || frame.sameGrant))
+        if (historyGrant && memoryFrames && (!frame.branded || frame.sameGrant))
           for (const pin of frame.history)
             sources.set(brandMediaHistoryKey(pin), pin);
       collect(
@@ -716,6 +716,7 @@ export function createAccountBrandMedia(
       );
       for (const [id, frame] of sourceFrames)
         if (
+          !historyGrant ||
           !memoryFrames ||
           (frame.branded && !frame.sameGrant) ||
           !frame.memoryDigest ||

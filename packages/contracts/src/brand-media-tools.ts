@@ -52,17 +52,7 @@ export const BrandMediaHistoryReadSchema = z.strictObject({
     .min(1)
     .max(brandMediaHistoryLimit),
 });
-export const BrandMediaMemoryFramesSchema = z
-  .array(
-    z.strictObject({
-      messageId: z.string().min(1).max(256),
-      digest: z.string().regex(/^sha256:[a-f0-9]{64}$/u),
-    }),
-  )
-  .max(128);
-export type BrandMediaMemoryFrames = z.infer<
-  typeof BrandMediaMemoryFramesSchema
->;
+export type BrandMediaMemoryFrames = { messageId: string; digest: string }[];
 export const BrandMediaToolArticleSchema = z
   .object({
     articleId: z.uuid(),

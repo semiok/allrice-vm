@@ -11,7 +11,6 @@ import {
   sameDEntryAccountHost,
   sameDEntryAccountVm,
   type BrandMediaHistoryProof,
-  type BrandMediaMemoryFrames,
   type ContentPrincipal,
   type DEntryGoalModelReceipt,
   type RequestContext,
@@ -147,7 +146,6 @@ export function createProductionAccountModel(
       subagentGrantEpoch?: string;
       brandMediaGrant?: string;
       brandMediaHistory?: BrandMediaHistoryProof[];
-      brandMediaMemoryFrames?: BrandMediaMemoryFrames;
     },
     kind: NativeModelAttemptKind,
     caller: AbortSignal,
@@ -840,11 +838,7 @@ export function createProductionAccountModel(
       !messages &&
       !goalInput &&
       kind === 'assistant';
-    if (
-      (wanted.brandMediaHistory || wanted.brandMediaMemoryFrames?.length) &&
-      !brandMediaHistoryScope
-    )
-      return denied();
+    if (wanted.brandMediaHistory && !brandMediaHistoryScope) return denied();
     const mentions = new Set(
       wanted.brandMediaHistory?.flatMap((proof) => {
         if (proof.kind === 'link') return ['material'];
@@ -1525,9 +1519,6 @@ export function createProductionAccountModel(
           }
         : undefined,
       brandMediaGrant: wanted.brandMediaGrant,
-      brandMediaMemoryFrames: brandMediaHistoryScope
-        ? wanted.brandMediaMemoryFrames
-        : undefined,
       brandMediaAi: Boolean(brandMediaAi),
       session,
       root: root.binding,

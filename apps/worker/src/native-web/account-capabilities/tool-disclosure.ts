@@ -194,12 +194,19 @@ export function readAccountToolDisclosure(
             brandMediaCompaction === brandMediaCompactionPolicy);
       if (phase === 'assistant' && step && anchor === step.anchor) {
         step.projected = projected;
+        const legacyDigest =
+          brandMediaGrant &&
+          typeof brandMediaGrant === 'object' &&
+          'memoryDigest' in brandMediaGrant
+            ? brandMediaGrant.memoryDigest
+            : undefined;
+        const recordedMemory = modelMemoryDigest ?? legacyDigest;
         const memoryDigest =
           kind === 'brand-media' &&
           disclosurePolicy === accountDisclosurePolicy &&
-          typeof modelMemoryDigest === 'string' &&
-          /^sha256:[a-f0-9]{64}$/u.test(modelMemoryDigest)
-            ? modelMemoryDigest
+          typeof recordedMemory === 'string' &&
+          /^sha256:[a-f0-9]{64}$/u.test(recordedMemory)
+            ? recordedMemory
             : undefined;
         if (memoryDigest)
           step.brandFrame = {
@@ -386,7 +393,18 @@ export function readAccountToolDisclosure(
             : undefined;
         const projected = currentStep?.projected === true;
         const authorizedReply = currentStep?.authorized === true;
-        const frame = currentStep?.brandFrame;
+        const unprovenSource = unprovenBrandData || hasUnprovenFileInput;
+        const frame =
+          currentStep?.brandFrame ??
+          (kind === 'brand-media' && (turnSources.size || unprovenSource)
+            ? {
+                branded: false,
+                history: [],
+                sameGrant: false,
+                replayed: false,
+                unproven: true as const,
+              }
+            : undefined);
         let frameHistory: BrandMediaHistoryProof[] | undefined;
         afterMemoryFrame =
           kind === 'brand-media' &&
@@ -400,7 +418,7 @@ export function readAccountToolDisclosure(
           brandFrames.set(id, {
             ...frame,
             history: frameHistory,
-            ...((unprovenBrandData || hasUnprovenFileInput) && {
+            ...(unprovenSource && {
               unproven: true as const,
             }),
           });
