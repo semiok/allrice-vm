@@ -7,6 +7,7 @@ import {
   createEmployeeInstance,
   createSession,
   dEntryReleasePolicyKey,
+  updateEmployeeInstance,
 } from '@allrice/database';
 import { TYPERT_REMOTE } from '@deepseek-ai/dsh-schedule/remote';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -146,7 +147,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       const directory = vi.fn(async () => {
         throw Error('Unexpected full root directory');
       });
-      return { db, context, host, selector, directory };
+      return { db, context, host, selector, directory, employee };
     }
 
     // The test Guest can delay the offer ACK or the exact operation. The
@@ -164,8 +165,9 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               );
             await current(caller);
             await afterMarker();
-            await admit(caller);
+            const assertAdmitted = await admit(caller);
             caller.throwIfAborted();
+            assertAdmitted();
             const deleted = await nativeDelete();
             const { request } = TYPERT_REMOTE.methods[endpoint]
               .input()
@@ -197,12 +199,9 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       expect(counts).toEqual({ idle: 0, advisory: 0 });
     }
 
-    it('joins the shared first-write fence before offering, then awaits the Guest with no PG locks', async () => {
-      const f = await setup();
+    async function holdSharedFirstWrite(f: Awaited<ReturnType<typeof setup>>) {
       const shared = deferredPromptFact<void>();
       const releaseShared = deferredPromptFact<void>();
-      const offered = deferredPromptFact<void>();
-      const confirm = deferredPromptFact<void>();
       const priorWrite = f.db.begin(async (tx) => {
         expect(
           await lockAccountSchedule(
@@ -217,6 +216,26 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       });
       void priorWrite.catch(shared.reject);
       await shared.promise;
+      return { priorWrite, releaseShared };
+    }
+
+    async function observeExclusiveWait(db: typeof fixture.db) {
+      await vi.waitFor(
+        async () => {
+          const [waiting] = await db<{ waiting: boolean }[]>`
+            select exists (select 1 from pg_locks l join pg_stat_activity a using (pid)
+              where a.datname=current_database() and l.locktype='advisory' and not l.granted) waiting`;
+          expect(waiting?.waiting).toBe(true);
+        },
+        { timeout: 2_000, interval: 10 },
+      );
+    }
+
+    it('joins the shared first-write fence before offering, then awaits the Guest with no PG locks', async () => {
+      const f = await setup();
+      const { priorWrite, releaseShared } = await holdSharedFirstWrite(f);
+      const offered = deferredPromptFact<void>();
+      const confirm = deferredPromptFact<void>();
       const nativeDelete = vi.fn(async () => {
         offered.resolve();
         await confirm.promise;
@@ -236,15 +255,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       void offered.promise.catch(() => {});
       void result.catch(offered.reject);
       try {
-        await vi.waitFor(
-          async () => {
-            const [waiting] = await f.db<{ waiting: boolean }[]>`
-            select exists (select 1 from pg_locks l join pg_stat_activity a using (pid)
-              where a.datname=current_database() and l.locktype='advisory' and not l.granted) waiting`;
-            expect(waiting?.waiting).toBe(true);
-          },
-          { timeout: 2_000, interval: 10 },
-        );
+        await observeExclusiveWait(f.db);
         expect(nativeDelete).not.toHaveBeenCalled();
         releaseShared.resolve();
         await priorWrite;
@@ -297,6 +308,86 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         code: 'authorization_denied',
       });
       expect(nativeDelete).not.toHaveBeenCalled();
+    });
+
+    it('declines the native write when the login expires during the exclusive fence wait', async () => {
+      const f = await setup();
+      const { priorWrite, releaseShared } = await holdSharedFirstWrite(f);
+      const nativeDelete = vi.fn(async () => true);
+      const guest = owner(async () => {
+        await f.db`update allrice_sessions set expires_at=clock_timestamp() + interval '300ms'
+          where id=${f.context.sessionId}`;
+      }, nativeDelete);
+      const result = readProductionAccountSchedule(
+        {
+          ...f,
+          owner: guest,
+          assertCurrent: async (active) => active.throwIfAborted(),
+        },
+        'schedule/delete',
+        { request: f.selector },
+        signal,
+      );
+      void result.catch(() => {});
+      try {
+        await observeExclusiveWait(f.db);
+        await vi.waitFor(
+          async () => {
+            const [login] = await f.db<{ expired: boolean }[]>`
+              select expires_at <= clock_timestamp() as expired
+              from allrice_sessions where id=${f.context.sessionId}`;
+            expect(login?.expired).toBe(true);
+          },
+          { timeout: 500, interval: 10 },
+        );
+        expect(nativeDelete).not.toHaveBeenCalled();
+      } finally {
+        releaseShared.resolve();
+        await priorWrite;
+      }
+      await expect(result).rejects.toMatchObject({
+        code: 'authorization_denied',
+      });
+      expect(nativeDelete).not.toHaveBeenCalled();
+    });
+
+    it('withholds publication when the employee revision changes while awaiting the native receipt', async () => {
+      const f = await setup();
+      const offered = deferredPromptFact<void>();
+      const confirm = deferredPromptFact<void>();
+      const nativeDelete = vi.fn(async () => {
+        offered.resolve();
+        await confirm.promise;
+        return true;
+      });
+      const result = readProductionAccountSchedule(
+        {
+          ...f,
+          owner: owner(async () => {}, nativeDelete),
+          assertCurrent: async (active) => active.throwIfAborted(),
+        },
+        'schedule/delete',
+        { request: f.selector },
+        signal,
+      );
+      void result.catch(offered.reject);
+      try {
+        await offered.promise;
+        await noGuestWaitLocks(f.db, 'awaiting receipt before revision change');
+        const edited = await updateEmployeeInstance(f.context, f.employee.id, {
+          workspaceId: f.employee.workspaceId,
+          requestId: randomUUID(),
+          expectedRevision: f.employee.revision,
+          profile: { name: '已更新的定时事务员工' },
+        });
+        expect(edited.revision).not.toBe(f.employee.revision);
+      } finally {
+        confirm.resolve();
+      }
+      await expect(result).rejects.toMatchObject({
+        code: 'authorization_denied',
+      });
+      expect(nativeDelete).toHaveBeenCalledOnce();
     });
 
     it('denies foreign scope and preserves the denial for a sibling or missing native task', async () => {

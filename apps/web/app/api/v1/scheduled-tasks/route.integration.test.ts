@@ -5,16 +5,20 @@ import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { AutomationCatalogSchema } from '@allrice/contracts';
 import {
+  authenticateSession,
   changeRecurringTask,
   createChatSession,
+  createEmployeeInstance,
   createOnceTask,
   createRecurringTask,
   createSession,
   initializeNativeOncePartition,
   initializeNativeRecurringPartition,
 } from '@allrice/database';
-import { createP27CodexWorkerFixture } from '../../../../../../scripts/acceptance/runtime/p27-codex-worker-fixture.ts';
 import * as database from '../../../../../../packages/database/src/core/client.ts';
+import { approveSyntheticCurrentEmployeeExecution } from '../../../../../../packages/database/src/current-execution.fixture.ts';
+import { createRunAuthorityFixture } from '../../../../../../packages/database/src/run-authority.fixture.ts';
+import { createRuntimeFixtureDatabase } from '../../../../../../packages/database/src/runtime.fixture.ts';
 import { GET as detail } from './[taskId]/route';
 import { GET as list } from './route';
 
@@ -53,18 +57,44 @@ function planSummary(plan: PgPlan): unknown[] {
 describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
   'scheduled-tasks HTTP catalog on PostgreSQL',
   () => {
-    let f: Awaited<ReturnType<typeof createP27CodexWorkerFixture>>;
+    async function setupAccount(db: typeof fixture.db) {
+      const { org, workspace, user, assignment } =
+        await createRunAuthorityFixture(db, { configure: false });
+      const { token } = await createSession(user);
+      const context = await authenticateSession(token, {
+        organizationId: org,
+        workspaceId: workspace,
+      });
+      if (!context) throw Error('Unable to authenticate the fixture account');
+      const employee = await createEmployeeInstance(context, {
+        assignmentId: assignment,
+        workspaceId: workspace,
+        requestId: randomUUID(),
+        profile: { name: '定时任务夹具员工' },
+      });
+      credentials.token = token;
+      return {
+        db,
+        context,
+        employee,
+        organizationId: org,
+        workspaceId: workspace,
+        ownerId: user,
+        assignmentId: assignment,
+      };
+    }
+    let fixture: Awaited<ReturnType<typeof createRuntimeFixtureDatabase>>;
+    let f: Awaited<ReturnType<typeof setupAccount>>;
     let root: string;
     beforeAll(async () => {
       vi.stubEnv('ALLRICE_NATIVE_ONCE_ENABLED', '1');
       vi.stubEnv('ALLRICE_NATIVE_RECURRING_ENABLED', '1');
       vi.stubEnv('ALLRICE_NATIVE_CALENDAR_ENABLED', '1');
       vi.stubEnv('ALLRICE_EXPERIENCE_REVIEW_ENABLED', '0');
-      f = await createP27CodexWorkerFixture({
-        allowCiDatabase: true,
-        personalProfile: 'writable',
-      });
-      vi.spyOn(database, 'getDatabase').mockReturnValue(f.db);
+      approveSyntheticCurrentEmployeeExecution();
+      fixture = await createRuntimeFixtureDatabase({ ownSchemaOnly: true });
+      vi.spyOn(database, 'getDatabase').mockReturnValue(fixture.db);
+      f = await setupAccount(fixture.db);
       root = await realpath(await mkdtemp(join(tmpdir(), 'schedule-http-')));
       const once = {
         artifactId: 'sha256:' + 'a'.repeat(64),
@@ -84,13 +114,12 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       );
       await initializeNativeOncePartition(once);
       await initializeNativeRecurringPartition(recurring);
-      credentials.token = (await createSession(f.ownerId)).token;
       await readList('warm-up', { query: 'T4 unseeded' });
     }, 120_000);
     afterAll(async () => {
       vi.restoreAllMocks();
       try {
-        await f?.close();
+        await fixture?.close();
       } finally {
         if (root) await rm(root, { recursive: true, force: true });
         vi.unstubAllEnvs();
@@ -184,6 +213,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       return createChatSession(f.context, {
         workspaceId: f.workspaceId,
         employeeAssignmentId: f.assignmentId,
+        employeeInstanceId: f.employee.id,
         title,
       });
     }

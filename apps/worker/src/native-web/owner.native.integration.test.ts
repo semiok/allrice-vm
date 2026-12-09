@@ -1252,7 +1252,7 @@ it
           expect(scheduleUpdates).toBe(0);
           expect(f.owner.revoked.aborted).toBe(false);
           const previousGuard = guard();
-          const rejected = new Error('Current schedule admission was revoked');
+          const rejected = new Error('Current schedule admission expired');
           await expect(
             f.owner.runSchedule(
               'schedule/update',
@@ -1262,7 +1262,9 @@ it
               async () => {
                 expect(guard()()).toBe(false);
                 expect(previousGuard()).toBe(true);
-                throw rejected;
+                return () => {
+                  throw rejected;
+                };
               },
             ),
           ).rejects.toBe(rejected);
@@ -1282,6 +1284,7 @@ it
               expect(guard()()).toBe(false);
               expect(beforeUpdate()).toBe(true);
               expect(scheduleUpdates).toBe(0);
+              return () => checking.throwIfAborted();
             },
           );
           let pendingUpdate!: () => boolean;

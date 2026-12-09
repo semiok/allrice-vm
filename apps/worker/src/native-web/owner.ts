@@ -1217,13 +1217,14 @@ export async function openNativeWebOwner(input: {
   const scheduleSelector = z.object({
     request: z.object({ sessionId: z.string(), id: z.string() }),
   });
+  type ScheduleWriteAdmission = (signal: AbortSignal) => Promise<() => void>;
   async function mutateSchedule<T>(
     { sessionId, id }: z.infer<typeof scheduleSelector>['request'],
     caller: AbortSignal,
     deadline: AbortSignal,
     current: AbortSignal,
     read: (signal: AbortSignal) => Promise<T>,
-    admitWrite?: (signal: AbortSignal) => Promise<void>,
+    admitWrite?: ScheduleWriteAdmission,
   ) {
     if (admitWrite && !writeCarrierReady)
       throw new PersonVmError('RUNTIME_NOT_READY');
@@ -1277,8 +1278,9 @@ export async function openNativeWebOwner(input: {
         current.throwIfAborted();
         // Admission completes on the host before sending the exact native
         // mutation. Keep the same marker until the Guest proves settlement.
-        await admitWrite?.(current);
+        const assertAdmitted = await admitWrite?.(current);
         current.throwIfAborted();
+        assertAdmitted?.();
         // The short exclusive fence has joined earlier first writes. A
         // pending marker blocks new guards without invalidating those writers.
         if (previous) previous.current = false;
@@ -2324,7 +2326,7 @@ export async function openNativeWebOwner(input: {
         args: Record<string, unknown>,
         assertCurrent: (signal: AbortSignal) => Promise<void>,
         caller: AbortSignal,
-        admitWrite?: (signal: AbortSignal) => Promise<void>,
+        admitWrite?: ScheduleWriteAdmission,
       ) {
         const method = SCHEDULE_REMOTE.methods[endpoint];
         const parsed = method.input({ strict: true }).create().parse(args);
