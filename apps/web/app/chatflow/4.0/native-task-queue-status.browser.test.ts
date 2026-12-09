@@ -818,4 +818,171 @@ suite('A4 queue display with the real hook and native button', () => {
       await page.close();
     }
   });
+
+  it('keeps editor locked until post-PATCH GET refresh completes and clears stale rows when post-PATCH GET fails', async () => {
+    const page = await browser.newPage({
+      viewport: { width: 390, height: 800 },
+    });
+    const ids = {
+      thread: randomUUID(),
+      login: randomUUID(),
+      viewer: randomUUID(),
+      organization: randomUUID(),
+    };
+    const firstId = randomUUID();
+    const secondId = randomUUID();
+    let patchCount = 0;
+    let holdNextGet = false;
+    let failGet503 = false;
+    let releaseGet!: () => void;
+    let getReached!: () => void;
+    const getHeld = new Promise<void>((resolve) => {
+      releaseGet = resolve;
+    });
+    const getSeen = new Promise<void>((resolve) => {
+      getReached = resolve;
+    });
+    let patchOutcome: 'edited' | 'already_started' | 'not_editable' = 'edited';
+    let firstText = '初始第一条';
+    const secondText = '初始第二条';
+    try {
+      await page.route('**/api/v1/me/native-task-queue*', async (route) => {
+        const request = route.request();
+        if (request.method() === 'PATCH') {
+          patchCount += 1;
+          if (patchOutcome === 'edited') {
+            firstText = (request.postDataJSON() as { text: string }).text;
+            holdNextGet = true;
+          } else {
+            failGet503 = true;
+          }
+          await route.fulfill({ json: { outcome: patchOutcome } });
+          return;
+        }
+        if (holdNextGet) {
+          holdNextGet = false;
+          getReached();
+          await getHeld;
+        }
+        if (failGet503) {
+          await route.fulfill({ status: 503, json: {} });
+          return;
+        }
+        await route.fulfill({
+          json: {
+            activeLimit: 4,
+            nextCursor: null,
+            tasks: [
+              {
+                id: firstId,
+                workspaceId: randomUUID(),
+                employeeInstanceId: randomUUID(),
+                threadId: ids.thread,
+                source: 'prompt',
+                state: 'queued',
+                enqueuedAt: '2026-12-08T00:00:00.000Z',
+                editableText: firstText,
+              },
+              {
+                id: secondId,
+                workspaceId: randomUUID(),
+                employeeInstanceId: randomUUID(),
+                threadId: ids.thread,
+                source: 'prompt',
+                state: 'queued',
+                enqueuedAt: '2026-12-08T00:00:01.000Z',
+                editableText: secondText,
+              },
+            ],
+          },
+        });
+      });
+      await page.goto(
+        origin + '/?' + new URLSearchParams({ ...ids, theme: 'light' }),
+      );
+      const queue = page.getByRole('group', { name: '任务队列' });
+      const firstRow = queue
+        .getByRole('listitem')
+        .filter({ hasText: '初始第一条' });
+      await firstRow.getByRole('button', { name: '编辑', exact: true }).click();
+      const editor = queue.getByRole('textbox', {
+        name: '编辑排队消息',
+        exact: true,
+      });
+      await editor.fill('保存中防重发');
+      await queue.getByRole('button', { name: '保存', exact: true }).click();
+
+      // Wait until PATCH settled and post-PATCH GET refresh is held in flight.
+      await getSeen;
+      const saving = queue.getByRole('button', {
+        name: '正在保存…',
+        exact: true,
+      });
+      expect(await saving.isDisabled()).toBe(true);
+      expect(
+        await queue
+          .getByRole('button', { name: '取消编辑', exact: true })
+          .isDisabled(),
+      ).toBe(true);
+      await editor.focus();
+      await editor.pressSequentially('额外输入');
+      await editor.press('Enter');
+      await editor.press('Escape');
+      expect(await editor.isVisible()).toBe(true);
+      expect(await editor.inputValue()).toBe('保存中防重发');
+      expect(patchCount).toBe(1);
+
+      // Releasing post-PATCH GET closes editor and restores focus without double PATCH.
+      releaseGet();
+      await editor.waitFor({ state: 'detached' });
+      expect(patchCount).toBe(1);
+      await queue.getByText('保存中防重发', { exact: true }).waitFor();
+
+      // already_started + 503 refresh optimistically removes the stale queued row.
+      patchOutcome = 'already_started';
+      await queue
+        .getByRole('listitem')
+        .filter({ hasText: '保存中防重发' })
+        .getByRole('button', { name: '编辑', exact: true })
+        .click();
+      await editor.fill('已开始编辑');
+      await queue.getByRole('button', { name: '保存', exact: true }).click();
+      await queue
+        .getByRole('alert')
+        .getByText('任务已开始，无法编辑。')
+        .waitFor();
+      await editor.waitFor({ state: 'detached' });
+      expect(
+        await queue
+          .getByRole('listitem')
+          .filter({ hasText: '保存中防重发' })
+          .count(),
+      ).toBe(0);
+
+      // not_editable + 503 refresh clears editableText immediately so stale edit button disappears.
+      patchOutcome = 'not_editable';
+      const secondRow = queue
+        .getByRole('listitem')
+        .filter({ hasText: '初始第二条' });
+      await secondRow
+        .getByRole('button', { name: '编辑', exact: true })
+        .click();
+      await editor.fill('不可编辑更新');
+      await queue.getByRole('button', { name: '保存', exact: true }).click();
+      await queue
+        .getByRole('alert')
+        .getByText('这条排队消息不支持编辑。')
+        .waitFor();
+      await editor.waitFor({ state: 'detached' });
+      expect(
+        await queue.getByRole('button', { name: '编辑', exact: true }).count(),
+      ).toBe(0);
+      expect(
+        await queue.getByRole('button', { name: '取消', exact: true }).count(),
+      ).toBe(1);
+    } finally {
+      releaseGet();
+      await page.close();
+    }
+  });
 });

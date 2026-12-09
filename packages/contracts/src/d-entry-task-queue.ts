@@ -124,12 +124,23 @@ export const DEntryDelegationStatusesSchema = z.strictObject({
 });
 
 export const D_ENTRY_TASK_EDIT_MAX_BYTES = 512 * 1024;
-let utf8Encoder: TextEncoder | null = null;
-const utf8ByteLength = (value: string): number => {
-  if (typeof TextEncoder === 'function') {
-    utf8Encoder ??= new TextEncoder();
-    return utf8Encoder.encode(value).byteLength;
+const isWellFormedUnicode = (value: string): boolean => {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      if (i + 1 >= value.length) return false;
+      const next = value.charCodeAt(i + 1);
+      if (next < 0xdc00 || next > 0xdfff) return false;
+      i += 1;
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return false;
+    }
   }
+  return true;
+};
+
+const utf8ByteLengthWithin = (value: string, maxBytes: number): boolean => {
+  if (value.length > maxBytes) return false;
   let bytes = 0;
   for (let i = 0; i < value.length; i += 1) {
     const code = value.charCodeAt(i);
@@ -148,8 +159,9 @@ const utf8ByteLength = (value: string): number => {
     } else {
       bytes += 3;
     }
+    if (bytes > maxBytes) return false;
   }
-  return bytes;
+  return true;
 };
 
 export const DEntryTaskEditTextSchema = z
@@ -157,10 +169,13 @@ export const DEntryTaskEditTextSchema = z
   .refine((value) => !value.includes('\u0000'), {
     message: 'Queued text must not contain NUL bytes',
   })
+  .refine(isWellFormedUnicode, {
+    message: 'Queued text must be valid Unicode',
+  })
   .refine((value) => value.trim().length > 0, {
     message: 'Queued text must include non-whitespace content',
   })
-  .refine((value) => utf8ByteLength(value) <= D_ENTRY_TASK_EDIT_MAX_BYTES, {
+  .refine((value) => utf8ByteLengthWithin(value, D_ENTRY_TASK_EDIT_MAX_BYTES), {
     message: 'Queued text exceeds maximum allowed size',
   });
 

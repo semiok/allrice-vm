@@ -319,17 +319,52 @@ suite('A4 single-transaction queued prompt editing (editQueued)', () => {
     const a = await setupAccount();
     const binding = await a.createThread();
 
-    // Invalid inputs rejected before PG.
+    // Invalid inputs (including lone UTF-16 surrogates & multibyte UTF-8 overflow)
+    // must be rejected before issuing any SQL to PG.
+    const counter = countQueries(a.db);
+    const countedQueue = createDEntryTaskQueue(
+      counter.db,
+      createDEntryAccountHostStore(counter.db),
+    );
+    counter.reset();
     for (const bad of [
       '',
       '   \n\t  ',
       'bad\u0000text',
+      'bad\uD800text',
+      'bad\uDC00text',
       'x'.repeat(D_ENTRY_TASK_EDIT_MAX_BYTES + 1),
+      '中'.repeat(174762) + 'abc', // 174762 * 3 + 3 = 524289 bytes (> 512 KiB)
     ]) {
       await expect(
-        a.queue.editQueued(a.context, randomUUID(), bad),
+        countedQueue.editQueued(a.context, randomUUID(), bad),
       ).rejects.toThrow();
     }
+    expect(counter.value()).toBe(0);
+
+    // Exact 512 KiB multibyte UTF-8 payload succeeds cleanly.
+    const exactLimitText = '中'.repeat(174762) + 'ab'; // 524288 bytes
+    expect(Buffer.byteLength(exactLimitText, 'utf8')).toBe(
+      D_ENTRY_TASK_EDIT_MAX_BYTES,
+    );
+    const boundaryReq = randomUUID();
+    const boundaryTask = await a.queue.enqueuePrompt(
+      a.context,
+      binding,
+      {
+        requestId: boundaryReq,
+        input: a.promptInput(binding.nativeSessionId, boundaryReq, [
+          { type: 'text', text: '边界前' },
+        ]),
+      },
+      AbortSignal.timeout(5_000),
+    );
+    await expect(
+      a.queue.editQueued(a.context, boundaryTask.id, exactLimitText),
+    ).resolves.toBe('edited');
+    await expect(a.queue.cancel(a.context, boundaryTask.id)).resolves.toBe(
+      'cancelled',
+    );
 
     // Non-pure-text prompts (image / file / mixed) return not_editable and omit editableText.
     const imageReq = randomUUID();
@@ -369,6 +404,20 @@ suite('A4 single-transaction queued prompt editing (editQueued)', () => {
       AbortSignal.timeout(5_000),
     );
 
+    const delegationId = randomUUID();
+    const delegationInput = a.promptInput(
+      binding.nativeSessionId,
+      randomUUID(),
+      [{ type: 'text', text: '协作委托任务' }],
+    );
+    await a.db`
+      insert into allrice_d_entry_task_queue
+        (id,position,dispatch_position,person_id,organization_id,workspace_id,employee_instance_id,thread_id,vm_id,
+         native_session_id,source,request_id,login_session_id,input,state)
+      values (${delegationId},9000,9000,${a.host.personId},${a.host.organizationId},${a.fixture.workspace},
+        ${a.instance.id},${binding.threadId},${a.host.vmId},${binding.nativeSessionId},
+        'delegation',${randomUUID()},${a.loginSessionId},${a.db.json(delegationInput)},'queued')`;
+
     const view = await a.queue.read(a.context, undefined, binding.threadId);
     expect(
       view.tasks.filter((task) => task.editableText !== undefined),
@@ -382,6 +431,12 @@ suite('A4 single-transaction queued prompt editing (editQueued)', () => {
     await expect(
       a.queue.editQueued(a.context, scheduleTask.id, '改定时'),
     ).resolves.toBe('not_editable');
+    await expect(
+      a.queue.editQueued(a.context, delegationId, '改委托'),
+    ).resolves.toBe('not_editable');
+    const [delegationRow] = await a.db<{ input: unknown }[]>`
+      select input from allrice_d_entry_task_queue where id=${delegationId}`;
+    expect(delegationRow?.input).toEqual(delegationInput);
 
     // BrandMedia AI row is invisible to user queue edit -> not_found.
     const brandId = randomUUID();
@@ -532,15 +587,57 @@ suite('A4 single-transaction queued prompt editing (editQueued)', () => {
       },
       AbortSignal.timeout(5_000),
     );
-    const otherDb = createDedicatedDatabase(a.db);
+    const editDb = createDedicatedDatabase(a.db);
+    const reserveDb = createDedicatedDatabase(a.db);
     try {
-      const otherQueue = createDEntryTaskQueue(
-        otherDb,
-        createDEntryAccountHostStore(otherDb),
+      const editQueue = createDEntryTaskQueue(
+        editDb,
+        createDEntryAccountHostStore(editDb),
       );
+      const reserveQueue = createDEntryTaskQueue(
+        reserveDb,
+        createDEntryAccountHostStore(reserveDb),
+      );
+      // Deterministically hold the shared quota row lock so both editQueued and
+      // reserve block on the exact same lockQuota FOR UPDATE gate before racing.
+      let releaseQuotaLock!: () => void;
+      const quotaHeld = new Promise<void>((resolve) => {
+        releaseQuotaLock = resolve;
+      });
+      let lockAcquired!: () => void;
+      const lockReady = new Promise<void>((resolve) => {
+        lockAcquired = resolve;
+      });
+      const holder = a.db.begin(async (tx) => {
+        await tx`select 1 from allrice_d_entry_task_quotas
+          where person_id=${a.host.personId} for update`;
+        lockAcquired();
+        await quotaHeld;
+      });
+      await lockReady;
+      const editPromise = editQueue.editQueued(a.context, task.id, editedText);
+      const reservePromise = reserveQueue.reserve(a.host);
+      // Wait until both connections are visibly blocked on the quota row lock.
+      const deadline = Date.now() + 3_000;
+      let waiting = 0;
+      for (;;) {
+        const [row] = await a.db<{ waiting: number }[]>`
+          select count(*)::int as waiting
+          from pg_stat_activity
+          where datname = current_database()
+            and pid <> pg_backend_pid()
+            and wait_event_type = 'Lock'
+            and query like '%allrice_d_entry_task_quotas%'`;
+        waiting = row?.waiting ?? 0;
+        if (waiting >= 2 || Date.now() >= deadline) break;
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      expect(waiting).toBeGreaterThanOrEqual(2);
+      releaseQuotaLock();
+      await holder;
       const [editOutcome, reserved] = await Promise.all([
-        a.queue.editQueued(a.context, task.id, editedText),
-        otherQueue.reserve(a.host),
+        editPromise,
+        reservePromise,
       ]);
       expect(reserved?.id).toBe(task.id);
       const reservedText = (
@@ -553,7 +650,10 @@ suite('A4 single-transaction queued prompt editing (editQueued)', () => {
         expect(reservedText).toBe(originalText);
       }
     } finally {
-      await otherDb.end({ timeout: 5 });
+      await Promise.all([
+        editDb.end({ timeout: 5 }),
+        reserveDb.end({ timeout: 5 }),
+      ]);
     }
   });
 

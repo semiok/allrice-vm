@@ -19,11 +19,44 @@ export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
 const headers = { 'Cache-Control': 'private, no-store' };
+const editBodyLimit = D_ENTRY_TASK_EDIT_MAX_BYTES * 6 + 64;
 const errorResponse = (
   status: number,
   code: string,
   details?: Record<string, unknown>,
 ) => Response.json({ error: { code, ...details } }, { status, headers });
+
+async function readEditBody(request: Request): Promise<unknown> {
+  const contentLength = Number(request.headers.get('content-length'));
+  if (Number.isFinite(contentLength) && contentLength > editBodyLimit) {
+    await request.body?.cancel().catch(() => {});
+    return null;
+  }
+  const body = request.body;
+  if (!body) return null;
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let bytes = 0;
+  try {
+    for (;;) {
+      const chunk = await reader.read();
+      if (chunk.done)
+        return JSON.parse(
+          Buffer.concat(chunks, bytes).toString('utf8'),
+        ) as unknown;
+      bytes += chunk.value.byteLength;
+      if (bytes > editBodyLimit) {
+        await reader.cancel().catch(() => {});
+        return null;
+      }
+      chunks.push(chunk.value);
+    }
+  } catch {
+    return null;
+  } finally {
+    reader.releaseLock();
+  }
+}
 
 async function handle(
   request: Request,
@@ -68,16 +101,7 @@ async function handle(
         );
       }
       if (action === 'edit') {
-        const contentLength = Number(request.headers.get('content-length'));
-        if (
-          Number.isFinite(contentLength) &&
-          contentLength > D_ENTRY_TASK_EDIT_MAX_BYTES * 6 + 64
-        )
-          return errorResponse(400, 'invalid_text', {
-            field: 'text',
-            maxBytes: D_ENTRY_TASK_EDIT_MAX_BYTES,
-          });
-        const body = await request.json().catch(() => null);
+        const body = await readEditBody(request);
         const parsed = DEntryTaskEditRequestSchema.safeParse(body);
         if (!parsed.success)
           return errorResponse(400, 'invalid_text', {

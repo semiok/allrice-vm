@@ -733,9 +733,10 @@ describe('public native settings assembly', () => {
     let snapshot: {
       value?: { busyEnter?: string };
       revision?: number;
-    } = { value: { busyEnter: 'steer' }, revision: 3 };
+      writable: boolean;
+    } = { value: { busyEnter: 'steer' }, revision: 3, writable: false };
     const set = vi.fn(async (_field: string, value: string) => {
-      snapshot = { value: { busyEnter: value }, revision: 4 };
+      snapshot = { value: { busyEnter: value }, revision: 4, writable: true };
       for (const listener of listeners) listener();
       return true;
     });
@@ -786,8 +787,19 @@ describe('public native settings assembly', () => {
         .filter((entry) => entry.component === native)
         .map((entry) => entry.options.id);
     expect(nativeIds()).toEqual(['appearance', 'font-size', 'transcript-view']);
+    // Read-only / loading host must not issue a doomed settings/mutate write.
+    expect(set).not.toHaveBeenCalled();
+
+    // Once writable, legacy steer normalizes to queue once.
+    snapshot = { value: { busyEnter: 'steer' }, revision: 3, writable: true };
+    for (const listener of listeners) listener();
+    await new Promise<void>((resolve) => setImmediate(resolve));
     expect(set).toHaveBeenCalledExactlyOnceWith('busyEnter', 'queue');
-    expect(snapshot).toEqual({ value: { busyEnter: 'queue' }, revision: 4 });
+    expect(snapshot).toEqual({
+      value: { busyEnter: 'queue' },
+      revision: 4,
+      writable: true,
+    });
 
     // Failed write at a fixed revision must not trigger a retry loop.
     set.mockClear();
@@ -795,7 +807,7 @@ describe('public native settings assembly', () => {
       for (const listener of listeners) listener();
       return false;
     });
-    snapshot = { value: { busyEnter: 'steer' }, revision: 9 };
+    snapshot = { value: { busyEnter: 'steer' }, revision: 9, writable: true };
     for (const listener of listeners) listener();
     await new Promise<void>((resolve) => setImmediate(resolve));
     expect(set).toHaveBeenCalledExactlyOnceWith('busyEnter', 'queue');

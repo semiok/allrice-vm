@@ -269,6 +269,7 @@ export function apply(ctx: Context, options: EmployeeSettingsOptions = {}) {
       let attemptedRevision: number | undefined | typeof none = none;
       const normalize = () => {
         const snapshot = form.getSnapshot();
+        if (!snapshot.writable) return;
         if (snapshot.value?.busyEnter !== 'steer') {
           attemptedRevision = none;
           return;

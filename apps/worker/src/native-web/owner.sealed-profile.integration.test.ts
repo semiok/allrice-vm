@@ -235,6 +235,27 @@ it(
         ops: [{ op: 'set', path: ['busyEnter'], value: 'steer' }],
       }).success,
     ).toBe(false);
+    // Simulate a historical steer preference stored in the sealed native Host,
+    // verify settings/describe exposes it, then verify normalizing back to queue
+    // through the allowed AllRice presentation schema persists on reload.
+    await expect(
+      call('settings/mutate', {
+        ns: 'ui-conversation',
+        ops: [{ op: 'set', path: ['busyEnter'], value: 'steer' }],
+      }),
+    ).resolves.toMatchObject({
+      value: { ns: 'ui-conversation', value: { busyEnter: 'steer' } },
+    });
+    await expect(call('settings/describe', {})).resolves.toMatchObject({
+      value: {
+        namespaces: expect.arrayContaining([
+          expect.objectContaining({
+            ns: 'ui-conversation',
+            value: expect.objectContaining({ busyEnter: 'steer' }),
+          }),
+        ]),
+      },
+    });
     for (const [ns, field, value] of [
       ['ui-chat', 'transcriptView', 'verbose'],
       ['ui-chat', 'collapseTiming', 'next-input'],

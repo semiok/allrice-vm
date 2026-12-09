@@ -154,8 +154,14 @@ export function useNativeTaskQueue(
         skipSettled: skipTaskId !== null && skipOutcome === 'settled',
       };
     }
-    function refresh() {
-      if (!permitted || pending || mutating || signal.aborted) return pending;
+    function refresh(afterMutation = false) {
+      if (
+        !permitted ||
+        pending ||
+        (!afterMutation && mutating) ||
+        signal.aborted
+      )
+        return pending;
       const requestVersion = version;
       pending = (async () => {
         try {
@@ -249,6 +255,21 @@ export function useNativeTaskQueue(
           },
         });
     }
+    function clearTaskEditable(id: string) {
+      if (current.view)
+        show({
+          view: {
+            ...current.view,
+            tasks: current.view.tasks.map((task) => {
+              if (task.id !== id || task.editableText === undefined)
+                return task;
+              const copy = { ...task };
+              delete copy.editableText;
+              return copy;
+            }),
+          },
+        });
+    }
 
     async function edit(
       id: string,
@@ -297,11 +318,13 @@ export function useNativeTaskQueue(
           return 'edited';
         }
         if (outcome === 'already_started') {
+          removeTask(id);
           show({
             error: { kind: 'edit', message: '任务已开始，无法编辑。' },
           });
           return 'already_started';
         }
+        clearTaskEditable(id);
         show({
           error: { kind: 'edit', message: '这条排队消息不支持编辑。' },
         });
@@ -316,11 +339,14 @@ export function useNativeTaskQueue(
           });
         return 'failed';
       } finally {
-        version++;
-        mutating = false;
-        show({ editing: null });
-        await pending;
-        await refresh();
+        try {
+          version++;
+          await pending;
+          await refresh(true);
+        } finally {
+          mutating = false;
+          show({ editing: null });
+        }
       }
     }
 
@@ -398,11 +424,14 @@ export function useNativeTaskQueue(
             },
           });
       } finally {
-        version++;
-        mutating = false;
-        show({ cancelling: null, skipping: null });
-        await pending;
-        await refresh();
+        try {
+          version++;
+          await pending;
+          await refresh(true);
+        } finally {
+          mutating = false;
+          show({ cancelling: null, skipping: null });
+        }
       }
     }
     async function poll() {

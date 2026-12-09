@@ -216,7 +216,10 @@ describe('current account queue HTTP adapter', () => {
       JSON.stringify({ text: '' }),
       JSON.stringify({ text: '   \n\t ' }),
       JSON.stringify({ text: 'hello\u0000world' }),
+      '{"text":"hello\\ud800world"}',
+      '{"text":"hello\\udc00world"}',
       JSON.stringify({ text: 'a'.repeat(512 * 1024 + 1) }),
+      JSON.stringify({ text: '中'.repeat(174762) + 'abc' }),
       JSON.stringify({ text: 'ok', extra: true }),
     ]) {
       const rejected = await PATCH(request(query, 'PATCH', {}, invalidBody));
@@ -225,6 +228,46 @@ describe('current account queue HTTP adapter', () => {
         error: { code: 'invalid_text', field: 'text' },
       });
     }
+    // Oversized streaming request without Content-Length must be cut off before buffering.
+    let streamCancelled = false;
+    let emitted = 0;
+    const oversizedStream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (emitted === 0) {
+          controller.enqueue(new TextEncoder().encode('{"text":"'));
+          emitted += 1;
+          return;
+        }
+        controller.enqueue(new Uint8Array(64 * 1024).fill(0x61));
+        emitted += 1;
+      },
+      cancel() {
+        streamCancelled = true;
+      },
+    });
+    const chunkedRequest = new Request(
+      'https://app.example/api/v1/me/native-task-queue' + query,
+      {
+        method: 'PATCH',
+        headers: {
+          origin: 'https://app.example',
+          'sec-fetch-site': 'same-origin',
+          'content-type': 'application/json',
+          'x-allrice-expected-viewer-id': context.actor.id,
+          'x-allrice-expected-session-id': context.sessionId,
+          'x-allrice-expected-organization-id': context.organizationId,
+          'x-allrice-expected-workspace-id': context.workspaceId ?? '',
+        },
+        body: oversizedStream,
+        duplex: 'half',
+      } as RequestInit,
+    );
+    const rejectedStream = await PATCH(chunkedRequest);
+    expect(rejectedStream.status).toBe(400);
+    expect(await rejectedStream.json()).toMatchObject({
+      error: { code: 'invalid_text', field: 'text' },
+    });
+    expect(streamCancelled).toBe(true);
     expect(ports.editQueued).not.toHaveBeenCalled();
 
     ports.editQueued.mockResolvedValueOnce('edited');
