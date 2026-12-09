@@ -34,6 +34,15 @@ function expectedLoginHeaders(scope: ConnectionScope | undefined) {
     : undefined;
 }
 
+function authorizationLink(scope: ConnectionScope, connectionId: string) {
+  const query = new URLSearchParams({
+    workspaceId: scope.workspaceId,
+    connectionId,
+    expectedSessionId: scope.sessionId,
+  });
+  return `/api/v1/connections/authorize?${query}`;
+}
+
 export function ConnectedApps(props: {
   workspaceId: string;
   connectionId?: string | undefined;
@@ -51,6 +60,7 @@ function WorkspaceConnections({
   const [snapshot, setSnapshot] = useState<{
     connections: McpConnection[];
     githubOAuthReady: boolean;
+    scope: ConnectionScope;
   }>();
   const [error, setError] = useState('');
   const [busy, setBusy] = useState<string | null>(null);
@@ -100,11 +110,14 @@ function WorkspaceConnections({
 
   const refresh = useCallback(() => {
     const mounted = lifetime.current;
-    if (!mounted || writing.current) return;
+    if (!mounted || writing.current || document.visibilityState === 'hidden')
+      return;
     if (reading.current) return reading.current.result;
     const controller = new AbortController();
     const active = () =>
-      lifetime.current === mounted && !controller.signal.aborted;
+      lifetime.current === mounted &&
+      !controller.signal.aborted &&
+      document.visibilityState !== 'hidden';
     const result = (async () => {
       let expected = expectedScope.current;
       let cursor: string | null = null;
@@ -157,8 +170,9 @@ function WorkspaceConnections({
             throw Error('暂时无法读取应用连接');
           cursor = next;
         } while (cursor);
+        if (!active() || !expected) return false;
         expectedScope.current = expected;
-        setSnapshot({ connections, githubOAuthReady });
+        setSnapshot({ connections, githubOAuthReady, scope: expected });
         return true;
       } catch (cause) {
         if (active())
@@ -233,19 +247,14 @@ function WorkspaceConnections({
     const scope = expectedScope.current;
     if (connection?.loginState === 'redirect' && scope) {
       setPendingLogin(null);
-      const query = new URLSearchParams({
-        workspaceId,
-        connectionId: connection.id,
-        expectedSessionId: scope.sessionId,
-      });
-      window.location.assign(`/api/v1/connections/authorize?${query}`);
+      window.location.assign(authorizationLink(scope, connection.id));
     } else if (
       connection?.loginState === 'error' ||
       connection?.discoveryState === 'error'
     ) {
       setPendingLogin(null);
     }
-  }, [connections, pendingLogin, workspaceId]);
+  }, [connections, pendingLogin]);
 
   function returnSession() {
     const id = UuidSchema.safeParse(
@@ -498,10 +507,8 @@ function WorkspaceConnections({
               c.enabled &&
               (!c.credentialConfigured || c.discoveryState === 'error') &&
               (c.endpoint !== MCP_APPS.github.endpoint || githubOAuthReady) &&
-              (c.loginState === 'redirect' ? (
-                <a
-                  href={`/api/v1/connections/authorize?workspaceId=${workspaceId}&connectionId=${c.id}`}
-                >
+              (c.loginState === 'redirect' && snapshot ? (
+                <a href={authorizationLink(snapshot.scope, c.id)}>
                   继续账号登录
                 </a>
               ) : (

@@ -242,12 +242,16 @@ function WorkspaceFolderRules({
 
   useEffect(() => {
     void reload();
+    return supersedeReads;
+  }, [reload, supersedeReads]);
+  const latestReload = useRef(reload);
+  latestReload.current = reload;
+  useEffect(() => {
     return () => {
-      supersedeReads();
       writing.current?.abort();
       writing.current = null;
     };
-  }, [reload, supersedeReads]);
+  }, []);
 
   const selectedDevice = options?.devices.find((d) => d.id === device);
   function edit(rule: Automation | null) {
@@ -274,7 +278,9 @@ function WorkspaceFolderRules({
     supersedeReads();
     const controller = new AbortController();
     writing.current = controller;
-    const signal = AbortSignal.any([controller.signal, login.signal]);
+    // A submitted write may already have committed when the tab is hidden.
+    // Keep its acknowledgement within this login's mounted component.
+    const { signal } = controller;
     setBusy(true);
     setError('');
     try {
@@ -286,15 +292,26 @@ function WorkspaceFolderRules({
       if (signal.aborted) return;
       if (closeDraft) setDraft(undefined);
       writing.current = null;
-      await reload();
+      await latestReload.current();
     } catch (cause) {
       if (signal.aborted) return;
+      const creationUnconfirmed =
+        closeDraft &&
+        !id &&
+        (!(cause instanceof FolderRulesRequestError) || cause.status >= 500);
+      if (creationUnconfirmed) setDraft(undefined);
       if (
         cause instanceof FolderRulesRequestError &&
         settingsAccessLost(cause.status)
       )
         invalidate(cause.status === 404 ? id : undefined);
-      setError(cause instanceof Error ? cause.message : '保存失败');
+      setError(
+        creationUnconfirmed
+          ? '暂未收到创建结果，请刷新规则列表确认。'
+          : cause instanceof Error
+            ? cause.message
+            : '保存失败',
+      );
     } finally {
       if (writing.current === controller) writing.current = null;
       if (!signal.aborted) setBusy(false);

@@ -79,6 +79,64 @@ suite('member connected-apps page', () => {
     server?.closeAllConnections();
     if (server) await new Promise<void>((done) => server.close(() => done()));
   });
+  it('waits for a foreground login before listing connections and pins the manual OAuth handoff', async () => {
+    const page = await browser.newPage();
+    await page.addInitScript(() => {
+      Object.defineProperty(document, 'visibilityState', {
+        configurable: true,
+        value: 'hidden',
+      });
+    });
+    const otherLogin = {
+      ...loginScope,
+      sessionId: '77777777-7777-4777-8777-777777777777',
+    };
+    let scope = loginScope;
+    const reads: string[] = [];
+    const connection = McpConnectionSchema.parse({
+      id: connectionId,
+      definitionId: connectionId,
+      workspaceId,
+      name: '前台应用',
+      endpoint: 'https://mcp.linear.app/mcp',
+      enabled: true,
+      revision: 1,
+      credentialConfigured: false,
+      credentialReference: 'synthetic',
+      loginState: 'redirect',
+      managed: true,
+      shared: false,
+      discoveryState: 'ready',
+      discoveryCode: null,
+      checkedAt: null,
+      tools: [],
+    });
+    await page.route('**/api/v1/connections?**', (route) => {
+      reads.push(scope.sessionId);
+      return route.fulfill({ json: { scope, connections: [connection] } });
+    });
+    try {
+      await page.goto(origin);
+      await page.getByText('正在读取应用连接…').waitFor();
+      scope = otherLogin;
+      await page.evaluate(() => {
+        Object.defineProperty(document, 'visibilityState', {
+          configurable: true,
+          value: 'visible',
+        });
+        document.dispatchEvent(new Event('visibilitychange'));
+      });
+      const link = page.getByRole('link', { name: '继续账号登录' });
+      await link.waitFor();
+      expect(reads).toEqual([otherLogin.sessionId]);
+      const href = new URL((await link.getAttribute('href'))!, origin);
+      expect(href.searchParams.get('expectedSessionId')).toBe(
+        otherLogin.sessionId,
+      );
+    } finally {
+      await page.close();
+    }
+  });
   it('keeps cards mounted during connection, never sends credentials to chat, and deletes the connection', async () => {
     const context = await browser.newContext();
     const page = await context.newPage();

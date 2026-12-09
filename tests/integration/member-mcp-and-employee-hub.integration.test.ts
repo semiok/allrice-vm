@@ -8,6 +8,7 @@ import {
 } from '@allrice/database';
 import {
   GET as connections,
+  PATCH as changeConnection,
   POST as connect,
 } from '../../apps/web/app/api/v1/connections/route';
 import { GET as folderHistory } from '../../apps/web/app/api/v1/automations/[id]/folder-events/route';
@@ -39,8 +40,12 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
   'member MCP and retained employee Hub HTTP queries on PostgreSQL',
   () => {
     let fixture: Awaited<ReturnType<typeof createRuntimeFixtureDatabase>>;
+    type TestTransaction = Parameters<
+      Parameters<typeof fixture.db.begin>[1]
+    >[0];
     beforeAll(async () => {
       vi.stubEnv('ALLRICE_MCP_CREDENTIAL_KEY', 'a1'.repeat(32));
+      vi.stubEnv('ALLRICE_EMPLOYEE_PORTAL_HOSTS', 'member.example.test');
       fixture = await createRuntimeFixtureDatabase({ ownSchemaOnly: true });
       vi.spyOn(database, 'getDatabase').mockReturnValue(fixture.db);
     }, 120_000);
@@ -95,6 +100,52 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         });
       };
       return { db, context, userId, organizationId, workspaceId, request };
+    }
+
+    async function duringDatabaseWait(
+      lock: (sql: TestTransaction) => PromiseLike<unknown>,
+      read: () => Promise<Response>,
+      change: () => PromiseLike<unknown>,
+    ) {
+      const { db } = fixture;
+      let release!: () => void;
+      const wait = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let locked!: (pid: number) => void;
+      const held = new Promise<number>((resolve) => {
+        locked = resolve;
+      });
+      const locker = db.begin(async (tx) => {
+        await lock(tx);
+        const [row] = await tx<
+          { pid: number }[]
+        >`select pg_backend_pid() as pid`;
+        locked(row!.pid);
+        await wait;
+      });
+      const pid = await Promise.race([
+        held,
+        locker.then(() => {
+          throw Error('Fixture lock closed early');
+        }),
+      ]);
+      const running = read();
+      try {
+        await expect
+          .poll(async () => {
+            const [row] = await db`select exists(
+            select 1 from pg_stat_activity where ${pid}=any(pg_blocking_pids(pid))
+          ) as blocked`;
+            return row?.blocked;
+          })
+          .toBe(true);
+        await change();
+      } finally {
+        release();
+        await locker;
+      }
+      return running;
     }
 
     async function measure(
@@ -329,6 +380,47 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       ).toHaveLength(0);
     }, 15_000);
 
+    it('rolls back a connector credential change when the login expires during the binding update', async () => {
+      const member = await account();
+      const { db, workspaceId, context } = member;
+      const connection = await seedConnection(member, 0);
+      await db`update allrice_sessions set expires_at=clock_timestamp()+interval '5 seconds' where id=${context.sessionId}`;
+      const response = await duringDatabaseWait(
+        (tx) =>
+          tx`select id from allrice_connector_bindings where id=${connection.id} for update`,
+        () =>
+          changeConnection(
+            member.request(
+              '/api/v1/connections',
+              {
+                action: 'credential',
+                workspaceId,
+                connectionId: connection.id,
+                bearerToken: 'fixture-expired-token',
+              },
+              {},
+              'PATCH',
+            ),
+          ),
+        async () => {
+          await expect
+            .poll(
+              async () => {
+                const [row] =
+                  await db`select expires_at<=clock_timestamp() as expired from allrice_sessions where id=${context.sessionId}`;
+                return row?.expired;
+              },
+              { timeout: 7_000 },
+            )
+            .toBe(true);
+        },
+      );
+      expect(response.status).toBe(403);
+      expect(
+        await db`select revision,auth_kind from allrice_mcp_binding_config where binding_id=${connection.id}`,
+      ).toEqual([{ revision: connection.revision, auth_kind: 'none' }]);
+    }, 15_000);
+
     it('rejects a stale settings login on real routes and denies historical folder paths after target membership loss', async () => {
       const member = await account();
       const { db, organizationId, workspaceId, userId } = member;
@@ -379,6 +471,18 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       expect((await allowed.json()).events).toEqual([
         expect.objectContaining({ path: 'fixture-private-report.csv' }),
       ]);
+      const removedWhileReading = await duringDatabaseWait(
+        (tx) =>
+          tx`lock table allrice_automation_folder_events in access exclusive mode`,
+        () => folderHistory(member.request(path), { params }),
+        () =>
+          db`update allrice_automations set deleted_at=clock_timestamp() where id=${rule}`,
+      );
+      expect(removedWhileReading.status).toBe(403);
+      expect(await removedWhileReading.text()).not.toContain(
+        'fixture-private-report.csv',
+      );
+      await db`update allrice_automations set deleted_at=null where id=${rule}`;
       // Legacy history links need to prove the requested workspace even when
       // login can still be resolved in another workspace in the same tenant.
       const otherWorkspace = randomUUID();
@@ -428,6 +532,25 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       });
       return id;
     }
+
+    it('denies a warm employee Hub response when its current assignment is withdrawn during projection', async () => {
+      const member = await account();
+      const id = await seedAssignment(member, 0);
+      await ensureGeneralEmployeeInstance(member.db, id);
+      const request = () =>
+        member.request('/api/v1/employees', undefined, {
+          host: 'member.example.test',
+        });
+      expect((await employees(request())).status).toBe(200);
+      const denied = await duringDatabaseWait(
+        (tx) => tx`lock table allrice_dsh_skills in access exclusive mode`,
+        () => employees(request()),
+        () =>
+          member.db`update allrice_employee_assignments set active=false where id=${id}`,
+      );
+      expect(denied.status).toBe(403);
+      expect(await denied.text()).not.toContain('Fixture employee 0');
+    });
 
     it('lists 1, 8 and 50 materialized assignments with zero INSERTs and materializes only the remaining legacy assignments', async () => {
       const member = await account();

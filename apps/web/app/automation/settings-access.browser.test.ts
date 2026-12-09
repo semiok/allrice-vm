@@ -287,6 +287,14 @@ createRoot(document.getElementById('root')).render(location.pathname === '/prefs
       const started = gate();
       const allowProof = gate();
       let currentLogin = login(3, 4);
+      await page.route('**/api/v1/me/preferences', (route) =>
+        route.fulfill({
+          json: {
+            viewerId: id(3),
+            preferences: { ...defaultUserPreferences, fontSize: 19 },
+          },
+        }),
+      );
       await page.route('**/api/v1/auth/session', async (route) => {
         const context = currentLogin;
         if (context.sessionId === id(6)) {
@@ -299,6 +307,8 @@ createRoot(document.getElementById('root')).render(location.pathname === '/prefs
         await page.goto(origin + '/prefs');
         const size = page.getByLabel('字号');
         await expect.poll(() => size.textContent()).toBe('21');
+        await page.getByRole('button', { name: '读取偏好' }).click();
+        await expect.poll(() => size.textContent()).toBe('19');
         currentLogin = login(5, 6);
         await page.getByRole('button', { name: '收到工作区快照' }).click();
         await started.pending;
@@ -312,6 +322,73 @@ createRoot(document.getElementById('root')).render(location.pathname === '/prefs
         );
       } finally {
         allowProof.release();
+        await page.close();
+      }
+    }, 15_000);
+
+    it('keeps one submitted folder creation while the same login leaves and returns', async () => {
+      const page = await browser.newPage();
+      const started = gate();
+      const acknowledge = gate();
+      const item = rule(35, '新规则收到回执');
+      let creates = 0;
+      await page.route('**/api/v1/**', async (route) => {
+        const request = route.request();
+        const path = new URL(request.url()).pathname;
+        if (path.endsWith('auth/session'))
+          return route.fulfill({ json: { context: login(3, 4) } });
+        if (path.endsWith('folder-options'))
+          return route.fulfill({
+            json: {
+              workspaceId,
+              editable: true,
+              employees: [{ id: id(12), name: '员工' }],
+              devices: [
+                {
+                  id: id(10),
+                  name: '电脑',
+                  ready: true,
+                  grants: [{ id: id(11), label: '文件夹', version: 1 }],
+                },
+              ],
+            },
+          });
+        if (request.method() === 'POST') {
+          creates++;
+          started.release();
+          await acknowledge.pending;
+          return route.fulfill({ status: 201, json: { automation: item } });
+        }
+        return route.fulfill({ json: { automations: creates ? [item] : [] } });
+      });
+      async function setVisibility(value: 'hidden' | 'visible') {
+        await page.evaluate((value) => {
+          Object.defineProperty(document, 'visibilityState', {
+            configurable: true,
+            value,
+          });
+          document.dispatchEvent(new Event('visibilitychange'));
+        }, value);
+      }
+      try {
+        await page.goto(origin);
+        await page.getByRole('button', { name: '添加文件夹规则' }).click();
+        const dialog = page.getByRole('dialog', { name: '添加文件夹规则' });
+        await dialog.getByLabel('规则名称').fill(item.name);
+        await dialog.getByLabel('处理要求').fill(item.prompt);
+        await dialog.getByRole('button', { name: '保存规则' }).click();
+        await started.pending;
+        await setVisibility('hidden');
+        await dialog.waitFor({ state: 'hidden' });
+        await setVisibility('visible');
+        acknowledge.release();
+        await page
+          .getByRole('region', { name: '文件夹规则 新规则收到回执' })
+          .waitFor();
+        expect(await dialog.count()).toBe(0);
+        expect(creates).toBe(1);
+      } finally {
+        acknowledge.release();
         await page.close();
       }
     }, 15_000);

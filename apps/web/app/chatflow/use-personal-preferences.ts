@@ -181,6 +181,8 @@ export function usePersonalPreferences(
   );
   const currentScope = useRef(scope);
   currentScope.current = scope;
+  const currentBootstrap = useRef(bootstrapPreferences);
+  currentBootstrap.current = bootstrapPreferences;
   const request = useRef<AbortController | null>(null);
   const reading = useRef<{ scope: string; result: Promise<boolean> } | null>(
     null,
@@ -262,7 +264,10 @@ export function usePersonalPreferences(
         }
         const preferences = UserPreferencesSchema.parse(result.preferences);
         if (current() && !controller.signal.aborted) {
-          setConfirmedLogin(identity);
+          if (currentBootstrap.current === bootstrapPreferences) {
+            setConfirmedLogin(identity);
+            setConfirmedBootstrap(bootstrapPreferences);
+          }
           setSnapshot({
             scope,
             sessionId: identity.sessionId,
@@ -300,7 +305,14 @@ export function usePersonalPreferences(
       }
       return false;
     },
-    [viewerId, scope, headers, organizationId, eligibleBootstrap],
+    [
+      viewerId,
+      scope,
+      headers,
+      organizationId,
+      eligibleBootstrap,
+      bootstrapPreferences,
+    ],
   );
   const reload = useCallback(() => {
     if (reading.current?.scope === scope) return reading.current.result;
@@ -407,13 +419,13 @@ export function usePersonalPreferences(
   }, [bootstrapLogin, bootstrapPreferences, headers, scope]);
   const confirmed =
     confirmedLogin?.viewerId === viewerId &&
-    confirmedLogin?.organizationId === organizationId
+    confirmedLogin?.organizationId === organizationId &&
+    confirmedBootstrap === bootstrapPreferences
       ? confirmedLogin
       : null;
   const fromWorkspace =
     eligibleBootstrap &&
     confirmed &&
-    confirmedBootstrap === bootstrapPreferences &&
     sameSettingsLogin(confirmed, eligibleBootstrap);
   const fromRequest =
     confirmed && own?.sessionId === confirmed.sessionId

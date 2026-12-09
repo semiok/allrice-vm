@@ -456,9 +456,12 @@ export async function listEmployeeHub(
   `;
   const assignments = await readAssignments(sql);
   const { listEmployeeInstances } = await import('./employee-instances.ts');
-  const missingGeneralIds = assignments.flatMap((row) =>
-    row.general_missing ? [row.assignment_id] : [],
-  );
+  const missingGeneralIds = (
+    assignments: Awaited<ReturnType<typeof readAssignments>>,
+  ) =>
+    assignments.flatMap((row) =>
+      row.general_missing ? [row.assignment_id] : [],
+    );
   async function project(
     sql: HubSql,
     assignments: Awaited<ReturnType<typeof readAssignments>>,
@@ -606,34 +609,42 @@ export async function listEmployeeHub(
       ),
     };
   }
-  if (missingGeneralIds.length) {
+  async function authorizeProjection(
+    sql: HubSql,
+    hub: Awaited<ReturnType<typeof project>>,
+  ) {
+    const ids = hub.assignments.map(({ id }) => id);
+    const [current] = await sql<{ count: number; live: boolean }[]>`
+      select count(*)::integer as count, exists(
+        select 1 from allrice_sessions s
+        join allrice_users u on u.id=s.user_id and u.status='active'
+        join allrice_organizations o on o.id=${context.organizationId} and o.archived_at is null
+        join allrice_workspaces w on w.id=${workspaceId} and w.organization_id=o.id and w.archived_at is null
+        where s.id=${context.sessionId} and s.user_id=${context.actor.id}
+          and s.revoked_at is null and s.expires_at>clock_timestamp()
+          and exists(select 1 from allrice_memberships m where m.organization_id=o.id and m.user_id=u.id
+            and m.active and (m.workspace_id is null or m.workspace_id=w.id))
+      ) as live
+      from allrice_employee_assignments a join allrice_employees e on e.id=a.employee_id
+      where ${visibleAssignment(sql)} and a.id=any(${sql.array(ids)}::uuid[])`;
+    if (!current?.live || current.count !== ids.length)
+      throw new DataAccessError('authorization_denied');
+    return hub;
+  }
+  if (assignments.some((assignment) => assignment.general_missing)) {
     return sql.begin(async (tx) => {
+      const assignments = await readAssignments(tx);
       const instances = await listEmployeeInstances(
         context,
         workspaceId,
         tx,
-        missingGeneralIds,
+        missingGeneralIds(assignments),
       );
-      const hub = await project(tx, await readAssignments(tx), instances);
-      // Membership and login revocation are serialized by the identity locks.
-      // Time and the other assignments can still change during projection.
-      const ids = hub.assignments.map(({ id }) => id);
-      const [current] = await tx<{ count: number; live: boolean }[]>`
-        select count(*)::integer as count,exists(select 1 from allrice_sessions s
-          where s.id=${context.sessionId} and s.user_id=${context.actor.id}
-            and s.revoked_at is null and s.expires_at>clock_timestamp()) as live
-        from allrice_employee_assignments a join allrice_employees e on e.id=a.employee_id
-        where ${visibleAssignment(tx)} and a.id=any(${tx.array(ids)}::uuid[])`;
-      if (!current?.live || current.count !== ids.length)
-        throw new DataAccessError('authorization_denied');
-      return hub;
+      return authorizeProjection(tx, await project(tx, assignments, instances));
     });
   }
-  return project(
-    sql,
-    assignments,
-    await listEmployeeInstances(context, workspaceId, sql),
-  );
+  const instances = await listEmployeeInstances(context, workspaceId, sql);
+  return authorizeProjection(sql, await project(sql, assignments, instances));
 }
 
 export async function createEmployee(context: RequestContext, input: unknown) {
