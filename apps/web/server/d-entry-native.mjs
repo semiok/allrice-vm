@@ -610,9 +610,23 @@ export function createDEntryNativeGateway({
                 const proof = DEntryAccountPublicationSchema.parse(
                   delivered.proof,
                 );
+                const frames =
+                  typeof delivered.frame === 'string' &&
+                  delivered.frames === undefined
+                    ? [delivered.frame]
+                    : delivered.frame === undefined &&
+                        delivered.pin === undefined &&
+                        Array.isArray(delivered.frames) &&
+                        delivered.frames.length > 0 &&
+                        delivered.frames.length <= 64 &&
+                        delivered.frames.every(
+                          (item) => typeof item === 'string',
+                        )
+                      ? delivered.frames
+                      : undefined;
                 if (
                   delivered.peer !== publicationPeer ||
-                  typeof delivered.frame !== 'string' ||
+                  !frames ||
                   proof.owner?.accountId !== accountSelectors.accountId ||
                   proof.organizationId !== accountSelectors.organizationId ||
                   proof.workspaceId !== accountSelectors.workspaceId ||
@@ -632,8 +646,17 @@ export function createDEntryNativeGateway({
                     globalThis.performance.now() >= deadline
                   )
                     throw Error('D_ENTRY_PUBLICATION_CLOSED');
-                  sent = send(delivered.frame);
-                  void sent.catch(() => {});
+                  if (frames.length === 1) {
+                    sent = send(frames[0]);
+                    void sent.catch(() => {});
+                  } else {
+                    const pending = frames.map((item) => {
+                      const promise = send(item);
+                      void promise.catch(() => {});
+                      return promise;
+                    });
+                    sent = Promise.all(pending);
+                  }
                 });
                 await sent;
               }

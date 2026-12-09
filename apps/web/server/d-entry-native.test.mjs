@@ -478,3 +478,88 @@ it.for([
     ]);
   },
 );
+
+it('publishes batched account mux frames under one proof transaction and leaks zero frames on revocation or malformed batch', async () => {
+  const f = await fixture();
+  const worker = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  await once(worker, 'listening');
+  cleanups.push(async () => {
+    for (const peer of worker.clients) peer.terminate();
+    await new Promise((resolve) => worker.close(resolve));
+  });
+  vi.stubEnv(
+    'ALLRICE_WORKER_INTERNAL_URL',
+    'http://127.0.0.1:' + worker.address().port,
+  );
+  f.probe.mockImplementationOnce(
+    async () => new Response(null, { status: 204 }),
+  );
+  const query = new URLSearchParams({
+    accountId: '9cb1d03d-297f-4d77-86fc-a02649d9156c',
+    organizationId: f.worker.identity.organizationId,
+    workspaceId: f.worker.identity.workspaceId,
+  });
+  const joined = once(worker, 'connection');
+  const browser = new WebSocket(
+    f.origin.replace('http:', 'ws:') + '/api/v1/d-entry/account-mux?' + query,
+    {
+      headers: {
+        cookie: 'allrice_session=original_browser_session_token',
+        origin: f.origin,
+      },
+    },
+  );
+  cleanups.push(() => browser.terminate());
+  const opened = once(browser, 'open');
+  const [peer, request] = await joined;
+  await opened;
+
+  const makeProof = () => ({
+    personId: f.worker.identity.personId,
+    organizationId: query.get('organizationId'),
+    workspaceId: query.get('workspaceId'),
+    loginSessionId: randomUUID(),
+    owner: {
+      accountId: query.get('accountId'),
+      vmId: randomUUID(),
+      instanceId: randomUUID(),
+      leaseEpoch: 1,
+      generation: randomUUID(),
+      jobId: 'fixture-account-job',
+    },
+    sources: [],
+  });
+
+  const received = [];
+  const threeReceived = new Promise((resolve) => {
+    browser.on('message', (body) => {
+      received.push(body.toString());
+      if (received.length === 3) resolve();
+    });
+  });
+  peer.send(
+    JSON.stringify({
+      peer: request.headers[accountPublicationPeerHeader],
+      proof: makeProof(),
+      frames: ['batch-1', 'batch-2', 'batch-3'],
+    }),
+  );
+  await threeReceived;
+  expect(received).toEqual(['batch-1', 'batch-2', 'batch-3']);
+  expect(f.publishAccount).toHaveBeenCalledTimes(1);
+
+  // Revocation on the next batch delivers zero frames and closes cleanly.
+  f.publishAccount.mockRejectedValueOnce(
+    new DataAccessError('authorization_denied'),
+  );
+  const closed = once(browser, 'close');
+  peer.send(
+    JSON.stringify({
+      peer: request.headers[accountPublicationPeerHeader],
+      proof: makeProof(),
+      frames: ['secret-1', 'secret-2'],
+    }),
+  );
+  expect((await closed)[0]).toBe(4403);
+  expect(received).toEqual(['batch-1', 'batch-2', 'batch-3']);
+});

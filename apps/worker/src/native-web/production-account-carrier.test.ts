@@ -1470,12 +1470,17 @@ it('opens a fresh terminal scope for the same login after a lost close acknowled
       ReturnType<typeof database.requireDEntryAccountSessionChangeRoot>
     >,
   );
-  vi.spyOn(database, 'watchDEntryIdentityAuthority').mockImplementation(
+  vi.spyOn(database, 'requireDEntryNativeIdentity').mockResolvedValue(
+    root as unknown as Awaited<
+      ReturnType<typeof database.requireDEntryNativeIdentity>
+    >,
+  );
+  vi.spyOn(database, 'watchDEntryNativeAuthority').mockImplementation(
     async (_context, _input, _identity, signal) =>
       ({
         revoked: signal,
         async close() {},
-      }) as Awaited<ReturnType<typeof database.watchDEntryIdentityAuthority>>,
+      }) as Awaited<ReturnType<typeof database.watchDEntryNativeAuthority>>,
   );
   const input = {
     host,
@@ -1766,30 +1771,41 @@ describe('account command catalog, office preview, and publication terminal mux'
       graph: {},
       injections: [],
     } as unknown as Awaited<ReturnType<typeof profile.holdReleasedProfile>>);
-    vi.spyOn(database, 'readDEntryAccountDirectory').mockResolvedValue({
-      roots: [carrierRoot],
-      workspace: {
-        organizationId: root.organizationId,
-        workspaceId: root.workspaceId,
-        viewerId: root.personId,
-        sessions: [],
-        employees: [
-          {
-            id: randomUUID(),
-            instanceId: employeeInstanceId,
-            employeeId: randomUUID(),
-            isDefault: true,
-            currentVersion: {
-              id: '00000000-0000-4000-8000-000000000099',
-              manifest: { name: 'Primary' },
+    const readDirectory = vi
+      .spyOn(database, 'readDEntryAccountDirectory')
+      .mockResolvedValue({
+        roots: [carrierRoot],
+        workspace: {
+          organizationId: root.organizationId,
+          workspaceId: root.workspaceId,
+          viewerId: root.personId,
+          sessions: [],
+          employees: [
+            {
+              id: randomUUID(),
+              instanceId: employeeInstanceId,
+              employeeId: randomUUID(),
+              isDefault: true,
+              currentVersion: {
+                id: '00000000-0000-4000-8000-000000000099',
+                manifest: { name: 'Primary' },
+              },
+              versions: [],
             },
-            versions: [],
-          },
-        ],
-      },
-    } as unknown as Awaited<
-      ReturnType<typeof database.readDEntryAccountDirectory>
-    >);
+          ],
+        },
+      } as unknown as Awaited<
+        ReturnType<typeof database.readDEntryAccountDirectory>
+      >);
+    const rootIdentity = {
+      organizationId: root.organizationId,
+      workspaceId: root.workspaceId,
+      personId: root.personId,
+      employeeInstanceId,
+      employeeRevision: 2,
+      employeeVersionId: '00000000-0000-4000-8000-000000000099',
+      threadId: root.threadId,
+    };
     vi.spyOn(database, 'readDEntryEmployeeSessionOrigin').mockImplementation(
       async ({ nativeSessionId }) =>
         nativeSessionId === root.nativeSessionId
@@ -1798,19 +1814,31 @@ describe('account command catalog, office preview, and publication terminal mux'
             >)
           : null,
     );
+    vi.spyOn(database, 'requireDEntryNativeIdentity').mockImplementation(
+      async (_ctx, input) => {
+        const sel = input as {
+          workspaceId: string;
+          employeeInstanceId: string;
+          threadId?: string;
+        };
+        if (
+          sel.workspaceId !== root.workspaceId ||
+          sel.employeeInstanceId !== employeeInstanceId
+        )
+          throw new database.DataAccessError('authorization_denied');
+        return {
+          ...rootIdentity,
+          threadId: sel.threadId ?? null,
+        } as unknown as Awaited<
+          ReturnType<typeof database.requireDEntryNativeIdentity>
+        >;
+      },
+    );
     vi.spyOn(
       database,
       'requireDEntryAccountSessionChangeRoot',
     ).mockResolvedValue({
-      identity: {
-        organizationId: root.organizationId,
-        workspaceId: root.workspaceId,
-        personId: root.personId,
-        employeeInstanceId,
-        employeeRevision: 2,
-        employeeVersionId: '00000000-0000-4000-8000-000000000099',
-        threadId: root.threadId,
-      },
+      identity: rootIdentity,
       rootNativeSessionId: root.nativeSessionId,
       rootOriginDigest: 'root-origin-digest',
       rootBindingRef: 'root-binding-ref',
@@ -1818,12 +1846,12 @@ describe('account command catalog, office preview, and publication terminal mux'
       ReturnType<typeof database.requireDEntryAccountSessionChangeRoot>
     >);
     const authorityRevoke = new AbortController();
-    vi.spyOn(database, 'watchDEntryIdentityAuthority').mockImplementation(
+    vi.spyOn(database, 'watchDEntryNativeAuthority').mockImplementation(
       async (_context, _input, _identity, signal) =>
         ({
           revoked: AbortSignal.any([signal, authorityRevoke.signal]),
           async close() {},
-        }) as Awaited<ReturnType<typeof database.watchDEntryIdentityAuthority>>,
+        }) as Awaited<ReturnType<typeof database.watchDEntryNativeAuthority>>,
     );
     vi.spyOn(database, 'subscribeDEntryScopedChanges').mockImplementation(
       async () => ({
@@ -1877,6 +1905,12 @@ describe('account command catalog, office preview, and publication terminal mux'
         if (call.endpoint === 'terminal/close') {
           terminalIds.delete(String(call.args.id));
           return { value: null, attachments: [] };
+        }
+        if (call.endpoint === 'terminal/rename') {
+          return {
+            value: { id: call.args.id, title: call.args.title },
+            attachments: [],
+          };
         }
         return { value: null, attachments: [] };
       },
@@ -1996,9 +2030,13 @@ describe('account command catalog, office preview, and publication terminal mux'
       initial: carrierRoot,
       signal: life.signal,
     });
-    const rpc = async (method: string, args: object) => {
+    const rpcWithContext = async (
+      callerContext: RequestContext,
+      method: string,
+      args: object,
+    ) => {
       const response = await carrier.rpc(
-        context,
+        callerContext,
         {
           accountId: 'test-account',
           endpoint: method,
@@ -2013,11 +2051,15 @@ describe('account command catalog, office preview, and publication terminal mux'
       );
       return (await response.json()).result;
     };
+    const rpc = (method: string, args: object) =>
+      rpcWithContext(context, method, args);
     return {
       carrier,
       context,
       life,
       rpc,
+      rpcWithContext,
+      readDirectory,
       acquirePrincipal,
       streamPage,
       closeScope,
@@ -2107,6 +2149,210 @@ describe('account command catalog, office preview, and publication terminal mux'
         ok: false,
         error: { code: 'gateway/forbidden' },
       });
+      // O(1) targeted authorization must never trigger a full directory scan.
+      expect(f.readDirectory).not.toHaveBeenCalled();
+    } finally {
+      await f.carrier.close();
+    }
+  });
+
+  it('isolates terminal/list, terminal/rename, and terminal/close by login owner and reaps idle terminals on authority loss', async () => {
+    const f = await setupCarrier();
+    try {
+      expect(
+        await f.rpc('terminal/create', {
+          agentId: root.nativeSessionId,
+          request: { id: 'term-owned', cols: 80, rows: 24 },
+        }),
+      ).toMatchObject({ ok: true, value: { id: 'term-owned' } });
+      expect(f.readDirectory).not.toHaveBeenCalled();
+
+      // Same-login owner can list and rename without opening a second scope.
+      expect(
+        await f.rpc('terminal/list', { sessionId: root.nativeSessionId }),
+      ).toEqual({ ok: true, value: [{ id: 'term-owned' }] });
+      expect(
+        await f.rpc('terminal/rename', {
+          agentId: root.nativeSessionId,
+          id: 'term-owned',
+          title: 'Build shell',
+        }),
+      ).toEqual({
+        ok: true,
+        value: { id: 'term-owned', title: 'Build shell' },
+      });
+      expect(f.acquirePrincipal).toHaveBeenCalledTimes(1);
+
+      // A different login session for the same user cannot see, rename, or close it.
+      const otherLogin: RequestContext = {
+        ...f.context,
+        sessionId: 'other-login-session',
+      };
+      expect(
+        await f.rpcWithContext(otherLogin, 'terminal/list', {
+          sessionId: root.nativeSessionId,
+        }),
+      ).toEqual({ ok: true, value: [] });
+      expect(
+        await f.rpcWithContext(otherLogin, 'terminal/rename', {
+          agentId: root.nativeSessionId,
+          id: 'term-owned',
+          title: 'Hijacked',
+        }),
+      ).toMatchObject({
+        ok: false,
+        error: { code: 'terminal/unavailable' },
+      });
+      expect(
+        await f.rpcWithContext(otherLogin, 'terminal/close', {
+          agentId: root.nativeSessionId,
+          id: 'term-owned',
+        }),
+      ).toMatchObject({
+        ok: false,
+        error: { code: 'terminal/unavailable' },
+      });
+      // Still only the original terminalOwner scope (never fell back to use()).
+      expect(f.acquirePrincipal).toHaveBeenCalledTimes(1);
+
+      // With zero active attach/retain streams, native authority revocation
+      // immediately closes the terminalOwner scope and reaps the idle PTY.
+      f.authorityRevoke.abort(
+        new database.DataAccessError('authorization_denied'),
+      );
+      await vi.waitFor(() => expect(f.closeScope).toHaveBeenCalledOnce());
+    } finally {
+      await f.carrier.close();
+    }
+  });
+
+  it('queues early uplink frames before attach settles, batches burst output over sendBatch, and sends single-stream error with empty sources', async () => {
+    const f = await setupCarrier();
+    try {
+      expect(
+        await f.rpc('terminal/create', {
+          agentId: root.nativeSessionId,
+          request: { id: 'term-burst', cols: 80, rows: 24 },
+        }),
+      ).toMatchObject({ ok: true, value: { id: 'term-burst' } });
+
+      const sent: { frame: Record<string, unknown>; sources: unknown }[] = [];
+      const batchSizes: number[] = [];
+      const incomingQueue: Record<string, unknown>[] = [];
+      let wakeIncoming: (() => void) | undefined;
+      let incomingDone = false;
+      const pushIncoming = (msg: Record<string, unknown>) => {
+        incomingQueue.push(msg);
+        const w = wakeIncoming;
+        wakeIncoming = undefined;
+        w?.();
+      };
+      const muxStop = new AbortController();
+      let holdFirstBatch: (() => void) | undefined;
+      const firstBatchHeld = new Promise<void>((resolve) => {
+        holdFirstBatch = resolve;
+      });
+      let releaseFirstBatch!: () => void;
+      const gateFirstBatch = new Promise<void>((resolve) => {
+        releaseFirstBatch = resolve;
+      });
+      const muxDone = f.carrier
+        .mux({
+          signal: muxStop.signal,
+          publication: true,
+          current: async () => f.context,
+          publish: async () => {},
+          incoming: {
+            async *[Symbol.asyncIterator]() {
+              while (!muxStop.signal.aborted) {
+                while (incomingQueue.length) {
+                  yield incomingQueue.shift() as never;
+                }
+                if (incomingDone) return;
+                await new Promise<void>((resolve) => {
+                  wakeIncoming = resolve;
+                });
+              }
+            },
+          },
+          async send(raw, _assertObserved, _caller, _publish, sources) {
+            sent.push({ frame: JSON.parse(raw), sources });
+          },
+          async sendBatch(frames, _caller, sources) {
+            batchSizes.push(frames.length);
+            if (batchSizes.length === 1) {
+              holdFirstBatch?.();
+              await gateFirstBatch;
+            }
+            for (const raw of frames)
+              sent.push({ frame: JSON.parse(raw), sources });
+          },
+        })
+        .catch((error: unknown) => {
+          if (!muxStop.signal.aborted) throw error;
+        });
+
+      // Push open AND an immediate uplink write back-to-back before open settles.
+      pushIncoming({
+        type: 'open',
+        streamId: 'attach-early',
+        endpoint: 'terminal/attach',
+        payload: { args: { agentId: root.nativeSessionId, id: 'term-burst' } },
+      });
+      pushIncoming({
+        type: 'item',
+        streamId: 'attach-early',
+        value: { type: 'write', sequence: 1, data: 'early\r' },
+      });
+
+      await firstBatchHeld;
+      // Push a burst of 6 output frames while the first sendBatch is in flight.
+      const ctrl = f.terminalStreamControllers.at(-1)!;
+      for (let seq = 2; seq <= 7; seq++) {
+        ctrl.push({ type: 'output', sequence: seq, data: `line-${seq}\n` });
+      }
+      releaseFirstBatch();
+
+      await vi.waitFor(() =>
+        expect(
+          sent.filter(
+            (entry) =>
+              entry.frame.type === 'item' &&
+              entry.frame.streamId === 'attach-early' &&
+              (entry.frame.value as { type?: string }).type === 'output',
+          ),
+        ).toHaveLength(7),
+      );
+      // Early write was queued and delivered once inputReady resolved.
+      expect(f.terminalInputs).toContainEqual({
+        type: 'input',
+        value: { type: 'write', sequence: 1, data: 'early\r' },
+      });
+      // Burst frames were coalesced into a multi-frame batch (fewer sendBatch calls than frames).
+      expect(batchSizes.some((size) => size > 1)).toBe(true);
+
+      // Revoking the terminal root sends a single-stream error frame with
+      // sources: [] (account-level proof) so the mux WS itself is not crashed.
+      f.authorityRevoke.abort(
+        new database.DataAccessError('authorization_denied'),
+      );
+      await vi.waitFor(() =>
+        expect(sent).toContainEqual(
+          expect.objectContaining({
+            frame: expect.objectContaining({
+              type: 'error',
+              streamId: 'attach-early',
+            }),
+            sources: [],
+          }),
+        ),
+      );
+      expect(f.readDirectory).not.toHaveBeenCalled();
+
+      incomingDone = true;
+      muxStop.abort();
+      wakeIncoming?.();
+      await muxDone;
     } finally {
       await f.carrier.close();
     }

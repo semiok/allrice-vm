@@ -503,6 +503,11 @@ export interface DEntryAccountDocument {
       publish?: (write: () => void) => Promise<void>,
       sources?: DEntryAccountPublicationSource[],
     ): Promise<void>;
+    sendBatch?(
+      frames: readonly string[],
+      caller?: AbortSignal,
+      sources?: DEntryAccountPublicationSource[],
+    ): Promise<void>;
     sendPinned?(
       sources: DEntryAccountPublicationSource[],
       caller: AbortSignal,
@@ -2578,7 +2583,7 @@ export function createDEntryAccountWorkbenchHandlers(
         }
       }
       async function publishFrame(
-        frame: string | FrameClaim,
+        frame: string | readonly string[] | FrameClaim,
         delivery: AbortSignal,
         sources: DEntryAccountPublicationSource[],
       ) {
@@ -2592,15 +2597,25 @@ export function createDEntryAccountWorkbenchHandlers(
         );
         let sent: Promise<void> | undefined;
         try {
+          const batched = Array.isArray(frame);
+          if (batched && (!frame.length || frame.length > 64)) throw denied();
           const pin =
-            typeof frame === 'string'
+            typeof frame === 'string' || batched
               ? undefined
-              : await claimFrame(delivery, frame);
-          const wrapped = JSON.stringify({
-            peer: publicationPeer,
-            proof,
-            frame: pin?.frame ?? frame,
-          });
+              : await claimFrame(delivery, frame as FrameClaim);
+          const wrapped = JSON.stringify(
+            batched
+              ? {
+                  peer: publicationPeer,
+                  proof,
+                  frames: frame,
+                }
+              : {
+                  peer: publicationPeer,
+                  proof,
+                  frame: pin?.frame ?? frame,
+                },
+          );
           await publishAccount(proof, token, delivery, () => {
             if (
               dependencies.owner() !== owner ||
@@ -2637,6 +2652,20 @@ export function createDEntryAccountWorkbenchHandlers(
       ) {
         using delivery = createLinkedAbortSignal([active, caller]);
         await publishFrame(claim, delivery.signal, sources);
+      }
+      async function sendBatch(
+        frames: readonly string[],
+        caller?: AbortSignal,
+        sources?: DEntryAccountPublicationSource[],
+      ) {
+        using deliveryLink = caller
+          ? createLinkedAbortSignal([active, caller])
+          : undefined;
+        const delivery = deliveryLink?.signal ?? active;
+        if (!sources || !frames.length || frames.length > 64) throw denied();
+        for (const frame of frames)
+          if (frame.startsWith(accountFramePrefix)) throw denied();
+        await publishFrame(frames, delivery, sources);
       }
       async function publish(
         value: DEntryAccountDirectory | Promise<DEntryAccountDirectory>,
@@ -2698,6 +2727,7 @@ export function createDEntryAccountWorkbenchHandlers(
           publish,
           ...(publicationPeer && {
             publication: true as const,
+            sendBatch,
             sendPinned,
           }),
           async send(frame, assertObserved, caller, publish, sources) {

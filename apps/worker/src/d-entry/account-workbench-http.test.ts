@@ -2261,3 +2261,144 @@ it.each([
     expect(teamRelease).toHaveBeenCalledOnce();
   },
 );
+
+it('publishes batched mux frames through one publishAccount transaction and rejects invalid batches', async () => {
+  const f = await fixture({ onTestFinished });
+  const owner = {
+    host: {
+      organizationId: f.scope.organizationId,
+      personId: f.original.actor.id,
+      vmId: f.vmId,
+      instanceId: randomUUID(),
+      leaseEpoch: 1,
+      generation: randomUUID(),
+    },
+    jobId: 'batch-job',
+  };
+  const source = {
+    employeeInstanceId: randomUUID(),
+    employeeVersionId: randomUUID(),
+    employeeRevision: 1,
+    threadId: randomUUID(),
+    nativeSessionId: randomUUID(),
+  };
+  f.assertCurrent.mockImplementation(async () => {
+    captureDEntryAccountPublicationOwner(owner, source);
+  });
+  const publishSpy = vi.fn(
+    async (
+      _proof: unknown,
+      _token: string,
+      signal: AbortSignal,
+      write: () => void,
+    ): Promise<undefined> => {
+      signal.throwIfAborted();
+      write();
+      return undefined;
+    },
+  );
+  let capturedSocket: Parameters<DEntryAccountDocument['mux']>[0] | undefined;
+  const doc: DEntryAccountDocument = {
+    scope: f.scope,
+    personId: f.original.actor.id,
+    loginSessionId: f.original.sessionId,
+    vmId: f.vmId,
+    revoked: f.revoke.signal,
+    assertCurrent: f.assertCurrent,
+    directory: f.readDirectory,
+    select: async () => {
+      throw Error('Unexpected select');
+    },
+    rpc: f.rpc,
+    bundle: async () => {
+      throw Error('Unexpected bundle');
+    },
+    mux: async (socket) => {
+      capturedSocket = socket;
+      await new Promise<void>((resolve) => {
+        socket.signal.addEventListener('abort', () => resolve(), {
+          once: true,
+        });
+      });
+    },
+  };
+  const installed: DEntryAccountWorkbenchOwner = {
+    lookup: (id: string) => (id === f.scope.accountId ? doc : undefined),
+    bootstrap: async () => {
+      throw Error('Unexpected bootstrap');
+    },
+  };
+  const handlers = createDEntryAccountWorkbenchHandlers(
+    new AbortController().signal,
+    {
+      owner: () => installed,
+      authenticate: f.authenticate,
+      assertOpen: f.assertOpen,
+      publishAccount: publishSpy,
+    },
+  );
+  const server = createServer((req, res) => {
+    void handlers.handle(req, res);
+  });
+  server.on('upgrade', (request, socket, head) => {
+    void handlers.upgrade(request, socket, head);
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  onTestFinished(async () => {
+    await handlers.close();
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+  const peer = randomUUID();
+  const port = (server.address() as AddressInfo).port;
+  const ws = new WebSocket(
+    `ws://127.0.0.1:${port}/internal/d-entry/account/mux?` +
+      new URLSearchParams(f.scope),
+    {
+      headers: {
+        authorization: f.bearer,
+        [database.accountPublicationPeerHeader]: peer,
+      },
+    },
+  );
+  onTestFinished(() => ws.terminate());
+  const received: string[] = [];
+  ws.on('message', (data) => received.push(String(data)));
+  await once(ws, 'open');
+  await vi.waitFor(() => expect(capturedSocket?.sendBatch).toBeDefined());
+  publishSpy.mockClear();
+  const initialCount = received.length;
+
+  await capturedSocket!.sendBatch!(
+    [
+      '{"type":"item","streamId":"s1","value":1}',
+      '{"type":"item","streamId":"s1","value":2}',
+    ],
+    undefined,
+    [source],
+  );
+  await vi.waitFor(() => expect(received).toHaveLength(initialCount + 1));
+  expect(publishSpy).toHaveBeenCalledTimes(1);
+  expect(JSON.parse(received.at(-1)!)).toMatchObject({
+    peer,
+    frames: [
+      '{"type":"item","streamId":"s1","value":1}',
+      '{"type":"item","streamId":"s1","value":2}',
+    ],
+  });
+
+  // Account-frame-prefixed or empty batches are rejected without calling publishAccount.
+  await expect(
+    capturedSocket!.sendBatch!([], undefined, [source]),
+  ).rejects.toThrow();
+  await expect(
+    capturedSocket!.sendBatch!(
+      ['allrice-account-v1 {"type":"revoked"}'],
+      undefined,
+      [source],
+    ),
+  ).rejects.toThrow();
+  expect(publishSpy).toHaveBeenCalledTimes(1);
+  ws.close();
+});

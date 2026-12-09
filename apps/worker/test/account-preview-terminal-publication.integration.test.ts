@@ -20,6 +20,7 @@ import {
   claimDEntryEmployeeSessionRoot,
   closeDEntryAuthorityFeeds,
   createChatSession,
+  createDEntryAccountHostStore,
   createDEntryCutoverGateStore,
   createEmployeeInstance,
   createSession,
@@ -98,7 +99,9 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       }
     }, 30_000);
 
-    async function setupLoopback() {
+    async function setupLoopback(
+      options: { nativeGoalEnabled?: boolean } = {},
+    ) {
       const { db } = isolated;
       const fixture = await createRunAuthorityFixture(db, { configure: false });
       const {
@@ -114,11 +117,12 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           selections,
         })}) on conflict(scope_type,scope_id,key) do update set value=excluded.value`;
       const login = await createSession(personId);
-      const context = await authenticateSession(login.token, {
+      const authenticated = await authenticateSession(login.token, {
         organizationId,
         workspaceId,
       });
-      if (!context) throw Error('Missing login');
+      if (!authenticated) throw Error('Missing login');
+      const context = authenticated;
 
       const employee = await createEmployeeInstance(context, {
         expectedOwnerId: personId,
@@ -224,6 +228,51 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           preset,
         });
       });
+      async function seedExtraRoot(
+        ownerEmployee: typeof employee,
+        title: string,
+      ) {
+        const extraThread = await createChatSession(
+          context,
+          {
+            workspaceId,
+            employeeInstanceId: ownerEmployee.id,
+            title,
+          },
+          { executionGeneration: '4.0' },
+        );
+        const extraTarget = {
+          personId,
+          organizationId,
+          workspaceId,
+          vmId: host.vmId,
+          employeeInstanceId: ownerEmployee.id,
+          threadId: extraThread.id,
+          nativeWorkspaceId: randomUUID(),
+          cwd: '/work/employees/' + ownerEmployee.id,
+        };
+        const extraPreset = {
+          agentPreset: dEntryEmployeeAgentPresetId(
+            ownerEmployee.id,
+            ownerEmployee.revision,
+            ownerEmployee.source.employeeVersionId,
+          ),
+          employeeRevision: ownerEmployee.revision,
+          employeeVersionId: ownerEmployee.source.employeeVersionId,
+        };
+        return db.begin(async (tx) => {
+          await claimDEntryEmployeeSessionRoot(tx, extraTarget, {
+            ...extraPreset,
+            instructions: 'fixture',
+          });
+          return pinDEntryEmployeeSession(tx, {
+            ...extraTarget,
+            nativeSessionId: randomUUID(),
+            parentNativeSessionId: null,
+            preset: extraPreset,
+          });
+        });
+      }
 
       const stop = new AbortController();
       const files = new Map<string, Buffer>([
@@ -322,7 +371,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       const guestTerminals = new Map<string, { scopeId: string }>();
       const terminalStreams = new Map<
         string,
-        { push: (value: unknown) => void; end: () => void }[]
+        { endpoint: string; push: (value: unknown) => void; end: () => void }[]
       >();
       const terminalInputs: unknown[] = [];
       const terminalOwnerClosed = vi.fn();
@@ -374,6 +423,12 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 terminalStreams.delete(id);
                 return { value: null, attachments: [] };
               }
+              if (call.endpoint === 'terminal/rename') {
+                return {
+                  value: { id: call.args.id, title: call.args.title },
+                  attachments: [],
+                };
+              }
               throw Error('Unexpected invokePage: ' + call.endpoint);
             },
           );
@@ -396,6 +451,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 next?.();
               };
               const ctrl = {
+                endpoint: call.endpoint,
                 push(value: unknown) {
                   queue.push(value);
                   notify();
@@ -504,6 +560,39 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         },
       );
 
+      const statements: { side: string; query: string }[] = [];
+      const stage = new AsyncLocalStorage<'worker' | 'web'>();
+      function tracePool(side: 'worker' | 'web') {
+        const pool = database.createDedicatedDatabase(
+          {
+            options: {
+              ...db.options,
+              debug(_connection, query) {
+                statements.push({ side, query });
+              },
+            },
+          },
+          { max: 4, lockTimeoutMs: 500, statementTimeoutMs: 1500 },
+        );
+        const rawBegin = pool.begin.bind(pool);
+        pool.begin = (async (...args: unknown[]) => {
+          const next = (txDepth.getStore() ?? 0) + 1;
+          if (next > maxTxNesting) maxTxNesting = next;
+          return txDepth.run(next, () =>
+            (rawBegin as (...a: unknown[]) => Promise<unknown>)(...args),
+          );
+        }) as typeof pool.begin;
+        return pool;
+      }
+      const pools = {
+        worker: tracePool('worker'),
+        web: tracePool('web'),
+      };
+      useDatabase.mockImplementation(() => {
+        const side = stage.getStore();
+        return side ? pools[side] : db;
+      });
+
       const entry: Entry = {
         host,
         secret: 'a'.repeat(64),
@@ -511,6 +600,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         web: {} as Entry['web'],
         profiles: new Map(),
         stop: new AbortController(),
+        goalAvailable: options.nativeGoalEnabled ?? false,
         job: { binding: host, jobId, wait: vi.fn(), cancelAndWait: vi.fn() },
         owner: {
           revoked: stop.signal,
@@ -522,13 +612,12 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       };
       const entries = new Map([[personId, entry]]);
       const input = {
-        configuration: { nativeGoalEnabled: false },
-        store: {
-          withWriter: async (
-            _host: DEntryAccountHostKey,
-            run: (args: { tx: unknown }) => Promise<unknown>,
-          ) => database.getDatabase().begin((tx) => run({ tx })),
+        configuration: {
+          nativeGoalEnabled: options.nativeGoalEnabled ?? false,
         },
+        store: createDEntryAccountHostStore(pools.worker, undefined, {
+          requireCutover: true,
+        }),
       } as unknown as AccountHostInput;
       const baseNative = createAccountHostNative(input, entries);
       const native: typeof baseNative = {
@@ -634,39 +723,6 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           ): Promise<Response>;
         }>('../../web/lib/d-entry/account-workbench-http.ts'),
       ]);
-
-      const statements: { side: string; query: string }[] = [];
-      const stage = new AsyncLocalStorage<'worker' | 'web'>();
-      function tracePool(side: 'worker' | 'web') {
-        const pool = database.createDedicatedDatabase(
-          {
-            options: {
-              ...db.options,
-              debug(_connection, query) {
-                statements.push({ side, query });
-              },
-            },
-          },
-          { max: 4, lockTimeoutMs: 500, statementTimeoutMs: 1500 },
-        );
-        const rawBegin = pool.begin.bind(pool);
-        pool.begin = (async (...args: unknown[]) => {
-          const next = (txDepth.getStore() ?? 0) + 1;
-          if (next > maxTxNesting) maxTxNesting = next;
-          return txDepth.run(next, () =>
-            (rawBegin as (...a: unknown[]) => Promise<unknown>)(...args),
-          );
-        }) as typeof pool.begin;
-        return pool;
-      }
-      const pools = {
-        worker: tracePool('worker'),
-        web: tracePool('web'),
-      };
-      useDatabase.mockImplementation(() => {
-        const side = stage.getStore();
-        return side ? pools[side] : db;
-      });
 
       const previousWorkerUrl = process.env.ALLRICE_WORKER_INTERNAL_URL;
       const carrier = await createProductionAccountCarrier(openDocument)({
@@ -895,6 +951,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         colleague,
         foreignWorkspaceEmployee,
         root,
+        seedExtraRoot,
         rpc,
         connectMux,
         statements,
@@ -1009,10 +1066,35 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           }),
         );
         expect(smallSqlCount).toBeGreaterThan(0);
-        expect(smallSqlCount).toBeLessThanOrEqual(220);
+        expect(smallSqlCount).toBeLessThanOrEqual(190);
         expect(largeSqlCount).toBeLessThanOrEqual(smallSqlCount + 1);
         // Zero PG transactions/locks held while Guest reads files.
         expect(f.locksDuringGuestRead.every((count) => count === 0)).toBe(true);
+
+        // 2b. Verify O(1) SQL across 0 / 1 / 8 / 50 extra workspace sessions (no directory scan).
+        const scaleCounts: Record<number, number> = { 0: smallSqlCount };
+        let seededExtra = 0;
+        for (const targetExtra of [1, 8, 50]) {
+          while (seededExtra < targetExtra) {
+            seededExtra++;
+            await f.seedExtraRoot(
+              seededExtra % 2 === 0 ? f.colleague : f.employee,
+              `Scale thread ${seededExtra}`,
+            );
+          }
+          f.statements.length = 0;
+          const scaledRead = await f.rpc('workspaceFiles/read', {
+            workspaceFileScopeId: f.root.nativeSessionId,
+            path: 'small.txt',
+            range: { offset: 1, limit: 10 },
+          });
+          expect(scaledRead.status).toBe(200);
+          scaleCounts[targetExtra] = f.statements.length;
+        }
+        console.info('W2_1_PREVIEW_SCALE_SQL', JSON.stringify(scaleCounts));
+        expect(scaleCounts[1]!).toBeLessThanOrEqual(scaleCounts[0]! + 2);
+        expect(scaleCounts[8]!).toBeLessThanOrEqual(scaleCounts[0]! + 2);
+        expect(scaleCounts[50]!).toBeLessThanOrEqual(scaleCounts[0]! + 2);
 
         // 3. workspaceFiles/readBytes returns 200 multipart/form-data with exact binary bytes.
         const binRes = await f.rpc('workspaceFiles/readBytes', {
@@ -1176,9 +1258,39 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       } finally {
         await f.close();
       }
-    });
+    }, 60_000);
 
-    it('completes terminal create/retain/attach/reconnect/close, strips unopened commands and fork, and cuts off revoked terminal streams over production publication Mux', async () => {
+    it('keeps /goal enabled when native.goal is on while still stripping /plan and /compact', async () => {
+      const f = await setupLoopback({ nativeGoalEnabled: true });
+      try {
+        const listRes = await f.rpc('commands/list', {
+          agentId: f.root.nativeSessionId,
+        });
+        expect(listRes.status).toBe(200);
+        expect((await listRes.json()).result).toEqual({
+          ok: true,
+          value: [
+            { name: 'file', description: 'Attach file' },
+            { name: 'model', description: 'Model' },
+            { name: 'goal', description: 'Goal' },
+          ],
+        });
+        for (const line of ['/plan', '/compact']) {
+          const deniedExec = await f.rpc('commands/execute', {
+            agentId: f.root.nativeSessionId,
+            line,
+            submittedAttachments: [],
+          });
+          expect(await deniedExec.json()).toMatchObject({
+            result: { ok: false },
+          });
+        }
+      } finally {
+        await f.close();
+      }
+    }, 60_000);
+
+    it('completes terminal create/list/rename/retain/attach/reconnect/burst/close, enforces idle and single-root revocation isolation, and strips unopened commands and fork over production publication Mux', async () => {
       const f = await setupLoopback();
       try {
         // 1. Verify /plan and /compact are absent from commands/list and rejected on commands/execute, and session/fork is denied.
@@ -1218,6 +1330,44 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         expect(await created.json()).toMatchObject({
           result: { ok: true, value: { id: 'term-loop', state: 'running' } },
         });
+        // Same login can list and rename the owned terminal; another login is rejected.
+        const listed = await f.rpc('terminal/list', {
+          sessionId: f.root.nativeSessionId,
+        });
+        expect(listed.status).toBe(200);
+        expect(await listed.json()).toMatchObject({
+          result: { ok: true, value: [{ id: 'term-loop' }] },
+        });
+        const renamed = await f.rpc('terminal/rename', {
+          agentId: f.root.nativeSessionId,
+          id: 'term-loop',
+          title: 'Build shell',
+        });
+        expect(renamed.status).toBe(200);
+        expect(await renamed.json()).toMatchObject({
+          result: {
+            ok: true,
+            value: { id: 'term-loop', title: 'Build shell' },
+          },
+        });
+        const otherLogin = await createSession(f.personId);
+        for (const [ep, args] of [
+          ['terminal/list', { sessionId: f.root.nativeSessionId }],
+          [
+            'terminal/rename',
+            { agentId: f.root.nativeSessionId, id: 'term-loop', title: 'X' },
+          ],
+          [
+            'terminal/close',
+            { agentId: f.root.nativeSessionId, id: 'term-loop' },
+          ],
+        ] as const) {
+          const crossLogin = await f.rpc(ep, args, {
+            cookie: 'allrice_session=' + otherLogin.token,
+          });
+          expect(crossLogin.ok).toBe(false);
+        }
+        expect(f.guestTerminals.has('term-loop')).toBe(true);
 
         // 3. Open production WebSocket Mux (real publicationPeer, socket.publication === true).
         const openMuxSession = async () => {
@@ -1410,7 +1560,9 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         );
         expect(f.getMaxTxNesting()).toBeLessThanOrEqual(2);
 
-        // 4. Disconnect and reconnect recovery on a fresh WebSocket (same login session).
+        // 4. Disconnect and reconnect recovery on a fresh WebSocket (same login session),
+        // including an early uplink write sent immediately before attach snapshot settles
+        // and burst PTY output coalescing via batched publication.
         const mux1Closed = once(mux1.ws, 'close');
         mux1.ws.close();
         await mux1Closed;
@@ -1438,6 +1590,14 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             },
           }),
         );
+        // Send early uplink input immediately after open without waiting for snapshot.
+        mux2.ws.send(
+          JSON.stringify({
+            type: 'item',
+            streamId: 'attach-2',
+            value: { type: 'write', sequence: 1, data: 'recovered\r' },
+          }),
+        );
         await vi.waitFor(() => {
           expect(mux2.frames).toContainEqual({
             type: 'item',
@@ -1451,21 +1611,58 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               value: expect.objectContaining({ type: 'snapshot' }),
             }),
           );
-        });
-        mux2.ws.send(
-          JSON.stringify({
-            type: 'item',
-            streamId: 'attach-2',
-            value: { type: 'write', sequence: 1, data: 'recovered\r' },
-          }),
-        );
-        await vi.waitFor(() =>
           expect(mux2.frames).toContainEqual({
             type: 'item',
             streamId: 'attach-2',
             value: { type: 'output', sequence: 1, data: 'ECHO:recovered\r' },
+          });
+        });
+
+        // Burst 10 rapid PTY output chunks and verify exact sequence order with batched publication.
+        const workerWritesBeforeBurst = f.getWorkerWrites();
+        const webWritesBeforeBurst = f.getWebWrites();
+        const attach2Streams = (
+          f.terminalStreams.get('term-loop') ?? []
+        ).filter((stream) => stream.endpoint === 'terminal/attach');
+        const activeAttach = attach2Streams.at(-1)!;
+        for (let seq = 2; seq <= 11; seq++) {
+          activeAttach.push({
+            type: 'output',
+            sequence: seq,
+            data: `burst-${seq}\n`,
+          });
+        }
+        await vi.waitFor(() =>
+          expect(
+            mux2.frames.filter(
+              (frame) =>
+                frame.type === 'item' &&
+                frame.streamId === 'attach-2' &&
+                (frame.value as { type?: string }).type === 'output',
+            ),
+          ).toHaveLength(11),
+        );
+        const burstSeqs = mux2.frames
+          .filter(
+            (frame) =>
+              frame.type === 'item' &&
+              frame.streamId === 'attach-2' &&
+              (frame.value as { type?: string }).type === 'output',
+          )
+          .map((frame) => (frame.value as { sequence: number }).sequence);
+        expect(burstSeqs).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+        const burstWorkerWrites = f.getWorkerWrites() - workerWritesBeforeBurst;
+        const burstWebWrites = f.getWebWrites() - webWritesBeforeBurst;
+        console.info(
+          'W2_1_TERMINAL_BURST_BATCH',
+          JSON.stringify({
+            burstFrames: 10,
+            burstWorkerWrites,
+            burstWebWrites,
           }),
         );
+        expect(burstWorkerWrites).toBeLessThan(10);
+        expect(burstWebWrites).toBeLessThan(10);
 
         // 5. Explicit terminal/close removes terminal and cleans up owner scope.
         const closedRes = await f.rpc('terminal/close', {
@@ -1501,35 +1698,100 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           ),
         );
 
-        // 6. Mid-stream revocation cutoff: create a new terminal, attach, then archive root in PG.
-        const created2 = await f.rpc('terminal/create', {
-          agentId: f.root.nativeSessionId,
-          request: { id: 'term-revoke', cols: 80, rows: 24 },
+        // 6. Idle terminal revocation (ZERO active attach/retain streams):
+        // archiving the root thread in PG immediately closes the terminalOwner scope and reaps the PTY.
+        const idleRoot = await f.seedExtraRoot(
+          f.employee,
+          'Idle terminal root',
+        );
+        const createdIdle = await f.rpc('terminal/create', {
+          agentId: idleRoot.nativeSessionId,
+          request: { id: 'term-idle-revoke', cols: 80, rows: 24 },
         });
-        expect(created2.status).toBe(200);
+        expect(createdIdle.status).toBe(200);
+        expect(f.guestTerminals.has('term-idle-revoke')).toBe(true);
+        await f.db`update allrice_chat_sessions set archived_at=clock_timestamp() where id=${idleRoot.threadId}`;
+        await vi.waitFor(() => {
+          expect(f.guestTerminals.has('term-idle-revoke')).toBe(false);
+          expect(f.terminalOwnerClosed).toHaveBeenCalledTimes(2);
+        });
+
+        // 7. Single-root archival isolation on a shared production Mux WS:
+        // open sibling streams on f.root AND siblingRoot; archiving siblingRoot sends a
+        // single-stream error frame and reaps siblingRoot's PTY WITHOUT closing the Mux WS
+        // or breaking f.root's active terminal stream.
+        const siblingRoot = await f.seedExtraRoot(
+          f.colleague,
+          'Sibling terminal root',
+        );
+        expect(
+          (
+            await f.rpc('terminal/create', {
+              agentId: f.root.nativeSessionId,
+              request: { id: 'term-survivor', cols: 80, rows: 24 },
+            })
+          ).status,
+        ).toBe(200);
+        expect(
+          (
+            await f.rpc('terminal/create', {
+              agentId: siblingRoot.nativeSessionId,
+              request: { id: 'term-revoke', cols: 80, rows: 24 },
+            })
+          ).status,
+        ).toBe(200);
+        mux2.ws.send(
+          JSON.stringify({
+            type: 'open',
+            streamId: 'attach-survivor',
+            endpoint: 'terminal/attach',
+            payload: {
+              args: { agentId: f.root.nativeSessionId, id: 'term-survivor' },
+            },
+          }),
+        );
         mux2.ws.send(
           JSON.stringify({
             type: 'open',
             streamId: 'attach-revoke',
             endpoint: 'terminal/attach',
             payload: {
-              args: { agentId: f.root.nativeSessionId, id: 'term-revoke' },
+              args: {
+                agentId: siblingRoot.nativeSessionId,
+                id: 'term-revoke',
+              },
             },
           }),
         );
-        await vi.waitFor(() =>
+        await vi.waitFor(() => {
+          expect(mux2.frames).toContainEqual(
+            expect.objectContaining({
+              type: 'item',
+              streamId: 'attach-survivor',
+              value: expect.objectContaining({ type: 'snapshot' }),
+            }),
+          );
           expect(mux2.frames).toContainEqual(
             expect.objectContaining({
               type: 'item',
               streamId: 'attach-revoke',
               value: expect.objectContaining({ type: 'snapshot' }),
             }),
-          ),
-        );
+          );
+        });
 
-        const mux2Closed = once(mux2.ws, 'close');
-        await f.db`update allrice_chat_sessions set archived_at=clock_timestamp() where id=${f.root.threadId}`;
-        // Emit post-revocation secret PTY output from Guest; browser must never receive it.
+        await f.db`update allrice_chat_sessions set archived_at=clock_timestamp() where id=${siblingRoot.threadId}`;
+        await vi.waitFor(() => {
+          expect(mux2.frames).toContainEqual(
+            expect.objectContaining({
+              type: 'error',
+              streamId: 'attach-revoke',
+            }),
+          );
+          expect(f.guestTerminals.has('term-revoke')).toBe(false);
+          expect(f.terminalOwnerClosed).toHaveBeenCalledTimes(3);
+        });
+        // Post-revocation secret output from Guest never reaches browser.
         for (const stream of f.terminalStreams.get('term-revoke') ?? []) {
           stream.push({
             type: 'output',
@@ -1537,19 +1799,32 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             data: 'POST_REVOCATION_SECRET',
           });
         }
-        const [closeCode] = await mux2Closed;
-        expect([4403, 1011]).toContain(closeCode);
         expect(JSON.stringify(mux2.frames)).not.toContain(
           'POST_REVOCATION_SECRET',
         );
-        // Guest terminal owner scope closes and reaps the PTY.
-        await vi.waitFor(() => {
-          expect(f.guestTerminals.has('term-revoke')).toBe(false);
-          expect(f.terminalOwnerClosed).toHaveBeenCalledTimes(2);
-        });
+        // The shared account Mux WS remains OPEN and sibling stream continues working!
+        expect(mux2.ws.readyState).toBe(WebSocket.OPEN);
+        mux2.ws.send(
+          JSON.stringify({
+            type: 'item',
+            streamId: 'attach-survivor',
+            value: { type: 'write', sequence: 1, data: 'still-alive\r' },
+          }),
+        );
+        await vi.waitFor(() =>
+          expect(mux2.frames).toContainEqual({
+            type: 'item',
+            streamId: 'attach-survivor',
+            value: {
+              type: 'output',
+              sequence: 1,
+              data: 'ECHO:still-alive\r',
+            },
+          }),
+        );
       } finally {
         await f.close();
       }
-    });
+    }, 60_000);
   },
 );
