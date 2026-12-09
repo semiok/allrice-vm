@@ -629,7 +629,7 @@ it.each(['empty topics', 'empty calendar', 'records', 'file', 'reference'])(
           isError: false,
         });
         const { seq } = session.append('step/start', { turn: 2, step: 1 });
-        appendPluginRecord(session, accountHistoryRecord, {
+        const continuationProof = {
           phase: 'assistant',
           anchor: seq,
           claims: {},
@@ -638,7 +638,8 @@ it.each(['empty topics', 'empty calendar', 'records', 'file', 'reference'])(
             ...brandMediaHistoryGrants.get(live.request),
             memoryDigest,
           },
-        });
+        } as const;
+        appendPluginRecord(session, accountHistoryRecord, continuationProof);
         session.append(
           'assistant/message',
           {
