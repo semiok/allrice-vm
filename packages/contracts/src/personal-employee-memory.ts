@@ -10,15 +10,22 @@ const storageText = z.string().refine((text) =>
     return point !== 0 && (point < 0xd800 || point > 0xdfff);
   }),
 );
+export const personalMemorySummaryMaximum = 40;
+export const personalMemoryDetailsMaximum = 2_000;
 export const PersonalMemorySummarySchema = storageText
   .transform((text) => text.replace(/[\r\n\u2028\u2029]/gu, ' ').trim())
   .refine(
-    (text) => Array.from(text).length >= 1 && Array.from(text).length <= 40,
+    (text) =>
+      Array.from(text).length >= 1 &&
+      Array.from(text).length <= personalMemorySummaryMaximum,
   );
 export const PersonalMemoryDetailsSchema = storageText
   .nullable()
   .transform((text) => (text?.trim() ? text : null))
-  .refine((text) => text === null || Array.from(text).length <= 2000);
+  .refine(
+    (text) =>
+      text === null || Array.from(text).length <= personalMemoryDetailsMaximum,
+  );
 export const PersonalMemoryPairSchema = z
   .object({
     summary: PersonalMemorySummarySchema,
@@ -28,7 +35,13 @@ export const PersonalMemoryPairSchema = z
 /** Model arguments carry content only; source and operation identity are Worker-owned. */
 export const RememberPersonalMemoryInputSchema =
   PersonalMemoryPairSchema.extend({
-    details: PersonalMemoryDetailsSchema.optional().default(null),
+    summary: PersonalMemorySummarySchema.meta({
+      minLength: 1,
+      maxLength: personalMemorySummaryMaximum,
+    }),
+    details: PersonalMemoryDetailsSchema.optional().default(null).meta({
+      maxLength: personalMemoryDetailsMaximum,
+    }),
     memoryClass: MemoryClassSchema.default('work_note'),
   }).strict();
 export const CreateRememberedMemoryCandidateInputSchema =

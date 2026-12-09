@@ -58,6 +58,7 @@ import {
   type DEntryDataAction,
 } from '@allrice/database';
 import type { DEntryEmployeeSessionNativePort } from '@allrice/d-entry-principal/policy';
+import { LocalStorageAdapter } from '@allrice/storage';
 import { unzipSync } from 'fflate';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import * as database from '../../../../packages/database/src/core/client.ts';
@@ -677,8 +678,9 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
           },
           export: {
             arguments: {
-              format: 'text',
-              fileName: 'summary.txt',
+              format: outcome === 'native_ingress' ? 'docx' : 'text',
+              fileName:
+                outcome === 'native_ingress' ? 'summary.docx' : 'summary.txt',
               content: '42',
             },
             tool: 'workspace.export.create',
@@ -849,9 +851,59 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
           };
           const flushed = await executeVocationalCall(call);
           expect(flushed.outcome).toBe('result');
-          expect(JSON.parse(flushed.text)).toMatchObject({
-            fileName: 'summary.txt',
+          const word = JSON.parse(flushed.text);
+          expect(word).toMatchObject({
+            fileName: 'summary.docx',
+            objectId: expect.any(String),
           });
+          const readTool = vocationalTools.find(
+            ({ ref }) => ref === 'workspace.document.read',
+          )!;
+          const documentCall = (args: Record<string, unknown>) => ({
+            ...call,
+            args,
+            fact: {
+              ...call.fact,
+              callId: randomUUID(),
+              name: readTool.name,
+              dispatch: {
+                kind: 'sealed-handler' as const,
+                version: readTool.version,
+              },
+            },
+          });
+          const readStorage = vi.spyOn(LocalStorageAdapter.prototype, 'get');
+          try {
+            await expect(
+              executeVocationalCall(
+                documentCall({ objectId: word.objectId, pages: [1] }),
+              ),
+            ).resolves.toEqual({
+              outcome: 'rejected',
+              code: 'TOOL_INPUT_INVALID',
+              text: 'pages 仅适用于 PDF 文档',
+            });
+            await expect(
+              executeVocationalCall(
+                documentCall({ objectId: randomUUID(), pages: [1] }),
+              ),
+            ).rejects.toThrow();
+            expect(readStorage).not.toHaveBeenCalled();
+            const correctedCall = documentCall({ objectId: word.objectId });
+            const corrected = await executeVocationalCall(correctedCall);
+            expect(corrected.outcome).toBe('result');
+            expect(JSON.parse(corrected.text)).toMatchObject({
+              source: { objectId: word.objectId },
+              kind: 'docx',
+              text: expect.stringContaining('42'),
+            });
+            await expect(executeVocationalCall(correctedCall)).rejects.toThrow(
+              'D_ENTRY_VOCATIONAL_TOOL_UNAVAILABLE',
+            );
+            expect(readStorage).toHaveBeenCalledOnce();
+          } finally {
+            readStorage.mockRestore();
+          }
           await expect(executeVocationalCall(call)).rejects.toThrow(
             'D_ENTRY_VOCATIONAL_TOOL_UNAVAILABLE',
           );
@@ -862,6 +914,11 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
             }),
           ).rejects.toThrow('D_ENTRY_VOCATIONAL_TOOL_UNAVAILABLE');
           await revokeSession(f.login.token);
+          await expect(
+            executeVocationalCall(
+              documentCall({ objectId: word.objectId, pages: [1] }),
+            ),
+          ).rejects.toThrow();
           await expect(
             executeVocationalCall({
               ...call,

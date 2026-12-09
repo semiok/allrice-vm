@@ -8,6 +8,7 @@ import { z } from 'zod';
 import {
   EmployeeModuleReleaseSchema,
   MemoryOrdinalInputSchema,
+  MemoryOrdinalOutsideIndexError,
   PersonalMemoryPairSchema,
   RunMemoryContextV2StateSchema,
   UuidSchema,
@@ -356,7 +357,7 @@ export async function readMemoryContextStorageOrdinal(
     return unavailable();
   const pair = pairs[number - 1];
   const pin = state.pins[number - 1];
-  if (!pair || !pin) return unavailable();
+  if (!pair || !pin) throw new MemoryOrdinalOutsideIndexError();
   const text = renderPinnedMemoryDetailV2(pin, pair, row.document);
   const bytes = Buffer.byteLength(text, 'utf8');
   if (

@@ -104,6 +104,22 @@ export const dEntryDocumentReadArguments = z.strictObject({
 });
 
 type Dispatch = () => Promise<unknown>;
+
+/** Produced only by checks that precede the backend operation. */
+export class DEntryVocationalInputError extends HandlerError {
+  constructor(message: string) {
+    super('TOOL_INPUT_INVALID', message, false);
+  }
+}
+
+const researchInputMessages = new Set([
+  'query 不能为空',
+  'url 不能为空',
+  'symbol 不能为空',
+  '公众号搜索词必须为 1 到 200 个字符',
+  'symbol 只能包含市场代码常用的字母、数字、^、.、= 和 -',
+]);
+
 export function vocationalOperationStatus(operationId: string, status: string) {
   return {
     operationId,
@@ -175,6 +191,12 @@ export async function prepareDEntryVocationalBackend(
         arguments: args,
         signal,
       }).catch(async (error: unknown) => {
+        if (
+          error instanceof HandlerError &&
+          error.code === 'TOOL_INPUT_INVALID' &&
+          researchInputMessages.has(error.message)
+        )
+          throw new DEntryVocationalInputError(error.message);
         await record(signal.aborted ? 'canceled' : 'failed');
         throw error;
       });
@@ -194,11 +216,7 @@ export async function prepareDEntryVocationalBackend(
     return async () => {
       const file = await authorize();
       if (args.pages && file.mediaType !== 'application/pdf')
-        throw new HandlerError(
-          'TOOL_INPUT_INVALID',
-          'pages 仅适用于 PDF 文档',
-          false,
-        );
+        throw new DEntryVocationalInputError('pages 仅适用于 PDF 文档');
       const bytes = await readArtifactBytes(
         storage,
         file,

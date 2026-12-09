@@ -578,6 +578,11 @@ const unknownMemoryCandidate = Object.freeze({
   text: 'Memory candidate outcome is unconfirmed. Do not retry. Check Pending memories before taking further action.',
 });
 
+function throwIfToolInputRejected(result) {
+  if (result.outcome === 'rejected')
+    throw Error(`${result.code}: ${result.text}`);
+}
+
 // Only the exact, sealed registration may opt in. A successful around-dispatch
 // result, on its own, cannot mark entry into the registered implementation.
 export function withNativeToolEvidence(tool, version) {
@@ -611,6 +616,7 @@ function withVocationalToolPublication(tool, version) {
       exec.signal.throwIfAborted();
       if (typeof result?.text !== 'string')
         throw Error('Native vocational call unavailable');
+      throwIfToolInputRejected(result);
       return result.text;
     },
   };
@@ -673,6 +679,7 @@ export function withNativeMemoryToolPublication(
         executeInHost ? typeof ref?.text !== 'string' : typeof ref !== 'string'
       )
         throw Error('Native memory call unavailable');
+      if (executeInHost) throwIfToolInputRejected(ref);
       return execute(args, exec, ref);
     },
   };
@@ -1385,7 +1392,11 @@ export function observeNativePrompts(scope, lifetime, capture) {
                 inboxClaims.get(session) === claimed &&
                 currentMemoryTools(attempt.memoryToolWitness)
               ) {
-                if (remember && ref?.outcome !== 'result') {
+                if (
+                  remember &&
+                  ref?.outcome !== 'result' &&
+                  ref?.outcome !== 'rejected'
+                ) {
                   observer.rememberOutcomeUnknown = true;
                   return unknownMemoryCandidate;
                 }
@@ -1507,7 +1518,11 @@ export function observeNativePrompts(scope, lifetime, capture) {
           (ref !== null ||
             !result ||
             typeof result.text !== 'string' ||
-            (result.outcome !== 'result' && result.outcome !== 'unknown') ||
+            (result.outcome !== 'result' &&
+              result.outcome !== 'unknown' &&
+              (result.outcome !== 'rejected' ||
+                typeof result.code !== 'string' ||
+                !/^[A-Z][A-Z0-9_]{0,63}$/.test(result.code))) ||
             Buffer.byteLength(result.text) >
               (observer.memoryReplies.get(value.ticket)?.vocational
                 ? 128_000

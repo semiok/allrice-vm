@@ -1263,9 +1263,11 @@ it('binds the real same-ID steer and rejects a second claimed native input', asy
   }
 });
 
-it.each([false, true])(
-  'separates short circuit and sealed body, including a private memory publication %s',
-  async (memory) => {
+it.each(['ordinary', 'memory-reference', 'memory-host'])(
+  'separates short circuit and sealed body for %s',
+  async (mode) => {
+    const memory = mode !== 'ordinary';
+    const inHost = mode === 'memory-host';
     let runs = 0;
     const wrap = memory
       ? withNativeMemoryToolPublication
@@ -1274,6 +1276,7 @@ it.each([false, true])(
       {
         name: memory ? 'mcp__allrice__memory_remember' : 'fixture_native_tool',
         execute(_args, _exec, nativeRequestRef) {
+          if (inHost) return nativeRequestRef;
           expect(nativeRequestRef).toBe(
             memory ? 'committed-call-ref' : undefined,
           );
@@ -1282,6 +1285,7 @@ it.each([false, true])(
         },
       },
       'fixture-release',
+      inHost,
     );
     const sameName = withNativeToolEvidence({ ...tool }, 'different-release');
     const registry = new Map([[tool.name, tool]]);
@@ -1327,6 +1331,9 @@ it.each([false, true])(
       const faked = { id: 'short-circuit', name: tool.name, type: 'tool-call' };
       const actual = { id: 'real-body', name: tool.name, type: 'tool-call' };
       const replaced = { ...actual, id: 'replacement-body' };
+      const preflight = { ...actual, id: 'invalid-input' };
+      const uncertain = { ...actual, id: 'unconfirmed-write' };
+      const retry = { ...actual, id: 'blocked-retry' };
       const append = (type, seq, data) =>
         f.events.emit('session/event', f.agent.session, {
           type,
@@ -1334,7 +1341,14 @@ it.each([false, true])(
           data: { turn: 1, step: 1, ...data },
         });
       append('assistant/message', 7, {
-        message: { content: [faked, actual, replaced] },
+        message: {
+          content: [
+            faked,
+            actual,
+            replaced,
+            ...(inHost ? [preflight, uncertain, retry] : []),
+          ],
+        },
       });
       f.events.emit('agent/assistant-stream', {
         agent: f.agent,
@@ -1366,6 +1380,50 @@ it.each([false, true])(
         return { isError: false };
       });
       expect(runs).toBe(0);
+      if (inHost) {
+        for (let i = 0; i < 3; i++) await f.next(reader);
+        const reject = {
+          outcome: 'rejected',
+          code: 'TOOL_INPUT_INVALID',
+          text: 'summary 最多 40 个 Unicode 字符。',
+        };
+        const good = { outcome: 'result', text: '{"state":"pending"}' };
+        const invokeHost = (block) =>
+          invoke(block, (exec) => tool.execute({}, exec));
+        const reply = async (block, result) => {
+          const frame = await f.next(reader);
+          expect(frame).toMatch(/^memory-call /);
+          const { ticket, fact } = JSON.parse(frame.slice(12));
+          expect(fact.callId).toBe(block.id);
+          expect(
+            f.observe(
+              {
+                ...request,
+                action: 'memory-call-result',
+                ticket,
+                nativeRequestRef: null,
+                ...(result && { result }),
+              },
+              { signal: f.lifetime.signal },
+            ).status,
+          ).toBe(200);
+        };
+        const refused = expect(invokeHost(preflight)).rejects.toThrow(
+          'summary 最多 40',
+        );
+        await reply(preflight, reject);
+        await refused;
+        const corrected = invokeHost(actual);
+        await reply(actual, good);
+        expect(await corrected).toEqual(good);
+        const lost = invokeHost(uncertain);
+        await reply(uncertain, null);
+        expect(await lost).toMatchObject({ outcome: 'unknown' });
+        expect(await invokeHost(retry)).toMatchObject({ outcome: 'unknown' });
+        f.end(1);
+        expect(await f.next(reader)).toBe('ended');
+        return;
+      }
       const executed = invoke(actual, (exec) => tool.execute({}, exec));
       const records = [];
       for (let i = 0; i < (memory ? 4 : 5); i++)

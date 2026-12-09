@@ -28,7 +28,9 @@ export const webSearchRoute = 'web-search';
 export const webSearchPath = '/v1/web/search';
 export const webSearchTimeoutMs = 55_000;
 
+// Keep synchronized with the Guest's managed-search preflight.
 const maxRequestBytes = 8_192;
+const maxQueryLength = 2_000;
 const maxResponseBytes = 256 * 1024;
 const quotaWindowMs = 60_000;
 const wireSearch = z
@@ -38,7 +40,7 @@ const wireSearch = z
     ticket: z.uuid(),
     query: z
       .string()
-      .max(2_000)
+      .max(maxQueryLength)
       .refine((query) => query.trim().length > 0),
     maxResults: z.number().int().min(1).max(20).optional(),
   })

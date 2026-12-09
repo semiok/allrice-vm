@@ -956,21 +956,37 @@ suite(
 
     it('refuses an entire response before it would exceed the original byte allowance', async () => {
       const pair = { summary: '大说明', details: '😀'.repeat(2000) };
-      const f = await setup([pair]);
+      const f = await setup([pair, { summary: '小说明', details: '短内容' }]);
       const issued = await f.issue();
-      const ref = issued.document.match(/ ref:([0-9a-f]{32})/)?.[1];
+      const [, number, ref] =
+        issued.document.match(
+          /\[(\d+)\] 大说明（有说明） ref:([0-9a-f]{32})/,
+        ) ?? [];
+      const large = Number(number);
       expect(ref).toBeDefined();
-      const text = renderMemoryDetailV2(1, pair, ref);
+      const text = renderMemoryDetailV2(large, pair, ref);
       const bytes = Buffer.byteLength(text, 'utf8');
       const maximum = Math.floor(
         (memoryIndexPolicy.maximumRunBytes - issued.state.initial.bytes) /
           bytes,
       );
       expect(bytes).toBeLessThanOrEqual(memoryIndexPolicy.maximumResponseBytes);
-      for (let i = 0; i < maximum; i++) expect(await f.read(1)).toBe(text);
-      const before = await f.stored();
-      await expect(f.read(1)).rejects.toMatchObject(exhausted);
+      for (let i = 0; i < maximum; i++) expect(await f.read(large)).toBe(text);
+      const before = (await f.stored())!;
+      await expect(f.read(large)).rejects.toMatchObject(exhausted);
+      await expect(f.read(3)).rejects.toMatchObject({
+        code: 'MEMORY_CONTEXT_ORDINAL_OUTSIDE_INDEX',
+      });
+      f.allowed = false;
+      await expect(f.read(3)).rejects.toMatchObject(refused);
+      f.allowed = true;
       expect(await f.stored()).toEqual(before);
+      const corrected = await f.read(3 - large);
+      expect(corrected).toContain('短内容');
+      expect((await f.stored())!.state).toMatchObject({
+        toolReads: before.state.toolReads + 1,
+        spentBytes: before.state.spentBytes + Buffer.byteLength(corrected),
+      });
     });
 
     it.each(['document', 'pin', 'reads', 'bytes', 'revision', 'pair'] as const)(

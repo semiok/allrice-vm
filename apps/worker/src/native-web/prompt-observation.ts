@@ -112,10 +112,14 @@ const nativeMemoryToolObservation = nativeToolObservation.extend({
 export type NativeMemoryToolObservation = z.infer<
   typeof nativeMemoryToolObservation
 >;
-export type NativeMemoryToolResult = Readonly<{
-  outcome: 'result' | 'unknown';
+export type NativeToolInputRejection = Readonly<{
+  outcome: 'rejected';
+  code: string;
   text: string;
 }>;
+export type NativeMemoryToolResult =
+  | Readonly<{ outcome: 'result' | 'unknown'; text: string }>
+  | NativeToolInputRejection;
 export type PublishNativeMemoryCall = (
   fact: NativeMemoryToolObservation,
   signal: AbortSignal,

@@ -58,6 +58,26 @@ it('gates query shape and never accepts a guest-selected credential or URL', asy
   await expect(
     readGuestSearch(body({ ...wire, query: 'x'.repeat(8192) }), signal),
   ).rejects.toMatchObject({ code: 'DENIED' });
+  const query = '😀'.repeat(1_000);
+  expect(await readGuestSearch(body({ ...wire, query }), signal)).toEqual({
+    ...wire,
+    query,
+  });
+  await expect(
+    readGuestSearch(body({ ...wire, query: query + 'x' }), signal),
+  ).rejects.toMatchObject({ code: 'DENIED' });
+  const remaining =
+    8_192 - Buffer.byteLength(JSON.stringify({ ...wire, query: '' }));
+  const boundary = {
+    ...wire,
+    query:
+      '\u0001'.repeat(Math.floor(remaining / 6)) + 'x'.repeat(remaining % 6),
+  };
+  expect(Buffer.byteLength(JSON.stringify(boundary))).toBe(8_192);
+  expect(await readGuestSearch(body(boundary), signal)).toEqual(boundary);
+  await expect(
+    readGuestSearch(body({ ...boundary, query: boundary.query + 'x' }), signal),
+  ).rejects.toMatchObject({ code: 'DENIED' });
 });
 
 function fixture(limit = 1, provider?: JoinedSearchProvider) {
