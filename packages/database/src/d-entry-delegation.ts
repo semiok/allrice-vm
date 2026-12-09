@@ -673,7 +673,9 @@ export async function readDEntryDelegationTeam(
         !leadRootView?.employeeName
       )
         throw deny();
-      const { nativeWorkspaceId: _nativeWorkspaceId, ...lead } = leadRootView;
+      const lead = DEntryDelegationTeamSchema.shape.lead
+        .strip()
+        .parse(leadRootView);
       const tasks = await readDEntryDelegationTeamMembers(
         tx,
         host,
