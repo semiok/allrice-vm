@@ -38,7 +38,6 @@ const scheduleTools = [
 ] as const;
 const nativeTools = [
   ['@deepseek-ai/dsh-tool-bash', ['bash']],
-  ['@deepseek-ai/dsh-tool-ask-user', ['ask_user_question']],
   ['@deepseek-ai/dsh-tool-todo', ['todo_write']],
   ['@deepseek-ai/dsh-tool-skill', ['skill']],
   ['@deepseek-ai/dsh-tool-schedule', scheduleTools],
@@ -52,8 +51,21 @@ const subagentTools = [
   ],
   ['@deepseek-ai/dsh-tool-subagent-control/list-agents', ['list_agents']],
 ] as const;
-const managedToolPackages = [...nativeTools, ...subagentTools];
-type NativeToolPackage = (typeof managedToolPackages)[number][0];
+// DSH rc.2 gateway restricts forwarded interactive question answers to owner
+// Peers (`dsh-api-gateway` GW:965/1011). Account workbench Peers are non-owner
+// `allrice-d-entry` principals and the Worker owner runs with
+// `interactions:'none'`, so `ctx.userQuestions` tools (`ask_user_question` and
+// `exit_plan_mode`) have no interactive answer channel. Keep both withheld
+// packages in `managedToolPackages` so `hostControls` strips them from stock
+// presets (including nested `cordis:group` entries) rather than letting presets
+// mount them directly.
+const withheldToolPackages = [
+  ['@deepseek-ai/dsh-tool-ask-user', ['ask_user_question']],
+  ['@deepseek-ai/dsh-plan-mode', ['exit_plan_mode']],
+] as const;
+const mountedToolPackages = [...nativeTools, ...subagentTools];
+const managedToolPackages = [...mountedToolPackages, ...withheldToolPackages];
+type NativeToolPackage = (typeof mountedToolPackages)[number][0];
 export const isSubagentTool = (name: string) =>
   subagentTools.some(([, names]) => names.some((known) => known === name));
 export const requiresRootAgent = (name: string) =>
@@ -64,8 +76,10 @@ export const requiresRootAgent = (name: string) =>
 export function accountEmployeePresetTools(
   plugins: PresetDefinition['plugins'],
 ) {
-  // The account composition mounts this audited subset once. A preset may
-  // still provide context and other capabilities, but cannot shadow this set.
+  // The account composition mounts the admitted subset once and withholds
+  // interactive question packages (`ask_user_question`, `exit_plan_mode`). A
+  // preset may still provide context and other capabilities, but cannot shadow
+  // or re-mount this managed set.
 
   type Group = PresetDefinition['plugins'][number];
   function hostControls(rows: readonly Group[]): Group[] {
@@ -113,7 +127,7 @@ export async function loadAccountEmployeeToolModules(
     )
   ).default as ShellExecutorClass;
   const tools = new Map<NativeToolPackage, CordisPlugin>();
-  for (const [name] of managedToolPackages) {
+  for (const [name] of mountedToolPackages) {
     if (name === '@deepseek-ai/dsh-tool-web' && !webSearchEnabled) continue;
     const pkg = pathToFileURL(webRequire.resolve(name)).href;
     tools.set(name, (await import(pkg)) as CordisPlugin);

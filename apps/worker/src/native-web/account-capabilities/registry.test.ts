@@ -1,12 +1,19 @@
 import { createRequire } from 'node:module';
 import { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
+import { composeEntries } from '@deepseek-ai/dsh-app-boot';
+import type { PresetDefinition } from '@deepseek-ai/dsh-agent-preset-registry';
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection';
+import SkillRegistry from '@deepseek-ai/dsh-skill';
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
 import ToolRuntime, { defineTool } from '@deepseek-ai/dsh-tools';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
+import { nativeWebBundlePatches } from '../search-tools.js';
 import {
+  accountEmployeePresetTools,
   createAccountEmployeeToolRegistry,
   createAccountVocationalTools,
+  loadAccountEmployeeToolModules,
 } from './registry.js';
 
 it('releases exact native memory registrations and admits new definitions on hot remount', async () => {
@@ -170,6 +177,114 @@ it('keeps vocational tools registered on transient short-read failures and immed
     lifetime.abort();
     await release();
     await releaseToolContext.dispose();
+    await ctx.fiber.dispose();
+  }
+});
+
+function collectPluginNames(
+  rows: readonly PresetDefinition['plugins'][number][],
+): string[] {
+  const names: string[] = [];
+  for (const row of rows) {
+    names.push(row.name);
+    if (row.name === 'cordis:group' && Array.isArray(row.config))
+      names.push(...collectPluginNames(row.config));
+  }
+  return names;
+}
+
+it('strips ask-user and nested plan-mode packages from the real standard preset while keeping other preset plugins', () => {
+  const standard = composeEntries(nativeWebBundlePatches()).find(
+    ({ id, name }) =>
+      id === 'preset-standard' && name === '@deepseek-ai/dsh-agent-preset',
+  );
+  const rawPlugins = standard?.config?.plugins as
+    PresetDefinition['plugins'] | undefined;
+  expect(rawPlugins).toBeDefined();
+  const rawNames = collectPluginNames(rawPlugins!);
+  // Confirm the stock standard preset actually declares both packages before filtering.
+  expect(rawNames).toContain('@deepseek-ai/dsh-tool-ask-user');
+  expect(rawNames).toContain('@deepseek-ai/dsh-plan-mode');
+
+  const filtered = accountEmployeePresetTools(rawPlugins!);
+  const filteredNames = collectPluginNames(filtered);
+  expect(filteredNames).not.toContain('@deepseek-ai/dsh-tool-ask-user');
+  expect(filteredNames).not.toContain('@deepseek-ai/dsh-plan-mode');
+  expect(filteredNames).not.toContain('@deepseek-ai/dsh-tool-fs');
+  expect(filteredNames).not.toContain('@deepseek-ai/dsh-tool-fs-search');
+  expect(filteredNames).not.toContain('@deepseek-ai/dsh-tool-bash');
+  expect(filteredNames).toContain('@deepseek-ai/dsh-persona');
+  expect(filteredNames).toContain('@deepseek-ai/dsh-time-context');
+});
+
+it('does not load or mount withheld ask_user_question or exit_plan_mode packages even when supplied in preset plugins', async () => {
+  const modules = await loadAccountEmployeeToolModules(import.meta.filename);
+  const loadedPackages: readonly string[] = [...modules.tools.keys()];
+  expect(loadedPackages).not.toContain('@deepseek-ai/dsh-tool-ask-user');
+  expect(loadedPackages).not.toContain('@deepseek-ai/dsh-plan-mode');
+  expect(loadedPackages).toContain('@deepseek-ai/dsh-tool-bash');
+  expect(loadedPackages).toContain('@deepseek-ai/dsh-tool-todo');
+  expect(loadedPackages).toContain('@deepseek-ai/dsh-tool-skill');
+  expect(loadedPackages).toContain('@deepseek-ai/dsh-tool-schedule');
+
+  const ctx = new Context();
+  await ctx.plugin(SystemPrompt, {});
+  await ctx.plugin(SessionProjectionRegistry);
+  await ctx.plugin(ToolRuntime, {});
+  await ctx.plugin(SkillRegistry, {});
+  const ask = vi.fn();
+  ctx.provide('userQuestions', { ask } as unknown as Context['userQuestions']);
+  ctx.provide('agents', {} as Context['agents']);
+  ctx.provide('shellEnv', { collect: () => ({}) });
+  ctx.provide('workingDirectory', {
+    ensure: async () => '/work',
+  } as unknown as Context['workingDirectory']);
+  ctx.provide('sandboxPolicy', { resolve: () => ({ mode: 'read-only' }) });
+  ctx.provide('shell', {
+    sandboxMode: 'workspace-write',
+    resolve: () => {
+      throw Error('unused');
+    },
+    execute: async () => {
+      throw Error('unused');
+    },
+  } as unknown as Context['shell']);
+  try {
+    const registry = createAccountEmployeeToolRegistry(ctx);
+    await registry.mountTools({
+      modules,
+      plugins: [
+        { name: '@deepseek-ai/dsh-tool-bash' },
+        { name: '@deepseek-ai/dsh-tool-ask-user' },
+        {
+          name: 'cordis:group',
+          config: [
+            {
+              name: '@deepseek-ai/dsh-plan-mode',
+              config: { section: 'Plan mode fixture.' },
+            },
+          ],
+        },
+        {
+          name: '@deepseek-ai/dsh-tool-todo',
+          config: { allowParallelInProgress: true },
+        },
+        { name: '@deepseek-ai/dsh-tool-skill' },
+        { name: '@deepseek-ai/dsh-tool-schedule' },
+      ],
+      subagents: false,
+    });
+    expect(ctx.tools.get('ask_user_question')).toBeUndefined();
+    expect(ctx.tools.get('exit_plan_mode')).toBeUndefined();
+    expect(registry.admitted.has('ask_user_question')).toBe(false);
+    expect(registry.admitted.has('exit_plan_mode')).toBe(false);
+    expect([...registry.admitted.keys()]).toEqual([
+      'bash',
+      'todo_write',
+      'skill',
+    ]);
+    expect(ask).not.toHaveBeenCalled();
+  } finally {
     await ctx.fiber.dispose();
   }
 });

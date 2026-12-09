@@ -1,12 +1,14 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
+import { createRequire } from 'node:module';
 import { Writable } from 'node:stream';
 import { finished } from 'node:stream/promises';
 import {
   setImmediate as nextTurn,
   setTimeout as delay,
 } from 'node:timers/promises';
+import { pathToFileURL } from 'node:url';
 import {
   vocationalManagedToolNames,
   type DEntryEmployeeSessionBinding,
@@ -60,6 +62,8 @@ import {
   readAccountToolDisclosure,
   type DisclosureKind,
 } from './account-capabilities/tool-disclosure.js';
+import { observeAccountTeamHistory } from './account-capabilities/team-history.js';
+import { authorizeDEntryNativeInvocation } from '../d-entry/native-invocation.js';
 
 it('opens the next A2 schedule window after joining the previous native write', async () => {
   const enqueue = createAccountScheduleMutationQueue();
@@ -847,7 +851,11 @@ async function managedFixture(
   ctx.provide('sandboxPolicy', {
     resolve: () => ({ mode }),
   });
-  ctx.provide('userQuestions', {} as Context['userQuestions']);
+  const askUserQuestion = vi.fn();
+  ctx.provide('userQuestions', {
+    ask: askUserQuestion,
+    askTimed: askUserQuestion,
+  } as unknown as Context['userQuestions']);
   ctx.provide('agents', {} as Context['agents']);
   await ctx.plugin(SkillRegistry, {});
   const skill = {
@@ -912,6 +920,15 @@ async function managedFixture(
           { name: '@deepseek-ai/dsh-tool-bash' },
           { name: '@deepseek-ai/dsh-tool-ask-user' },
           {
+            name: 'cordis:group',
+            config: [
+              {
+                name: '@deepseek-ai/dsh-plan-mode',
+                config: { section: 'Plan mode fixture.' },
+              },
+            ],
+          },
+          {
             name: '@deepseek-ai/dsh-tool-todo',
             config: { allowParallelInProgress: true },
           },
@@ -963,6 +980,7 @@ async function managedFixture(
       enabled = false;
       invalidate();
     },
+    askUserQuestion,
     inputBytes,
     inputFinished,
     publishSchedule() {
@@ -1222,12 +1240,17 @@ it('clears an optional tool dispatch after timeout and preserves strict model gr
 it('keeps native file references without mounting preset filesystem tools or their prompt sections', () => {
   const plugins = accountEmployeePresetTools([
     { name: '@deepseek-ai/dsh-file-reference-local' },
+    { name: '@deepseek-ai/dsh-tool-ask-user' },
     {
       name: 'cordis:group',
       config: [
         { name: '@deepseek-ai/dsh-tool-fs' },
         { name: '@deepseek-ai/dsh-tool-fs-search' },
         { name: '@deepseek-ai/dsh-tool-bash' },
+        {
+          name: '@deepseek-ai/dsh-plan-mode',
+          config: { section: 'Plan mode fixture.' },
+        },
         { name: '@deepseek-ai/dsh-working-directory' },
       ],
     },
@@ -1239,6 +1262,220 @@ it('keeps native file references without mounting preset filesystem tools or the
       config: [{ name: '@deepseek-ai/dsh-working-directory' }],
     },
   ]);
+});
+
+it('withholds ask_user_question and exit_plan_mode across root and child subagent catalogs, rejects direct calls, and keeps historical reads and RPC denials intact', async () => {
+  const h = await managedFixture();
+  try {
+    h.publishSchedule();
+    await vi.waitFor(() =>
+      expect(h.ctx.tools.get('schedule_create')).toBeDefined(),
+    );
+    const child = { ...h.agent, options: { subagentDepth: 1 } } as Agent;
+    const assembleNames = async (target: Agent) =>
+      (
+        await h.ctx.systemPrompt.assemble({ scope: target, agent: target })
+      ).tools.map(({ name }) => name);
+
+    // Neither withheld tool is mounted or exposed to root or child subagent.
+    expect(h.ctx.tools.get('ask_user_question')).toBeUndefined();
+    expect(h.ctx.tools.get('exit_plan_mode')).toBeUndefined();
+
+    const rootTurn1 = await assembleNames(h.agent);
+    const rootTurn2 = await assembleNames(h.agent);
+    expect(rootTurn1).toEqual(rootTurn2);
+    expect(rootTurn1).toContain('bash');
+    expect(rootTurn1).toContain('todo_write');
+    expect(rootTurn1).toContain('skill');
+    expect(rootTurn1).toContain('schedule_create');
+    expect(rootTurn1).not.toContain('ask_user_question');
+    expect(rootTurn1).not.toContain('exit_plan_mode');
+
+    const childTurn1 = await assembleNames(child);
+    const childTurn2 = await assembleNames(child);
+    expect(childTurn1).toEqual(childTurn2);
+    expect(childTurn1).toContain('bash');
+    expect(childTurn1).toContain('todo_write');
+    expect(childTurn1).toContain('skill');
+    expect(childTurn1).not.toContain('ask_user_question');
+    expect(childTurn1).not.toContain('exit_plan_mode');
+
+    // Direct model calls to withheld tools fail closed on both root and child.
+    const askArgs = {
+      questions: [{ id: 'q1', question: 'Confirm?' }],
+    };
+    const planArgs = { plan: '# Plan\n- step 1' };
+    for (const target of [h.agent, child]) {
+      expect(await h.call('ask_user_question', askArgs, target)).toMatchObject({
+        isError: true,
+        error: { message: 'D_ENTRY_ACCOUNT_EMPLOYEE_TOOL_UNAVAILABLE' },
+      });
+      expect(await h.call('exit_plan_mode', planArgs, target)).toMatchObject({
+        isError: true,
+        error: { message: 'D_ENTRY_ACCOUNT_EMPLOYEE_TOOL_UNAVAILABLE' },
+      });
+    }
+
+    // Defense-in-depth: even if the stock DSH ask-user or plan-mode plugins
+    // are mounted directly onto the Cordis scope, the account tool guard still
+    // omits them from model catalogs and denies execution before ctx.userQuestions.
+    const webRequire = createRequire(
+      createRequire(import.meta.filename).resolve(
+        '@deepseek-ai/dsh-web-app/package.json',
+      ),
+    );
+    await h.ctx.plugin(SessionStore);
+    const liveSession = h.ctx.sessions.create(SessionId(h.agent.id), {});
+    const rootWithSession = { ...h.agent, session: liveSession } as Agent;
+    const childWithSession = { ...child, session: liveSession } as Agent;
+    const stockAskUser = await import(
+      pathToFileURL(webRequire.resolve('@deepseek-ai/dsh-tool-ask-user')).href
+    );
+    const stockPlanMode = await import(
+      pathToFileURL(webRequire.resolve('@deepseek-ai/dsh-plan-mode')).href
+    );
+    await h.ctx.plugin(stockAskUser, {});
+    await h.ctx.plugin(stockPlanMode.default, {
+      section: 'Plan mode fixture.',
+    });
+    expect(h.ctx.tools.get('ask_user_question')).toBeDefined();
+    expect(h.ctx.tools.get('exit_plan_mode')).toBeDefined();
+    expect(await assembleNames(rootWithSession)).toEqual(rootTurn1);
+    expect(await assembleNames(childWithSession)).toEqual(childTurn1);
+    for (const target of [h.agent, child]) {
+      expect(await h.call('ask_user_question', askArgs, target)).toMatchObject({
+        isError: true,
+        error: { message: 'D_ENTRY_ACCOUNT_EMPLOYEE_TOOL_UNAVAILABLE' },
+      });
+      expect(await h.call('exit_plan_mode', planArgs, target)).toMatchObject({
+        isError: true,
+        error: { message: 'D_ENTRY_ACCOUNT_EMPLOYEE_TOOL_UNAVAILABLE' },
+      });
+    }
+    expect(h.askUserQuestion).not.toHaveBeenCalled();
+
+    // $events/result and userQuestions/answer remain denied at native invocation
+    // boundaries while historical ask_user_question records stay readable.
+    const authorize = vi.fn();
+    const signal = new AbortController().signal;
+    for (const endpoint of ['$events/result', 'userQuestions/answer']) {
+      for (const carrier of ['http', 'mux'] as const) {
+        await expect(
+          authorizeDEntryNativeInvocation(
+            authorize,
+            endpoint,
+            { args: {} },
+            carrier,
+            signal,
+          ),
+        ).rejects.toMatchObject({ code: 'authorization_denied' });
+      }
+    }
+    expect(authorize).not.toHaveBeenCalled();
+
+    const historySession = h.ctx.sessions.create(SessionId(randomUUID()), {});
+    const pageAuthorize = vi.fn(async (nativeSessionId: string) => ({
+      nativeSessionId,
+      rootNativeSessionId: nativeSessionId,
+      parentNativeSessionId: null,
+      bindingRef: 'history-binding',
+    }));
+    await expect(
+      authorizeDEntryNativeInvocation(
+        pageAuthorize,
+        'session/page',
+        {
+          args: {
+            request: {
+              address: { kind: 'session', sessionId: historySession.id },
+              throughSeq: 10,
+            },
+          },
+        },
+        'http',
+        signal,
+      ),
+    ).resolves.toMatchObject({
+      endpoint: 'session/page',
+      nativeSessionId: historySession.id,
+    });
+    h.ctx.provide('sessionController', {
+      async inspect(id: SessionId) {
+        const found = h.ctx.sessions.get(id);
+        if (!found) throw Error('Missing session');
+        return {
+          meta: found.header,
+          inheritedEventCount: found.inheritedEventCount,
+          events: found.snapshotEvents(),
+        };
+      },
+    } as Context['sessionController']);
+    const callId = ToolCallId('historical-question-call');
+    historySession.append('turn/start', { turn: 1 });
+    historySession.append('step/start', { turn: 1, step: 1 });
+    const askCall = createAssistantMessage({
+      source: { provider: 'openai', model: 'fixture' },
+      content: [
+        {
+          type: 'tool-call',
+          id: callId,
+          name: 'ask_user_question',
+          arguments: JSON.stringify(askArgs),
+        },
+      ],
+    });
+    historySession.append(
+      'assistant/message',
+      { message: askCall, turn: 1, step: 1, stream: [] },
+      { surfaceOp: 'append' },
+    );
+    historySession.append('tool/call', {
+      turn: 1,
+      step: 1,
+      callId,
+      name: 'ask_user_question',
+      arguments: JSON.stringify(askArgs),
+    });
+    historySession.append(
+      'tool/result',
+      {
+        turn: 1,
+        step: 1,
+        message: createToolResultMessage({
+          callId,
+          isError: false,
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                answers: [{ id: 'q1', selected: ['Yes'] }],
+              }),
+            },
+          ],
+        }),
+      },
+      { surfaceOp: 'append' },
+    );
+    historySession.append('step/end', { turn: 1, step: 1 });
+    historySession.append('turn/end', {
+      turn: 1,
+      reason: { kind: 'completed' },
+    });
+    const readHistory = observeAccountTeamHistory(
+      h.ctx,
+      undefined,
+      () => undefined,
+    );
+    const observed = await readHistory(
+      historySession.id,
+      historySession,
+      signal,
+    );
+    expect(observed.hasHistory).toBe(false);
+    expect(observed.message(askCall.id)).toBeUndefined();
+  } finally {
+    await h.close();
+  }
 });
 
 it.each([

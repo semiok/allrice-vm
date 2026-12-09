@@ -14,6 +14,7 @@ import {
 } from '@allrice/contracts';
 import { Context } from '@deepseek-ai/cordis';
 import AgentRegistry, { type Agent } from '@deepseek-ai/dsh-agent';
+import type { PresetDefinition } from '@deepseek-ai/dsh-agent-preset-registry';
 import AgentLoop from '@deepseek-ai/dsh-agent-loop';
 import SessionController from '@deepseek-ai/dsh-api-session-controller';
 import * as JsonlPersistence from '@deepseek-ai/dsh-session-persistence-jsonl';
@@ -22,7 +23,7 @@ import { GatewayLlmAdapter } from '@allrice/model-gateway';
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection';
 import SkillRegistry from '@deepseek-ai/dsh-skill';
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
-import ToolRuntime from '@deepseek-ai/dsh-tools';
+import ToolRuntime, { type ToolExecutionInput } from '@deepseek-ai/dsh-tools';
 import type { SessionRequestId } from '@deepseek-ai/dsh-api-session-controller/types';
 import LlmRuntime, {
   createAssistantMessage,
@@ -743,6 +744,231 @@ it('mounts the production Guest and resolves both turn hooks over HTTP', async (
       }
       await rm(directory, { recursive: true, force: true });
     }
+  }
+});
+
+it('withholds ask_user_question and exit_plan_mode in the staged production Guest even when preset plugins include them', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'allrice-account-ask-gate-'));
+  const ctx = new Context();
+  const host = {
+    organizationId: randomUUID(),
+    personId: randomUUID(),
+    vmId: randomUUID(),
+    generation: randomUUID(),
+    instanceId: randomUUID(),
+    leaseEpoch: 1,
+  };
+  const binding = {
+    organizationId: host.organizationId,
+    personId: host.personId,
+    vmId: host.vmId,
+    employeeInstanceId: randomUUID(),
+    workspaceId: randomUUID(),
+    threadId: randomUUID(),
+    nativeSessionId: randomUUID(),
+    nativeWorkspaceId: randomUUID(),
+    cwd: '/work',
+    parentNativeSessionId: null,
+    preset: {
+      employeeRevision: 1,
+      employeeVersionId: randomUUID(),
+      agentPreset: 'fixture-preset',
+    },
+  } satisfies DEntryEmployeeSessionBinding;
+  const agent = {
+    id: binding.nativeSessionId,
+    options: {},
+    session: {
+      id: binding.nativeSessionId,
+      header: { id: binding.nativeSessionId, cwd: binding.cwd },
+    },
+  } as Agent;
+  const child = {
+    ...agent,
+    id: randomUUID(),
+    options: { subagentDepth: 1 },
+  } as Agent;
+  const secret = 'b'.repeat(64);
+  const askUserQuestion = vi.fn();
+  const registeredPresets: PresetDefinition[] = [];
+  const routes = new Map<string, (request: Request) => Promise<Response>>();
+  const collectPlugins = (
+    rows: readonly PresetDefinition['plugins'][number][],
+  ): string[] =>
+    rows.flatMap((row) => [
+      row.name,
+      ...(row.name === 'cordis:group' && Array.isArray(row.config)
+        ? collectPlugins(row.config)
+        : []),
+    ]);
+  try {
+    await stageAccountGuest(directory);
+    const require = createRequire(import.meta.url);
+    const terminal = require(
+      join(directory, 'account-terminal-provider.js'),
+    ) as typeof AccountTerminalProvider;
+    const control = require(
+      join(directory, 'account-guest-control.js'),
+    ) as typeof ProductionGuest;
+
+    await ctx.plugin(SystemPrompt, {});
+    await ctx.plugin(SessionProjectionRegistry);
+    await ctx.plugin(SkillRegistry, {});
+    await ctx.plugin(ToolRuntime, {});
+    const services = {
+      agentPresets: {
+        composedPreset: () => binding.preset.agentPreset,
+        register: async (definition: PresetDefinition) => {
+          registeredPresets.push(definition);
+          return async () => {};
+        },
+        resolve: async (id: string) => ({ id }),
+      },
+      agents: {
+        get: (id: string) =>
+          id === agent.id ? agent : id === child.id ? child : undefined,
+      },
+      attachments: { publish() {} },
+      connection: {
+        fetch: {
+          register(route: {
+            path: string;
+            fetch: (req: Request) => Promise<Response>;
+          }) {
+            routes.set(route.path, route.fetch);
+          },
+        },
+      },
+      shellEnv: { collect: () => ({}) },
+      workingDirectory: { ensure: async () => binding.cwd },
+      sandboxPolicy: { resolve: () => ({ mode: 'workspace-write' }) },
+      storageDomain: {
+        async open() {
+          return { table: () => new Map(), async close() {} };
+        },
+      },
+      subagents: {
+        getProvider: () => ({
+          name: 'spawn',
+          capabilities: { depthLimit: true },
+        }),
+        resolveMaxDepth: () => 1,
+      },
+      userQuestions: {
+        ask: askUserQuestion,
+        askTimed: askUserQuestion,
+      },
+    };
+    for (const name of control.inject) {
+      if (name !== 'subprocess' && !ctx.get(name))
+        ctx.provide(name, services[name as keyof typeof services] ?? {});
+    }
+    const cliPath = import.meta.filename;
+    await ctx.plugin(terminal, { cliPath });
+    await ctx.plugin(control, {
+      host,
+      seal: { runtimeDigest: 'fixture', bwrapSha256: 'fixture' },
+      employees: [],
+      presets: [
+        {
+          ...binding.preset,
+          instructions: 'Assist concisely.',
+        },
+      ],
+      plugins: [
+        { name: '@deepseek-ai/dsh-persona', config: { prefix: 'Base' } },
+        { name: '@deepseek-ai/dsh-tool-bash' },
+        { name: '@deepseek-ai/dsh-tool-ask-user' },
+        {
+          id: 'planning',
+          name: 'cordis:group',
+          group: true,
+          isolate: { planMode: true },
+          config: [
+            {
+              id: 'plan-mode',
+              name: '@deepseek-ai/dsh-plan-mode',
+              config: { section: 'Plan mode fixture.' },
+            },
+          ],
+        },
+        {
+          name: '@deepseek-ai/dsh-tool-todo',
+          config: { allowParallelInProgress: true },
+        },
+        { name: '@deepseek-ai/dsh-tool-skill' },
+      ],
+      cliPath,
+      reverseOrigin: 'http://127.0.0.1:1',
+      secret,
+      egressCapability: 'fixture',
+      attachmentUploadMaxBytes: 1024,
+      previewMaxBytes: 1024,
+    });
+
+    // Registered employee preset has both withheld packages stripped by hostControls.
+    expect(registeredPresets).toHaveLength(1);
+    const presetPlugins = collectPlugins(registeredPresets[0]!.plugins);
+    expect(presetPlugins).not.toContain('@deepseek-ai/dsh-tool-ask-user');
+    expect(presetPlugins).not.toContain('@deepseek-ai/dsh-plan-mode');
+    expect(presetPlugins).toContain('@deepseek-ai/dsh-persona');
+
+    // Neither withheld tool is registered in the live Guest ToolRuntime.
+    expect(ctx.tools.get('ask_user_question')).toBeUndefined();
+    expect(ctx.tools.get('exit_plan_mode')).toBeUndefined();
+
+    // Root and child subagent model tool catalogs omit both and stay stably ordered.
+    const signal = new AbortController().signal;
+    const rootFirst = (
+      await ctx.systemPrompt.assemble({ scope: agent, agent, signal })
+    ).tools.map(({ name }) => name);
+    const rootSecond = (
+      await ctx.systemPrompt.assemble({ scope: agent, agent, signal })
+    ).tools.map(({ name }) => name);
+    expect(rootFirst).toEqual(rootSecond);
+    expect(rootFirst).toEqual(['bash', 'skill', 'todo_write']);
+
+    const childFirst = (
+      await ctx.systemPrompt.assemble({ scope: child, agent: child, signal })
+    ).tools.map(({ name }) => name);
+    const childSecond = (
+      await ctx.systemPrompt.assemble({ scope: child, agent: child, signal })
+    ).tools.map(({ name }) => name);
+    expect(childFirst).toEqual(childSecond);
+    expect(childFirst).toEqual(['bash', 'skill', 'todo_write']);
+
+    // Forced direct invocation is denied on both root and child without touching userQuestions.
+    for (const target of [agent, child]) {
+      expect(
+        await ctx.tools.execute({
+          name: 'ask_user_question',
+          arguments: { questions: [{ id: 'q1', question: 'Proceed?' }] },
+          callId: 'direct-ask' as ToolExecutionInput['callId'],
+          agent: target,
+          signal,
+        }),
+      ).toMatchObject({
+        isError: true,
+        error: { message: 'D_ENTRY_ACCOUNT_EMPLOYEE_TOOL_UNAVAILABLE' },
+      });
+      expect(
+        await ctx.tools.execute({
+          name: 'exit_plan_mode',
+          arguments: { plan: '# Plan\n- step 1' },
+          callId: 'direct-plan' as ToolExecutionInput['callId'],
+          agent: target,
+          signal,
+        }),
+      ).toMatchObject({
+        isError: true,
+        error: { message: 'D_ENTRY_ACCOUNT_EMPLOYEE_TOOL_UNAVAILABLE' },
+      });
+    }
+    expect(askUserQuestion).not.toHaveBeenCalled();
+    expect(routes.has('/api/allrice-account/control')).toBe(true);
+  } finally {
+    await ctx.fiber.dispose();
+    await rm(directory, { recursive: true, force: true });
   }
 });
 
