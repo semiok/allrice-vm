@@ -8,18 +8,17 @@ import {
 } from '@allrice/contracts';
 import {
   DataAccessError,
-  EmployeeInstanceError,
-  IdentityError,
   assertDEntryCutoverAdmission,
   createAssignedChatSession,
   getDatabase,
   getEmployeeInstance,
   readContentPrincipal,
   readDEntryReleasePolicy,
-  requireDEntryNativeIdentity,
   resolveEmployeeSessionInstance,
 } from '@allrice/database';
 import { z } from 'zod';
+
+export { findDEntryEmployee } from '@allrice/database';
 
 const employeeSelection = DEntrySelectionInputSchema.omit({ threadId: true });
 export const dEntryThreadRequest = z
@@ -55,41 +54,6 @@ export async function findDEntryCreationWorkspace(context: RequestContext) {
     ?.writable
     ? workspace.id
     : null;
-}
-
-/** Bare entry discovers only the current login's explicitly enabled employees. */
-export async function findDEntryEmployee(context: RequestContext) {
-  if (context.actor.type !== 'user' || !(await isDEntryPersonReleased(context)))
-    return null;
-  const sql = getDatabase();
-  const candidates = await sql<{ id: string; workspace_id: string }[]>`
-    select id,workspace_id from allrice_employee_instances
-    where organization_id=${context.organizationId} and owner_id=${context.actor.id}
-      and (${context.workspaceId}::uuid is null or workspace_id=${context.workspaceId})
-      and archived_at is null
-    order by (kind='general') desc,created_at,id`;
-  for (const candidate of candidates) {
-    const selection = {
-      workspaceId: candidate.workspace_id,
-      employeeInstanceId: candidate.id,
-    };
-    try {
-      await requireDEntryNativeIdentity(context, selection);
-      return selection;
-    } catch (error) {
-      if (
-        (error instanceof DataAccessError &&
-          ['authorization_denied', 'not_found'].includes(error.code)) ||
-        (error instanceof IdentityError &&
-          error.code === 'authorization_denied') ||
-        (error instanceof EmployeeInstanceError &&
-          error.code === 'instance_archived')
-      )
-        continue;
-      throw error;
-    }
-  }
-  return null;
 }
 
 /** A first entry reopens existing business work, including a thread whose native

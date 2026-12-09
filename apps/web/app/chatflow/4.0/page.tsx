@@ -7,7 +7,7 @@ import {
   IdentityError,
   findExistingDEntryAccountThread,
   isDEntryFirstEmployee,
-  preparePersonNativeWebRoster,
+  prepareDEntryEntryAssignments,
   requireDEntryNativeIdentity,
 } from '@allrice/database';
 import {
@@ -131,38 +131,30 @@ export default async function EmployeeNativeEntryPage({
       if (!selection && context.actor.type === 'user') {
         const workspaceId = await findDEntryCreationWorkspace(context);
         if (workspaceId) {
-          // Existing assignments can precede their general instances.
-          const { entries } = await preparePersonNativeWebRoster(context);
-          if (
-            !entries.some(
-              (entry) =>
-                !context.workspaceId ||
-                entry.workspaceId === context.workspaceId,
-            )
-          ) {
-            if (!entries.length && context.sessionId) {
-              if (await isDEntryFirstEmployee(context, workspaceId)) {
-                const [startupAssets] = await Promise.all([
-                  readStartupProfileAssetUrls(undefined, 'account'),
-                  primeAccountEntry(
-                    { ...context, workspaceId },
-                    {
-                      workspaceId,
-                      phase: 'prepare',
-                    },
-                  ),
-                ]);
-                return (
-                  <EmployeeAccountInitialSetup
-                    organizationId={context.organizationId}
-                    workspaceId={workspaceId}
-                    sessionId={context.sessionId}
-                    startupAssets={startupAssets}
-                  />
-                );
-              }
-              selection = await findDEntryEmployee(context);
+          selection = await prepareDEntryEntryAssignments(context);
+          if (!selection) {
+            if (
+              context.sessionId &&
+              (await isDEntryFirstEmployee(context, workspaceId))
+            ) {
+              const [startupAssets] = await Promise.all([
+                readStartupProfileAssetUrls(undefined, 'account'),
+                primeAccountEntry(
+                  { ...context, workspaceId },
+                  { workspaceId, phase: 'prepare' },
+                ),
+              ]);
+              return (
+                <EmployeeAccountInitialSetup
+                  organizationId={context.organizationId}
+                  workspaceId={workspaceId}
+                  sessionId={context.sessionId}
+                  startupAssets={startupAssets}
+                />
+              );
             }
+            // Another tab can finish initial setup after the first read.
+            selection = await findDEntryEmployee(context);
             if (!selection)
               return (
                 <EmployeeFirstStart
@@ -171,7 +163,7 @@ export default async function EmployeeNativeEntryPage({
                   viewerId={context.actor.id}
                 />
               );
-          } else selection = await findDEntryEmployee(context);
+          }
         }
       }
       if (!selection)

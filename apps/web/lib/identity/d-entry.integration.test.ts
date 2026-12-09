@@ -113,6 +113,7 @@ import {
   syncDEntryNativeRootTitle,
   requireDEntryNativeIdentity,
   readDEntryEmployeeDirectory,
+  prepareDEntryEntryAssignments,
   preparePersonNativeWebRoster,
   readPersonNativeWebRoster,
   runDEntryAdmittedActivity,
@@ -2564,11 +2565,48 @@ suite(
         expect(
           await fixture.db`select id from allrice_employee_instances where owner_id=${user}`,
         ).toEqual([]);
-        expect(
-          (await preparePersonNativeWebRoster(context)).entries,
-        ).toMatchObject([
-          { workspaceId: f.workspace, employeeInstanceId: assignmentId },
-        ]);
+        const { db } = fixture;
+        await db.unsafe(`
+          create sequence t5_revision_witness;
+          create function t5_expire_login_after_insert() returns trigger language plpgsql as $$
+          begin
+            perform nextval('t5_revision_witness');
+            perform pg_sleep(greatest(0, extract(epoch from (
+              (select min(s.expires_at) from allrice_sessions s
+                join allrice_employee_instances i on i.owner_id=s.user_id
+                where i.id=new.instance_id) - clock_timestamp()
+            ))) + 0.02);
+            return new;
+          end $$;
+          create trigger t5_expire_login_after_insert before insert on allrice_employee_instance_revisions
+            for each row execute function t5_expire_login_after_insert();
+        `);
+        try {
+          await db`update allrice_sessions set expires_at=clock_timestamp()+interval '1500 milliseconds'
+            where id=${context.sessionId}`;
+          await expect(
+            prepareDEntryEntryAssignments(context),
+          ).rejects.toMatchObject({
+            code: 'authentication_required',
+          });
+          const [witness] = await db`select is_called from t5_revision_witness`;
+          expect(witness?.is_called).toBe(true);
+          expect(
+            await db`select id from allrice_employee_instances where owner_id=${user}`,
+          ).toEqual([]);
+        } finally {
+          await db.unsafe(`
+            drop trigger t5_expire_login_after_insert on allrice_employee_instance_revisions;
+            drop function t5_expire_login_after_insert();
+            drop sequence t5_revision_witness;
+          `);
+          await db`update allrice_sessions set expires_at=clock_timestamp()+interval '1 hour'
+            where id=${context.sessionId}`;
+        }
+        expect(await prepareDEntryEntryAssignments(context)).toEqual({
+          workspaceId: f.workspace,
+          employeeInstanceId: assignmentId,
+        });
         expect(await findDEntryEmployee(context)).toEqual({
           workspaceId: f.workspace,
           employeeInstanceId: assignmentId,
@@ -4834,6 +4872,149 @@ suite(
           { sessionId: thread.id },
         ),
       ).rejects.toMatchObject({ code: 'authorization_denied' });
+    });
+    it('opens the first available 4.0 employee with a fixed SQL budget as earlier assignments are withdrawn', async () => {
+      const f = await setup();
+      await clearPublished();
+      const { db } = fixture;
+      await db`insert into allrice_settings (scope_type,key,value)
+        values ('system',${dEntryReleasePolicyKey},${db.json({
+          revision: 'entry-sql-budget',
+          defaultGeneration: '3.x',
+          selections: [{ organizationId: f.org, personId: f.user }],
+        })})`;
+      const context = { ...f.context, workspaceId: null };
+      const target = {
+        workspaceId: f.workspace,
+        employeeInstanceId: f.assignment,
+      };
+      const previousDebug = db.options.debug;
+      try {
+        let seeded = 0;
+        async function seedWithdrawn(withdrawn: number) {
+          if (withdrawn > seeded)
+            await db`
+              with employee as (
+                insert into allrice_employees(organization_id,workspace_id,employee_key,name)
+                select ${f.org},${f.workspace},'withdrawn-'||slot,'Withdrawn employee'
+                from generate_series(${seeded + 1}::int,${withdrawn}::int) slot
+                returning id,organization_id,workspace_id,name
+              ), version as (
+                insert into allrice_employee_versions
+                  (organization_id,workspace_id,employee_id,version,name,model,system_prompt,capabilities,
+                    config_checksum,manifest,provider_snapshot)
+                select e.organization_id,e.workspace_id,e.id,1,e.name,v.model,v.system_prompt,
+                  v.capabilities,v.config_checksum,v.manifest,v.provider_snapshot
+                from employee e cross join allrice_employee_versions v where v.id=${f.version}
+                returning id,organization_id,workspace_id,employee_id
+              ), assignment as (
+                insert into allrice_employee_assignments
+                  (organization_id,workspace_id,employee_id,employee_version_id,user_id,is_default,active)
+                select organization_id,workspace_id,employee_id,id,${f.user},false,false from version
+                returning id,organization_id,workspace_id,user_id,employee_version_id
+              )
+              insert into allrice_employee_instances
+                (id,organization_id,workspace_id,owner_id,assignment_id,kind,creation_version_id,created_at)
+              select id,organization_id,workspace_id,user_id,id,'general',employee_version_id,
+                '2000-01-01T00:00:00Z' from assignment`;
+          seeded = withdrawn;
+        }
+        for (const withdrawn of [0, 1, 8, 50]) {
+          await seedWithdrawn(withdrawn);
+          const statements: {
+            connection: number;
+            query: string;
+            params: unknown[];
+          }[] = [];
+          db.options.debug = (connection, query, params) =>
+            statements.push({ connection, query, params });
+          let selected: Awaited<ReturnType<typeof findDEntryEmployee>>;
+          try {
+            selected = await findDEntryEmployee(context);
+          } finally {
+            db.options.debug = previousDebug;
+          }
+          expect(selected).toEqual(target);
+          expect(statements.length).toBeLessThanOrEqual(4);
+          expect(
+            new Set(statements.map(({ connection }) => connection)).size,
+          ).toBe(1);
+          if (process.env.ALLRICE_RUN_T5_BENCH_REPORT === '1') {
+            console.info(
+              'T5_ENTRY',
+              JSON.stringify({
+                withdrawn,
+                sql: statements.length,
+                connections: 1,
+              }),
+            );
+            const candidate = statements.find(({ query }) =>
+              query.includes('allrice_employee_instances'),
+            );
+            if (withdrawn === 50 && candidate) {
+              const plan = await db.unsafe(
+                'explain (analyze, buffers, format json) ' + candidate.query,
+                candidate.params as never[],
+              );
+              console.info('T5_ENTRY_EXPLAIN', JSON.stringify(plan[0]));
+            }
+          }
+        }
+        await seedWithdrawn(51);
+        const candidates = await db<{ id: string }[]>`
+          select id from allrice_employee_assignments where user_id=${f.user}
+            and id<>${f.assignment} order by id`;
+        await db`update allrice_employee_instances set archived_at=clock_timestamp()
+          where id=${f.assignment}`;
+        for (const pending of [1, 50]) {
+          // The cohorts are disjoint so that neither sample has to remove
+          // a committed initial revision to simulate a pending grant.
+          const ids = (
+            pending === 1 ? candidates.slice(0, 1) : candidates.slice(1)
+          ).map(({ id }) => id);
+          await db`delete from allrice_employee_instances where id=any(${ids}::uuid[])`;
+          await db`update allrice_employee_assignments set active=id=any(${ids}::uuid[])
+            where user_id=${f.user} and id<>${f.assignment}`;
+          const connections = new Set<number>();
+          let statements = 0;
+          db.options.debug = (connection) => {
+            connections.add(connection);
+            statements++;
+          };
+          try {
+            expect(await prepareDEntryEntryAssignments(context)).toEqual({
+              workspaceId: f.workspace,
+              employeeInstanceId: ids[0],
+            });
+          } finally {
+            db.options.debug = previousDebug;
+          }
+          expect(statements).toBeLessThanOrEqual(12);
+          expect(connections.size).toBe(1);
+          const [materialized] = await db<{ count: number }[]>`
+            select count(*)::int as count from allrice_employee_instances i
+            join allrice_employee_instance_revisions r on r.instance_id=i.id and r.revision=1
+            where i.id=any(${ids}::uuid[]) and i.assignment_id=i.id`;
+          expect(materialized?.count).toBe(pending);
+          if (process.env.ALLRICE_RUN_T5_BENCH_REPORT === '1')
+            console.info(
+              'T5_ENTRY_PREPARE',
+              JSON.stringify({
+                pending,
+                sql: statements,
+                connections: connections.size,
+              }),
+            );
+        }
+        await db`update allrice_memberships set role='viewer' where user_id=${f.user}`;
+        expect(await findDEntryEmployee(context)).toBeNull();
+        await db`update allrice_memberships set role='member' where user_id=${f.user}`;
+        await revokeSession(f.login.token);
+        expect(await findDEntryEmployee(context)).toBeNull();
+      } finally {
+        db.options.debug = previousDebug;
+        await clearPublished();
+      }
     });
     it('opens the first 4.0 business thread once and retries explicit New at the same durable ID', async () => {
       const f = await setup();

@@ -364,16 +364,27 @@ async function lockSources(
       employee_row: string;
       assignment_row: string;
     }[]
-  >`select i.id,i.revision,a.employee_version_id as version_id,
-      i.archived_at is not null as archived,i.xmin::text as employee_row,a.xmin::text as assignment_row
-    from allrice_employee_instances i
-    join allrice_employee_assignments a on a.id=i.assignment_id
-      and a.organization_id=i.organization_id and a.workspace_id=i.workspace_id and a.user_id=i.owner_id and a.active
-    join allrice_employees e on e.id=a.employee_id and e.organization_id=a.organization_id
-      and e.workspace_id=a.workspace_id and e.status='active'
-    where i.id=any(${ids}::uuid[]) and i.organization_id=${organizationId}
-      and i.workspace_id=${workspaceId} and i.owner_id=${personId}
-    order by i.id for share of i,a,e`;
+  >`
+    with assigned as materialized (
+      select a.id,a.employee_version_id,a.xmin::text as assignment_row
+      from allrice_employee_assignments a
+      where a.organization_id=${organizationId} and a.workspace_id=${workspaceId}
+        and a.user_id=${personId} and a.active
+        and a.id in (select i.assignment_id from allrice_employee_instances i
+          where i.id=any(${ids}::uuid[]) and i.organization_id=a.organization_id
+            and i.workspace_id=a.workspace_id and i.owner_id=a.user_id)
+      order by a.id for share of a nowait
+    ), locked as materialized (
+      select i.id,i.assignment_id,i.revision,i.archived_at,i.xmin::text as employee_row
+      from allrice_employee_instances i
+      where i.assignment_id=any(array(select id from assigned))
+        and i.id=any(${ids}::uuid[]) and i.organization_id=${organizationId}
+        and i.workspace_id=${workspaceId} and i.owner_id=${personId}
+      order by i.id for share of i
+    )
+    select i.id,i.revision,a.employee_version_id as version_id,
+      i.archived_at is not null as archived,i.employee_row,a.assignment_row
+    from locked i join assigned a on a.id=i.assignment_id`;
   const current = new Map(employees.map((employee) => [employee.id, employee]));
   for (const source of sources) {
     const employee = current.get(source.employeeInstanceId);
@@ -390,28 +401,49 @@ async function lockSources(
     )
       return deny();
   }
-  // An absent deployment is allowed for a tenant employee. Its first write
-  // upserts the employee above. Existing deployments have their own lock.
-  const deployments = await tx<{ active: boolean }[]>`
-    select d.active from allrice_platform_employee_tenant_assignments d
-    join allrice_employee_assignments a on a.employee_id=d.tenant_employee_id
-      and a.organization_id=d.organization_id and a.workspace_id=d.workspace_id
-    join allrice_employee_instances i on i.assignment_id=a.id
-    where i.id=any(${ids}::uuid[]) order by d.id for share of d`;
-  if (deployments.some(({ active }) => !active)) return deny();
   const threads = sources.filter((source) => source.threadId !== undefined);
-  if (!threads.length) return;
   const threadIds = [
     ...new Set(threads.map((source) => source.threadId!)),
   ].sort();
+  // A catalog writer may already hold the employee or deployment and be
+  // about to update the assignment. Take these locks without waiting while
+  // we hold the assignment. The publication budget retries a lock conflict
+  // in a fresh transaction. A deployment-only write also orders with enqueue.
   const rows = await tx<
-    { id: string; employee_instance_id: string; archived_at: Date | null }[]
+    {
+      eligible: boolean;
+      id: string | null;
+      employee_instance_id: string | null;
+      archived_at: Date | null;
+    }[]
   >`
-    select id,employee_instance_id,archived_at from allrice_chat_sessions
-    where id=any(${threadIds}::uuid[]) and organization_id=${organizationId}
-      and workspace_id=${workspaceId} and owner_id=${personId}
-      and visibility='private' and execution_generation='4.0'
-    order by id for share`;
+    with catalog as materialized (
+      select e.id,e.organization_id,e.workspace_id,e.status
+      from allrice_employee_instances i
+      join allrice_employee_assignments a on a.id=i.assignment_id
+      join allrice_employees e on e.id=a.employee_id
+        and e.organization_id=a.organization_id and e.workspace_id=a.workspace_id
+      where i.id=any(${ids}::uuid[])
+      order by e.id for share of e nowait
+    ), deployments as materialized (
+      select d.active from catalog e join allrice_platform_employee_tenant_assignments d
+        on d.tenant_employee_id=e.id and d.organization_id=e.organization_id
+        and d.workspace_id=e.workspace_id
+      order by d.id for share of d nowait
+    ), admission as materialized (
+      select (select bool_and(status='active') from catalog) is true
+        and (select coalesce(bool_and(active),true) from deployments) as eligible
+    ), bindings as materialized (
+      select s.id,s.employee_instance_id,s.archived_at from allrice_chat_sessions s
+      where (select eligible from admission)
+        and s.id=any(${threadIds}::uuid[]) and s.organization_id=${organizationId}
+        and s.workspace_id=${workspaceId} and s.owner_id=${personId}
+        and s.visibility='private' and s.execution_generation='4.0'
+      order by s.id for share of s
+    )
+    select admission.eligible,bindings.id,bindings.employee_instance_id,bindings.archived_at
+    from admission left join bindings on true`;
+  if (!rows[0]?.eligible) return deny();
   const bindings = new Map(rows.map((row) => [row.id, row]));
   for (const source of threads) {
     const binding = bindings.get(source.threadId!);

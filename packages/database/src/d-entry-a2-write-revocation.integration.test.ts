@@ -25,6 +25,7 @@ import {
   DEntryAccountPublicationStale,
   publishDEntryAccountOutput,
 } from './d-entry-account-publication.ts';
+import { createEmployeeAdministrationFixture } from './employee-administration.fixture.ts';
 import {
   claimDEntryEmployeeSessionRoot,
   pinDEntryEmployeeSession,
@@ -440,6 +441,106 @@ suite('A2 durable write admission and revocation on PostgreSQL', () => {
     );
     expect(enqueue).toHaveBeenCalledOnce();
     expect(portalEnqueue).toHaveBeenCalledOnce();
+  });
+
+  it('orders publication with deployment-only revocation and yields to a pending catalog withdrawal', async () => {
+    const { db, f, context, login, host, jobId, employeeSession } =
+      await setup();
+    const { binding, employeeId, assignmentId } = await employeeSession(
+      'Switch to my deployed employee',
+    );
+    const platform = await createEmployeeAdministrationFixture(db);
+    const [deployment] = await db<{ id: string }[]>`
+      insert into allrice_platform_employee_tenant_assignments
+        (employee_id,revision_id,organization_id,workspace_id,tenant_employee_id,tenant_employee_version_id)
+      select ${platform.employeeId},${platform.revisionId},a.organization_id,
+        a.workspace_id,a.employee_id,a.employee_version_id
+      from allrice_employee_assignments a where a.id=${assignmentId}
+      returning id`;
+    if (!deployment) throw Error('Missing fixture deployment');
+    const cutover = createDEntryCutoverGateStore(db);
+    if (!(await cutover.read()).gate) {
+      const plan = {
+        cutoverId: randomUUID(),
+        fence: randomUUID(),
+        generation: '41',
+        plan: '1'.repeat(64),
+      };
+      await cutover.freeze(plan);
+      await cutover.openOnce(plan, '2'.repeat(64), async () => '2'.repeat(64));
+    }
+    const enqueue = vi.fn();
+    const publish = () =>
+      publishDEntryAccountOutput(
+        {
+          organizationId: f.org,
+          workspaceId: f.workspace,
+          personId: f.user,
+          loginSessionId: context.sessionId,
+          owner: {
+            accountId: randomUUID(),
+            vmId: host.vmId,
+            instanceId: host.instanceId,
+            generation: host.generation,
+            leaseEpoch: host.leaseEpoch,
+            jobId,
+          },
+          sources: [
+            {
+              employeeInstanceId: binding.employeeInstanceId,
+              threadId: binding.threadId,
+              nativeSessionId: binding.nativeSessionId,
+            },
+          ],
+        },
+        login.token,
+        AbortSignal.timeout(5_000),
+        enqueue,
+        db,
+      );
+    await db`update allrice_platform_employee_tenant_assignments set active=false where id=${deployment.id}`;
+    await expect(publish()).rejects.toMatchObject(denied);
+    await db`update allrice_platform_employee_tenant_assignments set active=true where id=${deployment.id}`;
+    const { publication } = await db.begin(async (hold) => {
+      const [holder] = await hold<{ pid: number }[]>`
+        select pg_backend_pid() as pid`;
+      await hold`select thread_id from allrice_d_entry_employee_sessions
+        where vm_id=${host.vmId} and native_session_id=${binding.nativeSessionId}
+        for update`;
+      const publication = publish().catch((cause: unknown) => cause);
+      await vi.waitFor(
+        async () => {
+          const [waiting] = await db`select pid from pg_stat_activity
+          where usename=current_user and ${holder!.pid}=any(pg_blocking_pids(pid))
+            and query like '%from allrice_d_entry_employee_sessions%'`;
+          expect(waiting).toBeDefined();
+        },
+        { timeout: 400, interval: 10 },
+      );
+      // At this point publication has its deployment lock, but no bytes have
+      // been queued. A direct deployment update must wait for publication.
+      expect(enqueue).not.toHaveBeenCalled();
+      await expect(
+        db.begin(async (direct) => {
+          await direct`set local lock_timeout='50ms'`;
+          await direct`update allrice_platform_employee_tenant_assignments
+          set active=false where id=${deployment.id}`;
+        }),
+      ).rejects.toMatchObject({ code: '55P03' });
+      return { publication };
+    });
+    await expect(publication).resolves.toBeUndefined();
+    await db.begin(async (withdraw) => {
+      // The catalog writer takes the deployment before the assignment.
+      // Publication releases its locks on contention so withdrawal can finish.
+      await withdraw`update allrice_platform_employee_tenant_assignments
+        set active=false where id=${deployment.id}`;
+      await expect(publish()).rejects.toMatchObject({ code: '55P03' });
+      await withdraw`update allrice_employee_assignments set active=false where id=${assignmentId}`;
+      await withdraw`update allrice_employees set status='archived' where id=${employeeId}`;
+    });
+    await expect(publish()).rejects.toMatchObject(denied);
+    expect(enqueue).toHaveBeenCalledOnce();
   });
 
   it('settles only the exact model-sync registration across a lost commit acknowledgement', async () => {

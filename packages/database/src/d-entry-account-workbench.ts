@@ -1,6 +1,5 @@
 import { randomUUID } from 'node:crypto';
 import {
-  DEntryAccountWorkbenchRootSchema,
   hasDEntryPersonRelease,
   type DEntryAccountHostKey,
   type DEntryIdentity,
@@ -15,14 +14,14 @@ import {
   createEmployeeInstance,
   getEmployeeInstance,
 } from './employees/employee-instances.ts';
-import { readNativeWebEmployeeIds } from './employees/native-web-roster.ts';
 import { assertDEntryCutoverAdmission } from './d-entry-account-cutover.ts';
 import { DataAccessError } from './data.ts';
 import { accountDelegationPrepared } from './d-entry-delegation.ts';
 import { accountBrandMediaRoot } from './brand-media/account-root.ts';
 import { observeAccountRead } from './d-entry-account-observation.ts';
 import {
-  readDEntryEmployeeDirectory,
+  hasDEntryActiveAssignment,
+  readDEntryEmployeeDirectoryProjection,
   requireDEntryNativeIdentity,
 } from './d-entry.ts';
 import { readDEntryReleasePolicy } from './d-entry-release-policy.ts';
@@ -84,9 +83,7 @@ async function firstEmployeeAvailable(
         and actor_id=${owner.personId} and action='employee.instance.create'
         and resource_type='employee_instance' and decision='allowed'
     )`;
-  const available =
-    !history &&
-    !(await readNativeWebEmployeeIds(tx, owner, false, signal)).size;
+  const available = !history && !(await hasDEntryActiveAssignment(tx, owner));
   signal?.throwIfAborted();
   return available;
 }
@@ -301,7 +298,7 @@ export async function readDEntryAccountDirectory(
         and thread_id=${selection.threadId} and parent_native_session_id is null`;
     if (!origin) throw new DataAccessError('not_found');
   }
-  const workspace = await readDEntryEmployeeDirectory(
+  const { workspace, roots } = await readDEntryEmployeeDirectoryProjection(
     context,
     options.allowArchivedAnchor
       ? {
@@ -316,52 +313,7 @@ export async function readDEntryAccountDirectory(
       transaction: options.transaction,
     },
   );
-  const threads = new Map(
-    workspace.sessions.map((session) => [session.id, session]),
-  );
-  const rows = threads.size
-    ? await sql<
-        {
-          thread_id: string;
-          employee_instance_id: string;
-          native_workspace_id: string;
-          native_session_id: string;
-          team_session: boolean;
-        }[]
-      >`
-    select n.thread_id,n.employee_instance_id,n.native_workspace_id,n.native_session_id,
-      ${accountDelegationPrepared(sql)} as team_session
-    from allrice_d_entry_employee_sessions n
-    join allrice_chat_sessions s on s.id=n.thread_id
-    where n.vm_id=${vmId} and n.organization_id=${workspace.organizationId}
-      and n.workspace_id=${workspace.workspaceId} and n.person_id=${workspace.viewerId}
-      and n.thread_id in ${sql([...threads.keys()])} and n.parent_native_session_id is null`
-    : [];
   signal.throwIfAborted();
-  const teamSessions = new Set(
-    rows.filter((row) => row.team_session).map((row) => row.thread_id),
-  );
-  const roots = rows.flatMap((row) => {
-    const thread = threads.get(row.thread_id);
-    if (
-      !thread ||
-      (thread.employeeInstanceId ?? thread.employeeAssignmentId) !==
-        row.employee_instance_id
-    )
-      return [];
-    return [
-      DEntryAccountWorkbenchRootSchema.parse({
-        vmId,
-        organizationId: workspace.organizationId,
-        workspaceId: workspace.workspaceId,
-        personId: workspace.viewerId,
-        threadId: row.thread_id,
-        employeeInstanceId: row.employee_instance_id,
-        nativeWorkspaceId: row.native_workspace_id,
-        nativeSessionId: row.native_session_id,
-      }),
-    ];
-  });
   return {
     workspace: {
       ...workspace,
@@ -372,7 +324,6 @@ export async function readDEntryAccountDirectory(
           ...session,
           visibility: 'private' as const,
           archivedAt: null,
-          ...(teamSessions.has(session.id) && { teamSession: true }),
         };
       }),
     },
