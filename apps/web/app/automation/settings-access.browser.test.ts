@@ -335,6 +335,10 @@ createRoot(document.getElementById('root')).render(location.pathname === '/prefs
     it('clears other mounted settings panels when a preference request loses the login', async () => {
       const page = await browser.newPage();
       let current = login(3, 4);
+      // Keep the original document inspectable after the real 401 redirect.
+      await page.route('**/login?**', (route) =>
+        route.fulfill({ status: 204 }),
+      );
       await page.route('**/api/v1/**', (route) => {
         switch (new URL(route.request().url()).pathname) {
           case '/api/v1/auth/session':
@@ -394,7 +398,11 @@ createRoot(document.getElementById('root')).render(location.pathname === '/prefs
         await oldSwitch.waitFor();
         current = login(5, 6);
         await page.getByRole('button', { name: '打开偏好' }).click();
+        const signIn = page.waitForResponse(
+          (response) => new URL(response.url()).pathname === '/login',
+        );
         await page.getByRole('button', { name: '读取偏好' }).click();
+        expect((await signIn).status()).toBe(204);
         await page.getByRole('alert').waitFor();
         await page.getByRole('button', { name: '打开应用' }).click();
         expect(await oldConnection.count()).toBe(0);
