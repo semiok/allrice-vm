@@ -117,19 +117,63 @@ it('validates native typography roles, ranges and the shortcut batch', () => {
   }
 });
 
-it('permits only a single native performance usage choice in the chat namespace', () => {
+it('permits only one supported presentation change at a time outside the theme namespace', () => {
   const set = { op: 'set', path: ['performanceUsage'], value: 'compact' };
   const detailed = { ...set, value: 'detailed' };
   const args = { ns: 'ui-chat', ops: [set], expectedRevision: 2 };
-  for (const change of [args, { ...args, ops: [detailed] }])
+  for (const change of [
+    args,
+    { ...args, ops: [detailed] },
+    ...[
+      ['ui-chat', 'transcriptView', 'compact'],
+      ['ui-chat', 'transcriptView', 'standard'],
+      ['ui-chat', 'transcriptView', 'detailed'],
+      ['ui-chat', 'transcriptView', 'verbose'],
+      ['ui-chat', 'collapseTiming', 'completion'],
+      ['ui-chat', 'collapseTiming', 'next-input'],
+      ['ui-conversation', 'busyEnter', 'queue'],
+      ['ui-conversation', 'busyEnter', 'steer'],
+      ['ui-settings', 'enabled', true],
+      ['ui-settings', 'enabled', false],
+    ].map(([ns, path, value]) => ({
+      ...args,
+      ns,
+      ops: [{ ...set, path: [path], value }],
+    })),
+  ]) {
     expect(accountPresentationMutationArgs.parse(change)).toEqual(change);
+    expect(
+      joinsAccountPresentationWrite({
+        endpoint: 'settings/mutate',
+        envelope: JSON.stringify({
+          type: 'client-request',
+          method: 'settings/mutate',
+          rpcId: 'presentation-write',
+          payload: { args: change },
+        }),
+      }),
+    ).toBe(true);
+  }
   for (const change of [
     { ...args, ns: 'agent-default-model' },
-    { ...args, ops: [{ ...set, path: ['transcriptView'] }] },
+    { ...args, ops: [{ ...set, path: ['transcriptView'], value: 'grid' }] },
     { ...args, ops: [{ ...set, path: ['performanceUsage', 'other'] }] },
     { ...args, ops: [{ ...set, value: 'verbose' }] },
     { ...args, ops: [{ op: 'unset', path: set.path }] },
     { ...args, ops: [set, detailed] },
+    ...[
+      ['ui-chat', 'transcriptView', 'normal'],
+      ['ui-chat', 'transcriptView', 'expanded'],
+      ['ui-chat', 'collapseTiming', 'immediate'],
+      ['ui-conversation', 'busyEnter', 'send'],
+      ['ui-conversation', 'enabled', true],
+      ['ui-settings', 'enabled', 'true'],
+      ['ui-settings', 'developerToken', 'secret'],
+    ].map(([ns, path, value]) => ({
+      ...args,
+      ns,
+      ops: [{ ...set, path: [path], value }],
+    })),
   ]) {
     expect(accountPresentationMutationArgs.safeParse(change).success).toBe(
       false,
@@ -144,11 +188,17 @@ it('routes only allowed native presentation revision hints to the account event 
     args: ['ui-theme', 7],
   };
   expect(projectAccountCatalog('$events', frame, { roots: [] })).toEqual(frame);
-  const usage = { ...frame, args: ['ui-chat', 2] };
-  expect(projectAccountCatalog('$events', usage, { roots: [] })).toEqual(usage);
+  for (const ns of ['ui-chat', 'ui-conversation', 'ui-settings']) {
+    const updated = { ...frame, args: [ns, 2] };
+    expect(projectAccountCatalog('$events', updated, { roots: [] })).toEqual(
+      updated,
+    );
+  }
   for (const args of [
     ['ui-theme', 7, { settings: 'private' }],
     ['ui-chat', 2, { usage: 'private' }],
+    ['ui-conversation', 2.5],
+    ['ui-settings', -1],
     ['configured-provider', 7],
     ['ui-theme', '7'],
   ]) {

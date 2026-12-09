@@ -17,7 +17,7 @@ import { z } from 'zod';
 
 export const accountRpcFailures = new WeakMap<Response, unknown>();
 
-function themeSetting<Path extends string, Value extends z.ZodType>(
+function setSetting<Path extends string, Value extends z.ZodType>(
   path: Path,
   value: Value,
 ) {
@@ -30,9 +30,9 @@ function themeSetting<Path extends string, Value extends z.ZodType>(
 
 // The three roles and ranges are defined by the pinned DSH theme runtime.
 const fontSizeSetting = z.union([
-  themeSetting('fontSize', z.int().min(10).max(22)),
-  themeSetting('codeFontSize', z.int().min(10).max(16)),
-  themeSetting('terminalFontSize', z.int().min(10).max(20)),
+  setSetting('fontSize', z.int().min(10).max(22)),
+  setSetting('codeFontSize', z.int().min(10).max(16)),
+  setSetting('terminalFontSize', z.int().min(10).max(20)),
 ]);
 const fontFamilies = z
   .string()
@@ -47,11 +47,11 @@ const fontFamilies = z
         ),
   );
 const themeSettingChange = z.union([
-  themeSetting('preference', AppearanceSchema),
+  setSetting('preference', AppearanceSchema),
   fontSizeSetting,
-  themeSetting('textFontFamily', fontFamilies),
-  themeSetting('codeFontFamily', fontFamilies),
-  themeSetting('terminalFontFamily', fontFamilies),
+  setSetting('textFontFamily', fontFamilies),
+  setSetting('codeFontFamily', fontFamilies),
+  setSetting('terminalFontFamily', fontFamilies),
 ]);
 
 export const accountPresentationMutationArgs = z.discriminatedUnion('ns', [
@@ -73,12 +73,25 @@ export const accountPresentationMutationArgs = z.discriminatedUnion('ns', [
   z.strictObject({
     ns: z.literal('ui-chat'),
     ops: z.tuple([
-      z.strictObject({
-        op: z.literal('set'),
-        path: z.tuple([z.literal('performanceUsage')]),
-        value: z.enum(['compact', 'detailed']),
-      }),
+      z.union([
+        setSetting('performanceUsage', z.enum(['compact', 'detailed'])),
+        setSetting(
+          'transcriptView',
+          z.enum(['compact', 'standard', 'detailed', 'verbose']),
+        ),
+        setSetting('collapseTiming', z.enum(['completion', 'next-input'])),
+      ]),
     ]),
+    expectedRevision: z.number().int().nonnegative().optional(),
+  }),
+  z.strictObject({
+    ns: z.literal('ui-conversation'),
+    ops: z.tuple([setSetting('busyEnter', z.enum(['queue', 'steer']))]),
+    expectedRevision: z.number().int().nonnegative().optional(),
+  }),
+  z.strictObject({
+    ns: z.literal('ui-settings'),
+    ops: z.tuple([setSetting('enabled', z.boolean())]),
     expectedRevision: z.number().int().nonnegative().optional(),
   }),
 ]);
@@ -87,7 +100,11 @@ export function joinsAccountPresentationWrite(request: {
   endpoint: string;
   envelope: string;
 }) {
-  if (request.endpoint === 'session/rename') return true;
+  if (
+    request.endpoint === 'session/rename' ||
+    request.endpoint === 'workspace/archiveSession'
+  )
+    return true;
   if (request.endpoint !== 'settings/mutate') return false;
   try {
     const message = clientRequestSchema.parse(JSON.parse(request.envelope));
@@ -104,8 +121,14 @@ export function joinsAccountPresentationWrite(request: {
   }
 }
 
+export const accountPresentationNamespace = z.enum([
+  'ui-theme',
+  'ui-chat',
+  'ui-conversation',
+  'ui-settings',
+]);
 export const accountPresentationInvalidationArgs = z.tuple([
-  z.enum(['ui-theme', 'ui-chat']),
+  accountPresentationNamespace,
   z.number().int().nonnegative(),
 ]);
 

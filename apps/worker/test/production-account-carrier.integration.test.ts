@@ -1,9 +1,15 @@
 import { randomUUID } from 'node:crypto';
 import {
+  createServer,
+  type IncomingMessage,
+  type ServerResponse,
+} from 'node:http';
+import {
   dEntryEmployeeAgentPresetId,
   sameDEntryAccountHost,
   type DEntryAccountHostKey,
   type DEntryAccountWorkbenchRoot,
+  type RequestContext,
 } from '@allrice/contracts';
 import {
   authenticateSession,
@@ -20,12 +26,22 @@ import {
   requireDEntryNativeIdentity,
 } from '@allrice/database';
 import { expect, it, vi } from 'vitest';
+import type { DEntryPageNativeCall } from '@allrice/d-entry-principal/types';
+import { SessionId } from '@deepseek-ai/dsh-session';
+import { RemoteError } from '@deepseek-ai/dsh-typert-protocol';
 import * as database from '../../../packages/database/src/core/client.ts';
+import * as authority from '../../../packages/database/src/d-entry-authority.ts';
 import { createRuntimeFixtureDatabase } from '../../../packages/database/src/runtime.fixture.ts';
 import { createRunAuthorityFixture } from '../../../packages/database/src/run-authority.fixture.ts';
+import {
+  closeServer,
+  listen,
+} from '../../../packages/model-gateway/src/gateway.fixture.js';
 import { summary } from '../../../packages/d-entry-principal/test/host-fixture.js';
 import { deferred } from '../src/d-entry/native-entry.fixture.js';
 import * as profile from '../src/d-entry/released-profile.js';
+import { createDEntryAccountWorkbenchHandlers } from '../src/d-entry/account-workbench-http.js';
+import { createStageAAccountWorkbenchOwner } from '../src/d-entry/account-workbench-owner.js';
 import type { BusinessTransaction } from '../src/person-vm/production-dentry-business.js';
 import { createProductionAccountCarrier } from '../src/native-web/production-account-carrier.js';
 
@@ -125,6 +141,434 @@ async function accountResource(
   }
   return { context, login, host, jobId, createRoot };
 }
+
+it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
+  'publishes account stop and archive receipts only for the admitted root and live login',
+  { timeout: 30_000 },
+  async () => {
+    const fixture = await createRuntimeFixtureDatabase({ ownSchemaOnly: true });
+    const { db } = fixture;
+    vi.spyOn(database, 'getDatabase').mockReturnValue(db);
+    vi.stubEnv('DATABASE_URL', process.env.ALLRICE_TEST_DATABASE_URL);
+    vi.spyOn(profile, 'readWorkerEmployeeWebSeal').mockResolvedValue({
+      directory: 'test-profile',
+    } as Awaited<ReturnType<typeof profile.readWorkerEmployeeWebSeal>>);
+    vi.spyOn(profile, 'holdReleasedProfile').mockResolvedValue({
+      injections: [],
+    } as unknown as Awaited<ReturnType<typeof profile.holdReleasedProfile>>);
+    const stop = new AbortController();
+    const active = stop.signal;
+    const cleanup: (() => Promise<unknown>)[] = [];
+    let beforeRecheck: ((signal: AbortSignal) => Promise<void>) | undefined;
+    const watch = authority.watchDEntryPrincipalAuthority;
+    vi.spyOn(authority, 'watchDEntryPrincipalAuthority').mockImplementation(
+      async (...args) => {
+        const observed = await watch(...args);
+        return {
+          ...observed,
+          async assertCurrent(signal) {
+            await beforeRecheck?.(signal);
+            return observed.assertCurrent(signal);
+          },
+        };
+      },
+    );
+    try {
+      const { context, login, host, jobId, createRoot } =
+        await accountResource(db);
+      const initial = await createRoot();
+      const sibling = await createRoot();
+      const acceptedMessage = randomUUID();
+      await db`insert into allrice_d_entry_task_quotas(person_id,next_position)
+        values (${host.personId},2)`;
+      await db`insert into allrice_d_entry_task_queue
+        (position,dispatch_position,person_id,organization_id,workspace_id,employee_instance_id,
+         thread_id,vm_id,native_session_id,source,request_id,login_session_id,input)
+        values (1,1,${host.personId},${host.organizationId},${initial.workspaceId},
+          ${initial.employeeInstanceId},${initial.threadId},${host.vmId},${initial.nativeSessionId},
+          'prompt',${randomUUID()},${login.id},'{}'),
+         (2,2,${host.personId},${host.organizationId},${initial.workspaceId},
+          ${initial.employeeInstanceId},${initial.threadId},${host.vmId},${initial.nativeSessionId},
+          'prompt',${randomUUID()},${login.id},'{}')`;
+      const accept = (position: number, messageId: string) =>
+        db`update allrice_d_entry_task_queue set state='running',claim_id=${randomUUID()},
+        claim_generation=${host.generation},claim_instance_id=${host.instanceId},claim_epoch=${host.leaseEpoch},
+        native_attempt_id=${randomUUID()},native_operation='dispatch',native_instance_id=${host.instanceId},
+        native_generation=${host.generation},native_epoch=${host.leaseEpoch},native_message_id=${messageId},
+        native_receipt_id=${messageId},native_cursor=1
+        where person_id=${host.personId} and position=${position}`;
+      await accept(1, acceptedMessage);
+      let guestOccurrence = acceptedMessage;
+      const invokePage = vi.fn(async (call: DEntryPageNativeCall) => {
+        if (call.args.allriceOccurrence !== guestOccurrence)
+          throw new RemoteError('session/not-found', 'Turn ended', {
+            sessionId: SessionId(initial.nativeSessionId),
+          });
+        return { value: { accepted: true }, attachments: [] };
+      });
+      type OpenNative = Parameters<typeof createProductionAccountCarrier>[0];
+      let beforeOpen: (() => Promise<void>) | undefined;
+      const native = {
+        host,
+        jobId,
+        revoked: active,
+        async assertCurrent(_context: unknown, signal: AbortSignal) {
+          signal.throwIfAborted();
+        },
+        owner: {
+          acquirePrincipal: () => ({
+            async run() {
+              await beforeOpen?.();
+              return { revoked: active, invokePage };
+            },
+            async close() {},
+          }),
+        },
+      } as unknown as Awaited<ReturnType<OpenNative>>;
+      let guestArchived = false;
+      const archive = vi.fn(async (id: string, next: boolean) => {
+        expect(id).toBe(initial.nativeSessionId);
+        guestArchived = next;
+      });
+      type Runtime = Parameters<
+        typeof createStageAAccountWorkbenchOwner
+      >[0]['runtime'];
+      const owner = createStageAAccountWorkbenchOwner({
+        lifetime: active,
+        openCarrier: createProductionAccountCarrier(async () => native),
+        runtime: {
+          service: {
+            resolve: async () => host,
+            assertCurrentBinding: async () => {},
+          },
+          openWorkbenchRoot: async (
+            _context: unknown,
+            _binding: unknown,
+            identity: { threadId: string },
+          ) => (identity.threadId === initial.threadId ? initial : sibling),
+          runningControl: async () => ({
+            host,
+            jobId,
+            history: { archive, readArchived: async () => guestArchived },
+          }),
+        } as unknown as Runtime,
+      });
+      cleanup.push(() => owner.close());
+      const { accountId } = await owner.bootstrap(
+        context,
+        {
+          workspaceId: initial.workspaceId,
+          employeeInstanceId: initial.employeeInstanceId,
+          threadId: initial.threadId,
+        },
+        active,
+      );
+      const handlers = createDEntryAccountWorkbenchHandlers(active, {
+        owner: () => owner,
+        authenticate: authenticateSession,
+        assertOpen: async () => {},
+      });
+      cleanup.push(() => handlers.close());
+      const server = createServer((request, response) => {
+        void handlers.handle(request, response).then(
+          (handled) => {
+            if (!handled) response.writeHead(404).end();
+          },
+          (error: unknown) => {
+            response.destroy(error as Error);
+          },
+        );
+      });
+      const origin = await listen(server);
+      cleanup.push(() => closeServer(server));
+      const post = (
+        endpoint: string,
+        input: string | Record<string, unknown>,
+        organizationId = host.organizationId,
+        rpcId = randomUUID(),
+      ) =>
+        fetch(origin + '/internal/d-entry/account/rpc', {
+          method: 'POST',
+          signal: active,
+          headers: {
+            authorization: `Bearer ${login.token}`,
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify({
+            accountId,
+            organizationId,
+            endpoint,
+            envelope: JSON.stringify({
+              type: 'client-request',
+              rpcId,
+              method: endpoint,
+              payload: {
+                args:
+                  typeof input === 'string'
+                    ? { request: { sessionId: input } }
+                    : input,
+              },
+            }),
+          }),
+        });
+      const [{ handleDEntryBrowserHttp }, { bindBrowserReply }] =
+        await Promise.all([
+          vi.importActual<{
+            handleDEntryBrowserHttp(
+              request: IncomingMessage,
+              response: ServerResponse,
+              work: () => Promise<void>,
+              publish: typeof publishDEntryAccountOutput,
+            ): Promise<void>;
+          }>('../../web/server.mjs'),
+          vi.importActual<{
+            bindBrowserReply(
+              request: Request,
+              upstream: Response,
+              input: { context: RequestContext },
+              selection: { accountId: string },
+            ): unknown;
+          }>('../../web/lib/d-entry/account-workbench-http.ts'),
+        ]);
+      async function sendThroughWeb(
+        upstream: Response,
+        beforePublish?: () => Promise<unknown>,
+      ) {
+        const web = createServer((request, response) => {
+          void handleDEntryBrowserHttp(
+            request,
+            response,
+            async () => {
+              bindBrowserReply(
+                new Request(`http://${request.headers.host}${request.url}`),
+                upstream,
+                { context },
+                { accountId },
+              );
+              response.setHeader('content-type', 'application/json');
+              response.end(Buffer.from(await upstream.clone().arrayBuffer()));
+            },
+            async (proof, token, signal, write) => {
+              await beforePublish?.();
+              await publishDEntryAccountOutput(proof, token, signal, write, db);
+            },
+          ).catch((error: unknown) => response.destroy(error as Error));
+        });
+        const address = await listen(web);
+        try {
+          const result = await fetch(address + '/api/v1/d-entry/account/rpc', {
+            method: 'POST',
+            signal: active,
+            headers: { cookie: `allrice_session=${login.token}` },
+          });
+          return { status: result.status, bytes: await result.text() };
+        } finally {
+          await closeServer(web);
+        }
+      }
+      const cancel = (sessionId = initial.nativeSessionId) =>
+        post('session/cancel', sessionId);
+      const wrongRoot = await cancel(sibling.nativeSessionId);
+      expect(await wrongRoot.json()).toMatchObject({ result: { ok: false } });
+      const wrongTenant = await post(
+        'session/cancel',
+        initial.nativeSessionId,
+        randomUUID(),
+      );
+      expect(wrongTenant.ok).toBe(false);
+      await wrongTenant.arrayBuffer();
+      const invalidSetting = await post('settings/mutate', {
+        ns: 'ui-conversation',
+        ops: [{ op: 'set', path: ['busyEnter'], value: 'interrupt' }],
+      });
+      expect(await invalidSetting.json()).toMatchObject({
+        result: {
+          ok: false,
+          error: {
+            code: 'gateway/arguments-invalid',
+            message: 'Set busyEnter to queue or steer.',
+            details: { field: 'ops' },
+          },
+        },
+      });
+      expect(invokePage).not.toHaveBeenCalled();
+
+      const document = (await owner.lookup(accountId))!;
+      const select = (root: DEntryAccountWorkbenchRoot) =>
+        document.select(
+          context,
+          {
+            accountId,
+            selection: {
+              workspaceId: root.workspaceId,
+              employeeInstanceId: root.employeeInstanceId,
+              threadId: root.threadId,
+            },
+          },
+          active,
+        );
+      const opening = deferred<void>();
+      const releaseOpening = deferred<void>();
+      beforeOpen = async () => {
+        opening.resolve();
+        await releaseOpening.promise;
+      };
+      const overtaken = cancel();
+      try {
+        await opening.promise;
+        await select(sibling);
+      } finally {
+        beforeOpen = undefined;
+        releaseOpening.resolve();
+      }
+      expect((await (await overtaken).json()).result.ok).toBe(false);
+      expect(invokePage).not.toHaveBeenCalled();
+      await select(initial);
+
+      const rpcId = randomUUID();
+      const stopOnce = () =>
+        post(
+          'session/cancel',
+          initial.nativeSessionId,
+          host.organizationId,
+          rpcId,
+        );
+      const stopped = await stopOnce();
+      const stopBytes = await sendThroughWeb(stopped);
+      expect(stopBytes.status).toBe(200);
+      expect(JSON.parse(stopBytes.bytes), stopBytes.bytes).toMatchObject({
+        result: { ok: true, value: { accepted: true } },
+      });
+      expect(invokePage).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          endpoint: 'session/cancel',
+          args: {
+            request: { sessionId: initial.nativeSessionId },
+            allriceOccurrence: acceptedMessage,
+          },
+        }),
+        expect.any(AbortSignal),
+      );
+      expect(
+        await db`select state from allrice_d_entry_task_queue
+        where person_id=${host.personId} and position=2`,
+      ).toEqual([{ state: 'queued' }]);
+      const readingFirst = deferred<void>();
+      const releaseFirst = deferred<void>();
+      beforeRecheck = async () => {
+        readingFirst.resolve();
+        await releaseFirst.promise;
+      };
+      const pendingId = randomUUID();
+      const pendingStop = () =>
+        post(
+          'session/cancel',
+          initial.nativeSessionId,
+          host.organizationId,
+          pendingId,
+        );
+      const firstPending = pendingStop();
+      try {
+        await readingFirst.promise;
+        await db`update allrice_d_entry_task_queue set state='succeeded',
+          claim_id=null,claim_instance_id=null,claim_epoch=null,claim_generation=null
+          where person_id=${host.personId} and position=1`;
+        guestOccurrence = randomUUID();
+        await accept(2, guestOccurrence);
+        const concurrent = await pendingStop();
+        expect(await concurrent.json()).toMatchObject({
+          result: { ok: false },
+        });
+        expect(invokePage).toHaveBeenCalledOnce();
+      } finally {
+        beforeRecheck = undefined;
+        releaseFirst.resolve();
+      }
+      expect(await (await firstPending).json()).toMatchObject({
+        result: { ok: false, error: { code: 'session/not-found' } },
+      });
+      expect(invokePage).toHaveBeenCalledTimes(2);
+      expect(
+        invokePage.mock.calls.map(([call]) => call.args.allriceOccurrence),
+      ).toEqual([acceptedMessage, acceptedMessage]);
+      const replay = await stopOnce();
+      expect(await replay.json()).toMatchObject({ result: { ok: false } });
+      expect(invokePage).toHaveBeenCalledTimes(2);
+
+      const rechecking = deferred<AbortSignal>();
+      const releaseRecheck = deferred<void>();
+      beforeRecheck = async (checking) => {
+        rechecking.resolve(checking);
+        await releaseRecheck.promise;
+      };
+      const changeAssignment = (enabled: boolean) =>
+        db`update allrice_employee_assignments set active=${enabled}
+          where id=(select assignment_id from allrice_employee_instances where id=${initial.employeeInstanceId})`;
+      const withdrawing = cancel();
+      try {
+        const checking = await rechecking.promise;
+        await changeAssignment(false);
+        await expect.poll(() => checking.aborted).toBe(true);
+        expect(invokePage).toHaveBeenCalledTimes(2);
+      } finally {
+        beforeRecheck = undefined;
+        releaseRecheck.resolve();
+      }
+      expect(
+        (await (await withdrawing).text()).includes('"accepted":true'),
+      ).toBe(false);
+      await changeAssignment(true);
+
+      const archived = await post(
+        'workspace/archiveSession',
+        initial.nativeSessionId,
+      );
+      const archiveBytes = await sendThroughWeb(archived);
+      expect(archiveBytes.status).toBe(200);
+      expect(JSON.parse(archiveBytes.bytes)).toMatchObject({
+        result: {
+          ok: true,
+          value: { archivedSessionIds: [initial.nativeSessionId] },
+        },
+      });
+      expect(archive).toHaveBeenCalledOnce();
+      const [session] = await db`select archived_at from allrice_chat_sessions
+        where id=${initial.threadId}`;
+      expect(session?.archived_at).toBeInstanceOf(Date);
+      const afterArchive = await cancel();
+      expect((await afterArchive.text()).includes('"accepted":true')).toBe(
+        false,
+      );
+      expect(invokePage).toHaveBeenCalledTimes(2);
+      expect(await sendThroughWeb(stopped)).toMatchObject({ bytes: '' });
+      const deniedArchive = await sendThroughWeb(archived, () =>
+        changeAssignment(true),
+      );
+      expect(deniedArchive.status).toBe(403);
+      expect(deniedArchive.bytes).toBe('');
+      const revoked = await sendThroughWeb(
+        archived,
+        () =>
+          db`update allrice_sessions set revoked_at=clock_timestamp() where id=${login.id}`,
+      );
+      expect(revoked.status).toBeGreaterThanOrEqual(400);
+      expect(revoked.bytes).toBe('');
+    } finally {
+      stop.abort();
+      try {
+        for (const close of cleanup.reverse()) await close();
+      } finally {
+        try {
+          await authority.closeDEntryAuthorityFeeds();
+        } finally {
+          vi.unstubAllEnvs();
+          vi.restoreAllMocks();
+          await fixture.close();
+        }
+      }
+    }
+  },
+);
 
 it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
   'publishes running status and persists the title for a new selection on the open account mux',
