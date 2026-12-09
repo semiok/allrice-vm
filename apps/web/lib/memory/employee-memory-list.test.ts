@@ -127,6 +127,252 @@ it('publishes pending, confirmed and cleared states through the same snapshot', 
   expect(source.getSnapshot().page).toBeNull();
 });
 
+it('shares an in-flight and fresh head across opens and hides an expired page until rechecked', async () => {
+  vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+  try {
+    const list = vi
+      .fn()
+      .mockResolvedValueOnce(pending)
+      .mockResolvedValueOnce(empty);
+    const source = createEmployeeMemoryList(list);
+    const first = source.ensure();
+    expect(source.ensure()).toBe(first);
+    await first;
+    expect(source.ensure()).toBeUndefined();
+    expect(list).toHaveBeenCalledOnce();
+    vi.advanceTimersByTime(5000);
+    const expired = source.ensure();
+    expect(source.getSnapshot()).toMatchObject({
+      page: null,
+      recheckingAccess: true,
+    });
+    await expired;
+    expect(source.getSnapshot()).toMatchObject({
+      page: empty,
+      recheckingAccess: false,
+    });
+    expect(list).toHaveBeenCalledTimes(2);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('coalesces nearby completed turns and reads after the latest one', async () => {
+  vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+  try {
+    const list = vi
+      .fn()
+      .mockResolvedValueOnce(empty)
+      .mockResolvedValueOnce(pending);
+    const source = createEmployeeMemoryList(list);
+    await source.ensure();
+    source.afterTurn();
+    await vi.advanceTimersByTimeAsync(1_000);
+    source.afterTurn();
+    expect(list).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(4_000);
+    expect(list).toHaveBeenCalledTimes(2);
+    expect(source.getSnapshot().page).toEqual(pending);
+    source.afterTurn();
+    source.clear();
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(list).toHaveBeenCalledTimes(2);
+    expect(source.getSnapshot().page).toBeNull();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+const firstPage: MemoryList = {
+  ...pending,
+  counts: { ...pending.counts, pending: 2 },
+  nextPendingCursor: 'cursor',
+  pendingCatalogVersion: '0000000000000001',
+};
+const tailPage: MemoryList = {
+  ...firstPage,
+  pending: [{ ...pending.pending[0]!, id: 'tail' }],
+  nextPendingCursor: null,
+};
+
+it('joins repeated page requests and retries a failed page without losing the head', async () => {
+  const list = vi
+    .fn()
+    .mockResolvedValueOnce(firstPage)
+    .mockRejectedValueOnce(Error('Unavailable'))
+    .mockResolvedValueOnce(tailPage);
+  const source = createEmployeeMemoryList(list);
+  await source.ensure();
+  const reading = source.loadMore();
+  expect(source.loadMore()).toBe(reading);
+  expect(source.getSnapshot()).toMatchObject({
+    page: firstPage,
+    loadingMore: true,
+  });
+  await reading;
+  expect(source.getSnapshot()).toMatchObject({
+    page: firstPage,
+    loadingMore: false,
+    moreFailed: true,
+    error: '',
+  });
+  await source.loadMore();
+  expect(list.mock.calls.slice(1).map((call) => call[1])).toEqual([
+    'cursor',
+    'cursor',
+  ]);
+  expect(source.getSnapshot()).toMatchObject({
+    page: {
+      nextPendingCursor: null,
+      pending: [...firstPage.pending, ...tailPage.pending],
+    },
+    moreFailed: false,
+  });
+});
+
+it('drops an old append when an authorized head refresh supersedes it', async () => {
+  let resolve!: (page: MemoryList) => void;
+  const late = new Promise<MemoryList>((done) => {
+    resolve = done;
+  });
+  const list = vi
+    .fn()
+    .mockResolvedValueOnce(firstPage)
+    .mockReturnValueOnce(late)
+    .mockResolvedValueOnce(empty);
+  const source = createEmployeeMemoryList(list);
+  await source.ensure();
+  const append = source.loadMore();
+  await source.refresh(undefined, { recheckAccess: true });
+  resolve(tailPage);
+  await append;
+  expect(source.getSnapshot()).toMatchObject({
+    page: empty,
+    loadingMore: false,
+  });
+});
+
+it('hides an expired head on reopen even when a continuation is pending', async () => {
+  vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+  try {
+    let resolve!: (page: MemoryList) => void;
+    const late = new Promise<MemoryList>((done) => {
+      resolve = done;
+    });
+    const list = vi
+      .fn()
+      .mockResolvedValueOnce(firstPage)
+      .mockReturnValueOnce(late)
+      .mockRejectedValueOnce(Error('Unavailable'));
+    const source = createEmployeeMemoryList(list);
+    await source.ensure();
+    vi.advanceTimersByTime(5000);
+    const append = source.loadMore();
+    const reopened = source.ensure();
+    expect(source.ensure()).toBe(reopened);
+    expect(reopened).not.toBe(append);
+    expect(source.getSnapshot()).toMatchObject({
+      page: null,
+      recheckingAccess: true,
+    });
+    expect(list.mock.calls[1]?.[0].aborted).toBe(true);
+    expect(list.mock.calls[2]?.[1]).toBeUndefined();
+    await reopened;
+    resolve(tailPage);
+    await append;
+    expect(source.getSnapshot().page).toBeNull();
+    expect(source.getSnapshot().error).not.toBe('');
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('restarts an old pending head rather than sharing it on reopen', async () => {
+  vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+  try {
+    let resolve!: (page: MemoryList) => void;
+    const late = new Promise<MemoryList>((done) => {
+      resolve = done;
+    });
+    const list = vi
+      .fn()
+      .mockResolvedValueOnce(firstPage)
+      .mockReturnValueOnce(late)
+      .mockResolvedValueOnce(empty);
+    const source = createEmployeeMemoryList(list);
+    await source.ensure();
+    const slow = source.refresh();
+    vi.advanceTimersByTime(5000);
+    const reopened = source.ensure();
+    expect(reopened).not.toBe(slow);
+    expect(source.getSnapshot().page).toBeNull();
+    expect(list.mock.calls[1]?.[0].aborted).toBe(true);
+    resolve(firstPage);
+    await Promise.all([slow, reopened]);
+    expect(source.getSnapshot().page).toEqual(empty);
+    expect(list).toHaveBeenCalledTimes(3);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('keeps loaded pages on an unchanged head refresh', async () => {
+  const source = createEmployeeMemoryList(
+    vi
+      .fn()
+      .mockResolvedValueOnce(firstPage)
+      .mockResolvedValueOnce(tailPage)
+      .mockResolvedValueOnce(firstPage),
+  );
+  await source.ensure();
+  await source.loadMore();
+  await source.refresh();
+  expect(source.getSnapshot().page?.pending).toEqual([
+    ...firstPage.pending,
+    ...tailPage.pending,
+  ]);
+  expect(source.getSnapshot().page?.nextPendingCursor).toBeNull();
+});
+
+it('discards loaded pages on an equal-count replacement', async () => {
+  const changedTail = {
+    ...tailPage,
+    pendingCatalogVersion: '0000000000000002',
+  };
+  const replacement = {
+    ...firstPage,
+    pending: [{ ...firstPage.pending[0]!, id: 'replacement' }],
+    pendingCatalogVersion: changedTail.pendingCatalogVersion,
+  };
+  const source = createEmployeeMemoryList(
+    vi
+      .fn()
+      .mockResolvedValueOnce(firstPage)
+      .mockResolvedValueOnce(changedTail)
+      .mockResolvedValueOnce(replacement),
+  );
+  await source.ensure();
+  await source.loadMore();
+  expect(source.getSnapshot().page).toEqual(replacement);
+});
+
+it('clears derived pages on lost access during continuation', async () => {
+  const source = createEmployeeMemoryList(
+    vi
+      .fn()
+      .mockResolvedValueOnce(firstPage)
+      .mockRejectedValueOnce(new MemoryAccessLost(403)),
+  );
+  await source.ensure();
+  await source.loadMore();
+  expect(source.getSnapshot()).toMatchObject({
+    page: null,
+    loadingMore: false,
+    moreFailed: false,
+    accessRevision: 1,
+  });
+});
+
 it('refreshes once when the same root stops and ignores selection changes and baseline idle', () => {
   const completed = vi.fn();
   const observe = trackEmployeeMemoryTurn(completed);

@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import postgres from 'postgres';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
   ApiErrorSchema,
@@ -6,6 +7,7 @@ import {
   EmployeeMemoryListSchema,
   EmployeeMemoryDetailResponseSchema,
   EmployeeMemoryWriteResponseSchema,
+  employeeMemoryPendingPageSize,
   makeObjectKey,
   type EmployeeMemoryRecord,
   type RequestContext,
@@ -124,11 +126,12 @@ suite(
     ) {
       const f = await createRunAuthorityFixture(fixture.db, options);
       await ensureGeneralEmployeeInstance(fixture.db, f.assignment);
-      const context = (await authenticateSession(
-        (await createSession(f.user)).token,
-        { organizationId: f.org, workspaceId: f.workspace },
-      ))!;
-      return { ...f, context };
+      const { token } = await createSession(f.user);
+      const context = (await authenticateSession(token, {
+        organizationId: f.org,
+        workspaceId: f.workspace,
+      }))!;
+      return { ...f, context, token };
     }
     type Fixture = Awaited<ReturnType<typeof setup>>;
     function request(
@@ -581,10 +584,10 @@ suite(
       expect(forbidden.status).toBe(400);
     });
 
-    it('returns all 100 active and more than 50 pending, ordered by distinct real timestamps, without source/profile/detail fields', async () => {
+    it('returns all active rows and pages candidates across timestamp and UUID ties without exposing details', async () => {
       const f = await setup();
       await seed(f, 100);
-      await seed(f, 73, 'pending');
+      const pendingIds = await seed(f, 73, 'pending');
       const result = await page(f);
       expect(result.counts).toEqual({
         active: 100,
@@ -592,22 +595,38 @@ suite(
         maxActive: 100,
       });
       expect(result.active).toHaveLength(100);
-      expect(result.pending).toHaveLength(73);
-      expect(
-        new Set([...result.active, ...result.pending].map((row) => row.id))
-          .size,
-      ).toBe(173);
+      expect(result.pending).toHaveLength(employeeMemoryPendingPageSize);
+      expect(result.nextPendingCursor).toBeTruthy();
       expect(result.active.map((row) => row.summary)).toEqual(
         Array.from({ length: 100 }, (_, n) => '条目' + (100 - n)),
       );
       expect(result.pending.map((row) => row.summary)).toEqual(
-        Array.from({ length: 73 }, (_, n) => '条目' + (73 - n)),
+        Array.from(
+          { length: employeeMemoryPendingPageSize },
+          (_, n) => '条目' + (73 - n),
+        ),
       );
-      const ties = result.pending.slice(0, 2).map((row) => row.id);
-      await fixture.db`update allrice_memories set captured_at='2024-02-01T00:00:00Z'::timestamptz where id=any(${ties}::uuid[])`;
-      expect((await page(f)).pending.slice(0, 2).map((row) => row.id)).toEqual(
-        ties.sort().reverse(),
-      );
+      // Equal timestamps span several pages. Two adjacent PostgreSQL time
+      // values also collapse to the same JavaScript millisecond.
+      await fixture.db`update allrice_memories
+        set captured_at='2024-02-01T00:00:00Z'::timestamptz
+          + case when right(id::text,1) < '8' then interval '1 microsecond' else interval '2 microseconds' end
+        where id=any(${pendingIds}::uuid[])`;
+      const ordered = await fixture.db<{ id: string }[]>`select id
+        from allrice_memories where id=any(${pendingIds}::uuid[])
+        order by captured_at desc,id desc`;
+      const received: string[] = [];
+      let cursor: string | null | undefined;
+      for (const size of [20, 20, 20, 13]) {
+        const next = await page(f, cursor ? { pendingCursor: cursor } : {});
+        expect(next.pending).toHaveLength(size);
+        expect(next.counts).toEqual(result.counts);
+        received.push(...next.pending.map(({ id }) => id));
+        cursor = next.nextPendingCursor;
+        if (size === 20) expect(cursor).toBeTruthy();
+      }
+      expect(cursor).toBeNull();
+      expect(received).toEqual(ordered.map(({ id }) => id));
       for (const row of [...result.active, ...result.pending]) {
         expect(Object.keys(row).sort()).toEqual(
           [
@@ -629,6 +648,7 @@ suite(
         { search: '条目' },
         { pin: 'true' },
         { preview: '1' },
+        { pendingCursor: 'bad cursor' },
       ];
       for (const query of retiredQueries) {
         const response = await manage(
@@ -645,6 +665,162 @@ suite(
         404,
       );
     });
+
+    it('binds a candidate continuation to the current owner, workspace and login', async () => {
+      const owner = await setup();
+      const outside = await setup();
+      await seed(owner, employeeMemoryPendingPageSize + 1, 'pending');
+      const first = await page(owner);
+      const pendingCursor = first.nextPendingCursor!;
+      expect(pendingCursor).toBeTruthy();
+      const unauthorized = await manage(
+        request(outside, 'GET', '/api/v1/memories/manage', undefined, {
+          workspaceId: owner.workspace,
+          instanceId: owner.assignment,
+          pendingCursor,
+        }),
+      );
+      expect([403, 404]).toContain(unauthorized.status);
+      expect(await unauthorized.text()).not.toContain(
+        first.pending[0]!.summary,
+      );
+      const wrongLogin = request(
+        owner,
+        'GET',
+        '/api/v1/memories/manage',
+        undefined,
+        {
+          pendingCursor,
+        },
+      );
+      wrongLogin.headers.set('x-allrice-expected-session-id', randomUUID());
+      expect((await manage(wrongLogin)).status).toBe(401);
+      await fixture.db`update allrice_memberships set active=false
+        where user_id=${owner.user} and organization_id=${owner.org}`;
+      const withdrawn = await manage(
+        request(owner, 'GET', '/api/v1/memories/manage', undefined, {
+          pendingCursor,
+        }),
+      );
+      expect([403, 404]).toContain(withdrawn.status);
+      expect(await withdrawn.text()).not.toContain(first.pending[0]!.summary);
+    });
+
+    it('uses a fixed SQL budget and the matching candidate keyset index on small and large data', async () => {
+      const owner = await setup();
+      const other = await setup();
+      const [location] = await fixture.db<
+        { schema: string }[]
+      >`select current_schema() as schema`;
+      const url = new URL(process.env.ALLRICE_TEST_DATABASE_URL!);
+      url.searchParams.set(
+        'options',
+        `-csearch_path=${location!.schema},public`,
+      );
+      const reads: {
+        connection: number;
+        query: string;
+        parameters: Parameters<typeof fixture.db.unsafe>[1];
+      }[] = [];
+      const traced = postgres(url.toString(), {
+        max: 10,
+        debug(connection, query, parameters) {
+          reads.push({ connection, query, parameters });
+        },
+      });
+      const sessionPath = '../../../apps/web/lib/identity/session';
+      const { bindRequestContext } = await vi.importActual<{
+        bindRequestContext(
+          request: Request,
+        ): () => Promise<RequestContext | null>;
+      }>(sessionPath);
+      const requestPage = async (pendingCursor?: string) => {
+        const req = request(
+          owner,
+          'GET',
+          '/api/v1/memories/manage',
+          undefined,
+          pendingCursor ? { pendingCursor } : {},
+        );
+        req.headers.set('host', 'allrice.bplabs.xyz');
+        req.headers.set('cookie', 'allrice_session=' + owner.token);
+        req.headers.set('x-allrice-organization-id', owner.org);
+        req.headers.set('x-allrice-workspace-id', owner.workspace);
+        req.headers.set('x-allrice-expected-viewer-id', owner.user);
+        req.headers.set(
+          'x-allrice-expected-session-id',
+          owner.context.sessionId!,
+        );
+        ports.context.mockImplementation((request: Request) =>
+          bindRequestContext(request)(),
+        );
+        return manage(req);
+      };
+      vi.mocked(client.getDatabase).mockReturnValue(traced);
+      let previous = 0;
+      try {
+        await seed(other, 2048, 'pending');
+        expect((await requestPage()).status).toBe(200); // Exclude initial driver setup.
+        let continuation: string | undefined;
+        for (const total of [0, 1, 8, 50, 2048]) {
+          await seed(owner, total - previous, 'pending');
+          previous = total;
+          reads.length = 0;
+          const started = performance.now();
+          const response = await requestPage();
+          expect(response.status).toBe(200);
+          const payload = await response.text();
+          const result = EmployeeMemoryListSchema.parse(JSON.parse(payload));
+          const connections = new Set(reads.map((read) => read.connection))
+            .size;
+          const locks = reads.filter(({ query }) =>
+            /\bfor\s+(?:no\s+key\s+update|key\s+share|update|share)\b|pg_\w*advisory/i.test(
+              query,
+            ),
+          ).length;
+          expect(reads.length).toBeLessThanOrEqual(27);
+          expect(connections).toBeLessThanOrEqual(3);
+          expect(locks).toBe(0);
+          expect(result.counts.pending).toBe(total);
+          expect(result.pending).toHaveLength(
+            Math.min(total, employeeMemoryPendingPageSize),
+          );
+          continuation = result.nextPendingCursor ?? undefined;
+          console.info(
+            'MEMORY_MANAGE_PAGE',
+            JSON.stringify({
+              total,
+              rows: result.pending.length,
+              sql: reads.length,
+              connections,
+              locks,
+              elapsedMs: Math.round((performance.now() - started) * 10) / 10,
+              bytes: Buffer.byteLength(payload),
+            }),
+          );
+        }
+        expect(continuation).toBeTruthy();
+        await fixture.db`analyze allrice_memories`;
+        reads.length = 0;
+        expect((await requestPage(continuation)).status).toBe(200);
+        expect(reads.length).toBeLessThanOrEqual(27);
+        const seek = reads.find(({ query }) =>
+          query.includes('order by m.captured_at desc,m.id desc'),
+        );
+        expect(seek).toBeDefined();
+        const plan = await fixture.db.unsafe(
+          'explain (analyze, buffers, format json) ' + seek!.query,
+          seek!.parameters,
+        );
+        expect(JSON.stringify(plan)).toContain(
+          'allrice_employee_memory_pending_catalog',
+        );
+        console.info('MEMORY_MANAGE_SEEK_EXPLAIN', JSON.stringify(plan));
+      } finally {
+        vi.mocked(client.getDatabase).mockReturnValue(fixture.db);
+        await traced.end();
+      }
+    }, 30_000);
 
     it('requires explicit details, changes the entire pair atomically and preserves capturedAt and old raw revisions', async () => {
       const f = await setup(),

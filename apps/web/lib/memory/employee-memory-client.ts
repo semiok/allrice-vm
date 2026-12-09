@@ -372,9 +372,11 @@ export function employeeMemoryClient(
     }
   }
   return {
-    async list(signal?: AbortSignal) {
+    async list(signal?: AbortSignal, pendingCursor?: string) {
+      const params = query();
+      if (pendingCursor) params.set('pendingCursor', pendingCursor);
       const result = EmployeeMemoryListSchema.parse(
-        await read('/api/v1/memories/manage?' + query(), signal),
+        await read('/api/v1/memories/manage?' + params, signal),
       );
       if (
         result.workspaceId !== target.workspaceId ||

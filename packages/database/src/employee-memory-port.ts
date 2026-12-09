@@ -1,8 +1,8 @@
 import {
   CreatePersonalEmployeeMemoryInputSchema,
   EmployeeMemoryDetailResponseSchema,
-  EmployeeMemoryListQuerySchema,
   EmployeeMemoryListSchema,
+  EmployeeMemoryManageQuerySchema,
   EmployeeMemoryWriteResponseSchema,
   MemoryAdminDetailQueryProjectionSchema,
   MemoryAdminListQueryProjectionSchema,
@@ -10,6 +10,7 @@ import {
   MemoryDetailQueryProjectionSchema,
   MemoryMutationCommandProjectionSchema,
   MemorySourceQueryProjectionSchema,
+  type EmployeeMemoryListQuerySchema,
   type MemoryAdminDetailQueryProjection,
   type MemoryAdminListQueryProjection,
   type MemoryCorrectCommandProjection,
@@ -102,7 +103,7 @@ export interface EmployeeMemoryPort {
   ): Promise<MemorySourceViewProjection>;
   list(
     context: RequestContext,
-    input: ListQuery,
+    input: z.input<typeof EmployeeMemoryManageQuerySchema>,
     signal: AbortSignal,
   ): Promise<ListResult>;
   detail(
@@ -267,13 +268,15 @@ export function createEmployeeMemoryPort(
       );
     },
     async list(context, input, signal) {
-      const query = EmployeeMemoryListQuerySchema.parse(input);
-      return employee(context, query, signal, async () =>
+      const { workspaceId, instanceId, ...page } =
+        EmployeeMemoryManageQuerySchema.parse(input);
+      return employee(context, { workspaceId, instanceId }, signal, async () =>
         EmployeeMemoryListSchema.parse(
           await listPersonalEmployeeMemories(
             context,
-            query.workspaceId,
-            query.instanceId,
+            workspaceId,
+            instanceId,
+            page,
           ),
         ),
       );
