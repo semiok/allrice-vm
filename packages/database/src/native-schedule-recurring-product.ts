@@ -417,17 +417,21 @@ export async function readRecurringTaskProjections<P extends Plan>(
   canManage: (plan: P) => boolean,
 ): Promise<RecurringTask[]> {
   if (!plans.length) return [];
+  const sources = plans.map((p) => ({
+    id: p.id,
+    organization_id: p.organization_id,
+    workspace_id: p.workspace_id,
+    owner_id: p.owner_id,
+    native_revision: p.native_recurring_revision,
+    deleted: !!p.deleted_at,
+  }));
   const states = await tx<RecurringProjectionRow[]>`
     select a.id automation_id,c.snapshot,deletion.status delete_status,
       arm.native_at,arm.native_task_id,latest.*
-    from unnest(
-      ${plans.map((p) => p.id)}::uuid[],
-      ${plans.map((p) => p.organization_id)}::uuid[],
-      ${plans.map((p) => p.workspace_id)}::uuid[],
-      ${plans.map((p) => p.owner_id)}::uuid[],
-      ${plans.map((p) => p.native_recurring_revision)}::bigint[],
-      ${plans.map((p) => !!p.deleted_at)}::boolean[]
-    ) a(id,organization_id,workspace_id,owner_id,native_revision,deleted)
+    from jsonb_to_recordset(${tx.json(sources)}) as a(
+      id uuid, organization_id uuid, workspace_id uuid, owner_id uuid,
+      native_revision bigint, deleted boolean
+    )
     left join allrice_native_recurring_controls c on c.automation_id=a.id
     left join lateral (
       select status from allrice_native_recurring_operations
