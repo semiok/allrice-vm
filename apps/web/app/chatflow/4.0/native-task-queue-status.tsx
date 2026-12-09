@@ -20,9 +20,11 @@ export function NativeTaskQueueStatus({
       task.threadId === threadId &&
       (task.state === 'queued' || task.state === 'uncertain'),
   );
+  const writing = queue.cancelling !== null || queue.skipping !== null;
   if (
     !tasks?.length &&
     !queue.error &&
+    !queue.notice &&
     !queue.readFailed &&
     !queue.view?.nextCursor
   )
@@ -38,7 +40,7 @@ export function NativeTaskQueueStatus({
           <WorkbenchButton
             variant="ghost"
             loading={queue.retrying}
-            disabled={queue.cancelling !== null}
+            disabled={writing}
             onClick={() => void queue.retryRead()}
           >
             重试
@@ -51,12 +53,55 @@ export function NativeTaskQueueStatus({
           <span>{queue.error.message}</span>
         </StatusNotice>
       )}
+      {queue.notice && (
+        <StatusNotice className={styles.notice}>{queue.notice}</StatusNotice>
+      )}
       {tasks?.length ? (
-        <ul>
+        <ul
+          style={{
+            font: 'var(--ar-font-caption)',
+            listStyle: 'none',
+            padding: 0,
+            margin: 0,
+            display: 'grid',
+            gap: 'var(--ar-space-1)',
+          }}
+        >
           {tasks.map((task) => (
             <li key={task.id}>
               {task.state === 'uncertain' ? (
-                <span role="status">等待核对执行结果</span>
+                <>
+                  <div
+                    style={{
+                      display: 'flex',
+                      flexWrap: 'wrap',
+                      alignItems: 'center',
+                      gap: 'var(--ar-space-2)',
+                    }}
+                  >
+                    <span role="status">执行结果未确认</span>
+                    {task.source === 'prompt' && (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        type="button"
+                        style={{ font: 'inherit' }}
+                        aria-busy={queue.skipping === task.id}
+                        disabled={writing}
+                        onClick={() => void queue.skip(task.id)}
+                      >
+                        {queue.skipping === task.id
+                          ? '正在恢复队列…'
+                          : '跳过并继续'}
+                      </Button>
+                    )}
+                  </div>
+                  {task.source === 'prompt' && (
+                    <div style={{ color: 'var(--dsw-alias-label-secondary)' }}>
+                      保留这条任务的记录，继续处理后面的消息。
+                    </div>
+                  )}
+                </>
               ) : (
                 <>
                   <span role="status">
@@ -66,7 +111,8 @@ export function NativeTaskQueueStatus({
                     size="sm"
                     variant="outline"
                     type="button"
-                    disabled={queue.cancelling !== null}
+                    style={{ font: 'inherit' }}
+                    disabled={writing}
                     onClick={() => void queue.cancel(task.id)}
                   >
                     {queue.cancelling === task.id ? '正在取消…' : '取消'}
@@ -82,7 +128,7 @@ export function NativeTaskQueueStatus({
           size="sm"
           variant="outline"
           type="button"
-          disabled={queue.loadingMore || queue.cancelling !== null}
+          disabled={queue.loadingMore || writing}
           onClick={() => void queue.loadMore()}
         >
           加载更多任务

@@ -390,6 +390,70 @@ export function createAccountModelSyncReceipts() {
   };
 }
 
+const readRetainedAccountCut = async (
+  ctx: Pick<Context, 'sessions' | 'sessionPersistence'>,
+  args: PendingAccountRecovery,
+  signal: AbortSignal,
+) =>
+  readAccountRecoveryCut(
+    await readNativeDelegationJournal(
+      ctx,
+      args.nativeSessionId as SessionId,
+      signal,
+    ),
+    args,
+  );
+
+export async function discardRetainedAccountInput(
+  ctx: Pick<Context, 'sessions' | 'sessionPersistence' | 'sessionController'>,
+  args: PendingAccountRecovery & { checkpointId?: string },
+  signal: AbortSignal,
+  prepare: () => Promise<void>,
+  assertAgent: (agent: Agent) => void,
+  mayRemove: () => boolean = () => true,
+) {
+  const id = args.nativeSessionId as SessionId;
+  const inspect = () => readRetainedAccountCut(ctx, args, signal);
+  const cut = await inspect();
+  if (!cut || (args.checkpointId && args.checkpointId !== cut.checkpointId))
+    return null;
+  const receipt = {
+    messageId: cut.message.id,
+    cursor: args.cursor,
+    checkpointId: cut.checkpointId,
+  };
+  if (cut.kind === 'discarded') return receipt;
+  if (!mayRemove()) return null;
+  await prepare();
+  signal.throwIfAborted();
+  const resolved = await ctx.sessionController.resolveAgent(id);
+  if ('error' in resolved) throw resolved.error;
+  const { agent } = resolved;
+  const pending = await inspect();
+  assertAgent(agent);
+  if (
+    pending?.kind !== 'pending' ||
+    pending.checkpointId !== cut.checkpointId ||
+    agent.status !== 'idle' ||
+    agent.inbox.nextTurn.length !== 1 ||
+    agent.inbox.nextStep.length !== 0 ||
+    !isDeepStrictEqual(agent.inbox.nextTurn[0], pending.message) ||
+    !mayRemove()
+  )
+    return null;
+  signal.throwIfAborted();
+  await ctx.sessionController.updateQueue({
+    sessionId: id,
+    itemId: pending.message.id,
+    action: { kind: 'remove' },
+  });
+  const discarded = await inspect();
+  return discarded?.kind === 'discarded' &&
+    discarded.checkpointId === cut.checkpointId
+    ? receipt
+    : null;
+}
+
 export async function apply(ctx: Context, config: Configuration) {
   const linuxHome = new URL('./linux-account-guest.js', import.meta.url).href;
   const linux: typeof LinuxAccount = await import(linuxHome);
@@ -944,6 +1008,37 @@ export async function apply(ctx: Context, config: Configuration) {
     );
   }
 
+  type Discard = Resume & {
+    preset: DEntryEmployeePresetSnapshot;
+    checkpointId?: string;
+  };
+  function matchesDiscardRoot(args: Discard) {
+    const { instructions, ...revision } = args.preset;
+    return (
+      matchesRecoveryRoot(args) &&
+      isDeepStrictEqual(revision, args.binding.preset) &&
+      typeof instructions === 'string'
+    );
+  }
+
+  const discardRecoveryInput = (
+    args: Discard,
+    signal: AbortSignal,
+    mayRemove?: () => boolean,
+  ) =>
+    discardRetainedAccountInput(
+      ctx,
+      args,
+      signal,
+      () => guest.sessions.ensurePreset(args.preset),
+      (agent) => assertNativeEmployeeAgent(ctx, agent, args.binding),
+      mayRemove,
+    );
+  const ownerSkipPermit = z.strictObject({
+    loginSessionId: z.uuid(),
+    deadline: z.number().positive(),
+  });
+
   async function pendingResume(wanted: Resume, signal: AbortSignal) {
     const { binding, nativeSessionId } = wanted;
     if (!matchesRecoveryRoot(wanted)) return null;
@@ -1261,57 +1356,39 @@ export async function apply(ctx: Context, config: Configuration) {
       },
       signal: AbortSignal,
     ) => {
-      const id = args.nativeSessionId as SessionId;
-      const { instructions, ...revision } = args.preset;
-      if (
-        !matchesRecoveryRoot(args) ||
-        !isDeepStrictEqual(revision, args.binding.preset) ||
-        typeof instructions !== 'string' ||
-        !/^[a-f0-9]{64}$/.test(args.requestId)
-      )
+      if (!matchesDiscardRoot(args) || !/^[a-f0-9]{64}$/.test(args.requestId))
         throw Error('D_ENTRY_TEAM_RETURN_DISCARD_DENIED');
-      const inspect = async () =>
-        readAccountRecoveryCut(
-          await readNativeDelegationJournal(ctx, id, signal),
+      if (!/^[a-f0-9]{64}$/.test(args.checkpointId))
+        throw Error('D_ENTRY_TEAM_RETURN_DISCARD_UNCONFIRMED');
+      const receipt = await discardRecoveryInput(args, signal);
+      if (!receipt) throw Error('D_ENTRY_TEAM_RETURN_DISCARD_UNCONFIRMED');
+      return { messageId: receipt.messageId, cursor: receipt.cursor };
+    },
+    'discard-uncertain-prompt': async (
+      args: Discard & { permit?: unknown },
+      signal: AbortSignal,
+    ) => {
+      if (!matchesDiscardRoot(args)) return null;
+      if (args.permit !== undefined) {
+        const permit = ownerSkipPermit.parse(args.permit);
+        const receipt = await discardRecoveryInput(
           args,
+          signal,
+          () => performance.now() < permit.deadline,
         );
-      const cut = await inspect();
-      if (cut?.checkpointId !== args.checkpointId)
-        throw Error('D_ENTRY_TEAM_RETURN_DISCARD_UNCONFIRMED');
-      if (cut.kind === 'discarded')
-        return { messageId: cut.message.id, cursor: args.cursor };
-
-      // The original pinned preset may be absent from the current roster.
-      // Restore it only to dispose of this exact, unclaimed Inbox item.
-      await guest.sessions.ensurePreset(args.preset);
-      signal.throwIfAborted();
-      const resolved = await ctx.sessionController.resolveAgent(id);
-      if ('error' in resolved) throw resolved.error;
-      const { agent } = resolved;
-      const pending = await inspect();
-      assertNativeEmployeeAgent(ctx, agent, args.binding);
-      if (
-        pending?.kind !== 'pending' ||
-        pending?.checkpointId !== args.checkpointId ||
-        agent.status !== 'idle' ||
-        agent.inbox.nextTurn.length !== 1 ||
-        agent.inbox.nextStep.length !== 0 ||
-        !isDeepStrictEqual(agent.inbox.nextTurn[0], pending.message)
-      )
-        throw Error('D_ENTRY_TEAM_RETURN_DISCARD_UNCONFIRMED');
-      signal.throwIfAborted();
-      await ctx.sessionController.updateQueue({
-        sessionId: id,
-        itemId: pending.message.id,
-        action: { kind: 'remove' },
-      });
-      const discarded = await inspect();
-      if (
-        discarded?.kind !== 'discarded' ||
-        discarded.checkpointId !== args.checkpointId
-      )
-        throw Error('D_ENTRY_TEAM_RETURN_DISCARD_UNCONFIRMED');
-      return { messageId: discarded.message.id, cursor: args.cursor };
+        return receipt && { kind: 'discarded', ...receipt };
+      }
+      const cut = await readRetainedAccountCut(ctx, args, signal);
+      if (!cut) return null;
+      if (cut.kind === 'pending')
+        return { kind: 'pending', guestMonoMs: performance.now() };
+      // Recovery may read a cancellation after the admitted login expires.
+      return {
+        kind: 'discarded',
+        messageId: cut.message.id,
+        cursor: args.cursor,
+        checkpointId: cut.checkpointId,
+      };
     },
 
     'list-workspace-files': async (

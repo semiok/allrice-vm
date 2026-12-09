@@ -2,19 +2,25 @@ import { randomUUID } from 'node:crypto';
 import type { RequestContext } from '@allrice/contracts';
 import * as database from '@allrice/database';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { DELETE, GET } from './route';
+import { DELETE, GET, POST } from './route';
 
 const ports = vi.hoisted(() => ({
   authenticate: vi.fn(),
   read: vi.fn(),
   cancel: vi.fn(),
+  skip: vi.fn(),
 }));
 vi.mock('../../../../../lib/identity/session', () => ({
+  bindRequestContext: () => ports.authenticate,
   getRequestContext: ports.authenticate,
 }));
 vi.mock('@allrice/database', async (importOriginal) => ({
   ...(await importOriginal<typeof database>()),
-  createDEntryTaskQueue: () => ({ read: ports.read, cancel: ports.cancel }),
+  createDEntryTaskQueue: () => ({
+    read: ports.read,
+    cancel: ports.cancel,
+    skipUncertain: ports.skip,
+  }),
 }));
 
 const context: RequestContext = {
@@ -108,5 +114,55 @@ describe('current account queue HTTP adapter', () => {
       new database.DataAccessError('not_found'),
     );
     expect((await DELETE(request('?id=' + id, 'DELETE'))).status).toBe(404);
+  });
+
+  it('requires the exact task and session for a same-origin skip', async () => {
+    const id = randomUUID();
+    const threadId = randomUUID();
+    const query = '?' + new URLSearchParams({ id, threadId });
+    expect((await POST(request('?id=' + id, 'POST'))).status).toBe(400);
+    expect(
+      (await POST(request(query, 'POST', { origin: 'https://other.example' })))
+        .status,
+    ).toBe(403);
+    expect(
+      (
+        await POST(
+          request(query, 'POST', {
+            'x-allrice-expected-workspace-id': randomUUID(),
+          }),
+        )
+      ).status,
+    ).toBe(409);
+    expect(ports.skip).not.toHaveBeenCalled();
+    ports.skip.mockResolvedValue('requested');
+    const response = await POST(request(query, 'POST'));
+    expect(response.status).toBe(202);
+    expect(response.headers.get('cache-control')).toBe('private, no-store');
+    expect(await response.json()).toEqual({ outcome: 'requested' });
+    expect(ports.skip).toHaveBeenCalledExactlyOnceWith(context, id, threadId);
+  });
+
+  it('reads a specific skip outcome only on the first page of its Session', async () => {
+    const skipTaskId = randomUUID();
+    const threadId = randomUUID();
+    const query = '?' + new URLSearchParams({ threadId, skipTaskId });
+    expect((await GET(request('?skipTaskId=' + skipTaskId))).status).toBe(400);
+    expect((await GET(request(query + '&after=3'))).status).toBe(400);
+    expect(ports.read).not.toHaveBeenCalled();
+    ports.read.mockResolvedValue({
+      activeLimit: 4,
+      tasks: [],
+      nextCursor: null,
+      skipOutcome: 'withdrawn',
+    });
+    const response = await GET(request(query));
+    expect((await response.json()).skipOutcome).toBe('withdrawn');
+    expect(ports.read).toHaveBeenCalledExactlyOnceWith(
+      context,
+      undefined,
+      threadId,
+      skipTaskId,
+    );
   });
 });

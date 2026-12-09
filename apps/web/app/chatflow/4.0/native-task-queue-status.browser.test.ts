@@ -175,6 +175,205 @@ suite('A4 queue display with the real hook and native button', () => {
         }
       });
     }
+  it.each([
+    [1440, 'light'],
+    [1440, 'dark'],
+    [390, 'light'],
+    [390, 'dark'],
+  ] as const)(
+    'lets the user skip the uncertain head at %ipx in %s',
+    async (width, theme) => {
+      const page = await browser.newPage({ viewport: { width, height: 800 } });
+      const ids = {
+        thread: randomUUID(),
+        login: randomUUID(),
+        viewer: randomUUID(),
+        organization: randomUUID(),
+      };
+      const task = {
+        id: randomUUID(),
+        workspaceId: randomUUID(),
+        employeeInstanceId: randomUUID(),
+        threadId: ids.thread,
+        source: 'prompt',
+        state: 'uncertain',
+        enqueuedAt: '2026-12-07T00:00:00.000Z',
+      };
+      const next = { ...task, id: randomUUID(), state: 'queued' };
+      let requests = 0;
+      let skipped = false;
+      let reply!: () => void;
+      const held = new Promise<void>((resolve) => {
+        reply = resolve;
+      });
+      try {
+        await page.route('**/api/v1/me/native-task-queue*', async (route) => {
+          const request = route.request();
+          const params = new URL(request.url()).searchParams;
+          expect(params.get('threadId')).toBe(ids.thread);
+          if (request.method() === 'POST') {
+            expect(params.get('id')).toBe(task.id);
+            expect(request.headers()['x-allrice-expected-session-id']).toBe(
+              ids.login,
+            );
+            requests++;
+            await held;
+            skipped = true;
+            await route.fulfill({
+              status: 202,
+              json: { outcome: 'requested' },
+            });
+            return;
+          }
+          expect(request.method()).toBe('GET');
+          const confirmation = params.get('skipTaskId');
+          if (confirmation) expect(confirmation).toBe(task.id);
+          await route.fulfill({
+            json: {
+              activeLimit: 4,
+              tasks: skipped ? [] : [task, next],
+              nextCursor: null,
+              ...(confirmation && {
+                skipOutcome: skipped ? 'settled' : 'pending',
+              }),
+            },
+          });
+        });
+        await page.goto(origin + '/?' + new URLSearchParams({ ...ids, theme }));
+        const queue = page.getByRole('group', { name: '任务队列' });
+        const status = queue.getByText('执行结果未确认', { exact: true });
+        const skip = queue.getByRole('button', {
+          name: '跳过并继续',
+          exact: true,
+        });
+        await status.waitFor();
+        const font = await skip.evaluate(
+          (element) => getComputedStyle(element).font,
+        );
+        expect(font).toContain('12px / 18px');
+        expect(
+          await status.evaluate((element) => getComputedStyle(element).font),
+        ).toBe(font);
+        await skip.focus();
+        await page.keyboard.press('Enter');
+        const writing = queue.getByRole('button', {
+          name: '正在恢复队列…',
+          exact: true,
+        });
+        await writing.waitFor();
+        expect(await writing.isDisabled()).toBe(true);
+        expect(
+          await queue
+            .getByRole('button', { name: '取消', exact: true })
+            .isDisabled(),
+        ).toBe(true);
+        await page.keyboard.press('Enter');
+        reply();
+        await queue.getByText('队列已恢复，后续消息会继续处理。').waitFor();
+        await queue.getByRole('list').waitFor({ state: 'detached' });
+        expect(requests).toBe(1);
+      } finally {
+        reply();
+        await page.close();
+      }
+    },
+  );
+
+  it('clears the pending skip on a withdrawn Session without reporting recovery', async () => {
+    const page = await browser.newPage();
+    const ids = {
+      thread: randomUUID(),
+      login: randomUUID(),
+      viewer: randomUUID(),
+      organization: randomUUID(),
+    };
+    const task = {
+      id: randomUUID(),
+      workspaceId: randomUUID(),
+      employeeInstanceId: randomUUID(),
+      threadId: ids.thread,
+      source: 'prompt',
+      state: 'uncertain',
+      enqueuedAt: '2026-12-07T00:00:00.000Z',
+    };
+    try {
+      await page.route('**/api/v1/me/native-task-queue*', async (route) => {
+        if (route.request().method() === 'POST') {
+          await route.fulfill({ status: 202, json: { outcome: 'requested' } });
+          return;
+        }
+        const target = new URL(route.request().url()).searchParams.get(
+          'skipTaskId',
+        );
+        const schedule = { ...task, id: randomUUID(), source: 'schedule' };
+        await route.fulfill({
+          json: {
+            activeLimit: 4,
+            tasks: target ? [] : [task, schedule],
+            nextCursor: null,
+            ...(target && { skipOutcome: 'withdrawn' }),
+          },
+        });
+      });
+      await page.goto(origin + '/?' + new URLSearchParams(ids));
+      const queue = page.getByRole('group', { name: '任务队列' });
+      await queue
+        .getByRole('button', { name: '跳过并继续', exact: true })
+        .click();
+      await queue
+        .getByRole('alert')
+        .getByText('登录或权限已变化，请刷新工作台。')
+        .waitFor();
+      expect(
+        await queue.getByText('队列已恢复', { exact: false }).count(),
+      ).toBe(0);
+      expect(await queue.getByRole('list').count()).toBe(0);
+    } finally {
+      await page.close();
+    }
+  });
+
+  it.each([403, 404])(
+    'clears the queue after a denied skip (%i)',
+    async (status) => {
+      const page = await browser.newPage();
+      const ids = {
+        thread: randomUUID(),
+        login: randomUUID(),
+        viewer: randomUUID(),
+        organization: randomUUID(),
+      };
+      const task = {
+        id: randomUUID(),
+        workspaceId: randomUUID(),
+        employeeInstanceId: randomUUID(),
+        threadId: ids.thread,
+        source: 'prompt',
+        state: 'uncertain',
+        enqueuedAt: '2026-12-07T00:00:00.000Z',
+      };
+      try {
+        await page.route('**/api/v1/me/native-task-queue*', (route) =>
+          route.request().method() === 'POST'
+            ? route.fulfill({ status, json: {} })
+            : route.fulfill({
+                json: { activeLimit: 4, tasks: [task], nextCursor: null },
+              }),
+        );
+        await page.goto(origin + '/?' + new URLSearchParams(ids));
+        const queue = page.getByRole('group', { name: '任务队列' });
+        await queue.getByRole('button', { name: '跳过并继续' }).click();
+        await queue
+          .getByRole('alert')
+          .getByText('登录或权限已变化，请刷新工作台。')
+          .waitFor();
+        expect(await queue.getByRole('list').count()).toBe(0);
+      } finally {
+        await page.close();
+      }
+    },
+  );
+
   it('keeps an uncertain cancellation visible through a failed and recovered read', async () => {
     const page = await browser.newPage();
     await page.clock.install();

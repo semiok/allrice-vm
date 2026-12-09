@@ -7,8 +7,39 @@ import { retryAccountPromptPreparation } from '../employee-task-queue.js';
 import {
   accountInboxFailureDiagnostic,
   completeAccountModelSync,
+  isAccountSkipQuiescent,
   joinAccountModelSync,
 } from './tasks.js';
+import type { NativeWork } from '../activity.js';
+
+it('keeps the skip fence until the entire native root is quiet', async () => {
+  const before = { busy: false, revision: 17 };
+  const readTeam = vi.fn(async () => before);
+  const readActivity = vi.fn(async () => ({
+    complete: true,
+    work: new Set<NativeWork>(),
+  }));
+  await expect(isAccountSkipQuiescent(readTeam, readActivity)).resolves.toBe(
+    true,
+  );
+  readActivity.mockResolvedValueOnce({ complete: false, work: new Set() });
+  await expect(isAccountSkipQuiescent(readTeam, readActivity)).resolves.toBe(
+    false,
+  );
+  readActivity.mockResolvedValueOnce({
+    complete: true,
+    work: new Set(['subagent', 'job']),
+  });
+  await expect(isAccountSkipQuiescent(readTeam, readActivity)).resolves.toBe(
+    false,
+  );
+  readTeam
+    .mockResolvedValueOnce(before)
+    .mockResolvedValueOnce({ busy: false, revision: 18 });
+  await expect(isAccountSkipQuiescent(readTeam, readActivity)).resolves.toBe(
+    false,
+  );
+});
 
 const selected = {
   provider: 'openai-codex' as const,

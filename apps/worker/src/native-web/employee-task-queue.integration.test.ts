@@ -90,6 +90,7 @@ import {
   recordDEntryA2Write,
   revokeSession,
   saveDEntryAccountModelSelection,
+  subscribeDEntryTaskWakeups,
   withDEntryAccountModelPoolDispatch,
   withDEntryAccountFirstModelDispatch,
   writeDEntryAccountSessionMetadata,
@@ -250,9 +251,11 @@ import {
   type DEntryTaskNativeInbox,
 } from './employee-task-queue.js';
 import {
+  accountSkipRequested,
   createAccountRecoveryAuthority,
   readAccountRecoveryDecision,
   readAccountRecoveryPrompt,
+  settleRequestedAccountSkip,
 } from './production-account-recovery.js';
 
 const suite =
@@ -4089,6 +4092,385 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     );
     await expect(queue.recoverNext(replacement)).resolves.toBeNull();
     expect(f.send).not.toHaveBeenCalled();
+  }, 30_000);
+
+  it.for(['pending', 'already cancelled'] as const)(
+    'lets the current owner skip an expired-login predecessor over HTTP with native input %s',
+    { timeout: 30_000 },
+    async (nativeInput, test) => {
+      const { db } = isolated;
+      const f = await setup({ productionFence: true });
+      await openModelGate(test);
+      // Vitest loads the actual handler at runtime. The Web project owns
+      // typechecking its Next.js sources under bundler resolution.
+      const route = '../../../web/app/api/v1/me/native-task-queue/route.ts';
+      const { POST }: { POST(request: Request): Promise<Response> } =
+        await import(route);
+      await f.queue.configureAccount(f.initial.personId, 1);
+      const original = await f.prompt(f.a, randomUUID(), '哈哈');
+      const messageId = randomUUID();
+      f.send.mockImplementationOnce(async (task) => ({
+        ...acceptance(task),
+        receiptId: messageId,
+        messageId,
+      }));
+      expect(await f.worker(f.initial).dispatchOne(signal)).toBe(true);
+      expect(await f.state(original.id)).toBe('running');
+      await db`update allrice_sessions set expires_at=clock_timestamp()
+      where id=${f.context.sessionId!}`;
+
+      const replacement = await f.takeover();
+      expect(replacement.leaseEpoch).toBe(f.initial.leaseEpoch + 1);
+      const [prior] = await f.hostStore.readRecoveryCandidates(replacement);
+      expect(prior).toMatchObject({
+        executionId: original.id,
+        messageId,
+        stage: 'accepted',
+      });
+      const [ledger] = await db`select
+      (select count(*)::int from allrice_runs where id=${original.id}) as runs,
+      (select count(*)::int from allrice_model_gateway_calls
+        where binding->'execution'->>'runId'=${original.id}) as calls`;
+      expect(ledger).toEqual({ runs: 0, calls: 0 });
+      await expect(
+        readAccountRecoveryPrompt(f.a, prior!, signal),
+      ).resolves.toBeNull();
+      await f.hostStore.recordRecovery(replacement, prior!, {
+        state: 'needs-reconciliation',
+      });
+      const dispatcher = f.worker(replacement);
+      expect(await dispatcher.recoverOne(signal)).toBe(true);
+      expect(await f.state(original.id)).toBe('uncertain');
+
+      async function login(
+        personId: string,
+        scope: {
+          organizationId: string;
+          workspaceId: string;
+        },
+      ) {
+        const created = await createSession(personId);
+        const context = await authenticateSession(created.token, scope);
+        if (!context) throw Error('fixture_login');
+        return { token: created.token, context };
+      }
+      const owner = await login(f.initial.personId, f.a);
+      const revokedBeforeSend = await login(f.initial.personId, f.a);
+      const followingLogin = await login(f.initial.personId, f.a);
+      const next = await f.queue.enqueuePrompt(
+        followingLogin.context,
+        f.a,
+        { requestId: randomUUID(), input: { text: '请继续处理这个会话' } },
+        signal,
+      );
+      expect(await dispatcher.dispatchOne(signal)).toBe(false);
+      expect(await f.state(next.id)).toBe('queued');
+
+      function skip({ context, token }: Awaited<ReturnType<typeof login>>) {
+        const url = new URL('http://127.0.0.1/api/v1/me/native-task-queue');
+        url.search = new URLSearchParams({
+          id: original.id,
+          threadId: f.a.threadId,
+        }).toString();
+        return POST(
+          new Request(url, {
+            method: 'POST',
+            headers: {
+              origin: url.origin,
+              cookie: 'allrice_session=' + token,
+              'x-allrice-organization-id': context.organizationId,
+              'x-allrice-workspace-id': context.workspaceId!,
+              'x-allrice-expected-organization-id': context.organizationId,
+              'x-allrice-expected-workspace-id': context.workspaceId!,
+              'x-allrice-expected-viewer-id': context.actor.id,
+              'x-allrice-expected-session-id': context.sessionId!,
+            },
+          }),
+        );
+      }
+      // The GET adapter gets cookies from the Next.js request scope.
+      // Verify its backing query against the same database as the real POST.
+      const skipStatus = () =>
+        f.queue.read(
+          followingLogin.context,
+          undefined,
+          f.a.threadId,
+          original.id,
+        );
+      expect(
+        (await skip({ context: f.context, token: f.login.token })).status,
+      ).toBe(401);
+      const other = await createRunAuthorityFixture(db, { configure: false });
+      const outside = await login(other.user, {
+        organizationId: other.org,
+        workspaceId: other.workspace,
+      });
+      expect((await skip(outside)).status).toBe(404);
+
+      await db`update allrice_chat_sessions set archived_at=clock_timestamp()
+      where id=${f.a.threadId}`;
+      expect((await skip(owner)).status).toBe(404);
+      expect(await skipStatus()).toMatchObject({ skipOutcome: 'withdrawn' });
+      await db`update allrice_chat_sessions set archived_at=null
+      where id=${f.a.threadId}`;
+
+      if (nativeInput === 'already cancelled') {
+        expect((await skip(owner)).status).toBe(202);
+        const readCancellation = vi.fn(
+          async (target: { messageId: string; cursor: number }) => ({
+            messageId: target.messageId,
+            cursor: target.cursor,
+            checkpointId: 'a'.repeat(64),
+          }),
+        );
+        f.observe.mockImplementation(async (task, active) => {
+          expect(
+            await settleRequestedAccountSkip(
+              f.hostStore,
+              replacement,
+              task,
+              active,
+              readCancellation,
+            ),
+          ).toBe(true);
+          return { kind: 'unknown' };
+        });
+        await dispatcher.observeRunning(signal);
+        expect(readCancellation).toHaveBeenCalledOnce();
+        expect(await skipStatus()).toMatchObject({ skipOutcome: 'settled' });
+        const [row] = await db`select input->'ownerSkipRequest' as request
+        from allrice_d_entry_task_queue where id=${original.id}`;
+        expect(row?.request).toMatchObject({
+          reconciledByLoginSessionId: owner.context.sessionId,
+        });
+        expect(row?.request).not.toHaveProperty('admittedLoginSessionId');
+        expect(await dispatcher.dispatchOne(signal)).toBe(true);
+        expect(f.send.mock.calls.map(([task]) => task.id)).toEqual([
+          original.id,
+          next.id,
+        ]);
+        expect(f.resume).not.toHaveBeenCalled();
+        return;
+      }
+
+      const listened = deferred();
+      const settled: string[] = [];
+      const requests: string[] = [];
+      const rejected = deferred();
+      const triedWithOpenWrite = deferred();
+      const removedBeforeReply = deferred();
+      const loseReply = deferred();
+      const discarded = vi.fn(
+        async (target: { messageId: string; cursor: number }) => ({
+          messageId: target.messageId,
+          cursor: target.cursor,
+          checkpointId: 'a'.repeat(64),
+        }),
+      );
+      let retainedReceipt: Awaited<ReturnType<typeof discarded>> | undefined;
+      let revokeAfterCommit = true;
+      const observedStore: typeof f.hostStore = {
+        ...f.hostStore,
+        async withWriter(key, operation, assertCommit) {
+          const result = await f.hostStore.withWriter(
+            key,
+            operation,
+            assertCommit,
+          );
+          if (revokeAfterCommit && result === true) {
+            revokeAfterCommit = false;
+            await revokeSession(revokedBeforeSend.token);
+          }
+          return result;
+        },
+      };
+      const detach = subscribeDEntryTaskWakeups(f.initial.personId, {
+        receive(wake) {
+          if (wake.kind === 'observe' && wake.taskId === original.id)
+            requests.push(wake.taskId);
+          if (wake.kind === 'settled' && wake.taskId === original.id)
+            settled.push(wake.taskId);
+        },
+        rescan: listened.resolve,
+      });
+      const deny = async () => {
+        throw new DataAccessError('authorization_denied');
+      };
+      f.observe.mockImplementation(async (task, active) => {
+        if (task.id === original.id && accountSkipRequested(task)) {
+          await settleRequestedAccountSkip(
+            observedStore,
+            replacement,
+            task,
+            active,
+            async (target, signal, admission) => {
+              if (retainedReceipt) return retainedReceipt;
+              const revoking =
+                admission.loginSessionId ===
+                revokedBeforeSend.context.sessionId;
+              const proof = await admission.send(
+                performance.now() + 3_000,
+                signal,
+                async (beforeSend) => {
+                  beforeSend();
+                  retainedReceipt = await discarded(target);
+                  removedBeforeReply.resolve();
+                  await loseReply.promise;
+                  return null;
+                },
+              );
+              if (!revoking && !retainedReceipt) triedWithOpenWrite.resolve();
+              return proof;
+            },
+          );
+          if (
+            (task.input.ownerSkipRequest as { loginSessionId: string })
+              .loginSessionId === revokedBeforeSend.context.sessionId
+          )
+            rejected.resolve();
+        }
+        return { kind: 'unknown' };
+      });
+      const runtime = createAccountTaskRuntime({
+        host: replacement,
+        lifetime: test.signal,
+        store: f.hostStore,
+        authorizePrompt: deny,
+        businessProof: {
+          assertSource: deny,
+          assertBuiltinModule: deny,
+          assertScheduleAdmission: deny,
+        },
+        ports: {
+          sessionAuthority: f.sessionAuthority,
+          sessionNative: f.sessionNative,
+          recoveryAuthority: { withCurrent: deny },
+          nativeInbox: { send: f.send, observe: f.observe, resume: f.resume },
+        },
+      });
+      const allowCommit = deferred();
+      let registering: Promise<unknown> | undefined;
+      try {
+        await waitForPromptFact(listened.promise, AbortSignal.timeout(5_000));
+        // Commit the admission, then revoke before the final transport pin.
+        expect((await skip(revokedBeforeSend)).status).toBe(202);
+        await waitForPromptFact(rejected.promise, AbortSignal.timeout(5_000));
+        const [rejectedAdmission] =
+          await db`select input->'ownerSkipRequest' as request
+        from allrice_d_entry_task_queue where id=${original.id}`;
+        expect(rejectedAdmission?.request).toMatchObject({
+          admittedLoginSessionId: revokedBeforeSend.context.sessionId,
+        });
+        expect(discarded).not.toHaveBeenCalled();
+        expect(await skipStatus()).toMatchObject({ skipOutcome: 'pending' });
+        expect(await f.state(original.id)).toBe('uncertain');
+        expect(await f.state(next.id)).toBe('queued');
+
+        const writeId = randomUUID();
+        const registered = deferred();
+        registering = f.hostStore.withWriter(replacement, async ({ tx }) => {
+          await recordDEntryA2Write(tx, replacement, f.jobId, f.a, writeId);
+          registered.resolve();
+          await allowCommit.promise;
+        });
+        await waitForPromptFact(registered.promise, AbortSignal.timeout(5_000));
+        const responses = await Promise.all([skip(owner), skip(owner)]);
+        expect(responses.map(({ status }) => status)).toEqual([202, 202]);
+        const results = await Promise.all(
+          responses.map((response) => response.json()),
+        );
+        expect(results).toEqual([
+          { outcome: 'requested' },
+          { outcome: 'requested' },
+        ]);
+        expect(await f.state(original.id)).toBe('uncertain');
+        expect(await f.state(next.id)).toBe('queued');
+        expect(settled).toEqual([]);
+        expect(discarded).not.toHaveBeenCalled();
+        allowCommit.resolve();
+        await registering;
+        await waitForPromptFact(
+          triedWithOpenWrite.promise,
+          AbortSignal.timeout(5_000),
+        );
+        expect(discarded).not.toHaveBeenCalled();
+        expect(await f.state(next.id)).toBe('queued');
+        await db.begin((tx) =>
+          finishDEntryA2Write(
+            tx,
+            replacement,
+            f.jobId,
+            f.a.nativeSessionId,
+            writeId,
+          ),
+        );
+        await waitForPromptFact(
+          removedBeforeReply.promise,
+          AbortSignal.timeout(5_000),
+        );
+        const [admitted] =
+          await db`select q.input->'ownerSkipRequest' as request
+        from allrice_d_entry_task_queue q where q.id=${original.id}`;
+        expect(admitted?.request).toMatchObject({
+          admittedLoginSessionId: owner.context.sessionId,
+        });
+        expect(await f.state(original.id)).toBe('uncertain');
+        expect(await f.state(next.id)).toBe('queued');
+        await revokeSession(owner.token);
+        loseReply.resolve();
+        await vi.waitFor(
+          async () => expect(await f.state(next.id)).toBe('running'),
+          {
+            timeout: 8_000,
+          },
+        );
+        expect(requests).toEqual([original.id, original.id]);
+        expect(settled).toEqual([original.id]);
+        expect(discarded).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({
+            messageId,
+            nativeSessionId: f.a.nativeSessionId,
+          }),
+        );
+        expect(f.send.mock.calls.map(([task]) => task.id)).toEqual([
+          original.id,
+          next.id,
+        ]);
+        expect(f.resume).not.toHaveBeenCalled();
+        const [row] =
+          await db`select q.state, q.claim_id, q.native_message_id, f.stage
+        from allrice_d_entry_task_queue q
+        join allrice_d_entry_account_execution_fences f
+          on f.person_id=q.person_id and f.execution_id=q.id
+        where q.id=${original.id} and f.generation=${replacement.generation}`;
+        expect(row).toEqual({
+          state: 'failed',
+          claim_id: null,
+          native_message_id: messageId,
+          stage: 'finished',
+        });
+        expect(await skipStatus()).toMatchObject({ skipOutcome: 'settled' });
+        expect(await (await skip(followingLogin)).json()).toEqual({
+          outcome: 'already_settled',
+        });
+      } finally {
+        allowCommit.resolve();
+        loseReply.resolve();
+        await Promise.all([detach(), runtime.close(), registering]);
+      }
+    },
+  );
+
+  it('keeps a live-generation uncertain attempt behind its own fence', async () => {
+    const f = await setup({ productionFence: true });
+    const original = await f.prompt(f.a, randomUUID(), '哈哈');
+    const reserved = (await f.queue.reserve(f.initial))!;
+    const armed = (await f.queue.arm(f.initial, reserved, 'dispatch'))!;
+    expect(await f.queue.uncertain(f.initial, armed)).toBe(true);
+    await expect(
+      f.queue.skipUncertain(f.context, original.id, f.a.threadId),
+    ).resolves.toBe('not_ready');
+    expect(await f.state(original.id)).toBe('uncertain');
   }, 30_000);
 
   it('authorizes continuation only from the joined original acceptance and its current durable arm', async () => {
