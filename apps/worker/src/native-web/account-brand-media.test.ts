@@ -743,7 +743,8 @@ it.each(['empty topics', 'empty calendar', 'records', 'file', 'reference'])(
   },
 );
 
-it('rechecks ordinary frames before BrandMedia use and drops unproved compaction history', async () => {
+const sourceKinds = ['user', 'reminder', 'plain reminder'] as const;
+it.each(sourceKinds)('checks BrandMedia sources (%s)', async (mode) => {
   const ctx = new Context();
   await ctx.plugin(ToolRuntime, {});
   await ctx.plugin(SkillRegistry, {});
@@ -767,10 +768,31 @@ it('rechecks ordinary frames before BrandMedia use and drops unproved compaction
       source: { kind: 'user' },
       content: [{ type: 'text', text }],
     });
-  const first = user(
+  const link =
     'https://allricevm.bplabs.xyz/r/' +
-      encodeReferenceShortId('a0000000-0000-4000-8000-000000000001'),
-  );
+    encodeReferenceShortId('a0000000-0000-4000-8000-000000000001');
+  const hasSource = mode !== 'plain reminder';
+  const first = user(mode === 'user' ? link : '查看今天的提醒。');
+  const reminder =
+    mode === 'user'
+      ? undefined
+      : createUserMessage({
+          source: { kind: 'schedule' },
+          content: [
+            {
+              type: 'text',
+              text:
+                '[SCHEDULE REMINDER BATCH]\nNative framing\nreminders_json: ' +
+                JSON.stringify([
+                  {
+                    schedule_id: 'native-schedule',
+                    reminder_prompt: hasSource ? link : '检查今日进展。',
+                  },
+                ]),
+            },
+          ],
+        });
+  const prefix = reminder ? [first, reminder] : [first];
   const next = user('请继续。');
   const appendReply = (
     step: number,
@@ -841,7 +863,8 @@ it('rechecks ordinary frames before BrandMedia use and drops unproved compaction
   );
   try {
     session.append('turn/start', { turn: 1 });
-    session.append('user/message', first, append);
+    for (const message of prefix)
+      session.append('user/message', message, append);
     const ordinary = appendReply(1, '带资料与记忆来源的普通回复', {
       modelMemoryDigest: 'sha256:' + 'b'.repeat(64),
       brandMediaGrant: {
@@ -854,6 +877,15 @@ it('rechecks ordinary frames before BrandMedia use and drops unproved compaction
       },
     });
     const legacy = appendReply(2, '合并输入步骤未记录来源的回复');
+    const repeated = createUserMessage({
+      source: {
+        kind: 'repeat-tool-reminder',
+        form: 'notice',
+        summary: 'schedule_list × 5',
+      },
+      content: [{ type: 'text', text: '工具在引用当时的资料。' }],
+    });
+    session.append('user/message', repeated, append);
     const unbranded = appendReply(3, '无品牌安装时读到的资料正文', {
       modelMemoryDigest: 'sha256:' + 'c'.repeat(64),
     });
@@ -875,15 +907,17 @@ it('rechecks ordinary frames before BrandMedia use and drops unproved compaction
     const request = {
       ...route,
       sessionId: agent.id,
-      messages: [first, ...ordinary, next],
+      messages: [...prefix, ...ordinary, next],
       signal,
     } satisfies GenerateOptions;
     await brand.observe(agent, signal);
     const live = await brand.prepare(request, joinContextSections);
     expect(live.request.messages).toEqual(request.messages);
-    expect(live.history).toContainEqual(
-      expect.objectContaining({ kind: 'link' }),
-    );
+    if (hasSource)
+      expect(live.history).toContainEqual(
+        expect.objectContaining({ kind: 'link' }),
+      );
+    else expect(live.history).toBeUndefined();
     expect(
       readAccountToolDisclosure(
         session.snapshotEvents(),
@@ -891,33 +925,39 @@ it('rechecks ordinary frames before BrandMedia use and drops unproved compaction
       ).brandFrames.get(older[0].id)?.memoryDigest,
     ).toBe(olderDigest);
     const unproved = await brand.prepare(
-      { ...request, messages: [first, ...legacy, next] },
+      { ...request, messages: [...prefix, ...legacy, repeated, next] },
       joinContextSections,
     );
-    expect(unproved.request.messages).toEqual([first, next]);
+    expect(unproved.request.messages).toEqual(
+      hasSource ? [...prefix, next] : [...prefix, ...legacy, repeated, next],
+    );
     readable = false;
     const removedSource = await brand.prepare(request, joinContextSections);
-    expect(removedSource.request.messages).toEqual([first, next]);
+    expect(removedSource.request.messages).toEqual(
+      hasSource ? [...prefix, next] : request.messages,
+    );
     expect(removedSource.history).toBeUndefined();
     readable = true;
     grant = null;
     await brand.observe(agent, signal);
     const removedGrant = await brand.prepare(request, joinContextSections);
-    expect(removedGrant.request.messages).toEqual([first, next]);
+    expect(removedGrant.request.messages).toEqual([...prefix, next]);
     const withoutModule = await brand.prepare(
-      { ...request, messages: [first, ...unbranded, next] },
+      { ...request, messages: [...prefix, ...unbranded, next] },
       joinContextSections,
     );
-    expect(withoutModule.request.messages).toEqual([first, next]);
+    expect(withoutModule.request.messages).toEqual(
+      hasSource ? [...prefix, next] : [...prefix, ...unbranded, next],
+    );
     const compacted = await brand.prepare(
       {
         ...request,
         purpose: 'compaction',
-        messages: [first, ...ordinary, ...legacy, next],
+        messages: [...prefix, ...ordinary, ...legacy, next],
       },
       joinContextSections,
     );
-    expect(compacted.request.messages).toEqual([first, next]);
+    expect(compacted.request.messages).toEqual([...prefix, next]);
     expect(projectedBrandRequests.has(compacted.request)).toBe(true);
   } finally {
     lifetime.abort();

@@ -734,6 +734,7 @@ export function createAccountBrandMedia(
           const frame = disclosure?.brandFrames.get(message.id);
           if (!frame?.memoryDigest || (frame.branded && !frame.sameGrant))
             continue;
+          if (!usesBrandMediaMemory(frame)) continue;
           const memory = { messageId: message.id, digest: frame.memoryDigest };
           const bytes = Buffer.byteLength(JSON.stringify(memory)) + 1;
           if (memoryFrames.length === 128 || bytes > availableBytes) {

@@ -325,20 +325,27 @@ export function readAccountToolDisclosure(
       case 'user/message': {
         const { id, source } = event.data;
         const inputKind: string = source.kind;
+        // File bytes can enter at model dispatch through a human input or
+        // a native reminder, without a corresponding tool result.
+        if (
+          kind === 'brand-media' &&
+          !hasUnprovenFileInput &&
+          (inputKind === 'user' || inputKind === 'schedule')
+        ) {
+          const inputs = fileInputs(
+            event.data.content,
+            inputKind === 'schedule',
+          );
+          if (inputs)
+            for (const pin of inputs)
+              turnSources.set(brandMediaHistoryKey(pin), pin);
+          else hasUnprovenFileInput = true;
+        }
         if (inputKind === 'schedule' || inputKind === 'goal') {
           if (firstInput) boundaries.add(id);
           firstInput = false;
         } else if (inputKind === 'user') {
           firstInput = false;
-          // File bytes can be injected at model dispatch without a native
-          // tool result. The module grant cannot authorize the derived text.
-          if (kind === 'brand-media' && !hasUnprovenFileInput) {
-            const inputs = fileInputs(event.data.content);
-            if (inputs)
-              for (const pin of inputs)
-                turnSources.set(brandMediaHistoryKey(pin), pin);
-            else hasUnprovenFileInput = true;
-          }
         } else if (
           inputKind === 'agent-message' ||
           inputKind === 'subagent-settled'
@@ -530,11 +537,44 @@ export const brandMediaHistoryLimit: typeof ContractBrandMediaHistoryLimit = 256
 
 /** The isolated Guest carries locators only. The authenticated Worker
  * resolves and validates each locator using the actual business contracts. */
-function fileInputs(content: UserMessage['content']) {
+function fileInputs(content: UserMessage['content'], scheduled: boolean) {
   const sources: BrandMediaHistoryProof[] = [];
-  for (const block of content) {
-    if (block.type !== 'text') return;
-    for (const line of block.text.split('\n')) {
+  const texts: string[] = [];
+  if (scheduled) {
+    const [batch] = content;
+    if (
+      content.length !== 1 ||
+      batch?.type !== 'text' ||
+      batch.text.length > 256_000
+    )
+      return;
+    const marker = 'reminders_json: ';
+    const [, , encoded] = batch.text.split('\n');
+    if (!encoded?.startsWith(marker)) return;
+    try {
+      const reminders: unknown = JSON.parse(encoded.slice(marker.length));
+      if (!Array.isArray(reminders)) return;
+      for (const row of reminders as unknown[]) {
+        if (
+          !row ||
+          typeof row !== 'object' ||
+          !('reminder_prompt' in row) ||
+          typeof row.reminder_prompt !== 'string'
+        )
+          return;
+        texts.push(row.reminder_prompt);
+      }
+    } catch {
+      return;
+    }
+  } else {
+    for (const block of content) {
+      if (block.type !== 'text') return;
+      texts.push(block.text);
+    }
+  }
+  for (const text of texts) {
+    for (const line of text.split('\n')) {
       const encoded = line.trim();
       if (encoded.startsWith('[allrice-file:v1:')) {
         if (encoded.length > 2_048 || !encoded.endsWith(']')) return;
