@@ -255,6 +255,7 @@ suite(
         holdNextExact: false,
         holdNextPatchAck: false,
         denyCatalog: false,
+        denyDetail: false,
         holdNextActive: false,
       };
       const heldStops: Array<{ method: string; respond: () => Promise<void> }> =
@@ -515,6 +516,7 @@ suite(
           return;
         }
         if (url.pathname.endsWith(TASK) || url.pathname.endsWith(OTHER_TASK)) {
+          if (state.denyDetail) return route.fulfill({ status: 403, json: {} });
           const displayed = structuredClone(task);
           if (url.pathname.endsWith(OTHER_TASK)) {
             displayed.id = OTHER_TASK;
@@ -1221,6 +1223,33 @@ suite(
         f.state.denyCatalog = true;
         await f.page.evaluate(() => window.dispatchEvent(new Event('focus')));
         await f.page.getByRole('alert').waitFor();
+        await expect.poll(() => markers.textContent()).toBe('');
+        await f.heldCatalog[0]!().catch(() => {});
+        expect(await f.page.getByRole('button', { name: /喝水/ }).count()).toBe(
+          0,
+        );
+      } finally {
+        await f.close();
+      }
+    });
+    it('propagates a detail denial to the active list and session markers', async () => {
+      const f = await fixture(1280, { markers: true });
+      try {
+        await f.open();
+        const markers = f.page.getByLabel('会话任务', { exact: true });
+        await expect.poll(() => markers.textContent()).toBe('喝水');
+        f.state.holdNextActive = true;
+        await f.page
+          .getByRole('button', { name: '进行中', exact: true })
+          .click();
+        await expect.poll(() => f.heldCatalog.length).toBe(1);
+        f.state.denyDetail = true;
+        await f.page
+          .getByRole('button', { name: '刷新状态', exact: true })
+          .click();
+        await f.page
+          .getByRole('button', { name: '重试', exact: true })
+          .waitFor();
         await expect.poll(() => markers.textContent()).toBe('');
         await f.heldCatalog[0]!().catch(() => {});
         expect(await f.page.getByRole('button', { name: /喝水/ }).count()).toBe(

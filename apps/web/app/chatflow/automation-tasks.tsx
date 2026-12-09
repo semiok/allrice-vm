@@ -22,6 +22,7 @@ import {
   OnceTaskSchema,
   type AutomationCatalogTask,
   type ChangeRecurringTaskInput,
+  type RecurringTask,
 } from '@allrice/contracts';
 import {
   clearRecurringIntent,
@@ -155,19 +156,25 @@ function scopeDenied(status: number) {
   return status === 401 || status === 403 || status === 404;
 }
 const catalogDenialEvent = 'allrice:automation-scope-denied';
-type ScopeDenial = { scope: string; workspaceId: string; status: number };
+type ScopeDenial = {
+  scope: string;
+  workspaceId: string;
+  status: number;
+  taskId?: string;
+  source?: AbortSignal;
+};
 function denyCatalogScope(detail: ScopeDenial) {
   window.dispatchEvent(new CustomEvent(catalogDenialEvent, { detail }));
 }
 function watchCatalogDenial(
   scope: string,
   workspaceId: string,
-  invalidate: (status: number) => void,
+  invalidate: (denial: ScopeDenial) => void,
 ) {
   const onDenial = (event: Event) => {
     const denial = (event as CustomEvent<ScopeDenial>).detail;
     if (denial?.scope === scope && denial.workspaceId === workspaceId)
-      invalidate(denial.status);
+      invalidate(denial);
   };
   window.addEventListener(catalogDenialEvent, onDenial);
   return () => window.removeEventListener(catalogDenialEvent, onDenial);
@@ -361,13 +368,29 @@ export function AutomationTaskList(
   }, [load]);
   useEffect(
     () =>
-      watchCatalogDenial(props.scope, props.workspaceId, (status) => {
-        request.current?.abort();
-        request.current = null;
-        setLoading(false);
-        setResult(null);
-        setError(userFacingMessage(responseError(status, null), unreadable));
-      }),
+      watchCatalogDenial(
+        props.scope,
+        props.workspaceId,
+        ({ status, taskId }) => {
+          request.current?.abort();
+          request.current = null;
+          setLoading(false);
+          if (taskId) {
+            setResult(
+              (previous) =>
+                previous && {
+                  ...previous,
+                  tasks: previous.tasks.filter((task) => task.id !== taskId),
+                },
+            );
+          } else {
+            setResult(null);
+            setError(
+              userFacingMessage(responseError(status, null), unreadable),
+            );
+          }
+        },
+      ),
     [props.scope, props.workspaceId],
   );
   useEffect(() => {
@@ -561,6 +584,22 @@ export function AutomationTaskDetail(
   const headers = useMemo(() => Object.fromEntries(credentials), [credentials]);
   return <AutomationDetailBody key={identity} {...props} headers={headers} />;
 }
+function projectRecurringReceipt(
+  entry: AutomationCatalogTask,
+  task: RecurringTask,
+): AutomationCatalogTask {
+  const deleted = task.status === 'deleting' || task.status === 'deleted';
+  return {
+    ...entry,
+    name: task.name,
+    prompt: task.prompt,
+    revision: task.revision,
+    nextRunAt: task.nextRunAt,
+    canStop: entry.canStop && !deleted,
+    canRunNow: entry.canRunNow && !deleted,
+    definition: { kind: 'recurring', task },
+  };
+}
 function AutomationDetailBody({
   workspaceId,
   scope,
@@ -602,6 +641,7 @@ function AutomationDetailBody({
     controller = useRef<AbortController | null>(null);
   const operationRead = useRef<AbortController | null>(null);
   const operationWrite = useRef<AbortController | null>(null);
+  const receiptTask = useRef<RecurringTask | null>(null);
   const pendingRef = useRef(pending);
   pendingRef.current = pending;
   const task = detail?.task,
@@ -622,10 +662,23 @@ function AutomationDetailBody({
     encodeURIComponent(taskId) +
     '?workspaceId=' +
     encodeURIComponent(workspaceId);
+  const clearScope = useCallback(
+    (status: number, source?: AbortSignal) => {
+      denyCatalogScope({
+        scope,
+        workspaceId,
+        status,
+        source,
+        ...(status === 404 && { taskId }),
+      });
+    },
+    [scope, taskId, workspaceId],
+  );
   const clearDetail = useCallback(() => {
     operationRead.current?.abort();
     operationWrite.current?.abort();
     pendingRef.current = null;
+    receiptTask.current = null;
     setPending(null);
     setRestored(false);
     setDetail(null);
@@ -637,11 +690,13 @@ function AutomationDetailBody({
   }, []);
   useEffect(
     () =>
-      watchCatalogDenial(scope, workspaceId, () => {
-        controller.current?.abort();
+      watchCatalogDenial(scope, workspaceId, (denial) => {
+        if (denial.taskId && denial.taskId !== taskId) return;
+        if (controller.current?.signal !== denial.source)
+          controller.current?.abort();
         clearDetail();
       }),
-    [scope, workspaceId, clearDetail],
+    [scope, workspaceId, taskId, clearDetail],
   );
   const load = useCallback(
     async (cursor?: string, replaceDraft = false) => {
@@ -655,9 +710,17 @@ function AutomationDetailBody({
           { headers, cache: 'no-store', signal: reading.signal },
         );
         if (reading.signal.aborted) return;
-        if (scopeDenied(response.status)) clearDetail();
+        if (scopeDenied(response.status))
+          clearScope(response.status, reading.signal);
         const data = AutomationCatalogHistorySchema.parse(await read(response));
         if (reading.signal.aborted) return;
+        if (data.task.definition.kind === 'recurring' && receiptTask.current) {
+          const task = mergeRecurringTasks(
+            [data.task.definition.task],
+            [receiptTask.current],
+          )[0]!;
+          data.task = projectRecurringReceipt(data.task, task);
+        }
         setDetail((previous) =>
           cursor && previous
             ? {
@@ -687,7 +750,7 @@ function AutomationDetailBody({
         if (controller.current === reading) controller.current = null;
       }
     },
-    [url, headers, clearDetail],
+    [url, headers, clearScope],
   );
   // A confirmed result stays on screen even when the follow-up read fails.
   const refreshAfter = useCallback(
@@ -764,12 +827,11 @@ function AutomationDetailBody({
       intent: RecurringTaskIntent,
       response: Response,
       signal: AbortSignal,
-      detailRead: AbortController | null,
     ) => {
       if (signal.aborted || !mounted.current || pendingRef.current !== intent)
         return;
       if (scopeDenied(response.status)) {
-        denyCatalogScope({ scope, workspaceId, status: response.status });
+        clearScope(response.status);
         return;
       }
       const body: unknown = await response.json();
@@ -786,7 +848,10 @@ function AutomationDetailBody({
       }
       const latest = result.task;
       if (latest) {
-        if (controller.current === detailRead) detailRead?.abort();
+        receiptTask.current = mergeRecurringTasks(
+          [latest],
+          receiptTask.current ? [receiptTask.current] : [],
+        )[0]!;
         setDetail((previous) => {
           if (previous?.task.definition.kind !== 'recurring') return previous;
           const task = mergeRecurringTasks(
@@ -795,14 +860,7 @@ function AutomationDetailBody({
           )[0]!;
           return {
             ...previous,
-            task: {
-              ...previous.task,
-              name: task.name,
-              prompt: task.prompt,
-              revision: task.revision,
-              nextRunAt: task.nextRunAt,
-              definition: { kind: 'recurring', task },
-            },
+            task: projectRecurringReceipt(previous.task, task),
           };
         });
       }
@@ -823,7 +881,7 @@ function AutomationDetailBody({
       await refreshAfter(setNotice, true);
       window.dispatchEvent(new Event('allrice:automation-changed'));
     },
-    [scope, workspaceId, refreshAfter],
+    [clearScope, refreshAfter],
   );
   const check = useCallback(async () => {
     const intent = pendingRef.current;
@@ -837,7 +895,6 @@ function AutomationDetailBody({
     )
       return;
     const reading = new AbortController();
-    const detailRead = controller.current;
     operationRead.current = reading;
     const deadline = setTimeout(() => {
       reading.abort();
@@ -853,7 +910,6 @@ function AutomationDetailBody({
           signal: reading.signal,
         }),
         reading.signal,
-        detailRead,
       );
     } catch {
       if (mounted.current && !reading.signal.aborted)
@@ -1802,10 +1858,17 @@ export function useSessionAutomations(
     const stopDenied = watchCatalogDenial(
       input.scope,
       input.workspaceId,
-      () => {
+      ({ taskId }) => {
         clearTimeout(timer);
         request?.abort();
-        setSnapshot(null);
+        setSnapshot((previous) =>
+          taskId && previous
+            ? {
+                ...previous,
+                tasks: previous.tasks.filter((task) => task.id !== taskId),
+              }
+            : null,
+        );
       },
     );
     const refresh = (event: Event) => {
