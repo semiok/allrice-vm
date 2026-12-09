@@ -821,16 +821,21 @@ export function createProductionAccountModel(
           const read = warm
             ? readTeamReturnPreference
             : (readTeamReturnPreference.checkReady ?? readTeamReturnPreference);
-          const raw = await read(
+          const teamReturnRaw = await read(
             teamEmployee.nativeSessionId,
             proof.grantEpoch,
             preparing,
           );
           preparing.throwIfAborted();
-          if (raw === null) throw new AccountAuthorityLeaseBusy();
-          if (!teamReturnPreferenceMatches(raw, proof.preferenceRevision))
+          if (teamReturnRaw === null) throw new AccountAuthorityLeaseBusy();
+          if (
+            !teamReturnPreferenceMatches(
+              teamReturnRaw,
+              proof.preferenceRevision,
+            )
+          )
             return denied();
-          teamReturnPreferenceSnapshot = raw;
+          teamReturnPreferenceSnapshot = teamReturnRaw;
           teamReturnPreferencePinned = true;
         }
         teamPreference = {

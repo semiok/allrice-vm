@@ -443,10 +443,10 @@ export function readAccountToolDisclosure(
         const usesMemory =
           memoryDigest !== undefined && memoryDigest !== emptyMemoryDigest;
         // human-tools projected turns (schedule, mixed, brandMediaAi) never
-        // receive Host personal memory (memory-context.ts:406-410) and do not
-        // emit the memory digest header. Treat them as cleanMemory for Goal
-        // replay while leaving projected = false so file/non-text/restricted
-        // input checks still strictly isolate tainted reminders.
+        // receive Host personal memory (memory-context.ts:406-410); brandMediaAi
+        // and pre-digest historical records may omit the memory digest header.
+        // Treat them as cleanMemory for Goal replay while leaving projected = false
+        // so file/non-text/restricted input checks still strictly isolate tainted reminders.
         const cleanMemory =
           memoryDigest === emptyMemoryDigest ||
           (kind === 'goal' &&

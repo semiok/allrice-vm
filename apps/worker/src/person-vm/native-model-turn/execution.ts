@@ -1870,8 +1870,9 @@ export function createProductionNativeModelExecution(
                   throw new AccountAuthorityLeaseBusy();
               // Pre-lock scheduleWriteGuard registered before outside-PG
               // schedule/catalog is mandatory; fail closed if absent or stale.
-              if (!scheduleWriteCurrent || scheduleWriteCurrent() === false)
+              if (scheduleWriteCurrent?.() === false)
                 throw new AccountAuthorityLeaseBusy();
+              if (!scheduleWriteCurrent) throw new AccountAuthorityLeaseBusy();
             }
             const observe = (checking: AbortSignal) => verify(checking, tx);
             if (recheckLegacyCatalog) {
