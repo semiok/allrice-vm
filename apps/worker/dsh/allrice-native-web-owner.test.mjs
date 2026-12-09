@@ -1,9 +1,17 @@
 import { expect, it, vi } from 'vitest';
+import { execFile } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { createHash, randomUUID } from 'node:crypto';
-import { TextDecoder } from 'node:util';
+import { copyFile, mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { execPath } from 'node:process';
+import { URL } from 'node:url';
+import { promisify, TextDecoder } from 'node:util';
 import { selectScopedModel } from '@allrice/model-gateway';
-import { HarnessError } from '@deepseek-ai/dsh-llm';
+import { Context } from '@deepseek-ai/cordis';
+import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
+import Tools from '@deepseek-ai/dsh-tools';
 import {
   managedModelRequest,
   managedModelPrompt,
@@ -15,6 +23,29 @@ import {
   withNativeToolEvidence,
   withNativeMemoryToolPublication,
 } from './allrice-native-web-owner.mjs';
+
+it('loads the owner from a relocated Guest directory without ancestor dependencies', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'allrice-native-owner-'));
+  try {
+    const owner = join(directory, 'owner.mjs');
+    await copyFile(
+      new URL('./allrice-native-web-owner.mjs', import.meta.url),
+      owner,
+    );
+    await Promise.all(
+      [
+        'allrice-native-run-journal.mjs',
+        'allrice-native-delivery-capture.mjs',
+        'allrice-native-schedule-snapshot.mjs',
+      ].map((name) =>
+        copyFile(new URL('./' + name, import.meta.url), join(directory, name)),
+      ),
+    );
+    await promisify(execFile)(execPath, [owner]);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
 
 const promptRoot = { id: 'root', header: {} };
 const principal = { kind: 'allrice-d-entry', scopeId: randomUUID() };
@@ -1269,6 +1300,7 @@ it.each(['ordinary', 'memory-reference', 'memory-host'])(
   async (mode) => {
     const memory = mode !== 'ordinary';
     const inHost = mode === 'memory-host';
+    const ctx = inHost ? new Context() : null;
     let runs = 0;
     const wrap = memory
       ? withNativeMemoryToolPublication
@@ -1276,8 +1308,14 @@ it.each(['ordinary', 'memory-reference', 'memory-host'])(
     const tool = wrap(
       {
         name: memory ? 'mcp__allrice__memory_remember' : 'fixture_native_tool',
+        description: 'Fixture tool',
+        parameters: { type: 'object' },
+        output: {
+          schema: { type: 'string' },
+          render: (_exec, text) => [{ type: 'text', text }],
+        },
         execute(_args, _exec, nativeRequestRef) {
-          if (inHost) return nativeRequestRef;
+          if (inHost) return nativeRequestRef.text;
           expect(nativeRequestRef).toBe(
             memory ? 'committed-call-ref' : undefined,
           );
@@ -1287,7 +1325,6 @@ it.each(['ordinary', 'memory-reference', 'memory-host'])(
       },
       'fixture-release',
       inHost,
-      HarnessError,
     );
     const sameName = withNativeToolEvidence({ ...tool }, 'different-release');
     const registry = new Map([[tool.name, tool]]);
@@ -1335,6 +1372,7 @@ it.each(['ordinary', 'memory-reference', 'memory-host'])(
       const replaced = { ...actual, id: 'replacement-body' };
       const preflight = { ...actual, id: 'invalid-input' };
       const oversized = { ...actual, id: 'oversized-input' };
+      const withdrawn = { ...actual, id: 'withdrawn-before-delivery' };
       const uncertain = { ...actual, id: 'unconfirmed-write' };
       const retry = { ...actual, id: 'blocked-retry' };
       const append = (type, seq, data) =>
@@ -1349,7 +1387,9 @@ it.each(['ordinary', 'memory-reference', 'memory-host'])(
             faked,
             actual,
             replaced,
-            ...(inHost ? [preflight, oversized, uncertain, retry] : []),
+            ...(inHost
+              ? [preflight, oversized, withdrawn, uncertain, retry]
+              : []),
           ],
         },
       });
@@ -1383,7 +1423,16 @@ it.each(['ordinary', 'memory-reference', 'memory-host'])(
         return { isError: false };
       });
       expect(runs).toBe(0);
-      if (inHost) {
+      if (ctx) {
+        await ctx.plugin(SystemPrompt);
+        await ctx.plugin(Tools);
+        ctx.tools.register(tool);
+        ctx.on('tools/execute', through);
+        ctx.on('tools/execute', async (exec, next) => {
+          const result = await next();
+          if (exec.callId === withdrawn.id) registry.delete(tool.name);
+          return result;
+        });
         for (let i = 0; i < 3; i++) await f.next(reader);
         const reject = {
           outcome: 'rejected',
@@ -1391,8 +1440,20 @@ it.each(['ordinary', 'memory-reference', 'memory-host'])(
           text: 'summary 最多 40 个 Unicode 字符。',
         };
         const good = { outcome: 'result', text: '{"state":"pending"}' };
-        const invokeHost = (block, args = {}) =>
-          invoke(block, (exec) => tool.execute(args, exec));
+        const invokeHost = (block, args = {}) => {
+          append('tool/call', sequence++, {
+            callId: block.id,
+            name: block.name,
+            arguments: args,
+          });
+          return ctx.tools.execute({
+            callId: block.id,
+            name: block.name,
+            arguments: args,
+            agent: f.agent,
+            signal: f.lifetime.signal,
+          });
+        };
         const reply = async (block, result) => {
           const frame = await f.next(reader);
           expect(frame).toMatch(/^memory-call /);
@@ -1416,23 +1477,44 @@ it.each(['ordinary', 'memory-reference', 'memory-host'])(
             summary: '合法标题',
             details: '中'.repeat(8500),
           }),
-        ).rejects.toMatchObject({
-          code: 'TOOL_INPUT_INVALID',
-          message: expect.stringContaining('参数编码后过大'),
+        ).resolves.toMatchObject({
+          isError: true,
+          error: {
+            message: expect.stringContaining('参数编码后过大'),
+            info: { code: 'TOOL_INPUT_INVALID' },
+          },
         });
-        const refused = expect(invokeHost(preflight)).rejects.toMatchObject({
-          code: 'TOOL_INPUT_INVALID',
-          message: reject.text,
-        });
+        const refused = invokeHost(preflight);
         await reply(preflight, reject);
-        await refused;
+        expect(await refused).toMatchObject({
+          isError: true,
+          error: { message: reject.text, info: { code: reject.code } },
+          content: [{ type: 'text', text: 'Error: ' + reject.text }],
+        });
+        const stale = invokeHost(withdrawn);
+        await reply(withdrawn, reject);
+        expect(await stale).toEqual({
+          isError: true,
+          error: { message: 'Native memory call unavailable' },
+          content: [
+            { type: 'text', text: 'Error: Native memory call unavailable' },
+          ],
+        });
+        registry.set(tool.name, tool);
         const corrected = invokeHost(actual);
         await reply(actual, good);
-        expect(await corrected).toEqual(good);
+        expect(await corrected).toMatchObject({
+          isError: false,
+          value: good.text,
+        });
         const lost = invokeHost(uncertain);
         await reply(uncertain, null);
-        expect(await lost).toMatchObject({ outcome: 'unknown' });
-        expect(await invokeHost(retry)).toMatchObject({ outcome: 'unknown' });
+        const unknown = {
+          isError: false,
+          value: expect.stringContaining('Do not retry.'),
+        };
+        expect(await lost).toMatchObject(unknown);
+        expect(await invokeHost(retry)).toMatchObject(unknown);
         f.end(1);
         expect(await f.next(reader)).toBe('ended');
         return;
@@ -1495,6 +1577,7 @@ it.each(['ordinary', 'memory-reference', 'memory-host'])(
     } finally {
       f.lifetime.abort();
       await reader.cancel();
+      await ctx?.fiber.dispose();
     }
   },
 );
