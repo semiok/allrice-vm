@@ -2206,3 +2206,271 @@ it('allows one final send during retirement and leaves no retry timer active', a
   expect(send).toHaveBeenCalledTimes(2);
   expect(send.mock.calls.every(([signal]) => !signal.aborted)).toBe(true);
 });
+
+it('batches read-delegation-results over one reverse read-sessions call, rejects >64 with 400, and keeps legacy read-delegation-result', async () => {
+  const ctx = new Context();
+  const directory = await mkdtemp(
+    join(tmpdir(), 'allrice-guest-batch-delegation-'),
+  );
+  const secret = 'b'.repeat(64);
+  const host = {
+    organizationId: randomUUID(),
+    personId: randomUUID(),
+    vmId: randomUUID(),
+    instanceId: randomUUID(),
+    leaseEpoch: 1,
+    generation: randomUUID(),
+  };
+  const reverseCalls: { command: string; args: unknown }[] = [];
+  const allowedSession = SessionId('delegation-allowed');
+  const deniedSession = SessionId('delegation-denied');
+  const frozenSession = SessionId('delegation-frozen');
+  const missingSession = SessionId('delegation-missing');
+  const reverse = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
+    req.on('end', () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+        command: string;
+        args: { id?: string; ids?: string[] };
+      };
+      reverseCalls.push({ command: body.command, args: body.args });
+      if (body.command === 'read-sessions') {
+        const ids = body.args.ids ?? [];
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            allowedIds: ids.filter(
+              (id) => id !== deniedSession && id !== frozenSession,
+            ),
+            frozenIds: ids.filter((id) => id === frozenSession),
+          }),
+        );
+        return;
+      }
+      if (body.command === 'read-session') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            binding: {
+              ...host,
+              workspaceId: randomUUID(),
+              nativeWorkspaceId: randomUUID(),
+              employeeInstanceId: randomUUID(),
+              threadId: randomUUID(),
+              nativeSessionId: body.args.id,
+              parentNativeSessionId: null,
+              cwd: '/tmp',
+              preset: {
+                agentPreset: 'fixture',
+                employeeRevision: 1,
+                employeeVersionId: randomUUID(),
+              },
+            },
+            peerEmployeeIds: [],
+          }),
+        );
+        return;
+      }
+      res.writeHead(404).end();
+    });
+  });
+  reverse.listen(0, '127.0.0.1');
+  await once(reverse, 'listening');
+  try {
+    const address = reverse.address();
+    if (!address || typeof address === 'string') throw Error('Missing port');
+    await stageAccountGuest(directory);
+    const require = createRequire(import.meta.url);
+    const terminal = require(
+      join(directory, 'account-terminal-provider.js'),
+    ) as typeof AccountTerminalProvider;
+    const control = require(
+      join(directory, 'account-guest-control.js'),
+    ) as typeof ProductionGuest;
+    const routes = new Map<string, (req: Request) => Promise<Response>>();
+    const assistant: SessionEvent = {
+      type: 'assistant/message',
+      surfaceOp: 'append',
+      seq: SessionSeq(3),
+      time: 3,
+      data: {
+        turn: 1,
+        step: 1,
+        message: createAssistantMessage({
+          content: [{ type: 'text', text: 'Batch delegation reply' }],
+          source: { provider: 'fixture', model: 'fixture' },
+        }),
+        stream: [],
+      },
+    };
+    const sampleEvents: SessionEvent[] = [
+      insertion,
+      start,
+      used,
+      assistant,
+      { ...completed, seq: SessionSeq(4) },
+    ];
+    await ctx.plugin(SystemPrompt, {});
+    await ctx.plugin(SessionProjectionRegistry);
+    await ctx.plugin(SkillRegistry, {});
+    await ctx.plugin(ToolRuntime, {});
+    const services = {
+      agentPresets: { composedPreset: () => 'fixture' },
+      agents: { get: () => undefined },
+      attachments: { publish() {} },
+      connection: {
+        fetch: {
+          register(route: {
+            path: string;
+            fetch: (req: Request) => Promise<Response>;
+          }) {
+            routes.set(route.path, route.fetch);
+          },
+        },
+      },
+      sessionController: {
+        async inspect(id: SessionId) {
+          if (id === missingSession) {
+            const err = Error('Missing session');
+            err.name = 'ApiSessionNotFound';
+            throw err;
+          }
+          return log(sampleEvents);
+        },
+      },
+      shellEnv: { collect: () => ({}) },
+      workingDirectory: { ensure: async () => '/tmp' },
+      sandboxPolicy: { resolve: () => ({ mode: 'workspace-write' }) },
+      storageDomain: {
+        async open() {
+          return { table: () => new Map(), async close() {} };
+        },
+      },
+      subagents: {
+        getProvider: () => ({
+          name: 'spawn',
+          capabilities: { depthLimit: true },
+        }),
+        resolveMaxDepth: () => 1,
+      },
+    };
+    for (const name of control.inject) {
+      if (name !== 'subprocess' && !ctx.get(name))
+        ctx.provide(name, services[name as keyof typeof services] ?? {});
+    }
+    const cliPath = import.meta.filename;
+    await ctx.plugin(terminal, { cliPath });
+    await ctx.plugin(control, {
+      host,
+      seal: { runtimeDigest: 'fixture', bwrapSha256: 'fixture' },
+      employees: [],
+      presets: [],
+      plugins: [
+        { name: '@deepseek-ai/dsh-tool-bash' },
+        { name: '@deepseek-ai/dsh-tool-ask-user' },
+        {
+          name: '@deepseek-ai/dsh-tool-todo',
+          config: { allowParallelInProgress: true },
+        },
+        { name: '@deepseek-ai/dsh-tool-skill' },
+      ],
+      cliPath,
+      reverseOrigin: 'http://127.0.0.1:' + address.port,
+      secret,
+      egressCapability: 'fixture',
+      attachmentUploadMaxBytes: 1024,
+      previewMaxBytes: 1024,
+    });
+
+    const controlFetch = routes.get('/api/allrice-account/control')!;
+    expect(controlFetch).toBeDefined();
+    const callControl = (command: string, args: unknown) =>
+      controlFetch(
+        new Request('http://127.0.0.1/api/allrice-account/control', {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'x-allrice-account-control': secret,
+          },
+          body: JSON.stringify({
+            generation: host.generation,
+            command,
+            args,
+          }),
+        }),
+      );
+
+    // 1. Batch of 4 (allowed + denied + A2-frozen + missing) makes exactly ONE reverse read-sessions call.
+    const batchRes = await callControl('read-delegation-results', {
+      items: [
+        {
+          id: allowedSession,
+          messageId: prompt.id,
+          requestId: original.requestId,
+        },
+        {
+          id: deniedSession,
+          messageId: prompt.id,
+          requestId: original.requestId,
+        },
+        {
+          id: frozenSession,
+          messageId: prompt.id,
+          requestId: original.requestId,
+        },
+        {
+          id: missingSession,
+          messageId: prompt.id,
+          requestId: original.requestId,
+        },
+      ],
+    });
+    expect(batchRes.status).toBe(200);
+    expect(await batchRes.json()).toEqual({
+      value: {
+        results: [
+          { ok: true, result: 'Batch delegation reply' },
+          { ok: false, error: 'D_ENTRY_DELEGATION_DENIED' },
+          { ok: false, error: 'unavailable' },
+          { ok: false, error: 'session/not-found' },
+        ],
+      },
+    });
+    expect(reverseCalls).toHaveLength(1);
+    expect(reverseCalls[0]?.command).toBe('read-sessions');
+
+    // 2. Out-of-range batch (>64 or empty) returns HTTP 400 gateway/arguments-invalid without touching reverse!
+    const tooLarge = await callControl('read-delegation-results', {
+      items: Array.from({ length: 65 }, (_, i) => ({
+        id: `s-${i}`,
+        messageId: prompt.id,
+        requestId: original.requestId,
+      })),
+    });
+    expect(tooLarge.status).toBe(400);
+    expect(await tooLarge.json()).toMatchObject({
+      code: 'gateway/arguments-invalid',
+    });
+    const emptyBatch = await callControl('read-delegation-results', {
+      items: [],
+    });
+    expect(emptyBatch.status).toBe(400);
+    expect(reverseCalls).toHaveLength(1);
+
+    // 3. Legacy read-delegation-result command remains intact.
+    const legacy = await callControl('read-delegation-result', {
+      id: allowedSession,
+      messageId: prompt.id,
+      requestId: original.requestId,
+    });
+    expect(legacy.status).toBe(200);
+    expect(await legacy.json()).toEqual({ value: 'Batch delegation reply' });
+    expect(reverseCalls.at(-1)?.command).toBe('read-session');
+  } finally {
+    await ctx.fiber.dispose();
+    reverse.closeAllConnections();
+    await new Promise<void>((resolve) => reverse.close(() => resolve()));
+    await rm(directory, { recursive: true, force: true });
+  }
+});

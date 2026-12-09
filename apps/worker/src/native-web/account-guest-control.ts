@@ -469,6 +469,87 @@ export async function apply(ctx: Context, config: Configuration) {
   )
     throw Error('D_ENTRY_ACCOUNT_GUEST_PROVIDER_UNAVAILABLE');
 
+  const accountDelegationBatchLimit = 64;
+  class AccountDelegationBatchArgumentError extends Error {
+    readonly code = 'gateway/arguments-invalid';
+    readonly details = { field: 'items', max: accountDelegationBatchLimit };
+    constructor() {
+      super(
+        `Provide between 1 and ${accountDelegationBatchLimit} delegation result items.`,
+      );
+    }
+  }
+  async function readDelegationSessions(
+    ids: readonly string[],
+    signal: AbortSignal,
+  ): Promise<{ allowed: Set<string>; frozen: Set<string> }> {
+    if (!ids.length) return { allowed: new Set(), frozen: new Set() };
+    signal.throwIfAborted();
+    closing.signal.throwIfAborted();
+    const active = new AbortController();
+    const cancel = () => active.abort(signal.reason);
+    const revoke = () => active.abort(closing.signal.reason);
+    signal.addEventListener('abort', cancel, { once: true });
+    closing.signal.addEventListener('abort', revoke, { once: true });
+    try {
+      let retried = false;
+      for (;;) {
+        try {
+          const response = await postAccountGuestControl(
+            config,
+            'read-sessions',
+            { ids },
+            active.signal,
+          );
+          active.signal.throwIfAborted();
+          if (!response.ok) {
+            await response.body?.cancel().catch(() => {});
+            active.signal.throwIfAborted();
+            if (response.status === 502 && !retried) {
+              retried = true;
+              continue;
+            }
+            if (response.status >= 500)
+              throw Error('D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE');
+            throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+          }
+          const { allowedIds, frozenIds } = z
+            .strictObject({
+              allowedIds: z.array(z.string().min(1).max(256)),
+              frozenIds: z.array(z.string().min(1).max(256)).optional(),
+            })
+            .parse(await response.json());
+          active.signal.throwIfAborted();
+          return {
+            allowed: new Set(allowedIds),
+            frozen: new Set(frozenIds ?? []),
+          };
+        } catch (error) {
+          active.signal.throwIfAborted();
+          const cause = error instanceof TypeError ? error.cause : undefined;
+          const transportFailed =
+            (error instanceof DOMException && error.name === 'AbortError') ||
+            (cause instanceof Error &&
+              'code' in cause &&
+              typeof cause.code === 'string' &&
+              [
+                'ECONNREFUSED',
+                'ECONNRESET',
+                'EPIPE',
+                'ETIMEDOUT',
+                'UND_ERR_CONNECT_TIMEOUT',
+                'UND_ERR_SOCKET',
+              ].includes(cause.code));
+          if (retried || !transportFailed) throw error;
+          retried = true;
+        }
+      }
+    } finally {
+      signal.removeEventListener('abort', cancel);
+      closing.signal.removeEventListener('abort', revoke);
+    }
+  }
+
   function reverse(
     command:
       | 'read-model'
@@ -1458,6 +1539,72 @@ export async function apply(ctx: Context, config: Configuration) {
         forTeamReturn === true,
       );
     },
+    'read-delegation-results': async (
+      args: Record<string, unknown>,
+      signal: AbortSignal,
+    ) => {
+      const parsed = z
+        .strictObject({
+          items: z
+            .array(
+              z.strictObject({
+                id: z.string().min(1).max(256),
+                messageId: z.string().min(1).max(256),
+                requestId: z.string().min(1).max(256),
+                forTeamReturn: z.literal(true).optional(),
+              }),
+            )
+            .min(1)
+            .max(accountDelegationBatchLimit),
+        })
+        .safeParse(args);
+      if (!parsed.success) throw new AccountDelegationBatchArgumentError();
+      const { items } = parsed.data;
+      const { allowed, frozen } = await readDelegationSessions(
+        [...new Set(items.map((item) => item.id))],
+        signal,
+      );
+      signal.throwIfAborted();
+      type BatchEntry =
+        | { ok: true; result: string | null }
+        | {
+            ok: false;
+            error:
+              'D_ENTRY_DELEGATION_DENIED' | 'session/not-found' | 'unavailable';
+          };
+      const results = new Array<BatchEntry>(items.length);
+      for (let offset = 0; offset < items.length; offset += 4) {
+        const page = items.slice(offset, offset + 4);
+        const batch = await Promise.all(
+          page.map(async (item): Promise<BatchEntry> => {
+            signal.throwIfAborted();
+            if (frozen.has(item.id)) return { ok: false, error: 'unavailable' };
+            if (!allowed.has(item.id))
+              return { ok: false, error: 'D_ENTRY_DELEGATION_DENIED' };
+            try {
+              const result = nativeDelegationResult(
+                await ctx.sessionController.inspect(
+                  item.id as SessionId,
+                  signal,
+                ),
+                item.messageId,
+                item.requestId,
+                item.forTeamReturn === true,
+              );
+              return { ok: true, result };
+            } catch (error) {
+              signal.throwIfAborted();
+              if (error instanceof Error && error.name === 'ApiSessionNotFound')
+                return { ok: false, error: 'session/not-found' };
+              return { ok: false, error: 'unavailable' };
+            }
+          }),
+        );
+        for (const [index, entry] of batch.entries())
+          results[offset + index] = entry;
+      }
+      return { results };
+    },
     'has-attachment-receipts': async (
       {
         binding,
@@ -1727,6 +1874,15 @@ export async function apply(ctx: Context, config: Configuration) {
         signal.throwIfAborted();
         return Response.json({ value });
       } catch (error) {
+        if (error instanceof AccountDelegationBatchArgumentError)
+          return Response.json(
+            {
+              code: error.code,
+              message: error.message,
+              details: error.details,
+            },
+            { status: 400 },
+          );
         if (error instanceof Error && error.name === 'ApiSessionNotFound')
           return Response.json({ code: 'session/not-found' }, { status: 404 });
         if (

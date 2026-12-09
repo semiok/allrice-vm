@@ -60,6 +60,7 @@ import type { AccountHostInbox } from './inbox.js';
 import type { AccountHostNative } from './native.js';
 import { denied, unavailable, type Entry } from './state.js';
 import { noteAccountTeamRosterVerified } from './team-lease.js';
+import { accountDelegationBatchLimit } from './wire.js';
 
 export function withAccountTeamDelegationAuthority<T>(
   input: {
@@ -295,6 +296,32 @@ export type AccountDelegationStatuses = {
   retryableIds?: string[];
 };
 
+export type AccountDelegationBatchItem = {
+  id: string;
+  messageId: string;
+  requestId: string;
+  forTeamReturn?: true;
+};
+
+const batchDelegationResultsSchema = z.strictObject({
+  results: z.array(
+    z.discriminatedUnion('ok', [
+      z.strictObject({
+        ok: z.literal(true),
+        result: z.string().max(2048).nullable(),
+      }),
+      z.strictObject({
+        ok: z.literal(false),
+        error: z.enum([
+          'D_ENTRY_DELEGATION_DENIED',
+          'session/not-found',
+          'unavailable',
+        ]),
+      }),
+    ]),
+  ),
+});
+
 export async function readAccountDelegationStatuses(
   host: DEntryAccountHostKey,
   context: RequestContext,
@@ -303,7 +330,12 @@ export async function readAccountDelegationStatuses(
   ports: Pick<
     Parameters<typeof readAccountDelegationStatus>[4],
     'readResult' | 'cache'
-  >,
+  > & {
+    readResults?(
+      request: { items: AccountDelegationBatchItem[] },
+      signal: AbortSignal,
+    ): Promise<unknown>;
+  },
 ): Promise<AccountDelegationStatuses> {
   if (
     context.actor.type !== 'user' ||
@@ -314,6 +346,7 @@ export async function readAccountDelegationStatuses(
     throw denied();
   const ids = typeof request === 'string' ? [request] : request.statusIds;
   signal.throwIfAborted();
+  if (!ids.length) throw denied();
   const rows = await getDatabase().begin(
     'isolation level repeatable read read only',
     async (tx) => {
@@ -377,82 +410,166 @@ export async function readAccountDelegationStatuses(
   const cache = ports.cache;
   const statuses: DEntryDelegationStatus[] = [];
   const roots = new Map<string, DEntryDelegationReadRoot>();
-  let firstRetry: PromiseRejectedResult | undefined;
+  let firstRetry: { reason: unknown } | undefined;
   const retryableIds: string[] = [];
+  type Row = (typeof rows)[number];
+  type Resolved =
+    | { kind: 'ok'; result: string | null }
+    | { kind: 'dropped' }
+    | { kind: 'retryable'; reason: unknown };
+  const resolved = new Map<string, Resolved>();
+  const cold: Row[] = [];
+  for (const row of rows) {
+    const { task } = row;
+    const messageId = task.native_message_id;
+    if (task.state === 'succeeded' && messageId) {
+      const cached = cache?.get(task.id);
+      if (cached?.messageId === messageId)
+        resolved.set(task.id, { kind: 'ok', result: cached.result });
+      else cold.push(row);
+    } else resolved.set(task.id, { kind: 'ok', result: null });
+  }
+  const cacheResult = (
+    taskId: string,
+    messageId: string,
+    result: string | null,
+  ) => {
+    if (!cache) return;
+    if (cache.size >= 128) cache.delete(cache.keys().next().value!);
+    cache.set(taskId, { messageId, result });
+  };
+  const isSilentDrop = (error: unknown) =>
+    error instanceof ApiSessionNotFound ||
+    (error instanceof DataAccessError &&
+      (error.code === 'authorization_denied' || error.code === 'not_found')) ||
+    (error instanceof Error && error.message === 'D_ENTRY_DELEGATION_DENIED');
+
   // Keep Guest reads outside PostgreSQL. The Worker and Web both pin the
   // exact source and recipient again before publishing these bytes.
-  for (let offset = 0; offset < rows.length; offset += 4) {
-    const page = rows.slice(offset, offset + 4);
-    const views = await Promise.allSettled(
-      page.map(async ({ task, issuer, recipient }) => {
+  let fallback: Row[] = [];
+  if (cold.length) {
+    if (ports.readResults) {
+      let batchSupported = true;
+      for (
+        let offset = 0;
+        offset < cold.length;
+        offset += accountDelegationBatchLimit
+      ) {
         signal.throwIfAborted();
-        let result: string | null = null;
-        const messageId = task.native_message_id;
-        if (task.state === 'succeeded' && messageId) {
-          const cached = cache?.get(task.id);
-          if (cached?.messageId === messageId) result = cached.result;
-          else {
-            result = z
-              .string()
-              .max(2048)
-              .nullable()
-              .parse(
-                await ports.readResult(
-                  {
-                    id: task.native_session_id,
-                    messageId,
-                    requestId: task.request_id,
-                  },
-                  signal,
-                ),
-              );
-            signal.throwIfAborted();
-            if (cache) {
-              if (cache.size >= 128) cache.delete(cache.keys().next().value!);
-              cache.set(task.id, { messageId, result });
+        const chunk = cold.slice(offset, offset + accountDelegationBatchLimit);
+        if (!batchSupported) {
+          fallback.push(...chunk);
+          continue;
+        }
+        try {
+          const raw = await ports.readResults(
+            {
+              items: chunk.map(({ task }) => ({
+                id: task.native_session_id,
+                messageId: task.native_message_id!,
+                requestId: task.request_id,
+              })),
+            },
+            signal,
+          );
+          signal.throwIfAborted();
+          if (raw === undefined) {
+            batchSupported = false;
+            fallback.push(...chunk);
+            continue;
+          }
+          const parsed = batchDelegationResultsSchema.parse(raw);
+          if (parsed.results.length !== chunk.length)
+            throw Error('D_ENTRY_DELEGATION_BATCH_MISMATCH');
+          for (const [index, entry] of parsed.results.entries()) {
+            const { task } = chunk[index]!;
+            if (entry.ok) {
+              cacheResult(task.id, task.native_message_id!, entry.result);
+              resolved.set(task.id, { kind: 'ok', result: entry.result });
+            } else if (
+              entry.error === 'D_ENTRY_DELEGATION_DENIED' ||
+              entry.error === 'session/not-found'
+            ) {
+              resolved.set(task.id, { kind: 'dropped' });
+            } else {
+              resolved.set(task.id, {
+                kind: 'retryable',
+                reason: Error('D_ENTRY_DELEGATION_RESULT_UNAVAILABLE'),
+              });
             }
           }
+        } catch (error) {
+          signal.throwIfAborted();
+          if (isSilentDrop(error)) {
+            for (const { task } of chunk)
+              resolved.set(task.id, { kind: 'dropped' });
+          } else {
+            for (const { task } of chunk)
+              resolved.set(task.id, { kind: 'retryable', reason: error });
+          }
         }
-        const status = DEntryDelegationStatusSchema.parse({
-          id: task.id,
-          state: task.state,
-          workspaceId: task.workspace_id,
-          employeeInstanceId: task.employee_instance_id,
-          threadId: task.thread_id,
-          ...(result !== null && { result }),
-        });
-        return { status, issuer, recipient };
+      }
+    } else fallback = cold;
+  }
+  for (let offset = 0; offset < fallback.length; offset += 4) {
+    const page = fallback.slice(offset, offset + 4);
+    const views = await Promise.allSettled(
+      page.map(async ({ task }) => {
+        signal.throwIfAborted();
+        const messageId = task.native_message_id!;
+        const result = z
+          .string()
+          .max(2048)
+          .nullable()
+          .parse(
+            await ports.readResult(
+              {
+                id: task.native_session_id,
+                messageId,
+                requestId: task.request_id,
+              },
+              signal,
+            ),
+          );
+        signal.throwIfAborted();
+        cacheResult(task.id, messageId, result);
+        return result;
       }),
     );
     signal.throwIfAborted();
     for (const [index, view] of views.entries()) {
+      const { task } = page[index]!;
       if (view.status === 'rejected') {
-        const error: unknown = view.reason;
-        if (
-          !(error instanceof ApiSessionNotFound) &&
-          !(
-            error instanceof DataAccessError &&
-            (error.code === 'authorization_denied' ||
-              error.code === 'not_found')
-          ) &&
-          !(
-            error instanceof Error &&
-            error.message === 'D_ENTRY_DELEGATION_DENIED'
-          )
-        ) {
-          firstRetry ??= view;
-          const { task, issuer, recipient } = page[index]!;
-          retryableIds.push(task.id);
-          roots.set(issuer.threadId, issuer);
-          roots.set(recipient.threadId, recipient);
-        }
-        continue;
-      }
-      const { status, issuer, recipient } = view.value;
+        resolved.set(
+          task.id,
+          isSilentDrop(view.reason)
+            ? { kind: 'dropped' }
+            : { kind: 'retryable', reason: view.reason },
+        );
+      } else resolved.set(task.id, { kind: 'ok', result: view.value });
+    }
+  }
+  for (const { task, issuer, recipient } of rows) {
+    const entry = resolved.get(task.id);
+    if (!entry || entry.kind === 'dropped') continue;
+    if (entry.kind === 'retryable') {
+      firstRetry ??= { reason: entry.reason };
+      retryableIds.push(task.id);
       roots.set(issuer.threadId, issuer);
       roots.set(recipient.threadId, recipient);
-      statuses.push(status);
+      continue;
     }
+    const status = DEntryDelegationStatusSchema.parse({
+      id: task.id,
+      state: task.state,
+      workspaceId: task.workspace_id,
+      employeeInstanceId: task.employee_instance_id,
+      threadId: task.thread_id,
+      ...(entry.result !== null && { result: entry.result }),
+    });
+    roots.set(issuer.threadId, issuer);
+    roots.set(recipient.threadId, recipient);
+    statuses.push(status);
   }
   if (!statuses.length) throw firstRetry ? firstRetry.reason : denied();
   return {

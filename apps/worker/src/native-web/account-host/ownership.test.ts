@@ -481,6 +481,7 @@ it('withholds the recovered Host until its mismatched picker job has joined', as
 
 it.each([
   { command: 'read-session', pinsJob: true },
+  { command: 'read-sessions', pinsJob: true },
   { command: 'read-ant-collab-grant', pinsJob: true },
   { command: 'read-subagent-grant', pinsJob: true },
   { command: 'watch-tool-grants', pinsJob: true },
@@ -512,7 +513,7 @@ it.each([
       JSON.stringify({
         command,
         generation: current.host.generation,
-        args: { id },
+        args: command === 'read-sessions' ? { ids: [id] } : { id },
       }),
     );
     request.push(null);
@@ -520,21 +521,109 @@ it.each([
     await expect(service.resolve(request, current.host, signal)).rejects.toBe(
       rejected,
     );
+    const sharedShortRead =
+      command === 'watch-tool-grants' ||
+      command === 'read-session' ||
+      command === 'read-sessions';
     expect(assertExact).toHaveBeenCalledExactlyOnceWith(
       current,
       expect.any(AbortSignal),
       true,
       pinsJob ? current.job!.jobId : undefined,
-      command === 'watch-tool-grants' || command === 'read-session'
-        ? { transaction }
-        : { shortRead: true },
+      sharedShortRead ? { transaction } : { shortRead: true },
     );
-    expect(snapshot).toHaveBeenCalledTimes(
-      command === 'watch-tool-grants' || command === 'read-session' ? 1 : 0,
-    );
+    expect(snapshot).toHaveBeenCalledTimes(sharedShortRead ? 1 : 0);
     expect(dispatch).not.toHaveBeenCalled();
   },
 );
+
+it('rejects read-sessions payloads exceeding the batch cap before touching PG', async () => {
+  const current = entry();
+  const assertExact = vi.fn();
+  const dispatch = vi.fn();
+  const service = createAccountHostReverseService(
+    new Map([[current.host.personId, current]]),
+    { assertExact },
+    dispatch,
+  );
+  const request = new IncomingMessage(new Socket());
+  request.headers = { 'x-allrice-account-control': current.secret };
+  request.push(
+    JSON.stringify({
+      command: 'read-sessions',
+      generation: current.host.generation,
+      args: { ids: Array.from({ length: 65 }, (_, i) => `session-${i}`) },
+    }),
+  );
+  request.push(null);
+  await expect(
+    service.resolve(request, current.host, new AbortController().signal),
+  ).rejects.toThrow();
+  expect(assertExact).not.toHaveBeenCalled();
+  expect(dispatch).not.toHaveBeenCalled();
+});
+
+it('resolves, verifies, and dispatches read-sessions in a single short-read transaction while returning frozenIds', async () => {
+  const current = entry();
+  const entries = new Map([[current.host.personId, current]]);
+  const transaction = {} as BusinessTransaction;
+  const assertExact = vi.fn().mockResolvedValue(undefined);
+  vi.spyOn(database, 'getDatabase').mockReturnValue(
+    {} as ReturnType<typeof database.getDatabase>,
+  );
+  const snapshot = vi
+    .spyOn(database, 'withDatabaseShortRead')
+    .mockImplementation((signal, read) => read(transaction, signal));
+  const readActive = vi
+    .spyOn(database, 'readDEntryActiveDelegationSessions')
+    .mockResolvedValue({ allowedIds: ['sess-ok'], frozenIds: ['sess-frozen'] });
+  const input = {} as AccountHostInput;
+  const native = { ...createAccountHostNative(input, entries), assertExact };
+  const dispatch = createAccountHostCapabilityHandler(
+    input,
+    { entries, uploads: new Map() },
+    native,
+    vi.fn().mockRejectedValue(new Error('Unexpected delegation')),
+  );
+  const service = createAccountHostReverseService(entries, native, dispatch);
+  const signal = new AbortController().signal;
+  const request = new IncomingMessage(new Socket());
+  request.headers = { 'x-allrice-account-control': current.secret };
+  request.push(
+    JSON.stringify({
+      command: 'read-sessions',
+      generation: current.host.generation,
+      args: { ids: ['sess-ok', 'sess-frozen', 'sess-denied'] },
+    }),
+  );
+  request.push(null);
+
+  const resolved = await service.resolve(request, current.host, signal);
+  await resolved.assertCurrent(signal);
+  const response = new ServerResponse(request);
+  let body = '';
+  vi.spyOn(response, 'end').mockImplementation(((chunk?: unknown) => {
+    if (chunk) body += String(chunk);
+    return response;
+  }) as typeof response.end);
+  await resolved.dispatch(response, signal);
+
+  expect(response.statusCode).toBe(200);
+  expect(JSON.parse(body)).toEqual({
+    allowedIds: ['sess-ok'],
+    frozenIds: ['sess-frozen'],
+  });
+  expect(snapshot).toHaveBeenCalledTimes(1);
+  expect(assertExact).toHaveBeenCalledTimes(1);
+  expect(readActive).toHaveBeenCalledTimes(1);
+
+  // If the Host entry is revoked before a follow-up assertCurrent, fail closed.
+  entries.delete(current.host.personId);
+  await expect(resolved.assertCurrent(signal)).rejects.toThrow();
+  expect(snapshot).toHaveBeenCalledTimes(1);
+  expect(assertExact).toHaveBeenCalledTimes(1);
+  request.socket.destroy();
+});
 
 it('keeps a reverse grant proof off the short-read queue during its Team preference write', async () => {
   const current = entry();

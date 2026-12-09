@@ -140,6 +140,8 @@ type CapturedPublication = {
   mutable?: true;
   delegation?: NonNullable<DEntryAccountPublication['delegation']>;
   delegationTeam?: NonNullable<DEntryAccountPublication['delegationTeam']>;
+  delegationBodySources?: DEntryAccountPublicationSource[];
+  teamPeerNativeSessionIds?: ReadonlySet<string>;
 };
 const publicationCapture = new AsyncLocalStorage<CapturedPublication>();
 type FrameClaim = (signal: AbortSignal) => Promise<{
@@ -169,6 +171,98 @@ export function captureDEntryAccountPublicationSource(
 export function requireDEntryAccountMutablePublication() {
   const capture = publicationCapture.getStore();
   if (capture) capture.mutable = true;
+}
+
+export function hasDEntryAccountPublicationCapture() {
+  return publicationCapture.getStore()?.owner !== undefined;
+}
+
+export type DEntryAccountDelegationTeamPublication = Readonly<{
+  delegation: 'team' | 'team-with-grant';
+  sources: DEntryAccountPublicationSource[];
+  bodySources: DEntryAccountPublicationSource[];
+  delegationTeam?: NonNullable<DEntryAccountPublication['delegationTeam']>;
+  peerNativeSessionIds: ReadonlySet<string>;
+}>;
+
+export function buildDEntryAccountDelegationTeamPublication(
+  selected: DEntryAccountPublicationSource,
+  team: z.infer<typeof DEntryDelegationTeamSchema>,
+  options: { targetThreadId?: string; a2WriteOpen?: true } = {},
+): DEntryAccountDelegationTeamPublication {
+  const { targetThreadId, a2WriteOpen } = options;
+  const delegation: 'team' | 'team-with-grant' =
+    team.lead.threadId === selected.threadId ? 'team-with-grant' : 'team';
+  const selectedSource: DEntryAccountPublicationSource = {
+    employeeInstanceId: selected.employeeInstanceId,
+    threadId: selected.threadId,
+    nativeSessionId: selected.nativeSessionId,
+    ...(selected.nativeWorkspaceId !== undefined && {
+      nativeWorkspaceId: selected.nativeWorkspaceId,
+    }),
+    ...(a2WriteOpen && { a2WriteOpen: true as const }),
+  };
+  const toMemberSource = ({
+    workspaceId,
+    employeeInstanceId,
+    threadId,
+    nativeSessionId,
+  }: typeof team.lead): DEntryAccountPublicationSource => ({
+    delegationWorkspaceId: workspaceId,
+    employeeInstanceId,
+    threadId,
+    nativeSessionId,
+    ...(a2WriteOpen && { a2WriteOpen: true as const }),
+  });
+  const sources: DEntryAccountPublicationSource[] = [selectedSource];
+  if (team.lead.threadId !== selected.threadId)
+    sources.push(toMemberSource(team.lead));
+  const members = team.tasks.filter(
+    ({ threadId }) =>
+      threadId !== selected.threadId &&
+      threadId !== team.lead.threadId &&
+      (targetThreadId === undefined || threadId === targetThreadId),
+  );
+  if (
+    targetThreadId !== undefined &&
+    targetThreadId !== team.lead.threadId &&
+    !members.length
+  )
+    throw denied();
+  const delegationTeam = members.length
+    ? {
+        firstTaskId: (targetThreadId ? members[0] : team.tasks[0])!.id,
+        leadNativeSessionId: team.lead.nativeSessionId,
+        digest: dEntryDelegationTeamDigest(members),
+        ...(targetThreadId && { targetThreadId }),
+      }
+    : undefined;
+  const peerNativeSessionIds = new Set(
+    [team.lead, ...members]
+      .filter(({ threadId }) => threadId !== selected.threadId)
+      .map(({ nativeSessionId }) => nativeSessionId),
+  );
+  return {
+    delegation,
+    sources,
+    bodySources: targetThreadId ? [] : members.map(toMemberSource),
+    ...(delegationTeam && { delegationTeam }),
+    peerNativeSessionIds,
+  };
+}
+
+export function captureDEntryAccountDelegationPublication(
+  publication: DEntryAccountDelegationTeamPublication,
+) {
+  const capture = publicationCapture.getStore();
+  if (!capture) return;
+  capture.sources = [...publication.sources];
+  capture.delegation = publication.delegation;
+  capture.delegationTeam = publication.delegationTeam;
+  capture.delegationBodySources = publication.bodySources.length
+    ? [...publication.bodySources]
+    : undefined;
+  capture.teamPeerNativeSessionIds = publication.peerNativeSessionIds;
 }
 
 function browserPublication(
@@ -513,6 +607,18 @@ export interface DEntryAccountDocument {
       sources: DEntryAccountPublicationSource[],
       caller: AbortSignal,
       claim: FrameClaim,
+    ): Promise<void>;
+    sendPinnedDelegation?(
+      sources: DEntryAccountPublicationSource[],
+      caller: AbortSignal,
+      claim: FrameClaim,
+      delegation: {
+        delegation: NonNullable<DEntryAccountPublication['delegation']>;
+        delegationTeam?: NonNullable<
+          DEntryAccountPublication['delegationTeam']
+        >;
+      },
+      streamId?: string,
     ): Promise<void>;
     readonly publication?: true;
     publish(
@@ -1696,38 +1802,15 @@ export function createDEntryAccountWorkbenchHandlers(
             const team = DEntryDelegationTeamSchema.parse(
               await document.delegationTeam(login, input.threadId, active),
             );
-            capture.delegation =
-              team.lead.threadId === selected.threadId
-                ? 'team-with-grant'
-                : 'team';
-            const sources: DEntryAccountPublicationSource[] = [selected];
-            const source = ({
-              workspaceId,
-              employeeInstanceId,
-              threadId,
-              nativeSessionId,
-            }: typeof team.lead) => ({
-              delegationWorkspaceId: workspaceId,
-              employeeInstanceId,
-              threadId,
-              nativeSessionId,
-            });
-            if (team.lead.threadId !== selected.threadId)
-              sources.push(source(team.lead));
-            const members = team.tasks.filter(
-              ({ threadId }) =>
-                threadId !== selected.threadId &&
-                threadId !== team.lead.threadId,
+            const publication = buildDEntryAccountDelegationTeamPublication(
+              selected,
+              team,
             );
-            if (members.length)
-              capture.delegationTeam = {
-                firstTaskId: team.tasks[0]!.id,
-                leadNativeSessionId: team.lead.nativeSessionId,
-                digest: dEntryDelegationTeamDigest(members),
-              };
+            capture.delegation = publication.delegation;
+            capture.delegationTeam = publication.delegationTeam;
             await publishJson(login, accountId, active, team, {
-              sources,
-              bodySources: members.map(source),
+              sources: publication.sources,
+              bodySources: publication.bodySources,
               assertLive,
             });
             return true;
@@ -2049,16 +2132,28 @@ export function createDEntryAccountWorkbenchHandlers(
             isAccountPreviewEndpoint(rpc.endpoint) &&
             capture.sources.length > 0 &&
             capture.sources.every((source) => source.a2WriteOpen === true);
-          if (guard && capture.owner && !previewGuard) {
-            // These responses rely on a mutable Team proof local
-            // to the producer. Their existing guard cannot cover a Web send.
+          const teamDelegation =
+            capture.delegation === 'team' ||
+            capture.delegation === 'team-with-grant';
+          const teamGuard =
+            guard &&
+            'publish' in guard &&
+            Boolean(capture.owner) &&
+            teamDelegation &&
+            (rpc.endpoint === 'session/page' ||
+              rpc.endpoint === 'session/attachment') &&
+            capture.sources.length > 0 &&
+            capture.sources.every((source) => source.a2WriteOpen === true);
+          if (guard && capture.owner && !previewGuard && !teamGuard) {
+            // These responses rely on a mutable proof local to the producer.
+            // Their existing guard cannot cover a Web send.
             throw denied();
           }
           if (capture.owner) {
-            // Preview snapshots already ran pre-read authorizePreview before
-            // Guest I/O; publishBody extends the exact root + colleague + A2
-            // freeze proof through Worker and Web's final send while
-            // guard.release holds capacity.
+            // Preview and Team history responses already verified pre-read
+            // authority before Guest I/O; publishBody extends the exact root +
+            // delegation/colleague + A2 freeze proof through Worker and Web's
+            // final send while guard.release holds any local capacity.
             if (rpc.endpoint === 'session/list' && reply.ok) {
               if (contentType !== 'application/json') throw unavailable();
               const frame = serverResponseSchema.parse(
@@ -2070,6 +2165,9 @@ export function createDEntryAccountWorkbenchHandlers(
                 const allowed = new Set(
                   roots.roots.map((root) => root.nativeSessionId),
                 );
+                if (teamDelegation && capture.teamPeerNativeSessionIds)
+                  for (const id of capture.teamPeerNativeSessionIds)
+                    allowed.add(id);
                 const body = Buffer.from(
                   JSON.stringify({
                     ...frame,
@@ -2085,12 +2183,26 @@ export function createDEntryAccountWorkbenchHandlers(
                     },
                   }),
                 );
+                const capturedThreads = new Set(
+                  capture.sources.map((source) => source.threadId),
+                );
+                const listSources =
+                  teamDelegation && capture.sources.length
+                    ? [
+                        capture.sources[0]!,
+                        ...roots.roots.filter(
+                          (root) => !capturedThreads.has(root.threadId),
+                        ),
+                        ...capture.sources.slice(1),
+                      ]
+                    : roots.roots;
                 await publishBody(
                   checked,
                   accountId,
                   active,
                   () => write(body),
-                  roots.roots,
+                  listSources,
+                  teamDelegation ? capture.delegationBodySources : undefined,
                 );
                 return true;
               }
@@ -2597,15 +2709,27 @@ export function createDEntryAccountWorkbenchHandlers(
         delivery: AbortSignal,
         sources: DEntryAccountPublicationSource[],
         streamId?: string,
+        delegation?: {
+          delegation: NonNullable<DEntryAccountPublication['delegation']>;
+          delegationTeam?: NonNullable<
+            DEntryAccountPublication['delegationTeam']
+          >;
+        },
       ) {
-        const proof = browserPublication(
-          initial,
-          scope.accountId,
-          portalExpiresAt,
-          sources,
-          captured.owner,
-          accountKind,
-        );
+        const proof: DEntryAccountPublication = {
+          ...browserPublication(
+            initial,
+            scope.accountId,
+            portalExpiresAt,
+            sources,
+            captured.owner,
+            accountKind,
+          ),
+          ...(delegation?.delegation && { delegation: delegation.delegation }),
+          ...(delegation?.delegationTeam && {
+            delegationTeam: delegation.delegationTeam,
+          }),
+        };
         let sent: Promise<void> | undefined;
         try {
           const batched = Array.isArray(frame);
@@ -2690,6 +2814,27 @@ export function createDEntryAccountWorkbenchHandlers(
           if (frame.startsWith(accountFramePrefix)) throw denied();
         await publishFrame(frames, delivery, sources, streamId);
       }
+      async function sendPinnedDelegation(
+        sources: DEntryAccountPublicationSource[],
+        caller: AbortSignal,
+        claim: FrameClaim,
+        delegation: {
+          delegation: NonNullable<DEntryAccountPublication['delegation']>;
+          delegationTeam?: NonNullable<
+            DEntryAccountPublication['delegationTeam']
+          >;
+        },
+        streamId?: string,
+      ) {
+        using delivery = createLinkedAbortSignal([active, caller]);
+        await publishFrame(
+          claim,
+          delivery.signal,
+          sources,
+          streamId,
+          delegation,
+        );
+      }
       async function publish(
         value: DEntryAccountDirectory | Promise<DEntryAccountDirectory>,
       ) {
@@ -2752,6 +2897,7 @@ export function createDEntryAccountWorkbenchHandlers(
             publication: true as const,
             sendBatch,
             sendPinned,
+            sendPinnedDelegation,
           }),
           async send(frame, assertObserved, caller, publish, sources) {
             using deliveryLink = caller

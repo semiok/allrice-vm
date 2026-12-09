@@ -41,7 +41,8 @@ import {
   readDEntryAccountModelSelection,
   readDEntryDelegationTeam,
   publishDEntryAccountHistoryCatalog,
-  readDEntryEmployeeSessionOrigin,
+  readDEntryEmployeeSessionOriginWithRoot,
+  readDEntryEmployeeSessionOriginsWithRoots,
   requireDEntryAccountSessionChangeRoot,
   saveDEntryAccountModelSelection,
   waitForDEntryAccountRead,
@@ -72,9 +73,12 @@ import {
 } from '../d-entry/account-stream-authority.js';
 import { FollowAuthorityPending } from '../d-entry/follow-authority.js';
 import {
+  buildDEntryAccountDelegationTeamPublication,
+  captureDEntryAccountDelegationPublication,
   captureDEntryAccountPublicationOwner,
   captureDEntryAccountPublicationSource,
-  requireDEntryAccountMutablePublication,
+  hasDEntryAccountPublicationCapture,
+  type DEntryAccountDelegationTeamPublication,
   type DEntryAccountDocument,
 } from '../d-entry/account-workbench-http.js';
 import type { OpenAccountNativeCarrier } from '../d-entry/account-workbench-owner.js';
@@ -173,7 +177,7 @@ const presentationCorrection = {
   'ui-theme': 'Use a supported appearance or typography setting.',
   'ui-chat':
     'Use compact, standard, detailed or verbose for transcriptView, completion or next-input for collapseTiming, or compact or detailed for performanceUsage.',
-  'ui-conversation': 'Set busyEnter to queue or steer.',
+  'ui-conversation': 'Set busyEnter to queue.',
   'ui-settings': 'Set enabled to a boolean.',
 };
 const goalCommandPlan = z.discriminatedUnion('kind', [
@@ -874,18 +878,19 @@ export function createProductionAccountCarrier(
         { targetThreadId },
       );
       active.throwIfAborted();
-      return membersOf(team);
+      return team;
     }
 
-    async function sessionOrigin(resourceId: string, signal: AbortSignal) {
-      const found = (
-        await readDEntryEmployeeSessionOrigin({
-          organizationId: native.host.organizationId,
-          personId: native.host.personId,
-          vmId: native.host.vmId,
-          nativeSessionId: resourceId,
-        })
-      )?.binding;
+    async function sessionOriginWithRoot(
+      resourceId: string,
+      signal: AbortSignal,
+    ) {
+      const found = await readDEntryEmployeeSessionOriginWithRoot({
+        organizationId: native.host.organizationId,
+        personId: native.host.personId,
+        vmId: native.host.vmId,
+        nativeSessionId: resourceId,
+      });
       signal.throwIfAborted();
       if (!found) throw denied();
       return found;
@@ -899,12 +904,11 @@ export function createProductionAccountCarrier(
       checkCarrier?: true,
       visible?: Awaited<ReturnType<typeof directory>>,
     ) {
-      const permitted = visible ?? (await directory(context, signal));
-      const found = await sessionOrigin(resourceId, signal);
+      const origin = await sessionOriginWithRoot(resourceId, signal);
+      const found = origin.binding;
       const source = selection;
       const hint = teamCatalog;
       if (found.workspaceId !== input.workspaceId || teamThreadId) {
-        requireDEntryAccountMutablePublication();
         if (
           teamThreadId !== source.threadId ||
           found.parentNativeSessionId !== null ||
@@ -913,88 +917,91 @@ export function createProductionAccountCarrier(
           !hint.sessions.has(resourceId)
         )
           throw denied();
-        const peers = await examineTeam(
+        const team = await examineTeam(
           context,
           source,
           hint.signal,
           signal,
           found.threadId,
         );
-        const target = peers.find(
+        const target = membersOf(team).find(
           (row) =>
             row.nativeSessionId === resourceId &&
             row.threadId === found.threadId &&
             row.employeeInstanceId === found.employeeInstanceId &&
-            row.workspaceId === found.workspaceId,
+            row.workspaceId === found.workspaceId &&
+            row.threadId !== source.threadId,
         );
         if (!target) throw denied();
+        const teamPublication = buildDEntryAccountDelegationTeamPublication(
+          rootSource(source),
+          team,
+          { targetThreadId: target.threadId, a2WriteOpen: true },
+        );
         const [proof, sourceProof] = await Promise.all([
-          pin({ ...context, workspaceId: target.workspaceId }, target, signal),
-          pin(context, source, signal),
+          pin(
+            { ...context, workspaceId: target.workspaceId },
+            target,
+            signal,
+            undefined,
+            { captureSource: false },
+          ),
+          pin(context, source, signal, undefined, { captureSource: false }),
         ]);
         hint.signal.throwIfAborted();
+        captureDEntryAccountDelegationPublication(teamPublication);
         return {
           proof,
           target: found,
+          root: { ...found, ...target },
           nativeSessionId: resourceId,
           rootNativeSessionId: resourceId,
           parentNativeSessionId: null,
           bindingRef: proof.rootOriginDigest,
           teamSource: hint.signal,
           teamIdentity: sourceProof.identity,
+          teamPublication,
         };
       }
-      const root = await sessionRootInDirectory(permitted, found, signal);
-      if (found.nativeSessionId !== root.nativeSessionId)
-        requireDEntryAccountMutablePublication();
+      const permitted = visible ?? (await directory(context, signal));
+      const root = sessionRootInDirectory(
+        permitted,
+        found,
+        origin.rootNativeSessionId,
+      );
       const proof = await pin(context, root, signal, checkCarrier);
       return {
         proof,
         target: found,
+        root,
         nativeSessionId: found.nativeSessionId,
         rootNativeSessionId: root.nativeSessionId,
         parentNativeSessionId: found.parentNativeSessionId,
         bindingRef: proof.rootOriginDigest,
         teamSource: undefined,
         teamIdentity: undefined,
+        teamPublication: undefined as
+          DEntryAccountDelegationTeamPublication | undefined,
       };
     }
 
-    async function sessionRootInDirectory(
+    function sessionRootInDirectory(
       permitted: Awaited<ReturnType<typeof directory>>,
-      found: Awaited<ReturnType<typeof sessionOrigin>>,
-      signal: AbortSignal,
+      found: Awaited<ReturnType<typeof sessionOriginWithRoot>>['binding'],
+      rootNativeSessionId: string | null,
     ) {
       const root = permitted.roots.find(
         (root) =>
           root.employeeInstanceId === found.employeeInstanceId &&
           root.threadId === found.threadId,
       );
-      if (!root) throw denied();
-      // Follow the immutable ancestry recorded by the Host. The current page
-      // cannot name a native child as its own authority.
-      const seen = new Set<string>();
-      let ancestor = found;
-      while (ancestor.parentNativeSessionId) {
-        signal.throwIfAborted();
-        if (seen.size >= 64 || seen.has(ancestor.nativeSessionId))
-          throw denied();
-        seen.add(ancestor.nativeSessionId);
-        const parent = await sessionOrigin(
-          ancestor.parentNativeSessionId,
-          signal,
-        );
-        if (
-          parent.threadId !== found.threadId ||
-          parent.employeeInstanceId !== found.employeeInstanceId ||
-          parent.workspaceId !== found.workspaceId ||
-          parent.preset.agentPreset !== found.preset.agentPreset
-        )
-          throw denied();
-        ancestor = parent;
-      }
-      if (ancestor.nativeSessionId !== root.nativeSessionId) throw denied();
-      signal.throwIfAborted();
+      if (
+        !root ||
+        rootNativeSessionId !== root.nativeSessionId ||
+        (found.parentNativeSessionId === null &&
+          found.nativeSessionId !== root.nativeSessionId)
+      )
+        throw denied();
       return root;
     }
 
@@ -1004,8 +1011,14 @@ export function createProductionAccountCarrier(
       signal: AbortSignal,
     ) {
       try {
-        const found = await sessionOrigin(id, signal);
-        const root = await sessionRootInDirectory(current, found, signal);
+        const origin = await sessionOriginWithRoot(id, signal);
+        const found = origin.binding;
+        if (found.workspaceId !== input.workspaceId) return undefined;
+        const root = sessionRootInDirectory(
+          current,
+          found,
+          origin.rootNativeSessionId,
+        );
         return found.parentNativeSessionId === root.nativeSessionId
           ? found.parentNativeSessionId
           : undefined;
@@ -1029,25 +1042,42 @@ export function createProductionAccountCarrier(
       const parents = new Map(
         current.roots.map((root) => [root.nativeSessionId, root]),
       );
+      const candidates = items.filter(
+        (item) =>
+          item.origin === 'subagent' &&
+          (item.running || item.agentAvailable) &&
+          Boolean(item.parentSessionId) &&
+          parents.has(item.parentSessionId!),
+      );
       const attached: ReturnType<typeof subagentActivityRow>[] = [];
-      let checkedChildren = false;
-      for (const item of items) {
-        if (
-          item.origin !== 'subagent' ||
-          !(item.running || item.agentAvailable) ||
-          !item.parentSessionId ||
-          !parents.has(item.parentSessionId)
-        )
-          continue;
-        checkedChildren = true;
-        const parent = await directSubagentParent(
-          item.sessionId,
-          current,
-          signal,
+      const checkedChildren = candidates.length > 0;
+      if (checkedChildren) {
+        const origins = await readDEntryEmployeeSessionOriginsWithRoots(
+          {
+            organizationId: native.host.organizationId,
+            personId: native.host.personId,
+            vmId: native.host.vmId,
+          },
+          candidates.map((item) => item.sessionId),
         );
-        if (parent && parent === item.parentSessionId)
-          // Seed activity on reconnect without publishing child paths or logs.
-          attached.push(subagentActivityRow(item, item.parentSessionId));
+        signal.throwIfAborted();
+        for (const item of candidates) {
+          const origin = origins.get(item.sessionId);
+          if (!origin || origin.binding.workspaceId !== input.workspaceId)
+            continue;
+          const root = origin.rootNativeSessionId
+            ? parents.get(origin.rootNativeSessionId)
+            : undefined;
+          if (
+            root &&
+            root.employeeInstanceId === origin.binding.employeeInstanceId &&
+            root.threadId === origin.binding.threadId &&
+            origin.binding.parentNativeSessionId === root.nativeSessionId &&
+            origin.binding.parentNativeSessionId === item.parentSessionId
+          )
+            // Seed activity on reconnect without publishing child paths or logs.
+            attached.push(subagentActivityRow(item, item.parentSessionId!));
+        }
       }
       // Resolving child origins may wait on other employees. Project the root
       // rows and the child facts against the directory current after that work.
@@ -1279,7 +1309,7 @@ export function createProductionAccountCarrier(
       checkCarrier?: true,
       options?: { a2WriteOpen?: true; captureSource?: boolean },
     ) {
-      const found = await sessionOrigin(sessionId, signal);
+      const found = (await sessionOriginWithRoot(sessionId, signal)).binding;
       if (
         found.workspaceId !== input.workspaceId ||
         found.parentNativeSessionId !== null
@@ -1622,6 +1652,27 @@ export function createProductionAccountCarrier(
           },
         },
       );
+    }
+
+    async function recheckInvocation(
+      context: RequestContext,
+      checked: AccountInvocation,
+      active: AbortSignal,
+    ) {
+      const { resource } = checked;
+      if (resource.teamSource) {
+        resource.teamSource.throwIfAborted();
+        await native.assertCurrent(context, active);
+        return;
+      }
+      const rechecked = await pin(context, resource.root, active, true, {
+        captureSource: false,
+      });
+      if (
+        rechecked.rootOriginDigest !== resource.bindingRef ||
+        !sameDEntryIdentity(rechecked.identity, resource.proof.identity)
+      )
+        throw denied();
     }
 
     function confirmTeamRead(
@@ -2897,14 +2948,7 @@ export function createProductionAccountCarrier(
                       },
                       active,
                     );
-                    await invocation(
-                      context,
-                      method,
-                      payload,
-                      'http',
-                      active,
-                      request.teamThreadId,
-                    );
+                    await recheckInvocation(context, checked, active);
                     return confirmTeamRead(
                       encodeScopedResult(rpcId, result),
                       context,
@@ -2919,17 +2963,8 @@ export function createProductionAccountCarrier(
                     { kind: 'page', scopeId, endpoint: method, args },
                     active,
                   );
-                  const rechecked = checked
-                    ? await invocation(
-                        context,
-                        method,
-                        payload,
-                        'http',
-                        active,
-                        request.teamThreadId,
-                        true,
-                      )
-                    : undefined;
+                  if (checked)
+                    await recheckInvocation(context, checked, active);
                   if (catalogTarget)
                     await authorize(
                       context,
@@ -2942,7 +2977,8 @@ export function createProductionAccountCarrier(
                     method === 'session/list'
                       ? await sidebarSessionList(context, result.value, active)
                       : undefined;
-                  const value = sidebar
+                  const team = teamCatalog;
+                  let value = sidebar
                     ? sidebar.value
                     : method === 'session/modelCatalog'
                       ? await modelCatalog(result.value, selectedRoot)
@@ -2956,13 +2992,75 @@ export function createProductionAccountCarrier(
                                   (Boolean(native.goal) && name === 'goal')),
                             )
                         : result.value;
-                  // Ordinary root and sidebar projections already recheck
-                  // the carrier in SQL opened after the native reply.
+                  const crossWorkspaceSidebar = Boolean(
+                    sidebar &&
+                    team?.signal === selectedFocus &&
+                    team.crossWorkspace.size &&
+                    !result.attachments.length,
+                  );
                   if (
-                    !sidebar &&
-                    !catalogTarget &&
-                    (!rechecked || rechecked.resource.teamSource)
-                  )
+                    crossWorkspaceSidebar &&
+                    hasDEntryAccountPublicationCapture()
+                  ) {
+                    using focusedLink = createLinkedAbortSignal([
+                      active,
+                      selectedFocus,
+                    ]);
+                    const focused = focusedLink.signal;
+                    if (!focused.aborted) {
+                      try {
+                        const board = await readDEntryDelegationTeam(
+                          context,
+                          native.host,
+                          selectedRoot.threadId,
+                          focused,
+                          { source: selectedRoot },
+                        );
+                        focused.throwIfAborted();
+                        const peers = new Set(
+                          membersOf(board)
+                            .filter(
+                              (member) =>
+                                member.workspaceId !== input.workspaceId &&
+                                team!.crossWorkspace.has(
+                                  member.nativeSessionId,
+                                ),
+                            )
+                            .map((member) => member.nativeSessionId),
+                        );
+                        if (peers.size) {
+                          const catalog = nativeSessionList.parse(
+                            projectAccountCatalog(
+                              'session/list',
+                              result.value,
+                              { roots: [...sidebar!.parents.values()] },
+                              undefined,
+                              peers,
+                            ),
+                          );
+                          value = {
+                            items: [...catalog.items, ...sidebar!.children],
+                          };
+                          captureDEntryAccountDelegationPublication(
+                            buildDEntryAccountDelegationTeamPublication(
+                              rootSource(selectedRoot),
+                              board,
+                              { a2WriteOpen: true },
+                            ),
+                          );
+                        }
+                      } catch (error) {
+                        if (
+                          !(focused.aborted && error === focused.reason) &&
+                          !(error instanceof DEntryDelegationHistoryUnavailable)
+                        )
+                          throw error;
+                      }
+                    }
+                  }
+                  // Ordinary root, checked, and sidebar projections already
+                  // rechecked the carrier in SQL opened after the native reply.
+                  if (!sidebar && !catalogTarget && !checked)
                     await native.assertCurrent(context, active);
                   active.throwIfAborted();
                   const reply = encodeResult(
@@ -2980,12 +3078,12 @@ export function createProductionAccountCarrier(
                       caller,
                       request.teamThreadId,
                     );
-                  const team = teamCatalog;
                   if (
                     sidebar &&
                     team?.signal === selectedFocus &&
                     team.crossWorkspace.size &&
-                    !result.attachments.length
+                    !result.attachments.length &&
+                    !hasDEntryAccountPublicationCapture()
                   )
                     accountResponseGuard.set(reply, {
                       async publish(write, final) {
@@ -3847,9 +3945,10 @@ export function createProductionAccountCarrier(
                   }
                   if (!streamEndpoints.has(endpoint)) throw denied();
                   const follow = endpoint === 'session/follow';
-                  const view = follow
-                    ? await muxDirectory(socket, child)
-                    : undefined;
+                  const view =
+                    follow && !teamThreadId
+                      ? await muxDirectory(socket, child)
+                      : undefined;
                   const context =
                     view?.context ?? (await socket.current(child));
                   const checked = follow
@@ -3865,16 +3964,7 @@ export function createProductionAccountCarrier(
                       )
                     : undefined;
                   const pinnedFollow = follow && socket.publication;
-                  if (
-                    pinnedFollow &&
-                    (!checked ||
-                      teamThreadId ||
-                      checked.resource.teamSource ||
-                      checked.resource.nativeSessionId !==
-                        checked.resource.rootNativeSessionId ||
-                      checked.resource.parentNativeSessionId)
-                  )
-                    throw denied();
+                  if (pinnedFollow && !checked) throw denied();
                   if (!follow) noArgs.parse(payload);
                   const args = jsonObject.parse(
                     DEntryPageRpcRequestSchema.shape.payload.parse(payload)
@@ -3883,14 +3973,17 @@ export function createProductionAccountCarrier(
                   const facts = checked
                     ? checked.resource.proof
                     : await pin(context, selection, child, socket.publication);
+                  const teamPublication = checked?.resource.teamPublication;
                   if (socket.publication)
-                    source = [
-                      {
-                        ...rootSource(checked?.resource.target ?? selection),
-                        employeeVersionId: facts.identity.employeeVersionId,
-                        employeeRevision: facts.identity.employeeRevision,
-                      },
-                    ];
+                    source = teamPublication
+                      ? teamPublication.sources
+                      : [
+                          {
+                            ...rootSource(checked?.resource.root ?? selection),
+                            employeeVersionId: facts.identity.employeeVersionId,
+                            employeeRevision: facts.identity.employeeRevision,
+                          },
+                        ];
                   using team = checked?.resource.teamSource
                     ? createLinkedAbortSignal([
                         child,
@@ -3955,7 +4048,7 @@ export function createProductionAccountCarrier(
                   await use(
                     context,
                     facts,
-                    (authority && authority.signal) || child,
+                    (authority && authority.signal) || team?.signal || child,
                     async (scope, scopeId, active) => {
                       if (follow && !scope.opened.followWithdrawals)
                         throw denied();
@@ -4366,59 +4459,85 @@ export function createProductionAccountCarrier(
                                 allriceFollowFrame: UuidSchema,
                               })
                               .parse(item.value);
-                            await socket
-                              .sendPinned(
-                                source,
-                                browserCancel.signal,
-                                async (signal) => {
-                                  using holding = createLinkedAbortSignal([
-                                    signal,
-                                    delivery,
-                                  ]);
-                                  holding.signal.throwIfAborted();
-                                  const started = performance.now();
-                                  const receipt = await scope.invokePage(
-                                    {
-                                      kind: 'page',
-                                      scopeId,
-                                      endpoint: 'allrice/follow-publication',
-                                      args: {
-                                        followId: followId!,
-                                        frameId: pinned.allriceFollowFrame,
-                                      },
-                                    },
-                                    holding.signal,
-                                  );
-                                  holding.signal.throwIfAborted();
-                                  if (
-                                    receipt.endpoint !==
-                                      'allrice/follow-publication' ||
-                                    receipt.attachments.length
-                                  )
-                                    throw denied();
-                                  const issued = z
-                                    .strictObject({
-                                      validForMs: z
-                                        .int()
-                                        .positive()
-                                        .max(accountPublicationPinMaxMs),
-                                      value: z.json(),
-                                    })
-                                    .parse(receipt.value);
-                                  value = issued.value;
-                                  return {
-                                    deadline: started + issued.validForMs,
-                                    frame: JSON.stringify({
-                                      type: 'item',
-                                      streamId,
-                                      value,
-                                    }),
-                                  };
+                            const claimPinned = async (signal: AbortSignal) => {
+                              using holding = createLinkedAbortSignal([
+                                signal,
+                                delivery,
+                              ]);
+                              holding.signal.throwIfAborted();
+                              const started = performance.now();
+                              const receipt = await scope.invokePage(
+                                {
+                                  kind: 'page',
+                                  scopeId,
+                                  endpoint: 'allrice/follow-publication',
+                                  args: {
+                                    followId: followId!,
+                                    frameId: pinned.allriceFollowFrame,
+                                  },
                                 },
+                                holding.signal,
+                              );
+                              holding.signal.throwIfAborted();
+                              if (
+                                receipt.endpoint !==
+                                  'allrice/follow-publication' ||
+                                receipt.attachments.length
                               )
-                              .catch((error: unknown) => {
-                                if (!browserCancel.signal.aborted) throw error;
-                              });
+                                throw denied();
+                              const issued = z
+                                .strictObject({
+                                  validForMs: z
+                                    .int()
+                                    .positive()
+                                    .max(accountPublicationPinMaxMs),
+                                  value: z.json(),
+                                })
+                                .parse(receipt.value);
+                              value = issued.value;
+                              return {
+                                deadline: started + issued.validForMs,
+                                frame: JSON.stringify({
+                                  type: 'item',
+                                  streamId,
+                                  value,
+                                }),
+                              };
+                            };
+                            if (teamPublication) {
+                              if (!socket.sendPinnedDelegation) throw denied();
+                              await socket
+                                .sendPinnedDelegation(
+                                  source,
+                                  browserCancel.signal,
+                                  claimPinned,
+                                  {
+                                    delegation: teamPublication.delegation,
+                                    ...(teamPublication.delegationTeam && {
+                                      delegationTeam:
+                                        teamPublication.delegationTeam,
+                                    }),
+                                  },
+                                  streamId,
+                                )
+                                .catch((error: unknown) => {
+                                  if (!browserCancel.signal.aborted)
+                                    throw error;
+                                });
+                            } else {
+                              await socket
+                                .sendPinned(
+                                  source,
+                                  browserCancel.signal,
+                                  async (signal) => {
+                                    return claimPinned(signal);
+                                  },
+                                )
+                                .catch((error: unknown) => {
+                                  if (!browserCancel.signal.aborted)
+                                    throw error;
+                                });
+                            }
                           } else {
                             const projected = await projectNativeStreamItem(
                               current,
@@ -4588,7 +4707,11 @@ export function createProductionAccountCarrier(
                               endpoint === 'workspace/follow'
                             )
                               selectionObservers.add(notify);
-                            if (endpoint === 'session/control' || follow) {
+                            if (
+                              (endpoint === 'session/control' || follow) &&
+                              !teamPublication &&
+                              !checked?.resource.parentNativeSessionId
+                            ) {
                               const titles = follow
                                 ? [snapshotTitleTarget(value)].filter(
                                     (id) => id !== undefined,
@@ -4634,7 +4757,12 @@ export function createProductionAccountCarrier(
                       if (!socket.publication)
                         await socket.current(active, { observe: true });
                       active.throwIfAborted();
-                      await send({ type: 'end', streamId });
+                      await send(
+                        { type: 'end', streamId },
+                        undefined,
+                        undefined,
+                        teamPublication ? [] : source,
+                      );
                     },
                     socket.publication,
                   ).finally(() => (authority ? authority.close() : undefined));
