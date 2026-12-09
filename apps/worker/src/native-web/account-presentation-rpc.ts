@@ -86,7 +86,7 @@ export const accountPresentationMutationArgs = z.discriminatedUnion('ns', [
   }),
   z.strictObject({
     ns: z.literal('ui-conversation'),
-    ops: z.tuple([setSetting('busyEnter', z.enum(['queue', 'steer']))]),
+    ops: z.tuple([setSetting('busyEnter', z.literal('queue'))]),
     expectedRevision: z.number().int().nonnegative().optional(),
   }),
   z.strictObject({

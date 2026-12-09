@@ -239,6 +239,51 @@ export function apply(ctx: Context, options: EmployeeSettingsOptions = {}) {
     ),
   );
   if (options.workbench) {
+    // A4 enforces one active task per session; hide native Queue/Steer toggle
+    // and normalize any historical steer preference back to queue.
+    ctx.slots.inject('settings.general.item', () =>
+      ctx.slots.register(
+        { name: 'settings.general.item', id: 'composer-enter', priority: -100 },
+        Hidden,
+      ),
+    );
+    if (
+      typeof window !== 'undefined' &&
+      Boolean(window.__ALLRICE_ACCOUNT_WORKBENCH__?.loginSessionId)
+    ) {
+      // PG allrice-account-task-queue owns the root queue dock in Account
+      // Workbench; hide DSH's local QueueDock so edits/cancels never leave a
+      // duplicate stale pending row below PG tasks.
+      ctx.slots.inject('conversation.input.dock', () =>
+        ctx.slots.register(
+          { name: 'conversation.input.dock', id: 'queue', priority: -100 },
+          Hidden,
+        ),
+      );
+    }
+    ctx.inject(['configForms'], (scope) => {
+      const form = scope.configForms.get<{ busyEnter?: string }>(
+        'ui-conversation',
+      );
+      const none = Symbol('none');
+      let attemptedRevision: number | undefined | typeof none = none;
+      const normalize = () => {
+        const snapshot = form.getSnapshot();
+        if (!snapshot.writable) return;
+        if (snapshot.value?.busyEnter !== 'steer') {
+          attemptedRevision = none;
+          return;
+        }
+        if (attemptedRevision === snapshot.revision) return;
+        attemptedRevision = snapshot.revision;
+        void Promise.resolve(form.set('busyEnter', 'queue')).catch(() => {});
+      };
+      scope.effect(() => {
+        const dispose = form.subscribe(normalize);
+        normalize();
+        return dispose;
+      });
+    });
     applyEmployeeWorkbenchSettings(ctx);
     return;
   }

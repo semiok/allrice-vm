@@ -123,6 +123,78 @@ export const DEntryDelegationStatusesSchema = z.strictObject({
     .optional(),
 });
 
+export const D_ENTRY_TASK_EDIT_MAX_BYTES = 512 * 1024;
+const isWellFormedUnicode = (value: string): boolean => {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      if (i + 1 >= value.length) return false;
+      const next = value.charCodeAt(i + 1);
+      if (next < 0xdc00 || next > 0xdfff) return false;
+      i += 1;
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return false;
+    }
+  }
+  return true;
+};
+
+const utf8ByteLengthWithin = (value: string, maxBytes: number): boolean => {
+  if (value.length > maxBytes) return false;
+  let bytes = 0;
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x7f) {
+      bytes += 1;
+    } else if (code <= 0x7ff) {
+      bytes += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < value.length) {
+      const next = value.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        i += 1;
+      } else {
+        bytes += 3;
+      }
+    } else {
+      bytes += 3;
+    }
+    if (bytes > maxBytes) return false;
+  }
+  return true;
+};
+
+export const DEntryTaskEditTextSchema = z
+  .string()
+  .refine((value) => utf8ByteLengthWithin(value, D_ENTRY_TASK_EDIT_MAX_BYTES), {
+    message: 'Queued text exceeds maximum allowed size',
+  })
+  .refine((value) => !value.includes('\u0000'), {
+    message: 'Queued text must not contain NUL bytes',
+  })
+  .refine(isWellFormedUnicode, {
+    message: 'Queued text must be valid Unicode',
+  })
+  .refine((value) => value.trim().length > 0, {
+    message: 'Queued text must include non-whitespace content',
+  });
+
+export const DEntryTaskEditRequestSchema = z.strictObject({
+  text: DEntryTaskEditTextSchema,
+});
+export type DEntryTaskEditRequest = z.infer<typeof DEntryTaskEditRequestSchema>;
+
+export const DEntryTaskEditOutcomeSchema = z.enum([
+  'edited',
+  'already_started',
+  'not_editable',
+]);
+export type DEntryTaskEditOutcome = z.infer<typeof DEntryTaskEditOutcomeSchema>;
+
+export const DEntryTaskEditSchema = z.strictObject({
+  outcome: DEntryTaskEditOutcomeSchema,
+});
+
 export const DEntryTaskQueueViewSchema = z.strictObject({
   activeLimit: DEntryTaskActiveLimitSchema,
   tasks: z.array(
@@ -134,6 +206,7 @@ export const DEntryTaskQueueViewSchema = z.strictObject({
       source: DEntryTaskSourceSchema.exclude(['goal']),
       state: DEntryTaskQueueStateSchema,
       enqueuedAt: TimestampSchema,
+      editableText: z.string().min(1).optional(),
     }),
   ),
   nextCursor: DEntryTaskQueueCursorSchema.nullable(),
