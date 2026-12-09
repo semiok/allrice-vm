@@ -2,6 +2,7 @@
   display: grid;
   justify-items: start;
   gap: var(--ar-space-1);
+  color: var(--dsw-alias-label-primary);
   inline-size: calc(100% - 2 * var(--dsh-composer-side-clearance, 16px));
   max-inline-size: var(--dsh-composer-card-max-width, 100%);
   margin-inline: auto;
@@ -17,4 +18,74 @@
 
 .notice > svg {
   flex: none;
+}
+
+.list {
+  font: var(--ar-font-caption);
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  display: grid;
+  gap: var(--ar-space-1);
+  inline-size: 100%;
+}
+
+.item {
+  min-inline-size: 0;
+}
+
+.row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--ar-space-2);
+  min-inline-size: 0;
+}
+
+.preview {
+  color: var(--dsw-alias-label-secondary);
+  min-inline-size: 0;
+  max-inline-size: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 0 1 auto;
+}
+
+.hint {
+  color: var(--dsw-alias-label-secondary);
+}
+
+.editRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: var(--ar-space-2);
+  inline-size: 100%;
+  min-inline-size: 0;
+}
+
+.editStatus {
+  display: inline-flex;
+  align-items: center;
+  min-block-size: 28px;
+  flex: none;
+}
+
+.editor {
+  flex: 1 1 12rem;
+  min-inline-size: 0;
+  font: inherit;
+}
+
+.actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--ar-space-1);
+  flex: none;
+}
+
+.action {
+  font: inherit;
 }
