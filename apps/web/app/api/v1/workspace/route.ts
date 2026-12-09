@@ -74,12 +74,13 @@ export async function GET(request: Request) {
         : undefined;
     // The workspace gathers sessions and preferences after the Hub read.
     // Revalidate the assignments carried by this response before sending it.
-    const assignments = new Set(workspace.employees?.map(({ id }) => id));
-    if (workspace.employee) assignments.add(workspace.employee.id);
-    if (assignments.size)
+    if (context.actor.type === 'user') {
+      const assignments = new Set(workspace.employees.map(({ id }) => id));
+      if (workspace.employee) assignments.add(workspace.employee.id);
       await assertEmployeeHubProjection(context, workspace.workspaceId, [
         ...assignments,
       ]);
+    }
     return Response.json(
       {
         workspace: {

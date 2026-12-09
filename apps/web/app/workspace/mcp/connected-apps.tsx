@@ -143,8 +143,7 @@ function WorkspaceConnections({
           if (!active()) return false;
           if ([401, 403, 404].includes(response.status)) {
             clear();
-            if (response.status === 401 && expected)
-              publishSettingsLoginLoss(expected);
+            if (response.status === 401) publishSettingsLoginLoss(expected);
             setError('请登录并确认这是你的应用连接。');
             setLoading(false);
             return false;
@@ -228,6 +227,7 @@ function WorkspaceConnections({
     }
     const stop = onSettingsLoginLoss((lost) => {
       if (
+        lost &&
         expectedScope.current &&
         !sameSettingsLogin(expectedScope.current, lost)
       )

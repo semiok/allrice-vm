@@ -94,7 +94,12 @@ function Preferences() {
 }
 function Settings() {
   const [panel, setPanel] = useState('apps');
-  return <><button onClick={()=>setPanel('apps')}>打开应用</button><button onClick={()=>setPanel('work')}>打开工作方式</button><button onClick={()=>setPanel('prefs')}>打开偏好</button><div hidden={panel !== 'apps'}><ConnectedApps workspaceId="${workspaceId}"/></div><div hidden={panel !== 'work'}><WorkAutomationSettings workspaceId="${workspaceId}"/></div><div hidden={panel !== 'prefs'}><Preferences/></div></>;
+  const [visited, setVisited] = useState(['apps', 'prefs']);
+  function open(next) {
+    setVisited(prev => prev.includes(next) ? prev : [...prev, next]);
+    setPanel(next);
+  }
+  return <><button onClick={()=>open('apps')}>打开应用</button><button onClick={()=>open('work')}>打开工作方式</button><button onClick={()=>open('prefs')}>打开偏好</button><div hidden={panel !== 'apps'}><ConnectedApps workspaceId="${workspaceId}"/></div><div hidden={panel !== 'work'}>{visited.includes('work') && <WorkAutomationSettings workspaceId="${workspaceId}"/>}</div><div hidden={panel !== 'prefs'}>{visited.includes('prefs') && <Preferences/>}</div></>;
 }
 createRoot(document.getElementById('root')).render(location.pathname === '/prefs' ? <Preferences/> : location.pathname === '/settings' ? <Settings/> : <FolderRules workspaceId="${workspaceId}"/>);`,
           resolveDir: resolve('apps/web'),
@@ -332,86 +337,100 @@ createRoot(document.getElementById('root')).render(location.pathname === '/prefs
       }
     }, 15_000);
 
-    it('clears other mounted settings panels when a preference request loses the login', async () => {
-      const page = await browser.newPage();
-      let current = login(3, 4);
-      // Keep the original document inspectable after the real 401 redirect.
-      await page.route('**/login?**', (route) =>
-        route.fulfill({ status: 204 }),
-      );
-      await page.route('**/api/v1/**', (route) => {
-        switch (new URL(route.request().url()).pathname) {
-          case '/api/v1/auth/session':
-            return route.fulfill({ json: { context: current } });
-          case '/api/v1/connections':
-            return route.fulfill({
-              json: {
-                scope: {
-                  workspaceId,
-                  organizationId,
-                  sessionId: current.sessionId,
-                  viewerId: current.actor.id,
-                },
-                connections: [
-                  {
-                    id: id(42),
-                    definitionId: id(42),
-                    workspaceId,
-                    name: '旧登录应用',
-                    endpoint: 'https://mcp.example.test/mcp',
-                    enabled: true,
-                    revision: 1,
-                    credentialConfigured: false,
-                    credentialReference: 'synthetic',
-                    managed: true,
-                    shared: false,
-                    discoveryState: 'ready',
-                    discoveryCode: null,
-                    checkedAt: null,
-                    tools: [],
-                  },
-                ],
-              },
-            });
-          case '/api/v1/me/work-automation':
-            return route.fulfill({
-              json: {
-                workspaceId,
-                revision: 1,
-                settings: { cloud: true, computer: false },
-                editable: true,
-              },
-            });
-          default:
-            return route.fulfill({
-              status: 401,
-              json: { error: { message: '登录已变化' } },
-            });
-        }
-      });
-      try {
-        await page.goto(origin + '/settings');
-        const oldConnection = page.getByRole('heading', { name: '旧登录应用' });
-        await oldConnection.waitFor();
-        await page.getByRole('button', { name: '打开工作方式' }).click();
-        const oldSwitch = page.getByRole('switch', { name: '云端自动工作' });
-        await oldSwitch.waitFor();
-        current = login(5, 6);
-        await page.getByRole('button', { name: '打开偏好' }).click();
-        const signIn = page.waitForResponse(
-          (response) => new URL(response.url()).pathname === '/login',
+    it.each(['preferences', 'first panel'] as const)(
+      'clears retained settings after a 401 from %s',
+      async (check) => {
+        const page = await browser.newPage();
+        let current = login(3, 4);
+        let sessionDenied = false;
+        // Keep the original document inspectable after the real 401 redirect.
+        await page.route('**/login?**', (route) =>
+          route.fulfill({ status: 204 }),
         );
-        await page.getByRole('button', { name: '读取偏好' }).click();
-        expect((await signIn).status()).toBe(204);
-        await page.getByRole('alert').waitFor();
-        await page.getByRole('button', { name: '打开应用' }).click();
-        expect(await oldConnection.count()).toBe(0);
-        await page.getByRole('button', { name: '打开工作方式' }).click();
-        expect(await oldSwitch.count()).toBe(0);
-      } finally {
-        await page.close();
-      }
-    }, 15_000);
+        await page.route('**/api/v1/**', (route) => {
+          switch (new URL(route.request().url()).pathname) {
+            case '/api/v1/auth/session':
+              return sessionDenied
+                ? route.fulfill({ status: 401, json: {} })
+                : route.fulfill({ json: { context: current } });
+            case '/api/v1/connections':
+              return route.fulfill({
+                json: {
+                  scope: {
+                    workspaceId,
+                    organizationId,
+                    sessionId: current.sessionId,
+                    viewerId: current.actor.id,
+                  },
+                  connections: [
+                    {
+                      id: id(42),
+                      definitionId: id(42),
+                      workspaceId,
+                      name: '旧登录应用',
+                      endpoint: 'https://mcp.example.test/mcp',
+                      enabled: true,
+                      revision: 1,
+                      credentialConfigured: false,
+                      credentialReference: 'synthetic',
+                      managed: true,
+                      shared: false,
+                      discoveryState: 'ready',
+                      discoveryCode: null,
+                      checkedAt: null,
+                      tools: [],
+                    },
+                  ],
+                },
+              });
+            case '/api/v1/me/work-automation':
+              return route.fulfill({
+                json: {
+                  workspaceId,
+                  revision: 1,
+                  settings: { cloud: true, computer: false },
+                  editable: true,
+                },
+              });
+            default:
+              return route.fulfill({
+                status: 401,
+                json: { error: { message: '登录已变化' } },
+              });
+          }
+        });
+        try {
+          await page.goto(origin + '/settings');
+          const oldConnection = page.getByRole('heading', {
+            name: '旧登录应用',
+          });
+          await oldConnection.waitFor();
+          const oldSwitch = page.getByRole('switch', { name: '云端自动工作' });
+          if (check === 'preferences') {
+            await page.getByRole('button', { name: '打开工作方式' }).click();
+            await oldSwitch.waitFor();
+            current = login(5, 6);
+            await page.getByRole('button', { name: '打开偏好' }).click();
+            const signIn = page.waitForResponse(
+              (response) => new URL(response.url()).pathname === '/login',
+            );
+            await page.getByRole('button', { name: '读取偏好' }).click();
+            expect((await signIn).status()).toBe(204);
+          } else {
+            sessionDenied = true;
+            await page.getByRole('button', { name: '打开工作方式' }).click();
+          }
+          await page.getByRole('alert').waitFor();
+          await page.getByRole('button', { name: '打开应用' }).click();
+          expect(await oldConnection.count()).toBe(0);
+          await page.getByRole('button', { name: '打开工作方式' }).click();
+          expect(await oldSwitch.count()).toBe(0);
+        } finally {
+          await page.close();
+        }
+      },
+      15_000,
+    );
 
     it('keeps one submitted folder creation while the same login leaves and returns', async () => {
       const page = await browser.newPage();

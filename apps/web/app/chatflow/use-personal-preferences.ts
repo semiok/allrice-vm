@@ -26,21 +26,25 @@ type SettingsLogin = {
 export type ScopedSettingsLogin = SettingsLogin & { signal: AbortSignal };
 const settingsLoginLostEvent = 'allrice:settings-login-lost';
 
-export function publishSettingsLoginLoss({
-  sessionId,
-  viewerId,
-  organizationId,
-}: SettingsLogin) {
+export function publishSettingsLoginLoss(login?: SettingsLogin) {
   window.dispatchEvent(
-    new CustomEvent<SettingsLogin>(settingsLoginLostEvent, {
-      detail: { sessionId, viewerId, organizationId },
+    new CustomEvent<SettingsLogin | null>(settingsLoginLostEvent, {
+      detail: login
+        ? {
+            sessionId: login.sessionId,
+            viewerId: login.viewerId,
+            organizationId: login.organizationId,
+          }
+        : null,
     }),
   );
 }
 
-export function onSettingsLoginLoss(onLoss: (login: SettingsLogin) => void) {
+export function onSettingsLoginLoss(
+  onLoss: (login: SettingsLogin | null) => void,
+) {
   function listener(event: Event) {
-    if (event instanceof CustomEvent && event.detail) onLoss(event.detail);
+    if (event instanceof CustomEvent) onLoss(event.detail);
   }
   window.addEventListener(settingsLoginLostEvent, listener);
   return () => window.removeEventListener(settingsLoginLostEvent, listener);
@@ -148,11 +152,7 @@ export function useSettingsLoginScope(workspaceId?: string) {
                 ? cause.message
                 : '暂时无法读取登录状态。',
           });
-          if (
-            previous &&
-            cause instanceof SettingsLoginError &&
-            cause.status === 401
-          )
+          if (cause instanceof SettingsLoginError && cause.status === 401)
             publishSettingsLoginLoss(previous);
         })
         .finally(() => {
@@ -179,7 +179,7 @@ export function useSettingsLoginScope(workspaceId?: string) {
     setSnapshot(undefined);
     check();
     const stop = onSettingsLoginLoss((lost) => {
-      if (current && !sameSettingsLogin(current, lost)) return;
+      if (lost && current && !sameSettingsLogin(current, lost)) return;
       cancel();
       setSnapshot({ workspaceId, error: '登录已变化，请重新读取设置。' });
     });
@@ -333,6 +333,8 @@ export function usePersonalPreferences(
                 ? error.message
                 : '个人偏好读取或保存超时，请重试',
           }));
+          if (error instanceof SettingsLoginError && error.status === 401)
+            publishSettingsLoginLoss(eligibleBootstrap ?? undefined);
         }
       } finally {
         window.clearTimeout(timeout);
@@ -455,9 +457,11 @@ export function usePersonalPreferences(
     const stop = onSettingsLoginLoss((lost) => {
       const current = login.current ?? bootstrapLogin;
       if (
-        current
+        !lost ||
+        (current
           ? sameSettingsLogin(current, lost)
-          : lost.viewerId === viewerId && lost.organizationId === organizationId
+          : lost.viewerId === viewerId &&
+            lost.organizationId === organizationId)
       )
         invalidate();
     });

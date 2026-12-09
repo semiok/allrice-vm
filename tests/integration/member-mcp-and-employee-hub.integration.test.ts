@@ -577,6 +577,26 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       expect(await denied.text()).not.toContain('Fixture employee 1');
     });
 
+    it('denies a workspace preference snapshot revoked during the query with no employee assignments', async () => {
+      const member = await account();
+      const request = () =>
+        member.request('/api/v1/workspace', undefined, {
+          host: 'member.example.test',
+        });
+      const allowed = await workspace(request());
+      expect(allowed.status, await allowed.clone().text()).toBe(200);
+      expect((await allowed.json()).workspace.employees).toEqual([]);
+      const denied = await duringDatabaseWait(
+        (tx) =>
+          tx`lock table allrice_user_preferences in access exclusive mode`,
+        () => workspace(request()),
+        () =>
+          member.db`update allrice_sessions set revoked_at=clock_timestamp() where id=${member.context.sessionId}`,
+      );
+      expect(denied.status).toBe(403);
+      expect(await denied.text()).not.toContain(member.context.sessionId);
+    });
+
     it('lists 1, 8 and 50 materialized assignments with zero INSERTs and materializes only the remaining legacy assignments', async () => {
       const member = await account();
       const ids: string[] = [];
