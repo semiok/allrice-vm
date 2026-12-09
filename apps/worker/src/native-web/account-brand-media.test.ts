@@ -1163,10 +1163,10 @@ it('withholds BrandMedia-derived history through native compaction and pruning',
       source: { kind: 'compact-checkpoint', compactionId: oldCompactionId },
       content: [{ type: 'text', text: 'Old checkpoint repeated the memory' }],
     });
-    compact(oldCheckpoint, oldCompactionId, 1, [oldMemory.seq], 'legacy-model');
     const publicCall = assistant('public_tool', 'Public material');
     addAssistant(publicCall, 1, 1);
     const publicResult = addResult('public_tool', 'Long public result', 1, 1);
+    compact(oldCheckpoint, oldCompactionId, 1, [oldMemory.seq], 'legacy-model');
     session.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
     session.append('turn/start', { turn: 2 });
     const brand = addAssistant(priorRead, 2, 1);
