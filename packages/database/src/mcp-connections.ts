@@ -1,5 +1,8 @@
 import { encryptionKey, seal, unseal } from './mcp-credentials.ts';
-import { readGithubMcpOAuthClient } from './platform-mcp-settings.ts';
+import {
+  githubMcpOAuthReady,
+  readGithubMcpOAuthClient,
+} from './platform-mcp-settings.ts';
 import { MCP_APPS } from '@allrice/contracts';
 import { isPlatformAdmin } from './platform-authority.ts';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
@@ -62,6 +65,17 @@ type ToolRow = {
   grant_revision: number;
   risk: FrozenMcpTool['risk'];
 };
+type PublicConnectionRow = Omit<
+  ConnectionRow,
+  | 'organization_id'
+  | 'credential_envelope'
+  | 'client_kind'
+  | 'member_revision'
+  | 'oauth_envelope'
+>;
+
+export class GithubMcpOAuthUnavailable extends Error {}
+
 const hash = (value: string) =>
   createHash('sha256').update(value).digest('hex');
 function workspaceAdminScope(
@@ -219,6 +233,9 @@ export function createMcpStore(
   async function publicConnection(scope: McpScope, bindingId: string) {
     const row = await read(scope, bindingId);
     const entries = await tools(scope, bindingId);
+    return projectConnection(row, entries);
+  }
+  function projectConnection(row: PublicConnectionRow, entries: ToolRow[]) {
     return McpConnectionSchema.parse({
       id: row.id,
       definitionId: row.definition_id,
@@ -287,7 +304,11 @@ export function createMcpStore(
     };
   }
   return {
-    async create(context: RequestContext, input: unknown) {
+    async create(
+      context: RequestContext,
+      input: unknown,
+      { requireGithubOAuth = false } = {},
+    ) {
       const creation = CreateMcpConnectionInputSchema.parse(input);
       const scope = adminScope(context, creation.workspaceId);
       const bindingId = randomUUID();
@@ -300,6 +321,8 @@ export function createMcpStore(
       await db().begin(async (tx) => {
         await tx`select id from allrice_workspaces where id=${scope.workspaceId} and organization_id=${scope.organizationId} for update`;
         await currentAdmin(tx, scope);
+        if (requireGithubOAuth && !(await githubMcpOAuthReady(tx)))
+          throw new GithubMcpOAuthUnavailable();
         if (options.memberManaged) {
           const [existing] = await tx<
             { binding_id: string }[]
@@ -322,13 +345,42 @@ export function createMcpStore(
     },
     async list(context: RequestContext, workspaceId: string) {
       const scope = adminScope(context, workspaceId);
-      await currentAdmin(db(), scope, false);
-      const rows = await db()<
-        { binding_id: string }[]
-      >`select binding_id from allrice_mcp_binding_config where transport='streamable_http' and organization_id=${scope.organizationId} and workspace_id=${scope.workspaceId} and (managed_by is null or managed_by=${scope.actorId}) order by binding_id`;
-      return Promise.all(
-        rows.map((row) => publicConnection(scope, row.binding_id)),
-      );
+      const sql = db();
+      await currentAdmin(sql, scope, false);
+      const rows = await sql<(PublicConnectionRow & { tools: ToolRow[] })[]>`
+        with visible as (
+          select b.id,b.connector_id as definition_id,b.workspace_id,d.name,
+            c.endpoint,c.revision,c.managed_by,c.auth_kind,c.oauth_stage,
+            coalesce(not m.connected,false) as disconnected,
+            coalesce(m.removed,false) as removed,
+            (b.enabled and d.enabled) as enabled,b.credential_reference,
+            c.discovery_state,c.discovery_code,c.checked_at
+          from allrice_mcp_binding_config c
+          join allrice_connector_bindings b on b.id=c.binding_id
+            and b.organization_id=c.organization_id and b.workspace_id=c.workspace_id
+          join allrice_connector_definitions d on d.id=b.connector_id
+          left join allrice_mcp_member_connections m on m.binding_id=c.binding_id
+            and m.user_id=${scope.actorId}
+          where c.transport='streamable_http' and c.organization_id=${scope.organizationId}
+            and c.workspace_id=${scope.workspaceId}
+            and (c.managed_by is null or c.managed_by=${scope.actorId})
+        ), exposed as (
+          select g.binding_id,jsonb_agg(jsonb_build_object(
+            'id',r.id,'digest',r.digest,'definition',r.definition,
+            'available',g.available,'allowed',g.allowed,
+            'grant_revision',g.grant_revision,'risk',g.risk
+          ) order by g.tool_name) as tools
+          from visible v
+          join allrice_mcp_tool_grants g on g.binding_id=v.id
+            and g.organization_id=${scope.organizationId} and g.workspace_id=${scope.workspaceId}
+          join allrice_mcp_tool_revisions r on r.id=g.revision_id
+          group by g.binding_id
+        )
+        select v.*,coalesce(e.tools,'[]'::jsonb) as tools
+        from visible v left join exposed e on e.binding_id=v.id
+        order by v.id
+      `;
+      return rows.map((row) => projectConnection(row, row.tools));
     },
     async rotate(
       context: RequestContext,

@@ -6,6 +6,12 @@ import {
   type WorkAutomation,
 } from '@allrice/contracts';
 import type { z } from 'zod';
+import {
+  settingsAccessLost,
+  settingsLoginHeaders,
+  useSettingsLoginScope,
+  type ScopedSettingsLogin,
+} from './use-personal-preferences';
 import styles from './sidebar-settings.module.css';
 
 const choices = [
@@ -21,76 +27,111 @@ const choices = [
   },
 ] as const;
 type View = z.infer<typeof WorkAutomationViewSchema>;
-
-export function WorkAutomationSettings({
-  workspaceId,
-  capabilities,
-  onCapabilitiesChange,
-}: {
+type Props = {
   workspaceId: string;
   capabilities?: ReactNode;
   onCapabilitiesChange?: () => void;
+};
+
+export function WorkAutomationSettings(props: Props) {
+  const { snapshot, retry } = useSettingsLoginScope(props.workspaceId);
+  return (
+    <WorkspaceWorkAutomationSettings
+      key={`${props.workspaceId}/${snapshot?.login?.sessionId}`}
+      {...props}
+      login={snapshot?.login}
+      loginError={snapshot?.error}
+      retryLogin={retry}
+    />
+  );
+}
+
+function WorkspaceWorkAutomationSettings({
+  workspaceId,
+  capabilities,
+  onCapabilitiesChange,
+  login,
+  loginError,
+  retryLogin,
+}: Props & {
+  login: ScopedSettingsLogin | undefined;
+  loginError: string | undefined;
+  retryLogin: () => void;
 }) {
   const [view, setView] = useState<View | null>(null);
   const [busy, setBusy] = useState<keyof WorkAutomation | null>(null);
-  const [error, setError] = useState('');
-  const [revision, setRevision] = useState(0);
-  const generation = useRef(0);
+  const [failure, setError] = useState('');
+  const write = useRef<AbortController | null>(null);
+  const error = loginError ?? failure;
   const endpoint = `/api/v1/me/work-automation?workspaceId=${encodeURIComponent(workspaceId)}`;
   useEffect(() => {
+    if (!login) return;
     const controller = new AbortController();
-    ++generation.current;
-    setView(null);
-    setBusy(null);
-    setError('');
-    void fetch(endpoint, { cache: 'no-store', signal: controller.signal })
+    const signal = AbortSignal.any([controller.signal, login.signal]);
+    void fetch(endpoint, {
+      cache: 'no-store',
+      signal,
+      headers: settingsLoginHeaders(login),
+    })
       .then(async (response) => {
+        if (signal.aborted) return;
+        if (settingsAccessLost(response.status)) setView(null);
         const body = await response.json();
         if (!response.ok)
           throw Error(body.error?.message ?? '暂时无法读取工作方式。');
         const value = WorkAutomationViewSchema.parse(body);
         if (value.workspaceId !== workspaceId)
           throw Error('工作区已变化，请重新打开设置。');
-        if (!controller.signal.aborted) setView(value);
+        if (!signal.aborted) setView(value);
       })
       .catch((cause) => {
-        if (!controller.signal.aborted)
+        if (!signal.aborted)
           setError(cause instanceof Error ? cause.message : '读取失败');
       });
     return () => {
       controller.abort();
-      ++generation.current;
+      write.current?.abort();
     };
-  }, [endpoint, workspaceId, revision]);
+  }, [endpoint, login, workspaceId]);
   async function toggle(capability: keyof WorkAutomation, enabled: boolean) {
-    if (!view || busy || !view.editable) return;
-    const requestGeneration = generation.current;
+    if (!login || login.signal.aborted || !view?.editable || write.current)
+      return;
+    const controller = new AbortController();
+    const signal = AbortSignal.any([controller.signal, login.signal]);
+    write.current = controller;
     setBusy(capability);
     setError('');
     try {
       const response = await fetch(endpoint, {
         method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
+        signal,
+        headers: {
+          'Content-Type': 'application/json',
+          ...settingsLoginHeaders(login),
+        },
         body: JSON.stringify({
           expectedRevision: view.revision,
           capability,
           enabled,
         }),
       });
+      if (signal.aborted) return;
+      if (settingsAccessLost(response.status)) setView(null);
       const body = await response.json();
       if (!response.ok)
         throw Error(body.error?.message ?? '设置未保存，请刷新后重试。');
       const value = WorkAutomationViewSchema.parse(body);
       if (value.workspaceId !== workspaceId) throw Error('工作区已变化。');
-      if (generation.current === requestGeneration) {
+      if (!signal.aborted) {
         setView(value);
         onCapabilitiesChange?.();
       }
     } catch (cause) {
-      if (generation.current === requestGeneration)
+      if (!signal.aborted)
         setError(cause instanceof Error ? cause.message : '保存失败');
     } finally {
-      if (generation.current === requestGeneration) setBusy(null);
+      if (write.current === controller) write.current = null;
+      if (!signal.aborted) setBusy(null);
     }
   }
   return (
@@ -105,10 +146,7 @@ export function WorkAutomationSettings({
       {error ? (
         <p role="alert">
           {error}{' '}
-          <Button
-            variant="outline"
-            onClick={() => setRevision((value) => value + 1)}
-          >
+          <Button variant="outline" onClick={retryLogin}>
             重新读取
           </Button>
         </p>

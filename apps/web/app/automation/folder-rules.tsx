@@ -1,11 +1,17 @@
 'use client';
 import { SelectField } from '../../components/select-field';
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { Button, Input, Switch } from '@deepseek-ai/dsh-client-ui-primitives';
 import { AutomationSchema, type Automation } from '@allrice/contracts';
 import { DshDialog } from '../chatflow/dsh-upstream/Dialog';
 import { bridgeDeviceName } from '../chatflow/bridge-view';
+import {
+  settingsAccessLost,
+  settingsLoginHeaders,
+  useSettingsLoginScope,
+  type ScopedSettingsLogin,
+} from '../chatflow/use-personal-preferences';
 import styles from './folder-rules.module.css';
 type Options = {
   workspaceId: string;
@@ -44,29 +50,58 @@ const runLabel: Record<string, string> = {
   canceled: '已停止',
   unknown: '结果待核实',
 };
-async function request<T>(url: string, init?: RequestInit): Promise<T> {
-  const r = await fetch(url, {
-    ...init,
-    cache: 'no-store',
-    headers: { 'Content-Type': 'application/json', ...init?.headers },
-  });
-  if (!r.ok)
-    throw Error(
-      r.status === 403
+class FolderRulesRequestError extends Error {
+  constructor(readonly status: number) {
+    super(
+      status === 403
         ? '请确认员工、文件夹授权和电脑自动工作仍可用。'
-        : r.status === 401
+        : status === 401
           ? '请先登录。'
           : '暂时无法保存或读取，请刷新后重试。',
     );
+  }
+}
+
+async function request<T>(url: string, init: RequestInit): Promise<T> {
+  const r = await fetch(url, {
+    ...init,
+    cache: 'no-store',
+    headers: { 'Content-Type': 'application/json', ...init.headers },
+  });
+  if (!r.ok) throw new FolderRulesRequestError(r.status);
   return r.status === 204 ? (undefined as T) : r.json();
 }
+
 export function FolderRules({ workspaceId }: { workspaceId?: string }) {
+  const { snapshot, retry } = useSettingsLoginScope(workspaceId);
+  return (
+    <WorkspaceFolderRules
+      key={`${workspaceId}/${snapshot?.login?.sessionId}`}
+      workspaceId={workspaceId}
+      login={snapshot?.login}
+      loginError={snapshot?.error}
+      retryLogin={retry}
+    />
+  );
+}
+
+function WorkspaceFolderRules({
+  workspaceId,
+  login,
+  loginError,
+  retryLogin,
+}: {
+  workspaceId: string | undefined;
+  login: ScopedSettingsLogin | undefined;
+  loginError: string | undefined;
+  retryLogin: () => void;
+}) {
   const [rules, setRules] = useState<Automation[]>([]),
     [options, setOptions] = useState<Options | null>(null),
     [history, setHistory] = useState<Record<string, History>>({}),
     [draft, setDraft] = useState<Automation | null | undefined>(undefined),
     [busy, setBusy] = useState(false),
-    [error, setError] = useState(''),
+    [failure, setError] = useState(''),
     [loaded, setLoaded] = useState(false);
   const [name, setName] = useState(''),
     [prompt, setPrompt] = useState(''),
@@ -76,57 +111,123 @@ export function FolderRules({ workspaceId }: { workspaceId?: string }) {
     [path, setPath] = useState('.'),
     [extensions, setExtensions] = useState<string[]>(['pdf', 'xlsx', 'csv']),
     [ignore, setIgnore] = useState('成果');
+  const error = loginError ?? failure;
   const query = `workspaceId=${encodeURIComponent(workspaceId ?? '')}`;
-  async function reload() {
-    if (!workspaceId) return;
+  const generation = useRef(0);
+  const reading = useRef<AbortController | null>(null);
+  const histories = useRef(new Map<string, AbortController>());
+  const writing = useRef<AbortController | null>(null);
+  const supersedeReads = useCallback(() => {
+    generation.current++;
+    reading.current?.abort();
+    reading.current = null;
+    for (const controller of histories.current.values()) controller.abort();
+    histories.current.clear();
+  }, []);
+  const invalidate = useCallback(
+    (id?: string) => {
+      supersedeReads();
+      writing.current?.abort();
+      writing.current = null;
+      setBusy(false);
+      setDraft(undefined);
+      setName('');
+      setPrompt('');
+      setEmployee('');
+      setDevice('');
+      setGrant('');
+      setPath('.');
+      setExtensions(['pdf', 'xlsx', 'csv']);
+      setIgnore('成果');
+      if (id) {
+        setRules((old) => old.filter((rule) => rule.id !== id));
+        setHistory((old) => {
+          const next = { ...old };
+          delete next[id];
+          return next;
+        });
+      } else {
+        setRules([]);
+        setOptions(null);
+        setHistory({});
+        setLoaded(false);
+      }
+    },
+    [supersedeReads],
+  );
+
+  const reload = useCallback(async () => {
+    if (
+      !workspaceId ||
+      !login ||
+      login.signal.aborted ||
+      reading.current ||
+      writing.current
+    )
+      return;
+    supersedeReads();
+    const controller = new AbortController();
+    const requestedGeneration = generation.current;
+    reading.current = controller;
+    const signal = AbortSignal.any([controller.signal, login.signal]);
+    const active = () =>
+      !signal.aborted && generation.current === requestedGeneration;
     setBusy(true);
     setError('');
     try {
+      const init = { signal, headers: settingsLoginHeaders(login) };
       const [list, choices] = await Promise.all([
         request<{ automations: unknown[] }>(
           `/api/v1/automations?${query}&triggerType=folder`,
+          init,
         ),
-        request<Options>(`/api/v1/automations/folder-options?${query}`),
+        request<Options>(`/api/v1/automations/folder-options?${query}`, init),
       ]);
-      if (choices.workspaceId !== workspaceId)
-        throw Error('工作区已变化，请重新打开。');
-      setRules(list.automations.map((r) => AutomationSchema.parse(r)));
+      if (!active()) return;
+      const next = list.automations.map((rule) => AutomationSchema.parse(rule));
+      if (
+        choices.workspaceId !== workspaceId ||
+        next.some((rule) => rule.workspaceId !== workspaceId)
+      ) {
+        invalidate();
+        setError('工作区已变化，请重新打开。');
+        return;
+      }
+      const visible = new Set(next.map((rule) => rule.id));
+      setHistory((old) =>
+        Object.fromEntries(
+          Object.entries(old).filter(([id]) => visible.has(id)),
+        ),
+      );
+      setRules(next);
       setOptions(choices);
       setLoaded(true);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : '读取失败');
+    } catch (cause) {
+      if (!active()) return;
+      if (
+        cause instanceof FolderRulesRequestError &&
+        settingsAccessLost(cause.status)
+      )
+        invalidate();
+      setError(cause instanceof Error ? cause.message : '读取失败');
     } finally {
-      setBusy(false);
-    }
-  }
-  useEffect(() => {
-    let active = true;
-    const controller = new AbortController();
-    if (!workspaceId) return;
-    void Promise.all([
-      request<{ automations: unknown[] }>(
-        `/api/v1/automations?${query}&triggerType=folder`,
-        { signal: controller.signal },
-      ),
-      request<Options>(`/api/v1/automations/folder-options?${query}`, {
-        signal: controller.signal,
-      }),
-    ])
-      .then(([list, choices]) => {
-        if (!active) return;
-        if (choices.workspaceId !== workspaceId) throw Error('工作区已变化。');
-        setRules(list.automations.map((r) => AutomationSchema.parse(r)));
-        setOptions(choices);
-        setLoaded(true);
-      })
-      .catch((e) => {
-        if (active) setError(e instanceof Error ? e.message : '读取失败');
-      });
-    return () => {
-      active = false;
+      if (reading.current === controller) {
+        reading.current = null;
+        if (active()) setBusy(false);
+      }
       controller.abort();
+    }
+  }, [invalidate, login, query, supersedeReads, workspaceId]);
+
+  useEffect(() => {
+    void reload();
+    return () => {
+      supersedeReads();
+      writing.current?.abort();
+      writing.current = null;
     };
-  }, [query, workspaceId]);
+  }, [reload, supersedeReads]);
+
   const selectedDevice = options?.devices.find((d) => d.id === device);
   function edit(rule: Automation | null) {
     setDraft(rule);
@@ -141,99 +242,143 @@ export function FolderRules({ workspaceId }: { workspaceId?: string }) {
     setIgnore(rule?.folder?.ignorePaths.join('\n') ?? '成果');
     setError('');
   }
+
+  async function mutate(
+    url: string,
+    init: RequestInit,
+    id?: string,
+    closeDraft = false,
+  ) {
+    if (!login || login.signal.aborted || busy || writing.current) return;
+    supersedeReads();
+    const controller = new AbortController();
+    writing.current = controller;
+    const signal = AbortSignal.any([controller.signal, login.signal]);
+    setBusy(true);
+    setError('');
+    try {
+      await request(url, {
+        ...init,
+        signal,
+        headers: settingsLoginHeaders(login),
+      });
+      if (signal.aborted) return;
+      if (closeDraft) setDraft(undefined);
+      writing.current = null;
+      await reload();
+    } catch (cause) {
+      if (signal.aborted) return;
+      if (
+        cause instanceof FolderRulesRequestError &&
+        settingsAccessLost(cause.status)
+      )
+        invalidate(cause.status === 404 ? id : undefined);
+      setError(cause instanceof Error ? cause.message : '保存失败');
+    } finally {
+      if (writing.current === controller) writing.current = null;
+      if (!signal.aborted) setBusy(false);
+    }
+  }
+
   async function save() {
     if (busy || !workspaceId || !selectedDevice) return;
     const g = selectedDevice.grants.find((g) => g.id === grant);
     if (!g) return;
-    setBusy(true);
-    setError('');
-    try {
-      const folder = {
-        contractVersion: 1,
-        deviceId: device,
-        folderGrantId: grant,
-        folderGrantVersion: g.version,
-        relativePath: path.trim() || '.',
-        extensions,
-        ignorePaths: ignore
-          .split('\n')
-          .map((v) => v.trim())
-          .filter(Boolean),
-      };
-      await request(
-        `/api/v1/automations${draft ? `/${draft.id}?${query}` : ''}`,
-        {
-          method: draft ? 'PATCH' : 'POST',
-          body: JSON.stringify(
-            draft
-              ? {
-                  name,
-                  prompt,
-                  employeeAssignmentId: employee,
-                  folder,
-                  expectedRevision: draft.revision,
-                }
-              : {
-                  workspaceId,
-                  name,
-                  prompt,
-                  employeeAssignmentId: employee,
-                  triggerType: 'folder',
-                  conversationMode: 'new_each_run',
-                  folder,
-                },
-          ),
-        },
-      );
-      setDraft(undefined);
-      await reload();
-    } catch (e) {
-      setError(e instanceof Error ? e.message : '保存失败');
-    } finally {
-      setBusy(false);
-    }
+    const folder = {
+      contractVersion: 1,
+      deviceId: device,
+      folderGrantId: grant,
+      folderGrantVersion: g.version,
+      relativePath: path.trim() || '.',
+      extensions,
+      ignorePaths: ignore
+        .split('\n')
+        .map((v) => v.trim())
+        .filter(Boolean),
+    };
+    await mutate(
+      `/api/v1/automations${draft ? `/${draft.id}?${query}` : ''}`,
+      {
+        method: draft ? 'PATCH' : 'POST',
+        body: JSON.stringify(
+          draft
+            ? {
+                name,
+                prompt,
+                employeeAssignmentId: employee,
+                folder,
+                expectedRevision: draft.revision,
+              }
+            : {
+                workspaceId,
+                name,
+                prompt,
+                employeeAssignmentId: employee,
+                triggerType: 'folder',
+                conversationMode: 'new_each_run',
+                folder,
+              },
+        ),
+      },
+      draft?.id,
+      true,
+    );
   }
-  async function change(rule: Automation, enabled: boolean) {
-    setBusy(true);
-    setError('');
-    try {
-      await request(`/api/v1/automations/${rule.id}?${query}`, {
+  function change(rule: Automation, enabled: boolean) {
+    return mutate(
+      `/api/v1/automations/${rule.id}?${query}`,
+      {
         method: 'PATCH',
         body: JSON.stringify({
           expectedRevision: rule.revision,
           status: enabled ? 'enabled' : 'paused',
         }),
-      });
-      await reload();
-    } catch (e) {
-      setError(e instanceof Error ? e.message : '保存失败');
-    } finally {
-      setBusy(false);
-    }
+      },
+      rule.id,
+    );
   }
-  async function remove(rule: Automation) {
-    setBusy(true);
-    setError('');
-    try {
-      await request(`/api/v1/automations/${rule.id}?${query}`, {
+  function remove(rule: Automation) {
+    return mutate(
+      `/api/v1/automations/${rule.id}?${query}`,
+      {
         method: 'DELETE',
-      });
-      await reload();
-    } catch (e) {
-      setError(e instanceof Error ? e.message : '删除失败');
-    } finally {
-      setBusy(false);
-    }
+      },
+      rule.id,
+    );
   }
   async function showHistory(rule: Automation) {
+    if (
+      !login ||
+      login.signal.aborted ||
+      reading.current ||
+      writing.current ||
+      histories.current.has(rule.id)
+    )
+      return;
+    const requestedGeneration = generation.current;
+    const controller = new AbortController();
+    histories.current.set(rule.id, controller);
+    const signal = AbortSignal.any([controller.signal, login.signal]);
+    const active = () =>
+      !signal.aborted && generation.current === requestedGeneration;
     setError('');
     try {
       const value = await request<History>(
         `/api/v1/automations/${rule.id}/folder-events?${query}`,
+        { signal, headers: settingsLoginHeaders(login) },
       );
-      setHistory((h) => ({ ...h, [rule.id]: value }));
-    } catch (e) {
-      setError(e instanceof Error ? e.message : '读取失败');
+      if (active()) setHistory((h) => ({ ...h, [rule.id]: value }));
+    } catch (cause) {
+      if (!active()) return;
+      if (
+        cause instanceof FolderRulesRequestError &&
+        settingsAccessLost(cause.status)
+      )
+        invalidate(cause.status === 404 ? rule.id : undefined);
+      setError(cause instanceof Error ? cause.message : '读取失败');
+    } finally {
+      if (histories.current.get(rule.id) === controller)
+        histories.current.delete(rule.id);
     }
   }
   return (
@@ -261,7 +406,7 @@ export function FolderRules({ workspaceId }: { workspaceId?: string }) {
             <Button
               variant="outline"
               disabled={busy}
-              onClick={() => void reload()}
+              onClick={() => (login ? void reload() : retryLogin())}
             >
               刷新
             </Button>

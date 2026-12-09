@@ -1,0 +1,291 @@
+import { createServer, type Server } from 'node:http';
+import { once } from 'node:events';
+import { createRequire } from 'node:module';
+import { resolve } from 'node:path';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { AutomationSchema, defaultUserPreferences } from '@allrice/contracts';
+import type { Browser } from '../../../worker/node_modules/playwright-core/index.js';
+
+const id = (value: number) =>
+  `00000000-0000-4000-8000-${String(value).padStart(12, '0')}`;
+const organizationId = id(1);
+const workspaceId = id(2);
+const timestamp = '2026-11-01T00:00:00Z';
+const login = (viewer: number, session: number) => ({
+  organizationId,
+  sessionId: id(session),
+  actor: { type: 'user', id: id(viewer) },
+});
+const gate = () => {
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  return { pending, release };
+};
+const rule = (value: number, name: string) =>
+  AutomationSchema.parse({
+    id: id(value),
+    organizationId,
+    workspaceId,
+    ownerId: id(3),
+    name,
+    description: '',
+    prompt: '读取合成夹具中的表格',
+    triggerType: 'folder',
+    schedule: null,
+    folder: {
+      contractVersion: 1,
+      deviceId: id(10),
+      folderGrantId: id(11),
+      folderGrantVersion: 1,
+      relativePath: '.',
+      extensions: ['csv'],
+      ignorePaths: ['成果'],
+    },
+    revision: 1,
+    status: 'enabled',
+    conversationMode: 'new_each_run',
+    employeeAssignmentId: id(12),
+    lastSessionId: null,
+    nextRunAt: null,
+    lastRunAt: null,
+    lastRunStatus: null,
+    createdAt: timestamp,
+    updatedAt: timestamp,
+  });
+const history = (path: string) => ({
+  observation: null,
+  events: [
+    {
+      id: id(80),
+      path,
+      state: 'completed',
+      errorMessage: null,
+      observedAt: timestamp,
+      sessionId: null,
+      runId: null,
+      runStatus: 'succeeded',
+    },
+  ],
+});
+
+describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
+  'folder rules and personal preferences authorization lifetime',
+  () => {
+    let browser: Browser, server: Server, origin: string;
+    beforeAll(async () => {
+      const require = createRequire(import.meta.url);
+      const { build } = createRequire(require.resolve('tsx'))('esbuild');
+      const assets = await build({
+        stdin: {
+          contents: `import {createRoot} from 'react-dom/client';
+import {FolderRules} from './app/automation/folder-rules';
+import {usePersonalPreferences} from './app/chatflow/use-personal-preferences';
+const headers = {'x-allrice-organization-id': '${organizationId}', 'x-allrice-workspace-id':'${workspaceId}'};
+const workspace = { organizationId: '${organizationId}', workspaceId: '${workspaceId}', viewerId: '${id(3)}', preferences: {fontSize: 21} };
+function Preferences() {
+  const prefs = usePersonalPreferences(workspace, headers);
+  return <><output aria-label="字号">{prefs.value.fontSize}</output><button onClick={prefs.reload}>读取偏好</button><button onClick={()=>prefs.setPreferences({fontSize: 20})}>保存偏好</button>{prefs.error && <p role="alert">{prefs.error}</p>}</>;
+}
+createRoot(document.getElementById('root')).render(location.pathname === '/prefs' ? <Preferences/> : <FolderRules workspaceId="${workspaceId}"/>);`,
+          resolveDir: resolve('apps/web'),
+          loader: 'tsx',
+        },
+        bundle: true,
+        write: false,
+        outdir: '/unused-settings-access',
+        format: 'iife',
+        platform: 'browser',
+        jsx: 'automatic',
+        loader: { '.woff2': 'dataurl', '.woff': 'dataurl', '.ttf': 'dataurl' },
+        define: { 'process.env': '{}', 'process.env.NODE_ENV': '"production"' },
+      });
+      server = createServer((request, response) => {
+        const path = new URL(request.url!, 'http://localhost').pathname;
+        const suffix =
+          path === '/app.js' ? '.js' : path === '/app.css' ? '.css' : '';
+        response.setHeader(
+          'content-type',
+          suffix === '.js'
+            ? 'application/javascript'
+            : suffix === '.css'
+              ? 'text/css'
+              : 'text/html',
+        );
+        response.end(
+          suffix
+            ? assets.outputFiles.find((file: { path: string }) =>
+                file.path.endsWith(suffix),
+              ).contents
+            : '<meta charset="utf-8"><link rel="stylesheet" href="/app.css"><div id="root"></div><script src="/app.js"></script>',
+        );
+      });
+      server.listen(0, '127.0.0.1');
+      await once(server, 'listening');
+      const address = server.address();
+      if (!address || typeof address === 'string') throw Error('listener');
+      origin = `http://127.0.0.1:${address.port}`;
+      const { chromium } = createRequire(resolve('apps/worker/package.json'))(
+        'playwright-core',
+      );
+      browser = await chromium.launch({
+        headless: true,
+        executablePath:
+          process.env.ALLRICE_TEST_CHROME_EXECUTABLE ??
+          (process.platform === 'darwin'
+            ? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
+            : chromium.executablePath()),
+      });
+    }, 60_000);
+    afterAll(async () => {
+      await browser?.close();
+      server?.closeAllConnections();
+      if (server) await new Promise<void>((done) => server.close(() => done()));
+    });
+
+    it('clears authorized folder rules and history on denial and drops late replies across a login switch', async () => {
+      const page = await browser.newPage();
+      const previous = rule(21, '第一位的规则');
+      const another = rule(22, '第二条旧规则');
+      const replacement = rule(23, '新登录的规则');
+      let currentLogin = login(3, 4);
+      let items = [previous, another];
+      let denyOptions = false;
+      const historyStarted = gate(),
+        releaseHistory = gate();
+      const listStarted = gate(),
+        releaseList = gate();
+      await page.route('**/api/v1/**', async (route) => {
+        const path = new URL(route.request().url()).pathname;
+        if (path === '/api/v1/auth/session')
+          return route.fulfill({ json: { context: currentLogin } });
+        expect(route.request().headers()['x-allrice-expected-session-id']).toBe(
+          currentLogin.sessionId,
+        );
+        if (path.endsWith('folder-options')) {
+          if (denyOptions) {
+            await listStarted.pending;
+            return route.fulfill({ status: 403, json: {} });
+          }
+          return route.fulfill({
+            json: { workspaceId, editable: true, employees: [], devices: [] },
+          });
+        }
+        if (path.endsWith('folder-events')) {
+          if (path.includes(another.id)) {
+            historyStarted.release();
+            await releaseHistory.pending;
+            return route
+              .fulfill({ json: history('迟到的旧文件.csv') })
+              .catch(() => {});
+          }
+          if (path.includes(replacement.id))
+            return route.fulfill({ status: 404, json: {} });
+          return route.fulfill({ json: history('以前可见.csv') });
+        }
+        const list = items;
+        if (denyOptions) {
+          listStarted.release();
+          await releaseList.pending;
+        }
+        return route.fulfill({ json: { automations: list } }).catch(() => {});
+      });
+      try {
+        await page.goto(origin);
+        await page
+          .getByRole('region', { name: '文件夹规则 第一位的规则' })
+          .getByRole('button', { name: '最近处理' })
+          .click();
+        await page.getByText('以前可见.csv').waitFor();
+        await page
+          .getByRole('region', { name: '文件夹规则 第二条旧规则' })
+          .getByRole('button', { name: '最近处理' })
+          .click();
+        await historyStarted.pending;
+        denyOptions = true;
+        await page.getByRole('button', { name: '刷新', exact: true }).click();
+        await page.getByRole('alert').waitFor();
+        expect(await page.getByText('以前可见.csv').count()).toBe(0);
+        expect(
+          await page.getByRole('region', { name: /文件夹规则/ }).count(),
+        ).toBe(0);
+        releaseHistory.release();
+        releaseList.release();
+        denyOptions = false;
+        items = [replacement];
+        currentLogin = login(5, 6);
+        await page.evaluate(() =>
+          document.dispatchEvent(new Event('visibilitychange')),
+        );
+        const next = page.getByRole('region', {
+          name: '文件夹规则 新登录的规则',
+        });
+        await next.waitFor();
+        expect(await page.getByText('迟到的旧文件.csv').count()).toBe(0);
+        expect(await page.getByText(previous.prompt).count()).toBe(1);
+        await next.getByRole('button', { name: '最近处理' }).click();
+        await page.getByRole('alert').waitFor();
+        expect(await next.count()).toBe(0);
+      } finally {
+        releaseHistory.release();
+        releaseList.release();
+        await page.close();
+      }
+    }, 20_000);
+
+    it.each([403, 404])(
+      'drops the saved and bootstrap personal preferences on %s and rebinds a new login',
+      async (denial) => {
+        const page = await browser.newPage();
+        let currentLogin = login(3, 4);
+        let readFont = 18;
+        await page.route('**/api/v1/**', async (route) => {
+          const request = route.request();
+          if (new URL(request.url()).pathname === '/api/v1/auth/session')
+            return route.fulfill({ json: { context: currentLogin } });
+          expect(request.headers()['x-allrice-expected-session-id']).toBe(
+            currentLogin.sessionId,
+          );
+          if (request.method() === 'PATCH')
+            return route.fulfill({
+              status: denial,
+              json: { error: { message: '偏好不可用' } },
+            });
+          return route.fulfill({
+            json: {
+              viewerId: currentLogin.actor.id,
+              preferences: { ...defaultUserPreferences, fontSize: readFont },
+            },
+          });
+        });
+        try {
+          await page.goto(origin + '/prefs');
+          const size = page.getByLabel('字号');
+          expect(await size.textContent()).toBe('21');
+          await page.getByRole('button', { name: '读取偏好' }).click();
+          await expect.poll(() => size.textContent()).toBe('18');
+          await page.getByRole('button', { name: '保存偏好' }).click();
+          await page.getByRole('alert').waitFor();
+          expect(await size.textContent()).toBe(
+            String(defaultUserPreferences.fontSize),
+          );
+          currentLogin = login(3, 7);
+          readFont = 17;
+          await page.getByRole('button', { name: '读取偏好' }).click();
+          await expect.poll(() => size.textContent()).toBe('17');
+          currentLogin = login(5, 6);
+          await page.evaluate(() =>
+            document.dispatchEvent(new Event('visibilitychange')),
+          );
+          await page.getByText('登录已变化，请重新读取个人偏好。').waitFor();
+          expect(await size.textContent()).toBe(
+            String(defaultUserPreferences.fontSize),
+          );
+        } finally {
+          await page.close();
+        }
+      },
+    );
+  },
+);

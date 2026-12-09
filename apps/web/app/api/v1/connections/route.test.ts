@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { beforeEach, expect, it, vi } from 'vitest';
-import { DataAccessError } from '@allrice/database';
+import { DataAccessError, GithubMcpOAuthUnavailable } from '@allrice/database';
 import type * as DatabaseModule from '@allrice/database';
 
 const mocks = vi.hoisted(() => ({
@@ -28,7 +28,11 @@ import { GET as callback } from './callback/route';
 const workspaceId = randomUUID(),
   connectionId = randomUUID(),
   returnSessionId = randomUUID();
-const context = { actor: { type: 'user', id: randomUUID() } };
+const context = {
+  actor: { type: 'user', id: randomUUID() },
+  sessionId: randomUUID(),
+  organizationId: randomUUID(),
+};
 const request = (payload: unknown, origin = 'https://allrice.test') =>
   new Request('https://allrice.test/api/v1/connections', {
     method: 'PATCH',
@@ -55,6 +59,12 @@ it('lists the signed-in member connections without requiring an admin session or
   );
   expect(response.status).toBe(200);
   expect(response.headers.get('cache-control')).toBe('private, no-store');
+  expect((await response.json()).scope).toEqual({
+    viewerId: context.actor.id,
+    sessionId: context.sessionId,
+    organizationId: context.organizationId,
+    workspaceId,
+  });
   expect(mocks.list).toHaveBeenCalledWith(context, workspaceId);
   mocks.context.mockRejectedValue(
     new DataAccessError('authentication_required'),
@@ -68,6 +78,18 @@ it('lists the signed-in member connections without requiring an admin session or
       )
     ).status,
   ).toBe(401);
+});
+it('denies a stale expected login before reading its connection list', async () => {
+  const response = await GET(
+    new Request(
+      `https://allrice.test/api/v1/connections?workspaceId=${workspaceId}`,
+      {
+        headers: { 'x-allrice-expected-session-id': randomUUID() },
+      },
+    ),
+  );
+  expect(response.status).toBe(401);
+  expect(mocks.list).not.toHaveBeenCalled();
 });
 it('rejects cross-origin writes and arbitrary execution, grants and caller identity fields', async () => {
   expect(
@@ -240,10 +262,20 @@ it('creates only official presets for the current member, never a supplied endpo
         body: JSON.stringify(payload),
       }),
     );
+  mocks.create.mockRejectedValueOnce(new GithubMcpOAuthUnavailable());
   expect(
     (await post({ workspaceId, appId: 'github', method: 'oauth' })).status,
   ).toBe(409);
-  expect(mocks.create).not.toHaveBeenCalled();
+  expect(mocks.create).toHaveBeenCalledWith(
+    context,
+    {
+      workspaceId,
+      name: 'GitHub',
+      endpoint: 'https://api.githubcopilot.com/mcp/',
+    },
+    { requireGithubOAuth: true },
+  );
+  expect(mocks.beginOAuth).not.toHaveBeenCalled();
   expect(
     (
       await post({
@@ -264,11 +296,12 @@ it('creates only official presets for the current member, never a supplied endpo
       })
     ).status,
   ).toBe(200);
-  expect(mocks.create).toHaveBeenCalledWith(context, {
-    workspaceId,
-    name: 'Linear',
-    endpoint: 'https://mcp.linear.app/mcp',
-  });
+  expect(mocks.create).toHaveBeenCalledWith(
+    context,
+    { workspaceId, name: 'Linear', endpoint: 'https://mcp.linear.app/mcp' },
+    { requireGithubOAuth: false },
+  );
+  expect(mocks.list).not.toHaveBeenCalled();
   expect(mocks.beginOAuth).toHaveBeenCalledWith(context, {
     workspaceId,
     connectionId,

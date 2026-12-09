@@ -4,12 +4,149 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   defaultUserPreferences,
   UserPreferencesSchema,
+  UuidSchema,
   type UserPreferences,
   type UserPreferencesInput,
 } from '@allrice/contracts';
+import { z } from 'zod';
 import { setAppearance } from '../../lib/theme/appearance';
 import type { Workspace } from './chatflow-types';
 import { readJson } from './chatflow-utils';
+
+const loginContextSchema = z.object({
+  sessionId: UuidSchema,
+  organizationId: UuidSchema,
+  actor: z.object({ id: UuidSchema, type: z.literal('user') }),
+});
+type SettingsLogin = {
+  sessionId: string;
+  organizationId: string;
+  viewerId: string;
+};
+export type ScopedSettingsLogin = SettingsLogin & { signal: AbortSignal };
+
+export const settingsAccessLost = (status: number) =>
+  [401, 403, 404].includes(status);
+
+export function settingsLoginHeaders(login: SettingsLogin) {
+  return {
+    'x-allrice-organization-id': login.organizationId,
+    'x-allrice-expected-viewer-id': login.viewerId,
+    'x-allrice-expected-session-id': login.sessionId,
+  };
+}
+
+class SettingsLoginError extends Error {
+  constructor(readonly status: number) {
+    super('请先登录，再重新读取设置。');
+  }
+}
+
+async function readSettingsLogin(
+  signal: AbortSignal,
+  headers?: Record<string, string>,
+): Promise<SettingsLogin> {
+  const response = await fetch('/api/v1/auth/session', {
+    cache: 'no-store',
+    signal,
+    ...(headers && { headers }),
+  });
+  if (!response.ok) throw new SettingsLoginError(response.status);
+  const { sessionId, organizationId, actor } = loginContextSchema.parse(
+    (await response.json()).context,
+  );
+  signal.throwIfAborted();
+  return { sessionId, organizationId, viewerId: actor.id };
+}
+
+function sameSettingsLogin(left: SettingsLogin, right: SettingsLogin) {
+  return (
+    left.sessionId === right.sessionId &&
+    left.organizationId === right.organizationId &&
+    left.viewerId === right.viewerId
+  );
+}
+
+// Legacy pages receive a workspace but no login session from their caller.
+// Use the existing session endpoint to fence the component lifetime.
+export function useSettingsLoginScope(workspaceId?: string) {
+  const [revision, setRevision] = useState(0);
+  const [snapshot, setSnapshot] = useState<{
+    workspaceId: string;
+    login?: ScopedSettingsLogin;
+    error?: string;
+  }>();
+  useEffect(() => {
+    if (!workspaceId) return;
+    let current: ScopedSettingsLogin | undefined;
+    let lifetime: AbortController | undefined;
+    let checking: AbortController | undefined;
+    function cancel() {
+      checking?.abort();
+      checking = undefined;
+      lifetime?.abort();
+      lifetime = undefined;
+      current = undefined;
+    }
+    function check() {
+      if (checking) return;
+      const request = new AbortController();
+      checking = request;
+      void readSettingsLogin(request.signal, {
+        'x-allrice-workspace-id': workspaceId!,
+      })
+        .then((login) => {
+          if (
+            request.signal.aborted ||
+            (current && sameSettingsLogin(current, login))
+          )
+            return;
+          lifetime?.abort();
+          lifetime = new AbortController();
+          current = { ...login, signal: lifetime.signal };
+          setSnapshot({ workspaceId: workspaceId!, login: current });
+        })
+        .catch((cause: unknown) => {
+          if (request.signal.aborted) return;
+          cancel();
+          setSnapshot({
+            workspaceId: workspaceId!,
+            error:
+              cause instanceof SettingsLoginError
+                ? cause.message
+                : '暂时无法读取登录状态。',
+          });
+        })
+        .finally(() => {
+          if (checking === request) checking = undefined;
+        });
+    }
+    function visibilityChanged() {
+      if (document.visibilityState === 'visible') check();
+    }
+    function restore(event: PageTransitionEvent) {
+      if (event.persisted) {
+        setSnapshot(undefined);
+        check();
+      }
+    }
+    setSnapshot(undefined);
+    check();
+    document.addEventListener('visibilitychange', visibilityChanged);
+    window.addEventListener('pagehide', cancel);
+    window.addEventListener('pageshow', restore);
+    return () => {
+      cancel();
+      document.removeEventListener('visibilitychange', visibilityChanged);
+      window.removeEventListener('pagehide', cancel);
+      window.removeEventListener('pageshow', restore);
+    };
+  }, [workspaceId, revision]);
+  return {
+    snapshot: snapshot?.workspaceId === workspaceId ? snapshot : undefined,
+    retry: () => setRevision((value) => value + 1),
+  };
+}
 
 export function usePersonalPreferences(
   workspace: Workspace | null,
@@ -20,11 +157,14 @@ export function usePersonalPreferences(
   const currentScope = useRef(scope);
   currentScope.current = scope;
   const request = useRef<AbortController | null>(null);
+  const login = useRef<SettingsLogin | null>(null);
   const saving = useRef(false);
   const [snapshot, setSnapshot] = useState<{
     scope: string;
+    sessionId?: string;
     preferences?: UserPreferences;
     pending: boolean;
+    denied?: boolean;
     error?: string;
   } | null>(null);
   const execute = useCallback(
@@ -43,29 +183,64 @@ export function usePersonalPreferences(
         error: undefined,
       }));
       const timeout = window.setTimeout(() => controller.abort(), 10_000);
+      let denied = false;
       try {
+        const identity =
+          login.current ??
+          (await readSettingsLogin(controller.signal, headers));
+        if (!current() || controller.signal.aborted) return false;
+        if (
+          identity.viewerId !== viewerId ||
+          identity.organizationId !== workspace?.organizationId
+        ) {
+          denied = true;
+          throw Error('账号已变化，请刷新后重试');
+        }
+        login.current = identity;
         const response = await fetch('/api/v1/me/preferences', {
           method: update === undefined ? 'GET' : 'PATCH',
-          headers: { ...headers, 'content-type': 'application/json' },
+          headers: {
+            ...headers,
+            ...settingsLoginHeaders(identity),
+            'content-type': 'application/json',
+          },
           ...(update === undefined ? {} : { body: JSON.stringify(update) }),
           cache: 'no-store',
           signal: controller.signal,
         });
+        if (!current() || controller.signal.aborted) return false;
+        denied = settingsAccessLost(response.status) || response.status === 409;
+        if (denied) {
+          login.current = null;
+          setSnapshot({ scope, pending: false, denied: true });
+        }
         const result = await readJson<{
           viewerId: string;
           preferences: unknown;
         }>(response);
-        if (result.viewerId !== viewerId)
+        if (result.viewerId !== viewerId) {
+          denied = true;
           throw Error('账号已变化，请刷新后重试');
+        }
         const preferences = UserPreferencesSchema.parse(result.preferences);
         if (current() && !controller.signal.aborted) {
-          setSnapshot({ scope, preferences, pending: false });
+          setSnapshot({
+            scope,
+            sessionId: identity.sessionId,
+            preferences,
+            pending: false,
+          });
           return true;
         }
       } catch (error) {
-        if (current())
+        if (current()) {
+          denied ||=
+            error instanceof SettingsLoginError &&
+            settingsAccessLost(error.status);
+          if (denied) login.current = null;
           setSnapshot((previous) => ({
-            ...(previous?.scope === scope ? previous : {}),
+            ...(!denied && previous?.scope === scope ? previous : {}),
+            ...(denied && { denied }),
             scope,
             pending: false,
             error:
@@ -73,6 +248,7 @@ export function usePersonalPreferences(
                 ? error.message
                 : '个人偏好读取或保存超时，请重试',
           }));
+        }
       } finally {
         window.clearTimeout(timeout);
         if (current()) {
@@ -82,20 +258,72 @@ export function usePersonalPreferences(
       }
       return false;
     },
-    [viewerId, scope, headers],
+    [viewerId, scope, headers, workspace?.organizationId],
   );
-  useEffect(
-    () => () => {
+  useEffect(() => {
+    let checking: AbortController | undefined;
+    function clear() {
       request.current?.abort();
       request.current = null;
+      login.current = null;
       saving.current = false;
-    },
-    [scope],
-  );
+    }
+    function invalidate() {
+      clear();
+      setSnapshot({
+        scope,
+        pending: false,
+        denied: true,
+        error: '登录已变化，请重新读取个人偏好。',
+      });
+    }
+    function recheck() {
+      const previous = login.current;
+      if (!previous || checking || document.visibilityState !== 'visible')
+        return;
+      const controller = new AbortController();
+      checking = controller;
+      void readSettingsLogin(controller.signal, headers)
+        .then((next) => {
+          if (
+            !controller.signal.aborted &&
+            login.current === previous &&
+            !sameSettingsLogin(previous, next)
+          )
+            invalidate();
+        })
+        .catch((cause: unknown) => {
+          if (
+            !controller.signal.aborted &&
+            login.current === previous &&
+            cause instanceof SettingsLoginError &&
+            settingsAccessLost(cause.status)
+          )
+            invalidate();
+        })
+        .finally(() => {
+          if (checking === controller) checking = undefined;
+        });
+    }
+    function leave() {
+      checking?.abort();
+      checking = undefined;
+      if (login.current) invalidate();
+      else clear();
+    }
+    document.addEventListener('visibilitychange', recheck);
+    window.addEventListener('pagehide', leave);
+    return () => {
+      checking?.abort();
+      clear();
+      document.removeEventListener('visibilitychange', recheck);
+      window.removeEventListener('pagehide', leave);
+    };
+  }, [headers, scope]);
   const own = snapshot?.scope === scope ? snapshot : null;
   const value = own?.preferences ?? {
     ...defaultUserPreferences,
-    ...workspace?.preferences,
+    ...(!own?.denied && workspace?.preferences),
   };
   // Each newly read or saved value is what the server holds: the theme follows.
   const appearance = viewerId ? value.appearance : null;
@@ -103,11 +331,11 @@ export function usePersonalPreferences(
     if (appearance) setAppearance(appearance);
   }, [appearance]);
   return {
-    scope,
+    scope: own?.sessionId ? `${scope}/${own.sessionId}` : scope,
     value,
     pending: own?.pending ?? false,
     error: own?.error,
-    available: !!viewerId,
+    available: !!viewerId && !own?.denied,
     reload: () => execute(),
     setPreferences: (value: UserPreferencesInput) => execute(value),
     setStreamingOutput: (value: boolean) => execute({ streamingOutput: value }),

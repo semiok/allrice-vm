@@ -759,15 +759,38 @@ export async function ensureGeneralEmployeeInstance(
   sql: Sql,
   assignmentId: string,
 ) {
+  await materializeGeneralInstances(sql, [assignmentId]);
+}
+
+async function materializeGeneralInstances(
+  sql: Sql,
+  assignmentIds: readonly string[],
+  scope?: Identity,
+) {
+  // Hub batches belong to one workspace and owner. Other callers supply one ID.
+  const ids = sql.array([...assignmentIds]);
+  const eligible = scope
+    ? sql`and a.organization_id=${scope.organizationId} and a.workspace_id=${scope.workspaceId}
+        and a.user_id=${actorId(scope)} and ${activeAssignmentPredicate(sql)}`
+    : sql``;
   const [inserted] = await sql<
     { organization_id: string; workspace_id: string; owner_id: string }[]
   >`insert into allrice_employee_instances
     (id,organization_id,workspace_id,owner_id,assignment_id,kind,creation_version_id)
-    select id,organization_id,workspace_id,user_id,id,'general',employee_version_id
-    from allrice_employee_assignments where id=${assignmentId}
+    select a.id,a.organization_id,a.workspace_id,a.user_id,a.id,'general',a.employee_version_id
+    from allrice_employee_assignments a
+    join allrice_employees e on e.id=a.employee_id
+    where a.id=any(${ids}::uuid[]) ${eligible}
+    order by a.id
     on conflict(id) do nothing returning organization_id,workspace_id,owner_id`;
+  const owned = scope
+    ? sql`and i.organization_id=${scope.organizationId} and i.workspace_id=${scope.workspaceId}
+        and i.owner_id=${actorId(scope)} and i.kind='general'`
+    : sql``;
   await sql`insert into allrice_employee_instance_revisions(instance_id,revision,profile,operation)
-    select id,1,'{}'::jsonb,'create' from allrice_employee_instances where id=${assignmentId}
+    select i.id,1,'{}'::jsonb,'create' from allrice_employee_instances i
+    where i.id=any(${ids}::uuid[]) ${owned}
+    order by i.id
     on conflict(instance_id,revision) do nothing`;
   if (inserted)
     await notifyNativeRosterInsert(sql, 'allrice_employee_instances', {
@@ -842,10 +865,14 @@ export async function listEmployeeInstances(
   context: Identity,
   workspaceId: string,
   sql: Sql = getDatabase(),
+  missingGeneralIds: readonly string[] = [],
 ) {
   const scope = { ...context, workspaceId: UuidSchema.parse(workspaceId) };
-  await authority(scope, sql);
-  const rows = await sql<InstanceRow[]>`
+  const read = async (sql: Sql) => {
+    await authority(scope, sql);
+    if (missingGeneralIds.length)
+      await materializeGeneralInstances(sql, missingGeneralIds, scope);
+    const rows = await sql<InstanceRow[]>`
     select i.*,a.employee_version_id current_version_id from allrice_employee_instances i
     join allrice_employee_assignments a on a.id=i.assignment_id
     join allrice_employees e on e.id=a.employee_id
@@ -855,7 +882,11 @@ export async function listEmployeeInstances(
         where d.organization_id=a.organization_id and d.workspace_id=a.workspace_id
           and d.tenant_employee_id=a.employee_id and not d.active)
     order by i.kind desc,i.created_at,i.id`;
-  return mapInstances(rows, sql);
+    return mapInstances(rows, sql);
+  };
+  return missingGeneralIds.length && 'begin' in sql
+    ? sql.begin(read)
+    : read(sql);
 }
 
 export async function getEmployeeInstance(

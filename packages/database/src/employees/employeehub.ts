@@ -427,16 +427,20 @@ export async function listEmployeeHub(
 ) {
   const workspaceId = await resolveWorkspaceId(context, workspaceIdInput);
   await ensureDefaultEmployee(context, workspaceId);
-  const canAdminister = await canAdministerEmployees(context, workspaceId);
+  const canAdminister = await isPlatformAdmin(context);
   const sql = getDatabase();
-  const assignments = await sql<EmployeeAssignmentRow[]>`
+  const assignments = await sql<
+    (EmployeeAssignmentRow & { general_missing: boolean })[]
+  >`
     select
       a.id as assignment_id, a.user_id, a.organization_id, a.workspace_id,
       a.is_default, a.active, a.assigned_by, a.assigned_at, e.employee_key,
+      (r.instance_id is null) as general_missing,
       v.*
     from allrice_employee_assignments a
     join allrice_employees e on e.id = a.employee_id
     join allrice_employee_versions v on v.id = a.employee_version_id
+    left join allrice_employee_instance_revisions r on r.instance_id=a.id and r.revision=1
     where a.organization_id = ${context.organizationId}
       and a.workspace_id = ${workspaceId}
       and a.user_id = ${userId(context)}
@@ -447,11 +451,16 @@ export async function listEmployeeHub(
     order by a.is_default desc, e.name, a.id
   `;
   const employeeIds = [...new Set(assignments.map((row) => row.employee_id))];
-  const { ensureGeneralEmployeeInstance, listEmployeeInstances } =
-    await import('./employee-instances.ts');
-  for (const row of assignments)
-    await ensureGeneralEmployeeInstance(sql, row.assignment_id);
-  const instances = await listEmployeeInstances(context, workspaceId, sql);
+  const { listEmployeeInstances } = await import('./employee-instances.ts');
+  const missingGeneralIds = assignments.flatMap((row) =>
+    row.general_missing ? [row.assignment_id] : [],
+  );
+  const instances = await listEmployeeInstances(
+    context,
+    workspaceId,
+    sql,
+    missingGeneralIds,
+  );
   const versions =
     employeeIds.length === 0
       ? []
