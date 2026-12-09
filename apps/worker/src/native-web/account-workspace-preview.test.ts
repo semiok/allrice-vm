@@ -1,9 +1,11 @@
 import { expect, it } from 'vitest';
 import {
+  accountOfficePreviewRequest,
   accountPreviewPath,
   assertAccountPreviewBaseFile,
   accountPreviewRequest,
   accountPreviewResult,
+  isAccountOfficePreviewEndpoint,
 } from './account-workspace-preview.js';
 
 const a = '/work/employees/00000000-0000-1111-8888-111111111111';
@@ -113,4 +115,40 @@ it('requires the actual regular base file receipt before resolving relative reso
   expect(() => assertAccountPreviewBaseFile(denied, 'index.html')).toThrow(
     'Base path is not a regular file.',
   );
+});
+
+it('recognizes and strictly validates office preview endpoints', () => {
+  expect(isAccountOfficePreviewEndpoint('officeToPdf/generation')).toBe(true);
+  expect(isAccountOfficePreviewEndpoint('officeToPdf/render')).toBe(true);
+  expect(isAccountOfficePreviewEndpoint('workspaceFiles/read')).toBe(false);
+  expect(
+    accountOfficePreviewRequest('officeToPdf/generation', { args: {} }),
+  ).toEqual({ method: 'officeToPdf/generation' });
+  expect(() =>
+    accountOfficePreviewRequest('officeToPdf/generation', {
+      args: { extra: true },
+    }),
+  ).toThrow();
+  expect(
+    accountOfficePreviewRequest('officeToPdf/render', {
+      args: {
+        workspaceFileScopeId: 'root-session',
+        path: 'report.docx',
+        priority: 'foreground',
+      },
+    }),
+  ).toEqual({
+    method: 'officeToPdf/render',
+    sessionId: 'root-session',
+    path: 'report.docx',
+  });
+  expect(() =>
+    accountOfficePreviewRequest('officeToPdf/render', {
+      args: {
+        workspaceFileScopeId: 'root-session',
+        path: 'report.docx',
+        priority: 'urgent',
+      },
+    }),
+  ).toThrow();
 });
