@@ -121,11 +121,11 @@ async function rows(
 ) {
   // A single tenant/owner catalog, not one request for every employee/chat.
   // Privileged background consumers and folder watchers retain their own UIs.
-  return tx<Row[]>`select a.*,
+  const page = tx`select a.*,
     coalesce(case when i.kind='custom' then i.profile->>'name' end,v.name,e.name,'AI 员工') employee_name,
     coalesce(s.employee_instance_id,s.employee_assignment_id,a.employee_assignment_id) instance_id,
     s.title source_title,(s.archived_at is not null) source_archived,(s.id is not null) source_present,
-    ${projectOnce ? tx`row_to_json(once_state) once_state,` : tx``}
+    ${query.status ? tx`row_to_json(once_state) once_state,` : tx``}
     coalesce((s.id is not null and s.archived_at is null and ea.active and e.status='active' and i.archived_at is null),false) target_active,
     to_char(a.created_at at time zone 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') cursor_at
     from allrice_automations a
@@ -134,7 +134,7 @@ async function rows(
     left join allrice_employees e on e.id=ea.employee_id and e.organization_id=a.organization_id and e.workspace_id=a.workspace_id
     left join allrice_employee_versions v on v.id=s.employee_version_id and v.organization_id=a.organization_id and v.workspace_id=a.workspace_id
     left join allrice_employee_instances i on i.id=coalesce(s.employee_instance_id,s.employee_assignment_id,a.employee_assignment_id) and i.assignment_id=a.employee_assignment_id and i.owner_id=a.owner_id
-    ${projectOnce ? tx`left join lateral (${onceTaskStateSql(tx)}) once_state on true` : tx``}
+    ${query.status ? tx`left join lateral (${onceTaskStateSql(tx)}) once_state on true` : tx``}
     where a.organization_id=${context.organizationId} and a.workspace_id=${context.workspaceId!} and a.owner_id=${ownerId}
       and a.trigger_type='schedule' and a.brand_content_binding is null and a.quality_binding is null and a.experience_binding is null
       and (e.employee_key is null or e.employee_key not like 'platform-%')
@@ -159,6 +159,11 @@ async function rows(
       }
       ${before ? tx`and (a.created_at,a.id)<(${before.at}::text::timestamptz,${before.id}::uuid)` : tx``}
     order by a.created_at desc,a.id desc limit ${taskId ? 1 : 51}`;
+  if (!projectOnce || query.status) return tx<Row[]>`${page}`;
+  return tx<Row[]>`select a.*,row_to_json(once_state) once_state
+    from (${page}) a
+    left join lateral (${onceTaskStateSql(tx)}) once_state on true
+    order by a.created_at desc,a.id desc`;
 }
 async function manage(
   tx: Tx,

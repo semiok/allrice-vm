@@ -126,12 +126,15 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         if (query.includes('pg_catalog.pg_type')) return;
         sql.push(query.replaceAll(/\s+/g, ' ').trim());
         connections.add(connection);
-        if (explain && query.trimStart().startsWith('select a.*'))
+        if (explain && query.trimStart().startsWith('select a.*')) {
+          // postgres.js serializes the original parameter array in place.
+          const bind = [...parameters];
           getPlan = async () =>
             f.db.unsafe(
               'explain (analyze, buffers, format json) ' + query,
-              parameters,
+              bind,
             );
+        }
       };
       let value: T;
       try {
@@ -288,6 +291,27 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       });
       expect(inactive.value.tasks).toHaveLength(50);
       expect(inactive.value.nextCursor).toBeTruthy();
+    });
+
+    it('paginates the entire owner catalog with thousands of retained rows', async () => {
+      await f.db`insert into allrice_automations
+        (organization_id, workspace_id, owner_id, name, prompt, schedule, created_at)
+        select ${f.organizationId}, ${f.workspaceId}, ${f.ownerId}, 'T4 retained schedule', 'Historical schedule',
+          '{"frequency":"daily","time":"09:00","timezone":"Asia/Shanghai"}'::jsonb,
+          '2026-11-01'::timestamptz - n * interval '1 second'
+        from generate_series(1, 4000) n`;
+      await f.db`analyze allrice_automations`;
+      const first = await readList('owner.large', {}, true);
+      const second = await readList(
+        'owner.large.page2',
+        { cursor: first.value.nextCursor! },
+        true,
+      );
+      const ids = new Set(
+        [...first.value.tasks, ...second.value.tasks].map(({ id }) => id),
+      );
+      expect(ids.size).toBe(100);
+      expect(first.sql.length).toBe(second.sql.length);
     });
 
     it('resolves an exact operation on an archived source without reading history', async () => {
