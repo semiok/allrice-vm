@@ -166,6 +166,9 @@ const utf8ByteLengthWithin = (value: string, maxBytes: number): boolean => {
 
 export const DEntryTaskEditTextSchema = z
   .string()
+  .refine((value) => utf8ByteLengthWithin(value, D_ENTRY_TASK_EDIT_MAX_BYTES), {
+    message: 'Queued text exceeds maximum allowed size',
+  })
   .refine((value) => !value.includes('\u0000'), {
     message: 'Queued text must not contain NUL bytes',
   })
@@ -174,9 +177,6 @@ export const DEntryTaskEditTextSchema = z
   })
   .refine((value) => value.trim().length > 0, {
     message: 'Queued text must include non-whitespace content',
-  })
-  .refine((value) => utf8ByteLengthWithin(value, D_ENTRY_TASK_EDIT_MAX_BYTES), {
-    message: 'Queued text exceeds maximum allowed size',
   });
 
 export const DEntryTaskEditRequestSchema = z.strictObject({

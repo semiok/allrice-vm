@@ -249,7 +249,7 @@ export function apply(ctx: Context, options: EmployeeSettingsOptions = {}) {
     );
     if (
       typeof window !== 'undefined' &&
-      window.__ALLRICE_ACCOUNT_WORKBENCH__ !== undefined
+      Boolean(window.__ALLRICE_ACCOUNT_WORKBENCH__?.loginSessionId)
     ) {
       // PG allrice-account-task-queue owns the root queue dock in Account
       // Workbench; hide DSH's local QueueDock so edits/cancels never leave a

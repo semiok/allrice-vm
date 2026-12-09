@@ -30,6 +30,7 @@ type Result = {
   error: {
     kind: 'cancel' | 'edit' | 'skip' | 'permission';
     message: string;
+    taskId?: string;
     dismissible?: boolean;
   } | null;
   notice: string | null;
@@ -181,9 +182,15 @@ export function useNativeTaskQueue(
           if (permitted && requestVersion === version) {
             if (first.skipSettled) awaitingSkip = null;
             const clearStaleValidation =
-              tasks.length === 0 &&
               current.error?.kind === 'edit' &&
-              current.error.dismissible;
+              current.error.dismissible &&
+              !tasks.some(
+                (task) =>
+                  task.id === current.error?.taskId &&
+                  task.state === 'queued' &&
+                  task.source === 'prompt' &&
+                  task.editableText !== undefined,
+              );
             show({
               view: { ...first.view, tasks, nextCursor },
               readFailed: false,
@@ -317,6 +324,7 @@ export function useNativeTaskQueue(
           show({
             error: {
               kind: 'edit',
+              taskId: id,
               message: '请输入非空且符合长度限制的排队消息内容。',
               dismissible: true,
             },

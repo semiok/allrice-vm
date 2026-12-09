@@ -818,10 +818,12 @@ describe('public native settings assembly', () => {
 
   it('hides native QueueDock only when Account Workbench owns the queue dock', async () => {
     const scope = globalThis as typeof globalThis & {
-      window?: { __ALLRICE_ACCOUNT_WORKBENCH__?: unknown };
+      window?: { __ALLRICE_ACCOUNT_WORKBENCH__?: { loginSessionId?: string } };
     };
     const previousWindow = scope.window;
-    scope.window = { __ALLRICE_ACCOUNT_WORKBENCH__: {} };
+    scope.window = {
+      __ALLRICE_ACCOUNT_WORKBENCH__: { loginSessionId: 'login-1' },
+    };
     try {
       const ctx = new Context();
       contexts.push(ctx);
@@ -874,6 +876,20 @@ describe('public native settings assembly', () => {
       expect((dockById().get('queue') as () => null)()).toBeNull();
       await plugin.dispose();
       expect(dockById().get('queue')).toBe(nativeQueue);
+
+      // Without loginSessionId, allrice-account-task-queue does not mount so native QueueDock stays intact.
+      scope.window.__ALLRICE_ACCOUNT_WORKBENCH__ = {};
+      const missingLogin = ctx.plugin(
+        {
+          name: 'allrice-employee-settings-no-login-queue',
+          inject: ['slots'],
+          apply,
+        },
+        { workbench: true },
+      );
+      await missingLogin;
+      expect(dockById().get('queue')).toBe(nativeQueue);
+      await missingLogin.dispose();
 
       // Without Account Workbench active, native QueueDock stays intact.
       delete scope.window.__ALLRICE_ACCOUNT_WORKBENCH__;

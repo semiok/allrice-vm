@@ -997,8 +997,10 @@ suite('A4 queue display with the real hook and native button', () => {
       organization: randomUUID(),
     };
     const taskId = randomUUID();
-    let patchMode: 'invalid' | 'ok' | 'not_found' = 'invalid';
+    let patchMode: 'invalid' | 'invalid_then_running' | 'ok' | 'not_found' =
+      'invalid';
     let currentText = '键盘测试初始文案';
+    let taskState: 'queued' | 'running' = 'queued';
     const receivedPatchTexts: string[] = [];
     try {
       await page.route('**/api/v1/me/native-task-queue*', async (route) => {
@@ -1006,7 +1008,8 @@ suite('A4 queue display with the real hook and native button', () => {
         if (request.method() === 'PATCH') {
           const body = request.postDataJSON() as { text: string };
           receivedPatchTexts.push(body.text);
-          if (patchMode === 'invalid') {
+          if (patchMode === 'invalid' || patchMode === 'invalid_then_running') {
+            if (patchMode === 'invalid_then_running') taskState = 'running';
             await route.fulfill({
               status: 400,
               json: {
@@ -1044,9 +1047,11 @@ suite('A4 queue display with the real hook and native button', () => {
                       employeeInstanceId: randomUUID(),
                       threadId: ids.thread,
                       source: 'prompt',
-                      state: 'queued',
+                      state: taskState,
                       enqueuedAt: '2026-12-08T00:00:00.000Z',
-                      editableText: currentText,
+                      ...(taskState === 'queued'
+                        ? { editableText: currentText }
+                        : {}),
                     },
                   ],
           },
@@ -1094,6 +1099,20 @@ suite('A4 queue display with the real hook and native button', () => {
       await editor.press('Enter');
       await editor.waitFor({ state: 'detached' });
       await queue.getByText('第一行\n第二行', { exact: true }).waitFor();
+
+      // If target transitions to running (non-empty tasks) after 400 invalid_text,
+      // both editor and validation alert must clear automatically.
+      await queue.getByRole('button', { name: '编辑', exact: true }).click();
+      await editor.fill('领取前非法草稿');
+      patchMode = 'invalid_then_running';
+      await editor.press('Enter');
+      await editor.waitFor({ state: 'detached' });
+      await queue.waitFor({ state: 'detached' });
+      taskState = 'queued';
+      await page.evaluate(() =>
+        document.dispatchEvent(new Event('visibilitychange')),
+      );
+      await queue.getByRole('button', { name: '编辑', exact: true }).waitFor();
 
       // Thread-scoped 404 clears stale list and alerts instead of silently vanishing.
       patchMode = 'not_found';

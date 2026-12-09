@@ -42,9 +42,13 @@ export function NativeTaskQueueStatus({
       ? editing
       : null;
 
+  const { clearEditValidationError } = queue;
   useEffect(() => {
-    if (editing && !activeEdit) setEditing(null);
-  }, [editing, activeEdit]);
+    if (editing && !activeEdit) {
+      clearEditValidationError();
+      setEditing(null);
+    }
+  }, [editing, activeEdit, clearEditValidationError]);
 
   useEffect(() => {
     if (activeEdit || !restoreFocusId.current) return;

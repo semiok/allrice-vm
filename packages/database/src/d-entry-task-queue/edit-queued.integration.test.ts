@@ -635,6 +635,10 @@ suite('A4 single-transaction queued prompt editing (editQueued)', () => {
     );
     const editDb = createDedicatedDatabase(a.db);
     const reserveDb = createDedicatedDatabase(a.db);
+    let releaseQuotaLock: (() => void) | undefined;
+    let holder: Promise<void> | undefined;
+    let editPromise: Promise<unknown> | undefined;
+    let reservePromise: Promise<unknown> | undefined;
     try {
       const editQueue = createDEntryTaskQueue(
         editDb,
@@ -646,7 +650,6 @@ suite('A4 single-transaction queued prompt editing (editQueued)', () => {
       );
       // Deterministically hold the shared quota row lock so both editQueued and
       // reserve block on the exact same lockQuota FOR UPDATE gate before racing.
-      let releaseQuotaLock!: () => void;
       const quotaHeld = new Promise<void>((resolve) => {
         releaseQuotaLock = resolve;
       });
@@ -654,7 +657,7 @@ suite('A4 single-transaction queued prompt editing (editQueued)', () => {
       const lockReady = new Promise<void>((resolve) => {
         lockAcquired = resolve;
       });
-      const holder = a.db.begin(async (tx) => {
+      holder = a.db.begin(async (tx) => {
         await tx`select 1 from allrice_d_entry_task_quotas
           where person_id=${a.host.personId} for update`;
         lockAcquired();
@@ -668,8 +671,10 @@ suite('A4 single-transaction queued prompt editing (editQueued)', () => {
       >`select pg_backend_pid() as pid`;
       expect(editPid).toBeGreaterThan(0);
       expect(reservePid).toBeGreaterThan(0);
-      const editPromise = editQueue.editQueued(a.context, task.id, editedText);
-      const reservePromise = reserveQueue.reserve(a.host);
+      const pendingEdit = editQueue.editQueued(a.context, task.id, editedText);
+      const pendingReserve = reserveQueue.reserve(a.host);
+      editPromise = pendingEdit;
+      reservePromise = pendingReserve;
       // Wait until both exact test connections are blocked on the quota row lock.
       const deadline = Date.now() + 3_000;
       let waiting = 0;
@@ -686,11 +691,11 @@ suite('A4 single-transaction queued prompt editing (editQueued)', () => {
         await new Promise((resolve) => setTimeout(resolve, 25));
       }
       expect(waiting).toBe(2);
-      releaseQuotaLock();
+      releaseQuotaLock?.();
       await holder;
       const [editOutcome, reserved] = await Promise.all([
-        editPromise,
-        reservePromise,
+        pendingEdit,
+        pendingReserve,
       ]);
       expect(reserved?.id).toBe(task.id);
       const reservedText = (
@@ -703,6 +708,12 @@ suite('A4 single-transaction queued prompt editing (editQueued)', () => {
         expect(reservedText).toBe(originalText);
       }
     } finally {
+      releaseQuotaLock?.();
+      await Promise.allSettled(
+        [holder, editPromise, reservePromise].filter(
+          (promise): promise is Promise<unknown> => promise !== undefined,
+        ),
+      );
       await Promise.all([
         editDb.end({ timeout: 5 }),
         reserveDb.end({ timeout: 5 }),
