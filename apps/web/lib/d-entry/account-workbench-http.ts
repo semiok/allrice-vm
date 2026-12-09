@@ -9,6 +9,7 @@ import {
   DEntrySelectionInputSchema,
   UuidSchema,
   accountAttachmentBinary,
+  accountAttachmentMaxBytes,
   accountAttachmentQuerySchema,
   accountAttachmentRequestIdHeader,
   accountFirstEntryRequest,
@@ -16,6 +17,7 @@ import {
   accountPortalDeadlineHeader,
   accountPreparationRequest,
   accountPreparationResult,
+  accountPreviewMaxBytes,
   type RequestContext,
 } from '@allrice/contracts';
 import {
@@ -239,9 +241,85 @@ const privateHeaders = {
   'x-content-type-options': 'nosniff',
 };
 
-function reply(response: Response) {
+const accountRpcEnvelopeOverheadBytes = 2 * 1024 * 1024;
+const maxBufferedAccountRpcBytes =
+  accountPreviewMaxBytes + accountRpcEnvelopeOverheadBytes;
+const maxBufferedAccountAttachmentBytes =
+  accountAttachmentMaxBytes + accountRpcEnvelopeOverheadBytes;
+
+async function readBoundedAccountRpcPayload(
+  upstream: Response,
+  signal: AbortSignal,
+  maxBytes: number,
+): Promise<Uint8Array<ArrayBuffer>> {
+  const headerLength = upstream.headers.get('content-length');
+  const declared = headerLength === null ? NaN : Number(headerLength);
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    await upstream.body?.cancel().catch(() => {});
+    throw new DEntryWorkerTransportUnavailable(
+      Error('D_ENTRY_ACCOUNT_RPC_BODY_TOO_LARGE'),
+    );
+  }
+  if (!upstream.body) return new Uint8Array(new ArrayBuffer(0));
+  const reader = upstream.body.getReader();
+  const onAbort = () => {
+    void reader.cancel(signal.reason).catch(() => {});
+  };
+  signal.addEventListener('abort', onAbort, { once: true });
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    if (signal.aborted) {
+      await reader.cancel(signal.reason).catch(() => {});
+      throw new DEntryWorkerTransportUnavailable(signal.reason);
+    }
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value?.byteLength) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new DEntryWorkerTransportUnavailable(
+          Error('D_ENTRY_ACCOUNT_RPC_BODY_TOO_LARGE'),
+        );
+      }
+      chunks.push(value);
+    }
+    if (signal.aborted)
+      throw new DEntryWorkerTransportUnavailable(signal.reason);
+  } catch (error) {
+    if (error instanceof DEntryWorkerTransportUnavailable) throw error;
+    throw new DEntryWorkerTransportUnavailable(error);
+  } finally {
+    signal.removeEventListener('abort', onAbort);
+    reader.releaseLock();
+  }
+  const single = chunks.length === 1 ? chunks[0] : undefined;
+  if (
+    single &&
+    single.buffer instanceof ArrayBuffer &&
+    single.byteOffset === 0 &&
+    single.byteLength === single.buffer.byteLength
+  )
+    return single as Uint8Array<ArrayBuffer>;
+  const combined = new Uint8Array(new ArrayBuffer(total));
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return combined;
+}
+
+function reply(response: Response, options?: { noTransform?: true }) {
   for (const [key, value] of Object.entries(privateHeaders))
-    response.headers.set(key, value);
+    response.headers.set(
+      key,
+      options?.noTransform && key === 'cache-control'
+        ? `${value}, no-transform`
+        : value,
+    );
   return response;
 }
 
@@ -531,17 +609,33 @@ export async function controlAccountWorkbench(
         );
         if (operation === 'rpc' && accountRenewal(upstream))
           return await renewedDocument(request, upstream, input, fields);
+        const maxBytes =
+          operation === 'rpc' &&
+          'endpoint' in fields &&
+          fields.endpoint === 'session/attachment'
+            ? maxBufferedAccountAttachmentBytes
+            : maxBufferedAccountRpcBytes;
+        const payload = await readBoundedAccountRpcPayload(
+          upstream,
+          request.signal,
+          maxBytes,
+        );
+        const contentType =
+          operation === 'rpc'
+            ? (upstream.headers.get('content-type') ?? 'application/json')
+            : 'application/javascript';
         bindBrowserReply(request, upstream, input, fields);
         return reply(
-          new Response(upstream.body, {
+          new Response([204, 304].includes(upstream.status) ? null : payload, {
             status: upstream.status,
             headers: {
-              'content-type':
-                operation === 'rpc'
-                  ? (upstream.headers.get('content-type') ?? 'application/json')
-                  : 'application/javascript',
+              'content-type': contentType,
             },
           }),
+          // Prevent Next.js compression middleware from re-chunking the
+          // buffered body into 16 KiB chunks (each triggering a separate
+          // publishDEntryAccountOutput transaction in server.mjs).
+          { noTransform: true },
         );
       }
       default:

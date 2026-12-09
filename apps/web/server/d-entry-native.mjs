@@ -551,6 +551,7 @@ export function createDEntryNativeGateway({
             // Clock the cross-hop pin from this Web process's outgoing claim.
             // The Guest can only start its hold after Worker gets that claim.
             const followClaims = new Map();
+            const deniedStreams = new Set();
             const forward = async (frames, to) => {
               for await (const [message, binary] of frames) {
                 // A typed account close retires the remaining downlink. Any
@@ -576,6 +577,18 @@ export function createDEntryNativeGateway({
                   !publicationPeer ||
                   isAccountRevocation(message, binary)
                 ) {
+                  if (to === worker && deniedStreams.size > 0) {
+                    try {
+                      const incoming = JSON.parse(message.toString());
+                      if (
+                        incoming?.type === 'open' &&
+                        typeof incoming.streamId === 'string'
+                      )
+                        deniedStreams.delete(incoming.streamId);
+                    } catch {
+                      // Non-JSON or malformed browser frames follow normal Worker validation.
+                    }
+                  }
                   await send(message);
                   continue;
                 }
@@ -610,9 +623,37 @@ export function createDEntryNativeGateway({
                 const proof = DEntryAccountPublicationSchema.parse(
                   delivered.proof,
                 );
+                const streamId =
+                  delivered.streamId === undefined
+                    ? undefined
+                    : typeof delivered.streamId === 'string' &&
+                        delivered.streamId.length > 0 &&
+                        delivered.streamId.length <= 256 &&
+                        Array.isArray(delivered.frames)
+                      ? delivered.streamId
+                      : null;
+                const batchFrames =
+                  delivered.frame === undefined &&
+                  delivered.pin === undefined &&
+                  Array.isArray(delivered.frames) &&
+                  delivered.frames.length > 0 &&
+                  delivered.frames.length <= 64 &&
+                  delivered.frames.every(
+                    (item) =>
+                      typeof item === 'string' &&
+                      !item.startsWith(accountFramePrefix),
+                  )
+                    ? delivered.frames
+                    : undefined;
+                const singleFrame =
+                  typeof delivered.frame === 'string' &&
+                  delivered.frames === undefined
+                    ? delivered.frame
+                    : undefined;
                 if (
                   delivered.peer !== publicationPeer ||
-                  typeof delivered.frame !== 'string' ||
+                  streamId === null ||
+                  (singleFrame === undefined && !batchFrames) ||
                   proof.owner?.accountId !== accountSelectors.accountId ||
                   proof.organizationId !== accountSelectors.organizationId ||
                   proof.workspaceId !== accountSelectors.workspaceId ||
@@ -623,6 +664,105 @@ export function createDEntryNativeGateway({
                       : String(proof.portalExpiresAt))
                 )
                   throw Error('D_ENTRY_PUBLICATION_SCOPE');
+                const isDeniedFrame = (raw) => {
+                  if (deniedStreams.size === 0) return false;
+                  try {
+                    const inner = JSON.parse(raw);
+                    return (
+                      inner !== null &&
+                      typeof inner === 'object' &&
+                      typeof inner.streamId === 'string' &&
+                      deniedStreams.has(inner.streamId)
+                    );
+                  } catch {
+                    return false;
+                  }
+                };
+                if (batchFrames) {
+                  if (
+                    streamId
+                      ? deniedStreams.has(streamId)
+                      : isDeniedFrame(batchFrames[0])
+                  )
+                    continue;
+                  let batchSent;
+                  try {
+                    await publish(proof, token, abort.signal, () => {
+                      abort.signal.throwIfAborted();
+                      if (
+                        peer.readyState !== WebSocket.OPEN ||
+                        accountCloseCode !== 1000 ||
+                        globalThis.performance.now() >= deadline
+                      )
+                        throw Error('D_ENTRY_PUBLICATION_CLOSED');
+                      if (batchFrames.length === 1) {
+                        batchSent = send(batchFrames[0]);
+                        void batchSent.catch(() => {});
+                      } else {
+                        const pending = batchFrames.map((item) => {
+                          const promise = send(item);
+                          void promise.catch(() => {});
+                          return promise;
+                        });
+                        batchSent = Promise.all(pending);
+                      }
+                    });
+                  } catch (error) {
+                    if (
+                      batchSent === undefined &&
+                      streamId &&
+                      proof.sources.length > 0 &&
+                      (error instanceof DEntryAccountPublicationSourceDenied ||
+                        error instanceof DEntryA2WriteFrozenError)
+                    ) {
+                      if (deniedStreams.has(streamId))
+                        deniedStreams.delete(streamId);
+                      else if (deniedStreams.size >= 256) {
+                        const oldest = deniedStreams.values().next().value;
+                        if (oldest !== undefined) deniedStreams.delete(oldest);
+                      }
+                      deniedStreams.add(streamId);
+                      if (worker.readyState === WebSocket.OPEN)
+                        worker.send(
+                          JSON.stringify({ type: 'cancel', streamId }),
+                          { binary: false },
+                          () => {},
+                        );
+                      const errorFrame = JSON.stringify({
+                        type: 'error',
+                        streamId,
+                        error: {
+                          code: 'gateway/forbidden',
+                          message: 'ENTRY_ACTION_UNAVAILABLE',
+                          details: {},
+                        },
+                      });
+                      let denialSent;
+                      await publish(
+                        { ...proof, sources: [] },
+                        token,
+                        abort.signal,
+                        () => {
+                          abort.signal.throwIfAborted();
+                          if (
+                            peer.readyState !== WebSocket.OPEN ||
+                            accountCloseCode !== 1000 ||
+                            globalThis.performance.now() >= deadline
+                          )
+                            throw Error('D_ENTRY_PUBLICATION_CLOSED');
+                          denialSent = send(errorFrame);
+                          void denialSent.catch(() => {});
+                        },
+                      );
+                      await denialSent;
+                      continue;
+                    }
+                    throw error;
+                  }
+                  await batchSent;
+                  continue;
+                }
+                if (isDeniedFrame(delivered.frame)) continue;
                 let sent;
                 await publish(proof, token, abort.signal, () => {
                   abort.signal.throwIfAborted();

@@ -71,8 +71,16 @@ it('keeps Standard managed while allowing the native preset and language reads',
 });
 
 it('limits the employee menu and native execution to the approved commands', () => {
-  const commands = ['file', 'plan', 'compact', 'model'];
-  const removed = ['permission', 'export', 'feedback', 'other-command', 'goal'];
+  const commands = ['file', 'model'];
+  const removed = [
+    'plan',
+    'compact',
+    'permission',
+    'export',
+    'feedback',
+    'other-command',
+    'goal',
+  ];
   const list = [...commands, ...removed].map((name) => ({ name }));
   expect(projectEmployeePageCatalog('commands/list', list)).toEqual(
     commands.map((name) => ({ name })),

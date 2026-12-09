@@ -31,6 +31,8 @@ import {
 } from '@allrice/contracts';
 import { AccountAuthorityLeaseBusy } from './account-stream-authority.js';
 import {
+  captureDEntryAccountPublicationOwner,
+  captureDEntryAccountPublicationSource,
   createDEntryAccountWorkbenchHandlers,
   type DEntryAccountDocument,
   type DEntryAccountWorkbenchOwner,
@@ -2074,3 +2076,386 @@ it.each([
     expect(observations.size).toBe(0);
   },
 );
+
+it.each([
+  'workspaceFiles/stat',
+  'workspaceFiles/read',
+  'workspaceFiles/readBytes',
+] as const)(
+  'verifies and publishes %s preview guard under captured account publication owner',
+  async (endpoint) => {
+    const f = await fixture({ onTestFinished });
+    const events: string[] = [];
+    const owner = {
+      host: {
+        organizationId: f.scope.organizationId,
+        personId: f.original.actor.id,
+        vmId: f.vmId,
+        instanceId: randomUUID(),
+        leaseEpoch: 1,
+        generation: randomUUID(),
+      },
+      jobId: 'preview-job',
+    };
+    const rootSource = {
+      employeeInstanceId: randomUUID(),
+      employeeVersionId: randomUUID(),
+      employeeRevision: 1,
+      threadId: randomUUID(),
+      nativeSessionId: 'root-session',
+      a2WriteOpen: true as const,
+    };
+    f.assertCurrent.mockImplementation(async () => {
+      captureDEntryAccountPublicationOwner(owner, rootSource);
+    });
+    const publishSpy = vi.fn(
+      async (
+        _proof: unknown,
+        _token: string,
+        signal: AbortSignal,
+        write: () => void,
+      ): Promise<undefined> => {
+        events.push('publish');
+        signal.throwIfAborted();
+        write();
+        return undefined;
+      },
+    );
+    const server = createServer((req, res) => {
+      void handlers.handle(req, res);
+    });
+    const doc: DEntryAccountDocument = {
+      scope: f.scope,
+      personId: f.original.actor.id,
+      loginSessionId: f.original.sessionId,
+      vmId: f.vmId,
+      revoked: f.revoke.signal,
+      assertCurrent: f.assertCurrent,
+      directory: f.readDirectory,
+      select: async () => {
+        throw Error('Unexpected select');
+      },
+      rpc: f.rpc,
+      bundle: async () => {
+        throw Error('Unexpected bundle');
+      },
+      mux: async () => {},
+    };
+    const installed: DEntryAccountWorkbenchOwner = {
+      lookup: (id: string) => (id === f.scope.accountId ? doc : undefined),
+      bootstrap: async () => {
+        throw Error('Unexpected bootstrap');
+      },
+    };
+    const handlers = createDEntryAccountWorkbenchHandlers(
+      new AbortController().signal,
+      {
+        owner: () => installed,
+        authenticate: f.authenticate,
+        assertOpen: f.assertOpen,
+        publishAccount: publishSpy,
+      },
+    );
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    onTestFinished(async () => {
+      await handlers.close();
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    });
+    const origin = 'http://127.0.0.1:' + (server.address() as AddressInfo).port;
+    const postPreview = (rpcEndpoint: string) =>
+      fetch(origin + '/internal/d-entry/account/rpc', {
+        method: 'POST',
+        headers: {
+          authorization: f.bearer,
+          'content-type': 'application/json',
+          [database.accountPublicationHeader]: '1',
+        },
+        body: JSON.stringify({
+          organizationId: f.scope.organizationId,
+          accountId: f.scope.accountId,
+          endpoint: rpcEndpoint,
+          envelope: JSON.stringify({
+            type: 'client-request',
+            rpcId: randomUUID(),
+            method: rpcEndpoint,
+            payload: { args: {} },
+          }),
+        }),
+      });
+
+    const release = vi.fn(() => {
+      events.push('release');
+    });
+    const reply = Response.json({
+      type: 'server-response',
+      rpcId: 'ok',
+      result: { ok: true, value: { bytes: 4 } },
+    });
+    accountResponseGuard.set(reply, {
+      async verify() {
+        events.push('verify');
+      },
+      release,
+    });
+    f.rpc.mockImplementationOnce(async () => {
+      captureDEntryAccountPublicationSource(() => rootSource);
+      return reply;
+    });
+    const ok = await postPreview(endpoint);
+    expect(ok.status, await ok.clone().text()).toBe(200);
+    expect(ok.headers.get(database.accountPublicationHeader)).toBeTruthy();
+    expect(await ok.json()).toMatchObject({ result: { ok: true } });
+    // Under capture.owner, publishAccount extends the exact preview proof to
+    // Web's final send without re-running local-only guard.verify auth SQL.
+    expect(events).toEqual(['publish', 'release']);
+    expect(publishSpy).toHaveBeenCalledOnce();
+    expect(release).toHaveBeenCalledOnce();
+
+    // When publication fails (e.g., revoked before send), release still runs
+    // and no preview bytes leak.
+    events.length = 0;
+    const revokedRelease = vi.fn(() => {
+      events.push('release');
+    });
+    const revokedReply = Response.json({
+      type: 'server-response',
+      rpcId: 'revoked',
+      result: { ok: true, value: { text: 'protected-preview-secret' } },
+    });
+    accountResponseGuard.set(revokedReply, {
+      async verify() {
+        events.push('verify');
+      },
+      release: revokedRelease,
+    });
+    f.rpc.mockImplementationOnce(async () => {
+      captureDEntryAccountPublicationSource(() => rootSource);
+      return revokedReply;
+    });
+    publishSpy.mockRejectedValueOnce(
+      new database.DataAccessError('authorization_denied'),
+    );
+    const revoked = await postPreview(endpoint);
+    expect(revoked.status).toBe(404);
+    expect(await revoked.text()).not.toContain('protected-preview-secret');
+    expect(revokedRelease).toHaveBeenCalledOnce();
+    expect(events).toEqual(['release']);
+
+    // A preview guard whose captured source omits a2WriteOpen must be denied.
+    const unverifiedRelease = vi.fn();
+    const unverifiedReply = Response.json({
+      type: 'server-response',
+      rpcId: 'no-a2',
+      result: { ok: true, value: { text: 'should-not-publish' } },
+    });
+    accountResponseGuard.set(unverifiedReply, {
+      async verify() {},
+      release: unverifiedRelease,
+    });
+    f.rpc.mockImplementationOnce(async () => {
+      captureDEntryAccountPublicationSource(() => ({
+        employeeInstanceId: rootSource.employeeInstanceId,
+        employeeVersionId: rootSource.employeeVersionId,
+        employeeRevision: rootSource.employeeRevision,
+        threadId: rootSource.threadId,
+        nativeSessionId: rootSource.nativeSessionId,
+      }));
+      return unverifiedReply;
+    });
+    const missingA2 = await postPreview(endpoint);
+    expect(missingA2.status).toBe(404);
+    expect(await missingA2.text()).not.toContain('should-not-publish');
+    expect(unverifiedRelease).toHaveBeenCalledOnce();
+
+    // A non-preview guard under captured publication owner must still be denied.
+    const teamRelease = vi.fn();
+    const teamReply = Response.json({
+      type: 'server-response',
+      rpcId: 'team',
+      result: { ok: true, value: {} },
+    });
+    accountResponseGuard.set(teamReply, {
+      async publish(write) {
+        write();
+      },
+      release: teamRelease,
+    });
+    f.rpc.mockResolvedValueOnce(teamReply);
+    const blocked = await postPreview('session/page');
+    expect(blocked.status).toBe(404);
+    expect(teamRelease).toHaveBeenCalledOnce();
+  },
+);
+
+it('publishes batched mux frames through one publishAccount transaction and rejects invalid batches', async () => {
+  const f = await fixture({ onTestFinished });
+  const owner = {
+    host: {
+      organizationId: f.scope.organizationId,
+      personId: f.original.actor.id,
+      vmId: f.vmId,
+      instanceId: randomUUID(),
+      leaseEpoch: 1,
+      generation: randomUUID(),
+    },
+    jobId: 'batch-job',
+  };
+  const source = {
+    employeeInstanceId: randomUUID(),
+    employeeVersionId: randomUUID(),
+    employeeRevision: 1,
+    threadId: randomUUID(),
+    nativeSessionId: randomUUID(),
+  };
+  f.assertCurrent.mockImplementation(async () => {
+    captureDEntryAccountPublicationOwner(owner, source);
+  });
+  const publishSpy = vi.fn(
+    async (
+      _proof: unknown,
+      _token: string,
+      signal: AbortSignal,
+      write: () => void,
+    ): Promise<undefined> => {
+      signal.throwIfAborted();
+      write();
+      return undefined;
+    },
+  );
+  let capturedSocket: Parameters<DEntryAccountDocument['mux']>[0] | undefined;
+  const doc: DEntryAccountDocument = {
+    scope: f.scope,
+    personId: f.original.actor.id,
+    loginSessionId: f.original.sessionId,
+    vmId: f.vmId,
+    revoked: f.revoke.signal,
+    assertCurrent: f.assertCurrent,
+    directory: f.readDirectory,
+    select: async () => {
+      throw Error('Unexpected select');
+    },
+    rpc: f.rpc,
+    bundle: async () => {
+      throw Error('Unexpected bundle');
+    },
+    mux: async (socket) => {
+      capturedSocket = socket;
+      await new Promise<void>((resolve) => {
+        socket.signal.addEventListener('abort', () => resolve(), {
+          once: true,
+        });
+      });
+    },
+  };
+  const installed: DEntryAccountWorkbenchOwner = {
+    lookup: (id: string) => (id === f.scope.accountId ? doc : undefined),
+    bootstrap: async () => {
+      throw Error('Unexpected bootstrap');
+    },
+  };
+  const handlers = createDEntryAccountWorkbenchHandlers(
+    new AbortController().signal,
+    {
+      owner: () => installed,
+      authenticate: f.authenticate,
+      assertOpen: f.assertOpen,
+      publishAccount: publishSpy,
+    },
+  );
+  const server = createServer((req, res) => {
+    void handlers.handle(req, res);
+  });
+  server.on('upgrade', (request, socket, head) => {
+    void handlers.upgrade(request, socket, head);
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  onTestFinished(async () => {
+    await handlers.close();
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+  const peer = randomUUID();
+  const port = (server.address() as AddressInfo).port;
+  const ws = new WebSocket(
+    `ws://127.0.0.1:${port}/internal/d-entry/account/mux?` +
+      new URLSearchParams(f.scope),
+    {
+      headers: {
+        authorization: f.bearer,
+        [database.accountPublicationPeerHeader]: peer,
+      },
+    },
+  );
+  onTestFinished(() => ws.terminate());
+  const received: string[] = [];
+  ws.on('message', (data) => received.push(String(data)));
+  await once(ws, 'open');
+  await vi.waitFor(() => expect(capturedSocket?.sendBatch).toBeDefined());
+  publishSpy.mockClear();
+  const initialCount = received.length;
+
+  await capturedSocket!.sendBatch!(
+    [
+      '{"type":"item","streamId":"s1","value":1}',
+      '{"type":"item","streamId":"s1","value":2}',
+    ],
+    undefined,
+    [source],
+    's1',
+  );
+  await vi.waitFor(() => expect(received).toHaveLength(initialCount + 1));
+  expect(publishSpy).toHaveBeenCalledTimes(1);
+  expect(JSON.parse(received.at(-1)!)).toMatchObject({
+    peer,
+    streamId: 's1',
+    frames: [
+      '{"type":"item","streamId":"s1","value":1}',
+      '{"type":"item","streamId":"s1","value":2}',
+    ],
+  });
+
+  // Single-stream source denial or A2 freeze on an isolated stream batch rejects
+  // only that stream without closing the shared account mux WebSocket.
+  publishSpy.mockRejectedValueOnce(
+    new database.DEntryAccountPublicationSourceDenied(),
+  );
+  await expect(
+    capturedSocket!.sendBatch!(
+      ['{"type":"item","streamId":"s1","value":3}'],
+      undefined,
+      [source],
+      's1',
+    ),
+  ).rejects.toBeInstanceOf(database.DEntryAccountPublicationSourceDenied);
+  expect(ws.readyState).toBe(WebSocket.OPEN);
+  await capturedSocket!.sendBatch!(
+    ['{"type":"item","streamId":"s2","value":"still-open"}'],
+    undefined,
+    [source],
+    's2',
+  );
+  await vi.waitFor(() => expect(received).toHaveLength(initialCount + 2));
+  expect(JSON.parse(received.at(-1)!)).toMatchObject({
+    peer,
+    streamId: 's2',
+    frames: ['{"type":"item","streamId":"s2","value":"still-open"}'],
+  });
+
+  // Account-frame-prefixed or empty batches are rejected without calling publishAccount.
+  const publishCallsBeforeInvalid = publishSpy.mock.calls.length;
+  await expect(
+    capturedSocket!.sendBatch!([], undefined, [source]),
+  ).rejects.toThrow();
+  await expect(
+    capturedSocket!.sendBatch!(
+      ['allrice-account-v1 {"type":"revoked"}'],
+      undefined,
+      [source],
+    ),
+  ).rejects.toThrow();
+  expect(publishSpy).toHaveBeenCalledTimes(publishCallsBeforeInvalid);
+  ws.close();
+});

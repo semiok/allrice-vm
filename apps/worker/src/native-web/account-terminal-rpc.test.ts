@@ -16,8 +16,17 @@ it('restricts terminal ingress to the released session-bound operations', () => 
         args: { agentId: 'root', id: 'terminal' },
       },
       true,
-    ).sessionId,
-  ).toBe('root');
+    ),
+  ).toMatchObject({ sessionId: 'root', terminalId: 'terminal' });
+  expect(
+    accountTerminalRequest(
+      'terminal/retain',
+      {
+        args: { sessionId: 'root', id: 'terminal-retain' },
+      },
+      true,
+    ),
+  ).toMatchObject({ sessionId: 'root', terminalId: 'terminal-retain' });
   expect(
     accountTerminalRequest(
       'terminal/list',
@@ -31,11 +40,20 @@ it('restricts terminal ingress to the released session-bound operations', () => 
     { agentId: 'root', id: 'terminal', cwd: '/root' },
     { sessionId: 'root', id: 'terminal' },
     { agentId: '', id: 'terminal' },
+    { agentId: 'root', id: '' },
+    { agentId: 'root', id: 't'.repeat(129) },
   ]) {
     expect(() =>
       accountTerminalRequest('terminal/attach', { args }, true),
     ).toThrow();
   }
+  expect(() =>
+    accountTerminalRequest(
+      'terminal/retain',
+      { args: { sessionId: 'root', id: '' } },
+      true,
+    ),
+  ).toThrow();
   expect(() =>
     accountTerminalRequest(
       'terminal/attach',

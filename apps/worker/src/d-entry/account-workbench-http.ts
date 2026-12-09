@@ -104,6 +104,7 @@ import {
   sendDEntryHttpProblem,
 } from './http.js';
 import { accountResponseGuard } from '../native-web/account-response-guard.js';
+import { isAccountPreviewEndpoint } from '../native-web/account-workspace-preview.js';
 import type {
   AccountDelegationStatuses,
   AccountDelegationStatusRead,
@@ -501,6 +502,12 @@ export interface DEntryAccountDocument {
       caller?: AbortSignal,
       publish?: (write: () => void) => Promise<void>,
       sources?: DEntryAccountPublicationSource[],
+    ): Promise<void>;
+    sendBatch?(
+      frames: readonly string[],
+      caller?: AbortSignal,
+      sources?: DEntryAccountPublicationSource[],
+      streamId?: string,
     ): Promise<void>;
     sendPinned?(
       sources: DEntryAccountPublicationSource[],
@@ -2036,12 +2043,22 @@ export function createDEntryAccountWorkbenchHandlers(
               .end(body, guard ? release : undefined);
             writing = Boolean(guard);
           };
-          if (guard && capture.owner) {
-            // These responses rely on a mutable Team or preview proof local
+          const previewGuard =
+            guard &&
+            'verify' in guard &&
+            isAccountPreviewEndpoint(rpc.endpoint) &&
+            capture.sources.length > 0 &&
+            capture.sources.every((source) => source.a2WriteOpen === true);
+          if (guard && capture.owner && !previewGuard) {
+            // These responses rely on a mutable Team proof local
             // to the producer. Their existing guard cannot cover a Web send.
             throw denied();
           }
           if (capture.owner) {
+            // Preview snapshots already ran pre-read authorizePreview before
+            // Guest I/O; publishBody extends the exact root + colleague + A2
+            // freeze proof through Worker and Web's final send while
+            // guard.release holds capacity.
             if (rpc.endpoint === 'session/list' && reply.ok) {
               if (contentType !== 'application/json') throw unavailable();
               const frame = serverResponseSchema.parse(
@@ -2078,7 +2095,13 @@ export function createDEntryAccountWorkbenchHandlers(
                 return true;
               }
             }
-            await publishBody(checked, accountId, active, () => write());
+            await publishBody(
+              checked,
+              accountId,
+              active,
+              () => write(),
+              rpc.endpoint === 'officeToPdf/generation' ? [] : undefined,
+            );
           } else if (guard && 'publish' in guard)
             await guard.publish(write, active);
           else {
@@ -2570,9 +2593,10 @@ export function createDEntryAccountWorkbenchHandlers(
         }
       }
       async function publishFrame(
-        frame: string | FrameClaim,
+        frame: string | readonly string[] | FrameClaim,
         delivery: AbortSignal,
         sources: DEntryAccountPublicationSource[],
+        streamId?: string,
       ) {
         const proof = browserPublication(
           initial,
@@ -2584,15 +2608,26 @@ export function createDEntryAccountWorkbenchHandlers(
         );
         let sent: Promise<void> | undefined;
         try {
+          const batched = Array.isArray(frame);
+          if (batched && (!frame.length || frame.length > 64)) throw denied();
           const pin =
-            typeof frame === 'string'
+            typeof frame === 'string' || batched
               ? undefined
-              : await claimFrame(delivery, frame);
-          const wrapped = JSON.stringify({
-            peer: publicationPeer,
-            proof,
-            frame: pin?.frame ?? frame,
-          });
+              : await claimFrame(delivery, frame as FrameClaim);
+          const wrapped = JSON.stringify(
+            batched
+              ? {
+                  peer: publicationPeer,
+                  proof,
+                  frames: frame,
+                  ...(streamId && { streamId }),
+                }
+              : {
+                  peer: publicationPeer,
+                  proof,
+                  frame: pin?.frame ?? frame,
+                },
+          );
           await publishAccount(proof, token, delivery, () => {
             if (
               dependencies.owner() !== owner ||
@@ -2613,9 +2648,19 @@ export function createDEntryAccountWorkbenchHandlers(
           });
           await sent;
         } catch (error) {
-          // A rejected or uncertain send terminates this delivery. Do not
-          // silently drop a terminal or retry a frame with a new proof.
-          if (!delivery.aborted && ws.readyState === WebSocket.OPEN) {
+          const isolatedStreamLoss =
+            Boolean(streamId) &&
+            sent === undefined &&
+            (error instanceof DEntryAccountPublicationSourceDenied ||
+              error instanceof DEntryA2WriteFrozenError);
+          // A rejected or uncertain send terminates this delivery unless a
+          // single isolated stream lost only its own source before any bytes
+          // were written to the shared account socket.
+          if (
+            !isolatedStreamLoss &&
+            !delivery.aborted &&
+            ws.readyState === WebSocket.OPEN
+          ) {
             closePeer(ws, muxFailureStatus(error), admitted.revoked);
             stop.abort(error);
           }
@@ -2629,6 +2674,21 @@ export function createDEntryAccountWorkbenchHandlers(
       ) {
         using delivery = createLinkedAbortSignal([active, caller]);
         await publishFrame(claim, delivery.signal, sources);
+      }
+      async function sendBatch(
+        frames: readonly string[],
+        caller?: AbortSignal,
+        sources?: DEntryAccountPublicationSource[],
+        streamId?: string,
+      ) {
+        using deliveryLink = caller
+          ? createLinkedAbortSignal([active, caller])
+          : undefined;
+        const delivery = deliveryLink?.signal ?? active;
+        if (!sources || !frames.length || frames.length > 64) throw denied();
+        for (const frame of frames)
+          if (frame.startsWith(accountFramePrefix)) throw denied();
+        await publishFrame(frames, delivery, sources, streamId);
       }
       async function publish(
         value: DEntryAccountDirectory | Promise<DEntryAccountDirectory>,
@@ -2690,6 +2750,7 @@ export function createDEntryAccountWorkbenchHandlers(
           publish,
           ...(publicationPeer && {
             publication: true as const,
+            sendBatch,
             sendPinned,
           }),
           async send(frame, assertObserved, caller, publish, sources) {

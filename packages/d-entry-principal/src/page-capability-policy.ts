@@ -13,9 +13,10 @@ type Method = Readonly<{
   service: string;
 }>;
 
-/** The employee command menu combines these native rows with the native
- * file/model clients. No name from an unapproved provider is advertised. */
-const employeeCommands = new Set(['file', 'plan', 'compact', 'model']);
+/** The employee command menu keeps the native file/model clients and gates
+ * Host commands behind explicit authorization (e.g. Goal). Unapproved Host
+ * commands such as /plan and /compact stay closed on both list and execute. */
+const employeeCommands = new Set(['file', 'model']);
 
 const commandRows = z.array(z.record(z.string(), z.unknown()));
 

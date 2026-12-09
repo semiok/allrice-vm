@@ -7,7 +7,12 @@ import type {
 } from '@allrice/contracts';
 import {
   assertDEntryA2WriteOpen,
-  readCurrentPersonVmWakeEmployee,
+  assertDEntryAccountHostReader,
+  authorizeDEntryAccountPreviewTransaction,
+  getDatabase,
+  readDEntryEmployeeSessionOrigin,
+  withDEntryAccountReadPublication,
+  type DEntryAccountPublicationSource,
 } from '@allrice/database';
 import { createDEntryEmployeeSessionGate } from '@allrice/d-entry-principal/policy';
 import {
@@ -114,32 +119,73 @@ export function createAccountHostDocument(
       rootSessionId: string,
       request: AccountPreviewRequest,
       signal: AbortSignal,
-    ): Promise<ReturnType<typeof accountPreviewPath>> => {
-      await assertCurrent(context, signal);
-      const path = await withAccountSessionAuthority(
-        entry,
-        context,
-        rootSessionId,
+    ): Promise<
+      ReturnType<typeof accountPreviewPath> & {
+        sources?: DEntryAccountPublicationSource[];
+      }
+    > => {
+      assertContext(context);
+      using checkingLink = createLinkedAbortSignal([
+        owner.revoked,
+        entry.stop.signal,
         signal,
-        async ({ origin }, tx) => {
-          await assertDEntryA2WriteOpen(tx, origin.session);
+      ]);
+      const checking = checkingLink.signal;
+      if (entries.get(entry.host.personId) !== entry || entry.owner !== owner)
+        throw unavailable();
+      return withDEntryAccountReadPublication(
+        getDatabase(),
+        checking,
+        async (tx, read) => {
+          await assertDEntryAccountHostReader(
+            tx,
+            entry.host,
+            args.jobId,
+            read.signal,
+          );
+          const origin = await readDEntryEmployeeSessionOrigin(
+            {
+              organizationId: entry.host.organizationId,
+              personId: entry.host.personId,
+              vmId: entry.host.vmId,
+              nativeSessionId: rootSessionId,
+            },
+            tx,
+          );
+          if (
+            !origin ||
+            origin.binding.parentNativeSessionId !== null ||
+            origin.binding.workspaceId !== args.workspaceId
+          )
+            throw denied();
+          const { binding: session } = origin;
           const result = accountPreviewPath(
-            origin.session.cwd,
+            session.cwd,
             request.path,
             request.baseFile,
           );
           const employeeId = result.relative.split('/')[0]!;
-          const recipient = await readCurrentPersonVmWakeEmployee(
+          const employeeIds =
+            employeeId === session.employeeInstanceId
+              ? [session.employeeInstanceId]
+              : [session.employeeInstanceId, employeeId].sort();
+          const { sources } = await authorizeDEntryAccountPreviewTransaction(
             tx,
-            entry.host,
-            employeeId,
+            {
+              organizationId: session.organizationId,
+              workspaceId: session.workspaceId,
+              personId: session.personId,
+              loginSessionId: context.sessionId!,
+              rootEmployeeInstanceId: session.employeeInstanceId,
+              rootThreadId: session.threadId,
+              rootNativeSessionId: session.nativeSessionId,
+              employeeIds,
+            },
+            read.signal,
           );
-          if (!recipient) throw denied();
-          return result;
+          return { ...result, sources };
         },
       );
-      await assertCurrent(context, signal);
-      return path;
     };
     await awaitAccountVmShortRead(opening, () =>
       assertCurrent(args.context, opening),
@@ -366,6 +412,12 @@ export function createAccountHostDocument(
         rootSessionId: string,
         request: AccountPreviewRequest,
         signal: AbortSignal,
+        options?: {
+          verifyAfterRead?: boolean;
+          onAuthorized?: (
+            sources: readonly DEntryAccountPublicationSource[],
+          ) => void;
+        },
       ) {
         const path = await authorizePreview(
           context,
@@ -373,6 +425,7 @@ export function createAccountHostDocument(
           request,
           signal,
         );
+        if (path.sources) options?.onAuthorized?.(path.sources);
         const read = (
           relative: string,
           mode: AccountPreviewRequest['mode'],
@@ -405,6 +458,7 @@ export function createAccountHostDocument(
           request.length,
         );
         if (
+          options?.verifyAfterRead !== false &&
           (await authorizePreview(context, rootSessionId, request, signal))
             .absolute !== path.absolute
         )
