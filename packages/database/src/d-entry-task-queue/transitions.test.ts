@@ -16,6 +16,7 @@ it('declares insertions and transitions across all nine durable states', () => {
     releaseReservation: ['reserved', 'queued'],
     retireReplacedVm: ['queued reserved', 'failed'],
     cancel: ['queued', 'cancelled'],
+    skipUncertain: ['uncertain', 'failed'],
     adoptPredecessor: [
       'dispatching running recovering uncertain',
       'recovering',

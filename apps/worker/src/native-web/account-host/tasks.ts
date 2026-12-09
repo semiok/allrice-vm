@@ -54,6 +54,7 @@ import {
   createAccountTaskObserver,
   readAccountDispatchReceipt,
 } from '../account-task-observer.js';
+import type { NativeProfileActivity } from '../activity.js';
 import {
   joinFailedAccountPrompt,
   withAccountPromptOfferWire,
@@ -61,8 +62,10 @@ import {
 } from '../account-prompt-scope.js';
 import { accountControlDiagnostic } from '../startup-diagnostic.js';
 import {
+  accountSkipRequested,
   createAccountRecoveryAuthority,
   readAccountRecoveryDecision,
+  settleRequestedAccountSkip,
 } from '../production-account-recovery.js';
 import {
   createEmployeeSessionAuthority,
@@ -91,6 +94,38 @@ import {
   notifyAccountToolGrantTaskWake,
   touchAccountToolGrants,
 } from './team-lease.js';
+
+const ownerSkipDispatchMs = 3_000;
+const nativeSkipResult = z
+  .discriminatedUnion('kind', [
+    z.strictObject({
+      kind: z.literal('pending'),
+      guestMonoMs: z.number().nonnegative(),
+    }),
+    z.strictObject({
+      kind: z.literal('discarded'),
+      messageId: nativeId,
+      cursor: z.int().nonnegative(),
+      checkpointId: z.hex().length(64),
+    }),
+  ])
+  .nullable();
+
+export async function isAccountSkipQuiescent(
+  readTeam: () => Promise<{ busy: boolean; revision: number }>,
+  readActivity: () => Promise<NativeProfileActivity>,
+) {
+  const before = await readTeam();
+  if (before.busy) return false;
+  const activity = await readActivity();
+  const after = await readTeam();
+  return (
+    activity.complete &&
+    activity.work.size === 0 &&
+    !after.busy &&
+    before.revision === after.revision
+  );
+}
 
 export async function modelForRoot(
   entry: Entry,
@@ -400,6 +435,81 @@ export function createAccountHostTaskRuntime(
       signal: AbortSignal,
     ) {
       const attempt = task.attempt;
+      if (accountSkipRequested(task)) {
+        if (task.state === 'recovering') return { kind: 'unknown' } as const;
+        if (
+          await settleRequestedAccountSkip(
+            input.store,
+            entry.host,
+            task,
+            signal,
+            async (target, active, { loginSessionId, send }) => {
+              try {
+                const { binding, preset } = await taskOrigin(entry, task, true);
+                await assertAttached(active);
+                const args = { ...target, binding, preset };
+                const assertSkipHost = (checking: AbortSignal) =>
+                  assertExact(entry, checking, false, undefined, {
+                    shortRead: true,
+                  });
+                let result = nativeSkipResult.parse(
+                  await call(
+                    entry,
+                    'discard-uncertain-prompt',
+                    args,
+                    active,
+                    owner,
+                    assertSkipHost,
+                  ),
+                );
+                if (result?.kind === 'pending') {
+                  // The Guest sampled before receipt. Its grant expires no
+                  // later than the deadline rechecked at the Worker send.
+                  const hostDeadline = performance.now() + ownerSkipDispatchMs;
+                  const permit = {
+                    loginSessionId,
+                    deadline: result.guestMonoMs + ownerSkipDispatchMs,
+                  };
+                  let dispatched = false;
+                  result = nativeSkipResult.parse(
+                    await send(hostDeadline, active, (beforeSend) =>
+                      call(
+                        entry,
+                        'discard-uncertain-prompt',
+                        { ...args, permit },
+                        active,
+                        owner,
+                        (checking) =>
+                          dispatched
+                            ? assertSkipHost(checking)
+                            : assertAttached(checking),
+                        () => {
+                          beforeSend();
+                          dispatched = true;
+                        },
+                      ),
+                    ),
+                  );
+                }
+                const root = target.nativeSessionId;
+                if (
+                  result?.kind !== 'discarded' ||
+                  !(await isAccountSkipQuiescent(
+                    () => antActivity(entry, owner, active, root),
+                    () => owner.readNativeActivity(verify, active, root),
+                  ))
+                )
+                  return null;
+                return result;
+              } catch {
+                active.throwIfAborted();
+                return null;
+              }
+            },
+          )
+        )
+          return { kind: 'unknown' } as const;
+      }
       if (task.input.brandMediaAi)
         await reconcileAdoptedBrandMediaImage(entry.host, task, signal);
       if (

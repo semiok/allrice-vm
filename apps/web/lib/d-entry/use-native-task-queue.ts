@@ -16,19 +16,23 @@ export type NativeTaskQueueScope = Readonly<{
 
 type Result = {
   view: DEntryTaskQueueView | null;
-  error: { kind: 'cancel' | 'permission'; message: string } | null;
+  error: { kind: 'cancel' | 'skip' | 'permission'; message: string } | null;
+  notice: string | null;
   readFailed: boolean;
   retrying: boolean;
   cancelling: string | null;
+  skipping: string | null;
   loadingMore: boolean;
 };
 
 const empty: Result = {
   view: null,
   error: null,
+  notice: null,
   readFailed: false,
   retrying: false,
   cancelling: null,
+  skipping: null,
   loadingMore: false,
 };
 const endpoint = '/api/v1/me/native-task-queue';
@@ -58,7 +62,7 @@ export function useNativeTaskQueue(
   }, [organization, workspace, viewer, session, threadId, lifetime]);
   const owner = useRef<{
     selection: typeof selection;
-    cancel(id: string): Promise<void>;
+    mutate(id: string, action: 'cancel' | 'skip'): Promise<void>;
     loadMore(): Promise<void>;
     retryRead(): Promise<void>;
   } | null>(null);
@@ -77,7 +81,8 @@ export function useNativeTaskQueue(
       : controller.signal;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let pending: Promise<void> | undefined;
-    let cancellation: string | null = null;
+    let mutating = false;
+    let awaitingSkip: string | null = null;
     let version = 0;
     let pageCount = 1;
     let current = empty;
@@ -88,55 +93,76 @@ export function useNativeTaskQueue(
       current = { ...current, ...next };
       setSnapshot({ selection, result: current });
     }
-    function withdrawn(response: Response) {
-      if (![401, 403, 409].includes(response.status)) return false;
+    function loseAccess() {
       permitted = false;
       version++;
+      awaitingSkip = null;
       show({
         view: null,
+        notice: null,
         readFailed: false,
         error: {
           kind: 'permission',
           message: '登录或权限已变化，请刷新工作台。',
         },
       });
-      return true;
+    }
+    function withdrawn(response: Response, missingIsWithdrawal: boolean) {
+      const lost =
+        [401, 403, 409].includes(response.status) ||
+        (missingIsWithdrawal && response.status === 404);
+      if (lost) loseAccess();
+      return lost;
     }
     async function readPage(after: string | null = null) {
       const query = new URLSearchParams();
       if (threadId) query.set('threadId', threadId);
       if (after) query.set('after', after);
+      const skipTaskId = after === null ? awaitingSkip : null;
+      if (skipTaskId) query.set('skipTaskId', skipTaskId);
       const response = await fetch(endpoint + '?' + query, {
         headers: requestHeaders,
         signal,
         cache: 'no-store',
       });
-      if (withdrawn(response)) return null;
+      if (withdrawn(response, true)) return null;
       if (!response.ok) throw Error('queue_read_failed');
-      return DEntryTaskQueueViewSchema.parse(await response.json());
+      const { skipOutcome, ...payload } = await response.json();
+      if (skipTaskId && skipOutcome === 'withdrawn') {
+        loseAccess();
+        return null;
+      }
+      return {
+        view: DEntryTaskQueueViewSchema.parse(payload),
+        skipSettled: skipTaskId !== null && skipOutcome === 'settled',
+      };
     }
     function refresh() {
-      if (!permitted || pending || cancellation || signal.aborted)
-        return pending;
+      if (!permitted || pending || mutating || signal.aborted) return pending;
       const requestVersion = version;
       pending = (async () => {
         try {
           const first = await readPage();
           if (!first) return;
-          const tasks = [...first.tasks];
-          let nextCursor = first.nextCursor;
+          const tasks = [...first.view.tasks];
+          let nextCursor = first.view.nextCursor;
           for (let i = 1; i < pageCount && nextCursor; i++) {
             if (!permitted || requestVersion !== version) return;
             const next = await readPage(nextCursor);
             if (!next) return;
-            tasks.push(...next.tasks);
-            nextCursor = next.nextCursor;
+            tasks.push(...next.view.tasks);
+            nextCursor = next.view.nextCursor;
           }
-          if (permitted && requestVersion === version)
+          if (permitted && requestVersion === version) {
+            if (first.skipSettled) awaitingSkip = null;
             show({
-              view: { ...first, tasks, nextCursor },
+              view: { ...first.view, tasks, nextCursor },
               readFailed: false,
+              ...(first.skipSettled && {
+                notice: '队列已恢复，后续消息会继续处理。',
+              }),
             });
+          }
         } catch {
           if (permitted && requestVersion === version)
             show({ readFailed: true });
@@ -150,7 +176,7 @@ export function useNativeTaskQueue(
       if (
         !permitted ||
         signal.aborted ||
-        cancellation ||
+        mutating ||
         current.retrying ||
         !current.readFailed
       )
@@ -165,7 +191,7 @@ export function useNativeTaskQueue(
     async function loadMore() {
       if (
         !permitted ||
-        cancellation ||
+        mutating ||
         current.loadingMore ||
         !current.view?.nextCursor
       )
@@ -175,7 +201,7 @@ export function useNativeTaskQueue(
         await pending;
         if (
           !permitted ||
-          cancellation ||
+          mutating ||
           signal.aborted ||
           !current.view?.nextCursor
         )
@@ -196,31 +222,62 @@ export function useNativeTaskQueue(
         });
     }
 
-    async function cancel(id: string) {
-      if (!permitted || signal.aborted || cancellation) return;
-      cancellation = id;
+    async function mutate(id: string, action: 'cancel' | 'skip') {
+      if (!permitted || signal.aborted || mutating) return;
+      const skipping = action === 'skip';
+      if (skipping && !threadId) return;
+      mutating = true;
       version++;
-      show({ cancelling: id, error: null });
+      show({
+        cancelling: skipping ? null : id,
+        skipping: skipping ? id : null,
+        error: null,
+        notice: null,
+      });
       try {
-        const response = await fetch(
-          endpoint + '?' + new URLSearchParams({ id }),
-          {
-            method: 'DELETE',
-            headers: requestHeaders,
-            signal,
-            cache: 'no-store',
-          },
-        );
-        if (withdrawn(response)) return;
+        const params = new URLSearchParams({ id });
+        if (skipping && threadId) params.set('threadId', threadId);
+        const response = await fetch(endpoint + '?' + params, {
+          method: skipping ? 'POST' : 'DELETE',
+          headers: requestHeaders,
+          signal,
+          cache: 'no-store',
+        });
+        if (withdrawn(response, skipping)) return;
         if (response.status === 404) {
           removeTask(id);
           return;
         }
-        if (!response.ok) throw Error('queue_cancel_failed');
-        const { outcome } = DEntryTaskCancellationSchema.parse(
-          await response.json(),
-        );
+        if (!response.ok) throw Error('queue_mutation_failed');
+        const payload: unknown = await response.json();
         if (!permitted || signal.aborted) return;
+        if (skipping) {
+          const outcome =
+            payload && typeof payload === 'object' && 'outcome' in payload
+              ? payload.outcome
+              : null;
+          if (outcome === 'not_ready') {
+            show({
+              error: {
+                kind: 'skip',
+                message: '这条任务可能还在执行，暂时无法跳过。',
+              },
+            });
+            return;
+          }
+          if (outcome === 'requested') {
+            awaitingSkip = id;
+            show({ notice: '已提交跳过请求，正在恢复队列。' });
+            return;
+          }
+          if (outcome !== 'already_settled')
+            throw Error('invalid_queue_skip_outcome');
+          removeTask(id);
+          awaitingSkip = null;
+          show({ notice: '这条任务已结束，后续消息会继续处理。' });
+          return;
+        }
+        const { outcome } = DEntryTaskCancellationSchema.parse(payload);
         if (outcome === 'already_started') {
           removeTask(id);
           show({
@@ -232,14 +289,16 @@ export function useNativeTaskQueue(
         if (permitted)
           show({
             error: {
-              kind: 'cancel',
-              message: '暂时无法确认任务是否取消。',
+              kind: action,
+              message: skipping
+                ? '暂时无法确认是否已跳过，请重试。'
+                : '暂时无法确认任务是否取消。',
             },
           });
       } finally {
         version++;
-        cancellation = null;
-        show({ cancelling: null });
+        mutating = false;
+        show({ cancelling: null, skipping: null });
         await pending;
         await refresh();
       }
@@ -259,7 +318,7 @@ export function useNativeTaskQueue(
     const visible = () => {
       if (document.visibilityState === 'visible') void poll();
     };
-    owner.current = { selection, cancel, loadMore, retryRead };
+    owner.current = { selection, mutate, loadMore, retryRead };
     document.addEventListener('visibilitychange', visible, { signal });
     signal.addEventListener('abort', () => clearTimeout(timer), { once: true });
     void poll();
@@ -274,7 +333,17 @@ export function useNativeTaskQueue(
   const cancel = useCallback(
     async (id: string) => {
       const active = owner.current;
-      if (active && active.selection === selection) await active.cancel(id);
+      if (active && active.selection === selection)
+        await active.mutate(id, 'cancel');
+    },
+    [selection],
+  );
+
+  const skip = useCallback(
+    async (id: string) => {
+      const active = owner.current;
+      if (active && active.selection === selection)
+        await active.mutate(id, 'skip');
     },
     [selection],
   );
@@ -289,5 +358,5 @@ export function useNativeTaskQueue(
     if (active && active.selection === selection) await active.retryRead();
   }, [selection]);
 
-  return { ...result, cancel, loadMore, retryRead };
+  return { ...result, cancel, skip, loadMore, retryRead };
 }

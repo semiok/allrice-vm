@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
 import { execFileSync } from 'node:child_process';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -15,6 +15,10 @@ import {
 import { Context } from '@deepseek-ai/cordis';
 import AgentRegistry, { type Agent } from '@deepseek-ai/dsh-agent';
 import AgentLoop from '@deepseek-ai/dsh-agent-loop';
+import SessionController from '@deepseek-ai/dsh-api-session-controller';
+import * as JsonlPersistence from '@deepseek-ai/dsh-session-persistence-jsonl';
+import TypertRegistry from '@deepseek-ai/dsh-typert-registry';
+import { GatewayLlmAdapter } from '@allrice/model-gateway';
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection';
 import SkillRegistry from '@deepseek-ai/dsh-skill';
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
@@ -30,7 +34,6 @@ import {
   SessionSeq,
   SessionStore,
 } from '@deepseek-ai/dsh-session';
-import '@deepseek-ai/dsh-api-session-controller';
 import type { SessionEvent } from '@deepseek-ai/dsh-session/types';
 import { setTimeout as delay } from 'node:timers/promises';
 import { expect, it, vi } from 'vitest';
@@ -39,6 +42,7 @@ import {
   assertAccountModelWriteDeadline,
   installAccountModelWriteFence,
   createAccountModelSyncReceipts,
+  discardRetainedAccountInput,
   nativeDelegationIssuer,
   nativeDelegationReceipt,
   nativeDelegationResult,
@@ -46,6 +50,7 @@ import {
   readAccountGuestSessionBinding,
   readAccountGuestSubagentGrant,
   readAccountGuestTeamGrant,
+  readNativeDelegationJournal,
   submitAccountWriteReceipt,
 } from './account-guest-control.js';
 import { accountModelAdapterForGuest } from './account-model-selection.js';
@@ -1482,6 +1487,156 @@ it('acknowledges the original inbox splice before the model consumes it', () => 
     terminal: 'succeeded',
   });
 });
+
+it('removes only the retained native input before waking the next turn', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'allrice-uncertain-inbox-'));
+  const first = new Context();
+  const successor = new Context();
+  const nativeSessionId = SessionId(randomUUID());
+  const signal = AbortSignal.timeout(8_000);
+  const fetchModel = vi.spyOn(globalThis, 'fetch').mockImplementation(
+    async () =>
+      new Response(
+        [
+          { type: 'block-start', index: 0, blockType: 'text' },
+          { type: 'text-delta', index: 0, text: '本轮完成。' },
+          {
+            type: 'block-end',
+            index: 0,
+            block: { type: 'text', text: '本轮完成。' },
+          },
+          { type: 'finish', reason: { kind: 'stop' } },
+        ]
+          .map((frame) => JSON.stringify(frame))
+          .join('\n') + '\n',
+      ),
+  );
+  async function install(ctx: Context, path: string) {
+    await ctx.plugin(AgentRegistry);
+    await ctx.plugin(JsonlPersistence, { root: path, compression: 'none' });
+    await ctx.plugin(SessionStore);
+    await ctx.plugin(SessionProjectionRegistry);
+    await ctx.plugin(SystemPrompt, {});
+    await ctx.plugin(ToolRuntime, {});
+    await ctx.plugin(LlmRuntime);
+    await ctx.plugin(AgentLoop, {});
+    ctx.llm.registerAdapter(
+      ['fixture'],
+      new GatewayLlmAdapter('http://fixture.invalid/v1/stream', 'isolated', {
+        provider: 'fixture',
+        model: 'model',
+        modelInfo: { provider: 'fixture', id: 'model', name: 'Fixture' },
+        resolveCallReference: async () => 'a'.repeat(43),
+      }),
+    );
+  }
+  try {
+    const originalDisk = join(root, 'predecessor');
+    const retainedDisk = join(root, 'retained');
+    await install(first, originalDisk);
+    const before = await first.agents.create({
+      sessionId: nativeSessionId,
+      meta: { cwd: root },
+      agentOptions: { provider: 'fixture', model: 'model' },
+    });
+    before.agent.send(prompt, 'next-turn', false);
+    expect(await first.sessions.flush(before.agent.session)).toBe(true);
+    await cp(originalDisk, retainedDisk, { recursive: true });
+    await before.dispose();
+    expect(fetchModel).not.toHaveBeenCalled();
+
+    await install(successor, retainedDisk);
+    const persisted = await readNativeDelegationJournal(
+      successor,
+      nativeSessionId,
+      signal,
+    );
+    const acceptance = nativeInboxFacts(persisted, original);
+    expect(acceptance?.terminal).toBeNull();
+    if (!acceptance) throw Error('Missing persisted native acceptance');
+    const current = await successor.agents.resume({
+      resumeSessionId: nativeSessionId,
+      agentOptions: { provider: 'fixture', model: 'model' },
+    });
+    const { agent } = current;
+    await successor.plugin(TypertRegistry);
+    successor.provide('fileUploads', {
+      registerAgentResolver: () => () => {},
+      retirePrompt() {},
+    } as unknown as Context['fileUploads']);
+    const controller = new SessionController(successor, {
+      nativeOpen: false,
+      listWorkSliceMs: 16,
+    });
+    expect(agent.inbox.nextTurn.map(({ id }) => id)).toEqual([prompt.id]);
+    const target = {
+      nativeSessionId,
+      requestId: original.requestId,
+      messageId: prompt.id,
+      cursor: acceptance.cursor,
+    };
+    const guest = {
+      sessions: successor.sessions,
+      sessionPersistence: successor.sessionPersistence,
+      sessionController: controller,
+    };
+    const discard = (messageId: string, mayRemove?: () => boolean) =>
+      discardRetainedAccountInput(
+        guest,
+        { ...target, messageId },
+        signal,
+        async () => {},
+        (resolved) => expect(resolved).toBe(agent),
+        mayRemove,
+      );
+    await expect(discard(randomUUID())).resolves.toBeNull();
+    await expect(discard(prompt.id, () => false)).resolves.toBeNull();
+    const expiredBeforeRemove = vi
+      .fn()
+      .mockReturnValueOnce(true)
+      .mockReturnValue(false);
+    await expect(discard(prompt.id, expiredBeforeRemove)).resolves.toBeNull();
+    expect(expiredBeforeRemove).toHaveBeenCalledTimes(2);
+    expect(agent.inbox.nextTurn.map(({ id }) => id)).toEqual([prompt.id]);
+    const removed = await discard(prompt.id);
+    expect(removed).toMatchObject({
+      messageId: prompt.id,
+      cursor: acceptance.cursor,
+    });
+    await expect(discard(prompt.id, () => false)).resolves.toEqual(removed);
+    expect(agent.inbox.nextTurn).toHaveLength(0);
+
+    const follow = createUserMessage({
+      content: [{ type: 'text', text: '继续处理本会话' }],
+      source: { kind: 'user' },
+    });
+    agent.followup(follow);
+    await agent.whenIdle();
+    const terminal = await readNativeDelegationJournal(
+      successor,
+      nativeSessionId,
+      signal,
+    );
+    expect(
+      terminal.events.flatMap((event) =>
+        event.type === 'user/message' ? [event.data.id] : [],
+      ),
+    ).toEqual([follow.id]);
+    expect(
+      terminal.events.filter(
+        (event) =>
+          event.type === 'agent/inbox/spliced' &&
+          event.data.outcome === 'canceled',
+      ),
+    ).toHaveLength(1);
+    expect(fetchModel).toHaveBeenCalledOnce();
+  } finally {
+    fetchModel.mockRestore();
+    await successor.fiber.dispose();
+    await first.fiber.dispose();
+    await rm(root, { recursive: true, force: true });
+  }
+}, 20_000);
 
 it('settles an exact claimed team return whose native turn failed before appending the notice', () => {
   const claim: SessionEvent = {

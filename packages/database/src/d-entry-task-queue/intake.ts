@@ -18,16 +18,160 @@ import {
 import { accountBrandMediaRoot } from '../brand-media/account-root.ts';
 import { readContentPrincipal } from '../content-maintenance.ts';
 import { DataAccessError } from '../data.ts';
+import { hasUnfinishedDEntryTaskWrites } from '../d-entry-a2-write-revocation.ts';
+import { readDEntryLoginDispatchDeadline } from '../d-entry-account-model-selection.ts';
+import { hasUnsettledDEntryRootEffects } from '../d-entry-business-authority.ts';
 import type { DEntryTeamReturn } from '../d-entry-team-returns.ts';
 import { deny } from './errors.ts';
-import { lockQuota, sqlState, visible } from './sql.ts';
+import {
+  lockJoinedUncertainFence,
+  lockQuota,
+  lockTransitionRow,
+  sqlState,
+  visible,
+  writeTransitionRow,
+} from './sql.ts';
 import type { QueueTransactions } from './transactions.ts';
 import { active, queueTransitions } from './transitions.ts';
-import type { DEntryTaskHost, Row, Source } from './types.ts';
+import type {
+  DEntryTaskClaim,
+  DEntryTaskHost,
+  DEntryTaskHostWriter,
+  Row,
+  Source,
+} from './types.ts';
 
 /** Schedule callers provide the A5 transactional check of the exact occurrence.
  * No browser claims, guessed login sessions or native side effects in this callback. */
 import { stageDEntryTaskWake } from './wakeups.ts';
+
+const ownerSkipKey = 'ownerSkipRequest';
+
+function readOwnerSkipRequest(task: Row) {
+  const request = task.input[ownerSkipKey];
+  if (
+    !request ||
+    typeof request !== 'object' ||
+    Array.isArray(request) ||
+    request.attemptId !== task.native_attempt_id ||
+    !UuidSchema.safeParse(request.loginSessionId).success
+  )
+    return null;
+  return request;
+}
+
+function ownerSkipScope(
+  host: DEntryTaskHost,
+  snapshot: DEntryTaskClaim,
+  loginSessionId: string,
+): RequestContext {
+  return {
+    actor: { type: 'user', id: host.personId },
+    organizationId: host.organizationId,
+    workspaceId: snapshot.workspaceId,
+    sessionId: loginSessionId,
+    requestId: snapshot.id,
+    authenticatedAt: new Date().toISOString(),
+    memberships: [],
+  };
+}
+
+async function lockVisibleTask(
+  tx: TransactionSql,
+  scope: RequestContext,
+  taskId: string,
+  threadId: string,
+) {
+  if (!(await readContentPrincipal(scope, tx, true))?.writable) return deny();
+  // Take the same identity, Session, quota and task locks as ordinary intake.
+  const [allowed] = await tx`select q.id from allrice_d_entry_task_queue q
+    where q.id=${taskId} and q.thread_id=${threadId} and ${visible(tx, scope, true)}`;
+  if (!allowed || (await lockQuota(tx, scope.actor.id)) === null)
+    throw new DataAccessError('not_found');
+  const [task] = await tx<Row[]>`select q.* from allrice_d_entry_task_queue q
+    where q.id=${taskId} and q.thread_id=${threadId} and ${visible(tx, scope)}
+      and exists (select 1 from allrice_sessions login
+        where login.id=${scope.sessionId ?? null} and login.user_id=q.person_id
+          and login.revoked_at is null and login.expires_at>clock_timestamp())
+    for update of q`;
+  if (!task) throw new DataAccessError('not_found');
+  return task;
+}
+
+/** A3 holds VM and Host. Admission adds identity and the visible Session,
+ * then both paths lock A4 quota → task → fence. Guest I/O runs after commit. */
+async function lockUncertainSkip(
+  tx: TransactionSql,
+  host: DEntryTaskHost,
+  snapshot: DEntryTaskClaim,
+  scope?: RequestContext,
+) {
+  if (
+    snapshot.state !== 'uncertain' ||
+    snapshot.source !== 'prompt' ||
+    snapshot.generation !== host.generation ||
+    snapshot.vmId !== host.vmId ||
+    snapshot.organizationId !== host.organizationId ||
+    snapshot.personId !== host.personId ||
+    !snapshot.attempt
+  )
+    return null;
+  await tx`select set_config('lock_timeout', '500ms', true),
+    set_config('statement_timeout', '1500ms', true)`;
+  const task = scope
+    ? await lockVisibleTask(tx, scope, snapshot.id, snapshot.threadId)
+    : (await lockQuota(tx, host.personId)) === null
+      ? null
+      : await lockTransitionRow(
+          tx,
+          host,
+          snapshot,
+          queueTransitions.skipUncertain.from,
+          {},
+        );
+  if (
+    !task ||
+    task.state !== 'uncertain' ||
+    task.source !== 'prompt' ||
+    task.claim_id !== snapshot.claimId ||
+    task.claim_generation !== host.generation ||
+    task.claim_instance_id !== host.instanceId ||
+    Number(task.claim_epoch) !== host.leaseEpoch ||
+    task.vm_id !== host.vmId ||
+    task.workspace_id !== snapshot.workspaceId ||
+    task.employee_instance_id !== snapshot.employeeInstanceId ||
+    task.thread_id !== snapshot.threadId ||
+    task.native_session_id !== snapshot.nativeSessionId ||
+    task.native_attempt_id !== snapshot.attempt.attemptId ||
+    !task.native_message_id ||
+    task.native_message_id !== snapshot.attempt.messageId ||
+    task.native_cursor === null ||
+    Number(task.native_cursor) !== snapshot.attempt.cursor
+  )
+    return null;
+  const request = readOwnerSkipRequest(task);
+  if (
+    !request ||
+    (scope
+      ? request.loginSessionId !== scope.sessionId
+      : !UuidSchema.safeParse(request.admittedLoginSessionId).success) ||
+    !(await lockJoinedUncertainFence(tx, task))
+  )
+    return null;
+  const root = {
+    ...host,
+    workspaceId: task.workspace_id,
+    employeeInstanceId: task.employee_instance_id,
+    threadId: task.thread_id,
+    nativeSessionId: task.native_session_id,
+  };
+  if (
+    (await hasUnsettledDEntryRootEffects(tx, root)) ||
+    (await hasUnfinishedDEntryTaskWrites(tx, host, root, false))
+  )
+    return null;
+  return { task, request };
+}
 
 export type AuthorizeQueuedSchedule = (
   tx: TransactionSql,
@@ -133,6 +277,7 @@ export function createIntakeMethods(
   ) {
     signal.throwIfAborted();
     const input = DEntryTaskEnqueueSchema.parse(submitted);
+    if (ownerSkipKey in input.input) return deny();
     return transaction(async (tx) => {
       if (options.requireCutover) {
         const { assertDEntryCutoverAdmission } =
@@ -221,7 +366,7 @@ export function createIntakeMethods(
               ? tx`((input - 'nativeDispatchScopeId' - 'teamReturnAuthorization' - 'teamReturnDisclosedMemberIds') #- '{delegation,callId}') =
                 ((${tx.json(input.input)}::jsonb - 'teamReturnAuthorization') #- '{delegation,callId}')`
               : source === 'prompt'
-                ? tx`input - 'teamReturnDismissed' = ${tx.json(input.input)}::jsonb`
+                ? tx`input - 'teamReturnDismissed' - ${ownerSkipKey} = ${tx.json(input.input)}::jsonb`
                 : tx`input=${tx.json(input.input)}`
           }`;
       if (!prior) throw Error('D_ENTRY_TASK_REQUEST_CONFLICT');
@@ -598,11 +743,18 @@ export function createIntakeMethods(
       );
     },
 
-    read(context: RequestContext, cursor?: string, threadId?: string) {
+    read(
+      context: RequestContext,
+      cursor?: string,
+      threadId?: string,
+      skipTaskId?: string,
+    ) {
       if (!context.sessionId || context.actor.type !== 'user') return deny();
       const after =
         cursor === undefined ? '0' : DEntryTaskQueueCursorSchema.parse(cursor);
       const thread = threadId === undefined ? null : UuidSchema.parse(threadId);
+      const skip =
+        skipTaskId === undefined ? null : UuidSchema.parse(skipTaskId);
       return transaction(async (tx) => {
         let access = context;
         if (!context.workspaceId) {
@@ -658,7 +810,7 @@ export function createIntakeMethods(
           if (current.length !== tasks.length) return deny();
         }
         const page = tasks.slice(0, 100);
-        return DEntryTaskQueueViewSchema.parse({
+        const view = DEntryTaskQueueViewSchema.parse({
           activeLimit: quota?.active_limit ?? D_ENTRY_DEFAULT_ACTIVE_TASK_LIMIT,
           tasks: page.map((row) => ({
             id: row.id,
@@ -671,6 +823,22 @@ export function createIntakeMethods(
           })),
           nextCursor: tasks.length > 100 ? page.at(-1)!.position : null,
         });
+        if (!skip) return view;
+        const [status] = await tx<{ state: DEntryTaskQueueState }[]>`
+          select q.state from allrice_d_entry_task_queue q where q.id=${skip}
+            and q.thread_id=${thread} and ${visible(tx, context)}
+            and exists (select 1 from allrice_sessions login
+              join allrice_users person on person.id=login.user_id and person.status='active'
+              join allrice_organizations organization on organization.id=q.organization_id
+                and organization.archived_at is null
+              where login.id=${context.sessionId} and login.user_id=q.person_id
+                and login.revoked_at is null and login.expires_at>clock_timestamp())`;
+        const skipOutcome = !status
+          ? 'withdrawn'
+          : ['succeeded', 'failed', 'cancelled'].includes(status.state)
+            ? 'settled'
+            : 'pending';
+        return { ...view, skipOutcome };
       });
     },
 
@@ -713,6 +881,142 @@ export function createIntakeMethods(
         });
         return 'cancelled' as const;
       });
+    },
+
+    skipUncertain(context: RequestContext, id: string, threadId: string) {
+      if (!context.sessionId || context.actor.type !== 'user') return deny();
+      const taskId = UuidSchema.parse(id);
+      const thread = UuidSchema.parse(threadId);
+      return transaction(async (tx) => {
+        await tx`select set_config('lock_timeout', '500ms', true),
+          set_config('statement_timeout', '1500ms', true)`;
+        const [address] = await tx<{ workspace_id: string }[]>`
+          select q.workspace_id from allrice_d_entry_task_queue q
+          where q.id=${taskId} and q.thread_id=${thread}
+            and q.person_id=${context.actor.id} and q.organization_id=${context.organizationId}
+            and (${context.workspaceId}::uuid is null or q.workspace_id=${context.workspaceId})
+            and q.source<>'goal' and not (q.input ? 'brandMediaAi')`;
+        if (!address) throw new DataAccessError('not_found');
+        const scope = { ...context, workspaceId: address.workspace_id };
+        const task = await lockVisibleTask(tx, scope, taskId, thread);
+        const { from } = queueTransitions.skipUncertain;
+        if (task.state !== from[0])
+          return task.state === 'succeeded' ||
+            task.state === 'failed' ||
+            task.state === 'cancelled'
+            ? ('already_settled' as const)
+            : ('not_ready' as const);
+
+        if (
+          task.source !== 'prompt' ||
+          !task.native_attempt_id ||
+          !task.native_message_id ||
+          task.native_cursor === null ||
+          !(await lockJoinedUncertainFence(tx, task))
+        )
+          return 'not_ready' as const;
+        const previous = readOwnerSkipRequest(task);
+        const request = {
+          ...previous,
+          attemptId: task.native_attempt_id,
+          loginSessionId: scope.sessionId!,
+        };
+        if (!isDeepStrictEqual(task.input[ownerSkipKey], request)) {
+          await tx`update allrice_d_entry_task_queue
+            set input=jsonb_set(input, array[${ownerSkipKey}]::text[], ${tx.json(request)}),
+              updated_at=clock_timestamp() where id=${task.id}`;
+          await stageDEntryTaskWake(tx, {
+            personId: task.person_id,
+            kind: 'observe',
+            taskId: task.id,
+          });
+        }
+        return 'requested' as const;
+      });
+    },
+
+    async authorizeUncertainSkip(
+      { tx }: DEntryTaskHostWriter,
+      host: DEntryTaskHost,
+      snapshot: DEntryTaskClaim,
+      loginSessionId: string,
+      dispatchDeadline: number,
+      phase: 'record' | 'dispatch',
+    ) {
+      const scope = ownerSkipScope(host, snapshot, loginSessionId);
+      const candidate = await lockUncertainSkip(tx, host, snapshot, scope);
+      if (
+        !candidate ||
+        performance.now() >= dispatchDeadline ||
+        (await readDEntryLoginDispatchDeadline(tx, scope)) < dispatchDeadline
+      )
+        return false;
+      const { task, request } = candidate;
+      if (request.admittedLoginSessionId === loginSessionId) return true;
+      if (phase === 'dispatch') return false;
+      // Record the exact admission before a send so a lost reply can only
+      // recover this attempt's durable Guest cancellation.
+      await tx`update allrice_d_entry_task_queue set
+        input=jsonb_set(input, array[${ownerSkipKey}]::text[],
+          ${tx.json({ ...request, admittedLoginSessionId: loginSessionId })})
+        where id=${task.id}`;
+      return true;
+    },
+
+    async settleUncertainSkip(
+      writer: DEntryTaskHostWriter,
+      host: DEntryTaskHost,
+      snapshot: DEntryTaskClaim,
+      proof: { messageId: string; cursor: number; checkpointId: string },
+      currentLoginSessionId?: string,
+    ) {
+      const { tx } = writer;
+      // A pre-existing durable cancellation needs the current owner's
+      // approval, but never requires sending a new Guest mutation.
+      const scope = currentLoginSessionId
+        ? ownerSkipScope(host, snapshot, currentLoginSessionId)
+        : undefined;
+      const candidate = await lockUncertainSkip(tx, host, snapshot, scope);
+      if (
+        !candidate ||
+        candidate.task.native_message_id !== proof.messageId ||
+        Number(candidate.task.native_cursor) !== proof.cursor ||
+        !/^[a-f0-9]{64}$/.test(proof.checkpointId)
+      )
+        return false;
+      const { task, request } = candidate;
+      await writeTransitionRow(
+        tx,
+        host,
+        task,
+        queueTransitions.skipUncertain.to,
+        {
+          clearCheckpoint: true,
+          input: {
+            ...task.input,
+            [ownerSkipKey]: {
+              ...request,
+              checkpointId: proof.checkpointId,
+              ...(currentLoginSessionId && {
+                reconciledByLoginSessionId: currentLoginSessionId,
+              }),
+            },
+          },
+        },
+        true,
+      );
+      await tx`update allrice_d_entry_account_execution_fences
+        set stage='finished', recovery=null, recovery_generation=null, recovery_cursor=null
+        where person_id=${host.personId} and organization_id=${host.organizationId}
+          and execution_id=${task.id} and vm_id=${host.vmId}
+          and native_session_id=${task.native_session_id} and generation=${host.generation}`;
+      await stageDEntryTaskWake(tx, {
+        personId: host.personId,
+        kind: 'settled',
+        taskId: task.id,
+      });
+      writer.touch();
+      return true;
     },
   };
 }

@@ -1,5 +1,6 @@
 import {
   DEntryDelegationOriginSchema,
+  UuidSchema,
   type DEntryAccountExecutionFence,
   type DEntryAccountHostKey,
   type DEntryEmployeeSessionBinding,
@@ -7,7 +8,10 @@ import {
 } from '@allrice/contracts';
 import {
   assertDEntryAccountHostWriter,
+  createDEntryTaskQueue,
+  databaseErrorCode,
   DataAccessError,
+  DEntryAccountHostFenceError,
   dEntryTeamReturnRequestId,
   getDatabase,
   hasUnsettledDEntryRootEffects,
@@ -17,8 +21,11 @@ import {
   type DEntryAccountHostStore,
   type DEntryTaskCheckpoint,
   type DEntryTaskClaim,
+  type DEntryTaskHostWriter,
 } from '@allrice/database';
+import type { PendingAccountRecovery } from './account-pending-recovery.js';
 import type { DEntryTaskRecoveryAuthority } from './employee-task-queue.js';
+import { deferredPromptFact, waitForPromptFact } from './prompt-observation.js';
 import {
   assertAccountTeamReturn,
   AccountTeamReturnRevoked,
@@ -27,6 +34,164 @@ import {
 } from './account-team-return-authority.js';
 
 const denied = () => new DataAccessError('authorization_denied');
+
+function accountSkipRequest(task: DEntryTaskClaim) {
+  const request = task.input.ownerSkipRequest;
+  if (
+    task.source !== 'prompt' ||
+    !task.attempt ||
+    !request ||
+    typeof request !== 'object' ||
+    Array.isArray(request) ||
+    request.attemptId !== task.attempt.attemptId
+  )
+    return null;
+  const login = UuidSchema.safeParse(request.loginSessionId);
+  return login.success
+    ? {
+        loginSessionId: login.data,
+        recorded: request.admittedLoginSessionId === login.data,
+        hasAdmission: UuidSchema.safeParse(request.admittedLoginSessionId)
+          .success,
+      }
+    : null;
+}
+
+export function accountSkipRequested(task: DEntryTaskClaim) {
+  return accountSkipRequest(task) !== null;
+}
+
+export async function settleRequestedAccountSkip(
+  store: DEntryAccountHostStore,
+  host: DEntryAccountHostKey,
+  task: DEntryTaskClaim,
+  signal: AbortSignal,
+  discard: (
+    target: PendingAccountRecovery,
+    signal: AbortSignal,
+    admission: {
+      loginSessionId: string;
+      send<T>(
+        deadline: number,
+        active: AbortSignal,
+        invoke: (beforeSend: () => void) => Promise<T>,
+      ): Promise<T | null>;
+    },
+  ) => Promise<{
+    messageId: string;
+    cursor: number;
+    checkpointId: string;
+  } | null>,
+) {
+  const request = accountSkipRequest(task);
+  const attempt = task.attempt;
+  if (
+    task.state !== 'uncertain' ||
+    !request ||
+    !attempt?.messageId ||
+    attempt.cursor === null
+  )
+    return false;
+  const { loginSessionId, recorded } = request;
+  let hasAdmission = request.hasAdmission;
+  const queue = createDEntryTaskQueue();
+  const current = () => signal.throwIfAborted();
+  current();
+  try {
+    const proof = await discard(
+      {
+        requestId: task.requestId,
+        nativeSessionId: task.nativeSessionId,
+        messageId: attempt.messageId,
+        cursor: attempt.cursor,
+      },
+      signal,
+      {
+        loginSessionId,
+        async send(deadline, active, invoke) {
+          const assertDeadline = () => {
+            active.throwIfAborted();
+            if (performance.now() >= deadline) throw denied();
+          };
+          const authorize = (
+            writer: DEntryTaskHostWriter,
+            phase: 'record' | 'dispatch',
+          ) =>
+            queue.authorizeUncertainSkip(
+              writer,
+              host,
+              task,
+              loginSessionId,
+              deadline,
+              phase,
+            );
+          if (
+            !recorded &&
+            !(await store.withWriter(
+              host,
+              (writer) => authorize(writer, 'record'),
+              assertDeadline,
+            ))
+          )
+            return null;
+          hasAdmission = true;
+          assertDeadline();
+          const pending = await store.withWriter(
+            host,
+            async (writer) => {
+              if (!(await authorize(writer, 'dispatch'))) return null;
+              assertDeadline();
+              const localSend = deferredPromptFact<void>();
+              const release = () => localSend.resolve();
+              const reply = invoke(() => {
+                assertDeadline();
+                // The hook and request.end share one synchronous stack.
+                // Release the row locks before waiting for the Guest.
+                queueMicrotask(release);
+              });
+              void reply.then(release, release);
+              await waitForPromptFact(
+                localSend.promise,
+                AbortSignal.any([
+                  active,
+                  AbortSignal.timeout(
+                    Math.max(1, Math.ceil(deadline - performance.now())),
+                  ),
+                ]),
+              );
+              return { reply };
+            },
+            current,
+          );
+          return pending ? await pending.reply : null;
+        },
+      },
+    );
+    if (!proof) return false;
+    current();
+    return await store.withWriter(
+      host,
+      (writer) =>
+        queue.settleUncertainSkip(
+          writer,
+          host,
+          task,
+          proof,
+          hasAdmission ? undefined : loginSessionId,
+        ),
+      current,
+    );
+  } catch (error) {
+    current();
+    if (
+      error instanceof DataAccessError ||
+      error instanceof DEntryAccountHostFenceError ||
+      ['55P03', '57014'].includes(databaseErrorCode(error) ?? '')
+    )
+      return false;
+    throw error;
+  }
+}
 
 function login(
   binding: DEntryEmployeeSessionBinding,
@@ -110,8 +275,9 @@ export async function readAccountRecoveryPrompt(
     ))
   )
     return null;
-  // Finding a pending native cut grants no right to resume. A team
-  // return still needs this cut to retire its input after logout.
+  // Empty business ledgers do not settle an accepted native input. Without
+  // its live authority, the owner can later skip the joined uncertain task.
+  // A team return still needs this cut to retire its input after logout.
   if (original.team_return) {
     const issuer = DEntryDelegationOriginSchema.safeParse(original.issuer);
     if (

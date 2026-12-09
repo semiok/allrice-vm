@@ -95,6 +95,7 @@ export async function currentStopLease(
 export function visible(
   tx: TransactionSql,
   context: Pick<RequestContext, 'actor' | 'organizationId' | 'workspaceId'>,
+  lockSession = false,
 ) {
   return tx`q.source<>'goal' and not (q.input ? 'brandMediaAi')
     and q.person_id=${context.actor.id} and q.organization_id=${context.organizationId}
@@ -113,10 +114,34 @@ export function visible(
           where withdrawn.organization_id=a.organization_id and withdrawn.workspace_id=a.workspace_id
             and withdrawn.tenant_employee_id=a.employee_id and not withdrawn.active)
         and s.id=q.thread_id and s.organization_id=q.organization_id and s.owner_id=q.person_id
-        and s.archived_at is null and s.visibility='private' and s.execution_generation='4.0')`;
+        and s.archived_at is null and s.visibility='private' and s.execution_generation='4.0'
+      ${lockSession ? tx`for share of s,e,a,employee` : tx``})`;
+}
+
+/** The A4 quota and task row are already locked. A recovery decision is
+ * written only by a replacement Host after joining its predecessor. An
+ * uncertain attempt on the live generation alone does not prove that. */
+export async function lockJoinedUncertainFence(tx: TransactionSql, task: Row) {
+  const [fence] = await tx<{ generation: string }[]>`
+    select f.generation from allrice_d_entry_account_execution_fences f
+    where f.person_id=${task.person_id} and f.organization_id=${task.organization_id}
+      and f.execution_id=${task.id} and f.vm_id=${task.vm_id}
+      and f.native_session_id=${task.native_session_id}
+      and f.generation=${task.claim_generation} and f.stage='effect-unknown'
+      and f.superseded_by is null
+      and ${task.native_generation}::uuid <> f.generation and exists (
+          select 1 from allrice_d_entry_account_execution_fences prior
+          where prior.person_id=f.person_id and prior.organization_id=f.organization_id
+            and prior.vm_id=f.vm_id and prior.native_session_id=f.native_session_id
+            and prior.execution_id=f.execution_id and prior.superseded_by=f.generation
+            and prior.recovery in ('needs-reconciliation','resume-native')
+      )
+    for update of f`;
+  return fence;
 }
 
 export type TransitionOptions = {
+  input?: Row['input'];
   arm?: DEntryQueuedNativeAttempt['operation'];
   resetAttempt?: true;
   receiptId?: string;
@@ -199,6 +224,7 @@ export async function writeTransitionRow(
             ? tx`checkpoint=null,`
             : tx``
       }
+      ${options.input ? tx`input=${tx.json(options.input)},` : tx``}
       ${priority ? tx`dispatch_position=${priority.next_position},eligible_at=clock_timestamp()+interval '1 second',` : tx``}
       state=${to}, updated_at=clock_timestamp()
     where id=${previous.id}

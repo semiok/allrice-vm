@@ -4,6 +4,7 @@ import { NativeTaskQueueStatus } from '../app/chatflow/4.0/native-task-queue-sta
 import { useNativeTaskQueue } from '../lib/d-entry/use-native-task-queue';
 import '../app/dsh-upstream/design-platform.css';
 import '../app/dsh-upstream/base.css';
+import '@allrice/ui/tokens.css';
 
 const params = new URLSearchParams(location.search);
 if (params.get('theme') === 'dark')
