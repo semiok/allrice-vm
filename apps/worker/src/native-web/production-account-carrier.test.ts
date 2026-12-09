@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type {
   DEntryAccountDirectory,
@@ -1233,12 +1234,38 @@ describe('account browser directory', () => {
           owner: false,
           grants: [
             { ...grant, resource: { kind: 'session', id: foreignId } },
-            grant,
+            {
+              ...grant,
+              actions: ['session/follow', 'session/fork', 'session/page'],
+            },
           ],
         },
         allowed,
       ),
-    ).toEqual({ type: 'baseline', owner: false, grants: [grant] });
+    ).toEqual({
+      type: 'baseline',
+      owner: false,
+      grants: [{ ...grant, actions: ['session/follow', 'session/page'] }],
+    });
+    expect(
+      projectAccountCatalog(
+        'remoteAccess/follow',
+        {
+          type: 'upsert',
+          grant: {
+            ...grant,
+            actions: ['session/page', 'session/fork'],
+          },
+        },
+        allowed,
+      ),
+    ).toEqual({
+      type: 'upsert',
+      grant: {
+        ...grant,
+        actions: ['session/page'],
+      },
+    });
     expect(() =>
       projectAccountCatalog(
         'remoteAccess/follow',
@@ -1706,6 +1733,550 @@ describe('sealed account Goal RPC', () => {
       expect(mutate).toHaveBeenCalledOnce();
     } finally {
       await carrier.close();
+    }
+  });
+});
+
+describe('account command catalog, office preview, and publication terminal mux', () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  async function setupCarrier(options: { goalEnabled?: boolean } = {}) {
+    const life = new AbortController();
+    const host = {
+      organizationId: root.organizationId,
+      personId: root.personId,
+      vmId: root.vmId,
+      instanceId: 'carrier-vm-instance',
+      leaseEpoch: 1,
+      generation: 'carrier-generation',
+    };
+    const employeeInstanceId = '00000000-0000-4000-8000-000000000011';
+    const carrierRoot = { ...root, employeeInstanceId };
+    const origin = {
+      ...carrierRoot,
+      cwd: '/work/employees/' + employeeInstanceId,
+      parentNativeSessionId: null,
+    };
+    vi.spyOn(profile, 'readWorkerEmployeeWebSeal').mockResolvedValue({
+      directory: '/fixture',
+      manifestSha256: 'a'.repeat(64),
+    });
+    vi.spyOn(profile, 'holdReleasedProfile').mockResolvedValue({
+      manifestSha256: 'a'.repeat(64),
+      graph: {},
+      injections: [],
+    } as unknown as Awaited<ReturnType<typeof profile.holdReleasedProfile>>);
+    vi.spyOn(database, 'readDEntryAccountDirectory').mockResolvedValue({
+      roots: [carrierRoot],
+      workspace: {
+        organizationId: root.organizationId,
+        workspaceId: root.workspaceId,
+        viewerId: root.personId,
+        sessions: [],
+        employees: [
+          {
+            id: randomUUID(),
+            instanceId: employeeInstanceId,
+            employeeId: randomUUID(),
+            isDefault: true,
+            currentVersion: {
+              id: '00000000-0000-4000-8000-000000000099',
+              manifest: { name: 'Primary' },
+            },
+            versions: [],
+          },
+        ],
+      },
+    } as unknown as Awaited<
+      ReturnType<typeof database.readDEntryAccountDirectory>
+    >);
+    vi.spyOn(database, 'readDEntryEmployeeSessionOrigin').mockImplementation(
+      async ({ nativeSessionId }) =>
+        nativeSessionId === root.nativeSessionId
+          ? ({ binding: origin } as unknown as Awaited<
+              ReturnType<typeof database.readDEntryEmployeeSessionOrigin>
+            >)
+          : null,
+    );
+    vi.spyOn(
+      database,
+      'requireDEntryAccountSessionChangeRoot',
+    ).mockResolvedValue({
+      identity: {
+        organizationId: root.organizationId,
+        workspaceId: root.workspaceId,
+        personId: root.personId,
+        employeeInstanceId,
+        employeeRevision: 2,
+        employeeVersionId: '00000000-0000-4000-8000-000000000099',
+        threadId: root.threadId,
+      },
+      rootNativeSessionId: root.nativeSessionId,
+      rootOriginDigest: 'root-origin-digest',
+      rootBindingRef: 'root-binding-ref',
+    } as unknown as Awaited<
+      ReturnType<typeof database.requireDEntryAccountSessionChangeRoot>
+    >);
+    const authorityRevoke = new AbortController();
+    vi.spyOn(database, 'watchDEntryIdentityAuthority').mockImplementation(
+      async (_context, _input, _identity, signal) =>
+        ({
+          revoked: AbortSignal.any([signal, authorityRevoke.signal]),
+          async close() {},
+        }) as Awaited<ReturnType<typeof database.watchDEntryIdentityAuthority>>,
+    );
+    vi.spyOn(database, 'subscribeDEntryScopedChanges').mockImplementation(
+      async () => ({
+        async throughCommit() {},
+        close: () => true,
+      }),
+    );
+
+    const terminalIds = new Set<string>();
+    const terminalInputs: unknown[] = [];
+    const terminalStreamControllers: {
+      push: (value: unknown) => void;
+      end: () => void;
+    }[] = [];
+    const closeScope = vi.fn(async () => {
+      terminalIds.clear();
+    });
+    const invokePage = vi.fn(
+      async (
+        call: { endpoint: string; args: Record<string, unknown> },
+        signal: AbortSignal,
+      ) => {
+        signal.throwIfAborted();
+        if (call.endpoint === 'commands/list') {
+          return {
+            value: [
+              { name: 'file', description: 'Attach' },
+              { name: 'plan', description: 'Plan mode' },
+              { name: 'compact', description: 'Compact history' },
+              { name: 'goal', description: 'Goal' },
+              { name: 'model', description: 'Model' },
+              { name: 'export', description: 'Export' },
+            ],
+            attachments: [],
+          };
+        }
+        if (call.endpoint === 'terminal/create') {
+          const req = call.args.request as { id: string };
+          terminalIds.add(req.id);
+          return {
+            value: { id: req.id, state: 'running' },
+            attachments: [],
+          };
+        }
+        if (call.endpoint === 'terminal/list') {
+          return {
+            value: [...terminalIds].map((id) => ({ id })),
+            attachments: [],
+          };
+        }
+        if (call.endpoint === 'terminal/close') {
+          terminalIds.delete(String(call.args.id));
+          return { value: null, attachments: [] };
+        }
+        return { value: null, attachments: [] };
+      },
+    );
+    const streamPage = vi.fn(
+      (
+        call: {
+          scopeId: string;
+          endpoint: string;
+          args: Record<string, unknown>;
+        },
+        signal: AbortSignal,
+      ) => {
+        const queue: unknown[] = [];
+        let done = false;
+        let wake: (() => void) | undefined;
+        const notify = () => {
+          const next = wake;
+          wake = undefined;
+          next?.();
+        };
+        const ctrl = {
+          push(value: unknown) {
+            queue.push(value);
+            notify();
+          },
+          end() {
+            done = true;
+            notify();
+          },
+        };
+        terminalStreamControllers.push(ctrl);
+        if (call.endpoint === 'terminal/retain') {
+          queue.push({ type: 'retained' });
+        } else if (call.endpoint === 'terminal/attach') {
+          queue.push({
+            type: 'snapshot',
+            info: { id: call.args.id, state: 'running', title: 'bash' },
+            writable: true,
+            screen: '',
+          });
+        }
+        signal.addEventListener('abort', notify, { once: true });
+        return {
+          send(frame: { type: string; value?: unknown }) {
+            terminalInputs.push(frame);
+            if (
+              frame.type === 'input' &&
+              frame.value &&
+              typeof frame.value === 'object' &&
+              'sequence' in frame.value
+            ) {
+              const seq = (frame.value as { sequence: number }).sequence;
+              ctrl.push({ type: 'ack', sequence: seq });
+              if ('data' in frame.value) {
+                ctrl.push({
+                  type: 'output',
+                  sequence: seq,
+                  data: String((frame.value as { data: string }).data),
+                });
+              }
+            }
+          },
+          async *[Symbol.asyncIterator]() {
+            while (!signal.aborted) {
+              while (queue.length) {
+                if (signal.aborted) return;
+                yield { scopeId: call.scopeId, value: queue.shift() };
+              }
+              if (done || signal.aborted) return;
+              await new Promise<void>((resolve) => {
+                wake = resolve;
+              });
+            }
+          },
+        };
+      },
+    );
+    const acquirePrincipal = vi.fn(() => ({
+      async run() {
+        return { revoked: life.signal, invokePage, streamPage };
+      },
+      close: closeScope,
+    }));
+    const native = {
+      host,
+      jobId: 'carrier-job',
+      assertCurrent: vi.fn(async () => {}),
+      revoked: life.signal,
+      owner: { acquirePrincipal },
+      ...(options.goalEnabled && {
+        goal: {
+          get: vi.fn(),
+          mutate: vi.fn(),
+          command: vi.fn(),
+          pause: vi.fn(),
+          clear: vi.fn(),
+        },
+      }),
+    } as unknown as Awaited<
+      ReturnType<Parameters<typeof createProductionAccountCarrier>[0]>
+    >;
+    const context = {
+      requestId: randomUUID(),
+      sessionId: 'login-session-1',
+      actor: { type: 'user', id: root.personId },
+      organizationId: root.organizationId,
+      workspaceId: root.workspaceId,
+      memberships: [],
+      authenticatedAt: new Date().toISOString(),
+    } satisfies RequestContext;
+    const carrier = await createProductionAccountCarrier(async () => native)({
+      host: native.host,
+      jobId: native.jobId,
+      context,
+      workspaceId: root.workspaceId,
+      initial: carrierRoot,
+      signal: life.signal,
+    });
+    const rpc = async (method: string, args: object) => {
+      const response = await carrier.rpc(
+        context,
+        {
+          accountId: 'test-account',
+          endpoint: method,
+          envelope: JSON.stringify({
+            type: 'client-request',
+            rpcId: 'rpc-' + method,
+            method,
+            payload: { args },
+          }),
+        },
+        life.signal,
+      );
+      return (await response.json()).result;
+    };
+    return {
+      carrier,
+      context,
+      life,
+      rpc,
+      acquirePrincipal,
+      streamPage,
+      closeScope,
+      terminalInputs,
+      terminalStreamControllers,
+      authorityRevoke,
+    };
+  }
+
+  it('filters /plan and /compact from commands/list while keeping /goal tied to native.goal', async () => {
+    const withoutGoal = await setupCarrier({ goalEnabled: false });
+    try {
+      const result = await withoutGoal.rpc('commands/list', {
+        agentId: root.nativeSessionId,
+      });
+      expect(result).toEqual({
+        ok: true,
+        value: [
+          { name: 'file', description: 'Attach' },
+          { name: 'model', description: 'Model' },
+        ],
+      });
+    } finally {
+      await withoutGoal.carrier.close();
+    }
+
+    const withGoal = await setupCarrier({ goalEnabled: true });
+    try {
+      const result = await withGoal.rpc('commands/list', {
+        agentId: root.nativeSessionId,
+      });
+      expect(result).toEqual({
+        ok: true,
+        value: [
+          { name: 'file', description: 'Attach' },
+          { name: 'goal', description: 'Goal' },
+          { name: 'model', description: 'Model' },
+        ],
+      });
+    } finally {
+      await withGoal.carrier.close();
+    }
+  });
+
+  it('returns explicit gateway/invocation-unavailable for officeToPdf and rejects unauthorized paths', async () => {
+    const f = await setupCarrier();
+    try {
+      expect(await f.rpc('officeToPdf/generation', {})).toEqual({
+        ok: false,
+        error: {
+          code: 'gateway/invocation-unavailable',
+          message: 'Office document preview is unavailable.',
+          details: { endpoint: 'officeToPdf/generation' },
+        },
+      });
+      expect(
+        await f.rpc('officeToPdf/render', {
+          workspaceFileScopeId: root.nativeSessionId,
+          path: 'report.docx',
+          priority: 'foreground',
+        }),
+      ).toEqual({
+        ok: false,
+        error: {
+          code: 'gateway/invocation-unavailable',
+          message: 'Office document preview is unavailable.',
+          details: { endpoint: 'officeToPdf/render' },
+        },
+      });
+      expect(
+        await f.rpc('officeToPdf/render', {
+          workspaceFileScopeId: foreignId,
+          path: 'report.docx',
+          priority: 'foreground',
+        }),
+      ).toMatchObject({
+        ok: false,
+        error: { code: 'gateway/forbidden' },
+      });
+      expect(
+        await f.rpc('officeToPdf/render', {
+          workspaceFileScopeId: root.nativeSessionId,
+          path: '../etc/passwd',
+          priority: 'foreground',
+        }),
+      ).toMatchObject({
+        ok: false,
+        error: { code: 'gateway/forbidden' },
+      });
+    } finally {
+      await f.carrier.close();
+    }
+  });
+
+  it('runs terminal/retain and terminal/attach over publication mux on the exact terminal owner scope', async () => {
+    const f = await setupCarrier();
+    try {
+      expect(
+        await f.rpc('terminal/create', {
+          agentId: root.nativeSessionId,
+          request: { id: 'term-1', cols: 80, rows: 24 },
+        }),
+      ).toMatchObject({ ok: true, value: { id: 'term-1', state: 'running' } });
+      expect(f.acquirePrincipal).toHaveBeenCalledTimes(1);
+
+      const sent: { frame: Record<string, unknown>; sources: unknown }[] = [];
+      const incomingQueue: Record<string, unknown>[] = [];
+      let wakeIncoming: (() => void) | undefined;
+      let incomingDone = false;
+      const pushIncoming = (msg: Record<string, unknown>) => {
+        incomingQueue.push(msg);
+        const w = wakeIncoming;
+        wakeIncoming = undefined;
+        w?.();
+      };
+      const muxStop = new AbortController();
+      const muxDone = f.carrier
+        .mux({
+          signal: muxStop.signal,
+          publication: true,
+          current: async () => f.context,
+          publish: async () => {},
+          incoming: {
+            async *[Symbol.asyncIterator]() {
+              while (!muxStop.signal.aborted) {
+                while (incomingQueue.length) {
+                  yield incomingQueue.shift() as never;
+                }
+                if (incomingDone) return;
+                await new Promise<void>((resolve) => {
+                  wakeIncoming = resolve;
+                });
+              }
+            },
+          },
+          async send(raw, _assertObserved, _caller, _publish, sources) {
+            sent.push({ frame: JSON.parse(raw), sources });
+          },
+        })
+        .catch((error: unknown) => {
+          if (!muxStop.signal.aborted) throw error;
+        });
+
+      // Unowned terminal id yields terminal/unavailable without opening Guest stream.
+      pushIncoming({
+        type: 'open',
+        streamId: 'missing-retain',
+        endpoint: 'terminal/retain',
+        payload: { args: { sessionId: root.nativeSessionId, id: 'unknown-t' } },
+      });
+      await vi.waitFor(() =>
+        expect(sent).toContainEqual(
+          expect.objectContaining({
+            frame: expect.objectContaining({
+              type: 'error',
+              streamId: 'missing-retain',
+              error: expect.objectContaining({ code: 'terminal/unavailable' }),
+            }),
+          }),
+        ),
+      );
+      expect(f.streamPage).not.toHaveBeenCalled();
+
+      // Retain and attach the owned terminal on the exact same owner scope.
+      pushIncoming({
+        type: 'open',
+        streamId: 'retain-1',
+        endpoint: 'terminal/retain',
+        payload: { args: { sessionId: root.nativeSessionId, id: 'term-1' } },
+      });
+      pushIncoming({
+        type: 'open',
+        streamId: 'attach-1',
+        endpoint: 'terminal/attach',
+        payload: { args: { agentId: root.nativeSessionId, id: 'term-1' } },
+      });
+      await vi.waitFor(() => {
+        expect(sent).toContainEqual(
+          expect.objectContaining({
+            frame: {
+              type: 'item',
+              streamId: 'retain-1',
+              value: { type: 'retained' },
+            },
+            sources: [
+              expect.objectContaining({
+                employeeInstanceId: '00000000-0000-4000-8000-000000000011',
+                employeeVersionId: '00000000-0000-4000-8000-000000000099',
+                employeeRevision: 2,
+                threadId: root.threadId,
+                nativeSessionId: root.nativeSessionId,
+              }),
+            ],
+          }),
+        );
+        expect(sent).toContainEqual(
+          expect.objectContaining({
+            frame: expect.objectContaining({
+              type: 'item',
+              streamId: 'attach-1',
+              value: expect.objectContaining({ type: 'snapshot' }),
+            }),
+          }),
+        );
+      });
+      // Still the single terminalOwner principal scope (no duplicate acquirePrincipal).
+      expect(f.acquirePrincipal).toHaveBeenCalledTimes(1);
+
+      // Send write and resize uplink inputs and verify ack + echoed output.
+      pushIncoming({
+        type: 'item',
+        streamId: 'attach-1',
+        value: { type: 'write', sequence: 1, data: 'echo hi\r' },
+      });
+      pushIncoming({
+        type: 'item',
+        streamId: 'attach-1',
+        value: { type: 'resize', sequence: 2, cols: 100, rows: 30 },
+      });
+      await vi.waitFor(() =>
+        expect(sent).toContainEqual(
+          expect.objectContaining({
+            frame: {
+              type: 'item',
+              streamId: 'attach-1',
+              value: { type: 'output', sequence: 1, data: 'echo hi\r' },
+            },
+          }),
+        ),
+      );
+      expect(f.terminalInputs).toEqual([
+        {
+          type: 'input',
+          value: { type: 'write', sequence: 1, data: 'echo hi\r' },
+        },
+        {
+          type: 'input',
+          value: { type: 'resize', sequence: 2, cols: 100, rows: 30 },
+        },
+      ]);
+
+      // Cancel streams and close mux cleanly.
+      pushIncoming({ type: 'cancel', streamId: 'attach-1' });
+      pushIncoming({ type: 'cancel', streamId: 'retain-1' });
+      incomingDone = true;
+      muxStop.abort();
+      wakeIncoming?.();
+      await muxDone;
+
+      // Close terminal and verify owner scope sweeps and closes.
+      expect(
+        await f.rpc('terminal/close', {
+          agentId: root.nativeSessionId,
+          id: 'term-1',
+        }),
+      ).toMatchObject({ ok: true });
+      expect(f.closeScope).toHaveBeenCalledOnce();
+    } finally {
+      await f.carrier.close();
     }
   });
 });

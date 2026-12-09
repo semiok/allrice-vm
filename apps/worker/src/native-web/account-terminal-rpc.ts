@@ -41,7 +41,10 @@ export function accountTerminalRequest(
       ? z
           .object({ request: z.object({ id: z.string().min(1).max(128) }) })
           .parse(args).request.id
-      : endpoint === 'terminal/close'
+      : endpoint === 'terminal/close' ||
+          endpoint === 'terminal/attach' ||
+          endpoint === 'terminal/retain' ||
+          endpoint === 'terminal/rename'
         ? z.object({ id: z.string().min(1).max(128) }).parse(args).id
         : undefined;
   return { args, sessionId, terminalId };

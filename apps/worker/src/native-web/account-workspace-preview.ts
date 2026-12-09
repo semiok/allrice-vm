@@ -16,10 +16,47 @@ const deny = () => new DataAccessError('authorization_denied');
 const workRoot = '/work/employees';
 const employeeId = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 
+const officePreviewEndpoints = new Set([
+  'officeToPdf/generation',
+  'officeToPdf/render',
+]);
+const officePreviewGenerationRequest = z.strictObject({
+  args: z.strictObject({}),
+});
+const officePreviewRenderRequest = z.strictObject({
+  args: z.strictObject({
+    workspaceFileScopeId: z.string().min(1).max(256),
+    path: z.string().min(1).max(512),
+    priority: z.enum(['foreground', 'background']),
+  }),
+});
+
 export function isAccountPreviewEndpoint(
   endpoint: string,
 ): endpoint is PreviewEndpoint {
   return Object.hasOwn(endpoints, endpoint);
+}
+
+export function isAccountOfficePreviewEndpoint(
+  endpoint: string,
+): endpoint is 'officeToPdf/generation' | 'officeToPdf/render' {
+  return officePreviewEndpoints.has(endpoint);
+}
+
+export function accountOfficePreviewRequest(
+  method: 'officeToPdf/generation' | 'officeToPdf/render',
+  payload: unknown,
+) {
+  if (method === 'officeToPdf/generation') {
+    officePreviewGenerationRequest.parse(payload);
+    return { method } as const;
+  }
+  const { args } = officePreviewRenderRequest.parse(payload);
+  return {
+    method,
+    sessionId: args.workspaceFileScopeId,
+    path: args.path,
+  } as const;
 }
 
 function validateSpelling(path: string, fromBase = false) {

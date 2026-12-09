@@ -104,6 +104,7 @@ import {
   sendDEntryHttpProblem,
 } from './http.js';
 import { accountResponseGuard } from '../native-web/account-response-guard.js';
+import { isAccountPreviewEndpoint } from '../native-web/account-workspace-preview.js';
 import type {
   AccountDelegationStatuses,
   AccountDelegationStatusRead,
@@ -2036,12 +2037,19 @@ export function createDEntryAccountWorkbenchHandlers(
               .end(body, guard ? release : undefined);
             writing = Boolean(guard);
           };
-          if (guard && capture.owner) {
-            // These responses rely on a mutable Team or preview proof local
+          const previewGuard =
+            guard &&
+            'verify' in guard &&
+            isAccountPreviewEndpoint(rpc.endpoint);
+          if (guard && capture.owner && !previewGuard) {
+            // These responses rely on a mutable Team proof local
             // to the producer. Their existing guard cannot cover a Web send.
             throw denied();
           }
           if (capture.owner) {
+            // Preview snapshots already ran post-read authorizePreview before
+            // returning here; publishBody extends the exact root + colleague
+            // proof through Web's final send while guard.release holds capacity.
             if (rpc.endpoint === 'session/list' && reply.ok) {
               if (contentType !== 'application/json') throw unavailable();
               const frame = serverResponseSchema.parse(
