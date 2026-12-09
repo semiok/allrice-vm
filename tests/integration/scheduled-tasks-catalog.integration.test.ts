@@ -15,15 +15,16 @@ import {
   initializeNativeOncePartition,
   initializeNativeRecurringPartition,
 } from '@allrice/database';
-import * as database from '../../../../../../packages/database/src/core/client.ts';
-import { approveSyntheticCurrentEmployeeExecution } from '../../../../../../packages/database/src/current-execution.fixture.ts';
-import { createRunAuthorityFixture } from '../../../../../../packages/database/src/run-authority.fixture.ts';
-import { createRuntimeFixtureDatabase } from '../../../../../../packages/database/src/runtime.fixture.ts';
-import { GET as detail } from './[taskId]/route';
-import { GET as list } from './route';
+import * as database from '../../packages/database/src/core/client.ts';
+import { approveSyntheticCurrentEmployeeExecution } from '../../packages/database/src/current-execution.fixture.ts';
+import { createRunAuthorityFixture } from '../../packages/database/src/run-authority.fixture.ts';
+import { createRuntimeFixtureDatabase } from '../../packages/database/src/runtime.fixture.ts';
+import { GET as detail } from '../../apps/web/app/api/v1/scheduled-tasks/[taskId]/route';
+import { GET as list } from '../../apps/web/app/api/v1/scheduled-tasks/route';
 
 const credentials = vi.hoisted(() => ({ token: '' }));
-vi.mock('next/headers', () => ({
+// Resolve the same Next module as the route; the fixture uses real PG login.
+vi.mock('../../apps/web/node_modules/next/headers.js', () => ({
   async cookies() {
     return {
       get(name: string) {

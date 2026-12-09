@@ -11,16 +11,16 @@ import {
 } from '@allrice/database';
 import { TYPERT_REMOTE } from '@deepseek-ai/dsh-schedule/remote';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import * as database from '../../../../packages/database/src/core/client.ts';
-import { createRunAuthorityFixture } from '../../../../packages/database/src/run-authority.fixture.ts';
-import { createRuntimeFixtureDatabase } from '../../../../packages/database/src/runtime.fixture.ts';
-import { createEmployeeSessionAuthority } from './employee-session-authority.js';
-import type { NativeWebOwner } from './owner.js';
-import { deferredPromptFact } from './prompt-observation.js';
+import * as database from '../../../packages/database/src/core/client.ts';
+import { createRunAuthorityFixture } from '../../../packages/database/src/run-authority.fixture.ts';
+import { createRuntimeFixtureDatabase } from '../../../packages/database/src/runtime.fixture.ts';
+import { createEmployeeSessionAuthority } from '../src/native-web/employee-session-authority.js';
+import type { NativeWebOwner } from '../src/native-web/owner.js';
+import { deferredPromptFact } from '../src/native-web/prompt-observation.js';
 import {
   lockAccountSchedule,
   readProductionAccountSchedule,
-} from './production-account-schedules.js';
+} from '../src/native-web/production-account-schedules.js';
 
 describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
   'production account schedule authority on PostgreSQL',
