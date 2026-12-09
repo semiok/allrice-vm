@@ -10,8 +10,14 @@ import type {
   LlmResolvedModelInfo,
   StreamChunk,
 } from '@deepseek-ai/dsh-llm';
+import type {
+  BrandMediaHistoryProof,
+  BrandMediaMemoryFrames,
+} from '@allrice/contracts';
 import {
   isModelCallReference,
+  MODEL_BRAND_MEDIA_MEMORY_FIELD,
+  MODEL_BRAND_MEDIA_MEMORY_HEADER,
   MODEL_CALL_REFERENCE_HEADER,
   MODEL_CALL_RECIPIENT_HEADER,
   MODEL_GATEWAY_CONTRACT_VERSION,
@@ -34,6 +40,7 @@ type TeamModelProof = TeamHistory & {
   validateToolCallIds?: true;
   assertCurrent?(signal: AbortSignal): Promise<void>;
   recordDispatch?(): void;
+  recordBrandMediaMemory?(digest: string): void;
 };
 
 type ManagedGuestModelCall = {
@@ -49,6 +56,8 @@ type ManagedGuestModelCall = {
   prepareBrandMediaModelRequest?(request: GenerateOptions): Promise<{
     request: GenerateOptions;
     grant?: string;
+    history?: BrandMediaHistoryProof[];
+    memoryFrames?: BrandMediaMemoryFrames;
   }>;
   prepareTeamModelRequest?(request: GenerateOptions): Promise<
     | ({
@@ -70,6 +79,7 @@ type ManagedGuestModelCall = {
         teamGrantEpoch?: string;
         subagentGrantEpoch?: string;
         brandMediaGrant?: string;
+        brandMediaHistory?: readonly BrandMediaHistoryProof[];
       } & TeamHistory
     >,
     signal: AbortSignal,
@@ -257,6 +267,7 @@ export class GatewayLlmAdapter extends LlmAdapter {
         : options.signal;
     let release: (() => void | Promise<void>) | undefined;
     let validateToolCallIds: true | undefined;
+    let recordBrandMediaMemory: TeamModelProof['recordBrandMediaMemory'];
     try {
       if (this.managed) {
         const { provider, model, sessionId } = options;
@@ -295,6 +306,7 @@ export class GatewayLlmAdapter extends LlmAdapter {
             subagentGrantEpoch: team.subagentGrantEpoch,
           }),
           ...(brand?.grant && { brandMediaGrant: brand.grant }),
+          ...(brand?.history?.length && { brandMediaHistory: brand.history }),
         };
         const issued = this.managed.managedStream
           ? await this.managed.resolveCallReference(
@@ -327,6 +339,25 @@ export class GatewayLlmAdapter extends LlmAdapter {
           throw new ModelGatewayError('BINDING_INVALID');
         team?.recordDispatch?.();
         validateToolCallIds = team?.validateToolCallIds;
+        recordBrandMediaMemory = team?.recordBrandMediaMemory;
+        if (brand?.memoryFrames?.length) {
+          const frames = new Map(
+            brand.memoryFrames.map(({ messageId, digest }) => [
+              messageId,
+              digest,
+            ]),
+          );
+          options = {
+            ...options,
+            messages: options.messages.map((message) => {
+              const digest =
+                message.role === 'assistant' && frames.get(message.id);
+              return digest
+                ? { ...message, [MODEL_BRAND_MEDIA_MEMORY_FIELD]: digest }
+                : message;
+            }),
+          };
+        }
       }
       yield* this.streamRequest(
         options,
@@ -335,6 +366,7 @@ export class GatewayLlmAdapter extends LlmAdapter {
         recipient,
         managedSelection,
         validateToolCallIds,
+        recordBrandMediaMemory,
       );
     } finally {
       await release?.();
@@ -347,6 +379,7 @@ export class GatewayLlmAdapter extends LlmAdapter {
     recipient: string | undefined,
     managedSelection: string | undefined,
     validateToolCallIds: true | undefined,
+    recordBrandMediaMemory: TeamModelProof['recordBrandMediaMemory'],
   ): AsyncIterable<StreamChunk> {
     const {
       messages,
@@ -410,6 +443,10 @@ export class GatewayLlmAdapter extends LlmAdapter {
     let terminal = false;
     let exhausted = false;
     try {
+      signal?.throwIfAborted();
+      const memory = response.headers.get(MODEL_BRAND_MEDIA_MEMORY_HEADER);
+      if (response.ok && memory && /^sha256:[a-f0-9]{64}$/u.test(memory))
+        recordBrandMediaMemory?.(memory);
       for (;;) {
         signal?.throwIfAborted();
         const result = await reader.read();

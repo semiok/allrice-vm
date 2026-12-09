@@ -134,6 +134,9 @@ type Installed = Awaited<
   assertCall: ModelGatewayAuthority['assertCall'];
   hasAccountAttribution(call: ModelCallBinding): boolean;
   requiresCompleteModelRequest(call: ModelCallBinding): boolean;
+  recordsBrandMediaMemory: NonNullable<
+    ModelGatewayAuthority['recordsBrandMediaMemory']
+  >;
   teamModelDispatchGuard: NonNullable<
     ProductionNativeModelExecution['authority']['teamModelDispatchGuard']
   >;
@@ -204,9 +207,17 @@ export function createProductionNativeModelExecution(
       requiresCompleteModelRequest(call) {
         return installed?.requiresCompleteModelRequest(call) ?? false;
       },
-      lockAccountExecution(call, signal, transaction) {
+      recordsBrandMediaMemory(call) {
+        return installed?.recordsBrandMediaMemory(call) ?? false;
+      },
+      lockAccountExecution(call, signal, transaction, readLockedPrincipal) {
         if (!installed) return reject();
-        return installed.lockAccountExecution(call, signal, transaction);
+        return installed.lockAccountExecution(
+          call,
+          signal,
+          transaction,
+          readLockedPrincipal,
+        );
       },
       teamModelDispatchGuard(call, signal) {
         if (!installed) return reject();
@@ -2905,11 +2916,33 @@ export function createProductionNativeModelExecution(
             calls.get(call.native.callId)?.account?.brandMediaGrant,
           );
         },
+        recordsBrandMediaMemory(call) {
+          const entry = calls.get(call.native.callId);
+          if (
+            !entry?.account ||
+            call.native.attemptKind !== 'assistant' ||
+            call.native.parentSessionId ||
+            call.native.scheduledMessageIds ||
+            call.native.scheduledOnly ||
+            call.native.goal ||
+            call.native.brandMediaAi ||
+            entry.account.rootRelay ||
+            call.context.actor.type !== 'user'
+          )
+            return false;
+          if (
+            !entry.delivery ||
+            !entry.persisted ||
+            JSON.stringify(call) !== JSON.stringify(entry.call)
+          )
+            return reject();
+          return true;
+        },
         teamModelDispatchGuard(call, signal) {
           const entry = calls.get(call.native.callId);
           const lock = entry?.account?.lockPluginModelDispatch;
           if (!lock) return;
-          return async (tx) => {
+          return async (tx, writer, readLockedPrincipal) => {
             if (
               calls.get(call.native.callId) !== entry ||
               !entry.delivery ||
@@ -2917,12 +2950,19 @@ export function createProductionNativeModelExecution(
               JSON.stringify(call) !== JSON.stringify(entry.call)
             )
               return reject();
-            return withLinkedAbortSignal([signal, entry.delivery], (active) =>
-              lock(active, tx as BusinessTransaction),
+            return withLinkedAbortSignal(
+              [signal, writer ?? signal, entry.delivery],
+              (active) =>
+                lock(active, tx as BusinessTransaction, readLockedPrincipal),
             );
           };
         },
-        async lockAccountExecution(call, signal, transaction) {
+        async lockAccountExecution(
+          call,
+          signal,
+          transaction,
+          readLockedPrincipal,
+        ) {
           const entry = calls.get(call.native.callId);
           if (
             !entry?.account ||
@@ -2936,6 +2976,7 @@ export function createProductionNativeModelExecution(
           return await entry.account.lockAdmission(
             current,
             transaction as BusinessTransaction,
+            readLockedPrincipal,
           );
         },
         hasAccountAttribution(call) {

@@ -2,12 +2,18 @@ import type { getDatabase } from '@allrice/database';
 import { createHash } from 'node:crypto';
 import {
   MemoryOrdinalInputSchema,
+  MemoryOrdinalOutsideIndexError,
   RememberPersonalMemoryInputSchema,
   memoryIndexInlinePolicy,
   memoryIndexPolicy,
+  personalMemoryDetailsMaximum,
+  personalMemorySummaryMaximum,
   type RequestContext,
 } from '@allrice/contracts';
-import { createNativeEmployeeMemoryHost } from '@allrice/database';
+import {
+  createNativeEmployeeMemoryHost,
+  MemoryContextError,
+} from '@allrice/database';
 import type { ModelDispatchAuthority } from '@allrice/model-gateway';
 import { z } from 'zod';
 import type { NativeMemoryToolResult } from '../native-web/prompt-observation.js';
@@ -134,17 +140,69 @@ export async function executeProductionNativeMemoryTool(
   input: unknown,
   signal: AbortSignal,
 ): Promise<NativeMemoryToolResult> {
-  if (toolId === 'memory_read')
+  signal.throwIfAborted();
+  if (toolId === 'memory_read') {
+    const ordinal = MemoryOrdinalInputSchema.safeParse(input);
+    if (!ordinal.success)
+      return {
+        outcome: 'rejected',
+        code: 'TOOL_INPUT_INVALID',
+        text: 'number 必须是本轮记忆索引里出现的编号，范围为 1–100 的整数。',
+      };
+    try {
+      return {
+        outcome: 'result',
+        text: await tools.readOrdinal(context, target, ordinal.data, signal),
+      };
+    } catch (error) {
+      signal.throwIfAborted();
+      if (error instanceof MemoryOrdinalOutsideIndexError)
+        return {
+          outcome: 'rejected',
+          code: error.code,
+          text: 'number 不在本轮记忆索引中。请选择当前索引中标有说明的编号。',
+        };
+      if (
+        error instanceof MemoryContextError &&
+        error.code === 'MEMORY_CONTEXT_BUDGET_EXHAUSTED'
+      )
+        return {
+          outcome: 'rejected',
+          code: error.code,
+          text: '本轮记忆读取预算不足。请优先用已读内容，仅在剩余预算允许时读取更短的条目。',
+        };
+      throw error;
+    }
+  }
+  const candidate = RememberPersonalMemoryInputSchema.safeParse(input);
+  if (!candidate.success) {
+    const fields = new Set(candidate.error.issues.map(({ path }) => path[0]));
+    const text = [
+      ...(fields.has('summary')
+        ? [
+            `summary 去掉首尾空白后须为 1–${personalMemorySummaryMaximum} 个 Unicode 字符。`,
+          ]
+        : []),
+      ...(fields.has('details')
+        ? [
+            `details 可留空，最多 ${personalMemoryDetailsMaximum} 个 Unicode 字符。`,
+          ]
+        : []),
+      ...(fields.has('memoryClass')
+        ? ['memoryClass 请使用工具声明中的可选值。']
+        : []),
+    ].join(' ');
     return {
-      outcome: 'result',
-      text: await tools.readOrdinal(context, target, input, signal),
+      outcome: 'rejected',
+      code: 'TOOL_INPUT_INVALID',
+      text: text || '请按工具声明填写 summary、details 和 memoryClass。',
     };
-  const candidate = RememberPersonalMemoryInputSchema.parse(input);
+  }
   try {
     return {
       outcome: 'result',
       text: JSON.stringify(
-        await tools.remember(context, target, candidate, signal),
+        await tools.remember(context, target, candidate.data, signal),
       ),
     };
   } catch {

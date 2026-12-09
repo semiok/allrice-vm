@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
   sameDEntryAccountHost,
+  DEntryPageRpcRequestSchema,
   type DEntryAccountBootstrap,
   type DEntryAccountDirectory,
   type DEntryAccountWorkbenchRoot,
@@ -27,6 +28,7 @@ import {
   publishDEntryBrandMediaBootstrap,
   readDEntryAccountDirectory,
   readDEntryDelegationTeam,
+  readDEntrySessionPublicationSource,
   requireDEntryNativeIdentity,
   subscribeDEntryEmployeeArchive,
   writeDEntryAccountSessionMetadata,
@@ -39,9 +41,12 @@ import {
   PostgresPersonVmStore,
   withLinkedAbortSignal,
 } from '@allrice/person-vm';
+import { TYPERT_REMOTE as Workspace } from '@deepseek-ai/dsh-api-workspace-controller/remote';
+import { clientRequestSchema } from '@deepseek-ai/dsh-client-connection';
 import type { VmStartupMemoryWait } from '../memory-gate.js';
 import type { BusinessTransaction } from '../person-vm/production-dentry-business.js';
 import { joinsAccountPresentationWrite } from '../native-web/account-presentation-rpc.js';
+import { encodeResult } from './principal-page-rpc.js';
 import {
   AccountWorkbenchHostLost,
   type createStageAAccountPersonVm,
@@ -108,6 +113,9 @@ export function routeDEntryAccountWorkbenchRpc(
 }
 
 const denied = () => new DataAccessError('authorization_denied');
+const archiveEndpoint = Workspace.methods['workspace/archiveSession'];
+const archiveInput = archiveEndpoint.input({ strict: true }).create();
+const archiveResult = archiveEndpoint.result.create();
 const reconnectGraceMs = 60_000;
 type WorkbenchRuntime = ReturnType<typeof createStageAAccountPersonVm>;
 
@@ -785,6 +793,100 @@ export function createStageAAccountWorkbenchOwner(input: {
         carrier.setSelection?.(prepared.root, revision);
       }
 
+      async function archiveShortcut(
+        next: RequestContext,
+        envelope: string,
+        signal: AbortSignal,
+        changeSession: NonNullable<DEntryAccountDocument['changeSession']>,
+      ) {
+        const { method, rpcId, payload } = clientRequestSchema.parse(
+          JSON.parse(envelope),
+        );
+        if (method !== 'workspace/archiveSession') throw denied();
+        const { request } = archiveInput.parse(
+          DEntryPageRpcRequestSchema.shape.payload.parse(payload).args,
+        );
+        const target = activeRoot;
+        if (
+          request.sessionId !== target.nativeSessionId ||
+          next.actor.type !== 'user' ||
+          next.actor.id !== target.personId ||
+          next.organizationId !== target.organizationId ||
+          next.workspaceId !== target.workspaceId
+        )
+          throw denied();
+        const selection = {
+          workspaceId: target.workspaceId,
+          employeeInstanceId: target.employeeInstanceId,
+          threadId: target.threadId,
+        };
+        const source = await readDEntrySessionPublicationSource(
+          {
+            organizationId: target.organizationId,
+            workspaceId: target.workspaceId,
+            personId: target.personId,
+          },
+          {
+            employeeInstanceId: target.employeeInstanceId,
+            threadId: target.threadId,
+          },
+          control.host.vmId,
+        );
+        if (
+          !source ||
+          source.employeeArchived ||
+          source.nativeSessionId !== target.nativeSessionId ||
+          source.nativeWorkspaceId !== target.nativeWorkspaceId
+        )
+          throw denied();
+        const result = await changeSession(
+          next,
+          {
+            accountId: scope.accountId,
+            organizationId: scope.organizationId,
+            selection,
+            change: {
+              archived: true,
+              ...(request.stopActivity && { stopActivity: true }),
+            },
+          },
+          signal,
+        );
+        if (result.state === 'employee_archived') throw denied();
+        if (result.state === 'changed' && !result.session.archivedAt)
+          throw denied();
+        captureDEntryAccountPublicationSource(() => ({
+          ...source,
+          ...(result.state === 'changed' && {
+            threadArchivedAt: result.session.archivedAt,
+          }),
+        }));
+        signal.throwIfAborted();
+        if (result.state === 'active')
+          return Response.json({
+            type: 'server-response',
+            rpcId,
+            result: {
+              ok: false,
+              error: {
+                code: 'workspace/session-active',
+                message: 'Session has active work.',
+                details: { activity: result.activity },
+              },
+            },
+          });
+        // The native archive set is Host-wide. The account receives this
+        // exact root's newly committed archive acknowledgement.
+        const { archivedSessionIds } = archiveResult.parse({
+          archivedSessionIds: [request.sessionId],
+        });
+        return encodeResult(
+          rpcId,
+          { archivedSessionIds: [...archivedSessionIds] },
+          [],
+        );
+      }
+
       try {
         if (
           !sameDEntryAccountHost(carrier.host, control.host) ||
@@ -1034,6 +1136,15 @@ export function createStageAAccountWorkbenchOwner(input: {
             return trackWrite(operation);
           },
           rpc(next, request, signal) {
+            if (request.endpoint === 'workspace/archiveSession')
+              return trackWrite(
+                archiveShortcut(
+                  next,
+                  request.envelope,
+                  signal,
+                  document.changeSession!,
+                ),
+              );
             if (!joinsAccountPresentationWrite(request))
               return rpc(next, request, signal);
             if (retiring) throw denied();

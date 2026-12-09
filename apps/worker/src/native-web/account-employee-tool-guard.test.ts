@@ -7,7 +7,10 @@ import {
   setImmediate as nextTurn,
   setTimeout as delay,
 } from 'node:timers/promises';
-import type { DEntryEmployeeSessionBinding } from '@allrice/contracts';
+import {
+  vocationalManagedToolNames,
+  type DEntryEmployeeSessionBinding,
+} from '@allrice/contracts';
 import type { createLinuxAccountGuest } from '@allrice/person-vm/linux-account-guest';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import { CompactionId } from '@deepseek-ai/dsh-compaction';
@@ -306,6 +309,117 @@ it('projects human-only tool bodies and their native reminder out of an automate
     expect(result?.request.tools?.map(({ name }) => name)).toEqual([
       'schedule_list',
     ]);
+  } finally {
+    await ctx.fiber.dispose();
+  }
+});
+
+it('keeps the 16 published schemas through a Team return and fences their execution', async () => {
+  const { ctx } = await createToolRuntime();
+  const signal = new AbortController().signal;
+  const names = [
+    'mcp__allrice__memory_read',
+    'mcp__allrice__memory_remember',
+    ...[...vocationalManagedToolNames, 'author_personal_skill'].map(
+      (name) => 'mcp__allrice__vocational_' + name.replaceAll('.', '_'),
+    ),
+  ];
+  const execute = vi.fn(async () => 'dispatched');
+  const definitions = names.map((name) => {
+    const definition = defineTool({
+      name,
+      description: name,
+      parameters: {},
+      output: {
+        schema: { type: 'string' },
+        render: (_args, text) => [{ type: 'text', text }],
+      },
+      execute,
+    });
+    ctx.tools.register(definition);
+    return definition;
+  });
+  let last: GenerateOptions['tools'];
+  let authorized = definitions.slice(2);
+  let mounted: typeof definitions = [];
+  const refresh = vi.fn(async () => {
+    mounted = authorized;
+    return true;
+  });
+  const agent = {
+    id: SessionId(randomUUID()),
+    session: {
+      header: {},
+      requestHeader: () => ({ tools: last }),
+    },
+  } as unknown as Agent;
+  Object.defineProperty(agent, 'ctx', { value: createScope(ctx, agent).ctx });
+  ctx.provide('agents', { get: () => agent } as unknown as Context['agents']);
+  let turn: AccountToolTurn = 'human';
+  const notice = createUserMessage({
+    source: { kind: 'user' },
+    content: [{ type: 'text', text: '团队任务已经完成，请汇总。' }],
+  });
+  try {
+    const prepare = installAccountEmployeeToolGuard(ctx, {
+      admitted: () => new Map(definitions.slice(0, 2).map((d) => [d.name, d])),
+      vocational: {
+        definition: (_agent, name) => mounted.find((d) => d.name === name),
+        definitions: () => mounted,
+        refresh,
+      },
+      teamReturnHistory: () =>
+        turn === 'other' ? { notice, claims: {} } : undefined,
+      delegationDepthOf: () => 0,
+      readToolTurn: () => turn,
+      readCurrent: vi.fn(),
+      current: new AsyncLocalStorage(),
+      lifetime: signal,
+    });
+    const assemble = () =>
+      ctx.systemPrompt.assemble({ scope: agent, agent, signal });
+    last = (await assemble()).tools;
+    expect(last.map(({ name }) => name).sort()).toEqual([...names].sort());
+    expect(last).toHaveLength(16);
+    turn = 'other';
+    mounted = []; // The retained Agent restarts with its native header only.
+    const returning = (await assemble()).tools;
+    expect(refresh).toHaveBeenLastCalledWith(
+      agent,
+      expect.any(AbortSignal),
+      'projection',
+    );
+    expect(returning).toEqual(last);
+    const request = {
+      provider: 'openai-codex',
+      model: 'gpt-6.2-sol',
+      sessionId: agent.id,
+      messages: [notice],
+      tools: returning.filter(({ name }) => !name.includes('__vocational_')),
+    };
+    expect((await prepare?.(request))?.request.tools).toEqual(last);
+    for (const name of names) {
+      expect(
+        await ctx.tools.execute({
+          name,
+          agent,
+          arguments: {},
+          callId: ToolCallId(randomUUID()),
+          signal,
+        }),
+      ).toMatchObject({ isError: true });
+    }
+    expect(execute).not.toHaveBeenCalled();
+    turn = 'schedule';
+    expect((await assemble()).tools).toEqual([]);
+    expect((await prepare?.(request))?.request.tools).toEqual([]);
+    turn = 'human';
+    expect((await assemble()).tools).toEqual(last);
+    turn = 'other';
+    authorized = [];
+    expect((await assemble()).tools).toEqual(
+      last.filter(({ name }) => !name.includes('__vocational_')),
+    );
   } finally {
     await ctx.fiber.dispose();
   }
@@ -827,6 +941,7 @@ async function managedFixture(
     ctx,
     agent,
     peer,
+    brandMedia,
     binding,
     shell,
     register,
@@ -875,6 +990,35 @@ it('blocks the registered employee tools when a BrandMedia root owns the turn', 
       isError: true,
     });
     expect(fixture.shell).toHaveBeenCalledOnce();
+  } finally {
+    await fixture.close();
+  }
+});
+
+it('blocks schedule prompt writes from restored BrandMedia history before native persistence', async () => {
+  const fixture = await managedFixture('read-only', undefined, true);
+  try {
+    fixture.publishSchedule();
+    await vi.waitFor(() =>
+      expect(fixture.ctx.tools.get('schedule_create')).toBeDefined(),
+    );
+    const history = vi
+      .spyOn(fixture.brandMedia!, 'blocksProtectedTransfer')
+      .mockReturnValue(true);
+    const reminder = {
+      prompt: fixture.reminder.prompt,
+      title: fixture.reminder.title,
+      after_seconds: fixture.reminder.afterSeconds,
+    };
+    expect(
+      await fixture.call('schedule_create', reminder, fixture.peer),
+    ).toMatchObject({ isError: true });
+    expect(fixture.create).not.toHaveBeenCalled();
+    history.mockReturnValue(false);
+    expect(
+      await fixture.call('schedule_create', reminder, fixture.peer),
+    ).toMatchObject({ isError: false });
+    expect(fixture.create).toHaveBeenCalledOnce();
   } finally {
     await fixture.close();
   }

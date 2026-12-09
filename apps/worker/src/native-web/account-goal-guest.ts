@@ -689,21 +689,24 @@ export function installAccountGoalGuest(
         'Mark the current Goal complete or report why it is blocked. Use the id and revision returned by get_goal.',
       parameters: finishArgs,
       async execute(args, exec) {
-        const current = currentToolGoal(state, exec);
+        currentToolGoal(state, exec);
         const value = args as {
           action?: unknown;
           goal_id?: unknown;
           revision?: unknown;
         };
-        if (
-          (value.action !== 'complete' && value.action !== 'blocked') ||
-          value.goal_id !== current.id ||
-          value.revision !== current.revision
-        )
+        if (value.action !== 'complete' && value.action !== 'blocked')
           throw denied();
         const signal = AbortSignal.any([exec.signal, state.stop.signal]);
         await input.authorizeRound(state.scope, signal);
         signal.throwIfAborted();
+        const current = currentToolGoal(state, exec);
+        if (value.goal_id !== current.id)
+          throw Error('goal_id 与当前目标不匹配。请重读 get_goal 后再提交。');
+        if (value.revision !== current.revision)
+          throw Error(
+            'revision 与当前目标版本不匹配。请重读 get_goal 后再提交。',
+          );
         const expected = { id: current.id, revision: current.revision };
         return withAsyncPermit(
           {

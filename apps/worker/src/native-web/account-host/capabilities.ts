@@ -4,13 +4,18 @@ import { createHash, createHmac, randomUUID } from 'node:crypto';
 import { addAbortListener } from 'node:events';
 import type { ServerResponse } from 'node:http';
 import { setTimeout as delay } from 'node:timers/promises';
-import { deliverAccountBrandMedia } from '../account-brand-media-result.js';
 import {
+  BrandMediaAiOutputMismatch,
+  deliverAccountBrandMedia,
+} from '../account-brand-media-result.js';
+import {
+  BrandMediaAiToolOutputSchema,
   DEntryDelegationOriginSchema,
   DEntryEmployeeSessionBindingSchema,
   DEntryGoalModelReceiptSchema,
   DEntryGoalRoundReceiptSchema,
   sameDEntryEmployeeSessionTarget,
+  type DEntryAccountHostKey,
   type DEntryEmployeeSessionBinding,
   type RequestContext,
 } from '@allrice/contracts';
@@ -22,6 +27,7 @@ import {
   assertDEntryAccountHostWriter,
   assertBrandMediaAiTicket,
   assertDEntryBusinessRunOrigin,
+  authorizeAccountBrandMediaHistory,
   brandMediaAiScope,
   readBrandMediaAiReceipt,
   finishDEntryA2Write,
@@ -29,6 +35,7 @@ import {
   lockDEntryA2AttachmentOperation,
   lockBrandMediaAiSettlement,
   pinDEntryEmployeeSession,
+  readAccountBrandMediaGrant,
   readAccountBrandMediaTool,
   readContentPrincipal,
   readCurrentPersonVmWakeEmployee,
@@ -54,12 +61,16 @@ import {
 } from '../account-capabilities/turn-context-wire.js';
 import { readAccountModelForGuest } from '../account-model-selection.js';
 import { readGuestBrandMediaGrant } from './brand-media-grant.js';
+
 import type { AccountHostDelegate } from './delegation.js';
 import type { AccountHostNative } from './native.js';
 import {
+  logBrandMediaAiFailure,
+  logBrandMediaAiOutputFailure,
   logBrandMediaReadFailure,
   type AccountHostReverseCall,
   type AccountHostCapabilityHandler,
+  type BrandMediaAiStage,
   type BrandMediaReadStage,
 } from './reverse-envelope.js';
 import {
@@ -87,6 +98,34 @@ import {
   accountScheduleStartMs,
 } from '../account-capabilities/schedule-wire.js';
 import type { AccountScheduleWrite } from './wire.js';
+
+async function readDispatchingBrandMediaPrompt(
+  tx: BusinessTransaction,
+  host: DEntryAccountHostKey,
+  binding: DEntryEmployeeSessionBinding,
+  requestId: string,
+  kind: 'ai' | 'history',
+) {
+  const [row] = await tx<
+    {
+      id: string;
+      login_session_id: string | null;
+      request_id: string;
+      source: 'prompt';
+      input: { brandMediaAi?: unknown; delegation?: unknown };
+    }[]
+  >`select id,login_session_id,request_id,source,input from allrice_d_entry_task_queue
+    where organization_id=${binding.organizationId} and person_id=${binding.personId}
+      and workspace_id=${binding.workspaceId} and employee_instance_id=${binding.employeeInstanceId}
+      and vm_id=${binding.vmId} and thread_id=${binding.threadId}
+      and native_session_id=${binding.nativeSessionId} and request_id=${requestId}
+      and source='prompt' and state='dispatching'
+      and ((input ? 'brandMediaAi')=${kind === 'ai'})
+      and input->>'teamReturnToLead' is distinct from 'true'
+      and claim_generation=${host.generation} and claim_epoch=${host.leaseEpoch}
+      and claim_instance_id=${host.instanceId} for share`;
+  return row;
+}
 
 function sendAccountGuestWriteFrozen(response: ServerResponse) {
   response
@@ -719,16 +758,31 @@ export function createAccountHostCapabilityHandler(
       return;
     }
     if (body.command === 'brand-media-ai') {
-      if (!origin || origin.binding.parentNativeSessionId !== null)
+      if (!origin || origin.binding.parentNativeSessionId !== null) {
+        logBrandMediaAiFailure('root-origin');
         throw denied();
+      }
       const binding = origin.binding;
       const { args } = body;
+      const output =
+        args.output === undefined
+          ? undefined
+          : BrandMediaAiToolOutputSchema.safeParse(args.output);
+      if (output && !output.success) {
+        logBrandMediaAiOutputFailure(output.error);
+        await verify(active);
+        response.writeHead(422, { 'cache-control': 'no-store' }).end();
+        return;
+      }
+      let stage: BrandMediaAiStage = 'host-pin';
       const current: Parameters<typeof deliverAccountBrandMedia>[0] = async (
         tx,
         apply,
       ) => {
+        stage = 'host-pin';
         await assertDEntryAccountHostWriter(tx, entry.host, true);
         active.throwIfAborted();
+        stage = 'accepted-prompt';
         const accepted = await readLockedDEntryTaskModelAdmission(
           tx,
           entry.host,
@@ -742,25 +796,15 @@ export function createAccountHostCapabilityHandler(
         // and an A5 Run under the same message and current Host.
         const task =
           accepted ??
-          (args.output
+          (output
             ? undefined
-            : (
-                await tx<
-                  {
-                    id: string;
-                    login_session_id: string | null;
-                    request_id: string;
-                    input: { brandMediaAi?: unknown };
-                  }[]
-                >`select id,login_session_id,request_id,input from allrice_d_entry_task_queue
-                  where organization_id=${binding.organizationId} and person_id=${binding.personId}
-                    and workspace_id=${binding.workspaceId} and employee_instance_id=${binding.employeeInstanceId}
-                    and vm_id=${binding.vmId} and thread_id=${binding.threadId}
-                    and native_session_id=${binding.nativeSessionId} and request_id=${args.requestId}
-                    and source='prompt' and state='dispatching' and input ? 'brandMediaAi'
-                    and claim_generation=${entry.host.generation} and claim_epoch=${entry.host.leaseEpoch}
-                    and claim_instance_id=${entry.host.instanceId} for share`
-              )[0]);
+            : await readDispatchingBrandMediaPrompt(
+                tx,
+                entry.host,
+                binding,
+                args.requestId,
+                'ai',
+              ));
         if (
           !task?.login_session_id ||
           task.request_id !== args.requestId ||
@@ -776,7 +820,8 @@ export function createAccountHostCapabilityHandler(
           memberships: [],
           authenticatedAt: new Date().toISOString(),
         };
-        if (args.output) await lockBrandMediaAiSettlement(tx, task.id);
+        stage = 'ticket';
+        if (output) await lockBrandMediaAiSettlement(tx, task.id);
         const ticket = await assertBrandMediaAiTicket(
           tx,
           context,
@@ -786,7 +831,8 @@ export function createAccountHostCapabilityHandler(
           task.id,
         );
         const source = { kind: 'human', context } as const;
-        if (args.output) {
+        if (output) {
+          stage = 'accepted-run';
           await withDEntryBusinessAuthority(
             { address: binding, host: entry.host, source },
             active,
@@ -795,29 +841,41 @@ export function createAccountHostCapabilityHandler(
             (use) => use(tx),
           );
         }
+        stage = 'settlement';
         const result = await apply(context, ticket, task.id);
         active.throwIfAborted();
         return result;
       };
-      const result = args.output
-        ? await deliverAccountBrandMedia(current, args.output, active)
-        : await getDatabase().begin((tx) =>
-            current(tx, async (_context, ticket, id) => ({
-              operation: (await readBrandMediaAiReceipt(
-                tx,
-                brandMediaAiScope(ticket),
-                id,
-              ))
-                ? null
-                : ticket.input.operation,
-            })),
-          );
-      await verify(active);
-      response.writeHead(200, {
-        'content-type': 'application/json',
-        'cache-control': 'no-store',
-      });
-      response.end(JSON.stringify({ result }));
+      try {
+        const result = output
+          ? await deliverAccountBrandMedia(current, output.data, active)
+          : await getDatabase().begin((tx) =>
+              current(tx, async (_context, ticket, id) => ({
+                operation: (await readBrandMediaAiReceipt(
+                  tx,
+                  brandMediaAiScope(ticket),
+                  id,
+                ))
+                  ? null
+                  : ticket.input.operation,
+              })),
+            );
+        stage = 'delivery';
+        await verify(active);
+        response.writeHead(200, {
+          'content-type': 'application/json',
+          'cache-control': 'no-store',
+        });
+        response.end(JSON.stringify({ result }));
+      } catch (error) {
+        logBrandMediaAiFailure(stage, error);
+        if (error instanceof BrandMediaAiOutputMismatch) {
+          await verify(active);
+          response.writeHead(422, { 'cache-control': 'no-store' }).end();
+          return;
+        }
+        throw error;
+      }
       return;
     }
     if (body.command === 'brand-media') {
@@ -847,7 +905,19 @@ export function createAccountHostCapabilityHandler(
             );
           const task =
             (await readAdmission('prompt')) ??
-            (await readAdmission('delegation'));
+            (await readAdmission('delegation')) ??
+            // Only the projection can run ahead of the inbox ACK. It returns
+            // nominated identifiers, and model reference/first write still
+            // need the exact accepted A4 message and claim.
+            ('history' in read.input
+              ? await readDispatchingBrandMediaPrompt(
+                  tx,
+                  entry.host,
+                  origin.binding,
+                  wanted.requestId,
+                  'history',
+                )
+              : undefined);
           if (!task?.login_session_id || task.request_id !== wanted.requestId)
             throw denied();
           const context: RequestContext = {
@@ -879,6 +949,23 @@ export function createAccountHostCapabilityHandler(
             active,
             async (scope, locked, checked) => {
               stage = 'records';
+              const binding = scope.origin.session;
+              if ('history' in read.input) {
+                if (
+                  (await readAccountBrandMediaGrant(locked, binding)) !==
+                  read.grant
+                )
+                  throw denied();
+                const history = await authorizeAccountBrandMediaHistory(
+                  locked,
+                  scope.principal,
+                  binding,
+                  read.input.history,
+                  false,
+                );
+                checked.throwIfAborted();
+                return history.allowed;
+              }
               const result = await readAccountBrandMediaTool(
                 locked,
                 scope,

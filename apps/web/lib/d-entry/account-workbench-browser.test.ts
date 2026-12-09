@@ -115,6 +115,11 @@ function fixture(hasInitialRoot = true, hasNextRoot = true, admit = true) {
     ): void;
   }[] = [];
   const reads: string[] = [];
+  const delegationBatches: {
+    ids: string[];
+    signal: AbortSignal;
+    reply(response: Response): void;
+  }[] = [];
   const readSignals: AbortSignal[] = [];
   const modelReads: string[] = [];
   const historyScopes: (string | undefined)[] = [];
@@ -202,6 +207,14 @@ function fixture(hasInitialRoot = true, hasNextRoot = true, admit = true) {
     if (path.includes('/brand-media/workspace?'))
       return new Promise<Response>((resolve) => openings.push(resolve));
     if (path.endsWith('/status')) return Response.json(latestDirectory);
+    if (path.endsWith('/delegation') && body.statusIds)
+      return new Promise<Response>((reply) => {
+        delegationBatches.push({
+          ids: body.statusIds,
+          signal: init.signal!,
+          reply,
+        });
+      });
     if (path.endsWith('/select')) {
       const threadId = (body.selection.threadId ?? body.operationId) as string;
       return new Promise<Response>((resolve) => {
@@ -339,6 +352,7 @@ function fixture(hasInitialRoot = true, hasNextRoot = true, admit = true) {
     next,
     pending,
     reads,
+    delegationBatches,
     readSignals,
     modelReads,
     historyScopes,
@@ -466,6 +480,146 @@ it('retries an unavailable settings refresh after the first read and returns aut
 });
 
 describe('account workbench browser focus', () => {
+  it.each([1, 8, 20])(
+    'joins %i terminal receipts for one focused root',
+    async (count) => {
+      const { workbench, first, delegationBatches } = fixture();
+      const ids = Array.from({ length: count }, () => crypto.randomUUID());
+      const read = workbench.readDelegation!;
+      const requests = ids.map((id) => read(id, new AbortController().signal));
+      const sibling = new AbortController();
+      const cancelled = expect(
+        read(ids[0]!.toUpperCase(), sibling.signal),
+      ).rejects.toMatchObject({ name: 'AbortError' });
+      await vi.waitFor(() => expect(delegationBatches).toHaveLength(1));
+      const batch = delegationBatches[0]!;
+      sibling.abort();
+      await cancelled;
+      expect(batch.signal.aborted).toBe(false);
+      expect(batch.ids).toEqual(ids);
+      const statuses = ids.map((id) => ({
+        id,
+        workspaceId: first.workspaceId,
+        employeeInstanceId: first.employeeInstanceId,
+        threadId: first.threadId,
+        state: 'succeeded',
+      }));
+      batch.reply(Response.json({ statuses }));
+      expect(await Promise.all(requests)).toEqual(statuses);
+    },
+  );
+
+  it('aborts late delegation batches on navigation and clears inflight results after a denial', async () => {
+    const { workbench, delegationBatches, start, first, publishDirectory } =
+      fixture();
+    const read = (id = crypto.randomUUID()) =>
+      workbench.readDelegation!(id, new AbortController().signal);
+    const old = expect(read()).rejects.toMatchObject({ name: 'AbortError' });
+    await vi.waitFor(() => expect(delegationBatches).toHaveLength(1));
+    const navigating = new AbortController();
+    start(navigating.signal);
+    await old;
+    expect(delegationBatches[0]!.signal.aborted).toBe(true);
+    delegationBatches[0]!.reply(Response.json({ statuses: [] }));
+    navigating.abort();
+    await Promise.resolve();
+    const denied = expect(read()).rejects.toMatchObject({
+      name: 'DelegationStatusUnavailable',
+    });
+    await vi.waitFor(() => expect(delegationBatches).toHaveLength(2));
+    delegationBatches[1]!.reply(new Response(null, { status: 403 }));
+    await denied;
+    await publishDirectory([first]);
+    const fresh = expect(read()).rejects.toMatchObject({
+      name: 'DelegationStatusUnavailable',
+    });
+    await vi.waitFor(() => expect(delegationBatches).toHaveLength(3));
+    delegationBatches[2]!.reply(new Response(null, { status: 404 }));
+    await fresh;
+  });
+
+  it('starts a new batch for a receipt whose only waiter cancelled before dispatch', async () => {
+    const { workbench, first, delegationBatches } = fixture();
+    const abandoned = new AbortController();
+    const read = workbench.readDelegation!;
+    const missing = crypto.randomUUID();
+    const sibling = crypto.randomUUID();
+    const lost = expect(read(missing, abandoned.signal)).rejects.toMatchObject({
+      name: 'AbortError',
+    });
+    const retained = read(sibling, new AbortController().signal);
+    abandoned.abort();
+    await lost;
+    await vi.waitFor(() => expect(delegationBatches).toHaveLength(1));
+    expect(delegationBatches[0]!.ids).toEqual([sibling]);
+    const returning = read(missing, new AbortController().signal);
+    await vi.waitFor(() => expect(delegationBatches).toHaveLength(2));
+    expect(delegationBatches[1]!.ids).toEqual([missing]);
+    for (const batch of delegationBatches)
+      batch.reply(
+        Response.json({
+          statuses: batch.ids.map((id) => ({
+            id,
+            workspaceId: first.workspaceId,
+            employeeInstanceId: first.employeeInstanceId,
+            threadId: first.threadId,
+            state: 'succeeded',
+          })),
+        }),
+      );
+    expect((await retained).id).toBe(sibling);
+    expect((await returning).id).toBe(missing);
+  });
+
+  it('withdraws all copies of one receipt and allows a temporarily unavailable sibling to retry', async () => {
+    const { workbench, first, delegationBatches } = fixture();
+    const read = workbench.readDelegation! as NonNullable<
+      typeof workbench.readDelegation
+    > & {
+      getSnapshot(id: string): AbortSignal;
+      subscribe(listener: () => void): () => void;
+    };
+    const shared = crypto.randomUUID();
+    const sibling = crypto.randomUUID();
+    const readCard = (id: string) => read(id, new AbortController().signal);
+    const status = (id: string) => ({
+      id,
+      workspaceId: first.workspaceId,
+      employeeInstanceId: first.employeeInstanceId,
+      threadId: first.threadId,
+      state: 'succeeded',
+    });
+    const loaded = readCard(shared);
+    const retry = expect(readCard(sibling)).rejects.toThrow(
+      'Delegation result unavailable',
+    );
+    await vi.waitFor(() => expect(delegationBatches).toHaveLength(1));
+    delegationBatches[0]!.reply(
+      Response.json({ statuses: [status(shared)], retryableIds: [sibling] }),
+    );
+    await expect(loaded).resolves.toEqual(status(shared));
+    await retry;
+    const copies = [
+      vi.fn(() => read.getSnapshot(shared)),
+      vi.fn(() => read.getSnapshot(shared)),
+    ];
+    const unsubscribe = copies.map((copy) => read.subscribe(copy));
+    const withdrawn = expect(readCard(shared)).rejects.toMatchObject({
+      name: 'DelegationStatusUnavailable',
+    });
+    await vi.waitFor(() => expect(delegationBatches).toHaveLength(2));
+    delegationBatches[1]!.reply(new Response(null, { status: 404 }));
+    await withdrawn;
+    for (const copy of copies)
+      expect(copy.mock.results[0]?.value.aborted).toBe(true);
+    expect(read.getSnapshot(sibling).aborted).toBe(false);
+    const recovered = readCard(sibling);
+    await vi.waitFor(() => expect(delegationBatches).toHaveLength(3));
+    delegationBatches[2]!.reply(Response.json({ statuses: [status(sibling)] }));
+    await expect(recovered).resolves.toEqual(status(sibling));
+    unsubscribe.forEach((off) => off());
+  });
+
   it('rejects prompts during opening and detached prompts after commit', async () => {
     const { first, next, transport, requests, start, pending, commit } =
       fixture();

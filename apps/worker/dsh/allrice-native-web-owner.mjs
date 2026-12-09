@@ -573,10 +573,14 @@ const publishedMemoryTools = new WeakMap();
 const hostMemoryTools = new WeakSet();
 const publishedVocationalTools = new WeakMap();
 const isVocationalTool = (name) => name.startsWith('mcp__allrice__vocational_');
+const memoryCallUnavailable = 'Native memory call unavailable';
+const vocationalCallUnavailable = 'Native vocational call unavailable';
 const unknownMemoryCandidate = Object.freeze({
   outcome: 'unknown',
   text: 'Memory candidate outcome is unconfirmed. Do not retry. Check Pending memories before taking further action.',
 });
+const isUnknownMemoryResult = (result) =>
+  result?.outcome !== 'result' && result?.outcome !== 'rejected';
 
 // Only the exact, sealed registration may opt in. A successful around-dispatch
 // result, on its own, cannot mark entry into the registered implementation.
@@ -610,7 +614,7 @@ function withVocationalToolPublication(tool, version) {
       );
       exec.signal.throwIfAborted();
       if (typeof result?.text !== 'string')
-        throw Error('Native vocational call unavailable');
+        throw Error(vocationalCallUnavailable);
       return result.text;
     },
   };
@@ -672,7 +676,7 @@ export function withNativeMemoryToolPublication(
       if (
         executeInHost ? typeof ref?.text !== 'string' : typeof ref !== 'string'
       )
-        throw Error('Native memory call unavailable');
+        throw Error(memoryCallUnavailable);
       return execute(args, exec, ref);
     },
   };
@@ -1275,6 +1279,14 @@ export function observeNativePrompts(scope, lifetime, capture) {
       attempt.dispatched.add(exec.callId);
       let sealedVersion;
       if (nativeToolBodyClaims.has(exec.token)) return next();
+      const vocational = publishedVocationalTools.has(definition);
+      let inputRejection;
+      const acceptReply = (reply) => {
+        if (reply?.outcome !== 'rejected') return reply;
+        inputRejection = reply;
+        // Hold details until this exact invocation reaches DSH's result seam.
+        return null;
+      };
       nativeToolBodyClaims.set(exec.token, (wrapped, version, args) => {
         if (
           wrapped !== definition ||
@@ -1336,7 +1348,7 @@ export function observeNativePrompts(scope, lifetime, capture) {
               attempts.get(session) === attempt &&
               inboxClaims.get(session) === claimed &&
               original(scope.tools.get(exec.name, exec.agent)) === wrapped
-                ? result
+                ? acceptReply(result)
                 : null,
             );
         }
@@ -1385,11 +1397,9 @@ export function observeNativePrompts(scope, lifetime, capture) {
                 inboxClaims.get(session) === claimed &&
                 currentMemoryTools(attempt.memoryToolWitness)
               ) {
-                if (remember && ref?.outcome !== 'result') {
-                  observer.rememberOutcomeUnknown = true;
+                if (remember && isUnknownMemoryResult(ref))
                   return unknownMemoryCandidate;
-                }
-                return ref;
+                return inHost ? acceptReply(ref) : ref;
               }
               return null;
             });
@@ -1404,11 +1414,35 @@ export function observeNativePrompts(scope, lifetime, capture) {
         nativeToolBodyClaims.delete(exec.token);
       }
       const claimed = inboxClaims.get(session);
+      // DSH accepts structured failures from tools/execute. The relocated
+      // Guest owner can project the authorized receipt without loading DSH.
+      if (
+        inputRejection &&
+        result.isError &&
+        result.error.message ===
+          (vocational ? vocationalCallUnavailable : memoryCallUnavailable) &&
+        !exec.signal.aborted &&
+        !lifetime.aborted &&
+        capture() &&
+        attempts.get(session) === attempt &&
+        claimed?.turn === attempt.turn &&
+        claimed.messageId === attempt.human.occurrence.messageId &&
+        definition === original(scope.tools.get(exec.name, exec.agent)) &&
+        observers.has(observer.id) &&
+        (vocational || currentMemoryTools(attempt.memoryToolWitness))
+      ) {
+        const { code, text } = inputRejection;
+        return {
+          ...result,
+          error: { message: text, info: { name: 'Error', code } },
+          content: [{ type: 'text', text: 'Error: ' + text }],
+        };
+      }
       // rc.2 also sends unregistered names and short-circuited failures
       // through the waterfall. Retain only a successful, still-registered call.
       if (
         !publishedMemoryTools.has(definition) &&
-        !publishedVocationalTools.has(definition) &&
+        !vocational &&
         !result.isError &&
         !exec.signal.aborted &&
         capture() &&
@@ -1507,7 +1541,11 @@ export function observeNativePrompts(scope, lifetime, capture) {
           (ref !== null ||
             !result ||
             typeof result.text !== 'string' ||
-            (result.outcome !== 'result' && result.outcome !== 'unknown') ||
+            (result.outcome !== 'result' &&
+              result.outcome !== 'unknown' &&
+              (result.outcome !== 'rejected' ||
+                typeof result.code !== 'string' ||
+                !/^[A-Z][A-Z0-9_]{0,63}$/.test(result.code))) ||
             Buffer.byteLength(result.text) >
               (observer.memoryReplies.get(value.ticket)?.vocational
                 ? 128_000
@@ -1571,6 +1609,9 @@ export function observeNativePrompts(scope, lifetime, capture) {
           async publishMemoryCall(fact, nativeSignal, argumentsFromTool) {
             if (value.memoryCalls !== true) return null;
             const vocational = isVocationalTool(fact.name);
+            const remember =
+              argumentsFromTool !== undefined &&
+              fact.name === 'mcp__allrice__memory_remember';
             const ticket = randomUUID();
             const frame = JSON.stringify({ ticket, fact, argumentsFromTool });
             if (
@@ -1581,7 +1622,17 @@ export function observeNativePrompts(scope, lifetime, capture) {
                   ? 24 * 1024
                   : 2500)
             )
-              return null;
+              return argumentsFromTool
+                ? {
+                    outcome: 'rejected',
+                    code: 'TOOL_INPUT_INVALID',
+                    text: vocational
+                      ? '参数编码后过大。请缩短内容后再提交。'
+                      : fact.name === 'mcp__allrice__memory_read'
+                        ? 'number 必须是本轮记忆索引里出现的 1–100 整数。'
+                        : '记忆参数编码后过大。请缩短 summary 或 details 后再提交。',
+                  }
+                : null;
             const active = globalThis.AbortSignal.any([
               nativeSignal,
               signal,
@@ -1592,6 +1643,10 @@ export function observeNativePrompts(scope, lifetime, capture) {
               const finish = (ref) => {
                 if (!observer.memoryReplies.delete(ticket)) return false;
                 active.removeEventListener('abort', cancel);
+                // Tool registration changes can suppress a reply within the
+                // same turn. Record the dispatched write's status here.
+                if (remember && isUnknownMemoryResult(ref))
+                  observer.rememberOutcomeUnknown = true;
                 resolve(ref);
                 return true;
               };

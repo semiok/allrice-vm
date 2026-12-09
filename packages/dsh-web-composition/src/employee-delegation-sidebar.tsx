@@ -367,6 +367,19 @@ export function bindEmployeeDelegationSidebar(
         }
         return team;
       })
+      .catch((error: unknown) => {
+        if (
+          !signal.aborted &&
+          selected() === source &&
+          error instanceof Error &&
+          error.name === 'DelegationStatusUnavailable'
+        ) {
+          state.roster = undefined;
+          for (const target of state.tabs.values())
+            if (target && target !== 'read-failed') forget(target);
+        }
+        throw error;
+      })
       .finally(() => {
         if (state.reading?.stop === stop) state.reading = undefined;
       });
@@ -734,6 +747,8 @@ export function bindEmployeeDelegationSidebar(
     readTeam,
     subscribe,
     grantGeneration,
+    subscribeDirectory: port.subscribeDirectory,
+    getDirectory: port.getDirectory,
     observeGrant(source: EmployeeAccountActiveRoot, epoch: string) {
       const grant = grantFor(source);
       const previous = grant.epoch;

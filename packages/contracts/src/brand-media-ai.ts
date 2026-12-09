@@ -62,12 +62,39 @@ export const BrandMediaAiDraftSchema = z.strictObject({
 });
 export const BrandMediaAiOutputSchema = z
   .strictObject({
-    candidates: z.array(BrandMediaCandidateSchema).min(1).max(8).optional(),
-    draft: BrandMediaAiDraftSchema.optional(),
-    image: z.literal(true).optional(),
+    candidates: z
+      .array(BrandMediaCandidateSchema)
+      .min(1)
+      .max(8)
+      .optional()
+      .describe('选题生成的候选列表。其他操作留空。'),
+    draft: BrandMediaAiDraftSchema.optional().describe(
+      '撰稿或改稿的标题和正文。其他操作留空。',
+    ),
+    image: z
+      .literal(true)
+      .optional()
+      .describe('配图操作提交 true。其他操作留空。'),
   })
   .refine((value) => Object.keys(value).length === 1);
 export type BrandMediaAiOutput = z.infer<typeof BrandMediaAiOutputSchema>;
+
+// Strict Responses schemas represent unused optional slots as null. Accept
+// that shape only at the tool boundary. The business receipt still has one
+// nonempty result, and unknown properties still fail strict validation.
+export const BrandMediaAiToolOutputSchema = z.preprocess((value) => {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+  const { candidates, draft, image, ...extra } = value as Record<
+    string,
+    unknown
+  >;
+  return {
+    ...extra,
+    ...(candidates != null && { candidates }),
+    ...(draft != null && { draft }),
+    ...(image != null && { image }),
+  };
+}, BrandMediaAiOutputSchema);
 export const brandMediaAiTool = 'mcp__allrice__brand_media_complete';
 
 export const BrandMediaAiRunSchema = z.strictObject({

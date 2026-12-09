@@ -1,5 +1,6 @@
 import { spawnSync } from 'node:child_process';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { createServer } from 'node:http';
 import {
   access,
   mkdir,
@@ -11,8 +12,14 @@ import {
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
+import {
+  closeServer,
+  deferred,
+  listen,
+} from '../../../../packages/model-gateway/src/gateway.fixture.js';
 import { DEntryProfileGraphSchema } from '@allrice/contracts';
 import type { DEntryPageNativeCall } from '@allrice/d-entry-principal/types';
+import { TYPERT_REMOTE as Session } from '@deepseek-ai/dsh-api-session-controller/remote';
 import { nativeWebAuthArtifact } from '@allrice/person-vm';
 import {
   holdReleasedProfile,
@@ -21,6 +28,7 @@ import {
 import { accountOpenAiSolHighModelInfo } from '../person-vm/production-openai-runtime.js';
 import { accountPresentationMutationArgs } from './account-presentation-rpc.js';
 import { setupNativeWebFixture } from './owner.native.fixture.js';
+import { waitForPromptFact } from './prompt-observation.js';
 import * as NativeTransport from './transport.js';
 
 const roots: string[] = [];
@@ -164,7 +172,7 @@ it.each([false, true])(
 );
 
 it(
-  'saves validated font settings through the real DSH settings RPC and reads them in a fresh scope',
+  'saves native presentation settings and reads them in a fresh scope',
   { timeout: 30_000 },
   async () => {
     const f = await setupNativeWebFixture(
@@ -221,6 +229,20 @@ it(
     await expect(call('settings/mutate', family)).resolves.toMatchObject({
       value: { ns: 'ui-theme', value: { ...sizes, textFontFamily } },
     });
+    for (const [ns, field, value] of [
+      ['ui-chat', 'transcriptView', 'verbose'],
+      ['ui-chat', 'collapseTiming', 'next-input'],
+      ['ui-conversation', 'busyEnter', 'steer'],
+      ['ui-settings', 'enabled', true],
+    ] as const) {
+      const mutation = accountPresentationMutationArgs.parse({
+        ns,
+        ops: [{ op: 'set', path: [field], value }],
+      });
+      await expect(call('settings/mutate', mutation)).resolves.toMatchObject({
+        value: { ns, value: { [field]: value } },
+      });
+    }
     await expect(call('settings/describe', {})).resolves.toMatchObject({
       value: {
         namespaces: expect.arrayContaining([
@@ -228,9 +250,213 @@ it(
             ns: 'ui-theme',
             value: expect.objectContaining({ ...sizes, textFontFamily }),
           }),
+          expect.objectContaining({
+            ns: 'ui-chat',
+            value: expect.objectContaining({
+              transcriptView: 'verbose',
+              collapseTiming: 'next-input',
+            }),
+          }),
+          expect.objectContaining({
+            ns: 'ui-conversation',
+            value: expect.objectContaining({ busyEnter: 'steer' }),
+          }),
+          expect.objectContaining({
+            ns: 'ui-settings',
+            value: expect.objectContaining({ enabled: true }),
+          }),
         ]),
       },
     });
+  },
+);
+
+it(
+  'cancels the exact active account occurrence through the sealed profile and retains the native inbox',
+  { timeout: 40_000 },
+  async () => {
+    const signal = AbortSignal.timeout(35_000);
+    const capability = randomBytes(32).toString('base64url');
+    const firstReference = deferred<void>();
+    const releaseFirst = deferred<void>();
+    let heldFirst = false;
+    const server = createServer((request, response) => {
+      void (async () => {
+        expect(request.headers.authorization).toBe('Bearer ' + capability);
+        for await (const chunk of request)
+          expect(Buffer.isBuffer(chunk)).toBe(true);
+        if (request.url?.startsWith('/v1/reference')) {
+          if (request.url === '/v1/reference' && !heldFirst) {
+            heldFirst = true;
+            firstReference.resolve();
+            await releaseFirst.promise;
+          }
+          response.writeHead(200, { 'content-type': 'application/json' });
+          response.end(
+            JSON.stringify({
+              reference: randomBytes(32).toString('base64url'),
+            }),
+          );
+          return;
+        }
+        expect(request.url).toBe('/v1/stream');
+        response.writeHead(200, { 'content-type': 'application/x-ndjson' });
+        response.end(
+          JSON.stringify({
+            type: 'text-delta',
+            index: 0,
+            text: 'Queued reply.',
+          }) +
+            '\n' +
+            JSON.stringify({ type: 'finish', reason: { kind: 'stop' } }) +
+            '\n',
+        );
+      })().catch((error: unknown) => {
+        firstReference.reject(error);
+        response.destroy(error as Error);
+      });
+    });
+    void firstReference.promise.catch(() => {});
+    const origin = await listen(server);
+    cleanup.push(async () => {
+      releaseFirst.resolve();
+      await closeServer(server);
+    });
+    const f = await setupNativeWebFixture(
+      releasedCli(),
+      roots,
+      cleanup,
+      undefined,
+      { accountHost: true, startupTimeoutMs: sealedStartupTimeoutMs },
+      {
+        origin,
+        capability,
+        provider: 'openai-codex',
+        model: 'fixture-codex',
+        modelInfo: {
+          provider: 'openai-codex',
+          id: 'fixture-codex',
+          name: 'fixture-codex',
+        },
+      },
+    );
+    const root = await f.owner.createRootFor(f.context, {}, signal);
+    if (!root.ok || !f.owner.modelAdapterId)
+      throw Error('Native root unavailable');
+    const { sessionId } = root.value;
+    const issue = {
+      scopeId: randomUUID(),
+      access: 'execute' as const,
+      identity: {
+        ...f.principalProfile,
+        organizationId: f.owner.binding.organizationId,
+        personId: f.owner.binding.personId,
+        threadId: randomUUID(),
+      },
+      root: {
+        nativeSessionId: sessionId,
+        rootOriginDigest: 'native-stop-fixture',
+        rootBindingRef: 'native-stop-fixture',
+      },
+    };
+    const execute = f.owner.acquirePrincipal(issue, signal, f.context);
+    const pageIssue = {
+      ...issue,
+      scopeId: randomUUID(),
+      access: 'page' as const,
+    };
+    const page = f.owner.acquirePrincipal(pageIssue, signal, f.context);
+    const closeObservations: (() => Promise<void>)[] = [];
+    try {
+      const scope = await execute.run(signal);
+      const controls = await page.run(signal);
+      async function prompt(text: string) {
+        const requestId = randomUUID();
+        const observed = f.owner.observeAccountPrompt(
+          {
+            adapterId: f.owner.modelAdapterId!,
+            sessionId,
+            requestId,
+            scopeId: issue.scopeId,
+          },
+          f.owner.revoked,
+          false,
+          true,
+        );
+        closeObservations.push(() => observed.close());
+        await observed.ready;
+        await expect(
+          scope.invoke(
+            {
+              scopeId: issue.scopeId,
+              endpoint: 'session/prompt',
+              args: Session.methods['session/prompt']
+                .input({ strict: true })
+                .create()
+                .parse({
+                  request: {
+                    sessionId,
+                    requestId,
+                    content: [{ type: 'text', text }],
+                    mode: 'queue',
+                  },
+                }),
+            },
+            signal,
+          ),
+        ).resolves.toMatchObject({ value: { accepted: true } });
+        const messageId = await observed.readInsertedMessageId(signal);
+        if (!messageId) throw Error('Missing accepted native occurrence');
+        return { messageId, observed };
+      }
+      const first = await prompt('Run until I press stop.');
+      await waitForPromptFact(firstReference.promise, signal);
+      await first.observed.assertClaimed(signal);
+      const queued = await prompt('Keep this follow-up in the inbox.');
+      const cancel = (messageId: string, id: string = sessionId) =>
+        controls.invokePage(
+          {
+            kind: 'page',
+            scopeId: pageIssue.scopeId,
+            endpoint: 'session/cancel',
+            args: { request: { sessionId: id }, allriceOccurrence: messageId },
+          },
+          signal,
+        );
+      await expect(cancel(first.messageId, 'another-root')).rejects.toThrow();
+      await expect(cancel(queued.messageId)).rejects.toMatchObject({
+        code: 'session/not-found',
+      });
+      await expect(cancel(first.messageId)).resolves.toMatchObject({
+        value: { accepted: true },
+      });
+      await expect(
+        waitForPromptFact(first.observed.settled, signal),
+      ).resolves.toBe('ended');
+      releaseFirst.resolve();
+      const projections = Session.methods['session/projections'];
+      const snapshot = await scope.invoke(
+        {
+          scopeId: issue.scopeId,
+          endpoint: 'session/projections',
+          args: projections.input({ strict: true }).create().parse({
+            request: { sessionId },
+          }),
+        },
+        signal,
+      );
+      expect(snapshot.value).toMatchObject({
+        values: {
+          inbox: {
+            'next-turn': [expect.objectContaining({ id: queued.messageId })],
+          },
+        },
+      });
+    } finally {
+      releaseFirst.resolve();
+      await Promise.all(closeObservations.map((close) => close()));
+      await Promise.all([page.close(), execute.close()]);
+    }
   },
 );
 

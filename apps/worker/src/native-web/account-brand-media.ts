@@ -1,5 +1,9 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { isDeepStrictEqual } from 'node:util';
+import type {
+  BrandMediaHistoryProof,
+  BrandMediaMemoryFrames,
+} from '@allrice/contracts';
 import type { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { GenerateOptions } from '@deepseek-ai/dsh-llm';
@@ -11,9 +15,15 @@ import type { SkillCatalogSource } from '@deepseek-ai/dsh-tool-skill';
 import type { joinContextSections } from '@deepseek-ai/dsh-system-prompt';
 import type { AccountBrandMediaGrantReceipt } from './account-capabilities/brand-media-wire.js';
 import {
+  brandMediaHistoryGrants,
+  brandMediaHistoryKey,
+  brandMediaHistoryLimit,
   projectedBrandRequests,
   readAccountToolDisclosure,
+  readBrandMediaHistoryProof,
+  usesBrandMediaMemory,
   type AccountToolDisclosure,
+  type BrandMediaFrame,
 } from './account-capabilities/tool-disclosure.js';
 const providerName = 'allrice-brand-media';
 const contextName = 'allrice:brand-media';
@@ -24,6 +34,7 @@ type BrandMediaFailureStage =
   | 'tool-model-proof'
   | 'tool-current-grant'
   | 'search-current-grant'
+  | 'history-current-source'
   | 'grant-http'
   | 'read-origin'
   | 'read-http';
@@ -41,10 +52,22 @@ export function accountBrandMediaUnavailable(
   status?: number,
 ) {
   logAccountBrandMediaUnavailable(stage, status);
+  if (stage === 'read-http' && status === 422)
+    return Error(
+      '请按本次操作提交一个非空结果：选题用 candidates，撰稿或改稿用 draft，配图用 image=true。其余字段省略或传 null。',
+    );
   return Error(unavailable);
 }
 const isVocationalTool = (name: string) =>
   name.startsWith('mcp__allrice__vocational_');
+
+export function canTransferProtectedReply(name: string) {
+  return (
+    name === 'web_search' ||
+    name === 'schedule_create' ||
+    name === 'schedule_update'
+  );
+}
 
 export type AccountBrandMediaDescriptor = Readonly<{
   readTool: Pick<ToolDefinition, 'name' | 'description' | 'parameters'>;
@@ -53,6 +76,46 @@ export type AccountBrandMediaDescriptor = Readonly<{
   skillName: string;
   skillContent: string;
 }>;
+
+/** The shared descriptor uses the Broker's defineTool parameter DSL. The
+ * staged Guest directly registers ToolDefinition, which takes JSON Schema. */
+function nativeToolParameters(
+  parameters: Record<string, unknown>,
+): ToolDefinition['parameters'] {
+  type Property = {
+    required?: true;
+    properties?: Record<string, Property>;
+    items?: Property;
+  };
+  function object(properties: Record<string, Property>) {
+    const required = Object.keys(properties).filter(
+      (name) => properties[name]?.required,
+    );
+    return {
+      properties: Object.fromEntries(
+        Object.entries(properties).map(([name, node]) => [name, value(node)]),
+      ),
+      ...(required.length > 0 && { required }),
+    };
+  }
+  function value({
+    properties,
+    items,
+    ...schema
+  }: Property): Record<string, unknown> {
+    delete schema.required;
+    return {
+      ...schema,
+      ...(properties && object(properties)),
+      ...(items && { items: value(items) }),
+    };
+  }
+  return {
+    type: 'object',
+    additionalProperties: false,
+    ...object(parameters as Record<string, Property>),
+  };
+}
 
 type AccountBrandMediaAuthority = {
   input(agent: Agent): string | undefined;
@@ -82,18 +145,30 @@ export function createAccountBrandMedia(
   lifetime: AbortSignal,
   descriptor: AccountBrandMediaDescriptor,
 ) {
-  const { readTool, writeTool, toolNames, skillName, skillContent } =
-    descriptor;
+  const { toolNames, skillName, skillContent } = descriptor;
+  const readTool = {
+    ...descriptor.readTool,
+    description:
+      '仅在用户要求查看品牌自媒体库的已有记录时使用。view 必须是 topics（选题列表）、articles（文章列表）、article（单篇文章，传 articleId）或 calendar（排期）。使用返回的准确 ID 和 revision。读取不会选入或发布。',
+    parameters: nativeToolParameters(descriptor.readTool.parameters),
+  };
+  const writeTool = descriptor.writeTool && {
+    ...descriptor.writeTool,
+    parameters: nativeToolParameters(descriptor.writeTool.parameters),
+  };
   const mounted = new WeakMap<Agent, ToolDefinition>();
   const readerPublished = new WeakMap<Agent, boolean>();
   const writers = new WeakMap<Agent, ToolDefinition>();
   const catalog = new WeakMap<Agent, SkillProviderControl>();
   const assembled = new WeakMap<
     AbortSignal,
-    { agent: Agent; grant: string | null }
+    { agent: Agent; grant: string | null; human: boolean }
   >();
   const permitted = new WeakMap<AbortSignal, { agent: Agent; grant: string }>();
-  const vocationalBlocked = new WeakMap<AbortSignal, Agent>();
+  const protectedContext = new WeakMap<
+    AbortSignal,
+    { agent: Agent; blocksTransfer: boolean }
+  >();
   const toolScope = new AsyncLocalStorage<{
     agent: Agent;
     grant: string;
@@ -107,7 +182,12 @@ export function createAccountBrandMedia(
   const listening = new WeakMap<Agent, string>();
   const turns = new WeakMap<
     Agent,
-    { input: string; grant: string | null; usedBrandMedia: boolean }
+    {
+      input: string;
+      grant: string | null;
+      usedBrandMedia: boolean;
+      replayed?: true;
+    }
   >();
   const isAiRoot = (agent: Agent) =>
     authority.rootKind?.(agent) === 'brand-media';
@@ -135,6 +215,23 @@ export function createAccountBrandMedia(
         const proof = toolScope.getStore();
         if (proof?.agent !== agent)
           throw accountBrandMediaUnavailable('tool-execution-scope');
+        const properties = readTool.parameters.properties;
+        const viewSchema =
+          properties && typeof properties === 'object' && 'view' in properties
+            ? properties.view
+            : undefined;
+        const view =
+          args && typeof args === 'object' && 'view' in args
+            ? args.view
+            : undefined;
+        if (
+          viewSchema &&
+          typeof viewSchema === 'object' &&
+          'enum' in viewSchema &&
+          Array.isArray(viewSchema.enum) &&
+          !viewSchema.enum.includes(view)
+        )
+          throw Error(`view 必须为 ${viewSchema.enum.join(' | ')}。`);
         const signal = AbortSignal.any([lifetime, execution.signal]);
         const value = await authority.read(agent, proof.grant, args, signal);
         signal.throwIfAborted();
@@ -187,7 +284,7 @@ export function createAccountBrandMedia(
       interpolate: false,
       text: () =>
         listening.get(agent)
-          ? `已授权读取品牌自媒体记录。用 ${skillName} 技能了解流程。选入、变更文章和发布等操作由品牌自媒体面板确认。`
+          ? `仅当用户要求查看品牌自媒体库中已有选题、文章或排期时，才用 ${skillName} 技能了解读取流程。选入、变更文章和发布由品牌自媒体面板确认。`
           : '',
     });
     mounted.set(agent, definition);
@@ -254,6 +351,7 @@ export function createAccountBrandMedia(
       readGrant = true,
       prepared?: AccountBrandMediaGrantReceipt,
       assemblySignal?: AbortSignal,
+      human = true,
     ) {
       if (signal) {
         assembled.delete(signal);
@@ -272,22 +370,21 @@ export function createAccountBrandMedia(
         if (readerPublished.has(agent) || isAiRoot(agent)) return false;
         // On a cold automated turn, keep the last native header's matching
         // reader schema for presentation. No execution grant is installed.
-        const retained = agent.session
-          .requestHeader()
-          ?.tools?.some(
-            (schema) =>
-              schema.name === readTool.name &&
-              schema.description === readTool.description &&
-              !schema.deferLoading &&
-              isDeepStrictEqual(schema.parameters, readTool.parameters),
-          );
+        const retained = agent.session.requestHeader()?.tools?.some(
+          (schema) =>
+            schema.name === readTool.name &&
+            // r1-exempt(own-text): Compare the saved native tool description with this module's fixed schema.
+            schema.description === readTool.description &&
+            !schema.deferLoading &&
+            isDeepStrictEqual(schema.parameters, readTool.parameters),
+        );
         readerPublished.set(agent, Boolean(retained));
         return retained ? mount(agent) : false;
       }
       const grant = await authority.grant(agent, active, 'assembly', prepared);
       active.throwIfAborted();
       if (previous !== grant) catalog.get(agent)?.invalidate();
-      if (signal) assembled.set(signal, { agent, grant });
+      if (signal) assembled.set(signal, { agent, grant, human });
       const aiRoot = isAiRoot(agent);
       readerPublished.set(agent, Boolean(grant && !aiRoot));
       if (!grant) return false;
@@ -310,7 +407,15 @@ export function createAccountBrandMedia(
       }
     },
     assertVocationalAllowed(agent: Agent, signal: AbortSignal) {
-      if (vocationalBlocked.get(signal) === agent) throw Error(unavailable);
+      if (protectedContext.get(signal)?.agent === agent)
+        throw Error(unavailable);
+    },
+    hasProtectedContext(agent: Agent, signal: AbortSignal) {
+      return protectedContext.get(signal)?.agent === agent;
+    },
+    blocksProtectedTransfer(agent: Agent, signal: AbortSignal) {
+      const proof = protectedContext.get(signal);
+      return proof?.agent === agent && proof.blocksTransfer;
     },
     async execute<T>(
       agent: Agent,
@@ -326,7 +431,11 @@ export function createAccountBrandMedia(
       signal.throwIfAborted();
       const turn = turns.get(agent);
       if (turn?.grant === proof.grant) turn.usedBrandMedia = true;
-      vocationalBlocked.set(assembledSignal, agent);
+      protectedContext.set(assembledSignal, {
+        agent,
+        blocksTransfer:
+          protectedContext.get(assembledSignal)?.blocksTransfer === true,
+      });
       return toolScope.run(
         { ...proof, write: aiApprovals.has(assembledSignal) },
         next,
@@ -338,6 +447,16 @@ export function createAccountBrandMedia(
       automationInputId?: string,
       dispatchSignal?: AbortSignal,
     ) {
+      if (request.purpose === 'session-title' && request.sessionId) {
+        const agent = ctx.get('agents')?.get(request.sessionId);
+        // DSH already persists its fallback before the auxiliary call. The
+        // hidden page action only admits assistant work at the Worker.
+        if (agent && isAiRoot(agent))
+          throw new DOMException(
+            '品牌自媒体页内任务使用原生后备标题',
+            'AbortError',
+          );
+      }
       if (request.signal) {
         permitted.delete(request.signal);
         aiApprovals.delete(request.signal);
@@ -434,56 +553,293 @@ export function createAccountBrandMedia(
           grant: grant.grant,
         };
       }
-      const turn = proof && turns.get(proof.agent);
-      const hideVocational =
-        brandDerived ||
-        Boolean(turn && turn.input === input && turn.usedBrandMedia);
-      // These physical backends do not hold a BrandMedia grant. After a
-      // brand read, keep its derived data within the authorized tool path.
-      if (proof && request.signal) {
-        if (hideVocational) vocationalBlocked.set(request.signal, proof.agent);
-        else vocationalBlocked.delete(request.signal);
-      }
       // Team may have removed the only visible BrandMedia call. Use the
       // pre-projection messages to decide whether to inspect the native log.
       const historyInput = beforeTeam.get(request) ?? request.messages;
+      const historyGrant =
+        admitted && proof
+          ? {
+              sessionId: admitted.agent.id,
+              grant: admitted.grant,
+            }
+          : undefined;
+      const memoryFrames: BrandMediaMemoryFrames | undefined =
+        proof &&
+        proof.human &&
+        proof.agent.id === request.sessionId &&
+        currentInput >= 0 &&
+        !automationInputId
+          ? []
+          : undefined;
       const history =
         request.sessionId &&
         (automationInputId ||
-          request.purpose === 'compaction' ||
+          request.purpose ||
+          (proof && turns.get(proof.agent)?.usedBrandMedia) ||
           historyInput.some(
             (message) =>
-              hasBrandCall(message) ||
+              message.role === 'assistant' ||
               ['compact-checkpoint', 'goal', 'schedule'].includes(
                 message.source?.kind ?? '',
               ),
           )) &&
-        (await ctx.get('sessionController')?.inspect(request.sessionId, signal))
-          ?.events;
+        ((proof && proof.agent.id === request.sessionId
+          ? proof.agent.session?.snapshotEvents?.()
+          : undefined) ??
+          (
+            await ctx
+              .get('sessionController')
+              ?.inspect(request.sessionId, signal)
+          )?.events);
+      signal.throwIfAborted();
+      const disclosure = history
+        ? readAccountToolDisclosure(
+            history,
+            (name, args) =>
+              toolNames.includes(name) ||
+              isBrandSkillCall(name, args, skillName),
+            'brand-media',
+            historyGrant && {
+              ...historyGrant,
+              readTool: readTool.name,
+              dataTools: toolNames,
+              restoreHistory: memoryFrames !== undefined,
+            },
+          )
+        : undefined;
+      const sources = new Map<string, BrandMediaHistoryProof>();
+      const currentResults = new Map<string, string>();
+      const sourceFrames = new Map<string, BrandMediaFrame>();
+      const withheldFrames = new Set<string>();
+      let assistantId: string | undefined;
+      let brandCallIds = new Set<string>();
+      // The journal associates proof with stable result IDs, while native
+      // call IDs need only be unique within one assistant message.
+      for (const [index, message] of request.messages.entries()) {
+        const frame =
+          message.role === 'assistant'
+            ? disclosure?.brandFrames.get(message.id)
+            : undefined;
+        if (
+          message.role === 'assistant' &&
+          ((request.purpose && !frame?.memoryDigest) ||
+            ((!memoryFrames || (frame?.branded && !frame.sameGrant)) &&
+              usesBrandMediaMemory(frame)))
+        )
+          withheldFrames.add(message.id);
+        if (
+          message.role === 'assistant' &&
+          frame &&
+          (frame.history.length || frame.replayed || frame.unproven)
+        )
+          sourceFrames.set(message.id, frame);
+        if (index < currentInput) continue;
+        if (message.role === 'assistant') {
+          assistantId = message.id;
+          brandCallIds = new Set(
+            message.content.flatMap((block) =>
+              block.type === 'tool-call' && toolNames.includes(block.name)
+                ? [block.id]
+                : [],
+            ),
+          );
+        } else if (
+          message.role === 'tool' &&
+          !message.isError &&
+          assistantId &&
+          brandCallIds.has(message.toolCallId)
+        ) {
+          currentResults.set(message.id, assistantId);
+        }
+      }
+      function collect(ids: Iterable<string>) {
+        for (const id of ids)
+          for (const pin of disclosure?.brandSources.get(id) ?? [])
+            sources.set(brandMediaHistoryKey(pin), pin);
+      }
+      collect(currentResults.keys());
+      for (const frame of sourceFrames.values())
+        if (historyGrant && memoryFrames && (!frame.branded || frame.sameGrant))
+          for (const pin of frame.history)
+            sources.set(brandMediaHistoryKey(pin), pin);
+      collect(
+        request.messages
+          .flatMap((message) =>
+            message.role === 'assistant' &&
+            disclosure?.authorized.has(message.id)
+              ? [message.id]
+              : [],
+          )
+          .reverse(),
+      );
+      const live = new Set<string>();
+      if (admitted && sources.size) {
+        // Leave room for the authenticated control/reference envelope.
+        let availableBytes = 44 * 1024;
+        const requested = new Map<string, BrandMediaHistoryProof>();
+        for (const [key, pin] of sources) {
+          if (requested.size >= brandMediaHistoryLimit) break;
+          const bytes = Buffer.byteLength(JSON.stringify(pin)) + 1;
+          if (bytes > availableBytes) continue;
+          availableBytes -= bytes;
+          requested.set(key, pin);
+        }
+        try {
+          const result = await authority.read(
+            admitted.agent,
+            admitted.grant,
+            {
+              history: [...requested.values()],
+            },
+            signal,
+          );
+          if (Array.isArray(result))
+            for (const pin of result) {
+              const parsed = readBrandMediaHistoryProof(pin);
+              if (parsed && requested.has(brandMediaHistoryKey(parsed)))
+                live.add(brandMediaHistoryKey(parsed));
+            }
+        } catch {
+          signal.throwIfAborted();
+          logAccountBrandMediaUnavailable('history-current-source');
+        }
+      }
+      function current(pins: BrandMediaHistoryProof[] | undefined) {
+        return Boolean(
+          pins?.every((pin) => live.has(brandMediaHistoryKey(pin))),
+        );
+      }
+      const authorized = new Set(
+        [...(disclosure?.authorized ?? [])].filter((id) =>
+          current(disclosure?.brandSources.get(id)),
+        ),
+      );
+      for (const [id, frame] of sourceFrames)
+        if (
+          !historyGrant ||
+          !memoryFrames ||
+          (frame.branded && !frame.sameGrant) ||
+          !frame.memoryDigest ||
+          frame.unproven ||
+          !current(frame.history)
+        )
+          withheldFrames.add(id);
+      if (memoryFrames) {
+        // Reserve the reference envelope for the newest proved frames.
+        // Frames without room for their evidence cannot leave the Guest.
+        let availableBytes = 14 * 1024;
+        for (const message of [...request.messages].reverse()) {
+          if (message.role !== 'assistant' || withheldFrames.has(message.id))
+            continue;
+          const frame = disclosure?.brandFrames.get(message.id);
+          if (!frame?.memoryDigest || (frame.branded && !frame.sameGrant))
+            continue;
+          if (!usesBrandMediaMemory(frame)) continue;
+          const memory = { messageId: message.id, digest: frame.memoryDigest };
+          const bytes = Buffer.byteLength(JSON.stringify(memory)) + 1;
+          if (memoryFrames.length === 128 || bytes > availableBytes) {
+            withheldFrames.add(message.id);
+            authorized.delete(message.id);
+            continue;
+          }
+          memoryFrames.push(memory);
+          availableBytes -= bytes;
+        }
+      }
+      const retainedResults = [...currentResults]
+        .filter(([, owner]) => !withheldFrames.has(owner))
+        .map(([id]) => id);
+      const dropCurrentBrand = retainedResults.some(
+        (id) => !current(disclosure?.brandSources.get(id)),
+      );
+      const replayed =
+        [...sourceFrames].some(
+          ([id, frame]) => frame.replayed && !withheldFrames.has(id),
+        ) ||
+        request.messages.some(
+          (message, index) =>
+            index < currentInput &&
+            message.role === 'assistant' &&
+            message.content.some(({ type }) => type === 'text') &&
+            authorized.has(message.id),
+        );
+      const turn = proof ? turns.get(proof.agent) : undefined;
+      if (replayed && turn && turn.input === input) {
+        turn.usedBrandMedia = true;
+        turn.replayed = true;
+      }
+      const hasSourceHistory = [...sourceFrames].some(
+        ([id, frame]) => !withheldFrames.has(id) && frame.history.length > 0,
+      );
+      const hideTransferTools =
+        brandDerived ||
+        hasSourceHistory ||
+        Boolean(turn && turn.input === input && turn.usedBrandMedia);
+      const blockTransfer =
+        (turn?.input === input && turn?.replayed === true) ||
+        hasSourceHistory ||
+        (!dropCurrentBrand &&
+          retainedResults.some(
+            (id) => (disclosure?.brandSources.get(id)?.length ?? 0) > 0,
+          ));
+      // Search and schedule publish on a different boundary. Keep the
+      // protected content inside the freshly authorized model request.
+      if (proof && request.signal) {
+        if (hideTransferTools)
+          protectedContext.set(request.signal, {
+            agent: proof.agent,
+            blocksTransfer: blockTransfer,
+          });
+        else protectedContext.delete(request.signal);
+      }
       const projected = projectAccountBrandMediaRequest(
         request,
         Boolean(admitted),
         join,
         descriptor,
         currentInput,
-        hideVocational,
+        hideTransferTools,
         {
           automationInputId,
-          disclosure: history
-            ? readAccountToolDisclosure(
-                history,
-                (name, args) =>
-                  toolNames.includes(name) ||
-                  isBrandSkillCall(name, args, skillName),
-              )
-            : undefined,
+          disclosure: disclosure && { ...disclosure, authorized },
+          blockTransfer,
+          dropCurrentBrand,
+          withheldFrames,
         },
       );
-      if (history && (!admitted || !hideVocational))
+      if (
+        (history || request.purpose === 'compaction') &&
+        (!admitted || !hideTransferTools)
+      )
         projectedBrandRequests.add(projected);
+      const carried = new Map<string, BrandMediaHistoryProof>();
+      for (const message of projected.messages) {
+        const pins =
+          message.role === 'assistant'
+            ? (sourceFrames.get(message.id)?.history ??
+              (authorized.has(message.id)
+                ? disclosure?.brandSources.get(message.id)
+                : undefined))
+            : message.role === 'tool' && currentResults.has(message.id)
+              ? disclosure?.brandSources.get(message.id)
+              : undefined;
+        for (const pin of pins ?? [])
+          carried.set(brandMediaHistoryKey(pin), pin);
+      }
+      const carriedHistory = carried.size ? [...carried.values()] : undefined;
+      if (historyGrant && proof)
+        brandMediaHistoryGrants.set(projected, {
+          ...historyGrant,
+          version: 1,
+          human: proof.human,
+          replayed,
+          history: carriedHistory ?? [],
+        });
       return {
         request: projected,
         ...(admitted && { grant: admitted.grant }),
+        ...(carriedHistory && { history: carriedHistory }),
+        ...(memoryFrames && { memoryFrames }),
       };
     },
   };
@@ -495,16 +851,20 @@ export function projectAccountBrandMediaRequest(
   join: typeof joinContextSections,
   { readTool, toolNames, skillName }: AccountBrandMediaDescriptor,
   currentInput = -1,
-  hideVocational = false,
+  hideTransferTools = false,
   projection: {
     automationInputId?: string;
     disclosure?: AccountToolDisclosure;
     hideReader?: true;
+    blockTransfer?: boolean;
+    dropCurrentBrand?: boolean;
+    withheldFrames?: ReadonlySet<string>;
   } = {},
 ): GenerateOptions {
   const showReader = allowed && !projection.hideReader;
   const keep = ({ name }: { name: string }) =>
-    (!hideVocational || !isVocationalTool(name)) &&
+    (!hideTransferTools || !isVocationalTool(name)) &&
+    (!projection.blockTransfer || !canTransferProtectedReply(name)) &&
     (!toolNames.includes(name) || (showReader && name === readTool.name));
   const removedUpdates = new Set<string>();
   const revokedCalls = new Set<string>();
@@ -513,7 +873,13 @@ export function projectAccountBrandMediaRequest(
   const messages = request.messages.flatMap(
     (message, index): GenerateOptions['messages'] => {
       const source = message.source;
-      const allowHistory = allowed && index >= currentInput;
+      const allowHistory =
+        allowed && index >= currentInput && !projection.dropCurrentBrand;
+      const authorizedReply =
+        allowed &&
+        index < currentInput &&
+        message.role === 'assistant' &&
+        projection.disclosure?.authorized.has(message.id);
       if (
         message.role === 'user' &&
         (source?.kind === 'user' ||
@@ -525,8 +891,16 @@ export function projectAccountBrandMediaRequest(
         brandHistory = false;
       if (
         !allowHistory &&
+        !authorizedReply &&
         message.id &&
         projection.disclosure?.hidden.has(message.id)
+      )
+        return [];
+      if (
+        request.purpose === 'compaction' &&
+        !projection.disclosure &&
+        message.role === 'user' &&
+        source?.kind === 'compact-checkpoint'
       )
         return [];
       if (message.role === 'assistant') {
@@ -536,6 +910,13 @@ export function projectAccountBrandMediaRequest(
         const calls = message.content.filter(
           (block) => block.type === 'tool-call',
         );
+        if (projection.withheldFrames?.has(message.id)) {
+          for (const call of calls) {
+            revokedCalls.add(call.id);
+            redactedRepeatedTools.add(call.name);
+          }
+          return [];
+        }
         const isBrandCall = (call: (typeof calls)[number]) =>
           toolNames.includes(call.name) ||
           isBrandSkillCall(call.name, call.arguments, skillName);
@@ -560,9 +941,32 @@ export function projectAccountBrandMediaRequest(
           revokedCalls.add(call.id);
           return false;
         });
+        if (
+          authorizedReply &&
+          (!calls.some(isBrandCall) ||
+            (message.id && projection.disclosure?.hidden.has(message.id)))
+        )
+          for (const call of calls) revokedCalls.add(call.id);
         for (const { name } of ordinary) redactedRepeatedTools.delete(name);
         for (const { id, name } of calls)
           if (revokedCalls.has(id)) redactedRepeatedTools.add(name);
+        if (authorizedReply) {
+          const content = message.content.filter(
+            (block) =>
+              block.type === 'text' ||
+              (block.type === 'tool-call' && !revokedCalls.has(block.id)),
+          );
+          const { provider, model } = message.source;
+          return content.length
+            ? [
+                {
+                  ...message,
+                  content,
+                  source: { kind: 'model' as const, provider, model },
+                },
+              ]
+            : [];
+        }
         // Text and replay state from a reply after a BrandMedia call can
         // restate its result. Keep the Session transcript, but project only
         // unrelated structured calls from this part of the model history.
@@ -582,7 +986,6 @@ export function projectAccountBrandMediaRequest(
       if (message.role === 'tool' && revokedCalls.has(message.toolCallId))
         return [];
       if (
-        !allowHistory &&
         message.role === 'user' &&
         source?.kind === 'repeat-tool-reminder' &&
         source.form === 'notice' &&
@@ -590,7 +993,7 @@ export function projectAccountBrandMediaRequest(
       ) {
         const separator = source.summary.lastIndexOf(' × ');
         if (
-          brandHistory ||
+          (!allowHistory && brandHistory) ||
           (separator >= 0 &&
             redactedRepeatedTools.has(source.summary.slice(0, separator)))
         )

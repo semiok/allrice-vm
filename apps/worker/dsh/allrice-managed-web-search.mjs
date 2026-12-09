@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { Buffer } from 'node:buffer';
 import { randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { ReadableStream } from 'node:stream/web';
@@ -9,6 +10,49 @@ export const name = 'allrice-managed-web-search';
 export const inject = ['web'];
 
 const calls = new AsyncLocalStorage();
+// Match the Worker parser. The UTF-16 cap and the encoded body cap are
+// independent because JSON can escape one input character into several bytes.
+const maxQueryLength = 2_000;
+const maxRequestBytes = 8_192;
+const placeholderTicket = '00000000-0000-4000-8000-000000000000';
+
+function searchInputProblem(queries, request, capability) {
+  if (queries.some((query) => query.includes(capability)))
+    return 'Search query contains a credential';
+  if (queries.some((query) => query.length > maxQueryLength))
+    return `queries 中每条查询最多 ${maxQueryLength} 个 UTF-16 字符，请缩短后重试。`;
+  if (
+    queries.some(
+      (query) =>
+        Buffer.byteLength(JSON.stringify({ ...request, query })) >
+        maxRequestBytes,
+    )
+  )
+    return `每条查询编码后的 JSON 请求最多 ${maxRequestBytes} 字节，请缩短查询或去掉不必要的转义字符。`;
+}
+
+function withManagedSearchLimits(schema) {
+  if (schema.name !== 'web_search') return schema;
+  const parameters = schema.parameters;
+  const queries = parameters.properties?.queries;
+  if (queries?.items?.type !== 'string') return schema;
+  return {
+    ...schema,
+    parameters: {
+      ...parameters,
+      properties: {
+        ...parameters.properties,
+        queries: {
+          ...queries,
+          description:
+            (queries.description ?? '') +
+            ` Each query is limited to ${maxQueryLength} UTF-16 code units and an encoded request of ${maxRequestBytes} bytes.`,
+          items: { ...queries.items, maxLength: maxQueryLength },
+        },
+      },
+    },
+  };
+}
 
 /** One proof per invocation of the native provider, owned by its tool body. */
 export function observeManagedSearchCalls(
@@ -19,6 +63,17 @@ export function observeManagedSearchCalls(
   readBrandMediaGrant,
 ) {
   const pending = new Map();
+  scope.on(
+    'system-prompt/assemble',
+    async (_assembly, _context, next) => {
+      const assembled = await next();
+      return {
+        ...assembled,
+        tools: assembled.tools.map(withManagedSearchLimits),
+      };
+    },
+    { global: true, prepend: true },
+  );
   scope.on(
     'tools/execute',
     async (exec, next) => {
@@ -40,10 +95,11 @@ export function observeManagedSearchCalls(
       const queries = Array.isArray(exec.arguments?.queries)
         ? exec.arguments.queries.filter((query) => typeof query === 'string')
         : [];
+      let checked = false;
       try {
         return await calls.run(
           {
-            issue(query, maxResults, signal, requestedAdapter) {
+            issue(query, maxResults, signal, requestedAdapter, capability) {
               const index = queries.indexOf(query);
               if (
                 index === -1 ||
@@ -51,12 +107,29 @@ export function observeManagedSearchCalls(
                 requestedAdapter !== adapterId
               )
                 return null;
-              queries.splice(index, 1);
-              const id = randomUUID();
               const current = signal
                 ? globalThis.AbortSignal.any([active, signal])
                 : active;
               if (current.aborted) return null;
+              const request = {
+                adapterId,
+                sessionId,
+                ticket: placeholderTicket,
+                maxResults,
+              };
+              // DSH fans out the native batch using the same maxResults for
+              // every query. Validate the whole batch before its first ticket.
+              if (!checked) {
+                const problem = searchInputProblem(
+                  queries,
+                  request,
+                  capability,
+                );
+                if (problem) return { problem };
+                checked = true;
+              }
+              queries.splice(index, 1);
+              const id = randomUUID();
               pending.set(id, {
                 query,
                 maxResults,
@@ -71,8 +144,7 @@ export function observeManagedSearchCalls(
                 },
               });
               return {
-                id,
-                sessionId,
+                body: JSON.stringify({ ...request, ticket: id, query }),
                 signal: current,
                 dispose: () => pending.delete(id),
               };
@@ -148,12 +220,14 @@ export async function apply(
         );
       const ticket = calls
         .getStore()
-        ?.issue(query, maxResults, signal, adapterId);
+        ?.issue(query, maxResults, signal, adapterId, capability);
       if (!ticket)
         throw new WebError(
           'Search needs an active conversation',
           'WEB_PROVIDER_ERROR',
         );
+      if (ticket.problem)
+        throw new WebError(ticket.problem, 'WEB_PROVIDER_ERROR');
       try {
         ticket.signal.throwIfAborted();
         const response = await globalThis
@@ -165,13 +239,7 @@ export async function apply(
               authorization: 'Bearer ' + capability,
               'content-type': 'application/json',
             },
-            body: JSON.stringify({
-              adapterId,
-              sessionId: ticket.sessionId,
-              ticket: ticket.id,
-              query,
-              maxResults,
-            }),
+            body: ticket.body,
           })
           .catch(() => {
             ticket.signal.throwIfAborted();

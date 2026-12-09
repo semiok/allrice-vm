@@ -1,13 +1,15 @@
 import {
   BrandMediaWorkspaceBootstrapResultSchema,
-  DEntryDelegationStatusSchema,
+  DEntryDelegationStatusesSchema,
   DEntryDelegationTeamSchema,
+  dEntryDelegationStatusBatchLimit,
   accountAntCollabViewStateSchema,
   DEntryPageUnarySchema,
   accountAttachmentBinary,
   accountAttachmentUploadPath,
   type BrandMediaWorkspaceBootstrapInput,
   type DEntryAccountWorkbenchRoot,
+  type DEntryDelegationStatus,
   type EmployeeInstance,
   type DEntrySelectionInput,
 } from '@allrice/contracts';
@@ -77,6 +79,10 @@ type ReleasedAssets = {
 
 class TemporarySelectionFailure extends Error {}
 
+class DelegationStatusUnavailable extends Error {
+  override name = 'DelegationStatusUnavailable';
+}
+
 function sameSelection(a: DEntrySelectionInput, b: DEntrySelectionInput) {
   return (
     a.workspaceId === b.workspaceId &&
@@ -124,6 +130,22 @@ export function createAccountWorkbenchBrowser(
     | undefined;
   let openingThread: Promise<void> | undefined;
   let teamReads = new AbortController();
+  let delegationView = new AbortController();
+  const delegationListeners = new Set<() => void>();
+  const unavailableDelegations = new Set<string>();
+  const delegationUnavailable = new DelegationStatusUnavailable(
+    'Delegation unavailable',
+  );
+  const unavailableDelegation = AbortSignal.abort(delegationUnavailable);
+  type DelegationWaiter = (status: DEntryDelegationStatus | Error) => void;
+  type DelegationBatch = {
+    root: AccountWorkbenchRoot;
+    stop: AbortController;
+    signal: AbortSignal;
+    waiters: Map<string, Set<DelegationWaiter>>;
+  };
+  let queuedDelegations: DelegationBatch | undefined;
+  const delegationRequests = new Map<string, DelegationBatch>();
   const focusFailures = new Set<(root: AccountWorkbenchRoot) => void>();
   let catalogFocus:
     | {
@@ -255,6 +277,7 @@ export function createAccountWorkbenchBrowser(
     reconnectCheck = check;
     if (!restoreVisibility) {
       businessReads.abort();
+      invalidateDelegationReads();
       const status = document.createElement('p');
       status.setAttribute('data-allrice-account-reconnect-status', '');
       status.setAttribute('role', 'status');
@@ -308,6 +331,7 @@ export function createAccountWorkbenchBrowser(
             hostRoot = undefined;
           }
           businessReads = new AbortController();
+          invalidateDelegationReads();
           recheckRetainedAddress();
         }
         restoreVisibility = undefined;
@@ -644,6 +668,7 @@ export function createAccountWorkbenchBrowser(
       if (openingThread === completion) {
         openingThread = undefined;
         if (teamReads.signal.aborted) teamReads = new AbortController();
+        invalidateDelegationReads();
       }
     });
     openingThread = completion;
@@ -651,6 +676,7 @@ export function createAccountWorkbenchBrowser(
     // navigation is abandoned, including time spent waiting for native lists.
     navigation.addEventListener('abort', finish, { once: true });
     teamReads.abort(new DOMException('Session unavailable', 'AbortError'));
+    invalidateDelegationReads();
   }
   const openThread: EmployeeAccountWorkbenchPort['openThread'] = async (
     selection,
@@ -738,8 +764,10 @@ export function createAccountWorkbenchBrowser(
     selection: DEntrySelectionInput,
     options?: { retainViewOnTemporaryFailure?: true },
   ) {
+    const changed = !sameSelection(selection, catalogSelection);
     catalogSelection = selection;
     if (teamReads.signal.aborted) teamReads = new AbortController();
+    if (changed) invalidateDelegationReads();
     if (!hostOwns(selection) || catalogFocus) {
       const retain = options?.retainViewOnTemporaryFailure;
       const confirmation = waitForCatalogFocus(
@@ -879,6 +907,160 @@ export function createAccountWorkbenchBrowser(
     }
   }
 
+  function invalidateDelegationReads() {
+    const previous = delegationView;
+    delegationView = new AbortController();
+    queuedDelegations = undefined;
+    delegationRequests.clear();
+    unavailableDelegations.clear();
+    previous.abort(new DOMException('Session unavailable', 'AbortError'));
+    delegationListeners.forEach((notify) => notify());
+  }
+
+  function withdrawDelegations(ids: string[]) {
+    if (!ids.length) return;
+    for (const id of ids) unavailableDelegations.add(id);
+    delegationListeners.forEach((notify) => notify());
+  }
+
+  directory.subscribeDirectory(() => invalidateDelegationReads());
+
+  async function confirmDelegationRoot(
+    root: DEntryAccountWorkbenchRoot,
+    active: AbortSignal,
+  ) {
+    while (openingThread) await waitForAcknowledgement(openingThread, active);
+    active.throwIfAborted();
+    if (!sameSelection(catalogSelection, root))
+      throw new DOMException('Session unavailable', 'AbortError');
+    if (catalogFocus || !isHostSelectionCurrent(root))
+      await waitForCatalogFocus(syncCatalogSelection(), active);
+    active.throwIfAborted();
+    if (!isHostSelectionCurrent(root))
+      throw new DOMException('Session unavailable', 'AbortError');
+  }
+
+  async function flushDelegations(batch: DelegationBatch) {
+    if (queuedDelegations === batch) queuedDelegations = undefined;
+    const { root, signal: active, waiters } = batch;
+    for (const [id, readers] of waiters) {
+      if (readers.size) continue;
+      waiters.delete(id);
+      if (delegationRequests.get(id) === batch) delegationRequests.delete(id);
+    }
+    const ids = [...waiters.keys()];
+    const result = new Map<string, DEntryDelegationStatus>();
+    let retryable = new Set<string>();
+    let problem: unknown;
+    try {
+      if (!ids.length) return;
+      await confirmDelegationRoot(root.target, active);
+      const reply = await request(
+        'delegation',
+        {
+          workspaceId: root.target.workspaceId,
+          threadId: root.target.threadId,
+          statusIds: ids,
+        },
+        active,
+      );
+      if (reply.status === 403 || reply.status === 404) {
+        withdrawDelegations(ids);
+        throw delegationUnavailable;
+      }
+      if (!reply.ok) throw Error('Delegation unavailable');
+      const { statuses, retryableIds } = DEntryDelegationStatusesSchema.parse(
+        await reply.json(),
+      );
+      active.throwIfAborted();
+      if (!isHostSelectionCurrent(root.target))
+        throw new DOMException('Session unavailable', 'AbortError');
+      for (const view of statuses) result.set(view.id, view);
+      retryable = new Set(retryableIds);
+      withdrawDelegations(
+        ids.filter((id) => !result.has(id) && !retryable.has(id)),
+      );
+    } catch (error) {
+      problem = error;
+    } finally {
+      for (const [id, readers] of waiters) {
+        if (delegationRequests.get(id) === batch) delegationRequests.delete(id);
+        const answer =
+          result.get(id) ??
+          (problem instanceof Error
+            ? problem
+            : retryable.has(id)
+              ? Error('Delegation result unavailable')
+              : delegationUnavailable);
+        for (const notify of readers) notify(answer);
+      }
+    }
+  }
+
+  function readDelegation(requestedId: string, caller: AbortSignal) {
+    const id = requestedId.toLowerCase();
+    return new Promise<DEntryDelegationStatus>((resolve, reject) => {
+      caller.throwIfAborted();
+      if (unavailableDelegations.has(id)) throw delegationUnavailable;
+      const root = knownRoot(catalogSelection);
+      if (!root || signal.aborted || teamReads.signal.aborted)
+        throw new DOMException('Session unavailable', 'AbortError');
+      let batch = delegationRequests.get(id);
+      if (!batch || batch.signal.aborted) {
+        batch = queuedDelegations;
+        if (
+          !batch ||
+          batch.signal.aborted ||
+          batch.waiters.size >= dEntryDelegationStatusBatchLimit
+        ) {
+          const stop = new AbortController();
+          const active = AbortSignal.any([
+            signal,
+            root.signal,
+            teamReads.signal,
+            businessReads.signal,
+            delegationView.signal,
+            stop.signal,
+          ]);
+          const next = {
+            root,
+            stop,
+            signal: active,
+            waiters: new Map<string, Set<DelegationWaiter>>(),
+          };
+          active.throwIfAborted();
+          queuedDelegations = batch = next;
+          setTimeout(() => void flushDelegations(next), 12);
+        }
+        delegationRequests.set(id, batch);
+      }
+      const pending = batch;
+      let readers = pending.waiters.get(id);
+      if (!readers) pending.waiters.set(id, (readers = new Set()));
+      const attached = readers;
+      const detach = () => {
+        caller.removeEventListener('abort', abort);
+        pending.signal.removeEventListener('abort', abort);
+        attached.delete(deliver);
+      };
+      const abort = () => {
+        detach();
+        reject(caller.aborted ? caller.reason : pending.signal.reason);
+        if ([...pending.waiters.values()].every((readers) => !readers.size))
+          pending.stop.abort();
+      };
+      const deliver: DelegationWaiter = (answer) => {
+        detach();
+        if (answer instanceof Error) reject(answer);
+        else resolve(answer);
+      };
+      attached.add(deliver);
+      caller.addEventListener('abort', abort, { once: true });
+      pending.signal.addEventListener('abort', abort, { once: true });
+      if (pending.signal.aborted) abort();
+    });
+  }
+
   async function readModelCatalog(
     fields: { endpoint: string; envelope: string },
     caller?: AbortSignal | null,
@@ -1012,30 +1194,37 @@ export function createAccountWorkbenchBrowser(
         { once: true },
       );
     },
-    async readDelegation(id, caller) {
-      const reply = await request('delegation', { id, workspaceId }, caller);
-      if (!reply.ok) throw Error('Delegation unavailable');
-      return DEntryDelegationStatusSchema.parse(await reply.json());
-    },
+    readDelegation: Object.assign(readDelegation, {
+      subscribe(listener: () => void) {
+        delegationListeners.add(listener);
+        return () => delegationListeners.delete(listener);
+      },
+      getSnapshot: (id: string) =>
+        unavailableDelegations.has(id)
+          ? unavailableDelegation
+          : delegationView.signal,
+    }),
     async readDelegationTeam(root, caller) {
-      const active = AbortSignal.any([signal, caller]);
-      while (openingThread) await waitForAcknowledgement(openingThread, active);
-      if (!sameSelection(catalogSelection, root))
-        throw Error('Team unavailable');
-      if (catalogFocus || !isHostSelectionCurrent(root))
-        await waitForCatalogFocus(syncCatalogSelection(), active);
-      active.throwIfAborted();
-      if (!isHostSelectionCurrent(root)) throw Error('Team unavailable');
+      const active = AbortSignal.any([
+        signal,
+        caller,
+        teamReads.signal,
+        businessReads.signal,
+      ]);
+      await confirmDelegationRoot(root, active);
       const reply = await request(
         'delegation',
         {
           workspaceId: root.workspaceId,
           threadId: root.threadId,
         },
-        caller,
+        active,
       );
+      if (reply.status === 403 || reply.status === 404)
+        throw new DelegationStatusUnavailable('Team unavailable');
       if (!reply.ok) throw Error('Team unavailable');
       const team = DEntryDelegationTeamSchema.parse(await reply.json());
+      active.throwIfAborted();
       // A newly delegated root can reach the team read before the account
       // directory. Read the directory without changing the focused session.
       if (
@@ -1049,8 +1238,8 @@ export function createAccountWorkbenchBrowser(
             ),
         )
       ) {
-        await refreshDirectory(caller);
-        caller.throwIfAborted();
+        await refreshDirectory(active);
+        active.throwIfAborted();
       }
       return team;
     },

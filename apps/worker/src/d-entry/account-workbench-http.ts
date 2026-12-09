@@ -11,6 +11,7 @@ import {
   BrandMediaWorkspaceBootstrapResultSchema,
   DEntryDelegationStatusRequestSchema,
   DEntryDelegationStatusSchema,
+  DEntryDelegationStatusesSchema,
   DEntryDelegationTeamRequestSchema,
   DEntryDelegationTeamSchema,
   DEntrySelectionInputSchema,
@@ -56,6 +57,7 @@ import {
   accountPublicationKindHeader,
   accountPublicationPeerHeader,
   accountPublicationStatusHeader,
+  dEntryDelegationTeamDigest,
   dEntryAccountPublicationDigest,
   DEntryAccountPublicationSchema,
   authenticateSession,
@@ -102,6 +104,10 @@ import {
   sendDEntryHttpProblem,
 } from './http.js';
 import { accountResponseGuard } from '../native-web/account-response-guard.js';
+import type {
+  AccountDelegationStatuses,
+  AccountDelegationStatusRead,
+} from '../native-web/account-host/delegation.js';
 import { AccountWorkbenchCarrierLoginDenied } from '../native-web/account-authority-cache.js';
 import { accountWorkbenchClientDisconnected } from '../native-web/startup-diagnostic.js';
 import type { BusinessTransaction } from '../person-vm/production-dentry-business.js';
@@ -131,6 +137,8 @@ type CapturedPublication = {
   selection?: DEntryAccountPublicationSource;
   sources: DEntryAccountPublicationSource[];
   mutable?: true;
+  delegation?: NonNullable<DEntryAccountPublication['delegation']>;
+  delegationTeam?: NonNullable<DEntryAccountPublication['delegationTeam']>;
 };
 const publicationCapture = new AsyncLocalStorage<CapturedPublication>();
 type FrameClaim = (signal: AbortSignal) => Promise<{
@@ -423,9 +431,9 @@ export interface DEntryAccountDocument {
   ): Promise<DEntryAccountDirectory>;
   delegationStatus?(
     context: RequestContext,
-    id: string,
+    request: AccountDelegationStatusRead,
     signal: AbortSignal,
-  ): Promise<z.infer<typeof DEntryDelegationStatusSchema>>;
+  ): Promise<AccountDelegationStatuses>;
   delegationTeam?(
     context: RequestContext,
     threadId: string,
@@ -776,6 +784,7 @@ export function createDEntryAccountWorkbenchHandlers(
     options?: {
       observe?: true;
       cancellableReads?: true;
+      delegationWorkspace?: string;
       renew?: { signal: AbortSignal; workspaceId?: string };
     },
   ) {
@@ -783,10 +792,11 @@ export function createDEntryAccountWorkbenchHandlers(
       ? { observe: true as const }
       : undefined;
     const cancellableReads = options?.cancellableReads;
+    const delegationWorkspace = options?.delegationWorkspace;
     const read = <T>(active: AbortSignal, load: () => Promise<T>) =>
       cancellableReads ? observeAccountRead(active, load) : load();
     const login = await read(signal, () =>
-      context(token, org, undefined, signal, observation),
+      context(token, org, delegationWorkspace, signal, observation),
     );
     function matchesLogin(
       facts: DocumentAddress | undefined,
@@ -845,8 +855,12 @@ export function createDEntryAccountWorkbenchHandlers(
       check.throwIfAborted();
       if (dependencies.owner() !== owner) throw unavailable();
       await dependencies.assertOpen(cancellableReads ? check : undefined);
-      const current = await read(check, () =>
-        context(token, org, document!.scope.workspaceId, check, options),
+      const current = await (
+        delegationWorkspace === document!.scope.workspaceId
+          ? read(check, () => Promise.resolve(login))
+          : read(check, () =>
+              context(token, org, document!.scope.workspaceId, check, options),
+            )
       ).catch((error: unknown) => {
         if (
           error instanceof IdentityError &&
@@ -1101,6 +1115,10 @@ export function createDEntryAccountWorkbenchHandlers(
             accountKind,
           ),
           ...(navigationProof && { navigation: navigationProof }),
+          ...(capture.delegation && { delegation: capture.delegation }),
+          ...(capture.delegationTeam && {
+            delegationTeam: capture.delegationTeam,
+          }),
         };
         await publishProof(proof, delivery, write, bodySources);
       }
@@ -1219,6 +1237,7 @@ export function createDEntryAccountWorkbenchHandlers(
       if (
         !brandMedia &&
         !navigation &&
+        operation !== 'delegation' &&
         !(await dependencies.authenticate(token))
       )
         throw new DataAccessError('authentication_required');
@@ -1473,6 +1492,8 @@ export function createDEntryAccountWorkbenchHandlers(
 
       const { organizationId, accountId } = inputs[operation].parse(body);
       const rpc = operation === 'rpc' ? inputs.rpc.parse(body) : undefined;
+      const delegation =
+        operation === 'delegation' ? inputs.delegation.parse(body) : undefined;
       if (
         rpc &&
         clientRequestSchema.parse(JSON.parse(rpc.envelope)).method !==
@@ -1502,6 +1523,7 @@ export function createDEntryAccountWorkbenchHandlers(
           ? inputs.status.parse(body).workspaceId
           : (selectionRequest?.selection.workspaceId ??
             brandMedia?.selection.workspaceId ??
+            delegation?.workspaceId ??
             rpc?.workspaceId ??
             publicationWorkspace);
       if (publicationWorkspace && requestedWorkspace !== publicationWorkspace)
@@ -1525,7 +1547,13 @@ export function createDEntryAccountWorkbenchHandlers(
                 }),
               },
             }
-          : undefined,
+          : delegation
+            ? {
+                observe: true,
+                cancellableReads: true,
+                delegationWorkspace: delegation.workspaceId,
+              }
+            : undefined,
       );
       const { document, current, active, renew, explainAuthorityDenial } =
         admission;
@@ -1598,19 +1626,105 @@ export function createDEntryAccountWorkbenchHandlers(
           sources: [],
           bodySources: accountDirectoryPublicationSources(result),
         });
-      } else if (operation === 'delegation') {
-        const input = inputs.delegation.parse(body);
+      } else if (delegation) {
+        const input = delegation;
         if (input.workspaceId !== document.scope.workspaceId) throw denied();
-        if (requestedPublication && capture.owner) throw denied();
-        if ('id' in input) {
+        const selected = capture.selection;
+        const publishes = requestedPublication || Boolean(capture.owner);
+        const assertLive = () => {
+          active.throwIfAborted();
+          if (dependencies.owner() !== owner) throw unavailable();
+        };
+        if (
+          publishes &&
+          (!capture.owner || !selected?.threadId || !selected.nativeSessionId)
+        )
+          throw denied();
+        if ('id' in input || input.statusIds) {
           if (!document.delegationStatus) throw unavailable();
-          const status = DEntryDelegationStatusSchema.parse(
-            await document.delegationStatus(login, input.id, active),
+          if (!('id' in input) && selected?.threadId !== input.threadId)
+            throw denied();
+          const result = await document.delegationStatus(
+            login,
+            'id' in input
+              ? selected?.threadId
+                ? { threadId: selected.threadId, statusIds: [input.id] }
+                : input.id
+              : { threadId: input.threadId, statusIds: input.statusIds! },
+            active,
           );
-          await current(active);
-          json(response, status);
+          const view =
+            'id' in input
+              ? result.statuses.find((status) => status.id === input.id)
+              : DEntryDelegationStatusesSchema.parse({
+                  statuses: result.statuses,
+                  ...(result.retryableIds && {
+                    retryableIds: result.retryableIds,
+                  }),
+                });
+          if (!view) throw denied();
+          capture.delegation = 'status';
+          const sources: DEntryAccountPublicationSource[] = result.roots.map(
+            ({ workspaceId, ...root }) => ({
+              ...root,
+              delegationWorkspaceId: workspaceId,
+            }),
+          );
+          if (
+            selected &&
+            !sources.some((source) => source.threadId === selected.threadId)
+          )
+            sources.push(selected);
+          await publishJson(
+            login,
+            accountId,
+            active,
+            'id' in input ? DEntryDelegationStatusSchema.parse(view) : view,
+            { sources, assertLive },
+          );
         } else {
           if (!document.delegationTeam) throw unavailable();
+          if (publishes) {
+            if (selected?.threadId !== input.threadId) throw denied();
+            const team = DEntryDelegationTeamSchema.parse(
+              await document.delegationTeam(login, input.threadId, active),
+            );
+            capture.delegation =
+              team.lead.threadId === selected.threadId
+                ? 'team-with-grant'
+                : 'team';
+            const sources: DEntryAccountPublicationSource[] = [selected];
+            const source = ({
+              workspaceId,
+              employeeInstanceId,
+              threadId,
+              nativeSessionId,
+            }: typeof team.lead) => ({
+              delegationWorkspaceId: workspaceId,
+              employeeInstanceId,
+              threadId,
+              nativeSessionId,
+            });
+            if (team.lead.threadId !== selected.threadId)
+              sources.push(source(team.lead));
+            const members = team.tasks.filter(
+              ({ threadId }) =>
+                threadId !== selected.threadId &&
+                threadId !== team.lead.threadId,
+            );
+            if (members.length)
+              capture.delegationTeam = {
+                firstTaskId: team.tasks[0]!.id,
+                leadNativeSessionId: team.lead.nativeSessionId,
+                digest: dEntryDelegationTeamDigest(members),
+              };
+            await publishJson(login, accountId, active, team, {
+              sources,
+              bodySources: members.map(source),
+              assertLive,
+            });
+            return true;
+          }
           const publish = (
             team: z.infer<typeof DEntryDelegationTeamSchema>,
             assertLive: () => void,

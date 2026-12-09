@@ -24,12 +24,17 @@ import {
 import type { NativeWebModelAdapter } from '../native-web/launch.js';
 import type {
   NativeMemoryToolObservation,
+  NativeMemoryToolResult,
   NativeRequestObservation,
 } from '../native-web/prompt-observation.js';
 import { z } from 'zod';
 import { dEntryWorkspaceExportArguments } from '../tool-broker/handlers/delivery.js';
 import {
+  DEntryVocationalInputError,
+  dEntryBrowserRunArguments,
   dEntryDocumentReadArguments,
+  dEntryReconciliationExportArguments,
+  dEntrySkillReadArguments,
   dEntryPythonArguments,
   dEntryProjectArguments,
   dEntryBrowserWorkspaceArguments,
@@ -66,7 +71,7 @@ type VocationalAccount = Pick<
 const vocationalToolSpecifications: Partial<
   Record<
     (typeof vocationalManagedToolNames)[number],
-    { description: string; schema: z.ZodType }
+    { description?: string; schema: z.ZodType; publishSchema?: false }
   >
 > = {
   'workspace.export.create': {
@@ -78,6 +83,18 @@ const vocationalToolSpecifications: Partial<
     description:
       '读取本次用户已选文件或同一次执行的成果。返回有界正文；Office 可用 includeStructure 检查结构，PDF 可按页读取。',
     schema: dEntryDocumentReadArguments,
+  },
+  'workspace.reconciliation.export': {
+    schema: dEntryReconciliationExportArguments,
+    publishSchema: false,
+  },
+  'workspace.skill.read': {
+    schema: dEntrySkillReadArguments,
+    publishSchema: false,
+  },
+  'browser.run': {
+    schema: dEntryBrowserRunArguments,
+    publishSchema: false,
   },
   'cloud.process.execute': {
     description:
@@ -130,9 +147,10 @@ export const vocationalTools: NonNullable<
       ref,
       name: 'mcp__allrice__vocational_' + manifest.dshWireName,
       description: spec?.description ?? definition.description,
-      parameters: spec
-        ? z.toJSONSchema(spec.schema, { io: 'input', unrepresentable: 'any' })
-        : definition.inputSchema,
+      parameters:
+        spec && spec.publishSchema !== false
+          ? z.toJSONSchema(spec.schema, { io: 'input', unrepresentable: 'any' })
+          : definition.inputSchema,
     };
     return { ...declaration, version: runtimePolicyDigest(declaration) };
   }),
@@ -201,6 +219,23 @@ export function logVocationalToolFailure(
 }
 
 const unavailable = () => Error(vocationalToolUnavailable);
+function hasInputField(schema: unknown, field: string): boolean {
+  if (!schema || typeof schema !== 'object') return false;
+  if (
+    'properties' in schema &&
+    schema.properties &&
+    typeof schema.properties === 'object' &&
+    Object.hasOwn(schema.properties, field)
+  )
+    return true;
+  const branches =
+    'oneOf' in schema ? schema.oneOf : 'anyOf' in schema ? schema.anyOf : null;
+  return (
+    Array.isArray(branches) &&
+    branches.some((branch) => hasInputField(branch, field))
+  );
+}
+
 type Declaration = { version: string; schemaDigest: string };
 type SkillPin = { id: string; revision: string };
 
@@ -278,7 +313,7 @@ export async function executeVocationalCall(input: {
   workerId: string;
   storageRoot: string;
   signal: AbortSignal;
-}) {
+}): Promise<NativeMemoryToolResult> {
   const { admission, receipt, fact, args, workerId, storageRoot, signal } =
     input;
   const { account } = admission;
@@ -441,6 +476,30 @@ export async function executeVocationalCall(input: {
         Promise.resolve(
           vocationalOperationStatus(unsettled.id, unsettled.status),
         );
+    const inputSchema =
+      vocationalToolSpecifications[
+        tool.ref as keyof typeof vocationalToolSpecifications
+      ]?.schema;
+    const parsed = inputSchema?.safeParse(args);
+    if (parsed && !parsed.success) {
+      // Zod fields are only reflected if they are in the published contract.
+      const fields = [
+        ...new Set(
+          parsed.error.issues
+            .map(({ path }) => path[0])
+            .filter(
+              (field): field is string =>
+                typeof field === 'string' &&
+                hasInputField(tool.parameters, field),
+            ),
+        ),
+      ];
+      throw new DEntryVocationalInputError(
+        fields.length
+          ? `请按工具声明修正参数 ${fields.join('、')} 的类型或取值。`
+          : '参数不符合工具声明。请核对必填字段、类型和值域。',
+      );
+    }
     signal.throwIfAborted();
     await transaction`insert into allrice_run_events(id,organization_id,workspace_id,run_id,sequence,event_type,payload)
       select ${witnessId},${run.organizationId},${run.workspaceId},${run.runId},coalesce(max(sequence)+1,0),
@@ -563,6 +622,7 @@ export async function executeVocationalCall(input: {
         return await execute();
       } catch (error) {
         signal.throwIfAborted();
+        if (error instanceof DEntryVocationalInputError) return error;
         const [owned] = await db<{ id: string; status: string }[]>`
           select op.id,case when cloud.operation_id is not null then 'unknown'
             else op.snapshot->>'status' end as status
@@ -581,6 +641,7 @@ export async function executeVocationalCall(input: {
     };
   });
   const dispatch = await prepared.catch((error: unknown) => {
+    if (error instanceof DEntryVocationalInputError) return async () => error;
     if (error instanceof EmployeeSkillDraftError)
       return async () => ({ kind: 'skill-validation-error', code: error.code });
     return report('admission')(error);
@@ -616,6 +677,8 @@ export async function executeVocationalCall(input: {
     throw unavailable();
   }
   signal.throwIfAborted();
+  if (result instanceof DEntryVocationalInputError)
+    return { outcome: 'rejected', code: result.code, text: result.message };
   const text = typeof result === 'string' ? result : JSON.stringify(result);
   if (typeof text !== 'string' || Buffer.byteLength(text) > 128_000)
     return {

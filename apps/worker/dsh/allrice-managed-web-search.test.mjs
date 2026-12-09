@@ -52,8 +52,8 @@ async function stage(enabled = true) {
   const turn = new globalThis.AbortController();
   const open = observeManagedSearchCalls(
     {
-      on(_event, listener) {
-        run = listener;
+      on(event, listener) {
+        if (event === 'tools/execute') run = listener;
       },
     },
     settings.adapterId,
@@ -170,7 +170,39 @@ it('runs native web_search with the unchanged DeepSeek provider selection and ou
     );
     await apply({ web: ctx.web }, settings, WebError);
     await ctx.plugin(NativeWeb, { fetch: false });
-    const outcome = await ctx.tools.execute(execution('real-call'));
+    const assembly = await ctx.systemPrompt.assemble();
+    expect(assembly.tools).toContainEqual(
+      expect.objectContaining({
+        name: 'web_search',
+        parameters: expect.objectContaining({
+          properties: expect.objectContaining({
+            queries: expect.objectContaining({
+              description: expect.stringContaining('8192 bytes'),
+              items: { type: 'string', maxLength: 2_000 },
+            }),
+          }),
+        }),
+      }),
+    );
+    const attempt = (callId, queries) =>
+      ctx.tools.execute({
+        ...execution(callId),
+        arguments: { queries },
+      });
+    for (const [query, limit] of [
+      ['😀'.repeat(1_000) + 'x', '2000'],
+      ['\u0001'.repeat(2_000), '8192'],
+      [settings.capability, 'credential'],
+    ]) {
+      const refused = await attempt('invalid-' + limit, ['test', query]);
+      expect(refused).toMatchObject({
+        isError: true,
+        error: { message: expect.stringContaining(limit) },
+      });
+      expect(fetch).not.toHaveBeenCalled();
+      expect(refused.error.message).not.toContain(settings.capability);
+    }
+    const outcome = await attempt('corrected', ['test']);
     expect(outcome.isError).toBe(false);
     expect(outcome.value).toEqual(result);
     expect(fetch).toHaveBeenCalledOnce();

@@ -26,6 +26,16 @@ export const memoryIndexInlinePolicy = {
 export const MemoryOrdinalInputSchema = z
   .object({ number: z.number().int().min(1).max(100) })
   .strict();
+
+/** Issued only after the current snapshot and its source were authorized. */
+export class MemoryOrdinalOutsideIndexError extends Error {
+  readonly code = 'MEMORY_CONTEXT_ORDINAL_OUTSIDE_INDEX';
+
+  constructor() {
+    super('MEMORY_CONTEXT_ORDINAL_OUTSIDE_INDEX');
+  }
+}
+
 const digest = z.string().regex(/^sha256:[a-f0-9]{64}$/);
 export const MemoryIndexPinSchema = z
   .object({

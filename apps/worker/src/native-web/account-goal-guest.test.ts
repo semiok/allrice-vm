@@ -139,24 +139,41 @@ it('uses the native terminal tool for the exact round and clears a joined Goal b
       properties: { action: { enum: ['complete', 'blocked'] } },
     });
     session.append('user/message', message, { surfaceOp: 'append' });
-    const finish = () =>
+    const finish = (goalId: string = value.id, revision = value.revision) =>
       ctx.agents.withInitiator(agent, () =>
         ctx.tools.execute({
           agent,
           name: 'update_goal',
           callId: ToolCallId(randomUUID()),
           arguments: {
-            goal_id: value.id,
-            revision: value.revision,
+            goal_id: goalId,
+            revision,
             action: 'complete',
           },
           signal,
         }),
       );
     loginCurrent = false;
-    expect(await finish()).toMatchObject({ isError: true });
+    const revoked = await finish();
+    expect(revoked).toMatchObject({ isError: true });
+    expect(await finish(randomUUID(), value.revision + 1)).toEqual(revoked);
     expect(ctx.goals.get(agent)?.phase).toBe('active');
     loginCurrent = true;
+    for (const [goalId, revision, field] of [
+      [randomUUID(), value.revision, 'goal_id'],
+      [value.id, value.revision + 1, 'revision'],
+    ] as const) {
+      expect(await finish(goalId, revision)).toMatchObject({
+        isError: true,
+        error: {
+          message: expect.stringMatching(new RegExp(field + '.*get_goal')),
+        },
+      });
+      expect(ctx.goals.get(agent)).toMatchObject({
+        ...expected,
+        phase: 'active',
+      });
+    }
     const finished = await finish();
     if (finished.isError) throw finished.error;
     expect(ctx.goals.get(agent)).toMatchObject({

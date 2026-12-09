@@ -1,3 +1,8 @@
+import { createHash } from 'node:crypto';
+import type {
+  BrandMediaHistoryProof,
+  brandMediaHistoryLimit as ContractBrandMediaHistoryLimit,
+} from '@allrice/contracts';
 import type {} from '@deepseek-ai/dsh-compaction/types';
 import type {} from '@deepseek-ai/dsh-repeat-tool-reminder';
 import type { GenerateOptions, UserMessage } from '@deepseek-ai/dsh-llm';
@@ -7,12 +12,51 @@ export type AccountToolDisclosure = Readonly<{
   boundaries: ReadonlySet<string>;
   hidden: ReadonlySet<string>;
   projectedReplies: ReadonlySet<string>;
+  authorized: ReadonlySet<string>;
+  brandSources: ReadonlyMap<string, BrandMediaHistoryProof[]>;
+  brandFrames: ReadonlyMap<string, BrandMediaFrame>;
 }>;
+
+export type BrandMediaFrame = {
+  branded: boolean;
+  history: BrandMediaHistoryProof[];
+  sameGrant: boolean;
+  replayed: boolean;
+  memoryDigest?: string;
+  unproven?: true;
+};
+const emptyMemoryDigest =
+  'sha256:' + createHash('sha256').update('').digest('hex');
+export function usesBrandMediaMemory(frame: BrandMediaFrame | undefined) {
+  return !!frame?.memoryDigest && frame.memoryDigest !== emptyMemoryDigest;
+}
 
 export type DisclosureKind = 'human-tools' | 'brand-media' | 'goal';
 export const accountHistoryRecord = 'plugin:allrice/account-history-proof';
 export const accountDisclosurePolicy = 2;
+export const brandMediaCompactionPolicy = 1;
 export const projectedBrandRequests = new WeakSet<GenerateOptions>();
+export function requiresHumanAccountInput(name: string) {
+  return (
+    name === 'mcp__allrice__memory_read' ||
+    name === 'mcp__allrice__memory_remember' ||
+    name.startsWith('mcp__allrice__vocational_')
+  );
+}
+type BrandMediaHistoryIdentity = {
+  sessionId: string;
+  grant: string;
+};
+type BrandMediaHistoryGrant = BrandMediaHistoryIdentity & {
+  version: 1;
+  human: boolean;
+  replayed: boolean;
+  history: BrandMediaHistoryProof[];
+};
+export const brandMediaHistoryGrants = new WeakMap<
+  GenerateOptions,
+  BrandMediaHistoryGrant
+>();
 
 export function isNativeTurnAdvisory(message: Pick<UserMessage, 'source'>) {
   const source = message.source as {
@@ -63,14 +107,33 @@ export function readAccountToolDisclosure(
   events: readonly SessionEvent[],
   restricts: (name: string, args: string) => boolean,
   kind: DisclosureKind = 'brand-media',
+  brandMedia?: BrandMediaHistoryIdentity & {
+    readTool: string;
+    dataTools: readonly string[];
+    restoreHistory?: boolean;
+  },
 ): AccountToolDisclosure {
   const boundaries = new Set<string>();
   const hidden = new Set<string>();
   const projectedReplies = new Set<string>();
+  const authorized = new Set<string>();
+  const brandSources = new Map<string, BrandMediaHistoryProof[]>();
+  const brandFrames = new Map<string, BrandMediaFrame>();
   const restrictedSequences = new Set<number>();
+  const memorySequences = new Set<number>();
   const calls = new Map<string, boolean>();
-  const toolResults = new Map<number, boolean>();
+  const toolResults = new Map<
+    number,
+    {
+      restricted: boolean;
+      brandDataTool?: string;
+      independentData?: boolean;
+      memory?: boolean;
+    }
+  >();
   const repeated = new Map<string, boolean>();
+  const brandDataCalls = new Map<string, string>();
+  const independentCalls = new Set<string>();
   const safeSummaries = new Map<
     number,
     { anchor: number; compactionId: string }
@@ -78,9 +141,21 @@ export function readAccountToolDisclosure(
   let compacting:
     { anchor: number; compactionId: string; projected: boolean } | undefined;
   let step:
-    | { anchor: number; turn: number; index: number; projected: boolean }
+    | {
+        anchor: number;
+        turn: number;
+        index: number;
+        projected: boolean;
+        authorized: boolean;
+        brandFrame?: BrandMediaFrame;
+      }
     | undefined;
   let afterRestrictedCall: boolean = false;
+  let afterMemoryFrame = false;
+  const turnSources = new Map<string, BrandMediaHistoryProof>();
+  let unprovenBrandData = false;
+  let hasUnprovenFileInput = false;
+  let hasIndependentData = false;
   let firstInput = true;
   const hide = (id: string, sequence: number) => {
     hidden.add(id);
@@ -99,23 +174,107 @@ export function readAccountToolDisclosure(
       pluginEvent.data &&
       typeof pluginEvent.data === 'object'
     ) {
-      const { phase, anchor, protectedKinds, disclosurePolicy } =
-        pluginEvent.data as Record<string, unknown>;
+      const {
+        phase,
+        anchor,
+        protectedKinds,
+        disclosurePolicy,
+        brandMediaGrant,
+        modelMemoryDigest,
+        brandMediaCompaction,
+      } = pluginEvent.data as Record<string, unknown>;
       const projected =
         disclosurePolicy === accountDisclosurePolicy &&
         Array.isArray(protectedKinds) &&
         protectedKinds.includes(kind);
       if (phase === 'compaction' && compacting && anchor === compacting.anchor)
-        compacting.projected = projected;
-      if (phase === 'assistant' && step && anchor === step.anchor)
+        compacting.projected =
+          projected &&
+          (kind !== 'brand-media' ||
+            brandMediaCompaction === brandMediaCompactionPolicy);
+      if (phase === 'assistant' && step && anchor === step.anchor) {
         step.projected = projected;
+        const legacyDigest =
+          brandMediaGrant &&
+          typeof brandMediaGrant === 'object' &&
+          'memoryDigest' in brandMediaGrant
+            ? brandMediaGrant.memoryDigest
+            : undefined;
+        const recordedMemory = modelMemoryDigest ?? legacyDigest;
+        const memoryDigest =
+          kind === 'brand-media' &&
+          disclosurePolicy === accountDisclosurePolicy &&
+          typeof recordedMemory === 'string' &&
+          /^sha256:[a-f0-9]{64}$/u.test(recordedMemory)
+            ? recordedMemory
+            : undefined;
+        if (memoryDigest)
+          step.brandFrame = {
+            branded: false,
+            history: [],
+            sameGrant: false,
+            replayed: false,
+            memoryDigest,
+          };
+        if (
+          kind === 'brand-media' &&
+          disclosurePolicy === accountDisclosurePolicy &&
+          brandMediaGrant &&
+          typeof brandMediaGrant === 'object' &&
+          'version' in brandMediaGrant &&
+          brandMediaGrant.version === 1 &&
+          'sessionId' in brandMediaGrant &&
+          'grant' in brandMediaGrant &&
+          'human' in brandMediaGrant &&
+          'replayed' in brandMediaGrant &&
+          'history' in brandMediaGrant
+        ) {
+          const input = brandMediaGrant.history;
+          const history =
+            Array.isArray(input) && input.length <= brandMediaHistoryLimit
+              ? input.flatMap(
+                  (pin: unknown) => readBrandMediaHistoryProof(pin) ?? [],
+                )
+              : undefined;
+          if (
+            history &&
+            Array.isArray(input) &&
+            history.length === input.length
+          ) {
+            const sameGrant = Boolean(
+              brandMedia &&
+              brandMediaGrant.sessionId === brandMedia.sessionId &&
+              brandMediaGrant.grant === brandMedia.grant,
+            );
+            step.authorized =
+              sameGrant &&
+              brandMedia?.restoreHistory !== false &&
+              brandMediaGrant.human === true &&
+              memoryDigest !== undefined;
+            const replayed = brandMediaGrant.replayed === true;
+            step.brandFrame = {
+              branded: true,
+              history,
+              sameGrant,
+              replayed,
+              memoryDigest,
+            };
+          }
+        }
+      }
     }
     switch (event.type) {
       case 'turn/start':
         firstInput = true;
         afterRestrictedCall = false;
+        afterMemoryFrame = false;
+        turnSources.clear();
+        unprovenBrandData = false;
+        hasUnprovenFileInput = false;
         step = undefined;
         calls.clear();
+        brandDataCalls.clear();
+        independentCalls.clear();
         break;
       case 'step/start':
         step = {
@@ -123,6 +282,7 @@ export function readAccountToolDisclosure(
           turn: event.data.turn,
           index: event.data.step,
           projected: false,
+          authorized: false,
         };
         break;
       case 'step/end':
@@ -130,7 +290,11 @@ export function readAccountToolDisclosure(
         step = undefined;
         break;
       case 'assistant/attempt':
-        if (step) step.projected = false;
+        if (step) {
+          step.projected = false;
+          step.authorized = false;
+          step.brandFrame = undefined;
+        }
         break;
       case 'compaction/start':
         compacting = {
@@ -161,11 +325,30 @@ export function readAccountToolDisclosure(
       case 'user/message': {
         const { id, source } = event.data;
         const inputKind: string = source.kind;
+        // File bytes can enter at model dispatch through a human input or
+        // a native reminder, without a corresponding tool result.
+        if (
+          kind === 'brand-media' &&
+          !hasUnprovenFileInput &&
+          (inputKind === 'user' || inputKind === 'schedule')
+        ) {
+          const inputs = fileInputs(
+            event.data.content,
+            inputKind === 'schedule',
+          );
+          if (inputs)
+            for (const pin of inputs)
+              turnSources.set(brandMediaHistoryKey(pin), pin);
+          else hasUnprovenFileInput = true;
+        }
         if (inputKind === 'schedule' || inputKind === 'goal') {
           if (firstInput) boundaries.add(id);
           firstInput = false;
+        } else if (inputKind === 'user') {
+          firstInput = false;
         } else if (
-          ['user', 'agent-message', 'subagent-settled'].includes(inputKind)
+          inputKind === 'agent-message' ||
+          inputKind === 'subagent-settled'
         ) {
           firstInput = false;
         } else if (source.kind === 'compact-checkpoint') {
@@ -182,8 +365,12 @@ export function readAccountToolDisclosure(
                   summary &&
                   summary.anchor === sources[0] &&
                   summary.compactionId === source.compactionId
-                ) && sources.some((seq) => restrictedSequences.has(seq))
-              : restrictedSequences.size > 0
+                ) &&
+                sources.some(
+                  (seq) =>
+                    restrictedSequences.has(seq) || memorySequences.has(seq),
+                )
+              : kind === 'brand-media' || restrictedSequences.size > 0
           )
             hide(id, event.seq);
         } else if (inputKind === 'tool-goal') {
@@ -194,6 +381,7 @@ export function readAccountToolDisclosure(
           typeof source.summary === 'string'
         ) {
           const separator = source.summary.lastIndexOf(' × ');
+          if (afterMemoryFrame) memorySequences.add(event.seq);
           if (
             afterRestrictedCall ||
             (separator >= 0 && repeated.get(source.summary.slice(0, separator)))
@@ -204,22 +392,61 @@ export function readAccountToolDisclosure(
       }
       case 'assistant/message': {
         const { id, content } = event.data.message;
-        const proof =
-          step?.projected &&
+        const currentStep =
+          step &&
           step.turn === event.data.turn &&
           step.index === event.data.step
             ? step
             : undefined;
-        if (proof) {
+        const projected = currentStep?.projected === true;
+        const authorizedReply = currentStep?.authorized === true;
+        const unprovenSource = unprovenBrandData || hasUnprovenFileInput;
+        const frame =
+          currentStep?.brandFrame ??
+          (kind === 'brand-media' && (turnSources.size || unprovenSource)
+            ? {
+                branded: false,
+                history: [],
+                sameGrant: false,
+                replayed: false,
+                unproven: true as const,
+              }
+            : undefined);
+        let frameHistory: BrandMediaHistoryProof[] | undefined;
+        afterMemoryFrame =
+          kind === 'brand-media' &&
+          (!frame?.memoryDigest || usesBrandMediaMemory(frame));
+        if (afterMemoryFrame) memorySequences.add(event.seq);
+        if (frame) {
+          const sources = new Map(turnSources);
+          for (const pin of frame.history)
+            sources.set(brandMediaHistoryKey(pin), pin);
+          frameHistory = [...sources.values()];
+          brandFrames.set(id, {
+            ...frame,
+            history: frameHistory,
+            ...(unprovenSource && {
+              unproven: true as const,
+            }),
+          });
+        }
+        if (currentStep) {
+          currentStep.brandFrame = undefined;
+          currentStep.authorized = false;
+          currentStep.projected = false;
+        }
+        if (projected) {
           projectedReplies.add(id);
-          proof.projected = false;
         }
         // Older model calls can have received Host memory without a native
         // tool call. Brand information can be repeated after its first read.
         const derived: boolean =
-          !proof && (kind !== 'brand-media' || restrictedSequences.size > 0);
+          !projected &&
+          (kind !== 'brand-media' || restrictedSequences.size > 0);
         if (derived) hide(id, event.seq);
         calls.clear();
+        brandDataCalls.clear();
+        independentCalls.clear();
         let restricted = false;
         for (const block of content) {
           if (block.type !== 'tool-call') continue;
@@ -228,13 +455,30 @@ export function readAccountToolDisclosure(
           restricted ||= privateCall;
           calls.set(block.id, Boolean(calls.get(block.id) || privateCall));
           repeated.set(block.name, privateCall);
+          if (brandMedia?.dataTools.includes(block.name))
+            brandDataCalls.set(block.id, block.name);
+          if (brandMedia && requiresHumanAccountInput(block.name))
+            independentCalls.add(block.id);
         }
-        afterRestrictedCall = derived || (restricted && !proof);
-        if (derived || restricted) restrictedSequences.add(event.seq);
+        afterRestrictedCall = derived || (restricted && !projected);
+        if (derived || restricted) {
+          restrictedSequences.add(event.seq);
+          if (
+            authorizedReply &&
+            frameHistory &&
+            !hasUnprovenFileInput &&
+            !hasIndependentData &&
+            !unprovenBrandData &&
+            !event.data.interrupted
+          ) {
+            authorized.add(id);
+            brandSources.set(id, frameHistory);
+          }
+        }
         break;
       }
       case 'tool/result': {
-        const { id, toolCallId } = event.data.message;
+        const { id, toolCallId, isError, content } = event.data.message;
         const source = event.sourceEventSeqs?.[0];
         const previous =
           source !== undefined &&
@@ -244,13 +488,205 @@ export function readAccountToolDisclosure(
           event.surfaceOp.endSeq === source
             ? toolResults.get(source)
             : undefined;
-        const restricted =
-          previous ?? calls.get(toolCallId) ?? afterRestrictedCall;
-        toolResults.set(event.seq, restricted);
+        const { restricted, brandDataTool, independentData, memory } =
+          previous ?? {
+            restricted: calls.get(toolCallId) ?? afterRestrictedCall,
+            brandDataTool: brandDataCalls.get(toolCallId),
+            independentData: independentCalls.has(toolCallId),
+            memory: afterMemoryFrame,
+          };
+        toolResults.set(event.seq, {
+          restricted,
+          brandDataTool,
+          independentData,
+          memory,
+        });
+        if (memory) memorySequences.add(event.seq);
         if (restricted) hide(id, event.seq);
+        // Earlier memory and vocational results can remain model input or
+        // be restated in later assistant text. Brand proof cannot regrant them.
+        if (independentData && !isError) hasIndependentData = true;
+        if (brandDataTool && !isError) {
+          const records =
+            brandDataTool === brandMedia?.readTool
+              ? brandMediaResultSources(content)
+              : undefined;
+          if (records) {
+            brandSources.set(id, records);
+            for (const pin of records)
+              turnSources.set(brandMediaHistoryKey(pin), pin);
+          } else {
+            unprovenBrandData = true;
+          }
+        }
         break;
       }
     }
   }
-  return { boundaries, hidden, projectedReplies };
+  return {
+    boundaries,
+    hidden,
+    projectedReplies,
+    authorized,
+    brandSources,
+    brandFrames,
+  };
+}
+
+export const brandMediaHistoryLimit: typeof ContractBrandMediaHistoryLimit = 256;
+
+/** The isolated Guest carries locators only. The authenticated Worker
+ * resolves and validates each locator using the actual business contracts. */
+function fileInputs(content: UserMessage['content'], scheduled: boolean) {
+  const sources: BrandMediaHistoryProof[] = [];
+  const texts: string[] = [];
+  if (scheduled) {
+    const [batch] = content;
+    if (
+      content.length !== 1 ||
+      batch?.type !== 'text' ||
+      batch.text.length > 256_000
+    )
+      return;
+    const marker = 'reminders_json: ';
+    const [, , encoded] = batch.text.split('\n');
+    if (!encoded?.startsWith(marker)) return;
+    try {
+      const reminders: unknown = JSON.parse(encoded.slice(marker.length));
+      if (!Array.isArray(reminders)) return;
+      for (const row of reminders as unknown[]) {
+        if (
+          !row ||
+          typeof row !== 'object' ||
+          !('reminder_prompt' in row) ||
+          typeof row.reminder_prompt !== 'string'
+        )
+          return;
+        texts.push(row.reminder_prompt);
+      }
+    } catch {
+      return;
+    }
+  } else {
+    for (const block of content) {
+      if (block.type !== 'text') return;
+      texts.push(block.text);
+    }
+  }
+  for (const text of texts) {
+    for (const line of text.split('\n')) {
+      const encoded = line.trim();
+      if (encoded.startsWith('[allrice-file:v1:')) {
+        if (encoded.length > 2_048 || !encoded.endsWith(']')) return;
+        sources.push({ kind: 'quote', encoded });
+        continue;
+      }
+      for (const [matched] of line.matchAll(
+        /https?:\/\/[^\s<>"'(){}，。；！？、（）“”‘’《》【】]+/g,
+      )) {
+        const url = matched.replace(/[.,;!?\]]+$/, '');
+        if (url.length > 2_048) continue;
+        try {
+          const location = new URL(url);
+          if (
+            (/^\/r\/[a-zA-Z0-9_-]{22}$/u.test(location.pathname) &&
+              !location.search &&
+              !location.hash) ||
+            (location.pathname === '/chatflow' &&
+              location.searchParams.has('referenceRevision') &&
+              location.searchParams.has('referenceSource') &&
+              location.searchParams.has('workspaceId'))
+          )
+            sources.push({ kind: 'link', url });
+        } catch {
+          continue;
+        }
+      }
+    }
+  }
+  return sources;
+}
+
+export function readBrandMediaHistoryProof(
+  value: unknown,
+): BrandMediaHistoryProof | undefined {
+  if (!value || typeof value !== 'object' || !('kind' in value)) return;
+  if (
+    value.kind === 'quote' &&
+    'encoded' in value &&
+    typeof value.encoded === 'string' &&
+    value.encoded.length <= 2_048
+  )
+    return { kind: 'quote', encoded: value.encoded };
+  if (
+    value.kind === 'link' &&
+    'url' in value &&
+    typeof value.url === 'string' &&
+    value.url.length <= 2_048
+  )
+    return { kind: 'link', url: value.url };
+  if (
+    (value.kind === 'topic' || value.kind === 'article') &&
+    'id' in value &&
+    typeof value.id === 'string' &&
+    value.id.length === 36 &&
+    'revision' in value &&
+    typeof value.revision === 'number' &&
+    Number.isSafeInteger(value.revision) &&
+    value.revision > 0
+  )
+    return { kind: value.kind, id: value.id, revision: value.revision };
+}
+
+export function brandMediaHistoryKey(pin: BrandMediaHistoryProof) {
+  if (pin.kind === 'quote') return 'quote:' + pin.encoded;
+  if (pin.kind === 'link') return 'link:' + pin.url;
+  return `${pin.kind}:${pin.id}:${pin.revision}`;
+}
+
+function brandMediaResultSources(
+  content: readonly { type: string; text?: unknown }[],
+): BrandMediaHistoryProof[] | undefined {
+  const first = content[0];
+  if (
+    content.length !== 1 ||
+    first?.type !== 'text' ||
+    typeof first.text !== 'string'
+  )
+    return;
+  try {
+    const data: unknown = JSON.parse(first.text);
+    if (!data || typeof data !== 'object' || !('view' in data)) return;
+    const items =
+      data.view === 'article' && 'article' in data
+        ? [data.article]
+        : (data.view === 'topics' ||
+              data.view === 'articles' ||
+              data.view === 'calendar') &&
+            'items' in data &&
+            Array.isArray(data.items)
+          ? data.items
+          : undefined;
+    if (!items) return;
+    const sources: BrandMediaHistoryProof[] = [];
+    for (const item of items) {
+      if (
+        !item ||
+        typeof item !== 'object' ||
+        !('id' in item) ||
+        !('revision' in item)
+      )
+        return;
+      const proof = readBrandMediaHistoryProof({
+        id: item.id,
+        revision: item.revision,
+        kind: data.view === 'topics' ? 'topic' : 'article',
+      });
+      if (!proof) return;
+      sources.push(proof);
+    }
+    return sources;
+  } catch {
+    return;
+  }
 }

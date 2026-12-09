@@ -3,7 +3,9 @@ import { setTimeout as delay } from 'node:timers/promises';
 import {
   DEntryDelegationStatusRequestSchema,
   DEntryDelegationStatusSchema,
+  DEntryDelegationStatusesSchema,
   DEntryDelegationTeamRequestSchema,
+  DEntryDelegationTeamSchema,
   DEntrySelectionInputSchema,
   UuidSchema,
   accountAttachmentBinary,
@@ -429,25 +431,15 @@ export async function controlAccountWorkbench(
           operation,
           fields,
         );
-        if ('id' in fields) {
-          const view = await readDEntryWorkerJson(
-            upstream,
-            DEntryDelegationStatusSchema.parse,
-          );
-          bindBrowserReply(request, upstream, input, fields);
-          return reply(Response.json(view));
-        }
-        // The Worker validates its team board and owns the authorized write.
-        bindBrowserReply(request, upstream, input, fields);
-        return reply(
-          new Response(upstream.body, {
-            status: upstream.status,
-            headers: {
-              'content-type':
-                upstream.headers.get('content-type') ?? 'application/json',
-            },
-          }),
+        const view = await readDEntryWorkerJson(upstream, (value) =>
+          'id' in fields
+            ? DEntryDelegationStatusSchema.parse(value)
+            : fields.statusIds
+              ? DEntryDelegationStatusesSchema.parse(value)
+              : DEntryDelegationTeamSchema.parse(value),
         );
+        bindBrowserReply(request, upstream, input, fields);
+        return reply(Response.json(view));
       }
       case 'status': {
         const fields = accountStatusSchema.parse(await request.json());

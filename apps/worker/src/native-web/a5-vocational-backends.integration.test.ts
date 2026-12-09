@@ -58,6 +58,7 @@ import {
   type DEntryDataAction,
 } from '@allrice/database';
 import type { DEntryEmployeeSessionNativePort } from '@allrice/d-entry-principal/policy';
+import { LocalStorageAdapter } from '@allrice/storage';
 import { unzipSync } from 'fflate';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import * as database from '../../../../packages/database/src/core/client.ts';
@@ -274,6 +275,7 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
     ['browser', 'revoked'],
     ['browser', 'revoked_before_dispatch'],
     ['browser', 'late_grant_revoked'],
+    ['browser', 'native_input_rejection'],
     ['reconciliation', 'completed'],
     ['reconciliation', 'native_upload'],
     ['reconciliation', 'render_failed'],
@@ -677,8 +679,9 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
           },
           export: {
             arguments: {
-              format: 'text',
-              fileName: 'summary.txt',
+              format: outcome === 'native_ingress' ? 'docx' : 'text',
+              fileName:
+                outcome === 'native_ingress' ? 'summary.docx' : 'summary.txt',
               content: '42',
             },
             tool: 'workspace.export.create',
@@ -716,42 +719,43 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
           },
         };
         const execution = { runId, executionId };
-        const admission =
-          outcome === 'native_ingress'
-            ? await prepareVocationalAdmission(
-                {
-                  context: f.context,
-                  session: f.a,
-                  memoryPrompt: { revoked: signal, register() {} },
-                  vocationalSource: {
-                    ...f.initial,
-                    taskId: runId,
-                    taskClaimId: armed.claimId,
-                    loginSessionId: f.context.sessionId!,
-                  },
-                  goal: undefined,
-                  messages: undefined,
-                  attempt: { delegated: false },
-                  execution,
-                  async lockVocationalAdmission(active, tx) {
-                    await assertDEntryAccountHostWriter(tx, f.initial, true);
-                    active.throwIfAborted();
-                  },
-                  async assertAdmission(active) {
-                    active.throwIfAborted();
-                  },
+        const nativeIngress =
+          outcome === 'native_ingress' || outcome === 'native_input_rejection';
+        const admission = nativeIngress
+          ? await prepareVocationalAdmission(
+              {
+                context: f.context,
+                session: f.a,
+                memoryPrompt: { revoked: signal, register() {} },
+                vocationalSource: {
+                  ...f.initial,
+                  taskId: runId,
+                  taskClaimId: armed.claimId,
+                  loginSessionId: f.context.sessionId!,
                 },
-                {
-                  request: null,
-                  human,
-                  proofState: 'adopted',
-                  vocationalToolVersions: vocationalTools
-                    .filter(({ ref }) => tools.has(ref))
-                    .map(({ name, version }) => ({ name, version })),
+                goal: undefined,
+                messages: undefined,
+                attempt: { delegated: false },
+                execution,
+                async lockVocationalAdmission(active, tx) {
+                  await assertDEntryAccountHostWriter(tx, f.initial, true);
+                  active.throwIfAborted();
                 },
-                signal,
-              )
-            : undefined;
+                async assertAdmission(active) {
+                  active.throwIfAborted();
+                },
+              },
+              {
+                request: null,
+                human,
+                proofState: 'adopted',
+                vocationalToolVersions: vocationalTools
+                  .filter(({ ref }) => tools.has(ref))
+                  .map(({ name, version }) => ({ name, version })),
+              },
+              signal,
+            )
+          : undefined;
         const observed = {
           executionId,
           nativeSessionId,
@@ -808,7 +812,7 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
                 ${tx.json({ ...observed, source: 'dsh-native-tool-operation-v1', kind: 'witness' })})`;
           },
         );
-        if (outcome === 'native_ingress') {
+        if (nativeIngress) {
           if (!admission) throw Error('Missing vocational admission');
           const call = {
             admission,
@@ -847,11 +851,97 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
             storageRoot: isolated.storageRoot,
             signal,
           };
+          if (outcome === 'native_input_rejection') {
+            await expect(
+              executeVocationalCall({
+                ...call,
+                args: {
+                  ...browserArgs,
+                  steps: [{ type: 'waitFor', selector: ' ' }],
+                },
+              }),
+            ).resolves.toMatchObject({
+              outcome: 'rejected',
+              code: 'TOOL_INPUT_INVALID',
+              text: expect.stringContaining('steps'),
+            });
+            expect(
+              await db`select id from allrice_runtime_operations where run_id=${runId}`,
+            ).toHaveLength(0);
+            return;
+          }
           const flushed = await executeVocationalCall(call);
           expect(flushed.outcome).toBe('result');
-          expect(JSON.parse(flushed.text)).toMatchObject({
-            fileName: 'summary.txt',
+          const word = JSON.parse(flushed.text);
+          expect(word).toMatchObject({
+            fileName: 'summary.docx',
+            objectId: expect.any(String),
           });
+          const callTool = (
+            reference: string,
+            args: Record<string, unknown>,
+          ) => {
+            const tool = vocationalTools.find(({ ref }) => ref === reference)!;
+            return {
+              ...call,
+              args,
+              fact: {
+                ...call.fact,
+                callId: randomUUID(),
+                name: tool.name,
+                dispatch: {
+                  kind: 'sealed-handler' as const,
+                  version: tool.version,
+                },
+              },
+            };
+          };
+          const documentCall = (args: Record<string, unknown>) =>
+            callTool('workspace.document.read', args);
+          await expect(
+            executeVocationalCall(
+              callTool('workspace.skill.read', {
+                skill: 'scientific-analysis',
+                path: '',
+              }),
+            ),
+          ).resolves.toMatchObject({
+            outcome: 'rejected',
+            code: 'TOOL_INPUT_INVALID',
+            text: expect.stringContaining('path'),
+          });
+          const readStorage = vi.spyOn(LocalStorageAdapter.prototype, 'get');
+          try {
+            await expect(
+              executeVocationalCall(
+                documentCall({ objectId: word.objectId, pages: [1] }),
+              ),
+            ).resolves.toEqual({
+              outcome: 'rejected',
+              code: 'TOOL_INPUT_INVALID',
+              text: 'pages 仅适用于 PDF 文档',
+            });
+            await expect(
+              executeVocationalCall(
+                documentCall({ objectId: randomUUID(), pages: [1] }),
+              ),
+            ).rejects.toThrow();
+            expect(readStorage).not.toHaveBeenCalled();
+            const correctedCall = documentCall({ objectId: word.objectId });
+            const corrected = await executeVocationalCall(correctedCall);
+            expect(corrected.outcome).toBe('result');
+            expect(JSON.parse(corrected.text)).toMatchObject({
+              source: { objectId: word.objectId },
+              kind: 'docx',
+              text: expect.stringContaining('42'),
+            });
+            await expect(executeVocationalCall(correctedCall)).rejects.toThrow(
+              'D_ENTRY_VOCATIONAL_TOOL_UNAVAILABLE',
+            );
+            expect(readStorage).toHaveBeenCalledOnce();
+          } finally {
+            readStorage.mockRestore();
+          }
           await expect(executeVocationalCall(call)).rejects.toThrow(
             'D_ENTRY_VOCATIONAL_TOOL_UNAVAILABLE',
           );
@@ -862,6 +952,11 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
             }),
           ).rejects.toThrow('D_ENTRY_VOCATIONAL_TOOL_UNAVAILABLE');
           await revokeSession(f.login.token);
+          await expect(
+            executeVocationalCall(
+              documentCall({ objectId: word.objectId, pages: [1] }),
+            ),
+          ).rejects.toThrow();
           await expect(
             executeVocationalCall({
               ...call,

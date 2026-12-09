@@ -52,16 +52,26 @@ export type DEntryDelegationOrigin = z.infer<
   typeof DEntryDelegationOriginSchema
 >;
 
+const delegationReadId = UuidSchema.transform((id) => id.toLowerCase());
+
 export const DEntryDelegationStatusRequestSchema = z.strictObject({
-  accountId: UuidSchema,
-  workspaceId: UuidSchema,
-  id: UuidSchema,
+  accountId: delegationReadId,
+  workspaceId: delegationReadId,
+  id: delegationReadId,
 });
 
+export const dEntryDelegationStatusBatchLimit = 20;
+
 export const DEntryDelegationTeamRequestSchema = z.strictObject({
-  accountId: UuidSchema,
-  workspaceId: UuidSchema,
-  threadId: UuidSchema,
+  accountId: delegationReadId,
+  workspaceId: delegationReadId,
+  threadId: delegationReadId,
+  statusIds: z
+    .array(delegationReadId)
+    .min(1)
+    .max(dEntryDelegationStatusBatchLimit)
+    .transform((ids) => [...new Set(ids)])
+    .optional(),
 });
 
 const teamSession = z.strictObject({
@@ -101,6 +111,17 @@ export const DEntryDelegationStatusSchema = z.strictObject({
 export type DEntryDelegationStatus = z.infer<
   typeof DEntryDelegationStatusSchema
 >;
+
+export const DEntryDelegationStatusesSchema = z.strictObject({
+  statuses: z
+    .array(DEntryDelegationStatusSchema)
+    .max(dEntryDelegationStatusBatchLimit),
+  retryableIds: z
+    .array(UuidSchema)
+    .min(1)
+    .max(dEntryDelegationStatusBatchLimit)
+    .optional(),
+});
 
 export const DEntryTaskQueueViewSchema = z.strictObject({
   activeLimit: DEntryTaskActiveLimitSchema,

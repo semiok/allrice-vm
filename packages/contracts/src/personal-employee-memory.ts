@@ -10,15 +10,22 @@ const storageText = z.string().refine((text) =>
     return point !== 0 && (point < 0xd800 || point > 0xdfff);
   }),
 );
+export const personalMemorySummaryMaximum = 40;
+export const personalMemoryDetailsMaximum = 2_000;
 export const PersonalMemorySummarySchema = storageText
   .transform((text) => text.replace(/[\r\n\u2028\u2029]/gu, ' ').trim())
   .refine(
-    (text) => Array.from(text).length >= 1 && Array.from(text).length <= 40,
+    (text) =>
+      Array.from(text).length >= 1 &&
+      Array.from(text).length <= personalMemorySummaryMaximum,
   );
 export const PersonalMemoryDetailsSchema = storageText
   .nullable()
   .transform((text) => (text?.trim() ? text : null))
-  .refine((text) => text === null || Array.from(text).length <= 2000);
+  .refine(
+    (text) =>
+      text === null || Array.from(text).length <= personalMemoryDetailsMaximum,
+  );
 export const PersonalMemoryPairSchema = z
   .object({
     summary: PersonalMemorySummarySchema,
@@ -28,7 +35,30 @@ export const PersonalMemoryPairSchema = z
 /** Model arguments carry content only; source and operation identity are Worker-owned. */
 export const RememberPersonalMemoryInputSchema =
   PersonalMemoryPairSchema.extend({
-    details: PersonalMemoryDetailsSchema.optional().default(null),
+    summary: PersonalMemorySummarySchema.meta({
+      anyOf: [
+        {
+          type: 'string',
+          minLength: 1,
+          maxLength: personalMemorySummaryMaximum,
+          pattern: '\\S',
+        },
+        // The writer measures the normalized summary, excluding outer space.
+        {
+          type: 'string',
+          pattern: `^\\s*\\S(?:[\\s\\S]{0,${personalMemorySummaryMaximum - 2}}\\S)?\\s*$`,
+        },
+      ],
+    }),
+    details: PersonalMemoryDetailsSchema.optional()
+      .default(null)
+      .meta({
+        anyOf: [
+          { type: 'null' },
+          { type: 'string', maxLength: personalMemoryDetailsMaximum },
+          { type: 'string', pattern: '^\\s*$' },
+        ],
+      }),
     memoryClass: MemoryClassSchema.default('work_note'),
   }).strict();
 export const CreateRememberedMemoryCandidateInputSchema =
@@ -103,6 +133,26 @@ export const EmployeeMemoryCountsSchema = z
 export const EmployeeMemoryListQuerySchema = z
   .object({ workspaceId: UuidSchema, instanceId: UuidSchema })
   .strict();
+export const employeeMemoryPendingPageSize = 20;
+const pendingCursorTimestamp = z.iso.datetime({ precision: 6 });
+const pendingCursor = z
+  .string()
+  .max(64)
+  .refine((value) => {
+    const [capturedAt, id, extra] = value.split('/');
+    return (
+      extra === undefined &&
+      pendingCursorTimestamp.safeParse(capturedAt).success &&
+      UuidSchema.safeParse(id).success
+    );
+  });
+export const EmployeeMemoryPendingPageQuerySchema = z.strictObject({
+  pendingCursor: pendingCursor.optional(),
+});
+export const EmployeeMemoryManageQuerySchema =
+  EmployeeMemoryListQuerySchema.extend(
+    EmployeeMemoryPendingPageQuerySchema.shape,
+  );
 export const EmployeeMemoryRowSchema = z
   .object({
     id: UuidSchema,
@@ -123,10 +173,18 @@ export const EmployeeMemoryListSchema = EmployeeMemoryListQuerySchema.extend({
   counts: EmployeeMemoryCountsSchema,
   active: z.array(EmployeeMemoryRowSchema).max(100),
   pending: z.array(EmployeeMemoryRowSchema),
+  nextPendingCursor: pendingCursor.nullable().optional(),
+  pendingCatalogVersion: z
+    .string()
+    .regex(/^[0-9a-f]{16}$/)
+    .optional(),
 }).refine(
   (page) =>
     page.active.length === page.counts.active &&
-    page.pending.length === page.counts.pending &&
+    (page.nextPendingCursor === undefined
+      ? page.pending.length === page.counts.pending
+      : page.pendingCatalogVersion !== undefined &&
+        page.pending.length <= page.counts.pending) &&
     page.active.every((row) => row.state === 'active') &&
     page.pending.every((row) => row.state === 'pending'),
 );
