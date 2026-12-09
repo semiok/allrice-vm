@@ -18,6 +18,7 @@ import {
 } from '@allrice/database';
 import {
   BrowserActionSchema,
+  BrowserUrlSchema,
   CloudCommandInputSchema,
   ProjectWorkspaceCommandSchema,
   ProjectExecuteInputSchema,
@@ -49,7 +50,9 @@ import { exportDEntryWorkspaceData } from './handlers/delivery.js';
 import { exportDEntryReconciliation } from './handlers/reconciliation.js';
 import { managedBrowserUntrustedContent } from './managed-browser-input.js';
 import { executeResearchTool } from './handlers/research.js';
+import { stringValue } from './input-values.js';
 import { maximumDocumentBytes, parseDocument } from '../document-reader.js';
+import { validateWechatArticleUrl } from '../wechat-articles.js';
 import { z } from 'zod';
 
 export const dEntryPythonArguments = z.strictObject({
@@ -103,7 +106,65 @@ export const dEntryDocumentReadArguments = z.strictObject({
   location: z.enum(['auto', 'cloud']).optional(),
 });
 
+export const dEntrySkillReadArguments = z.strictObject({
+  skill: z.string().min(1).max(128),
+  path: z.string().min(1).max(512),
+});
+
+// Match the input parse in createDEntryReconciliationExport. Its transaction
+// remains the authority for the selected artifact and optional parent.
+export const dEntryReconciliationExportArguments = z.strictObject({
+  artifactId: UuidSchema,
+  fileName: z.string().trim().min(1).max(120),
+  parentObjectId: UuidSchema.optional(),
+});
+
+// Match the private input parse in createDEntryBrowserRun. The native Run
+// and browser ledger still authorize the request.
+export const dEntryBrowserRunArguments = z.strictObject({
+  url: BrowserUrlSchema,
+  steps: z
+    .array(
+      z.discriminatedUnion('type', [
+        z.strictObject({
+          type: z.literal('waitFor'),
+          selector: z.string().trim().min(1).max(512),
+          timeoutMs: z.int().positive().max(30_000).optional(),
+        }),
+        z.strictObject({
+          type: z.literal('followLink'),
+          selector: z.string().trim().min(1).max(512),
+        }),
+        z.strictObject({
+          type: z.literal('scroll'),
+          direction: z.enum(['up', 'down']).optional(),
+          pixels: z.int().positive().max(5_000).optional(),
+        }),
+      ]),
+    )
+    .max(12)
+    .optional(),
+  captureScreenshot: z.boolean().optional(),
+  maxCharacters: z.int().positive().max(100_000).optional(),
+});
+
 type Dispatch = () => Promise<unknown>;
+
+/** Produced only by checks that precede the backend operation. */
+export class DEntryVocationalInputError extends HandlerError {
+  constructor(message: string, code = 'TOOL_INPUT_INVALID') {
+    super(code, message, false);
+  }
+}
+
+const researchInputMessages = new Set([
+  'query 不能为空',
+  'url 不能为空',
+  'symbol 不能为空',
+  '公众号搜索词必须为 1 到 200 个字符',
+  'symbol 只能包含市场代码常用的字母、数字、^、.、= 和 -',
+]);
+
 export function vocationalOperationStatus(operationId: string, status: string) {
   return {
     operationId,
@@ -168,16 +229,35 @@ export async function prepareDEntryVocationalBackend(
           returning id`;
         if (!saved) throw Error('D_ENTRY_VOCATIONAL_TOOL_UNAVAILABLE');
       });
+    function search() {
+      if (tool === 'wechat.article.read') {
+        try {
+          validateWechatArticleUrl(stringValue(args.url, 'url'));
+        } catch (error) {
+          if (error instanceof HandlerError)
+            throw new DEntryVocationalInputError(error.message, error.code);
+          throw error;
+        }
+      }
+      return executeResearchTool({ name: tool, arguments: args, signal });
+    }
     return async () => {
       await authorize();
-      const result = await executeResearchTool({
-        name: tool,
-        arguments: args,
-        signal,
-      }).catch(async (error: unknown) => {
+      let result: Awaited<ReturnType<typeof search>>;
+      try {
+        result = await search();
+      } catch (error) {
         await record(signal.aborted ? 'canceled' : 'failed');
+        // r1-exempt(own-text): Matches fixed messages from AllRice's local preflight validators.
+        if (
+          !signal.aborted &&
+          error instanceof HandlerError &&
+          error.code === 'TOOL_INPUT_INVALID' &&
+          researchInputMessages.has(error.message)
+        )
+          throw new DEntryVocationalInputError(error.message);
         throw error;
-      });
+      }
       await record('succeeded', result.itemCount);
       await authorize();
       return result.modelContent;
@@ -194,11 +274,7 @@ export async function prepareDEntryVocationalBackend(
     return async () => {
       const file = await authorize();
       if (args.pages && file.mediaType !== 'application/pdf')
-        throw new HandlerError(
-          'TOOL_INPUT_INVALID',
-          'pages 仅适用于 PDF 文档',
-          false,
-        );
+        throw new DEntryVocationalInputError('pages 仅适用于 PDF 文档');
       const bytes = await readArtifactBytes(
         storage,
         file,
@@ -230,12 +306,7 @@ export async function prepareDEntryVocationalBackend(
     };
   }
   if (claim.tool === 'workspace.skill.read') {
-    const args = z
-      .strictObject({
-        skill: z.string().min(1).max(128),
-        path: z.string().min(1).max(512),
-      })
-      .parse(input.arguments);
+    const args = dEntrySkillReadArguments.parse(input.arguments);
     return () =>
       db.begin((tx) =>
         withDEntryDataAction(
