@@ -187,7 +187,12 @@ function WorkspaceFolderRules({
       const next = list.automations.map((rule) => AutomationSchema.parse(rule));
       if (
         choices.workspaceId !== workspaceId ||
-        next.some((rule) => rule.workspaceId !== workspaceId)
+        next.some(
+          (rule) =>
+            rule.workspaceId !== workspaceId ||
+            rule.organizationId !== login.organizationId ||
+            rule.ownerId !== login.viewerId,
+        )
       ) {
         invalidate();
         setError('工作区已变化，请重新打开。');

@@ -425,8 +425,10 @@ export async function listEmployeeHub(
   context: RequestContext,
   workspaceIdInput?: string,
 ) {
-  const workspaceId = await resolveWorkspaceId(context, workspaceIdInput);
-  await ensureDefaultEmployee(context, workspaceId);
+  const provisioned = await ensureDefaultEmployee(context, workspaceIdInput);
+  const workspaceId =
+    provisioned?.workspaceId ??
+    (await resolveWorkspaceId(context, workspaceIdInput));
   const canAdminister = await isPlatformAdmin(context);
   const sql = getDatabase();
   const assignments = await sql<

@@ -255,97 +255,6 @@ suite('member connected-apps page', () => {
             },
           },
         });
-      it.each([401, 403])(
-        'joins list revalidation, removes one missing card, and purges the login on %s',
-        async (denial) => {
-          const context = await browser.newContext();
-          const page = await context.newPage();
-          const connections = [
-            { id: connectionId, name: '待移除连接' },
-            { id: loginScope.viewerId, name: '仍可用连接' },
-          ].map(({ id, name }) =>
-            McpConnectionSchema.parse({
-              id,
-              name,
-              definitionId: id,
-              workspaceId,
-              endpoint: 'https://mcp.example.test/mcp',
-              enabled: true,
-              managed: true,
-              shared: false,
-              revision: 1,
-              credentialConfigured: false,
-              credentialReference: 'synthetic',
-              discoveryState: 'idle',
-              checkedAt: null,
-              tools: [],
-            }),
-          );
-          let reads = 0;
-          let status = 200;
-          let releaseLate!: () => void;
-          const late = new Promise<void>((resolve) => {
-            releaseLate = resolve;
-          });
-          await page.route('**/api/v1/connections**', async (route) => {
-            const request = route.request();
-            if (request.method() === 'PATCH') {
-              expect(request.headers()['x-allrice-expected-session-id']).toBe(
-                loginScope.sessionId,
-              );
-              await route.fulfill({ status: 404, json: {} });
-              return;
-            }
-            reads++;
-            if (reads > 1)
-              expect(request.headers()['x-allrice-expected-viewer-id']).toBe(
-                loginScope.viewerId,
-              );
-            if (reads === 2) await late;
-            await route
-              .fulfill({ status, json: { scope: loginScope, connections } })
-              .catch(() => {});
-          });
-          try {
-            await page.goto(origin);
-            await expect
-              .poll(() => page.getByText('待移除连接', { exact: true }).count())
-              .toBe(1);
-            await page.evaluate(() => {
-              document.dispatchEvent(new Event('visibilitychange'));
-              document.dispatchEvent(new Event('visibilitychange'));
-            });
-            await expect.poll(() => reads).toBe(2);
-            const missingCard = page
-              .locator('article')
-              .filter({ hasText: '待移除连接' });
-            await missingCard.getByText('管理连接', { exact: true }).click();
-            const aborted = page.waitForEvent('requestfailed', {
-              predicate: (request) =>
-                request.method() === 'GET' &&
-                request.url().includes('/api/v1/connections?'),
-            });
-            await missingCard.getByRole('button', { name: '删除连接' }).click();
-            await aborted;
-            await expect.poll(() => missingCard.count()).toBe(0);
-            releaseLate();
-            expect(
-              await page.getByText('仍可用连接', { exact: true }).count(),
-            ).toBe(1);
-            expect(reads).toBe(2);
-            status = denial;
-            await page.getByRole('button', { name: '刷新连接状态' }).click();
-            await expect.poll(() => page.locator('article').count()).toBe(0);
-            expect(await page.locator('[aria-label="默认应用"]').count()).toBe(
-              0,
-            );
-          } finally {
-            releaseLate();
-            await context.close();
-          }
-        },
-        20_000,
-      );
     });
     try {
       await page.goto(`${origin}/chatflow?session=${connectionId}`);
@@ -392,4 +301,93 @@ suite('member connected-apps page', () => {
       await context.close();
     }
   }, 20000);
+  it.each([401, 403])(
+    'joins list revalidation, removes one missing card, and purges the login on %s',
+    async (denial) => {
+      const context = await browser.newContext();
+      const page = await context.newPage();
+      const connections = [
+        { id: connectionId, name: '待移除连接' },
+        { id: loginScope.viewerId, name: '仍可用连接' },
+      ].map(({ id, name }) =>
+        McpConnectionSchema.parse({
+          id,
+          name,
+          definitionId: id,
+          workspaceId,
+          endpoint: 'https://mcp.example.test/mcp',
+          enabled: true,
+          managed: true,
+          shared: false,
+          revision: 1,
+          credentialConfigured: false,
+          credentialReference: 'synthetic',
+          discoveryState: 'idle',
+          checkedAt: null,
+          tools: [],
+        }),
+      );
+      let reads = 0;
+      let status = 200;
+      let releaseLate!: () => void;
+      const late = new Promise<void>((resolve) => {
+        releaseLate = resolve;
+      });
+      await page.route('**/api/v1/connections**', async (route) => {
+        const request = route.request();
+        if (request.method() === 'PATCH') {
+          expect(request.headers()['x-allrice-expected-session-id']).toBe(
+            loginScope.sessionId,
+          );
+          await route.fulfill({ status: 404, json: {} });
+          return;
+        }
+        reads++;
+        if (reads > 1)
+          expect(request.headers()['x-allrice-expected-viewer-id']).toBe(
+            loginScope.viewerId,
+          );
+        if (reads === 2) await late;
+        await route
+          .fulfill({ status, json: { scope: loginScope, connections } })
+          .catch(() => {});
+      });
+      try {
+        await page.goto(origin);
+        await expect
+          .poll(() => page.getByText('待移除连接', { exact: true }).count())
+          .toBe(1);
+        await page.evaluate(() => {
+          document.dispatchEvent(new Event('visibilitychange'));
+          document.dispatchEvent(new Event('visibilitychange'));
+        });
+        await expect.poll(() => reads).toBe(2);
+        const missingCard = page
+          .locator('article')
+          .filter({ hasText: '待移除连接' });
+        await missingCard.getByText('管理连接', { exact: true }).click();
+        const aborted = page.waitForEvent('requestfailed', {
+          predicate: (request) =>
+            request.method() === 'GET' &&
+            request.url().includes('/api/v1/connections?'),
+        });
+        await missingCard.getByRole('button', { name: '删除连接' }).click();
+        await aborted;
+        await expect.poll(() => missingCard.count()).toBe(0);
+        releaseLate();
+        expect(
+          await page.getByText('仍可用连接', { exact: true }).count(),
+        ).toBe(1);
+        expect(reads).toBe(2);
+        status = denial;
+        await page.getByRole('button', { name: '刷新连接状态' }).click();
+        await expect.poll(() => page.locator('article').count()).toBe(0);
+        expect(await page.locator('[aria-label="默认应用"]').count()).toBe(0);
+      } finally {
+        releaseLate();
+        await context.close();
+      }
+    },
+    20_000,
+  );
 });

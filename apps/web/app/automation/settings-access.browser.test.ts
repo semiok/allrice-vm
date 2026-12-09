@@ -23,12 +23,12 @@ const gate = () => {
   });
   return { pending, release };
 };
-const rule = (value: number, name: string) =>
+const rule = (value: number, name: string, ownerId = id(3)) =>
   AutomationSchema.parse({
     id: id(value),
     organizationId,
     workspaceId,
-    ownerId: id(3),
+    ownerId,
     name,
     description: '',
     prompt: '读取合成夹具中的表格',
@@ -148,7 +148,7 @@ createRoot(document.getElementById('root')).render(location.pathname === '/prefs
       const page = await browser.newPage();
       const previous = rule(21, '第一位的规则');
       const another = rule(22, '第二条旧规则');
-      const replacement = rule(23, '新登录的规则');
+      const replacement = rule(23, '新登录的规则', id(5));
       let currentLogin = login(3, 4);
       let items = [previous, another];
       let denyOptions = false;
