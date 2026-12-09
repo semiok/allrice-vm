@@ -21,7 +21,11 @@ import {
   assertDEntryAccountHostReader,
   withDEntryAccountReadPublication,
 } from './d-entry-account-host.ts';
-import { delegationA2Open } from './d-entry-delegation.ts';
+import {
+  delegationA2Open,
+  dEntryDelegationTeamDigest,
+  readDEntryDelegationTeamMembers,
+} from './d-entry-delegation.ts';
 import {
   DEntryAccountModelPolicyBusy,
   lockDEntryAccountModelSelection,
@@ -87,6 +91,13 @@ export const DEntryAccountPublicationSchema = z.strictObject({
     .optional(),
   sources: z.array(sourceSchema),
   delegation: z.enum(['status', 'team', 'team-with-grant']).optional(),
+  delegationTeam: z
+    .strictObject({
+      leadNativeSessionId: z.string().min(1),
+      firstTaskId: UuidSchema,
+      digest: z.string().regex(/^[a-f0-9]{64}$/u),
+    })
+    .optional(),
   navigation: BrandMediaWorkspaceBootstrapInputSchema.shape.navigation
     .extend({ accountId: UuidSchema, peer: UuidSchema })
     .optional(),
@@ -538,19 +549,18 @@ export async function publishDEntryAccountOutput(
   const portalExpired = () =>
     scope.portalExpiresAt !== undefined && Date.now() >= scope.portalExpiresAt;
   const { organizationId, workspaceId, personId, owner, brandMedia } = scope;
-  const { delegation, sources } = scope;
+  const { delegation, delegationTeam, sources } = scope;
   if (delegation && (!owner || !sources.length)) return deny();
+  if (
+    delegationTeam &&
+    (!owner || (delegation !== 'team' && delegation !== 'team-with-grant'))
+  )
+    return deny();
   if (
     !delegation &&
     sources.some((source) => source.delegationWorkspaceId !== undefined)
   )
     return deny();
-  const workspaceIds = [
-    ...new Set([
-      workspaceId,
-      ...sources.map((source) => source.delegationWorkspaceId ?? workspaceId),
-    ]),
-  ].sort();
   let confirmedLoginExpiry = Infinity;
   let confirmedDenial: DataAccessError | undefined;
   const isDenial = (error: unknown): error is DataAccessError =>
@@ -573,6 +583,73 @@ export async function publishDEntryAccountOutput(
           active,
         );
       else await assertDEntryCutoverAdmission(tx, 'account', active);
+      let targets = sources;
+      if (delegationTeam && owner) {
+        const { leadNativeSessionId, firstTaskId, digest } = delegationTeam;
+        const isTask = ({
+          threadId,
+          nativeSessionId,
+        }: Pick<
+          DEntryAccountPublicationSource,
+          'threadId' | 'nativeSessionId'
+        >) =>
+          threadId !== sources[0]?.threadId &&
+          nativeSessionId !== leadNativeSessionId;
+        const included = sources.filter(isTask).map((source) => {
+          if (
+            !source.threadId ||
+            !source.nativeSessionId ||
+            !source.delegationWorkspaceId
+          )
+            return deny();
+          return {
+            workspaceId: source.delegationWorkspaceId,
+            employeeInstanceId: source.employeeInstanceId,
+            threadId: source.threadId,
+            nativeSessionId: source.nativeSessionId,
+          };
+        });
+        // Worker already has these roots from its board projection. The Web
+        // edge expands the compact receipt under the same publication transaction.
+        if (!included.length) {
+          const tasks = (
+            await readDEntryDelegationTeamMembers(
+              tx,
+              { vmId: owner.vmId, organizationId, personId },
+              leadNativeSessionId,
+              { firstTaskId },
+              () => active.throwIfAborted(),
+            )
+          ).filter(isTask);
+          if (dEntryDelegationTeamDigest(tasks) !== digest)
+            throw new DEntryAccountPublicationSourceDenied();
+          targets = [
+            ...sources,
+            ...tasks.map(
+              ({
+                workspaceId,
+                employeeInstanceId,
+                threadId,
+                nativeSessionId,
+              }) => ({
+                delegationWorkspaceId: workspaceId,
+                employeeInstanceId,
+                threadId,
+                nativeSessionId,
+              }),
+            ),
+          ];
+        } else if (dEntryDelegationTeamDigest(included) !== digest)
+          throw new DEntryAccountPublicationSourceDenied();
+      }
+      const workspaceIds = [
+        ...new Set([
+          workspaceId,
+          ...targets.map(
+            (source) => source.delegationWorkspaceId ?? workspaceId,
+          ),
+        ]),
+      ].sort();
       const login = await lockBrowser(tx, scope, token, workspaceIds);
       confirmedLoginExpiry = Math.min(
         confirmedLoginExpiry,
@@ -585,12 +662,14 @@ export async function publishDEntryAccountOutput(
           Math.min(portal.confirmedExpiredAt, confirmedLoginExpiry)
       )
         throw new DataAccessError('authentication_required');
-      const issue = await lockSources(tx, scope, workspaceIds).catch(
-        (error: unknown) => {
-          if (isDenial(error)) throw new DEntryAccountPublicationSourceDenied();
-          throw error;
-        },
-      );
+      const issue = await lockSources(
+        tx,
+        { ...scope, sources: targets },
+        workspaceIds,
+      ).catch((error: unknown) => {
+        if (isDenial(error)) throw new DEntryAccountPublicationSourceDenied();
+        throw error;
+      });
       if (
         delegation === 'team-with-grant' &&
         !(await readTeamTaskPluginGrant(

@@ -235,25 +235,8 @@ export function delegationA2Open(tx: TransactionSql) {
   )`;
 }
 
-/** Exact roots and current employee authority, projected as a set in the
- * caller's short snapshot. No native transport runs in this transaction. */
-export async function readDEntryDelegationRoots(
-  tx: TransactionSql,
-  host: DEntryAccountHostKey,
-  nativeIds: string[],
-  mode: 'status' | 'team',
-) {
-  const rows = await tx<
-    (DEntryDelegationReadRoot & {
-      employeeName: string | null;
-      accent: unknown;
-    })[]
-  >`select n.workspace_id as "workspaceId",n.employee_instance_id as "employeeInstanceId",
-      n.thread_id as "threadId",n.native_session_id as "nativeSessionId",
-      n.native_workspace_id as "nativeWorkspaceId",
-      coalesce(i.profile->>'name',v.name) as "employeeName",i.profile->'appearance'->>'accentColor' as accent
-    from allrice_d_entry_employee_sessions n
-    join allrice_chat_sessions s on s.id=n.thread_id and s.owner_id=n.person_id
+function participantJoins(tx: TransactionSql) {
+  return tx`join allrice_chat_sessions s on s.id=n.thread_id and s.owner_id=n.person_id
       and s.organization_id=n.organization_id and s.workspace_id=n.workspace_id
       and s.employee_instance_id=n.employee_instance_id and s.archived_at is null
       and s.visibility='private' and s.execution_generation='4.0'
@@ -266,27 +249,129 @@ export async function readDEntryDelegationRoots(
       and e.organization_id=i.organization_id and e.workspace_id=i.workspace_id
     join allrice_workspaces w on w.id=n.workspace_id and w.organization_id=n.organization_id and w.archived_at is null
     left join allrice_employee_versions v on v.id=a.employee_version_id
-      and v.organization_id=i.organization_id and v.workspace_id=i.workspace_id
-    where n.vm_id=${host.vmId} and n.native_session_id=any(${nativeIds}::text[])
-      and n.person_id=${host.personId} and n.organization_id=${host.organizationId}
+      and v.organization_id=i.organization_id and v.workspace_id=i.workspace_id`;
+}
+
+function currentParticipant(
+  tx: TransactionSql,
+  host: Pick<DEntryAccountHostKey, 'vmId' | 'personId' | 'organizationId'>,
+) {
+  return tx`n.vm_id=${host.vmId} and n.person_id=${host.personId} and n.organization_id=${host.organizationId}
       and n.parent_native_session_id is null
       and exists(select from allrice_memberships m where m.user_id=n.person_id
         and m.organization_id=n.organization_id and m.active and m.role in ('admin','member')
         and (m.workspace_id is null or m.workspace_id=n.workspace_id))
       and not exists(select from allrice_platform_employee_tenant_assignments d
         where d.organization_id=n.organization_id and d.workspace_id=n.workspace_id
-          and d.tenant_employee_id=e.id and not d.active)
+          and d.tenant_employee_id=e.id and not d.active)`;
+}
+
+function participantColumns(tx: TransactionSql) {
+  return tx`n.workspace_id as "workspaceId",n.employee_instance_id as "employeeInstanceId",
+    n.thread_id as "threadId",n.native_session_id as "nativeSessionId",
+    coalesce(i.profile->>'name',v.name) as "employeeName",i.profile->'appearance'->>'accentColor' as accent`;
+}
+
+type ParticipantRow = Omit<DEntryDelegationReadRoot, 'nativeWorkspaceId'> & {
+  employeeName: string;
+  accent: unknown;
+};
+
+function participantView<T extends ParticipantRow>({ accent, ...row }: T) {
+  return {
+    ...row,
+    accentColor:
+      accent === null ? undefined : EmployeeAccentColorSchema.parse(accent),
+  };
+}
+
+/** Exact roots and current employee authority in one short snapshot. */
+export async function readDEntryDelegationRoots(
+  tx: TransactionSql,
+  host: DEntryAccountHostKey,
+  nativeIds: string[],
+  mode: 'status' | 'team',
+) {
+  const rows = await tx<(ParticipantRow & { nativeWorkspaceId: string })[]>`
+    select ${participantColumns(tx)},n.native_workspace_id as "nativeWorkspaceId"
+    from allrice_d_entry_employee_sessions n ${participantJoins(tx)}
+    where ${currentParticipant(tx, host)}
+      and n.native_session_id=any(${nativeIds}::text[])
       ${mode === 'status' ? tx`and ${delegationA2Open(tx)}` : tx``}`;
   return new Map(
-    rows.map(({ accent, ...row }) => [
-      row.nativeSessionId,
-      {
-        ...row,
-        accentColor:
-          accent === null ? undefined : EmployeeAccentColorSchema.parse(accent),
-      },
-    ]),
+    rows.map((row) => [row.nativeSessionId, participantView(row)]),
   );
+}
+
+export type DEntryDelegationTeamRoot = Omit<
+  DEntryDelegationReadRoot,
+  'nativeWorkspaceId'
+>;
+
+export function dEntryDelegationTeamDigest(
+  roots: readonly DEntryDelegationTeamRoot[],
+) {
+  const addresses = [
+    ...new Set(
+      roots.map(
+        ({ workspaceId, employeeInstanceId, threadId, nativeSessionId }) =>
+          JSON.stringify([
+            workspaceId,
+            employeeInstanceId,
+            threadId,
+            nativeSessionId,
+          ]),
+      ),
+    ),
+  ].sort();
+  return createHash('sha256').update(JSON.stringify(addresses)).digest('hex');
+}
+
+/** Only the lead's published tasks reach the cursor. The same projection
+ * recovers the exact authorized root set at the browser publication edge. */
+export async function readDEntryDelegationTeamMembers(
+  tx: TransactionSql,
+  host: Pick<DEntryAccountHostKey, 'vmId' | 'personId' | 'organizationId'>,
+  leadNativeSessionId: string,
+  options: { targetThreadId?: string | undefined; firstTaskId?: string } = {},
+  check?: () => void,
+) {
+  const query = tx<
+    (ParticipantRow & {
+      id: string;
+      state: DEntryTaskQueueState;
+      description: string;
+    })[]
+  >`select q.id,q.state,${participantColumns(tx)},
+      left(coalesce(q.input->'request'->'content'->0->>'text',''),1000) as description
+    from allrice_d_entry_task_queue q
+    join allrice_d_entry_employee_sessions n on n.thread_id=q.thread_id
+      and n.native_session_id=q.native_session_id and n.vm_id=q.vm_id
+      and n.employee_instance_id=q.employee_instance_id
+      and n.person_id=q.person_id and n.organization_id=q.organization_id and n.workspace_id=q.workspace_id
+    ${participantJoins(tx)}
+    where q.person_id=${host.personId} and q.organization_id=${host.organizationId} and q.vm_id=${host.vmId}
+      and q.source='delegation' and q.input->>'teamReturnToLead' is distinct from 'true'
+      and q.input->'delegation'->>'nativeSessionId'=${leadNativeSessionId}
+      and ${currentParticipant(tx, host)} and coalesce(i.profile->>'name',v.name) is not null
+      ${options.targetThreadId ? tx`and q.thread_id=${options.targetThreadId}` : tx``}
+      ${
+        options.firstTaskId
+          ? tx`and q.position<=(select position from allrice_d_entry_task_queue
+        where id=${options.firstTaskId} and person_id=${host.personId} and organization_id=${host.organizationId})`
+          : tx``
+      }
+    order by q.position desc`;
+  const tasks: DEntryDelegationTeam['tasks'] = [];
+  for await (const page of query.cursor(64)) {
+    check?.();
+    for (const row of page)
+      tasks.push({
+        ...participantView(row),
+        description: row.description.slice(0, 1000),
+      });
+  }
+  return tasks;
 }
 
 async function lockAccountHistoryRoots(
@@ -458,64 +543,26 @@ export async function readDEntryDelegationTeam(
           and vm_id=${host.vmId} and native_session_id=${leadRoot.nativeSessionId}
           and state in ('dispatching','running','recovering')
       ) as running`;
-      const members = await tx<
-        (Root & {
-          id: string;
-          state: DEntryTaskQueueState;
-          description: string;
-        })[]
-      >`select q.id,q.state,q.workspace_id as "workspaceId",
-      q.employee_instance_id as "employeeInstanceId",q.thread_id as "threadId",
-      q.native_session_id as "nativeSessionId",q.input->'request'->'content'->0->>'text' as description
-      from allrice_d_entry_task_queue q
-      join allrice_d_entry_employee_sessions n on n.thread_id=q.thread_id
-        and n.native_session_id=q.native_session_id and n.vm_id=q.vm_id
-        and n.employee_instance_id=q.employee_instance_id and n.parent_native_session_id is null
-        and n.person_id=q.person_id and n.organization_id=q.organization_id and n.workspace_id=q.workspace_id
-      join allrice_chat_sessions s on s.id=q.thread_id and s.owner_id=q.person_id
-        and s.organization_id=q.organization_id and s.workspace_id=q.workspace_id
-        and s.employee_instance_id=q.employee_instance_id and s.archived_at is null
-        and s.visibility='private' and s.execution_generation='4.0'
-      join allrice_employee_instances i on i.id=q.employee_instance_id
-        and i.owner_id=q.person_id and i.organization_id=q.organization_id
-        and i.workspace_id=q.workspace_id and i.archived_at is null
-      where q.person_id=${host.personId} and q.organization_id=${host.organizationId} and q.vm_id=${host.vmId}
-        and q.source='delegation' and q.input->>'teamReturnToLead' is distinct from 'true'
-        and q.input->'delegation'->>'nativeSessionId'=${leadRoot.nativeSessionId}
-        ${read?.targetThreadId ? tx`and q.thread_id=${read.targetThreadId}` : tx``}
-      order by q.position desc`;
       const participants = await readDEntryDelegationRoots(
         tx,
         host,
-        [
-          ...new Set(
-            [selected, leadRoot, ...members].map(
-              ({ nativeSessionId }) => nativeSessionId,
-            ),
-          ),
-        ],
+        [...new Set([selected.nativeSessionId, leadRoot.nativeSessionId])],
         'team',
       );
-      function participant(root: Root) {
-        const person = participants.get(root.nativeSessionId);
-        if (!person?.employeeName) return;
-        const { nativeWorkspaceId: _nativeWorkspaceId, ...view } = person;
-        return view;
-      }
-      const lead = participant(leadRoot);
-      if (!participant(selected) || !lead) throw deny();
-      const tasks = [];
-      for (const member of members) {
-        check();
-        const person = participant(member);
-        if (person)
-          tasks.push({
-            ...person,
-            id: member.id,
-            state: member.state,
-            description: (member.description ?? '').slice(0, 1000),
-          });
-      }
+      const leadRootView = participants.get(leadRoot.nativeSessionId);
+      if (
+        !participants.get(selected.nativeSessionId)?.employeeName ||
+        !leadRootView?.employeeName
+      )
+        throw deny();
+      const { nativeWorkspaceId: _nativeWorkspaceId, ...lead } = leadRootView;
+      const tasks = await readDEntryDelegationTeamMembers(
+        tx,
+        host,
+        lead.nativeSessionId,
+        { targetThreadId: read?.targetThreadId },
+        check,
+      );
       const board = DEntryDelegationTeamSchema.parse({
         lead,
         leadRunning: activity?.running === true,

@@ -57,6 +57,7 @@ import {
   accountPublicationKindHeader,
   accountPublicationPeerHeader,
   accountPublicationStatusHeader,
+  dEntryDelegationTeamDigest,
   dEntryAccountPublicationDigest,
   DEntryAccountPublicationSchema,
   authenticateSession,
@@ -137,6 +138,7 @@ type CapturedPublication = {
   sources: DEntryAccountPublicationSource[];
   mutable?: true;
   delegation?: NonNullable<DEntryAccountPublication['delegation']>;
+  delegationTeam?: NonNullable<DEntryAccountPublication['delegationTeam']>;
 };
 const publicationCapture = new AsyncLocalStorage<CapturedPublication>();
 type FrameClaim = (signal: AbortSignal) => Promise<{
@@ -1112,6 +1114,9 @@ export function createDEntryAccountWorkbenchHandlers(
           ),
           ...(navigationProof && { navigation: navigationProof }),
           ...(capture.delegation && { delegation: capture.delegation }),
+          ...(capture.delegationTeam && {
+            delegationTeam: capture.delegationTeam,
+          }),
         };
         await publishProof(proof, delivery, write, bodySources);
       }
@@ -1673,26 +1678,34 @@ export function createDEntryAccountWorkbenchHandlers(
                 ? 'team-with-grant'
                 : 'team';
             const sources: DEntryAccountPublicationSource[] = [selected];
-            const members = new Map(
-              [team.lead, ...team.tasks].map((member) => [
-                member.threadId,
-                member,
-              ]),
-            );
-            members.delete(selected.threadId);
-            for (const {
+            const source = ({
               workspaceId,
               employeeInstanceId,
               threadId,
               nativeSessionId,
-            } of members.values())
-              sources.push({
-                delegationWorkspaceId: workspaceId,
-                employeeInstanceId,
-                threadId,
-                nativeSessionId,
-              });
-            await publishJson(login, accountId, active, team, { sources });
+            }: typeof team.lead) => ({
+              delegationWorkspaceId: workspaceId,
+              employeeInstanceId,
+              threadId,
+              nativeSessionId,
+            });
+            if (team.lead.threadId !== selected.threadId)
+              sources.push(source(team.lead));
+            const members = team.tasks.filter(
+              ({ threadId }) =>
+                threadId !== selected.threadId &&
+                threadId !== team.lead.threadId,
+            );
+            if (members.length)
+              capture.delegationTeam = {
+                firstTaskId: team.tasks[0]!.id,
+                leadNativeSessionId: team.lead.nativeSessionId,
+                digest: dEntryDelegationTeamDigest(members),
+              };
+            await publishJson(login, accountId, active, team, {
+              sources,
+              bodySources: members.map(source),
+            });
             return true;
           }
           const publish = (

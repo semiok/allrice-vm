@@ -467,11 +467,11 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         { entries: f.entries, uploads: new Map() },
         native,
         {
-          taskRuntime: (() => ({})) as Parameters<
+          taskRuntime: (() => ({})) as unknown as Parameters<
             typeof createAccountHostDocument
           >[3]['taskRuntime'],
         },
-        { attached: () => ({ revoked: stop.signal }) } as Parameters<
+        { attached: () => ({ revoked: stop.signal }) } as unknown as Parameters<
           typeof createAccountHostDocument
         >[4],
       );
@@ -551,7 +551,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   request,
                   response,
                   async () => {
-                    const chunks = [];
+                    const chunks: Buffer[] = [];
                     for await (const chunk of request)
                       chunks.push(Buffer.from(chunk));
                     const result = await workAsyncStorage.run(
