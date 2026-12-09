@@ -21,6 +21,7 @@ import {
   assertDEntryAccountHostReader,
   withDEntryAccountReadPublication,
 } from './d-entry-account-host.ts';
+import { delegationA2Open } from './d-entry-delegation.ts';
 import {
   DEntryAccountModelPolicyBusy,
   lockDEntryAccountModelSelection,
@@ -30,6 +31,7 @@ import {
 import { readDEntryReleasePolicy } from './d-entry-release-policy.ts';
 import { hashOpaqueToken } from './identity.ts';
 import { isPlatformAdmin } from './platform-authority.ts';
+import { readTeamTaskPluginGrant } from './team-task-plugin.ts';
 
 export const accountPublicationHeader = 'x-allrice-account-publication';
 export const accountInjectedRelayHeader = 'x-allrice-injected-account-relay';
@@ -51,6 +53,7 @@ const modelRouteSchema = z.object({
 });
 
 const sourceSchema = z.object({
+  delegationWorkspaceId: UuidSchema.optional(),
   employeeInstanceId: UuidSchema,
   employeeVersionId: UuidSchema.optional(),
   employeeRevision: z.int().nonnegative().optional(),
@@ -83,6 +86,7 @@ export const DEntryAccountPublicationSchema = z.strictObject({
     })
     .optional(),
   sources: z.array(sourceSchema),
+  delegation: z.enum(['status', 'team', 'team-with-grant']).optional(),
   navigation: BrandMediaWorkspaceBootstrapInputSchema.shape.navigation
     .extend({ accountId: UuidSchema, peer: UuidSchema })
     .optional(),
@@ -231,9 +235,10 @@ async function lockBrowser(
     'organizationId' | 'workspaceId' | 'personId' | 'loginSessionId'
   >,
   token: string,
+  workspaceIds = [scope.workspaceId],
 ) {
   const started = performance.now();
-  const { organizationId, workspaceId, personId, loginSessionId } = scope;
+  const { organizationId, personId, loginSessionId } = scope;
   // Lock in the content-principal writer order. Each CTE depends on its
   // predecessor, including the stable tenant/workspace/user parents.
   const [authorized] = await tx<{ remaining: number | null }[]>`
@@ -241,10 +246,11 @@ async function lockBrowser(
       select id from allrice_organizations where id=${organizationId} and archived_at is null for share
     ), workspace as materialized (
       select w.id from organization o join allrice_workspaces w on w.organization_id=o.id
-      where w.id=${workspaceId} and w.archived_at is null for share of w
+      where w.id=any(${workspaceIds}::uuid[]) and w.archived_at is null
+      order by w.id for share of w
     ), person as materialized (
-      select u.id from workspace cross join allrice_users u
-      where u.id=${personId} and u.status='active' for share of u
+      select u.id from allrice_users u where u.id=${personId} and u.status='active'
+        and (select count(*) from workspace)=${workspaceIds.length} for share of u
     ), login as materialized (
       select authenticated.expires_at from person u left join lateral (
         select s.expires_at from allrice_sessions s
@@ -252,13 +258,17 @@ async function lockBrowser(
           and s.revoked_at is null and s.expires_at>clock_timestamp() for share of s
       ) authenticated on true
     ), member as materialized (
-      select login.expires_at from login cross join allrice_memberships m
+      select m.workspace_id from login cross join allrice_memberships m
       where m.organization_id=${organizationId} and m.user_id=${personId} and m.active
-        and m.role in ('admin','member') and (m.workspace_id is null or m.workspace_id=${workspaceId})
-      order by m.id limit 1 for share of m
+        and m.role in ('admin','member') and (m.workspace_id is null or m.workspace_id=any(${workspaceIds}::uuid[]))
+      order by m.id ${workspaceIds.length === 1 ? tx`limit 1` : tx``} for share of m
     )
-    select (1000 * extract(epoch from (member.expires_at - clock_timestamp())))::float8 as remaining
-    from member`;
+    select (1000 * extract(epoch from (login.expires_at - clock_timestamp())))::float8 as remaining
+    from login where not exists (
+      select from workspace w where not exists (
+        select from member m where m.workspace_id is null or m.workspace_id=w.id
+      )
+    )`;
   const received = performance.now();
   if (!authorized) throw new DEntryAccountBrowserRevoked();
   const { remaining } = authorized;
@@ -349,6 +359,7 @@ export async function explainDEntryAccountBrowserDenial(
 async function lockSources(
   tx: TransactionSql,
   scope: DEntryAccountPublication,
+  workspaceIds: string[],
 ) {
   const { organizationId, workspaceId, personId, sources, owner } = scope;
   if (!sources.length) return;
@@ -358,13 +369,14 @@ async function lockSources(
   const employees = await tx<
     {
       id: string;
+      workspace_id: string;
       revision: number;
       version_id: string;
       archived: boolean;
       employee_row: string;
       assignment_row: string;
     }[]
-  >`select i.id,i.revision,a.employee_version_id as version_id,
+  >`select i.id,i.workspace_id,i.revision,a.employee_version_id as version_id,
       i.archived_at is not null as archived,i.xmin::text as employee_row,a.xmin::text as assignment_row
     from allrice_employee_instances i
     join allrice_employee_assignments a on a.id=i.assignment_id
@@ -372,13 +384,15 @@ async function lockSources(
     join allrice_employees e on e.id=a.employee_id and e.organization_id=a.organization_id
       and e.workspace_id=a.workspace_id and e.status='active'
     where i.id=any(${ids}::uuid[]) and i.organization_id=${organizationId}
-      and i.workspace_id=${workspaceId} and i.owner_id=${personId}
+      and i.workspace_id=any(${workspaceIds}::uuid[]) and i.owner_id=${personId}
+      ${scope.delegation === 'status' ? tx`and ${delegationA2Open(tx)}` : tx``}
     order by i.id for share of i,a,e`;
   const current = new Map(employees.map((employee) => [employee.id, employee]));
   for (const source of sources) {
     const employee = current.get(source.employeeInstanceId);
     if (
       !employee ||
+      employee.workspace_id !== (source.delegationWorkspaceId ?? workspaceId) ||
       employee.archived !== Boolean(source.employeeArchived) ||
       (source.employeeRowVersions !== undefined &&
         (source.employeeRowVersions[0] !== employee.employee_row ||
@@ -405,11 +419,16 @@ async function lockSources(
     ...new Set(threads.map((source) => source.threadId!)),
   ].sort();
   const rows = await tx<
-    { id: string; employee_instance_id: string; archived_at: Date | null }[]
+    {
+      id: string;
+      workspace_id: string;
+      employee_instance_id: string;
+      archived_at: Date | null;
+    }[]
   >`
-    select id,employee_instance_id,archived_at from allrice_chat_sessions
+    select id,workspace_id,employee_instance_id,archived_at from allrice_chat_sessions
     where id=any(${threadIds}::uuid[]) and organization_id=${organizationId}
-      and workspace_id=${workspaceId} and owner_id=${personId}
+      and workspace_id=any(${workspaceIds}::uuid[]) and owner_id=${personId}
       and visibility='private' and execution_generation='4.0'
     order by id for share`;
   const bindings = new Map(rows.map((row) => [row.id, row]));
@@ -417,6 +436,7 @@ async function lockSources(
     const binding = bindings.get(source.threadId!);
     if (
       binding?.employee_instance_id !== source.employeeInstanceId ||
+      binding.workspace_id !== (source.delegationWorkspaceId ?? workspaceId) ||
       (binding.archived_at?.toISOString() ?? null) !==
         (source.threadArchivedAt ?? null)
     )
@@ -430,15 +450,16 @@ async function lockSources(
   const native = await tx<
     {
       thread_id: string;
+      workspace_id: string;
       employee_instance_id: string;
       native_session_id: string;
       native_workspace_id: string;
       native_row: string;
     }[]
-  >`select thread_id,employee_instance_id,native_session_id,native_workspace_id,xmin::text as native_row
+  >`select thread_id,workspace_id,employee_instance_id,native_session_id,native_workspace_id,xmin::text as native_row
     from allrice_d_entry_employee_sessions
     where thread_id=any(${roots.map((root) => root.threadId!)}::uuid[]) and vm_id=${owner.vmId}
-      and organization_id=${organizationId} and person_id=${personId} and workspace_id=${workspaceId}
+      and organization_id=${organizationId} and person_id=${personId} and workspace_id=any(${workspaceIds}::uuid[])
       and parent_native_session_id is null order by thread_id for share`;
   const byThread = new Map(native.map((row) => [row.thread_id, row]));
   if (
@@ -447,6 +468,7 @@ async function lockSources(
       return (
         row?.native_session_id !== root.nativeSessionId ||
         row?.employee_instance_id !== root.employeeInstanceId ||
+        row?.workspace_id !== (root.delegationWorkspaceId ?? workspaceId) ||
         (root.nativeRowVersion !== undefined &&
           row?.native_row !== root.nativeRowVersion) ||
         (root.nativeWorkspaceId !== undefined &&
@@ -516,6 +538,19 @@ export async function publishDEntryAccountOutput(
   const portalExpired = () =>
     scope.portalExpiresAt !== undefined && Date.now() >= scope.portalExpiresAt;
   const { organizationId, workspaceId, personId, owner, brandMedia } = scope;
+  const { delegation, sources } = scope;
+  if (delegation && (!owner || !sources.length)) return deny();
+  if (
+    !delegation &&
+    sources.some((source) => source.delegationWorkspaceId !== undefined)
+  )
+    return deny();
+  const workspaceIds = [
+    ...new Set([
+      workspaceId,
+      ...sources.map((source) => source.delegationWorkspaceId ?? workspaceId),
+    ]),
+  ].sort();
   let confirmedLoginExpiry = Infinity;
   let confirmedDenial: DataAccessError | undefined;
   const isDenial = (error: unknown): error is DataAccessError =>
@@ -538,7 +573,7 @@ export async function publishDEntryAccountOutput(
           active,
         );
       else await assertDEntryCutoverAdmission(tx, 'account', active);
-      const login = await lockBrowser(tx, scope, token);
+      const login = await lockBrowser(tx, scope, token, workspaceIds);
       confirmedLoginExpiry = Math.min(
         confirmedLoginExpiry,
         login.confirmedExpiredAt,
@@ -550,10 +585,26 @@ export async function publishDEntryAccountOutput(
           Math.min(portal.confirmedExpiredAt, confirmedLoginExpiry)
       )
         throw new DataAccessError('authentication_required');
-      const issue = await lockSources(tx, scope).catch((error: unknown) => {
-        if (isDenial(error)) throw new DEntryAccountPublicationSourceDenied();
-        throw error;
-      });
+      const issue = await lockSources(tx, scope, workspaceIds).catch(
+        (error: unknown) => {
+          if (isDenial(error)) throw new DEntryAccountPublicationSourceDenied();
+          throw error;
+        },
+      );
+      if (
+        delegation === 'team-with-grant' &&
+        !(await readTeamTaskPluginGrant(
+          tx,
+          {
+            organizationId,
+            personId,
+            workspaceId,
+            employeeInstanceId: sources[0]!.employeeInstanceId,
+          },
+          true,
+        ))
+      )
+        throw new DEntryAccountPublicationSourceDenied();
       return { publishBefore: login.publishBefore, issue };
     } catch (error) {
       if (isDenial(error)) confirmedDenial = error;

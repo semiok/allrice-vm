@@ -58,10 +58,17 @@ export const DEntryDelegationStatusRequestSchema = z.strictObject({
   id: UuidSchema,
 });
 
+export const dEntryDelegationStatusBatchLimit = 20;
+
 export const DEntryDelegationTeamRequestSchema = z.strictObject({
   accountId: UuidSchema,
   workspaceId: UuidSchema,
   threadId: UuidSchema,
+  statusIds: z
+    .array(UuidSchema)
+    .min(1)
+    .max(dEntryDelegationStatusBatchLimit)
+    .optional(),
 });
 
 const teamSession = z.strictObject({
@@ -101,6 +108,12 @@ export const DEntryDelegationStatusSchema = z.strictObject({
 export type DEntryDelegationStatus = z.infer<
   typeof DEntryDelegationStatusSchema
 >;
+
+export const DEntryDelegationStatusesSchema = z.strictObject({
+  statuses: z
+    .array(DEntryDelegationStatusSchema)
+    .max(dEntryDelegationStatusBatchLimit),
+});
 
 export const DEntryTaskQueueViewSchema = z.strictObject({
   activeLimit: DEntryTaskActiveLimitSchema,

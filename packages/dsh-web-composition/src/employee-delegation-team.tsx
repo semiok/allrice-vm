@@ -227,16 +227,23 @@ export function bindEmployeeDelegationTeam(
   // the account's delegation roots, with this tab destination.
   function TeamAction({ owner }: { owner: EmployeeAccountActiveRoot }) {
     const [open, setOpen] = useState(false);
+    const directory = useSyncExternalStore(
+      sidebar.subscribeDirectory,
+      sidebar.getDirectory,
+    );
     const [receipt, setReceipt] = useState<{
       owner: EmployeeAccountActiveRoot;
       generation: number;
+      directory: typeof directory;
       team?: DEntryDelegationTeam;
     }>();
     const generation = useSyncExternalStore(sidebar.subscribe, () =>
       sidebar.grantGeneration(owner),
     );
     const currentReceipt =
-      receipt?.owner === owner && receipt.generation === generation
+      receipt?.owner === owner &&
+      receipt.generation === generation &&
+      receipt.directory === directory
         ? receipt
         : undefined;
     const view = currentReceipt?.team;
@@ -324,22 +331,39 @@ export function bindEmployeeDelegationTeam(
       async function refresh() {
         try {
           const current = await sidebar.readTeam(owner, signal);
-          if (signal.aborted || sidebar.grantGeneration(owner) !== generation)
+          if (
+            signal.aborted ||
+            sidebar.grantGeneration(owner) !== generation ||
+            directory !== sidebar.getDirectory()
+          )
             return;
-          setReceipt({ owner, generation, team: current });
+          setReceipt({ owner, generation, directory, team: current });
+          if (
+            current.leadRunning ||
+            current.tasks.some(
+              ({ state }) =>
+                state !== 'succeeded' &&
+                state !== 'failed' &&
+                state !== 'cancelled',
+            )
+          )
+            timer = window.setTimeout(refresh, 2000);
         } catch {
-          if (signal.aborted || sidebar.grantGeneration(owner) !== generation)
+          if (
+            signal.aborted ||
+            sidebar.grantGeneration(owner) !== generation ||
+            directory !== sidebar.getDirectory()
+          )
             return;
-          setReceipt({ owner, generation });
+          setReceipt({ owner, generation, directory });
         }
-        timer = window.setTimeout(refresh, 2000);
       }
       void refresh();
       return () => {
         stop.abort();
         window.clearTimeout(timer);
       };
-    }, [open, owner, retry, generation]);
+    }, [open, owner, retry, generation, directory]);
 
     function reveal() {
       stopHover();

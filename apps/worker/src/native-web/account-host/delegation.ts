@@ -31,11 +31,13 @@ import {
   readCurrentPersonVmWakeEmployee,
   readCurrentWorkspaceWriteContext,
   readDEntryDelegationEmployee,
+  readDEntryDelegationRoots,
   readDEntryEmployeeSessionOrigin,
   readPersonAutomationRoster,
   requireDEntryNativeIdentity,
   requireDEntryDelegationIssuer,
   type DEntryTeamReturn,
+  type DEntryDelegationReadRoot,
   type withDEntryBusinessAuthority,
 } from '@allrice/database';
 import type { DEntryEmployeeSessionNativePort } from '@allrice/d-entry-principal/policy';
@@ -281,6 +283,148 @@ export async function readAccountDelegationStatus(
     ...(!forTeamReturn && result !== null && { result }),
   });
   return forTeamReturn && result !== null ? { ...status, result } : status;
+}
+
+export type AccountDelegationStatusRead =
+  string | { threadId: string; statusIds: string[] };
+
+export type AccountDelegationStatuses = {
+  statuses: DEntryDelegationStatus[];
+  roots: DEntryDelegationReadRoot[];
+};
+
+export async function readAccountDelegationStatuses(
+  host: DEntryAccountHostKey,
+  context: RequestContext,
+  request: AccountDelegationStatusRead,
+  signal: AbortSignal,
+  ports: Pick<
+    Parameters<typeof readAccountDelegationStatus>[4],
+    'readResult' | 'cache'
+  >,
+): Promise<AccountDelegationStatuses> {
+  if (
+    context.actor.type !== 'user' ||
+    context.actor.id !== host.personId ||
+    context.organizationId !== host.organizationId ||
+    !context.sessionId
+  )
+    throw denied();
+  const ids = typeof request === 'string' ? [request] : request.statusIds;
+  signal.throwIfAborted();
+  const rows = await getDatabase().begin(
+    'isolation level repeatable read read only',
+    async (tx) => {
+      signal.throwIfAborted();
+      await tx`set local statement_timeout = '1500ms'`;
+      const tasks = await tx<
+        {
+          id: string;
+          state: string;
+          workspace_id: string;
+          employee_instance_id: string;
+          thread_id: string;
+          native_session_id: string;
+          request_id: string;
+          native_message_id: string | null;
+          delegation: unknown;
+        }[]
+      >`select id,state,workspace_id,employee_instance_id,thread_id,native_session_id,
+          request_id,native_message_id,input->'delegation' as delegation
+        from allrice_d_entry_task_queue
+        where id=any(${ids}::uuid[]) and source='delegation' and vm_id=${host.vmId}
+          and organization_id=${host.organizationId} and person_id=${host.personId}`;
+      if (!tasks.length) return [];
+      const issuers = new Map(
+        tasks.map((task) => [
+          task.id,
+          DEntryDelegationOriginSchema.parse(task.delegation).nativeSessionId,
+        ]),
+      );
+      const roots = await readDEntryDelegationRoots(
+        tx,
+        host,
+        [
+          ...new Set([
+            ...issuers.values(),
+            ...tasks.map((task) => task.native_session_id),
+          ]),
+        ],
+        'status',
+      );
+      return tasks.flatMap((task) => {
+        const issuer = roots.get(issuers.get(task.id)!);
+        const recipient = roots.get(task.native_session_id);
+        if (
+          !issuer ||
+          issuer.workspaceId !== context.workspaceId ||
+          (typeof request !== 'string' &&
+            issuer.threadId !== request.threadId) ||
+          !recipient ||
+          recipient.workspaceId !== task.workspace_id ||
+          recipient.employeeInstanceId !== task.employee_instance_id ||
+          recipient.threadId !== task.thread_id
+        )
+          return [];
+        return [{ task, issuer, recipient }];
+      });
+    },
+  );
+  signal.throwIfAborted();
+  if (!rows.length) throw denied();
+  const cache = ports.cache;
+  const statuses: DEntryDelegationStatus[] = [];
+  const roots = new Map<string, DEntryDelegationReadRoot>();
+  // Keep Guest reads outside PostgreSQL. The Worker and Web both pin the
+  // exact source and recipient again before publishing these bytes.
+  for (let offset = 0; offset < rows.length; offset += 4) {
+    const views = await Promise.all(
+      rows
+        .slice(offset, offset + 4)
+        .map(async ({ task, issuer, recipient }) => {
+          signal.throwIfAborted();
+          let result: string | null = null;
+          const messageId = task.native_message_id;
+          if (task.state === 'succeeded' && messageId) {
+            const cached = cache?.get(task.id);
+            if (cached?.messageId === messageId) result = cached.result;
+            else {
+              result = z
+                .string()
+                .max(2048)
+                .nullable()
+                .parse(
+                  await ports.readResult(
+                    {
+                      id: task.native_session_id,
+                      messageId,
+                      requestId: task.request_id,
+                    },
+                    signal,
+                  ),
+                );
+              signal.throwIfAborted();
+              if (cache) {
+                if (cache.size >= 128) cache.delete(cache.keys().next().value!);
+                cache.set(task.id, { messageId, result });
+              }
+            }
+          }
+          roots.set(issuer.threadId, issuer);
+          roots.set(recipient.threadId, recipient);
+          return DEntryDelegationStatusSchema.parse({
+            id: task.id,
+            state: task.state,
+            workspaceId: task.workspace_id,
+            employeeInstanceId: task.employee_instance_id,
+            threadId: task.thread_id,
+            ...(result !== null && { result }),
+          });
+        }),
+    );
+    statuses.push(...views);
+  }
+  return { statuses, roots: [...roots.values()] };
 }
 
 export async function resolveAccountTeamReturn(
