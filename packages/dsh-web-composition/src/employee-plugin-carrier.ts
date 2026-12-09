@@ -10,7 +10,12 @@ import {
 } from 'react';
 import { createPortal, flushSync } from 'react-dom';
 import { brandMediaModule } from '@allrice/contracts';
-import { TextShimmer } from '@deepseek-ai/dsh-client-ui-primitives';
+import {
+  closeTopModal,
+  isBehindModal,
+  TextShimmer,
+  Toast,
+} from '@deepseek-ai/dsh-client-ui-primitives';
 import type { EmployeeAccountQueryBinding } from './employee-account-workbench';
 import {
   EmployeePluginUnavailableError,
@@ -35,6 +40,12 @@ import {
 import css from './employee-brand-media.module.css';
 
 const brandMediaBack = Symbol('Return from BrandMedia opening');
+const shelfDialogHandoffs = new WeakSet<Element>();
+
+export function isBrandMediaShelfHandoff(launcher: HTMLElement | null) {
+  const dialog = launcher?.closest('[role="dialog"]');
+  return !!dialog && shelfDialogHandoffs.has(dialog);
+}
 
 export interface EmployeePluginCarrierOwner {
   readonly signal: AbortSignal;
@@ -95,6 +106,7 @@ export interface BrandMediaOpening {
   readonly calendar: BrandMediaCalendar;
   readonly signal: AbortSignal;
   close(): void;
+  showFailure(): void;
   restoreTriggerFocus(): void;
 }
 
@@ -102,6 +114,7 @@ export interface EmployeePluginCarrier {
   beginBrandMediaOpening(
     caller: AbortSignal,
     trigger?: HTMLElement,
+    dismissSource?: () => void,
   ): BrandMediaOpening;
   register(registration: EmployeePluginRegistration): () => void;
   open(
@@ -168,10 +181,15 @@ export function bindEmployeePluginCarrier(
             main?: HTMLElement | null;
             Shell?: EmployeePluginRegistration['Opening'];
             onBack?: () => void;
+            focusBack?: boolean;
+            failure?: boolean;
           }
         | undefined;
       const openingListeners = new Set<() => void>();
+      let unwatchOpening: (() => void) | undefined;
       function publishOpening(next?: typeof opening) {
+        unwatchOpening?.();
+        unwatchOpening = undefined;
         opening = next;
         openingListeners.forEach((listener) => listener());
       }
@@ -198,6 +216,12 @@ export function bindEmployeePluginCarrier(
           covered.forEach((node) => (node.inert = true));
           return () => covered.forEach((node) => (node.inert = false));
         }, [state, dialog, header, main]);
+        useLayoutEffect(() => {
+          if (state?.focusBack)
+            layer.current
+              ?.querySelector<HTMLElement>('[data-brand-media-back]')
+              ?.focus({ preventScroll: true });
+        }, [state]);
         useLayoutEffect(() => {
           const element = layer.current;
           const parent = element?.offsetParent;
@@ -226,6 +250,13 @@ export function bindEmployeePluginCarrier(
           };
         }, [main, state]);
         if (!state) return null;
+        if (state.failure)
+          return createElement(Toast, {
+            text: '暂时无法打开品牌自媒体，请重试。',
+            onDone: () => {
+              if (opening === state) publishOpening();
+            },
+          });
         if (state.Shell && state.onBack) {
           // The source dialog's close action must keep its original hit area.
           const insetBlockStart =
@@ -241,6 +272,23 @@ export function bindEmployeePluginCarrier(
               'data-in-dialog': Boolean(dialog),
               'data-allrice-plugin-pending': state.moduleId,
               style: { insetBlockStart },
+              onKeyDown(event: React.KeyboardEvent) {
+                if (
+                  !state.focusBack ||
+                  event.key !== 'Escape' ||
+                  event.defaultPrevented ||
+                  event.repeat ||
+                  event.shiftKey ||
+                  event.altKey ||
+                  event.ctrlKey ||
+                  event.metaKey ||
+                  event.nativeEvent.isComposing
+                )
+                  return;
+                event.preventDefault();
+                event.stopPropagation();
+                state.onBack?.();
+              },
             },
             createElement(state.Shell, { onBack: state.onBack }),
           );
@@ -299,12 +347,17 @@ export function bindEmployeePluginCarrier(
           if (opening === state) publishOpening();
         };
         if (state.signal.aborted) hide();
-        else state.signal.addEventListener('abort', hide, { once: true });
+        else if (opening === state) {
+          state.signal.addEventListener('abort', hide, { once: true });
+          unwatchOpening = () =>
+            state.signal.removeEventListener('abort', hide);
+        }
       }
 
       function beginBrandMediaOpening(
         caller: AbortSignal,
         launcher?: HTMLElement,
+        dismissSource?: () => void,
       ) {
         const moduleId = brandMediaModule.id;
         const Shell = registrations.get(moduleId)?.Opening;
@@ -325,15 +378,64 @@ export function bindEmployeePluginCarrier(
             ? undefined
             : document.activeElement);
         const source = getScope();
-        const dialog = trigger?.closest('[role="dialog"]');
-        const main = dialog
-          ? undefined
-          : trigger?.closest<HTMLElement>('[data-allrice-vocational-catalog]');
+        const sourceDialog = trigger?.closest('[role="dialog"]');
+        const doc = trigger?.ownerDocument;
+        const shelf = doc?.querySelector<HTMLElement>(
+          '[data-allrice-vocational-catalog]',
+        );
+        // The shelf retains its own request while its registered dialog closes.
+        // The new-session guide still owns its cancellable example dialog.
+        const closeDialog =
+          dismissSource ??
+          (sourceDialog &&
+          shelf?.getClientRects().length &&
+          trigger instanceof HTMLElement &&
+          !isBehindModal(trigger)
+            ? () => {
+                shelfDialogHandoffs.add(sourceDialog);
+                try {
+                  closeTopModal(trigger.ownerDocument);
+                } finally {
+                  shelfDialogHandoffs.delete(sourceDialog);
+                }
+              }
+            : undefined);
+        const dialog = closeDialog ? undefined : sourceDialog;
+        // Stock AppFrame keeps the main column immediately before its
+        // right-bar grid item, even while changing the selected main panel.
+        const center = doc
+          ?.querySelector('[data-shell-overlay]')
+          ?.parentElement?.querySelector(
+            ':scope > [data-rightbar-col]',
+          )?.previousElementSibling;
+        const main =
+          !dialog && (center && center instanceof HTMLElement ? center : shelf);
+        let returnFocus = trigger;
         let focusAfterBack: Element | null;
         const use: BrandMediaOpening = {
           calendar: brandMediaInitialCalendar(),
           signal,
           close: () => controller.abort(),
+          showFailure() {
+            if (!closeDialog || signal.aborted || brandOpening !== use) return;
+            const focused = doc?.activeElement;
+            const hadFocus =
+              opening?.signal === signal &&
+              !!focused?.closest('[data-allrice-plugin-pending]');
+            const notice = { moduleId, signal: ownerSignal, failure: true };
+            if (!hadFocus) showOpening(notice);
+            else {
+              flushSync(() => showOpening(notice));
+              if (
+                opening === notice &&
+                getScope()?.scope === source?.scope &&
+                returnFocus instanceof HTMLElement &&
+                returnFocus.isConnected &&
+                doc?.activeElement === doc?.body
+              )
+                returnFocus.focus({ preventScroll: true });
+            }
+          },
           restoreTriggerFocus() {
             if (
               order !== brandOpeningOrder ||
@@ -341,19 +443,19 @@ export function bindEmployeePluginCarrier(
               ownerSignal.aborted ||
               authority?.aborted ||
               opening ||
-              !(trigger instanceof HTMLElement) ||
-              !trigger.isConnected ||
+              !(returnFocus instanceof HTMLElement) ||
+              !returnFocus.isConnected ||
               getScope()?.scope !== source?.scope
             )
               return;
             const focused = document.activeElement;
             if (
               focused !== focusAfterBack &&
-              focused !== trigger &&
+              focused !== returnFocus &&
               dialog?.contains(focused)
             )
               return;
-            trigger.focus({ preventScroll: true });
+            returnFocus.focus({ preventScroll: true });
           },
         };
         brandOpening = use;
@@ -365,21 +467,32 @@ export function bindEmployeePluginCarrier(
           { once: true },
         );
         previous?.close();
+        if (closeDialog) {
+          flushSync(closeDialog);
+          const focused = doc?.activeElement;
+          if (
+            focused &&
+            focused !== doc?.body &&
+            !sourceDialog?.contains(focused)
+          )
+            returnFocus = focused;
+        }
         if (Shell && !signal.aborted && brandOpening === use)
           showOpening({
             moduleId,
             signal,
             dialog,
-            main,
+            main: main || undefined,
             Shell,
+            focusBack: !!closeDialog,
             onBack() {
               if (brandOpening !== use || signal.aborted) return;
               flushSync(() => controller.abort(brandMediaBack));
               focusAfterBack = document.activeElement;
-              if (!(trigger instanceof HTMLElement)) return;
+              if (!(returnFocus instanceof HTMLElement)) return;
               // The shelf releases its disabled button after the cancelled
               // open settles. Detail entries remain focusable inside the dialog.
-              if (trigger.matches(':disabled')) {
+              if (returnFocus.matches(':disabled')) {
                 const focused = document.activeElement;
                 const input = new AbortController();
                 const stop = () => input.abort();
@@ -629,7 +742,10 @@ export function bindEmployeePluginCarrier(
             });
             // Bind the peer lifetime while grant confirmation and SSE are
             // still in progress, including when the response loses its peer.
-            void bootstrap.catch(interrupt);
+            void bootstrap.catch(() => {
+              if (!openSignal.aborted) localOpening?.showFailure();
+              interrupt();
+            });
             const grantSnapshot = await owner.readGrant(
               scope,
               moduleId,
@@ -772,7 +888,10 @@ export function bindEmployeePluginCarrier(
             if (active !== use || !current())
               throw new EmployeePluginUnavailableError();
           } catch (error) {
-            if (localOpening?.signal.reason !== brandMediaBack) throw error;
+            if (localOpening?.signal.reason !== brandMediaBack) {
+              localOpening?.showFailure();
+              throw error;
+            }
           } finally {
             offOpening?.();
             localOpening?.close();

@@ -4777,7 +4777,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           }
           async function closeTeamGuide(employee = '产品策划') {
             await teamGuide
-              .getByRole('button', { name: '关闭', exact: true })
+              .getByRole('button', { name: '返回员工详情', exact: true })
               .click();
             await teamGuide.waitFor({ state: 'hidden' });
             await closeDetails(employee);
@@ -5275,11 +5275,13 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               subagentBehindDialog.getByText(/已启 2 位员工/);
             const subagentEnabled = subagent.getByText(/已启 2 位员工/);
             await subagentEnabled.waitFor();
-            expect(
-              await subagent
-                .getByRole('button', { name: '已安装', exact: true })
-                .count(),
-            ).toBe(1);
+            await expect
+              .poll(() =>
+                subagent
+                  .getByRole('button', { name: '已安装', exact: true })
+                  .count(),
+              )
+              .toBe(1);
             expect(
               await subagent
                 .getByRole('button', { name: '去对话使用', exact: true })
@@ -7254,9 +7256,32 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   ),
               ).toBe('14px');
               expect((await bDetails.boundingBox())?.width).toBe(560);
+              const detailFrame = await bDetails.elementHandle();
               const teamPreferencesBefore = new Map(antPreferences);
               await bTeam.click();
               await teamGuide.waitFor();
+              expect(
+                await teamGuide.evaluate(
+                  (node, frame) => node === frame,
+                  detailFrame,
+                ),
+              ).toBe(true);
+              expect(
+                await page
+                  .locator('[role="dialog"][aria-modal="true"]')
+                  .count(),
+              ).toBe(1);
+              expect(
+                await teamGuide
+                  .getByRole('button', { name: '关闭', exact: true })
+                  .count(),
+              ).toBe(1);
+              expect(
+                await teamGuide
+                  .getByRole('button', { name: '品牌自媒体', exact: true })
+                  .count(),
+              ).toBe(0);
+              await detailFrame.dispose();
               await antToggle
                 .and(page.locator(':not([aria-disabled="true"])'))
                 .waitFor();
@@ -7325,7 +7350,19 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   .length;
               const beforePrompts = promptCount();
 
-              await openDetails('数据分析');
+              const brandOpener = sidebar.getByRole('button', {
+                name: '查看数据分析详情',
+                exact: true,
+              });
+              const backFromBrandOpening = brandOpening.getByRole('button', {
+                name: '返回聊天',
+                exact: true,
+              });
+              const brandFailure = page.getByText(
+                '暂时无法打开品牌自媒体，请重试。',
+                { exact: true },
+              );
+              const detailsBeforeBack = await openDetails('数据分析');
               await brandShortcut.waitFor();
               const brandInventoryPath = `/api/v1/employee-instances/${pendingB.employeeInstanceId}/modules`;
               const inventory = () =>
@@ -7364,6 +7401,13 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     'the BrandMedia click read before history changes',
                     brandBeforeBack.requested,
                   );
+                  await detailsBeforeBack.waitFor({ state: 'hidden' });
+                  await brandOpening.waitFor();
+                  expect(
+                    await brandOpening.evaluate(
+                      (node) => !!node.closest('[role="dialog"]'),
+                    ),
+                  ).toBe(false);
                   // Browser history chooses A while B's click awaits a read.
                   // That older click must never issue a native selection.
                   await page.evaluate(() =>
@@ -7375,9 +7419,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               } finally {
                 await readsBeforeBack.close();
               }
-              await brandShortcut
-                .and(page.locator('[aria-disabled="false"]'))
-                .waitFor();
+              await brandOpening.waitFor({ state: 'hidden' });
               expect(new URL(page.url()).searchParams.get('threadId')).toBe(
                 threadId,
               );
@@ -7388,7 +7430,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   )
                   .count(),
               ).toBe(0);
-              await closeDetails('数据分析');
 
               const publishDirectory = publishFixtureDirectory;
               if (!publishDirectory)
@@ -7470,7 +7511,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 'silent-revoke',
                 'replace-grant-before-commit',
                 'replace-login-before-commit',
-                'close-details',
+                'escape-opening',
                 'return-from-shell',
                 'return-during-month',
                 'keyboard-during-restore',
@@ -7525,6 +7566,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                       selectedOnHost.promise,
                     ),
                   ).toBe(200);
+                  await detail.waitFor({ state: 'hidden' });
                   const panelWasOpening =
                     invalidate === 'restore-success' ||
                     invalidate === 'close-opening-panel' ||
@@ -7561,10 +7603,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     );
                     releaseSelection.resolve();
                     expect((await checked).status()).toBe(200);
-                    await detail
-                      .getByText('暂时无法打开品牌自媒体，请重试。')
-                      .waitFor();
-                    await closeDetails('数据分析');
+                    await brandFailure.waitFor();
                   } else if (invalidate === 'replace-login-before-commit') {
                     const modules = `/api/v1/d-entry/panels/${pendingB.employeeInstanceId}/modules`;
                     const samePerson = await createSession(viewerId);
@@ -7682,44 +7721,23 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                         [403, 200],
                       ],
                     });
-                    await detail
-                      .getByText('暂时无法打开品牌自媒体，请重试。')
-                      .waitFor();
+                    await brandFailure.waitFor();
                     expect(await composer(roots[1]!).isVisible()).toBe(false);
-                    await closeDetails('数据分析');
                   } else if (invalidate === 'return-from-shell') {
-                    const back = brandOpening.getByRole('button', {
-                      name: '返回聊天',
-                    });
-                    await back.focus();
-                    const hiddenEditor = detail.getByRole('button', {
-                      name: '编辑员工',
-                      includeHidden: true,
-                    });
                     expect(
-                      await hiddenEditor.evaluate((button: HTMLElement) => {
-                        button.focus();
-                        return button === document.activeElement;
-                      }),
-                    ).toBe(false);
-                    await page.keyboard.press('Shift+Tab');
-                    expect(
-                      await detail
-                        .getByRole('button', { name: '关闭', exact: true })
-                        .evaluate(
-                          (button) => button === document.activeElement,
-                        ),
+                      await backFromBrandOpening.evaluate(
+                        (button) => button === document.activeElement,
+                      ),
                     ).toBe(true);
-                    await back.click();
+                    await backFromBrandOpening.click();
                     await brandOpening.waitFor({ state: 'hidden' });
                     await expect
                       .poll(() =>
-                        brandShortcut.evaluate(
+                        brandOpener.evaluate(
                           (node) => node === document.activeElement,
                         ),
                       )
                       .toBe(true);
-                    await closeDetails('数据分析');
                     releaseSelection.resolve();
                   } else if (returnsDuringMonth) {
                     const calendar = (url: URL) =>
@@ -7752,9 +7770,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                       if (invalidate === 'keyboard-during-restore')
                         await page.keyboard.press('ArrowDown');
                       if (invalidate === 'pointer-during-restore')
-                        await detail
-                          .getByRole('heading', { name: 'AI 员工详情' })
-                          .click();
+                        await page.mouse.click(4, 4);
                       restoration.resume();
                       await waitForFocusedRoot(directory.roots[0]!);
                       await page.evaluate(
@@ -7767,20 +7783,19 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                       );
                       await expect
                         .poll(() =>
-                          brandShortcut.evaluate(
+                          brandOpener.evaluate(
                             (node) => node === document.activeElement,
                           ),
                         )
                         .toBe(invalidate === 'return-during-month');
                       expect(await brandWorkspace.isVisible()).toBe(false);
-                      await closeDetails('数据分析');
                     } finally {
                       await restoration.close();
                       releaseMonth.resolve();
                       await page.unroute(calendar, holdMonth);
                     }
-                  } else if (invalidate === 'close-details') {
-                    await closeDetails('数据分析');
+                  } else if (invalidate === 'escape-opening') {
+                    await backFromBrandOpening.press('Escape');
                     releaseSelection.resolve();
                   } else if (rejectedBeforeCommit) {
                     const requested = Promise.withResolvers<void>();
@@ -7831,7 +7846,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                         await page.evaluate(() =>
                           window.dispatchEvent(new PopStateEvent('popstate')),
                         );
-                      await closeDetails('数据分析');
+                      if (invalidate !== 'deny-after-navigation-start')
+                        await backFromBrandOpening.click();
                       releaseSelection.resolve();
                       await waitForAccountFixture(
                         `restore request after ${invalidate}`,
@@ -8001,7 +8017,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                           });
                         void receipt.catch(() => {});
                       } else await page.route(selectUrl, restoreReceipt);
-                      await closeDetails('数据分析');
+                      await backFromBrandOpening.click();
                       expect(
                         await waitForAccountFixture(
                           `Host restoration after ${invalidate}`,
@@ -8104,38 +8120,28 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                       'the BrandMedia click read before the directory notice',
                       brandBeforeNotice.requested,
                     );
-                    const hintRead = await readsBeforeNotice.hold('notice');
+                    const latest = await readsBeforeNotice.hold('opening');
                     try {
-                      const latest = await readsBeforeNotice.hold('opening');
-                      try {
-                        await readsBeforeNotice.notify(
-                          employeePluginDirectoryChanged,
-                        );
-                        await waitForAccountFixture(
-                          'the BrandMedia directory notice read',
-                          hintRead.requested,
-                        );
-                        // The notice read stays held while the opening checks
-                        // its own grant again before selection.
-                        const rechecked = waitForAccountFixture(
-                          'the opening read repeated after a directory notice',
-                          Promise.race([
-                            latest.requested,
-                            selected.then(() => {
-                              throw Error(
-                                'Employee selected without a fresh grant',
-                              );
-                            }),
-                          ]),
-                        );
-                        void rechecked.catch(() => {});
-                        await brandBeforeNotice.release();
-                        await rechecked;
-                      } finally {
-                        await latest.release();
-                      }
+                      await detail.waitFor({ state: 'hidden' });
+                      await readsBeforeNotice.notify(
+                        employeePluginDirectoryChanged,
+                      );
+                      const rechecked = waitForAccountFixture(
+                        'the opening read repeated after a directory notice',
+                        Promise.race([
+                          latest.requested,
+                          selected.then(() => {
+                            throw Error(
+                              'Employee selected without a fresh grant',
+                            );
+                          }),
+                        ]),
+                      );
+                      void rechecked.catch(() => {});
+                      await brandBeforeNotice.release();
+                      await rechecked;
                     } finally {
-                      await hintRead.release();
+                      await latest.release();
                     }
                   } finally {
                     await brandBeforeNotice.release();
@@ -8220,11 +8226,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 await brandOpening
                   .getByRole('button', { name: '返回聊天' })
                   .click();
-                await brandShortcut
-                  .and(page.locator('[aria-disabled="false"]'))
-                  .waitFor();
+                await brandOpening.waitFor({ state: 'hidden' });
                 expect(page.url()).toBe(addressBeforeSelect);
-                await closeDetails('数据分析');
                 pendingOrdinary.resume();
                 await page.waitForURL(
                   (url) =>
@@ -8322,7 +8325,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                           pendingB.threadId,
                       );
                       expect(await brandWorkspace.isVisible()).toBe(false);
-                      await closeDetails('数据分析');
+                      await detailsFor('数据分析').waitFor({ state: 'hidden' });
                       await previousSelection.close();
                       await waitForFocusedRoot(pendingB);
                       expect(ordinary, outcome).toEqual([
@@ -8370,7 +8373,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                       .getByRole('button', { name: '返回聊天' })
                       .click();
                     expect(await brandWorkspace.isVisible()).toBe(false);
-                    await closeDetails('数据分析');
+                    await detailsFor('数据分析').waitFor({ state: 'hidden' });
                   }
                   await page.waitForURL(
                     (url) =>
@@ -8525,7 +8528,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                       await page.evaluate(() => window.__a6ReplacementBrand),
                     ).toBe(true);
                     await brandWorkspace.waitFor();
-                    await closeDetails('数据分析');
+                    await detailsFor('数据分析').waitFor({ state: 'hidden' });
                     await brandWorkspace
                       .getByRole('button', { name: '返回聊天' })
                       .click();
@@ -8540,10 +8543,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     superseded ? pendingB : directory.roots[0]!,
                   );
                   if (superseded) {
-                    if (stage !== 'carrier-handoff')
-                      await brandShortcut
-                        .and(page.locator('[aria-disabled="false"]'))
-                        .waitFor();
                     expect(restores).toHaveLength(0);
                   }
                   if (reentrant && stage !== 'carrier-handoff')
@@ -8559,8 +8558,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                       ),
                     ).toBe(true);
                   expect(await brandWorkspace.isVisible()).toBe(false);
-                  if (stage !== 'carrier-handoff')
-                    await closeDetails('数据分析');
+                  await detailsFor('数据分析').waitFor({ state: 'hidden' });
                 } finally {
                   page.off('request', observeRestore);
                   lateBrand.resolve();
@@ -11011,7 +11009,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await whileFixtureOpen(panel.requested);
             await editor(roots[1]!).waitFor();
             expect(page.url()).toBe(createdUrl);
-            await closeDetails('数据分析');
+            await detailsFor('数据分析').waitFor({ state: 'hidden' });
+            await brandOpening
+              .getByRole('button', { name: '返回聊天', exact: true })
+              .click();
             expect(await whileFixtureOpen(heldRestoration.promise)).toBe(200);
             const retained = page.waitForResponse(
               (reply) =>

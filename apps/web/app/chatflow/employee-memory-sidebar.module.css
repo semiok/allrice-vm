@@ -26,21 +26,20 @@
 }
 .header {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 10px;
   flex: none;
-  min-height: 72px;
-  padding: 16px;
+  padding: var(--ar-space-5) var(--ar-space-5) var(--ar-space-3);
   border-bottom: 1px solid var(--ar-border-subtle);
 }
-.avatar {
+.header .avatar {
   display: grid;
   place-items: center;
   flex: none;
   width: 28px;
   height: 28px;
-  border-radius: 8px;
-  font-size: 13px;
+  border-radius: var(--ar-radius-sm);
+  font-size: var(--dsw-font-xs-13-font-size);
   font-weight: 600;
   line-height: inherit;
 }
@@ -49,6 +48,7 @@
   align-items: baseline;
   flex-wrap: wrap;
   flex: 1;
+  padding-block-start: var(--ar-space-1);
   min-width: 0;
   gap: 5px;
   line-height: 20px;
@@ -411,10 +411,6 @@
   opacity: 0.4;
 }
 @media (max-width: 640px) {
-  .header {
-    min-height: 64px;
-    padding: 14px;
-  }
   .heading small {
     font-size: 11px;
   }

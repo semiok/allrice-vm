@@ -48,6 +48,8 @@ const control = (
   );
 const readLayout = (page: Page) =>
   root(page).evaluate((node) => {
+    const search = node.querySelector<HTMLElement>('[data-search-field]');
+    const panelTop = search?.closest('section')?.getBoundingClientRect().top;
     const inspect = (selector: string) => {
       const element = node.querySelector<HTMLElement>(selector);
       if (!element) return null;
@@ -58,6 +60,9 @@ const readLayout = (page: Page) =>
         className: element.className,
         width: box.width,
         height: box.height,
+        top: panelTop === undefined ? null : box.top - panelTop,
+        radius: style.borderTopLeftRadius,
+        fontSize: style.fontSize,
         display: style.display,
         visibility: style.visibility,
         cssWidth: style.width,
@@ -69,6 +74,7 @@ const readLayout = (page: Page) =>
       select: inspect('[data-select-field]'),
       search: inspect('[data-search-field]'),
       input: inspect('input[type="search"]'),
+      upload: inspect('[data-search-field] + button'),
       root: { width: node.clientWidth, scrollWidth: node.scrollWidth },
       stylesheets: [...document.styleSheets].map((sheet) => ({
         href: sheet.href,
@@ -1307,10 +1313,20 @@ suite(
           expect(await input.isEditable()).toBe(true);
           expect(layout.input!.width).toBeGreaterThan(0);
           expect(layout.input!.height).toBeGreaterThan(0);
-          if (kind === 'files')
+          const chrome = {
+            height: 38,
+            top: 20,
+            radius: '9px',
+            fontSize: '13px',
+          };
+          expect(layout.search).toMatchObject(chrome);
+          expect(layout.input?.fontSize).toBe(chrome.fontSize);
+          if (kind === 'files') {
+            expect(layout.select).toMatchObject(chrome);
             expect(Math.abs(layout.select!.width - 126)).toBeLessThanOrEqual(
               0.5,
             );
+          } else expect(layout.upload).toMatchObject(chrome);
         };
         try {
           await page.goto(origin + '/?theme=' + env.theme);

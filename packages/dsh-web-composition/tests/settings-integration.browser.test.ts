@@ -619,7 +619,7 @@ suite('production settings owner in the installed rc.2 workbench', () => {
     }
   });
 
-  it('keeps keyboard focus inside the team guide over a DSH employee dialog', async () => {
+  it('keeps the team guide in the employee dialog with accessible back and close', async () => {
     const bundle = await build({
       entryPoints: [
         fileURLToPath(
@@ -654,9 +654,28 @@ suite('production settings owner in the installed rc.2 workbench', () => {
         name: '打开团队任务指南',
         exact: true,
       });
+      const frame = await outer.elementHandle();
+      await page.screenshot({ path: join(artifacts, 'employee-dialog.png') });
       await openGuide.click();
       const guide = page.getByRole('dialog', { name: '团队任务', exact: true });
-      await guide.getByRole('button', { name: '关闭', exact: true }).focus();
+      const back = guide.getByRole('button', {
+        name: '返回员工详情',
+        exact: true,
+      });
+      const close = guide.getByRole('button', { name: '关闭', exact: true });
+      expect(
+        await guide.evaluate((node, original) => node === original, frame),
+      ).toBe(true);
+      await frame.dispose();
+      expect(await page.getByRole('dialog').count()).toBe(1);
+      expect(await close.count()).toBe(1);
+      expect(
+        await back.evaluate((node) => node === document.activeElement),
+      ).toBe(true);
+      await page.screenshot({
+        path: join(artifacts, 'team-guide-same-dialog.png'),
+      });
+      await close.focus();
       await page.keyboard.press('Tab');
       const toggle = guide.getByRole('switch', {
         name: '团队任务',
@@ -683,6 +702,12 @@ suite('production settings owner in the installed rc.2 workbench', () => {
           openGuide.evaluate((element) => element === document.activeElement),
         )
         .toBe(true);
+      await openGuide.click();
+      await back.click();
+      await outer.waitFor();
+      await openGuide.click();
+      await close.click();
+      expect(await page.getByRole('dialog').count()).toBe(0);
     } finally {
       await page.close();
     }

@@ -142,6 +142,15 @@ suite('MET251 v10 memory sidebar presentation', () => {
           name: 'Rice · 记忆',
           exact: true,
         });
+        expect(
+          await panel
+            .locator('header > span[aria-hidden="true"]')
+            .evaluate(
+              (avatar) =>
+                avatar.getBoundingClientRect().top -
+                avatar.closest('section')!.getBoundingClientRect().top,
+            ),
+        ).toBe(20);
         for (const text of [
           '管理员可以查看',
           '置顶',

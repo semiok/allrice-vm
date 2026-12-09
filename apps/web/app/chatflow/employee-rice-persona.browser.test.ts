@@ -763,6 +763,7 @@ suite('U1 Rice full persona from the real employee entry', () => {
         return {
           accent: css.getPropertyValue('--employee-start').trim(),
           background: css.backgroundColor,
+          radius: css.borderTopLeftRadius,
           text: node.textContent,
         };
       });
@@ -782,6 +783,7 @@ suite('U1 Rice full persona from the real employee entry', () => {
       color === 'violet' ? 'rgb(139, 92, 246)' : 'rgb(6, 182, 212)',
     );
     expect(detailPaint.text).toBe(Array.from(name)[0]);
+    expect(detailPaint.radius).toBe('10px');
     await paint(detail);
     await detail.screenshot({
       path: resolve(appearanceEvidence, `${filename}-details.png`),
@@ -903,6 +905,32 @@ suite('U1 Rice full persona from the real employee entry', () => {
           .selectOption('exploratory');
         expect(await editor.getByRole('radio').count()).toBe(10);
         expect(
+          await editor.getByText('头像颜色', { exact: true }).count(),
+        ).toBe(0);
+        const swatches = await editor
+          .getByRole('group', { name: '头像颜色' })
+          .locator('label > span[aria-hidden="true"]')
+          .evaluateAll((nodes) =>
+            nodes.map((node) => {
+              const style = getComputedStyle(node);
+              return {
+                radius: style.borderTopLeftRadius,
+                width: node.getBoundingClientRect().width,
+                selected: node.textContent === '✓',
+                outline: style.outlineStyle,
+              };
+            }),
+          );
+        expect(swatches).toHaveLength(10);
+        expect(
+          swatches.every(
+            ({ radius, width }) => radius === '4px' && width === 16,
+          ),
+        ).toBe(true);
+        expect(swatches.filter(({ selected }) => selected)).toEqual([
+          { radius: '4px', width: 16, selected: true, outline: 'solid' },
+        ]);
+        expect(
           await editor
             .getByRole('button', { name: '关闭', exact: true })
             .count(),
@@ -954,10 +982,25 @@ suite('U1 Rice full persona from the real employee entry', () => {
             textarea: typography(textarea),
             textareaHeight: bounds(textarea).height,
             textareaRows: textarea.rows,
+            avatarAligned: (() => {
+              const avatar = bounds(
+                identity.querySelector('span[aria-hidden="true"]')!,
+              );
+              const input = bounds(name.parentElement!);
+              return (
+                avatar.width === 44 &&
+                avatar.height === 44 &&
+                avatar.y === input.y &&
+                avatar.bottom === input.bottom
+              );
+            })(),
             colorLabel: typography(colorLabel),
             colorColumns:
               getComputedStyle(palette).gridTemplateColumns.split(' ').length,
             identity: {
+              avatar: getComputedStyle(
+                identity.querySelector('span[aria-hidden="true"]')!,
+              ).borderTopLeftRadius,
               border: getComputedStyle(identity).borderTopWidth,
               padding: getComputedStyle(identity).padding,
               background: getComputedStyle(identity).backgroundColor,
@@ -997,6 +1040,7 @@ suite('U1 Rice full persona from the real employee entry', () => {
         });
         expect(layout.textarea).toEqual(layout.value);
         expect(layout.textareaRows).toBe(3);
+        expect(layout.avatarAligned).toBe(true);
         expect(layout.textareaHeight).toBeGreaterThanOrEqual(
           3 * parseFloat(layout.textarea.lineHeight),
         );
@@ -1007,6 +1051,7 @@ suite('U1 Rice full persona from the real employee entry', () => {
         });
         expect(layout.colorColumns).toBe(width < 600 ? 5 : 10);
         expect(layout.identity).toEqual({
+          avatar: '10px',
           border: '0px',
           padding: '0px',
           background: 'rgba(0, 0, 0, 0)',

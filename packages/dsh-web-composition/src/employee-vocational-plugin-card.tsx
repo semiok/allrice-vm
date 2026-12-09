@@ -1,5 +1,6 @@
 import { Button, StatusNotice } from '@allrice/ui/workbench';
-import { useEffect, useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { isBrandMediaShelfHandoff } from './employee-plugin-carrier';
 import { EmployeeVocationalCatalogCard } from './employee-vocational-catalog-card';
 import {
   VocationalEmployeePicker,
@@ -108,6 +109,7 @@ export function EmployeeVocationalPluginDialog({
   }, [plugin.denied, onClose]);
 
   const changed = draft.revision !== plugin.revision;
+  const launcher = useRef<HTMLButtonElement>(null);
   const bulkDisabled = plugin.choices.some(
     ({ revision }) => revision === undefined,
   );
@@ -121,7 +123,7 @@ export function EmployeeVocationalPluginDialog({
     setMode('manage');
   }
   function close() {
-    plugin.cancelEntry();
+    if (!isBrandMediaShelfHandoff(launcher.current)) plugin.cancelEntry();
     onClose();
   }
   if (mode === 'manage') {
@@ -235,6 +237,7 @@ export function EmployeeVocationalPluginDialog({
             )}
             {plugin.entry && (
               <Button
+                ref={launcher}
                 loading={plugin.opening}
                 disabled={plugin.saving}
                 onClick={(event) =>

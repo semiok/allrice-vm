@@ -331,6 +331,57 @@ export function registerEmployeeManagementBrowserCases() {
             .toMatchObject({ focused: true });
           expect(await create.getByRole('radio').count()).toBe(10);
           expect(
+            await create
+              .getByRole('heading', { name: '人设', exact: true })
+              .count(),
+          ).toBe(0);
+          expect(
+            await create
+              .getByText('它是谁、怎么干活、怎么说话', { exact: true })
+              .count(),
+          ).toBe(0);
+          expect(
+            await create
+              .getByRole('region', { name: '员工基本信息' })
+              .locator('span[aria-hidden="true"]')
+              .first()
+              .evaluate((node) => {
+                const avatar = node.getBoundingClientRect();
+                const input = node
+                  .parentElement!.querySelector('input')!
+                  .parentElement!.getBoundingClientRect();
+                return {
+                  radius: getComputedStyle(node).borderTopLeftRadius,
+                  height: avatar.height,
+                  inputHeight: input.height,
+                  topDelta: avatar.top - input.top,
+                  bottomDelta: avatar.bottom - input.bottom,
+                };
+              }),
+          ).toEqual({
+            radius: '10px',
+            height: 44,
+            inputHeight: 44,
+            topDelta: 0,
+            bottomDelta: 0,
+          });
+          const colors = create.getByRole('group', { name: '头像颜色' });
+          expect(
+            await create.getByText('头像颜色', { exact: true }).count(),
+          ).toBe(0);
+          expect(
+            await colors
+              .locator('label > span[aria-hidden="true"]')
+              .evaluateAll((nodes) =>
+                nodes.map((node) => getComputedStyle(node).borderTopLeftRadius),
+              ),
+          ).toEqual(Array(10).fill('4px'));
+          expect(
+            await colors
+              .getByText('✓', { exact: true })
+              .evaluate((node) => getComputedStyle(node).outlineStyle),
+          ).toBe('solid');
+          expect(
             await create.getByRole('button', { name: '确认创建' }).isDisabled(),
           ).toBe(true);
           await shot('create');
@@ -387,13 +438,21 @@ export function registerEmployeeManagementBrowserCases() {
             expect(b.y - (a.y + a.height)).toBeCloseTo(12, 0);
           }
           await shot('details');
-          const closeBox = (await details
-            .getByRole('button', { name: '关闭', exact: true })
-            .boundingBox())!;
+          const frame = await details.elementHandle();
 
           await team.click();
           const guide = dialog('团队任务');
           await preset(guide, 'default', width);
+          expect(
+            await guide.evaluate((node, original) => node === original, frame),
+          ).toBe(true);
+          await frame.dispose();
+          expect(await page.getByRole('dialog').count()).toBe(1);
+          const guideClose = guide.getByRole('button', {
+            name: '关闭',
+            exact: true,
+          });
+          expect(await guideClose.count()).toBe(1);
           const toggle = guide.getByRole('switch', { name: '团队任务' });
           expect(await toggle.getAttribute('aria-checked')).toBe('false');
           await toggle.click();
@@ -406,19 +465,15 @@ export function registerEmployeeManagementBrowserCases() {
             await thumb.evaluate((node) => getComputedStyle(node).boxShadow),
           ).not.toBe('none');
           await shot('team-guide');
-          const guideBox = (await guide.boundingBox())!;
-          // Exercise the part of the lower close button covered only by the mask.
-          const exposedBottom = Math.min(
-            closeBox.y + closeBox.height,
-            guideBox.y,
-          );
-          expect(exposedBottom).toBeGreaterThan(closeBox.y);
-          await page.mouse.click(
-            closeBox.x + closeBox.width / 2,
-            (closeBox.y + exposedBottom) / 2,
-          );
-          await guide.waitFor({ state: 'detached' });
-          expect(await details.isVisible()).toBe(true);
+          await guide
+            .getByRole('button', { name: '返回员工详情', exact: true })
+            .click();
+          await details.waitFor();
+          await team.click();
+          await guideClose.click();
+          await guide.waitFor({ state: 'hidden' });
+          expect(await details.isVisible()).toBe(false);
+          await open('员工详情');
           await team.click();
           await guide.waitFor();
           await escape(guide);

@@ -118,11 +118,18 @@
   display: flex;
   gap: 10px;
   align-items: center;
-  padding: 20px 20px 12px;
+  padding: var(--ar-space-5) var(--ar-space-5) var(--ar-space-3);
+}
+.scopePicker {
+  composes: field from '../../components/search-field.module.css';
 }
 .toolbar .scopePicker {
   flex: none;
   width: 126px;
+  height: 38px;
+  padding: 0;
+  background: var(--dsw-alias-bg-base);
+  font: var(--dsw-font-xs-13);
 }
 .favorite {
   display: inline-flex;
@@ -277,7 +284,6 @@
   }
   .toolbar {
     gap: 7px;
-    padding: 15px 14px 10px;
   }
   .toolbar .upload {
     margin-left: auto;
