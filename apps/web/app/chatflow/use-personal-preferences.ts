@@ -349,6 +349,11 @@ export function usePersonalPreferences(
         if (!identity) {
           identity = await readSettingsLogin(controller.signal, headers);
           if (!current() || controller.signal.aborted) return false;
+          if (
+            identity.viewerId === viewerId &&
+            identity.organizationId === organizationId
+          )
+            login.current = identity;
           if (!observeSettingsLogin(identity, loginRequest)) {
             denied = true;
             throw Error('登录已变化，请重新读取个人偏好。');
