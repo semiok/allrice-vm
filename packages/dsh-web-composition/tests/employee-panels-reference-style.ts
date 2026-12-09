@@ -3,6 +3,45 @@ import { createHash } from 'node:crypto';
 export const referenceStyleBoundaryId = 'pinned-rev2-surface-style-v2';
 export const referenceDocumentSelector =
   '[data-panels-reference-document="pinned-rev2-public-slot-v1"]';
+
+// Independently render the T6 dimensions on the pinned reference markup.
+// The archived CSS and unprojected captures remain available for comparison.
+export const approvedMemoryToolbarLayout = `
+  section[aria-label="Rice · 记忆"] > header {
+    align-items: flex-start;
+    padding-block: 20px 12px;
+  }
+  section[aria-label="Rice · 记忆"] > header > div { padding-block-start: 4px; }
+  @media (max-width: 640px) {
+    section[aria-label="Rice · 记忆"] > header { padding-block-end: 8px; }
+  }
+`;
+
+export const approvedPanelToolbarLayout = `
+  @scope (${referenceDocumentSelector}) {
+    .workbench_files_panel_toolbar { padding: 20px 20px 12px; }
+    .workbench_files_panel_toolbar .workbench_files_panel_scopePicker {
+      height: 38px;
+      border-radius: 9px;
+      font: 400 13px / 18px var(--dsw-font-family);
+    }
+    .enterprise_materials_panel_tools {
+      align-items: stretch;
+      padding: 20px 20px 4px;
+      font-family: var(--dsw-font-family);
+      font-size: 13px;
+      font-weight: 400;
+    }
+    .enterprise_materials_panel_tools > button {
+      box-sizing: border-box;
+      justify-content: center;
+      padding: 0 10px;
+      border-radius: 9px;
+    }
+    ${approvedMemoryToolbarLayout}
+  }
+`;
+
 const body = '[data-panels-reference-body]';
 const hash = (value: string) =>
   createHash('sha256').update(value).digest('hex');

@@ -18,6 +18,9 @@
 
 .avatar {
   composes: initial from './employee-sidebar.module.css';
+  /* The composed shape shares the sidebar class. Keep the contrast of the
+     original profile avatar, regardless of CSS Modules emission order. */
+  color: var(--employee-avatar-foreground) !important;
 }
 
 span.avatar {

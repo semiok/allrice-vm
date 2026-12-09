@@ -26,7 +26,8 @@
   align-items: stretch;
   flex: none;
   height: auto;
-  padding: var(--ar-space-5) var(--ar-space-5) var(--ar-space-3);
+  /* Align the controls at 20px and keep the existing list origin. */
+  padding: var(--ar-space-5) var(--ar-space-5) var(--ar-space-1);
   border: 0;
   background: transparent;
 }

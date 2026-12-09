@@ -9686,7 +9686,14 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
                 css.borderTopLeftRadius,
               ];
             }),
-          ).toEqual(['rgb(9, 13, 22)', '600', '16px', '44px', '44px', '10px']);
+          ).toEqual([
+            'rgb(255, 255, 255)',
+            '600',
+            '16px',
+            '44px',
+            '44px',
+            '10px',
+          ]);
           await capture('create-empty');
           const emptyScroll = await scrollForm(dialog, true);
           await capture('create-empty', '-bottom', {

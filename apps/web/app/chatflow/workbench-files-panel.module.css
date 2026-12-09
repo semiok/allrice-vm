@@ -128,7 +128,7 @@
   width: 126px;
   height: 38px;
   padding: 0;
-  background: var(--dsw-alias-bg-base);
+  background: var(--dsw-alias-bg-layer-1);
   font: var(--dsw-font-xs-13);
 }
 .favorite {

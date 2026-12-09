@@ -19,6 +19,7 @@ export type PanelPixelScope = {
   expectedCapture: string;
   actualCapture: string;
   unreadDeliverables?: number;
+  toolbarLayout?: 't6';
 };
 
 type PixelBrowser = { userAgent: string; version: string };
@@ -149,7 +150,10 @@ function toolbarRasterBudgets(
       return null;
     return control;
   };
-  const files = scope.panel === 'files' && scope.viewport?.width === 390;
+  const compactToolbar = scope.toolbarLayout === 't6';
+  const files =
+    scope.panel === 'files' &&
+    (scope.viewport?.width === 390 || compactToolbar);
   // CI 46640663101 also saw the empty-list repaint on Linux. The original
   // PNGs differ only at the matching search icon and picker corners.
   const emptyFiles = scope.panel === 'files' && scope.state === 'empty';
@@ -193,12 +197,48 @@ function toolbarRasterBudgets(
         maxPixels: 6,
         maxRgbDelta: 8,
       });
+    if (compactToolbar && scope.state === 'denied')
+      budgets.push({
+        rectangles: [[x + 3, y + 1, x + 5, y + 2]],
+        maxPixels: 4,
+        maxRgbDelta: 8,
+      });
   }
   const picker = matching('employeePicker');
   if (picker) {
     const { x, y, width, height } = picker;
     const right = x + width;
     const bottom = y + height;
+    // T6 moves the matching 126×38 picker's raster edges. In the original
+    // M5 captures any remaining deltas are on these rounded corners.
+    if (compactToolbar && width === 126 && height === 38) {
+      if (scope.state === 'denied')
+        budgets.push({
+          rectangles: [
+            [x + 1, y + 1, x + 5, y + 4],
+            [right - 6, y + 1, right - 2, y + 3],
+            [x + 1, bottom - 5, x + 3, bottom - 2],
+          ],
+          maxPixels: 15,
+          maxRgbDelta: scope.theme === 'dark' ? 11 : 9,
+        });
+      else if (hasRows || emptyFiles)
+        budgets.push({
+          rectangles: [
+            [x + 2, bottom - 4, x + 7, bottom - 1],
+            [right - 8, bottom - 6, right - 2, bottom - 1],
+            ...(emptyFiles && scope.theme === 'dark'
+              ? ([
+                  [x + 8, bottom - 1, x + 8, bottom - 1],
+                  [right - 9, bottom - 1, right - 9, bottom - 1],
+                ] as const)
+              : []),
+          ],
+          maxPixels: emptyFiles ? 16 : 11,
+          maxRgbDelta: 8,
+        });
+      return budgets;
+    }
     if (scope.state === 'denied')
       budgets.push({
         rectangles: [

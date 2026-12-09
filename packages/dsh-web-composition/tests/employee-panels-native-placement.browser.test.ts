@@ -28,7 +28,7 @@ import {
   type PanelPixelScope,
 } from './employee-panels-pixel-approvals';
 import {
-  captureMemoryAvatarReference,
+  captureApprovedMemoryToolbarReference,
   comparePanelsOriginContent,
   cropPanelsOriginFrame,
   rev2LightMemoryAvatarDifferences,
@@ -819,13 +819,13 @@ suite(
         expect(await controlBounds()).toEqual(bounds);
         original = await capture(native, 'native-original');
         refStart = await capture(reference, 'reference-start');
-        referenceWithEmployeeAvatar = await captureMemoryAvatarReference(
+        const approvedToolbar = await captureApprovedMemoryToolbarReference(
           reference,
           memory(reference),
-          refStart.value.root,
-          refStart,
-          join(out, 'employee-avatar-reference', 'reference-start'),
+          snapshot,
+          join(out, 't6-memory-reference', 'reference-start'),
         );
+        referenceWithEmployeeAvatar = approvedToolbar.pngs;
         expect(refStart.value.root).toEqual({ ...nativeRoot, x: 0, y: 0 });
         const repeated = await capture(native, 'native-original-repeat');
         assertCausalInvariant(original.value, repeated.value);
@@ -884,13 +884,20 @@ suite(
           const referenceValue = await snapshot(reference);
           assertCausalInvariant(refStart.value, referenceValue);
           expect(referenceValue.ancestors).toEqual(refStart.value.ancestors);
-          const differences = comparePanelsOriginContent(
+          const rawDifferences = comparePanelsOriginContent(
             current.value,
             referenceValue,
+          );
+          const approvedToolbarReference = approvedToolbar.value;
+          const differences = comparePanelsOriginContent(
+            current.value,
+            approvedToolbarReference,
           );
           await save(label + '-content.json', {
             native: current.value,
             reference: referenceValue,
+            rawDifferences,
+            approvedToolbarReference,
             differences,
           });
           expect(
@@ -903,7 +910,7 @@ suite(
             mode,
             nativeRoot: current.value.root,
             referenceRoot: referenceValue.root,
-            allMeasuredDifferences: differences,
+            allMeasuredDifferences: rawDifferences,
           });
         }
         await verifyUnchanged(
@@ -919,7 +926,7 @@ suite(
           layout: compare(referenceWithEmployeeAvatar, layout!),
           returned: compare(referenceWithEmployeeAvatar, returned!),
           mechanism: compare(transform!, layout!),
-          referenceCaptures: 'employee-avatar-reference/',
+          referenceCaptures: 't6-memory-reference/',
           note: 'Formal element and lossless saved-frame panel window remain separate. No mechanism is required to match reference; full-page background is retained.',
         });
         valid = true;

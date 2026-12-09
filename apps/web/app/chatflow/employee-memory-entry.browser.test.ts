@@ -652,7 +652,7 @@ suite('U1 employee details personal-memory entry', () => {
     await expect.poll(() => locator.textContent()).toContain(text);
   }
 
-  it.each([320, 390])(
+  it.each([320, 390, 1440])(
     'keeps the real memory manager header in one row at %s px',
     async (width) => {
       const f = await fixture({ width });
