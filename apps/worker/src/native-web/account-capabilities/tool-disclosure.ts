@@ -146,6 +146,7 @@ export function readAccountToolDisclosure(
         turn: number;
         index: number;
         projected: boolean;
+        humanToolsProjected: boolean;
         authorized: boolean;
         memoryDigest?: string;
         brandFrame?: BrandMediaFrame;
@@ -188,6 +189,10 @@ export function readAccountToolDisclosure(
         disclosurePolicy === accountDisclosurePolicy &&
         Array.isArray(protectedKinds) &&
         protectedKinds.includes(kind);
+      const humanToolsProjected =
+        disclosurePolicy === accountDisclosurePolicy &&
+        Array.isArray(protectedKinds) &&
+        protectedKinds.includes('human-tools');
       if (phase === 'compaction' && compacting && anchor === compacting.anchor)
         compacting.projected =
           projected &&
@@ -195,6 +200,7 @@ export function readAccountToolDisclosure(
             brandMediaCompaction === brandMediaCompactionPolicy);
       if (phase === 'assistant' && step && anchor === step.anchor) {
         step.projected = projected;
+        step.humanToolsProjected = humanToolsProjected;
         const legacyDigest =
           brandMediaGrant &&
           typeof brandMediaGrant === 'object' &&
@@ -285,6 +291,7 @@ export function readAccountToolDisclosure(
           turn: event.data.turn,
           index: event.data.step,
           projected: false,
+          humanToolsProjected: false,
           authorized: false,
         };
         break;
@@ -295,6 +302,7 @@ export function readAccountToolDisclosure(
       case 'assistant/attempt':
         if (step) {
           step.projected = false;
+          step.humanToolsProjected = false;
           step.authorized = false;
           step.memoryDigest = undefined;
           step.brandFrame = undefined;
@@ -434,7 +442,16 @@ export function readAccountToolDisclosure(
         let frameHistory: BrandMediaHistoryProof[] | undefined;
         const usesMemory =
           memoryDigest !== undefined && memoryDigest !== emptyMemoryDigest;
-        const cleanMemory = memoryDigest === emptyMemoryDigest;
+        // human-tools projected turns (schedule, mixed, brandMediaAi) never
+        // receive Host personal memory (memory-context.ts:406-410) and do not
+        // emit the memory digest header. Treat them as cleanMemory for Goal
+        // replay while leaving projected = false so file/non-text/restricted
+        // input checks still strictly isolate tainted reminders.
+        const cleanMemory =
+          memoryDigest === emptyMemoryDigest ||
+          (kind === 'goal' &&
+            memoryDigest === undefined &&
+            currentStep?.humanToolsProjected === true);
         afterMemoryFrame =
           kind === 'brand-media'
             ? !frame?.memoryDigest || usesBrandMediaMemory(frame)
@@ -460,6 +477,7 @@ export function readAccountToolDisclosure(
           currentStep.brandFrame = undefined;
           currentStep.authorized = false;
           currentStep.projected = false;
+          currentStep.humanToolsProjected = false;
         }
         if (projected) {
           projectedReplies.add(id);

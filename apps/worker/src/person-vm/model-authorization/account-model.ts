@@ -787,7 +787,7 @@ export function createProductionAccountModel(
     ) {
       if (warm) await prepareTeamReturn(signal);
       if (!guest.withNativeModelFirstWrite || kind === 'session-title') {
-        if (messages) throw new AccountAuthorityLeaseBusy();
+        if (messages) return denied();
         return wanted.managed ? denied() : write();
       }
       let teamPreferenceRevision: number | undefined;
@@ -870,7 +870,7 @@ export function createProductionAccountModel(
         signal,
         async (fenced) => {
           if (!fenced) {
-            if (messages) throw new AccountAuthorityLeaseBusy();
+            if (messages) return denied();
             return wanted.managed ? denied() : write();
           }
           const scope = new AbortController();
@@ -1433,11 +1433,11 @@ export function createProductionAccountModel(
               prepared.signal,
               pinned.signal,
             ]);
-            activeLink.signal.throwIfAborted();
+            assertLocalHostLifetime(activeLink.signal);
             if (prepared.scheduleWriteCurrent?.() === false)
               throw new AccountAuthorityLeaseBusy();
-            await assertHostCurrent(activeLink.signal, tx);
-            activeLink.signal.throwIfAborted();
+            // production-dentry-business.ts:224 already pinned the VM/Host
+            // rows on this tx via assertAdmission before calling assertPreset.
             return prepared.inspectedSession.observation;
           }
           const assertCurrent = (current: AbortSignal) =>
@@ -1464,10 +1464,10 @@ export function createProductionAccountModel(
                 signal,
                 prepared.signal,
               ]);
-              activeLink.signal.throwIfAborted();
+              assertLocalHostLifetime(activeLink.signal);
               if (prepared.scheduleWriteCurrent?.() === false)
                 throw new AccountAuthorityLeaseBusy();
-              await assertHostCurrent(activeLink.signal, tx);
+              if (!tx) await assertHostCurrent(activeLink.signal);
             } else if (tx) {
               // Never perform remote Guest schedule/catalog or history I/O
               // inside an open PG transaction.

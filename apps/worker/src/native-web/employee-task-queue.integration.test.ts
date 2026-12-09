@@ -12333,6 +12333,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         let attemptReads = 0;
         let inspectCalls = 0;
         let firstWriteCalls = 0;
+        let inTxCurrentModelCalls = 0;
         let attemptKind: 'assistant' | 'compaction' = 'assistant';
         const attempt = {
           kind: 'assistant' as const,
@@ -12422,7 +12423,10 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
               undefined,
               transaction ? { transaction } : { shortRead: true },
             );
-            if (transaction) carrierReads.add(transaction);
+            if (transaction) {
+              carrierReads.add(transaction);
+              inTxCurrentModelCalls += 1;
+            }
             return {
               key: f.initial,
               guest,
@@ -12549,6 +12553,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           attemptReads: () => attemptReads,
           inspectCalls: () => inspectCalls,
           firstWriteCalls: () => firstWriteCalls,
+          inTxCurrentModelCalls: () => inTxCurrentModelCalls,
         });
       }
       const slow = turns[0]!;
@@ -12678,17 +12683,23 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       expect(slow.inspectCalls() - inspectBeforeDecoupled).toBe(1);
       expect(slow.attemptReads() - attemptBeforeDecoupled).toBe(0);
 
-      // MET-304 P1-2: slow remote Guest inspect-session runs completely outside PG tx.
+      // MET-304 P1-2 & P2-5: slow remote Guest inspect-session runs completely
+      // outside PG tx; in-tx currentModel/Host auth reads stay strictly bounded
+      // (deduped in sessionForDispatch & proof.assertSource) and tx latency stays O(1).
       const inspectBeforeSlow = slow.inspectCalls();
       const attemptBeforeSlowInspect = slow.attemptReads();
+      const inTxModelBeforeSlow = slow.inTxCurrentModelCalls();
+      let pgTxElapsedMs = 0;
       await withPeers((write) =>
         whileGuestIsSlow(
           active,
           async (block, checking) => {
             slow.waitForInspect(block);
-            await prepareSchedule(slow.call, checking, () =>
-              dispatchSchedule(writeSchedule, checking),
-            );
+            await prepareSchedule(slow.call, checking, async () => {
+              const started = performance.now();
+              await dispatchSchedule(writeSchedule, checking);
+              pgTxElapsedMs = performance.now() - started;
+            });
           },
           async (checking) => {
             await assertZeroPgLocksAndIdleTx();
@@ -12700,6 +12711,11 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       expect(writeSchedule).toHaveBeenCalledTimes(3);
       expect(slow.inspectCalls() - inspectBeforeSlow).toBe(1);
       expect(slow.attemptReads() - attemptBeforeSlowInspect).toBe(0);
+      // Exact constant O(1) in-tx Host proof reads (8, reduced from 12 before
+      // dedup in sessionForDispatch & proof.assertSource) and bounded PG
+      // transaction duration (< 250ms) despite slow Guest I/O.
+      expect(slow.inTxCurrentModelCalls() - inTxModelBeforeSlow).toBe(8);
+      expect(pgTxElapsedMs).toBeLessThan(250);
 
       // MET-304 P1-2: slow remote Guest begin-first-write runs completely outside PG tx.
       const firstWriteBeforeSlow = slow.firstWriteCalls();
@@ -12724,15 +12740,16 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       expect(slow.firstWriteCalls() - firstWriteBeforeSlow).toBe(1);
       expect(slow.attemptReads() - attemptBeforeSlowFirstWrite).toBe(0);
 
-      // MET-304 P1-2: unfenced Guest (no firstWrite pin) fails closed with LEASE_CONFLICT
-      // BEFORE opening PG tx and makes 0 in-tx readNativeAttemptFor RPCs.
+      // MET-304 P1-2 & P2-4: permanently unfenced Guest (no firstWrite pin)
+      // fails fast with AUTHORIZATION_DENIED BEFORE opening PG tx (no 100ms
+      // retry spin) and makes 0 in-tx readNativeAttemptFor RPCs.
       const attemptBeforeUnfenced = slow.attemptReads();
       slow.setFenceFirstWrite(false);
       await expect(
         prepareSchedule(slow.call, active, () =>
           dispatchSchedule(writeSchedule, active),
         ),
-      ).rejects.toMatchObject({ code: 'LEASE_CONFLICT' });
+      ).rejects.toMatchObject({ code: 'AUTHORIZATION_DENIED' });
       slow.setFenceFirstWrite(true);
       expect(slow.attemptReads() - attemptBeforeUnfenced).toBe(0);
 

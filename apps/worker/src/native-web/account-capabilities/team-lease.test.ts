@@ -610,4 +610,52 @@ it('wakes a sleeping reconnect in ready(), throws AccountToolLeaseUnconfirmedErr
       await postDelegation.leases.close();
     }
   }
+
+  // Round 9 P2-2: Retain the latest confirmed teamHistory exclusion set across
+  // transient SSE invalidation for the same epoch, clear on explicit revocation
+  // or epoch rotation.
+  {
+    const retained = fixture();
+    const revokedSubject = randomUUID();
+    const historyExclusion = { subjects: [revokedSubject], returns: [] };
+    const epoch = retained.snapshot.team!;
+    try {
+      retained.send({
+        ...retained.snapshot,
+        teamHistory: historyExclusion,
+      });
+      await retained.leases.ready(retained.agent, AbortSignal.timeout(2_000));
+      expect(retained.leases.read(retained.agent, 'team')?.teamHistory).toEqual(
+        historyExclusion,
+      );
+
+      // Force invalidation (simulating SSE gap / expiry).
+      const originalCwd = retained.snapshot.binding.cwd;
+      (retained.snapshot.binding as { cwd: string }).cwd = '/work/gap';
+      expect(retained.leases.read(retained.agent, 'team')).toBeUndefined();
+      // Same-epoch lastTeamHistory is retained across the transient gap.
+      expect(
+        retained.leases.read.lastTeamHistory?.(retained.agent, epoch),
+      ).toEqual(historyExclusion);
+      expect(
+        retained.leases.read.lastTeamHistory?.(retained.agent, randomUUID()),
+      ).toBeUndefined();
+
+      // Explicit revocation (`team: null`) clears lastTeamHistory.
+      (retained.snapshot.binding as { cwd: string }).cwd = originalCwd;
+      retained.send({
+        ...retained.snapshot,
+        team: null,
+        expiresAt: retained.snapshot.expiresAt + 100,
+      });
+      await vi.waitFor(() =>
+        expect(retained.leases.read(retained.agent, 'team')?.epoch).toBeNull(),
+      );
+      expect(
+        retained.leases.read.lastTeamHistory?.(retained.agent, epoch),
+      ).toBeUndefined();
+    } finally {
+      await retained.leases.close();
+    }
+  }
 }, 25_000);

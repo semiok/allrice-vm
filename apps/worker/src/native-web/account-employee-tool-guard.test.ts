@@ -2383,6 +2383,240 @@ it('preserves provably clean ordinary assistant replies for Goal rounds while ke
       expect(localDisclosure.hidden.has(cleanCheckpointMsg.id)).toBe(false);
     }
 
+    // Round 9 P1-1: A clean plain-text scheduled turn (`protectedKinds: ['human-tools']`,
+    // no `modelMemoryDigest` header, no file/non-text inputs) MUST NOT taint
+    // subsequent clean ordinary human replies when switching to a Goal round;
+    // whereas a scheduled turn carrying file/non-text input or lacking
+    // `accountDisclosurePolicy` MUST still strictly isolate both itself and
+    // subsequent replies.
+    {
+      const schedClean = ctx.sessions.create(
+        SessionId('goal-after-plain-schedule'),
+        {},
+      );
+      schedClean.append('turn/start', { turn: 1 });
+      const st1 = schedClean.append('step/start', { turn: 1, step: 1 });
+      schedClean.append(
+        'user/message',
+        createUserMessage({
+          content: [
+            {
+              type: 'text',
+              text:
+                '[schedule]\nmeta\nreminders_json: ' +
+                JSON.stringify([
+                  { reminder_prompt: 'Daily plain text reminder' },
+                ]),
+            },
+          ],
+          source: { kind: 'schedule' } as never,
+        }),
+        append,
+      );
+      appendPluginRecord(schedClean, accountHistoryRecord, {
+        phase: 'assistant',
+        anchor: st1.seq,
+        claims: {},
+        protectedKinds: ['human-tools'],
+        disclosurePolicy: accountDisclosurePolicy,
+      });
+      const schedReply = createAssistantMessage({
+        source: { provider: 'openai', model: 'fixture' },
+        content: [{ type: 'text', text: 'Reminder acknowledged cleanly.' }],
+      });
+      schedClean.append(
+        'assistant/message',
+        { message: schedReply, turn: 1, step: 1, stream: [] },
+        append,
+      );
+      schedClean.append('step/end', { turn: 1, step: 1 });
+      schedClean.append('turn/end', {
+        turn: 1,
+        reason: { kind: 'completed' },
+      });
+
+      schedClean.append('turn/start', { turn: 2 });
+      const st2 = schedClean.append('step/start', { turn: 2, step: 1 });
+      schedClean.append(
+        'user/message',
+        createUserMessage({
+          content: [{ type: 'text', text: 'Ordinary follow-up question' }],
+          source: { kind: 'user' },
+        }),
+        append,
+      );
+      appendPluginRecord(schedClean, accountHistoryRecord, {
+        phase: 'assistant',
+        anchor: st2.seq,
+        claims: {},
+        disclosurePolicy: accountDisclosurePolicy,
+        modelMemoryDigest: emptyMemoryDigest,
+      });
+      const ordinaryAfterSched = createAssistantMessage({
+        source: { provider: 'openai', model: 'fixture' },
+        content: [
+          { type: 'text', text: 'Clean ordinary reply after schedule.' },
+        ],
+      });
+      schedClean.append(
+        'assistant/message',
+        { message: ordinaryAfterSched, turn: 2, step: 1, stream: [] },
+        append,
+      );
+      schedClean.append('step/end', { turn: 2, step: 1 });
+      schedClean.append('turn/end', {
+        turn: 2,
+        reason: { kind: 'completed' },
+      });
+
+      const goalAfterCleanSched = readAccountToolDisclosure(
+        schedClean.snapshotEvents(),
+        (name) => name.startsWith('mcp__allrice__'),
+        'goal',
+      );
+      expect(goalAfterCleanSched.hidden.has(schedReply.id)).toBe(false);
+      expect(goalAfterCleanSched.hidden.has(ordinaryAfterSched.id)).toBe(false);
+      // human-tools projection still keeps schedReply visible and hides unprojected ordinary reply.
+      const humanToolsView = readAccountToolDisclosure(
+        schedClean.snapshotEvents(),
+        (name) => name.startsWith('mcp__allrice__'),
+        'human-tools',
+      );
+      expect(humanToolsView.hidden.has(schedReply.id)).toBe(false);
+      expect(humanToolsView.hidden.has(ordinaryAfterSched.id)).toBe(true);
+
+      // Negative 1: Scheduled reminder containing a file locator MUST still hide
+      // both the scheduled reply and any subsequent ordinary reply in Goal.
+      const schedFile = ctx.sessions.create(
+        SessionId('goal-after-file-schedule'),
+        {},
+      );
+      schedFile.append('turn/start', { turn: 1 });
+      const sf1 = schedFile.append('step/start', { turn: 1, step: 1 });
+      schedFile.append(
+        'user/message',
+        createUserMessage({
+          content: [
+            {
+              type: 'text',
+              text:
+                '[schedule]\nmeta\nreminders_json: ' +
+                JSON.stringify([
+                  {
+                    reminder_prompt: `[allrice-file:v1:${'a'.repeat(64)}:${'b'.repeat(64)}:32:secret.txt]\nCheck attachment`,
+                  },
+                ]),
+            },
+          ],
+          source: { kind: 'schedule' } as never,
+        }),
+        append,
+      );
+      appendPluginRecord(schedFile, accountHistoryRecord, {
+        phase: 'assistant',
+        anchor: sf1.seq,
+        claims: {},
+        protectedKinds: ['human-tools'],
+        disclosurePolicy: accountDisclosurePolicy,
+      });
+      const taintedSchedReply = createAssistantMessage({
+        source: { provider: 'openai', model: 'fixture' },
+        content: [{ type: 'text', text: 'Summarized scheduled file' }],
+      });
+      schedFile.append(
+        'assistant/message',
+        { message: taintedSchedReply, turn: 1, step: 1, stream: [] },
+        append,
+      );
+      schedFile.append('step/end', { turn: 1, step: 1 });
+      schedFile.append('turn/end', {
+        turn: 1,
+        reason: { kind: 'completed' },
+      });
+      schedFile.append('turn/start', { turn: 2 });
+      const sf2 = schedFile.append('step/start', { turn: 2, step: 1 });
+      schedFile.append(
+        'user/message',
+        createUserMessage({
+          content: [{ type: 'text', text: 'Plain follow-up' }],
+          source: { kind: 'user' },
+        }),
+        append,
+      );
+      appendPluginRecord(schedFile, accountHistoryRecord, {
+        phase: 'assistant',
+        anchor: sf2.seq,
+        claims: {},
+        disclosurePolicy: accountDisclosurePolicy,
+        modelMemoryDigest: emptyMemoryDigest,
+      });
+      const followupAfterTaintedSched = createAssistantMessage({
+        source: { provider: 'openai', model: 'fixture' },
+        content: [{ type: 'text', text: 'Follow-up after tainted schedule' }],
+      });
+      schedFile.append(
+        'assistant/message',
+        { message: followupAfterTaintedSched, turn: 2, step: 1, stream: [] },
+        append,
+      );
+      schedFile.append('step/end', { turn: 2, step: 1 });
+      schedFile.append('turn/end', {
+        turn: 2,
+        reason: { kind: 'completed' },
+      });
+      const goalAfterTaintedSched = readAccountToolDisclosure(
+        schedFile.snapshotEvents(),
+        (name) => name.startsWith('mcp__allrice__'),
+        'goal',
+      );
+      expect(goalAfterTaintedSched.hidden.has(taintedSchedReply.id)).toBe(true);
+      expect(
+        goalAfterTaintedSched.hidden.has(followupAfterTaintedSched.id),
+      ).toBe(true);
+
+      // Negative 2: Legacy schedule record lacking `accountDisclosurePolicy` fails closed.
+      const schedLegacy = ctx.sessions.create(
+        SessionId('goal-after-legacy-schedule'),
+        {},
+      );
+      schedLegacy.append('turn/start', { turn: 1 });
+      const sl1 = schedLegacy.append('step/start', { turn: 1, step: 1 });
+      schedLegacy.append(
+        'user/message',
+        createUserMessage({
+          content: [{ type: 'text', text: 'Legacy reminder' }],
+          source: { kind: 'schedule' } as never,
+        }),
+        append,
+      );
+      appendPluginRecord(schedLegacy, accountHistoryRecord, {
+        phase: 'assistant',
+        anchor: sl1.seq,
+        claims: {},
+        protectedKinds: ['human-tools'],
+      });
+      const legacySchedReply = createAssistantMessage({
+        source: { provider: 'openai', model: 'fixture' },
+        content: [{ type: 'text', text: 'Legacy scheduled reply' }],
+      });
+      schedLegacy.append(
+        'assistant/message',
+        { message: legacySchedReply, turn: 1, step: 1, stream: [] },
+        append,
+      );
+      schedLegacy.append('step/end', { turn: 1, step: 1 });
+      schedLegacy.append('turn/end', {
+        turn: 1,
+        reason: { kind: 'completed' },
+      });
+      const goalAfterLegacySched = readAccountToolDisclosure(
+        schedLegacy.snapshotEvents(),
+        (name) => name.startsWith('mcp__allrice__'),
+        'goal',
+      );
+      expect(goalAfterLegacySched.hidden.has(legacySchedReply.id)).toBe(true);
+    }
+
     lifetime.abort();
   } finally {
     await ctx.fiber.dispose();

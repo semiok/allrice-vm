@@ -21,6 +21,7 @@ import LlmRuntime, {
   createAssistantMessage,
   createToolResultMessage,
   createUserMessage,
+  LlmAdapter,
   ToolCallId,
 } from '@deepseek-ai/dsh-llm';
 import SessionStore, {
@@ -5288,6 +5289,31 @@ it('keeps header-mounted subagent tools fail-closed across SSE outage with zero 
         ),
       ).rejects.toThrow(accountSubagentGrantRevoked);
       expect(liveSubagentReads).toHaveBeenCalledOnce();
+
+      // (g) Round 9 P2-3: History-only subagent authorization via
+      // fallbackHistorySubagentEpoch (no optionalEpoch / no subagent tools)
+      // MUST still catch a mid-flight SSE revocation in finalize() immediately.
+      subagentLease = undefined;
+      leaseReadyMode = 'reject';
+      subagentLiveMode = 'grant';
+      const historyOnlyPrepared = await prepareTeamModelRequest({
+        provider: 'fixture',
+        model: 'model',
+        sessionId,
+        messages: subagentHistoryMessages as never,
+        tools: [],
+        signal: new AbortController().signal,
+      });
+      expect(historyOnlyPrepared).toBeDefined();
+      // SSE reconnects with explicit revocation before finalize().
+      subagentLease = {
+        epoch: null,
+        blocked: false,
+        signal: new AbortController().signal,
+      };
+      expect(() =>
+        historyOnlyPrepared!.finalize!(historyOnlyPrepared!.request),
+      ).toThrow(accountSubagentGrantRevoked);
     } finally {
       await owner.dispose();
     }
@@ -5356,7 +5382,12 @@ it('P1-13 Round 8 P2-1 & P2-3: SSE-fallback Team dispatch honors mid-flight SSE 
     };
     const teamDefs = new Map([[teamToolDef.name, teamToolDef]]);
     let teamLease:
-      | { epoch: string | null; blocked: boolean; signal: AbortSignal }
+      | {
+          epoch: string | null;
+          blocked: boolean;
+          teamHistory?: AccountTeamHistoryExclusion;
+          signal: AbortSignal;
+        }
       | undefined;
     let mounted = false;
     let locallyEnabled = true;
@@ -5463,6 +5494,27 @@ it('P1-13 Round 8 P2-1 & P2-3: SSE-fallback Team dispatch honors mid-flight SSE 
         DEntryDelegationToolName,
       );
 
+      // Register a fixture LLM adapter so ctx.llm.stream drives the exact
+      // llm/stream middleware (populating dispatches.set(signal, ...)) before
+      // invoking prepareTeamModelRequest.
+      let onStream:
+        | ((
+            req: Parameters<NonNullable<typeof prepareTeamModelRequest>>[0],
+          ) => Promise<void>)
+        | undefined;
+      class FixtureStreamAdapter extends LlmAdapter {
+        async *stream(
+          req: Parameters<NonNullable<typeof prepareTeamModelRequest>>[0],
+        ) {
+          await onStream?.(req);
+          yield {
+            type: 'finish' as const,
+            reason: { kind: 'stop' as const },
+          };
+        }
+      }
+      ctx.llm.registerAdapter(['fixture'], new FixtureStreamAdapter());
+
       // (c) P2-1: SSE-fallback Team dispatch (dispatch.lease === undefined)
       // encounters mid-flight SSE reconnect delivering explicit revocation
       // (`epoch: null`) before prepareTeamModelRequest -> gracefully strips Team
@@ -5474,21 +5526,30 @@ it('P1-13 Round 8 P2-1 & P2-3: SSE-fallback Team dispatch honors mid-flight SSE 
           parameters: teamToolDef.parameters,
         },
       ];
-      // Simulate SSE reconnecting with explicit revocation before prepareTeamModelRequest.
-      teamLease = {
-        epoch: null,
-        blocked: false,
-        signal: new AbortController().signal,
+      let preparedAfterRevoke: Awaited<
+        ReturnType<NonNullable<typeof prepareTeamModelRequest>>
+      >;
+      onStream = async (req) => {
+        // Simulate SSE reconnecting with explicit revocation AFTER llm/stream
+        // set dispatch (lease: undefined) and BEFORE prepareTeamModelRequest.
+        teamLease = {
+          epoch: null,
+          blocked: false,
+          signal: new AbortController().signal,
+        };
+        mounted = false;
+        preparedAfterRevoke = await prepareTeamModelRequest(req);
       };
-      mounted = false;
-      const preparedAfterRevoke = await prepareTeamModelRequest({
+      for await (const _chunk of ctx.llm.stream({
         provider: 'fixture',
         model: 'model',
         sessionId,
         messages: [],
         tools: fallbackTools,
         signal: turn1Signal,
-      });
+      })) {
+        void _chunk;
+      }
       expect(preparedAfterRevoke).toBeDefined();
       expect(
         preparedAfterRevoke!.request.tools?.map(({ name }) => name) ?? [],
@@ -5498,6 +5559,75 @@ it('P1-13 Round 8 P2-1 & P2-3: SSE-fallback Team dispatch honors mid-flight SSE 
       );
       expect(finalized.grantEpoch).toBeUndefined();
       expect(finalized.assertCurrent).toBeUndefined();
+
+      // (d) Round 9 P2-2: Retaining lastKnownTeamHistory across a transient SSE
+      // gap avoids false `unavailable` when SSE recovers with the identical
+      // exclusion set, while still rejecting immediately if a new subject is added.
+      const revokedColleague = randomUUID();
+      const exclusion = { subjects: [revokedColleague], returns: [] };
+      locallyEnabled = true;
+      mounted = true;
+      teamLease = {
+        epoch: teamEpoch,
+        blocked: false,
+        teamHistory: exclusion,
+        signal: new AbortController().signal,
+      };
+      // Observe initial live lease with non-empty teamHistory exclusion.
+      await ctx.systemPrompt.assemble({
+        agent,
+        scope: agent,
+        signal: new AbortController().signal,
+      } as never);
+      // Now simulate transient SSE gap.
+      teamLease = undefined;
+      const gapSignal = new AbortController().signal;
+      await ctx.systemPrompt.assemble({
+        agent,
+        scope: agent,
+        signal: gapSignal,
+      } as never);
+      let gapPrepared: Awaited<
+        ReturnType<NonNullable<typeof prepareTeamModelRequest>>
+      >;
+      onStream = async (req) => {
+        gapPrepared = await prepareTeamModelRequest(req);
+      };
+      for await (const _chunk of ctx.llm.stream({
+        provider: 'fixture',
+        model: 'model',
+        sessionId,
+        messages: [],
+        tools: fallbackTools,
+        signal: gapSignal,
+      })) {
+        void _chunk;
+      }
+      const gapFinalized = gapPrepared!.finalize!(gapPrepared!.request);
+      expect(gapFinalized.grantEpoch).toBe(teamEpoch);
+      // SSE recovers with the SAME exclusion set -> assertCurrent succeeds!
+      teamLease = {
+        epoch: teamEpoch,
+        blocked: false,
+        teamHistory: { subjects: [revokedColleague], returns: [] },
+        signal: new AbortController().signal,
+      };
+      await expect(
+        gapFinalized.assertCurrent!(new AbortController().signal),
+      ).resolves.toBeUndefined();
+      // SSE delivers an additional excluded subject -> assertCurrent fails closed!
+      teamLease = {
+        epoch: teamEpoch,
+        blocked: false,
+        teamHistory: {
+          subjects: [revokedColleague, randomUUID()],
+          returns: [],
+        },
+        signal: new AbortController().signal,
+      };
+      await expect(
+        gapFinalized.assertCurrent!(new AbortController().signal),
+      ).rejects.toThrow('D_ENTRY_ACCOUNT_EMPLOYEE_TOOL_UNAVAILABLE');
     } finally {
       await owner.dispose();
     }

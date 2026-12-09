@@ -1398,6 +1398,10 @@ export function installAccountEmployeeToolGuard(
     options.delegationDepthOf(agent) === 0 &&
     !goalRound(agent);
   const revokedTeamAgents = new WeakSet<Agent>();
+  const lastKnownTeamHistory = new WeakMap<
+    Agent,
+    { epoch: string; history: AccountTeamHistoryExclusion | undefined }
+  >();
   function observeTeamLease(agent: Agent) {
     const raw = readToolLease?.(agent, 'team');
     const mounted = options?.antCollab?.mountGrant(agent);
@@ -1405,6 +1409,16 @@ export function installAccountEmployeeToolGuard(
     const live = Boolean(raw && !raw.signal.aborted);
     const mounting = Boolean(live && raw!.mounting?.());
     const confirmed = live && !mounting;
+    if (live) {
+      if (raw!.epoch !== null) {
+        lastKnownTeamHistory.set(agent, {
+          epoch: raw!.epoch,
+          history: raw!.teamHistory,
+        });
+      } else {
+        lastKnownTeamHistory.delete(agent);
+      }
+    }
     if (confirmed) {
       if (raw!.epoch !== null && !raw!.blocked) revokedTeamAgents.delete(agent);
       else if (raw!.epoch === null && !raw!.blocked)
@@ -3120,8 +3134,24 @@ export function installAccountEmployeeToolGuard(
       restoreNotice = { notice: currentTeamReturn.notice, checkpoint };
     }
     const team = dispatchProof || historyProof;
+    const liveTeamLease = team
+      ? readToolLease?.(team.agent, 'team')
+      : undefined;
+    if (team && liveTeamLease && !liveTeamLease.signal.aborted) {
+      if (liveTeamLease.epoch === null) lastKnownTeamHistory.delete(team.agent);
+      else
+        lastKnownTeamHistory.set(team.agent, {
+          epoch: liveTeamLease.epoch,
+          history: liveTeamLease.teamHistory,
+        });
+    }
     const excludedTeamHistory = team
-      ? readToolLease?.(team.agent, 'team')?.teamHistory
+      ? liveTeamLease && !liveTeamLease.signal.aborted
+        ? liveTeamLease.teamHistory
+        : (readToolLease?.lastTeamHistory?.(team.agent, team.epoch) ??
+          (lastKnownTeamHistory.get(team.agent)?.epoch === team.epoch
+            ? lastKnownTeamHistory.get(team.agent)?.history
+            : undefined))
       : undefined;
     const historyProjection = history && {
       journal: history,
@@ -3244,6 +3274,20 @@ export function installAccountEmployeeToolGuard(
             options.waitForToolLease !== undefined &&
             currentSubagentLease === undefined
           );
+        const historyLiveSubagentLease = historyOwner
+          ? readToolLease?.(historyOwner, 'subagent')
+          : currentSubagentLease;
+        if (
+          !requiredSubagentEpoch &&
+          historyLeaseEpoch !== undefined &&
+          historySubagentLease === undefined &&
+          disclosed.subagentEpoch === historyLeaseEpoch &&
+          historyLiveSubagentLease &&
+          !historyLiveSubagentLease.signal.aborted &&
+          (historyLiveSubagentLease.blocked ||
+            historyLiveSubagentLease.epoch !== historyLeaseEpoch)
+        )
+          throw Error(accountSubagentGrantRevoked);
         const needsHistoricalSubagentLease =
           !requiredSubagentEpoch &&
           historyLeaseEpoch !== undefined &&
@@ -3252,10 +3296,10 @@ export function installAccountEmployeeToolGuard(
         if (needsHistoricalSubagentLease) {
           historySubagentLease?.revocation?.throwIfAborted();
           if (
-            currentSubagentLease &&
-            !currentSubagentLease.signal.aborted &&
-            (currentSubagentLease.blocked ||
-              currentSubagentLease.epoch !== historyLeaseEpoch)
+            historyLiveSubagentLease &&
+            !historyLiveSubagentLease.signal.aborted &&
+            (historyLiveSubagentLease.blocked ||
+              historyLiveSubagentLease.epoch !== historyLeaseEpoch)
           )
             throw Error(accountSubagentGrantRevoked);
         }
