@@ -786,17 +786,17 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           statuses: [{ id: sibling.id, result: guestResult }],
           retryableIds: [changed.id],
         });
-        unavailableNativeId = undefined;
         beforeBrowserWrite = async () => {
           beforeBrowserWrite = undefined;
           await db`update allrice_memberships set active=false where id=${foreignMembership}`;
         };
         const revoked = await read({
           threadId: root.threadId,
-          statusIds: [changed.id],
+          statusIds: [changed.id, sibling.id],
         });
         expect(revoked.status).toBe(403);
         expect(await revoked.text()).not.toContain(guestResult);
+        unavailableNativeId = undefined;
         expect((await read({ id: changed.id })).ok).toBe(false);
         expect(
           (await read({ threadId: root.threadId, statusIds: [changed.id] }))
@@ -812,53 +812,81 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         ]);
         await db`update allrice_memberships set active=true where id=${foreignMembership}`;
 
-        const freezeLocked = deferred<number>();
-        const releaseFreeze = deferred<void>();
-        let freezing: Promise<void> | undefined;
-        beforeBrowserWrite = async () => {
-          beforeBrowserWrite = undefined;
-          freezing = db.begin(async (tx) => {
-            await tx`select id from allrice_employee_instances where id=${sibling.employeeInstanceId} for update`;
-            const [backend] = await tx<
-              { pid: number }[]
-            >`select pg_backend_pid() as pid`;
-            freezeLocked.resolve(backend!.pid);
-            await releaseFreeze.promise;
-            await tx`insert into allrice_d_entry_a2_revocation_freezes(
-                organization_id,scope_kind,workspace_id,subject_id,cutoff,retry_until)
-              values(${organizationId},'instance',${sibling.workspaceId},${sibling.employeeInstanceId},
-                1,clock_timestamp()+interval '1 minute')`;
-          });
-          void freezing.catch(freezeLocked.reject);
-          await freezeLocked.promise;
-        };
-        const frozenRead = read({ id: sibling.id });
-        try {
-          const writerPid = await Promise.race([
-            freezeLocked.promise,
-            frozenRead.then(() => {
-              throw Error(
-                'Delegation settled before the freeze writer could lock',
-              );
-            }),
-          ]);
-          await vi.waitFor(
-            async () => {
-              const waiting = await db`select pid from pg_stat_activity
-              where ${writerPid}=any(pg_blocking_pids(pid))
-                and query like '%with assigned as materialized%order by i.id for share of i%'`;
-              expect(waiting).toHaveLength(1);
-            },
-            { interval: 5, timeout: 400 },
-          );
-        } finally {
-          releaseFreeze.resolve();
-          await freezing;
+        const deploymentId = randomUUID();
+        const platformId = randomUUID();
+        const platformRevision = randomUUID();
+        await db.begin(async (tx) => {
+          await tx`insert into allrice_platform_employees(id,employee_key,name,description)
+            values(${platformId},${'delegation-fixture-' + platformId},'Delegation fixture','Fixture only')`;
+          await tx`insert into allrice_platform_employee_revisions(id,employee_id,revision,definition,checksum)
+            values(${platformRevision},${platformId},1,'{}',${'sha256:' + '0'.repeat(64)})`;
+          await tx`insert into allrice_platform_employee_tenant_assignments(
+              id,employee_id,revision_id,organization_id,workspace_id,tenant_employee_id,tenant_employee_version_id)
+            values(${deploymentId},${platformId},${platformRevision},${organizationId},${workspaceId},
+              ${f.fixture.employee},${f.fixture.version})`;
+        });
+        for (const freeze of [
+          {
+            kind: 'instance',
+            subjectId: sibling.employeeInstanceId,
+            lock: '%order by i.id for share of i%',
+          },
+          {
+            kind: 'assignment',
+            subjectId: f.fixture.employee,
+            lock: '%order by d.id for share of d%',
+          },
+        ]) {
+          const freezeLocked = deferred<number>();
+          const releaseFreeze = deferred<void>();
+          let freezing: Promise<void> | undefined;
+          beforeBrowserWrite = async () => {
+            beforeBrowserWrite = undefined;
+            freezing = db.begin(async (tx) => {
+              if (freeze.kind === 'instance')
+                await tx`select id from allrice_employee_instances where id=${freeze.subjectId} for update`;
+              else
+                await tx`select id from allrice_platform_employee_tenant_assignments where id=${deploymentId} for update`;
+              const [backend] = await tx<
+                { pid: number }[]
+              >`select pg_backend_pid() as pid`;
+              freezeLocked.resolve(backend!.pid);
+              await releaseFreeze.promise;
+              await tx`insert into allrice_d_entry_a2_revocation_freezes(
+                  organization_id,scope_kind,workspace_id,subject_id,cutoff,retry_until)
+                values(${organizationId},${freeze.kind},${sibling.workspaceId},${freeze.subjectId},
+                  1,clock_timestamp()+interval '1 minute')`;
+            });
+            void freezing.catch(freezeLocked.reject);
+            await freezeLocked.promise;
+          };
+          const frozenRead = read({ id: sibling.id });
+          try {
+            const writerPid = await Promise.race([
+              freezeLocked.promise,
+              frozenRead.then(() => {
+                throw Error(
+                  'Delegation settled before the freeze writer could lock',
+                );
+              }),
+            ]);
+            await vi.waitFor(
+              async () => {
+                const waiting = await db`select pid from pg_stat_activity
+                where ${writerPid}=any(pg_blocking_pids(pid)) and query like ${freeze.lock}`;
+                expect(waiting).toHaveLength(1);
+              },
+              { interval: 5, timeout: 400 },
+            );
+          } finally {
+            releaseFreeze.resolve();
+            await freezing;
+          }
+          const frozenReply = await frozenRead;
+          expect(frozenReply.status).toBe(403);
+          expect(await frozenReply.text()).not.toContain(guestResult);
+          await db`delete from allrice_d_entry_a2_revocation_freezes where subject_id=${freeze.subjectId}`;
         }
-        const frozenReply = await frozenRead;
-        expect(frozenReply.status).toBe(403);
-        expect(await frozenReply.text()).not.toContain(guestResult);
-        await db`delete from allrice_d_entry_a2_revocation_freezes where subject_id=${sibling.employeeInstanceId}`;
         beforeBrowserWrite = async () => {
           beforeBrowserWrite = undefined;
           await db`update allrice_chat_sessions set archived_at=clock_timestamp() where id=${changed.threadId}`;

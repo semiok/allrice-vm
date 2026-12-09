@@ -441,7 +441,10 @@ export async function readAccountDelegationStatuses(
           )
         ) {
           firstRetry ??= view;
-          retryableIds.push(page[index]!.task.id);
+          const { task, issuer, recipient } = page[index]!;
+          retryableIds.push(task.id);
+          roots.set(issuer.threadId, issuer);
+          roots.set(recipient.threadId, recipient);
         }
         continue;
       }

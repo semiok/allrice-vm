@@ -262,13 +262,23 @@ export async function lockDEntryDelegationPublicationSources(
   const ids = [
     ...new Set(sources.map(({ employeeInstanceId }) => employeeInstanceId)),
   ];
-  // Withdrawal updates assignments before committing any catalog change.
-  // Follow assignment -> instance, then read the live catalog after the pins.
+  // A pending deployment withdrawal can commit only its A2 freeze. Pin
+  // that deployment before assignment and instance, in the writer's order.
   const instances = await tx<{ id: string; workspace_id: string }[]>`
-    with assigned as materialized (
+    with deployed as materialized (
+      select d.active from allrice_platform_employee_tenant_assignments d
+      where d.organization_id=${organizationId} and d.workspace_id=any(${workspaceIds}::uuid[]) and exists (
+        select from allrice_employee_instances i
+        join allrice_employee_assignments a on a.id=i.assignment_id
+        where i.id=any(${ids}::uuid[]) and a.employee_id=d.tenant_employee_id
+          and a.organization_id=d.organization_id and a.workspace_id=d.workspace_id
+      )
+      order by d.id for share of d
+    ), assigned as materialized (
       select a.id from allrice_employee_assignments a
       where a.organization_id=${organizationId} and a.workspace_id=any(${workspaceIds}::uuid[])
         and a.user_id=${personId} and a.active
+        and not exists(select from deployed where not active)
         and a.id in (select i.assignment_id from allrice_employee_instances i
           where i.id=any(${ids}::uuid[]) and i.organization_id=a.organization_id
             and i.workspace_id=a.workspace_id and i.owner_id=a.user_id)
@@ -308,9 +318,6 @@ export async function lockDEntryDelegationPublicationSources(
         and s.organization_id=${organizationId} and s.workspace_id=any(${workspaceIds}::uuid[])
         and s.owner_id=${personId} and s.employee_instance_id=any(${ids}::uuid[])
         and s.visibility='private' and s.archived_at is null and s.execution_generation='4.0'
-        and not exists(select from allrice_platform_employee_tenant_assignments d
-          where d.organization_id=e.organization_id and d.workspace_id=e.workspace_id
-            and d.tenant_employee_id=e.id and not d.active)
       order by s.id for share of s
     )
     select n.thread_id,n.employee_instance_id,n.workspace_id,n.native_session_id,n.native_workspace_id
