@@ -10,6 +10,9 @@ import {
   GET as connections,
   POST as connect,
 } from '../../apps/web/app/api/v1/connections/route';
+import { GET as folderHistory } from '../../apps/web/app/api/v1/automations/[id]/folder-events/route';
+import { GET as preferences } from '../../apps/web/app/api/v1/me/preferences/route';
+import { PATCH as workAutomation } from '../../apps/web/app/api/v1/me/work-automation/route';
 import { GET as employees } from '../../apps/web/app/api/v1/employees/route';
 import { GET as employeeInstances } from '../../apps/web/app/api/v1/employee-instances/route';
 import * as database from '../../packages/database/src/core/client.ts';
@@ -73,6 +76,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         path: string,
         body?: object,
         extra: Record<string, string> = {},
+        method = 'POST',
       ) => {
         credentials.token = token;
         const url = new URL(path, 'https://member.example.test');
@@ -87,7 +91,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               origin: url.origin,
             }),
           },
-          ...(body && { method: 'POST', body: JSON.stringify(body) }),
+          ...(body && { method, body: JSON.stringify(body) }),
         });
       };
       return { db, context, userId, organizationId, workspaceId, request };
@@ -137,6 +141,13 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             value,
           ),
         ).length,
+        connectionListStatements: queries.filter(
+          (value) =>
+            value.startsWith('with visible as (') ||
+            value.startsWith(
+              'select binding_id from allrice_mcp_binding_config where transport',
+            ),
+        ).length,
         durationMs: Math.round(performance.now() - startedAt),
       };
       console.info('W2D_HTTP_PG', JSON.stringify(counts));
@@ -175,16 +186,39 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         }
         const { counts, body } = await measure(
           'mcp.get.' + size,
-          () => connections(member.request('/api/v1/connections')),
+          () => connections(member.request('/api/v1/connections?view=visible')),
           size === 32,
         );
         const rows = McpConnectionSchema.array().parse(body.connections);
         expect(rows.map(({ id }) => id)).toEqual([...expectedIds].sort());
         expect(counts.lockingStatements).toBe(0);
+        expect(counts.connections).toBe(1);
+        expect(body.nextCursor).toBeNull();
         samples.push(counts.queries);
       }
       expect(samples).toEqual(Array(5).fill(samples[0]));
       expect(samples[0]).toBeLessThanOrEqual(6);
+
+      await member.db`update allrice_connector_bindings set enabled=false where id=${expectedIds[0]!}`;
+      expectedIds.push((await seedConnection(member, 32)).id);
+      const first = await connections(
+        member.request('/api/v1/connections?view=visible'),
+      );
+      const firstPage = await first.json();
+      expect(firstPage.connections).toHaveLength(32);
+      const second = await connections(
+        member.request(
+          `/api/v1/connections?view=visible&afterId=${firstPage.nextCursor}`,
+        ),
+      );
+      const secondPage = await second.json();
+      expect(secondPage.nextCursor).toBeNull();
+      expect(
+        [
+          ...McpConnectionSchema.array().parse(firstPage.connections),
+          ...McpConnectionSchema.array().parse(secondPage.connections),
+        ].map(({ id }) => id),
+      ).toEqual([...expectedIds].sort());
     });
 
     it('configures one official connection without reading any other connector and rejects a stale login', async () => {
@@ -204,6 +238,8 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           connect(member.request('/api/v1/connections', input)),
         );
         const connection = McpConnectionSchema.parse(body.connection);
+        expect(counts.connectionListStatements).toBe(0);
+        expect(counts.connections).toBeLessThanOrEqual(2);
         expect(connection).toMatchObject({
           name: 'GitHub',
           credentialConfigured: true,
@@ -220,6 +256,12 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       expect(samples[1]).toBe(samples[0]);
       expect(samples[0]).toBeLessThanOrEqual(28);
       const member = await account();
+      const deniedTenant = await connections(
+        member.request('/api/v1/connections', undefined, {
+          'x-allrice-organization-id': randomUUID(),
+        }),
+      );
+      expect(deniedTenant.status).toBe(403);
       const mismatched = await connect(
         member.request(
           '/api/v1/connections',
@@ -236,6 +278,123 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       const [remaining] = await member.db`select count(*)::integer count
         from allrice_mcp_binding_config where workspace_id=${member.workspaceId}`;
       expect(remaining?.count).toBe(0);
+    });
+
+    it('rejects a revoked MCP login after a real workspace writer wait', async () => {
+      const member = await account();
+      const { db, workspaceId, context } = member;
+      let unlock!: () => void;
+      const wait = new Promise<void>((resolve) => {
+        unlock = resolve;
+      });
+      let sharePid!: (pid: number) => void;
+      const held = new Promise<number>((resolve) => {
+        sharePid = resolve;
+      });
+      const locker = db.begin(async (tx) => {
+        const [row] = await tx<{ pid: number }[]>`select pg_backend_pid() pid`;
+        await tx`select id from allrice_workspaces where id=${workspaceId} for update`;
+        sharePid(row!.pid);
+        await wait;
+      });
+      const pid = await held;
+      const running = connect(
+        member.request('/api/v1/connections', {
+          appId: 'github',
+          workspaceId,
+          method: 'token',
+          bearerToken: 'fixture-revoked-token',
+        }),
+      );
+      try {
+        await expect
+          .poll(async () => {
+            const [row] = await db`select exists(
+            select 1 from pg_stat_activity where ${pid} = any(pg_blocking_pids(pid))
+          ) as blocked`;
+            return row?.blocked;
+          })
+          .toBe(true);
+        await db`update allrice_sessions set revoked_at=clock_timestamp()
+          where id=${context.sessionId}`;
+      } finally {
+        unlock();
+        await locker;
+      }
+      expect((await running).status).toBe(403);
+      expect(
+        await db`select binding_id from allrice_mcp_binding_config
+        where workspace_id=${workspaceId}`,
+      ).toHaveLength(0);
+    }, 15_000);
+
+    it('rejects a stale settings login on real routes and denies historical folder paths after target membership loss', async () => {
+      const member = await account();
+      const { db, organizationId, workspaceId, userId } = member;
+      const expected = {
+        'x-allrice-settings-scope': '1',
+        'x-allrice-expected-viewer-id': userId,
+        'x-allrice-expected-session-id': randomUUID(),
+      };
+      expect(
+        (
+          await preferences(
+            member.request('/api/v1/me/preferences', undefined, expected),
+          )
+        ).status,
+      ).toBe(401);
+      expect(
+        (
+          await workAutomation(
+            member.request(
+              '/api/v1/me/work-automation',
+              { expectedRevision: 0, capability: 'cloud', enabled: false },
+              expected,
+              'PATCH',
+            ),
+          )
+        ).status,
+      ).toBe(401);
+      expect(
+        await db`select user_id from allrice_member_work_automation where user_id=${userId}`,
+      ).toHaveLength(0);
+      const assignment = await seedAssignment(member, 0);
+      const rule = randomUUID(),
+        device = randomUUID(),
+        grant = randomUUID();
+      await db`insert into allrice_automations
+        (id,organization_id,workspace_id,owner_id,name,prompt,trigger_type,folder,status,conversation_mode,employee_assignment_id)
+        values(${rule},${organizationId},${workspaceId},${userId},'Fixture rule','Check CSV','folder','{}',
+          'enabled','new_each_run',${assignment})`;
+      await db`insert into allrice_automation_folder_events
+        (id,organization_id,workspace_id,owner_id,automation_id,revision,device_id,folder_grant_id,
+         folder_grant_version,path,expected,request_digest,observed_at,reserved_session_id)
+        values(${randomUUID()},${organizationId},${workspaceId},${userId},${rule},1,${device},${grant},
+          1,'fixture-private-report.csv','{}','fixture',now(),${randomUUID()})`;
+      const params = Promise.resolve({ id: rule });
+      const path = `/api/v1/automations/${rule}/folder-events`;
+      const allowed = await folderHistory(member.request(path), { params });
+      expect(allowed.status).toBe(200);
+      expect((await allowed.json()).events).toEqual([
+        expect.objectContaining({ path: 'fixture-private-report.csv' }),
+      ]);
+      // Legacy history links need to prove the requested workspace even when
+      // login can still be resolved in another workspace in the same tenant.
+      const otherWorkspace = randomUUID();
+      await db`insert into allrice_workspaces(id,organization_id,slug,name)
+        values(${otherWorkspace},${organizationId},'second','Second scope')`;
+      await db`insert into allrice_memberships(organization_id,workspace_id,user_id,role)
+        values(${organizationId},${otherWorkspace},${userId},'member')`;
+      await db`update allrice_memberships set active=false
+        where workspace_id=${workspaceId} and user_id=${userId}`;
+      const denied = await folderHistory(
+        member.request(path, undefined, {
+          'x-allrice-workspace-id': otherWorkspace,
+        }),
+        { params },
+      );
+      expect(denied.status).toBe(403);
+      expect(await denied.text()).not.toContain('fixture-private-report.csv');
     });
 
     async function seedAssignment(
@@ -313,8 +472,39 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       for (const counts of reports) {
         expect(counts.inserts, counts.label).toBe(0);
         expect(counts.queries, counts.label).toBe(reports[0]?.queries);
+        expect(counts.connections, counts.label).toBeLessThanOrEqual(2);
       }
       expect(cold.counts.inserts).toBe(2);
+    });
+
+    it('serializes concurrent cold Hub reads and completes a partial legacy materialization exactly once', async () => {
+      const member = await account();
+      const { db } = member;
+      const partial = await seedAssignment(member, 0);
+      const absent = await seedAssignment(member, 1);
+      await db`insert into allrice_employee_instances
+        (id,organization_id,workspace_id,owner_id,assignment_id,kind,creation_version_id)
+        select id,organization_id,workspace_id,user_id,id,'general',employee_version_id
+        from allrice_employee_assignments where id=${partial}`;
+      await db`update allrice_memberships set role='viewer' where user_id=${member.userId}`;
+      const [hub, list] = await Promise.all([
+        employees(member.request('/api/v1/employees')),
+        employeeInstances(member.request('/api/v1/employee-instances')),
+      ]);
+      expect(hub.status).toBe(200);
+      expect(list.status).toBe(200);
+      expect((await hub.json()).employeeHub.assignments).toHaveLength(2);
+      expect((await list.json()).instances).toHaveLength(2);
+      const revisions = await db`select instance_id,revision,operation
+        from allrice_employee_instance_revisions
+        where instance_id=any(${db.array([partial, absent])}::uuid[]) order by instance_id`;
+      expect(revisions).toEqual(
+        [partial, absent].sort().map((id) => ({
+          instance_id: id,
+          revision: 1,
+          operation: 'create',
+        })),
+      );
     });
   },
 );

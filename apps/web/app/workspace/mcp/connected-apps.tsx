@@ -64,7 +64,7 @@ function WorkspaceConnections({
   const lifetime = useRef<symbol | null>(null);
   const reading = useRef<{
     controller: AbortController;
-    result: Promise<void>;
+    result: Promise<boolean>;
   } | null>(null);
   const writing = useRef<AbortController | null>(null);
   const connections = snapshot?.connections ?? noConnections;
@@ -87,6 +87,7 @@ function WorkspaceConnections({
             },
         );
       } else {
+        expectedScope.current = undefined;
         setSnapshot(undefined);
       }
       setCredential('');
@@ -104,52 +105,67 @@ function WorkspaceConnections({
     const controller = new AbortController();
     const active = () =>
       lifetime.current === mounted && !controller.signal.aborted;
-    const expected = expectedScope.current;
     const result = (async () => {
+      let expected = expectedScope.current;
+      let cursor: string | null = null;
+      let githubOAuthReady = false;
+      const connections: McpConnection[] = [];
       try {
-        const headers = expectedLoginHeaders(expected);
-        const response = await fetch(
-          `/api/v1/connections?workspaceId=${encodeURIComponent(workspaceId)}`,
-          {
+        do {
+          const query = new URLSearchParams({ workspaceId, view: 'visible' });
+          if (cursor) query.set('afterId', cursor);
+          if (UuidSchema.safeParse(connectionId).success)
+            query.set('connectionId', connectionId!);
+          const headers = expectedLoginHeaders(expected);
+          const response = await fetch(`/api/v1/connections?${query}`, {
             cache: 'no-store',
             signal: controller.signal,
             ...(headers && { headers }),
-          },
-        );
-        if (!active()) return;
-        if ([401, 403, 404].includes(response.status)) {
-          clear();
-          setError('请登录并确认这是你的应用连接。');
-          setLoading(false);
-          return;
-        }
-        const body = await response.json();
-        if (!active()) return;
-        if (!response.ok)
-          throw Error(body.error?.message ?? '暂时无法读取应用连接');
-        const scope = scopeSchema.parse(body.scope);
-        if (
-          scope.workspaceId !== workspaceId ||
-          (expected &&
-            (expected.sessionId !== scope.sessionId ||
-              expected.viewerId !== scope.viewerId ||
-              expected.organizationId !== scope.organizationId))
-        ) {
-          clear();
-          setError('登录或工作区已变化，请重新打开。');
-          setLoading(false);
-          return;
-        }
-        expectedScope.current = scope;
-        setSnapshot({
-          connections: McpConnectionSchema.array().parse(body.connections),
-          githubOAuthReady: body.apps?.github?.oauthReady === true,
-        });
+          });
+          if (!active()) return false;
+          if ([401, 403, 404].includes(response.status)) {
+            clear();
+            setError('请登录并确认这是你的应用连接。');
+            setLoading(false);
+            return false;
+          }
+          const body = await response.json();
+          if (!active()) return false;
+          if (!response.ok)
+            throw Error(body.error?.message ?? '暂时无法读取应用连接');
+          const scope = scopeSchema.parse(body.scope);
+          if (
+            scope.workspaceId !== workspaceId ||
+            (expected &&
+              (expected.sessionId !== scope.sessionId ||
+                expected.viewerId !== scope.viewerId ||
+                expected.organizationId !== scope.organizationId))
+          ) {
+            clear();
+            setError('登录或工作区已变化，请重新打开。');
+            setLoading(false);
+            return false;
+          }
+          expected = scope;
+          if (!cursor)
+            githubOAuthReady = body.apps?.github?.oauthReady === true;
+          connections.push(
+            ...McpConnectionSchema.array().parse(body.connections),
+          );
+          const next = UuidSchema.nullish().parse(body.nextCursor) ?? null;
+          if (next && cursor && next <= cursor)
+            throw Error('暂时无法读取应用连接');
+          cursor = next;
+        } while (cursor);
+        expectedScope.current = expected;
+        setSnapshot({ connections, githubOAuthReady });
+        return true;
       } catch (cause) {
         if (active())
           setError(
             cause instanceof Error ? cause.message : '暂时无法读取应用连接',
           );
+        return false;
       } finally {
         if (active()) setLoading(false);
         if (reading.current?.controller === controller) reading.current = null;
@@ -157,14 +173,21 @@ function WorkspaceConnections({
     })();
     reading.current = { controller, result };
     return result;
-  }, [clear, workspaceId]);
+  }, [clear, connectionId, workspaceId]);
 
   useEffect(() => {
     lifetime.current = Symbol();
     void refresh();
     function visibilityChanged() {
-      if (document.visibilityState === 'hidden') abortRead();
-      else void refresh();
+      if (document.visibilityState === 'hidden') {
+        abortRead();
+        writing.current?.abort();
+        writing.current = null;
+        setSnapshot(undefined);
+        setLoading(true);
+        setBusy(null);
+        setPendingLogin(null);
+      } else void refresh();
     }
     function leave() {
       lifetime.current = null;
@@ -205,7 +228,7 @@ function WorkspaceConnections({
   }, [connections, refresh]);
 
   useEffect(() => {
-    if (!pendingLogin) return;
+    if (!pendingLogin || document.visibilityState !== 'visible') return;
     const connection = connections.find((c) => c.id === pendingLogin);
     if (connection?.loginState === 'redirect') {
       setPendingLogin(null);
@@ -274,22 +297,8 @@ function WorkspaceConnections({
       setCredential('');
       setCredentialId('');
       setPresetToken(null);
-      setSnapshot(
-        (current) =>
-          current && {
-            ...current,
-            connections: current.connections.some(
-              (entry) => entry.id === value.id,
-            )
-              ? current.connections.map((entry) =>
-                  entry.id === value.id ? value : entry,
-                )
-              : [...current.connections, value],
-          },
-      );
-      if (login) setPendingLogin(value.id);
       writing.current = null;
-      await refresh();
+      if ((await refresh()) && login && active()) setPendingLogin(value.id);
     } catch (cause) {
       if (active())
         setError(cause instanceof Error ? cause.message : '连接操作未完成');

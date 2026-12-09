@@ -175,7 +175,10 @@ function WorkspaceFolderRules({
     setBusy(true);
     setError('');
     try {
-      const init = { signal, headers: settingsLoginHeaders(login) };
+      const init = {
+        signal,
+        headers: settingsLoginHeaders(login, workspaceId),
+      };
       const [list, choices] = await Promise.all([
         request<{ automations: unknown[] }>(
           `/api/v1/automations?${query}&triggerType=folder`,
@@ -265,7 +268,7 @@ function WorkspaceFolderRules({
       await request(url, {
         ...init,
         signal,
-        headers: settingsLoginHeaders(login),
+        headers: settingsLoginHeaders(login, workspaceId),
       });
       if (signal.aborted) return;
       if (closeDraft) setDraft(undefined);
@@ -370,7 +373,7 @@ function WorkspaceFolderRules({
     try {
       const value = await request<History>(
         `/api/v1/automations/${rule.id}/folder-events?${query}`,
-        { signal, headers: settingsLoginHeaders(login) },
+        { signal, headers: settingsLoginHeaders(login, workspaceId) },
       );
       if (active()) setHistory((h) => ({ ...h, [rule.id]: value }));
     } catch (cause) {

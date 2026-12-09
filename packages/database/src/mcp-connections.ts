@@ -76,6 +76,8 @@ type PublicConnectionRow = Omit<
 
 export class GithubMcpOAuthUnavailable extends Error {}
 
+export const mcpConnectionPageSize = 32;
+
 const hash = (value: string) =>
   createHash('sha256').update(value).digest('hex');
 function workspaceAdminScope(
@@ -106,13 +108,19 @@ async function workspaceCurrentAdmin(
   scope: McpScope,
   member = false,
   lock = true,
+  loginSessionId?: string,
 ) {
+  const session = loginSessionId
+    ? tx`join allrice_sessions s on s.id=${loginSessionId} and s.user_id=u.id
+        and s.revoked_at is null and s.expires_at>clock_timestamp()`
+    : tx``;
   const [row] =
     await tx`select m.id from allrice_memberships m join allrice_users u on u.id=m.user_id
     join allrice_organizations o on o.id=m.organization_id join allrice_workspaces w on w.id=${scope.workspaceId} and w.organization_id=o.id
+    ${session}
     where m.organization_id=${scope.organizationId} and m.user_id=${scope.actorId} and m.active and m.role in ('admin','member')
     and (m.workspace_id is null or m.workspace_id=${scope.workspaceId}) and u.status='active' and o.archived_at is null and w.archived_at is null
-    ${lock ? tx`for share of m,u,o,w` : tx``}`;
+    ${lock ? tx`for share of m,u,o,w${loginSessionId ? tx`,s` : tx``}` : tx``}`;
   if (
     !row ||
     (!member &&
@@ -171,6 +179,8 @@ export function createMcpStore(
     credentialKey?: string;
     administration?: TenantManagementOptions;
     memberManaged?: boolean;
+    /** Cookie-authenticated browser callers carry a login; Run callers do not. */
+    browserLoginSessionId?: string;
   } = {},
 ) {
   const db = () => options.database ?? getDatabase();
@@ -181,7 +191,15 @@ export function createMcpStore(
   const currentAdmin = (tx: Database | Tx, scope: McpScope, lock = true) =>
     options.administration
       ? checkTenantManagement(tx, options.administration, scope, lock)
-      : workspaceCurrentAdmin(tx, scope, options.memberManaged, lock);
+      : workspaceCurrentAdmin(
+          tx,
+          scope,
+          options.memberManaged,
+          lock,
+          options.browserLoginSessionId,
+        );
+  const currentMember = (tx: Database | Tx, scope: McpScope, lock = true) =>
+    workspaceCurrentAdmin(tx, scope, true, lock, options.browserLoginSessionId);
   const audit = (
     tx: Tx,
     scope: McpScope,
@@ -343,7 +361,11 @@ export function createMcpStore(
       });
       return publicConnection(scope, existingId ?? bindingId);
     },
-    async list(context: RequestContext, workspaceId: string) {
+    async list(
+      context: RequestContext,
+      workspaceId: string,
+      page?: { afterId: string | null; selectedId: string | null },
+    ) {
       const scope = adminScope(context, workspaceId);
       const sql = db();
       await currentAdmin(sql, scope, false);
@@ -364,6 +386,14 @@ export function createMcpStore(
           where c.transport='streamable_http' and c.organization_id=${scope.organizationId}
             and c.workspace_id=${scope.workspaceId}
             and (c.managed_by is null or c.managed_by=${scope.actorId})
+            ${
+              page
+                ? sql`and (${page.afterId}::uuid is null or c.binding_id>${page.afterId})
+              and (c.binding_id=${page.selectedId}
+                or (not coalesce(m.removed,false) and (c.managed_by is not null or (b.enabled and d.enabled))))
+              order by c.binding_id limit ${mcpConnectionPageSize + 1}`
+                : sql``
+            }
         ), exposed as (
           select g.binding_id,jsonb_agg(jsonb_build_object(
             'id',r.id,'digest',r.digest,'definition',r.definition,
@@ -611,7 +641,7 @@ export function createMcpStore(
       )
         throw new McpError('MCP_DENIED');
       await db().begin(async (tx) => {
-        await workspaceCurrentAdmin(tx, scope, true);
+        await currentMember(tx, scope);
         await lockConnection(scope, input.connectionId, tx);
         const row = await read(scope, input.connectionId, tx);
         if (
@@ -705,7 +735,7 @@ export function createMcpStore(
       connectionId: string,
     ) {
       const scope = workspaceAdminScope(context, workspaceId);
-      await workspaceCurrentAdmin(db(), scope, true, false);
+      await currentMember(db(), scope, false);
       const row = await read(scope, connectionId);
       const [live] =
         await db()`select binding_id from allrice_mcp_binding_config where binding_id=${row.id} and oauth_expires_at>clock_timestamp()`;
@@ -749,7 +779,7 @@ export function createMcpStore(
       const scope = workspaceAdminScope(context, match.workspace_id);
       let returnSessionId: string | undefined;
       await db().begin(async (tx) => {
-        await workspaceCurrentAdmin(tx, scope, true);
+        await currentMember(tx, scope);
         await lockConnection(scope, match.binding_id, tx);
         const row = await read(scope, match.binding_id, tx);
         const [current] =
@@ -834,7 +864,7 @@ export function createMcpStore(
       connectionId: string,
     ) {
       const scope = workspaceAdminScope(context, workspaceId);
-      await workspaceCurrentAdmin(db(), scope, true);
+      await currentMember(db(), scope);
       return publicConnection(scope, connectionId);
     },
     async setMemberConnected(
@@ -848,7 +878,7 @@ export function createMcpStore(
     ) {
       const scope = workspaceAdminScope(context, input.workspaceId);
       await db().begin(async (tx) => {
-        await workspaceCurrentAdmin(tx, scope, true);
+        await currentMember(tx, scope);
         await lockConnection(scope, input.connectionId, tx);
         const row = await read(scope, input.connectionId, tx);
         await tx`insert into allrice_mcp_member_connections(organization_id,workspace_id,binding_id,user_id,connected,removed)

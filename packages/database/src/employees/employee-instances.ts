@@ -869,9 +869,15 @@ export async function listEmployeeInstances(
 ) {
   const scope = { ...context, workspaceId: UuidSchema.parse(workspaceId) };
   const read = async (sql: Sql) => {
-    await authority(scope, sql);
-    if (missingGeneralIds.length)
+    if (missingGeneralIds.length) {
+      // Share the native roster's identity lock order before touching instance
+      // and revision keys. A viewer can still materialize this derived record.
+      if (!(await readContentPrincipal(scope, sql, 'update_user')))
+        throw new DataAccessError('authorization_denied');
       await materializeGeneralInstances(sql, missingGeneralIds, scope);
+    }
+    // A login can reach its expiry while the cold transaction waits for a key.
+    await authority(scope, sql);
     const rows = await sql<InstanceRow[]>`
     select i.*,a.employee_version_id current_version_id from allrice_employee_instances i
     join allrice_employee_assignments a on a.id=i.assignment_id

@@ -11,6 +11,8 @@ import {
   DataAccessError,
   githubMcpOAuthReady,
   GithubMcpOAuthUnavailable,
+  IdentityError,
+  mcpConnectionPageSize,
 } from '@allrice/database';
 import { requireRequestContext } from '../../../../lib/identity/session';
 import { sameOriginBrowserWrite } from '../../../../lib/identity/request-origin';
@@ -33,13 +35,17 @@ function failure(error: unknown) {
       ? error.code === 'authentication_required'
         ? 401
         : 403
-      : error instanceof McpError && error.code === 'MCP_DENIED'
-        ? 403
-        : error instanceof McpError && error.code === 'MCP_LIMIT'
-          ? 413
-          : isMcpInputValidationError(error) || error instanceof SyntaxError
-            ? 400
-            : 503;
+      : error instanceof IdentityError
+        ? error.code === 'authentication_failed'
+          ? 401
+          : 403
+        : error instanceof McpError && error.code === 'MCP_DENIED'
+          ? 403
+          : error instanceof McpError && error.code === 'MCP_LIMIT'
+            ? 413
+            : isMcpInputValidationError(error) || error instanceof SyntaxError
+              ? 400
+              : 503;
   return Response.json(
     {
       error: {
@@ -68,9 +74,22 @@ async function memberContext(request: Request) {
 export async function GET(request: Request) {
   try {
     const context = await memberContext(request);
-    const workspaceId = UuidSchema.parse(
-      new URL(request.url).searchParams.get('workspaceId'),
-    );
+    const query = new URL(request.url).searchParams;
+    const workspaceId = UuidSchema.parse(query.get('workspaceId'));
+    const page =
+      query.get('view') === 'visible'
+        ? {
+            afterId: UuidSchema.nullable().parse(query.get('afterId')),
+            selectedId: UuidSchema.nullable().parse(query.get('connectionId')),
+          }
+        : undefined;
+    const store = createMcpStore({
+      memberManaged: true,
+      browserLoginSessionId: context.sessionId,
+    });
+    const rows = page
+      ? await store.list(context, workspaceId, page)
+      : await store.list(context, workspaceId);
     return Response.json(
       {
         scope: {
@@ -79,10 +98,13 @@ export async function GET(request: Request) {
           organizationId: context.organizationId,
           workspaceId,
         },
-        connections: await createMcpStore({ memberManaged: true }).list(
-          context,
-          workspaceId,
-        ),
+        connections: page ? rows.slice(0, mcpConnectionPageSize) : rows,
+        ...(page && {
+          nextCursor:
+            rows.length > mcpConnectionPageSize
+              ? rows[mcpConnectionPageSize - 1]!.id
+              : null,
+        }),
         apps: {
           github: { oauthReady: await githubMcpOAuthReady() },
           linear: { oauthReady: true },
@@ -105,7 +127,10 @@ export async function PATCH(request: Request) {
     const input = MemberConnectionMutationSchema.parse(
       await readInput(request),
     );
-    const store = createMcpStore({ memberManaged: true });
+    const store = createMcpStore({
+      memberManaged: true,
+      browserLoginSessionId: context.sessionId,
+    });
     const connection =
       input.action === 'login'
         ? await store.beginOAuth(context, {
@@ -159,7 +184,10 @@ export async function POST(request: Request) {
       throw new McpError('MCP_DENIED');
     const context = await memberContext(request);
     const input = ConnectMcpAppSchema.parse(await readInput(request));
-    const store = createMcpStore({ memberManaged: true });
+    const store = createMcpStore({
+      memberManaged: true,
+      browserLoginSessionId: context.sessionId,
+    });
     const app = MCP_APPS[input.appId];
     let connection = await store.create(
       context,

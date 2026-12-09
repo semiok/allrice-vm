@@ -78,7 +78,7 @@ export function WorkAutomationSettings({
     void fetch(endpoint, {
       cache: 'no-store',
       signal,
-      headers: settingsLoginHeaders(login),
+      headers: settingsLoginHeaders(login, workspaceId),
     })
       .then(async (response) => {
         if (signal.aborted) return;
@@ -116,7 +116,7 @@ export function WorkAutomationSettings({
         signal,
         headers: {
           'Content-Type': 'application/json',
-          ...settingsLoginHeaders(login),
+          ...settingsLoginHeaders(login, workspaceId),
         },
         body: JSON.stringify({
           expectedRevision: view.revision,

@@ -429,9 +429,8 @@ export async function listEmployeeHub(
   const workspaceId =
     provisioned?.workspaceId ??
     (await resolveWorkspaceId(context, workspaceIdInput));
-  const canAdminister = await isPlatformAdmin(context);
   const sql = getDatabase();
-  const assignments = await sql<
+  const readAssignments = () => sql<
     (EmployeeAssignmentRow & { general_missing: boolean })[]
   >`
     select
@@ -452,7 +451,7 @@ export async function listEmployeeHub(
         and d.workspace_id=a.workspace_id and d.tenant_employee_id=a.employee_id and not d.active)
     order by a.is_default desc, e.name, a.id
   `;
-  const employeeIds = [...new Set(assignments.map((row) => row.employee_id))];
+  let assignments = await readAssignments();
   const { listEmployeeInstances } = await import('./employee-instances.ts');
   const missingGeneralIds = assignments.flatMap((row) =>
     row.general_missing ? [row.assignment_id] : [],
@@ -463,6 +462,9 @@ export async function listEmployeeHub(
     sql,
     missingGeneralIds,
   );
+  if (missingGeneralIds.length) assignments = await readAssignments();
+  const employeeIds = [...new Set(assignments.map((row) => row.employee_id))];
+  const canAdminister = await isPlatformAdmin(context);
   const versions =
     employeeIds.length === 0
       ? []

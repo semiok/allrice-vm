@@ -73,6 +73,8 @@ export async function GET(request: Request) {
           ...workspace,
           canAdminister: workspace.canAdminister,
           viewerId: context.actor.type === 'user' ? context.actor.id : null,
+          loginSessionId:
+            context.actor.type === 'user' ? context.sessionId : null,
           preferences:
             context.actor.type === 'user'
               ? await getUserPreferences(context)

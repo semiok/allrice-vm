@@ -83,7 +83,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
 import {FolderRules} from './app/automation/folder-rules';
 import {usePersonalPreferences} from './app/chatflow/use-personal-preferences';
 const headers = {'x-allrice-organization-id': '${organizationId}', 'x-allrice-workspace-id':'${workspaceId}'};
-const workspace = { organizationId: '${organizationId}', workspaceId: '${workspaceId}', viewerId: '${id(3)}', preferences: {fontSize: 21} };
+const workspace = { organizationId: '${organizationId}', workspaceId: '${workspaceId}', viewerId: '${id(3)}', loginSessionId: '${id(4)}', preferences: {fontSize: 21} };
 function Preferences() {
   const prefs = usePersonalPreferences(workspace, headers);
   return <><output aria-label="字号">{prefs.value.fontSize}</output><button onClick={prefs.reload}>读取偏好</button><button onClick={()=>prefs.setPreferences({fontSize: 20})}>保存偏好</button>{prefs.error && <p role="alert">{prefs.error}</p>}</>;
@@ -263,6 +263,14 @@ createRoot(document.getElementById('root')).render(location.pathname === '/prefs
           await page.goto(origin + '/prefs');
           const size = page.getByLabel('字号');
           expect(await size.textContent()).toBe('21');
+          currentLogin = login(3, 8);
+          await page.evaluate(() =>
+            document.dispatchEvent(new Event('visibilitychange')),
+          );
+          await page.getByRole('alert').waitFor();
+          expect(await size.textContent()).toBe(
+            String(defaultUserPreferences.fontSize),
+          );
           await page.getByRole('button', { name: '读取偏好' }).click();
           await expect.poll(() => size.textContent()).toBe('18');
           await page.getByRole('button', { name: '保存偏好' }).click();

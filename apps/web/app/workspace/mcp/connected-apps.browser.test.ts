@@ -391,4 +391,84 @@ suite('member connected-apps page', () => {
     },
     20_000,
   );
+  it('drops a late OAuth write receipt and its navigation after returning to a different login', async () => {
+    const page = await browser.newPage();
+    let began!: () => void, release!: () => void;
+    const dispatched = new Promise<void>((resolve) => {
+      began = resolve;
+    });
+    const blocked = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let loginReplaced = false;
+    let navigationRequests = 0;
+    await page.route('**/api/v1/connections**', async (route) => {
+      const request = route.request();
+      if (request.url().includes('/authorize?')) {
+        navigationRequests++;
+        return route.fulfill({ body: 'Unexpected OAuth navigation' });
+      }
+      if (request.method() === 'POST') {
+        began();
+        await blocked;
+        return route
+          .fulfill({
+            json: {
+              connection: McpConnectionSchema.parse({
+                id: connectionId,
+                definitionId: connectionId,
+                workspaceId,
+                name: 'Linear',
+                endpoint: 'https://mcp.linear.app/mcp',
+                enabled: true,
+                revision: 1,
+                credentialConfigured: false,
+                credentialReference: 'synthetic',
+                managed: true,
+                shared: false,
+                discoveryState: 'ready',
+                loginState: 'redirect',
+                discoveryCode: null,
+                checkedAt: null,
+                tools: [],
+              }),
+            },
+          })
+          .catch(() => {});
+      }
+      return route.fulfill({
+        status: loginReplaced ? 401 : 200,
+        json: { scope: loginScope, connections: [] },
+      });
+    });
+    try {
+      await page.goto(origin);
+      await page
+        .getByRole('button', { name: '连接 Linear', exact: true })
+        .click();
+      await dispatched;
+      await page.evaluate(() => {
+        Object.defineProperty(document, 'visibilityState', {
+          configurable: true,
+          value: 'hidden',
+        });
+        document.dispatchEvent(new Event('visibilitychange'));
+      });
+      loginReplaced = true;
+      await page.evaluate(() => {
+        Object.defineProperty(document, 'visibilityState', {
+          configurable: true,
+          value: 'visible',
+        });
+        document.dispatchEvent(new Event('visibilitychange'));
+      });
+      await page.getByRole('alert').waitFor();
+      release();
+      expect(await page.locator('[aria-label="默认应用"]').count()).toBe(0);
+      expect(navigationRequests).toBe(0);
+    } finally {
+      release();
+      await page.close();
+    }
+  }, 20_000);
 });

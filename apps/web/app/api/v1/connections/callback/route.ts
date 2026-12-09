@@ -11,7 +11,9 @@ export async function GET(request: Request) {
   try {
     const context = await requireRequestContext(request);
     const query = new URL(request.url).searchParams;
-    const result = await createMcpStore().completeOAuthCallback(context, {
+    const result = await createMcpStore({
+      browserLoginSessionId: context.sessionId,
+    }).completeOAuthCallback(context, {
       state: query.get('state') ?? '',
       code: query.get('code') ?? '',
     });

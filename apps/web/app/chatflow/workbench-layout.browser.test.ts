@@ -2526,6 +2526,7 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
             organizationId: org,
             workspaceId: state.workspace,
             viewerId: state.viewer,
+            loginSessionId: state.viewer,
             preferences:
               state.preferences[state.viewer] ?? defaultUserPreferences,
             canAdminister: false,

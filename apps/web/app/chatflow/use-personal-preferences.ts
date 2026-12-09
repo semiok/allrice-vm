@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   defaultUserPreferences,
   UserPreferencesSchema,
@@ -28,11 +28,16 @@ export type ScopedSettingsLogin = SettingsLogin & { signal: AbortSignal };
 export const settingsAccessLost = (status: number) =>
   [401, 403, 404].includes(status);
 
-export function settingsLoginHeaders(login: SettingsLogin) {
+export function settingsLoginHeaders(
+  login: SettingsLogin,
+  workspaceId?: string,
+) {
   return {
+    'x-allrice-settings-scope': '1',
     'x-allrice-organization-id': login.organizationId,
     'x-allrice-expected-viewer-id': login.viewerId,
     'x-allrice-expected-session-id': login.sessionId,
+    ...(workspaceId && { 'x-allrice-workspace-id': workspaceId }),
   };
 }
 
@@ -149,11 +154,20 @@ export function useSettingsLoginScope(workspaceId?: string) {
 }
 
 export function usePersonalPreferences(
-  workspace: Workspace | null,
+  workspace: (Workspace & { loginSessionId?: string | null }) | null,
   headers: Record<string, string>,
 ) {
   const viewerId = workspace?.viewerId;
-  const scope = `${workspace?.organizationId}/${workspace?.workspaceId}/${viewerId}`;
+  const organizationId = workspace?.organizationId;
+  const loginSessionId = workspace?.loginSessionId;
+  const scope = `${organizationId}/${workspace?.workspaceId}/${viewerId}/${loginSessionId}`;
+  const bootstrapLogin = useMemo(
+    () =>
+      viewerId && organizationId && loginSessionId
+        ? { viewerId, organizationId, sessionId: loginSessionId }
+        : null,
+    [viewerId, organizationId, loginSessionId],
+  );
   const currentScope = useRef(scope);
   currentScope.current = scope;
   const request = useRef<AbortController | null>(null);
@@ -170,6 +184,8 @@ export function usePersonalPreferences(
     denied?: boolean;
     error?: string;
   } | null>(null);
+  const own = snapshot?.scope === scope ? snapshot : null;
+  const eligibleBootstrap = own?.denied ? null : bootstrapLogin;
   const execute = useCallback(
     async (update?: UserPreferencesInput) => {
       if (!viewerId || saving.current) return false;
@@ -190,11 +206,12 @@ export function usePersonalPreferences(
       try {
         const identity =
           login.current ??
+          eligibleBootstrap ??
           (await readSettingsLogin(controller.signal, headers));
         if (!current() || controller.signal.aborted) return false;
         if (
           identity.viewerId !== viewerId ||
-          identity.organizationId !== workspace?.organizationId
+          identity.organizationId !== organizationId
         ) {
           denied = true;
           throw Error('账号已变化，请刷新后重试');
@@ -261,15 +278,16 @@ export function usePersonalPreferences(
       }
       return false;
     },
-    [viewerId, scope, headers, workspace?.organizationId],
+    [viewerId, scope, headers, organizationId, eligibleBootstrap],
   );
   const reload = useCallback(() => {
     if (reading.current?.scope === scope) return reading.current.result;
     const result = execute();
     reading.current = { scope, result };
-    void result.finally(() => {
+    function finish() {
       if (reading.current?.result === result) reading.current = null;
-    });
+    }
+    void result.then(finish, finish);
     return result;
   }, [execute, scope]);
   useEffect(() => {
@@ -291,7 +309,7 @@ export function usePersonalPreferences(
       });
     }
     function recheck() {
-      const previous = login.current;
+      const previous = login.current ?? bootstrapLogin;
       if (!previous || checking || document.visibilityState !== 'visible')
         return;
       const controller = new AbortController();
@@ -300,7 +318,7 @@ export function usePersonalPreferences(
         .then((next) => {
           if (
             !controller.signal.aborted &&
-            login.current === previous &&
+            (login.current ?? bootstrapLogin) === previous &&
             !sameSettingsLogin(previous, next)
           )
             invalidate();
@@ -308,7 +326,7 @@ export function usePersonalPreferences(
         .catch((cause: unknown) => {
           if (
             !controller.signal.aborted &&
-            login.current === previous &&
+            (login.current ?? bootstrapLogin) === previous &&
             cause instanceof SettingsLoginError &&
             settingsAccessLost(cause.status)
           )
@@ -321,7 +339,7 @@ export function usePersonalPreferences(
     function leave() {
       checking?.abort();
       checking = undefined;
-      if (login.current) invalidate();
+      if (login.current || bootstrapLogin) invalidate();
       else clear();
     }
     document.addEventListener('visibilitychange', recheck);
@@ -332,11 +350,10 @@ export function usePersonalPreferences(
       document.removeEventListener('visibilitychange', recheck);
       window.removeEventListener('pagehide', leave);
     };
-  }, [headers, scope]);
-  const own = snapshot?.scope === scope ? snapshot : null;
+  }, [bootstrapLogin, headers, scope]);
   const value = own?.preferences ?? {
     ...defaultUserPreferences,
-    ...(!own?.denied && workspace?.preferences),
+    ...(eligibleBootstrap && workspace?.preferences),
   };
   // Each newly read or saved value is what the server holds: the theme follows.
   const appearance = viewerId ? value.appearance : null;
@@ -344,7 +361,10 @@ export function usePersonalPreferences(
     if (appearance) setAppearance(appearance);
   }, [appearance]);
   return {
-    scope: own?.sessionId ? `${scope}/${own.sessionId}` : scope,
+    scope:
+      own?.sessionId && own.sessionId !== loginSessionId
+        ? `${scope}/${own.sessionId}`
+        : scope,
     value,
     pending: own?.pending ?? false,
     error: own?.error,

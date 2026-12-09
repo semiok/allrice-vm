@@ -11,7 +11,9 @@ export async function GET(request: Request) {
   try {
     const context = await requireRequestContext(request);
     const query = new URL(request.url).searchParams;
-    const location = await createMcpStore().oauthAuthorizationUrl(
+    const location = await createMcpStore({
+      browserLoginSessionId: context.sessionId,
+    }).oauthAuthorizationUrl(
       context,
       UuidSchema.parse(query.get('workspaceId')),
       UuidSchema.parse(query.get('connectionId')),
