@@ -608,11 +608,18 @@ export function createAccountBrandMedia(
       // The journal associates proof with stable result IDs, while native
       // call IDs need only be unique within one assistant message.
       for (const [index, message] of request.messages.entries()) {
+        const frame =
+          message.role === 'assistant'
+            ? disclosure?.brandFrames.get(message.id)
+            : undefined;
+        if (
+          !memoryFrames &&
+          message.role === 'assistant' &&
+          usesBrandMediaMemory(frame)
+        )
+          withheldFrames.add(message.id);
         if (index < currentInput) continue;
         if (message.role === 'assistant') {
-          const frame = disclosure?.brandFrames.get(message.id);
-          if (!memoryFrames && usesBrandMediaMemory(frame))
-            withheldFrames.add(message.id);
           if (
             frame &&
             (frame.history.length || frame.replayed || frame.unproven)
@@ -761,7 +768,7 @@ export function createAccountBrandMedia(
               ([id, frame]) => !withheldFrames.has(id) && frame.history.length,
             )));
       // Search and schedule publish on a different boundary. Keep the
-      // restored content inside the freshly authorized model request.
+      // protected content inside the freshly authorized model request.
       if (proof && request.signal) {
         if (hideTransferTools)
           protectedContext.set(request.signal, {

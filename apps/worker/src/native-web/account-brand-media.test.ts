@@ -613,7 +613,26 @@ it.each(['empty topics', 'empty calendar', 'records', 'file', 'reference'])(
         );
       };
       const live = await send();
-      expect(live.request.messages).toEqual([first, answer, next]);
+      const historical =
+        sourceKind === 'reference'
+          ? [
+              {
+                ...call,
+                content: [{ type: 'text', text: '资料链接的可见正文' }],
+                source: {
+                  kind: 'model',
+                  provider: source.provider,
+                  model: source.model,
+                },
+              },
+            ]
+          : [];
+      expect(live.request.messages).toEqual([
+        first,
+        ...historical,
+        answer,
+        next,
+      ]);
       expect(live.memoryFrames).toContainEqual({
         messageId: answer.id,
         digest: memoryDigest,
