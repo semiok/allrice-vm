@@ -69,11 +69,8 @@ type Row = RecurringPlan &
     next_run_at: Date | null;
     last_run_at: Date | null;
   };
-const CatalogQuery = AutomationCatalogQuerySchema.extend({
-  status: z.enum(['active', 'inactive']).optional(),
-});
 type CatalogFilters = Omit<
-  z.infer<typeof CatalogQuery>,
+  z.infer<typeof AutomationCatalogQuerySchema>,
   'workspaceId' | 'cursor'
 >;
 const CursorSchema = z.object({ at: TimestampSchema, id: UuidSchema }).strict();
@@ -257,7 +254,7 @@ export async function listAutomationCatalog(
   contextInput: RequestContext,
   raw: unknown,
 ) {
-  const query = CatalogQuery.parse(raw),
+  const query = AutomationCatalogQuerySchema.parse(raw),
     before = cursor(query.cursor);
   return getDatabase().begin(
     'isolation level repeatable read read only',
