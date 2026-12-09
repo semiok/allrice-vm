@@ -114,7 +114,7 @@ export interface EmployeePluginCarrier {
   beginBrandMediaOpening(
     caller: AbortSignal,
     trigger?: HTMLElement,
-    dismissSource?: () => void,
+    dismissSource?: () => HTMLElement | void,
   ): BrandMediaOpening;
   register(registration: EmployeePluginRegistration): () => void;
   open(
@@ -357,7 +357,7 @@ export function bindEmployeePluginCarrier(
       function beginBrandMediaOpening(
         caller: AbortSignal,
         launcher?: HTMLElement,
-        dismissSource?: () => void,
+        dismissSource?: () => HTMLElement | void,
       ) {
         const moduleId = brandMediaModule.id;
         const Shell = registrations.get(moduleId)?.Opening;
@@ -468,8 +468,8 @@ export function bindEmployeePluginCarrier(
         );
         previous?.close();
         if (closeDialog) {
-          flushSync(closeDialog);
-          const focused = doc?.activeElement;
+          const opener = flushSync(closeDialog);
+          const focused = opener?.isConnected ? opener : doc?.activeElement;
           if (
             focused &&
             focused !== doc?.body &&

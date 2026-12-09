@@ -26,7 +26,10 @@ import {
   type DEntrySelectionInput,
 } from '@allrice/contracts';
 import { teamTaskPlugin } from '@allrice/contracts/team-task-plugin';
-import { EmployeeDetailsSubview } from '../../../apps/web/app/chatflow/employee-details-modal';
+import {
+  closeEmployeeDetailsForHandoff,
+  EmployeeDetailsSubview,
+} from '../../../apps/web/app/chatflow/employee-details-modal';
 import { createBrandMediaModuleClient } from '../../../apps/web/app/chatflow/brand-media/frontend-module-entry';
 import type { AccountWorkbenchPrincipal } from '../../../apps/web/lib/d-entry/account-workbench';
 import type {
@@ -589,7 +592,7 @@ export function bindEmployeeDetailPlugins(
           if (!carrier) throw Error('Employee plugin carrier unavailable');
           openingBrand = carrier.beginBrandMediaOpening(caller, trigger, () => {
             attempt.handedOff = true;
-            onOpened();
+            return closeEmployeeDetailsForHandoff(onOpened);
           });
           signal = openingBrand.signal;
           const watch = { signal: AbortSignal.any([signal, notices.signal]) };

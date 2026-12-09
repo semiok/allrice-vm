@@ -7554,7 +7554,19 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     })
                     .catch(() => {});
                 };
-                const detail = await openDetails('数据分析');
+                const detail = detailsFor('数据分析');
+                const avatar = sidebar.getByLabel('数据分析', { exact: true });
+                if (invalidate === 'escape-opening') {
+                  await sidebar
+                    .getByRole('button', { name: '收起侧边栏', exact: true })
+                    .click();
+                  await avatar.focus();
+                  await sidebar
+                    .getByRole('group', { name: '数据分析的工作', exact: true })
+                    .getByRole('button', { name: '查看员工详情', exact: true })
+                    .press('Enter');
+                  await detail.waitFor();
+                } else await openDetails('数据分析');
                 await brandShortcut.waitFor();
                 const historyLength = await page.evaluate(() => history.length);
                 await page.route(bootstrapBrand, holdSelection);
@@ -7796,7 +7808,19 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     }
                   } else if (invalidate === 'escape-opening') {
                     await backFromBrandOpening.press('Escape');
+                    await brandOpening.waitFor({ state: 'hidden' });
                     releaseSelection.resolve();
+                    await waitForFocusedRoot(directory.roots[0]!);
+                    await expect
+                      .poll(() =>
+                        avatar.evaluate(
+                          (node) => node === document.activeElement,
+                        ),
+                      )
+                      .toBe(true);
+                    await sidebar
+                      .getByRole('button', { name: '展开侧边栏', exact: true })
+                      .click();
                   } else if (rejectedBeforeCommit) {
                     const requested = Promise.withResolvers<void>();
                     const deliver = Promise.withResolvers<void>();

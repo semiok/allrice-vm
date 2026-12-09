@@ -50,6 +50,28 @@ const SubviewContext = createContext<{
   setSubview: (view?: DetailsSubview) => void;
 } | null>(null);
 
+let captureOpener: ((opener: HTMLElement) => void) | undefined;
+
+export function closeEmployeeDetailsForHandoff(close: () => void) {
+  // The sidebar may wrap close for its mobile layout. Capture the opener
+  // only while the source dialog is being dismissed for the handoff.
+  let opener: HTMLElement | undefined;
+  const previous = captureOpener;
+  captureOpener = (element) => {
+    opener = element;
+  };
+  try {
+    close();
+    return opener;
+  } finally {
+    captureOpener = previous;
+  }
+}
+
+export function saveEmployeeDetailsOpener(opener?: HTMLElement) {
+  if (opener) captureOpener?.(opener);
+}
+
 export function EmployeeDetailsSubview({
   title,
   onBack,

@@ -650,6 +650,9 @@ export async function exerciseAccountBrandMedia({
     '[data-allrice-plugin-pending] [data-employee-brand-media-opening]',
   );
   const catalog = page.locator('[data-allrice-vocational-catalog]');
+  const retryNotice = page.getByText('暂时无法打开品牌自媒体，请重试。', {
+    exact: true,
+  });
   try {
     await detailTrigger.click();
     await capture('brand-media-before-open');
@@ -720,6 +723,7 @@ export async function exerciseAccountBrandMedia({
         .count(),
     ).toBe(0);
     expect(await workspace.count()).toBe(0);
+    expect(await retryNotice.count()).toBe(0);
   } finally {
     page.off('request', recordModelRequest);
     resume.resolve();
@@ -742,6 +746,7 @@ export async function exerciseAccountBrandMedia({
     await shell.getByRole('button', { name: '返回聊天' }).press('Escape');
     await shell.waitFor({ state: 'hidden' });
     expect(await workspace.count()).toBe(0);
+    expect(await retryNotice.count()).toBe(0);
   } finally {
     releaseLaunch.resolve();
     await page.unroute(bootstrap, holdLaunch);
@@ -752,10 +757,13 @@ export async function exerciseAccountBrandMedia({
   await detailTrigger.click();
   await launch.click();
   await pluginDetails.waitFor({ state: 'hidden' });
-  await page
-    .getByText('暂时无法打开品牌自媒体，请重试。', { exact: true })
-    .waitFor();
+  await retryNotice.waitFor();
   expect(await workspace.count()).toBe(0);
+  await expect
+    .poll(() =>
+      detailTrigger.evaluate((node) => node === document.activeElement),
+    )
+    .toBe(true);
   await back.click();
   expect(await editor.innerHTML()).toBe(before);
   await openFromCatalog(capture);
