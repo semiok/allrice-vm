@@ -825,6 +825,14 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         const deploymentId = randomUUID();
         const platformId = randomUUID();
         const platformRevision = randomUUID();
+        const [assignment] = await db<
+          { employee_id: string; employee_version_id: string }[]
+        >`
+          select a.employee_id,a.employee_version_id from allrice_employee_instances i
+          join allrice_employee_assignments a on a.id=i.assignment_id
+          where i.id=${sibling.employeeInstanceId}`;
+        if (!assignment)
+          throw Error('Missing delegated assignment for the freeze fixture');
         await db.begin(async (tx) => {
           await tx`insert into allrice_platform_employees(id,employee_key,name,description)
             values(${platformId},${'delegation-fixture-' + platformId},'Delegation fixture','Fixture only')`;
@@ -833,11 +841,11 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           await tx`insert into allrice_platform_employee_tenant_assignments(
               id,employee_id,revision_id,organization_id,workspace_id,tenant_employee_id,tenant_employee_version_id)
             values(${deploymentId},${platformId},${platformRevision},${organizationId},${workspaceId},
-              ${f.fixture.employee},${f.fixture.version})`;
+              ${assignment.employee_id},${assignment.employee_version_id})`;
         });
         for (const freeze of [
           { kind: 'instance', subjectId: sibling.employeeInstanceId },
-          { kind: 'assignment', subjectId: f.fixture.employee },
+          { kind: 'assignment', subjectId: assignment.employee_id },
         ]) {
           const freezeLocked = deferred<number>();
           const releaseFreeze = deferred<void>();
