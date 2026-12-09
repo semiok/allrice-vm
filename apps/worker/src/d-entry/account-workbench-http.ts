@@ -790,10 +790,11 @@ export function createDEntryAccountWorkbenchHandlers(
       ? { observe: true as const }
       : undefined;
     const cancellableReads = options?.cancellableReads;
+    const delegationWorkspace = options?.delegationWorkspace;
     const read = <T>(active: AbortSignal, load: () => Promise<T>) =>
       cancellableReads ? observeAccountRead(active, load) : load();
     const login = await read(signal, () =>
-      context(token, org, options?.delegationWorkspace, signal, observation),
+      context(token, org, delegationWorkspace, signal, observation),
     );
     function matchesLogin(
       facts: DocumentAddress | undefined,
@@ -853,7 +854,7 @@ export function createDEntryAccountWorkbenchHandlers(
       if (dependencies.owner() !== owner) throw unavailable();
       await dependencies.assertOpen(cancellableReads ? check : undefined);
       const current = await read(check, () =>
-        options?.delegationWorkspace === document!.scope.workspaceId
+        delegationWorkspace === document!.scope.workspaceId
           ? Promise.resolve(login)
           : context(token, org, document!.scope.workspaceId, check, options),
       ).catch((error: unknown) => {

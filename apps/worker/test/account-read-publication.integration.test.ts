@@ -1,12 +1,22 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
-import { IncomingMessage, ServerResponse } from 'node:http';
-import { Socket } from 'node:net';
+import { once } from 'node:events';
+import {
+  createServer,
+  IncomingMessage,
+  ServerResponse,
+  type Server,
+} from 'node:http';
+import { createRequire } from 'node:module';
+import { Socket, type AddressInfo } from 'node:net';
 import {
   dEntryEmployeeAgentPresetId,
   type DEntryAccountHostKey,
 } from '@allrice/contracts';
 import {
   authenticateSession,
+  assertDEntryAccountHostReader,
+  assertDEntryCutoverOpen,
   claimDEntryEmployeeSessionRoot,
   closeDEntryAuthorityFeeds,
   createChatSession,
@@ -17,8 +27,10 @@ import {
   DEntryAccountHostFenceError,
   dEntryReleasePolicyKey,
   pinDEntryEmployeeSession,
+  publishDEntryAccountOutput,
   publishDEntryAccountHistoryCatalog,
   readDEntryDelegationTeam,
+  withDEntryAccountReadPublication,
 } from '@allrice/database';
 import { changeSubagentPlugin } from '@allrice/database/subagent-plugin';
 import { teamTaskPluginSettingKey } from '@allrice/database/team-task-plugin';
@@ -43,6 +55,8 @@ import { createRuntimeFixtureDatabase } from '../../../packages/database/src/run
 import { admissionFixture } from '../../../packages/egress-gateway/src/admission.fixture.ts';
 import { deferred } from '../../../packages/model-gateway/src/gateway.fixture.ts';
 import { createAccountHostCapabilityHandler } from '../src/native-web/account-host/capabilities.js';
+import { createAccountHostDocument } from '../src/native-web/account-host/document.js';
+import { readAccountDelegationStatus } from '../src/native-web/account-host/delegation.js';
 import { createAccountHostNative } from '../src/native-web/account-host/native.js';
 import { createAccountHostReverseService } from '../src/native-web/account-host/reverse-envelope.js';
 import type {
@@ -50,6 +64,12 @@ import type {
   Entry,
 } from '../src/native-web/account-host/state.js';
 import { touchAccountToolGrants } from '../src/native-web/account-host/team-lease.js';
+import {
+  createDEntryAccountWorkbenchHandlers,
+  type DEntryAccountDocument,
+} from '../src/d-entry/account-workbench-http.js';
+import * as releasedProfile from '../src/d-entry/released-profile.js';
+import { createProductionAccountCarrier } from '../src/native-web/production-account-carrier.js';
 import { createProductionEgressAuthority } from '../src/person-vm/production-egress-authority.js';
 import { bindProductionAccountControl } from '../src/person-vm/production-sources.js';
 
@@ -244,9 +264,13 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       return {
         db,
         context,
+        login,
+        jobId,
         host,
         hostStore,
         entry,
+        entries,
+        native,
         root,
         epoch,
         fixture,
@@ -256,6 +280,467 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
     }
 
     type Fixture = Awaited<ReturnType<typeof setup>>;
+
+    it('publishes batched terminal delegation receipts and team progress through Web and Worker', async () => {
+      const f = await setup();
+      const { db, host, root, jobId } = f;
+      const { organizationId, personId } = host;
+      const workspaceId = root.workspaceId;
+      const otherWorkspace = randomUUID();
+      const foreignMembership = randomUUID();
+      const foreignEmployee = randomUUID();
+      const foreignVersion = randomUUID();
+      await db.begin(async (tx) => {
+        await tx`insert into allrice_workspaces(id,organization_id,slug,name)
+          values(${otherWorkspace},${organizationId},'team-recipient','Team recipient')`;
+        await tx`insert into allrice_memberships(id,organization_id,workspace_id,user_id,role)
+          values(${foreignMembership},${organizationId},${otherWorkspace},${personId},'member')`;
+        await tx`insert into allrice_employees(id,organization_id,workspace_id,employee_key,name)
+          select ${foreignEmployee},organization_id,${otherWorkspace},employee_key,name
+          from allrice_employees where id=${f.fixture.employee}`;
+        await tx`insert into allrice_employee_versions(id,organization_id,workspace_id,employee_id,
+            version,name,model,system_prompt,capabilities,config_checksum,manifest,provider_snapshot)
+          select ${foreignVersion},organization_id,${otherWorkspace},${foreignEmployee},
+            version,name,model,system_prompt,capabilities,config_checksum,manifest,provider_snapshot
+          from allrice_employee_versions where id=${f.fixture.version}`;
+        await tx`insert into allrice_employee_assignments(organization_id,workspace_id,
+            employee_id,employee_version_id,user_id,is_default)
+          values(${organizationId},${otherWorkspace},${foreignEmployee},${foreignVersion},${personId},false)`;
+        await tx`insert into allrice_d_entry_task_quotas(person_id) values(${personId})`;
+      });
+      const foreign = await authenticateSession(f.login.token, {
+        organizationId,
+        workspaceId: otherWorkspace,
+      });
+      if (!foreign) throw Error('Missing recipient workspace fixture');
+      async function seed(position: number) {
+        const context = position % 2 ? foreign! : f.context;
+        const workspaceId = context.workspaceId!;
+        const employee = await createEmployeeInstance(context, {
+          expectedOwnerId: personId,
+          workspaceId,
+          requestId: randomUUID(),
+          profile: { name: 'Colleague ' + position },
+        });
+        const thread = await createChatSession(
+          context,
+          {
+            workspaceId,
+            employeeInstanceId: employee.id,
+            title: 'Delegated ' + position,
+          },
+          { executionGeneration: '4.0' },
+        );
+        const id = randomUUID();
+        await db.begin(async (tx) => {
+          const preset = {
+            agentPreset: dEntryEmployeeAgentPresetId(
+              employee.id,
+              employee.revision,
+              employee.source.employeeVersionId,
+            ),
+            employeeRevision: employee.revision,
+            employeeVersionId: employee.source.employeeVersionId,
+          };
+          const recipient = {
+            organizationId,
+            personId,
+            workspaceId,
+            vmId: host.vmId,
+            employeeInstanceId: employee.id,
+            nativeWorkspaceId: randomUUID(),
+            threadId: thread.id,
+            cwd: '/work/employees/' + employee.id,
+          };
+          await claimDEntryEmployeeSessionRoot(tx, recipient, {
+            ...preset,
+            instructions: 'fixture',
+          });
+          const binding = await pinDEntryEmployeeSession(tx, {
+            ...recipient,
+            nativeSessionId: randomUUID(),
+            preset,
+            parentNativeSessionId: null,
+          });
+          await tx`insert into allrice_d_entry_task_queue(id,position,dispatch_position,person_id,
+              organization_id,workspace_id,employee_instance_id,thread_id,vm_id,native_session_id,
+              source,request_id,login_session_id,input,state,native_message_id,native_cursor)
+            values(${id},${position},${position},${personId},${organizationId},${workspaceId},
+              ${employee.id},${thread.id},${host.vmId},${binding.nativeSessionId},'delegation',
+              ${randomUUID()},${f.context.sessionId!},${tx.json({
+                delegation: {
+                  runId: randomUUID(),
+                  nativeSessionId: root.nativeSessionId,
+                  callId: randomUUID(),
+                },
+                request: {
+                  content: [{ type: 'text', text: 'Delegated ' + position }],
+                },
+              })},'succeeded',${randomUUID()},1)`;
+        });
+        return {
+          id,
+          workspaceId,
+          threadId: thread.id,
+          employeeInstanceId: employee.id,
+        };
+      }
+
+      type Publisher = typeof publishDEntryAccountOutput;
+      const [{ handleDEntryBrowserHttp }, { controlAccountWorkbench }] =
+        await Promise.all([
+          vi.importActual<{
+            handleDEntryBrowserHttp(
+              request: IncomingMessage,
+              response: ServerResponse,
+              run: () => Promise<void>,
+              publish: Publisher,
+            ): Promise<void>;
+          }>('../../web/server.mjs'),
+          vi.importActual<{
+            controlAccountWorkbench(
+              request: Request,
+              operation: string,
+            ): Promise<Response>;
+          }>('../../web/lib/d-entry/account-workbench-http.ts'),
+        ]);
+      const loadNext = createRequire(
+        new URL('../../web/package.json', import.meta.url),
+      );
+      loadNext('next/dist/server/node-environment-baseline.js');
+      const { workAsyncStorage } = loadNext(
+        'next/dist/server/app-render/work-async-storage.external.js',
+      ) as { workAsyncStorage: AsyncLocalStorage<{ route: string }> };
+      const { workUnitAsyncStorage } = loadNext(
+        'next/dist/server/app-render/work-unit-async-storage.external.js',
+      ) as { workUnitAsyncStorage: AsyncLocalStorage<object> };
+      const { createRequestStoreForAPI } = loadNext(
+        'next/dist/server/async-storage/request-store.js',
+      ) as {
+        createRequestStoreForAPI(request: IncomingMessage, url: URL): object;
+      };
+      const stop = new AbortController();
+      const stage = new AsyncLocalStorage<'worker' | 'web'>();
+      const statements: { connection: string; query: string }[] = [];
+      function trace(side: 'worker' | 'web') {
+        return database.createDedicatedDatabase(
+          {
+            options: {
+              ...db.options,
+              debug(connection, query) {
+                statements.push({ connection: side + ':' + connection, query });
+              },
+            },
+          },
+          { max: 4, lockTimeoutMs: 500, statementTimeoutMs: 1500 },
+        );
+      }
+      const pools = { worker: trace('worker'), web: trace('web') };
+      const released = new Set<Server>();
+      async function listen(server: Server) {
+        released.add(server);
+        server.listen(0, '127.0.0.1');
+        await once(server, 'listening');
+        return 'http://127.0.0.1:' + (server.address() as AddressInfo).port;
+      }
+      const guestResult = 'Verified native delegation result';
+      const guestReads = vi.fn(async () => guestResult);
+      f.entry.owner = { revoked: stop.signal } as NonNullable<Entry['owner']>;
+      const native: typeof f.native = {
+        ...f.native,
+        assertCarrier: async (_entry, _owner, active) => {
+          await withDEntryAccountReadPublication(
+            database.getDatabase(),
+            active,
+            (tx, read) =>
+              assertDEntryAccountHostReader(tx, host, jobId, read.signal),
+          );
+        },
+        async call(_entry, command, _args, signal, _owner, check) {
+          expect(command).toBe('read-delegation-result');
+          await check?.(signal);
+          return guestReads();
+        },
+      };
+      const openDocument = createAccountHostDocument(
+        {} as AccountHostInput,
+        { entries: f.entries, uploads: new Map() },
+        native,
+        {
+          taskRuntime: (() => ({})) as Parameters<
+            typeof createAccountHostDocument
+          >[3]['taskRuntime'],
+        },
+        { attached: () => ({ revoked: stop.signal }) } as Parameters<
+          typeof createAccountHostDocument
+        >[4],
+      );
+      const readSeal = vi
+        .spyOn(releasedProfile, 'readWorkerEmployeeWebSeal')
+        .mockResolvedValue({ directory: 'delegation-fixture' } as Awaited<
+          ReturnType<typeof releasedProfile.readWorkerEmployeeWebSeal>
+        >);
+      const holdSeal = vi
+        .spyOn(releasedProfile, 'holdReleasedProfile')
+        .mockResolvedValue({ injections: [] } as unknown as Awaited<
+          ReturnType<typeof releasedProfile.holdReleasedProfile>
+        >);
+      let carrier:
+        | Awaited<ReturnType<ReturnType<typeof createProductionAccountCarrier>>>
+        | undefined;
+      let handlers:
+        ReturnType<typeof createDEntryAccountWorkbenchHandlers> | undefined;
+      try {
+        carrier = await createProductionAccountCarrier(openDocument)({
+          context: f.context,
+          host,
+          jobId,
+          workspaceId,
+          signal: stop.signal,
+          initial: root,
+        });
+        const accountId = randomUUID();
+        const document: DEntryAccountDocument = {
+          ...carrier,
+          scope: { accountId, organizationId, workspaceId },
+          personId,
+          vmId: host.vmId,
+          loginSessionId: f.context.sessionId!,
+          directory: async () => {
+            throw Error('Unexpected directory read');
+          },
+          select: async () => {
+            throw Error('Unexpected selection');
+          },
+        };
+        let workerRequests = 0;
+        let workerWrites = 0;
+        let webWrites = 0;
+        let beforeBrowserWrite: (() => Promise<void>) | undefined;
+        handlers = createDEntryAccountWorkbenchHandlers(stop.signal, {
+          owner: () => ({
+            lookup: (id) => (id === accountId ? document : undefined),
+            bootstrap: async () => {
+              throw Error('Unexpected bootstrap');
+            },
+          }),
+          authenticate: authenticateSession,
+          assertOpen: () => assertDEntryCutoverOpen('account'),
+          publishAccount: (scope, token, active, write) =>
+            publishDEntryAccountOutput(scope, token, active, () => {
+              workerWrites++;
+              write();
+            }),
+        });
+        const worker = await listen(
+          createServer((request, response) => {
+            workerRequests++;
+            void stage.run('worker', () => handlers!.handle(request, response));
+          }),
+        );
+        vi.stubEnv('ALLRICE_WORKER_INTERNAL_URL', worker);
+        const web = await listen(
+          createServer((request, response) => {
+            const url = new URL(request.url!, 'http://' + request.headers.host);
+            const headers = new Headers();
+            for (const [key, value] of Object.entries(request.headers))
+              if (typeof value === 'string') headers.set(key, value);
+            void stage
+              .run('web', () =>
+                handleDEntryBrowserHttp(
+                  request,
+                  response,
+                  async () => {
+                    const chunks = [];
+                    for await (const chunk of request)
+                      chunks.push(Buffer.from(chunk));
+                    const result = await workAsyncStorage.run(
+                      { route: url.pathname },
+                      () =>
+                        workUnitAsyncStorage.run(
+                          createRequestStoreForAPI(request, url),
+                          () =>
+                            controlAccountWorkbench(
+                              new Request(url, {
+                                method: 'POST',
+                                headers,
+                                body: Buffer.concat(chunks),
+                              }),
+                              'delegation',
+                            ),
+                        ),
+                    );
+                    response.statusCode = result.status;
+                    for (const [key, value] of result.headers)
+                      response.setHeader(key, value);
+                    response.end(Buffer.from(await result.arrayBuffer()));
+                  },
+                  async (scope, token, active, write) => {
+                    await beforeBrowserWrite?.();
+                    await publishDEntryAccountOutput(
+                      scope,
+                      token,
+                      active,
+                      () => {
+                        webWrites++;
+                        write();
+                      },
+                    );
+                  },
+                ),
+              )
+              .catch(() => response.destroy());
+          }),
+        );
+        const path = '/api/v1/d-entry/account/delegation';
+        function read(
+          fields: { id: string } | { threadId: string; statusIds?: string[] },
+          org = organizationId,
+        ) {
+          return fetch(web + path, {
+            method: 'POST',
+            headers: {
+              origin: web,
+              cookie: 'allrice_session=' + f.login.token,
+              'content-type': 'application/json',
+              'x-allrice-organization-id': org,
+              'x-allrice-workspace-id': workspaceId,
+              'x-allrice-expected-viewer-id': personId,
+            },
+            body: JSON.stringify({ accountId, workspaceId, ...fields }),
+          });
+        }
+        function cost() {
+          return {
+            sql: statements.length,
+            locks: statements.filter(({ query }) =>
+              /\bfor\s+(?:no key update|key share|share|update)\b|pg_(?:try_)?advisory/i.test(
+                query,
+              ),
+            ).length,
+            connections: new Set(statements.map(({ connection }) => connection))
+              .size,
+          };
+        }
+        useDatabase.mockImplementation(() => {
+          const side = stage.getStore();
+          return side ? pools[side] : db;
+        });
+        const cards: Awaited<ReturnType<typeof seed>>[] = [];
+        const oldCache = new Map<
+          string,
+          { messageId: string; result: string | null }
+        >();
+        let firstBudget: ReturnType<typeof cost> | undefined;
+        for (const count of [1, 8, 20]) {
+          while (cards.length < count) cards.push(await seed(cards.length + 1));
+          const ids = cards.map(({ id }) => id);
+          const oldReads = () =>
+            stage.run('worker', () =>
+              Promise.all(
+                ids.map((id) =>
+                  readAccountDelegationStatus(
+                    host,
+                    f.context,
+                    id,
+                    stop.signal,
+                    {
+                      forTeamReturn: false,
+                      assertCurrent: async () => {},
+                      cache: oldCache,
+                      readResult: guestReads,
+                    },
+                  ),
+                ),
+              ),
+            );
+          await oldReads();
+          statements.length = 0;
+          const previous = await oldReads();
+          const before = cost();
+          const calls = workerRequests;
+          statements.length = 0;
+          const response = await read({
+            threadId: root.threadId,
+            statusIds: ids,
+          });
+          expect(response.status).toBe(200);
+          const { statuses } = await response.json();
+          const batch = cost();
+          expect(workerRequests - calls).toBe(1);
+          expect(
+            statuses.sort((a: { id: string }, b: { id: string }) =>
+              a.id.localeCompare(b.id),
+            ),
+          ).toEqual(previous.sort((a, b) => a.id.localeCompare(b.id)));
+          expect(
+            statuses.every(
+              ({ result, state }: { result: string; state: string }) =>
+                result === guestResult && state === 'succeeded',
+            ),
+          ).toBe(true);
+          firstBudget ??= batch;
+          expect(batch.sql).toBeLessThanOrEqual(firstBudget.sql + 1);
+          expect(batch.locks).toBeLessThanOrEqual(firstBudget.locks + 1);
+          statements.length = 0;
+          const team = await read({ threadId: root.threadId });
+          expect(team.status).toBe(200);
+          expect((await team.json()).tasks).toHaveLength(count);
+          console.info(
+            'T3_DELEGATION_COST',
+            JSON.stringify({
+              count,
+              oldStatus: before,
+              batch,
+              team: cost(),
+              batchHttp: 1,
+            }),
+          );
+        }
+        expect(workerWrites).toBe(6);
+        expect(webWrites).toBe(6);
+        expect((await read({ id: cards[0]!.id })).status).toBe(200);
+        expect((await read({ id: cards[0]!.id }, randomUUID())).ok).toBe(false);
+        const changed = cards[0]!;
+        beforeBrowserWrite = async () => {
+          beforeBrowserWrite = undefined;
+          await db`update allrice_memberships set active=false where id=${foreignMembership}`;
+        };
+        const revoked = await read({
+          threadId: root.threadId,
+          statusIds: [changed.id],
+        });
+        expect(revoked.status).toBe(403);
+        expect(await revoked.text()).not.toContain(guestResult);
+        expect((await read({ id: changed.id })).ok).toBe(false);
+        await db`update allrice_memberships set active=true where id=${foreignMembership}`;
+        beforeBrowserWrite = async () => {
+          beforeBrowserWrite = undefined;
+          await db`update allrice_chat_sessions set archived_at=clock_timestamp() where id=${changed.threadId}`;
+        };
+        expect((await read({ threadId: root.threadId })).status).toBe(403);
+        beforeBrowserWrite = async () => {
+          beforeBrowserWrite = undefined;
+          await db`update allrice_sessions set expires_at=clock_timestamp()-interval '1 second'
+            where id=${f.context.sessionId!}`;
+        };
+        expect((await read({ id: cards[1]!.id })).status).toBe(401);
+      } finally {
+        stop.abort();
+        readSeal.mockRestore();
+        holdSeal.mockRestore();
+        vi.unstubAllEnvs();
+        useDatabase.mockReturnValue(db);
+        await handlers?.close();
+        await carrier?.close();
+        for (const server of released) {
+          server.closeAllConnections();
+          await new Promise<void>((resolve) => server.close(() => resolve()));
+        }
+        await Promise.all(Object.values(pools).map((pool) => pool.end()));
+      }
+    }, 30_000);
+
     type Writer = Parameters<
       Parameters<Fixture['hostStore']['withWriter']>[1]
     >[0];

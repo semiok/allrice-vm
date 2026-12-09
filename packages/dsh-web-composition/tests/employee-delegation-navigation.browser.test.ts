@@ -1369,7 +1369,7 @@ suite(
                   '**/api/v1/d-entry/account/delegation',
                   async (route) => {
                     const request = route.request().postDataJSON();
-                    if (roster && request.threadId) {
+                    if (roster && request.threadId && !request.statusIds) {
                       expect(request.threadId).toBe(first.threadId);
                       const removeColleague = reads.removeColleague;
                       if (restoring) {
@@ -1415,14 +1415,19 @@ suite(
                     expect(request).toEqual({
                       accountId: bootstrap.accountId,
                       workspaceId: target.workspaceId,
-                      id: delegationId,
+                      threadId: first.threadId,
+                      statusIds: [delegationId],
                     });
                     await route.fulfill({
                       json: {
-                        ...selection,
-                        id: delegationId,
-                        state: 'succeeded',
-                        result: resultText,
+                        statuses: [
+                          {
+                            ...selection,
+                            id: delegationId,
+                            state: 'succeeded',
+                            result: resultText,
+                          },
+                        ],
                       },
                     });
                   },

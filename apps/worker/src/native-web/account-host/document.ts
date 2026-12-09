@@ -81,7 +81,7 @@ export function createAccountHostDocument(
       ));
     if (!entry?.owner || !guest?.revoked) throw unavailable();
     const owner = entry.owner;
-    function assertContext(context: RequestContext) {
+    const assertContext = (context: RequestContext) => {
       if (
         context.actor.type !== 'user' ||
         context.actor.id !== entry.host.personId ||
@@ -90,7 +90,7 @@ export function createAccountHostDocument(
         context.workspaceId !== args.workspaceId
       )
         throw denied();
-    }
+    };
     const assertCurrent = async (
       context: RequestContext,
       signal: AbortSignal,

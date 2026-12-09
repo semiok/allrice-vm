@@ -1069,11 +1069,15 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
             .getByText('同事完成了独立会话中的任务', { exact: true })
             .waitFor();
           await page.evaluate(() => window.__a6AdvanceDelegation());
+          await page.getByRole('button', { name: '打开同事的会话' }).click();
           await page.getByText('暂时无法查看委派', { exact: true }).waitFor();
           await page
             .getByText('同事完成了独立会话中的任务', { exact: true })
             .waitFor({ state: 'hidden' });
-          await page.evaluate(() => window.__a6AdvanceDelegation());
+          await page.evaluate(() => {
+            window.__a6AdvanceDelegation();
+            window.__a6PrepareDelegationTarget();
+          });
           await page.getByRole('button', { name: '打开同事的会话' }).click();
           await editor(b.referenceNativeSessionId).waitFor();
           await page.setViewportSize({ width: 1440, height: 900 });

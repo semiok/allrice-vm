@@ -115,6 +115,11 @@ function fixture(hasInitialRoot = true, hasNextRoot = true, admit = true) {
     ): void;
   }[] = [];
   const reads: string[] = [];
+  const delegationBatches: {
+    ids: string[];
+    signal: AbortSignal;
+    reply(response: Response): void;
+  }[] = [];
   const readSignals: AbortSignal[] = [];
   const modelReads: string[] = [];
   const historyScopes: (string | undefined)[] = [];
@@ -202,6 +207,14 @@ function fixture(hasInitialRoot = true, hasNextRoot = true, admit = true) {
     if (path.includes('/brand-media/workspace?'))
       return new Promise<Response>((resolve) => openings.push(resolve));
     if (path.endsWith('/status')) return Response.json(latestDirectory);
+    if (path.endsWith('/delegation') && body.statusIds)
+      return new Promise<Response>((reply) => {
+        delegationBatches.push({
+          ids: body.statusIds,
+          signal: init.signal!,
+          reply,
+        });
+      });
     if (path.endsWith('/select')) {
       const threadId = (body.selection.threadId ?? body.operationId) as string;
       return new Promise<Response>((resolve) => {
@@ -339,6 +352,7 @@ function fixture(hasInitialRoot = true, hasNextRoot = true, admit = true) {
     next,
     pending,
     reads,
+    delegationBatches,
     readSignals,
     modelReads,
     historyScopes,
@@ -466,6 +480,67 @@ it('retries an unavailable settings refresh after the first read and returns aut
 });
 
 describe('account workbench browser focus', () => {
+  it.each([1, 8, 20])(
+    'joins %i terminal receipts for one focused root',
+    async (count) => {
+      const { workbench, first, delegationBatches } = fixture();
+      const ids = Array.from({ length: count }, () => crypto.randomUUID());
+      const read = workbench.readDelegation!;
+      const requests = ids.map((id) => read(id, new AbortController().signal));
+      const sibling = new AbortController();
+      const cancelled = expect(
+        read(ids[0]!, sibling.signal),
+      ).rejects.toMatchObject({ name: 'AbortError' });
+      await vi.waitFor(() => expect(delegationBatches).toHaveLength(1));
+      const batch = delegationBatches[0]!;
+      sibling.abort();
+      await cancelled;
+      expect(batch.signal.aborted).toBe(false);
+      expect(batch.ids).toEqual(ids);
+      const statuses = ids.map((id) => ({
+        id,
+        workspaceId: first.workspaceId,
+        employeeInstanceId: first.employeeInstanceId,
+        threadId: first.threadId,
+        state: 'succeeded',
+      }));
+      batch.reply(Response.json({ statuses }));
+      expect(await Promise.all(requests)).toEqual(statuses);
+    },
+  );
+
+  it('aborts late delegation batches on navigation and clears inflight results after a denial', async () => {
+    const { workbench, delegationBatches, start, first, publishDirectory } =
+      fixture();
+    const read = (id = crypto.randomUUID()) =>
+      workbench.readDelegation!(id, new AbortController().signal);
+    const old = expect(read()).rejects.toMatchObject({ name: 'AbortError' });
+    await vi.waitFor(() => expect(delegationBatches).toHaveLength(1));
+    const navigating = new AbortController();
+    start(navigating.signal);
+    await old;
+    expect(delegationBatches[0]!.signal.aborted).toBe(true);
+    delegationBatches[0]!.reply(Response.json({ statuses: [] }));
+    navigating.abort();
+    await Promise.resolve();
+    const denied = expect(read()).rejects.toMatchObject({
+      name: 'DelegationStatusUnavailable',
+    });
+    await vi.waitFor(() => expect(delegationBatches).toHaveLength(2));
+    delegationBatches[1]!.reply(new Response(null, { status: 403 }));
+    await denied;
+    await expect(read()).rejects.toMatchObject({
+      name: 'DelegationStatusUnavailable',
+    });
+    await publishDirectory([first]);
+    const fresh = expect(read()).rejects.toMatchObject({
+      name: 'DelegationStatusUnavailable',
+    });
+    await vi.waitFor(() => expect(delegationBatches).toHaveLength(3));
+    delegationBatches[2]!.reply(new Response(null, { status: 404 }));
+    await fresh;
+  });
+
   it('rejects prompts during opening and detached prompts after commit', async () => {
     const { first, next, transport, requests, start, pending, commit } =
       fixture();
