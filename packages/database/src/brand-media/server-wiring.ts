@@ -5,6 +5,7 @@ import {
   BrandMediaInvocationSchema,
   EmployeeExecutionSnapshotSchema,
   EmployeeManifestSchema,
+  ContentOwnershipSchema,
   brandMediaTools,
   brandMediaIntentReferences,
   allRiceToolManifest,
@@ -20,6 +21,9 @@ import {
   BrandMediaPublicationPlatformSchema,
   BrandMediaReadInputSchema,
   BrandMediaReadResultSchema,
+  BrandMediaReferencesSchema,
+  BrandMediaImagesSchema,
+  BrandMediaFileSchema,
   BrandMediaToolReadSchema,
   BrandMediaUserCommandSchema,
   BrandMediaWorkspaceCommandSchema,
@@ -34,7 +38,13 @@ import {
   brandMediaPromptPreamble,
   brandMediaRelease,
   sameDEntryIdentity,
+  decodeEmployeeFileMention,
+  parseReferenceLink,
+  supportsEmployeeFileMentionText,
+  type EmployeeFileMentionPin,
   type BrandMediaArticle,
+  type BrandMediaHistoryProof,
+  type ContentPrincipal,
   type BrandMediaReadInput,
   type BrandMediaReadResult,
   type BrandMediaTopic,
@@ -51,14 +61,21 @@ import { getDatabase } from '../core/client.ts';
 import type { DEntryBusinessScope } from '../d-entry-business-authority.ts';
 import { assertDEntryCutoverAdmission } from '../d-entry-account-cutover.ts';
 import { assertLegacyBrandMediaWriter } from '../d-entry-release-policy.ts';
-import { readContentPrincipal } from '../content-maintenance.ts';
+import {
+  readContentPrincipal,
+  type ContentIdentity,
+} from '../content-maintenance.ts';
 import { DataAccessError } from '../data.ts';
 import { isPlatformAdmin } from '../platform-authority.ts';
 import {
   readLiveEmployeePanelIdentity,
   requireEmployeePanelsAccess,
 } from '../employee-panels-access.ts';
-import { workbenchOriginFileAccess } from '../workbench-file-access.ts';
+import {
+  readWorkbenchFilePolicies,
+  workbenchOriginFileAccess,
+} from '../workbench-file-access.ts';
+import { businessDeliverablePredicate } from '../workbench-file-personal.ts';
 import { employeeAccessTransaction } from '../employees/employee-access-cancellation.ts';
 import {
   addEmployeeModuleBinding,
@@ -84,6 +101,10 @@ import {
   readReferenceSelection,
 } from '../reference-runtime.ts';
 import {
+  projectReferenceReadCapabilities,
+  readDeliverableReferenceRevisions,
+} from '../reference-library.ts';
+import {
   applyBrandMediaUserCommand,
   iterateBrandMediaCalendarIds,
   readBrandMediaRecords,
@@ -93,7 +114,10 @@ import {
   submitBrandMediaArticleRecord,
   type BrandMediaScope,
 } from './repository.ts';
-import { brandMediaAiDeliveryPattern } from './account-root.ts';
+import {
+  brandMediaAiDeliveryPattern,
+  brandMediaAiObject,
+} from './account-root.ts';
 import { readBrandMediaSourceDeadline } from './delivery-access.ts';
 import { BrandMediaError, brandMediaFail as fail } from './errors.ts';
 import { observeAccountRead } from '../d-entry-account-observation.ts';
@@ -1823,6 +1847,535 @@ type AccountBrandMediaEmployee = Pick<
   DEntryIdentity,
   'organizationId' | 'workspaceId' | 'personId' | 'employeeInstanceId'
 >;
+
+/** Resolve nominated history against the underlying library and its current
+ * sources. The model's first write owns the transaction and takes shared
+ * pins on these rows; the Guest's earlier projection owns no publication. */
+export async function authorizeAccountBrandMediaHistory(
+  tx: Tx,
+  context: ContentIdentity,
+  employee: AccountBrandMediaEmployee & { threadId: string },
+  history: readonly BrandMediaHistoryProof[],
+  lock: boolean,
+  readLockedPrincipal?: () => Promise<ContentPrincipal | null>,
+) {
+  const scope = accountBrandMediaScope(employee);
+  if (!history.length) return { allowed: [] };
+  const principal = await (lock && readLockedPrincipal
+    ? readLockedPrincipal()
+    : readContentPrincipal(
+        { ...context, workspaceId: scope.workspaceId },
+        tx,
+        lock,
+      ));
+  if (
+    principal?.userId !== scope.ownerId ||
+    principal.organizationId !== scope.organizationId
+  )
+    throw new DataAccessError('authorization_denied');
+  const scopeFilter = tx`organization_id=${scope.organizationId}
+    and workspace_id=${scope.workspaceId} and owner_id=${scope.ownerId}
+    and instance_id=${scope.instanceId}`;
+  const articleIds = history.flatMap((proof) =>
+    proof.kind === 'article' ? [proof.id] : [],
+  );
+  const articles = articleIds.length
+    ? await tx<
+        {
+          id: string;
+          topic_id: string;
+          revision: number;
+          reference_pins: unknown;
+          body_file: unknown;
+          images: unknown;
+        }[]
+      >`
+    select id,topic_id,revision,reference_pins,body_file,images
+    from allrice_brand_media_articles where ${scopeFilter}
+      and id=any(${articleIds}::uuid[]) and not (${pageAiArticle(tx, scope)})
+    order by id`
+    : [];
+  const topicIds = [
+    ...articles.map(({ topic_id }) => topic_id),
+    ...history.flatMap((proof) => (proof.kind === 'topic' ? [proof.id] : [])),
+  ];
+  const topics = topicIds.length
+    ? await tx<
+        {
+          id: string;
+          revision: number;
+          reference_pins: unknown;
+          source_run_id: string | null;
+        }[]
+      >`
+    select id,revision,reference_pins,source_run_id
+    from allrice_brand_media_topics where ${scopeFilter}
+      and id=any(${topicIds}::uuid[]) and not (${pageAiTopic(tx, scope)})
+    order by id`
+    : [];
+  const byTopic = new Map(topics.map((row) => [row.id, row]));
+  const byArticle = new Map(articles.map((row) => [row.id, row]));
+  const runIds = topics.flatMap(({ source_run_id }) =>
+    source_run_id ? [source_run_id] : [],
+  );
+  const runs = runIds.length
+    ? await tx<{ id: string }[]>`
+    select r.id from allrice_employee_runs er
+    join allrice_runs r on r.id=er.run_id and r.organization_id=er.organization_id
+      and r.workspace_id=er.workspace_id and r.owner_id=er.owner_id
+    join allrice_chat_sessions s on s.id=er.session_id and s.organization_id=er.organization_id
+      and s.workspace_id=er.workspace_id and s.owner_id=er.owner_id
+    where r.id=any(${runIds}::uuid[]) and r.organization_id=${scope.organizationId}
+      and r.workspace_id=${scope.workspaceId} and r.owner_id=${scope.ownerId}
+      and coalesce(s.employee_instance_id,s.employee_assignment_id)=${scope.instanceId}
+    order by r.id ${lock ? tx`for share of er,r,s nowait` : tx``}`
+    : [];
+  const availableRuns = new Set(runs.map(({ id }) => id));
+  const claims = history.flatMap((proof) => {
+    if (proof.kind === 'quote' || proof.kind === 'link') return [];
+    const article =
+      proof.kind === 'article' ? byArticle.get(proof.id) : undefined;
+    const topic = byTopic.get(article?.topic_id ?? proof.id);
+    const record = proof.kind === 'article' ? article : topic;
+    if (
+      !topic ||
+      record?.revision !== proof.revision ||
+      (proof.kind === 'topic' &&
+        topic.source_run_id &&
+        !availableRuns.has(topic.source_run_id))
+    )
+      return [];
+    const pins = [
+      ...BrandMediaReferencesSchema.parse(topic.reference_pins),
+      ...BrandMediaReferencesSchema.parse(article?.reference_pins ?? []),
+    ];
+    const body =
+      article?.body_file == null
+        ? null
+        : BrandMediaFileSchema.parse(article.body_file);
+    const images = BrandMediaImagesSchema.parse(article?.images ?? []);
+    return [{ proof, pins, body, images }];
+  });
+  const allPins = claims.flatMap(({ pins }) => pins);
+  const refs = allPins.filter((pin) => pin.origin === 'reference');
+  const quotes: {
+    proof: BrandMediaHistoryProof;
+    locator:
+      | EmployeeFileMentionPin
+      | NonNullable<ReturnType<typeof parseReferenceLink>>;
+  }[] = [];
+  for (const proof of history) {
+    if (proof.kind === 'link') {
+      const locator = parseReferenceLink(proof.url);
+      if (
+        locator &&
+        (!('organizationId' in locator) ||
+          !locator.organizationId ||
+          locator.organizationId === scope.organizationId)
+      )
+        quotes.push({ proof, locator });
+    }
+    if (proof.kind === 'quote') {
+      try {
+        const mention = decodeEmployeeFileMention(proof.encoded);
+        if (mention?.threadId === employee.threadId)
+          quotes.push({ proof, locator: mention.pin });
+      } catch {
+        continue;
+      }
+    }
+  }
+  const refIds = [
+    ...new Set([
+      ...refs.map(({ revisionId }) => revisionId),
+      ...quotes.flatMap(({ locator }) =>
+        'revisionId' in locator ? [locator.revisionId] : [],
+      ),
+    ]),
+  ];
+  const plannedSources = refIds.length
+    ? await tx<{ id: string }[]>`
+      select distinct s.id from allrice_knowledge_revisions r
+      join allrice_knowledge_sources s on s.id=r.knowledge_source_id
+      where r.id=any(${refIds}::uuid[]) and r.status='published'
+        and (s.organization_id=${scope.organizationId}
+          or (s.publication_kind is null and s.ownership->>'scope'='platform'))`
+    : [];
+  const sourceIds = plannedSources.map(({ id }) => id);
+  const files = claims.flatMap(({ pins, body, images }) => [
+    ...pins.flatMap((pin) =>
+      pin.origin !== 'reference' ? [pin.file.objectId] : [],
+    ),
+    ...(body ? [body.objectId] : []),
+    ...images.map(({ file }) => file.objectId),
+  ]);
+  for (const { locator } of quotes)
+    if ('objectId' in locator) files.push(locator.objectId);
+  // Legacy publication locks the template before the Knowledge source.
+  if (lock && refIds.length)
+    await tx`select a.id from allrice_company_assets a
+      join allrice_company_asset_publications p on a.id=p.asset_id
+      join allrice_knowledge_revisions r on r.legacy_company_revision_id=p.revision_id
+        and r.legacy_company_asset_id=a.id
+      where r.id=any(${refIds}::uuid[]) order by a.id for share of a,p nowait`;
+  if (lock && (sourceIds.length || files.length)) {
+    // Bound/legacy origins precede the reference. Published copies have their
+    // own policy, taken after the source row like referenceSourceAccess.
+    const origins = sourceIds.length
+      ? await tx<{ id: string }[]>`
+      select origin_object_id as id from allrice_workbench_reference_bindings
+        where source_id=any(${sourceIds}::uuid[]) and organization_id=${scope.organizationId}
+      union
+      select v.object_id from allrice_knowledge_revisions r join allrice_deliverable_versions v
+        on v.id=r.source_artifact_version_id and v.organization_id=r.organization_id
+        where r.knowledge_source_id=any(${sourceIds}::uuid[]) and v.organization_id=${scope.organizationId}`
+      : [];
+    const originIds = origins.map(({ id }) => id);
+    const fileIds = [...new Set([...files, ...originIds])];
+    if (originIds.length)
+      await tx`select m.id from allrice_memberships m
+        where m.user_id=${scope.ownerId} and m.organization_id=${scope.organizationId} and m.active
+          and m.workspace_id<>${scope.workspaceId}
+          and exists(select 1 from allrice_storage_objects o where o.id=any(${originIds}::uuid[])
+            and o.workspace_id=m.workspace_id and o.organization_id=m.organization_id)
+        order by m.id for share nowait`;
+    if (fileIds.length)
+      await tx`select object_id from allrice_workbench_file_policies
+        where organization_id=${scope.organizationId} and (
+          object_id=any(${fileIds}::uuid[])
+          or reference_source_id in (select knowledge_source_id
+            from allrice_knowledge_revisions where file_object_id=any(${fileIds}::uuid[]))
+          or series_id in (select series_id from allrice_deliverable_versions where object_id=any(${fileIds}::uuid[]))
+        ) order by object_id for share nowait`;
+    if (originIds.length)
+      await tx`select o.id from allrice_storage_objects o join allrice_workspaces w on w.id=o.workspace_id
+        where o.id=any(${originIds}::uuid[]) and o.organization_id=${scope.organizationId}
+        order by o.id for share of o,w nowait`;
+    if (sourceIds.length) {
+      await tx`select source_id from allrice_workbench_reference_bindings
+        where source_id=any(${sourceIds}::uuid[]) and organization_id=${scope.organizationId}
+        order by source_id for share nowait`;
+      const sources = await tx<{ ownership: unknown }[]>`
+        select ownership from allrice_knowledge_sources
+        where id=any(${sourceIds}::uuid[]) or id in (
+          select knowledge_source_id from allrice_knowledge_revisions
+          where file_object_id=any(${originIds}::uuid[]) and organization_id=${scope.organizationId}
+        ) order by id for share nowait`;
+      const departments = new Set(
+        principal.departmentId ? [principal.departmentId] : [],
+      );
+      for (const { ownership } of sources) {
+        const current = ContentOwnershipSchema.safeParse(ownership).data;
+        if (
+          current?.scope === 'department' &&
+          current.organizationId === scope.organizationId
+        )
+          departments.add(current.departmentId);
+      }
+      if (departments.size)
+        await tx`select id from allrice_departments where organization_id=${scope.organizationId}
+          and id=any(${[...departments]}::uuid[]) order by id for share nowait`;
+      await tx`select object_id from allrice_workbench_file_policies
+        where reference_source_id=any(${sourceIds}::uuid[]) and organization_id=${scope.organizationId}
+        order by object_id for share nowait`;
+      await tx`select id from allrice_knowledge_revisions
+        where id=any(${refIds}::uuid[]) and knowledge_source_id=any(${sourceIds}::uuid[])
+        order by id for share nowait`;
+    }
+  }
+  const processing = refIds.length
+    ? await tx<{ revision_id: string; state: string }[]>`
+    select revision_id,state from allrice_knowledge_processing
+    where revision_id=any(${refIds}::uuid[]) order by revision_id
+    ${lock ? tx`for share nowait` : tx``}`
+    : [];
+  const states = new Map(
+    processing.map(({ revision_id, state }) => [revision_id, state]),
+  );
+  const references = refIds.length
+    ? await tx<
+        {
+          id: string;
+          source_id: string;
+          publication: boolean;
+          definition: unknown;
+          revision: number;
+          digest: string;
+          checksum: string;
+          size_bytes: number;
+          media_type: string;
+        }[]
+      >`
+    select r.id,s.id as source_id,s.publication_kind is not null as publication,
+      r.definition,r.revision,r.checksum as digest,o.checksum,o.size_bytes,o.media_type
+    from allrice_knowledge_revisions r
+    join allrice_knowledge_sources s on s.id=r.knowledge_source_id and s.status='active'
+    join allrice_storage_objects o on o.id=r.file_object_id and o.state='ready'
+      and o.deleted_at is null and o.immutable
+      and (o.retention_until is null or o.retention_until>clock_timestamp())
+    where r.id=any(${refIds}::uuid[]) and r.status='published'
+      and (s.organization_id=${scope.organizationId}
+        or (s.publication_kind is null and s.ownership->>'scope'='platform'))
+      and (s.legacy_company_asset_id is null or exists(
+        select 1 from allrice_company_assets a join allrice_company_asset_publications p
+          on p.asset_id=a.id and p.revision_id=r.legacy_company_revision_id
+        join allrice_company_asset_revisions cr on cr.asset_id=a.id and cr.id=p.revision_id
+          where a.id=r.legacy_company_asset_id and a.id=s.legacy_company_asset_id
+            and a.kind='template' and a.state='published' and cr.snapshot_object_id=o.id
+            and o.organization_id=cr.organization_id and o.retention_until is null
+            and cr.file_metadata->>'checksum'=o.checksum
+            and (cr.file_metadata->>'sizeBytes')::bigint=o.size_bytes
+            and cr.file_metadata->>'mediaType'=o.media_type
+      ))
+    order by s.id,r.id ${lock ? tx`for share of o nowait` : tx``}`
+    : [];
+  const currentSources = new Set(
+    (
+      await readDeliverableReferenceRevisions(
+        tx,
+        { ...context, workspaceId: scope.workspaceId },
+        principal,
+        sourceIds,
+      )
+    )
+      .filter(({ status }) => status === 'active')
+      .map(({ sourceId }) => sourceId),
+  );
+  const referenceById = new Map(references.map((row) => [row.id, row]));
+  const readableRefs = new Set(
+    references
+      .filter(
+        (row) =>
+          currentSources.has(row.source_id) &&
+          Object.values(
+            projectReferenceReadCapabilities(true, row.publication, {
+              ...row,
+              state: states.get(row.id),
+            }),
+          ).some(Boolean),
+      )
+      .map((row) => row.source_id + ':' + row.id),
+  );
+  const objects = files.length
+    ? await tx<
+        {
+          id: string;
+          checksum: string;
+          media_type: string;
+          category: string;
+        }[]
+      >`
+    select o.id,o.checksum,o.media_type,o.category from allrice_storage_objects o
+    where o.id=any(${files}::uuid[]) and o.organization_id=${scope.organizationId}
+      and o.workspace_id=${scope.workspaceId} and o.owner_id=${scope.ownerId}
+      and o.state='ready' and o.deleted_at is null and o.immutable
+      and (o.retention_until is null or o.retention_until>clock_timestamp())
+      and not ${brandMediaAiObject(tx, 'o')}
+      and not exists(select 1 from allrice_knowledge_revisions r where r.file_object_id=o.id)
+      and not exists(select 1 from allrice_company_asset_revisions r where r.snapshot_object_id=o.id)
+      and not exists(select 1 from allrice_company_asset_materials m where m.object_id=o.id)
+      and not exists(select 1 from allrice_company_run_assets a where a.material_object_id=o.id)
+    order by o.id ${lock ? tx`for share nowait` : tx``}`
+    : [];
+  const objectById = new Map(objects.map((object) => [object.id, object]));
+  if (lock && files.length) {
+    await tx`select s.id from allrice_chat_sessions s
+      join allrice_deliverable_versions v on v.session_id=s.id
+        and v.organization_id=s.organization_id and v.workspace_id=s.workspace_id and v.owner_id=s.owner_id
+      where v.object_id=any(${files}::uuid[]) and s.organization_id=${scope.organizationId}
+        and s.workspace_id=${scope.workspaceId} and s.owner_id=${scope.ownerId}
+      order by s.id for share of s nowait`;
+    await tx`select a.version_id from allrice_workbench_artifacts a
+      join allrice_deliverable_versions v on v.id=a.version_id
+        and v.organization_id=a.organization_id and v.workspace_id=a.workspace_id and v.owner_id=a.owner_id
+      where v.object_id=any(${files}::uuid[]) and a.organization_id=${scope.organizationId}
+        and a.workspace_id=${scope.workspaceId} and a.owner_id=${scope.ownerId}
+      order by a.version_id for share of a nowait`;
+  }
+  const versions = files.length
+    ? await tx<
+        {
+          id: string;
+          object_id: string;
+          allowed: boolean;
+          quoted: boolean;
+          platform_test_run_id: string | null;
+        }[]
+      >`
+    select dv.id,dv.object_id,dv.platform_test_run_id,
+      (dv.platform_test_run_id is null and s.id is not null
+        and coalesce(s.employee_instance_id,s.employee_assignment_id)=${scope.instanceId}
+        and coalesce(a.provenance->>'kind','') <> 'project_snapshot') as allowed,
+      (s.id is not null and ${businessDeliverablePredicate(tx)}) as quoted
+    from allrice_deliverable_versions dv left join allrice_chat_sessions s
+       on s.id=dv.session_id and s.organization_id=dv.organization_id and s.workspace_id=dv.workspace_id
+       and s.owner_id=dv.owner_id
+    left join allrice_workbench_artifacts a on a.version_id=dv.id
+        and a.organization_id=dv.organization_id and a.workspace_id=dv.workspace_id and a.owner_id=dv.owner_id
+    where dv.object_id=any(${files}::uuid[]) and dv.organization_id=${scope.organizationId}
+      and dv.workspace_id=${scope.workspaceId} and dv.owner_id=${scope.ownerId}
+    order by dv.version desc,dv.id ${lock ? tx`for share of dv nowait` : tx``}`
+    : [];
+  const versionByObject = new Map(
+    [...versions].reverse().map((row) => [row.object_id, row]),
+  );
+  const latestOrdinaryVersion = new Map(
+    [...versions]
+      .reverse()
+      .filter((row) => row.platform_test_run_id === null)
+      .map((row) => [row.object_id, row]),
+  );
+  const policies = await readWorkbenchFilePolicies(tx, principal, files);
+  const readableFile = (
+    file: { objectId: string; checksum: string; versionId?: string },
+    upload: boolean,
+    image = false,
+  ) => {
+    const object = objectById.get(file.objectId);
+    if (
+      !object ||
+      object.checksum !== file.checksum ||
+      policies.get(file.objectId)?.canRead === false ||
+      (image &&
+        !['image/png', 'image/jpeg', 'image/webp'].includes(object.media_type))
+    )
+      return false;
+    const version = versionByObject.get(object.id);
+    if (
+      upload &&
+      (object.category !== 'uploads' ||
+        (image && object.media_type === 'image/webp'))
+    )
+      return false;
+    return version
+      ? version.allowed && (!file.versionId || version.id === file.versionId)
+      : !file.versionId && object.category === 'uploads';
+  };
+  const imageIds = claims.flatMap(({ images }) =>
+    images.flatMap((image) =>
+      'operationId' in image && image.operationId ? [image.operationId] : [],
+    ),
+  );
+  const operations = imageIds.length
+    ? await tx<{ id: string; result: { modelContent?: string } }[]>`
+    select i.id,i.result from allrice_image_operations i
+    join allrice_chat_sessions s on s.id=i.session_id and s.organization_id=i.organization_id
+      and s.workspace_id=i.workspace_id and s.owner_id=i.owner_id
+    where i.id=any(${imageIds}::uuid[]) and i.organization_id=${scope.organizationId}
+      and i.workspace_id=${scope.workspaceId} and i.owner_id=${scope.ownerId} and i.status='succeeded'
+      and coalesce(s.employee_instance_id,s.employee_assignment_id)=${scope.instanceId}
+    order by i.id ${lock ? tx`for share of i,s nowait` : tx``}`
+    : [];
+  const imagesByOperation = new Map(
+    operations.map(({ id, result }) => {
+      try {
+        const value: unknown = JSON.parse(result.modelContent ?? 'null');
+        return [id, value] as const;
+      } catch {
+        return [id, null] as const;
+      }
+    }),
+  );
+  const allowed: BrandMediaHistoryProof[] = claims
+    .filter(
+      ({ pins, body, images }) =>
+        pins.every((pin) =>
+          pin.origin === 'reference'
+            ? readableRefs.has(pin.sourceId + ':' + pin.revisionId)
+            : readableFile(pin.file, pin.origin === 'upload'),
+        ) &&
+        (!body || readableFile(body, false)) &&
+        images.every((image) => {
+          if (!readableFile(image.file, 'origin' in image, true)) return false;
+          if (image.source !== 'generated') return true;
+          const receipt = imagesByOperation.get(image.operationId!);
+          return (
+            !!receipt &&
+            typeof receipt === 'object' &&
+            'objectId' in receipt &&
+            receipt.objectId === image.file.objectId &&
+            'checksum' in receipt &&
+            receipt.checksum === image.file.checksum
+          );
+        }),
+    )
+    .map(({ proof }) => proof);
+  for (const { proof, locator } of quotes) {
+    if ('objectId' in locator) {
+      const { objectId, checksum } = locator;
+      if (
+        objectById.get(objectId)?.checksum === checksum &&
+        latestOrdinaryVersion.get(objectId)?.quoted &&
+        policies.get(objectId)?.canRead !== false
+      )
+        allowed.push(proof);
+      continue;
+    }
+    const row = referenceById.get(locator.revisionId);
+    if (
+      !row?.publication ||
+      !currentSources.has(row.source_id) ||
+      (locator.sourceId && row.source_id !== locator.sourceId) ||
+      ('kind' in locator &&
+        locator.kind === 'material' &&
+        (row.revision !== locator.revision ||
+          row.checksum !== locator.checksum ||
+          (locator.digest && row.digest !== locator.digest)))
+    )
+      continue;
+    if (
+      supportsEmployeeFileMentionText({
+        mediaType: row.media_type,
+        sizeBytes: Number(row.size_bytes),
+      }) ||
+      projectReferenceReadCapabilities(true, true, {
+        ...row,
+        state: states.get(row.id),
+      }).archive
+    )
+      allowed.push(proof);
+  }
+  if (lock && allowed.length) {
+    // Brand writes authorize references before changing a row. Pin the
+    // content revisions last, in the same order.
+    const pinnedTopics = topicIds.length
+      ? await tx<{ id: string; revision: number }[]>`
+      select id,revision from allrice_brand_media_topics where ${scopeFilter}
+        and id=any(${topicIds}::uuid[]) and not (${pageAiTopic(tx, scope)})
+      order by id for share nowait`
+      : [];
+    const pinnedArticles = articleIds.length
+      ? await tx<{ id: string; revision: number }[]>`
+      select id,revision from allrice_brand_media_articles where ${scopeFilter}
+        and id=any(${articleIds}::uuid[]) and not (${pageAiArticle(tx, scope)})
+      order by id for share nowait`
+      : [];
+    const currentTopic = new Map(
+      pinnedTopics.map(({ id, revision }) => [id, revision]),
+    );
+    const currentArticle = new Map(
+      pinnedArticles.map(({ id, revision }) => [id, revision]),
+    );
+    for (let i = allowed.length - 1; i >= 0; i--) {
+      const proof = allowed[i]!;
+      if (proof.kind === 'quote' || proof.kind === 'link') continue;
+      const topicId =
+        proof.kind === 'topic' ? proof.id : byArticle.get(proof.id)?.topic_id;
+      if (
+        !topicId ||
+        currentTopic.get(topicId) !== byTopic.get(topicId)?.revision ||
+        (proof.kind === 'article' &&
+          currentArticle.get(proof.id) !== proof.revision)
+      )
+        allowed.splice(i, 1);
+    }
+  }
+  const assertCurrent =
+    lock && allowed.length
+      ? await readBrandMediaSourceDeadline(tx, files, refIds)
+      : undefined;
+  return { allowed, assertCurrent };
+}
 
 function accountBrandMediaScope(
   employee: AccountBrandMediaEmployee,

@@ -1,7 +1,10 @@
 import { URL } from 'node:url';
 import {
   brandMediaTools,
+  encodeEmployeeFileMention,
+  encodeReferenceShortId,
   PersonalSkillDefinitionSchema,
+  type BrandMediaHistoryProof,
 } from '@allrice/contracts';
 import { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
@@ -13,7 +16,13 @@ import {
   createUserMessage,
   type GenerateOptions,
   type ToolCallId,
+  type UserMessage,
 } from '@deepseek-ai/dsh-llm';
+import {
+  createEveryScheduleRecord,
+  renderRecurringReminderBatchFraming,
+  ScheduleId,
+} from '@deepseek-ai/dsh-schedule';
 import { createScope } from '@deepseek-ai/dsh-scope';
 import SessionStore, {
   appendPluginRecord,
@@ -29,7 +38,9 @@ import { expect, it, vi } from 'vitest';
 import { accountBrandMediaDescriptor } from './account-guest-artifacts.js';
 import {
   accountDisclosurePolicy,
+  brandMediaCompactionPolicy,
   accountHistoryRecord,
+  brandMediaHistoryGrants,
   projectedBrandRequests,
   readAccountToolDisclosure,
 } from './account-capabilities/tool-disclosure.js';
@@ -123,7 +134,7 @@ it('registers the original rc.2 tool and Skill only in the authorized employee s
   const cold = employee('cold-brand-a');
   Object.defineProperty(cold, 'session', {
     value: {
-      requestHeader: () => ({ tools: [accountBrandMediaDescriptor.readTool] }),
+      requestHeader: () => ({ tools: [ctx.tools.get(wire, a)] }),
     },
   });
   a.ctx.get('skills')!.register({
@@ -209,6 +220,25 @@ it('registers the original rc.2 tool and Skill only in the authorized employee s
       grant,
     );
     expect(() => brand.assertVocationalAllowed(a, signal)).not.toThrow();
+    const invalid = await brand.execute(a, signal, signal, () =>
+      ctx.tools.execute({
+        agent: a,
+        signal,
+        name: wire,
+        arguments: { view: 'topic', month: null },
+        callId: 'invalid-brand-view' as ToolCallId,
+      }),
+    );
+    expect(invalid).toMatchObject({
+      isError: true,
+      content: [
+        {
+          type: 'text',
+          text: 'Error: view 必须为 topics | articles | article | calendar。',
+        },
+      ],
+    });
+    expect(read).not.toHaveBeenCalled();
     const received = await brand.execute(a, signal, signal, () =>
       ctx.tools.execute({
         agent: a,
@@ -340,6 +370,652 @@ it('registers the original rc.2 tool and Skill only in the authorized employee s
     expect(projectedBrandRequests.has(afterRevocation.request)).toBe(true);
   } finally {
     lifetime.abort();
+    await ctx.fiber.dispose();
+  }
+});
+
+it.each(['empty topics', 'empty calendar', 'records', 'file', 'reference'])(
+  'keeps a BrandMedia reply for “1” only with current provenance (%s)',
+  async (sourceKind) => {
+    const ctx = new Context();
+    await ctx.plugin(ToolRuntime, {});
+    await ctx.plugin(SkillRegistry, {});
+    await ctx.plugin(SystemPrompt, {});
+    await ctx.plugin(SessionStore);
+    const session = ctx.sessions.create(SessionId('brand-conversation'), {});
+    const agent = { id: session.id, session } as Agent;
+    Object.defineProperty(agent, 'ctx', { value: createScope(ctx, agent).ctx });
+    ctx.provide('sessionController', {
+      inspect: async () => ({ events: session.snapshotEvents() }),
+    } as unknown as Context['sessionController']);
+    const lifetime = new AbortController();
+    const input = (text: string) =>
+      createUserMessage({
+        source: { kind: 'user' },
+        content: [{ type: 'text', text }],
+      });
+    const fileId = 'a0000000-0000-4000-8000-000000000001';
+    const first = input(
+      '/brand-topic 敦煌当代美术馆' +
+        (sourceKind === 'file'
+          ? '\n' +
+            encodeEmployeeFileMention({
+              threadId: fileId,
+              label: '企业资料',
+              pin: {
+                kind: 'deliverable',
+                objectId: fileId,
+                checksum: 'sha256:' + 'a'.repeat(64),
+              },
+            })
+          : sourceKind === 'reference'
+            ? ' https://allricevm.bplabs.xyz/r/' +
+              encodeReferenceShortId(fileId)
+            : ''),
+    );
+    const view = sourceKind === 'empty calendar' ? 'calendar' : 'topics';
+    const next = input('1');
+    const oldGrant = 'sha256:' + 'a'.repeat(64);
+    let grant: string | null = oldGrant;
+    let human = first;
+    let readable = true;
+    let referenceReadable = true;
+    const brand = createAccountBrandMedia(
+      ctx,
+      {
+        input: () => human.id,
+        grant: async () => grant,
+        read: vi.fn(async (_agent, _grant, args) =>
+          readable && args && typeof args === 'object' && 'history' in args
+            ? (args.history as BrandMediaHistoryProof[]).filter(
+                ({ kind }) => kind !== 'link' || referenceReadable,
+              )
+            : [],
+        ),
+      },
+      lifetime.signal,
+      accountBrandMediaDescriptor,
+    );
+    const append = { surfaceOp: 'append' } as const;
+    try {
+      session.append('turn/start', { turn: 1 });
+      session.append('user/message', first, append);
+      const source = { provider: 'openai-codex', model: 'gpt-6.2-sol' };
+      const options = {
+        ...source,
+        sessionId: agent.id,
+        signal: new AbortController().signal,
+        messages: [first],
+        tools: [
+          accountBrandMediaDescriptor.readTool,
+          ...[
+            'schedule_create',
+            'schedule_update',
+            'schedule_list',
+            'web_search',
+          ].map((name) => ({ name, description: name, parameters: {} })),
+        ],
+      } satisfies GenerateOptions;
+      await brand.observe(agent, options.signal);
+      const original = await brand.prepare(options, joinContextSections);
+      const brandMediaGrant = brandMediaHistoryGrants.get(original.request);
+      expect(original.memoryFrames).toEqual([]);
+      expect(brandMediaGrant).toEqual({
+        sessionId: agent.id,
+        grant: oldGrant,
+        version: 1,
+        human: true,
+        replayed: false,
+        history: [],
+      });
+      const memoryDigest = 'sha256:' + 'b'.repeat(64);
+      const record = (step: number, confirmed = true) => {
+        const { seq } = session.append('step/start', { turn: 1, step });
+        const proof = {
+          phase: 'assistant',
+          anchor: seq,
+          claims: {},
+          disclosurePolicy: accountDisclosurePolicy,
+          brandMediaGrant,
+          ...(confirmed && { modelMemoryDigest: memoryDigest }),
+        } as const;
+        appendPluginRecord(session, accountHistoryRecord, proof);
+      };
+      const callId = 'brand-lookup' as ToolCallId;
+      const call = createAssistantMessage({
+        source,
+        content: [
+          ...(sourceKind === 'reference'
+            ? [{ type: 'text' as const, text: '资料链接的可见正文' }]
+            : []),
+          {
+            type: 'tool-call',
+            id: callId,
+            name: wire,
+            arguments: JSON.stringify({ view }),
+          },
+        ],
+      });
+      const result = createToolResultMessage({
+        callId,
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify({
+              view,
+              items:
+                sourceKind === 'records' || sourceKind === 'reference'
+                  ? [
+                      {
+                        id: fileId,
+                        revision: 1,
+                        instanceId: fileId,
+                        workspaceId: fileId,
+                        sourceRunId: fileId,
+                        direction: 'Fixture brand topic',
+                        references: [],
+                        createdAt: '2026-12-01T12:00:00.000Z',
+                        updatedAt: '2026-12-01T12:00:00.000Z',
+                        candidate: {
+                          title: '企业内部选题材料',
+                          summary: 'fixture',
+                        },
+                      },
+                    ]
+                  : [],
+              ...(view === 'topics' && { nextCursor: null }),
+            }),
+          },
+        ],
+        isError: false,
+      });
+      const answer = createAssistantMessage({
+        source,
+        content: [{ type: 'text', text: '1. 敦煌的一天\n2. 展览背后的团队' }],
+      });
+      record(1);
+      session.append(
+        'assistant/message',
+        { turn: 1, step: 1, message: call, stream: [] },
+        append,
+      );
+      session.append(
+        'tool/result',
+        { turn: 1, step: 1, message: result },
+        append,
+      );
+      session.append('step/end', { turn: 1, step: 1 });
+      if (sourceKind === 'records' || sourceKind === 'reference') {
+        const resumeStep = () =>
+          brand.prepare(
+            {
+              ...options,
+              messages: [first, call, result],
+            },
+            joinContextSections,
+          );
+        const current = await resumeStep();
+        expect(current.request.messages).toContainEqual(result);
+        expect(current.history).toEqual(
+          expect.arrayContaining([{ kind: 'topic', id: fileId, revision: 1 }]),
+        );
+        expect(current.request.tools?.map(({ name }) => name)).toEqual([
+          wire,
+          'schedule_list',
+        ]);
+        expect(brand.blocksProtectedTransfer(agent, options.signal)).toBe(true);
+        if (sourceKind === 'reference') {
+          expect(current.history).toContainEqual(
+            expect.objectContaining({ kind: 'link' }),
+          );
+          referenceReadable = false;
+          const changed = await resumeStep();
+          expect(changed.request.messages).toEqual([first]);
+          expect(changed.history).toBeUndefined();
+          referenceReadable = true;
+        }
+        // The installation stays mounted while the actual record is revoked.
+        readable = false;
+        const denied = await resumeStep();
+        expect(denied.request.messages).toEqual([first]);
+        expect(denied.history).toBeUndefined();
+        readable = true;
+      }
+      const unconfirmed = createAssistantMessage({
+        source,
+        content: [{ type: 'text', text: '没有经过实际模型首写的旧摘要' }],
+      });
+      record(2, false);
+      session.append(
+        'assistant/message',
+        { turn: 1, step: 2, message: unconfirmed, stream: [] },
+        append,
+      );
+      session.append('step/end', { turn: 1, step: 2 });
+      record(3);
+      session.append(
+        'assistant/message',
+        { turn: 1, step: 3, message: answer, stream: [] },
+        append,
+      );
+      session.append('step/end', { turn: 1, step: 3 });
+      session.append('turn/start', { turn: 2 });
+      session.append('user/message', next, append);
+      human = next;
+      const send = async (
+        human = true,
+        tail: GenerateOptions['messages'] = [],
+      ) => {
+        const signal = new AbortController().signal;
+        await brand.observe(agent, signal, true, undefined, undefined, human);
+        return brand.prepare(
+          {
+            ...options,
+            signal,
+            messages: [first, call, result, unconfirmed, answer, next, ...tail],
+          },
+          joinContextSections,
+        );
+      };
+      const live = await send();
+      const historical =
+        sourceKind === 'reference'
+          ? [
+              {
+                ...call,
+                content: [{ type: 'text', text: '资料链接的可见正文' }],
+                source: {
+                  kind: 'model',
+                  provider: source.provider,
+                  model: source.model,
+                },
+              },
+            ]
+          : [];
+      expect(live.request.messages).toEqual([
+        first,
+        ...historical,
+        answer,
+        next,
+      ]);
+      expect(live.memoryFrames).toContainEqual({
+        messageId: answer.id,
+        digest: memoryDigest,
+      });
+      expect(brand.searchGrant(agent, next.id)).toBe(oldGrant);
+      expect(brand.hasProtectedContext(agent, live.request.signal!)).toBe(true);
+      expect(brand.blocksProtectedTransfer(agent, live.request.signal!)).toBe(
+        true,
+      );
+      expect(live.request.tools?.map(({ name }) => name)).toEqual([
+        wire,
+        'schedule_list',
+      ]);
+      expect(projectedBrandRequests.has(live.request)).toBe(false);
+      if (sourceKind === 'records') {
+        expect(live).toMatchObject({
+          history: [{ kind: 'topic', id: fileId, revision: 1 }],
+        });
+        const resumed = 'resumed-look-up' as ToolCallId;
+        const continuation = createAssistantMessage({
+          source,
+          content: [
+            { type: 'text', text: '上一轮的第一个选题是敦煌的一天。' },
+            {
+              type: 'tool-call',
+              id: resumed,
+              name: 'schedule_list',
+              arguments: '{}',
+            },
+          ],
+        });
+        const continuationResult = createToolResultMessage({
+          callId: resumed,
+          content: [{ type: 'text', text: '[]' }],
+          isError: false,
+        });
+        const { seq } = session.append('step/start', { turn: 2, step: 1 });
+        const continuationProof = {
+          phase: 'assistant',
+          anchor: seq,
+          claims: {},
+          disclosurePolicy: accountDisclosurePolicy,
+          brandMediaGrant: brandMediaHistoryGrants.get(live.request),
+          modelMemoryDigest: memoryDigest,
+        } as const;
+        appendPluginRecord(session, accountHistoryRecord, continuationProof);
+        session.append(
+          'assistant/message',
+          {
+            turn: 2,
+            step: 1,
+            message: continuation,
+            stream: [],
+          },
+          append,
+        );
+        session.append(
+          'tool/result',
+          {
+            turn: 2,
+            step: 1,
+            message: continuationResult,
+          },
+          append,
+        );
+        session.append('step/end', { turn: 2, step: 1 });
+        const tail = [continuation, continuationResult];
+        const inTurn = await send(true, tail);
+        expect(inTurn.request.messages).toContainEqual(continuation);
+        expect(inTurn.history).toEqual(live.history);
+        readable = false;
+        expect((await send(true, tail)).request.messages).toEqual([
+          first,
+          next,
+        ]);
+      }
+      if (sourceKind === 'file' || sourceKind === 'reference')
+        expect(live.history).toContainEqual(
+          expect.objectContaining({
+            kind: sourceKind === 'file' ? 'quote' : 'link',
+          }),
+        );
+      if (live.history) {
+        readable = false;
+        expect((await send()).request.messages).toEqual([first, next]);
+      }
+      expect((await send(false)).request.messages).toEqual([first, next]);
+      const otherRoot = readAccountToolDisclosure(
+        session.snapshotEvents(),
+        (name) => name === wire,
+        'brand-media',
+        {
+          sessionId: 'different-root',
+          grant: oldGrant,
+          readTool: wire,
+          dataTools: accountBrandMediaDescriptor.toolNames,
+        },
+      );
+      expect(otherRoot.authorized.size).toBe(0);
+      expect(otherRoot.hidden).toContain(answer.id);
+      grant = null;
+      expect((await send()).request.messages).toEqual([first, next]);
+      grant = 'sha256:' + 'b'.repeat(64);
+      expect((await send()).request.messages).toEqual([first, next]);
+    } finally {
+      lifetime.abort();
+      await ctx.fiber.dispose();
+    }
+  },
+);
+
+const sourceKinds = ['user', 'reminder', 'plain reminder'] as const;
+it.each(sourceKinds)('checks BrandMedia sources (%s)', async (mode) => {
+  const ctx = new Context();
+  await ctx.plugin(ToolRuntime, {});
+  await ctx.plugin(SkillRegistry, {});
+  await ctx.plugin(SystemPrompt, {});
+  await ctx.plugin(SessionStore);
+  const session = ctx.sessions.create(SessionId('ordinary-before-brand'), {});
+  const agent = { id: session.id, session } as Agent;
+  Object.defineProperty(agent, 'ctx', { value: createScope(ctx, agent).ctx });
+  ctx.provide('sessionController', {
+    inspect: async () => ({ events: session.snapshotEvents() }),
+  } as unknown as Context['sessionController']);
+  const lifetime = new AbortController();
+  const signal = lifetime.signal;
+  const append = { surfaceOp: 'append' } as const;
+  const route = { provider: 'openai', model: 'fixture' };
+  const oldGrant = 'sha256:' + 'a'.repeat(64);
+  let grant: string | null = oldGrant;
+  let readable = true;
+  const user = (text: string) =>
+    createUserMessage({
+      source: { kind: 'user' },
+      content: [{ type: 'text', text }],
+    });
+  const link =
+    'https://allricevm.bplabs.xyz/r/' +
+    encodeReferenceShortId('a0000000-0000-4000-8000-000000000001');
+  const hasSource = mode !== 'plain reminder';
+  const first = user(mode === 'user' ? link : '查看今天的提醒。');
+  const record = createEveryScheduleRecord(
+    ScheduleId('native-schedule'),
+    hasSource ? link : '检查今日进展。',
+    60,
+    Date.UTC(2026, 11, 1),
+    '隔离提醒',
+  );
+  const reminder =
+    mode === 'user'
+      ? undefined
+      : createUserMessage({
+          // The public schedule entrypoint omits the runtime source declaration.
+          source: { kind: 'schedule' } as unknown as UserMessage['source'],
+          content: [
+            {
+              type: 'text',
+              text: renderRecurringReminderBatchFraming([
+                { record, occurrenceAt: record.scheduledAt },
+              ]),
+            },
+          ],
+        });
+  const prefix = reminder ? [first, reminder] : [first];
+  const next = user('请继续。');
+  const appendReply = (
+    step: number,
+    text: string,
+    receipt?: {
+      modelMemoryDigest?: string;
+      brandMediaGrant?: {
+        version: 1;
+        sessionId: string;
+        grant: string;
+        human: boolean;
+        replayed: boolean;
+        history: BrandMediaHistoryProof[];
+        memoryDigest?: string;
+      };
+    },
+  ) => {
+    const { seq } = session.append('step/start', { turn: 1, step });
+    if (receipt) {
+      const record = {
+        phase: 'assistant',
+        anchor: seq,
+        claims: {},
+        disclosurePolicy: accountDisclosurePolicy,
+        ...receipt,
+      } as const;
+      appendPluginRecord(session, accountHistoryRecord, record);
+    }
+    const callId = `regular-${step}` as ToolCallId;
+    const assistant = createAssistantMessage({
+      source: route,
+      content: [
+        { type: 'text', text },
+        {
+          type: 'tool-call',
+          id: callId,
+          name: 'schedule_list',
+          arguments: '{}',
+        },
+      ],
+    });
+    const result = createToolResultMessage({
+      callId,
+      content: [{ type: 'text', text: 'Result: ' + text }],
+      isError: false,
+    });
+    session.append(
+      'assistant/message',
+      { turn: 1, step, message: assistant, stream: [] },
+      append,
+    );
+    session.append('tool/result', { turn: 1, step, message: result }, append);
+    session.append('step/end', { turn: 1, step });
+    return [assistant, result] as const;
+  };
+  const brand = createAccountBrandMedia(
+    ctx,
+    {
+      input: () => next.id,
+      grant: async () => grant,
+      read: async (_agent, _grant, args) =>
+        readable && args && typeof args === 'object' && 'history' in args
+          ? args.history
+          : [],
+    },
+    signal,
+    accountBrandMediaDescriptor,
+  );
+  try {
+    session.append('turn/start', { turn: 1 });
+    for (const message of prefix)
+      session.append('user/message', message, append);
+    const ordinary = appendReply(1, '带资料与记忆来源的普通回复', {
+      modelMemoryDigest: 'sha256:' + 'b'.repeat(64),
+      brandMediaGrant: {
+        version: 1,
+        sessionId: agent.id,
+        grant: oldGrant,
+        human: true,
+        replayed: false,
+        history: [],
+      },
+    });
+    const legacy = appendReply(2, '合并输入步骤未记录来源的回复');
+    const repeated = createUserMessage({
+      source: {
+        kind: 'repeat-tool-reminder',
+        form: 'notice',
+        summary: 'schedule_list × 5',
+      },
+      content: [{ type: 'text', text: '工具在引用当时的资料。' }],
+    });
+    session.append('user/message', repeated, append);
+    const unbranded = appendReply(3, '无品牌安装时读到的资料正文', {
+      modelMemoryDigest: 'sha256:' + 'c'.repeat(64),
+    });
+    const olderDigest = 'sha256:' + 'd'.repeat(64);
+    const older = appendReply(4, '旧步骤证明中的记忆内容', {
+      brandMediaGrant: {
+        version: 1,
+        sessionId: agent.id,
+        grant: oldGrant,
+        human: true,
+        replayed: false,
+        history: [],
+        memoryDigest: olderDigest,
+      },
+    });
+    session.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
+    session.append('turn/start', { turn: 2 });
+    session.append('user/message', next, append);
+    const request = {
+      ...route,
+      sessionId: agent.id,
+      messages: [...prefix, ...ordinary, next],
+      signal,
+    } satisfies GenerateOptions;
+    await brand.observe(agent, signal);
+    const live = await brand.prepare(request, joinContextSections);
+    expect(live.request.messages).toEqual(request.messages);
+    if (hasSource)
+      expect(live.history).toContainEqual(
+        expect.objectContaining({ kind: 'link' }),
+      );
+    else expect(live.history).toBeUndefined();
+    expect(
+      readAccountToolDisclosure(
+        session.snapshotEvents(),
+        () => false,
+      ).brandFrames.get(older[0].id)?.memoryDigest,
+    ).toBe(olderDigest);
+    const unproved = await brand.prepare(
+      { ...request, messages: [...prefix, ...legacy, repeated, next] },
+      joinContextSections,
+    );
+    expect(unproved.request.messages).toEqual(
+      hasSource ? [...prefix, next] : [...prefix, ...legacy, repeated, next],
+    );
+    readable = false;
+    const removedSource = await brand.prepare(request, joinContextSections);
+    expect(removedSource.request.messages).toEqual(
+      hasSource ? [...prefix, next] : request.messages,
+    );
+    expect(removedSource.history).toBeUndefined();
+    readable = true;
+    grant = null;
+    await brand.observe(agent, signal);
+    const removedGrant = await brand.prepare(request, joinContextSections);
+    expect(removedGrant.request.messages).toEqual([...prefix, next]);
+    const withoutModule = await brand.prepare(
+      { ...request, messages: [...prefix, ...unbranded, next] },
+      joinContextSections,
+    );
+    expect(withoutModule.request.messages).toEqual(
+      hasSource ? [...prefix, next] : [...prefix, ...unbranded, next],
+    );
+    const compacted = await brand.prepare(
+      {
+        ...request,
+        purpose: 'compaction',
+        messages: [...prefix, ...ordinary, ...legacy, next],
+      },
+      joinContextSections,
+    );
+    expect(compacted.request.messages).toEqual([...prefix, next]);
+    expect(projectedBrandRequests.has(compacted.request)).toBe(true);
+  } finally {
+    lifetime.abort();
+    await ctx.fiber.dispose();
+  }
+});
+
+it('stops a model title for the hidden BrandMedia root before reference issuance', async () => {
+  const ctx = new Context();
+  const signal = new AbortController().signal;
+  const hidden = { id: SessionId('hidden-brand-page') } as Agent;
+  const ordinary = { id: SessionId('ordinary-brand-chat') } as Agent;
+  ctx.provide(
+    'agents',
+    new Map([
+      [hidden.id, hidden],
+      [ordinary.id, ordinary],
+    ]) as unknown as Context['agents'],
+  );
+  const brand = createAccountBrandMedia(
+    ctx,
+    {
+      input: () => undefined,
+      grant: async () => 'sha256:' + 'a'.repeat(64),
+      rootKind: (agent) =>
+        agent.id === hidden.id ? 'brand-media' : 'ordinary',
+      read: vi.fn(),
+    },
+    signal,
+    accountBrandMediaDescriptor,
+  );
+  try {
+    const request = {
+      provider: 'openai-codex',
+      model: 'gpt-6.2-sol',
+      purpose: 'session-title',
+      messages: [],
+      signal,
+    } satisfies GenerateOptions;
+    await expect(
+      brand.prepare({ ...request, sessionId: hidden.id }, joinContextSections),
+    ).rejects.toMatchObject({ name: 'AbortError' });
+    await expect(
+      brand.prepare(
+        { ...request, sessionId: ordinary.id },
+        joinContextSections,
+      ),
+    ).resolves.toMatchObject({ request });
+  } finally {
     await ctx.fiber.dispose();
   }
 });
@@ -510,18 +1186,22 @@ it('withholds BrandMedia-derived history through native compaction and pruning',
       compactionId: ReturnType<typeof CompactionId>,
       turn: number,
       shadowedSeqs: SessionSeq[],
-      source: 'model' | 'static',
+      source: 'model' | 'static' | 'legacy-model',
     ) {
       const start = shadowedSeqs[0]!;
       const end = shadowedSeqs.at(-1)!;
       const opened = session.append('compaction/start', { compactionId, turn });
-      appendPluginRecord(session, accountHistoryRecord, {
+      const proof = {
         phase: 'compaction',
         anchor: opened.seq,
         claims: {},
         disclosurePolicy: accountDisclosurePolicy,
         protectedKinds: ['brand-media'],
-      });
+        ...(source !== 'legacy-model' && {
+          brandMediaCompaction: brandMediaCompactionPolicy,
+        }),
+      } as const;
+      appendPluginRecord(session, accountHistoryRecord, proof);
       const data = {
         compactionId,
         summary: [...message.content],
@@ -533,7 +1213,7 @@ it('withholds BrandMedia-derived history through native compaction and pruning',
         model: 'placeholder',
       };
       const summary =
-        source === 'model'
+        source !== 'static'
           ? session.append('compaction/summary', {
               ...data,
               llmStreamCall: true,
@@ -558,10 +1238,16 @@ it('withholds BrandMedia-derived history through native compaction and pruning',
         { type: 'text', text: 'Private summary from the supplied index' },
       ],
     });
-    addAssistant(memorySummary, 1, 1);
+    const oldMemory = addAssistant(memorySummary, 1, 1);
+    const oldCompactionId = CompactionId('old-memory');
+    const oldCheckpoint = createUserMessage({
+      source: { kind: 'compact-checkpoint', compactionId: oldCompactionId },
+      content: [{ type: 'text', text: 'Old checkpoint repeated the memory' }],
+    });
     const publicCall = assistant('public_tool', 'Public material');
     addAssistant(publicCall, 1, 1);
     const publicResult = addResult('public_tool', 'Long public result', 1, 1);
+    compact(oldCheckpoint, oldCompactionId, 1, [oldMemory.seq], 'legacy-model');
     session.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
     session.append('turn/start', { turn: 2 });
     const brand = addAssistant(priorRead, 2, 1);
@@ -643,6 +1329,7 @@ it('withholds BrandMedia-derived history through native compaction and pruning',
           messages: [
             publicCall,
             pruned,
+            oldCheckpoint,
             checkpoint,
             priorReply,
             goal,

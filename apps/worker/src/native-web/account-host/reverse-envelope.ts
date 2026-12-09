@@ -42,6 +42,7 @@ import {
 import { reverseRequest, type AccountHostReverseCommand } from './wire.js';
 
 const brandMediaReadRejected = '[person-vm] account BrandMedia read rejected';
+const brandMediaAiRejected = '[person-vm] account BrandMedia AI rejected';
 
 export type BrandMediaReadStage =
   | 'guest-generation'
@@ -58,13 +59,30 @@ export function logBrandMediaReadFailure(
   stage: BrandMediaReadStage,
   error?: unknown,
 ) {
+  logBrandMediaFailure(brandMediaReadRejected, stage, error);
+}
+
+export type BrandMediaAiStage =
+  BrandMediaReadStage | 'ticket' | 'accepted-run' | 'settlement';
+
+export function logBrandMediaAiFailure(
+  stage: BrandMediaAiStage,
+  error?: unknown,
+) {
+  logBrandMediaFailure(brandMediaAiRejected, stage, error);
+}
+
+function logBrandMediaFailure(message: string, stage: string, error?: unknown) {
   const code = error instanceof Error && 'code' in error ? error.code : null;
-  console.warn(brandMediaReadRejected, {
+  console.warn(message, {
     stage,
     ...(error !== undefined && {
       code:
         code === 'authorization_denied' ||
         code === 'source_unavailable' ||
+        code === 'source_changed' ||
+        code === 'source_reference_invalid' ||
+        code === 'version_conflict' ||
         code === '55P03' ||
         code === '57014' ||
         code === 'AUTHORIZATION_DENIED' ||
@@ -96,12 +114,20 @@ const brandMediaReadSchemaPaths = new Set([
   'args.read.input.cursor.id',
 ]);
 
-function logBrandMediaReadSchemaFailure(error: z.ZodError) {
+export function logBrandMediaAiOutputFailure(error: z.ZodError) {
+  logBrandMediaSchemaFailure(brandMediaAiRejected, error, 'args.output');
+}
+
+function logBrandMediaSchemaFailure(
+  message: string,
+  error: z.ZodError,
+  output?: string,
+) {
   const issue = error.issues[0];
   const path = issue?.path.map(String).join('.') ?? '';
-  console.warn(brandMediaReadRejected, {
+  console.warn(message, {
     stage: 'request-schema',
-    zodPath: brandMediaReadSchemaPaths.has(path) ? path : '$',
+    zodPath: output ?? (brandMediaReadSchemaPaths.has(path) ? path : '$'),
     issueCode: issue?.code ?? 'unknown',
   });
 }
@@ -177,13 +203,12 @@ export function createAccountHostReverseService(
       const raw: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'));
       const parsed = reverseRequest.safeParse(raw);
       if (!parsed.success) {
-        if (
-          raw &&
-          typeof raw === 'object' &&
-          'command' in raw &&
-          raw.command === 'brand-media'
-        )
-          logBrandMediaReadSchemaFailure(parsed.error);
+        if (raw && typeof raw === 'object' && 'command' in raw) {
+          if (raw.command === 'brand-media')
+            logBrandMediaSchemaFailure(brandMediaReadRejected, parsed.error);
+          else if (raw.command === 'brand-media-ai')
+            logBrandMediaSchemaFailure(brandMediaAiRejected, parsed.error);
+        }
         throw parsed.error;
       }
       const body = parsed.data;
@@ -195,6 +220,9 @@ export function createAccountHostReverseService(
         bytes > 4096 &&
         !(
           body.command === 'brand-media-ai' ||
+          (body.command === 'brand-media' &&
+            'history' in body.args.read.input &&
+            bytes <= accountTeamHistoryReferenceLimit) ||
           (historyBytes > 0 &&
             historyBytes <= accountTeamHistoryReferenceLimit &&
             bytes - historyBytes <= 4096) ||
@@ -204,6 +232,7 @@ export function createAccountHostReverseService(
         throw denied();
       const job = entry.job;
       const brandRead = body.command === 'brand-media';
+      const brandAi = body.command === 'brand-media-ai';
       const turnRead =
         body.command === 'read-turn-prep' ||
         body.command === 'read-turn-dispatch';
@@ -272,11 +301,13 @@ export function createAccountHostReverseService(
         }
         if (body.generation !== entry.host.generation) {
           if (brandRead) logBrandMediaReadFailure('guest-generation');
+          if (brandAi) logBrandMediaAiFailure('guest-generation');
           if (waitsForReadAuthority) throw rejectGuestRead('exact-host');
           throw denied();
         }
         if (!job) {
           if (brandRead) logBrandMediaReadFailure('guest-generation');
+          if (brandAi) logBrandMediaAiFailure('guest-generation');
           if (waitsForReadAuthority) {
             const failure = unavailable();
             logGuestReadFailure('exact-host', failure, signal);
@@ -366,6 +397,7 @@ export function createAccountHostReverseService(
           if (!sessionRead && !watchesToolGrants) await verify(signal);
         } catch (error) {
           if (brandRead) logBrandMediaReadFailure('resolve-authority', error);
+          if (brandAi) logBrandMediaAiFailure('resolve-authority', error);
           throw error;
         }
         const id =
@@ -445,6 +477,7 @@ export function createAccountHostReverseService(
         const origin = bindingPending ? null : lookupResult;
         if (!finishing && !origin && !bindingPending) {
           if (brandRead) logBrandMediaReadFailure('root-origin');
+          if (brandAi) logBrandMediaAiFailure('root-origin');
           if (waitsForReadAuthority) throw rejectGuestRead('root-origin');
           throw denied();
         }
@@ -481,13 +514,14 @@ export function createAccountHostReverseService(
             },
           }),
           assertCurrent: turnRead ? assertAdmission : verify,
-          ...((brandRead || waitsForReadAuthority) && {
+          ...((brandRead || brandAi || waitsForReadAuthority) && {
             onAuthorizationFailure(
               error: unknown,
               active: AbortSignal,
             ): 'DENIED' | void {
               if (brandRead)
                 logBrandMediaReadFailure('egress-admission', error);
+              if (brandAi) logBrandMediaAiFailure('egress-admission', error);
               logGuestReadFailure('egress-admission', error, active);
               if (
                 waitsForReadAuthority &&

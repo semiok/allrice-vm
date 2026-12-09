@@ -23,6 +23,36 @@ export const BrandMediaToolReadSchema = z
       .optional(),
   })
   .strict();
+
+/** Private account-model disclosure. Selectors locate data; A5 independently
+ * checks the current reader before disclosing any derived text. */
+const brandMediaHistoryRecord = z.strictObject({
+  id: z.uuid(),
+  revision: z.int().positive(),
+});
+export const BrandMediaHistoryProofSchema = z.discriminatedUnion('kind', [
+  brandMediaHistoryRecord.extend({ kind: z.literal('topic') }),
+  brandMediaHistoryRecord.extend({ kind: z.literal('article') }),
+  z.strictObject({
+    kind: z.literal('quote'),
+    encoded: z.string().min(1).max(2_048),
+  }),
+  z.strictObject({
+    kind: z.literal('link'),
+    url: z.string().min(1).max(2_048),
+  }),
+]);
+export type BrandMediaHistoryProof = z.infer<
+  typeof BrandMediaHistoryProofSchema
+>;
+export const brandMediaHistoryLimit = 256;
+export const BrandMediaHistoryReadSchema = z.strictObject({
+  history: z
+    .array(BrandMediaHistoryProofSchema)
+    .min(1)
+    .max(brandMediaHistoryLimit),
+});
+export type BrandMediaMemoryFrames = { messageId: string; digest: string }[];
 export const BrandMediaToolArticleSchema = z
   .object({
     articleId: z.uuid(),
@@ -114,13 +144,14 @@ export const brandMediaTools = [
 ] as const;
 export type BrandMediaToolName =
   (typeof brandMediaTools)[number]['canonicalName'];
-/** The current DSH public parameter DSL uses a property map with required on
- * each property. Derive it from the same JSON schema instead of retyping args. */
+/** Project to DSH's public defineTool parameter DSL. The Broker registers
+ * these maps through defineTool; business validation stays in Zod. */
 export function brandMediaNativeParameters(input: z.ZodType) {
   type Node = {
     type?: string;
     description?: string;
     enum?: unknown[];
+    const?: unknown;
     properties?: Record<string, Node>;
     required?: string[];
     items?: Node;
@@ -140,12 +171,11 @@ export function brandMediaNativeParameters(input: z.ZodType) {
     type: node.type,
     ...(node.description ? { description: node.description } : {}),
     ...(node.enum ? { enum: node.enum } : {}),
+    ...(node.const !== undefined ? { const: node.const } : {}),
     ...(node.type === 'object'
       ? { properties: properties(node), additionalProperties: false }
       : {}),
     ...(node.items ? { items: project(node.items) } : {}),
   });
-  // Lengths/UUID formats remain enforced by the one Zod validator. The public
-  // native DSL supports value types/enums and per-property requiredness only.
   return properties(schema);
 }

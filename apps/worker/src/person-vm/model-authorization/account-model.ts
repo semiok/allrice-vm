@@ -7,8 +7,11 @@ import {
   DEntryDelegationOriginSchema,
   DEntryGoalModelReceiptSchema,
   DEntryTeamReturnAuthorizationSchema,
+  decodeEmployeeFileMention,
   sameDEntryAccountHost,
   sameDEntryAccountVm,
+  type BrandMediaHistoryProof,
+  type ContentPrincipal,
   type DEntryGoalModelReceipt,
   type RequestContext,
 } from '@allrice/contracts';
@@ -16,6 +19,7 @@ import {
   assertDEntryBusinessRunOrigin,
   assertDEntryAccountHostWriter,
   assertBrandMediaAiTicket,
+  authorizeAccountBrandMediaHistory,
   lockBrandMediaAiSettlement,
   readBrandMediaAiSourceDeadline,
   createApplicationBuiltinModuleAuthority,
@@ -141,6 +145,7 @@ export function createProductionAccountModel(
       teamHistoryReturns?: TeamHistoryReturn[];
       subagentGrantEpoch?: string;
       brandMediaGrant?: string;
+      brandMediaHistory?: BrandMediaHistoryProof[];
     },
     kind: NativeModelAttemptKind,
     caller: AbortSignal,
@@ -823,6 +828,40 @@ export function createProductionAccountModel(
       );
     }
     const brandMediaAi = task.input.brandMediaAi;
+    const brandMediaHistoryScope =
+      wanted.brandMediaGrant &&
+      request.source.kind === 'human' &&
+      task.input.teamReturnToLead !== true &&
+      !brandMediaAi &&
+      !parent &&
+      !rootRelay &&
+      !messages &&
+      !goalInput &&
+      kind === 'assistant';
+    if (wanted.brandMediaHistory && !brandMediaHistoryScope) return denied();
+    const mentions = new Set(
+      wanted.brandMediaHistory?.flatMap((proof) => {
+        if (proof.kind === 'link') return ['material'];
+        if (proof.kind !== 'quote') return [];
+        try {
+          const mention = decodeEmployeeFileMention(proof.encoded);
+          if (mention) return [mention.pin.kind];
+        } catch {
+          return denied();
+        }
+        return denied();
+      }),
+    );
+    if (mentions.has('material'))
+      await modules.require(
+        { moduleId: 'enterprise-materials', context, identity },
+        active,
+      );
+    if (mentions.has('deliverable'))
+      await modules.require(
+        { moduleId: 'deliverables', context, identity },
+        active,
+      );
     if (
       brandMediaAi &&
       (!wanted.brandMediaGrant ||
@@ -831,8 +870,13 @@ export function createProductionAccountModel(
         messages ||
         goalInput ||
         kind !== 'assistant')
-    )
+    ) {
+      console.warn('[person-vm] BrandMedia AI model authorization denied', {
+        purpose: kind,
+        hasBrandMediaGrant: Boolean(wanted.brandMediaGrant),
+      });
       return denied();
+    }
     async function assertTask(signal: AbortSignal, tx?: BusinessTransaction) {
       const current = await readAdmission(tx);
       if (current?.id !== exactTaskId || current.claimId !== exactClaimId)
@@ -854,6 +898,7 @@ export function createProductionAccountModel(
     async function assertPluginGrants(
       signal: AbortSignal,
       tx?: BusinessTransaction,
+      readLockedPrincipal?: () => Promise<ContentPrincipal | null>,
     ) {
       let assertSourcesCurrent: (() => void) | undefined;
       if (brandMediaAi) {
@@ -894,6 +939,19 @@ export function createProductionAccountModel(
             tx !== undefined,
           );
           if (grant !== wanted.brandMediaGrant) return denied();
+          if (wanted.brandMediaHistory) {
+            const history = await authorizeAccountBrandMediaHistory(
+              sql,
+              context,
+              teamEmployee,
+              wanted.brandMediaHistory,
+              tx !== undefined,
+              readLockedPrincipal,
+            );
+            if (history.allowed.length !== wanted.brandMediaHistory.length)
+              return denied();
+            assertSourcesCurrent = history.assertCurrent;
+          }
           active.throwIfAborted();
         }
         if (wanted.subagentGrantEpoch) {
@@ -1216,12 +1274,17 @@ export function createProductionAccountModel(
     async function lockPluginModelDispatch(
       signal: AbortSignal,
       tx: BusinessTransaction,
+      readLockedPrincipal?: () => Promise<ContentPrincipal | null>,
     ) {
       const pinned = wanted.managed ? firstWrite.getStore() : undefined;
       if (wanted.managed && (!pinned || pinned.attempt !== attempt))
         return denied();
       pinned?.signal.throwIfAborted();
-      const assertCurrent = await assertPluginGrants(signal, tx);
+      const assertCurrent = await assertPluginGrants(
+        signal,
+        tx,
+        readLockedPrincipal,
+      );
       if (teamReturnTask && !wanted.teamGrantEpoch)
         await assertFirstWriteRecipient(signal, tx);
       if (!pinned) return assertCurrent;
@@ -1230,11 +1293,19 @@ export function createProductionAccountModel(
         assertCurrent?.();
       };
     }
-    async function lockAdmission(signal: AbortSignal, tx: BusinessTransaction) {
+    async function lockAdmission(
+      signal: AbortSignal,
+      tx: BusinessTransaction,
+      readLockedPrincipal?: () => Promise<ContentPrincipal | null>,
+    ) {
       using authorization = createLinkedAbortSignal([signal, guest.revoked]);
       const active = authorization.signal;
       await lockVocationalAdmission(active, tx);
-      const assertCurrent = await lockPluginModelDispatch(active, tx);
+      const assertCurrent = await lockPluginModelDispatch(
+        active,
+        tx,
+        readLockedPrincipal,
+      );
       if (!assertCurrent) return;
       return () => {
         signal.throwIfAborted();

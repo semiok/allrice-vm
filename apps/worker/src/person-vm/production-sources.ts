@@ -5,6 +5,7 @@ import {
   type ModelGatewayAuthority,
 } from '@allrice/model-gateway';
 import type { PersonVmRuntimePort } from '@allrice/person-vm';
+import type { ContentPrincipal } from '@allrice/contracts';
 import type { ManagedHostService } from '@allrice/egress-gateway';
 import type { ModelCallBinding } from '@allrice/model-gateway';
 import {
@@ -92,10 +93,15 @@ export function createProductionAccountModelDispatch(
             ? undefined
             : transaction
               ? execution.teamModelDispatchGuard?.(call, current)
-              : (locked, writer) => {
+              : (locked, writer, readLockedPrincipal) => {
                   if (!execution.lockAccountExecution)
                     throw new ModelGatewayError('AUTHORIZATION_DENIED');
-                  return execution.lockAccountExecution(call, writer, locked);
+                  return execution.lockAccountExecution(
+                    call,
+                    writer,
+                    locked,
+                    readLockedPrincipal,
+                  );
                 },
         );
       if (call.provider === 'openai' && call.accountModelSelection) {
@@ -163,6 +169,8 @@ export interface ProductionNativeModelExecution {
           tx: NonNullable<
             Parameters<typeof withDEntryAccountFirstModelDispatch>[4]
           >,
+          writer?: AbortSignal,
+          readLockedPrincipal?: () => Promise<ContentPrincipal | null>,
         ) => Promise<void | (() => void)>)
       | undefined;
     lockAccountExecution?(
@@ -171,6 +179,7 @@ export interface ProductionNativeModelExecution {
       transaction: NonNullable<
         Parameters<typeof withDEntryAccountFirstModelDispatch>[4]
       >,
+      readLockedPrincipal?: () => Promise<ContentPrincipal | null>,
     ): Promise<void | (() => void)>;
   };
   attach(

@@ -32,6 +32,14 @@ import { waitForPromptFact } from '../src/native-web/prompt-observation.js';
 import { createAccountTaskObserver } from '../src/native-web/account-task-observer.js';
 import type { NativeInboxLookup } from '../src/native-web/account-guest-control.js';
 
+function strictArguments(output: BrandMediaAiOutput) {
+  return JSON.stringify({
+    candidates: output.candidates ?? null,
+    draft: output.draft ?? null,
+    image: output.image ?? null,
+  });
+}
+
 /** The macOS Host fixture proxies the same control commands into the Worker.
  * The model is synthetic, but rc.2 owns the tool, prompt and conversation. */
 export async function openBrandMediaNativeFixture(input: {
@@ -125,7 +133,7 @@ export async function openBrandMediaNativeFixture(input: {
           );
           tool = {
             name: brandMediaAiTool,
-            argumentsDelta: JSON.stringify(current.ai.output),
+            argumentsDelta: strictArguments(current.ai.output),
           };
         } else if (current.ai) {
           expect(body.tools ?? []).toEqual([]);
@@ -259,6 +267,8 @@ export async function openBrandMediaNativeFixture(input: {
       await f.owner.createRootFor(context, { sessionId }, signal),
     ).toMatchObject({ ok: true, value: { sessionId } });
     if (input.meter) {
+      const needsCorrection = (ai: Turn['ai']) =>
+        ai?.output.candidates?.length === 2;
       const stream: GatewayProvider['stream'] = async function* (
         _call,
         request,
@@ -266,19 +276,27 @@ export async function openBrandMediaNativeFixture(input: {
         const current = turn;
         const ai = current?.ai;
         if (!current || !ai) throw Error('Missing BrandMedia test turn');
-        if (++current.rounds === 1) {
+        const round = ++current.rounds;
+        const correct = needsCorrection(ai);
+        if (round === 1 || (correct && round === 2)) {
           expect(request.tools?.map(({ name }) => name)).toEqual([
             brandMediaAiTool,
           ]);
           expect(JSON.stringify(request.messages)).toContain(
             JSON.stringify(ai.text).slice(1, -1),
           );
+          if (round === 2)
+            expect(JSON.stringify(request.messages)).toContain(
+              '选题用 candidates，撰稿或改稿用 draft，配图用 image=true',
+            );
           yield {
             type: 'tool-call-delta',
             index: 0,
             id: ToolCallId(randomUUID()),
             name: brandMediaAiTool,
-            argumentsDelta: JSON.stringify(ai.output),
+            argumentsDelta: strictArguments(
+              correct && round === 1 ? { image: true } : ai.output,
+            ),
           };
           yield { type: 'finish', reason: { kind: 'tool-calls' } };
           return;
@@ -301,12 +319,21 @@ export async function openBrandMediaNativeFixture(input: {
         verifyWireInput(text, tools) {
           const material = turn?.ai?.wireMaterials;
           const first = turn?.rounds === 0;
+          const correcting = turn?.rounds === 1 && needsCorrection(turn.ai);
           expect(tools ?? []).toEqual(
-            first
+            first || correcting
               ? [
                   expect.objectContaining({
                     type: 'function',
                     name: brandMediaAiTool,
+                    parameters: expect.objectContaining({
+                      properties: expect.objectContaining({
+                        image: expect.objectContaining({
+                          type: 'boolean',
+                          const: true,
+                        }),
+                      }),
+                    }),
                   }),
                 ]
               : [],

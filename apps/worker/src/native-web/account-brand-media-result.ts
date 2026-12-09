@@ -7,7 +7,6 @@ import {
   type CodexImageReceipt,
 } from '@allrice/contracts';
 import {
-  BrandMediaError,
   brandMediaAiScope,
   brandMediaAiThread,
   DataAccessError,
@@ -48,7 +47,11 @@ type Authority = <T>(
   ) => Promise<T>,
 ) => Promise<T>;
 
-const invalid = () => new BrandMediaError('source_reference_invalid');
+export class BrandMediaAiOutputMismatch extends Error {
+  constructor() {
+    super('BrandMedia output does not match the admitted operation');
+  }
+}
 const imageRefusalCodes = new Set([
   'IMAGE_AUTH_REQUIRED',
   'IMAGE_SEND_AUTHORITY_DENIED',
@@ -68,20 +71,18 @@ export async function deliverAccountBrandMedia(
   const initial = await db.begin((tx) =>
     current(tx, async (context, ticket, runId) => {
       const scope = brandMediaAiScope(ticket);
-      const receipt = await readBrandMediaAiReceipt(tx, scope, runId);
+      const receipt =
+        ticket.input.operation === 'topics' && output.candidates
+          ? await settleBrandMediaAi(tx, ticket, runId, output)
+          : await readBrandMediaAiReceipt(tx, scope, runId);
       return { context, ticket, runId, scope, receipt };
     }),
   );
   if (initial.receipt) return { state: initial.receipt.state };
   const { ticket, runId, scope } = initial;
   signal.throwIfAborted();
-  if (ticket.input.operation === 'topics') {
-    if (!output.candidates) throw invalid();
-    const receipt = await db.begin((tx) =>
-      current(tx, () => settleBrandMediaAi(tx, ticket, runId, output)),
-    );
-    return { state: receipt.state };
-  }
+  if (ticket.input.operation === 'topics')
+    throw new BrandMediaAiOutputMismatch();
   type Tx = Parameters<typeof settleBrandMediaAi>[0];
   const write = (
     bytes: Uint8Array,
@@ -101,7 +102,7 @@ export async function deliverAccountBrandMedia(
       signal,
     );
   if (ticket.input.operation !== 'image') {
-    if (!output.draft) throw invalid();
+    if (!output.draft) throw new BrandMediaAiOutputMismatch();
     const receipt = await write(
       Buffer.from(output.draft.text),
       'text',
@@ -110,7 +111,7 @@ export async function deliverAccountBrandMedia(
     return { state: receipt.state };
   }
 
-  if (!output.image) throw invalid();
+  if (!output.image) throw new BrandMediaAiOutputMismatch();
   const description = ticket.input.description;
   const claim = await db.begin((tx) =>
     current(tx, async (context) => {
