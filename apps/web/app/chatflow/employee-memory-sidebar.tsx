@@ -366,16 +366,14 @@ function Sidebar(props: Props) {
             </button>
             {row.state === 'pending' && (
               <>
-                <Button
+                <button
                   type="button"
-                  variant="outline"
-                  size="sm"
                   className={css.confirm}
                   disabled={busy || full || !available}
                   onClick={() => void mutate(() => props.onConfirm(row))}
                 >
                   确认
-                </Button>
+                </button>
                 <button
                   type="button"
                   className={css.remove}

@@ -797,7 +797,13 @@ suite('candidate memory: real auth/API/PG + both product hosts', () => {
         .last();
       const appearance = (button: Element) => {
         const style = getComputedStyle(button);
-        return [style.borderTop, style.borderRadius, style.font, style.height];
+        return [
+          style.borderTop,
+          style.borderRadius,
+          style.backgroundColor,
+          style.font,
+          style.padding,
+        ];
       };
       await ui.page.mouse.move(0, 0);
       expect(await retry.evaluate(appearance)).toEqual(
