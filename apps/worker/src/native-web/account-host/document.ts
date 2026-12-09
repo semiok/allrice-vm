@@ -7,7 +7,13 @@ import type {
 } from '@allrice/contracts';
 import {
   assertDEntryA2WriteOpen,
+  assertDEntryAccountHostReader,
+  DEntryA2WriteFrozenError,
+  getDatabase,
+  hasDEntryAccountSourcesA2Freeze,
   readCurrentPersonVmWakeEmployee,
+  withDEntryAccountReadPublication,
+  withDEntryBusinessAuthority,
 } from '@allrice/database';
 import { createDEntryEmployeeSessionGate } from '@allrice/d-entry-principal/policy';
 import {
@@ -115,31 +121,73 @@ export function createAccountHostDocument(
       request: AccountPreviewRequest,
       signal: AbortSignal,
     ): Promise<ReturnType<typeof accountPreviewPath>> => {
-      await assertCurrent(context, signal);
-      const path = await withAccountSessionAuthority(
-        entry,
-        context,
-        rootSessionId,
+      assertContext(context);
+      using checkingLink = createLinkedAbortSignal([
+        owner.revoked,
+        entry.stop.signal,
         signal,
-        async ({ origin }, tx) => {
-          await assertDEntryA2WriteOpen(tx, origin.session);
-          const result = accountPreviewPath(
-            origin.session.cwd,
-            request.path,
-            request.baseFile,
-          );
-          const employeeId = result.relative.split('/')[0]!;
-          const recipient = await readCurrentPersonVmWakeEmployee(
-            tx,
-            entry.host,
-            employeeId,
-          );
-          if (!recipient) throw denied();
-          return result;
+      ]);
+      const checking = checkingLink.signal;
+      if (entries.get(entry.host.personId) !== entry || entry.owner !== owner)
+        throw unavailable();
+      return withDEntryBusinessAuthority(
+        {
+          address: {
+            organizationId: entry.host.organizationId,
+            personId: entry.host.personId,
+            vmId: entry.host.vmId,
+            nativeSessionId: rootSessionId,
+          },
+          host: entry.host,
+          source: { kind: 'human', context },
         },
+        checking,
+        ({ origin }, tx, active) =>
+          PostgresPersonVmStore.withDedicatedReads(async () => {
+            if (origin.session.workspaceId !== args.workspaceId) throw denied();
+            const result = accountPreviewPath(
+              origin.session.cwd,
+              request.path,
+              request.baseFile,
+            );
+            const employeeId = result.relative.split('/')[0]!;
+            const a2Ids = [origin.session.employeeInstanceId];
+            if (employeeId !== origin.session.employeeInstanceId) {
+              const recipient = await readCurrentPersonVmWakeEmployee(
+                tx,
+                entry.host,
+                employeeId,
+                'publication',
+                active,
+              );
+              if (
+                !recipient ||
+                recipient.workspaceId !== origin.session.workspaceId
+              )
+                throw denied();
+              a2Ids.push(recipient.employeeInstanceId);
+            }
+            if (
+              await hasDEntryAccountSourcesA2Freeze(tx, origin.session, a2Ids)
+            )
+              throw new DEntryA2WriteFrozenError();
+            return result;
+          }),
+        (run) =>
+          withDEntryAccountReadPublication(
+            getDatabase(),
+            checking,
+            async (tx, read) => {
+              await assertDEntryAccountHostReader(
+                tx,
+                entry.host,
+                args.jobId,
+                read.signal,
+              );
+              return run(tx);
+            },
+          ),
       );
-      await assertCurrent(context, signal);
-      return path;
     };
     await awaitAccountVmShortRead(opening, () =>
       assertCurrent(args.context, opening),
@@ -366,6 +414,7 @@ export function createAccountHostDocument(
         rootSessionId: string,
         request: AccountPreviewRequest,
         signal: AbortSignal,
+        options?: { verifyAfterRead?: boolean },
       ) {
         const path = await authorizePreview(
           context,
@@ -405,6 +454,7 @@ export function createAccountHostDocument(
           request.length,
         );
         if (
+          options?.verifyAfterRead !== false &&
           (await authorizePreview(context, rootSessionId, request, signal))
             .absolute !== path.absolute
         )

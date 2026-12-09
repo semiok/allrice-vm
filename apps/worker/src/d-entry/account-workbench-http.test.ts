@@ -2103,6 +2103,7 @@ it.each([
       employeeRevision: 1,
       threadId: randomUUID(),
       nativeSessionId: 'root-session',
+      a2WriteOpen: true as const,
     };
     f.assertCurrent.mockImplementation(async () => {
       captureDEntryAccountPublicationOwner(owner, rootSource);
@@ -2241,6 +2242,32 @@ it.each([
     expect(await revoked.text()).not.toContain('protected-preview-secret');
     expect(revokedRelease).toHaveBeenCalledOnce();
     expect(events).toEqual(['release']);
+
+    // A preview guard whose captured source omits a2WriteOpen must be denied.
+    const unverifiedRelease = vi.fn();
+    const unverifiedReply = Response.json({
+      type: 'server-response',
+      rpcId: 'no-a2',
+      result: { ok: true, value: { text: 'should-not-publish' } },
+    });
+    accountResponseGuard.set(unverifiedReply, {
+      async verify() {},
+      release: unverifiedRelease,
+    });
+    f.rpc.mockImplementationOnce(async () => {
+      captureDEntryAccountPublicationSource(() => ({
+        employeeInstanceId: rootSource.employeeInstanceId,
+        employeeVersionId: rootSource.employeeVersionId,
+        employeeRevision: rootSource.employeeRevision,
+        threadId: rootSource.threadId,
+        nativeSessionId: rootSource.nativeSessionId,
+      }));
+      return unverifiedReply;
+    });
+    const missingA2 = await postPreview(endpoint);
+    expect(missingA2.status).toBe(404);
+    expect(await missingA2.text()).not.toContain('should-not-publish');
+    expect(unverifiedRelease).toHaveBeenCalledOnce();
 
     // A non-preview guard under captured publication owner must still be denied.
     const teamRelease = vi.fn();

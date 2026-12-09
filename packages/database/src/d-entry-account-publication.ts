@@ -70,6 +70,7 @@ const sourceSchema = z.object({
   nativeRowVersion: z.string().optional(),
   modelSelectionRevision: z.int().nonnegative().nullable().optional(),
   modelRoutes: z.array(modelRouteSchema).optional(),
+  a2WriteOpen: z.literal(true).optional(),
 });
 
 export const DEntryAccountPublicationSchema = z.strictObject({
@@ -369,6 +370,46 @@ export async function explainDEntryAccountBrowserDenial(
   throw Error('D_ENTRY_ACCOUNT_BROWSER_DENIAL_UNCONFIRMED');
 }
 
+/** Check active A2 write-revocation freezes for locked employee instances.
+ * Call in a fresh statement after acquiring parent FOR SHARE locks so any
+ * concurrent revoker that committed a freeze without modifying parent rows is
+ * observed before bytes leave Worker or Web. */
+export async function hasDEntryAccountSourcesA2Freeze(
+  tx: TransactionSql,
+  scope: { organizationId: string; workspaceId: string; personId: string },
+  employeeInstanceIds: readonly string[],
+): Promise<boolean> {
+  if (!employeeInstanceIds.length) return false;
+  const ids = [...new Set(employeeInstanceIds)].sort();
+  const [frozen] = await tx`
+    select 1 from allrice_employee_instances i
+    join allrice_employee_assignments a on a.id=i.assignment_id
+    where i.id=any(${ids}::uuid[])
+      and i.organization_id=${scope.organizationId}
+      and i.workspace_id=${scope.workspaceId}
+      and i.owner_id=${scope.personId}
+      and exists (
+        select 1 from allrice_d_entry_a2_revocation_freezes f
+        where f.organization_id=i.organization_id and (
+          (f.scope_kind='instance' and f.workspace_id=i.workspace_id and f.subject_id=i.id)
+          or (f.scope_kind='assignment' and f.workspace_id=i.workspace_id and f.subject_id=a.employee_id)
+          or (f.scope_kind='member' and f.subject_id=i.owner_id
+            and (f.workspace_id is null or f.workspace_id=i.workspace_id))
+        ) and (f.retry_until>clock_timestamp() or exists (
+          select 1 from allrice_d_entry_a2_write_operations w
+          where w.organization_id=f.organization_id and w.finished_at is null
+            and w.registration_seq<=f.cutoff and (
+              (f.scope_kind='instance' and w.workspace_id=f.workspace_id and w.employee_instance_id=f.subject_id)
+              or (f.scope_kind='assignment' and w.workspace_id=f.workspace_id and w.employee_id=f.subject_id)
+              or (f.scope_kind='member' and w.person_id=f.subject_id
+                and (f.workspace_id is null or w.workspace_id=f.workspace_id))
+            )
+        ))
+      )
+    limit 1`;
+  return Boolean(frozen);
+}
+
 async function lockSources(
   tx: TransactionSql,
   scope: DEntryAccountPublication,
@@ -477,6 +518,22 @@ async function lockSources(
     )
       return deny();
   }
+  const a2Ids = [
+    ...new Set(
+      sources
+        .filter((source) => source.a2WriteOpen)
+        .map((source) => source.employeeInstanceId),
+    ),
+  ].sort();
+  if (
+    a2Ids.length &&
+    (await hasDEntryAccountSourcesA2Freeze(
+      tx,
+      { organizationId, workspaceId, personId },
+      a2Ids,
+    ))
+  )
+    return deny();
   const roots = threads.filter(
     (source) => source.nativeSessionId !== undefined,
   );

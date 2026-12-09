@@ -2045,16 +2045,19 @@ export function createDEntryAccountWorkbenchHandlers(
           const previewGuard =
             guard &&
             'verify' in guard &&
-            isAccountPreviewEndpoint(rpc.endpoint);
+            isAccountPreviewEndpoint(rpc.endpoint) &&
+            capture.sources.length > 0 &&
+            capture.sources.every((source) => source.a2WriteOpen === true);
           if (guard && capture.owner && !previewGuard) {
             // These responses rely on a mutable Team proof local
             // to the producer. Their existing guard cannot cover a Web send.
             throw denied();
           }
           if (capture.owner) {
-            // Preview snapshots already ran post-read authorizePreview before
-            // returning here; publishBody extends the exact root + colleague
-            // proof through Web's final send while guard.release holds capacity.
+            // Preview snapshots already ran pre-read authorizePreview before
+            // Guest I/O; publishBody extends the exact root + colleague + A2
+            // freeze proof through Worker and Web's final send while
+            // guard.release holds capacity.
             if (rpc.endpoint === 'session/list' && reply.ok) {
               if (contentType !== 'application/json') throw unavailable();
               const frame = serverResponseSchema.parse(

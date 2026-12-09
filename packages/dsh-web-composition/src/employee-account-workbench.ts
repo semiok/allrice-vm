@@ -48,7 +48,6 @@ import { bindEmployeePluginCarrier } from './employee-plugin-carrier';
 import { trackEmployeePluginSelection } from './employee-plugin-carrier-selection';
 import { readEmployeePluginGrant } from './employee-plugin-carrier-http';
 import { bindEmployeeAccountPanels } from './employee-account-panels';
-import { bindEmployeeAccountShortcuts } from './employee-account-shortcuts';
 import { bindEmployeeAutomations } from './employee-automations';
 import { bindEmployeeNewSessionGuide } from './employee-new-session-guide';
 import { bindEmployeeAccountTaskQueue } from './employee-account-task-queue';
@@ -229,7 +228,6 @@ export function bindEmployeeAccountWorkbench(
       const lifetime = new AbortController();
       const active = AbortSignal.any([lifetime.signal, port.signal]);
       if (active.aborted) return;
-      bindEmployeeAccountShortcuts(native, active);
       const keepalive = bindEmployeeSessionKeepalive(native, port, active);
       native.provide('allriceEmployeeSessionKeepalive', {
         setCapacity: keepalive.setCapacity,

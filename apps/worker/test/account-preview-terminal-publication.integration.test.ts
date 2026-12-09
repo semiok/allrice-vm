@@ -55,6 +55,7 @@ import type {
   Entry,
 } from '../src/native-web/account-host/state.js';
 import { createProductionAccountCarrier } from '../src/native-web/production-account-carrier.js';
+import { accountPreviewRequest } from '../src/native-web/account-workspace-preview.js';
 
 describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
   'account preview, terminal mux, and command/fork publication over Web -> Worker -> Guest -> PG',
@@ -725,14 +726,22 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       ]);
 
       const previousWorkerUrl = process.env.ALLRICE_WORKER_INTERNAL_URL;
-      const carrier = await createProductionAccountCarrier(openDocument)({
-        context,
-        host,
-        jobId,
-        workspaceId,
-        signal: stop.signal,
-        initial: root,
-      });
+      let openedNativeDoc: Awaited<ReturnType<typeof openDocument>> | undefined;
+      const openDocumentTracked: typeof openDocument = async (args) => {
+        const opened = await openDocument(args);
+        openedNativeDoc = opened;
+        return opened;
+      };
+      const carrier = await createProductionAccountCarrier(openDocumentTracked)(
+        {
+          context,
+          host,
+          jobId,
+          workspaceId,
+          signal: stop.signal,
+          initial: root,
+        },
+      );
       const accountId = randomUUID();
       const document: DEntryAccountDocument = {
         ...carrier,
@@ -963,6 +972,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         terminalInputs,
         terminalOwnerClosed,
         acquirePrincipal,
+        getNativeDocument: () => openedNativeDoc!,
         getWorkerWrites: () => workerWrites,
         getWebWrites: () => webWrites,
         getMaxTxNesting: () => maxTxNesting,
@@ -1066,10 +1076,38 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           }),
         );
         expect(smallSqlCount).toBeGreaterThan(0);
-        expect(smallSqlCount).toBeLessThanOrEqual(190);
+        expect(smallSqlCount).toBeLessThanOrEqual(130);
         expect(largeSqlCount).toBeLessThanOrEqual(smallSqlCount + 1);
+        // Zero FOR UPDATE exclusive locks on read-only file preview path.
+        expect(
+          f.statements.some((s) => /\bfor\s+update\b/i.test(s.query)),
+        ).toBe(false);
         // Zero PG transactions/locks held while Guest reads files.
         expect(f.locksDuringGuestRead.every((count) => count === 0)).toBe(true);
+
+        // 2a. Verify concurrent FOR SHARE reader on account_hosts does not block preview.
+        let releaseSharedHolder!: () => void;
+        const sharedHolderAcquired = new Promise<void>((resolve) => {
+          void f.db.begin(async (tx) => {
+            await tx`select phase from allrice_d_entry_account_hosts
+              where person_id=${f.personId} for share`;
+            resolve();
+            await new Promise<void>((done) => {
+              releaseSharedHolder = done;
+            });
+          });
+        });
+        await sharedHolderAcquired;
+        try {
+          const concurrentRead = await f.rpc('workspaceFiles/read', {
+            workspaceFileScopeId: f.root.nativeSessionId,
+            path: 'small.txt',
+            range: { offset: 1, limit: 10 },
+          });
+          expect(concurrentRead.status).toBe(200);
+        } finally {
+          releaseSharedHolder();
+        }
 
         // 2b. Verify O(1) SQL across 0 / 1 / 8 / 50 extra workspace sessions (no directory scan).
         const scaleCounts: Record<number, number> = { 0: smallSqlCount };
@@ -1122,7 +1160,8 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         );
         expect(bytes).toEqual([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0x02, 0xff]);
 
-        // 4. Same-workspace colleague file succeeds, and revoking colleague between Worker and Web leaks 0 bytes.
+        // 4. Same-workspace colleague file succeeds, and revoking or A2-freezing colleague
+        // (both before Guest read and between Worker read and Web send) leaks 0 bytes.
         const colleaguePath = `/work/employees/${f.colleague.id}/shared.txt`;
         const colleagueOk = await f.rpc('workspaceFiles/read', {
           workspaceFileScopeId: f.root.nativeSessionId,
@@ -1136,6 +1175,91 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             value: { text: 'same-workspace colleague file' },
           },
         });
+
+        // 4a. Core authorizePreview enforces recipient.workspaceId === origin.session.workspaceId
+        // directly, independent of upper-layer carrier checks.
+        await expect(
+          f.getNativeDocument().authorizePreview(
+            f.context,
+            f.root.nativeSessionId,
+            accountPreviewRequest('workspaceFiles/read', {
+              args: {
+                workspaceFileScopeId: f.root.nativeSessionId,
+                path: `/work/employees/${f.foreignWorkspaceEmployee.id}/secret.txt`,
+                range: { offset: 1, limit: 10 },
+              },
+            }),
+            AbortSignal.timeout(5_000),
+          ),
+        ).rejects.toMatchObject({ code: 'authorization_denied' });
+
+        // 4b. Pre-read colleague A2 revocation freeze rejects before Guest reads the file.
+        const guestCallsBeforeColleagueFreeze =
+          f.guestPreviewReads.mock.calls.length;
+        await f.db`insert into allrice_d_entry_a2_revocation_freezes(
+            organization_id,scope_kind,workspace_id,subject_id,cutoff,retry_until)
+          values(${f.organizationId},'instance',${f.workspaceId},${f.colleague.id},
+            1,clock_timestamp()+interval '1 minute')`;
+        try {
+          const preFrozenColleague = await f.rpc('workspaceFiles/read', {
+            workspaceFileScopeId: f.root.nativeSessionId,
+            path: colleaguePath,
+            range: { offset: 1, limit: 10 },
+          });
+          expect(preFrozenColleague.ok).toBe(false);
+          expect(await preFrozenColleague.text()).not.toContain(
+            'same-workspace colleague file',
+          );
+          expect(f.guestPreviewReads).toHaveBeenCalledTimes(
+            guestCallsBeforeColleagueFreeze,
+          );
+        } finally {
+          await f.db`delete from allrice_d_entry_a2_revocation_freezes where subject_id=${f.colleague.id}`;
+        }
+
+        // 4c. Mid-flight colleague A2 revocation freeze between Worker read and Web send leaks 0 bytes.
+        f.setBeforeBrowserWrite(async () => {
+          f.setBeforeBrowserWrite(undefined);
+          await f.db`insert into allrice_d_entry_a2_revocation_freezes(
+              organization_id,scope_kind,workspace_id,subject_id,cutoff,retry_until)
+            values(${f.organizationId},'instance',${f.workspaceId},${f.colleague.id},
+              1,clock_timestamp()+interval '1 minute')`;
+        });
+        try {
+          const midFrozenColleague = await f.rpc('workspaceFiles/read', {
+            workspaceFileScopeId: f.root.nativeSessionId,
+            path: colleaguePath,
+            range: { offset: 1, limit: 10 },
+          });
+          expect(midFrozenColleague.ok).toBe(false);
+          expect(await midFrozenColleague.text()).not.toContain(
+            'same-workspace colleague file',
+          );
+        } finally {
+          await f.db`delete from allrice_d_entry_a2_revocation_freezes where subject_id=${f.colleague.id}`;
+        }
+
+        // 4d. Mid-flight root A2 revocation freeze between Worker read and Web send leaks 0 bytes.
+        f.setBeforeBrowserWrite(async () => {
+          f.setBeforeBrowserWrite(undefined);
+          await f.db`insert into allrice_d_entry_a2_revocation_freezes(
+              organization_id,scope_kind,workspace_id,subject_id,cutoff,retry_until)
+            values(${f.organizationId},'instance',${f.workspaceId},${f.employee.id},
+              1,clock_timestamp()+interval '1 minute')`;
+        });
+        try {
+          const midFrozenRoot = await f.rpc('workspaceFiles/read', {
+            workspaceFileScopeId: f.root.nativeSessionId,
+            path: 'small.txt',
+            range: { offset: 1, limit: 10 },
+          });
+          expect(midFrozenRoot.ok).toBe(false);
+          expect(await midFrozenRoot.text()).not.toContain(
+            'hello from account preview',
+          );
+        } finally {
+          await f.db`delete from allrice_d_entry_a2_revocation_freezes where subject_id=${f.employee.id}`;
+        }
 
         f.setBeforeBrowserWrite(async () => {
           f.setBeforeBrowserWrite(undefined);

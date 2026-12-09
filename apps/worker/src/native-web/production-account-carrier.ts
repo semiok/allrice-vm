@@ -1330,8 +1330,13 @@ export function createProductionAccountCarrier(
         employeeVersionId: identity.employeeVersionId,
         threadId: found.threadId,
         nativeSessionId: found.nativeSessionId,
+        a2WriteOpen: true,
       }));
-      if (colleague) captureDEntryAccountPublicationSource(() => colleague);
+      if (colleague)
+        captureDEntryAccountPublicationSource(() => ({
+          ...colleague,
+          a2WriteOpen: true,
+        }));
       return {
         identity,
         target: found,
@@ -2667,6 +2672,7 @@ export function createProductionAccountCarrier(
                   target.rootNativeSessionId,
                   preview,
                   signal,
+                  { verifyAfterRead: false },
                 );
                 const result = accountPreviewResult(rpcId, preview, snapshot);
                 accountResponseGuard.set(result, {
