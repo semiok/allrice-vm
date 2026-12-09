@@ -1736,6 +1736,10 @@ export function createProductionNativeModelExecution(
               return account.withTeamFirstWrite?.(current, send) ?? send();
             };
             if (!owned.scheduled) return await write();
+            if (account.withPreparedScheduleWrite) {
+              await account.withPreparedScheduleWrite(current, write);
+              return;
+            }
             await withPreparedOwnerSchedule(
               account.guest,
               (checking) => account.assertHostCurrent(checking),
@@ -1839,18 +1843,22 @@ export function createProductionNativeModelExecution(
             )
               return reject();
           };
+          const preparedSchedule = owned.account?.readPreparedScheduleWrite?.();
+          const ids = new Set(
+            owned.scheduled.flatMap(({ scheduleIds }) => scheduleIds),
+          );
           const verifyAndDispatch = async (
             current: AbortSignal,
             tx?: BusinessTransaction,
+            directGuard?: () => boolean,
+            recheckCatalogInDispatch = false,
           ) => {
             const scheduleReading = new AbortController();
             try {
-              let scheduleWriteCurrent: (() => boolean) | undefined;
+              let scheduleWriteCurrent: (() => boolean) | undefined =
+                preparedSchedule?.scheduleWriteCurrent ?? directGuard;
               if (owned.account) {
                 if (!tx) return reject();
-                const ids = new Set(
-                  owned.scheduled!.flatMap(({ scheduleIds }) => scheduleIds),
-                );
                 for (const id of [...ids].sort())
                   if (
                     !(await lockAccountSchedule(
@@ -1861,22 +1869,27 @@ export function createProductionNativeModelExecution(
                     ))
                   )
                     throw new AccountAuthorityLeaseBusy();
-                scheduleWriteCurrent = owned.account.guest.scheduleWriteGuard?.(
-                  call.native.sessionId,
-                  ids,
-                  scheduleReading.signal,
-                );
+                if (!scheduleWriteCurrent) {
+                  scheduleWriteCurrent =
+                    owned.account.guest.scheduleWriteGuard?.(
+                      call.native.sessionId,
+                      ids,
+                      scheduleReading.signal,
+                    );
+                }
                 if (scheduleWriteCurrent?.() === false)
                   throw new AccountAuthorityLeaseBusy();
               }
               const observe = (checking: AbortSignal) => verify(checking, tx);
-              await assertOwnerSchedule(
-                profile.owner,
-                observe,
-                call.native.sessionId,
-                owned.scheduled!,
-                current,
-              );
+              if (recheckCatalogInDispatch) {
+                await assertOwnerSchedule(
+                  profile.owner,
+                  observe,
+                  call.native.sessionId,
+                  owned.scheduled!,
+                  current,
+                );
+              }
               await observe(current);
               const lockTeam = owned.account?.lockPluginModelDispatch;
               if (lockTeam && !tx) return reject();
@@ -1894,14 +1907,63 @@ export function createProductionNativeModelExecution(
           };
           if (owned.business) {
             if (transaction && !tx) return reject();
+            if (!preparedSchedule && owned.account) {
+              // Direct callers that skipped withFirstWritePreparation still
+              // decouple remote Guest schedule/catalog I/O from the PG
+              // advisory lock (and from the PG transaction when tx is absent).
+              if (!tx && owned.account.withPreparedScheduleWrite) {
+                await owned.account.withPreparedScheduleWrite(locked, () =>
+                  owned.business!.withDispatch(
+                    locked,
+                    (innerTx, current) =>
+                      verifyAndDispatch(
+                        current,
+                        innerTx,
+                        owned.account?.readPreparedScheduleWrite?.()
+                          ?.scheduleWriteCurrent,
+                      ),
+                    undefined,
+                  ),
+                );
+                return;
+              }
+              const directGuardLife = new AbortController();
+              try {
+                const directGuard = owned.account.guest.scheduleWriteGuard?.(
+                  call.native.sessionId,
+                  ids,
+                  directGuardLife.signal,
+                );
+                if (directGuard?.() === false)
+                  throw new AccountAuthorityLeaseBusy();
+                await owned.business.withDispatch(
+                  locked,
+                  (innerTx, current) =>
+                    verifyAndDispatch(current, innerTx, directGuard),
+                  tx,
+                );
+              } finally {
+                directGuardLife.abort();
+              }
+              return;
+            }
             await owned.business.withDispatch(
               locked,
-              (tx, current) => verifyAndDispatch(current, tx),
+              (innerTx, current) => verifyAndDispatch(current, innerTx),
               tx,
             );
             return;
           }
           if (!profile.endpoint) return reject();
+          if (!transaction) {
+            await assertOwnerSchedule(
+              profile.owner,
+              (checking) => verify(checking),
+              call.native.sessionId,
+              owned.scheduled,
+              locked,
+            );
+          }
           await withDEntryScheduledRootAuthority(
             call.vm,
             profile.endpoint,
@@ -1915,7 +1977,12 @@ export function createProductionNativeModelExecution(
                     owned.scope.scheduled.rootOriginDigest)
               )
                 return reject();
-              await verifyAndDispatch(current);
+              await verifyAndDispatch(
+                current,
+                undefined,
+                undefined,
+                Boolean(transaction),
+              );
             },
             {
               transaction,

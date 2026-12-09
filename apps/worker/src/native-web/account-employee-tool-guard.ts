@@ -57,7 +57,10 @@ import {
   type ShellExecutorClass,
   type VocationalRegistration,
 } from './account-capabilities/registry.js';
-import type { ReadAccountToolLease } from './account-capabilities/team-lease.js';
+import {
+  AccountToolLeaseUnconfirmedError,
+  type ReadAccountToolLease,
+} from './account-capabilities/team-lease.js';
 import type { AccountScheduleWrite } from './account-host/wire.js';
 import {
   accountDisclosurePolicy,
@@ -1416,6 +1419,165 @@ export function installAccountEmployeeToolGuard(
       ? leasedTeam(agent)
       : options?.antCollab?.liveGrant(agent, signal);
   }
+  type CoalescedTeamCheck =
+    | { status: 'granted'; grant: TeamProjection }
+    | { status: 'revoked' }
+    | { status: 'unconfirmed' };
+  type CoalescedSubagentCheck =
+    | { status: 'granted'; epoch: string }
+    | { status: 'revoked' }
+    | { status: 'unconfirmed' };
+  type CoalescedCheck<T> = {
+    run: Promise<T>;
+    stop: AbortController;
+    waiters: number;
+  };
+  const teamLiveChecks = new WeakMap<
+    Agent,
+    CoalescedCheck<CoalescedTeamCheck>
+  >();
+  const subagentLiveChecks = new WeakMap<
+    Agent,
+    CoalescedCheck<CoalescedSubagentCheck>
+  >();
+  function awaitWithCaller<T>(promise: Promise<T>, caller: AbortSignal) {
+    caller.throwIfAborted();
+    let onAbort: (() => void) | undefined;
+    return new Promise<T>((resolve, reject) => {
+      onAbort = () => reject(caller.reason);
+      caller.addEventListener('abort', onAbort, { once: true });
+      promise.then(resolve, reject);
+    }).finally(() => {
+      if (onAbort) caller.removeEventListener('abort', onAbort);
+    });
+  }
+  async function runCoalescedCheck<T>(
+    table: WeakMap<Agent, CoalescedCheck<T>>,
+    agent: Agent,
+    caller: AbortSignal,
+    work: (active: AbortSignal) => Promise<T>,
+  ): Promise<T> {
+    caller.throwIfAborted();
+    options!.lifetime.throwIfAborted();
+    let entry = table.get(agent);
+    if (!entry) {
+      const stop = new AbortController();
+      const active = AbortSignal.any([
+        options!.lifetime,
+        stop.signal,
+        AbortSignal.timeout(authorityLeaseMs),
+      ]);
+      const created: CoalescedCheck<T> = {
+        stop,
+        waiters: 0,
+        run: Promise.resolve()
+          .then(() => work(active))
+          .finally(() => {
+            if (table.get(agent) === created) table.delete(agent);
+          }),
+      };
+      void created.run.catch(() => {});
+      table.set(agent, created);
+      entry = created;
+    }
+    entry.waiters += 1;
+    try {
+      return await awaitWithCaller(entry.run, caller);
+    } finally {
+      entry.waiters -= 1;
+      if (entry.waiters === 0) {
+        entry.stop.abort();
+        if (table.get(agent) === entry) table.delete(agent);
+      }
+    }
+  }
+  function coalescedLiveTeam(
+    agent: Agent,
+    caller: AbortSignal,
+  ): Promise<CoalescedTeamCheck> {
+    return runCoalescedCheck(teamLiveChecks, agent, caller, async (active) => {
+      const leased = leasedTeam(agent);
+      if (leased) return { status: 'granted', grant: leased };
+      const rawLease = readToolLease?.(agent, 'team');
+      if (rawLease && !rawLease.signal.aborted) return { status: 'revoked' };
+      const ant = options?.antCollab;
+      if (!ant) return { status: 'revoked' };
+      if (ant.mountGrant(agent)) {
+        const fresh = await ant.liveGrant(agent, active);
+        active.throwIfAborted();
+        if (fresh) return { status: 'granted', grant: fresh };
+        return ant.mountGrant(agent)
+          ? { status: 'unconfirmed' }
+          : { status: 'revoked' };
+      }
+      const restored = await ant.restoreAfterReadFailure(agent, active);
+      active.throwIfAborted();
+      if (restored) {
+        const fresh = await ant.liveGrant(agent, active);
+        active.throwIfAborted();
+        if (fresh) return { status: 'granted', grant: fresh };
+      }
+      return { status: 'unconfirmed' };
+    });
+  }
+  function coalescedLiveSubagent(
+    agent: Agent,
+    caller: AbortSignal,
+  ): Promise<CoalescedSubagentCheck> {
+    return runCoalescedCheck(
+      subagentLiveChecks,
+      agent,
+      caller,
+      async (active) => {
+        const raw = readToolLease?.(agent, 'subagent');
+        if (raw && !raw.signal.aborted)
+          return !raw.blocked && raw.epoch
+            ? { status: 'granted', epoch: raw.epoch }
+            : { status: 'revoked' };
+        const authority = options?.subagents?.authority;
+        if (!authority) return { status: 'revoked' };
+        try {
+          const epoch = await authority.readGrant(agent.id, active);
+          active.throwIfAborted();
+          return epoch ? { status: 'granted', epoch } : { status: 'revoked' };
+        } catch (error) {
+          if (caller.aborted || options?.lifetime.aborted) throw error;
+          return { status: 'unconfirmed' };
+        }
+      },
+    );
+  }
+  function hasHeaderProtectedTools(agent: Agent) {
+    const tools = agent.session.requestHeader?.()?.tools;
+    return {
+      team: Boolean(tools?.some(({ name }) => isAccountAntCollabTool(name))),
+      subagent: Boolean(tools?.some(({ name }) => isSubagentTool(name))),
+    };
+  }
+  function requestHasProtectedHistory(
+    history: AccountTeamHistory | undefined,
+    messages: GenerateOptions['messages'] | undefined,
+  ) {
+    let team = false;
+    let subagent = false;
+    if (!history?.hasHistory || !messages) return { team, subagent };
+    const note = (source: AccountHistorySource) => {
+      if (!source || typeof source !== 'object') return;
+      if (source.teamEpoch) team = true;
+      if (source.subagentEpoch) subagent = true;
+    };
+    for (const message of messages) {
+      note(history.message(message.id));
+      if (message.role === 'assistant') {
+        for (const block of message.content) {
+          if (block.type === 'tool-call')
+            note(history.call(message.id, block.id));
+        }
+      }
+      if (team && subagent) break;
+    }
+    return { team, subagent };
+  }
   const assemblies = new WeakMap<
     AbortSignal,
     {
@@ -1597,8 +1759,53 @@ export function installAccountEmployeeToolGuard(
           return false;
         });
       }
+      let leaseUnconfirmed = false;
+      let fallbackTeam: TeamProjection | undefined;
+      let fallbackSubagentEpoch: string | null | undefined;
+      async function confirmPromptLease(target: Agent) {
+        if (!options?.waitForToolLease) return;
+        try {
+          await options.waitForToolLease(target, active);
+        } catch (error) {
+          if (!(error instanceof AccountToolLeaseUnconfirmedError)) throw error;
+          leaseUnconfirmed = true;
+          const headerProtected = hasHeaderProtectedTools(target);
+          const sessionHistory = readTeamHistory
+            ? await readTeamHistory(target.id, target.session, active)
+            : undefined;
+          const historyProtected = requestHasProtectedHistory(
+            sessionHistory,
+            target.session.deriveMessages?.(),
+          );
+          if (
+            options.antCollab &&
+            (options.antCollab.mountGrant(target) ||
+              headerProtected.team ||
+              historyProtected.team)
+          ) {
+            const liveTeam = await coalescedLiveTeam(target, active);
+            if (liveTeam.status === 'granted') fallbackTeam = liveTeam.grant;
+            else if (liveTeam.status === 'unconfirmed') throw error;
+          }
+          const subagents = options.subagents?.authority;
+          const delegated = options.delegationDepthOf(target) > 0;
+          const childEpoch = subagents?.childEpoch(target.id);
+          if (
+            subagents &&
+            scope === target &&
+            (!delegated || childEpoch) &&
+            (headerProtected.subagent || historyProtected.subagent)
+          ) {
+            const liveSubagent = await coalescedLiveSubagent(target, active);
+            if (liveSubagent.status === 'granted')
+              fallbackSubagentEpoch = liveSubagent.epoch;
+            else if (liveSubagent.status === 'unconfirmed') throw error;
+            else fallbackSubagentEpoch = null;
+          }
+        }
+      }
       if (agent && !special && usesToolLease(agent)) {
-        await options.waitForToolLease?.(agent, active);
+        await confirmPromptLease(agent);
         const mounted = options.antCollab?.definitions(agent);
         if (mounted && mounted !== before)
           return ctx.systemPrompt.assemble(context);
@@ -1621,6 +1828,18 @@ export function installAccountEmployeeToolGuard(
       const subagents = options.subagents?.authority;
       const childEpoch = subagents?.childEpoch(agent.id);
       const useLease = !special && usesToolLease(agent);
+      if (
+        useLease &&
+        !leaseUnconfirmed &&
+        options.waitForToolLease &&
+        (!readToolLease?.(agent, 'team') ||
+          (subagents &&
+            scope === agent &&
+            (!delegated || childEpoch) &&
+            !readToolLease?.(agent, 'subagent')))
+      ) {
+        await confirmPromptLease(agent);
+      }
       const subagentLease = useLease && readToolLease?.(agent, 'subagent');
       const subagentGrant =
         subagents &&
@@ -1629,11 +1848,13 @@ export function installAccountEmployeeToolGuard(
         !special &&
         (!delegated || childEpoch)
           ? useLease
-            ? subagentLease &&
-              !subagentLease.blocked &&
-              !subagentLease.signal.aborted
-              ? subagentLease.epoch
-              : null
+            ? leaseUnconfirmed
+              ? (fallbackSubagentEpoch ?? null)
+              : subagentLease &&
+                  !subagentLease.blocked &&
+                  !subagentLease.signal.aborted
+                ? subagentLease.epoch
+                : null
             : await subagents
                 .readGrant(agent.id, signal)
                 .catch((error: unknown) => {
@@ -1656,12 +1877,22 @@ export function installAccountEmployeeToolGuard(
           subagentAssemblies.set(signal, {
             agent,
             epoch: subagentEpoch,
-            lease: subagentLease ? subagentLease.signal : undefined,
-            revocation: subagentLease ? subagentLease.revocation : undefined,
+            lease:
+              !leaseUnconfirmed && subagentLease
+                ? subagentLease.signal
+                : undefined,
+            revocation:
+              !leaseUnconfirmed && subagentLease
+                ? subagentLease.revocation
+                : undefined,
           });
         else subagentAssemblies.delete(signal);
       }
-      const live = special ? undefined : await teamDisclosure(agent, active);
+      const live = special
+        ? undefined
+        : leaseUnconfirmed
+          ? fallbackTeam
+          : await teamDisclosure(agent, active);
       const grant = useLease || before === live?.definitions ? live : undefined;
       const team = grant?.definitions;
       const known = new Set(prompt.tools.map(({ name }) => name));
@@ -1804,12 +2035,34 @@ export function installAccountEmployeeToolGuard(
           dispatches.has(request.signal)
         )
           throw Error(unavailable);
-        const grant = await teamDisclosure(proof.agent, request.signal);
+        let grant = await teamDisclosure(proof.agent, request.signal);
+        const sameTeamGrant = (candidate: TeamProjection | undefined) =>
+          candidate?.epoch === proof.epoch &&
+          candidate.definitions === proof.definitions &&
+          (options.waitForToolLease !== undefined ||
+            candidate.lease === proof.lease);
         if (
-          grant?.epoch !== proof.epoch ||
-          grant.definitions !== proof.definitions ||
-          grant.lease !== proof.lease
+          !sameTeamGrant(grant) &&
+          usesToolLease(proof.agent) &&
+          options.waitForToolLease &&
+          !readToolLease?.(proof.agent, 'team')
         ) {
+          try {
+            await options.waitForToolLease(proof.agent, request.signal);
+            grant = leasedTeam(proof.agent);
+          } catch (error) {
+            if (!(error instanceof AccountToolLeaseUnconfirmedError))
+              throw error;
+            const liveTeam = await coalescedLiveTeam(
+              proof.agent,
+              request.signal,
+            );
+            if (liveTeam.status === 'granted') grant = liveTeam.grant;
+            else if (liveTeam.status === 'unconfirmed') throw error;
+            else grant = undefined;
+          }
+        }
+        if (!grant || !sameTeamGrant(grant)) {
           if (usesToolLease(proof.agent) && options.joinContextSections) {
             // The managed adapter projects the unavailable optional tools
             // and their contexts out of the journal's immutable request.
@@ -2247,15 +2500,50 @@ export function installAccountEmployeeToolGuard(
         : undefined;
     if (dispatch && dispatch.agent.id !== request.sessionId)
       throw Error(unavailable);
-    const currentTeam = dispatch?.lease
+    let currentTeam: TeamProjection | undefined = dispatch?.lease
       ? leasedTeam(dispatch.agent)
       : undefined;
-    let active =
+    let active: TeamDispatch | undefined = dispatch;
+    if (
       dispatch?.lease &&
-      (currentTeam?.lease !== dispatch.lease ||
-        currentTeam.definitions !== dispatch.definitions)
-        ? undefined
-        : dispatch;
+      (currentTeam?.epoch !== dispatch.epoch ||
+        currentTeam.definitions !== dispatch.definitions ||
+        (options.waitForToolLease === undefined &&
+          currentTeam.lease !== dispatch.lease))
+    ) {
+      if (
+        options.waitForToolLease &&
+        !readToolLease?.(dispatch.agent, 'team')
+      ) {
+        try {
+          await options.waitForToolLease(dispatch.agent, signal);
+          currentTeam = leasedTeam(dispatch.agent);
+        } catch (error) {
+          if (!(error instanceof AccountToolLeaseUnconfirmedError)) throw error;
+          const liveTeam = await coalescedLiveTeam(dispatch.agent, signal);
+          if (liveTeam.status === 'granted') currentTeam = liveTeam.grant;
+          else if (liveTeam.status === 'unconfirmed') throw error;
+          else currentTeam = undefined;
+        }
+        active =
+          currentTeam?.epoch === dispatch.epoch &&
+          currentTeam.definitions === dispatch.definitions
+            ? {
+                ...dispatch,
+                lease: currentTeam.lease,
+                revoked: currentTeam.signal,
+              }
+            : undefined;
+      } else {
+        active = undefined;
+      }
+    } else if (dispatch?.lease && currentTeam) {
+      active = {
+        ...dispatch,
+        lease: currentTeam.lease,
+        revoked: currentTeam.signal,
+      };
+    }
     if (active?.lease && nativeSubagent && !nativeSubagent.tools) {
       const fresh = await options.antCollab!.liveGrant(
         active.agent,
@@ -2291,20 +2579,58 @@ export function installAccountEmployeeToolGuard(
       usesToolLease(parent) &&
       ctx.agents.isOwnedBy(agent.id, parent)
         ? parent
-        : ordinaryCompaction;
+        : (ordinaryCompaction ??
+          (!special &&
+          agent &&
+          usesToolLease(agent) &&
+          !active &&
+          options.waitForToolLease
+            ? agent
+            : undefined));
+    let fallbackHistoryTeam: TeamProjection | undefined;
+    let fallbackHistorySubagentEpoch: string | undefined;
     if (
       historyOwner &&
       history?.hasHistory &&
       request.sessionId &&
       readTeamHistory
     ) {
-      await options.waitForToolLease?.(historyOwner, signal);
+      try {
+        await options.waitForToolLease?.(historyOwner, signal);
+      } catch (error) {
+        if (!(error instanceof AccountToolLeaseUnconfirmedError)) throw error;
+        const historyProtected = requestHasProtectedHistory(
+          history,
+          request.messages,
+        );
+        if (historyProtected.team && options.antCollab) {
+          const liveTeam = await coalescedLiveTeam(historyOwner, signal);
+          if (liveTeam.status === 'granted')
+            fallbackHistoryTeam = liveTeam.grant;
+          else if (liveTeam.status === 'unconfirmed') throw error;
+        }
+        if (
+          historyProtected.subagent &&
+          options.subagents?.authority &&
+          request.purpose !== 'session-title'
+        ) {
+          const liveSubagent = await coalescedLiveSubagent(
+            historyOwner,
+            signal,
+          );
+          if (liveSubagent.status === 'granted')
+            fallbackHistorySubagentEpoch = liveSubagent.epoch;
+          else if (liveSubagent.status === 'unconfirmed') throw error;
+        }
+      }
       history = await readTeamHistory(request.sessionId, session, signal);
     }
     const grant =
       compactionAgent && options.antCollab?.mountGrant(compactionAgent);
     const authorizedHistory =
-      historyOwner && history?.hasHistory && leasedTeam(historyOwner);
+      historyOwner &&
+      history?.hasHistory &&
+      (leasedTeam(historyOwner) ?? fallbackHistoryTeam);
     const historyProof = historyOwner &&
       authorizedHistory && {
         ...authorizedHistory,
@@ -2350,6 +2676,13 @@ export function installAccountEmployeeToolGuard(
         (current.blocked || current.epoch !== epoch)
       )
         throw Error(accountSubagentGrantRevoked);
+      if (options?.waitForToolLease !== undefined)
+        return Boolean(
+          current &&
+          !current.signal.aborted &&
+          !current.blocked &&
+          current.epoch === epoch,
+        );
       return (
         current?.signal === optionalSubagentLease &&
         !optionalSubagentLease?.aborted
@@ -2363,8 +2696,57 @@ export function installAccountEmployeeToolGuard(
       )
         throw Error(accountSubagentGrantRevoked);
     };
+    let optionalSubagentLiveConfirmed = false;
     if (optionalEpoch) {
-      if (!optionalSubagentCurrent(optionalEpoch)) subagentEpoch = undefined;
+      if (!optionalSubagentCurrent(optionalEpoch)) {
+        if (
+          options.waitForToolLease &&
+          subagentAssembly &&
+          !subagentAssembly.revocation?.aborted &&
+          !readToolLease?.(subagentAssembly.agent, 'subagent')
+        ) {
+          try {
+            await options.waitForToolLease(subagentAssembly.agent, signal);
+          } catch (error) {
+            if (!(error instanceof AccountToolLeaseUnconfirmedError))
+              throw error;
+            const liveSubagent = await coalescedLiveSubagent(
+              subagentAssembly.agent,
+              signal,
+            );
+            if (
+              liveSubagent.status === 'granted' &&
+              liveSubagent.epoch === optionalEpoch
+            ) {
+              optionalSubagentLiveConfirmed = true;
+            } else if (liveSubagent.status === 'unconfirmed') {
+              throw error;
+            } else {
+              throw Error(accountSubagentGrantRevoked);
+            }
+          }
+          if (!optionalSubagentLiveConfirmed) {
+            const refreshed = readToolLease?.(
+              subagentAssembly.agent,
+              'subagent',
+            );
+            if (
+              refreshed &&
+              !refreshed.signal.aborted &&
+              !refreshed.blocked &&
+              refreshed.epoch === optionalEpoch
+            ) {
+              optionalSubagentLiveConfirmed = true;
+            } else if (refreshed && !refreshed.signal.aborted) {
+              throw Error(accountSubagentGrantRevoked);
+            } else {
+              subagentEpoch = undefined;
+            }
+          }
+        } else {
+          subagentEpoch = undefined;
+        }
+      }
     } else if (subagentEpoch) {
       const signal = request.signal ?? options.lifetime;
       try {
@@ -2378,7 +2760,9 @@ export function installAccountEmployeeToolGuard(
           !agent ||
           agent.id !== request.sessionId ||
           options.delegationDepthOf(agent) !== 0 ||
-          !(error instanceof DOMException && error.name === 'TimeoutError')
+          !(error instanceof DOMException && error.name === 'TimeoutError') ||
+          (options.waitForToolLease !== undefined &&
+            requestHasProtectedHistory(history, request.messages).subagent)
         )
           throw error;
         // A root reply can continue with the optional subagent tools omitted.
@@ -2418,11 +2802,11 @@ export function installAccountEmployeeToolGuard(
         ? readToolLease?.(agent, 'subagent')
         : undefined;
     const historyLeaseEpoch =
-      historySubagentLease &&
+      (historySubagentLease &&
       !historySubagentLease.blocked &&
       !historySubagentLease.signal.aborted
         ? (historySubagentLease.epoch ?? undefined)
-        : undefined;
+        : undefined) ?? fallbackHistorySubagentEpoch;
     const currentTeamReturn =
       !special && request.purpose !== 'session-title' && agent
         ? (teamReturn ?? readTeamReturn?.(agent))
@@ -2541,8 +2925,12 @@ export function installAccountEmployeeToolGuard(
           final.tools?.includes(schema),
         );
         const disclosed = projected.disclosedHistory(final.messages);
+        const currentSubagentLease = agent
+          ? readToolLease?.(agent, 'subagent')
+          : undefined;
         const lostOptional =
           optionalEpoch !== undefined &&
+          !optionalSubagentLiveConfirmed &&
           subagentEpoch === optionalEpoch &&
           (subagentSchemas.some(
             (schema) =>
@@ -2550,19 +2938,38 @@ export function installAccountEmployeeToolGuard(
               final.toolHistory?.tools.includes(schema),
           ) ||
             disclosed.subagentEpoch === optionalEpoch) &&
-          !optionalSubagentCurrent(optionalEpoch);
+          !optionalSubagentCurrent(optionalEpoch) &&
+          !(
+            options.waitForToolLease !== undefined &&
+            currentSubagentLease === undefined
+          );
         const needsHistoricalSubagentLease =
           !requiredSubagentEpoch &&
           historyLeaseEpoch !== undefined &&
+          historySubagentLease !== undefined &&
           disclosed.subagentEpoch === historyLeaseEpoch;
-        if (needsHistoricalSubagentLease)
+        if (needsHistoricalSubagentLease) {
           historySubagentLease?.revocation?.throwIfAborted();
+          if (
+            currentSubagentLease &&
+            !currentSubagentLease.signal.aborted &&
+            (currentSubagentLease.blocked ||
+              currentSubagentLease.epoch !== historyLeaseEpoch)
+          )
+            throw Error(accountSubagentGrantRevoked);
+        }
         const lostHistory =
           needsHistoricalSubagentLease &&
-          (historySubagentLease?.signal.aborted ||
-            !agent ||
-            readToolLease?.(agent, 'subagent')?.signal !==
-              historySubagentLease?.signal);
+          (options.waitForToolLease !== undefined
+            ? Boolean(
+                currentSubagentLease &&
+                (currentSubagentLease.signal.aborted ||
+                  currentSubagentLease.blocked ||
+                  currentSubagentLease.epoch !== historyLeaseEpoch),
+              )
+            : historySubagentLease?.signal.aborted ||
+              !agent ||
+              currentSubagentLease?.signal !== historySubagentLease?.signal);
         let candidate = projected;
         let outgoing = final;
         if (lostOptional || lostHistory) {
@@ -2661,22 +3068,63 @@ export function installAccountEmployeeToolGuard(
           ...((proof || admittedSubagentEpoch) && {
             async assertCurrent(signal: AbortSignal) {
               signal.throwIfAborted();
+              const optionalStillLeased =
+                admittedSubagentEpoch &&
+                admittedSubagentEpoch === optionalEpoch &&
+                !optionalSubagentLiveConfirmed
+                  ? optionalSubagentCurrent(optionalEpoch)
+                  : false;
+              let historyStillLeased = false;
               if (
                 admittedSubagentEpoch &&
-                admittedSubagentEpoch === optionalEpoch
-              )
-                optionalSubagentCurrent(optionalEpoch);
-              if (
-                admittedSubagentEpoch &&
-                !optionalSubagentLease &&
-                (requiredSubagentEpoch ||
-                  historyLeaseEpoch !== admittedSubagentEpoch)
-              )
+                !requiredSubagentEpoch &&
+                historySubagentLease &&
+                historyLeaseEpoch === admittedSubagentEpoch
+              ) {
+                historySubagentLease.revocation?.throwIfAborted();
+                const currentSubagent = agent
+                  ? readToolLease?.(agent, 'subagent')
+                  : undefined;
+                if (
+                  currentSubagent &&
+                  !currentSubagent.signal.aborted &&
+                  (currentSubagent.blocked ||
+                    currentSubagent.epoch !== admittedSubagentEpoch)
+                )
+                  throw Error(accountSubagentGrantRevoked);
+                historyStillLeased = Boolean(
+                  currentSubagent &&
+                  !currentSubagent.signal.aborted &&
+                  !currentSubagent.blocked &&
+                  currentSubagent.epoch === admittedSubagentEpoch &&
+                  (options.waitForToolLease !== undefined ||
+                    currentSubagent.signal === historySubagentLease.signal),
+                );
+              }
+              const shouldAssertSubagent =
+                options.waitForToolLease !== undefined
+                  ? !optionalStillLeased && !historyStillLeased
+                  : (!optionalSubagentLease || optionalSubagentLiveConfirmed) &&
+                    (requiredSubagentEpoch ||
+                      !historySubagentLease ||
+                      historyLeaseEpoch !== admittedSubagentEpoch);
+              if (admittedSubagentEpoch && shouldAssertSubagent)
                 await assertSubagent(admittedSubagentEpoch, signal);
               if (!proof) return;
               // A5 checks this exact epoch under the first-write authority
               // lock, including when the Guest's subscription has a gap.
-              const current = proof.lease
+              let teamStillLeased = Boolean(
+                proof.lease && !proof.lease.aborted,
+              );
+              if (proof.lease && !teamStillLeased) {
+                const renewed = readToolLease?.(proof.agent, 'team');
+                if (renewed && !renewed.signal.aborted) {
+                  if (renewed.blocked || renewed.epoch !== proof.epoch)
+                    throw Error(unavailable);
+                  teamStillLeased = options.waitForToolLease !== undefined;
+                }
+              }
+              const current = teamStillLeased
                 ? options.antCollab!.mountGrant(proof.agent)
                 : await options.antCollab!.liveGrant(proof.agent, signal);
               if (
@@ -2734,7 +3182,7 @@ export function installAccountEmployeeToolGuard(
               teamTools ||
               subagentTools ||
               recordDisclosure;
-            const recordsMemory = options.brandMedia && !request.purpose;
+            const recordsMemory = !request.purpose;
             if (!recordsHistory && !recordsMemory) return;
             const record = history.prove(
               request.purpose ?? 'assistant',

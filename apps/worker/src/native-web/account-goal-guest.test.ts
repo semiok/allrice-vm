@@ -945,3 +945,205 @@ it('honors the exact native pause while a natural close is joining', async () =>
     await f.ctx.fiber.dispose();
   }
 });
+
+it('rejects an unauthorized Goal round before downstream agent/pre-step hooks run and authorizes post-input Goal compaction', async () => {
+  let authorized = false;
+  const f = await fixture(
+    {
+      async authorizeRound() {
+        if (!authorized) throw Error('Goal login revoked');
+      },
+    },
+    true,
+  );
+  const { ctx, guest, scope, agent, session, signal, native, lifecycle } = f;
+  try {
+    const { value } = await guest.mutate(
+      {
+        scope,
+        mutation: {
+          operation: 'create',
+          objective: 'Compact long Goal session',
+        },
+      },
+      signal,
+    );
+    lifecycle.status = 'running';
+    session.append('turn/start', { turn: 1 });
+    const message = createUserMessage({
+      content: [{ type: 'text', text: value.objective }],
+      source: {
+        kind: 'goal',
+        goalId: value.id,
+        revision: value.revision,
+        round: 1,
+      },
+    });
+    const downstreamPreStep = vi.fn(async () => ({
+      kind: 'enter' as const,
+      messages: [message],
+    }));
+    const removeDownstream = ctx.on(
+      'agent/pre-step',
+      () => downstreamPreStep(),
+      { global: true },
+    );
+    try {
+      native.emit('agent/inbox/claimed', { message, turn: 1 });
+      await expect(
+        native.waterfall(
+          'agent/pre-step',
+          { messages: [message], turn: 1, step: 1, signal },
+          async () => ({ kind: 'enter', messages: [message] }),
+        ),
+      ).resolves.toEqual({ kind: 'reject' });
+      expect(downstreamPreStep).not.toHaveBeenCalled();
+      expect(ctx.tools.get('update_goal', agent)).toBeUndefined();
+    } finally {
+      removeDownstream();
+    }
+  } finally {
+    await ctx.fiber.dispose();
+  }
+
+  // Authorized Goal round enters pre-step cleanly and authorizes post-input compaction.
+  authorized = true;
+  const ok = await fixture(
+    {
+      async authorizeRound() {
+        if (!authorized) throw Error('Goal login revoked');
+      },
+    },
+    true,
+  );
+  try {
+    const { value } = await ok.guest.mutate(
+      {
+        scope: ok.scope,
+        mutation: {
+          operation: 'create',
+          objective: 'Compact long Goal session',
+        },
+      },
+      ok.signal,
+    );
+    ok.lifecycle.status = 'running';
+    const turnStart = ok.session.append('turn/start', { turn: 1 });
+    const message = createUserMessage({
+      content: [{ type: 'text', text: value.objective }],
+      source: {
+        kind: 'goal',
+        goalId: value.id,
+        revision: value.revision,
+        round: 1,
+      },
+    });
+    const downstreamPreStep = vi.fn(async () => ({
+      kind: 'enter' as const,
+      messages: [message],
+    }));
+    const removeDownstream = ok.ctx.on(
+      'agent/pre-step',
+      () => downstreamPreStep(),
+      { global: true },
+    );
+    try {
+      ok.native.emit('agent/inbox/claimed', { message, turn: 1 });
+      await ok.ctx.agents.withInitiator(ok.agent, () =>
+        ok.ctx.systemPrompt.assemble(assembleContextFor(ok.agent, ok.signal)),
+      );
+      const admitted = await ok.native.waterfall(
+        'agent/pre-step',
+        { messages: [message], turn: 1, step: 1, signal: ok.signal },
+        async () => ({ kind: 'enter', messages: [message] }),
+      );
+      expect(admitted.kind).toBe('enter');
+      expect(downstreamPreStep).toHaveBeenCalledOnce();
+      ok.session.append('step/start', { turn: 1, step: 1 });
+      const goalEvent = ok.session.append('user/message', message, {
+        surfaceOp: 'append',
+      });
+      const compactionId = CompactionId(randomUUID());
+      const compactionStart = ok.session.append('compaction/start', {
+        compactionId,
+        turn: 1,
+      });
+
+      await expect(
+        ok.guest.readRound(
+          {
+            id: ok.agent.id,
+            kind: 'compaction',
+            nativeAttemptId: compactionId,
+            cursor: compactionStart.seq,
+            turn: 1,
+          },
+          ok.signal,
+        ),
+      ).resolves.toMatchObject({
+        receipt: {
+          scope: ok.scope,
+          goalId: value.id,
+          revision: value.revision,
+          messageId: message.id,
+          cursor: goalEvent.seq,
+          nativeTurnStartSequence: turnStart.seq,
+        },
+      });
+
+      // Negative: compaction with wrong cursor (before compaction/start) is rejected.
+      await expect(
+        ok.guest.readRound(
+          {
+            id: ok.agent.id,
+            kind: 'compaction',
+            nativeAttemptId: compactionId,
+            cursor: turnStart.seq,
+            turn: 1,
+          },
+          ok.signal,
+        ),
+      ).resolves.toBeNull();
+
+      // Negative: after compaction/end or revoked Goal activation, readRound returns null.
+      ok.session.append('compaction/end', { compactionId, turn: 1 });
+      await expect(
+        ok.guest.readRound(
+          {
+            id: ok.agent.id,
+            kind: 'compaction',
+            nativeAttemptId: compactionId,
+            cursor: compactionStart.seq,
+            turn: 1,
+          },
+          ok.signal,
+        ),
+      ).resolves.toBeNull();
+
+      const secondCompactionId = CompactionId(randomUUID());
+      const secondStart = ok.session.append('compaction/start', {
+        compactionId: secondCompactionId,
+        turn: 1,
+      });
+      ok.session.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
+      ok.lifecycle.status = 'idle';
+      await ok.guest.close({ scope: ok.scope, disposition: 'revoke' });
+      await expect(
+        ok.guest.readRound(
+          {
+            id: ok.agent.id,
+            kind: 'compaction',
+            nativeAttemptId: secondCompactionId,
+            cursor: secondStart.seq,
+            turn: 1,
+          },
+          ok.signal,
+        ),
+      ).resolves.toBeNull();
+    } finally {
+      removeDownstream();
+    }
+  } finally {
+    await ok.ctx.fiber.dispose();
+  }
+});

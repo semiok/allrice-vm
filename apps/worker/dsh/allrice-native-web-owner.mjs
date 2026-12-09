@@ -457,7 +457,24 @@ export function readPromptOrigins(
   };
 }
 
-async function observePromptOrigins(
+function splicedScheduledMessagesBefore(events, inheritedEventCount, cursor) {
+  const spliced = new Map();
+  const start = Number.isSafeInteger(inheritedEventCount)
+    ? Math.max(0, inheritedEventCount)
+    : 0;
+  for (let index = start; index < cursor && index < events.length; index++) {
+    const event = events[index];
+    if (event?.type !== 'agent/inbox/spliced') continue;
+    for (const inserted of event.data?.inserted ?? []) {
+      const parsed = readScheduledMessage(inserted);
+      if (parsed && !spliced.has(parsed.messageId))
+        spliced.set(parsed.messageId, parsed);
+    }
+  }
+  return spliced;
+}
+
+export async function observePromptOrigins(
   scope,
   live,
   cursor,
@@ -509,21 +526,61 @@ async function observePromptOrigins(
       purpose === 'compaction' &&
       origin &&
       !origin.prompts.length &&
+      !origin.scheduled &&
+      !origin.goal &&
       isNativeOrdinaryRoot(header)
     ) {
       // rc.2 can compact in pre-step after the inbox claims the current
-      // prompt and before it writes user/message. A4 still requires the
-      // current acceptance of this exact occurrence.
+      // prompt or schedule reminder(s) and before it writes user/message.
+      // A4 still requires the current acceptance and exact native receipts.
       const bracket = observed.events[cursor];
-      const claimed =
-        bracket?.type === 'compaction/start' && bracket.data.turn === turn
-          ? delegations.pendingCompactionPrompt(live, turn)
-          : null;
+      const preStepCompaction =
+        bracket?.type === 'compaction/start' && bracket.data.turn === turn;
+      const claimed = preStepCompaction
+        ? delegations.pendingCompactionPrompt(live, turn)
+        : null;
       const direct = claimed && canCompactBeforeStep(claimed) ? claimed : null;
-      const waiting = direct
-        ? null
-        : delegations.pendingTeamPrompts(live, turn);
+      const pendingSchedule =
+        !direct && preStepCompaction
+          ? delegations.pendingCompactionSchedule?.(live, turn)
+          : null;
+      let validPendingSchedule = null;
+      if (pendingSchedule?.scheduled?.length) {
+        const directOk =
+          pendingSchedule.prompts.length === 0 ||
+          (pendingSchedule.prompts.length === 1 &&
+            canCompactBeforeStep(pendingSchedule.prompts[0]));
+        if (directOk) {
+          const spliced = splicedScheduledMessagesBefore(
+            observed.events,
+            observed.inheritedEventCount,
+            cursor,
+          );
+          const allSpliced = pendingSchedule.scheduled.every((item) => {
+            const matched = spliced.get(item.messageId);
+            return (
+              matched &&
+              matched.digest === item.digest &&
+              matched.scheduleIds.length === item.scheduleIds.length &&
+              matched.scheduleIds.every(
+                (scheduleId, index) => scheduleId === item.scheduleIds[index],
+              )
+            );
+          });
+          if (allSpliced) validPendingSchedule = pendingSchedule;
+        }
+      }
+      const waiting =
+        direct || validPendingSchedule
+          ? null
+          : delegations.pendingTeamPrompts(live, turn);
       if (direct) origin = { ...origin, prompts: [direct] };
+      else if (validPendingSchedule)
+        origin = {
+          ...origin,
+          prompts: validPendingSchedule.prompts,
+          scheduled: validPendingSchedule.scheduled,
+        };
       else if (waiting?.length)
         origin = {
           ...origin,
@@ -1868,6 +1925,42 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
     return state && state.turn === turn ? (state.preStepPrompt ?? null) : null;
   }
 
+  function pendingCompactionSchedule(session, turn) {
+    const state = turns.get(original(session));
+    if (
+      state?.turn !== turn ||
+      !state.preStepOpen ||
+      state.preStepBlocked ||
+      state.preStepGoal ||
+      state.inputs.length ||
+      state.claimed.size ||
+      state.unprovenClaim ||
+      !state.preStepScheduled.length ||
+      state.preStepScheduled.length > 64 ||
+      state.directClaims.size > 1
+    )
+      return null;
+    return {
+      prompts: [...state.directClaims.values()],
+      scheduled: [...state.preStepScheduled],
+    };
+  }
+
+  function isPendingGoalPreStep(session, turn) {
+    const state = turns.get(original(session));
+    return Boolean(
+      state?.turn === turn &&
+      state.preStepOpen &&
+      !state.preStepBlocked &&
+      state.preStepGoal &&
+      !state.preStepScheduled.length &&
+      !state.directClaims.size &&
+      !state.inputs.length &&
+      !state.claimed.size &&
+      !state.unprovenClaim,
+    );
+  }
+
   function pendingSubagentPrompts(session, turn) {
     const claims = pendingRelays(session, turn);
     const epoch = claims?.[0]?.subagentEpoch;
@@ -2068,13 +2161,35 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
       const direct = nativePromptOccurrence(session, message, turn);
       // An undefined slot has seen no claim. Any competing input closes it.
       state.preStepPrompt = state.preStepPrompt === undefined ? direct : null;
+      const schedule = readScheduledMessage(message);
+      if (state.preStepOpen) {
+        if (message.source?.kind === 'schedule') {
+          if (schedule && !state.preStepGoal)
+            state.preStepScheduled.push(schedule);
+          else state.preStepBlocked = true;
+        } else if (message.source?.kind === 'goal') {
+          if (
+            state.preStepGoal ||
+            state.preStepScheduled.length ||
+            state.directClaims.size ||
+            state.claimed.size ||
+            state.unprovenClaim
+          )
+            state.preStepBlocked = true;
+          else state.preStepGoal = true;
+        } else if (direct) {
+          if (state.directClaims.size > 0 || state.preStepGoal)
+            state.preStepBlocked = true;
+        } else if (nativeOriginInput(message.source)) {
+          state.preStepBlocked = true;
+        }
+      }
       if (message.source?.kind === 'schedule') {
         state.brandMediaBlocked = true;
         state.automatedInput = 'schedule';
       } else if (message.source?.kind === 'goal') {
         state.automatedInput ??= 'goal';
       }
-      const schedule = readScheduledMessage(message);
       if (schedule || message.source?.kind === 'goal') {
         if (state.firstInput === undefined) {
           state.firstInput = schedule ? 'schedule' : 'goal';
@@ -2112,13 +2227,19 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
           claimed: new Map(),
           inputs: [],
           directClaims: new Map(),
+          preStepOpen: true,
+          preStepScheduled: [],
+          preStepGoal: false,
+          preStepBlocked: false,
         });
         return;
       }
       const state = turns.get(session);
       if (!state) return;
-      if (event.type === 'step/start' && event.data.turn === state.turn)
+      if (event.type === 'step/start' && event.data.turn === state.turn) {
         state.preStepPrompt = null;
+        state.preStepOpen = false;
+      }
       if (event.type === 'turn/end') {
         if (event.data.turn === state.turn) {
           state.stop.abort();
@@ -2299,6 +2420,8 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
     claimed,
     isTeamRelay,
     pendingCompactionPrompt,
+    pendingCompactionSchedule,
+    isPendingGoalPreStep,
     pendingTeamPrompts,
     pendingSubagentPrompts,
     claimedSubagentEpoch: (session, message, turn) =>
@@ -2745,6 +2868,7 @@ export function applyNativeWebOwner(
           // A Worker-side stream notification cannot attest a live attempt.
           const assistantOpenings = new WeakMap();
           const compactionOpenings = new WeakMap();
+          const deferredGoalCompaction = new WeakMap();
           scope.on(
             'session/event',
             (session, event) => {
@@ -2760,6 +2884,11 @@ export function applyNativeWebOwner(
                 event.type === 'session/end-seed'
               )
                 compactionOpenings.delete(native);
+              if (
+                event.type === 'turn/end' &&
+                deferredGoalCompaction.get(native) === event.data.turn
+              )
+                deferredGoalCompaction.delete(native);
             },
             { global: true },
           );
@@ -2801,6 +2930,7 @@ export function applyNativeWebOwner(
               const session = original(agent.session);
               assistantOpenings.delete(session);
               compactionOpenings.delete(session);
+              deferredGoalCompaction.delete(session);
             },
             { global: true },
           );
@@ -3605,6 +3735,77 @@ export function applyNativeWebOwner(
                           : signal;
                         const session = currentSession(request.sessionId);
                         const turn = session && delegations.turn(session);
+                        if (
+                          request.purpose === 'compaction' &&
+                          session &&
+                          turn != null &&
+                          delegations.isPendingGoalPreStep(session, turn) &&
+                          compactionOpenings.get(session)?.turn === turn
+                        ) {
+                          deferredGoalCompaction.set(session, turn);
+                          throw Error(
+                            'Goal pre-step compaction deferred until Goal input is recorded',
+                          );
+                        }
+                        if (
+                          !request.purpose &&
+                          session &&
+                          turn != null &&
+                          deferredGoalCompaction.get(session) === turn
+                        ) {
+                          deferredGoalCompaction.delete(session);
+                          const agent = scope.agents.get(request.sessionId);
+                          const compaction = scope.get?.('compaction');
+                          const goalOrigin =
+                            agent &&
+                            compaction &&
+                            (await observePromptOrigins(
+                              scope,
+                              session,
+                              session.seq - 1,
+                              turn,
+                              'assistant',
+                              delegations,
+                              active,
+                              promptFacts.canCompactBeforeStep,
+                            ));
+                          if (agent && compaction && goalOrigin?.goal) {
+                            try {
+                              const beforeGeneration =
+                                session.surface?.replaceGeneration ?? 0;
+                              const compacted =
+                                await compaction.compactIfNeeded(
+                                  agent,
+                                  'pressure',
+                                  active,
+                                );
+                              if (
+                                compacted !== null ||
+                                (session.surface?.replaceGeneration ?? 0) >
+                                  beforeGeneration
+                              ) {
+                                request = Object.freeze({
+                                  ...request,
+                                  messages: Object.freeze(
+                                    session.deriveMessages(),
+                                  ),
+                                  toolHistory: session.toolHistory(),
+                                });
+                              }
+                            } catch (error) {
+                              active.throwIfAborted();
+                              scope.logger?.warn?.(
+                                'Deferred goal compaction failed; continuing the turn',
+                                {
+                                  error:
+                                    error instanceof Error
+                                      ? error.message
+                                      : String(error),
+                                },
+                              );
+                            }
+                          }
+                        }
                         const readVocational =
                           !request.purpose &&
                           !!session &&
@@ -3627,6 +3828,7 @@ export function applyNativeWebOwner(
                             request.purpose ?? 'assistant',
                             delegations,
                             active,
+                            promptFacts.canCompactBeforeStep,
                           ));
                         const projected =
                           (await account.prepareVocationalModelRequest?.(
@@ -3654,6 +3856,7 @@ export function applyNativeWebOwner(
                                 'compaction',
                                 delegations,
                                 proofSignal,
+                                promptFacts.canCompactBeforeStep,
                               );
                               return origin?.teamRelay === true;
                             },

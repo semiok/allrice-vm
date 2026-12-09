@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { spawn } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { Writable } from 'node:stream';
 import { finished } from 'node:stream/promises';
 import {
@@ -1817,5 +1817,306 @@ it('denies a foreign cwd, forged calling agent, revoked worker, and scoped nativ
     expect(h.shell).not.toHaveBeenCalled();
   } finally {
     await h.close();
+  }
+});
+
+it('preserves provably clean ordinary assistant replies for Goal rounds while keeping memory-tainted, restricted, and legacy replies hidden', async () => {
+  const { ctx } = await createToolRuntime();
+  try {
+    await ctx.plugin(SessionStore);
+    const session = ctx.sessions.create(
+      SessionId('goal-history-preservation'),
+      {},
+    );
+    const agent = { id: session.id, session } as unknown as Agent;
+    ctx.provide('agents', {
+      get: (id: SessionId) => (id === agent.id ? agent : undefined),
+    } as unknown as Context['agents']);
+    ctx.provide('sessionController', {
+      inspect: async (id: SessionId) =>
+        id === session.id
+          ? { events: session.snapshotEvents(), inheritedEventCount: 0 }
+          : undefined,
+    } as unknown as Context['sessionController']);
+    let currentTurn: 'human' | 'goal' = 'human';
+    const lifetime = new AbortController();
+    const prepare = installAccountEmployeeToolGuard(ctx, {
+      admitted: () => new Map(),
+      delegationDepthOf: () => 0,
+      joinContextSections: () => '',
+      readCurrent: async () => ({
+        binding: {} as DEntryEmployeeSessionBinding,
+        revoked: lifetime.signal,
+      }),
+      readToolTurn: () => currentTurn,
+      subagents: {
+        authority: {
+          readGrant: async () => null,
+          childEpoch: () => undefined,
+          spawningEpoch: () => undefined,
+          relay: () => undefined,
+          initialPrompt: () => undefined,
+          execute: (_agent, _epoch, _tool, run) => run(),
+        },
+        definitions: new Map(),
+      },
+      appendAccountHistory: (target, record) => {
+        appendPluginRecord(target, accountHistoryRecord, record);
+      },
+      current: new AsyncLocalStorage(),
+      lifetime: lifetime.signal,
+    })!;
+    const append = { surfaceOp: 'append' as const };
+    const emptyMemoryDigest =
+      'sha256:' + createHash('sha256').update('').digest('hex');
+    const personalMemoryDigest =
+      'sha256:' +
+      createHash('sha256').update('private personal memory').digest('hex');
+
+    const user1 = createUserMessage({
+      content: [{ type: 'text', text: 'First normal question' }],
+      source: { kind: 'user' },
+    });
+    const cleanReply1 = createAssistantMessage({
+      source: { provider: 'openai', model: 'fixture' },
+      content: [{ type: 'text', text: 'Clean ordinary reply 1' }],
+    });
+    const user2 = createUserMessage({
+      content: [{ type: 'text', text: 'Second normal question' }],
+      source: { kind: 'user' },
+    });
+    const cleanReply2 = createAssistantMessage({
+      source: { provider: 'openai', model: 'fixture' },
+      content: [{ type: 'text', text: 'Clean ordinary reply 2' }],
+    });
+
+    // Turn 1: ordinary human reply records modelMemoryDigest even without BrandMedia configured.
+    session.append('turn/start', { turn: 1 });
+    session.append('step/start', { turn: 1, step: 1 });
+    session.append('user/message', user1, append);
+    currentTurn = 'human';
+    const humanPrepared1 = await prepare({
+      provider: 'openai',
+      model: 'fixture',
+      sessionId: session.id,
+      messages: [user1],
+      signal: lifetime.signal,
+    });
+    const humanFinal1 = humanPrepared1?.finalize?.(humanPrepared1.request);
+    humanFinal1?.recordDispatch();
+    humanFinal1?.recordBrandMediaMemory(emptyMemoryDigest);
+    const reply1Event = session.append(
+      'assistant/message',
+      { message: cleanReply1, turn: 1, step: 1, stream: [] },
+      append,
+    );
+    session.append('step/end', { turn: 1, step: 1 });
+    session.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
+
+    // Turn 2: second ordinary human reply also records emptyMemoryDigest.
+    session.append('turn/start', { turn: 2 });
+    session.append('step/start', { turn: 2, step: 1 });
+    session.append('user/message', user2, append);
+    const humanPrepared2 = await prepare({
+      provider: 'openai',
+      model: 'fixture',
+      sessionId: session.id,
+      messages: [user1, cleanReply1, user2],
+      signal: lifetime.signal,
+    });
+    const humanFinal2 = humanPrepared2?.finalize?.(humanPrepared2.request);
+    humanFinal2?.recordDispatch();
+    humanFinal2?.recordBrandMediaMemory(emptyMemoryDigest);
+    session.append(
+      'assistant/message',
+      { message: cleanReply2, turn: 2, step: 1, stream: [] },
+      append,
+    );
+    session.append('step/end', { turn: 2, step: 1 });
+    session.append('turn/end', { turn: 2, reason: { kind: 'completed' } });
+
+    // Clean native compaction replacing only clean ordinary turns stays visible.
+    const cleanCompactionId = CompactionId('clean-ordinary');
+    const cleanCheckpoint = createUserMessage({
+      source: { kind: 'compact-checkpoint', compactionId: cleanCompactionId },
+      content: [{ type: 'text', text: 'Clean summary of turn 1' }],
+    });
+    session.append('turn/start', { turn: 3 });
+    const opened = session.append('compaction/start', {
+      compactionId: cleanCompactionId,
+      turn: 3,
+    });
+    const summary = session.append('compaction/summary', {
+      compactionId: cleanCompactionId,
+      summary: [...cleanCheckpoint.content],
+      rawOutput: [...cleanCheckpoint.content],
+      llmStreamCall: true,
+      shadowedRange: { start: reply1Event.seq, end: reply1Event.seq },
+      shadowedSeqs: [reply1Event.seq],
+      shadowedTokenCount: 1,
+      provider: 'openai',
+      model: 'fixture',
+    });
+    session.append('user/message', cleanCheckpoint, {
+      surfaceOp: {
+        op: 'replace',
+        startSeq: reply1Event.seq,
+        endSeq: reply1Event.seq,
+      },
+      sourceEventSeqs: [opened.seq, summary.seq, reply1Event.seq],
+    });
+    session.append('compaction/end', {
+      compactionId: cleanCompactionId,
+      turn: 3,
+    });
+
+    const goalInput = createUserMessage({
+      content: [{ type: 'text', text: 'Start goal round 1' }],
+      source: {
+        kind: 'goal',
+        goalId: GoalId('goal-preserve'),
+        round: 1,
+        revision: 1,
+      },
+    });
+    const goalStep = session.append('step/start', { turn: 3, step: 1 });
+    session.append('user/message', goalInput, append);
+    const goalReply = createAssistantMessage({
+      source: { provider: 'openai', model: 'fixture' },
+      content: [{ type: 'text', text: 'Goal round 1 reply' }],
+    });
+    appendPluginRecord(session, accountHistoryRecord, {
+      phase: 'assistant',
+      anchor: goalStep.seq,
+      claims: {},
+      disclosurePolicy: accountDisclosurePolicy,
+      protectedKinds: ['human-tools', 'goal'],
+    });
+    session.append(
+      'assistant/message',
+      { message: goalReply, turn: 3, step: 1, stream: [] },
+      append,
+    );
+    session.append('step/end', { turn: 3, step: 1 });
+    session.append('turn/end', { turn: 3, reason: { kind: 'completed' } });
+
+    const cleanDisclosure = readAccountToolDisclosure(
+      session.snapshotEvents(),
+      (name) => name.startsWith('mcp__allrice__'),
+      'goal',
+    );
+    expect(cleanDisclosure.hidden.has(cleanReply1.id)).toBe(false);
+    expect(cleanDisclosure.hidden.has(cleanReply2.id)).toBe(false);
+    expect(cleanDisclosure.hidden.has(cleanCheckpoint.id)).toBe(false);
+    expect(cleanDisclosure.hidden.has(goalReply.id)).toBe(false);
+
+    currentTurn = 'goal';
+    const goalPrepared = await prepare({
+      provider: 'openai',
+      model: 'fixture',
+      sessionId: session.id,
+      messages: [user1, cleanReply1, user2, cleanReply2, goalInput],
+      signal: lifetime.signal,
+    });
+    expect(goalPrepared?.request.messages.map(({ id }) => id)).toEqual([
+      user1.id,
+      cleanReply1.id,
+      user2.id,
+      cleanReply2.id,
+      goalInput.id,
+    ]);
+
+    // Negative 1: non-empty Host personal memory taints this reply and later unprojected replies.
+    session.append('turn/start', { turn: 4 });
+    const memStep = session.append('step/start', { turn: 4, step: 1 });
+    const memoryReply = createAssistantMessage({
+      source: { provider: 'openai', model: 'fixture' },
+      content: [{ type: 'text', text: 'Reply with personal memory' }],
+    });
+    appendPluginRecord(session, accountHistoryRecord, {
+      phase: 'assistant',
+      anchor: memStep.seq,
+      claims: {},
+      disclosurePolicy: accountDisclosurePolicy,
+      modelMemoryDigest: personalMemoryDigest,
+    });
+    session.append(
+      'assistant/message',
+      { message: memoryReply, turn: 4, step: 1, stream: [] },
+      append,
+    );
+    session.append('step/end', { turn: 4, step: 1 });
+    session.append('turn/end', { turn: 4, reason: { kind: 'completed' } });
+
+    session.append('turn/start', { turn: 5 });
+    const afterMemStep = session.append('step/start', { turn: 5, step: 1 });
+    const replyAfterMemory = createAssistantMessage({
+      source: { provider: 'openai', model: 'fixture' },
+      content: [{ type: 'text', text: 'Later reply that saw memory reply' }],
+    });
+    appendPluginRecord(session, accountHistoryRecord, {
+      phase: 'assistant',
+      anchor: afterMemStep.seq,
+      claims: {},
+      disclosurePolicy: accountDisclosurePolicy,
+      modelMemoryDigest: emptyMemoryDigest,
+    });
+    session.append(
+      'assistant/message',
+      { message: replyAfterMemory, turn: 5, step: 1, stream: [] },
+      append,
+    );
+    session.append('step/end', { turn: 5, step: 1 });
+    session.append('turn/end', { turn: 5, reason: { kind: 'completed' } });
+
+    // Negative 2: legacy checkpoint without sourceEventSeqs stays hidden.
+    const legacyCheckpoint = createUserMessage({
+      source: {
+        kind: 'compact-checkpoint',
+        compactionId: CompactionId('legacy-no-sources'),
+      },
+      content: [{ type: 'text', text: 'Legacy unproven checkpoint' }],
+    });
+    session.append('user/message', legacyCheckpoint, append);
+
+    const taintedDisclosure = readAccountToolDisclosure(
+      session.snapshotEvents(),
+      (name) => name.startsWith('mcp__allrice__'),
+      'goal',
+    );
+    expect(taintedDisclosure.hidden.has(cleanReply1.id)).toBe(false);
+    expect(taintedDisclosure.hidden.has(cleanReply2.id)).toBe(false);
+    expect(taintedDisclosure.hidden.has(goalReply.id)).toBe(false);
+    expect(taintedDisclosure.hidden.has(memoryReply.id)).toBe(true);
+    expect(taintedDisclosure.hidden.has(replyAfterMemory.id)).toBe(true);
+    expect(taintedDisclosure.hidden.has(legacyCheckpoint.id)).toBe(true);
+
+    // End-to-end projection under Goal strips tainted/legacy replies while preserving clean ordinary ones.
+    const goalAfterTaint = await prepare({
+      provider: 'openai',
+      model: 'fixture',
+      sessionId: session.id,
+      messages: [
+        user1,
+        cleanReply1,
+        user2,
+        cleanReply2,
+        memoryReply,
+        replyAfterMemory,
+        legacyCheckpoint,
+        goalInput,
+      ],
+      signal: lifetime.signal,
+    });
+    expect(goalAfterTaint?.request.messages.map(({ id }) => id)).toEqual([
+      user1.id,
+      cleanReply1.id,
+      user2.id,
+      cleanReply2.id,
+      goalInput.id,
+    ]);
+    lifetime.abort();
+  } finally {
+    await ctx.fiber.dispose();
   }
 });

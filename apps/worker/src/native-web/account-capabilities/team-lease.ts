@@ -118,6 +118,20 @@ type Snapshot = {
   timer: NodeJS.Timeout;
 };
 
+export const accountToolLeaseUnconfirmed =
+  'D_ENTRY_ACCOUNT_TOOL_LEASE_UNCONFIRMED';
+
+export class AccountToolLeaseUnconfirmedError extends Error {
+  readonly code = accountToolLeaseUnconfirmed;
+
+  constructor() {
+    super(
+      'Account tool authorization could not be confirmed within the bounded wait. Retry once the Host connection recovers.',
+    );
+    this.name = 'AccountToolLeaseUnconfirmedError';
+  }
+}
+
 export function createAccountToolLeases(input: {
   lifetime: AbortSignal;
   generation: string;
@@ -133,6 +147,9 @@ export function createAccountToolLeases(input: {
       stop: AbortController;
       changed: AbortController;
       readyThrough: number;
+      terminal: boolean;
+      waiters: number;
+      transientFailures: number;
       mounting?: Promise<void>;
       reconnect?: AbortController;
       binding?: AccountToolLeaseBinding;
@@ -317,6 +334,7 @@ export function createAccountToolLeases(input: {
               };
             }
             mountTeam(agent, root);
+            root.transientFailures = 0;
             root.readyThrough = expiresAt;
             wake(root);
           }
@@ -360,26 +378,49 @@ export function createAccountToolLeases(input: {
     },
     async ready(agent: Agent, caller: AbortSignal) {
       caller.throwIfAborted();
+      input.lifetime.throwIfAborted();
       const root = roots.get(agent);
-      if (!root || (root.readyThrough > performance.now() && !root.mounting))
+      if (
+        !root ||
+        root.terminal ||
+        root.stop.signal.aborted ||
+        (root.readyThrough > performance.now() && !root.mounting)
+      )
         return;
-      const windowMs = 950;
+      const windowMs = 1_500;
       const deadline = AbortSignal.any([
         AbortSignal.timeout(windowMs),
         caller,
         input.lifetime,
         root.stop.signal,
       ]);
-      // Timed-out calls detach from the state change signal immediately.
-      while (!deadline.aborted) {
-        if (root.readyThrough > performance.now() && !root.mounting) return;
-        await delay(windowMs, undefined, {
-          signal: AbortSignal.any([deadline, root.changed.signal]),
-          ref: false,
-        }).catch(() => {});
+      root.waiters += 1;
+      root.reconnect?.abort();
+      try {
+        // Timed-out calls detach from the state change signal immediately.
+        while (!deadline.aborted) {
+          if (
+            root.terminal ||
+            (root.readyThrough > performance.now() && !root.mounting)
+          )
+            return;
+          await delay(windowMs, undefined, {
+            signal: AbortSignal.any([deadline, root.changed.signal]),
+            ref: false,
+          }).catch(() => {});
+        }
+      } finally {
+        root.waiters -= 1;
       }
       caller.throwIfAborted();
       input.lifetime.throwIfAborted();
+      if (
+        root.stop.signal.aborted ||
+        root.terminal ||
+        (root.readyThrough > performance.now() && !root.mounting)
+      )
+        return;
+      throw new AccountToolLeaseUnconfirmedError();
     },
     watch(agent: Agent) {
       if (
@@ -396,6 +437,9 @@ export function createAccountToolLeases(input: {
         stop: new AbortController(),
         changed: new AbortController(),
         readyThrough: 0,
+        terminal: false,
+        waiters: 0,
+        transientFailures: 0,
         grants: {},
       };
       roots.set(agent, root);
@@ -406,11 +450,23 @@ export function createAccountToolLeases(input: {
             const reconnect = await observe(agent, root, signal).catch(
               () => true,
             );
-            if (!reconnect) return;
+            if (!reconnect) {
+              root.terminal = true;
+              wake(root);
+              return;
+            }
+            root.transientFailures += 1;
+            const retryMs =
+              root.waiters > 0
+                ? Math.min(
+                    500,
+                    100 * 2 ** Math.min(root.transientFailures - 1, 3),
+                  )
+                : accountToolLeaseMs;
             root.reconnect = new AbortController();
             const retry = root.reconnect;
             try {
-              await delay(accountToolLeaseMs, undefined, {
+              await delay(retryMs, undefined, {
                 signal: AbortSignal.any([signal, retry.signal]),
                 ref: false,
               });

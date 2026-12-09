@@ -303,7 +303,11 @@ export function createAccountVocationalTools(
         throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
       allowed = accessible;
     } catch (error) {
-      if (ownsMount() && sequence >= order.applied) {
+      const explicitlyRevoked =
+        lifetime.aborted ||
+        (error instanceof Error &&
+          error.message === 'D_ENTRY_ACCOUNT_GUEST_REVOKED');
+      if (explicitlyRevoked && ownsMount() && sequence >= order.applied) {
         order.applied = sequence;
         releaseVocational(agent);
       }

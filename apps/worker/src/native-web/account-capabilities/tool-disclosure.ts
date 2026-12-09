@@ -147,6 +147,7 @@ export function readAccountToolDisclosure(
         index: number;
         projected: boolean;
         authorized: boolean;
+        memoryDigest?: string;
         brandFrame?: BrandMediaFrame;
       }
     | undefined;
@@ -202,20 +203,22 @@ export function readAccountToolDisclosure(
             : undefined;
         const recordedMemory = modelMemoryDigest ?? legacyDigest;
         const memoryDigest =
-          kind === 'brand-media' &&
           disclosurePolicy === accountDisclosurePolicy &&
           typeof recordedMemory === 'string' &&
           /^sha256:[a-f0-9]{64}$/u.test(recordedMemory)
             ? recordedMemory
             : undefined;
-        if (memoryDigest)
-          step.brandFrame = {
-            branded: false,
-            history: [],
-            sameGrant: false,
-            replayed: false,
-            memoryDigest,
-          };
+        if (memoryDigest) {
+          step.memoryDigest = memoryDigest;
+          if (kind === 'brand-media')
+            step.brandFrame = {
+              branded: false,
+              history: [],
+              sameGrant: false,
+              replayed: false,
+              memoryDigest,
+            };
+        }
         if (
           kind === 'brand-media' &&
           disclosurePolicy === accountDisclosurePolicy &&
@@ -293,6 +296,7 @@ export function readAccountToolDisclosure(
         if (step) {
           step.projected = false;
           step.authorized = false;
+          step.memoryDigest = undefined;
           step.brandFrame = undefined;
         }
         break;
@@ -370,7 +374,7 @@ export function readAccountToolDisclosure(
                   (seq) =>
                     restrictedSequences.has(seq) || memorySequences.has(seq),
                 )
-              : kind === 'brand-media' || restrictedSequences.size > 0
+              : true
           )
             hide(id, event.seq);
         } else if (inputKind === 'tool-goal') {
@@ -400,6 +404,7 @@ export function readAccountToolDisclosure(
             : undefined;
         const projected = currentStep?.projected === true;
         const authorizedReply = currentStep?.authorized === true;
+        const memoryDigest = currentStep?.memoryDigest;
         const unprovenSource = unprovenBrandData || hasUnprovenFileInput;
         const frame =
           currentStep?.brandFrame ??
@@ -413,9 +418,13 @@ export function readAccountToolDisclosure(
               }
             : undefined);
         let frameHistory: BrandMediaHistoryProof[] | undefined;
+        const usesMemory =
+          memoryDigest !== undefined && memoryDigest !== emptyMemoryDigest;
+        const cleanMemory = memoryDigest === emptyMemoryDigest;
         afterMemoryFrame =
-          kind === 'brand-media' &&
-          (!frame?.memoryDigest || usesBrandMediaMemory(frame));
+          kind === 'brand-media'
+            ? !frame?.memoryDigest || usesBrandMediaMemory(frame)
+            : usesMemory || (!projected && !cleanMemory);
         if (afterMemoryFrame) memorySequences.add(event.seq);
         if (frame) {
           const sources = new Map(turnSources);
@@ -431,6 +440,7 @@ export function readAccountToolDisclosure(
           });
         }
         if (currentStep) {
+          currentStep.memoryDigest = undefined;
           currentStep.brandFrame = undefined;
           currentStep.authorized = false;
           currentStep.projected = false;
@@ -439,10 +449,16 @@ export function readAccountToolDisclosure(
           projectedReplies.add(id);
         }
         // Older model calls can have received Host memory without a native
-        // tool call. Brand information can be repeated after its first read.
+        // tool call. Retain ordinary replies only when they prove empty Host
+        // memory and no prior restricted or memory-tainted context.
         const derived: boolean =
-          !projected &&
-          (kind !== 'brand-media' || restrictedSequences.size > 0);
+          kind === 'brand-media'
+            ? !projected && restrictedSequences.size > 0
+            : (!projected &&
+                (!cleanMemory ||
+                  restrictedSequences.size > 0 ||
+                  memorySequences.size > 0)) ||
+              usesMemory;
         if (derived) hide(id, event.seq);
         calls.clear();
         brandDataCalls.clear();

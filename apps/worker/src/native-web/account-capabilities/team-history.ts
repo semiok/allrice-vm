@@ -89,6 +89,7 @@ export type AccountHistoryRecord =
       subagentTools?: OfferedTools;
       protectedKinds?: readonly DisclosureKind[];
       disclosurePolicy?: typeof accountDisclosurePolicy;
+      modelMemoryDigest?: string;
     }
   | {
       phase: 'relay';

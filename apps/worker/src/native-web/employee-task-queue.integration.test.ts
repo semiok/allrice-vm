@@ -12300,9 +12300,13 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           messageId: MessageId(randomUUID()),
         };
         let waitForHistory: (() => Promise<void>) | undefined;
+        let waitForCatalog: (() => Promise<void>) | undefined;
         let scheduleRemoved = false;
         let pendingEdit = false;
+        let scheduleRevision = 0;
         let historyReads = 0;
+        let catalogReads = 0;
+        let attemptKind: 'assistant' | 'compaction' = 'assistant';
         const attempt = {
           kind: 'assistant' as const,
           id: randomUUID(),
@@ -12326,17 +12330,22 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             _context: unknown,
             _target: unknown,
             signal: AbortSignal,
-            _kind?: unknown,
+            kind?: 'assistant' | 'compaction' | 'session-title',
             verify?: (signal: AbortSignal) => Promise<void>,
           ) {
             if (!verify) throw Error('Missing fixture Guest authority');
             await verify(signal);
-            return attempt;
+            const resolved = kind ?? attemptKind;
+            if (resolved === 'compaction')
+              return { ...attempt, kind: 'compaction' as const };
+            return { ...attempt, kind: 'assistant' as const };
           },
           async readScheduleCatalog(
             verify: (signal: AbortSignal) => Promise<void>,
             signal: AbortSignal,
           ) {
+            catalogReads += 1;
+            await waitForCatalog?.();
             await verify(signal);
             if (scheduleRemoved) return [];
             return waitForHistory
@@ -12344,7 +12353,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
               : catalog;
           },
           scheduleWriteGuard() {
-            return () => !pendingEdit;
+            const seen = scheduleRevision;
+            return () => !pendingEdit && scheduleRevision === seen;
           },
           async readScheduleDelivery() {
             historyReads += 1;
@@ -12457,18 +12467,31 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           scheduleId: String(catalog[0]!.id),
           execution,
           call,
+          attached,
+          reserve,
+          guest,
+          attempt,
+          route,
           runtimeStop,
           carrierReads,
           waitForHistory(block: (() => Promise<void>) | undefined) {
             waitForHistory = block;
           },
+          waitForCatalog(block: (() => Promise<void>) | undefined) {
+            waitForCatalog = block;
+          },
           removeSchedule(removed: boolean) {
             scheduleRemoved = removed;
+            scheduleRevision += 1;
           },
           markScheduleEdit(pending: boolean) {
             pendingEdit = pending;
           },
+          setAttemptKind(kind: 'assistant' | 'compaction') {
+            attemptKind = kind;
+          },
           historyReads: () => historyReads,
+          catalogReads: () => catalogReads,
         });
       }
       const slow = turns[0]!;
@@ -12540,6 +12563,151 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       );
       expect(writeSchedule).toHaveBeenCalledOnce();
       expect(slow.historyReads()).toBe(1);
+
+      // MET-304 real-PG quantification: remote Guest schedule/catalog I/O runs
+      // completely outside PG transactions and shared advisory locks.
+      slow.waitForHistory(undefined);
+      const catalogBeforeDecoupled = slow.catalogReads();
+      await withPeers((write) =>
+        whileGuestIsSlow(
+          active,
+          async (block, checking) => {
+            slow.waitForCatalog(block);
+            await prepareSchedule(slow.call, checking, () =>
+              dispatchSchedule(writeSchedule, checking),
+            );
+          },
+          async (checking) => {
+            await provePoolFree();
+            const [txStats] = await db<{ idle_in_tx: string }[]>`
+              select count(*)::text as idle_in_tx
+              from pg_stat_activity
+              where datname = current_database()
+                and state = 'idle in transaction'
+                and pid <> pg_backend_pid()`;
+            expect(Number(txStats!.idle_in_tx)).toBe(0);
+            const [lockStats] = await db<{ advisory: string }[]>`
+              select count(*)::text as advisory
+              from pg_locks
+              where locktype = 'advisory'
+                and granted = true
+                and pid <> pg_backend_pid()`;
+            expect(Number(lockStats!.advisory)).toBe(0);
+            // Concurrent exclusive schedule lock acquires immediately with 0 wait.
+            await db.begin(async (tx) => {
+              await tx`set local lock_timeout = '50ms'`;
+              await lockAccountSchedule(
+                tx,
+                slow.call.vm,
+                slow.call.native.sessionId,
+                slow.scheduleId,
+                true,
+              );
+            });
+            await write(checking);
+          },
+        ),
+      );
+      slow.waitForCatalog(undefined);
+      expect(writeSchedule).toHaveBeenCalledTimes(2);
+      // Exactly 1 schedule/catalog RPC outside PG (down from 3 including 2 in-tx).
+      expect(slow.catalogReads() - catalogBeforeDecoupled).toBe(1);
+
+      // Cancellation while blocked in remote Guest schedule/catalog leaves 0 locks.
+      const cancelCatalog = new AbortController();
+      const catalogBlocked = deferred();
+      slow.waitForCatalog(async () => {
+        catalogBlocked.resolve();
+        await new Promise<never>((_resolve, reject) => {
+          cancelCatalog.signal.addEventListener(
+            'abort',
+            () => reject(cancelCatalog.signal.reason),
+            { once: true },
+          );
+        });
+      });
+      const cancelledDispatch = prepareSchedule(
+        slow.call,
+        cancelCatalog.signal,
+        () => dispatchSchedule(writeSchedule, cancelCatalog.signal),
+      );
+      await waitForPromptFact(catalogBlocked.promise, active);
+      const cancelReason = Error(
+        'cancelled while awaiting remote schedule/catalog',
+      );
+      cancelCatalog.abort(cancelReason);
+      await expect(cancelledDispatch).rejects.toBe(cancelReason);
+      slow.waitForCatalog(undefined);
+      await provePoolFree();
+
+      // P1-17 real-PG scheduled compaction check: pre-step compaction resolves
+      // /v1/reference/compaction under live schedule authority and fails closed on deletion.
+      const compactionService = slow.attached.references!.find(({ path }) =>
+        path.endsWith('/compaction'),
+      )!;
+      const makeCompactionReq = () => {
+        const body = Buffer.from(
+          JSON.stringify({
+            sessionId: slow.fixture.a.nativeSessionId,
+            adapterId: slow.guest.modelAdapterId,
+            recipient: slow.attempt.recipient,
+            provider: slow.route.provider,
+            model: slow.route.model,
+          }),
+        );
+        const req = Object.assign(Readable.from([body]), {
+          headers: {
+            'content-length': String(body.length),
+            'content-type': 'application/json',
+          },
+          method: 'POST',
+          httpVersionMajor: 1,
+          httpVersionMinor: 1,
+        }) as IncomingMessage;
+        return { req, res: new ServerResponse(req) };
+      };
+      slow.setAttemptKind('compaction');
+      const prevReserveCount = slow.reserve.mock.calls.length;
+      const compactionCallReq = makeCompactionReq();
+      const compactionRef = await compactionService.resolve!(
+        compactionCallReq.req,
+        slow.fixture.initial,
+        active,
+      );
+      await compactionRef.dispatch(compactionCallReq.res, active);
+      expect(compactionCallReq.res.statusCode).toBe(200);
+      expect(slow.reserve.mock.calls.length).toBe(prevReserveCount + 1);
+      const [compactionCall] = slow.reserve.mock.calls.at(-1)!;
+      slow.attached.redeem!(compactionCall, active);
+      const compactionWrite = vi.fn(async () => {});
+      await prepareSchedule(compactionCall, active, () =>
+        pool.begin((tx) =>
+          slow.execution.authority.withScheduledDispatch!(
+            compactionCall,
+            active,
+            compactionWrite,
+            tx as unknown as Parameters<
+              NonNullable<typeof slow.execution.authority.withScheduledDispatch>
+            >[3],
+          ),
+        ),
+      );
+      expect(compactionWrite).toHaveBeenCalledOnce();
+      // Negative: deleted/revoked schedule rejects compaction reference with AUTHORIZATION_DENIED.
+      slow.removeSchedule(true);
+      await expect(
+        compactionService.resolve!(
+          makeCompactionReq().req,
+          slow.fixture.initial,
+          active,
+        ),
+      ).rejects.toMatchObject({ code: 'AUTHORIZATION_DENIED' });
+      slow.removeSchedule(false);
+      slow.setAttemptKind('assistant');
+
+      // Concurrent deletion after prepareSchedule invalidates scheduleWriteGuard
+      // before first-write without re-reading schedule/catalog inside PG tx.
+      const catalogBeforeRace = slow.catalogReads();
       await expect(
         prepareSchedule(slow.call, active, async () => {
           await db.begin(async (tx) => {
@@ -12554,9 +12722,14 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           });
           return dispatchSchedule();
         }),
+      ).rejects.toMatchObject({ code: 'LEASE_CONFLICT' });
+      expect(slow.catalogReads() - catalogBeforeRace).toBe(1);
+      // Retry outside PG immediately rejects with AUTHORIZATION_DENIED.
+      await expect(
+        prepareSchedule(slow.call, active, () => dispatchSchedule()),
       ).rejects.toMatchObject({ code: 'AUTHORIZATION_DENIED' });
-      expect(writeSchedule).toHaveBeenCalledOnce();
-      expect(slow.historyReads()).toBe(2);
+      expect(writeSchedule).toHaveBeenCalledTimes(2);
+      expect(slow.historyReads()).toBe(1);
       slow.removeSchedule(false);
       slow.waitForHistory(undefined);
       const editing = gatewayDeferred<number>();
@@ -12588,7 +12761,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         await expect(
           prepareSchedule(slow.call, active, () => dispatchSchedule()),
         ).rejects.toMatchObject({ code: 'LEASE_CONFLICT' });
-        expect(writeSchedule).toHaveBeenCalledOnce();
+        expect(writeSchedule).toHaveBeenCalledTimes(2);
       } finally {
         slow.markScheduleEdit(false);
         releaseEdit.resolve();

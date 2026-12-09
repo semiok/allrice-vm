@@ -19,6 +19,7 @@ import {
   observeDelegatedInputs,
   observeNativePrompts,
   observeOriginalRequest,
+  observePromptOrigins,
   readPromptOrigins,
   withNativeToolEvidence,
   withNativeMemoryToolPublication,
@@ -1894,4 +1895,275 @@ it('gives ordinary subagents the authenticated root route or an explicit child p
     fallback,
   );
   expect(read).not.toHaveBeenCalled();
+});
+
+it('proves pure schedule and mixed human+schedule pre-step compaction via spliced receipts and detects pending Goal pre-step', async () => {
+  const signal = new globalThis.AbortController().signal;
+  const scheduleMessage = (id, scheduleId) => ({
+    id,
+    source: { kind: 'schedule' },
+    content: [
+      {
+        type: 'text',
+        text: `Schedule\nreminder\nreminders_json: [{"schedule_id":"${scheduleId}"}]`,
+      },
+    ],
+  });
+  const goalMessage = (id, round = 1) => ({
+    id,
+    source: { kind: 'goal', goalId: 'goal-1', revision: 2, round },
+    content: [{ type: 'text', text: 'Continue goal' }],
+  });
+
+  function setup(events, inheritedEventCount = 0) {
+    const emitter = new EventEmitter();
+    const agents = new Map();
+    const sessions = new Map();
+    const scope = {
+      agents,
+      sessions,
+      on(event, handler) {
+        emitter.on(event, handler);
+        return () => emitter.off(event, handler);
+      },
+      sessionQuery: {
+        async observeSession(id) {
+          const live = sessions.get(id);
+          return {
+            source: 'live',
+            header: live.header,
+            events: [...live.events],
+            inheritedEventCount: live.inheritedEventCount,
+            cursor: live.events.length - 1,
+            [Symbol.dispose]() {},
+          };
+        },
+      },
+    };
+    const delegations = observeDelegatedInputs(scope);
+    const session = {
+      id: 'root',
+      header: { id: 'root' },
+      events: events.map((event, seq) => ({ ...event, seq })),
+      inheritedEventCount,
+    };
+    sessions.set('root', session);
+    const agent = { id: 'root', session };
+    agents.set('root', agent);
+    const append = (type, data) => {
+      const event = { seq: session.events.length, type, data };
+      session.events.push(event);
+      emitter.emit('session/event', session, event);
+      return event;
+    };
+    return { scope, delegations, session, agent, emitter, append };
+  }
+
+  // Case 1: Pure schedule pre-step compaction with exact agent/inbox/spliced proof.
+  {
+    const sched = scheduleMessage('sched-msg-1', 'sched-a');
+    const f = setup([]);
+    f.append('turn/start', { turn: 1 });
+    f.append('agent/inbox/spliced', { inserted: [sched] });
+    f.emitter.emit('agent/inbox/claimed', {
+      agent: f.agent,
+      message: sched,
+      turn: 1,
+    });
+    const compactStart = f.append('compaction/start', {
+      compactionId: 'cmp-sched',
+      turn: 1,
+    });
+    expect(f.delegations.pendingCompactionSchedule(f.session, 1)).toMatchObject(
+      {
+        prompts: [],
+        scheduled: [{ messageId: 'sched-msg-1', scheduleIds: ['sched-a'] }],
+      },
+    );
+    expect(f.delegations.isPendingGoalPreStep(f.session, 1)).toBe(false);
+    const origin = await observePromptOrigins(
+      f.scope,
+      f.session,
+      compactStart.seq,
+      1,
+      'compaction',
+      f.delegations,
+      signal,
+      () => true,
+    );
+    expect(origin).toMatchObject({
+      turn: 1,
+      prompts: [],
+      scheduled: [{ messageId: 'sched-msg-1', scheduleIds: ['sched-a'] }],
+      rootSessionId: 'root',
+      delegated: false,
+    });
+
+    // Negative: wrong turn or post-step/start closes pre-step schedule claim.
+    expect(f.delegations.pendingCompactionSchedule(f.session, 2)).toBeNull();
+    f.append('step/start', { turn: 1, step: 1 });
+    expect(f.delegations.pendingCompactionSchedule(f.session, 1)).toBeNull();
+  }
+
+  // Case 2: Mixed human + schedule pre-step compaction succeeds only when human passes canCompactBeforeStep and schedule is spliced.
+  {
+    const human = userPrompt('mixed-req');
+    const sched = scheduleMessage('sched-msg-2', 'sched-b');
+    const f = setup([]);
+    f.append('turn/start', { turn: 2 });
+    f.append('agent/inbox/spliced', { inserted: [sched] });
+    f.emitter.emit('agent/inbox/claimed', {
+      agent: f.agent,
+      message: human,
+      turn: 2,
+    });
+    f.emitter.emit('agent/inbox/claimed', {
+      agent: f.agent,
+      message: sched,
+      turn: 2,
+    });
+    const compactStart = f.append('compaction/start', {
+      compactionId: 'cmp-mixed',
+      turn: 2,
+    });
+    const allowed = await observePromptOrigins(
+      f.scope,
+      f.session,
+      compactStart.seq,
+      2,
+      'compaction',
+      f.delegations,
+      signal,
+      () => true,
+    );
+    expect(allowed).toMatchObject({
+      turn: 2,
+      prompts: [expect.objectContaining({ requestId: 'mixed-req' })],
+      scheduled: [{ messageId: 'sched-msg-2', scheduleIds: ['sched-b'] }],
+    });
+    // Negative: human prompt without allowPreStepCompaction is rejected.
+    const deniedHuman = await observePromptOrigins(
+      f.scope,
+      f.session,
+      compactStart.seq,
+      2,
+      'compaction',
+      f.delegations,
+      signal,
+      () => false,
+    );
+    expect(deniedHuman).toBeNull();
+  }
+
+  // Case 3: Negative — unspliced or inherited schedule claim cannot prove pre-step compaction.
+  {
+    const sched = scheduleMessage('sched-unspliced', 'sched-c');
+    const f = setup(
+      [{ type: 'agent/inbox/spliced', data: { inserted: [sched] } }],
+      1, // inheritedEventCount = 1 excludes index 0
+    );
+    f.append('turn/start', { turn: 1 });
+    f.emitter.emit('agent/inbox/claimed', {
+      agent: f.agent,
+      message: sched,
+      turn: 1,
+    });
+    const compactStart = f.append('compaction/start', {
+      compactionId: 'cmp-inherited',
+      turn: 1,
+    });
+    const denied = await observePromptOrigins(
+      f.scope,
+      f.session,
+      compactStart.seq,
+      1,
+      'compaction',
+      f.delegations,
+      signal,
+      () => true,
+    );
+    expect(denied).toBeNull();
+  }
+
+  // Case 4: Goal pre-step detection defers cleanly, then post-input compaction proves exact Goal receipt.
+  {
+    const goal = goalMessage('goal-msg-1', 1);
+    const f = setup([]);
+    f.append('turn/start', { turn: 3 });
+    f.emitter.emit('agent/inbox/claimed', {
+      agent: f.agent,
+      message: goal,
+      turn: 3,
+    });
+    expect(f.delegations.isPendingGoalPreStep(f.session, 3)).toBe(true);
+    expect(f.delegations.pendingCompactionSchedule(f.session, 3)).toBeNull();
+    // Pre-step compaction (before user/message(goal)) has no Goal proof yet.
+    const preStepStart = f.append('compaction/start', {
+      compactionId: 'cmp-goal-pre',
+      turn: 3,
+    });
+    expect(
+      await observePromptOrigins(
+        f.scope,
+        f.session,
+        preStepStart.seq,
+        3,
+        'compaction',
+        f.delegations,
+        signal,
+        () => true,
+      ),
+    ).toBeNull();
+    f.append('compaction/end', { compactionId: 'cmp-goal-pre', turn: 3 });
+
+    // Once Step 1 starts and appends user/message(goal), pre-step closes and post-input compaction is proved!
+    f.append('step/start', { turn: 3, step: 1 });
+    expect(f.delegations.isPendingGoalPreStep(f.session, 3)).toBe(false);
+    const goalEvent = f.append('user/message', goal);
+    const postInputStart = f.append('compaction/start', {
+      compactionId: 'cmp-goal-post',
+      turn: 3,
+    });
+    const goalOrigin = await observePromptOrigins(
+      f.scope,
+      f.session,
+      postInputStart.seq,
+      3,
+      'compaction',
+      f.delegations,
+      signal,
+      () => true,
+    );
+    expect(goalOrigin).toMatchObject({
+      turn: 3,
+      prompts: [],
+      goal: {
+        goalId: 'goal-1',
+        revision: 2,
+        round: 1,
+        messageId: 'goal-msg-1',
+        cursor: goalEvent.seq,
+      },
+    });
+
+    // Negative: mixed Goal + schedule claim is rejected for both Goal pre-step and Schedule pre-step.
+    const fMixed = setup([]);
+    fMixed.append('turn/start', { turn: 1 });
+    fMixed.emitter.emit('agent/inbox/claimed', {
+      agent: fMixed.agent,
+      message: goalMessage('goal-mixed', 1),
+      turn: 1,
+    });
+    fMixed.emitter.emit('agent/inbox/claimed', {
+      agent: fMixed.agent,
+      message: scheduleMessage('sched-mixed', 'sched-d'),
+      turn: 1,
+    });
+    expect(fMixed.delegations.isPendingGoalPreStep(fMixed.session, 1)).toBe(
+      false,
+    );
+    expect(
+      fMixed.delegations.pendingCompactionSchedule(fMixed.session, 1),
+    ).toBeNull();
+  }
 });

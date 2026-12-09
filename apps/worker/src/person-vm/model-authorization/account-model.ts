@@ -78,6 +78,7 @@ import {
 import {
   assertOwnerSchedule,
   scheduledRunId,
+  withPreparedOwnerSchedule,
 } from '../production-scheduled-model.js';
 import {
   AccountAuthorityLeaseBusy,
@@ -126,6 +127,11 @@ export function createProductionAccountModel(
     attempt: object;
     signal: AbortSignal;
     teamPreferenceRevision?: number;
+  }>();
+  const preparedScheduleWrite = new AsyncLocalStorage<{
+    attempt: object;
+    scheduleWriteCurrent?: () => boolean;
+    signal: AbortSignal;
   }>();
   const store = createDEntryAccountHostStore(undefined, undefined, {
     requireCutover: true,
@@ -1339,14 +1345,27 @@ export function createProductionAccountModel(
           // The ordinary path did this before reading the native preset
           // and repeats it under locks before using the result.
           if (!ordinaryHuman || tx) await assertAdmission(signal, tx);
-          if (messages)
-            await assertOwnerSchedule(
-              guest,
-              (active) => assertHostCurrent(active, tx),
-              session.nativeSessionId,
-              messages,
-              signal,
-            );
+          if (messages) {
+            const prepared = preparedScheduleWrite.getStore();
+            if (prepared?.attempt === attempt) {
+              using activeLink = createLinkedAbortSignal([
+                signal,
+                prepared.signal,
+              ]);
+              activeLink.signal.throwIfAborted();
+              if (prepared.scheduleWriteCurrent?.() === false)
+                throw new AccountAuthorityLeaseBusy();
+              await assertHostCurrent(activeLink.signal, tx);
+            } else {
+              await assertOwnerSchedule(
+                guest,
+                (active) => assertHostCurrent(active, tx),
+                session.nativeSessionId,
+                messages,
+                signal,
+              );
+            }
+          }
         },
         async assertBuiltinModule(module, _scope, _tx, signal) {
           await modules.require(
@@ -1559,6 +1578,46 @@ export function createProductionAccountModel(
           : undefined,
       withTeamReturnDelivery: teamReturnTask
         ? withTeamReturnDelivery
+        : undefined,
+      withPreparedScheduleWrite: messages
+        ? async (signal: AbortSignal, write: () => Promise<void>) => {
+            const ids = new Set(
+              messages.flatMap(({ scheduleIds }) => scheduleIds),
+            );
+            const guardLife = new AbortController();
+            try {
+              const scheduleWriteCurrent = guest.scheduleWriteGuard?.(
+                session.nativeSessionId,
+                ids,
+                guardLife.signal,
+              );
+              if (scheduleWriteCurrent?.() === false)
+                throw new AccountAuthorityLeaseBusy();
+              await withPreparedOwnerSchedule(
+                guest,
+                (checking) => assertHostCurrent(checking),
+                session.nativeSessionId,
+                messages,
+                signal,
+                async () => {
+                  if (scheduleWriteCurrent?.() === false)
+                    throw new AccountAuthorityLeaseBusy();
+                  await preparedScheduleWrite.run(
+                    { attempt, scheduleWriteCurrent, signal },
+                    write,
+                  );
+                },
+              );
+            } finally {
+              guardLife.abort();
+            }
+          }
+        : undefined,
+      readPreparedScheduleWrite: messages
+        ? () => {
+            const prepared = preparedScheduleWrite.getStore();
+            return prepared?.attempt === attempt ? prepared : undefined;
+          }
         : undefined,
       withTeamFirstWrite:
         wanted.managed || wanted.teamGrantEpoch || messages || teamReturnTask

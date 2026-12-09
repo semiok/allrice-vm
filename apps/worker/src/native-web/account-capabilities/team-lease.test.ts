@@ -6,6 +6,7 @@ import { expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { deferred } from '../../../../../packages/model-gateway/src/gateway.fixture.ts';
 import {
+  AccountToolLeaseUnconfirmedError,
   createAccountDelegationToolFence,
   createAccountToolLeases,
 } from './team-lease.js';
@@ -285,4 +286,50 @@ it('blocks only the exact A4 delegated turn even when it claims more input', () 
   expect(fence.blocks(agent)).toBe(true);
   fence.finished(agent, 5);
   expect(fence.blocks(agent)).toBe(false);
+});
+
+it('wakes a sleeping reconnect in ready(), throws AccountToolLeaseUnconfirmedError on bounded outage, and stops immediately on 403/404', async () => {
+  const f = fixture();
+  try {
+    f.send(f.snapshot);
+    await vi.waitFor(() =>
+      expect(f.leases.read(f.agent, 'team')?.epoch).toBe(f.snapshot.team),
+    );
+    // Transient EOF puts the watcher into its 3000ms idle backoff.
+    f.close();
+    await vi.waitFor(() =>
+      expect(f.leases.read(f.agent, 'team')).toBeUndefined(),
+    );
+    // ready() immediately wakes reconnect without requiring another watch().
+    const recovered = f.leases.ready(f.agent, AbortSignal.timeout(2_000));
+    await vi.waitFor(() => expect(f.open).toHaveBeenCalledTimes(2));
+    f.send({ ...f.snapshot, expiresAt: performance.now() + 2_500 });
+    await recovered;
+    expect(f.leases.read(f.agent, 'team')?.epoch).toBe(f.snapshot.team);
+
+    // Explicit 403 terminates the stream and ready() resolves without throwing unconfirmed.
+    f.open.mockResolvedValueOnce(new Response(null, { status: 403 }));
+    f.close();
+    await vi.waitFor(() =>
+      expect(f.leases.read(f.agent, 'team')).toBeUndefined(),
+    );
+    await expect(
+      f.leases.ready(f.agent, AbortSignal.timeout(2_000)),
+    ).resolves.toBeUndefined();
+    expect(f.leases.read(f.agent, 'team')).toBeUndefined();
+  } finally {
+    await f.leases.close();
+  }
+
+  // Persistent transient 503 outage exceeds ready()'s bounded window and throws unconfirmed.
+  const outage = fixture();
+  try {
+    outage.open.mockResolvedValue(new Response(null, { status: 503 }));
+    outage.close();
+    await expect(
+      outage.leases.ready(outage.agent, AbortSignal.timeout(3_000)),
+    ).rejects.toBeInstanceOf(AccountToolLeaseUnconfirmedError);
+  } finally {
+    await outage.leases.close();
+  }
 });
