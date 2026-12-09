@@ -11664,6 +11664,17 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             ...second.catalog,
           ],
         ),
+        withNativeModelFirstWrite: vi.fn(
+          async (
+            _address: unknown,
+            _opening: unknown,
+            checking: AbortSignal,
+            write: (fenced?: AbortSignal) => Promise<void>,
+          ) => {
+            checking.throwIfAborted();
+            await write(checking);
+          },
+        ),
         scheduleWriteGuard: () => () => true,
         readScheduleDelivery: vi.fn(async () => undefined),
         readManagedModelImageFor: vi.fn(async () => {
@@ -12047,7 +12058,11 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
                   locked,
                 ),
             );
-          await isolated.db.begin(grant);
+          await execution.authority.withFirstWritePreparation!(
+            modelCall,
+            redeemed.signal,
+            () => isolated.db.begin(grant),
+          );
           expect(write).toHaveBeenCalledOnce();
           if (teamGrantEpoch) {
             const firstWire = vi.fn(async () => {
@@ -12071,14 +12086,19 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           }
           const rollback = Error('restore the exact fixture fence');
           await expect(
-            isolated.db.begin(async (tx) => {
-              await tx`delete from allrice_d_entry_account_execution_fences
-                where execution_id=${runId}`;
-              await expect(grant(tx)).rejects.toMatchObject({
-                code: 'AUTHORIZATION_DENIED',
-              });
-              throw rollback;
-            }),
+            execution.authority.withFirstWritePreparation!(
+              modelCall,
+              redeemed.signal,
+              () =>
+                isolated.db.begin(async (tx) => {
+                  await tx`delete from allrice_d_entry_account_execution_fences
+                    where execution_id=${runId}`;
+                  await expect(grant(tx)).rejects.toMatchObject({
+                    code: 'AUTHORIZATION_DENIED',
+                  });
+                  throw rollback;
+                }),
+            ),
           ).rejects.toBe(rollback);
           expect(write).toHaveBeenCalledOnce();
         } finally {
@@ -12302,12 +12322,17 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         };
         let waitForHistory: (() => Promise<void>) | undefined;
         let waitForCatalog: (() => Promise<void>) | undefined;
+        let waitForInspect: (() => Promise<void>) | undefined;
+        let waitForFirstWrite: (() => Promise<void>) | undefined;
+        let fenceFirstWrite = true;
         let scheduleRemoved = false;
         let pendingEdit = false;
         let scheduleRevision = 0;
         let historyReads = 0;
         let catalogReads = 0;
         let attemptReads = 0;
+        let inspectCalls = 0;
+        let firstWriteCalls = 0;
         let attemptKind: 'assistant' | 'compaction' = 'assistant';
         const attempt = {
           kind: 'assistant' as const,
@@ -12342,6 +12367,21 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             if (resolved === 'compaction')
               return { ...attempt, kind: 'compaction' as const };
             return { ...attempt, kind: 'assistant' as const };
+          },
+          async withNativeModelFirstWrite(
+            address: unknown,
+            _opening: unknown,
+            signal: AbortSignal,
+            write: (fenced?: AbortSignal) => Promise<void>,
+          ) {
+            expect(address).toEqual({
+              kind: 'session',
+              sessionId: f.a.nativeSessionId,
+            });
+            firstWriteCalls += 1;
+            await waitForFirstWrite?.();
+            signal.throwIfAborted();
+            await write(fenceFirstWrite ? signal : undefined);
           },
           async readScheduleCatalog(
             verify: (signal: AbortSignal) => Promise<void>,
@@ -12390,7 +12430,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
               sessions: {
                 ...f.sessionNative,
                 async inspect(id, workspace, active, verify, liveModel) {
+                  inspectCalls += 1;
                   if (verify) expect(liveModel).toBe(true);
+                  await waitForInspect?.();
                   await verify?.(active);
                   return f.sessionNative.inspect(id, workspace, active);
                 },
@@ -12483,6 +12525,15 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           waitForCatalog(block: (() => Promise<void>) | undefined) {
             waitForCatalog = block;
           },
+          waitForInspect(block: (() => Promise<void>) | undefined) {
+            waitForInspect = block;
+          },
+          waitForFirstWrite(block: (() => Promise<void>) | undefined) {
+            waitForFirstWrite = block;
+          },
+          setFenceFirstWrite(enabled: boolean) {
+            fenceFirstWrite = enabled;
+          },
           removeSchedule(removed: boolean) {
             scheduleRemoved = removed;
             scheduleRevision += 1;
@@ -12496,6 +12547,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           historyReads: () => historyReads,
           catalogReads: () => catalogReads,
           attemptReads: () => attemptReads,
+          inspectCalls: () => inspectCalls,
+          firstWriteCalls: () => firstWriteCalls,
         });
       }
       const slow = turns[0]!;
@@ -12568,10 +12621,40 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       expect(writeSchedule).toHaveBeenCalledOnce();
       expect(slow.historyReads()).toBe(1);
 
-      // MET-304 real-PG quantification: remote Guest schedule/catalog I/O runs
-      // completely outside PG transactions and shared advisory locks.
+      // MET-304 real-PG quantification: remote Guest schedule/catalog, inspect-session,
+      // and begin-first-write I/O ALL run completely outside PG transactions and locks.
+      async function assertZeroPgLocksAndIdleTx() {
+        await provePoolFree();
+        const [txStats] = await db<{ idle_in_tx: string }[]>`
+          select count(*)::text as idle_in_tx
+          from pg_stat_activity
+          where datname = current_database()
+            and state = 'idle in transaction'
+            and pid <> pg_backend_pid()`;
+        expect(Number(txStats!.idle_in_tx)).toBe(0);
+        const [lockStats] = await db<{ advisory: string }[]>`
+          select count(*)::text as advisory
+          from pg_locks
+          where locktype = 'advisory'
+            and granted = true
+            and pid <> pg_backend_pid()`;
+        expect(Number(lockStats!.advisory)).toBe(0);
+        // Concurrent exclusive schedule lock acquires immediately with 0 wait.
+        await db.begin(async (tx) => {
+          await tx`set local lock_timeout = '50ms'`;
+          await lockAccountSchedule(
+            tx,
+            slow.call.vm,
+            slow.call.native.sessionId,
+            slow.scheduleId,
+            true,
+          );
+        });
+      }
       slow.waitForHistory(undefined);
       const catalogBeforeDecoupled = slow.catalogReads();
+      const inspectBeforeDecoupled = slow.inspectCalls();
+      const attemptBeforeDecoupled = slow.attemptReads();
       await withPeers((write) =>
         whileGuestIsSlow(
           active,
@@ -12582,40 +12665,388 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             );
           },
           async (checking) => {
-            await provePoolFree();
-            const [txStats] = await db<{ idle_in_tx: string }[]>`
-              select count(*)::text as idle_in_tx
-              from pg_stat_activity
-              where datname = current_database()
-                and state = 'idle in transaction'
-                and pid <> pg_backend_pid()`;
-            expect(Number(txStats!.idle_in_tx)).toBe(0);
-            const [lockStats] = await db<{ advisory: string }[]>`
-              select count(*)::text as advisory
-              from pg_locks
-              where locktype = 'advisory'
-                and granted = true
-                and pid <> pg_backend_pid()`;
-            expect(Number(lockStats!.advisory)).toBe(0);
-            // Concurrent exclusive schedule lock acquires immediately with 0 wait.
-            await db.begin(async (tx) => {
-              await tx`set local lock_timeout = '50ms'`;
-              await lockAccountSchedule(
-                tx,
-                slow.call.vm,
-                slow.call.native.sessionId,
-                slow.scheduleId,
-                true,
-              );
-            });
+            await assertZeroPgLocksAndIdleTx();
             await write(checking);
           },
         ),
       );
       slow.waitForCatalog(undefined);
       expect(writeSchedule).toHaveBeenCalledTimes(2);
-      // Exactly 1 schedule/catalog RPC outside PG (down from 3 including 2 in-tx).
+      // Exactly 1 schedule/catalog RPC and 1 inspect-session RPC (both outside PG),
+      // and 0 readNativeAttemptFor RPCs inside PG tx.
       expect(slow.catalogReads() - catalogBeforeDecoupled).toBe(1);
+      expect(slow.inspectCalls() - inspectBeforeDecoupled).toBe(1);
+      expect(slow.attemptReads() - attemptBeforeDecoupled).toBe(0);
+
+      // MET-304 P1-2: slow remote Guest inspect-session runs completely outside PG tx.
+      const inspectBeforeSlow = slow.inspectCalls();
+      const attemptBeforeSlowInspect = slow.attemptReads();
+      await withPeers((write) =>
+        whileGuestIsSlow(
+          active,
+          async (block, checking) => {
+            slow.waitForInspect(block);
+            await prepareSchedule(slow.call, checking, () =>
+              dispatchSchedule(writeSchedule, checking),
+            );
+          },
+          async (checking) => {
+            await assertZeroPgLocksAndIdleTx();
+            await write(checking);
+          },
+        ),
+      );
+      slow.waitForInspect(undefined);
+      expect(writeSchedule).toHaveBeenCalledTimes(3);
+      expect(slow.inspectCalls() - inspectBeforeSlow).toBe(1);
+      expect(slow.attemptReads() - attemptBeforeSlowInspect).toBe(0);
+
+      // MET-304 P1-2: slow remote Guest begin-first-write runs completely outside PG tx.
+      const firstWriteBeforeSlow = slow.firstWriteCalls();
+      const attemptBeforeSlowFirstWrite = slow.attemptReads();
+      await withPeers((write) =>
+        whileGuestIsSlow(
+          active,
+          async (block, checking) => {
+            slow.waitForFirstWrite(block);
+            await prepareSchedule(slow.call, checking, () =>
+              dispatchSchedule(writeSchedule, checking),
+            );
+          },
+          async (checking) => {
+            await assertZeroPgLocksAndIdleTx();
+            await write(checking);
+          },
+        ),
+      );
+      slow.waitForFirstWrite(undefined);
+      expect(writeSchedule).toHaveBeenCalledTimes(4);
+      expect(slow.firstWriteCalls() - firstWriteBeforeSlow).toBe(1);
+      expect(slow.attemptReads() - attemptBeforeSlowFirstWrite).toBe(0);
+
+      // MET-304 P1-2: unfenced Guest (no firstWrite pin) fails closed with LEASE_CONFLICT
+      // BEFORE opening PG tx and makes 0 in-tx readNativeAttemptFor RPCs.
+      const attemptBeforeUnfenced = slow.attemptReads();
+      slow.setFenceFirstWrite(false);
+      await expect(
+        prepareSchedule(slow.call, active, () =>
+          dispatchSchedule(writeSchedule, active),
+        ),
+      ).rejects.toMatchObject({ code: 'LEASE_CONFLICT' });
+      slow.setFenceFirstWrite(true);
+      expect(slow.attemptReads() - attemptBeforeUnfenced).toBe(0);
+
+      // MET-304 P1-2: mixed human + schedule + Team first-write runs remote
+      // readTeamReturnPreference & pinWritePreference outside PG, with ZERO
+      // remote Guest RPCs while holding PG tx / lockAccountSchedule / lockTeamTaskEmployee.
+      {
+        getDatabase.mockReturnValue(db);
+        const mixedHost = await setup();
+        const mixedQueue = createDEntryTaskQueue(db, mixedHost.hostStore);
+        await mixedQueue.configureAccount(mixedHost.initial.personId, 1);
+        const mixedEmployee = await requireEmployeePanelsAccess(
+          mixedHost.context,
+          {
+            workspaceId: mixedHost.a.workspaceId,
+            employeeInstanceId: mixedHost.a.employeeInstanceId,
+          },
+          db,
+        );
+        await changeTeamTaskPlugin(
+          mixedHost.context,
+          mixedEmployee,
+          {
+            operation: 'install',
+            revision: 0,
+            employeeIds: [mixedHost.a.employeeInstanceId],
+          },
+          active,
+          db,
+        );
+        const mixedTeamEpoch = await db.begin((tx) =>
+          readTeamTaskPluginGrant(tx, mixedHost.a),
+        );
+        if (!mixedTeamEpoch) throw Error('Missing mixed Team grant');
+        const mixedPromptRequestId = randomUUID();
+        const mixedPrompt = await mixedQueue.enqueuePrompt(
+          mixedHost.context,
+          mixedHost.a,
+          {
+            requestId: mixedPromptRequestId,
+            input: { text: 'Run mixed human+schedule with Team' },
+          },
+          active,
+        );
+        const mixedClaim = await mixedQueue.reserve(mixedHost.initial);
+        expect(mixedClaim?.id).toBe(mixedPrompt.id);
+        const mixedArmed = (await mixedQueue.arm(
+          mixedHost.initial,
+          mixedClaim!,
+          'dispatch',
+        ))!;
+        const mixedAccepted = acceptance(mixedArmed);
+        expect(
+          await mixedQueue.accepted(
+            mixedHost.initial,
+            mixedArmed,
+            mixedAccepted,
+          ),
+        ).toBe(true);
+        const mixedSchedule = scheduleModelMessage(mixedHost.a, 24, 1);
+        getDatabase.mockReturnValue(pool);
+
+        const mixedEntry = {
+          host: mixedHost.initial,
+          job: { jobId: mixedHost.jobId },
+          stop: lifetime,
+        } as Entry;
+        entries.set(mixedHost.initial.personId, mixedEntry);
+        const mixedExec = createProductionNativeModelExecution();
+        const mixedCurrent = createProductionPersonVmAuthority(active);
+        close.push(() => mixedCurrent.close());
+
+        let prefState = { enabled: true, revision: 1 };
+        let waitForPref: (() => Promise<void>) | undefined;
+        let prefReadCalls = 0;
+        let prefCheckReadyCalls = 0;
+        let mixedInspectCalls = 0;
+        let mixedAttemptReads = 0;
+        let pinnedTeamPreference: unknown;
+        const mixedAttempt = {
+          kind: 'assistant' as const,
+          id: randomUUID(),
+          turn: 1,
+          cursor: SessionSeq(44),
+          sourceTurn: 1,
+          rootSessionId: mixedHost.a.nativeSessionId,
+          delegated: false,
+          inheritedPromptIndexes: [],
+          observation: null,
+          recipient: 'c'.repeat(43),
+          prompts: [
+            {
+              sessionId: mixedHost.a.nativeSessionId,
+              messageId: mixedAccepted.messageId,
+              requestId: mixedPromptRequestId,
+              scopeId: randomUUID(),
+              turn: 1,
+            },
+          ],
+          promptIds: [mixedPromptRequestId],
+          scheduled: [mixedSchedule.native],
+        };
+        const mixedGuest = {
+          modelAdapterId: 'a'.repeat(64),
+          nativeInstanceId: randomUUID(),
+          revoked: active,
+          async readNativeAttemptFor(
+            _context: unknown,
+            _target: unknown,
+            signal: AbortSignal,
+            _kind?: 'assistant' | 'compaction' | 'session-title',
+            verify?: (signal: AbortSignal) => Promise<void>,
+          ) {
+            mixedAttemptReads += 1;
+            await verify?.(signal);
+            return mixedAttempt;
+          },
+          async withNativeModelFirstWrite(
+            _address: unknown,
+            _opening: unknown,
+            signal: AbortSignal,
+            write: (fenced?: AbortSignal) => Promise<void>,
+            teamPreference?: {
+              rootSessionId: string;
+              grantEpoch: string;
+              revision: number;
+              legacy: boolean;
+            },
+          ) {
+            pinnedTeamPreference = teamPreference;
+            if (
+              teamPreference &&
+              (!prefState.enabled ||
+                prefState.revision !== teamPreference.revision)
+            )
+              throw new ModelGatewayError('AUTHORIZATION_DENIED');
+            signal.throwIfAborted();
+            await write(signal);
+          },
+          async readScheduleCatalog(
+            verify: (signal: AbortSignal) => Promise<void>,
+            signal: AbortSignal,
+          ) {
+            await verify(signal);
+            return mixedSchedule.catalog;
+          },
+          scheduleWriteGuard: () => () => true,
+          async readScheduleDelivery() {
+            return undefined;
+          },
+          async readManagedModelImageFor() {
+            throw Error('No image in the fixture');
+          },
+        };
+        const readPref = Object.assign(
+          async () => {
+            prefReadCalls += 1;
+            await waitForPref?.();
+            return prefState;
+          },
+          {
+            checkReady: async () => {
+              prefCheckReadyCalls += 1;
+              return prefState;
+            },
+          },
+        );
+        const mixedReserve = vi.fn();
+        const mixedCurrentModel: ProductionAccountModelOwner['currentModel'] =
+          async (_binding, signal, transaction) => {
+            await carrier.assertExact(
+              mixedEntry,
+              signal,
+              false,
+              undefined,
+              transaction ? { transaction } : { shortRead: true },
+            );
+            return {
+              key: mixedHost.initial,
+              guest: mixedGuest,
+              readTeamReturnPreference: readPref,
+              sessions: {
+                ...mixedHost.sessionNative,
+                async inspect(id, workspace, checking, verify, liveModel) {
+                  mixedInspectCalls += 1;
+                  if (verify) expect(liveModel).toBe(true);
+                  await verify?.(checking);
+                  return mixedHost.sessionNative.inspect(
+                    id,
+                    workspace,
+                    checking,
+                  );
+                },
+              },
+              readAcceptedMessage: async (_id: string, id: string) =>
+                id === mixedSchedule.receipt.messageId
+                  ? mixedSchedule.receipt
+                  : null,
+            };
+          };
+        const mixedAttached = await mixedExec.attach(
+          {
+            lifetime: active,
+            current: mixedCurrent,
+            issueReference: async (
+              _call: unknown,
+              signal: AbortSignal,
+              issue: (checking: AbortSignal) => Promise<string>,
+            ) => issue(signal),
+            reserveNativeModelCall: mixedReserve,
+            nativeMemory: {
+              ...createProductionNativeMemorySource(),
+              moduleConfigRevisionRef: 'sha256:' + 'c'.repeat(64),
+            },
+            providers: {
+              applicationBuild: { manifestDigest: 'fixture-build' },
+            },
+            account: {
+              runJournalOwners: () => [],
+              currentModel: mixedCurrentModel,
+            },
+          } as unknown as Parameters<typeof mixedExec.attach>[0],
+          {
+            routeRevoked: active,
+            route: { ...route, classify: () => null },
+            assertRouteCurrent: async () => active,
+            bindReference() {},
+            issueCall: async () => 'mixed-team-reference',
+            confirmTransportStopped: vi.fn(),
+            readModelMetadata: vi.fn(),
+          },
+        );
+        close.unshift(() => mixedAttached.close());
+        const mixedBody = Buffer.from(
+          JSON.stringify({
+            sessionId: mixedHost.a.nativeSessionId,
+            adapterId: mixedGuest.modelAdapterId,
+            recipient: mixedAttempt.recipient,
+            teamGrantEpoch: mixedTeamEpoch,
+            provider: route.provider,
+            model: route.model,
+          }),
+        );
+        const mixedReq = Object.assign(Readable.from([mixedBody]), {
+          headers: {
+            'content-length': String(mixedBody.length),
+            'content-type': 'application/json',
+          },
+          method: 'POST',
+          httpVersionMajor: 1,
+          httpVersionMinor: 1,
+        }) as IncomingMessage;
+        const mixedRes = new ServerResponse(mixedReq);
+        const mixedRef = await mixedAttached.references![0]!.resolve!(
+          mixedReq,
+          mixedHost.initial,
+          active,
+        );
+        await mixedRef.dispatch(mixedRes, active);
+        expect(mixedRes.statusCode).toBe(200);
+        const [mixedCall] = mixedReserve.mock.calls[0]!;
+        mixedAttached.redeem!(mixedCall, active);
+
+        const mixedWrite = vi.fn(async () => {});
+        const mixedPrepare = mixedExec.authority.withFirstWritePreparation!;
+        const mixedDispatch = (checking = active) =>
+          pool.begin((tx) =>
+            mixedExec.authority.withScheduledDispatch!(
+              mixedCall,
+              checking,
+              mixedWrite,
+              tx as unknown as Parameters<
+                NonNullable<typeof mixedExec.authority.withScheduledDispatch>
+              >[3],
+            ),
+          );
+        const inspectBeforeMixed = mixedInspectCalls;
+        const attemptBeforeMixed = mixedAttemptReads;
+        await withPeers((write) =>
+          whileGuestIsSlow(
+            active,
+            async (block, checking) => {
+              waitForPref = block;
+              await mixedPrepare(mixedCall, checking, () =>
+                mixedDispatch(checking),
+              );
+            },
+            async (checking) => {
+              await assertZeroPgLocksAndIdleTx();
+              await write(checking);
+            },
+          ),
+        );
+        waitForPref = undefined;
+        expect(mixedWrite).toHaveBeenCalledOnce();
+        // Zero in-tx checkReady RPCs under lockAccountSchedule + lockTeamTaskEmployee!
+        expect(prefReadCalls).toBe(1);
+        expect(prefCheckReadyCalls).toBe(0);
+        expect(mixedInspectCalls - inspectBeforeMixed).toBe(1);
+        expect(mixedAttemptReads - attemptBeforeMixed).toBe(0);
+        expect(pinnedTeamPreference).toEqual({
+          rootSessionId: mixedHost.a.nativeSessionId,
+          grantEpoch: mixedTeamEpoch,
+          revision: 1,
+          legacy: false,
+        });
+        // Negative: Team preference toggled OFF rejects outside PG before opening tx.
+        prefState = { enabled: false, revision: 2 };
+        await expect(
+          mixedPrepare(mixedCall, active, () => mixedDispatch(active)),
+        ).rejects.toMatchObject({ code: 'AUTHORIZATION_DENIED' });
+        expect(mixedWrite).toHaveBeenCalledOnce();
+        expect(prefCheckReadyCalls).toBe(0);
+      }
 
       // Cancellation while blocked in remote Guest schedule/catalog leaves 0 locks.
       const cancelCatalog = new AbortController();
@@ -12732,7 +13163,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       await expect(
         prepareSchedule(slow.call, active, () => dispatchSchedule()),
       ).rejects.toMatchObject({ code: 'AUTHORIZATION_DENIED' });
-      expect(writeSchedule).toHaveBeenCalledTimes(2);
+      expect(writeSchedule).toHaveBeenCalledTimes(4);
       expect(slow.historyReads()).toBe(1);
       slow.removeSchedule(false);
       slow.waitForHistory(undefined);
@@ -12765,7 +13196,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         await expect(
           prepareSchedule(slow.call, active, () => dispatchSchedule()),
         ).rejects.toMatchObject({ code: 'LEASE_CONFLICT' });
-        expect(writeSchedule).toHaveBeenCalledTimes(2);
+        expect(writeSchedule).toHaveBeenCalledTimes(4);
       } finally {
         slow.markScheduleEdit(false);
         releaseEdit.resolve();
