@@ -16,6 +16,7 @@ import { GET as preferences } from '../../apps/web/app/api/v1/me/preferences/rou
 import { PATCH as workAutomation } from '../../apps/web/app/api/v1/me/work-automation/route';
 import { GET as employees } from '../../apps/web/app/api/v1/employees/route';
 import { GET as employeeInstances } from '../../apps/web/app/api/v1/employee-instances/route';
+import { GET as workspace } from '../../apps/web/app/api/v1/workspace/route';
 import * as database from '../../packages/database/src/core/client.ts';
 import {
   employeeManifest,
@@ -550,6 +551,30 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       );
       expect(denied.status).toBe(403);
       expect(await denied.text()).not.toContain('Fixture employee 0');
+    });
+
+    it('checks workspace assignments again after reading personal preferences', async () => {
+      const member = await account();
+      const primary = await seedAssignment(member, 0);
+      const secondary = await seedAssignment(member, 1);
+      await ensureGeneralEmployeeInstance(member.db, primary);
+      await ensureGeneralEmployeeInstance(member.db, secondary);
+      const request = () =>
+        member.request('/api/v1/workspace', undefined, {
+          host: 'member.example.test',
+        });
+      const allowed = await workspace(request());
+      expect(allowed.status, await allowed.clone().text()).toBe(200);
+      expect((await allowed.json()).workspace.employees).toHaveLength(2);
+      const denied = await duringDatabaseWait(
+        (tx) =>
+          tx`lock table allrice_user_preferences in access exclusive mode`,
+        () => workspace(request()),
+        () =>
+          member.db`update allrice_employee_assignments set active=false where id=${secondary}`,
+      );
+      expect(denied.status).toBe(403);
+      expect(await denied.text()).not.toContain('Fixture employee 1');
     });
 
     it('lists 1, 8 and 50 materialized assignments with zero INSERTs and materializes only the remaining legacy assignments', async () => {

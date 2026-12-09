@@ -421,6 +421,45 @@ export function redactEmployeeSecrets<T>(value: T): T {
   ) as T;
 }
 
+type HubSql = ReturnType<typeof getDatabase> | TransactionSql;
+function visibleHubAssignments(
+  sql: HubSql,
+  context: RequestContext,
+  workspaceId: string,
+) {
+  return sql`
+    a.organization_id = ${context.organizationId}
+    and a.workspace_id = ${workspaceId}
+    and a.user_id = ${userId(context)}
+    and a.active
+    and e.status = 'active'
+    and not exists(select 1 from allrice_platform_employee_tenant_assignments d where d.organization_id=a.organization_id
+      and d.workspace_id=a.workspace_id and d.tenant_employee_id=a.employee_id and not d.active)`;
+}
+
+export async function assertEmployeeHubProjection(
+  context: RequestContext,
+  workspaceId: string,
+  ids: readonly string[],
+  sql: HubSql = getDatabase(),
+) {
+  const [current] = await sql<{ count: number; live: boolean }[]>`
+    select count(*)::integer as count, exists(
+      select 1 from allrice_sessions s
+      join allrice_users u on u.id=s.user_id and u.status='active'
+      join allrice_organizations o on o.id=${context.organizationId} and o.archived_at is null
+      join allrice_workspaces w on w.id=${workspaceId} and w.organization_id=o.id and w.archived_at is null
+      where s.id=${context.sessionId} and s.user_id=${context.actor.id}
+        and s.revoked_at is null and s.expires_at>clock_timestamp()
+        and exists(select 1 from allrice_memberships m where m.organization_id=o.id and m.user_id=u.id
+          and m.active and (m.workspace_id is null or m.workspace_id=w.id))
+    ) as live
+    from allrice_employee_assignments a join allrice_employees e on e.id=a.employee_id
+    where ${visibleHubAssignments(sql, context, workspaceId)} and a.id=any(${sql.array([...ids])}::uuid[])`;
+  if (!current?.live || current.count !== ids.length)
+    throw new DataAccessError('authorization_denied');
+}
+
 export async function listEmployeeHub(
   context: RequestContext,
   workspaceIdInput?: string,
@@ -430,15 +469,6 @@ export async function listEmployeeHub(
     provisioned?.workspaceId ??
     (await resolveWorkspaceId(context, workspaceIdInput));
   const sql = getDatabase();
-  type HubSql = ReturnType<typeof getDatabase> | TransactionSql;
-  const visibleAssignment = (sql: HubSql) => sql`
-    a.organization_id = ${context.organizationId}
-    and a.workspace_id = ${workspaceId}
-    and a.user_id = ${userId(context)}
-    and a.active
-    and e.status = 'active'
-    and not exists(select 1 from allrice_platform_employee_tenant_assignments d where d.organization_id=a.organization_id
-      and d.workspace_id=a.workspace_id and d.tenant_employee_id=a.employee_id and not d.active)`;
   const readAssignments = (sql: HubSql) => sql<
     (EmployeeAssignmentRow & { general_missing: boolean })[]
   >`
@@ -451,7 +481,7 @@ export async function listEmployeeHub(
     join allrice_employees e on e.id = a.employee_id
     join allrice_employee_versions v on v.id = a.employee_version_id
     left join allrice_employee_instance_revisions r on r.instance_id=a.id and r.revision=1
-    where ${visibleAssignment(sql)}
+    where ${visibleHubAssignments(sql, context, workspaceId)}
     order by a.is_default desc, e.name, a.id
   `;
   const assignments = await readAssignments(sql);
@@ -609,26 +639,16 @@ export async function listEmployeeHub(
       ),
     };
   }
-  async function authorizeProjection(
+  async function publish(
     sql: HubSql,
     hub: Awaited<ReturnType<typeof project>>,
   ) {
-    const ids = hub.assignments.map(({ id }) => id);
-    const [current] = await sql<{ count: number; live: boolean }[]>`
-      select count(*)::integer as count, exists(
-        select 1 from allrice_sessions s
-        join allrice_users u on u.id=s.user_id and u.status='active'
-        join allrice_organizations o on o.id=${context.organizationId} and o.archived_at is null
-        join allrice_workspaces w on w.id=${workspaceId} and w.organization_id=o.id and w.archived_at is null
-        where s.id=${context.sessionId} and s.user_id=${context.actor.id}
-          and s.revoked_at is null and s.expires_at>clock_timestamp()
-          and exists(select 1 from allrice_memberships m where m.organization_id=o.id and m.user_id=u.id
-            and m.active and (m.workspace_id is null or m.workspace_id=w.id))
-      ) as live
-      from allrice_employee_assignments a join allrice_employees e on e.id=a.employee_id
-      where ${visibleAssignment(sql)} and a.id=any(${sql.array(ids)}::uuid[])`;
-    if (!current?.live || current.count !== ids.length)
-      throw new DataAccessError('authorization_denied');
+    await assertEmployeeHubProjection(
+      context,
+      workspaceId,
+      hub.assignments.map(({ id }) => id),
+      sql,
+    );
     return hub;
   }
   if (assignments.some((assignment) => assignment.general_missing)) {
@@ -640,11 +660,11 @@ export async function listEmployeeHub(
         tx,
         missingGeneralIds(assignments),
       );
-      return authorizeProjection(tx, await project(tx, assignments, instances));
+      return publish(tx, await project(tx, assignments, instances));
     });
   }
   const instances = await listEmployeeInstances(context, workspaceId, sql);
-  return authorizeProjection(sql, await project(sql, assignments, instances));
+  return publish(sql, await project(sql, assignments, instances));
 }
 
 export async function createEmployee(context: RequestContext, input: unknown) {

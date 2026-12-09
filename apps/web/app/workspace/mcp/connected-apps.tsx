@@ -14,6 +14,11 @@ import {
   connectionStatusLabel,
   visibleConnection,
 } from '../../../lib/connection-status';
+import {
+  onSettingsLoginLoss,
+  publishSettingsLoginLoss,
+  sameSettingsLogin,
+} from '../../chatflow/use-personal-preferences';
 
 const scopeSchema = z.object({
   organizationId: UuidSchema,
@@ -138,6 +143,8 @@ function WorkspaceConnections({
           if (!active()) return false;
           if ([401, 403, 404].includes(response.status)) {
             clear();
+            if (response.status === 401 && expected)
+              publishSettingsLoginLoss(expected);
             setError('请登录并确认这是你的应用连接。');
             setLoading(false);
             return false;
@@ -155,6 +162,8 @@ function WorkspaceConnections({
                 expected.organizationId !== scope.organizationId))
           ) {
             clear();
+            if (expected && !sameSettingsLogin(expected, scope))
+              publishSettingsLoginLoss(expected);
             setError('登录或工作区已变化，请重新打开。');
             setLoading(false);
             return false;
@@ -217,10 +226,24 @@ function WorkspaceConnections({
       lifetime.current = Symbol();
       void refresh();
     }
+    const stop = onSettingsLoginLoss((lost) => {
+      if (
+        expectedScope.current &&
+        !sameSettingsLogin(expectedScope.current, lost)
+      )
+        return;
+      writing.current?.abort();
+      writing.current = null;
+      clear();
+      setBusy(null);
+      setLoading(false);
+      setError('登录已变化，请重新读取应用连接。');
+    });
     document.addEventListener('visibilitychange', visibilityChanged);
     window.addEventListener('pagehide', leave);
     window.addEventListener('pageshow', restore);
     return () => {
+      stop();
       leave();
       document.removeEventListener('visibilitychange', visibilityChanged);
       window.removeEventListener('pagehide', leave);
@@ -292,6 +315,7 @@ function WorkspaceConnections({
       if (!active()) return;
       if ([401, 403, 404].includes(response.status)) {
         clear(response.status === 404 && method === 'PATCH' ? id : undefined);
+        if (response.status === 401) publishSettingsLoginLoss(scope);
         setError('请登录并确认这是你的应用连接。');
         return;
       }

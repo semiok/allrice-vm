@@ -7,6 +7,7 @@ import { AutomationSchema, type Automation } from '@allrice/contracts';
 import { DshDialog } from '../chatflow/dsh-upstream/Dialog';
 import { bridgeDeviceName } from '../chatflow/bridge-view';
 import {
+  publishSettingsLoginLoss,
   settingsAccessLost,
   settingsLoginHeaders,
   useSettingsLoginScope,
@@ -228,8 +229,10 @@ function WorkspaceFolderRules({
       if (
         cause instanceof FolderRulesRequestError &&
         settingsAccessLost(cause.status)
-      )
+      ) {
         invalidate();
+        if (cause.status === 401) publishSettingsLoginLoss(login);
+      }
       setError(cause instanceof Error ? cause.message : '读取失败');
     } finally {
       if (reading.current === controller) {
@@ -303,11 +306,13 @@ function WorkspaceFolderRules({
       if (
         cause instanceof FolderRulesRequestError &&
         settingsAccessLost(cause.status)
-      )
+      ) {
         invalidate(cause.status === 404 ? id : undefined);
+        if (cause.status === 401) publishSettingsLoginLoss(login);
+      }
       setError(
         creationUnconfirmed
-          ? '暂未收到创建结果，请刷新规则列表确认。'
+          ? '暂时无法确认创建结果。规则可能稍后出现在列表中，请勿重复提交。'
           : cause instanceof Error
             ? cause.message
             : '保存失败',
@@ -415,8 +420,10 @@ function WorkspaceFolderRules({
       if (
         cause instanceof FolderRulesRequestError &&
         settingsAccessLost(cause.status)
-      )
+      ) {
         invalidate(cause.status === 404 ? rule.id : undefined);
+        if (cause.status === 401) publishSettingsLoginLoss(login);
+      }
       setError(cause instanceof Error ? cause.message : '读取失败');
     } finally {
       if (histories.current.get(rule.id) === controller)

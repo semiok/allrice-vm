@@ -83,6 +83,8 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
 import {createRoot} from 'react-dom/client';
 import {FolderRules} from './app/automation/folder-rules';
 import {usePersonalPreferences} from './app/chatflow/use-personal-preferences';
+import {WorkAutomationSettings} from './app/chatflow/work-automation-settings';
+import {ConnectedApps} from './app/workspace/mcp/connected-apps';
 const headers = {'x-allrice-organization-id': '${organizationId}', 'x-allrice-workspace-id':'${workspaceId}'};
 const workspace = { organizationId: '${organizationId}', workspaceId: '${workspaceId}', viewerId: '${id(3)}', loginSessionId: '${id(4)}', preferences: {fontSize: 21} };
 function Preferences() {
@@ -90,7 +92,11 @@ function Preferences() {
   const prefs = usePersonalPreferences(bootstrap, headers);
   return <><output aria-label="字号">{prefs.value.fontSize}</output><button onClick={prefs.reload}>读取偏好</button><button onClick={()=>prefs.setPreferences({fontSize: 20})}>保存偏好</button><button onClick={()=>setBootstrap({...workspace, preferences: {fontSize: 24}})}>收到工作区快照</button>{prefs.error && <p role="alert">{prefs.error}</p>}</>;
 }
-createRoot(document.getElementById('root')).render(location.pathname === '/prefs' ? <Preferences/> : <FolderRules workspaceId="${workspaceId}"/>);`,
+function Settings() {
+  const [panel, setPanel] = useState('apps');
+  return <><button onClick={()=>setPanel('apps')}>打开应用</button><button onClick={()=>setPanel('work')}>打开工作方式</button><button onClick={()=>setPanel('prefs')}>打开偏好</button><div hidden={panel !== 'apps'}><ConnectedApps workspaceId="${workspaceId}"/></div><div hidden={panel !== 'work'}><WorkAutomationSettings workspaceId="${workspaceId}"/></div><div hidden={panel !== 'prefs'}><Preferences/></div></>;
+}
+createRoot(document.getElementById('root')).render(location.pathname === '/prefs' ? <Preferences/> : location.pathname === '/settings' ? <Settings/> : <FolderRules workspaceId="${workspaceId}"/>);`,
           resolveDir: resolve('apps/web'),
           loader: 'tsx',
         },
@@ -322,6 +328,79 @@ createRoot(document.getElementById('root')).render(location.pathname === '/prefs
         );
       } finally {
         allowProof.release();
+        await page.close();
+      }
+    }, 15_000);
+
+    it('clears other mounted settings panels when a preference request loses the login', async () => {
+      const page = await browser.newPage();
+      let current = login(3, 4);
+      await page.route('**/api/v1/**', (route) => {
+        switch (new URL(route.request().url()).pathname) {
+          case '/api/v1/auth/session':
+            return route.fulfill({ json: { context: current } });
+          case '/api/v1/connections':
+            return route.fulfill({
+              json: {
+                scope: {
+                  workspaceId,
+                  organizationId,
+                  sessionId: current.sessionId,
+                  viewerId: current.actor.id,
+                },
+                connections: [
+                  {
+                    id: id(42),
+                    definitionId: id(42),
+                    workspaceId,
+                    name: '旧登录应用',
+                    endpoint: 'https://mcp.example.test/mcp',
+                    enabled: true,
+                    revision: 1,
+                    credentialConfigured: false,
+                    credentialReference: 'synthetic',
+                    managed: true,
+                    shared: false,
+                    discoveryState: 'ready',
+                    discoveryCode: null,
+                    checkedAt: null,
+                    tools: [],
+                  },
+                ],
+              },
+            });
+          case '/api/v1/me/work-automation':
+            return route.fulfill({
+              json: {
+                workspaceId,
+                revision: 1,
+                settings: { cloud: true, computer: false },
+                editable: true,
+              },
+            });
+          default:
+            return route.fulfill({
+              status: 401,
+              json: { error: { message: '登录已变化' } },
+            });
+        }
+      });
+      try {
+        await page.goto(origin + '/settings');
+        const oldConnection = page.getByRole('heading', { name: '旧登录应用' });
+        await oldConnection.waitFor();
+        await page.getByRole('button', { name: '打开工作方式' }).click();
+        const oldSwitch = page.getByRole('switch', { name: '云端自动工作' });
+        await oldSwitch.waitFor();
+        current = login(5, 6);
+        await page.getByRole('button', { name: '打开偏好' }).click();
+        await page.getByRole('button', { name: '读取偏好' }).click();
+        await page.getByRole('alert').waitFor();
+        await page.getByRole('button', { name: '打开应用' }).click();
+        expect(await oldConnection.count()).toBe(0);
+        await page.getByRole('button', { name: '打开工作方式' }).click();
+        expect(await oldSwitch.count()).toBe(0);
+      } finally {
         await page.close();
       }
     }, 15_000);

@@ -1,5 +1,6 @@
 import { DEntrySelectionInputSchema } from '@allrice/contracts';
 import {
+  assertEmployeeHubProjection,
   DataAccessError,
   getEmployeeWorkspace,
   getUserPreferences,
@@ -67,6 +68,18 @@ export async function GET(request: Request) {
       workspaceId ?? undefined,
       new URL(request.url).searchParams.get('instanceId') ?? undefined,
     );
+    const preferences =
+      context.actor.type === 'user'
+        ? await getUserPreferences(context)
+        : undefined;
+    // The workspace gathers sessions and preferences after the Hub read.
+    // Revalidate the assignments carried by this response before sending it.
+    const assignments = new Set(workspace.employees?.map(({ id }) => id));
+    if (workspace.employee) assignments.add(workspace.employee.id);
+    if (assignments.size)
+      await assertEmployeeHubProjection(context, workspace.workspaceId, [
+        ...assignments,
+      ]);
     return Response.json(
       {
         workspace: {
@@ -75,10 +88,7 @@ export async function GET(request: Request) {
           viewerId: context.actor.type === 'user' ? context.actor.id : null,
           loginSessionId:
             context.actor.type === 'user' ? context.sessionId : null,
-          preferences:
-            context.actor.type === 'user'
-              ? await getUserPreferences(context)
-              : undefined,
+          preferences,
         },
       },
       { headers: { 'cache-control': 'private, no-store' } },

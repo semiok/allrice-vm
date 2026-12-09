@@ -24,6 +24,27 @@ type SettingsLogin = {
   viewerId: string;
 };
 export type ScopedSettingsLogin = SettingsLogin & { signal: AbortSignal };
+const settingsLoginLostEvent = 'allrice:settings-login-lost';
+
+export function publishSettingsLoginLoss({
+  sessionId,
+  viewerId,
+  organizationId,
+}: SettingsLogin) {
+  window.dispatchEvent(
+    new CustomEvent<SettingsLogin>(settingsLoginLostEvent, {
+      detail: { sessionId, viewerId, organizationId },
+    }),
+  );
+}
+
+export function onSettingsLoginLoss(onLoss: (login: SettingsLogin) => void) {
+  function listener(event: Event) {
+    if (event instanceof CustomEvent && event.detail) onLoss(event.detail);
+  }
+  window.addEventListener(settingsLoginLostEvent, listener);
+  return () => window.removeEventListener(settingsLoginLostEvent, listener);
+}
 
 export const settingsAccessLost = (status: number) =>
   [401, 403, 404].includes(status);
@@ -64,7 +85,7 @@ async function readSettingsLogin(
   return { sessionId, organizationId, viewerId: actor.id };
 }
 
-function sameSettingsLogin(left: SettingsLogin, right: SettingsLogin) {
+export function sameSettingsLogin(left: SettingsLogin, right: SettingsLogin) {
   return (
     left.sessionId === right.sessionId &&
     left.organizationId === right.organizationId &&
@@ -108,13 +129,17 @@ export function useSettingsLoginScope(workspaceId?: string) {
               sameSettingsLogin(current, login))
           )
             return;
+          const previous = current;
           lifetime?.abort();
           lifetime = new AbortController();
           current = { ...login, signal: lifetime.signal };
           setSnapshot({ workspaceId: workspaceId!, login: current });
+          if (previous && !sameSettingsLogin(previous, login))
+            publishSettingsLoginLoss(previous);
         })
         .catch((cause: unknown) => {
           if (request.signal.aborted) return;
+          const previous = current;
           cancel();
           setSnapshot({
             workspaceId: workspaceId!,
@@ -123,6 +148,12 @@ export function useSettingsLoginScope(workspaceId?: string) {
                 ? cause.message
                 : '暂时无法读取登录状态。',
           });
+          if (
+            previous &&
+            cause instanceof SettingsLoginError &&
+            cause.status === 401
+          )
+            publishSettingsLoginLoss(previous);
         })
         .finally(() => {
           if (checking === request) checking = undefined;
@@ -147,10 +178,16 @@ export function useSettingsLoginScope(workspaceId?: string) {
     }
     setSnapshot(undefined);
     check();
+    const stop = onSettingsLoginLoss((lost) => {
+      if (current && !sameSettingsLogin(current, lost)) return;
+      cancel();
+      setSnapshot({ workspaceId, error: '登录已变化，请重新读取设置。' });
+    });
     document.addEventListener('visibilitychange', visibilityChanged);
     window.addEventListener('pagehide', leave);
     window.addEventListener('pageshow', restore);
     return () => {
+      stop();
       cancel();
       document.removeEventListener('visibilitychange', visibilityChanged);
       window.removeEventListener('pagehide', leave);
@@ -253,6 +290,7 @@ export function usePersonalPreferences(
           login.current = null;
           setConfirmedLogin(null);
           setSnapshot({ scope, pending: false, denied: true });
+          if (response.status === 401) publishSettingsLoginLoss(identity);
         }
         const result = await readJson<{
           viewerId: string;
@@ -379,7 +417,10 @@ export function usePersonalPreferences(
               needsReadback.current = false;
               void latestReload.current();
             }
-          } else invalidate();
+          } else {
+            invalidate();
+            publishSettingsLoginLoss(previous);
+          }
         })
         .catch((cause: unknown) => {
           if (
@@ -387,8 +428,10 @@ export function usePersonalPreferences(
             (login.current ?? bootstrapLogin) === previous &&
             cause instanceof SettingsLoginError &&
             settingsAccessLost(cause.status)
-          )
+          ) {
             invalidate();
+            if (cause.status === 401) publishSettingsLoginLoss(previous);
+          }
         })
         .finally(() => {
           if (checking === controller) checking = undefined;
@@ -409,14 +452,31 @@ export function usePersonalPreferences(
       else cancelRequests();
     }
     recheck();
+    const stop = onSettingsLoginLoss((lost) => {
+      const current = login.current ?? bootstrapLogin;
+      if (
+        current
+          ? sameSettingsLogin(current, lost)
+          : lost.viewerId === viewerId && lost.organizationId === organizationId
+      )
+        invalidate();
+    });
     document.addEventListener('visibilitychange', visibilityChanged);
     window.addEventListener('pagehide', leave);
     return () => {
+      stop();
       checking?.abort();
       document.removeEventListener('visibilitychange', visibilityChanged);
       window.removeEventListener('pagehide', leave);
     };
-  }, [bootstrapLogin, bootstrapPreferences, headers, scope]);
+  }, [
+    bootstrapLogin,
+    bootstrapPreferences,
+    headers,
+    organizationId,
+    scope,
+    viewerId,
+  ]);
   const confirmed =
     confirmedLogin?.viewerId === viewerId &&
     confirmedLogin?.organizationId === organizationId &&
