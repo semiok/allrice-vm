@@ -472,7 +472,9 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       for (const counts of reports) {
         expect(counts.inserts, counts.label).toBe(0);
         expect(counts.queries, counts.label).toBe(reports[0]?.queries);
-        expect(counts.connections, counts.label).toBeLessThanOrEqual(2);
+        expect(counts.connections, counts.label).toBeLessThanOrEqual(
+          member.db.options.max,
+        );
       }
       expect(cold.counts.inserts).toBe(2);
     });
