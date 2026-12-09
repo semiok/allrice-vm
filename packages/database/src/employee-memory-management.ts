@@ -3,9 +3,11 @@ import {
   EmployeeMemoryCountsSchema,
   EmployeeMemoryDetailResponseSchema,
   EmployeeMemoryListSchema,
+  EmployeeMemoryPendingPageQuerySchema,
   EmployeeMemoryRecordSchema,
   MemorySourceViewProjectionSchema,
   UuidSchema,
+  employeeMemoryPendingPageSize,
   type RequestContext,
 } from '@allrice/contracts';
 import { z } from 'zod';
@@ -55,6 +57,11 @@ export function mapEmployeeMemoryRecord(row: PersonalMemoryRow) {
     capturedAt: row.captured_at.toISOString(),
     updatedAt: row.updated_at.toISOString(),
   });
+}
+
+function projectEmployeeMemoryRow(row: PersonalMemoryRow) {
+  const { details, ...record } = mapEmployeeMemoryRecord(row);
+  return { ...record, hasDetails: details !== null };
 }
 
 export async function lockEmployeeMemoryOrder(
@@ -137,19 +144,7 @@ async function readManaged(
       memory: mapEmployeeMemoryRecord(rows[0]),
     };
   }
-  const projected = rows.map((row) => {
-    const record = mapEmployeeMemoryRecord(row);
-    return {
-      id: record.id,
-      summary: record.summary,
-      hasDetails: record.hasDetails,
-      state: record.state,
-      revision: record.revision,
-      pairDigest: record.pairDigest,
-      capturedAt: record.capturedAt,
-      updatedAt: record.updatedAt,
-    };
-  });
+  const projected = rows.map(projectEmployeeMemoryRow);
   const active = projected.filter((row) => row.state === 'active');
   const pending = projected.filter((row) => row.state === 'pending');
   if (active.length > 100) throw new EmployeeMemoryContractChanged();
@@ -169,7 +164,8 @@ export async function listPersonalEmployeeMemories(
   instanceInput: string,
   query: unknown = {},
 ) {
-  z.object({}).strict().parse(query);
+  const { pendingCursor } = EmployeeMemoryPendingPageQuerySchema.parse(query);
+  const [capturedAt, beforeId] = pendingCursor?.split('/') ?? [];
   return getDatabase().begin(
     'isolation level repeatable read read only',
     async (tx) => {
@@ -179,7 +175,56 @@ export async function listPersonalEmployeeMemories(
         UuidSchema.parse(instanceInput),
         tx,
       );
-      return EmployeeMemoryListSchema.parse(await readManaged(tx, scope));
+      const selected = tx`m.id,m.summary,m.details,m.revision,m.lifecycle_state,m.trust_level,m.captured_at,m.updated_at`;
+      const scoped = tx`${ordinaryMemoryPredicate(tx, scope)} and m.archived_at is null
+        and (m.expires_at is null or m.expires_at>transaction_timestamp())`;
+      const candidates = tx`${scoped}
+        and not (m.lifecycle_state='durable' and m.trust_level='user_confirmed')`;
+      // Hold all three projections to the same authority/expiry snapshot.
+      const active = await tx<PersonalMemoryRow[]>`
+        select ${selected} from allrice_memories m where ${scoped}
+          and m.lifecycle_state='durable' and m.trust_level='user_confirmed'
+        order by m.updated_at desc,m.id desc limit 101`;
+      if (active.length > 100) throw new EmployeeMemoryContractChanged();
+      // Detect replacements and edits between otherwise independent pages
+      // in the same scan that supplies the exact pending total.
+      const [catalog] = await tx<{ pending: number; version: string }[]>`
+        select count(*)::integer pending,
+          lpad(to_hex(coalesce(bit_xor(hashtextextended(
+            m.id::text || '/' || m.revision::text || '/' || m.captured_at::text, 0
+          )), 0)), 16, '0') version
+        from allrice_memories m
+        where ${candidates}`;
+      // Keep the cursor parameter as text on the wire. Binding it as a
+      // timestamptz makes postgres.js round it through a JavaScript Date.
+      const pending = await tx<
+        (PersonalMemoryRow & { cursor_timestamp: string })[]
+      >`
+        select ${selected},
+          to_char(m.captured_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') cursor_timestamp
+        from allrice_memories m where ${candidates}
+          ${pendingCursor ? tx`and (m.captured_at,m.id) < (${capturedAt!}::text::timestamptz,${beforeId!}::uuid)` : tx``}
+        order by m.captured_at desc,m.id desc limit ${employeeMemoryPendingPageSize + 1}`;
+      const hasMore = pending.length > employeeMemoryPendingPageSize;
+      if (hasMore) pending.pop();
+      const last = pending.at(-1);
+      return EmployeeMemoryListSchema.parse({
+        schemaVersion: 2,
+        workspaceId: scope.workspaceId,
+        instanceId: scope.instanceId,
+        counts: {
+          active: active.length,
+          pending: catalog!.pending,
+          maxActive: 100,
+        },
+        active: active.map(projectEmployeeMemoryRow),
+        pending: pending.map(projectEmployeeMemoryRow),
+        ...((hasMore || pendingCursor) && {
+          pendingCatalogVersion: catalog!.version,
+          nextPendingCursor:
+            hasMore && last ? `${last.cursor_timestamp}/${last.id}` : null,
+        }),
+      });
     },
   );
 }

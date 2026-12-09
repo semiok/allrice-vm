@@ -1,5 +1,6 @@
 import type { Context } from '@deepseek-ai/cordis';
 import { afterEach, expect, it, vi } from 'vitest';
+import { employeeMemoryClient } from '../../../apps/web/lib/memory/employee-memory-client';
 import { bindEmployeeAccountPanels } from './employee-account-panels';
 import type {
   EmployeeAccountActiveRoot,
@@ -29,16 +30,26 @@ function fixture() {
   let scope = new AbortController();
   let employees = [firstEmployee, secondEmployee];
   let memoryStatus = 500;
+  const memoryReads = vi.fn<
+    (input: string, init?: RequestInit) => Promise<Response>
+  >(async (input) => {
+    if (!String(input).startsWith('/api/v1/memories/manage?'))
+      return new Response(null, { status: 500 });
+    const query = new URL(input, 'http://example.test').searchParams;
+    const current = query.get('instanceId');
+    return memoryStatus === 200
+      ? Response.json({
+          schemaVersion: 2,
+          workspaceId,
+          instanceId: current,
+          counts: { active: 0, pending: 0, maxActive: 100 },
+          active: [],
+          pending: [],
+        })
+      : new Response(null, { status: memoryStatus });
+  });
   vi.stubGlobal('window', new EventTarget());
-  vi.stubGlobal(
-    'fetch',
-    async (input: string) =>
-      new Response(null, {
-        status: String(input).startsWith('/api/v1/memories/manage?')
-          ? memoryStatus
-          : 500,
-      }),
-  );
+  vi.stubGlobal('fetch', memoryReads);
   const ctx = {
     effect(start: () => () => void) {
       dispose = start();
@@ -115,9 +126,19 @@ function fixture() {
       employees = current;
       directory.forEach((listener) => listener());
     },
-    denyMemory() {
-      memoryStatus = 403;
+    serveMemory(status: number) {
+      memoryStatus = status;
     },
+    memoryReads: () =>
+      memoryReads.mock.calls.filter(([path]) =>
+        path.startsWith('/api/v1/memories/manage?'),
+      ),
+    createKeys: () =>
+      memoryReads.mock.calls.flatMap(([path, options]) =>
+        path === '/api/v1/memories' && typeof options?.body === 'string'
+          ? [JSON.parse(options.body).idempotencyKey as string]
+          : [],
+      ),
     close() {
       owner.abort();
       scope.abort();
@@ -154,10 +175,69 @@ it('purges employee drafts on a real denied list response through the account pa
   try {
     const memory = f.open(firstEmployee, id(11));
     memory.drafts?.writeDraft({ row: null, summary: '私有草稿', details: '' });
-    f.denyMemory();
+    f.serveMemory(403);
     await memory.listSource?.refresh();
     expect(memory.listSource?.getSnapshot().accessRevision).toBe(1);
     expect(memory.drafts?.readDraft()).toBeNull();
+  } finally {
+    f.close();
+  }
+});
+
+it('retains an unknown creation receipt across a resource denial within the same login', async () => {
+  const f = fixture();
+  try {
+    const memory = f.open(firstEmployee, id(11));
+    const writes = memory.writes!;
+    const client = employeeMemoryClient(memory, writes);
+    const pair = { summary: '等待原回执', details: null };
+    await expect(client.save(pair, null)).rejects.toThrow();
+    expect(f.createKeys()).toHaveLength(1);
+
+    f.serveMemory(403);
+    await memory.listSource?.refresh();
+    expect(writes.size).toBe(1);
+    f.serveMemory(200);
+    await memory.listSource?.refresh();
+    await expect(client.save(pair, null)).rejects.toThrow();
+    expect(f.createKeys()).toEqual([f.createKeys()[0], f.createKeys()[0]]);
+
+    f.close();
+    expect(writes.size).toBe(0);
+  } finally {
+    f.close();
+  }
+});
+
+it('reuses one authorized memory request across roots and never shares another employee page', async () => {
+  const f = fixture();
+  try {
+    f.serveMemory(200);
+    const first = f.open(firstEmployee, id(11)).listSource!;
+    const firstAgain = f.open(firstEmployee, id(12)).listSource!;
+    expect(firstAgain).toBe(first);
+    await firstAgain.ensure();
+    expect(f.memoryReads()).toHaveLength(1);
+    expect(
+      new Headers(f.memoryReads()[0]?.[1]?.headers).get(
+        'x-allrice-expected-session-id',
+      ),
+    ).toBe(id(19));
+    const other = f.open(secondEmployee, id(14)).listSource!;
+    await other.ensure();
+    expect(other).not.toBe(first);
+    expect(other.getSnapshot().page?.instanceId).toBe(secondEmployee);
+    expect(
+      f.open(firstEmployee, id(13)).listSource?.getSnapshot().page?.instanceId,
+    ).toBe(firstEmployee);
+    expect(f.memoryReads()).toHaveLength(2);
+    f.serveMemory(403);
+    await first.refresh();
+    expect(first.getSnapshot().page).toBeNull();
+    expect(other.getSnapshot().page?.instanceId).toBe(secondEmployee);
+    f.serveMemory(401);
+    await other.refresh();
+    expect(other.getSnapshot().page).toBeNull();
   } finally {
     f.close();
   }

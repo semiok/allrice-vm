@@ -102,6 +102,16 @@
   padding: 0;
   list-style: none;
 }
+.pagination {
+  display: flex;
+  align-items: center;
+  gap: var(--ar-space-2);
+  padding: var(--ar-space-2) var(--ar-space-4);
+}
+.pagination span[role='alert'] {
+  color: var(--ar-danger);
+  font: var(--ar-font-caption);
+}
 .row {
   display: flex;
   align-items: center;
