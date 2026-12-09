@@ -174,6 +174,11 @@ const streamEndpoints = new Set([
   'workspace/follow',
   'remoteAccess/follow',
 ]);
+const focusedCatalogStreams = new Set([
+  '$events',
+  'session/control',
+  'workspace/follow',
+]);
 const readSession = new Set([
   'session/attachment',
   'session/page',
@@ -213,6 +218,130 @@ function rootSource(root: AccountRoot): DEntryAccountPublicationSource {
     nativeSessionId: root.nativeSessionId,
     nativeWorkspaceId: root.nativeWorkspaceId,
   };
+}
+
+function catalogEventSession(frame: Record<string, JsonValue>) {
+  if (typeof frame.event !== 'string' || !Array.isArray(frame.args)) return;
+  const id =
+    frame.event === 'api-session/added'
+      ? jsonObject.parse(frame.args[0]).sessionId
+      : sessionEvents.has(frame.event)
+        ? frame.args[0]
+        : undefined;
+  return typeof id === 'string' ? id : undefined;
+}
+
+function workspacePublicationSources(
+  value: JsonValue,
+  roots: readonly AccountRoot[],
+) {
+  const frame = jsonObject.parse(value);
+  const sessions = new Set<string>();
+  const workspaces = new Set<string>();
+  const collectSessions = (raw: unknown) => {
+    for (const id of ids.parse(raw)) sessions.add(id);
+  };
+  const collectWorkspace = (row: Record<string, JsonValue>) => {
+    workspaces.add(z.string().parse(row.workspaceId));
+    collectSessions(row.sessionIds);
+  };
+  switch (frame.type) {
+    case 'baseline':
+    case 'replace': {
+      const state = jsonObject.parse(frame.value);
+      for (const row of jsonRows.parse(state.items)) collectWorkspace(row);
+      collectSessions(state.archivedSessionIds);
+      collectSessions(state.pinnedSessionIds);
+      break;
+    }
+    case 'upsert':
+      collectWorkspace(jsonObject.parse(frame.workspace));
+      break;
+    case 'remove':
+      workspaces.add(z.string().parse(frame.workspaceId));
+      break;
+    case 'order':
+      for (const id of ids.parse(frame.workspaceIds)) workspaces.add(id);
+      break;
+    case 'archived':
+      collectSessions(frame.archivedSessionIds);
+      break;
+    case 'pinned':
+      collectSessions(frame.pinnedSessionIds);
+      break;
+    default:
+      throw denied();
+  }
+  // DSH grants access to Workspaces separately from Sessions. The
+  // directory binds each native Workspace to its enrolled employee on
+  // this Host. Prove that employee for Workspace metadata and prove
+  // every Session explicitly named in the frame.
+  const sources: DEntryAccountPublicationSource[] = [];
+  const employees = new Set<string>();
+  for (const root of roots) {
+    if (sessions.has(root.nativeSessionId)) {
+      sources.push(rootSource(root));
+      employees.add(root.employeeInstanceId);
+    }
+  }
+  for (const root of roots) {
+    if (
+      workspaces.has(root.nativeWorkspaceId) &&
+      !employees.has(root.employeeInstanceId)
+    ) {
+      sources.push({ employeeInstanceId: root.employeeInstanceId });
+      employees.add(root.employeeInstanceId);
+    }
+  }
+  return sources;
+}
+
+function catalogPublicationSources(
+  endpoint: string,
+  value: JsonValue,
+  roots: readonly AccountRoot[],
+) {
+  if (endpoint === '$events') {
+    const id = catalogEventSession(jsonObject.parse(value));
+    return roots.filter((root) => root.nativeSessionId === id).map(rootSource);
+  }
+  if (endpoint === 'session/control') {
+    const frame = jsonObject.parse(value);
+    const ids =
+      frame.type === 'baseline'
+        ? new Set(
+            Object.keys(
+              jsonObject.parse(jsonObject.parse(frame.value).projections),
+            ),
+          )
+        : new Set([frame.sessionId]);
+    return roots
+      .filter((root) => ids.has(root.nativeSessionId))
+      .map(rootSource);
+  }
+  if (endpoint === 'workspace/follow')
+    return workspacePublicationSources(value, roots);
+  if (endpoint === 'remoteAccess/follow') {
+    const frame = jsonObject.parse(value);
+    const resources =
+      frame.type === 'baseline'
+        ? jsonRows.parse(frame.grants).map((grant) => grant.resource)
+        : [
+            frame.type === 'upsert'
+              ? jsonObject.parse(frame.grant).resource
+              : frame.resource,
+          ];
+    const sessions = new Set(
+      resources.map((raw) => {
+        const resource = jsonObject.parse(raw);
+        return resource.kind === 'session' ? resource.id : undefined;
+      }),
+    );
+    return roots
+      .filter((root) => sessions.has(root.nativeSessionId))
+      .map(rootSource);
+  }
+  return roots.map(rootSource);
 }
 
 function sameActivityParent(
@@ -469,15 +598,9 @@ export function projectAccountCatalog(
         ? { type: 'emit', event: frame.event, args: [namespace, revision] }
         : undefined;
     }
-    if (frame.event === 'api-session/added')
-      return hasSession(jsonObject.parse(frame.args[0]).sessionId)
-        ? frame
-        : undefined;
     if (frame.event === 'schedule/changed')
       return frame.args.length === 0 ? scheduleChanged : undefined;
-    if (sessionEvents.has(frame.event))
-      return hasSession(frame.args[0]) ? frame : undefined;
-    return undefined;
+    return hasSession(catalogEventSession(frame)) ? frame : undefined;
   }
   throw denied();
 }
@@ -535,6 +658,7 @@ export function createProductionAccountCarrier(
     const scheduleObservers = new Set<() => void>();
     let publishedRoots = new Map<string, AccountRoot>();
     let publishedRevision = -1;
+    let selectionDirectoryRevision = -1;
     const modelOwner = native.host.generation;
     const localModelObservers = new Set<(id: string) => void>();
     // Keep Worker projections ahead of the native cursor across stream opens.
@@ -1607,7 +1731,7 @@ export function createProductionAccountCarrier(
             return board;
           })(),
         ),
-      setSelection(next) {
+      setSelection(next, directoryRevision = publishedRevision) {
         const catalogChanged = Boolean(
           native.adapter?.accountModelSelection &&
           selection.nativeSessionId !== next.nativeSessionId,
@@ -1618,6 +1742,7 @@ export function createProductionAccountCarrier(
           teamCatalog = undefined;
         }
         selection = next;
+        selectionDirectoryRevision = directoryRevision;
         for (const notify of selectionObservers) notify(catalogChanged);
         publishModelChange(next.nativeSessionId, false);
       },
@@ -3050,6 +3175,32 @@ export function createProductionAccountCarrier(
                           : []),
                       ]);
                       const delivery = deliveryLink.signal;
+                      let eventsSent = Promise.resolve();
+                      let liveStatus:
+                        | {
+                            root: AccountRoot;
+                            running: boolean;
+                            started: boolean;
+                          }
+                        | undefined;
+                      let liveCatalogChange: { root: AccountRoot } | undefined;
+                      // Order the two producers at send time. Neither one holds
+                      // this queue while fetching a directory or reading the Guest.
+                      const sendEvent = (
+                        render: () => JsonValue | undefined,
+                        sources: DEntryAccountPublicationSource[],
+                      ) =>
+                        (eventsSent = eventsSent.then(async () => {
+                          if (active.aborted) return;
+                          const value = render();
+                          if (value !== undefined)
+                            await send(
+                              { type: 'item', streamId, value },
+                              undefined,
+                              undefined,
+                              sources,
+                            );
+                        }));
                       const projectedModels = new Map<string, JsonValue>();
                       const modelHistory = new Map<string, JsonValue>();
                       const modelProjection = (sessionId: string) => ({
@@ -3082,12 +3233,18 @@ export function createProductionAccountCarrier(
                       };
                       const notifySchedule = () =>
                         queueRefresh(async () => {
+                          // The client rechecks its schedule on this signal.
                           if (!active.aborted)
-                            await send({
-                              type: 'item',
-                              streamId,
-                              value: scheduleChanged,
-                            });
+                            await send(
+                              {
+                                type: 'item',
+                                streamId,
+                                value: scheduleChanged,
+                              },
+                              undefined,
+                              undefined,
+                              [],
+                            );
                         });
                       const publishModels = async (
                         sessionId = selection.nativeSessionId,
@@ -3173,23 +3330,42 @@ export function createProductionAccountCarrier(
                               observe: true,
                             });
                           const publish = async (
-                            value: JsonValue,
+                            render: () => JsonValue | undefined,
                             sources = [rootSource(expected)],
                           ) => {
                             if (selection !== expected || active.aborted)
                               return;
                             // Recheck the selected root after the native read.
                             await pin(context, expected, active);
-                            if (selection === expected)
+                            if (selection !== expected) return;
+                            if (endpoint === '$events') {
+                              await sendEvent(
+                                () =>
+                                  selection === expected ? render() : undefined,
+                                sources,
+                              );
+                            } else {
+                              const value = render();
+                              if (value === undefined) return;
                               await send(
                                 { type: 'item', streamId, value },
                                 undefined,
                                 undefined,
                                 sources,
                               );
+                            }
                           };
                           if (endpoint === '$events') {
+                            if (
+                              !current.roots.some(
+                                (root) =>
+                                  root.nativeSessionId ===
+                                  expected.nativeSessionId,
+                              )
+                            )
+                              return;
                             if (!catalogOnly) {
+                              const catalogAtRead = liveCatalogChange;
                               const { value } = await scope.invokePage(
                                 {
                                   kind: 'page',
@@ -3213,20 +3389,42 @@ export function createProductionAccountCarrier(
                                     row.sessionId === expected.nativeSessionId,
                                 );
                               if (!row) throw denied();
-                              await publish({
-                                type: 'emit',
-                                event: 'api-session/added',
-                                args: [row],
+                              await publish(() => {
+                                if (
+                                  liveCatalogChange !== catalogAtRead &&
+                                  liveCatalogChange?.root === expected
+                                )
+                                  return;
+                                const status =
+                                  liveStatus?.root === expected
+                                    ? liveStatus
+                                    : undefined;
+                                return {
+                                  type: 'emit',
+                                  event: 'api-session/added',
+                                  args: [
+                                    status
+                                      ? {
+                                          ...row,
+                                          running: status.running,
+                                          agentAvailable: true,
+                                          blank:
+                                            !status.started &&
+                                            row.blank === true,
+                                        }
+                                      : row,
+                                  ],
+                                };
                               });
                             }
                             // rc.2 caches the catalog per Host generation. Its
                             // standard adapter event refreshes a changed view.
                             if (catalogChanged)
-                              await publish({
+                              await publish(() => ({
                                 type: 'emit',
                                 event: 'llm/adapters-updated',
                                 args: [],
-                              });
+                              }));
                           } else {
                             const view = scope.streamPage(
                               {
@@ -3261,15 +3459,16 @@ export function createProductionAccountCarrier(
                                     expected.nativeWorkspaceId,
                                 );
                               if (!workspace) throw denied();
+                              const frame = {
+                                type: 'upsert',
+                                workspace,
+                              } as const;
                               await publish(
-                                { type: 'upsert', workspace },
-                                current.roots
-                                  .filter(
-                                    ({ nativeWorkspaceId }) =>
-                                      nativeWorkspaceId ===
-                                      expected.nativeWorkspaceId,
-                                  )
-                                  .map(rootSource),
+                                () => frame,
+                                workspacePublicationSources(
+                                  frame,
+                                  current.roots,
+                                ),
                               );
                               break;
                             }
@@ -3291,12 +3490,12 @@ export function createProductionAccountCarrier(
                           const sealed = socket.publication
                             ? { roots: [...publishedRoots.values()] }
                             : undefined;
-                          // The focused root has its own admission. Include it
-                          // in the workspace projection and proof while the
-                          // directory receipt for this peer catches up.
+                          // An admitted selection can precede its directory.
+                          // Only a read begun after selection can settle it.
                           if (
                             sealed &&
-                            endpoint === 'workspace/follow' &&
+                            focusedCatalogStreams.has(endpoint) &&
+                            publishedRevision <= selectionDirectoryRevision &&
                             !publishedRoots.has(selection.nativeSessionId)
                           )
                             sealed.roots.push(selection);
@@ -3490,15 +3689,54 @@ export function createProductionAccountCarrier(
                             }
                             if (!authority && !pinnedFollow) {
                               const sources =
-                                sealed && !follow && sealed.roots.length
-                                  ? sealed.roots.map(rootSource)
+                                sealed && !follow
+                                  ? catalogPublicationSources(
+                                      endpoint,
+                                      value,
+                                      sealed.roots,
+                                    )
                                   : source;
-                              await send(
-                                { type: 'item', streamId, value },
-                                undefined,
-                                undefined,
-                                sources,
-                              );
+                              if (endpoint === '$events') {
+                                const event = jsonObject.parse(value);
+                                const root = selection;
+                                const selectedEvent =
+                                  catalogEventSession(event) ===
+                                  root.nativeSessionId;
+                                await sendEvent(() => {
+                                  if (
+                                    selectedEvent &&
+                                    event.event === 'api-session/status'
+                                  ) {
+                                    const status = nativeStatusArgs.safeParse(
+                                      event.args,
+                                    ).data;
+                                    if (status)
+                                      liveStatus = {
+                                        root,
+                                        running: status[1],
+                                        started:
+                                          status[1] ||
+                                          (liveStatus?.root === root &&
+                                            liveStatus.started),
+                                      };
+                                  } else if (
+                                    selectedEvent &&
+                                    (event.event === 'api-session/added' ||
+                                      event.event === 'api-session/removed')
+                                  ) {
+                                    liveStatus = undefined;
+                                    liveCatalogChange = { root };
+                                  }
+                                  return value;
+                                }, sources);
+                              } else {
+                                await send(
+                                  { type: 'item', streamId, value },
+                                  undefined,
+                                  undefined,
+                                  sources,
+                                );
+                              }
                             }
                             if (
                               endpoint === '$events' &&

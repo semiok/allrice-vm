@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import type {
   DEntryAccountHostKey,
+  DEntryAccountDirectory,
   DEntryAccountWorkbenchRoot,
   DEntryIdentity,
   DEntrySelectionInput,
@@ -108,7 +109,12 @@ async function fixture(
   const openWorkbenchRoot = vi.fn<Runtime['openWorkbenchRoot']>(
     async () => root,
   );
-  const setSelection = vi.fn<(root: DEntryAccountWorkbenchRoot) => void>();
+  const setSelection =
+    vi.fn<
+      (root: DEntryAccountWorkbenchRoot, directoryRevision?: number) => void
+    >();
+  const didPublishDirectory =
+    vi.fn<(snapshot: DEntryAccountDirectory) => void>();
   const runtime = {
     service: {
       start,
@@ -148,6 +154,7 @@ async function fixture(
       revoked: lifetime,
       assertCurrent: async () => {},
       setSelection,
+      didPublishDirectory,
       rpc,
       close,
       bundle: unexpected,
@@ -176,6 +183,7 @@ async function fixture(
     runningControl,
     openWorkbenchRoot,
     setSelection,
+    didPublishDirectory,
     ownerLifetime,
   };
 }
@@ -663,6 +671,68 @@ it('does not give a delayed selection snapshot a newer revision than a later dir
   }
 });
 
+it('updates the carrier for a committed selection and a current status directory', async () => {
+  const f = await fixture();
+  const selected = {
+    ...f.root,
+    threadId: randomUUID(),
+    nativeSessionId: 'new',
+  };
+  const directory = { ...f.directory, roots: [f.root, selected] };
+  const select = () =>
+    f.document.select(
+      f.context,
+      { accountId: f.accountId, selection: selected },
+      f.lifetime,
+      publish,
+    );
+  const publish = vi.fn<NonNullable<Parameters<typeof f.document.select>[3]>>();
+  function prepare() {
+    vi.mocked(database.openDEntryAccountThread).mockResolvedValueOnce(selected);
+    vi.mocked(database.requireDEntryNativeIdentity).mockResolvedValueOnce({
+      ...f.identity,
+      threadId: selected.threadId,
+    });
+    f.openWorkbenchRoot.mockResolvedValueOnce(selected);
+    vi.mocked(database.readDEntryAccountDirectory).mockResolvedValueOnce(
+      directory,
+    );
+  }
+  try {
+    const denied = new database.DataAccessError('authorization_denied');
+    prepare();
+    publish.mockRejectedValueOnce(denied);
+    await expect(select()).rejects.toBe(denied);
+    expect(f.didPublishDirectory).not.toHaveBeenCalled();
+    expect(f.setSelection).not.toHaveBeenCalled();
+    prepare();
+    publish.mockImplementationOnce(async (result, commit) => {
+      expect(f.didPublishDirectory).not.toHaveBeenCalled();
+      commit();
+      expect(f.didPublishDirectory).toHaveBeenCalledExactlyOnceWith(
+        result.directory,
+      );
+    });
+    const { directory: selectedDirectory } = await select();
+    expect(f.setSelection).toHaveBeenCalledExactlyOnceWith(
+      selected,
+      selectedDirectory.revision,
+    );
+    vi.mocked(database.readDEntryAccountDirectory).mockResolvedValueOnce({
+      ...directory,
+      roots: [selected],
+    });
+    const status = await f.document.directory(f.context, f.lifetime);
+    expect(status.revision).toBeGreaterThan(selectedDirectory.revision);
+    expect(f.didPublishDirectory.mock.calls.map(([value]) => value)).toEqual([
+      selectedDirectory,
+      status,
+    ]);
+  } finally {
+    await f.owner.close();
+  }
+});
+
 async function brandMediaFixture() {
   const f = await fixture();
   const connection = new AbortController();
@@ -783,12 +853,16 @@ it('prepares a second employee once and sets focus only while publishing its own
   const f = await brandMediaFixture();
   try {
     const next = f.anotherEmployee();
+    const previous = await f.document.directory(f.context, f.lifetime);
     f.publish.mockImplementationOnce((view, assertLive) => {
       expect(view.identity).toEqual(next.identity);
       expect(view.root).toEqual(next.root);
       expect(f.setSelection).not.toHaveBeenCalled();
       assertLive();
-      expect(f.setSelection).toHaveBeenCalledExactlyOnceWith(next.root);
+      expect(f.setSelection).toHaveBeenCalledExactlyOnceWith(
+        next.root,
+        previous.revision,
+      );
     });
     await f.bootstrap(next.selection);
     expect(f.openWorkbenchRoot).toHaveBeenCalledTimes(2);
@@ -823,7 +897,10 @@ it('resolves an existing thread before preparing a different BrandMedia employee
       undefined,
       expect.any(AbortSignal),
     );
-    expect(f.setSelection).toHaveBeenCalledExactlyOnceWith(next.root);
+    expect(f.setSelection).toHaveBeenCalledExactlyOnceWith(
+      next.root,
+      expect.any(Number),
+    );
   } finally {
     await f.owner.close();
   }
@@ -982,7 +1059,10 @@ it.each(['selection', 'connection'] as const)(
           },
           f.lifetime,
         );
-        expect(f.setSelection).toHaveBeenCalledExactlyOnceWith(next.root);
+        expect(f.setSelection).toHaveBeenCalledExactlyOnceWith(
+          next.root,
+          expect.any(Number),
+        );
       } else {
         f.connection.abort(new DEntryNativeUnavailable());
       }

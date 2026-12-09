@@ -17,15 +17,56 @@ import { z } from 'zod';
 
 export const accountRpcFailures = new WeakMap<Response, unknown>();
 
+function themeSetting<Path extends string, Value extends z.ZodType>(
+  path: Path,
+  value: Value,
+) {
+  return z.strictObject({
+    op: z.literal('set'),
+    path: z.tuple([z.literal(path)]),
+    value,
+  });
+}
+
+// The three roles and ranges are defined by the pinned DSH theme runtime.
+const fontSizeSetting = z.union([
+  themeSetting('fontSize', z.int().min(10).max(22)),
+  themeSetting('codeFontSize', z.int().min(10).max(16)),
+  themeSetting('terminalFontSize', z.int().min(10).max(20)),
+]);
+const fontFamilies = z
+  .string()
+  .max(512)
+  .refine(
+    (value) =>
+      value === '' ||
+      value
+        .split(', ')
+        .every((name) =>
+          /^(?:"[^"'\\<>\p{Cc},]+"|-?[a-z]+(?:-[a-z]+)*)$/iu.test(name),
+        ),
+  );
+const themeSettingChange = z.union([
+  themeSetting('preference', AppearanceSchema),
+  fontSizeSetting,
+  themeSetting('textFontFamily', fontFamilies),
+  themeSetting('codeFontFamily', fontFamilies),
+  themeSetting('terminalFontFamily', fontFamilies),
+]);
+
 export const accountPresentationMutationArgs = z.discriminatedUnion('ns', [
   z.strictObject({
     ns: z.literal('ui-theme'),
-    ops: z.tuple([
-      z.strictObject({
-        op: z.literal('set'),
-        path: z.tuple([z.literal('preference')]),
-        value: AppearanceSchema,
-      }),
+    ops: z.union([
+      z.tuple([themeSettingChange]),
+      // DSH's font-size shortcut can change the three roles in one write.
+      z
+        .array(fontSizeSetting)
+        .min(2)
+        .max(3)
+        .refine(
+          (ops) => new Set(ops.map(({ path }) => path[0])).size === ops.length,
+        ),
     ]),
     expectedRevision: z.number().int().nonnegative().optional(),
   }),

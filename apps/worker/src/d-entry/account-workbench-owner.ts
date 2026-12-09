@@ -76,7 +76,10 @@ type NativeCarrier = Pick<
     profile: DEntryAccountBootstrap['profile'];
     revoked: AbortSignal;
     assertCurrent(context: RequestContext, signal: AbortSignal): Promise<void>;
-    setSelection?(selection: DEntryAccountWorkbenchRoot): void;
+    setSelection?(
+      selection: DEntryAccountWorkbenchRoot,
+      directoryRevision?: number,
+    ): void;
     didPublishDirectory?(directory: DEntryAccountDirectory): void;
     task: Pick<ReturnType<typeof createAccountTaskRuntime>, 'prompt'>;
     close(): Promise<void>;
@@ -779,7 +782,7 @@ export function createStageAAccountWorkbenchOwner(input: {
       ) {
         activeSelection = prepared.chosen;
         activeRoot = prepared.root;
-        carrier.setSelection?.(prepared.root);
+        carrier.setSelection?.(prepared.root, revision);
       }
 
       try {
@@ -810,7 +813,12 @@ export function createStageAAccountWorkbenchOwner(input: {
           }),
           retire,
           assertCurrent,
-          directory,
+          async directory(next, signal) {
+            const snapshot = await directory(next, signal);
+            signal.throwIfAborted();
+            carrier.didPublishDirectory?.(snapshot);
+            return snapshot;
+          },
           async select(
             next,
             { selection, operationId, navigation },
@@ -845,6 +853,7 @@ export function createStageAAccountWorkbenchOwner(input: {
               signal.throwIfAborted();
               if (retiring || order !== selectionOrder) throw denied();
               selectPrepared(prepared);
+              carrier.didPublishDirectory?.(receipt.directory);
             };
             if (publish) await publish(receipt, commit);
             else commit();
