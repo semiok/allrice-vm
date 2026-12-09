@@ -71,6 +71,7 @@ export function WorkAutomationSettings({
   );
   const endpoint = `/api/v1/me/work-automation?workspaceId=${encodeURIComponent(workspaceId)}`;
   useEffect(() => {
+    setState(undefined);
     if (!login) return;
     const controller = new AbortController();
     const signal = AbortSignal.any([controller.signal, login.signal]);

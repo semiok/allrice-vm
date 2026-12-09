@@ -323,6 +323,7 @@ suite('member connected-apps page', () => {
           credentialConfigured: false,
           credentialReference: 'synthetic',
           discoveryState: 'idle',
+          discoveryCode: null,
           checkedAt: null,
           tools: [],
         }),

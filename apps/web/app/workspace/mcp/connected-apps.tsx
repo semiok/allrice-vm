@@ -61,7 +61,7 @@ function WorkspaceConnections({
   const [presetToken, setPresetToken] = useState<McpAppId | null>(null);
   const [pendingLogin, setPendingLogin] = useState<string | null>(null);
   const expectedScope = useRef<ConnectionScope | undefined>(undefined);
-  const lifetime = useRef<AbortController | null>(null);
+  const lifetime = useRef<symbol | null>(null);
   const reading = useRef<{
     controller: AbortController;
     result: Promise<void>;
@@ -160,7 +160,7 @@ function WorkspaceConnections({
   }, [clear, workspaceId]);
 
   useEffect(() => {
-    lifetime.current = new AbortController();
+    lifetime.current = Symbol();
     void refresh();
     function visibilityChanged() {
       if (document.visibilityState === 'hidden') abortRead();
@@ -177,7 +177,7 @@ function WorkspaceConnections({
       clear();
       setBusy(null);
       setLoading(true);
-      lifetime.current = new AbortController();
+      lifetime.current = Symbol();
       void refresh();
     }
     document.addEventListener('visibilitychange', visibilityChanged);

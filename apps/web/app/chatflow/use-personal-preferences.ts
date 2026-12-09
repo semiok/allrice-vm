@@ -157,6 +157,9 @@ export function usePersonalPreferences(
   const currentScope = useRef(scope);
   currentScope.current = scope;
   const request = useRef<AbortController | null>(null);
+  const reading = useRef<{ scope: string; result: Promise<boolean> } | null>(
+    null,
+  );
   const login = useRef<SettingsLogin | null>(null);
   const saving = useRef(false);
   const [snapshot, setSnapshot] = useState<{
@@ -260,11 +263,21 @@ export function usePersonalPreferences(
     },
     [viewerId, scope, headers, workspace?.organizationId],
   );
+  const reload = useCallback(() => {
+    if (reading.current?.scope === scope) return reading.current.result;
+    const result = execute();
+    reading.current = { scope, result };
+    void result.finally(() => {
+      if (reading.current?.result === result) reading.current = null;
+    });
+    return result;
+  }, [execute, scope]);
   useEffect(() => {
     let checking: AbortController | undefined;
     function clear() {
       request.current?.abort();
       request.current = null;
+      reading.current = null;
       login.current = null;
       saving.current = false;
     }
@@ -336,7 +349,7 @@ export function usePersonalPreferences(
     pending: own?.pending ?? false,
     error: own?.error,
     available: !!viewerId && !own?.denied,
-    reload: () => execute(),
+    reload,
     setPreferences: (value: UserPreferencesInput) => execute(value),
     setStreamingOutput: (value: boolean) => execute({ streamingOutput: value }),
   };
