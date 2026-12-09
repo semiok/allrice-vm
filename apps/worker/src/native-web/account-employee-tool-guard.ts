@@ -1590,25 +1590,26 @@ export function installAccountEmployeeToolGuard(
             }
             if (ant.mountGrant(agent)) return { status: 'unconfirmed' };
           }
-          // Do not unconditionally cache agent in revokedTeamAgents here: if
-          // liveGrant retired E1 due to Host rotation E1 -> E2 and the
-          // subsequent restoreAfterReadFailure hit a transient 503, caching
-          // revoked would hide E2 on subsequent outage calls.
-          return { status: 'revoked' };
-        }
-        const restored = await ant.restoreAfterReadFailure(agent, active);
-        active.throwIfAborted();
-        if (restored) {
-          const fresh = await ant.liveGrant(agent, active);
+          // Do not treat an empty post-retirement restore as explicit
+          // revocation: if liveGrant retired E1 due to Host rotation E1 -> E2
+          // and the subsequent restoreAfterReadFailure hit a transient 503,
+          // returning 'revoked' would silently strip Team history and record
+          // fake tool removal. Fall through to the fail-closed check below.
+        } else {
+          const restored = await ant.restoreAfterReadFailure(agent, active);
           active.throwIfAborted();
-          if (fresh) {
-            revokedTeamAgents.delete(agent);
-            return { status: 'granted', grant: fresh };
+          if (restored) {
+            const fresh = await ant.liveGrant(agent, active);
+            active.throwIfAborted();
+            if (fresh) {
+              revokedTeamAgents.delete(agent);
+              return { status: 'granted', grant: fresh };
+            }
+            if (ant.mountGrant(agent)) return { status: 'unconfirmed' };
+            // A concurrent Host rotation can also retire the just-restored
+            // mount without revoking the newer epoch; fall through to the
+            // fail-closed check below.
           }
-          if (ant.mountGrant(agent)) return { status: 'unconfirmed' };
-          // Do not cache revoked here: a concurrent Host rotation can also
-          // retire the just-restored mount without revoking the newer epoch.
-          return { status: 'revoked' };
         }
         // Only treat an unmounted session as revoked during an outage if we
         // already observed an explicit Host revocation OR no Team epoch is

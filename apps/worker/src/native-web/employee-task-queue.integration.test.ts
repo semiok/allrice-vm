@@ -13066,7 +13066,10 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       }
 
       // MET-304 P2-5: direct non-transactional fallback (`!tx && !preparedSchedule`)
-      // reuses the prepared inspect snapshot (1 inspect RPC total, not 2).
+      // runs readAuthorizedCall (1 out-of-tx inspect) + withPreparedScheduleWrite
+      // (1 out-of-tx inspect), and withDispatch reuses the prepared inspect
+      // snapshot (2 inspect RPCs total instead of 3; production withFirstWritePreparation
+      // + tx runs 1 total).
       {
         const inspectBeforeDirect = slow.inspectCalls();
         const attemptBeforeDirect = slow.attemptReads();
@@ -13077,14 +13080,17 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           directWrite,
         );
         expect(directWrite).toHaveBeenCalledOnce();
-        expect(slow.inspectCalls() - inspectBeforeDirect).toBe(1);
+        expect(slow.inspectCalls() - inspectBeforeDirect).toBe(2);
         expect(slow.attemptReads() - attemptBeforeDirect).toBe(0);
       }
 
-      // MET-304 P2-5 / PG 红线①: multi-schedule scale check (8 scheduleIds vs 1):
-      // Guest RPC count (1 catalog + 1 inspect, 0 in-tx) and in-tx Host proof
-      // reads (8) stay strictly constant O(1) regardless of schedule count, with
-      // 0 idle_in_tx, 0 advisory locks during slow Guest I/O, and pgTx < 250ms.
+      // MET-304 scale check (8 scheduleIds vs 1 scheduleId):
+      // Out-of-PG Guest RPCs (1 catalog + 1 inspect, 0 in-tx Guest RPCs) and
+      // in-tx Host proof reads (8) stay strictly O(1) regardless of schedule
+      // count, with 0 idle_in_tx, 0 advisory locks during slow Guest I/O, and
+      // pgTx < 250ms. (Existing out-of-boundary single-row `lockAccountSchedule`
+      // in `production-account-schedules.ts` executes N <= 64 bounded advisory
+      // lock statements inside PG and is tracked for follow-up batching.)
       {
         getDatabase.mockReturnValue(db);
         const scaleHost = await setup();

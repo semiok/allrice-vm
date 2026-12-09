@@ -5875,6 +5875,126 @@ it('P1-13 Round 8 P2-1 & P2-3: SSE-fallback Team dispatch honors mid-flight SSE 
           await rm(coldPath, { recursive: true, force: true });
         }
       }
+
+      // (f) Round 11 [P1-内-1]: Mounted E1 + Host rotates E1 -> E2 during SSE
+      // gap + restoreAfterReadFailure hits transient 503 -> coalescedLiveTeam
+      // MUST fail closed (AccountToolLeaseUnconfirmedError) rather than
+      // returning 'revoked' and silently stripping Team history / faking tool
+      // removal.
+      {
+        const rotCtx = new Context();
+        const rotPath = await mkdtemp(join(tmpdir(), 'allrice-team-rot503-'));
+        const rotLifetime = new AbortController();
+        try {
+          await rotCtx.plugin(AgentRegistry);
+          await rotCtx.plugin(jsonl, { root: rotPath, compression: 'none' });
+          await rotCtx.plugin(SessionStore);
+          await rotCtx.plugin(SessionProjectionRegistry);
+          await rotCtx.plugin(SystemPrompt, {});
+          await rotCtx.plugin(ToolRuntime, {});
+          await rotCtx.plugin(LlmRuntime);
+          await rotCtx.plugin(AgentLoop, {});
+          rotCtx.provide('sessionController', {
+            async inspect(id: SessionId) {
+              const session = rotCtx.sessions.get(id);
+              if (!session) throw Error('Missing session');
+              return {
+                meta: session.header,
+                inheritedEventCount: session.inheritedEventCount,
+                events: session.snapshotEvents(),
+              };
+            },
+          } as Context['sessionController']);
+          const rotSessionId = SessionId(randomUUID());
+          const rotEpoch1 = randomUUID();
+          const rotBinding = {
+            ...binding,
+            nativeSessionId: rotSessionId,
+            cwd: rotPath,
+          };
+          let rotMounted = true;
+          let rotRestoreAttempts = 0;
+          installAccountEmployeeToolGuard(rotCtx, {
+            admitted: () => new Map(),
+            delegationDepthOf: () => 0,
+            antCollab: {
+              read: () => ({ enabled: true, revision: 1 }),
+              definition: (a, name) =>
+                rotMounted && a.id === rotSessionId
+                  ? teamDefs.get(name)
+                  : undefined,
+              definitions: (a) =>
+                rotMounted && a.id === rotSessionId ? teamDefs : undefined,
+              liveDefinitions: async () => undefined,
+              // Simulate Host rotating E1 -> E2: liveGrant retires E1 and
+              // returns undefined so coalescedLiveTeam tries restore.
+              liveGrant: async () => {
+                rotMounted = false;
+                return undefined;
+              },
+              mountGrant: (a) =>
+                rotMounted && a.id === rotSessionId
+                  ? {
+                      epoch: rotEpoch1,
+                      signal: rotLifetime.signal,
+                      definitions: teamDefs,
+                    }
+                  : undefined,
+              allowsReturnHistory: () => false,
+              isRelay: () => false,
+              // Matches account-ant-collab.ts: checks store.hasEnabled (true),
+              // then signal.throwIfAborted() (for probe), then transient 503
+              // returns false.
+              restoreAfterReadFailure: async (_a, signal) => {
+                signal.throwIfAborted();
+                rotRestoreAttempts += 1;
+                return false;
+              },
+              executeTool: async () => {
+                throw Error('unused');
+              },
+            },
+            joinContextSections,
+            readToolTurn: () => 'human',
+            // SSE gap: no active team lease.
+            readToolLease: () => undefined,
+            waitForToolLease: async () => {
+              throw new AccountToolLeaseUnconfirmedError();
+            },
+            readCurrent: async () => ({
+              binding: rotBinding,
+              revoked: rotLifetime.signal,
+            }),
+            current: new AsyncLocalStorage(),
+            lifetime: rotLifetime.signal,
+          });
+          const rotOwner = await rotCtx.agents.create({
+            sessionId: rotSessionId,
+            agentOptions: { provider: 'fixture', model: 'model' },
+          });
+          const rotAgent = rotOwner.agent;
+          rotCtx.tools.register(teamToolDef);
+          try {
+            // System prompt assembly MUST fail closed with
+            // AccountToolLeaseUnconfirmedError instead of silently stripping
+            // Team tools/history as 'revoked'.
+            await expect(
+              rotCtx.systemPrompt.assemble({
+                agent: rotAgent,
+                scope: rotAgent,
+                signal: new AbortController().signal,
+              } as never),
+            ).rejects.toBeInstanceOf(AccountToolLeaseUnconfirmedError);
+            expect(rotRestoreAttempts).toBe(1);
+          } finally {
+            await rotOwner.dispose();
+          }
+        } finally {
+          rotLifetime.abort();
+          await rotCtx.fiber.dispose();
+          await rm(rotPath, { recursive: true, force: true });
+        }
+      }
     } finally {
       await owner.dispose();
     }

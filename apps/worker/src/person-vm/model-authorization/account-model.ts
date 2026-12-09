@@ -827,19 +827,27 @@ export function createProductionAccountModel(
         };
       }
       if (wanted.teamGrantEpoch && readTeamReturnPreference?.checkReady) {
-        using preparingLink = createLinkedAbortSignal([signal], {
-          timeoutMs: 2_500,
-        });
-        const preparing = preparingLink.signal;
-        const read = warm
-          ? readTeamReturnPreference
-          : readTeamReturnPreference.checkReady;
-        const raw = await read(
-          teamEmployee.nativeSessionId,
-          wanted.teamGrantEpoch,
-          preparing,
-        );
-        preparing.throwIfAborted();
+        const reuseReturnSnapshot =
+          teamReturnPreferencePinned &&
+          teamPreference?.grantEpoch === wanted.teamGrantEpoch;
+        let raw: unknown;
+        if (reuseReturnSnapshot) {
+          raw = teamReturnPreferenceSnapshot;
+        } else {
+          using preparingLink = createLinkedAbortSignal([signal], {
+            timeoutMs: 2_500,
+          });
+          const preparing = preparingLink.signal;
+          const read = warm
+            ? readTeamReturnPreference
+            : readTeamReturnPreference.checkReady;
+          raw = await read(
+            teamEmployee.nativeSessionId,
+            wanted.teamGrantEpoch,
+            preparing,
+          );
+          preparing.throwIfAborted();
+        }
         if (raw === null) throw new AccountAuthorityLeaseBusy();
         const preference = enabledTeamPreference.safeParse(raw);
         if (!preference.success) return denied();
