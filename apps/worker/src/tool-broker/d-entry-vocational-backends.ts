@@ -248,6 +248,7 @@ export async function prepareDEntryVocationalBackend(
         result = await search();
       } catch (error) {
         await record(signal.aborted ? 'canceled' : 'failed');
+        // r1-exempt(own-text): Matches fixed messages from AllRice's local preflight validators.
         if (
           !signal.aborted &&
           error instanceof HandlerError &&
