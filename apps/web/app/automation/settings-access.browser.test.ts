@@ -355,6 +355,7 @@ createRoot(document.getElementById('root')).render(location.pathname === '/prefs
       'MCP second page failure',
       'read-only work membership',
       'MCP POST 403',
+      'late viewer proof',
     ] as const)(
       'clears retained settings when another panel reports %s',
       async (check) => {
@@ -371,7 +372,9 @@ createRoot(document.getElementById('root')).render(location.pathname === '/prefs
         const oldListStarted = gate(),
           oldListReady = gate(),
           nextLoginStarted = gate(),
-          nextLoginReady = gate();
+          nextLoginReady = gate(),
+          roleProofStarted = gate(),
+          roleProofReady = gate();
         // Keep the original document inspectable after the real 401 redirect.
         await page.route('**/login?**', (route) =>
           route.fulfill({ status: 204 }),
@@ -384,6 +387,10 @@ createRoot(document.getElementById('root')).render(location.pathname === '/prefs
               if (overlap && identity.sessionId === id(6)) {
                 nextLoginStarted.release();
                 await nextLoginReady.pending;
+              }
+              if (check === 'late viewer proof' && workReadOnly) {
+                roleProofStarted.release();
+                await roleProofReady.pending;
               }
               return deniedSessionStatus
                 ? route.fulfill({ status: deniedSessionStatus, json: {} })
@@ -473,6 +480,7 @@ createRoot(document.getElementById('root')).render(location.pathname === '/prefs
                       viewerId: current.actor.id,
                       preferences: {
                         ...defaultUserPreferences,
+                        ...(check === 'late viewer proof' && { fontSize: 18 }),
                         capabilities: {
                           ...defaultUserPreferences.capabilities,
                           [cloudProjectCapabilityId]: {
@@ -503,7 +511,21 @@ createRoot(document.getElementById('root')).render(location.pathname === '/prefs
             name: '云端项目开发',
             checked: true,
           });
-          if (overlap) {
+          if (check === 'late viewer proof') {
+            await oldConnection.waitFor();
+            await page.getByRole('button', { name: '打开偏好' }).click();
+            const font = page.getByLabel('字号');
+            await expect.poll(() => font.textContent()).toBe('21');
+            workReadOnly = true;
+            await page.getByRole('button', { name: '收到工作区快照' }).click();
+            await roleProofStarted.pending;
+            await page.getByRole('button', { name: '读取偏好' }).click();
+            await expect.poll(() => font.textContent()).toBe('18');
+            roleProofReady.release();
+            await page.getByRole('button', { name: '打开应用' }).click();
+            await oldConnection.waitFor({ state: 'detached' });
+            return;
+          } else if (overlap) {
             await oldListStarted.pending;
             current = login(5, 6);
             await page.getByRole('button', { name: '打开工作方式' }).click();
@@ -586,6 +608,7 @@ createRoot(document.getElementById('root')).render(location.pathname === '/prefs
         } finally {
           oldListReady.release();
           nextLoginReady.release();
+          roleProofReady.release();
           await page.close();
         }
       },

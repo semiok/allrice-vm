@@ -54,7 +54,7 @@ export function beginSettingsLoginRequest() {
 
 // A delayed proof may agree with a newer login, but cannot replace it.
 export function observeSettingsLogin(
-  login: SettingsLoginProof,
+  login: SettingsLogin,
   loginRequest: number,
 ) {
   const same = observedLogin && sameBrowserLogin(observedLogin, login);
@@ -62,6 +62,16 @@ export function observeSettingsLogin(
   observedLogin = login;
   latestLoginDecision = loginRequest;
   if (!same) publishSettingsAccess({ type: 'login_observed', login });
+  return true;
+}
+
+function observeSettingsLoginProof(
+  login: SettingsLoginProof,
+  loginRequest: number,
+) {
+  if (!observeSettingsLogin(login, loginRequest)) return false;
+  // Only a fresh session response can attest to membership. A later successful
+  // preferences response says nothing about read access to MCP connections.
   if (login.mcpUnavailableIn)
     publishMcpAccessLoss(login.mcpUnavailableIn, login);
   return true;
@@ -111,7 +121,7 @@ export function onSettingsScopeLoss(
       if (
         options?.mcp &&
         update.workspaceId === workspaceId &&
-        (!login || sameBrowserLogin(login, update.login))
+        (!login || sameSettingsLogin(login, update.login))
       )
         onLoss();
     } else if (update.type === 'login_observed') {
@@ -220,17 +230,17 @@ export function useSettingsLoginScope(workspaceId?: string) {
         'x-allrice-workspace-id': workspaceId!,
       })
         .then((login) => {
-          if (
-            request.signal.aborted ||
-            (current &&
-              !current.signal.aborted &&
-              sameSettingsLogin(current, login))
-          )
-            return;
-          lifetime?.abort();
-          lifetime = new AbortController();
-          current = { ...login, signal: lifetime.signal };
-          if (!observeSettingsLogin(login, loginRequest)) {
+          if (request.signal.aborted) return;
+          const unchanged =
+            current &&
+            !current.signal.aborted &&
+            sameSettingsLogin(current, login);
+          if (!unchanged) {
+            lifetime?.abort();
+            lifetime = new AbortController();
+            current = { ...login, signal: lifetime.signal };
+          }
+          if (!observeSettingsLoginProof(login, loginRequest)) {
             cancel();
             setSnapshot({
               workspaceId: workspaceId!,
@@ -238,7 +248,8 @@ export function useSettingsLoginScope(workspaceId?: string) {
             });
             return;
           }
-          setSnapshot({ workspaceId: workspaceId!, login: current });
+          if (!unchanged)
+            setSnapshot({ workspaceId: workspaceId!, login: current! });
         })
         .catch((cause: unknown) => {
           if (request.signal.aborted) return;
@@ -388,7 +399,7 @@ export function usePersonalPreferences(
             identity.organizationId === organizationId
           )
             login.current = identity;
-          if (!observeSettingsLogin(identity, loginRequest)) {
+          if (!observeSettingsLoginProof(identity, loginRequest)) {
             denied = true;
             throw Error('登录已变化，请重新读取个人偏好。');
           }
@@ -546,17 +557,18 @@ export function usePersonalPreferences(
       const previous = login.current ?? bootstrapLogin;
       if (!previous || checking || document.visibilityState !== 'visible')
         return;
+      function previousLoginStillSelected() {
+        const selected = login.current ?? bootstrapLogin;
+        return selected && sameSettingsLogin(selected, previous!);
+      }
       const controller = new AbortController();
       const loginRequest = beginSettingsLoginRequest();
       checking = controller;
       void readSettingsLogin(controller.signal, headers)
         .then((next) => {
-          if (
-            controller.signal.aborted ||
-            (login.current ?? bootstrapLogin) !== previous
-          )
+          if (controller.signal.aborted || !previousLoginStillSelected())
             return;
-          if (!observeSettingsLogin(next, loginRequest)) {
+          if (!observeSettingsLoginProof(next, loginRequest)) {
             invalidate();
           } else if (sameSettingsLogin(previous, next)) {
             setConfirmedLogin(next);
@@ -573,7 +585,7 @@ export function usePersonalPreferences(
         .catch((cause: unknown) => {
           if (
             !controller.signal.aborted &&
-            (login.current ?? bootstrapLogin) === previous &&
+            previousLoginStillSelected() &&
             cause instanceof SettingsLoginError &&
             settingsAccessLost(cause.status)
           ) {
