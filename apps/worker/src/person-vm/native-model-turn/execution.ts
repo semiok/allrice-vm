@@ -1904,7 +1904,7 @@ export function createProductionNativeModelExecution(
               // withFirstWritePreparation so remote Guest I/O never runs in tx.
               if (tx || !owned.account.withPreparedScheduleWrite)
                 throw new AccountAuthorityLeaseBusy();
-              await owned.account.withPreparedScheduleWrite(locked, () =>
+              const runDispatch = () =>
                 owned.business!.withDispatch(
                   locked,
                   (innerTx, current) =>
@@ -1915,7 +1915,12 @@ export function createProductionNativeModelExecution(
                         ?.scheduleWriteCurrent,
                     ),
                   undefined,
-                ),
+                );
+              await owned.account.withPreparedScheduleWrite(
+                locked,
+                () =>
+                  owned.account?.withTeamFirstWrite?.(locked, runDispatch) ??
+                  runDispatch(),
               );
               return;
             }

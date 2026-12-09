@@ -1991,18 +1991,7 @@ export function installAccountEmployeeToolGuard(
             (!delegated || childEpoch) &&
             !readToolLease?.(agent, 'subagent')))
       ) {
-        const mountedBeforeRetry = options.antCollab?.definitions(agent);
         await confirmPromptLease(agent);
-        const mountedAfterRetry = options.antCollab?.definitions(agent);
-        if (mountedAfterRetry && mountedAfterRetry !== mountedBeforeRetry) {
-          reassembledPrompts.set(context, {
-            leaseUnconfirmed,
-            fallbackTeam,
-            fallbackSubagentEpoch,
-            vocationalDone: true,
-          });
-          return ctx.systemPrompt.assemble(context);
-        }
       }
       const subagentLease = useLease && readToolLease?.(agent, 'subagent');
       const subagentGrant =
@@ -2069,7 +2058,25 @@ export function installAccountEmployeeToolGuard(
           : await teamDisclosure(agent, active);
       const grant = useLease || before === live?.definitions ? live : undefined;
       const team = grant?.definitions;
-      const known = new Set(prompt.tools.map(({ name }) => name));
+      const baseTools =
+        useLease && scope === agent && !special && !delegated && team
+          ? prompt.tools.map((schema) => {
+              const current = isAccountAntCollabTool(schema.name)
+                ? team.get(schema.name)
+                : undefined;
+              return current
+                ? {
+                    name: current.name,
+                    description: current.description,
+                    parameters: structuredClone(current.parameters),
+                    ...(current.deferLoading && {
+                      deferLoading: current.deferLoading,
+                    }),
+                  }
+                : schema;
+            })
+          : prompt.tools;
+      const known = new Set(baseTools.map(({ name }) => name));
       const additions =
         scope === agent && !special && !delegated
           ? [
@@ -2111,7 +2118,7 @@ export function installAccountEmployeeToolGuard(
               ((subagentEpoch && !delegated) || name !== 'tool:subagent:depth'),
           ),
         }),
-        tools: [...prompt.tools, ...additions, ...retained].filter((schema) => {
+        tools: [...baseTools, ...additions, ...retained].filter((schema) => {
           if (delegated && requiresRootAgent(schema.name)) return false;
           if (
             options.brandMedia &&
@@ -2772,6 +2779,10 @@ export function installAccountEmployeeToolGuard(
           options.waitForToolLease
             ? agent
             : undefined));
+    const subagentAssembly =
+      !special && request.signal
+        ? subagentAssemblies.get(request.signal)
+        : undefined;
     let fallbackHistoryTeam: TeamProjection | undefined;
     let fallbackHistorySubagentEpoch: string | undefined;
     if (
@@ -2784,6 +2795,10 @@ export function installAccountEmployeeToolGuard(
         history,
         request.messages,
       );
+      const subagentAlreadyFellBack =
+        subagentAssembly !== undefined &&
+        subagentAssembly.lease === undefined &&
+        subagentAssembly.agent === historyOwner;
       const needsOriginWait = Boolean(history.waitingForOrigins);
       const needsTeamWait =
         historyProtected.team &&
@@ -2798,7 +2813,7 @@ export function installAccountEmployeeToolGuard(
         !options.waitForToolLease ||
         needsOriginWait ||
         needsTeamWait ||
-        needsSubagentWait;
+        (needsSubagentWait && !subagentAlreadyFellBack);
       if (needsLeaseWait) {
         try {
           await options.waitForToolLease?.(historyOwner, signal);
@@ -2836,6 +2851,12 @@ export function installAccountEmployeeToolGuard(
           }
         }
         history = await readTeamHistory(request.sessionId, session, signal);
+      } else if (needsSubagentWait && subagentAlreadyFellBack) {
+        const liveSubagent = await coalescedLiveSubagent(historyOwner, signal);
+        if (liveSubagent.status === 'granted')
+          fallbackHistorySubagentEpoch = liveSubagent.epoch;
+        else if (liveSubagent.status === 'unconfirmed')
+          throw new AccountToolLeaseUnconfirmedError();
       }
     }
     const grant =
@@ -2865,10 +2886,6 @@ export function installAccountEmployeeToolGuard(
         });
     if (dispatchProof && dispatchProof.agent.id !== request.sessionId)
       throw Error(unavailable);
-    const subagentAssembly =
-      !special && request.signal
-        ? subagentAssemblies.get(request.signal)
-        : undefined;
     const subagents = options.subagents?.authority;
     const requiredSubagentEpoch = special ? undefined : nativeSubagent?.epoch;
     let subagentEpoch =

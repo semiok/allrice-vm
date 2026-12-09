@@ -3738,6 +3738,7 @@ it('handles partial lease frames per capability, isolates concurrent coalesced w
     let teamLeaseController = new AbortController();
     let subagentLeasePresent = true;
     let leaseReadyReject = false;
+    let partialWaitCalls = 0;
     let teamHistoryExclusion: AccountTeamHistoryExclusion | undefined;
     const prepareTeamModelRequest = installAccountEmployeeToolGuard(ctx, {
       admitted: () => new Map(),
@@ -3771,6 +3772,7 @@ it('handles partial lease frames per capability, isolates concurrent coalesced w
         };
       },
       waitForToolLease: async () => {
+        partialWaitCalls += 1;
         if (leaseReadyReject) throw new AccountToolLeaseUnconfirmedError();
       },
       readCurrent: async () => ({
@@ -3908,17 +3910,21 @@ it('handles partial lease frames per capability, isolates concurrent coalesced w
       expect(JSON.stringify(calls[1]?.messages)).toContain(secretColleague);
       expect(JSON.stringify(calls[1]?.messages)).toContain(secretSubagent);
 
-      // Turn 2 (P0 #2): Partial frame where subagent is omitted while team is healthy ->
-      // Team stays from live lease (0 team live reads), subagent recovers via coalesced fallback,
-      // BOTH histories and tools survive!
+      // Turn 2 (P0 #2 + Round 7 P2-2): Partial frame where subagent is omitted
+      // while team is healthy -> Team stays from live lease (0 team live reads),
+      // subagent recovers via coalesced fallback with ONLY ONE waitForToolLease
+      // call (no double 1500ms wait in prepareTeamModelRequest), and BOTH
+      // histories and tools survive!
       liveTeamReads.mockClear();
       liveSubagentReads.mockClear();
       teamLeasePresent = true;
       subagentLeasePresent = false;
       leaseReadyReject = true;
+      const waitsBeforeTurn2 = partialWaitCalls;
       nextReply = 'Preserved both under subagent-partial frame';
       await runTurn('Continue with subagent omitted in partial frame');
       expect(calls).toHaveLength(3);
+      expect(partialWaitCalls - waitsBeforeTurn2).toBe(1);
       expect(liveTeamReads).not.toHaveBeenCalled();
       expect(liveSubagentReads).toHaveBeenCalled();
       expect(JSON.stringify(calls[2]?.messages)).toContain(secretColleague);
@@ -4143,7 +4149,7 @@ it('fails closed without silent tool-removal or history loss on cold-start unmou
           createScope,
           delegationTool: (installedEpoch) => ({
             name: DEntryDelegationToolName,
-            description: 'List colleagues before delegating.',
+            description: `List colleagues before delegating (${installedEpoch}).`,
             parameters: { type: 'object', additionalProperties: true },
             output: {
               schema: { type: 'object' },
@@ -4412,6 +4418,50 @@ it('fails closed without silent tool-removal or history loss on cold-start unmou
       } finally {
         onTeamNext = undefined;
         disposeTeamAssemble();
+      }
+
+      // Round 7 P1-1: If Team lease expires during async `await next()` and
+      // rotates E1 -> E2 (with a changed Team tool description) during the
+      // post-next() confirmPromptLease(agent), system-prompt/assemble MUST NOT
+      // re-enter ctx.systemPrompt.assemble(context) (which would invoke
+      // observeNativePrompts twice and poison memoryAssemblies to null) AND
+      // MUST replace the stale E1 Team tool schema in-place with E2's schema!
+      {
+        const midRotateEpoch = randomUUID();
+        records.set(midRotateEpoch, { enabled: true, revision: 1 });
+        await ant.restore(sessionId, lifetime.signal, teamEpoch);
+        expect(ant.mountGrant(agent)?.epoch).toBe(teamEpoch);
+        leaseMode = 'healthy';
+        liveMode = 'granted';
+        let downstreamAssembleCount = 0;
+        const disposeRotateHook = ctx.on(
+          'system-prompt/assemble',
+          async (_assembly, _c, next) => {
+            downstreamAssembleCount += 1;
+            const res = await next();
+            currentTeamEpoch = midRotateEpoch;
+            leaseMode = 'outage';
+            return res;
+          },
+        );
+        try {
+          const rotatedPrompt = await ctx.systemPrompt.assemble({
+            agent,
+            scope: agent,
+            signal: new AbortController().signal,
+          } as never);
+          expect(downstreamAssembleCount).toBe(1);
+          expect(ant.mountGrant(agent)?.epoch).toBe(midRotateEpoch);
+          const teamToolSchema = rotatedPrompt.tools.find(
+            ({ name }) => name === DEntryDelegationToolName,
+          );
+          expect(teamToolSchema?.description).toContain(midRotateEpoch);
+        } finally {
+          disposeRotateHook();
+          records.delete(midRotateEpoch);
+          currentTeamEpoch = teamEpoch;
+          leaseMode = 'healthy';
+        }
       }
 
       // Recovery: mount finishes and lease becomes healthy -> full Team history

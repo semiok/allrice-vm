@@ -2529,6 +2529,11 @@ export function installDeferredAutomationCompaction(
       ) {
         const range = extractPreTurnCompactionRange(session, request.messages);
         if (range) deferred.set(session, { turn, ...range });
+        else
+          scope.logger?.warn?.(
+            'Deferred automation compaction skipped: pre-turn compaction range unavailable',
+            { turn },
+          );
         throw Error(
           'Deferred pre-step compaction until durable turn input is recorded',
         );
