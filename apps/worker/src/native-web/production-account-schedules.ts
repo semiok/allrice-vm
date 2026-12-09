@@ -4,13 +4,16 @@ import type {
   RequestContext,
 } from '@allrice/contracts';
 import {
+  accountDelegationPublished,
   assertDEntryAccountHostWriter,
   DataAccessError,
+  isAccountBrandMediaAiRoot,
   readDEntryEmployeeSessionOrigin,
   withDEntryEmployeeSessionAuthority,
 } from '@allrice/database';
 import { TYPERT_REMOTE } from '@deepseek-ai/dsh-schedule/remote';
 import { z } from 'zod';
+import { captureDEntryAccountPublicationSource } from '../d-entry/account-workbench-http.js';
 import type { NativeScheduleAction } from '../d-entry/schedules.js';
 import type { NativeWebOwner } from './owner.js';
 import type { BusinessTransaction } from '../person-vm/production-dentry-business.js';
@@ -111,56 +114,86 @@ export async function readProductionAccountSchedule(
     .create()
     .parse(args);
   const { sessionId, id } = parsed.request;
-  const findRoot = async (active: AbortSignal) => {
-    const visible = await directory(active);
-    const root = visible.roots.find(
-      ({ nativeSessionId }) => nativeSessionId === sessionId,
-    );
-    if (!root) throw denied();
-    return root;
-  };
-  const root = await findRoot(signal);
-  const origin = (await readDEntryEmployeeSessionOrigin(root))?.binding;
+  if (
+    context.actor.type !== 'user' ||
+    context.actor.id !== host.personId ||
+    context.organizationId !== host.organizationId ||
+    !context.workspaceId
+  )
+    throw denied();
+  signal.throwIfAborted();
+  const origin = (
+    await readDEntryEmployeeSessionOrigin({
+      organizationId: host.organizationId,
+      personId: host.personId,
+      vmId: host.vmId,
+      nativeSessionId: sessionId,
+    })
+  )?.binding;
   if (
     !origin ||
     origin.parentNativeSessionId !== null ||
-    origin.threadId !== root.threadId ||
-    origin.workspaceId !== root.workspaceId ||
-    origin.employeeInstanceId !== root.employeeInstanceId
+    origin.workspaceId !== context.workspaceId
   )
     throw denied();
-  const result = await withDEntryEmployeeSessionAuthority(
-    context,
-    host,
-    origin,
-    signal,
-    async (tx, _revision, active) => {
-      await assertDEntryAccountHostWriter(tx, host, true);
-      if (endpoint === 'schedule/delete' || endpoint === 'schedule/update')
-        await lockAccountSchedule(tx, host, sessionId, id, true);
-      const current = async (caller: AbortSignal) => {
-        caller.throwIfAborted();
-        await tx`select 1`;
-        caller.throwIfAborted();
-      };
-      const catalog = await owner.runSchedule(
-        'schedule/catalog',
-        {},
-        current,
-        active,
-      );
-      if (
-        !catalog.ok ||
-        !TYPERT_REMOTE.methods['schedule/catalog'].result
-          .create()
-          .parse(catalog.value)
-          .some((record) => record.sessionId === sessionId && record.id === id)
-      )
-        throw denied();
-      return owner.runSchedule(endpoint, parsed, current, active);
+
+  const prove = async (active: AbortSignal, write = false) => {
+    await assertCurrent(active);
+    return withDEntryEmployeeSessionAuthority(
+      context,
+      host,
+      origin,
+      active,
+      async (tx, revision, checking) => {
+        await assertDEntryAccountHostWriter(tx, host, true);
+        const [visible] = await tx`select 1
+          from allrice_d_entry_employee_sessions n join allrice_chat_sessions s on s.id=n.thread_id
+          where n.vm_id=${host.vmId} and n.native_session_id=${sessionId}
+            and n.organization_id=${host.organizationId} and n.person_id=${host.personId}
+            and n.workspace_id=${origin.workspaceId} and n.thread_id=${origin.threadId}
+            and n.employee_instance_id=${origin.employeeInstanceId} and n.parent_native_session_id is null
+            and ${accountDelegationPublished(tx)}`;
+        if (!visible || (await isAccountBrandMediaAiRoot(tx, origin)))
+          throw denied();
+        // The local and Guest write markers are already live. Join an earlier
+        // provider first write, then release all PG locks before the native RPC.
+        if (write) await lockAccountSchedule(tx, host, sessionId, id, true);
+        checking.throwIfAborted();
+        return revision;
+      },
+    );
+  };
+
+  // rc.2 history and mutation RPCs address the exact record, verifying its
+  // Session in the native store. Update also verifies the observed version.
+  // The last proof is captured for the browser's ordinary publication gate.
+  let revision: Awaited<ReturnType<typeof prove>> | undefined;
+  const result = await owner.runSchedule(
+    endpoint,
+    parsed,
+    async (active) => {
+      revision = await prove(active);
     },
+    signal,
+    endpoint === 'schedule/history'
+      ? undefined
+      : async (active) => {
+          await prove(active, true);
+        },
   );
-  await findRoot(signal);
-  await assertCurrent(signal);
+  if (!revision) throw denied();
+  if (result.ok) {
+    const reply = TYPERT_REMOTE.methods[endpoint].result
+      .create()
+      .parse(result.value);
+    if ('code' in reply && reply.code === 'schedule_not_found') throw denied();
+  }
+  captureDEntryAccountPublicationSource(() => ({
+    ...revision,
+    employeeInstanceId: origin.employeeInstanceId,
+    threadId: origin.threadId,
+    nativeSessionId: origin.nativeSessionId,
+    nativeWorkspaceId: origin.nativeWorkspaceId,
+  }));
   return { result };
 }

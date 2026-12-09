@@ -1214,15 +1214,19 @@ export async function openNativeWebOwner(input: {
       clearTimeout(timer);
     }
   }
+  const scheduleSelector = z.object({
+    request: z.object({ sessionId: z.string(), id: z.string() }),
+  });
   async function mutateSchedule<T>(
-    inputArgs: unknown,
+    { sessionId, id }: z.infer<typeof scheduleSelector>['request'],
     caller: AbortSignal,
     deadline: AbortSignal,
+    current: AbortSignal,
     read: (signal: AbortSignal) => Promise<T>,
+    admitWrite?: (signal: AbortSignal) => Promise<void>,
   ) {
-    const { sessionId, id } = z
-      .object({ request: z.object({ sessionId: z.string(), id: z.string() }) })
-      .parse(inputArgs).request;
+    if (admitWrite && !writeCarrierReady)
+      throw new PersonVmError('RUNTIME_NOT_READY');
     const key = JSON.stringify([sessionId, id]);
     caller.throwIfAborted();
     const previous = scheduleWrites.get(key);
@@ -1265,10 +1269,15 @@ export async function openNativeWebOwner(input: {
         ).catch(uncertain);
         if (entered !== 'true') throw new PersonVmError('LEASE_LOST');
       }
-      if (caller.aborted) {
-        // The Guest mutation has not been sent. Retire only the marker.
+      try {
+        current.throwIfAborted();
+        // Admission completes on the host before sending the exact native
+        // mutation. Keep the same marker until the Guest proves settlement.
+        await admitWrite?.(current);
+        current.throwIfAborted();
+      } catch (error) {
         await settle().catch(uncertain);
-        caller.throwIfAborted();
+        throw error;
       }
       try {
         const reply = await readAfterDispatch(
@@ -2304,9 +2313,14 @@ export async function openNativeWebOwner(input: {
         args: Record<string, unknown>,
         assertCurrent: (signal: AbortSignal) => Promise<void>,
         caller: AbortSignal,
+        admitWrite?: (signal: AbortSignal) => Promise<void>,
       ) {
         const method = SCHEDULE_REMOTE.methods[endpoint];
         const parsed = method.input({ strict: true }).create().parse(args);
+        const selector =
+          endpoint === 'schedule/catalog'
+            ? undefined
+            : scheduleSelector.parse(parsed).request;
         const write =
           endpoint === 'schedule/update' || endpoint === 'schedule/delete';
         using deadlineLink = createLinkedAbortSignal([], {
@@ -2316,17 +2330,29 @@ export async function openNativeWebOwner(input: {
         using currentLink = createLinkedAbortSignal([caller, deadline]);
         const current = currentLink.signal;
         return await readCurrent(current, assertCurrent, async (active) => {
-          const read = (signal: AbortSignal) =>
-            readUnaryReply(endpoint, parsed, signal, nativePageRpcByteLimit);
-          const result = write
-            ? await mutateSchedule(parsed, caller, deadline, read)
-            : await read(active);
-          return result.ok
-            ? {
-                ok: true as const,
-                value: method.result.create().parse(result.value),
-              }
-            : result;
+          const read = async (signal: AbortSignal) => {
+            const reply = await readUnaryReply(
+              endpoint,
+              parsed,
+              signal,
+              nativePageRpcByteLimit,
+            );
+            if (!reply.ok) return reply;
+            const value = method.result.create().parse(reply.value);
+            if (selector && 'id' in value && value.id !== selector.id)
+              throw new PersonVmError('PROVIDER_FAILED');
+            return { ok: true as const, value };
+          };
+          return write
+            ? mutateSchedule(
+                selector!,
+                caller,
+                deadline,
+                active,
+                read,
+                admitWrite,
+              )
+            : read(active);
         });
       },
       scheduleWriteGuard(

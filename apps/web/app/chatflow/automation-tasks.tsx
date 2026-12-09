@@ -100,18 +100,6 @@ export function automationStatus(entry: AutomationCatalogTask) {
   };
   return labels[status] ?? status;
 }
-function active(entry: AutomationCatalogTask) {
-  const d = entry.definition,
-    status = d.kind === 'legacy' ? d.status : d.task.status;
-  return [
-    'preparing',
-    'enabled',
-    'pending',
-    'queued',
-    'running',
-    'awaiting_input',
-  ].includes(status);
-}
 export function automationFrequency(entry: AutomationCatalogTask) {
   const d = entry.definition;
   if (d.kind === 'once')
@@ -169,6 +157,11 @@ export function AutomationTaskList(
   const [query, setQuery] = useState(''),
     [employeeId, setEmployeeId] = useState('');
   const [filter, setFilter] = useState('all');
+  const status = props.sessionId
+    ? 'active'
+    : filter === 'all'
+      ? undefined
+      : filter;
   const [result, setResult] = useState<{
     tasks: AutomationCatalogTask[];
     nextCursor: string | null;
@@ -184,6 +177,7 @@ export function AutomationTaskList(
     query,
     employeeId,
     props.sessionId,
+    status,
   ]);
   const current = useRef(generation);
   current.current = generation;
@@ -199,6 +193,7 @@ export function AutomationTaskList(
         ...(props.sessionId ? { sessionId: props.sessionId } : {}),
         ...(query ? { query } : {}),
         ...(employeeId ? { employeeId } : {}),
+        ...(status ? { status } : {}),
         ...(cursor ? { cursor } : {}),
       });
       try {
@@ -207,6 +202,12 @@ export function AutomationTaskList(
           cache: 'no-store',
           signal: controller.signal,
         });
+        if (
+          [401, 403, 404].includes(response.status) &&
+          !controller.signal.aborted &&
+          current.current === generation
+        )
+          setResult({ tasks: [], nextCursor: null });
         const data = AutomationCatalogSchema.parse(await read(response));
         if (controller.signal.aborted || current.current !== generation) return;
         setResult((previous) => ({
@@ -238,6 +239,7 @@ export function AutomationTaskList(
       credentials,
       query,
       employeeId,
+      status,
       generation,
     ],
   );
@@ -261,11 +263,7 @@ export function AutomationTaskList(
     return () =>
       window.removeEventListener('allrice:automation-changed', refresh);
   }, [load]);
-  const tasks = result.tasks.filter(
-    (t) =>
-      (!props.sessionId || active(t)) &&
-      (filter === 'all' || (filter === 'active' ? active(t) : !active(t))),
-  );
+  const tasks = result.tasks;
   return (
     <section
       className={`${native.page} ${css.catalog}`}
@@ -1569,6 +1567,7 @@ export function useSessionAutomations(
         do {
           const qs = new URLSearchParams({
             workspaceId: input.workspaceId,
+            status: 'active',
             ...(cursor ? { cursor } : {}),
           });
           const page = AutomationCatalogSchema.parse(
@@ -1580,7 +1579,7 @@ export function useSessionAutomations(
               }),
             ),
           );
-          tasks.push(...page.tasks.filter(active));
+          tasks.push(...page.tasks);
           cursor = page.nextCursor;
           if (cursor && seen.has(cursor))
             throw Error('INVALID_AUTOMATION_CURSOR');
@@ -1603,5 +1602,5 @@ export function useSessionAutomations(
     input.refreshKey,
     revision,
   ]);
-  return snapshot?.key === key ? snapshot.tasks : [];
+  return input.enabled && snapshot?.key === key ? snapshot.tasks : [];
 }

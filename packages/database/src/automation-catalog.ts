@@ -18,6 +18,7 @@ import {
   type RequestContext,
   type RunSnapshot,
   type RecurringOccurrence,
+  type RecurringTask,
 } from '@allrice/contracts';
 import { getDatabase } from './core/client.ts';
 import { acquireDevAdmission } from './dev-maintenance.ts';
@@ -35,14 +36,17 @@ import { isTerminalJobStatus } from './queue/policy.ts';
 import {
   nativeRecurringProductEnabled,
   readRecurringTaskProjection,
+  readRecurringTaskProjections,
+  readRecurringTaskOperation,
   readRecurringOccurrenceRows,
   recurringOccurrenceProjection,
   changeRecurringTask,
-  getRecurringTask,
   type RecurringPlan,
 } from './native-schedule-recurring-product.ts';
 import {
-  readOnceTaskProjection,
+  onceTaskProjection,
+  onceTaskStateSql,
+  type OnceTaskProjectionState,
   cancelOnceTask,
   type OncePlan,
 } from './native-schedule-once-product.ts';
@@ -58,11 +62,20 @@ type Row = RecurringPlan &
     instance_id: string | null;
     source_title: string | null;
     source_archived: boolean;
+    source_present: boolean;
+    once_state?: OnceTaskProjectionState | null;
     target_active: boolean;
     cursor_at: string;
     next_run_at: Date | null;
     last_run_at: Date | null;
   };
+const CatalogQuery = AutomationCatalogQuerySchema.extend({
+  status: z.enum(['active', 'inactive']).optional(),
+});
+type CatalogFilters = Omit<
+  z.infer<typeof CatalogQuery>,
+  'workspaceId' | 'cursor'
+>;
 const CursorSchema = z.object({ at: TimestampSchema, id: UuidSchema }).strict();
 function cursor(raw?: string) {
   if (!raw) return null;
@@ -101,16 +114,18 @@ async function rows(
   tx: Tx,
   context: RequestContext,
   ownerId: string,
-  query: { query?: string; employeeId?: string; sessionId?: string },
+  query: CatalogFilters,
   before: ReturnType<typeof cursor>,
   taskId?: string,
+  projectOnce = false,
 ) {
   // A single tenant/owner catalog, not one request for every employee/chat.
   // Privileged background consumers and folder watchers retain their own UIs.
   return tx<Row[]>`select a.*,
     coalesce(case when i.kind='custom' then i.profile->>'name' end,v.name,e.name,'AI 员工') employee_name,
     coalesce(s.employee_instance_id,s.employee_assignment_id,a.employee_assignment_id) instance_id,
-    s.title source_title,(s.archived_at is not null) source_archived,
+    s.title source_title,(s.archived_at is not null) source_archived,(s.id is not null) source_present,
+    ${projectOnce ? tx`row_to_json(once_state) once_state,` : tx``}
     coalesce((s.id is not null and s.archived_at is null and ea.active and e.status='active' and i.archived_at is null),false) target_active,
     to_char(a.created_at at time zone 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') cursor_at
     from allrice_automations a
@@ -119,6 +134,7 @@ async function rows(
     left join allrice_employees e on e.id=ea.employee_id and e.organization_id=a.organization_id and e.workspace_id=a.workspace_id
     left join allrice_employee_versions v on v.id=s.employee_version_id and v.organization_id=a.organization_id and v.workspace_id=a.workspace_id
     left join allrice_employee_instances i on i.id=coalesce(s.employee_instance_id,s.employee_assignment_id,a.employee_assignment_id) and i.assignment_id=a.employee_assignment_id and i.owner_id=a.owner_id
+    ${projectOnce ? tx`left join lateral (${onceTaskStateSql(tx)}) once_state on true` : tx``}
     where a.organization_id=${context.organizationId} and a.workspace_id=${context.workspaceId!} and a.owner_id=${ownerId}
       and a.trigger_type='schedule' and a.brand_content_binding is null and a.quality_binding is null and a.experience_binding is null
       and (e.employee_key is null or e.employee_key not like 'platform-%')
@@ -126,6 +142,21 @@ async function rows(
       ${query.employeeId ? tx`and coalesce(s.employee_instance_id,s.employee_assignment_id,a.employee_assignment_id)=${query.employeeId}` : tx``}
       ${query.sessionId ? tx`and a.session_id=${query.sessionId}` : tx``}
       ${query.query ? tx`and (position(lower(${query.query}) in lower(a.name||' '||a.prompt||' '||coalesce(e.name,'')||' '||coalesce(v.name,'')||' '||coalesce(i.profile->>'name','')))>0)` : tx``}
+      ${
+        query.status
+          ? tx`and (case
+              when a.clock_owner='native_once' then coalesce(once_state.status,
+                case when a.native_once_cancelled_at is not null then 'canceled' else 'preparing' end)
+                in ('preparing','pending','queued','running','awaiting_input')
+              when a.clock_owner='native_recurring' then a.status='enabled' and not exists (
+                select 1 from allrice_native_recurring_controls c where c.automation_id=a.id
+                  and c.snapshot->'control'->>'kind' is distinct from 'calendar'
+                  and c.snapshot->'control'->'command'->>'status'='blocked'
+              )
+              else a.status='enabled'
+            end)=${query.status === 'active'}`
+          : tx``
+      }
       ${before ? tx`and (a.created_at,a.id)<(${before.at}::text::timestamptz,${before.id}::uuid)` : tx``}
     order by a.created_at desc,a.id desc limit ${taskId ? 1 : 51}`;
 }
@@ -159,27 +190,22 @@ async function manage(
       nativeOnceReady(partition.activation),
   };
 }
-async function project(
-  tx: Tx,
+function project(
   row: Row,
   writable: boolean,
-  canExecute: boolean,
-  canRunNow = false,
-): Promise<AutomationCatalogTask> {
+  canRunNow: boolean,
+  recurring?: RecurringTask,
+): AutomationCatalogTask {
   let definition: AutomationCatalogTask['definition'];
   let nextRunAt: string | null = null,
     canStop = false;
   if (row.clock_owner === 'native_recurring') {
-    const task = await readRecurringTaskProjection(
-      tx,
-      row,
-      canExecute && row.target_active,
-    );
+    const task = recurring!;
     definition = { kind: 'recurring', task };
     nextRunAt = task.nextRunAt;
     canStop = writable && !['deleted', 'deleting'].includes(task.status);
   } else if (row.clock_owner === 'native_once') {
-    const task = await readOnceTaskProjection(tx, row);
+    const task = onceTaskProjection(row, row.once_state);
     definition = {
       kind: 'once',
       task: { ...task, canCancel: task.canCancel && writable },
@@ -226,34 +252,48 @@ export async function listAutomationCatalog(
   contextInput: RequestContext,
   raw: unknown,
 ) {
-  const query = AutomationCatalogQuerySchema.parse(raw),
+  const query = CatalogQuery.parse(raw),
     before = cursor(query.cursor);
-  return getDatabase().begin(async (tx) => {
-    const { context, ownerId, writable } = await authority(
-      tx,
-      contextInput,
-      query.workspaceId,
-    );
-    const capabilities = await manage(tx, context, ownerId, writable);
-    const all = await rows(tx, context, ownerId, query, before),
-      page = all.slice(0, 50),
-      last = page.at(-1);
-    return {
-      tasks: await Promise.all(
-        page.map((row) =>
+  return getDatabase().begin(
+    'isolation level repeatable read read only',
+    async (tx) => {
+      const { context, ownerId, writable } = await authority(
+        tx,
+        contextInput,
+        query.workspaceId,
+      );
+      const capabilities = await manage(tx, context, ownerId, writable);
+      const all = await rows(
+        tx,
+        context,
+        ownerId,
+        query,
+        before,
+        undefined,
+        true,
+      );
+      const page = all.slice(0, 50),
+        last = page.at(-1);
+      const recurring = await readRecurringTaskProjections(
+        tx,
+        page.filter((row) => row.clock_owner === 'native_recurring'),
+        (row) => capabilities.canManage && row.target_active,
+      );
+      const recurringById = new Map(recurring.map((task) => [task.id, task]));
+      return {
+        tasks: page.map((row) =>
           project(
-            tx,
             row,
             writable,
-            capabilities.canManage,
             capabilities.canRunNow,
+            recurringById.get(row.id),
           ),
         ),
-      ),
-      nextCursor:
-        all.length > 50 && last ? encode(last.cursor_at, last.id) : null,
-    };
-  });
+        nextCursor:
+          all.length > 50 && last ? encode(last.cursor_at, last.id) : null,
+      };
+    },
+  );
 }
 function historyRunStatus(
   state: string | null,
@@ -340,16 +380,18 @@ export async function getAutomationCatalogTask(
       contextInput,
       workspaceId,
     );
-    const [row] = await rows(tx, context, ownerId, {}, null, taskId);
+    const [row] = await rows(tx, context, ownerId, {}, null, taskId, true);
     if (!row) throw new DataAccessError('not_found');
     const capabilities = await manage(tx, context, ownerId, writable);
-    const task = await project(
-      tx,
-      row,
-      writable,
-      capabilities.canManage,
-      capabilities.canRunNow,
-    );
+    const recurring =
+      row.clock_owner === 'native_recurring'
+        ? await readRecurringTaskProjection(
+            tx,
+            row,
+            capabilities.canManage && row.target_active,
+          )
+        : undefined;
+    const task = project(row, writable, capabilities.canRunNow, recurring);
     if (row.clock_owner === 'native_recurring') {
       const native = await readRecurringOccurrenceRows(tx, row, before, 51);
       const history = [
@@ -617,20 +659,28 @@ export async function stopAutomationCatalogOccurrence(
   );
 }
 export async function getAutomationCatalogOperation(
-  context: RequestContext,
+  contextInput: RequestContext,
   workspaceId: string,
   taskId: string,
   operationId: string,
 ) {
-  const { task } = await getAutomationCatalogTask(context, workspaceId, taskId);
-  if (task.definition.kind !== 'recurring' || !task.sessionId)
-    throw new DataAccessError('not_found');
-  return getRecurringTask(
-    context,
-    task.sessionId,
-    taskId,
-    { operationId: UuidSchema.parse(operationId) },
-    true,
+  UuidSchema.parse(taskId);
+  UuidSchema.parse(operationId);
+  return getDatabase().begin(
+    'isolation level repeatable read read only',
+    async (tx) => {
+      const { context, ownerId, writable } = await authority(
+        tx,
+        contextInput,
+        workspaceId,
+      );
+      const [plan] = await rows(tx, context, ownerId, {}, null, taskId);
+      // The exact source Session is part of this read, including archived sources.
+      if (plan?.clock_owner !== 'native_recurring' || !plan.source_present)
+        throw new DataAccessError('not_found');
+      const { canManage } = await manage(tx, context, ownerId, writable);
+      return readRecurringTaskOperation(tx, plan, operationId, canManage);
+    },
   );
 }
 export async function changeAutomationCatalogTask(
