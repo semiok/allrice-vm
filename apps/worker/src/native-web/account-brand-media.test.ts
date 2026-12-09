@@ -16,7 +16,13 @@ import {
   createUserMessage,
   type GenerateOptions,
   type ToolCallId,
+  type UserMessage,
 } from '@deepseek-ai/dsh-llm';
+import {
+  createEveryScheduleRecord,
+  renderRecurringReminderBatchFraming,
+  ScheduleId,
+} from '@deepseek-ai/dsh-schedule';
 import { createScope } from '@deepseek-ai/dsh-scope';
 import SessionStore, {
   appendPluginRecord,
@@ -773,22 +779,25 @@ it.each(sourceKinds)('checks BrandMedia sources (%s)', async (mode) => {
     encodeReferenceShortId('a0000000-0000-4000-8000-000000000001');
   const hasSource = mode !== 'plain reminder';
   const first = user(mode === 'user' ? link : '查看今天的提醒。');
+  const record = createEveryScheduleRecord(
+    ScheduleId('native-schedule'),
+    hasSource ? link : '检查今日进展。',
+    60,
+    Date.UTC(2026, 11, 1),
+    '隔离提醒',
+  );
   const reminder =
     mode === 'user'
       ? undefined
       : createUserMessage({
-          source: { kind: 'schedule' },
+          // The public schedule entrypoint omits the runtime source declaration.
+          source: { kind: 'schedule' } as unknown as UserMessage['source'],
           content: [
             {
               type: 'text',
-              text:
-                '[SCHEDULE REMINDER BATCH]\nNative framing\nreminders_json: ' +
-                JSON.stringify([
-                  {
-                    schedule_id: 'native-schedule',
-                    reminder_prompt: hasSource ? link : '检查今日进展。',
-                  },
-                ]),
+              text: renderRecurringReminderBatchFraming([
+                { record, occurrenceAt: record.scheduledAt },
+              ]),
             },
           ],
         });
