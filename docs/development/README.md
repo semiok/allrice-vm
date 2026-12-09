@@ -66,11 +66,20 @@ at the beginning of every CI job:
 node scripts/acceptance/platform/repository-ci.mjs capture --output=.local/repository-ci/prepush.json
 ```
 
-The complete tracked tree is retained. The private repository source profile
-allows at most 8,192 files, 2,000,000 bytes per file and 64,000,000 total source
-bytes; expanded JSON is bounded at 96,000,000 bytes and gzip archives are
-bounded at 48,000,000 bytes. CI and product limits have a shared regression
-check. These limits do not change ordinary project, Bridge or cloud wire limits.
+The complete tracked tree is retained. CI source capture
+(`repository-git-material.mjs`) allows at most 8,192 files, 2,000,000 bytes per
+file and 128,000,000 total source bytes so PR and main CI receipts stay
+unblocked. The frozen private repository repair profile
+(`repositorySourceLimits`) remains at most 8,192 files, 2,000,000 bytes per file
+and 64,000,000 total source bytes; expanded JSON remains bounded at 96,000,000
+bytes and gzip archives remain bounded at 48,000,000 bytes. The shared
+regression test verifies `files`/`fileBytes` parity, the decoupled 128 MB CI cap
+(`>=` the 64 MB repair cap), and fail-closed rejection at each boundary. Because
+current repair sandboxes are fixed at 128 MiB tmpfs and 512/768 MiB zero-swap
+memory, unfreezing platform repair tasks above 64 MB requires a dedicated
+follow-up PR with streaming archive restore and expanded sandbox/watchdog
+resource budgets (the retirement condition for this CI/repair split). These
+limits do not change ordinary project, Bridge or cloud wire limits.
 New source-only repository operations use a private 128 MiB tmpfs. Historical
 4,096-file source-only commands retain the original 40 MB source / 60 MB JSON /
 64 MiB tmpfs and the 64 MB source / 96 MB JSON / 128 MiB tmpfs recovery identities;
