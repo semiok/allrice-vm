@@ -2763,7 +2763,7 @@ export function installAccountEmployeeToolGuard(
                     ...proved,
                     disclosurePolicy: accountDisclosurePolicy,
                     modelMemoryDigest,
-                  };
+                  } as const;
                   options.appendAccountHistory?.(session, stamped);
                   appendBrandMediaMemory = undefined;
                 };
