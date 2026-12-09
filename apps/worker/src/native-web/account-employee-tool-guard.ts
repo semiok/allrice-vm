@@ -1512,17 +1512,31 @@ export function installAccountEmployeeToolGuard(
       }
     }
   }
-  function teamHistoryLocallyDisabled(
+  async function teamLocallyDisabled(
     agent: Agent,
     epochs: ReadonlySet<string> | undefined,
   ) {
-    const read = options?.antCollab?.read;
-    if (!read || !epochs?.size) return false;
+    const ant = options?.antCollab;
+    const read = ant?.read;
+    if (!ant || !read || agent.session.header.parentSession !== undefined)
+      return false;
     try {
-      for (const epoch of epochs) {
-        if (read(agent.id, epoch, true).enabled) return false;
+      if (epochs) {
+        for (const epoch of epochs) {
+          if (read(agent.id, epoch, true).enabled) return false;
+        }
       }
-      return true;
+      // Only conclude local opt-out when no enabled or unconfirmed epoch
+      // remains in this workspace's preference store (e.g. a rotated active
+      // epoch E2 whose tools are in the header before any E2 history exists).
+      // restoreAfterReadFailure returns false immediately without consulting
+      // the signal only when store.hasEnabled(...) is false; otherwise
+      // restore() throws AbortError before any I/O.
+      const probed = await ant.restoreAfterReadFailure(
+        agent,
+        AbortSignal.abort(),
+      );
+      return !probed;
     } catch {
       return false;
     }
@@ -1579,11 +1593,14 @@ export function installAccountEmployeeToolGuard(
           return { status: 'revoked' };
         }
         // Only treat an unmounted session as revoked during an outage if we
-        // already observed an explicit Host revocation OR every Team history
-        // epoch is locally disabled in durable preferences; otherwise fail
-        // closed so transient 503/timeout errors never silently strip history.
-        return revokedTeamAgents.has(agent) ||
-          teamHistoryLocallyDisabled(agent, historyEpochs)
+        // already observed an explicit Host revocation OR no Team epoch is
+        // enabled in this workspace's durable preference store; otherwise fail
+        // closed so transient 503/timeout errors never silently strip history
+        // or mounted tools.
+        if (revokedTeamAgents.has(agent)) return { status: 'revoked' };
+        const locallyDisabled = await teamLocallyDisabled(agent, historyEpochs);
+        active.throwIfAborted();
+        return locallyDisabled
           ? { status: 'revoked' }
           : { status: 'unconfirmed' };
       } catch (error) {
@@ -1632,10 +1649,16 @@ export function installAccountEmployeeToolGuard(
   ) {
     let team = false;
     let subagent = false;
+    let unproven = false;
     const teamEpochs = new Set<string>();
+    const waitingForOrigins = Boolean(history?.waitingForOrigins);
     if (!history?.hasHistory || !messages)
-      return { team, subagent, teamEpochs };
+      return { team, subagent, unproven, waitingForOrigins, teamEpochs };
     const note = (source: AccountHistorySource) => {
+      if (source === false) {
+        unproven = true;
+        return;
+      }
       if (!source || typeof source !== 'object') return;
       if (source.teamEpoch) {
         team = true;
@@ -1652,7 +1675,7 @@ export function installAccountEmployeeToolGuard(
         }
       }
     }
-    return { team, subagent, teamEpochs };
+    return { team, subagent, unproven, waitingForOrigins, teamEpochs };
   }
   const assemblies = new WeakMap<
     AbortSignal,
@@ -1849,10 +1872,16 @@ export function installAccountEmployeeToolGuard(
           const sessionHistory = readTeamHistory
             ? await readTeamHistory(target.id, target.session, active)
             : undefined;
+          const derivedMessages = target.session.deriveMessages?.();
           const historyProtected = requestHasProtectedHistory(
             sessionHistory,
-            target.session.deriveMessages?.(),
+            derivedMessages,
           );
+          if (
+            historyProtected.waitingForOrigins &&
+            (derivedMessages === undefined || historyProtected.unproven)
+          )
+            throw error;
           const presentTeam = leasedTeam(target);
           const teamState = observeTeamLease(target);
           if (presentTeam) {
@@ -2147,19 +2176,30 @@ export function installAccountEmployeeToolGuard(
           options.waitForToolLease &&
           !observeTeamLease(proof.agent).confirmed
         ) {
-          try {
-            await options.waitForToolLease(proof.agent, request.signal);
-            grant = leasedTeam(proof.agent);
-          } catch (error) {
-            if (!(error instanceof AccountToolLeaseUnconfirmedError))
-              throw error;
+          if (proof.lease === undefined) {
             const liveTeam = await coalescedLiveTeam(
               proof.agent,
               request.signal,
             );
             if (liveTeam.status === 'granted') grant = liveTeam.grant;
-            else if (liveTeam.status === 'unconfirmed') throw error;
+            else if (liveTeam.status === 'unconfirmed')
+              throw new AccountToolLeaseUnconfirmedError();
             else grant = undefined;
+          } else {
+            try {
+              await options.waitForToolLease(proof.agent, request.signal);
+              grant = leasedTeam(proof.agent);
+            } catch (error) {
+              if (!(error instanceof AccountToolLeaseUnconfirmedError))
+                throw error;
+              const liveTeam = await coalescedLiveTeam(
+                proof.agent,
+                request.signal,
+              );
+              if (liveTeam.status === 'granted') grant = liveTeam.grant;
+              else if (liveTeam.status === 'unconfirmed') throw error;
+              else grant = undefined;
+            }
           }
         }
         if (!grant || !sameTeamGrant(grant)) {
@@ -2699,6 +2739,7 @@ export function installAccountEmployeeToolGuard(
         history,
         request.messages,
       );
+      const needsOriginWait = Boolean(history.waitingForOrigins);
       const needsTeamWait =
         historyProtected.team &&
         !(active && historyOwner === agent) &&
@@ -2709,12 +2750,17 @@ export function installAccountEmployeeToolGuard(
         request.purpose !== 'session-title' &&
         !readToolLease?.(historyOwner, 'subagent');
       const needsLeaseWait =
-        !options.waitForToolLease || needsTeamWait || needsSubagentWait;
+        !options.waitForToolLease ||
+        needsOriginWait ||
+        needsTeamWait ||
+        needsSubagentWait;
       if (needsLeaseWait) {
         try {
           await options.waitForToolLease?.(historyOwner, signal);
         } catch (error) {
           if (!(error instanceof AccountToolLeaseUnconfirmedError)) throw error;
+          if (historyProtected.waitingForOrigins && historyProtected.unproven)
+            throw error;
           if (
             historyProtected.team &&
             options.antCollab &&
@@ -2827,11 +2873,7 @@ export function installAccountEmployeeToolGuard(
           !subagentAssembly.revocation?.aborted &&
           !readToolLease?.(subagentAssembly.agent, 'subagent')
         ) {
-          try {
-            await options.waitForToolLease(subagentAssembly.agent, signal);
-          } catch (error) {
-            if (!(error instanceof AccountToolLeaseUnconfirmedError))
-              throw error;
+          if (optionalSubagentLease === undefined) {
             const liveSubagent = await coalescedLiveSubagent(
               subagentAssembly.agent,
               signal,
@@ -2842,9 +2884,30 @@ export function installAccountEmployeeToolGuard(
             ) {
               optionalSubagentLiveConfirmed = true;
             } else if (liveSubagent.status === 'unconfirmed') {
-              throw error;
+              throw new AccountToolLeaseUnconfirmedError();
             } else {
               throw Error(accountSubagentGrantRevoked);
+            }
+          } else {
+            try {
+              await options.waitForToolLease(subagentAssembly.agent, signal);
+            } catch (error) {
+              if (!(error instanceof AccountToolLeaseUnconfirmedError))
+                throw error;
+              const liveSubagent = await coalescedLiveSubagent(
+                subagentAssembly.agent,
+                signal,
+              );
+              if (
+                liveSubagent.status === 'granted' &&
+                liveSubagent.epoch === optionalEpoch
+              ) {
+                optionalSubagentLiveConfirmed = true;
+              } else if (liveSubagent.status === 'unconfirmed') {
+                throw error;
+              } else {
+                throw Error(accountSubagentGrantRevoked);
+              }
             }
           }
           if (!optionalSubagentLiveConfirmed) {

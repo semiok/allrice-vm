@@ -212,13 +212,15 @@ export function createAccountToolLeases(input: {
     const settled = (failed: boolean) => {
       if (roots.get(agent) !== root || root.mounting !== mounting) return;
       root.mounting = undefined;
-      if (failed) {
+      const current = read(agent, 'team');
+      if (failed && current === grant) {
         invalidate(root, 'team');
         root.readyThrough.team = 0;
       }
       // A replacement proof must complete its own mount before ready().
       try {
-        if (!failed && grant !== read(agent, 'team')) mountTeam(agent, root);
+        if (current !== grant && (!failed || current !== undefined))
+          mountTeam(agent, root);
       } finally {
         wake(root);
       }

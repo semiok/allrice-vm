@@ -420,6 +420,78 @@ it('wakes a sleeping reconnect in ready(), throws AccountToolLeaseUnconfirmedErr
     }
   }
 
+  // P1-1: If a newer Team grant (G2) replaces G1 while G1's mountTeam is
+  // still in flight and G1's mount rejects (e.g. ANT_COLLAB_UNAVAILABLE
+  // after leasedEpoch sees G2 !== G1), G2 must NOT be invalidated and
+  // mountTeam must automatically run for G2.
+  {
+    const replaceMount = fixture();
+    try {
+      const epoch1 = randomUUID();
+      const epoch2 = randomUUID();
+      let rejectMount1!: (error: Error) => void;
+      let resolveMount2!: () => void;
+      const mount2Started = new Promise<void>((resolve) => {
+        replaceMount.observed
+          .mockImplementationOnce(
+            () =>
+              new Promise<void>((_res, reject) => {
+                rejectMount1 = reject;
+              }),
+          )
+          .mockImplementationOnce(() => {
+            resolve();
+            return new Promise<void>((res) => {
+              resolveMount2 = res;
+            });
+          });
+      });
+      replaceMount.send({
+        ...replaceMount.snapshot,
+        team: epoch1,
+      });
+      await vi.waitFor(() =>
+        expect(
+          replaceMount.leases.read(replaceMount.agent, 'team')?.epoch,
+        ).toBe(epoch1),
+      );
+      // Frame #2 replaces G1 with G2 before mount1 settles.
+      replaceMount.send({
+        ...replaceMount.snapshot,
+        team: epoch2,
+      });
+      await vi.waitFor(() =>
+        expect(
+          replaceMount.leases.read(replaceMount.agent, 'team')?.epoch,
+        ).toBe(epoch2),
+      );
+      // G1's stale mount rejects; G2 must stay intact and trigger mount2.
+      rejectMount1(Error('ANT_COLLAB_UNAVAILABLE'));
+      await mount2Started;
+      expect(replaceMount.leases.read(replaceMount.agent, 'team')?.epoch).toBe(
+        epoch2,
+      );
+      expect(
+        replaceMount.leases.read(replaceMount.agent, 'team')?.mounting?.(),
+      ).toBe(true);
+      resolveMount2();
+      await expect(
+        replaceMount.leases.ready(
+          replaceMount.agent,
+          AbortSignal.timeout(2_000),
+        ),
+      ).resolves.toBeUndefined();
+      expect(replaceMount.leases.read(replaceMount.agent, 'team')?.epoch).toBe(
+        epoch2,
+      );
+      expect(
+        replaceMount.leases.read(replaceMount.agent, 'team')?.mounting?.(),
+      ).toBe(false);
+    } finally {
+      await replaceMount.leases.close();
+    }
+  }
+
   // P2 #2: Concurrent ready() callers during active 503 exponential backoff
   // do NOT repeatedly abort the active backoff timer and flood open().
   {

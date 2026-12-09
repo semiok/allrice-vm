@@ -3367,6 +3367,7 @@ it('preserves same-epoch Team history and tools across lease renewal gaps, fails
       },
     });
 
+    let waitForToolLeaseCalls = 0;
     const prepareTeamModelRequest = installAccountEmployeeToolGuard(ctx, {
       admitted: () => new Map(),
       delegationDepthOf: () => 0,
@@ -3377,7 +3378,10 @@ it('preserves same-epoch Team history and tools across lease renewal gaps, fails
         appendPluginRecord(session, accountHistoryRecord, record);
       },
       readToolLease: toolLeases.read,
-      waitForToolLease: (agent, signal) => toolLeases.ready(agent, signal),
+      waitForToolLease: (agent, signal) => {
+        waitForToolLeaseCalls += 1;
+        return toolLeases.ready(agent, signal);
+      },
       readCurrent: async () => ({
         binding,
         revoked: lifetime.signal,
@@ -3507,12 +3511,18 @@ it('preserves same-epoch Team history and tools across lease renewal gaps, fails
       expect(churnEvents).toEqual([]);
 
       // Turn 3: Hard lease stream outage (503 > 1.5s) while liveGrant still succeeds ->
-      // coalesced fallback preserves same-epoch history & tools!
+      // coalesced fallback preserves same-epoch history & tools, and llm/stream
+      // does NOT incur a second 1500ms waitForToolLease stall (P2-3)!
       streamMode = 'outage';
       currentController?.close();
+      await vi.waitFor(() =>
+        expect(toolLeases.read(agent, 'team')).toBeUndefined(),
+      );
+      const beforeOutageWaitCalls = waitForToolLeaseCalls;
       nextReply = 'Survived lease stream outage via coalesced liveGrant';
       await runTurn('Continue during lease stream 503');
       expect(calls).toHaveLength(4);
+      expect(waitForToolLeaseCalls - beforeOutageWaitCalls).toBe(1);
       expect(JSON.stringify(calls[3]?.messages)).toContain(secretColleague);
       expect(calls[3]?.tools?.map(({ name }) => name)).toContain(
         DEntryDelegationToolName,
@@ -4100,12 +4110,13 @@ it('fails closed without silent tool-removal or history loss on cold-start unmou
     await releaseToolContext;
     if (!toolContext) throw Error('Missing tool scope');
 
+    let currentTeamEpoch = teamEpoch;
     let liveMode: 'granted' | 'timeout' = 'granted';
     const liveReads = vi.fn(async (rootId: string) => {
       if (rootId !== sessionId) return null;
       if (liveMode === 'timeout')
         throw new DOMException('Host read timed out', 'TimeoutError');
-      return teamEpoch;
+      return currentTeamEpoch;
     });
     const records = new Map<string, ReturnType<AntCollabStore['get']>>();
     const store: AntCollabStore = {
@@ -4114,7 +4125,10 @@ it('fails closed without silent tool-removal or history loss on cold-start unmou
       isUnconfirmed: () => false,
       reconcile: async () => {},
       get: (key) => records.get(key) ?? { enabled: false, revision: 0 },
-      hasEnabled: (key) => records.get(key)?.enabled === true,
+      hasEnabled: (_rootId, exceptEpoch) =>
+        [...records.entries()].some(
+          ([key, row]) => row?.enabled === true && key !== exceptEpoch,
+        ),
       compareAndSet: async (_sid, key, expected, next) => {
         const current = records.get(key) ?? { enabled: false, revision: 0 };
         if (current.revision !== expected)
@@ -4187,7 +4201,7 @@ it('fails closed without silent tool-removal or history loss on cold-start unmou
         }
         if (leaseMode === 'outage') return;
         return {
-          epoch: teamEpoch,
+          epoch: currentTeamEpoch,
           blocked: false,
           signal: teamLeaseSignal,
           mounting: () => leaseMode === 'slow-mounting',
@@ -4381,14 +4395,61 @@ it('fails closed without silent tool-removal or history loss on cold-start unmou
       const titleFinal = titlePrepared!.finalize?.(titlePrepared!.request);
       expect(titleFinal?.grantEpoch).toBeUndefined();
 
-      // P1-2 (a): User explicitly disables Team locally (enabled: false) and
-      // then SSE goes into 503 outage -> ordinary chat MUST succeed with
-      // Team history stripped (NOT blocked by AccountToolLeaseUnconfirmedError).
-      const currentPref = ant.read(sessionId, teamEpoch);
+      // P1-3: History contains disabled legacy epoch E1, while Team rotated to
+      // active enabled epoch E2 whose tools are in requestHeader().tools
+      // (without any E2 history messages yet). Unmounted + transient SSE/live
+      // 503 MUST fail closed with AccountToolLeaseUnconfirmedError and NEVER
+      // misclassify E2 as revoked or silently strip E2 tools!
+      const e1Pref = ant.read(sessionId, teamEpoch);
       await ant.set(
         sessionId,
-        { enabled: false, revision: currentPref.revision },
+        { enabled: false, revision: e1Pref.revision },
         teamEpoch,
+      );
+      expect(ant.mountGrant(agent)).toBeUndefined();
+      const rotatedEpoch = randomUUID();
+      currentTeamEpoch = rotatedEpoch;
+      await ant.set(sessionId, { enabled: true, revision: 0 }, rotatedEpoch);
+      expect(ant.mountGrant(agent)?.epoch).toBe(rotatedEpoch);
+      leaseMode = 'healthy';
+      liveMode = 'granted';
+      nextReply = 'Rotated to E2 without calling a Team tool';
+      await runTurn('Plain chat under E2 so header carries E2 tools');
+      expect(calls.at(-1)?.tools?.map(({ name }) => name)).toContain(
+        DEntryDelegationToolName,
+      );
+      // Cold-unmount while store still has E1=false and E2=true.
+      await ant.close();
+      ant = makeAnt();
+      expect(ant.mountGrant(agent)).toBeUndefined();
+      leaseMode = 'outage';
+      liveMode = 'timeout';
+      const beforeRotatedOutage = calls.length;
+      const beforeRotatedChurn = toolChurnEvents().length;
+      await runTurn(
+        'Chat under disabled-E1 history + enabled-E2 header during 503',
+      );
+      expect(calls).toHaveLength(beforeRotatedOutage);
+      expect(toolChurnEvents()).toHaveLength(beforeRotatedChurn);
+      expect(
+        agent.session.snapshotEvents().findLast((e) => e.type === 'turn/end')
+          ?.data,
+      ).toMatchObject({
+        reason: {
+          kind: 'error',
+          error: { message: new AccountToolLeaseUnconfirmedError().message },
+        },
+      });
+
+      // P1-2 (a): Once ALL epochs in this workspace are locally disabled
+      // (E1=false and E2=false), ordinary chat during SSE 503 MUST succeed
+      // with Team history & tools stripped (NOT blocked by unconfirmed error).
+      liveMode = 'granted';
+      const e2Pref = ant.read(sessionId, rotatedEpoch, true);
+      await ant.set(
+        sessionId,
+        { enabled: false, revision: e2Pref.revision },
+        rotatedEpoch,
       );
       expect(ant.mountGrant(agent)).toBeUndefined();
       leaseMode = 'outage';
@@ -4408,6 +4469,299 @@ it('fails closed without silent tool-removal or history loss on cold-start unmou
       await ant.close();
       await owner.dispose();
       await releaseToolContext.dispose();
+    }
+  } finally {
+    vi.unstubAllGlobals();
+    lifetime.abort();
+    await ctx.fiber.dispose();
+    await rm(path, { recursive: true, force: true });
+  }
+}, 20_000);
+
+it('waits for returnNotices on cold start instead of silently stripping ordinary history when waitingForOrigins is true', async () => {
+  const path = await mkdtemp(join(tmpdir(), 'allrice-waiting-origins-'));
+  const lifetime = new AbortController();
+  const sessionId = SessionId(randomUUID());
+  const binding = {
+    organizationId: randomUUID(),
+    personId: randomUUID(),
+    vmId: randomUUID(),
+    threadId: randomUUID(),
+    workspaceId: randomUUID(),
+    employeeInstanceId: randomUUID(),
+    nativeWorkspaceId: randomUUID(),
+    nativeSessionId: sessionId,
+    parentNativeSessionId: null,
+    cwd: path,
+    preset: {
+      employeeRevision: 1,
+      employeeVersionId: randomUUID(),
+      agentPreset: 'fixture',
+    },
+  };
+  const ordinaryReply = 'ORDINARY_REPLY_MUST_SURVIVE_COLD_START';
+
+  // Phase 1: Persist an ordinary D-entry turn (64-hex rpcId matching
+  // teamReturnNotice shape) + ordinary assistant reply with NO Team usage.
+  const seedCtx = new Context();
+  try {
+    await seedCtx.plugin(AgentRegistry);
+    await seedCtx.plugin(jsonl, { root: path, compression: 'none' });
+    await seedCtx.plugin(SessionStore);
+    await seedCtx.plugin(SessionProjectionRegistry);
+    await seedCtx.plugin(SystemPrompt, {});
+    await seedCtx.plugin(ToolRuntime, {});
+    await seedCtx.plugin(LlmRuntime);
+    await seedCtx.plugin(AgentLoop, {});
+    seedCtx.provide('sessionController', {
+      async inspect(id: SessionId) {
+        const session = seedCtx.sessions.get(id);
+        if (!session) throw Error('Missing session');
+        return {
+          meta: session.header,
+          inheritedEventCount: session.inheritedEventCount,
+          events: session.snapshotEvents(),
+        };
+      },
+    } as Context['sessionController']);
+    seedCtx.llm.registerAdapter(
+      ['fixture'],
+      new GatewayLlmAdapter('http://fixture.invalid/v1/stream', 'test', {
+        provider: 'fixture',
+        model: 'model',
+        modelInfo: {
+          provider: 'fixture',
+          id: 'model',
+          name: 'Fixture',
+        },
+        lifetime: lifetime.signal,
+        resolveCallReference: async () => 'a'.repeat(43),
+      }),
+    );
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => {
+        return new Response(
+          [
+            { type: 'block-start', index: 0, blockType: 'text' },
+            { type: 'text-delta', index: 0, text: ordinaryReply },
+            {
+              type: 'block-end',
+              index: 0,
+              block: { type: 'text', text: ordinaryReply },
+            },
+            { type: 'finish', reason: { kind: 'stop' } },
+          ]
+            .map((item) => JSON.stringify(item))
+            .join('\n') + '\n',
+        );
+      }),
+    );
+    const seedOwner = await seedCtx.agents.create({
+      sessionId,
+      agentOptions: { provider: 'fixture', model: 'model' },
+    });
+    seedOwner.agent.send(
+      createUserMessage({
+        content: [{ type: 'text', text: 'First ordinary prompt' }],
+        source: {
+          kind: 'user',
+          principal: { kind: 'allrice-d-entry', scopeId: 'user-1' },
+          rpcId: 'a'.repeat(64) as SessionRequestId,
+        },
+      }),
+      'next-turn',
+      true,
+    );
+    await seedOwner.agent.whenIdle();
+    await seedOwner.dispose();
+  } finally {
+    vi.unstubAllGlobals();
+    await seedCtx.fiber.dispose();
+  }
+
+  // Phase 2: Cold restart against the persisted session while toolLeases has
+  // not yet received the opening SSE snapshot (returnNotices === undefined).
+  const ctx = new Context();
+  try {
+    await ctx.plugin(AgentRegistry);
+    await ctx.plugin(jsonl, { root: path, compression: 'none' });
+    await ctx.plugin(SessionStore);
+    await ctx.plugin(SessionProjectionRegistry);
+    await ctx.plugin(SystemPrompt, {});
+    await ctx.plugin(ToolRuntime, {});
+    await ctx.plugin(LlmRuntime);
+    await ctx.plugin(AgentLoop, {});
+    ctx.provide('sessionController', {
+      async inspect(id: SessionId) {
+        const session = ctx.sessions.get(id);
+        if (!session) throw Error('Missing session');
+        return {
+          meta: session.header,
+          inheritedEventCount: session.inheritedEventCount,
+          events: session.snapshotEvents(),
+        };
+      },
+    } as Context['sessionController']);
+
+    let knownNotices:
+      readonly { requestId: string; messageId: string }[] | undefined;
+    let leaseState: 'outage' | 'arrive' = 'outage';
+    let waitCalls = 0;
+    const teamLeaseSignal = new AbortController().signal;
+    const subagentLeaseSignal = new AbortController().signal;
+    const prepareTeamModelRequest = installAccountEmployeeToolGuard(ctx, {
+      admitted: () => new Map(),
+      delegationDepthOf: () => 0,
+      antCollab: {
+        definition: () => undefined,
+        definitions: () => undefined,
+        liveDefinitions: async () => undefined,
+        liveGrant: async () => undefined,
+        mountGrant: () => undefined,
+        allowsReturnHistory: () => false,
+        isRelay: () => false,
+        restoreAfterReadFailure: async () => false,
+        executeTool: async () => {
+          throw Error('unused');
+        },
+      },
+      joinContextSections,
+      readToolTurn: () => 'human',
+      appendAccountHistory: (session, record) => {
+        appendPluginRecord(session, accountHistoryRecord, record);
+      },
+      readTeamReturnNotices: (root) =>
+        root === sessionId ? knownNotices : undefined,
+      readToolLease: (agent, kind) => {
+        if (agent.id !== sessionId || knownNotices === undefined) return;
+        return kind === 'team'
+          ? { epoch: null, blocked: false, signal: teamLeaseSignal }
+          : { epoch: null, blocked: false, signal: subagentLeaseSignal };
+      },
+      waitForToolLease: async () => {
+        waitCalls += 1;
+        if (leaseState === 'outage')
+          throw new AccountToolLeaseUnconfirmedError();
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        knownNotices = [];
+      },
+      readCurrent: async () => ({
+        binding,
+        revoked: lifetime.signal,
+      }),
+      current: new AsyncLocalStorage(),
+      lifetime: lifetime.signal,
+    });
+    if (!prepareTeamModelRequest) throw Error('Missing tool guard');
+
+    const llmCalls: GatewayModelInput[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url, init) => {
+        llmCalls.push(JSON.parse(init.body));
+        const text = 'Follow-up after cold start';
+        return new Response(
+          [
+            { type: 'block-start', index: 0, blockType: 'text' },
+            { type: 'text-delta', index: 0, text },
+            { type: 'block-end', index: 0, block: { type: 'text', text } },
+            { type: 'finish', reason: { kind: 'stop' } },
+          ]
+            .map((item) => JSON.stringify(item))
+            .join('\n') + '\n',
+        );
+      }),
+    );
+    ctx.llm.registerAdapter(
+      ['fixture'],
+      new GatewayLlmAdapter('http://fixture.invalid/v1/stream', 'test', {
+        provider: 'fixture',
+        model: 'model',
+        modelInfo: {
+          provider: 'fixture',
+          id: 'model',
+          name: 'Fixture',
+        },
+        lifetime: lifetime.signal,
+        prepareTeamModelRequest,
+        resolveCallReference: async () => 'b'.repeat(43),
+      }),
+    );
+
+    const owner = await ctx.agents.resume({
+      resumeSessionId: sessionId,
+      agentOptions: { provider: 'fixture', model: 'model' },
+    });
+    const agent = owner.agent;
+    try {
+      // Subcase A: SSE 503 during cold start (returnNotices stays undefined) ->
+      // BOTH prepareTeamModelRequest (ordinary & compaction) AND full turn
+      // (confirmPromptLease) MUST fail closed with AccountToolLeaseUnconfirmedError
+      // instead of silently stripping ordinaryReply!
+      await expect(
+        prepareTeamModelRequest({
+          provider: 'fixture',
+          model: 'model',
+          sessionId,
+          messages: [...agent.session.deriveMessages()],
+          tools: [],
+          signal: new AbortController().signal,
+        }),
+      ).rejects.toBeInstanceOf(AccountToolLeaseUnconfirmedError);
+
+      await expect(
+        prepareTeamModelRequest({
+          provider: 'fixture',
+          model: 'model',
+          sessionId,
+          messages: [...agent.session.deriveMessages()],
+          tools: [],
+          signal: new AbortController().signal,
+          purpose: 'compaction',
+        }),
+      ).rejects.toBeInstanceOf(AccountToolLeaseUnconfirmedError);
+
+      agent.send(
+        createUserMessage({
+          content: [{ type: 'text', text: 'Second turn while SSE is 503' }],
+          source: { kind: 'user', rpcId: randomUUID() as SessionRequestId },
+        }),
+        'next-turn',
+        true,
+      );
+      await agent.whenIdle();
+      expect(llmCalls).toHaveLength(0);
+      expect(
+        agent.session.snapshotEvents().findLast((e) => e.type === 'turn/end')
+          ?.data,
+      ).toMatchObject({
+        reason: {
+          kind: 'error',
+          error: { message: new AccountToolLeaseUnconfirmedError().message },
+        },
+      });
+
+      // Subcase B: Opening SSE snapshot arrives within bounded wait with
+      // returnNotices: [] -> prepareTeamModelRequest MUST wait, re-read
+      // readTeamHistory, clear waitingForOrigins, and preserve ordinaryReply!
+      leaseState = 'arrive';
+      const waitsBefore = waitCalls;
+      const prepared = await prepareTeamModelRequest({
+        provider: 'fixture',
+        model: 'model',
+        sessionId,
+        messages: [...agent.session.deriveMessages()],
+        tools: [],
+        signal: new AbortController().signal,
+      });
+      expect(waitCalls).toBeGreaterThan(waitsBefore);
+      expect(prepared).toBeDefined();
+      expect(JSON.stringify(prepared!.request.messages)).toContain(
+        ordinaryReply,
+      );
+    } finally {
+      await owner.dispose();
     }
   } finally {
     vi.unstubAllGlobals();
