@@ -83,6 +83,7 @@ import {
   markPersonVmStartupTimingWrapped,
   measurePersonVmStartupTiming,
   measurePersonVmStartupTimingExcluded,
+  readActivePersonVmStartupTimingTotal,
   withPersonVmStartupTiming,
   type PersonVmStartupTimingObserver,
 } from './startup-timing.ts';
@@ -1144,24 +1145,28 @@ export class PersonVmService
     signal: AbortSignal,
     lease: VmLease,
     beforeAttach?: () => void,
+    recordAttachTiming = false,
   ) {
-    return measurePersonVmStartupTiming(
-      async () => {
-        if ((await this.reconcileDisk(row, signal, lease)).state !== 'ready')
-          throw new PersonVmError('PROVIDER_FAILED');
-        const binding = bindingOf(row);
-        this.options.observeOwnedMount?.(binding);
-        const mount = await this.options.disk.attach(
-          { vmId: row.vmId, tier: row.diskTier },
-          signal,
-          beforeAttach,
-        );
-        await this.options.native.prepare(binding, mount, signal);
-        return mount;
-      },
-      (durationMs) => ({ phase: 'attach', durationMs }),
-      this.options.onStartupTiming,
-    );
+    const mountWork = async () => {
+      if ((await this.reconcileDisk(row, signal, lease)).state !== 'ready')
+        throw new PersonVmError('PROVIDER_FAILED');
+      const binding = bindingOf(row);
+      this.options.observeOwnedMount?.(binding);
+      const mount = await this.options.disk.attach(
+        { vmId: row.vmId, tier: row.diskTier },
+        signal,
+        beforeAttach,
+      );
+      await this.options.native.prepare(binding, mount, signal);
+      return mount;
+    };
+    return recordAttachTiming
+      ? measurePersonVmStartupTiming(
+          mountWork,
+          (durationMs) => ({ phase: 'attach', durationMs }),
+          this.options.onStartupTiming,
+        )
+      : mountWork();
   }
   private async pingRunning(row: VmRecord, signal: AbortSignal) {
     if (!this.options.egress || !row.egressReceipt)
@@ -1463,6 +1468,25 @@ export class PersonVmService
     const timing = this.options.onStartupTiming;
     const trackTiming = hasActivePersonVmStartupTiming(timing);
     const preMountStartedAt = trackTiming ? performance.now() : 0;
+    const disjointBeforePreMount = trackTiming
+      ? readActivePersonVmStartupTimingTotal(PERSON_VM_DISJOINT_START_PHASES)
+      : 0;
+    const emitPreMountReconcile = () => {
+      if (!trackTiming) return;
+      const disjointDelta =
+        readActivePersonVmStartupTimingTotal(PERSON_VM_DISJOINT_START_PHASES) -
+        disjointBeforePreMount;
+      emitPersonVmStartupTiming(
+        {
+          phase: 'diskReconcile',
+          durationMs: Math.max(
+            0,
+            performance.now() - preMountStartedAt - disjointDelta,
+          ),
+        },
+        timing,
+      );
+    };
     const scheduled = 'purpose' in intent ? intent : undefined;
     const context = 'actor' in intent ? intent : undefined;
     const action = scheduled ? 'scheduled-wake.start' : 'start';
@@ -1551,32 +1575,51 @@ export class PersonVmService
       if (!context) throw new PersonVmError('AUTHORIZATION_DENIED');
       if (this.options.diskPool && assertAuthority)
         await assertAuthority(signal);
-      await this.mounted(row, signal, lease);
+      emitPreMountReconcile();
+      await this.mounted(row, signal, lease, undefined, true);
       // The account Host enrolls employees over its existing control port.
       // Its page reload must not require rewriting an older port-slot census.
       const accountRuntime = this.options.runtime.afterAccountPhysicalStart;
       if (roster) {
-        await lease.guard();
-        await this.options.native.prepareWebEndpoints!(
-          bindingOf(row),
-          roster,
-          signal,
-          accountRuntime ? { runningAccount: true } : { runningOnly: true },
+        await measurePersonVmStartupTiming(
+          async () => {
+            await lease.guard();
+            await this.options.native.prepareWebEndpoints!(
+              bindingOf(row),
+              roster,
+              signal,
+              accountRuntime ? { runningAccount: true } : { runningOnly: true },
+            );
+            await lease.guard();
+          },
+          (durationMs) => ({ phase: 'egressAndWeb', durationMs }),
+          timing,
         );
-        await lease.guard();
       }
-      if (accountRuntime) await this.pingRunning(row, signal);
-      else
-        await this.ready(row, signal, context, false, selectedStartup?.editor);
-      if (
-        roster &&
-        !accountRuntime &&
-        (await this.webRoster(context, signal))?.digest !== roster.digest
-      )
-        throw new PersonVmError('WEB_ENDPOINTS_PREPARING');
-      if (this.options.diskPool && assertAuthority)
-        await assertAuthority(signal);
-      await this.observeCurrentAccess(context, row, accessOrder, signal);
+      await measurePersonVmStartupTiming(
+        async () => {
+          if (accountRuntime) await this.pingRunning(row, signal);
+          else
+            await this.ready(
+              row,
+              signal,
+              context,
+              false,
+              selectedStartup?.editor,
+            );
+          if (
+            roster &&
+            !accountRuntime &&
+            (await this.webRoster(context, signal))?.digest !== roster.digest
+          )
+            throw new PersonVmError('WEB_ENDPOINTS_PREPARING');
+          if (this.options.diskPool && assertAuthority)
+            await assertAuthority(signal);
+          await this.observeCurrentAccess(context, row, accessOrder, signal);
+        },
+        (durationMs) => ({ phase: 'startPing', durationMs }),
+        timing,
+      );
       return view(row, true);
     }
     if (row.holds.length > 0) throw new PersonVmError('VM_ACTIVE');
@@ -1729,15 +1772,7 @@ export class PersonVmService
         row.diskTier = 'warm';
         await lease.save(row);
       }
-      if (trackTiming) {
-        emitPersonVmStartupTiming(
-          {
-            phase: 'diskReconcile',
-            durationMs: Math.max(0, performance.now() - preMountStartedAt),
-          },
-          timing,
-        );
-      }
+      emitPreMountReconcile();
       let attachedHere = false;
       const mount = await this.mounted(
         row,
@@ -1748,6 +1783,7 @@ export class PersonVmService
               attachedHere = true;
             }
           : undefined,
+        true,
       );
       const egressStartedAt = trackTiming ? performance.now() : 0;
       let receipt!: PersonVmEgressReceipt;

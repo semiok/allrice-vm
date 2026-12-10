@@ -57,13 +57,17 @@ export function dEntryStartupTiming(
     for (const [phase, durationMs] of Object.entries(rawPhases)) {
       merged[phase] = (merged[phase] ?? 0) + Math.round(durationMs);
     }
-    if (hasGuestAuth) {
-      merged.guestAuth = Math.round(rawGuestAuthMs);
-    }
     if (hasGuestReadyWait) {
-      merged.guestReadyTail = Math.round(
-        Math.max(0, rawGuestReadyWaitMs - rawGuestAuthMs),
-      );
+      const totalWaitMs = Math.round(rawGuestReadyWaitMs);
+      if (hasGuestAuth) {
+        const guestAuthMs = Math.min(Math.round(rawGuestAuthMs), totalWaitMs);
+        merged.guestAuth = guestAuthMs;
+        merged.guestReadyTail = Math.max(0, totalWaitMs - guestAuthMs);
+      } else {
+        merged.guestReadyTail = totalWaitMs;
+      }
+    } else if (hasGuestAuth) {
+      merged.guestAuth = Math.round(rawGuestAuthMs);
     }
     return merged;
   }

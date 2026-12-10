@@ -37,13 +37,12 @@ import { EgressError } from '@allrice/egress-gateway';
 import {
   PERSON_VM_DISJOINT_START_PHASES,
   createLinkedAbortSignal,
+  createPersonVmStartupTimingScope,
   PersonVmError,
   PersonVmHostCapacityUnavailable,
   PostgresPersonVmStore,
   readActivePersonVmStartupTimingTotal,
   withLinkedAbortSignal,
-  withPersonVmStartupTiming,
-  type PersonVmStartupTimingObserver,
 } from '@allrice/person-vm';
 import { TYPERT_REMOTE as Workspace } from '@deepseek-ai/dsh-api-workspace-controller/remote';
 import { clientRequestSchema } from '@deepseek-ai/dsh-client-connection';
@@ -238,6 +237,7 @@ export function createStageAAccountWorkbenchOwner(input: {
     start: (signal: AbortSignal) => Promise<T>,
     timing?: ReturnType<typeof dEntryStartupTiming>,
     recordStartOverhead = false,
+    onPhase?: (phase: 'preflight' | 'retryWait') => void,
   ) {
     const observation: { confirmed?: { ready: T } } = {};
     async function alreadyReady() {
@@ -253,6 +253,7 @@ export function createStageAAccountWorkbenchOwner(input: {
 
     let leaseWaitMs = 0;
     for (;;) {
+      onPhase?.('preflight');
       const preflightStartedAt = timing ? performance.now() : 0;
       const disjointBeforePreflight = timing
         ? readActivePersonVmStartupTimingTotal(PERSON_VM_DISJOINT_START_PHASES)
@@ -306,6 +307,7 @@ export function createStageAAccountWorkbenchOwner(input: {
         if (error instanceof PersonVmHostCapacityUnavailable) {
           // The store rejected before reservation and released its lease.
           leaseWaitMs = 0;
+          onPhase?.('retryWait');
           const retryStartedAt = performance.now();
           try {
             await delay(2_000, undefined, { signal: lifetime, ref: false });
@@ -322,6 +324,7 @@ export function createStageAAccountWorkbenchOwner(input: {
         // A wake can be admitted while an idle stop still owns the VM lease.
         leaseWaitMs += performance.now() - startedAt + 1_000;
         if (leaseWaitMs >= 300_000) throw error;
+        onPhase?.('retryWait');
         const retryStartedAt = performance.now();
         try {
           await delay(1_000, undefined, { signal: lifetime, ref: false });
@@ -424,56 +427,56 @@ export function createStageAAccountWorkbenchOwner(input: {
           'account-first-entry',
           input.onStartupTiming,
         );
-        let activeObserver: PersonVmStartupTimingObserver | undefined =
-          timing.observePersonVm;
-        const scopedObserver: PersonVmStartupTimingObserver = (event) => {
-          activeObserver?.(event);
-        };
+        const timingScope = createPersonVmStartupTimingScope(
+          timing.observePersonVm,
+        );
         let failedPhase = 'preflight';
         try {
-          const { host, jobId } = await withPersonVmStartupTiming(
-            scopedObserver,
-            () =>
-              startWhenAdmitted(
-                (active) =>
-                  readyOrResume(context, active, () =>
-                    firstHost(context, active),
-                  ),
-                async (boot) => {
-                  failedPhase = 'start';
-                  const startStartedAt = performance.now();
-                  const disjointBeforeStart =
+          const { host, jobId } = await timingScope.run(() =>
+            startWhenAdmitted(
+              (active) =>
+                readyOrResume(context, active, () =>
+                  firstHost(context, active),
+                ),
+              async (boot) => {
+                failedPhase = 'start';
+                const startStartedAt = performance.now();
+                const disjointBeforeStart =
+                  readActivePersonVmStartupTimingTotal(
+                    PERSON_VM_DISJOINT_START_PHASES,
+                  );
+                try {
+                  await start(context, boot);
+                } finally {
+                  const disjointDelta =
                     readActivePersonVmStartupTimingTotal(
                       PERSON_VM_DISJOINT_START_PHASES,
-                    );
-                  try {
-                    await start(context, boot);
-                  } finally {
-                    const disjointDelta =
-                      readActivePersonVmStartupTimingTotal(
-                        PERSON_VM_DISJOINT_START_PHASES,
-                      ) - disjointBeforeStart;
-                    timing.addPhase(
-                      'startOverhead',
-                      Math.max(
-                        0,
-                        performance.now() - startStartedAt - disjointDelta,
-                      ),
-                    );
-                  }
-                  failedPhase = 'firstHost';
-                  const firstHostStartedAt = performance.now();
-                  try {
-                    return await firstHost(context, boot);
-                  } finally {
-                    timing.addPhase(
-                      'firstHost',
-                      performance.now() - firstHostStartedAt,
-                    );
-                  }
-                },
-                timing,
-              ),
+                    ) - disjointBeforeStart;
+                  timing.addPhase(
+                    'startOverhead',
+                    Math.max(
+                      0,
+                      performance.now() - startStartedAt - disjointDelta,
+                    ),
+                  );
+                }
+                failedPhase = 'firstHost';
+                const firstHostStartedAt = performance.now();
+                try {
+                  return await firstHost(context, boot);
+                } finally {
+                  timing.addPhase(
+                    'firstHost',
+                    performance.now() - firstHostStartedAt,
+                  );
+                }
+              },
+              timing,
+              false,
+              (phase) => {
+                failedPhase = phase;
+              },
+            ),
           );
           attempt.ready = { host, jobId };
           attempt.state = 'ready';
@@ -482,7 +485,7 @@ export function createStageAAccountWorkbenchOwner(input: {
           attempt.state = 'failed';
           timing.fail(failedPhase);
         } finally {
-          activeObserver = undefined;
+          timingScope.close();
           attempt.expires = Date.now() + 60_000;
           setTimeout(() => {
             if (setups.get(key) === attempt) setups.delete(key);
@@ -544,14 +547,12 @@ export function createStageAAccountWorkbenchOwner(input: {
           'account-prepare',
           input.onStartupTiming,
         );
-        let activeObserver: PersonVmStartupTimingObserver | undefined =
-          timing.observePersonVm;
-        const scopedObserver: PersonVmStartupTimingObserver = (event) => {
-          activeObserver?.(event);
-        };
+        const timingScope = createPersonVmStartupTimingScope(
+          timing.observePersonVm,
+        );
         let failedPhase = 'preflight';
         try {
-          await withPersonVmStartupTiming(scopedObserver, () =>
+          await timingScope.run(() =>
             startWhenAdmitted(
               async (active) => {
                 await readyOrResume(
@@ -569,6 +570,9 @@ export function createStageAAccountWorkbenchOwner(input: {
               },
               timing,
               true,
+              (phase) => {
+                failedPhase = phase;
+              },
             ),
           );
           preparations.delete(key);
@@ -587,7 +591,7 @@ export function createStageAAccountWorkbenchOwner(input: {
             if (preparations.get(key) === attempt) preparations.delete(key);
           }, 60_000).unref();
         } finally {
-          activeObserver = undefined;
+          timingScope.close();
         }
       })();
       joined.add(task);

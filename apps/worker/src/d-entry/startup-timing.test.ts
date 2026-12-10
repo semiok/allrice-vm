@@ -7,6 +7,9 @@ import type { DEntryAccountHostKey, RequestContext } from '@allrice/contracts';
 import * as database from '@allrice/database';
 import {
   PersonVmDiskPool,
+  PersonVmError,
+  emitPersonVmStartupTiming,
+  hasActivePersonVmStartupTiming,
   measurePersonVmStartupTiming,
   type DiskPoolEvent,
   type PersonVmDiskPoolOptions,
@@ -28,6 +31,7 @@ vi.mock('@allrice/database', async (original) => ({
   ...(await original<typeof database>()),
   assertDEntryCutoverOpen: vi.fn(async () => {}),
   isDEntryFirstEmployee: vi.fn(async () => true),
+  requireDEntryNativeIdentity: vi.fn(),
 }));
 
 const tempDirs: string[] = [];
@@ -177,6 +181,40 @@ describe('dEntryStartupTiming', () => {
       timing.observePersonVm({ phase: 'acquire' });
       timing.ready();
     }).not.toThrow();
+  });
+
+  it('bounds guestAuth to guestReadyWait and preserves exact integer split invariant', () => {
+    vi.spyOn(console, 'info').mockImplementation(() => {});
+
+    const overflowReports: DEntryStartupTimingReport[] = [];
+    const overflow = dEntryStartupTiming('account-first-entry', (report) =>
+      overflowReports.push(report),
+    );
+    overflow.observePersonVm({ phase: 'guestAuth', durationMs: 4_000 });
+    overflow.observePersonVm({ phase: 'guestReadyWait', durationMs: 460.4 });
+    overflow.ready();
+    expect(overflowReports[0]?.phases).toMatchObject({
+      guestAuth: 460,
+      guestReadyTail: 0,
+    });
+    expect(overflowReports[0]?.phasesSumMs).toBe(460);
+
+    const fractionalReports: DEntryStartupTimingReport[] = [];
+    const fractional = dEntryStartupTiming('account-first-entry', (report) =>
+      fractionalReports.push(report),
+    );
+    fractional.observePersonVm({ phase: 'guestAuth', durationMs: 50.6 });
+    fractional.observePersonVm({ phase: 'guestReadyWait', durationMs: 100.4 });
+    fractional.ready();
+    expect(fractionalReports[0]?.phases).toMatchObject({
+      guestAuth: 51,
+      guestReadyTail: 49,
+    });
+    expect(
+      fractionalReports[0]!.phases.guestAuth! +
+        fractionalReports[0]!.phases.guestReadyTail!,
+    ).toBe(100);
+    expect(fractionalReports[0]?.phasesSumMs).toBe(100);
   });
 });
 
@@ -779,5 +817,1075 @@ describe('account-first-entry end-to-end observability without behavior change',
       outcome: 'failed',
       failedPhase: 'start',
     });
+  });
+
+  it('detaches onReady background tasks from startup timing ALS', async () => {
+    vi.spyOn(console, 'info').mockImplementation(() => {});
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.mocked(database.isDEntryFirstEmployee).mockResolvedValue(true);
+
+    const organizationId = randomUUID();
+    const personId = randomUUID();
+    const workspaceId = randomUUID();
+    const vmId = randomUUID();
+    const instanceId = randomUUID();
+    const generation = randomUUID();
+    const jobId = randomUUID();
+    const host: DEntryAccountHostKey = {
+      organizationId,
+      personId,
+      vmId,
+      instanceId,
+      generation,
+      leaseEpoch: 1,
+    };
+    const context: RequestContext = {
+      requestId: randomUUID(),
+      sessionId: randomUUID(),
+      actor: { type: 'user', id: personId },
+      organizationId,
+      workspaceId,
+      memberships: [],
+      authenticatedAt: new Date().toISOString(),
+    };
+    const lifetimeController = new AbortController();
+    const lifetime = lifetimeController.signal;
+    const runtimeDigest = 'c'.repeat(64);
+    let hostRecord: {
+      key: DEntryAccountHostKey;
+      phase: 'starting' | 'running' | 'stopping' | 'stopped';
+      jobId: string | null;
+      stopId: string | null;
+      stopReason: null;
+      stopFreezeOwner: null;
+    } | null = null;
+    let readyFlag = false;
+    let syncActiveInOnReady = true;
+    let asyncActiveInOnReady = true;
+    let backgroundDone!: Promise<void>;
+
+    const guestControl: StageAAccountGuestControl = {
+      host,
+      jobId,
+      sessions: {} as StageAAccountGuestControl['sessions'],
+      employeeWorkspace: async () => 'ws',
+      editor: async () => ({
+        authenticated: true,
+        editorReady: true,
+        canSend: true,
+      }),
+      activity: async () => ({
+        binding: host,
+        observedAt: new Date().toISOString(),
+        state: 'known',
+        activeTurns: 0,
+        activeJobs: 0,
+        activeSubtasks: 0,
+        pendingApprovals: 0,
+      }),
+      assertScheduledReady: async () => {},
+    };
+
+    const accountRuntime = createStageAAccountRuntime({
+      native: {
+        async attestAccountGuest() {
+          return {
+            runtimeDigest,
+            bwrapSha256: 'd'.repeat(64),
+            cliSha256: 'e'.repeat(64),
+          };
+        },
+        async launchPreparedAccountGuest(
+          scope,
+          _plan,
+          _command,
+          _profile,
+          _mount,
+          dispatch,
+        ) {
+          const id = await dispatch(scope.signal, async () => jobId);
+          return {
+            binding: host,
+            jobId: id,
+            wait: async () => ({ exitCode: 0, timedOut: false }),
+            cancelAndWait: async () => ({ exitCode: 0, timedOut: false }),
+          };
+        },
+        async inspectAccountGuestJob() {
+          return {
+            job: {
+              pid: 4242,
+              state: 'running' as const,
+              exitCode: null,
+              timedOut: false,
+              runtimeBootId: 'boot-1',
+            },
+            joined: null,
+          };
+        },
+      },
+      vmStore: {
+        async read() {
+          return {
+            vmId,
+            personId,
+            organizationId,
+            phase: 'running',
+            diskTier: 'warm',
+            diskRetained: true,
+            nativeCreated: true,
+            verifiedWebSlotCapacity: 1,
+            instanceId,
+            leaseEpoch: 1,
+            leaseOwner: null,
+            leaseExpiresAt: null,
+            egressReceipt: {
+              binding: host,
+              bindingId: 'egress-1',
+              gatewayPorts: [443],
+            },
+            gatewayPorts: [443],
+            holds: [],
+            lastActivityAt: new Date().toISOString(),
+            stoppedAt: null,
+            idleSince: null,
+            activityObservedAt: null,
+          };
+        },
+      },
+      disk: {
+        async inspect() {
+          return { state: 'ready', disk: { vmId, tier: 'warm' } };
+        },
+        async inspectMount() {
+          return {
+            state: 'attached',
+            mount: `/Volumes/${vmId}`,
+            image: { device: 'disk99', inode: '1001' },
+          };
+        },
+      },
+      resolveLaunchProfile: () => ({
+        imageRef: 'ghcr.io/test/image@sha256:' + 'b'.repeat(64),
+        imageDigest: 'sha256:' + 'b'.repeat(64),
+        platform: 'linux/arm64',
+        memoryMiB: 2048,
+        readOnlyVolumes: [],
+      }),
+      memoryGuestPlan: async () => ({
+        files: [],
+        initialize: { executable: 'node', args: ['/work/init.cjs'] },
+        launcher: '/work/launcher',
+        env: {},
+      }),
+      control: {
+        async command() {
+          return {
+            executable: 'node',
+            args: [
+              `/opt/allrice/dsh/${runtimeDigest}/node_modules/@deepseek-ai/dsh/lib/bin.js`,
+            ],
+            env: { DSH_HOME: '/var/lib/allrice/host-private/dsh' },
+            workdir: '/var/lib/allrice/host-private/dsh',
+          };
+        },
+        adopt() {
+          readyFlag = true;
+        },
+        async get() {
+          return readyFlag ? guestControl : null;
+        },
+        async retireAfterPhysicalStop() {},
+      },
+      onReady: async () => {
+        syncActiveInOnReady = hasActivePersonVmStartupTiming();
+        emitPersonVmStartupTiming({ phase: 'check', durationMs: 999 });
+        backgroundDone = delay(25).then(() => {
+          asyncActiveInOnReady = hasActivePersonVmStartupTiming();
+          emitPersonVmStartupTiming({ phase: 'check', durationMs: 888 });
+        });
+      },
+      lifetime,
+      requireCutover: false,
+      accountStore: {
+        async read() {
+          return hostRecord;
+        },
+        async reserve() {
+          if (!hostRecord) {
+            hostRecord = {
+              key: host,
+              phase: 'starting',
+              jobId: null,
+              stopId: null,
+              stopReason: null,
+              stopFreezeOwner: null,
+            };
+            return { kind: 'launch' as const, record: hostRecord };
+          }
+          return { kind: 'observe' as const, record: hostRecord };
+        },
+        async dispatchManagedJob(
+          _key: DEntryAccountHostKey,
+          _signal: AbortSignal,
+          dispatch: (signal: AbortSignal) => Promise<string>,
+        ) {
+          const id = await dispatch(lifetime);
+          if (hostRecord) hostRecord = { ...hostRecord, jobId: id };
+          return id;
+        },
+        async registerJob(_key: DEntryAccountHostKey, id: string) {
+          if (hostRecord) hostRecord = { ...hostRecord, jobId: id };
+        },
+        async readyHostHasRecovery() {
+          return false;
+        },
+        async readRecoveryCandidates() {
+          return [];
+        },
+        async recordRecovery() {},
+        async publishReady() {
+          if (hostRecord) hostRecord = { ...hostRecord, phase: 'running' };
+        },
+        async confirmStopped() {
+          return true;
+        },
+        async canReclaimIdleStop() {
+          return false;
+        },
+        async withdrawIdleStop() {},
+        async beginIdleStop() {
+          return null;
+        },
+        async markIdleStopDispatch() {},
+        async readPhysicalStop() {
+          return null;
+        },
+        async canRetirePhysicalWatch() {
+          return true;
+        },
+      } as unknown as Parameters<
+        typeof createStageAAccountRuntime
+      >[0]['accountStore'],
+    });
+
+    const reports: DEntryStartupTimingReport[] = [];
+    const owner = createStageAAccountWorkbenchOwner({
+      runtime: {
+        ...accountRuntime,
+        service: {
+          resolve: async () => host,
+          assertCurrentBinding: async () => {},
+          start: async () => ({
+            vmId,
+            personId,
+            organizationId,
+            phase: 'running',
+            ready: true,
+            diskRetained: true,
+            lastActivityAt: new Date().toISOString(),
+          }),
+          read: async () => null,
+        } as unknown as Parameters<
+          typeof createStageAAccountWorkbenchOwner
+        >[0]['runtime']['service'],
+      },
+      lifetime,
+      onStartupTiming: (report) => reports.push(report),
+      startFirstVm: async (_ctx, boot) => {
+        await accountRuntime.runtime.afterAccountPhysicalStart!(
+          host,
+          async () => {},
+          boot,
+          context,
+        );
+      },
+      openCarrier: async () => {
+        throw Error('unexpected openCarrier');
+      },
+    });
+
+    try {
+      await owner.firstEntry!(
+        context,
+        { workspaceId, phase: 'prepare' },
+        lifetime,
+      );
+      await vi.waitFor(
+        async () => {
+          const next = await owner.firstEntry!(
+            context,
+            { workspaceId, phase: 'prepare' },
+            lifetime,
+          );
+          expect(next.state).toBe('ready');
+        },
+        { timeout: 5_000, interval: 25 },
+      );
+      await backgroundDone;
+
+      expect(syncActiveInOnReady).toBe(false);
+      expect(asyncActiveInOnReady).toBe(false);
+      expect(reports).toHaveLength(1);
+      // Only the 1 check inside afterAccountPhysicalStart; neither onReady emit leaks in.
+      expect(reports[0]!.checkCount).toBe(1);
+    } finally {
+      lifetimeController.abort();
+      await owner.close();
+      await accountRuntime.close();
+    }
+  });
+
+  it('reports account-prepare breakdown with startOverhead via owner.prepare', async () => {
+    vi.spyOn(console, 'info').mockImplementation(() => {});
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    const organizationId = randomUUID();
+    const personId = randomUUID();
+    const workspaceId = randomUUID();
+    const employeeInstanceId = randomUUID();
+    const vmId = randomUUID();
+    const instanceId = randomUUID();
+    const generation = randomUUID();
+    const jobId = randomUUID();
+    const host: DEntryAccountHostKey = {
+      organizationId,
+      personId,
+      vmId,
+      instanceId,
+      generation,
+      leaseEpoch: 1,
+    };
+    const context: RequestContext = {
+      requestId: randomUUID(),
+      sessionId: randomUUID(),
+      actor: { type: 'user', id: personId },
+      organizationId,
+      workspaceId,
+      memberships: [],
+      authenticatedAt: new Date().toISOString(),
+    };
+    const threadId = randomUUID();
+    const identity = {
+      organizationId,
+      personId,
+      workspaceId,
+      employeeInstanceId,
+      employeeRevision: 1,
+      employeeVersionId: randomUUID(),
+      threadId,
+    };
+    vi.mocked(database.requireDEntryNativeIdentity).mockResolvedValue(identity);
+
+    let ready = false;
+    const reports: DEntryStartupTimingReport[] = [];
+    const lifetimeController = new AbortController();
+    const lifetime = lifetimeController.signal;
+    const owner = createStageAAccountWorkbenchOwner({
+      runtime: {
+        service: {
+          resolve: async () => host,
+          assertCurrentBinding: async () => {},
+          start: async () => ({
+            vmId,
+            personId,
+            organizationId,
+            phase: 'running',
+            ready: true,
+            diskRetained: true,
+            lastActivityAt: new Date().toISOString(),
+          }),
+          read: async () => null,
+        },
+        runningControl: async () => {
+          if (!ready) throw new PersonVmError('RUNTIME_NOT_READY');
+          return { host, jobId };
+        },
+        readEmployeeControl: async () => {
+          throw new Error('unused');
+        },
+        ensureEmployeeControl: async () => {
+          throw new Error('unused');
+        },
+        resumeRetained: async () => false,
+      } as unknown as Parameters<
+        typeof createStageAAccountWorkbenchOwner
+      >[0]['runtime'],
+      lifetime,
+      onStartupTiming: (report) => reports.push(report),
+      startVm: async () => {
+        await delay(10);
+        await measurePersonVmStartupTiming(
+          () => delay(15),
+          (durationMs) => ({ phase: 'attach', durationMs }),
+        );
+        await measurePersonVmStartupTiming(
+          () => delay(10),
+          (durationMs) => ({ phase: 'check', durationMs }),
+        );
+        ready = true;
+      },
+      openCarrier: async () => {
+        throw Error('unexpected openCarrier');
+      },
+    });
+
+    try {
+      const selection = { workspaceId, employeeInstanceId, threadId };
+      const first = await owner.prepare!(context, { selection }, lifetime);
+      expect(first).toEqual({ state: 'preparing' });
+      await vi.waitFor(
+        async () => {
+          const next = await owner.prepare!(context, { selection }, lifetime);
+          expect(next).toEqual({ state: 'ready' });
+        },
+        { timeout: 5_000, interval: 25 },
+      );
+
+      expect(reports).toHaveLength(1);
+      const report = reports[0]!;
+      expect(report.operation).toBe('account-prepare');
+      expect(report.outcome).toBe('ready');
+      expect(report.checkCount).toBe(1);
+      expect(report.phases.preflight).toEqual(expect.any(Number));
+      expect(report.phases.startOverhead).toEqual(expect.any(Number));
+      expect(report.phases.attach).toEqual(expect.any(Number));
+      expect(report.phases.check).toEqual(expect.any(Number));
+      expect(
+        Math.abs(report.elapsedMs - report.phasesSumMs!),
+      ).toBeLessThanOrEqual(100);
+    } finally {
+      lifetimeController.abort();
+      await owner.close();
+    }
+  });
+
+  it('drops late guestAuth across LEASE_CONFLICT retries and resets failedPhase across retries', async () => {
+    vi.spyOn(console, 'info').mockImplementation(() => {});
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.mocked(database.isDEntryFirstEmployee).mockResolvedValue(true);
+
+    // 1. Retry succeeds on round 2: attempt 1 spawns late guestAuth (4000ms) inside
+    // afterAccountPhysicalStart's excluded frame before failing with LEASE_CONFLICT.
+    {
+      const organizationId = randomUUID();
+      const personId = randomUUID();
+      const workspaceId = randomUUID();
+      const vmId = randomUUID();
+      const instanceId = randomUUID();
+      const generation = randomUUID();
+      const jobId = randomUUID();
+      const host: DEntryAccountHostKey = {
+        organizationId,
+        personId,
+        vmId,
+        instanceId,
+        generation,
+        leaseEpoch: 1,
+      };
+      const context: RequestContext = {
+        requestId: randomUUID(),
+        sessionId: randomUUID(),
+        actor: { type: 'user', id: personId },
+        organizationId,
+        workspaceId,
+        memberships: [],
+        authenticatedAt: new Date().toISOString(),
+      };
+      const lifetimeController = new AbortController();
+      const lifetime = lifetimeController.signal;
+      const runtimeDigest = 'c'.repeat(64);
+      let attemptNumber = 0;
+      let lateAuthDone!: Promise<void>;
+      let guestReady = false;
+      let hostRecord: {
+        key: DEntryAccountHostKey;
+        phase: 'starting' | 'running' | 'stopping' | 'stopped';
+        jobId: string | null;
+        stopId: string | null;
+        stopReason: null;
+        stopFreezeOwner: null;
+      } | null = null;
+      const guestControl: StageAAccountGuestControl = {
+        host,
+        jobId,
+        sessions: {} as StageAAccountGuestControl['sessions'],
+        employeeWorkspace: async () => 'ws',
+        editor: async () => ({
+          authenticated: true,
+          editorReady: true,
+          canSend: true,
+        }),
+        activity: async () => ({
+          binding: host,
+          observedAt: new Date().toISOString(),
+          state: 'known',
+          activeTurns: 0,
+          activeJobs: 0,
+          activeSubtasks: 0,
+          pendingApprovals: 0,
+        }),
+        assertScheduledReady: async () => {},
+      };
+      const accountRuntime = createStageAAccountRuntime({
+        native: {
+          async attestAccountGuest() {
+            return {
+              runtimeDigest,
+              bwrapSha256: 'd'.repeat(64),
+              cliSha256: 'e'.repeat(64),
+            };
+          },
+          async launchPreparedAccountGuest(
+            scope,
+            _plan,
+            _command,
+            _profile,
+            _mount,
+            dispatch,
+          ) {
+            const id = await dispatch(scope.signal, async () => jobId);
+            return {
+              binding: host,
+              jobId: id,
+              wait: async () => ({ exitCode: 0, timedOut: false }),
+              cancelAndWait: async () => ({ exitCode: 0, timedOut: false }),
+            };
+          },
+          async inspectAccountGuestJob() {
+            return {
+              job: {
+                pid: 4242,
+                state: 'running' as const,
+                exitCode: null,
+                timedOut: false,
+                runtimeBootId: 'boot-1',
+              },
+              joined: null,
+            };
+          },
+        },
+        vmStore: {
+          async read() {
+            return {
+              vmId,
+              personId,
+              organizationId,
+              phase: 'running',
+              diskTier: 'warm',
+              diskRetained: true,
+              nativeCreated: true,
+              verifiedWebSlotCapacity: 1,
+              instanceId,
+              leaseEpoch: 1,
+              leaseOwner: null,
+              leaseExpiresAt: null,
+              egressReceipt: {
+                binding: host,
+                bindingId: 'egress-1',
+                gatewayPorts: [443],
+              },
+              gatewayPorts: [443],
+              holds: [],
+              lastActivityAt: new Date().toISOString(),
+              stoppedAt: null,
+              idleSince: null,
+              activityObservedAt: null,
+            };
+          },
+        },
+        disk: {
+          async inspect() {
+            return { state: 'ready', disk: { vmId, tier: 'warm' } };
+          },
+          async inspectMount() {
+            return {
+              state: 'attached',
+              mount: `/Volumes/${vmId}`,
+              image: { device: 'disk99', inode: '1001' },
+            };
+          },
+        },
+        resolveLaunchProfile: () => ({
+          imageRef: 'ghcr.io/test/image@sha256:' + 'b'.repeat(64),
+          imageDigest: 'sha256:' + 'b'.repeat(64),
+          platform: 'linux/arm64',
+          memoryMiB: 2048,
+          readOnlyVolumes: [],
+        }),
+        memoryGuestPlan: async () => ({
+          files: [],
+          initialize: { executable: 'node', args: ['/work/init.cjs'] },
+          launcher: '/work/launcher',
+          env: {},
+        }),
+        control: {
+          async command() {
+            return {
+              executable: 'node',
+              args: [
+                `/opt/allrice/dsh/${runtimeDigest}/node_modules/@deepseek-ai/dsh/lib/bin.js`,
+              ],
+              env: { DSH_HOME: '/var/lib/allrice/host-private/dsh' },
+              workdir: '/var/lib/allrice/host-private/dsh',
+            };
+          },
+          adopt() {
+            if (attemptNumber === 1) {
+              // Attempt 1 spawns an uncancelled readNativeWebAuth that finishes during retryWait.
+              lateAuthDone = delay(120).then(() => {
+                emitPersonVmStartupTiming({
+                  phase: 'guestAuth',
+                  durationMs: 4_000,
+                });
+              });
+            } else {
+              void Promise.resolve().then(async () => {
+                await measurePersonVmStartupTiming(
+                  () => delay(30),
+                  (durationMs) => ({ phase: 'guestAuth', durationMs }),
+                );
+                await delay(10);
+                guestReady = true;
+              });
+            }
+          },
+          async get() {
+            if (attemptNumber === 1) throw new PersonVmError('LEASE_CONFLICT');
+            return guestReady ? guestControl : null;
+          },
+          async retireAfterPhysicalStop() {},
+        },
+        lifetime,
+        requireCutover: false,
+        accountStore: {
+          async read() {
+            return hostRecord;
+          },
+          async reserve() {
+            if (!hostRecord) {
+              hostRecord = {
+                key: host,
+                phase: 'starting',
+                jobId: null,
+                stopId: null,
+                stopReason: null,
+                stopFreezeOwner: null,
+              };
+              return { kind: 'launch' as const, record: hostRecord };
+            }
+            return { kind: 'observe' as const, record: hostRecord };
+          },
+          async dispatchManagedJob(
+            _key: DEntryAccountHostKey,
+            _signal: AbortSignal,
+            dispatch: (signal: AbortSignal) => Promise<string>,
+          ) {
+            const id = await dispatch(lifetime);
+            if (hostRecord) hostRecord = { ...hostRecord, jobId: id };
+            return id;
+          },
+          async registerJob(_key: DEntryAccountHostKey, id: string) {
+            if (hostRecord) hostRecord = { ...hostRecord, jobId: id };
+          },
+          async readyHostHasRecovery() {
+            return false;
+          },
+          async readRecoveryCandidates() {
+            return [];
+          },
+          async recordRecovery() {},
+          async publishReady() {
+            if (hostRecord) hostRecord = { ...hostRecord, phase: 'running' };
+          },
+          async confirmStopped() {
+            return true;
+          },
+          async canReclaimIdleStop() {
+            return false;
+          },
+          async withdrawIdleStop() {},
+          async beginIdleStop() {
+            return null;
+          },
+          async markIdleStopDispatch() {},
+          async readPhysicalStop() {
+            return null;
+          },
+          async canRetirePhysicalWatch() {
+            return true;
+          },
+        } as unknown as Parameters<
+          typeof createStageAAccountRuntime
+        >[0]['accountStore'],
+      });
+      const reports: DEntryStartupTimingReport[] = [];
+      const owner = createStageAAccountWorkbenchOwner({
+        runtime: {
+          ...accountRuntime,
+          service: {
+            resolve: async () => host,
+            assertCurrentBinding: async () => {},
+            start: async () => ({
+              vmId,
+              personId,
+              organizationId,
+              phase: 'running',
+              ready: true,
+              diskRetained: true,
+              lastActivityAt: new Date().toISOString(),
+            }),
+            read: async () => null,
+          } as unknown as Parameters<
+            typeof createStageAAccountWorkbenchOwner
+          >[0]['runtime']['service'],
+        },
+        lifetime,
+        onStartupTiming: (report) => reports.push(report),
+        startFirstVm: async (_ctx, boot) => {
+          attemptNumber += 1;
+          if (attemptNumber === 2) hostRecord = null;
+          await accountRuntime.runtime.afterAccountPhysicalStart!(
+            host,
+            async () => {},
+            boot,
+            context,
+          );
+        },
+        openCarrier: async () => {
+          throw Error('unexpected openCarrier');
+        },
+      });
+      try {
+        await owner.firstEntry!(
+          context,
+          { workspaceId, phase: 'prepare' },
+          lifetime,
+        );
+        await vi.waitFor(
+          async () => {
+            const next = await owner.firstEntry!(
+              context,
+              { workspaceId, phase: 'prepare' },
+              lifetime,
+            );
+            expect(next.state).toBe('ready');
+          },
+          { timeout: 5_000, interval: 25 },
+        );
+        await lateAuthDone;
+
+        expect(reports).toHaveLength(1);
+        const report = reports[0]!;
+        expect(report.outcome).toBe('ready');
+        expect(report.phases.retryWait).toBeGreaterThanOrEqual(900);
+        // Attempt 1's late 4000ms guestAuth must be dropped by the severed excluded frame.
+        expect(report.phases.guestAuth).toBeLessThan(500);
+        expect(
+          Math.abs(report.elapsedMs - report.phasesSumMs!),
+        ).toBeLessThanOrEqual(150);
+      } finally {
+        lifetimeController.abort();
+        await owner.close();
+        await accountRuntime.close();
+      }
+    }
+
+    // 2. Abort during retryWait reports failedPhase: 'retryWait' (not stale 'start').
+    {
+      const organizationId = randomUUID();
+      const personId = randomUUID();
+      const workspaceId = randomUUID();
+      const context: RequestContext = {
+        requestId: randomUUID(),
+        sessionId: randomUUID(),
+        actor: { type: 'user', id: personId },
+        organizationId,
+        workspaceId,
+        memberships: [],
+        authenticatedAt: new Date().toISOString(),
+      };
+      const lifetimeController = new AbortController();
+      const reports: DEntryStartupTimingReport[] = [];
+      const owner = createStageAAccountWorkbenchOwner({
+        runtime: {
+          service: {
+            resolve: async () => {
+              throw new PersonVmError('RUNTIME_NOT_READY');
+            },
+            assertCurrentBinding: async () => {},
+            start: async () => {
+              throw new PersonVmError('RUNTIME_NOT_READY');
+            },
+            read: async () => null,
+          },
+          runningControl: async () => {
+            throw new PersonVmError('RUNTIME_NOT_READY');
+          },
+          readEmployeeControl: async () => {
+            throw new Error('unused');
+          },
+          ensureEmployeeControl: async () => {
+            throw new Error('unused');
+          },
+          resumeRetained: async () => false,
+        } as unknown as Parameters<
+          typeof createStageAAccountWorkbenchOwner
+        >[0]['runtime'],
+        lifetime: lifetimeController.signal,
+        onStartupTiming: (report) => reports.push(report),
+        startFirstVm: async () => {
+          setTimeout(() => lifetimeController.abort(), 40);
+          throw new PersonVmError('LEASE_CONFLICT');
+        },
+        openCarrier: async () => {
+          throw Error('unexpected openCarrier');
+        },
+      });
+      await owner.firstEntry!(
+        context,
+        { workspaceId, phase: 'prepare' },
+        lifetimeController.signal,
+      );
+      await vi.waitFor(() => expect(reports).toHaveLength(1), {
+        timeout: 3_000,
+      });
+      await owner.close();
+      expect(reports[0]).toMatchObject({
+        operation: 'account-first-entry',
+        outcome: 'failed',
+        failedPhase: 'retryWait',
+      });
+    }
+
+    // 3. Round-2 preflight failure after round-1 LEASE_CONFLICT reports failedPhase: 'preflight'.
+    {
+      const organizationId = randomUUID();
+      const personId = randomUUID();
+      const workspaceId = randomUUID();
+      const context: RequestContext = {
+        requestId: randomUUID(),
+        sessionId: randomUUID(),
+        actor: { type: 'user', id: personId },
+        organizationId,
+        workspaceId,
+        memberships: [],
+        authenticatedAt: new Date().toISOString(),
+      };
+      const lifetimeController = new AbortController();
+      const reports: DEntryStartupTimingReport[] = [];
+      let resolveCalls = 0;
+      const owner = createStageAAccountWorkbenchOwner({
+        runtime: {
+          service: {
+            resolve: async () => {
+              resolveCalls += 1;
+              if (resolveCalls >= 3) {
+                // Round 2 preflight (1 = initial firstEntry probe, 2 = round 1 preflight, 3 = round 2 preflight).
+                throw new Error('round-2-preflight-denied');
+              }
+              throw new PersonVmError('RUNTIME_NOT_READY');
+            },
+            assertCurrentBinding: async () => {},
+            start: async () => {
+              throw new PersonVmError('RUNTIME_NOT_READY');
+            },
+            read: async () => null,
+          },
+          runningControl: async () => {
+            throw new PersonVmError('RUNTIME_NOT_READY');
+          },
+          readEmployeeControl: async () => {
+            throw new Error('unused');
+          },
+          ensureEmployeeControl: async () => {
+            throw new Error('unused');
+          },
+          resumeRetained: async () => false,
+        } as unknown as Parameters<
+          typeof createStageAAccountWorkbenchOwner
+        >[0]['runtime'],
+        lifetime: lifetimeController.signal,
+        onStartupTiming: (report) => reports.push(report),
+        startFirstVm: async () => {
+          throw new PersonVmError('LEASE_CONFLICT');
+        },
+        openCarrier: async () => {
+          throw Error('unexpected openCarrier');
+        },
+      });
+      try {
+        await owner.firstEntry!(
+          context,
+          { workspaceId, phase: 'prepare' },
+          lifetimeController.signal,
+        );
+        await vi.waitFor(() => expect(reports).toHaveLength(1), {
+          timeout: 5_000,
+        });
+        expect(reports[0]).toMatchObject({
+          operation: 'account-first-entry',
+          outcome: 'failed',
+          failedPhase: 'preflight',
+        });
+      } finally {
+        lifetimeController.abort();
+        await owner.close();
+      }
+    }
+  });
+
+  it('isolates concurrent two-account firstEntry cold starts without cross-talk', async () => {
+    vi.spyOn(console, 'info').mockImplementation(() => {});
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.mocked(database.isDEntryFirstEmployee).mockResolvedValue(true);
+
+    const organizationId = randomUUID();
+    const personA = randomUUID();
+    const personB = randomUUID();
+    const workspaceId = randomUUID();
+    const makeHost = (personId: string): DEntryAccountHostKey => ({
+      organizationId,
+      personId,
+      vmId: randomUUID(),
+      instanceId: randomUUID(),
+      generation: randomUUID(),
+      leaseEpoch: 1,
+    });
+    const hosts = new Map<string, DEntryAccountHostKey>([
+      [personA, makeHost(personA)],
+      [personB, makeHost(personB)],
+    ]);
+    const readyPeople = new Set<string>();
+    const reports: DEntryStartupTimingReport[] = [];
+    const lifetimeController = new AbortController();
+    const lifetime = lifetimeController.signal;
+
+    const owner = createStageAAccountWorkbenchOwner({
+      runtime: {
+        service: {
+          resolve: async (ctx: RequestContext) => {
+            const id = ctx.actor.type === 'user' ? ctx.actor.id : '';
+            if (!readyPeople.has(id))
+              throw new PersonVmError('RUNTIME_NOT_READY');
+            return hosts.get(id)!;
+          },
+          assertCurrentBinding: async () => {},
+          start: async () => {
+            throw new Error('unused');
+          },
+          read: async () => null,
+        },
+        runningControl: async (binding: DEntryAccountHostKey) => {
+          if (!readyPeople.has(binding.personId))
+            throw new PersonVmError('RUNTIME_NOT_READY');
+          return { host: binding, jobId: `job-${binding.personId}` };
+        },
+        readEmployeeControl: async () => {
+          throw new Error('unused');
+        },
+        ensureEmployeeControl: async () => {
+          throw new Error('unused');
+        },
+        resumeRetained: async () => false,
+      } as unknown as Parameters<
+        typeof createStageAAccountWorkbenchOwner
+      >[0]['runtime'],
+      lifetime,
+      onStartupTiming: (report) => reports.push(report),
+      startFirstVm: async (ctx) => {
+        const isA = ctx.actor.type === 'user' && ctx.actor.id === personA;
+        await measurePersonVmStartupTiming(
+          () => delay(isA ? 15 : 25),
+          (durationMs) => ({ phase: 'claim', durationMs, poolHit: isA }),
+        );
+        await measurePersonVmStartupTiming(
+          () => delay(isA ? 25 : 15),
+          (durationMs) => ({
+            phase: 'stage',
+            durationMs,
+            fileCount: isA ? 11 : 29,
+          }),
+        );
+        readyPeople.add(ctx.actor.type === 'user' ? ctx.actor.id : '');
+      },
+      openCarrier: async () => {
+        throw Error('unexpected openCarrier');
+      },
+    });
+
+    const contextA: RequestContext = {
+      requestId: randomUUID(),
+      sessionId: randomUUID(),
+      actor: { type: 'user', id: personA },
+      organizationId,
+      workspaceId,
+      memberships: [],
+      authenticatedAt: new Date().toISOString(),
+    };
+    const contextB: RequestContext = {
+      requestId: randomUUID(),
+      sessionId: randomUUID(),
+      actor: { type: 'user', id: personB },
+      organizationId,
+      workspaceId,
+      memberships: [],
+      authenticatedAt: new Date().toISOString(),
+    };
+
+    try {
+      await Promise.all([
+        owner.firstEntry!(
+          contextA,
+          { workspaceId, phase: 'prepare' },
+          lifetime,
+        ),
+        owner.firstEntry!(
+          contextB,
+          { workspaceId, phase: 'prepare' },
+          lifetime,
+        ),
+      ]);
+      await vi.waitFor(
+        async () => {
+          const [resA, resB] = await Promise.all([
+            owner.firstEntry!(
+              contextA,
+              { workspaceId, phase: 'prepare' },
+              lifetime,
+            ),
+            owner.firstEntry!(
+              contextB,
+              { workspaceId, phase: 'prepare' },
+              lifetime,
+            ),
+          ]);
+          expect(resA.state).toBe('ready');
+          expect(resB.state).toBe('ready');
+        },
+        { timeout: 5_000, interval: 25 },
+      );
+
+      expect(reports).toHaveLength(2);
+      expect(reports).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            operation: 'account-first-entry',
+            outcome: 'ready',
+            poolHit: true,
+            stageFileCount: 11,
+          }),
+          expect.objectContaining({
+            operation: 'account-first-entry',
+            outcome: 'ready',
+            poolHit: false,
+            stageFileCount: 29,
+          }),
+        ]),
+      );
+    } finally {
+      lifetimeController.abort();
+      await owner.close();
+    }
   });
 });

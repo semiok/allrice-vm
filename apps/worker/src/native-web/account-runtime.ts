@@ -647,14 +647,26 @@ export function createStageAAccountRuntime(input: {
         const retired = await input.control
           .recoverRetained?.(key, jobId, signal, async (active) => {
             const retained = physicalScope(key, active);
-            await input.native.attestAccountGuest(
-              retained,
-              input.resolveLaunchProfile(key.organizationId),
-              {
-                attachedMount: mount,
-                stage: 'host-start',
-              },
-            );
+            const attestRetained = () =>
+              input.native.attestAccountGuest(
+                retained,
+                input.resolveLaunchProfile(key.organizationId),
+                {
+                  attachedMount: mount,
+                  stage: 'host-start',
+                },
+              );
+            if (nativeTracksAttest) await attestRetained();
+            else
+              await measurePersonVmStartupTiming(
+                attestRetained,
+                (durationMs) => ({
+                  phase: 'attest',
+                  durationMs,
+                  stage: 'host-start',
+                }),
+                input.onStartupTiming,
+              );
             const job = await attach(retained, jobId, mount).catch(
               (error: unknown) => {
                 if (
@@ -713,7 +725,7 @@ export function createStageAAccountRuntime(input: {
       async onReady(host, jobId, signal) {
         const port = await exactControl(host, jobId, signal);
         if (!port) return unavailable();
-        await input.onReady!(port, signal);
+        await withoutPersonVmStartupTiming(() => input.onReady!(port, signal));
       },
     }),
   });

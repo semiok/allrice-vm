@@ -1789,6 +1789,7 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     signal: AbortSignal,
     onDispatch?: () => void,
   ) {
+    const timing = this.options.onStartupTiming;
     const { binding } = web;
     const memory = this.options.restartMemory
       ? this.restartMemoryPolicy()
@@ -1804,87 +1805,116 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     const state = await this.namedStatus(binding, target, signal);
     let capacity: NativeStartFence | void;
     if (state === 'absent') {
-      const artifact = await this.artifact(binding, signal, false);
-      if (artifact?.launch) {
-        const saved: unknown = JSON.parse(
-          await this.command(
-            binding,
-            ['inspect', source, '--format', 'json'],
-            signal,
-          ),
+      const { artifact, reference, reserved } =
+        await measurePersonVmStartupTiming(
+          async () => {
+            const verified = await this.artifact(binding, signal, false);
+            if (verified?.launch) {
+              const saved: unknown = JSON.parse(
+                await this.command(
+                  binding,
+                  ['inspect', source, '--format', 'json'],
+                  signal,
+                ),
+              );
+              assertReadonlyArtifactInspection(
+                saved,
+                source,
+                this.options.readonlyDshDirectory,
+                false,
+                this.options.readonlyCommandMemoryDirectory,
+                verified.disk,
+                verified.launch,
+              );
+            }
+            const name = 'before-web-slots';
+            const snapReference = `${source}:${name}`;
+            const entries: unknown = JSON.parse(
+              await this.command(
+                binding,
+                ['snap', 'ls', '--group', source, '--format', 'json'],
+                signal,
+              ),
+            );
+            if (!Array.isArray(entries))
+              throw new PersonVmError('PROVIDER_FAILED');
+            if (
+              !entries.some(
+                (entry) => entry?.name === name && entry?.group === source,
+              )
+            )
+              await this.command(
+                binding,
+                ['snap', 'create', name, '--sandbox', source, '--integrity'],
+                signal,
+              );
+            await this.command(
+              binding,
+              ['snap', 'verify', snapReference],
+              signal,
+            );
+            const fence = memory
+              ? await this.reserveRestartMemory(binding, signal, memory)
+              : undefined;
+            return {
+              artifact: verified,
+              reference: snapReference,
+              reserved: fence,
+            };
+          },
+          (durationMs) => ({ phase: 'workDiskAndArtifact', durationMs }),
+          timing,
         );
-        assertReadonlyArtifactInspection(
-          saved,
-          source,
-          this.options.readonlyDshDirectory,
-          false,
-          this.options.readonlyCommandMemoryDirectory,
-          artifact.disk,
-          artifact.launch,
-        );
-      }
-      const name = 'before-web-slots';
-      const reference = `${source}:${name}`;
-      const entries: unknown = JSON.parse(
-        await this.command(
-          binding,
-          ['snap', 'ls', '--group', source, '--format', 'json'],
-          signal,
-        ),
-      );
-      if (!Array.isArray(entries)) throw new PersonVmError('PROVIDER_FAILED');
-      if (
-        !entries.some(
-          (entry) => entry?.name === name && entry?.group === source,
-        )
-      )
-        await this.command(
-          binding,
-          ['snap', 'create', name, '--sandbox', source, '--integrity'],
-          signal,
-        );
-      await this.command(binding, ['snap', 'verify', reference], signal);
-      capacity = memory
-        ? await this.reserveRestartMemory(binding, signal, memory)
-        : undefined;
+      capacity = reserved;
       const active = capacity?.signal ?? signal;
       await capacity?.assertCurrent();
       active.throwIfAborted();
-      await this.withWorkDisk(binding, artifact, active, (custody) =>
-        this.dispatchStart(
-          binding,
-          [
-            'restore',
-            reference,
-            '--name',
-            target,
-            '--cpus',
-            '2',
-            '--memory',
-            `${this.memoryMiB}M`,
-            '--net-default',
-            'deny',
-            ...this.mountArguments(artifact, '--volume'),
-            ...this.networkArguments(egress, web),
-          ],
-          custody,
-          onDispatch,
-        ),
+      await measurePersonVmStartupTiming(
+        () =>
+          this.withWorkDisk(binding, artifact, active, (custody) =>
+            this.dispatchStart(
+              binding,
+              [
+                'restore',
+                reference,
+                '--name',
+                target,
+                '--cpus',
+                '2',
+                '--memory',
+                `${this.memoryMiB}M`,
+                '--net-default',
+                'deny',
+                ...this.mountArguments(artifact, '--volume'),
+                ...this.networkArguments(egress, web),
+              ],
+              custody,
+              onDispatch,
+            ),
+          ),
+        (durationMs) => ({ phase: 'msbStart', durationMs }),
+        timing,
       );
-      const [, raw] = await this.inspectAndAssertArtifact(
-        binding,
-        active,
-        true,
-        web,
+      await measurePersonVmStartupTiming(
+        async () => {
+          const [, raw] = await this.inspectAndAssertArtifact(
+            binding,
+            active,
+            true,
+            web,
+          );
+          const restored = raw as NativeMemoryInspection | null;
+          if (
+            restored?.name !== target ||
+            restored.status !== 'Running' ||
+            !matchesNativeMemory(restored.config, this.memoryMiB) ||
+            !matchesNativeMemory(restored.active_config, this.memoryMiB)
+          )
+            throw new PersonVmError('PROVIDER_FAILED');
+        },
+        (durationMs) => ({ phase: 'postCreateVerify', durationMs }),
+        timing,
       );
-      const restored = raw as NativeMemoryInspection | null;
-      if (
-        restored?.name !== target ||
-        restored.status !== 'Running' ||
-        !matchesNativeMemory(restored.config, this.memoryMiB) ||
-        !matchesNativeMemory(restored.active_config, this.memoryMiB)
-      )
-        throw new PersonVmError('PROVIDER_FAILED');
     } else if (state === 'stopped') {
       const inspection: unknown = JSON.parse(
         await this.command(

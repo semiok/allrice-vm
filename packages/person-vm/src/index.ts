@@ -45,6 +45,7 @@ export {
 } from './disk-pool.ts';
 export {
   PERSON_VM_DISJOINT_START_PHASES,
+  createPersonVmStartupTimingScope,
   emitPersonVmStartupTiming,
   hasActivePersonVmStartupTiming,
   isPersonVmStartupTimingWrapped,

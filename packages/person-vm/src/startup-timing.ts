@@ -69,10 +69,52 @@ type TimingFrame = {
   observer?: PersonVmStartupTimingObserver;
   parent?: TimingFrame;
   totals: Map<PersonVmStartupTimingPhase, number>;
+  closed: boolean;
 };
 
 const activeTimingFrame = new AsyncLocalStorage<TimingFrame>();
 const wrappedFunctions = new WeakSet<object>();
+
+/** Create a closable ALS scope in its own minimal closure so long-lived async
+ * resources cannot retain caller closures (timing, RequestContext, etc.) or
+ * emit late events after startup settles. */
+export function createPersonVmStartupTimingScope(
+  observer: PersonVmStartupTimingObserver,
+): Readonly<{
+  run<T>(work: () => T): T;
+  close(): void;
+}> {
+  let current: PersonVmStartupTimingObserver | undefined = observer;
+  let closed = false;
+  const frames: TimingFrame[] = [];
+  const wrapped: PersonVmStartupTimingObserver = (event) => {
+    current?.(event);
+  };
+  return {
+    run(work) {
+      if (closed) return work();
+      const parent = activeTimingFrame.getStore();
+      const frame: TimingFrame = {
+        observer: wrapped,
+        parent: parent?.closed ? undefined : parent,
+        totals: new Map(),
+        closed: false,
+      };
+      frames.push(frame);
+      return activeTimingFrame.run(frame, work);
+    },
+    close() {
+      closed = true;
+      current = undefined;
+      for (const frame of frames.splice(0)) {
+        frame.closed = true;
+        frame.observer = undefined;
+        frame.parent = undefined;
+        frame.totals.clear();
+      }
+    },
+  };
+}
 
 export function markPersonVmStartupTimingWrapped<T extends object>(fn: T): T {
   wrappedFunctions.add(fn);
@@ -89,8 +131,11 @@ export function isPersonVmStartupTimingWrapped(fn: unknown): boolean {
 export function hasActivePersonVmStartupTiming(
   explicit?: PersonVmStartupTimingObserver,
 ): boolean {
+  const current = activeTimingFrame.getStore();
+  if (current?.closed) return false;
   if (explicit) return true;
-  for (let frame = activeTimingFrame.getStore(); frame; frame = frame.parent) {
+  for (let frame = current; frame; frame = frame.parent) {
+    if (frame.closed) return false;
     if (frame.observer) return true;
   }
   return false;
@@ -101,7 +146,7 @@ export function readActivePersonVmStartupTimingTotal(
   phases: readonly PersonVmStartupTimingPhase[],
 ): number {
   const frame = activeTimingFrame.getStore();
-  if (!frame) return 0;
+  if (!frame || frame.closed) return 0;
   let total = 0;
   for (const phase of phases) {
     total += frame.totals.get(phase) ?? 0;
@@ -117,7 +162,15 @@ export function withPersonVmStartupTiming<T>(
 ): T {
   if (!observer) return work();
   const parent = activeTimingFrame.getStore();
-  return activeTimingFrame.run({ observer, parent, totals: new Map() }, work);
+  return activeTimingFrame.run(
+    {
+      observer,
+      parent: parent?.closed ? undefined : parent,
+      totals: new Map(),
+      closed: false,
+    },
+    work,
+  );
 }
 
 /** Detach background loops (such as long-lived supervisors) from startup timing. */
@@ -131,6 +184,8 @@ export function emitPersonVmStartupTiming(
   event: PersonVmStartupTimingEvent,
   explicit?: PersonVmStartupTimingObserver,
 ): void {
+  const current = activeTimingFrame.getStore();
+  if (current?.closed) return;
   const durationMs =
     'durationMs' in event && Number.isFinite(event.durationMs)
       ? Math.max(0, event.durationMs)
@@ -147,7 +202,8 @@ export function emitPersonVmStartupTiming(
     }
   };
   if (explicit) notify(explicit);
-  for (let frame = activeTimingFrame.getStore(); frame; frame = frame.parent) {
+  for (let frame = current; frame; frame = frame.parent) {
+    if (frame.closed) break;
     if (durationMs !== undefined) {
       frame.totals.set(
         event.phase,
@@ -189,6 +245,7 @@ export async function measurePersonVmStartupTimingExcluded<T>(
     ...(explicit && { observer: explicit }),
     parent,
     totals: new Map(),
+    closed: false,
   };
   const startedAt = performance.now();
   try {
@@ -199,6 +256,12 @@ export async function measurePersonVmStartupTimingExcluded<T>(
     for (const phase of excludePhases) {
       excludedMs += frame.totals.get(phase) ?? 0;
     }
+    // Sever the closed frame so any long-lived async resources spawned inside
+    // work cannot retain ancestor frames/observers or emit late events.
+    frame.closed = true;
+    frame.observer = undefined;
+    frame.parent = undefined;
+    frame.totals.clear();
     emitPersonVmStartupTiming(
       buildEvent(Math.max(0, totalMs - excludedMs)),
       explicit,
