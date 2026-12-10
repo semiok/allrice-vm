@@ -798,6 +798,9 @@ export async function ensureGeneralEmployeeInstances(
     ? sql`and a.organization_id=${resolvedScope.organizationId} and a.workspace_id=${resolvedScope.workspaceId}
         and a.user_id=${actorId(resolvedScope)} and ${activeAssignmentPredicate(sql)} ${livePrincipal}`
     : sql``;
+  // Targetless ON CONFLICT DO NOTHING lets PostgreSQL arbitrate all overlapping
+  // unique constraints on allrice_employee_instances (pkey, tenant/owner keys,
+  // and partial general index) during concurrent speculative inserts.
   const inserted = await sql<
     {
       id: string;
@@ -812,7 +815,7 @@ export async function ensureGeneralEmployeeInstances(
     join allrice_employees e on e.id=a.employee_id
     where a.id=any(${ids}::uuid[]) ${eligible}
     order by a.id
-    on conflict(id) do nothing returning id,organization_id,workspace_id,owner_id`;
+    on conflict do nothing returning id,organization_id,workspace_id,owner_id`;
   const owned = resolvedScope
     ? sql`and i.organization_id=${resolvedScope.organizationId} and i.workspace_id=${resolvedScope.workspaceId}
         and i.owner_id=${actorId(resolvedScope)} and i.kind='general'`
