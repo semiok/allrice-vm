@@ -892,16 +892,11 @@ export function createProductionAccountModel(
           teamReturnTask.input.teamReturnAuthorization,
         );
         if (readTeamReturnPreference) {
-          const teamReturnRaw = await readPreferenceOutsidePg(proof.grantEpoch);
-          if (teamReturnRaw === null) throw new AccountAuthorityLeaseBusy();
-          if (
-            !teamReturnPreferenceMatches(
-              teamReturnRaw,
-              proof.preferenceRevision,
-            )
-          )
+          const raw = await readPreferenceOutsidePg(proof.grantEpoch);
+          if (raw === null) throw new AccountAuthorityLeaseBusy();
+          if (!teamReturnPreferenceMatches(raw, proof.preferenceRevision))
             return denied();
-          teamReturnPreferenceSnapshot = teamReturnRaw;
+          teamReturnPreferenceSnapshot = raw;
           teamReturnPreferencePinned = true;
         }
         teamPreference = {

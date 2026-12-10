@@ -3,7 +3,10 @@ import {
   AccountAuthorityLeaseBusy,
   awaitAccountAuthorityRead,
 } from '../../d-entry/account-stream-authority.js';
-import { lockAccountSchedules } from '../../native-web/production-account-schedules.js';
+import {
+  lockAccountSchedule,
+  lockAccountSchedules,
+} from '../../native-web/production-account-schedules.js';
 import {
   boundBusinessFirstWrite,
   type BusinessTransaction,
@@ -1969,7 +1972,18 @@ export function createProductionNativeModelExecution(
               preparedSchedule?.scheduleWriteCurrent ?? directGuard;
             if (owned.account) {
               if (!tx) return reject();
-              if (
+              if (ids.size === 1) {
+                const [id] = ids;
+                if (
+                  !(await lockAccountSchedule(
+                    tx,
+                    call.vm,
+                    call.native.sessionId,
+                    id!,
+                  ))
+                )
+                  throw new AccountAuthorityLeaseBusy();
+              } else if (
                 !(await lockAccountSchedules(
                   tx,
                   call.vm,
