@@ -206,7 +206,8 @@ async function fixture(t: {
       body: JSON.stringify({
         organizationId: scope.organizationId,
         ...(op !== 'bootstrap' &&
-          op !== 'prepare' && { accountId: scope.accountId }),
+          op !== 'prepare' &&
+          op !== 'first-entry' && { accountId: scope.accountId }),
         ...body,
       }),
     });
@@ -3510,5 +3511,135 @@ it('rejects waiting navigation when owner is replaced, peer closes, or account/l
     expect(reply.status).toBe(404);
     expect(performance.now() - switch2Start).toBeLessThan(500);
     expect(f.bootstrap).toHaveBeenCalledTimes(1);
+  }
+});
+
+it.for([
+  { operation: 'first-entry' as const, replyState: 'ready' as const },
+  { operation: 'first-entry' as const, replyState: 'preparing' as const },
+  { operation: 'prepare' as const, replyState: 'ready' as const },
+  { operation: 'prepare' as const, replyState: 'preparing' as const },
+])(
+  're-authenticates after $operation long poll ($replyState) and returns 401 when the session is revoked mid-wait',
+  async ({ operation, replyState }, t) => {
+    const f = await fixture(t);
+    const selection = {
+      workspaceId: f.scope.workspaceId,
+      employeeInstanceId: randomUUID(),
+      threadId: randomUUID(),
+    };
+    const entered = deferred<void>();
+    const release = deferred<void>();
+    let revoked = false;
+    f.authenticate.mockImplementation(async (token) => {
+      if (revoked) return null;
+      return token === 'fixture-original-web-session'
+        ? f.original
+        : { ...f.original, sessionId: randomUUID() };
+    });
+    if (operation === 'first-entry') {
+      f.owner.firstEntry = vi.fn(async (_ctx, _fields, signal) => {
+        entered.resolve();
+        await release.promise;
+        signal.throwIfAborted();
+        return replyState === 'ready'
+          ? { state: 'ready' as const, proofId: randomUUID() }
+          : { state: 'preparing' as const };
+      });
+    } else {
+      f.owner.prepare = vi.fn(async (_ctx, _fields, signal) => {
+        entered.resolve();
+        await release.promise;
+        signal.throwIfAborted();
+        return { state: replyState };
+      });
+    }
+    const payload =
+      operation === 'first-entry'
+        ? { workspaceId: f.scope.workspaceId, phase: 'prepare' }
+        : { selection };
+    const responsePromise = f.post(operation, payload);
+    await entered.promise;
+    // Revoke session during the bounded 8s long poll before the owner returns.
+    revoked = true;
+    release.resolve();
+    const response = await responsePromise;
+    expect(response.status).toBe(401);
+    const body = await response.json();
+    expect(body).not.toHaveProperty('state');
+    expect(body).not.toHaveProperty('proofId');
+    expect(f.authenticate.mock.calls.length).toBeGreaterThanOrEqual(3);
+  },
+);
+
+it.for(['first-entry', 'prepare'] as const)(
+  'aborts the owner signal when the HTTP client disconnects during a %s long poll',
+  async (operation, t) => {
+    const f = await fixture(t);
+    const selection = {
+      workspaceId: f.scope.workspaceId,
+      employeeInstanceId: randomUUID(),
+      threadId: randomUUID(),
+    };
+    const entered = deferred<AbortSignal>();
+    if (operation === 'first-entry') {
+      f.owner.firstEntry = vi.fn(async (_ctx, _fields, signal) => {
+        entered.resolve(signal);
+        await delay(30_000, undefined, { signal, ref: false });
+        return { state: 'preparing' as const };
+      });
+    } else {
+      f.owner.prepare = vi.fn(async (_ctx, _fields, signal) => {
+        entered.resolve(signal);
+        await delay(30_000, undefined, { signal, ref: false });
+        return { state: 'preparing' as const };
+      });
+    }
+    const client = new AbortController();
+    const payload =
+      operation === 'first-entry'
+        ? { workspaceId: f.scope.workspaceId, phase: 'prepare' }
+        : { selection };
+    const pending = f.post(operation, payload, undefined, client.signal);
+    const ownerSignal = await entered.promise;
+    expect(ownerSignal.aborted).toBe(false);
+    client.abort(Error('client-disconnected'));
+    await expect(pending).rejects.toThrow();
+    await vi.waitFor(() => expect(ownerSignal.aborted).toBe(true), {
+      timeout: 2_000,
+    });
+  },
+);
+
+it('calls owner.prepare with longPoll disabled on /bootstrap entry and LEASE_LOST recovery', async (t) => {
+  const f = await fixture(t);
+  const selection = {
+    workspaceId: f.scope.workspaceId,
+    employeeInstanceId: randomUUID(),
+    threadId: randomUUID(),
+  };
+  const prepare = vi
+    .fn<NonNullable<DEntryAccountWorkbenchOwner['prepare']>>()
+    .mockResolvedValueOnce({ state: 'preparing' })
+    .mockResolvedValueOnce({ state: 'ready' })
+    .mockResolvedValueOnce({ state: 'preparing' });
+  const bootstrap = vi
+    .spyOn(f.owner, 'bootstrap')
+    .mockRejectedValueOnce(new PersonVmError('LEASE_LOST'));
+  f.owner.prepare = prepare;
+
+  const cold = await f.post('bootstrap', { selection });
+  expect(cold.status).toBe(202);
+  expect(await cold.json()).toEqual({ state: 'preparing' });
+  expect(bootstrap).not.toHaveBeenCalled();
+
+  const lost = await f.post('bootstrap', { selection });
+  expect(lost.status).toBe(202);
+  expect(await lost.json()).toEqual({ state: 'preparing' });
+  expect(bootstrap).toHaveBeenCalledTimes(1);
+
+  expect(prepare).toHaveBeenCalledTimes(3);
+  for (const call of prepare.mock.calls) {
+    expect(call[3]).toEqual({ longPoll: false });
   }
 });
