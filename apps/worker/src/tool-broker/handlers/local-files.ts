@@ -9,6 +9,7 @@ import {
   type LocalFileToolArguments,
 } from '@allrice/contracts';
 import { LocalStorageAdapter } from '@allrice/storage';
+import { managedFileDownloadUrl } from '../../config.js';
 import type { RiceToolHandler } from '../types.js';
 import { waitForLocalAdmission } from './local-admission.js';
 
@@ -55,7 +56,9 @@ export const executeLocalFileTool: RiceToolHandler = async ({
               {
                 objectId: file.objectId,
                 fileName: publication?.fileName ?? file.fileName,
-                url: `/api/v1/files/${file.objectId}/download?name=${encodeURIComponent(publication?.fileName ?? file.fileName)}`,
+                url: managedFileDownloadUrl(file.objectId, {
+                  fileName: publication?.fileName ?? file.fileName,
+                }),
               },
             ],
           }

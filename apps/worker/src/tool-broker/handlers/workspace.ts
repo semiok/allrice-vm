@@ -24,6 +24,7 @@ import { inspectOffice } from '../../office/inspect.js';
 import { officeMediaTypes, type OfficeFormat } from '../../office/package.js';
 import { parseDocument } from '../../document-reader.js';
 import { readPdfLocally } from '../../document-read-local.js';
+import { managedFileDownloadUrl } from '../../config.js';
 import { confirmToolFailure, HandlerError } from '../../errors.js';
 import { limitValue, stringValue } from '../input-values.js';
 import type { RiceToolExecutionInput, RiceToolHandler } from '../types.js';
@@ -119,7 +120,9 @@ export const listWorkspaceFiles: RiceToolHandler = async ({
     modelContent: JSON.stringify(
       files.map((file) => ({
         ...file,
-        downloadUrl: `/api/v1/files/${file.id}/download?name=${encodeURIComponent(file.fileName)}`,
+        downloadUrl: managedFileDownloadUrl(file.id, {
+          fileName: file.fileName,
+        }),
       })),
     ),
     summary: `找到 ${files.length} 个可访问文件`,
@@ -206,7 +209,9 @@ export const readWorkspaceFile: RiceToolHandler = async ({
   return {
     modelContent: JSON.stringify({
       id: file.object.id,
-      downloadUrl: `/api/v1/files/${file.object.id}/download?name=${encodeURIComponent(file.fileName)}`,
+      downloadUrl: managedFileDownloadUrl(file.object.id, {
+        fileName: file.fileName,
+      }),
       fileName: file.fileName,
       mediaType: file.object.mediaType,
       content: content.slice(offset, offset + limit),

@@ -1,7 +1,11 @@
 import { createHash } from 'node:crypto';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createBoundedDeliveryRepair } from './repair.js';
 import type { DeliverySnapshot } from './policy.js';
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+});
 
 const id = (n: number) =>
   '00000000-0000-4000-8000-' + String(n).padStart(12, '0');
@@ -128,6 +132,41 @@ describe('private final delivery repair proposal', () => {
     });
     expect(await f.port.inspect(candidate('未核实的业务结论'))).toMatchObject({
       decision: 'pass',
+    });
+  });
+  it('accepts same-origin absolute links and emits absolute repair references when ALLRICE_PUBLIC_URL is configured', async () => {
+    vi.stubEnv('ALLRICE_PUBLIC_URL', 'https://allrice.bplabs.xyz');
+    const f = fixture();
+    const absoluteValid = candidate(
+      `[下载](https://allrice.bplabs.xyz/api/v1/files/${file.objectId}/download?name=report.html)`,
+    );
+    expect(await f.port.inspect(absoluteValid)).toMatchObject({
+      decision: 'pass',
+      references: [],
+    });
+    expect(await f.port.inspect(invalid)).toMatchObject({
+      decision: 'repair',
+      issues: ['invalid_delivery_link'],
+      references: [
+        {
+          ...file,
+          displayName: '经营复盘.docx',
+          downloadUrl: `https://allrice.bplabs.xyz/api/v1/files/${file.objectId}/download`,
+        },
+      ],
+    });
+    const foreignOrScript = candidate(
+      `[外域](https://evil.example/api/v1/files/${file.objectId}/download)\n[脚本](javascript:alert(1))`,
+    );
+    expect(await f.port.inspect(foreignOrScript)).toMatchObject({
+      decision: 'repair',
+      issues: ['invalid_delivery_link'],
+      references: [
+        {
+          ...file,
+          downloadUrl: `https://allrice.bplabs.xyz/api/v1/files/${file.objectId}/download`,
+        },
+      ],
     });
   });
   it('cannot repair missing cache or missing artifacts by changing the reply', async () => {

@@ -11,8 +11,9 @@ import {
   ordinaryFileCitationCandidates,
 } from './policy.js';
 import { createDeliveryMarkup } from './markup.js';
+import { projectFinalDeliveryManagedLinks } from './projection.js';
 import { createDeliveryRepairInspection } from './repair.js';
-import { normalizeAllRiceManagedFileLinks } from '../harness/dsh/tool-bridge.js';
+import { configuredPublicOrigin, parseTrustedPublicOrigin } from '../config.js';
 import { bindCheckedFinalDeliveryCommitGuard } from './checked-delivery.js';
 import { createHash } from 'node:crypto';
 import { HandlerError } from '../errors.js';
@@ -27,7 +28,10 @@ function finalDeliveryUnavailable(): never {
 }
 
 /** Worker-owned composition for the admitted root Run. */
-export function createRunDeliveryPort(authority: RunDeliveryAuthority) {
+export function createRunDeliveryPort(
+  authority: RunDeliveryAuthority,
+  options: { publicOrigin?: string | null } = {},
+) {
   const captured = structuredClone(authority);
   let checked:
     | {
@@ -36,10 +40,25 @@ export function createRunDeliveryPort(authority: RunDeliveryAuthority) {
         citationIds: string[];
       }
     | undefined;
-  const citationIds = (text = '') =>
-    ordinaryFileCitationCandidates(text, createDeliveryMarkup());
-  const readSnapshot = (text?: string) =>
-    readDeliverySnapshot(captured, citationIds(text));
+  const resolvedPublicOrigin = () =>
+    options.publicOrigin !== undefined
+      ? parseTrustedPublicOrigin(options.publicOrigin)
+      : configuredPublicOrigin();
+  const managedOriginsFor = (publicOrigin: string | null) =>
+    publicOrigin ? [publicOrigin] : [];
+  const citationIds = (
+    text = '',
+    managedOrigins = managedOriginsFor(resolvedPublicOrigin()),
+  ) =>
+    ordinaryFileCitationCandidates(
+      text,
+      createDeliveryMarkup(),
+      managedOrigins,
+    );
+  const readSnapshot = (
+    text?: string,
+    managedOrigins = managedOriginsFor(resolvedPublicOrigin()),
+  ) => readDeliverySnapshot(captured, citationIds(text, managedOrigins));
   const readOrigin = () => readRunDeliveryReplyOrigin(captured);
   return {
     rootRunId: captured.rootRunId,
@@ -57,13 +76,17 @@ export function createRunDeliveryPort(authority: RunDeliveryAuthority) {
         ordinaryReferenceObjectIds: citationIds(candidate),
       }),
     async inspect(candidate: unknown) {
-      const facts = await readSnapshot();
+      const publicOrigin = resolvedPublicOrigin();
+      const managedOrigins = managedOriginsFor(publicOrigin);
+      const facts = await readSnapshot(undefined, managedOrigins);
       const origin = await readOrigin();
       if (!origin) finalDeliveryUnavailable();
       return createDeliveryRepairInspection({
         nativeSessionId: origin.nativeSessionId,
         scope: facts.scope,
-        read: readSnapshot,
+        managedOrigins,
+        publicOrigin,
+        read: (text) => readSnapshot(text, managedOrigins),
         assertAuthority: async () => {
           if (!(await readOrigin())) finalDeliveryUnavailable();
         },
@@ -71,6 +94,8 @@ export function createRunDeliveryPort(authority: RunDeliveryAuthority) {
     },
     async check(candidate: FinalDeliveryCandidate) {
       checked = undefined;
+      const publicOrigin = resolvedPublicOrigin();
+      const managedOrigins = managedOriginsFor(publicOrigin);
       const origin = await readOrigin();
       if (
         !origin ||
@@ -83,15 +108,20 @@ export function createRunDeliveryPort(authority: RunDeliveryAuthority) {
         !Number.isSafeInteger(candidate.durableSeq) ||
         candidate.durableSeq! < 1 ||
         candidate.projectedText !==
-          normalizeAllRiceManagedFileLinks(candidate.nativeText)
+          projectFinalDeliveryManagedLinks(candidate.nativeText, {
+            publicOrigin,
+          })
       )
         finalDeliveryUnavailable();
-      const snapshot = await readSnapshot(candidate.projectedText);
+      const snapshot = await readSnapshot(
+        candidate.projectedText,
+        managedOrigins,
+      );
       const policy = {
         snapshot,
         expectedScope: snapshot.scope,
         markup: createDeliveryMarkup(),
-        managedOrigins: [],
+        managedOrigins,
       };
       const native = checkFinalDelivery({
         ...policy,
@@ -115,7 +145,7 @@ export function createRunDeliveryPort(authority: RunDeliveryAuthority) {
       if (decision.status === 'valid')
         checked = {
           origin,
-          citationIds: citationIds(candidate.projectedText),
+          citationIds: citationIds(candidate.projectedText, managedOrigins),
           proof: {
             nativeSessionId: candidate.nativeSessionId,
             publicMessageId: candidate.publicMessageId!,

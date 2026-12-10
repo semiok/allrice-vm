@@ -12,6 +12,7 @@ import {
 } from '@allrice/contracts';
 import { readResolvedProject } from '@allrice/project-runtime';
 import { LocalStorageAdapter } from '@allrice/storage';
+import { qualifyArtifactDownloadUrls } from '../../config.js';
 import { HandlerError, confirmToolFailure } from '../../errors.js';
 import { runCloudCommandOperation } from '../../cloud-runner/executor.js';
 import { requireSuccessfulCloudCommand } from '../../cloud-runner/tool-result.js';
@@ -43,13 +44,15 @@ export const runProjectResolution: RiceToolHandler = async ({
     );
   }
   if (result.status === 'failed' && result.stopped && result.cleanupConfirmed) {
-    const diagnostic = await publishProjectResolutionDiagnostics(
-      {
-        context: input.context,
-        sessionId: input.sessionId!,
-        operationId: result.operationId,
-      },
-      storage,
+    const diagnostic = qualifyArtifactDownloadUrls(
+      await publishProjectResolutionDiagnostics(
+        {
+          context: input.context,
+          sessionId: input.sessionId!,
+          operationId: result.operationId,
+        },
+        storage,
+      ),
     );
     const code =
       result.errorCode ??

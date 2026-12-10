@@ -20,6 +20,7 @@ import {
   cloudToolchainImageV1,
 } from '@allrice/contracts';
 import { LocalStorageAdapter } from '@allrice/storage';
+import { qualifyArtifactDownloadUrls } from '../../config.js';
 import { HandlerError } from '../../errors.js';
 import { projectLockPlatformMessage } from './project-lock-message.js';
 import type { RiceToolHandler } from '../types.js';
@@ -243,9 +244,11 @@ export const runProjectWorkspace: RiceToolHandler = async ({
         }
         const artifacts =
           result.status === 'succeeded' && command.outputs?.length
-            ? await publishLocalProjectArtifacts(
-                { context: input.context, operationId: result.operationId },
-                storage,
+            ? qualifyArtifactDownloadUrls(
+                await publishLocalProjectArtifacts(
+                  { context: input.context, operationId: result.operationId },
+                  storage,
+                ),
               )
             : [];
         const evidence = result.evidence as {
@@ -332,18 +335,20 @@ export const runProjectWorkspace: RiceToolHandler = async ({
         summary: `云端项目执行 · ${result.status}`,
       };
     }
-    const result = await executeProjectWorkspace(
-      {
-        context: input.context,
-        sessionId: input.sessionId,
-        callId: input.call.id,
-        worker: {
-          attempt: input.managedBrowserJobAttempt,
-          leaseToken: input.managedBrowserJobLeaseToken,
+    const result = qualifyArtifactDownloadUrls(
+      await executeProjectWorkspace(
+        {
+          context: input.context,
+          sessionId: input.sessionId,
+          callId: input.call.id,
+          worker: {
+            attempt: input.managedBrowserJobAttempt,
+            leaseToken: input.managedBrowserJobLeaseToken,
+          },
+          arguments: args,
         },
-        arguments: args,
-      },
-      new LocalStorageAdapter(input.storageRoot),
+        new LocalStorageAdapter(input.storageRoot),
+      ),
     );
     return {
       modelContent: JSON.stringify({

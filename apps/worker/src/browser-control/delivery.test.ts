@@ -1,6 +1,10 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { BrowserObservationSchema } from '@allrice/contracts';
 import { browserScreenshotDelivery } from './delivery.js';
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+});
 const observation = BrowserObservationSchema.parse({
   version: 1,
   id: '00000000-0000-4000-8000-000000000001',
@@ -26,6 +30,25 @@ describe('browser screenshot delivery', () => {
       '/api/v1/files/00000000-0000-4000-8000-000000000003/download?name=browser-00000000-0000-4000-8000-000000000001.png',
     );
     expect(result.screenshot?.mediaType).toBe('image/png');
+  });
+  it('qualifies screenshot downloadUrl with ALLRICE_PUBLIC_URL when configured and fails closed on invalid origins', () => {
+    vi.stubEnv('ALLRICE_PUBLIC_URL', 'https://allrice.bplabs.xyz/');
+    const absolute = browserScreenshotDelivery({
+      status: 'succeeded',
+      observation,
+    });
+    expect(absolute.screenshot?.downloadUrl).toBe(
+      'https://allrice.bplabs.xyz/api/v1/files/00000000-0000-4000-8000-000000000003/download?name=browser-00000000-0000-4000-8000-000000000001.png',
+    );
+
+    vi.stubEnv('ALLRICE_PUBLIC_URL', 'javascript:alert(1)');
+    const fallback = browserScreenshotDelivery({
+      status: 'succeeded',
+      observation,
+    });
+    expect(fallback.screenshot?.downloadUrl).toBe(
+      '/api/v1/files/00000000-0000-4000-8000-000000000003/download?name=browser-00000000-0000-4000-8000-000000000001.png',
+    );
   });
   it('never delivers an old or missing screenshot on a non-success receipt', () => {
     expect(

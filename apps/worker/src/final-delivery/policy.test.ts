@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { createDeliveryMarkup } from './markup.js';
 import {
   checkFinalDelivery,
+  ordinaryFileCitationCandidates,
   type ArtifactIdentity,
   type DeliveryArtifact,
   type DeliveryMarkup,
@@ -493,6 +494,39 @@ describe('deterministic final delivery policy', () => {
       check('[file](' + origin + '/api/v1/files/' + artifact().objectId + ')')
         .status,
     ).toBe('valid');
+  });
+
+  it('rejects javascript/vbscript/data links, protocol-relative managed links, and tampered objectIds on the trusted origin', () => {
+    const validLink = `[file](${origin}/api/v1/files/${artifact().objectId}/download)`;
+    for (const unsafe of [
+      '[click](javascript:alert(1))',
+      '[click](JAVASCRIPT:alert(1))',
+      `[click](javascript:/api/v1/files/${artifact().objectId}/download)`,
+      '[click](vbscript:msgbox(1))',
+      '[click](data:text/html,<script>alert(1)</script>)',
+      `[click](//allrice.example.test/api/v1/files/${artifact().objectId}/download)`,
+      `[click](https://allrice.example.test:8443/api/v1/files/${artifact().objectId}/download)`,
+      `[click](http://allrice.example.test/api/v1/files/${artifact().objectId}/download)`,
+      `[click](${origin}/api/v1/files/${id(999)}/download)`,
+    ]) {
+      const decision = check(`${validLink}\n\n${unsafe}`);
+      expect(decision.status).toBe('invalid_response');
+      expect(codes(decision)).toContain('invalid_delivery_link');
+    }
+  });
+
+  it('extracts ordinary file citation candidates from same-origin absolute URLs while ignoring foreign or unsafe links', () => {
+    const ownId = id(77);
+    const foreignId = id(78);
+    const text = [
+      `[同源资料](${origin}/api/v1/files/${ownId}/download?name=ref.txt)`,
+      `[外域伪造](https://evil.example/api/v1/files/${foreignId}/download)`,
+      '[脚本](javascript:alert(1))',
+    ].join('\n');
+    expect(ordinaryFileCitationCandidates(text, markup, [origin])).toEqual([
+      ownId,
+    ]);
+    expect(ordinaryFileCitationCandidates(text, markup, [])).toEqual([]);
   });
 
   it('accepts identity-preserving separator escapes and the existing sandbox prefix only', () => {

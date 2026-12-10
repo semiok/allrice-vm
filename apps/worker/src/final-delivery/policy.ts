@@ -75,7 +75,7 @@ export interface MarkdownNode {
   identifier?: string;
   value?: string;
   children?: readonly MarkdownNode[];
-  position?: { start?: { offset?: number } };
+  position?: { start?: { offset?: number }; end?: { offset?: number } };
 }
 
 export interface HtmlLink {
@@ -248,6 +248,67 @@ type LinkTarget =
   | { type: 'managed'; objectId: string }
   | { type: 'invalid'; reason: string };
 
+export function parseManagedOrigins(
+  managedOrigins: readonly string[],
+): ReadonlySet<string> {
+  return new Set(
+    managedOrigins.map((origin) => {
+      const url = new URL(origin);
+      if (
+        !['http:', 'https:'].includes(url.protocol) ||
+        url.username ||
+        url.password ||
+        url.pathname !== '/' ||
+        url.search ||
+        url.hash
+      )
+        throw Error('managed_origin_invalid');
+      return url.origin;
+    }),
+  );
+}
+
+/**
+ * Resolves a relative managed file destination (including separator escapes and
+ * optional `sandbox:` prefix) to a canonical same-origin `http(s)://<origin>/api/v1/files/<uuid>...`
+ * URL. Returns `null` for non-relative, foreign-origin, malformed, or unsupported URLs.
+ */
+export function resolveRelativeManagedFileLink(
+  href: string,
+  origin: string,
+): string | null {
+  const escaped = href.replace(/\\+\//g, '/');
+  if (/^[／＼]api(?:[／/\\?#]|$)/i.test(escaped)) return null;
+  const sandbox = escaped.startsWith('sandbox:/api/v1/files/')
+    ? escaped.slice('sandbox:'.length)
+    : escaped;
+  const relative =
+    !/^[a-z][a-z0-9+.-]*:/i.test(sandbox) && !sandbox.startsWith('//');
+  if (!relative) return null;
+  let url: URL;
+  try {
+    url = new URL(sandbox, origin);
+  } catch {
+    return null;
+  }
+  if (
+    url.origin !== origin ||
+    !['http:', 'https:'].includes(url.protocol) ||
+    url.username ||
+    url.password ||
+    url.hash
+  )
+    return null;
+  const match = /^\/api\/v1\/files\/([a-fA-F0-9-]{36})(?:\/download)?$/.exec(
+    url.pathname,
+  );
+  if (!match || !UUID.test(match[1]!)) return null;
+  if ([...url.searchParams.keys()].some((name) => name !== 'name')) return null;
+  return url.href;
+}
+
+const UNSAFE_LINK_SCHEMES = new Set(['javascript:', 'vbscript:', 'data:']);
+
 function managedTarget(href: string, origins: ReadonlySet<string>): LinkTarget {
   // Match the already-supported separator escaping, but never repair IDs or fullwidth placeholders.
   const escaped = href.replace(/\\+\//g, '/');
@@ -264,11 +325,15 @@ function managedTarget(href: string, origins: ReadonlySet<string>): LinkTarget {
       ? { type: 'invalid', reason: 'malformed_managed_url' }
       : { type: 'external' };
   }
-  const relative =
-    !/^[a-z][a-z0-9+.-]*:/i.test(sandbox) && !sandbox.startsWith('//');
-  const ownOrigin = relative || origins.has(url.origin);
+  if (UNSAFE_LINK_SCHEMES.has(url.protocol))
+    return { type: 'invalid', reason: 'unsupported_link_scheme' };
+  const protocolRelative = sandbox.startsWith('//');
+  const relative = !/^[a-z][a-z0-9+.-]*:/i.test(sandbox) && !protocolRelative;
+  const ownOrigin = relative || (!protocolRelative && origins.has(url.origin));
   const filePath = /^\/api\/v1\/files(?:\/|$)/i.test(url.pathname);
   const apiPath = /^\/api(?:\/|$)/i.test(url.pathname);
+  if (protocolRelative && filePath)
+    return { type: 'invalid', reason: 'unsupported_managed_url' };
   if (!ownOrigin && !filePath) return { type: 'external' };
   if (!apiPath) return { type: 'external' };
   if (!ownOrigin) return { type: 'invalid', reason: 'foreign_managed_origin' };
@@ -296,13 +361,15 @@ function managedTarget(href: string, origins: ReadonlySet<string>): LinkTarget {
 export function ordinaryFileCitationCandidates(
   text: string,
   markup: DeliveryMarkup,
+  managedOrigins: readonly string[] = [],
 ): string[] {
   if (Buffer.byteLength(text, 'utf8') > MAX_TEXT_BYTES)
     throw Error('candidate_byte_limit');
+  const origins = parseManagedOrigins(managedOrigins);
   return [
     ...new Set(
       readLinks(text, markup).flatMap((link) => {
-        const target = managedTarget(link.href, new Set());
+        const target = managedTarget(link.href, origins);
         return target.type === 'managed' ? [target.objectId] : [];
       }),
     ),
@@ -491,21 +558,7 @@ export function checkFinalDelivery(input: {
       issue({ code: 'empty_response', reason: 'empty_candidate' });
     if (Buffer.byteLength(input.candidate, 'utf8') > MAX_TEXT_BYTES)
       throw Error('candidate_byte_limit');
-    const origins = new Set(
-      input.managedOrigins.map((origin) => {
-        const url = new URL(origin);
-        if (
-          !['http:', 'https:'].includes(url.protocol) ||
-          url.username ||
-          url.password ||
-          url.pathname !== '/' ||
-          url.search ||
-          url.hash
-        )
-          throw Error('managed_origin_invalid');
-        return url.origin;
-      }),
-    );
+    const origins = parseManagedOrigins(input.managedOrigins);
     for (const link of readLinks(input.candidate, input.markup)) {
       const target = managedTarget(link.href, origins);
       if (target.type === 'external') continue;
