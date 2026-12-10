@@ -30,7 +30,7 @@ import {
   BrandMediaExportInputSchema,
   BrandMediaExportResultSchema,
   BrandMediaImagesSchema,
-  BrandMediaPublishedLinksSchema,
+  BrandMediaPublishedLinksInputSchema,
   BrandMediaPublicationSchema,
   BrandMediaReadInputSchema,
   BrandMediaReadResultSchema,
@@ -605,9 +605,9 @@ describe('P3 exact module contracts', () => {
     ).toBe(false);
   });
 
-  it('rejects non-http(s), whitespace and control characters in published links and validates export schemas strictly', () => {
+  it('rejects non-http(s), whitespace and control characters in publish link inputs and validates export schemas strictly', () => {
     expect(
-      BrandMediaPublishedLinksSchema.parse({
+      BrandMediaPublishedLinksInputSchema.parse({
         wechat: 'https://mp.weixin.qq.com/s/valid-post?id=1',
         xiaohongshu: 'http://www.xiaohongshu.com/explore/abc',
       }),
@@ -616,7 +616,7 @@ describe('P3 exact module contracts', () => {
       xiaohongshu: 'http://www.xiaohongshu.com/explore/abc',
     });
     expect(
-      BrandMediaPublishedLinksSchema.parse({
+      BrandMediaPublishedLinksInputSchema.parse({
         wechat: null,
         xiaohongshu: null,
       }),
@@ -640,10 +640,15 @@ describe('P3 exact module contracts', () => {
       'data:text/html,<h1>x</h1>',
       'https://example.com/' + 'a'.repeat(2050),
     ]) {
+      const links = { wechat: invalidUrl, xiaohongshu: null };
+      expect(BrandMediaPublishedLinksInputSchema.safeParse(links).success).toBe(
+        false,
+      );
       expect(
-        BrandMediaPublishedLinksSchema.safeParse({
-          wechat: invalidUrl,
-          xiaohongshu: null,
+        BrandMediaUserCommandSchema.safeParse({
+          ...command,
+          operation: 'article.publication',
+          change: { action: 'publish', links },
         }).success,
       ).toBe(false);
     }

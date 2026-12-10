@@ -20,7 +20,7 @@ import {
   TextShimmer,
 } from '@deepseek-ai/dsh-client-ui-primitives';
 import {
-  BrandMediaPublishedLinksSchema,
+  BrandMediaPublishedLinksInputSchema,
   BrandMediaPublicationPlatformSchema,
   platformFileMaximumBytes,
   type BrandMediaAiInput,
@@ -343,7 +343,8 @@ function validatePublishedLink(raw: string): {
 } {
   const trimmed = raw.trim();
   if (!trimmed) return { value: null, error: '' };
-  const parsed = BrandMediaPublishedLinksSchema.shape.wechat.safeParse(trimmed);
+  const parsed =
+    BrandMediaPublishedLinksInputSchema.shape.wechat.safeParse(trimmed);
   if (!parsed.success) {
     return {
       value: null,

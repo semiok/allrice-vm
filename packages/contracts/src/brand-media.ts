@@ -89,6 +89,13 @@ const timezone = text(64).refine((value) => {
 export const BrandMediaScheduleSchema = z
   .object({ plannedAt: TimestampSchema, timezone })
   .strict();
+const publishedUrl = z.url({ protocol: /^https?$/ });
+export const BrandMediaPublishedLinksSchema = z
+  .object({
+    wechat: publishedUrl.nullable(),
+    xiaohongshu: publishedUrl.nullable(),
+  })
+  .strict();
 function hasWhitespaceOrControlChar(value: string) {
   if (/\s/.test(value)) return true;
   for (let index = 0; index < value.length; index++) {
@@ -97,7 +104,10 @@ function hasWhitespaceOrControlChar(value: string) {
   }
   return false;
 }
-const publishedUrl = z
+/** Strict user-input URL schema for publish commands and UI validation, kept
+ * separate from BrandMediaPublishedLinksSchema so published 0.2.0/0.3.0 tool
+ * output JSON schemas and digests stay byte-for-byte immutable. */
+const publishedUrlInput = z
   .string()
   .max(2048)
   .refine(
@@ -108,11 +118,11 @@ const publishedUrl = z
     (value) => !value.includes('\\') && /^https?:\/\/[^/]/i.test(value),
     'URL must specify a valid http:// or https:// host without backslashes',
   )
-  .pipe(z.url({ protocol: /^https?$/ }));
-export const BrandMediaPublishedLinksSchema = z
+  .pipe(publishedUrl);
+export const BrandMediaPublishedLinksInputSchema = z
   .object({
-    wechat: publishedUrl.nullable(),
-    xiaohongshu: publishedUrl.nullable(),
+    wechat: publishedUrlInput.nullable(),
+    xiaohongshu: publishedUrlInput.nullable(),
   })
   .strict();
 export const BrandMediaPublicationPlatformSchema =
@@ -211,7 +221,7 @@ export const BrandMediaPublicationChangeSchema = z.discriminatedUnion(
     z
       .object({
         action: z.literal('publish'),
-        links: BrandMediaPublishedLinksSchema,
+        links: BrandMediaPublishedLinksInputSchema,
       })
       .strict(),
     z.object({ action: z.literal('unpublish') }).strict(),
