@@ -14,6 +14,10 @@ import {
 import { DEntryDependencyUnavailable } from './release-policy';
 
 const prewarmHttpTimeoutMs = 15_000;
+// Worker preparation endpoints long-poll up to 8s before returning 'preparing'.
+// Allow 12s for Next.js observation (8s long-poll + 4s re-auth/RTT headroom),
+// staying strictly inside prewarmHttpTimeoutMs (15s) and browser prepare (13s).
+const accountPreparationObserveTimeoutMs = 12_000;
 const accountBootstrapHttpTimeoutMs = 15_000;
 const accountCreateHttpTimeoutMs = 15_000;
 
@@ -191,8 +195,12 @@ export function requestAccountWorkbench(
   };
   if (preparation) {
     // Once the Web entry has sent the admitted request, a tab disconnect or a
-    // short status deadline ends only the observer. The Worker can still
-    // verify its authority and take ownership of the physical startup.
+    // short status deadline (such as SSR primeAccountEntry's 800 ms abort) ends
+    // only the Next.js observer, not the upstream request bound to
+    // AbortSignal.timeout(prewarmHttpTimeoutMs). This is intentional so the
+    // Worker can verify authority and take ownership of the physical startup;
+    // the bounded trade-off is at most one extra 8 s in-memory long-poll wait
+    // on the Worker per page load when an attempt is already preparing.
     const upstream = requestWorker(
       AbortSignal.timeout(prewarmHttpTimeoutMs),
       target,
@@ -200,7 +208,7 @@ export function requestAccountWorkbench(
     );
     const observing = AbortSignal.any([
       input.signal,
-      AbortSignal.timeout(4_000),
+      AbortSignal.timeout(accountPreparationObserveTimeoutMs),
     ]);
     return new Promise<Response>((resolve, reject) => {
       const listener = addAbortListener(observing, () => {

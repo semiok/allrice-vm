@@ -637,6 +637,7 @@ export interface DEntryAccountWorkbenchOwner {
     context: RequestContext,
     fields: z.infer<typeof accountPreparationRequest>,
     signal: AbortSignal,
+    options?: { longPoll?: boolean },
   ): Promise<z.infer<typeof accountPreparationResult>>;
   firstEntry?(
     context: RequestContext,
@@ -1587,8 +1588,11 @@ export function createDEntryAccountWorkbenchHandlers(
         await dependencies.assertOpen();
         if (owner.prepare) {
           const fields = accountPreparationRequest.parse({ selection });
+          // Bootstrap must return 202 immediately on a cold host rather than
+          // holding an 8s long poll without post-wait re-auth or risking
+          // accountBootstrapHttpTimeoutMs (15s).
           const value = accountPreparationResult.parse(
-            await owner.prepare(login, fields, signal),
+            await owner.prepare(login, fields, signal, { longPoll: false }),
           );
           if (value.state !== 'ready') {
             await publishJson(login, undefined, signal, value, {
@@ -1640,7 +1644,7 @@ export function createDEntryAccountWorkbenchHandlers(
           if (!owner.prepare || !accountNeedsPreparation(error)) throw error;
           const fields = accountPreparationRequest.parse({ selection });
           const next = accountPreparationResult.parse(
-            await owner.prepare(login, fields, signal),
+            await owner.prepare(login, fields, signal, { longPoll: false }),
           );
           if (next.state === 'ready') {
             if (

@@ -31,6 +31,7 @@ vi.mock('@allrice/database', async (original) => ({
   assertDEntryAccountHostReader: vi.fn(),
   assertDEntryBrandMediaCutoverAdmission: vi.fn(),
   authorizeSessionHistoryOwner: vi.fn(),
+  createDEntryFirstEmployee: vi.fn(),
   findExistingDEntryAccountThread: vi.fn(),
   openDEntryAccountThread: vi.fn(),
   isDEntryFirstEmployee: vi.fn(),
@@ -339,54 +340,60 @@ it.each(['replacement', 'shutdown'] as const)(
   },
 );
 
-it('joins one admitted cold start across requests after the initiating browser disconnects', async () => {
-  const f = await fixture();
-  if (!f.owner.prepare) throw Error('Missing account preparation');
-  const selection = {
-    workspaceId: f.root.workspaceId,
-    employeeInstanceId: f.root.employeeInstanceId,
-    threadId: f.root.threadId,
-  };
-  const request = new AbortController();
-  const boot = deferred<void>();
-  f.start.mockReturnValueOnce(boot.promise);
-  f.resolve.mockRejectedValue(new PersonVmError('LEASE_CONFLICT'));
-  vi.mocked(database.requireDEntryNativeIdentity).mockResolvedValue(f.identity);
-  try {
-    await expect(
-      f.owner.prepare(f.context, { selection }, request.signal),
-    ).resolves.toEqual({ state: 'preparing' });
-    expect(f.start).toHaveBeenCalledTimes(1);
-    request.abort();
-    const [, startupSignal] = f.start.mock.calls[0]!;
-    expect(startupSignal.aborted).toBe(false);
-    const refreshedLogin = { ...f.context, sessionId: randomUUID() };
-    await expect(
-      f.owner.prepare(refreshedLogin, { selection }, f.lifetime),
-    ).resolves.toEqual({ state: 'preparing' });
-    expect(f.start).toHaveBeenCalledTimes(1);
-    expect(database.requireDEntryNativeIdentity).toHaveBeenCalledWith(
-      refreshedLogin,
-      selection,
+it(
+  'joins one admitted cold start across requests after the initiating browser disconnects',
+  { timeout: 15_000 },
+  async () => {
+    const f = await fixture();
+    if (!f.owner.prepare) throw Error('Missing account preparation');
+    const selection = {
+      workspaceId: f.root.workspaceId,
+      employeeInstanceId: f.root.employeeInstanceId,
+      threadId: f.root.threadId,
+    };
+    const request = new AbortController();
+    const boot = deferred<void>();
+    f.start.mockReturnValueOnce(boot.promise);
+    f.resolve.mockRejectedValue(new PersonVmError('LEASE_CONFLICT'));
+    vi.mocked(database.requireDEntryNativeIdentity).mockResolvedValue(
+      f.identity,
     );
-    vi.mocked(database.requireDEntryNativeIdentity).mockRejectedValueOnce(
-      new database.DataAccessError('authorization_denied'),
-    );
-    await expect(
-      f.owner.prepare(refreshedLogin, { selection }, f.lifetime),
-    ).rejects.toMatchObject({ code: 'authorization_denied' });
-    f.resolve.mockResolvedValue(f.host);
-    boot.resolve();
-    await expect(
-      f.owner.prepare(refreshedLogin, { selection }, f.lifetime),
-    ).resolves.toEqual({ state: 'ready' });
-    expect(f.start).toHaveBeenCalledTimes(1);
-  } finally {
-    boot.resolve();
-    vi.mocked(database.requireDEntryNativeIdentity).mockReset();
-    await f.owner.close();
-  }
-});
+    try {
+      await expect(
+        f.owner.prepare(f.context, { selection }, request.signal),
+      ).resolves.toEqual({ state: 'preparing' });
+      expect(f.start).toHaveBeenCalledTimes(1);
+      request.abort();
+      const [, startupSignal] = f.start.mock.calls[0]!;
+      expect(startupSignal.aborted).toBe(false);
+      const refreshedLogin = { ...f.context, sessionId: randomUUID() };
+      await expect(
+        f.owner.prepare(refreshedLogin, { selection }, f.lifetime),
+      ).resolves.toEqual({ state: 'preparing' });
+      expect(f.start).toHaveBeenCalledTimes(1);
+      expect(database.requireDEntryNativeIdentity).toHaveBeenCalledWith(
+        refreshedLogin,
+        selection,
+      );
+      vi.mocked(database.requireDEntryNativeIdentity).mockRejectedValueOnce(
+        new database.DataAccessError('authorization_denied'),
+      );
+      await expect(
+        f.owner.prepare(refreshedLogin, { selection }, f.lifetime),
+      ).rejects.toMatchObject({ code: 'authorization_denied' });
+      f.resolve.mockResolvedValue(f.host);
+      boot.resolve();
+      await expect(
+        f.owner.prepare(refreshedLogin, { selection }, f.lifetime),
+      ).resolves.toEqual({ state: 'ready' });
+      expect(f.start).toHaveBeenCalledTimes(1);
+    } finally {
+      boot.resolve();
+      vi.mocked(database.requireDEntryNativeIdentity).mockReset();
+      await f.owner.close();
+    }
+  },
+);
 
 it('keeps the wake demand after idle stop owns the VM lease and the page disconnects', async () => {
   const f = await fixture();
@@ -456,7 +463,7 @@ it('keeps a first-entry wake through an idle lease without waiting for a second 
 
 it.each(['first account', 'retained employee account'] as const)(
   'keeps a %s queued under host memory pressure and a full resident budget',
-  { timeout: 12_000 },
+  { timeout: 20_000 },
   async (mode) => {
     let pressure: 'critical' | 'warn' = 'critical';
     const gate = createMemoryGate({
@@ -512,12 +519,9 @@ it.each(['first account', 'retained employee account'] as const)(
       await expect
         .poll(() => f.start.mock.calls.length, { timeout: 5_000 })
         .toBe(1);
-      await expect(prepare(f.lifetime)).resolves.toEqual({
-        state: 'preparing',
+      await expect(prepare(f.lifetime)).resolves.toMatchObject({
+        state: 'ready',
       });
-      await expect
-        .poll(() => prepare(f.lifetime), { timeout: 5_000 })
-        .toMatchObject({ state: 'ready' });
       expect(f.start).toHaveBeenCalledTimes(2);
     } finally {
       await f.owner.close();
@@ -1220,6 +1224,488 @@ it('a new open on the focused employee fences a previous pending switch', async 
   } finally {
     release.resolve();
     await Promise.allSettled([switching]);
+    await f.owner.close();
+  }
+});
+
+it.each(['first account', 'retained employee account'] as const)(
+  'wakes an in-flight %s long poll within 100ms on ready and runs the full judgment chain',
+  async (mode) => {
+    const f = await fixture();
+    const selection = {
+      workspaceId: f.root.workspaceId,
+      employeeInstanceId: f.root.employeeInstanceId,
+      threadId: f.root.threadId,
+    };
+    const boot = deferred<void>();
+    f.start.mockReturnValueOnce(boot.promise);
+    f.resolve.mockRejectedValue(new PersonVmError('RUNTIME_NOT_READY'));
+    vi.mocked(database.isDEntryFirstEmployee).mockResolvedValue(true);
+    vi.mocked(database.requireDEntryNativeIdentity).mockResolvedValue(
+      f.identity,
+    );
+    vi.mocked(database.createDEntryFirstEmployee).mockResolvedValue(selection);
+    const secondLogin: RequestContext = {
+      ...f.context,
+      sessionId: randomUUID(),
+    };
+    const invoke = (ctx: RequestContext, signal = f.lifetime) =>
+      mode === 'first account'
+        ? f.owner.firstEntry!(
+            ctx,
+            { workspaceId: selection.workspaceId, phase: 'prepare' },
+            signal,
+          )
+        : f.owner.prepare!(ctx, { selection }, signal);
+    try {
+      await expect(invoke(f.context)).resolves.toEqual({ state: 'preparing' });
+      const runningBeforeWake = f.runningControl.mock.calls.length;
+      const startedAt = performance.now();
+      const waiting = invoke(secondLogin);
+      setTimeout(() => {
+        f.resolve.mockResolvedValue(f.host);
+        boot.resolve();
+      }, 60);
+      const reply = await waiting;
+      const elapsedMs = performance.now() - startedAt;
+      expect(elapsedMs).toBeGreaterThanOrEqual(40);
+      expect(elapsedMs).toBeLessThan(1_000);
+      if (mode === 'first account') {
+        expect(reply).toEqual({
+          state: 'ready',
+          proofId: expect.any(String),
+        });
+        // Prove prior.logins.add(secondLogin) executed via the full L394-417 chain.
+        const created = await f.owner.firstEntry!(
+          secondLogin,
+          {
+            workspaceId: selection.workspaceId,
+            phase: 'create',
+            proofId: (reply as { state: 'ready'; proofId: string }).proofId,
+          },
+          f.lifetime,
+        );
+        expect(created).toEqual({ state: 'created', selection });
+      } else {
+        expect(reply).toEqual({ state: 'ready' });
+        // Prove full readyHost(context, caller) executed after waking up.
+        expect(f.runningControl.mock.calls.length).toBeGreaterThan(
+          runningBeforeWake,
+        );
+      }
+    } finally {
+      boot.resolve();
+      vi.mocked(database.isDEntryFirstEmployee).mockReset();
+      vi.mocked(database.requireDEntryNativeIdentity).mockReset();
+      vi.mocked(database.createDEntryFirstEmployee).mockReset();
+      await f.owner.close();
+    }
+  },
+);
+
+it.each(['first account', 'retained employee account'] as const)(
+  'wakes an in-flight %s long poll immediately on failure and enforces full failure/retry rules',
+  async (mode) => {
+    const f = await fixture();
+    const selection = {
+      workspaceId: f.root.workspaceId,
+      employeeInstanceId: f.root.employeeInstanceId,
+      threadId: f.root.threadId,
+    };
+    const boot = deferred<void>();
+    f.start.mockReturnValueOnce(boot.promise);
+    f.resolve.mockRejectedValue(new PersonVmError('RUNTIME_NOT_READY'));
+    vi.mocked(database.isDEntryFirstEmployee).mockResolvedValue(true);
+    vi.mocked(database.requireDEntryNativeIdentity).mockResolvedValue(
+      f.identity,
+    );
+    const invoke = (retry?: true) =>
+      mode === 'first account'
+        ? f.owner.firstEntry!(
+            f.context,
+            {
+              workspaceId: selection.workspaceId,
+              phase: 'prepare',
+              ...(retry && { retry }),
+            },
+            f.lifetime,
+          )
+        : f.owner.prepare!(
+            f.context,
+            { selection, ...(retry && { retry }) },
+            f.lifetime,
+          );
+    try {
+      await expect(invoke()).resolves.toEqual({ state: 'preparing' });
+      const startedAt = performance.now();
+      const waiting = invoke();
+      setTimeout(() => {
+        boot.reject(new PersonVmAccountAttestationFailed());
+      }, 60);
+      await expect(waiting).resolves.toEqual({ state: 'failed' });
+      expect(performance.now() - startedAt).toBeLessThan(1_000);
+      // Subsequent non-retry call still observes 'failed'; retry starts a fresh attempt.
+      await expect(invoke()).resolves.toEqual({ state: 'failed' });
+      const retryBoot = deferred<void>();
+      f.start.mockReturnValueOnce(retryBoot.promise);
+      await expect(invoke(true)).resolves.toEqual({ state: 'preparing' });
+      expect(f.start).toHaveBeenCalledTimes(2);
+      retryBoot.resolve();
+    } finally {
+      boot.resolve();
+      vi.mocked(database.isDEntryFirstEmployee).mockReset();
+      vi.mocked(database.requireDEntryNativeIdentity).mockReset();
+      await f.owner.close();
+    }
+  },
+);
+
+it.each(['first account', 'retained employee account'] as const)(
+  'returns preparing after the 8s long-poll ceiling while %s startup is still in progress',
+  { timeout: 15_000 },
+  async (mode) => {
+    const f = await fixture();
+    const selection = {
+      workspaceId: f.root.workspaceId,
+      employeeInstanceId: f.root.employeeInstanceId,
+      threadId: f.root.threadId,
+    };
+    const boot = deferred<void>();
+    f.start.mockReturnValueOnce(boot.promise);
+    f.resolve.mockRejectedValue(new PersonVmError('RUNTIME_NOT_READY'));
+    vi.mocked(database.isDEntryFirstEmployee).mockResolvedValue(true);
+    vi.mocked(database.requireDEntryNativeIdentity).mockResolvedValue(
+      f.identity,
+    );
+    const invoke = () =>
+      mode === 'first account'
+        ? f.owner.firstEntry!(
+            f.context,
+            { workspaceId: selection.workspaceId, phase: 'prepare' },
+            f.lifetime,
+          )
+        : f.owner.prepare!(f.context, { selection }, f.lifetime);
+    try {
+      await expect(invoke()).resolves.toEqual({ state: 'preparing' });
+      const startedAt = performance.now();
+      await expect(invoke()).resolves.toEqual({ state: 'preparing' });
+      const elapsedMs = performance.now() - startedAt;
+      expect(elapsedMs).toBeGreaterThanOrEqual(7_800);
+      expect(elapsedMs).toBeLessThan(10_500);
+      expect(f.start).toHaveBeenCalledTimes(1);
+    } finally {
+      boot.resolve();
+      vi.mocked(database.isDEntryFirstEmployee).mockReset();
+      vi.mocked(database.requireDEntryNativeIdentity).mockReset();
+      await f.owner.close();
+    }
+  },
+);
+
+it.each(['first account', 'retained employee account'] as const)(
+  'aborts a disconnected %s long poll without cancelling background startup',
+  async (mode) => {
+    const f = await fixture();
+    const selection = {
+      workspaceId: f.root.workspaceId,
+      employeeInstanceId: f.root.employeeInstanceId,
+      threadId: f.root.threadId,
+    };
+    const boot = deferred<void>();
+    f.start.mockReturnValueOnce(boot.promise);
+    f.resolve.mockRejectedValue(new PersonVmError('RUNTIME_NOT_READY'));
+    vi.mocked(database.isDEntryFirstEmployee).mockResolvedValue(true);
+    vi.mocked(database.requireDEntryNativeIdentity).mockResolvedValue(
+      f.identity,
+    );
+    const invoke = (signal: AbortSignal) =>
+      mode === 'first account'
+        ? f.owner.firstEntry!(
+            f.context,
+            { workspaceId: selection.workspaceId, phase: 'prepare' },
+            signal,
+          )
+        : f.owner.prepare!(f.context, { selection }, signal);
+    try {
+      await expect(invoke(f.lifetime)).resolves.toEqual({
+        state: 'preparing',
+      });
+      const [, startupSignal] = f.start.mock.calls[0]!;
+      const client = new AbortController();
+      const startedAt = performance.now();
+      const waiting = invoke(client.signal);
+      setTimeout(() => client.abort(Error('client-gone')), 50);
+      await expect(waiting).rejects.toThrow('client-gone');
+      expect(performance.now() - startedAt).toBeLessThan(1_000);
+      expect(startupSignal.aborted).toBe(false);
+      // Background task still finishes and yields ready to the next caller.
+      f.resolve.mockResolvedValue(f.host);
+      boot.resolve();
+      await expect(invoke(f.lifetime)).resolves.toMatchObject({
+        state: 'ready',
+      });
+      expect(f.start).toHaveBeenCalledTimes(1);
+    } finally {
+      boot.resolve();
+      vi.mocked(database.isDEntryFirstEmployee).mockReset();
+      vi.mocked(database.requireDEntryNativeIdentity).mockReset();
+      await f.owner.close();
+    }
+  },
+);
+
+it.each(['first account', 'retained employee account'] as const)(
+  'resolves settled and wakes active %s long poll waiters on Worker shutdown',
+  async (mode) => {
+    const f = await fixture();
+    const selection = {
+      workspaceId: f.root.workspaceId,
+      employeeInstanceId: f.root.employeeInstanceId,
+      threadId: f.root.threadId,
+    };
+    const taskFinished = deferred<void>();
+    f.start.mockImplementationOnce(async (_ctx, bootSignal) => {
+      try {
+        await delay(60_000, undefined, { signal: bootSignal, ref: false });
+      } finally {
+        taskFinished.resolve();
+      }
+    });
+    f.resolve.mockRejectedValue(new PersonVmError('RUNTIME_NOT_READY'));
+    vi.mocked(database.isDEntryFirstEmployee).mockResolvedValue(true);
+    vi.mocked(database.requireDEntryNativeIdentity).mockResolvedValue(
+      f.identity,
+    );
+    const invoke = (signal: AbortSignal) =>
+      mode === 'first account'
+        ? f.owner.firstEntry!(
+            f.context,
+            { workspaceId: selection.workspaceId, phase: 'prepare' },
+            signal,
+          )
+        : f.owner.prepare!(f.context, { selection }, signal);
+    const client = new AbortController();
+    try {
+      await expect(invoke(client.signal)).resolves.toEqual({
+        state: 'preparing',
+      });
+      const startedAt = performance.now();
+      const waiting = invoke(client.signal);
+      setTimeout(() => f.ownerLifetime.abort(), 50);
+      await expect(waiting).rejects.toBeInstanceOf(DEntryNativeUnavailable);
+      expect(performance.now() - startedAt).toBeLessThan(1_000);
+      await taskFinished.promise;
+      await f.owner.close();
+    } finally {
+      vi.mocked(database.isDEntryFirstEmployee).mockReset();
+      vi.mocked(database.requireDEntryNativeIdentity).mockReset();
+      await f.owner.close();
+    }
+  },
+);
+
+it('long-polls and wakes cleanly when a concurrent prepare inserts an attempt during readyHost', async () => {
+  const f = await fixture();
+  const selection = {
+    workspaceId: f.root.workspaceId,
+    employeeInstanceId: f.root.employeeInstanceId,
+    threadId: f.root.threadId,
+  };
+  const firstEnteredResolve = deferred<void>();
+  const releaseFirstResolve = deferred<void>();
+  const boot = deferred<void>();
+  let resolveCall = 0;
+  f.resolve.mockImplementation(async () => {
+    resolveCall += 1;
+    if (resolveCall === 1) {
+      firstEnteredResolve.resolve();
+      await releaseFirstResolve.promise;
+      throw new PersonVmError('RUNTIME_NOT_READY');
+    }
+    if (resolveCall <= 3) throw new PersonVmError('RUNTIME_NOT_READY');
+    return f.host;
+  });
+  f.start.mockReturnValueOnce(boot.promise);
+  vi.mocked(database.requireDEntryNativeIdentity).mockResolvedValue(f.identity);
+  try {
+    // Request A passes the top-of-prepare check and pauses inside readyHost.
+    const reqA = f.owner.prepare!(f.context, { selection }, f.lifetime);
+    await firstEnteredResolve.promise;
+    // Request B arrives concurrently, creates the preparing attempt, and returns immediately.
+    await expect(
+      f.owner.prepare!(f.context, { selection }, f.lifetime),
+    ).resolves.toEqual({ state: 'preparing' });
+    // Now Request A's readyHost fails and hits the second `prior.state === 'preparing'` check.
+    releaseFirstResolve.resolve();
+    const startedAt = performance.now();
+    setTimeout(() => boot.resolve(), 60);
+    await expect(reqA).resolves.toEqual({ state: 'ready' });
+    expect(performance.now() - startedAt).toBeLessThan(1_000);
+    expect(f.start).toHaveBeenCalledTimes(1);
+  } finally {
+    releaseFirstResolve.resolve();
+    boot.resolve();
+    vi.mocked(database.requireDEntryNativeIdentity).mockReset();
+    await f.owner.close();
+  }
+});
+
+it('returns preparing immediately without waiting when prepare is called with longPoll: false', async () => {
+  const f = await fixture();
+  const selection = {
+    workspaceId: f.root.workspaceId,
+    employeeInstanceId: f.root.employeeInstanceId,
+    threadId: f.root.threadId,
+  };
+  const boot = deferred<void>();
+  f.start.mockReturnValueOnce(boot.promise);
+  f.resolve.mockRejectedValue(new PersonVmError('RUNTIME_NOT_READY'));
+  vi.mocked(database.requireDEntryNativeIdentity).mockResolvedValue(f.identity);
+  try {
+    await expect(
+      f.owner.prepare!(f.context, { selection }, f.lifetime),
+    ).resolves.toEqual({ state: 'preparing' });
+    const startedAt = performance.now();
+    await expect(
+      f.owner.prepare!(f.context, { selection }, f.lifetime, {
+        longPoll: false,
+      }),
+    ).resolves.toEqual({ state: 'preparing' });
+    expect(performance.now() - startedAt).toBeLessThan(500);
+    expect(f.start).toHaveBeenCalledTimes(1);
+  } finally {
+    boot.resolve();
+    vi.mocked(database.requireDEntryNativeIdentity).mockReset();
+    await f.owner.close();
+  }
+});
+
+it('returns existing when firstEntry wakes after another tab created the first employee', async () => {
+  const f = await fixture();
+  const boot = deferred<void>();
+  f.start.mockReturnValueOnce(boot.promise);
+  f.resolve.mockRejectedValue(new PersonVmError('RUNTIME_NOT_READY'));
+  let isFirst = true;
+  vi.mocked(database.isDEntryFirstEmployee).mockImplementation(
+    async () => isFirst,
+  );
+  try {
+    await expect(
+      f.owner.firstEntry!(
+        f.context,
+        { workspaceId: f.root.workspaceId, phase: 'prepare' },
+        f.lifetime,
+      ),
+    ).resolves.toEqual({ state: 'preparing' });
+    const waiting = f.owner.firstEntry!(
+      f.context,
+      { workspaceId: f.root.workspaceId, phase: 'prepare' },
+      f.lifetime,
+    );
+    setTimeout(() => {
+      isFirst = false;
+      f.resolve.mockResolvedValue(f.host);
+      boot.resolve();
+    }, 50);
+    await expect(waiting).resolves.toEqual({ state: 'existing' });
+  } finally {
+    boot.resolve();
+    vi.mocked(database.isDEntryFirstEmployee).mockReset();
+    await f.owner.close();
+  }
+});
+
+it('does not spawn a second detached VM start from a post-wait firstEntry retry or prepare wake', async () => {
+  const f = await fixture();
+  const selection = {
+    workspaceId: f.root.workspaceId,
+    employeeInstanceId: f.root.employeeInstanceId,
+    threadId: f.root.threadId,
+  };
+  vi.mocked(database.isDEntryFirstEmployee).mockResolvedValue(true);
+  vi.mocked(database.requireDEntryNativeIdentity).mockResolvedValue(f.identity);
+  f.resolve.mockRejectedValue(new PersonVmError('RUNTIME_NOT_READY'));
+  try {
+    // 1. firstEntry(retry: true) waiting on a failing attempt returns 'failed'
+    // without spawning a fresh detached startFirstVm under the stale context.
+    const firstBoot = deferred<void>();
+    f.start.mockReturnValueOnce(firstBoot.promise);
+    await expect(
+      f.owner.firstEntry!(
+        f.context,
+        { workspaceId: selection.workspaceId, phase: 'prepare' },
+        f.lifetime,
+      ),
+    ).resolves.toEqual({ state: 'preparing' });
+    const retryingWait = f.owner.firstEntry!(
+      f.context,
+      { workspaceId: selection.workspaceId, phase: 'prepare', retry: true },
+      f.lifetime,
+    );
+    setTimeout(
+      () => firstBoot.reject(new PersonVmAccountAttestationFailed()),
+      50,
+    );
+    await expect(retryingWait).resolves.toEqual({ state: 'failed' });
+    expect(f.start).toHaveBeenCalledTimes(1);
+
+    // 2. prepare() waking on a failing attempt for another login returns
+    // 'preparing' without spawning a detached startVm under the stale context.
+    const secondBoot = deferred<void>();
+    f.start.mockReturnValueOnce(secondBoot.promise);
+    await expect(
+      f.owner.prepare!(f.context, { selection }, f.lifetime),
+    ).resolves.toEqual({ state: 'preparing' });
+    const otherLogin: RequestContext = {
+      ...f.context,
+      sessionId: randomUUID(),
+    };
+    const otherWait = f.owner.prepare!(otherLogin, { selection }, f.lifetime);
+    setTimeout(
+      () => secondBoot.reject(new PersonVmAccountAttestationFailed()),
+      50,
+    );
+    await expect(otherWait).resolves.toEqual({ state: 'preparing' });
+    expect(f.start).toHaveBeenCalledTimes(2);
+  } finally {
+    vi.mocked(database.isDEntryFirstEmployee).mockReset();
+    vi.mocked(database.requireDEntryNativeIdentity).mockReset();
+    await f.owner.close();
+  }
+});
+
+it('rejects prepare with not_found if the employee is archived while waiting on long poll', async () => {
+  const f = await fixture();
+  const selection = {
+    workspaceId: f.root.workspaceId,
+    employeeInstanceId: f.root.employeeInstanceId,
+    threadId: f.root.threadId,
+  };
+  const boot = deferred<void>();
+  f.start.mockReturnValueOnce(boot.promise);
+  f.resolve.mockRejectedValue(new PersonVmError('RUNTIME_NOT_READY'));
+  let archived = false;
+  vi.mocked(database.requireDEntryNativeIdentity).mockImplementation(
+    async () => {
+      if (archived)
+        throw new database.EmployeeInstanceError('instance_archived');
+      return f.identity;
+    },
+  );
+  try {
+    await expect(
+      f.owner.prepare!(f.context, { selection }, f.lifetime),
+    ).resolves.toEqual({ state: 'preparing' });
+    const waiting = f.owner.prepare!(f.context, { selection }, f.lifetime);
+    setTimeout(() => {
+      archived = true;
+      f.resolve.mockResolvedValue(f.host);
+      boot.resolve();
+    }, 50);
+    await expect(waiting).rejects.toMatchObject({ code: 'not_found' });
+  } finally {
+    boot.resolve();
+    vi.mocked(database.requireDEntryNativeIdentity).mockReset();
     await f.owner.close();
   }
 });
