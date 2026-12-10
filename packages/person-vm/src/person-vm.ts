@@ -1146,9 +1146,13 @@ export class PersonVmService
     lease: VmLease,
     beforeAttach?: () => void,
     recordAttachTiming = false,
+    reconciled = false,
   ) {
     const mountWork = async () => {
-      if ((await this.reconcileDisk(row, signal, lease)).state !== 'ready')
+      if (
+        !reconciled &&
+        (await this.reconcileDisk(row, signal, lease)).state !== 'ready'
+      )
         throw new PersonVmError('PROVIDER_FAILED');
       const binding = bindingOf(row);
       this.options.observeOwnedMount?.(binding);
@@ -1904,8 +1908,10 @@ export class PersonVmService
       let createdNative = false;
       if (!scheduled && state === 'absent' && !row.nativeCreated) {
         capacity = undefined;
-        if (web) await native.create(binding, receipt, signal, web.receipt);
-        else await native.create(binding, receipt, signal);
+        const created = web
+          ? await native.create(binding, receipt, signal, web.receipt)
+          : await native.create(binding, receipt, signal);
+        if (web && created?.webChecked === true) checkedWebAfterStart = true;
         createdNative = true;
         row.nativeCreated = true;
         await lease.save(row);
@@ -2504,7 +2510,8 @@ export class PersonVmService
       if (row.nativeCreated) throw new PersonVmError('PROVIDER_FAILED');
       return inspected;
     }
-    await this.mounted(row, signal, lease);
+    if (inspected.state !== 'ready') throw new PersonVmError('PROVIDER_FAILED');
+    await this.mounted(row, signal, lease, undefined, false, true);
     const state = await this.options.native.status(bindingOf(row), signal);
     if (state === 'unknown') throw new PersonVmError('ACTIVITY_UNKNOWN');
     if (state === 'running') {
@@ -2859,11 +2866,18 @@ export class PersonVmService
         throw new PersonVmError('PROVIDER_FAILED');
       return;
     }
-    const inspected = await disk.inspect(binding.vmId, signal);
-    if (inspected.state !== 'ready' || !disk.inspectMount)
-      throw new PersonVmError('PROVIDER_FAILED');
-    const attached = await disk.inspectMount(inspected.disk, signal);
-    if (attached.state === 'unknown')
+    const attached = disk.inspectAttachedMount
+      ? await disk.inspectAttachedMount(binding.vmId, signal)
+      : await (async () => {
+          const inspected = await disk.inspect(binding.vmId, signal);
+          if (inspected.state !== 'ready' || !disk.inspectMount)
+            throw new PersonVmError('PROVIDER_FAILED');
+          const mount = await disk.inspectMount(inspected.disk, signal);
+          return mount.state === 'unknown'
+            ? mount
+            : { ...mount, disk: inspected.disk };
+        })();
+    if (attached.state === 'unknown' || attached.disk.vmId !== binding.vmId)
       throw new PersonVmError('PROVIDER_FAILED');
     await lease.guard();
     signal.throwIfAborted();
@@ -2873,7 +2887,7 @@ export class PersonVmService
     }
     const owned = Object.freeze({
       binding: Object.freeze({ ...binding }),
-      disk: Object.freeze({ ...inspected.disk }),
+      disk: Object.freeze({ ...attached.disk }),
       image: attached.image,
     });
     let failure: { cause: unknown } | undefined;

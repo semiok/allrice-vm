@@ -197,12 +197,20 @@ export function createAccountWorkDiskProvisioner(
   }
 
   async function mounted(vmId: string, mount: string, signal: AbortSignal) {
-    const provisioned = await disk.inspect(vmId, signal);
-    if (provisioned.state !== 'ready' || provisioned.disk.vmId !== vmId)
-      return invalid();
-    const observation = await disk.inspectMount(provisioned.disk, signal);
+    const observation = disk.inspectAttachedMount
+      ? await disk.inspectAttachedMount(vmId, signal)
+      : await (async () => {
+          const provisioned = await disk.inspect(vmId, signal);
+          if (provisioned.state !== 'ready' || provisioned.disk.vmId !== vmId)
+            return invalid();
+          const mountState = await disk.inspectMount(provisioned.disk, signal);
+          return mountState.state === 'unknown'
+            ? mountState
+            : { ...mountState, disk: provisioned.disk };
+        })();
     if (
       observation.state !== 'attached' ||
+      observation.disk.vmId !== vmId ||
       observation.mount !== mount ||
       (await realpath(mount)) !== mount ||
       !/^[0-9]+$/.test(observation.image.device) ||

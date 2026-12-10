@@ -16,6 +16,7 @@ import { realpath } from 'node:fs/promises';
 import { afterEach, expect, it, vi } from 'vitest';
 import { MicrosandboxPersonVm } from './microsandbox.ts';
 import { PersonVmAccountAttestationFailed, PersonVmError } from './contract.ts';
+import { LINUX_EMPLOYEE_GUEST } from './linux-employee-layout.ts';
 import { PersonVmService } from './person-vm.ts';
 import { context, currentReceipt, harness } from './test-support.ts';
 import {
@@ -31,8 +32,11 @@ import {
   readonlyArtifactMounts,
   readonlyArtifactReference,
   READONLY_GUEST_MOUNT_PROBE,
+  withIssuedPersonVmWorkDisk,
   type PersonVmLaunchProfile,
+  type PersonVmWorkDiskCustody,
   type PersonVmWorkDiskOwner,
+  type ReadonlyDshDirectory,
   type ReadOnlyVolume,
 } from './readonly-artifact.ts';
 
@@ -945,3 +949,796 @@ async function checkFailedStartupCleanup(
   expect(state).toBe(replaceWork ? 'Absent' : 'Stopped');
   await expect(f.resolve(f.selected, signal)).resolves.toEqual(launch);
 }
+
+it('binds workDisk custody credentials to the active WeakMap transaction and expires them on exit', async () => {
+  const f = await library();
+  const binding = accountVm();
+  await writeFile(join(f.dir, ACCOUNT_WORK_DISK_NAME), 'custody backing', {
+    mode: 0o600,
+  });
+  let withCurrentCalls = 0;
+  let inspectAttachedCalls = 0;
+  const owner: PersonVmWorkDiskOwner = {
+    disk: {
+      inspect: vi.fn(async () => {
+        throw new Error(
+          'inspect must not run when inspectAttachedMount exists',
+        );
+      }),
+      inspectMount: vi.fn(async () => {
+        throw new Error(
+          'inspectMount must not run when inspectAttachedMount exists',
+        );
+      }),
+      inspectAttachedMount: vi.fn(async (vmId) => {
+        inspectAttachedCalls += 1;
+        return {
+          state: 'attached' as const,
+          mount: f.dir,
+          disk: { vmId, tier: 'warm' as const },
+          image: { device: '10', inode: '20' },
+        };
+      }),
+    },
+    async withCurrent(claimed, active, operation) {
+      withCurrentCalls += 1;
+      active.throwIfAborted();
+      if (!isDeepStrictEqual(claimed, binding))
+        throw new PersonVmError('LEASE_LOST');
+      return operation(active, async () => active.throwIfAborted());
+    },
+  };
+
+  let leaked!: PersonVmWorkDiskCustody;
+  let capturedActive!: AbortSignal;
+  const otherOwner: PersonVmWorkDiskOwner = { ...owner };
+  const inside = await withIssuedPersonVmWorkDisk(
+    owner,
+    binding,
+    f.dir,
+    signal,
+    async (custody, active) => {
+      leaked = custody;
+      capturedActive = active;
+      // Forged spread cannot pass WeakMap lookup even inside the active transaction.
+      await expect(
+        f.resolve(f.selected, active, {
+          custody: { ...custody },
+          binding,
+          owner,
+          mount: f.dir,
+        }),
+      ).rejects.toMatchObject(failure);
+      // Mismatched binding, owner, or mount cannot reuse this custody credential.
+      await expect(
+        f.resolve(f.selected, active, {
+          custody,
+          binding: { ...binding, leaseEpoch: binding.leaseEpoch + 1 },
+          owner,
+          mount: f.dir,
+        }),
+      ).rejects.toMatchObject(failure);
+      await expect(
+        f.resolve(f.selected, active, {
+          custody,
+          binding,
+          owner: otherOwner,
+          mount: f.dir,
+        }),
+      ).rejects.toMatchObject(failure);
+      await expect(
+        f.resolve(f.selected, active, {
+          custody,
+          binding,
+          owner,
+          mount: join(f.dir, 'other-mount'),
+        }),
+      ).rejects.toMatchObject(failure);
+      return f.resolve(f.selected, active, {
+        custody,
+        binding,
+        owner,
+        mount: f.dir,
+      });
+    },
+  );
+  expect(inside.workDisk?.hostPath).toBe(join(f.dir, ACCOUNT_WORK_DISK_NAME));
+  expect(withCurrentCalls).toBe(1);
+  expect(inspectAttachedCalls).toBe(1);
+  // Scoped signal aborts unconditionally on normal transaction commit too.
+  expect(capturedActive.aborted).toBe(true);
+
+  // As soon as the transaction exits, the captured custody handle is invalid.
+  await expect(
+    f.resolve(f.selected, signal, {
+      custody: leaked,
+      binding,
+      owner,
+      mount: f.dir,
+    }),
+  ).rejects.toMatchObject(failure);
+  expect(withCurrentCalls).toBe(1);
+
+  // P1-2: A verifyWorkDiskCustody call suspended on assertCurrent() MUST reject
+  // if the enclosing withIssuedPersonVmWorkDisk transaction exits normally before
+  // assertCurrent() resolves (even when the outer signal is not aborted).
+  let releaseAssert!: () => void;
+  let assertEnteredResolve!: () => void;
+  const assertEntered = new Promise<void>((resolve) => {
+    assertEnteredResolve = resolve;
+  });
+  let assertGateArmed = false;
+  const suspendedOwner: PersonVmWorkDiskOwner = {
+    disk: owner.disk,
+    async withCurrent(claimed, active, operation) {
+      active.throwIfAborted();
+      if (!isDeepStrictEqual(claimed, binding))
+        throw new PersonVmError('LEASE_LOST');
+      return operation(active, async () => {
+        if (!assertGateArmed) return;
+        assertEnteredResolve();
+        await new Promise<void>((resolve) => {
+          releaseAssert = resolve;
+        });
+      });
+    },
+  };
+  let lateResolve!: Promise<unknown>;
+  await withIssuedPersonVmWorkDisk(
+    suspendedOwner,
+    binding,
+    f.dir,
+    signal,
+    async (custody) => {
+      assertGateArmed = true;
+      lateResolve = f.resolve(f.selected, signal, {
+        custody,
+        binding,
+        owner: suspendedOwner,
+        mount: f.dir,
+      });
+      await assertEntered;
+      // Transaction exits normally while lateResolve is still suspended on assertCurrent().
+    },
+  );
+  releaseAssert();
+  await expect(lateResolve).rejects.toMatchObject(failure);
+});
+
+it('deduplicates workDisk tx in attest, falls back on missing/plain-dir A2 with PersonVmAccountAttestationFailed, keeps L2223 tamper gate, and declares webChecked on create', async () => {
+  const baseImage =
+    'docker.io/library/node@sha256:af0bb4bf5b7318e3269417a7684a9e116c3c22eaf05382578b0d0d33de597ad2';
+  const baseImageDigest = baseImage.slice(baseImage.indexOf('@') + 1);
+  const f = await library();
+  const baseProfile = checkedPersonVmLaunchProfile({
+    imageRef: baseImage,
+    imageDigest: baseImageDigest,
+    platform: 'linux/arm64',
+    memoryMiB: 2048,
+    readOnlyVolumes: [],
+  });
+  const cacheManifestSha = 'a'.repeat(64);
+  // Prepare a sealed readonlyDshDirectory with a bundled bwrap binary so
+  // attestAccountGuest and launchPreparedAccountGuest run without mocking.
+  const artifactSha256 = createHash('sha256')
+    .update('pr1-dsh-artifact')
+    .digest('hex');
+  const releaseDir = join(f.dir, 'dsh-release', artifactSha256);
+  const hostDirectory = join(releaseDir, 'public');
+  const guestDirectory = `/opt/allrice/dsh/${artifactSha256}`;
+  await mkdir(join(hostDirectory, 'sandbox-bin'), {
+    recursive: true,
+    mode: 0o700,
+  });
+  const bwrapBytes = Buffer.from('#!/bin/sh\nexit 0\n');
+  const bwrapSha256 = createHash('sha256').update(bwrapBytes).digest('hex');
+  await writeFile(join(hostDirectory, 'sandbox-bin/bwrap'), bwrapBytes, {
+    mode: 0o555,
+  });
+  await chmod(join(hostDirectory, 'sandbox-bin'), 0o555);
+  const descriptor = {
+    kind: 'allrice-dsh-readonly-directory-v2',
+    baseImage,
+    hostDirectory,
+    guestDirectory,
+    artifactSha256,
+    manifestSha256: '1'.repeat(64),
+    treeSha256: '2'.repeat(64),
+    dshVersion: '0.2.1-rc.2',
+    nodeVersion: '22.23.2',
+    publisherSha256: '3'.repeat(64),
+    gateSha256: '4'.repeat(64),
+    sandboxBackend: {
+      kind: 'bubblewrap',
+      path: 'sandbox-bin/bwrap',
+      mode: 0o555,
+      architecture: 'arm64',
+      packageVersion: '0.8.0-2+deb12u1',
+      packageSha256:
+        'd044ba1d7961d835669035fcd1e11121f1dc960a1a2e1c6489a93ea44e083557',
+      sha256: bwrapSha256,
+    },
+  };
+  const descriptorBytes = Buffer.from(JSON.stringify(descriptor));
+  const descriptorPath = join(releaseDir, 'descriptor.json');
+  await writeFile(descriptorPath, descriptorBytes, { mode: 0o444 });
+  const readonlyDshDirectory: ReadonlyDshDirectory = {
+    descriptorPath,
+    hostDirectory,
+    guestDirectory,
+    artifactSha256,
+    manifestSha256: '1'.repeat(64),
+    sealedManifestSha256: createHash('sha256')
+      .update(descriptorBytes)
+      .digest('hex'),
+    treeSha256: '2'.repeat(64),
+  };
+
+  const binding = accountVm();
+  const home = join(f.dir, 'account-mount');
+  await mkdir(home, { mode: 0o700 });
+  const workPath = join(home, ACCOUNT_WORK_DISK_NAME);
+  await writeFile(workPath, 'account backing', { mode: 0o600 });
+  const socket = await mkdtemp('/tmp/v');
+  dirs.push(socket);
+  try {
+    let withCurrentCalls = 0;
+    let inspectAttachedCalls = 0;
+    let diskHeld = false;
+    const workDiskOwner: PersonVmWorkDiskOwner = {
+      disk: {
+        inspect: vi.fn(async () => {
+          throw new Error(
+            'inspect must not run when inspectAttachedMount exists',
+          );
+        }),
+        inspectMount: vi.fn(async () => {
+          throw new Error(
+            'inspectMount must not run when inspectAttachedMount exists',
+          );
+        }),
+        inspectAttachedMount: vi.fn(async (vmId) => {
+          inspectAttachedCalls += 1;
+          return {
+            state: 'attached' as const,
+            mount: home,
+            disk: { vmId, tier: 'warm' as const },
+            image: { device: '7', inode: '11' },
+          };
+        }),
+      },
+      async withCurrent(claimed, active, operation) {
+        withCurrentCalls += 1;
+        expect(diskHeld).toBe(false);
+        diskHeld = true;
+        try {
+          active.throwIfAborted();
+          if (!isDeepStrictEqual(claimed, binding))
+            throw new PersonVmError('LEASE_LOST');
+          return await operation(active, async () => {
+            active.throwIfAborted();
+            expect(diskHeld).toBe(true);
+          });
+        } finally {
+          diskHeld = false;
+        }
+      },
+    };
+
+    const tag = (guest: string) => {
+      const slug = guest.replaceAll('/', '_').replace(/^_+/, '').slice(0, 11);
+      const suffix = createHash('sha256')
+        .update(guest)
+        .digest('hex')
+        .slice(0, 8);
+      return slug ? slug + '_' + suffix : suffix;
+    };
+    const probeTarget = '/opt/allrice/readonly-volume-probe';
+    const probeTag = tag(probeTarget);
+    const workTag = tag('/work');
+    const dshTag = tag(guestDirectory);
+
+    let a2Mode: 'mounted' | 'missing-dir' | 'plain-dir' | 'tampered-mount' =
+      'missing-dir';
+    const probeInvocations: string[][] = [];
+    let vmName = '';
+    let vmState = 'Absent';
+    let publishedPorts: { host: number; guest: number }[] = [];
+    let jobCounter = 0;
+    const jobExits = new Map<string, { code: number; stdout: string }>();
+
+    const buildMountReport = (
+      targets: readonly string[],
+    ): { code: number; stdout: string } => {
+      const wantsPrivate = targets.includes(LINUX_EMPLOYEE_GUEST.private);
+      if (wantsPrivate && a2Mode === 'missing-dir') {
+        // Mirrors readonly-mount-probe.c:54-58 exit 1 when private path does not exist.
+        return { code: 1, stdout: '' };
+      }
+      const mountLines = [
+        `98 95 0:44 / ${guestDirectory} ro - virtiofs ${dshTag} ro`,
+        `99 95 254:48 / ${probeTarget} ro - ext4 /dev/vdd ro`,
+        '30 22 254:0 / / rw - ext4 /dev/vda rw',
+        '103 95 254:80 / /work rw,nosuid,nodev - ext4 /dev/vdf rw',
+      ];
+      if (a2Mode === 'mounted') {
+        mountLines.push(
+          `104 95 254:80 ${LINUX_EMPLOYEE_GUEST.privateBacking.slice('/work'.length)} ${LINUX_EMPLOYEE_GUEST.private} rw,nosuid,nodev - ext4 /dev/vdf rw`,
+        );
+      } else if (a2Mode === 'tampered-mount') {
+        mountLines.push(
+          `104 95 254:80 /employees/wrong ${LINUX_EMPLOYEE_GUEST.private} rw,nosuid,nodev - ext4 /dev/vdf rw`,
+        );
+      }
+      const visibleLines = targets.map((target) => {
+        if (target === guestDirectory) return `98 ${target}`;
+        if (target === probeTarget) return `99 ${target}`;
+        if (target === '/work') return `103 ${target}`;
+        if (target === '/') return `30 ${target}`;
+        if (target === LINUX_EMPLOYEE_GUEST.private) {
+          return a2Mode === 'plain-dir' ? `30 ${target}` : `104 ${target}`;
+        }
+        throw new Error(`unexpected probe target ${target}`);
+      });
+      return {
+        code: 0,
+        stdout: [
+          ...mountLines,
+          '---allrice-block-devices---',
+          `vdd 254:48 1 ${probeTag}`,
+          'vda 254:0 0 vda',
+          `vdf 254:80 0 ${workTag}`,
+          '---allrice-visible-mounts---',
+          ...visibleLines,
+          '',
+        ].join('\n'),
+      };
+    };
+
+    const inspectPayload = () => {
+      const config = {
+        image: { Oci: { reference: baseImage } },
+        manifest_digest: baseImageDigest,
+        resources: { memory_mib: 2048, max_memory_mib: 2048 },
+        mounts: [
+          {
+            type: 'Bind',
+            host: hostDirectory,
+            guest: guestDirectory,
+            options: {
+              readonly: true,
+              noexec: false,
+              nosuid: false,
+              nodev: false,
+            },
+            stat_virtualization: 'strict',
+            host_permissions: 'private',
+            follow_root_symlinks: false,
+            quota_mib: null,
+          },
+          {
+            type: 'DiskImage',
+            host: f.probePath,
+            guest: probeTarget,
+            format: 'Raw',
+            fstype: 'ext4',
+            options: {
+              readonly: true,
+              noexec: false,
+              nosuid: false,
+              nodev: false,
+            },
+          },
+          {
+            type: 'DiskImage',
+            host: workPath,
+            guest: '/work',
+            format: 'Raw',
+            fstype: 'ext4',
+            options: {
+              readonly: false,
+              noexec: false,
+              nosuid: true,
+              nodev: true,
+            },
+          },
+        ],
+        network: {
+          ports: publishedPorts.map(({ host, guest }) => ({
+            host_bind: '127.0.0.1',
+            host_port: host,
+            guest_port: guest,
+            protocol: 'tcp',
+          })),
+          policy: {
+            default_ingress: 'deny',
+            rules: [
+              {
+                action: 'allow',
+                direction: 'egress',
+                destination: { host: true },
+                protocols: ['tcp'],
+                ports: [{ start: 38990, end: 38990 }],
+              },
+              ...publishedPorts.map(({ guest }) => ({
+                action: 'allow',
+                direction: 'ingress',
+                destination: { cidr: '127.0.0.1/32' },
+                protocols: ['tcp'],
+                ports: [{ start: guest, end: guest }],
+              })),
+            ],
+          },
+        },
+      };
+      return JSON.stringify({
+        name: vmName,
+        status: vmState,
+        config,
+        active_config: vmState === 'Running' ? config : null,
+        pending_changes: [],
+      });
+    };
+
+    const native = new MicrosandboxPersonVm({
+      binary: '/fixture/msb',
+      libkrunfw: '/fixture/libkrunfw',
+      agentd: '/fixture/agentd',
+      image: baseImage,
+      memoryMiB: 2048,
+      socketRoot: socket,
+      rootDiskGiB: 8,
+      readonlyDshDirectory,
+      publicImageCache: {
+        directory: join(f.dir, 'cache', cacheManifestSha),
+        manifestSha256: cacheManifestSha,
+      },
+      refreshBoundPublicCache: async () => true,
+      launch: {
+        artifactRoot: f.dir,
+        probeSha256: f.probeSha256,
+        organizationId: binding.organizationId,
+        profile: baseProfile,
+        workDisk: workDiskOwner,
+      },
+      runner: async ({ args }) => {
+        switch (args[0]) {
+          case '--version':
+            return 'microsandbox 0.7.16';
+          case 'pull':
+            return '';
+          case 'list':
+            return JSON.stringify(
+              vmName ? [{ name: vmName, status: vmState }] : [],
+            );
+          case 'create': {
+            vmName = args[args.indexOf('--name') + 1]!;
+            vmState = 'Running';
+            publishedPorts = [];
+            for (let i = 0; i < args.length; i += 1) {
+              if (args[i] === '-p') {
+                const [, hostPort, guestPort] = args[i + 1]!.split(':');
+                publishedPorts.push({
+                  host: Number(hostPort),
+                  guest: Number(guestPort),
+                });
+              }
+            }
+            return '';
+          }
+          case 'inspect':
+            return inspectPayload();
+          case 'ping':
+            return 'pong';
+          case 'exec': {
+            const sep = args.indexOf('--');
+            const cmd = args.slice(sep + 1);
+            const id = `job-${++jobCounter}`;
+            if (cmd[0] === READONLY_GUEST_MOUNT_PROBE) {
+              expect(diskHeld).toBe(true);
+              const targets = cmd.slice(1);
+              probeInvocations.push(targets);
+              jobExits.set(id, buildMountReport(targets));
+            } else {
+              jobExits.set(id, { code: 0, stdout: 'dispatched' });
+            }
+            return id;
+          }
+          case 'wait': {
+            const id = args[args.indexOf('--job') + 1]!;
+            const result = jobExits.get(id) ?? { code: 0, stdout: '' };
+            return JSON.stringify({
+              code: result.code,
+              timed_out: false,
+              success: result.code === 0,
+            });
+          }
+          case 'logs': {
+            const id = args[args.indexOf('--job') + 1]!;
+            const result = jobExits.get(id) ?? { code: 0, stdout: '' };
+            return JSON.stringify({
+              id,
+              s: 'stdout',
+              e: null,
+              d: result.stdout,
+            });
+          }
+          default:
+            throw new Error(`Unexpected msb command: ${args.join(' ')}`);
+        }
+      },
+    });
+
+    await native.prepare(binding, home, signal);
+    const rosterFacts = {
+      personId: binding.personId,
+      organizationId: binding.organizationId,
+      entries: [
+        {
+          workspaceId: randomUUID(),
+          employeeInstanceId: randomUUID(),
+          employeeRevision: 1,
+          employeeVersionId: randomUUID(),
+        },
+      ],
+    };
+    const web = await native.prepareWebEndpoints(
+      binding,
+      {
+        ...rosterFacts,
+        digest: `sha256:${createHash('sha256').update(JSON.stringify(rosterFacts)).digest('hex')}`,
+      },
+      signal,
+    );
+    // 1. create() verifies web endpoints inside postCreateVerify and declares
+    //    webChecked: true without guessing A2 private mount before Stage A.
+    a2Mode = 'missing-dir';
+    probeInvocations.length = 0;
+    withCurrentCalls = 0;
+    inspectAttachedCalls = 0;
+    const createReceipt = await native.create(
+      binding,
+      currentReceipt(binding),
+      signal,
+      web,
+    );
+    expect(createReceipt).toEqual({ webChecked: true });
+    // create() runs: artifact(create=true) [issue + verify = 2], msbCreate [1],
+    // postCreateVerify [1 consolidated tx] = 4 total (down from 6), and never
+    // includes LINUX_EMPLOYEE_GUEST.private on postCreateVerify.
+    expect(withCurrentCalls).toBe(4);
+    expect(inspectAttachedCalls).toBe(4);
+    expect(probeInvocations).toHaveLength(1);
+    expect(probeInvocations[0]).not.toContain(LINUX_EMPLOYEE_GUEST.private);
+
+    // 2. Standalone assertWebEndpoints still independently verifies workDisk.
+    withCurrentCalls = 0;
+    inspectAttachedCalls = 0;
+    await native.assertWebEndpoints(web, signal);
+    expect(withCurrentCalls).toBe(2);
+    expect(inspectAttachedCalls).toBe(2);
+
+    // 3. attestAccountGuest('before-layout'): 1 withCurrent, 1 inspectAttachedMount,
+    //    1 probe without A2 private path, and outer assertCurrent never runs inside diskHeld.
+    const outerLeaseGuard = vi.fn(async () => {
+      expect(diskHeld).toBe(false);
+    });
+    probeInvocations.length = 0;
+    withCurrentCalls = 0;
+    inspectAttachedCalls = 0;
+    const beforeSeal = await native.attestAccountGuest(
+      { binding, signal, assertCurrent: outerLeaseGuard },
+      baseProfile,
+      { attachedMount: home, stage: 'before-layout' },
+    );
+    expect(beforeSeal.bwrapSha256).toBe(bwrapSha256);
+    expect(withCurrentCalls).toBe(1);
+    expect(inspectAttachedCalls).toBe(1);
+    expect(probeInvocations).toHaveLength(1);
+    expect(probeInvocations[0]).not.toContain(LINUX_EMPLOYEE_GUEST.private);
+    expect(outerLeaseGuard).toHaveBeenCalled();
+
+    // 4. attestAccountGuest('host-start') with valid A2 private mount:
+    //    1 withCurrent, 1 inspectAttachedMount, and ONLY 1 probe directly including A2 private.
+    a2Mode = 'mounted';
+    probeInvocations.length = 0;
+    withCurrentCalls = 0;
+    inspectAttachedCalls = 0;
+    const hostSeal = await native.attestAccountGuest(
+      { binding, signal, assertCurrent: async () => {} },
+      baseProfile,
+      { attachedMount: home, stage: 'host-start' },
+    );
+    expect(hostSeal.bwrapSha256).toBe(bwrapSha256);
+    expect(withCurrentCalls).toBe(1);
+    expect(inspectAttachedCalls).toBe(1);
+    expect(probeInvocations).toHaveLength(1);
+    expect(probeInvocations[0]).toContain(LINUX_EMPLOYEE_GUEST.private);
+
+    // 5. Opus P1-2: missing A2 private path (mount-proof exits 1 on single-step)
+    //    MUST fall back to two-step and throw PersonVmAccountAttestationFailed (not plain PROVIDER_FAILED).
+    a2Mode = 'missing-dir';
+    probeInvocations.length = 0;
+    withCurrentCalls = 0;
+    const missingErr = await native
+      .attestAccountGuest(
+        { binding, signal, assertCurrent: async () => {} },
+        baseProfile,
+        { attachedMount: home, stage: 'host-start' },
+      )
+      .catch((err: unknown) => err);
+    expect(missingErr).toBeInstanceOf(PersonVmAccountAttestationFailed);
+    expect(withCurrentCalls).toBe(1);
+    expect(probeInvocations).toHaveLength(2);
+    expect(probeInvocations[0]).toContain(LINUX_EMPLOYEE_GUEST.private);
+    expect(probeInvocations[1]).not.toContain(LINUX_EMPLOYEE_GUEST.private);
+
+    // 6. Opus P1-2 + fail-closed: plain directory at A2 path (not a mount point)
+    //    exits 0 with mountinfo lacking A2, so it fails closed in 1 probe with
+    //    PersonVmAccountAttestationFailed (no redundant fallback probe).
+    a2Mode = 'plain-dir';
+    probeInvocations.length = 0;
+    const plainDirErr = await native
+      .attestAccountGuest(
+        { binding, signal, assertCurrent: async () => {} },
+        baseProfile,
+        { attachedMount: home, stage: 'host-start' },
+      )
+      .catch((err: unknown) => err);
+    expect(plainDirErr).toBeInstanceOf(PersonVmAccountAttestationFailed);
+    expect(probeInvocations).toHaveLength(1);
+
+    // 6b. Fail-closed TOCTOU test: if probe #1 observes tampered mounts, attest
+    //     MUST fail closed immediately in 1 probe and NEVER retry probe #2 even
+    //     if probe #2 would observe clean mounts.
+    let flipAfterFirstProbe = true;
+    a2Mode = 'tampered-mount';
+    probeInvocations.length = 0;
+    const prevRun = (
+      native as unknown as {
+        run: (cmd: { args: readonly string[] }) => Promise<string>;
+      }
+    ).run;
+    (
+      native as unknown as {
+        run: (cmd: { args: readonly string[] }) => Promise<string>;
+      }
+    ).run = async (cmd) => {
+      const out = await prevRun(cmd);
+      if (flipAfterFirstProbe && cmd.args[0] === 'logs') {
+        flipAfterFirstProbe = false;
+        a2Mode = 'mounted';
+      }
+      return out;
+    };
+    try {
+      const toctouErr = await native
+        .attestAccountGuest(
+          { binding, signal, assertCurrent: async () => {} },
+          baseProfile,
+          { attachedMount: home, stage: 'host-start' },
+        )
+        .catch((err: unknown) => err);
+      expect(toctouErr).toBeInstanceOf(PersonVmAccountAttestationFailed);
+      expect(probeInvocations).toHaveLength(1);
+    } finally {
+      (
+        native as unknown as {
+          run: (cmd: { args: readonly string[] }) => Promise<string>;
+        }
+      ).run = prevRun;
+    }
+
+    // 7. Non-probe error (LEASE_LOST) during host-start must NOT trigger fallback.
+    a2Mode = 'mounted';
+    probeInvocations.length = 0;
+    const leaseLost = new PersonVmError('LEASE_LOST');
+    await expect(
+      native.attestAccountGuest(
+        {
+          binding,
+          signal,
+          async assertCurrent() {
+            if (diskHeld) throw leaseLost;
+          },
+        },
+        baseProfile,
+        { attachedMount: home, stage: 'host-start' },
+      ),
+    ).rejects.toBe(leaseLost);
+    expect(probeInvocations).toHaveLength(0);
+
+    // 8. Opus P0 / L2223: launchPreparedAccountGuest MUST run host-start attest
+    //    after staging and intercept post-stage mount tampering BEFORE dispatch
+    //    (failing closed in 1 probe, never retrying or dispatching).
+    const dispatch = vi.fn(
+      async (
+        active: AbortSignal,
+        run: (signal: AbortSignal) => Promise<string>,
+      ) => run(active),
+    );
+    const plan = { launcher: '/work/launcher', env: {} };
+    const command = { executable: '/usr/local/bin/node', args: ['-v'] };
+    a2Mode = 'tampered-mount';
+    probeInvocations.length = 0;
+    const tamperErr = await native
+      .launchPreparedAccountGuest(
+        { binding, signal, assertCurrent: async () => {} },
+        plan,
+        command,
+        baseProfile,
+        home,
+        dispatch,
+      )
+      .catch((err: unknown) => err);
+    expect(tamperErr).toBeInstanceOf(PersonVmAccountAttestationFailed);
+    expect(probeInvocations).toHaveLength(1);
+    expect(dispatch).not.toHaveBeenCalled();
+
+    // Happy path for L2223 launchPreparedAccountGuest: 1 withCurrent, 1 probe, dispatches cleanly.
+    a2Mode = 'mounted';
+    probeInvocations.length = 0;
+    withCurrentCalls = 0;
+    inspectAttachedCalls = 0;
+    const launched = await native.launchPreparedAccountGuest(
+      { binding, signal, assertCurrent: async () => {} },
+      plan,
+      command,
+      baseProfile,
+      home,
+      dispatch,
+    );
+    expect(launched.jobId).toMatch(/^job-/);
+    expect(dispatch).toHaveBeenCalledOnce();
+    expect(withCurrentCalls).toBe(1);
+    expect(inspectAttachedCalls).toBe(1);
+    expect(probeInvocations).toHaveLength(1);
+    expect(probeInvocations[0]).toContain(LINUX_EMPLOYEE_GUEST.private);
+
+    // 9. ping() also consolidates to 1 withCurrent and 1 inspectAttachedMount.
+    withCurrentCalls = 0;
+    inspectAttachedCalls = 0;
+    await native.ping(binding, signal);
+    expect(withCurrentCalls).toBe(1);
+    expect(inspectAttachedCalls).toBe(1);
+    expect(workDiskOwner.disk.inspect).not.toHaveBeenCalled();
+    expect(workDiskOwner.disk.inspectMount).not.toHaveBeenCalled();
+
+    // 10. Tampered published web ports during create(..., web) fail inside
+    //     postCreateVerify and never return { webChecked: true }.
+    vmName = '';
+    vmState = 'Absent';
+    const prevPortsRun = (
+      native as unknown as {
+        run: (cmd: { args: readonly string[] }) => Promise<string>;
+      }
+    ).run;
+    (
+      native as unknown as {
+        run: (cmd: { args: readonly string[] }) => Promise<string>;
+      }
+    ).run = async (cmd) => {
+      const out = await prevPortsRun(cmd);
+      if (cmd.args[0] === 'create') {
+        publishedPorts = publishedPorts.map((p) => ({
+          ...p,
+          guest: p.guest + 1,
+        }));
+      }
+      return out;
+    };
+    try {
+      await expect(
+        native.create(binding, currentReceipt(binding), signal, web),
+      ).rejects.toMatchObject(failure);
+    } finally {
+      (
+        native as unknown as {
+          run: (cmd: { args: readonly string[] }) => Promise<string>;
+        }
+      ).run = prevPortsRun;
+    }
+  } finally {
+    await chmod(join(hostDirectory, 'sandbox-bin'), 0o700).catch(() => {});
+  }
+});

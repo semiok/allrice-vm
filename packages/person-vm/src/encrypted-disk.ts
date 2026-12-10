@@ -44,6 +44,21 @@ type PersonVmMountInspection =
   | Readonly<{ state: 'unknown' }>
   | (Exclude<MountState, { state: 'unknown' }> &
       Readonly<{ image: PersonVmDiskIdentity }>);
+export type PersonVmAttachedMountInspection =
+  | Readonly<{ state: 'unknown' }>
+  | (Exclude<MountState, { state: 'unknown' }> &
+      Readonly<{ disk: PersonDisk; image: PersonVmDiskIdentity }>);
+export type PersonVmAttachedMountExpected =
+  | Readonly<{
+      tier?: PersonDisk['tier'];
+      image?: PersonVmDiskIdentity;
+      acrossTier?: undefined;
+    }>
+  | Readonly<{
+      tier?: PersonDisk['tier'];
+      image: PersonVmDiskIdentity;
+      acrossTier: true;
+    }>;
 export interface PersonVmDiskPort {
   /** Host-only non-destructive reconciliation of this vmId's two storage locations. */
   inspect(vmId: string, signal: AbortSignal): Promise<PersonVmDiskInspection>;
@@ -65,6 +80,11 @@ export interface PersonVmDiskPort {
     signal: AbortSignal,
     expected?: Readonly<{ image: PersonVmDiskIdentity; acrossTier?: true }>,
   ): Promise<PersonVmMountInspection>;
+  inspectAttachedMount?(
+    vmId: string,
+    signal: AbortSignal,
+    expected?: PersonVmAttachedMountExpected,
+  ): Promise<PersonVmAttachedMountInspection>;
   /** Returns the creation identity only when this call formatted a new image. */
   create(
     disk: PersonDisk,
@@ -581,6 +601,37 @@ export class ApfsPersonVmDisk implements PersonVmDiskPort {
     return mounted.state === 'unknown'
       ? mounted
       : { ...mounted, image: observed.image };
+  }
+  /** Single-pass root check, container key/tier inspection, and mount state.
+   * Equivalent to inspect() + inspectMount() without double hdiutil imageinfo. */
+  async inspectAttachedMount(
+    vmId: string,
+    signal: AbortSignal,
+    expected?: PersonVmAttachedMountExpected,
+  ): Promise<PersonVmAttachedMountInspection> {
+    signal.throwIfAborted();
+    for (const directory of ['', 'warm', 'cold', 'manifests'])
+      await privateDirectory(join(this.options.root, directory));
+    const observed = await this.inspectExisting(vmId, signal);
+    if (
+      observed.state !== 'ready' ||
+      observed.disk.vmId !== vmId ||
+      (expected?.tier !== undefined &&
+        observed.disk.tier !== expected.tier &&
+        !expected.acrossTier) ||
+      (expected?.image !== undefined &&
+        (observed.image.device !== expected.image.device ||
+          observed.image.inode !== expected.image.inode))
+    )
+      return { state: 'unknown' };
+    const previous =
+      expected?.tier !== undefined
+        ? { vmId, tier: expected.tier }
+        : observed.disk;
+    const mounted = await this.mountState(observed.disk, signal, previous);
+    return mounted.state === 'unknown'
+      ? mounted
+      : { ...mounted, disk: observed.disk, image: observed.image };
   }
   async verifyAttachedMount(disk: PersonDisk, signal: AbortSignal) {
     const match = await this.inspectMount(disk, signal);

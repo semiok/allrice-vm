@@ -2299,4 +2299,114 @@ describe('host lifecycle service entrypoints (synthetic runtime; not real VM acc
     });
     expect(h.log).not.toContain('native:stop');
   });
+
+  it.each([
+    { webChecked: true as const, expectAssertCalls: 0 },
+    { webChecked: undefined, expectAssertCalls: 1 },
+  ])(
+    'skips redundant post-create assertWebEndpoints only when create() receipt declares webChecked ($webChecked)',
+    async ({ webChecked, expectAssertCalls }) => {
+      const h = harness();
+      const rc = context();
+      const workspaceId = rc.workspaceId ?? randomUUID();
+      const entries = [
+        {
+          workspaceId,
+          employeeInstanceId: randomUUID(),
+          employeeRevision: 1,
+          employeeVersionId: randomUUID(),
+        },
+      ];
+      const assertWebEndpoints = vi.fn(async () => {});
+      const baseCreate = h.native.create;
+      h.native.create = async (binding, receipt, active, web) => {
+        await baseCreate(binding, receipt, active, web);
+        return web && webChecked ? { webChecked: true } : undefined;
+      };
+      h.native.prepareWebEndpoints = vi.fn<
+        NonNullable<typeof h.native.prepareWebEndpoints>
+      >(async (binding, roster) => ({
+        binding,
+        rosterDigest: roster.digest,
+        endpoints: roster.entries.map((entry, index) => ({
+          ...entry,
+          hostPort: 32271 + index,
+          guestPort: 32271 + index,
+        })),
+      }));
+      h.native.assertWebEndpoints = assertWebEndpoints;
+      const facts = {
+        personId: rc.actor.id,
+        organizationId: rc.organizationId,
+        entries,
+      };
+      const rosterDigest = `sha256:${createHash('sha256').update(JSON.stringify(facts)).digest('hex')}`;
+      const service = new PersonVmService({
+        ...h.options,
+        runtime: {
+          ...h.runtime,
+          retireAfterNativeStop: async () => {},
+        },
+        nativeWeb: {
+          prepare: async () => ({
+            ...facts,
+            digest: rosterDigest,
+          }),
+        },
+      });
+      await service.create(rc, signal());
+      await expect(service.start(rc, signal())).resolves.toMatchObject({
+        phase: 'running',
+        ready: true,
+      });
+      expect(assertWebEndpoints).toHaveBeenCalledTimes(expectAssertCalls);
+    },
+  );
+
+  it('retains full pingRunning in check #1 and check #3 for confirmRunning (prewarm on running VM)', async () => {
+    const h = harness();
+    const rc = context();
+    const afterAccountPhysicalStart = vi.fn(async () => {});
+    const ping = vi.spyOn(h.native, 'ping');
+    const service = new PersonVmService({
+      ...h.options,
+      runtime: { ...h.runtime, afterAccountPhysicalStart },
+    });
+    await service.create(rc, signal());
+    await service.start(rc, signal());
+    // Cold start ran startPing + check #1 + check #3 = 3 native pings.
+    expect(ping).toHaveBeenCalledTimes(3);
+    ping.mockClear();
+    afterAccountPhysicalStart.mockClear();
+
+    // confirmRunning (via prewarm on already-running VM) has no prior startPing,
+    // so check #1 MUST still perform full physical native.ping before afterStart.
+    await service.prewarm(rc, { trigger: 'page' }, signal());
+    expect(afterAccountPhysicalStart).toHaveBeenCalledOnce();
+    expect(ping).toHaveBeenCalledTimes(2);
+  });
+
+  it('takeoverSafe avoids adjacent duplicate disk.inspect before disk.attach', async () => {
+    const store = new MemoryStore();
+    const h = harness(store);
+    const { rc, binding } = await running(h);
+    store.rows.get(rc.actor.id)!.phase = 'failed';
+    h.states.set(binding.vmId, 'stopped');
+    const inspect = vi.spyOn(h.disk, 'inspect');
+    let inspectCallsBeforeTakeoverAttach = -1;
+    const baseAttach = h.disk.attach;
+    h.disk.attach = async (...args) => {
+      if (inspectCallsBeforeTakeoverAttach === -1)
+        inspectCallsBeforeTakeoverAttach = inspect.mock.calls.length;
+      return baseAttach(...args);
+    };
+    await expect(h.service.start(rc, signal())).resolves.toMatchObject({
+      phase: 'running',
+      ready: true,
+    });
+    // takeoverSafe calls reconcileDisk once (not twice before attach).
+    expect(inspectCallsBeforeTakeoverAttach).toBe(1);
+    // Total: takeoverSafe (1) + cleanup (1) + startOwned mounted (1) = 3 (previously 4).
+    expect(inspect).toHaveBeenCalledTimes(3);
+  });
 });

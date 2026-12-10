@@ -197,3 +197,49 @@ it('never replaces an existing changed work filesystem on a fresh create path', 
   expect(await readFile(f.target, 'utf8')).toBe('retained data');
   expect((await lstat(f.target)).ino).toBe(original.ino);
 });
+
+it('uses inspectAttachedMount when available instead of double inspect + inspectMount', async () => {
+  const f = await fixture();
+  const inspectAttachedMount = vi.fn<
+    NonNullable<PersonVmWorkDiskOwner['disk']['inspectAttachedMount']>
+  >(async (vmId) => ({
+    state: 'attached',
+    mount: f.mount,
+    disk: { vmId, tier: 'warm' },
+    image: f.image,
+  }));
+  const singlePassDisk: PersonVmWorkDiskOwner['disk'] = {
+    inspect: vi.fn(async () => {
+      throw new Error(
+        'inspect must not be called when inspectAttachedMount exists',
+      );
+    }),
+    inspectMount: vi.fn(async () => {
+      throw new Error(
+        'inspectMount must not be called when inspectAttachedMount exists',
+      );
+    }),
+    inspectAttachedMount,
+  };
+  const sha256 = createHash('sha256').update(f.contents).digest('hex');
+  const provisioner = createAccountWorkDiskProvisioner(
+    singlePassDisk,
+    { path: f.path, sha256 },
+    2 * 1024 ** 2,
+  );
+  await provisioner.provision(f.binding, f.mount, signal, f.assertCurrent);
+  expect(inspectAttachedMount).toHaveBeenCalledWith(f.binding.vmId, signal);
+  expect(singlePassDisk.inspect).not.toHaveBeenCalled();
+  expect(singlePassDisk.inspectMount).not.toHaveBeenCalled();
+
+  // Rejects mismatched vmId returned by inspectAttachedMount.
+  inspectAttachedMount.mockResolvedValueOnce({
+    state: 'attached',
+    mount: f.mount,
+    disk: { vmId: randomUUID(), tier: 'warm' },
+    image: f.image,
+  });
+  await expect(
+    provisioner.provision(f.binding, f.mount, signal, f.assertCurrent),
+  ).rejects.toMatchObject({ code: 'PROVIDER_FAILED' });
+});
