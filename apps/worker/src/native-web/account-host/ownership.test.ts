@@ -15,6 +15,7 @@ import * as nativeWeb from '../owner.js';
 import type { NativeWebOwner } from '../owner.js';
 import { createAccountHostSupervisor } from '../account-host-supervisor.js';
 import { accountModelSyncCapability } from '../account-capabilities/model-wire.js';
+import { accountTurnPreparationCapability } from '../account-capabilities/turn-context-wire.js';
 import { accountGuestProviderProof } from '../account-terminal-provider.js';
 import { accountEmployeeToolPromptProof } from '../account-employee-tool-guard.js';
 import { accountTeamHistoryExclusionLimit } from '../account-capabilities/team-lease-wire.js';
@@ -1048,4 +1049,132 @@ it('pushes committed root grants after the feed barrier and fences a disconnecte
     lateMarker.resolve();
     await watch.catch(() => {});
   }
+});
+
+it('returns a settle promise from adopt() that resolves after entry.reattaching cleanup on both success and failure', async () => {
+  // 1. Failure path: resolves cleanly (never rejects) AFTER .catch() sets nextAttachAt
+  //    and .finally() clears entry.reattaching.
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  const failing = entry();
+  const failingJob = failing.job!;
+  failing.job = undefined;
+  const failingEntries = new Map([[failing.host.personId, failing]]);
+  const lifetime = new AbortController();
+  const attachGate = deferred<void>();
+  const failingInput = {
+    lifetime: lifetime.signal,
+    configuration: { startupTimeoutMs: 5_000, cleanupTimeoutMs: 1_000 },
+  } as AccountHostInput;
+  const failingNative = {
+    ...createAccountHostNative(failingInput, failingEntries),
+    assertExact: vi.fn(async () => {
+      await attachGate.promise;
+      throw new Error('transient-assert-exact-failure');
+    }),
+  };
+  const failingInbox = createAccountHostInbox(
+    failingInput,
+    failingEntries,
+    failingNative,
+  );
+  const { control: failingControl } = createAccountHostLifecycle(
+    failingInput,
+    failingEntries,
+    new Map(),
+    failingNative,
+    failingInbox,
+  );
+
+  const failingSettled = failingControl.adopt!(
+    failing.host,
+    failingJob,
+    lifetime.signal,
+  );
+  expect(failingSettled).toBeInstanceOf(Promise);
+  expect(failing.reattaching).toBe(failingSettled);
+
+  const beforeFailure = Date.now();
+  attachGate.resolve();
+  await expect(failingSettled).resolves.toBeUndefined();
+  expect(failing.reattaching).toBeUndefined();
+  expect(failing.nextAttachAt).toBeGreaterThanOrEqual(beforeFailure + 1_000);
+  expect(warn).toHaveBeenCalledOnce();
+
+  // 2. Success path: resolves ONLY AFTER openControl sets entry.guest and .finally() clears entry.reattaching.
+  const succeeding = entry();
+  const succeedingJob = succeeding.job!;
+  succeeding.job = undefined;
+  const installedAdapter = {
+    origin: 'http://127.0.0.1:41999/',
+    capability: 'fixture-cap',
+    provider: 'openai-codex',
+    model: 'sol',
+    modelInfo: { provider: 'openai-codex', id: 'sol', name: 'Sol' },
+    scoped: { rules: [], models: [] },
+  };
+  succeeding.adapter = installedAdapter as Entry['adapter'];
+  succeeding.web = {
+    readNativeWebGuestAddress: async () => '127.0.0.1:41999',
+    readNativeWebAuth: async () => ({ token: 'tok' }),
+  } as unknown as Entry['web'];
+  const ownerGate = deferred<NativeWebOwner>();
+  const fakeOwner = {
+    revoked: new AbortController().signal,
+    jobExited: new AbortController().signal,
+    legacyModelCarrier: true,
+    rootModelRouting: accountRootModelRoutingProof(installedAdapter, false),
+    nativeActivityRevision: () => 0,
+    releaseUnpublishedAccountCarrier: vi.fn(async () => {}),
+    releasedAccountCarrier: () => false,
+    retireAfterJobExit: () => undefined,
+    retireAfterNativeStop: vi.fn(async () => {}),
+    retireAfterConfirmedJobExit: vi.fn(async () => {}),
+    close: vi.fn(async () => {}),
+  } as unknown as NativeWebOwner;
+  vi.spyOn(nativeWeb, 'openNativeWebOwner').mockReturnValueOnce(
+    ownerGate.promise,
+  );
+  const succeedingEntries = new Map([[succeeding.host.personId, succeeding]]);
+  const succeedingInput = {
+    lifetime: lifetime.signal,
+    configuration: { startupTimeoutMs: 5_000, cleanupTimeoutMs: 1_000 },
+  } as AccountHostInput;
+  const succeedingNative = {
+    ...createAccountHostNative(succeedingInput, succeedingEntries),
+    assertExact: vi.fn(async () => {}),
+    assertOpening: vi.fn(async () => {}),
+    call: vi.fn(async () => ({
+      host: succeeding.host,
+      providers: accountGuestProviderProof,
+      toolPrompt: accountEmployeeToolPromptProof,
+      turnPreparation: accountTurnPreparationCapability,
+    })),
+  };
+  const succeedingInbox = createAccountHostInbox(
+    succeedingInput,
+    succeedingEntries,
+    succeedingNative,
+  );
+  const { control: succeedingControl } = createAccountHostLifecycle(
+    succeedingInput,
+    succeedingEntries,
+    new Map(),
+    succeedingNative,
+    succeedingInbox,
+  );
+
+  const successSettled = succeedingControl.adopt!(
+    succeeding.host,
+    succeedingJob,
+    lifetime.signal,
+  );
+  expect(successSettled).toBeInstanceOf(Promise);
+  expect(succeeding.reattaching).toBe(successSettled);
+  expect(succeeding.guest).toBeUndefined();
+
+  ownerGate.resolve(fakeOwner);
+  await expect(successSettled).resolves.toBeUndefined();
+  expect(succeeding.reattaching).toBeUndefined();
+  expect(succeeding.guest).toBeDefined();
+  expect(succeeding.guest?.jobId).toBe(succeedingJob.jobId);
 });
