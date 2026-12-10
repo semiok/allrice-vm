@@ -521,6 +521,7 @@ function ArticleDetail({
   aiEnabled,
   aiStatus,
   pendingBodyHeight,
+  dialogOpen,
 }: {
   article: BrandMediaArticle;
   timezone: string;
@@ -545,6 +546,7 @@ function ArticleDetail({
   aiEnabled: boolean;
   aiStatus: (run: BrandMediaAiRun | undefined) => ReactNode;
   pendingBodyHeight?: number;
+  dialogOpen: boolean;
 }) {
   const { objectId, checksum } = article.body ?? {};
   const { denied, epoch } = article.body
@@ -571,8 +573,18 @@ function ArticleDetail({
   const [fileError, setFileError] = useState('');
   const loadedDraft = aiRuns.find(({ input }) => input.operation === 'draft');
   const title = useRef<HTMLHeadingElement>(null);
+  const dialogOpenRef = useRef(dialogOpen);
+  dialogOpenRef.current = dialogOpen;
   useEffect(() => {
-    title.current?.focus({ preventScroll: true });
+    if (
+      dialogOpenRef.current ||
+      !title.current ||
+      title.current.closest('[aria-hidden="true"]') ||
+      title.current.ownerDocument.querySelector('[data-brand-media-dialog]')
+    ) {
+      return;
+    }
+    title.current.focus({ preventScroll: true });
   }, [article.id]);
   const writable = article.publication.state !== 'published';
   async function copyBody() {
@@ -1056,6 +1068,7 @@ function BrandMediaWorkspaceContent({
     article: number;
     calendar: number;
   }>();
+  const [conflictRefreshFailed, setConflictRefreshFailed] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [savedTopic, setSavedTopic] = useState<BrandMediaWorkspaceTopic>();
@@ -1451,6 +1464,7 @@ function BrandMediaWorkspaceContent({
     setError('');
     setNeedsRevision(false);
     setConflictRefreshAt(undefined);
+    setConflictRefreshFailed(false);
     setOperation(next);
   }
 
@@ -1459,6 +1473,7 @@ function BrandMediaWorkspaceContent({
     setError('');
     setNeedsRevision(false);
     setConflictRefreshAt(undefined);
+    setConflictRefreshFailed(false);
     setOperation(undefined);
   }
 
@@ -1665,10 +1680,12 @@ function BrandMediaWorkspaceContent({
           if (ownsView()) setError(message(error));
           if (
             error instanceof EmployeeBrandMediaRequestError &&
-            error.status === 409
+            error.status === 409 &&
+            !error.retryable
           ) {
             if (ownsView()) {
               setNeedsRevision(true);
+              setConflictRefreshFailed(false);
               setConflictRefreshAt({
                 article: revision.article,
                 calendar: revision.calendar,
@@ -1875,10 +1892,12 @@ function BrandMediaWorkspaceContent({
         if (ownsView()) setError(message(error));
         if (
           error instanceof EmployeeBrandMediaRequestError &&
-          error.status === 409
+          error.status === 409 &&
+          !error.retryable
         ) {
           if (operation.kind !== 'add-topic' && ownsView()) {
             setNeedsRevision(true);
+            setConflictRefreshFailed(false);
             setConflictRefreshAt({
               article: revision.article,
               calendar: revision.calendar,
@@ -2029,29 +2048,27 @@ function BrandMediaWorkspaceContent({
     const fromCalendar =
       operation.kind === 'unschedule' && Boolean(operation.fromCalendar);
     const settled = fromCalendar
-      ? revision.calendar > conflictRefreshAt.calendar &&
-        list?.view === 'calendar'
+      ? revision.calendar > conflictRefreshAt.calendar && Boolean(collection)
       : revision.article > conflictRefreshAt.article && Boolean(detail);
     if (!settled) return;
     setConflictRefreshAt(undefined);
+    const readFailed = fromCalendar
+      ? Boolean(collection?.error) || list?.view !== 'calendar'
+      : Boolean(detail?.error);
+    if (readFailed) {
+      setConflictRefreshFailed(true);
+      return;
+    }
+    setConflictRefreshFailed(false);
     // If the refreshed article has the exact same revision, the 409 was a
     // non-version conflict (e.g. source_unavailable); release the stale-revision
-    // lock with a fresh requestId while keeping the error message visible.
+    // lock while keeping the error message visible and preserving requestId so
+    // retries remain idempotent without creating duplicate deliverables.
     if (
       refreshedArticle &&
       refreshedArticle.revision === operation.article.revision
     ) {
       setNeedsRevision(false);
-      if (
-        operation.kind === 'schedule' ||
-        operation.kind === 'unschedule' ||
-        operation.kind === 'publish' ||
-        operation.kind === 'unpublish' ||
-        operation.kind === 'export' ||
-        operation.kind === 'upload'
-      ) {
-        setOperation({ ...operation, requestId: crypto.randomUUID() });
-      }
     }
   }, [
     needsRevision,
@@ -2059,10 +2076,55 @@ function BrandMediaWorkspaceContent({
     operation,
     revision.article,
     revision.calendar,
+    collection,
     list,
     detail,
     refreshedArticle,
   ]);
+
+  // Keep keyboard focus inside the open dialog whenever 409 conflict states
+  // disable/enable buttons or surface recovery controls (adopt / retry refresh).
+  useEffect(() => {
+    if (!operation || busy) return;
+    const dialog = surface.current?.ownerDocument.querySelector<HTMLElement>(
+      '[data-brand-media-dialog]',
+    );
+    if (!dialog) return;
+    const active = surface.current?.ownerDocument.activeElement;
+    if (active instanceof Element && dialog.contains(active)) return;
+    const target =
+      dialog.querySelector<HTMLElement>(
+        '[data-brand-media-adopt-revision]:not([disabled])',
+      ) ??
+      dialog.querySelector<HTMLElement>(
+        '[data-brand-media-conflict-retry]:not([disabled])',
+      ) ??
+      dialog.querySelector<HTMLElement>(
+        '[data-modal-autofocus]:not([disabled])',
+      ) ??
+      dialog.querySelector<HTMLElement>('button:not([disabled])');
+    target?.focus({ preventScroll: true });
+  }, [
+    operation,
+    busy,
+    needsRevision,
+    conflictRefreshFailed,
+    latestArticle,
+    error,
+  ]);
+
+  function retryConflictRefresh() {
+    if (!operation || !('article' in operation) || !operation.article) return;
+    setConflictRefreshFailed(false);
+    setConflictRefreshAt({
+      article: revision.article,
+      calendar: revision.calendar,
+    });
+    refresh(
+      ['article', 'articles', 'calendar'],
+      new Set([operation.article.id]),
+    );
+  }
 
   function adoptRevision() {
     if (!operation || !latestArticle) return;
@@ -2089,6 +2151,7 @@ function BrandMediaWorkspaceContent({
     setError('');
     setNeedsRevision(false);
     setConflictRefreshAt(undefined);
+    setConflictRefreshFailed(false);
   }
 
   function editTopic(
@@ -2558,6 +2621,7 @@ function BrandMediaWorkspaceContent({
           {article && (
             <ArticleDetail
               key={article.id}
+              dialogOpen={Boolean(operation)}
               pendingBodyHeight={position?.bodyHeight}
               article={article}
               timezone={timezone}
@@ -3314,8 +3378,21 @@ function BrandMediaWorkspaceContent({
             <BrandMediaReadError message={error || ai.error} />
           )}
           {(needsRevision || imageNeedsRevision) && latestArticle && (
-            <Button variant="outline" onClick={adoptRevision}>
+            <Button
+              variant="outline"
+              data-brand-media-adopt-revision=""
+              onClick={adoptRevision}
+            >
               按最新版本继续
+            </Button>
+          )}
+          {needsRevision && conflictRefreshFailed && !latestArticle && (
+            <Button
+              variant="outline"
+              data-brand-media-conflict-retry=""
+              onClick={retryConflictRefresh}
+            >
+              重新读取最新版本
             </Button>
           )}
         </BrandMediaDialog>

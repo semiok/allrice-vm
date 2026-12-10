@@ -1062,7 +1062,7 @@ async function verifyReplayedExport(
 ) {
   const stored = parseStoredExportRecord(rawResponse);
   const saved = stored.receipt;
-  if (saved.sessionId !== threadId) {
+  if (normId(saved.sessionId) !== normId(threadId)) {
     throw new DataAccessError('authorization_denied');
   }
   const exported = [saved.deliverable, ...saved.images];
@@ -1089,7 +1089,8 @@ async function verifyReplayedExport(
       !versionRow ||
       !versionRow.session_ok ||
       versionRow.platform_test_run_id !== null ||
-      versionRow.session_id !== saved.sessionId
+      !versionRow.session_id ||
+      normId(versionRow.session_id) !== normId(saved.sessionId)
     ) {
       fail('source_unavailable');
     }
@@ -1213,7 +1214,9 @@ export async function exportBrandMediaArticle(
   db: Db = getDatabase(),
 ): Promise<BrandMediaExportResult> {
   const input = BrandMediaExportInputSchema.parse(raw);
-  const threadId = access.identity.threadId;
+  const threadId = access.identity.threadId
+    ? normId(access.identity.threadId)
+    : null;
   if (
     !threadId ||
     input.workspaceId !== access.identity.workspaceId ||
@@ -1350,6 +1353,7 @@ export async function exportBrandMediaArticle(
   } catch {
     fail('body_text_unavailable');
   }
+  if (bodyText.includes('\u0000')) fail('body_text_unavailable');
 
   const stem = sanitizeBrandMediaExportStem(article.title);
   const plannedImages: PlannedExportItem[] = [];

@@ -226,4 +226,25 @@ it('posts explicit article export to /workspace/export and parses replay receipt
       'x-allrice-module-binding-revision': String(grant.revision),
     },
   });
+
+  // Preserves status, code, and retryable flag on structured ApiError responses
+  fetcher.mockResolvedValueOnce(
+    Response.json(
+      {
+        error: {
+          code: 'CONFLICT',
+          message: '当前记录正在处理中，本次操作未生效，请稍后重试。',
+          requestId: randomUUID(),
+          retryable: true,
+        },
+      },
+      { status: 409 },
+    ),
+  );
+  await expect(client.exportDeliverable(input)).rejects.toMatchObject({
+    status: 409,
+    code: 'CONFLICT',
+    retryable: true,
+    message: '当前记录正在处理中，本次操作未生效，请稍后重试。',
+  });
 });

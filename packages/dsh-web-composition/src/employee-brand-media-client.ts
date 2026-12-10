@@ -54,6 +54,8 @@ export class EmployeeBrandMediaRequestError extends Error {
   constructor(
     readonly status: number,
     message: string,
+    readonly code?: string,
+    readonly retryable?: boolean,
   ) {
     super(message);
   }
@@ -127,6 +129,8 @@ export function createEmployeeBrandMediaClient(
     throw new EmployeeBrandMediaRequestError(
       response.status,
       error?.message ?? '品牌自媒体请求失败，请重试。',
+      error?.code,
+      error?.retryable,
     );
   }
 

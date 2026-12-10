@@ -6,6 +6,7 @@ import {
   BrandMediaUserCommandSchema,
   brandMediaRelease,
   makeObjectKey,
+  platformFileMaximumBytes,
   transitionBrandMediaPublication,
   type BrandMediaArticle,
   type BrandMediaPublicationChange,
@@ -24,10 +25,12 @@ import { createChatSession } from './workspace/service.ts';
 import { requireDEntryNativeIdentity } from './d-entry.ts';
 import {
   addEmployeeInstanceModule,
+  commandBrandMediaUser,
   exportBrandMediaArticle,
   renderBrandMediaExportMarkdown,
   sanitizeBrandMediaExportStem,
 } from './brand-media/server-wiring.ts';
+import { sweepDEntryNativeDeliveryReservations } from './d-entry-native-delivery.ts';
 import { brandMediaAiDeliveryPrefix } from './brand-media/account-root.ts';
 import {
   readPersonalWorkbenchFile,
@@ -1093,13 +1096,14 @@ suite('MET-224 s1.3 business storage contract', () => {
         await publication(articleId, 2, { action: 'schedule', schedule });
 
         // Depth-10 export succeeds cleanly without hitting any wave cap!
+        const deepReqId = randomUUID();
         const ok = await exportBrandMediaArticle(
           actor.context,
           {
             ...actor.scope,
             articleId,
             expectedRevision: 3,
-            requestId: randomUUID(),
+            requestId: deepReqId,
           },
           storage,
           actor.access,
@@ -1107,24 +1111,27 @@ suite('MET-224 s1.3 business storage contract', () => {
         );
         expect(ok.replayed).toBe(false);
 
-        // Archiving the transitive rootRef 10 hops down fails closed!
+        // Archiving the transitive rootRef 10 hops down fails closed on BOTH
+        // fresh export AND idempotent replay of deepReqId!
         await f.db`update allrice_knowledge_sources
           set status='archived'
           where id=${rootRef.sourceId}`;
-        await expect(
-          exportBrandMediaArticle(
-            actor.context,
-            {
-              ...actor.scope,
-              articleId,
-              expectedRevision: 3,
-              requestId: randomUUID(),
-            },
-            storage,
-            actor.access,
-            f.db,
-          ),
-        ).rejects.toMatchObject({ code: 'source_unavailable' });
+        for (const reqId of [deepReqId, randomUUID()]) {
+          await expect(
+            exportBrandMediaArticle(
+              actor.context,
+              {
+                ...actor.scope,
+                articleId,
+                expectedRevision: 3,
+                requestId: reqId,
+              },
+              storage,
+              actor.access,
+              f.db,
+            ),
+          ).rejects.toMatchObject({ code: 'source_unavailable' });
+        }
 
         // Cyclic AI lineage (A -> B -> A) fails closed with authorization_denied
         const cycleArticle = await article(actor.base);
@@ -1976,6 +1983,326 @@ suite('MET-224 s1.3 business storage contract', () => {
             ),
           ).rejects.toMatchObject({ code: 'authorization_denied' });
         }
+      } finally {
+        spy.mockRestore();
+      }
+    }, 120000);
+
+    it('exercises real concurrent BrandMedia commands, invalid/oversized payloads, uppercase threadId, thread isolation, and sweeper cleanup', async () => {
+      const spy = vi.spyOn(dbClient, 'getDatabase').mockReturnValue(f.db);
+      try {
+        const actor = await setupWorkspaceActor();
+        const storage = runtimeFixtureStorage(f.db)!;
+        const schedule = {
+          plannedAt: '2026-12-28T10:00:00.000Z',
+          timezone: 'Asia/Shanghai',
+        };
+        const aiBody = await seedAiDelivery(
+          actor,
+          'text',
+          Buffer.from('真实并发与边界测试正文', 'utf8'),
+          { body: null, references: [] },
+        );
+
+        // 1. Real concurrent commandBrandMediaUser racing with exportBrandMediaArticle:
+        //    zero deadlocks, clean commit or clean conflict, zero leaked pending rows
+        for (const action of [
+          { action: 'unschedule' as const },
+          {
+            action: 'publish' as const,
+            links: {
+              wechat: 'https://mp.weixin.qq.com/s/concurrent-post',
+              xiaohongshu: null,
+            },
+          },
+        ]) {
+          const raceArt = await article(actor.base);
+          await f.db`update allrice_brand_media_articles
+            set body_file=${f.db.json(aiBody)}, revision=revision+1 where id=${raceArt.id}`;
+          await publication(raceArt.id, 2, { action: 'schedule', schedule });
+          const [cmdOutcome, expOutcome] = await Promise.allSettled([
+            commandBrandMediaUser(
+              actor.context,
+              {
+                ...actor.scope,
+                operation: 'article.publication',
+                articleId: raceArt.id,
+                expectedRevision: 3,
+                change: action,
+                requestId: randomUUID(),
+              },
+              f.db,
+              actor.access,
+            ),
+            exportBrandMediaArticle(
+              actor.context,
+              {
+                ...actor.scope,
+                articleId: raceArt.id,
+                expectedRevision: 3,
+                requestId: randomUUID(),
+              },
+              storage,
+              actor.access,
+              f.db,
+            ),
+          ]);
+          expect(cmdOutcome.status).toBe('fulfilled');
+          if (expOutcome.status === 'rejected') {
+            expect(expOutcome.reason).toMatchObject({
+              code: expect.stringMatching(
+                /^(version_conflict|source_changed|export_requires_scheduled_or_published)$/,
+              ),
+            });
+          } else {
+            expect(expOutcome.value.articleRevision).toBe(3);
+          }
+        }
+        const pendingAfterCmdRace = await f.db`
+          select id from allrice_storage_objects
+          where workspace_id=${actor.scope.workspaceId} and category='exports' and state='pending'`;
+        expect(pendingAfterCmdRace).toHaveLength(0);
+
+        // 2. body_text_unavailable: invalid UTF-8 bytes, NUL byte (\u0000), and non-text/* mediaType
+        const invalidUtf8Body = await seedAiDelivery(
+          actor,
+          'text',
+          Buffer.from([0xff, 0xfe, 0x80]),
+          { body: null, references: [] },
+        );
+        const nulBody = await seedAiDelivery(
+          actor,
+          'text',
+          Buffer.from('含零字节\u0000正文', 'utf8'),
+          { body: null, references: [] },
+        );
+        const binaryBody = await seedAiDelivery(
+          actor,
+          'png',
+          Buffer.from('not-text-payload', 'utf8'),
+          { body: null, references: [] },
+        );
+        for (const badBody of [invalidUtf8Body, nulBody, binaryBody]) {
+          const badArt = await article(actor.base);
+          await f.db`update allrice_brand_media_articles
+            set body_file=${f.db.json(badBody)}, revision=revision+1 where id=${badArt.id}`;
+          await publication(badArt.id, 2, { action: 'schedule', schedule });
+          await expect(
+            exportBrandMediaArticle(
+              actor.context,
+              {
+                ...actor.scope,
+                articleId: badArt.id,
+                expectedRevision: 3,
+                requestId: randomUUID(),
+              },
+              storage,
+              actor.access,
+              f.db,
+            ),
+          ).rejects.toMatchObject({ code: 'body_text_unavailable' });
+        }
+
+        // 3. export_file_too_large: (a) source image > 9 MB; (b) rendered Markdown > 9 MB
+        const oversizeImgId = randomUUID();
+        const oversizeImgKey = makeObjectKey({
+          organizationId: actor.context.organizationId,
+          workspaceId: actor.scope.workspaceId,
+          ownerId: actor.context.actor.id,
+          category: 'uploads',
+          objectId: oversizeImgId,
+        });
+        const oversizeImgChecksum = sha(Buffer.from('oversize-img-meta'));
+        await f.db`insert into allrice_storage_objects
+          (id,organization_id,workspace_id,owner_id,object_key,category,media_type,size_bytes,checksum,visibility,state,immutable)
+          values(${oversizeImgId},${actor.context.organizationId},${actor.scope.workspaceId},${actor.context.actor.id},${oversizeImgKey},'uploads','image/png',${platformFileMaximumBytes + 1},${oversizeImgChecksum},'private','ready',true)`;
+        const bigImgArt = await article(actor.base);
+        await f.db`update allrice_brand_media_articles
+          set body_file=${f.db.json(aiBody)},
+            images=${f.db.json([{ origin: 'upload', source: 'uploaded', file: { objectId: oversizeImgId, checksum: oversizeImgChecksum } }])},
+            revision=revision+1
+          where id=${bigImgArt.id}`;
+        await publication(bigImgArt.id, 2, { action: 'schedule', schedule });
+        await expect(
+          exportBrandMediaArticle(
+            actor.context,
+            {
+              ...actor.scope,
+              articleId: bigImgArt.id,
+              expectedRevision: 3,
+              requestId: randomUUID(),
+            },
+            storage,
+            actor.access,
+            f.db,
+          ),
+        ).rejects.toMatchObject({ code: 'export_file_too_large' });
+
+        // Body right at platformFileMaximumBytes -> rendered Markdown (with `# title`) exceeds limit
+        const maxBody = await seedAiDelivery(
+          actor,
+          'text',
+          Buffer.alloc(platformFileMaximumBytes, 'a'),
+          { body: null, references: [] },
+        );
+        const bigMdArt = await article(actor.base);
+        await f.db`update allrice_brand_media_articles
+          set body_file=${f.db.json(maxBody)}, revision=revision+1 where id=${bigMdArt.id}`;
+        await publication(bigMdArt.id, 2, { action: 'schedule', schedule });
+        await expect(
+          exportBrandMediaArticle(
+            actor.context,
+            {
+              ...actor.scope,
+              articleId: bigMdArt.id,
+              expectedRevision: 3,
+              requestId: randomUUID(),
+            },
+            storage,
+            actor.access,
+            f.db,
+          ),
+        ).rejects.toMatchObject({ code: 'export_file_too_large' });
+
+        // 4. Uppercase threadId fresh export + idempotent replay succeeds, while a DIFFERENT
+        //    active 4.0 chat_session for the same employee cannot replay the same requestId
+        const threadArt = await article(actor.base);
+        await f.db`update allrice_brand_media_articles
+          set body_file=${f.db.json(aiBody)}, revision=revision+1 where id=${threadArt.id}`;
+        await publication(threadArt.id, 2, { action: 'schedule', schedule });
+        const upperAccess = {
+          ...actor.access,
+          identity: {
+            ...actor.access.identity,
+            threadId: actor.threadId.toUpperCase(),
+          },
+        };
+        const upperReqId = randomUUID();
+        const firstUpper = await exportBrandMediaArticle(
+          actor.context,
+          {
+            ...actor.scope,
+            articleId: threadArt.id,
+            expectedRevision: 3,
+            requestId: upperReqId,
+          },
+          storage,
+          upperAccess,
+          f.db,
+        );
+        expect(firstUpper.replayed).toBe(false);
+        expect(firstUpper.sessionId).toBe(actor.threadId.toLowerCase());
+        const replayedUpper = await exportBrandMediaArticle(
+          actor.context,
+          {
+            ...actor.scope,
+            articleId: threadArt.id,
+            expectedRevision: 3,
+            requestId: upperReqId,
+          },
+          storage,
+          upperAccess,
+          f.db,
+        );
+        expect(replayedUpper.replayed).toBe(true);
+        expect(replayedUpper.deliverable).toEqual(firstUpper.deliverable);
+
+        // Second active 4.0 session for the SAME employee cannot replay upperReqId
+        const otherSession = await createChatSession(
+          actor.context,
+          {
+            workspaceId: actor.scope.workspaceId,
+            employeeInstanceId: actor.scope.instanceId,
+            title: '第二活跃会话',
+          },
+          { executionGeneration: '4.0' },
+        );
+        const otherThreadAccess = {
+          ...actor.access,
+          identity: await requireDEntryNativeIdentity(actor.context, {
+            workspaceId: actor.scope.workspaceId,
+            employeeInstanceId: actor.scope.instanceId,
+            threadId: otherSession.id,
+          }),
+        };
+        await expect(
+          exportBrandMediaArticle(
+            actor.context,
+            {
+              ...actor.scope,
+              articleId: threadArt.id,
+              expectedRevision: 3,
+              requestId: upperReqId,
+            },
+            storage,
+            otherThreadAccess,
+            f.db,
+          ),
+        ).rejects.toMatchObject({ code: 'request_conflict' });
+
+        // 5. End-to-end sweepDEntryNativeDeliveryReservations cleans expired BrandMedia export pending/tombstone
+        const sweepId = randomUUID();
+        const sweepKey = makeObjectKey({
+          organizationId: actor.context.organizationId,
+          workspaceId: actor.scope.workspaceId,
+          ownerId: actor.context.actor.id,
+          category: 'exports',
+          objectId: sweepId,
+        });
+        const sweepBytes = Buffer.from('expired-brand-media-export', 'utf8');
+        const sweepObj: Parameters<typeof storage.put>[0] = {
+          id: sweepId,
+          organizationId: actor.context.organizationId,
+          workspaceId: actor.scope.workspaceId,
+          ownerId: actor.context.actor.id,
+          key: sweepKey,
+          mediaType: 'text/markdown',
+          sizeBytes: sweepBytes.length,
+          checksum: sha(sweepBytes),
+          retentionUntil: null,
+          deletedAt: null,
+          immutable: true,
+        };
+        await storage.put(
+          sweepObj,
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(sweepBytes);
+              controller.close();
+            },
+          }),
+        );
+        await f.db`insert into allrice_storage_objects
+          (id,organization_id,workspace_id,owner_id,object_key,category,media_type,size_bytes,checksum,visibility,state,immutable,created_at,updated_at)
+          values(${sweepId},${actor.context.organizationId},${actor.scope.workspaceId},${actor.context.actor.id},${sweepKey},'exports','text/markdown',${sweepBytes.length},${sweepObj.checksum},'private','pending',true,clock_timestamp() - interval '2 hours',clock_timestamp() - interval '2 hours')`;
+        await f.db`insert into allrice_audit_events
+          (organization_id,workspace_id,actor_id,action,resource_type,resource_id,decision,reason,metadata)
+          values(${actor.context.organizationId},${actor.scope.workspaceId},${actor.context.actor.id},'artifact.native_delivery.reserve','storage_object',${sweepId},'allowed','brand_media_article_export',${f.db.json({ brandMediaExportRequestKey: `brand-media:${randomUUID()}` })})`;
+
+        // Sweep #1 transitions expired pending -> deleted
+        await sweepDEntryNativeDeliveryReservations(
+          storage,
+          new AbortController().signal,
+          f.db,
+        );
+        const [sweptRow] = await f.db<{ state: string }[]>`
+          select state from allrice_storage_objects where id=${sweepId}`;
+        expect(sweptRow?.state).toBe('deleted');
+
+        // Age tombstone past 5-minute grace window -> Sweep #2 removes physical bytes & logs swept audit
+        await f.db`update allrice_storage_objects
+          set deleted_at=clock_timestamp() - interval '10 minutes'
+          where id=${sweepId}`;
+        await sweepDEntryNativeDeliveryReservations(
+          storage,
+          new AbortController().signal,
+          f.db,
+        );
+        expect(await storage.exists(sweepObj)).toBe(false);
+        const sweptAudit = await f.db`
+          select id from allrice_audit_events
+          where resource_id=${sweepId} and action='artifact.native_delivery.swept'`;
+        expect(sweptAudit).toHaveLength(1);
       } finally {
         spy.mockRestore();
       }

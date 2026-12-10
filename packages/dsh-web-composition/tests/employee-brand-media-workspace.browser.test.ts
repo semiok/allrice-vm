@@ -464,8 +464,10 @@ suite('BrandMedia workspace reading and rewrite continuity', () => {
       const exportRequests: string[] = [];
       const commandActions: string[] = [];
       let conflictFirstCalendarUnschedule = true;
-      let failFirstExportNonVersion409 = true;
-      let failSecondExportQuota413 = true;
+      let failFirstExportRetryable409 = true;
+      let failSecondExportNonVersion409 = true;
+      let failArticleRefreshOnce = false;
+      let failThirdExportQuota413 = true;
       let releaseSlowExport: (() => void) | undefined;
       let slowExportStarted: (() => void) | undefined;
       const waitForSlowExportStart = new Promise<void>(
@@ -535,8 +537,23 @@ suite('BrandMedia workspace reading and rewrite continuity', () => {
           };
           exportRequests.push(payload.requestId);
           const current = articles.get(payload.articleId);
-          if (failFirstExportNonVersion409) {
-            failFirstExportNonVersion409 = false;
+          if (failFirstExportRetryable409) {
+            failFirstExportRetryable409 = false;
+            return route.fulfill({
+              status: 409,
+              json: {
+                error: {
+                  code: 'CONFLICT',
+                  message: '当前记录正在处理中，本次操作未生效，请稍后重试。',
+                  requestId: randomUUID(),
+                  retryable: true,
+                },
+              },
+            });
+          }
+          if (failSecondExportNonVersion409) {
+            failSecondExportNonVersion409 = false;
+            failArticleRefreshOnce = true;
             return route.fulfill({
               status: 409,
               json: {
@@ -549,8 +566,8 @@ suite('BrandMedia workspace reading and rewrite continuity', () => {
               },
             });
           }
-          if (failSecondExportQuota413) {
-            failSecondExportQuota413 = false;
+          if (failThirdExportQuota413) {
+            failThirdExportQuota413 = false;
             return route.fulfill({
               status: 413,
               json: {
@@ -685,6 +702,20 @@ suite('BrandMedia workspace reading and rewrite continuity', () => {
           });
         }
         if (view === 'article') {
+          if (failArticleRefreshOnce) {
+            failArticleRefreshOnce = false;
+            return route.fulfill({
+              status: 500,
+              json: {
+                error: {
+                  code: 'INTERNAL_ERROR',
+                  message: '临时读取失败，请重试。',
+                  requestId: randomUUID(),
+                  retryable: true,
+                },
+              },
+            });
+          }
           const item = articles.get(url.searchParams.get('articleId') ?? '');
           return item
             ? route.fulfill({ json: { view, article: item } })
@@ -798,7 +829,8 @@ suite('BrandMedia workspace reading and rewrite continuity', () => {
         expect(await confirmPublish.isDisabled()).toBe(true);
         await xhsInput.fill('https://www.xiaohongshu.com/explore/demo-note');
         expect(await confirmPublish.isDisabled()).toBe(false);
-        await confirmPublish.click();
+        // Submit publish form via keyboard Enter from the xiaohongshu input
+        await xhsInput.press('Enter');
         await workspace
           .getByText('已标记为已发布。', { exact: true })
           .waitFor();
@@ -858,7 +890,9 @@ suite('BrandMedia workspace reading and rewrite continuity', () => {
         await exportDialog.waitFor({ state: 'hidden' });
         expect(await workspace.isVisible()).toBe(true);
 
-        // Reopen export dialog -> first submit hits non-version-conflict 409 (same revision)
+        // Reopen export dialog ->
+        // (1) First submit hits retryable 409 (EmployeeAccessBusyError):
+        //     stays immediately retryable, keeps focus inside dialog, preserves SAME requestId!
         await workspace
           .getByRole('button', { name: '导出为交付成果', exact: true })
           .click();
@@ -869,18 +903,59 @@ suite('BrandMedia workspace reading and rewrite continuity', () => {
         });
         await confirmExport.click();
         await exportDialog
+          .getByText('当前记录正在处理中，本次操作未生效，请稍后重试。', {
+            exact: true,
+          })
+          .waitFor();
+        expect(await confirmExport.isDisabled()).toBe(false);
+        await expect
+          .poll(() =>
+            page.evaluate(() =>
+              Boolean(document.activeElement?.closest('[role="dialog"]')),
+            ),
+          )
+          .toBe(true);
+
+        // (2) Second submit hits non-retryable 409 (source_unavailable) whose
+        //     first background article refresh fails with 500 -> surfaces「重新读取最新版本」
+        //     while keeping focus inside [role="dialog"]; clicking it recovers with same
+        //     revision, unlocks confirmExport WITHOUT stealing focus to background <h2>,
+        //     and preserves SAME requestId!
+        await confirmExport.click();
+        await exportDialog
           .getByText('固定资料、来源记录或交付文件已不可用，请重新核对。', {
             exact: true,
           })
           .waitFor();
+        const retryRefreshButton = exportDialog.getByRole('button', {
+          name: '重新读取最新版本',
+          exact: true,
+        });
+        await retryRefreshButton.waitFor();
+        await expect
+          .poll(() =>
+            page.evaluate(() =>
+              Boolean(document.activeElement?.closest('[role="dialog"]')),
+            ),
+          )
+          .toBe(true);
+        await retryRefreshButton.click();
         expect(
           await exportDialog
             .getByRole('button', { name: '按最新版本继续', exact: true })
             .count(),
         ).toBe(0);
-        // After refresh settles with same revision, button unlocks and rotates requestId
         await expect.poll(() => confirmExport.isDisabled()).toBe(false);
-        // Second submit hits HTTP 413 QUOTA_EXCEEDED -> displays clear message & allows retry with SAME requestId
+        // P1-1 regression check: ArticleDetail remount after 409 refresh MUST NOT steal focus!
+        await expect
+          .poll(() =>
+            page.evaluate(() =>
+              Boolean(document.activeElement?.closest('[role="dialog"]')),
+            ),
+          )
+          .toBe(true);
+
+        // (3) Third submit hits HTTP 413 QUOTA_EXCEEDED -> displays clear message & allows retry with SAME requestId
         await confirmExport.click();
         await exportDialog
           .getByText('当前工作区存储空间配额不足，请清理空间后重试。', {
@@ -888,7 +963,9 @@ suite('BrandMedia workspace reading and rewrite continuity', () => {
           })
           .waitFor();
         expect(await confirmExport.isDisabled()).toBe(false);
-        await confirmExport.click();
+        // Submit final export via keyboard Enter on focused confirm button
+        await confirmExport.focus();
+        await page.keyboard.press('Enter');
         await waitForSlowExportStart;
         // Rapid duplicate click while busy is ignored & Escape (inside or outside dialog) while busy does not close
         const busyExportButton = exportDialog.getByRole('button', {
@@ -913,10 +990,11 @@ suite('BrandMedia workspace reading and rewrite continuity', () => {
           );
         });
         expect(await exportDialog.isVisible()).toBe(true);
-        expect(exportRequests).toHaveLength(3);
-        // 409 rotated requestId (req[1] !== req[0]), 413 kept SAME requestId (req[2] === req[1])
-        expect(exportRequests[1]).not.toBe(exportRequests[0]);
-        expect(exportRequests[2]).toBe(exportRequests[1]);
+        expect(exportRequests).toHaveLength(4);
+        // Retryable 409, same-revision non-version 409, and 413 ALL preserve the EXACT SAME requestId!
+        expect(exportRequests[1]).toBe(exportRequests[0]);
+        expect(exportRequests[2]).toBe(exportRequests[0]);
+        expect(exportRequests[3]).toBe(exportRequests[0]);
         releaseSlowExport?.();
         await workspace
           .getByText(
@@ -924,7 +1002,7 @@ suite('BrandMedia workspace reading and rewrite continuity', () => {
             { exact: true },
           )
           .waitFor();
-        expect(exportRequests).toHaveLength(3);
+        expect(exportRequests).toHaveLength(4);
         expect(
           await page.evaluate(
             () =>
