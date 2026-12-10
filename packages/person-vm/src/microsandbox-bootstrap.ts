@@ -1,3 +1,4 @@
+import { createHash, randomBytes } from 'node:crypto';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { isIPv4 } from 'node:net';
 import { dirname, isAbsolute, join, posix } from 'node:path';
@@ -810,6 +811,441 @@ export function microsandboxWebProbes(input: {
   });
 }
 
+const ACCOUNT_WEB_PRIVATE_ROOT = '/var/lib/allrice/host-private';
+const ACCOUNT_WEB_DSH_ROOT = `${ACCOUNT_WEB_PRIVATE_ROOT}/dsh`;
+
+const STAGE_ACCOUNT_WEB_PREPARE_SCRIPT = String.raw`
+const fs = require('node:fs');
+const path = require('node:path');
+const privateRoot = '/var/lib/allrice/host-private';
+const dshRoot = privateRoot + '/dsh';
+const dirs = JSON.parse(process.argv[1]);
+const stageDir = process.argv[2];
+if (
+  !Array.isArray(dirs) ||
+  typeof stageDir !== 'string' ||
+  !/^\/var\/lib\/allrice\/host-private\/\.stage-dir-[a-f0-9]{32}$/.test(stageDir)
+)
+  throw Error('invalid-account-profile-stage-input');
+
+let privateRootDev;
+function verifyDirChain(dir, createUnderPrivateRoot) {
+  if (
+    typeof dir !== 'string' ||
+    !dir.startsWith('/') ||
+    dir === '/' ||
+    dir.endsWith('/') ||
+    dir.includes('\0') ||
+    path.posix.normalize(dir) !== dir
+  )
+    throw Error('invalid-account-profile-path');
+  const parts = dir.split('/').slice(1);
+  let cur = '';
+  for (const part of parts) {
+    cur += '/' + part;
+    if (createUnderPrivateRoot && cur.startsWith(privateRoot + '/')) {
+      try {
+        fs.mkdirSync(cur, { mode: 0o700 });
+        fs.chmodSync(cur, 0o700);
+      } catch (error) {
+        if (error.code !== 'EEXIST') throw error;
+      }
+    }
+    const stat = fs.lstatSync(cur);
+    const badMode =
+      cur === privateRoot
+        ? (stat.mode & 0o7777) !== 0o700
+        : (stat.mode & 0o022) !== 0;
+    if (
+      !stat.isDirectory() ||
+      stat.uid !== 0 ||
+      fs.realpathSync(cur) !== cur ||
+      badMode
+    )
+      throw Error('invalid-account-profile-path');
+    if (cur === privateRoot) {
+      if (privateRootDev === undefined) privateRootDev = stat.dev;
+      else if (stat.dev !== privateRootDev)
+        throw Error('invalid-account-profile-path');
+    } else if (
+      cur.startsWith(privateRoot + '/') &&
+      stat.dev !== privateRootDev
+    )
+      throw Error('invalid-account-profile-path');
+  }
+}
+
+verifyDirChain(privateRoot, false);
+for (const dir of dirs) {
+  if (dir !== dshRoot && !dir.startsWith(dshRoot + '/'))
+    throw Error('invalid-account-profile-path');
+  verifyDirChain(dir, true);
+}
+
+fs.mkdirSync(stageDir, { mode: 0o700 });
+try {
+  fs.chmodSync(stageDir, 0o700);
+  const stageStat = fs.lstatSync(stageDir);
+  if (
+    !stageStat.isDirectory() ||
+    stageStat.uid !== 0 ||
+    stageStat.dev !== privateRootDev ||
+    fs.realpathSync(stageDir) !== stageDir ||
+    (stageStat.mode & 0o7777) !== 0o700
+  )
+    throw Error('invalid-account-stage-dir');
+} catch (error) {
+  try {
+    fs.rmdirSync(stageDir);
+  } catch {}
+  throw error;
+}
+`;
+
+const STAGE_ACCOUNT_WEB_UNPACK_SCRIPT = String.raw`
+const fs = require('node:fs');
+const crypto = require('node:crypto');
+const path = require('node:path');
+const privateRoot = '/var/lib/allrice/host-private';
+const dshRoot = privateRoot + '/dsh';
+const [
+  stageDir,
+  bundlePath,
+  expectedBundleSha256,
+  expectedBundleBytesArg,
+  expectedCountArg,
+] = process.argv.slice(1);
+const matchStage =
+  typeof stageDir === 'string' &&
+  stageDir.match(/^\/var\/lib\/allrice\/host-private\/\.stage-dir-([a-f0-9]{32})$/);
+const nonce = matchStage ? matchStage[1] : '';
+const bundleName = matchStage ? '.stage-' + nonce + '.json' : '';
+const tmpPath = matchStage ? stageDir + '/.tmp-' + nonce : '';
+const expectedBundleBytes = Number(expectedBundleBytesArg);
+const expectedCount = Number(expectedCountArg);
+if (
+  !matchStage ||
+  bundlePath !== stageDir + '/' + bundleName ||
+  !/^[a-f0-9]{64}$/.test(expectedBundleSha256 ?? '') ||
+  !Number.isSafeInteger(expectedBundleBytes) ||
+  expectedBundleBytes < 1 ||
+  !Number.isSafeInteger(expectedCount) ||
+  expectedCount < 1
+)
+  throw Error('invalid-account-stage-unpack-input');
+
+let privateRootDev;
+function verifyDirChain(dir) {
+  const parts = dir.split('/').slice(1);
+  let cur = '';
+  for (const part of parts) {
+    cur += '/' + part;
+    const stat = fs.lstatSync(cur);
+    const badMode =
+      cur === privateRoot
+        ? (stat.mode & 0o7777) !== 0o700
+        : (stat.mode & 0o022) !== 0;
+    if (
+      !stat.isDirectory() ||
+      stat.uid !== 0 ||
+      fs.realpathSync(cur) !== cur ||
+      badMode
+    )
+      throw Error('invalid-account-profile-path');
+    if (cur === privateRoot) {
+      if (privateRootDev === undefined) privateRootDev = stat.dev;
+      else if (stat.dev !== privateRootDev)
+        throw Error('invalid-account-profile-path');
+    } else if (
+      cur.startsWith(privateRoot + '/') &&
+      stat.dev !== privateRootDev
+    )
+      throw Error('invalid-account-profile-path');
+  }
+}
+
+function readExistingTarget(target) {
+  try {
+    const stat = fs.lstatSync(target);
+    if (
+      !stat.isFile() ||
+      stat.uid !== 0 ||
+      stat.nlink !== 1 ||
+      stat.dev !== privateRootDev ||
+      (stat.mode & 0o7000) !== 0
+    )
+      throw Error('untrusted-account-stage-target');
+    return stat;
+  } catch (error) {
+    if (error.code === 'ENOENT') return undefined;
+    throw error;
+  }
+}
+
+verifyDirChain(privateRoot);
+const stageStat = fs.lstatSync(stageDir);
+if (
+  !stageStat.isDirectory() ||
+  stageStat.uid !== 0 ||
+  stageStat.dev !== privateRootDev ||
+  fs.realpathSync(stageDir) !== stageDir ||
+  (stageStat.mode & 0o7777) !== 0o700
+)
+  throw Error('invalid-account-stage-dir');
+
+let unpackError;
+try {
+  const stageEntries = fs.readdirSync(stageDir);
+  if (stageEntries.length !== 1 || stageEntries[0] !== bundleName)
+    throw Error('untrusted-account-stage-dir-entries');
+
+  const raw = (() => {
+    const fd = fs.openSync(
+      bundlePath,
+      fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK,
+    );
+    try {
+      const before = fs.fstatSync(fd, { bigint: true });
+      if (
+        !before.isFile() ||
+        before.uid !== 0n ||
+        before.nlink !== 1n ||
+        (before.mode & 0o7777n) !== 0o600n
+      )
+        throw Error('untrusted-account-stage-bundle');
+      if (before.size !== BigInt(expectedBundleBytes))
+        throw Error('account-stage-bundle-digest-mismatch');
+      const buf = Buffer.alloc(expectedBundleBytes + 1);
+      let totalRead = 0;
+      while (totalRead < buf.length) {
+        const chunk = fs.readSync(
+          fd,
+          buf,
+          totalRead,
+          buf.length - totalRead,
+          null,
+        );
+        if (chunk === 0) break;
+        totalRead += chunk;
+      }
+      const after = fs.fstatSync(fd, { bigint: true });
+      if (
+        totalRead !== expectedBundleBytes ||
+        after.size !== before.size ||
+        after.dev !== before.dev ||
+        after.ino !== before.ino ||
+        after.ctimeNs !== before.ctimeNs ||
+        after.uid !== 0n ||
+        after.nlink !== 1n ||
+        (after.mode & 0o7777n) !== 0o600n
+      )
+        throw Error('untrusted-account-stage-bundle');
+      const bytes = buf.subarray(0, totalRead);
+      const actualBundleSha256 = crypto
+        .createHash('sha256')
+        .update(bytes)
+        .digest('hex');
+      if (actualBundleSha256 !== expectedBundleSha256)
+        throw Error('account-stage-bundle-digest-mismatch');
+      return bytes;
+    } finally {
+      fs.closeSync(fd);
+    }
+  })();
+
+  const parsed = JSON.parse(raw.toString('utf8'));
+  if (
+    !parsed ||
+    typeof parsed !== 'object' ||
+    parsed.version !== 1 ||
+    !Array.isArray(parsed.files) ||
+    parsed.files.length !== expectedCount
+  )
+    throw Error('invalid-account-stage-bundle');
+
+  const seenPaths = new Set();
+  const verifiedParents = new Set();
+  const prepared = [];
+  for (const entry of parsed.files) {
+    if (
+      !entry ||
+      typeof entry !== 'object' ||
+      typeof entry.path !== 'string' ||
+      entry.path.includes('\0') ||
+      entry.path.endsWith('/') ||
+      path.posix.normalize(entry.path) !== entry.path ||
+      !entry.path.startsWith(dshRoot + '/') ||
+      seenPaths.has(entry.path) ||
+      entry.mode !== 0o600 ||
+      typeof entry.contents !== 'string' ||
+      typeof entry.sha256 !== 'string' ||
+      !/^[a-f0-9]{64}$/.test(entry.sha256)
+    )
+      throw Error('invalid-account-stage-entry');
+    seenPaths.add(entry.path);
+    const bytes = Buffer.from(entry.contents, 'utf8');
+    const actualFileSha256 = crypto
+      .createHash('sha256')
+      .update(bytes)
+      .digest('hex');
+    if (actualFileSha256 !== entry.sha256)
+      throw Error('account-stage-file-digest-mismatch');
+    const parent = path.posix.dirname(entry.path);
+    if (!verifiedParents.has(parent)) {
+      verifyDirChain(parent);
+      verifiedParents.add(parent);
+    }
+    readExistingTarget(entry.path);
+    prepared.push({ path: entry.path, bytes });
+  }
+
+  // Publish every file via a fresh 0600 inode inside the verified 0700 stageDir
+  // and atomic renameSync so existing hardlinks can never be truncated, pre-opened
+  // FDs on prior inodes never receive new secrets, and ENOSPC never leaves a
+  // half-written target file.
+  for (const file of prepared) {
+    readExistingTarget(file.path);
+    let writtenDev;
+    let writtenIno;
+    const fd = fs.openSync(
+      tmpPath,
+      fs.constants.O_WRONLY |
+        fs.constants.O_CREAT |
+        fs.constants.O_EXCL |
+        fs.constants.O_NOFOLLOW |
+        fs.constants.O_NONBLOCK,
+      0o600,
+    );
+    try {
+      const opened = fs.fstatSync(fd);
+      if (!opened.isFile() || opened.uid !== 0 || opened.nlink !== 1)
+        throw Error('untrusted-account-stage-target');
+      fs.fchmodSync(fd, 0o600);
+      let offset = 0;
+      while (offset < file.bytes.length) {
+        const written = fs.writeSync(
+          fd,
+          file.bytes,
+          offset,
+          file.bytes.length - offset,
+        );
+        if (written <= 0) throw Error('account-stage-short-write');
+        offset += written;
+      }
+      const writtenStat = fs.fstatSync(fd);
+      if (
+        !writtenStat.isFile() ||
+        writtenStat.uid !== 0 ||
+        writtenStat.nlink !== 1 ||
+        writtenStat.dev !== privateRootDev ||
+        (writtenStat.mode & 0o7777) !== 0o600 ||
+        writtenStat.size !== file.bytes.length
+      )
+        throw Error('untrusted-account-stage-target');
+      writtenDev = writtenStat.dev;
+      writtenIno = writtenStat.ino;
+    } finally {
+      fs.closeSync(fd);
+    }
+    readExistingTarget(file.path);
+    fs.renameSync(tmpPath, file.path);
+    const published = fs.lstatSync(file.path);
+    if (
+      !published.isFile() ||
+      published.uid !== 0 ||
+      published.nlink !== 1 ||
+      published.dev !== writtenDev ||
+      published.ino !== writtenIno ||
+      (published.mode & 0o7777) !== 0o600 ||
+      published.size !== file.bytes.length
+    )
+      throw Error('untrusted-account-stage-target');
+  }
+} catch (error) {
+  unpackError = error;
+  throw error;
+} finally {
+  let cleanupError;
+  for (const file of [tmpPath, bundlePath]) {
+    try {
+      fs.unlinkSync(file);
+    } catch (error) {
+      if (error.code !== 'ENOENT') cleanupError ??= error;
+    }
+  }
+  try {
+    fs.rmdirSync(stageDir);
+  } catch (error) {
+    if (error.code !== 'ENOENT') cleanupError ??= error;
+  }
+  if (cleanupError && !unpackError) throw cleanupError;
+}
+`;
+
+const STAGE_ACCOUNT_WEB_CLEANUP_SCRIPT = String.raw`
+const fs = require('node:fs');
+const privateRoot = '/var/lib/allrice/host-private';
+const [stageDir, bundlePath] = process.argv.slice(1);
+const matchStage =
+  typeof stageDir === 'string' &&
+  stageDir.match(/^\/var\/lib\/allrice\/host-private\/\.stage-dir-([a-f0-9]{32})$/);
+const nonce = matchStage ? matchStage[1] : '';
+const tmpPath = matchStage ? stageDir + '/.tmp-' + nonce : '';
+if (!matchStage || bundlePath !== stageDir + '/.stage-' + nonce + '.json')
+  throw Error('invalid-account-stage-cleanup-input');
+
+const parts = privateRoot.split('/').slice(1);
+let cur = '';
+let privateRootDev;
+for (const part of parts) {
+  cur += '/' + part;
+  const stat = fs.lstatSync(cur);
+  const badMode =
+    cur === privateRoot
+      ? (stat.mode & 0o7777) !== 0o700
+      : (stat.mode & 0o022) !== 0;
+  if (
+    !stat.isDirectory() ||
+    stat.uid !== 0 ||
+    fs.realpathSync(cur) !== cur ||
+    badMode
+  )
+    throw Error('invalid-account-profile-path');
+  if (cur === privateRoot) privateRootDev = stat.dev;
+}
+
+let stageStat;
+try {
+  stageStat = fs.lstatSync(stageDir);
+} catch (error) {
+  if (error.code !== 'ENOENT') throw error;
+}
+if (stageStat) {
+  if (
+    !stageStat.isDirectory() ||
+    stageStat.uid !== 0 ||
+    stageStat.dev !== privateRootDev ||
+    fs.realpathSync(stageDir) !== stageDir ||
+    (stageStat.mode & 0o7777) !== 0o700
+  )
+    throw Error('invalid-account-stage-dir');
+  let cleanupError;
+  for (const file of [bundlePath, tmpPath]) {
+    try {
+      fs.unlinkSync(file);
+    } catch (error) {
+      if (error.code !== 'ENOENT') cleanupError ??= error;
+    }
+  }
+  try {
+    fs.rmdirSync(stageDir);
+  } catch (error) {
+    if (error.code !== 'ENOENT') cleanupError ??= error;
+  }
+  if (cleanupError) throw cleanupError;
+}
+`;
+
 /** Stage files under the protected account DSH root before managed exec.
  * Production callers already hold A3 launch and the provider's actual mount. */
 export async function stageAccountWebFiles(input: {
@@ -823,76 +1259,228 @@ export async function stageAccountWebFiles(input: {
 }) {
   return measurePersonVmStartupTiming(
     async () => {
-      const root = '/var/lib/allrice/host-private/dsh';
+      if (!Array.isArray(input.files))
+        throw new PersonVmError('PROVIDER_FAILED');
       const files = structuredClone(input.files);
       const parents = new Set<string>();
       const seen = new Set<string>();
+      const entries: {
+        path: string;
+        mode: 0o600;
+        contents: string;
+        sha256: string;
+      }[] = [];
       for (const file of files) {
+        if (!file || typeof file !== 'object' || typeof file.path !== 'string')
+          throw new PersonVmError('PROVIDER_FAILED');
         guestPath(file.path);
         if (
-          !file.path.startsWith(root + '/') ||
+          file.path.endsWith('/') ||
+          !file.path.startsWith(ACCOUNT_WEB_DSH_ROOT + '/') ||
           typeof file.contents !== 'string' ||
           file.mode !== 0o600 ||
           seen.has(file.path)
         )
           throw new PersonVmError('PROVIDER_FAILED');
-        parents.add(dirname(file.path));
+        parents.add(posix.dirname(file.path));
         seen.add(file.path);
+        entries.push({
+          path: file.path,
+          mode: file.mode,
+          contents: file.contents,
+          sha256: createHash('sha256')
+            .update(Buffer.from(file.contents, 'utf8'))
+            .digest('hex'),
+        });
       }
+      const ancestors = new Set<string>();
+      for (const parent of parents) {
+        let cur = parent;
+        while (cur.startsWith(ACCOUNT_WEB_DSH_ROOT + '/')) {
+          ancestors.add(cur);
+          cur = posix.dirname(cur);
+        }
+      }
+      for (const path of seen) {
+        if (ancestors.has(path)) throw new PersonVmError('PROVIDER_FAILED');
+      }
+
       const { scope, name, command, cleanupTimeoutMs } = input;
+      scope.signal.throwIfAborted();
       await scope.assertCurrent();
-      const job = await spawnMicrosandboxManagedProbe(input, {
-        executable: '/usr/local/bin/node',
-        args: [
-          '-e',
-          String.raw`
-const fs = require('node:fs');
-const dirs = JSON.parse(process.argv[1]);
-for (const dir of dirs) {
-  const parts = dir.split('/').slice(1);
-  let path = '';
-  for (const part of parts) {
-    path += '/' + part;
-    if (path.startsWith('/var/lib/allrice/host-private/')) {
-      try { fs.mkdirSync(path, { mode: 0o700 }); }
-      catch (error) { if (error.code !== 'EEXIST') throw error; }
-    }
-    const stat = fs.lstatSync(path);
-    if (!stat.isDirectory() || stat.uid !== 0 || fs.realpathSync(path) !== path ||
-        (stat.mode & 0o022) !== 0) throw Error('invalid-account-profile-path');
-  }
-}`,
-          JSON.stringify([...parents]),
-        ],
+      scope.signal.throwIfAborted();
+      if (entries.length === 0) return;
+
+      const bundlePayload = JSON.stringify({
+        version: 1,
+        files: entries,
       });
-      const exit = await job
-        .wait(scope.signal)
-        .catch(async (cause: unknown) => {
+      const bundleBytes = Buffer.from(bundlePayload, 'utf8');
+      const bundleSha256 = createHash('sha256')
+        .update(bundleBytes)
+        .digest('hex');
+      const nonce = randomBytes(16).toString('hex');
+      const guestStageDir = `${ACCOUNT_WEB_PRIVATE_ROOT}/.stage-dir-${nonce}`;
+      const guestBundlePath = `${guestStageDir}/.stage-${nonce}.json`;
+
+      let guestJobUnjoined = false;
+      async function runProbe(commandSpec: PersonVmGuestCommand) {
+        let job: PersonVmManagedProbeJob;
+        try {
+          job = await spawnMicrosandboxManagedProbe(input, commandSpec);
+        } catch (cause) {
+          if (
+            cause instanceof PersonVmError &&
+            cause.code === 'CLEANUP_INCOMPLETE'
+          )
+            guestJobUnjoined = true;
+          throw cause;
+        }
+        return job.wait(scope.signal).catch(async (cause: unknown) => {
           await job
             .cancelAndWait(AbortSignal.timeout(cleanupTimeoutMs))
             .catch((cleanup: unknown) => {
+              guestJobUnjoined = true;
               throw new PersonVmError('CLEANUP_INCOMPLETE', {
                 cause: new AggregateError([cause, cleanup]),
               });
             });
           throw cause;
         });
-      if (exit.exitCode !== 0 || exit.timedOut)
-        throw new PersonVmError('PROVIDER_FAILED');
-      const stage = await mkdtemp(join(input.stagingRoot, 'account-web-'));
+      }
+
+      async function cleanupGuestStage(originalError: unknown) {
+        let cleanupExit: PersonVmJobExit;
+        try {
+          cleanupExit = await runProbe({
+            executable: '/usr/local/bin/node',
+            args: [
+              '-e',
+              STAGE_ACCOUNT_WEB_CLEANUP_SCRIPT,
+              guestStageDir,
+              guestBundlePath,
+            ],
+          });
+        } catch (cleanup) {
+          if (cleanup instanceof PersonVmError && cleanup.code === 'LEASE_LOST')
+            throw cleanup;
+          throw new PersonVmError('CLEANUP_INCOMPLETE', {
+            cause: new AggregateError([originalError, cleanup]),
+          });
+        }
+        if (cleanupExit.exitCode !== 0 || cleanupExit.timedOut) {
+          throw new PersonVmError('CLEANUP_INCOMPLETE', {
+            cause: new AggregateError([
+              originalError,
+              new Error('account-stage-guest-cleanup-failed'),
+            ]),
+          });
+        }
+      }
+
+      // Step 1 (Exec 1): Verify full parent chain and create isolated 0700 root staging dir
+      // BEFORE any bundle bytes leave the host.
+      let prepareExit: PersonVmJobExit;
       try {
-        for (const [index, file] of files.entries()) {
+        prepareExit = await runProbe({
+          executable: '/usr/local/bin/node',
+          args: [
+            '-e',
+            STAGE_ACCOUNT_WEB_PREPARE_SCRIPT,
+            JSON.stringify([...parents]),
+            guestStageDir,
+          ],
+        });
+      } catch (error) {
+        if (
+          !guestJobUnjoined &&
+          !scope.signal.aborted &&
+          !(error instanceof PersonVmError && error.code === 'LEASE_LOST')
+        ) {
+          await cleanupGuestStage(error);
+        }
+        throw error;
+      }
+      if (prepareExit.exitCode !== 0 || prepareExit.timedOut) {
+        const failure = new PersonVmError('PROVIDER_FAILED');
+        if (
+          (prepareExit.timedOut ||
+            prepareExit.exitCode < 0 ||
+            prepareExit.exitCode >= 126) &&
+          !scope.signal.aborted
+        ) {
+          await cleanupGuestStage(failure);
+        }
+        throw failure;
+      }
+
+      let guestStageCleaned = false;
+      try {
+        // Step 2 (1 msb cp): Materialize local bundle first, then fence lease
+        // immediately before dispatching the single msb cp into the verified 0700 dir.
+        const stage = await mkdtemp(join(input.stagingRoot, 'account-web-'));
+        try {
+          const local = join(stage, `.stage-${nonce}.json`);
+          await writeFile(local, bundleBytes, { mode: 0o600, flag: 'wx' });
+          scope.signal.throwIfAborted();
           await scope.assertCurrent();
-          const local = join(stage, String(index));
-          await writeFile(local, file.contents, { mode: 0o600, flag: 'wx' });
+          scope.signal.throwIfAborted();
           await command(
-            ['cp', local, `${name}:${file.path}`, '--quiet'],
+            ['cp', local, `${name}:${guestBundlePath}`, '--quiet'],
             scope.signal,
           );
+        } catch (error) {
+          let hostCleanupError: unknown;
+          try {
+            await rm(stage, { recursive: true, force: true });
+          } catch (cleanup) {
+            hostCleanupError = cleanup;
+          }
+          if (error instanceof PersonVmError && error.code === 'LEASE_LOST')
+            throw error;
+          if (hostCleanupError !== undefined) {
+            throw new PersonVmError('CLEANUP_INCOMPLETE', {
+              cause: new AggregateError([error, hostCleanupError]),
+            });
+          }
+          throw error;
         }
+        try {
+          await rm(stage, { recursive: true, force: true });
+        } catch (cleanup) {
+          throw new PersonVmError('CLEANUP_INCOMPLETE', { cause: cleanup });
+        }
+
+        // Step 3 (Exec 2): Verify bundle & per-file SHA-256 + target safety, unpack
+        // via fresh 0600 inodes + atomic rename, and remove payload + stageDir.
+        const unpackExit = await runProbe({
+          executable: '/usr/local/bin/node',
+          args: [
+            '-e',
+            STAGE_ACCOUNT_WEB_UNPACK_SCRIPT,
+            guestStageDir,
+            guestBundlePath,
+            bundleSha256,
+            String(bundleBytes.length),
+            String(entries.length),
+          ],
+        });
+        if (unpackExit.exitCode !== 0 || unpackExit.timedOut)
+          throw new PersonVmError('PROVIDER_FAILED');
+        guestStageCleaned = true;
+        scope.signal.throwIfAborted();
         await scope.assertCurrent();
-      } finally {
-        await rm(stage, { recursive: true, force: true });
+        scope.signal.throwIfAborted();
+      } catch (error) {
+        if (
+          !guestStageCleaned &&
+          !guestJobUnjoined &&
+          !scope.signal.aborted &&
+          !(error instanceof PersonVmError && error.code === 'LEASE_LOST')
+        ) {
+          await cleanupGuestStage(error);
+        }
+        throw error;
       }
     },
     (durationMs) => ({
