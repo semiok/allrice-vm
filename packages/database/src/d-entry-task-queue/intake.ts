@@ -26,6 +26,7 @@ import { hasUnsettledDEntryRootEffects } from '../d-entry-business-authority.ts'
 import type { DEntryTeamReturn } from '../d-entry-team-returns.ts';
 import { deny } from './errors.ts';
 import {
+  allocateQuotaPosition,
   lockJoinedUncertainFence,
   lockQuota,
   lockTransitionRow,
@@ -169,17 +170,22 @@ async function lockUncertainSkip(
     return null;
   await tx`select set_config('lock_timeout', '500ms', true),
     set_config('statement_timeout', '1500ms', true)`;
-  const task = scope
-    ? await lockVisibleTask(tx, scope, snapshot.id, snapshot.threadId)
-    : (await lockQuota(tx, host.personId)) === null
-      ? null
-      : await lockTransitionRow(
-          tx,
-          host,
-          snapshot,
-          queueTransitions.skipUncertain.from,
-          {},
-        );
+  let task: Row | undefined;
+  if (scope) {
+    task = await lockVisibleTask(tx, scope, snapshot.id, snapshot.threadId);
+  } else {
+    const quotaLimit = await lockQuota(tx, host.personId);
+    if (quotaLimit !== null) {
+      task = await lockTransitionRow(
+        tx,
+        host,
+        snapshot,
+        queueTransitions.skipUncertain.from,
+        {},
+        quotaLimit,
+      );
+    }
+  }
   if (
     !task ||
     task.state !== 'uncertain' ||
@@ -325,6 +331,7 @@ export function createIntakeMethods(
     ) => Promise<string | null>,
     signal: AbortSignal,
     teamReturnHost?: DEntryTaskHost,
+    quotaLocked = false,
   ) {
     signal.throwIfAborted();
     const input = DEntryTaskEnqueueSchema.parse(submitted);
@@ -361,15 +368,14 @@ export function createIntakeMethods(
             = ${accountBrandMediaRoot(tx)}
         for share of s,e`;
       if (!available) return deny();
-      await tx`insert into allrice_d_entry_task_quotas(person_id)
-        values (${binding.personId}) on conflict (person_id) do nothing`;
+      if (!quotaLocked) {
+        await tx`insert into allrice_d_entry_task_quotas(person_id)
+          values (${binding.personId}) on conflict (person_id) do nothing`;
+      }
       // Allocate a cursor within the account; a queue reader cannot infer
       // submissions in unrelated accounts from gaps in a global sequence.
-      const [quota] = await tx<
-        { next_position: string }[]
-      >`update allrice_d_entry_task_quotas
-        set next_position=next_position+1 where person_id=${binding.personId} returning next_position`;
-      if (!quota) return deny();
+      const nextPosition = await allocateQuotaPosition(tx, binding.personId);
+      if (nextPosition === null) return deny();
       if (source === 'delegation') {
         const issuer = DEntryDelegationOriginSchema.parse(
           input.input.delegation,
@@ -395,7 +401,7 @@ export function createIntakeMethods(
         insert into allrice_d_entry_task_queue
           (person_id,position,dispatch_position,organization_id,workspace_id,employee_instance_id,thread_id,vm_id,native_session_id,
            source,request_id,login_session_id,input,state)
-        values (${binding.personId},${quota.next_position},${quota.next_position},${binding.organizationId},${binding.workspaceId},
+        values (${binding.personId},${nextPosition},${nextPosition},${binding.organizationId},${binding.workspaceId},
           ${binding.employeeInstanceId},${binding.threadId},${binding.vmId},${binding.nativeSessionId},
           ${source},${input.requestId},${login},${tx.json(input.input)},${queueTransitions.enqueue.to})
         on conflict (person_id,organization_id,source,request_id) do nothing
@@ -536,14 +542,18 @@ export function createIntakeMethods(
             import('../employees/employee-instances.ts'),
           ]);
           await assertDEntryAccountHostWriter(tx, host, options.requireCutover);
-          const issuer = await requireDEntryDelegationIssuer(tx, host, origin);
-          await authorizeIssuer?.(tx, issuer.binding);
           if (
             binding.vmId !== host.vmId ||
             binding.organizationId !== host.organizationId ||
-            binding.personId !== host.personId ||
-            binding.employeeInstanceId === issuer.binding.employeeInstanceId
+            binding.personId !== host.personId
           )
+            return deny();
+          // Acquire the account quota lock before locking the issuing queue row
+          // so delegation admission follows VM -> Host -> Quotas -> Queue.
+          if ((await lockQuota(tx, host.personId)) === null) return deny();
+          const issuer = await requireDEntryDelegationIssuer(tx, host, origin);
+          await authorizeIssuer?.(tx, issuer.binding);
+          if (binding.employeeInstanceId === issuer.binding.employeeInstanceId)
             return deny();
           const context = {
             ...issuer.context,
@@ -555,6 +565,8 @@ export function createIntakeMethods(
           return context.sessionId;
         },
         signal,
+        undefined,
+        true,
       );
     },
 
@@ -922,8 +934,9 @@ export function createIntakeMethods(
           return deny();
         if ((await lockQuota(tx, context.actor.id)) === null)
           throw new DataAccessError('not_found');
-        const [row] = await tx<{ state: DEntryTaskQueueState }[]>`select state
-          from allrice_d_entry_task_queue q where q.id=${taskId} and ${visible(tx, context)}`;
+        const [row] = await tx<{ state: DEntryTaskQueueState }[]>`select q.state
+          from allrice_d_entry_task_queue q where q.id=${taskId} and ${visible(tx, context)}
+          for update of q`;
         if (!row) throw new DataAccessError('not_found');
         if (row.state === queueTransitions.cancel.to)
           return 'cancelled' as const;
@@ -932,7 +945,7 @@ export function createIntakeMethods(
         const [cancelled] =
           await tx`update allrice_d_entry_task_queue set state=${queueTransitions.cancel.to}, updated_at=clock_timestamp()
           where id=${taskId} and source<>'goal' and state=${sqlState(tx, queueTransitions.cancel.from[0])} returning id`;
-        if (!cancelled) throw new DataAccessError('not_found');
+        if (!cancelled) return 'already_started' as const;
         await stageDEntryTaskWake(tx, {
           personId: context.actor.id,
           kind: 'settled',
