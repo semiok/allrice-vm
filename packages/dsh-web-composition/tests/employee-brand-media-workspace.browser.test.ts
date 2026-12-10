@@ -465,6 +465,7 @@ suite('BrandMedia workspace reading and rewrite continuity', () => {
       const commandActions: string[] = [];
       let conflictFirstCalendarUnschedule = true;
       let failFirstExportNonVersion409 = true;
+      let failSecondExportQuota413 = true;
       let releaseSlowExport: (() => void) | undefined;
       let slowExportStarted: (() => void) | undefined;
       const waitForSlowExportStart = new Promise<void>(
@@ -542,6 +543,20 @@ suite('BrandMedia workspace reading and rewrite continuity', () => {
                 error: {
                   code: 'CONFLICT',
                   message: '固定资料、来源记录或交付文件已不可用，请重新核对。',
+                  requestId: randomUUID(),
+                  retryable: false,
+                },
+              },
+            });
+          }
+          if (failSecondExportQuota413) {
+            failSecondExportQuota413 = false;
+            return route.fulfill({
+              status: 413,
+              json: {
+                error: {
+                  code: 'QUOTA_EXCEEDED',
+                  message: '当前工作区存储空间配额不足，请清理空间后重试。',
                   requestId: randomUUID(),
                   retryable: false,
                 },
@@ -682,20 +697,20 @@ suite('BrandMedia workspace reading and rewrite continuity', () => {
         await page.goto(origin + (theme === 'dark' ? '?dark' : ''));
         const workspace = page.getByRole('main', { name: '品牌自媒体工作区' });
 
-        // 1. Cancel schedule directly from Calendar card -> handle 409 conflict
-        //    via「按最新版本继续」, then confirm card removed & focus preserved
+        // 1. Cancel schedule directly from Calendar semantic <article> card ->
+        //    handle 409 conflict via「按最新版本继续」, confirm card removed & focus preserved
         await workspace
           .getByRole('button', { name: withoutBody.title, exact: true })
           .waitFor();
-        const withoutBodyCard = workspace
-          .locator('div')
-          .filter({ hasText: withoutBody.title })
-          .filter({
-            has: page.getByRole('button', { name: '取消排期', exact: true }),
-          })
-          .last();
+        const withoutBodyCard = workspace.getByRole('article', {
+          name: withoutBody.title,
+          exact: true,
+        });
         await withoutBodyCard
-          .getByRole('button', { name: '取消排期', exact: true })
+          .getByRole('button', {
+            name: `取消排期：${withoutBody.title}`,
+            exact: true,
+          })
           .click();
         const unscheduleDialog = page.getByRole('dialog', { name: '取消排期' });
         await unscheduleDialog.waitFor();
@@ -743,13 +758,15 @@ suite('BrandMedia workspace reading and rewrite continuity', () => {
           await page.evaluate(() => document.documentElement.scrollWidth),
         ).toBeLessThanOrEqual(width);
 
-        // 3. Publish modal rejects invalid URL, then accepts valid https wechat link
+        // 3. Publish modal rejects invalid wechat & xiaohongshu URLs (including
+        //    backslash anywhere), then accepts valid wechat + xiaohongshu links
         await workspace
           .getByRole('button', { name: '标记已发布', exact: true })
           .click();
         const publishDialog = page.getByRole('dialog', { name: '标记已发布' });
         await publishDialog.waitFor();
         const wechatInput = publishDialog.getByLabel('微信公众号链接（选填）');
+        const xhsInput = publishDialog.getByLabel('小红书链接（选填）');
         const confirmPublish = publishDialog.getByRole('button', {
           name: '确认已发布',
           exact: true,
@@ -772,12 +789,19 @@ suite('BrandMedia workspace reading and rewrite continuity', () => {
         await wechatInput.fill(
           '\u3000https://mp.weixin.qq.com/s/demo-article\u00A0',
         );
+        // Xiaohongshu backslash URL is rejected with aria-describedby feedback
+        await xhsInput.fill('https://www.xiaohongshu.com\\explore/demo');
+        const xhsErrId = await xhsInput.getAttribute('aria-describedby');
+        expect(xhsErrId).toBeTruthy();
+        expect(await confirmPublish.isDisabled()).toBe(true);
+        await xhsInput.fill('https://www.xiaohongshu.com/explore/demo-note');
         expect(await confirmPublish.isDisabled()).toBe(false);
         await confirmPublish.click();
         await workspace
           .getByText('已标记为已发布。', { exact: true })
           .waitFor();
         await workspace.getByRole('link', { name: /微信公众号/u }).waitFor();
+        await workspace.getByRole('link', { name: /小红书/u }).waitFor();
         await workspace
           .getByRole('button', { name: '撤回发布', exact: true })
           .waitFor();
@@ -854,6 +878,14 @@ suite('BrandMedia workspace reading and rewrite continuity', () => {
         ).toBe(0);
         // After refresh settles with same revision, button unlocks and rotates requestId
         await expect.poll(() => confirmExport.isDisabled()).toBe(false);
+        // Second submit hits HTTP 413 QUOTA_EXCEEDED -> displays clear message & allows retry with SAME requestId
+        await confirmExport.click();
+        await exportDialog
+          .getByText('当前工作区存储空间配额不足，请清理空间后重试。', {
+            exact: true,
+          })
+          .waitFor();
+        expect(await confirmExport.isDisabled()).toBe(false);
         await confirmExport.click();
         await waitForSlowExportStart;
         // Rapid duplicate click while busy is ignored & Escape (inside or outside dialog) while busy does not close
@@ -879,8 +911,10 @@ suite('BrandMedia workspace reading and rewrite continuity', () => {
           );
         });
         expect(await exportDialog.isVisible()).toBe(true);
-        expect(exportRequests).toHaveLength(2);
+        expect(exportRequests).toHaveLength(3);
+        // 409 rotated requestId (req[1] !== req[0]), 413 kept SAME requestId (req[2] === req[1])
         expect(exportRequests[1]).not.toBe(exportRequests[0]);
+        expect(exportRequests[2]).toBe(exportRequests[1]);
         releaseSlowExport?.();
         await workspace
           .getByText(
@@ -888,7 +922,7 @@ suite('BrandMedia workspace reading and rewrite continuity', () => {
             { exact: true },
           )
           .waitFor();
-        expect(exportRequests).toHaveLength(2);
+        expect(exportRequests).toHaveLength(3);
         expect(
           await page.evaluate(
             () =>
@@ -912,9 +946,55 @@ suite('BrandMedia workspace reading and rewrite continuity', () => {
         expect(
           await workspace.getByRole('link', { name: /微信公众号/u }).count(),
         ).toBe(0);
+        expect(
+          await workspace.getByRole('link', { name: /小红书/u }).count(),
+        ).toBe(0);
         await workspace
           .getByRole('button', { name: '取消排期', exact: true })
           .waitFor();
+
+        // 5b. Unschedule from Article Detail toolbar, reschedule, and publish with BOTH links empty (null)
+        await workspace
+          .getByRole('button', { name: '取消排期', exact: true })
+          .click();
+        const detailUnscheduleDialog = page.getByRole('dialog', {
+          name: '取消排期',
+        });
+        await detailUnscheduleDialog
+          .getByRole('button', { name: '确认取消排期', exact: true })
+          .click();
+        await workspace
+          .getByText('排期已取消，文章已退回草稿。', { exact: true })
+          .waitFor();
+        await workspace
+          .getByRole('button', { name: '排期', exact: true })
+          .click();
+        const rescheduleDialog = page.getByRole('dialog', { name: '修改排期' });
+        await rescheduleDialog
+          .getByLabel('发布时间')
+          .fill(`${nowMonth}-18T09:00`);
+        await rescheduleDialog
+          .getByRole('button', { name: '保存排期', exact: true })
+          .click();
+        await workspace.getByText('排期已保存。', { exact: true }).waitFor();
+        await workspace
+          .getByRole('button', { name: '标记已发布', exact: true })
+          .click();
+        const emptyLinksPublishDialog = page.getByRole('dialog', {
+          name: '标记已发布',
+        });
+        await emptyLinksPublishDialog
+          .getByRole('button', { name: '确认已发布', exact: true })
+          .click();
+        await workspace
+          .getByText('已标记为已发布。', { exact: true })
+          .waitFor();
+        expect(
+          await workspace.getByRole('link', { name: /微信公众号/u }).count(),
+        ).toBe(0);
+        expect(
+          await workspace.getByRole('link', { name: /小红书/u }).count(),
+        ).toBe(0);
 
         // 6. Re-schedule draft article without body -> verify export dialog blocks empty body cleanly
         await workspace
@@ -956,6 +1036,9 @@ suite('BrandMedia workspace reading and rewrite continuity', () => {
           'unschedule',
           'publish',
           'unpublish',
+          'unschedule',
+          'schedule',
+          'publish',
           'schedule',
         ]);
         expect(pageErrors).toEqual([]);

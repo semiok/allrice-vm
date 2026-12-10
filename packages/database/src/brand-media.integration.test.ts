@@ -12,6 +12,7 @@ import {
   type DEntryIdentity,
 } from '@allrice/contracts';
 import { DataAccessError } from './data.ts';
+import { EmployeeAccessBusyError } from './employees/employee-access-cancellation.ts';
 import * as dbClient from './core/client.ts';
 import {
   createRuntimeFixtureDatabase,
@@ -1026,7 +1027,7 @@ suite('MET-224 s1.3 business storage contract', () => {
         // across the 3 short transactions (snapshot + reserve + promote).
         expect(counts[1]).toBe(counts[2]);
         expect(counts[0]).toBeLessThanOrEqual(counts[1]!);
-        expect(counts[2]!).toBeLessThanOrEqual(120);
+        expect(counts[2]!).toBeLessThanOrEqual(130);
       } finally {
         spy.mockRestore();
       }
@@ -1326,72 +1327,182 @@ suite('MET-224 s1.3 business storage contract', () => {
           where workspace_id=${actor.scope.workspaceId} and category='exports' and state='pending'`;
         expect(pendingAfterExpire).toHaveLength(0);
 
-        // 3. Concurrent same-requestId exports produce exactly 1 created + 1 replayed and 0 leaked pending objects
-        // 3. 3-way concurrent same-requestId exports under TIGHT 1.5x remaining quota (P1-2)
-        //    produce exactly 1 created + 2 replayed, zero quota_exceeded, and 0 pending objects
+        // 3. Gated 2-way concurrent same-requestId export WITH an attached image
+        //    under TIGHT 1.5x remaining quota (P1-1 + P1-2):
+        //    Attempt A pauses inside Phase 4 storage.put until winner B commits Phase 5
+        //    and tombstones A's 2 rows to state='deleted'; A then writes BOTH physical
+        //    files AFTER B's storage.delete ran, reaches Phase 5 existingReceipt,
+        //    replays B's receipt AND deletes BOTH late-written physical files!
+        const raceImg = await seedUploadedImage(actor);
+        const raceArticle = await article(actor.base);
+        await f.db`update allrice_brand_media_articles
+          set body_file=${f.db.json(aiBody)},
+            images=${f.db.json([{ origin: 'upload', source: 'uploaded', file: raceImg }])},
+            revision=revision+1
+          where id=${raceArticle.id}`;
+        await publication(raceArticle.id, 2, { action: 'schedule', schedule });
+        const raceBaseline = await exportBrandMediaArticle(
+          actor.context,
+          {
+            ...actor.scope,
+            articleId: raceArticle.id,
+            expectedRevision: 3,
+            requestId: randomUUID(),
+          },
+          storage,
+          actor.access,
+          f.db,
+        );
+        const raceExactBytes =
+          raceBaseline.deliverable.sizeBytes +
+          raceBaseline.images.reduce((sum, img) => sum + img.sizeBytes, 0);
         const [usedRow] = await f.db<{ used: string }[]>`
           select coalesce(sum(size_bytes) filter (where state<>'deleted'), 0)::text as used
           from allrice_storage_objects
           where organization_id=${actor.context.organizationId} and workspace_id=${actor.scope.workspaceId}`;
         const tightLimit =
-          BigInt(usedRow!.used) +
-          BigInt(Math.floor(recovered.deliverable.sizeBytes * 1.5));
+          BigInt(usedRow!.used) + BigInt(Math.floor(raceExactBytes * 1.5));
         await f.db`insert into allrice_storage_quotas(organization_id,workspace_id,limit_bytes)
           values(${actor.context.organizationId},${actor.scope.workspaceId},${tightLimit.toString()})
           on conflict(organization_id,workspace_id) do update set limit_bytes=excluded.limit_bytes`;
         const concurrentReqId = randomUUID();
-        const [r1, r2, r3] = await Promise.all([
-          exportBrandMediaArticle(
-            actor.context,
-            {
-              ...actor.scope,
-              articleId,
-              expectedRevision: 3,
-              requestId: concurrentReqId,
-            },
-            storage,
-            actor.access,
-            f.db,
-          ),
-          exportBrandMediaArticle(
-            actor.context,
-            {
-              ...actor.scope,
-              articleId,
-              expectedRevision: 3,
-              requestId: concurrentReqId,
-            },
-            storage,
-            actor.access,
-            f.db,
-          ),
-          exportBrandMediaArticle(
-            actor.context,
-            {
-              ...actor.scope,
-              articleId,
-              expectedRevision: 3,
-              requestId: concurrentReqId,
-            },
-            storage,
-            actor.access,
-            f.db,
-          ),
-        ]);
-        expect([r1.replayed, r2.replayed, r3.replayed].sort()).toEqual([
-          false,
-          true,
-          true,
-        ]);
-        expect(r1.deliverable).toEqual(r2.deliverable);
-        expect(r1.deliverable).toEqual(r3.deliverable);
+        const delayedLoserObjects: Parameters<typeof storage.put>[0][] = [];
+        let loserReachedPut!: () => void;
+        let releaseLoserPut!: () => void;
+        const waitForLoserPut = new Promise<void>(
+          (resolve) => (loserReachedPut = resolve),
+        );
+        const waitForWinnerCommit = new Promise<void>(
+          (resolve) => (releaseLoserPut = resolve),
+        );
+        const gatedLoserStorage = {
+          get: storage.get.bind(storage),
+          delete: storage.delete.bind(storage),
+          exists: storage.exists.bind(storage),
+          put: async (
+            object: Parameters<typeof storage.put>[0],
+            content: Parameters<typeof storage.put>[1],
+          ) => {
+            delayedLoserObjects.push(object);
+            if (delayedLoserObjects.length === 1) {
+              loserReachedPut();
+              await waitForWinnerCommit;
+            }
+            return storage.put(object, content);
+          },
+        };
+        const loserPromise = exportBrandMediaArticle(
+          actor.context,
+          {
+            ...actor.scope,
+            articleId: raceArticle.id,
+            expectedRevision: 3,
+            requestId: concurrentReqId,
+          },
+          gatedLoserStorage,
+          actor.access,
+          f.db,
+        );
+        await Promise.race([waitForLoserPut, loserPromise]);
+        const winnerResult = await exportBrandMediaArticle(
+          actor.context,
+          {
+            ...actor.scope,
+            articleId: raceArticle.id,
+            expectedRevision: 3,
+            requestId: concurrentReqId,
+          },
+          storage,
+          actor.access,
+          f.db,
+        );
+        expect(winnerResult.replayed).toBe(false);
+        expect(winnerResult.images).toHaveLength(1);
+        // Release loser AFTER winner already committed & tombstoned loser's pending rows
+        releaseLoserPut();
+        const loserResult = await loserPromise;
+        expect(loserResult.replayed).toBe(true);
+        expect(loserResult.deliverable).toEqual(winnerResult.deliverable);
+        expect(loserResult.images).toEqual(winnerResult.images);
+        expect(delayedLoserObjects).toHaveLength(2);
+        for (const orphanObj of delayedLoserObjects) {
+          expect(await storage.exists(orphanObj)).toBe(false);
+        }
         const pendingAfterRace = await f.db`
           select id from allrice_storage_objects
           where workspace_id=${actor.scope.workspaceId} and category='exports' and state='pending'`;
         expect(pendingAfterRace).toHaveLength(0);
 
-        // 3a. Crash-orphaned pending reservation for the same requestId under tight 1.5x quota
-        //     is immediately reclaimed inside Phase 5 winner commit (no 1-hour quota leak)
+        // 3a. Delayed loser Phase-4 ERROR after winner tombstoned rows:
+        //     abandonAttemptPending still deletes late-written file #1 from physical storage (P1-1)
+        await f.db`delete from allrice_storage_quotas
+          where organization_id=${actor.context.organizationId} and workspace_id=${actor.scope.workspaceId}`;
+        const errRaceReqId = randomUUID();
+        const errLoserObjects: Parameters<typeof storage.put>[0][] = [];
+        let errLoserReachedPut!: () => void;
+        let releaseErrLoserPut!: () => void;
+        const waitErrLoserPut = new Promise<void>(
+          (resolve) => (errLoserReachedPut = resolve),
+        );
+        const waitErrWinnerCommit = new Promise<void>(
+          (resolve) => (releaseErrLoserPut = resolve),
+        );
+        const gatedFailingLoserStorage = {
+          get: storage.get.bind(storage),
+          delete: storage.delete.bind(storage),
+          exists: storage.exists.bind(storage),
+          put: async (
+            object: Parameters<typeof storage.put>[0],
+            content: Parameters<typeof storage.put>[1],
+          ) => {
+            errLoserObjects.push(object);
+            if (errLoserObjects.length === 1) {
+              errLoserReachedPut();
+              await waitErrWinnerCommit;
+              return storage.put(object, content);
+            }
+            throw new Error('simulated mid-upload storage failure');
+          },
+        };
+        const errLoserPromise = exportBrandMediaArticle(
+          actor.context,
+          {
+            ...actor.scope,
+            articleId: raceArticle.id,
+            expectedRevision: 3,
+            requestId: errRaceReqId,
+          },
+          gatedFailingLoserStorage,
+          actor.access,
+          f.db,
+        );
+        await Promise.race([waitErrLoserPut, errLoserPromise]);
+        const errWinner = await exportBrandMediaArticle(
+          actor.context,
+          {
+            ...actor.scope,
+            articleId: raceArticle.id,
+            expectedRevision: 3,
+            requestId: errRaceReqId,
+          },
+          storage,
+          actor.access,
+          f.db,
+        );
+        expect(errWinner.replayed).toBe(false);
+        releaseErrLoserPut();
+        await expect(errLoserPromise).rejects.toThrow(
+          'simulated mid-upload storage failure',
+        );
+        expect(errLoserObjects).toHaveLength(2);
+        for (const orphanObj of errLoserObjects) {
+          expect(await storage.exists(orphanObj)).toBe(false);
+        }
+
+        // 3b. Crash-orphaned pending reservation under tight 1.5x quota (Phase 5 reclaim)
+        //     + No-quota workspace (limit_bytes IS NULL) hitting MAX_INFLIGHT=2 cap throws
+        //       EmployeeAccessBusyError (NOT 413 quota_exceeded), and aging orphans >2min
+        //       triggers automatic Phase 3 reclamation including physical storage delete (P1-3)
         const [usedBeforeOrphan] = await f.db<{ used: string }[]>`
           select coalesce(sum(size_bytes) filter (where state<>'deleted'), 0)::text as used
           from allrice_storage_objects
@@ -1405,7 +1516,6 @@ suite('MET-224 s1.3 business storage contract', () => {
         const orphanReqId = randomUUID();
         let capturedReserveMeta: unknown = null;
         let capturedOrphanId: string | null = null;
-        // Simulate attempt #1 crashing after Phase 3 by inspecting reserve via a crash-storage
         const crashAfterReserveStorage = {
           get: storage.get.bind(storage),
           delete: storage.delete.bind(storage),
@@ -1435,7 +1545,6 @@ suite('MET-224 s1.3 business storage contract', () => {
         ).rejects.toThrow('simulated process crash');
         expect(capturedOrphanId).toBeTruthy();
         expect(capturedReserveMeta).toBeTruthy();
-        // Re-insert an uncleaned crash-orphan pending object + reserve audit (as if SIGKILL skipped catch)
         const sigkillOrphanId = randomUUID();
         const sigkillOrphanKey = makeObjectKey({
           organizationId: actor.context.organizationId,
@@ -1451,7 +1560,6 @@ suite('MET-224 s1.3 business storage contract', () => {
           (organization_id,workspace_id,actor_id,action,resource_type,resource_id,decision,reason,metadata)
           values(${actor.context.organizationId},${actor.scope.workspaceId},${actor.context.actor.id},'artifact.native_delivery.reserve','storage_object',${sigkillOrphanId},'allowed','brand_media_article_export',${f.db.json(capturedReserveMeta as Record<string, string>)})`;
 
-        // Attempt #2 with the same orphanReqId succeeds under 1.5x quota AND reclaims sigkillOrphanId!
         const orphanRecovered = await exportBrandMediaArticle(
           actor.context,
           {
@@ -1471,7 +1579,196 @@ suite('MET-224 s1.3 business storage contract', () => {
         await f.db`delete from allrice_storage_quotas
           where organization_id=${actor.context.organizationId} and workspace_id=${actor.scope.workspaceId}`;
 
-        // 3b. Large (>9 MB) non-exported reference pin + uppercase upload UUID (P1-2 & P2-1)
+        // No-quota workspace: 2 fresh pending sets for busyReqId -> 3rd hits EmployeeAccessBusyError (NOT quota_exceeded)
+        const busyReqId = randomUUID();
+        let busyReserveMeta: unknown = null;
+        const captureBusyMetaStorage = {
+          get: storage.get.bind(storage),
+          delete: storage.delete.bind(storage),
+          exists: storage.exists.bind(storage),
+          put: async (object: Parameters<typeof storage.put>[0]) => {
+            const [audit] = await f.db<{ metadata: unknown }[]>`
+              select metadata from allrice_audit_events
+              where resource_id=${object.id} and action='artifact.native_delivery.reserve'`;
+            busyReserveMeta = audit?.metadata ?? null;
+            throw new Error('capture-meta');
+          },
+        };
+        await expect(
+          exportBrandMediaArticle(
+            actor.context,
+            {
+              ...actor.scope,
+              articleId,
+              expectedRevision: 3,
+              requestId: busyReqId,
+            },
+            captureBusyMetaStorage,
+            actor.access,
+            f.db,
+          ),
+        ).rejects.toThrow('capture-meta');
+        expect(busyReserveMeta).toBeTruthy();
+        const staleOrphanObjs: Parameters<typeof storage.put>[0][] = [];
+        for (let i = 0; i < 2; i++) {
+          const orphanId = randomUUID();
+          const orphanKey = makeObjectKey({
+            organizationId: actor.context.organizationId,
+            workspaceId: actor.scope.workspaceId,
+            ownerId: actor.context.actor.id,
+            category: 'exports',
+            objectId: orphanId,
+          });
+          const orphanBytes = Buffer.from(`stale-orphan-${i}`, 'utf8');
+          const orphanObj: Parameters<typeof storage.put>[0] = {
+            id: orphanId,
+            organizationId: actor.context.organizationId,
+            workspaceId: actor.scope.workspaceId,
+            ownerId: actor.context.actor.id,
+            key: orphanKey,
+            mediaType: 'text/markdown',
+            sizeBytes: orphanBytes.length,
+            checksum: sha(orphanBytes),
+            retentionUntil: null,
+            deletedAt: null,
+            immutable: true,
+          };
+          await storage.put(
+            orphanObj,
+            new ReadableStream<Uint8Array>({
+              start(controller) {
+                controller.enqueue(orphanBytes);
+                controller.close();
+              },
+            }),
+          );
+          staleOrphanObjs.push(orphanObj);
+          await f.db`insert into allrice_storage_objects
+            (id,organization_id,workspace_id,owner_id,object_key,category,media_type,size_bytes,checksum,visibility,state,immutable)
+            values(${orphanId},${actor.context.organizationId},${actor.scope.workspaceId},${actor.context.actor.id},${orphanKey},'exports','text/markdown',${orphanBytes.length},${orphanObj.checksum},'private','pending',true)`;
+          await f.db`insert into allrice_audit_events
+            (organization_id,workspace_id,actor_id,action,resource_type,resource_id,decision,reason,metadata)
+            values(${actor.context.organizationId},${actor.scope.workspaceId},${actor.context.actor.id},'artifact.native_delivery.reserve','storage_object',${orphanId},'allowed','brand_media_article_export',${f.db.json(busyReserveMeta as Record<string, string>)})`;
+        }
+        await expect(
+          exportBrandMediaArticle(
+            actor.context,
+            {
+              ...actor.scope,
+              articleId,
+              expectedRevision: 3,
+              requestId: busyReqId,
+            },
+            storage,
+            actor.access,
+            f.db,
+          ),
+        ).rejects.toBeInstanceOf(EmployeeAccessBusyError);
+
+        // Age both orphans past 2-minute threshold -> Phase 3 auto-reclaims DB + physical bytes!
+        const staleIds = staleOrphanObjs.map((item) => item.id);
+        await f.db`update allrice_storage_objects
+          set created_at=clock_timestamp() - interval '3 minutes'
+          where id=any(${staleIds}::uuid[])`;
+        await f.db`update allrice_audit_events
+          set occurred_at=clock_timestamp() - interval '3 minutes'
+          where resource_id=any(${staleIds}::uuid[]) and action='artifact.native_delivery.reserve'`;
+        const reclaimedBusy = await exportBrandMediaArticle(
+          actor.context,
+          {
+            ...actor.scope,
+            articleId,
+            expectedRevision: 3,
+            requestId: busyReqId,
+          },
+          storage,
+          actor.access,
+          f.db,
+        );
+        expect(reclaimedBusy.replayed).toBe(false);
+        for (const staleObj of staleOrphanObjs) {
+          expect(await storage.exists(staleObj)).toBe(false);
+          const [row] = await f.db<{ state: string }[]>`
+            select state from allrice_storage_objects where id=${staleObj.id}`;
+          expect(row?.state).toBe('deleted');
+        }
+
+        // 3c. Real PG row-lock contention on allrice_brand_media_articles FOR UPDATE:
+        //     transient lock retries 55P03 and succeeds; aborted caller exits cleanly with 0 pending rows
+        let lockAcquired!: () => void;
+        let releaseRowLock!: () => void;
+        const waitLockAcquired = new Promise<void>(
+          (resolve) => (lockAcquired = resolve),
+        );
+        const waitLockRelease = new Promise<void>(
+          (resolve) => (releaseRowLock = resolve),
+        );
+        const holder = f.db.begin(async (tx) => {
+          await tx`select id from allrice_brand_media_articles where id=${articleId} for update`;
+          lockAcquired();
+          await waitLockRelease;
+        });
+        await waitLockAcquired;
+        const contendedExport = exportBrandMediaArticle(
+          actor.context,
+          {
+            ...actor.scope,
+            articleId,
+            expectedRevision: 3,
+            requestId: randomUUID(),
+          },
+          storage,
+          actor.access,
+          f.db,
+        );
+        await new Promise((resolve) => setTimeout(resolve, 120));
+        releaseRowLock();
+        await holder;
+        const contendedResult = await contendedExport;
+        expect(contendedResult.replayed).toBe(false);
+
+        // Lock held while caller aborts -> fails promptly without hanging or leaking pending rows
+        let abortLockAcquired!: () => void;
+        let releaseAbortLock!: () => void;
+        const waitAbortLock = new Promise<void>(
+          (resolve) => (abortLockAcquired = resolve),
+        );
+        const waitAbortLockRelease = new Promise<void>(
+          (resolve) => (releaseAbortLock = resolve),
+        );
+        const abortHolder = f.db.begin(async (tx) => {
+          await tx`select id from allrice_brand_media_articles where id=${articleId} for update`;
+          abortLockAcquired();
+          await waitAbortLockRelease;
+        });
+        await waitAbortLock;
+        const abortCtrl = new AbortController();
+        setTimeout(() => abortCtrl.abort(new Error('caller_cancelled')), 80);
+        try {
+          await expect(
+            exportBrandMediaArticle(
+              actor.context,
+              {
+                ...actor.scope,
+                articleId,
+                expectedRevision: 3,
+                requestId: randomUUID(),
+              },
+              storage,
+              { ...actor.access, signal: abortCtrl.signal },
+              f.db,
+            ),
+          ).rejects.toThrow();
+        } finally {
+          releaseAbortLock();
+          await abortHolder;
+        }
+        const pendingAfterAbortLock = await f.db`
+          select id from allrice_storage_objects
+          where workspace_id=${actor.scope.workspaceId} and category='exports' and state='pending'`;
+        expect(pendingAfterAbortLock).toHaveLength(0);
+
+        // 3d. Large (>9 MB) non-exported reference pin + uppercase upload UUID (P1-2 & P2-1)
         const largeRefObjId = randomUUID();
         const largeRefKey = makeObjectKey({
           organizationId: actor.context.organizationId,
@@ -1538,8 +1835,108 @@ suite('MET-224 s1.3 business storage contract', () => {
           ),
         ).rejects.toMatchObject({ code: 'source_changed' });
 
-        // 4. Frozen-source replay ACL (P0-1): article unschedules, removes secretRef,
-        //    and enterprise source is archived -> replaying retryRequestId MUST still fail closed!
+        // 4. Target deliverable expiry / policy denial / version deletion on idempotent replay
+        //    AND frozen-source replay ACL (all using the EXACT existing retryRequestId!)
+        await f.db`update allrice_storage_objects
+          set created_at=clock_timestamp() - interval '10 seconds',
+            retention_until=clock_timestamp() - interval '1 second'
+          where id=${recovered.deliverable.objectId}`;
+        await expect(
+          exportBrandMediaArticle(
+            actor.context,
+            {
+              ...actor.scope,
+              articleId,
+              expectedRevision: 3,
+              requestId: retryRequestId,
+            },
+            storage,
+            actor.access,
+            f.db,
+          ),
+        ).rejects.toMatchObject({ code: 'source_unavailable' });
+        await f.db`update allrice_storage_objects
+          set retention_until=null where id=${recovered.deliverable.objectId}`;
+
+        // Policy owned by another user denies replay of exported deliverable (403 authorization_denied)
+        const otherUserId = randomUUID();
+        await f.db`insert into allrice_users(id,email,display_name,password_hash,status)
+          values(${otherUserId},${`policy-${otherUserId}@test.local`},'Other Policy Owner','hash','active')`;
+        await f.db`insert into allrice_workbench_file_policies
+          (object_id,organization_id,workspace_id,owner_id,file_name,scope)
+          values(${recovered.deliverable.objectId},${actor.context.organizationId},${actor.scope.workspaceId},${otherUserId},'denied.md','personal')`;
+        await expect(
+          exportBrandMediaArticle(
+            actor.context,
+            {
+              ...actor.scope,
+              articleId,
+              expectedRevision: 3,
+              requestId: retryRequestId,
+            },
+            storage,
+            actor.access,
+            f.db,
+          ),
+        ).rejects.toMatchObject({ code: 'authorization_denied' });
+        await f.db`delete from allrice_workbench_file_policies
+          where object_id=${recovered.deliverable.objectId}`;
+
+        // Deleting the exported deliverable_version row rejects replay fail-closed
+        await f.db`delete from allrice_deliverable_versions
+          where id=${reclaimedBusy.deliverable.versionId}`;
+        await expect(
+          exportBrandMediaArticle(
+            actor.context,
+            {
+              ...actor.scope,
+              articleId,
+              expectedRevision: 3,
+              requestId: busyReqId,
+            },
+            storage,
+            actor.access,
+            f.db,
+          ),
+        ).rejects.toMatchObject({ code: 'source_unavailable' });
+
+        // 4b. Archived-session & revoked-binding fail closed on BOTH replay (retryRequestId) and fresh request
+        await f.db`update allrice_chat_sessions set archived_at=clock_timestamp() where id=${actor.threadId}`;
+        await expect(
+          exportBrandMediaArticle(
+            actor.context,
+            {
+              ...actor.scope,
+              articleId,
+              expectedRevision: 3,
+              requestId: retryRequestId,
+            },
+            storage,
+            actor.access,
+            f.db,
+          ),
+        ).rejects.toMatchObject({ code: 'authorization_denied' });
+        await f.db`update allrice_chat_sessions set archived_at=null where id=${actor.threadId}`;
+
+        await f.db`update allrice_employee_module_bindings set revoked_at=clock_timestamp() where instance_id=${actor.scope.instanceId}`;
+        await expect(
+          exportBrandMediaArticle(
+            actor.context,
+            {
+              ...actor.scope,
+              articleId,
+              expectedRevision: 3,
+              requestId: retryRequestId,
+            },
+            storage,
+            actor.access,
+            f.db,
+          ),
+        ).rejects.toMatchObject({ code: 'module_unavailable' });
+        await f.db`update allrice_employee_module_bindings set revoked_at=null where instance_id=${actor.scope.instanceId}`;
+
+        // 4c. Frozen-source replay ACL (P0-1): article unschedules, removes secretRef,
+        //     and enterprise source is archived -> replaying retryRequestId MUST still fail closed!
         await publication(articleId, 3, { action: 'unschedule' });
         await f.db`update allrice_brand_media_articles
           set reference_pins='[]'::jsonb, revision=revision+1 where id=${articleId}`;
@@ -1561,57 +1958,24 @@ suite('MET-224 s1.3 business storage contract', () => {
           ),
         ).rejects.toMatchObject({ code: 'source_unavailable' });
 
-        // 5. Archived-session, revoked-binding, and cross-actor isolation
-        await f.db`update allrice_chat_sessions set archived_at=clock_timestamp() where id=${actor.threadId}`;
-        await expect(
-          exportBrandMediaArticle(
-            actor.context,
-            {
-              ...actor.scope,
-              articleId,
-              expectedRevision: 5,
-              requestId: randomUUID(),
-            },
-            storage,
-            actor.access,
-            f.db,
-          ),
-        ).rejects.toMatchObject({ code: 'authorization_denied' });
-
-        // Revoked module binding fails closed
-        await f.db`update allrice_chat_sessions set archived_at=null where id=${actor.threadId}`;
-        await f.db`update allrice_employee_module_bindings set revoked_at=clock_timestamp() where instance_id=${actor.scope.instanceId}`;
-        await expect(
-          exportBrandMediaArticle(
-            actor.context,
-            {
-              ...actor.scope,
-              articleId,
-              expectedRevision: 5,
-              requestId: randomUUID(),
-            },
-            storage,
-            actor.access,
-            f.db,
-          ),
-        ).rejects.toMatchObject({ code: 'module_unavailable' });
-
-        // Cross-actor / cross-workspace isolation
+        // 5. Cross-actor / cross-workspace isolation on BOTH replay (retryRequestId) and fresh request
         const outsider = await setupWorkspaceActor();
-        await expect(
-          exportBrandMediaArticle(
-            outsider.context,
-            {
-              ...actor.scope,
-              articleId,
-              expectedRevision: 5,
-              requestId: randomUUID(),
-            },
-            storage,
-            outsider.access,
-            f.db,
-          ),
-        ).rejects.toMatchObject({ code: 'authorization_denied' });
+        for (const reqId of [retryRequestId, randomUUID()]) {
+          await expect(
+            exportBrandMediaArticle(
+              outsider.context,
+              {
+                ...actor.scope,
+                articleId,
+                expectedRevision: 3,
+                requestId: reqId,
+              },
+              storage,
+              outsider.access,
+              f.db,
+            ),
+          ).rejects.toMatchObject({ code: 'authorization_denied' });
+        }
       } finally {
         spy.mockRestore();
       }

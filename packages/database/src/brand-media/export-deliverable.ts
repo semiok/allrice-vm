@@ -33,7 +33,10 @@ import { requireEmployeePanelsAccess } from '../employee-panels-access.ts';
 import { getEmployeeInstance } from '../employees/employee-instances.ts';
 import { readDEntryReleasePolicy } from '../d-entry-release-policy.ts';
 import { requireEmployeeModuleBinding } from '../employees/employee-module-bindings.ts';
-import { employeeAccessTransaction } from '../employees/employee-access-cancellation.ts';
+import {
+  EmployeeAccessBusyError,
+  employeeAccessTransaction,
+} from '../employees/employee-access-cancellation.ts';
 import {
   BrandContentError,
   brandContentDigest,
@@ -96,6 +99,15 @@ type SourceFileRequirement = {
 };
 
 const normId = (id: string) => id.toLowerCase();
+const MAX_INFLIGHT_SAME_REQUEST_ATTEMPTS = 2;
+
+function isRetryablePgLockError(error: unknown) {
+  const code =
+    error && typeof error === 'object' && 'code' in error
+      ? (error as { code?: unknown }).code
+      : undefined;
+  return code === '40P01' || code === '55P03';
+}
 
 type SourceStorageRow = {
   id: string;
@@ -1531,16 +1543,63 @@ export async function exportBrandMediaArticle(
       fail('source_changed');
     }
 
+    // Reclaim any stale crash-orphaned pending reservations (>2 min old) for
+    // this exact (scope, requestKey, inputDigest) before computing quota and
+    // concurrency caps, using deterministic ascending lock order with SKIP LOCKED.
+    const stalePendingRows = await tx<SourceStorageRow[]>`
+      with stale as (
+        select o.id
+        from allrice_storage_objects o
+        where o.organization_id=${liveScope.organizationId}
+          and o.workspace_id=${liveScope.workspaceId}
+          and o.owner_id=${liveScope.ownerId}
+          and o.category='exports'
+          and o.state='pending'
+          and o.created_at < clock_timestamp() - interval '2 minutes'
+          and exists(
+            select 1 from allrice_audit_events e
+            where e.organization_id=o.organization_id
+              and e.workspace_id=o.workspace_id
+              and e.actor_id=o.owner_id
+              and e.occurred_at >= o.created_at - interval '1 minute'
+              and e.occurred_at <= o.created_at + interval '1 minute'
+              and e.action='artifact.native_delivery.reserve'
+              and e.resource_type='storage_object'
+              and e.resource_id=o.id
+              and e.reason='brand_media_article_export'
+              and e.metadata->>'brandMediaExportRequestKey'=${requestKey}
+              and e.metadata->>'brandMediaExportInputDigest'=${inputDigest}
+              and e.metadata->>'brandMediaExportInstanceId'=${liveScope.instanceId}
+          )
+        order by o.id
+        for update skip locked
+      )
+      update allrice_storage_objects o
+      set state='deleted', deleted_at=clock_timestamp(), updated_at=clock_timestamp()
+      from stale s
+      where o.id=s.id
+      returning o.id, o.organization_id, o.workspace_id, o.owner_id, o.object_key,
+        o.category, o.media_type, o.size_bytes, o.checksum, o.immutable,
+        o.retention_until, o.deleted_at`;
+    const staleTombstones = stalePendingRows.map((row) => ({
+      ...toStorageObject(row),
+      immutable: false,
+      deletedAt: row.deleted_at?.toISOString() ?? new Date().toISOString(),
+    }));
+
     const neededBytes = plannedAll.reduce(
       (total, item) => total + item.object.sizeBytes,
       0,
     );
     // Because requestLock + allrice_brand_content_requests guarantee at most
     // 1x committed bytes per (scope, requestKey, inputDigest) and Phase 5
-    // immediately tombstones all sibling/orphan pending rows, deduct all
-    // in-flight pending bytes for this identical request (capped at 8 attempts)
-    // using an occurred_at window that hits (organization_id, occurred_at desc).
-    const [budget] = await tx<{ available: boolean }[]>`
+    // immediately tombstones all sibling/orphan pending rows, deduct in-flight
+    // pending bytes for this identical request while capping concurrent attempts
+    // to MAX_INFLIGHT_SAME_REQUEST_ATTEMPTS (2) and reporting quota vs busy
+    // failures distinctly.
+    const [budget] = await tx<
+      { within_quota: boolean; within_concurrency_cap: boolean }[]
+    >`
       with same_request_pending as (
         select
           coalesce(sum(o.size_bytes), 0)::bigint as bytes,
@@ -1567,16 +1626,17 @@ export async function exportBrandMediaArticle(
               and e.metadata->>'brandMediaExportInstanceId'=${liveScope.instanceId}
           )
       )
-      select (
-        (select obj_count from same_request_pending) < ${plannedAll.length * 8}
-        and (
+      select
+        (
           q.limit_bytes is null
           or q.limit_bytes - (
             coalesce(sum(o.size_bytes) filter (where o.state<>'deleted'), 0)
             - (select bytes from same_request_pending)
           ) >= ${neededBytes}
-        )
-      ) as available
+        ) as within_quota,
+        (
+          (select obj_count from same_request_pending) < ${plannedAll.length * MAX_INFLIGHT_SAME_REQUEST_ATTEMPTS}
+        ) as within_concurrency_cap
       from allrice_workspaces w
       left join allrice_storage_quotas q
         on q.organization_id=w.organization_id and q.workspace_id=w.id
@@ -1585,7 +1645,9 @@ export async function exportBrandMediaArticle(
       where w.organization_id=${liveScope.organizationId}
         and w.id=${liveScope.workspaceId} and w.archived_at is null
       group by q.limit_bytes`;
-    if (!budget?.available) throw new DataAccessError('quota_exceeded');
+    if (!budget) throw new DataAccessError('authorization_denied');
+    if (!budget.within_quota) throw new DataAccessError('quota_exceeded');
+    if (!budget.within_concurrency_cap) throw new EmployeeAccessBusyError();
 
     const insertRows = plannedAll.map((item) => ({
       id: item.object.id,
@@ -1618,28 +1680,10 @@ export async function exportBrandMediaArticle(
       kind: 'reserved' as const,
       assertLogin,
       assertSourcesDeadline: sources.assertSourcesDeadline,
+      staleTombstones,
     };
   });
   if (reserved.kind === 'replay') return reserved.result;
-
-  const tombstoneAttemptInTx = async (tx: Tx) => {
-    const rows = await tx<SourceStorageRow[]>`
-      update allrice_storage_objects
-      set state='deleted', deleted_at=clock_timestamp(), updated_at=clock_timestamp()
-      where id=any(${attemptObjectIds}::uuid[])
-        and organization_id=${scope.organizationId}
-        and workspace_id=${scope.workspaceId}
-        and owner_id=${scope.ownerId}
-        and category='exports'
-        and state='pending'
-      returning id, organization_id, workspace_id, owner_id, object_key, category,
-        media_type, size_bytes, checksum, immutable, retention_until, deleted_at`;
-    return rows.map((row) => ({
-      ...toStorageObject(row),
-      immutable: false,
-      deletedAt: row.deleted_at?.toISOString() ?? new Date().toISOString(),
-    }));
-  };
 
   const deleteTombstonesFromStorage = async (tombstones: StorageObject[]) => {
     for (const tombstone of tombstones) {
@@ -1647,8 +1691,67 @@ export async function exportBrandMediaArticle(
     }
   };
 
+  if (reserved.staleTombstones.length > 0) {
+    await deleteTombstonesFromStorage(reserved.staleTombstones);
+  }
+
+  // Transition any remaining pending attempt rows in deterministic ascending id
+  // order, AND also return any attempt rows already tombstoned by a winning
+  // sibling so late Phase-4 storage.put bytes are always deleted from storage.
+  const tombstoneAttemptInTx = async (tx: Tx) => {
+    const rows = await tx<SourceStorageRow[]>`
+      with targets as (
+        select id
+        from allrice_storage_objects
+        where id=any(${attemptObjectIds}::uuid[])
+          and organization_id=${scope.organizationId}
+          and workspace_id=${scope.workspaceId}
+          and owner_id=${scope.ownerId}
+          and category='exports'
+          and state='pending'
+        order by id
+        for update
+      ),
+      updated as (
+        update allrice_storage_objects o
+        set state='deleted', deleted_at=clock_timestamp(), updated_at=clock_timestamp()
+        from targets t
+        where o.id=t.id
+        returning o.id, o.organization_id, o.workspace_id, o.owner_id, o.object_key,
+          o.category, o.media_type, o.size_bytes, o.checksum, o.immutable,
+          o.retention_until, o.deleted_at
+      )
+      select * from updated
+      union all
+      select o.id, o.organization_id, o.workspace_id, o.owner_id, o.object_key,
+        o.category, o.media_type, o.size_bytes, o.checksum, o.immutable,
+        o.retention_until, o.deleted_at
+      from allrice_storage_objects o
+      where o.id=any(${attemptObjectIds}::uuid[])
+        and o.organization_id=${scope.organizationId}
+        and o.workspace_id=${scope.workspaceId}
+        and o.owner_id=${scope.ownerId}
+        and o.category='exports'
+        and o.state='deleted'
+        and not exists (select 1 from updated u where u.id=o.id)`;
+    return rows.map((row) => ({
+      ...toStorageObject(row),
+      immutable: false,
+      deletedAt: row.deleted_at?.toISOString() ?? new Date().toISOString(),
+    }));
+  };
+
   const abandonAttemptPending = async () => {
-    const tombstones = await db.begin((tx) => tombstoneAttemptInTx(tx));
+    let tombstones: StorageObject[] = [];
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        tombstones = await db.begin((tx) => tombstoneAttemptInTx(tx));
+        break;
+      } catch (error) {
+        if (!isRetryablePgLockError(error) || attempt === 2) throw error;
+        await new Promise((resolve) => setTimeout(resolve, 25 * (attempt + 1)));
+      }
+    }
     await deleteTombstonesFromStorage(tombstones);
   };
 
@@ -1888,34 +1991,44 @@ export async function exportBrandMediaArticle(
       if (promoted.length !== attemptObjectIds.length) fail('request_conflict');
 
       // Reclaim any sibling or crash-orphaned pending reservations for this
-      // exact (scope, requestKey, inputDigest) inside the committing tx so
-      // workspace storage quota never stays inflated by crashed attempts.
+      // exact (scope, requestKey, inputDigest) inside the committing tx using
+      // deterministic ascending lock order + SKIP LOCKED so concurrent
+      // abandonAttemptPending cleanups never deadlock.
       const siblingPendingRows = await tx<SourceStorageRow[]>`
+        with targets as (
+          select o.id
+          from allrice_storage_objects o
+          where o.organization_id=${liveScope.organizationId}
+            and o.workspace_id=${liveScope.workspaceId}
+            and o.owner_id=${liveScope.ownerId}
+            and o.category='exports'
+            and o.state='pending'
+            and not (o.id=any(${attemptObjectIds}::uuid[]))
+            and exists(
+              select 1 from allrice_audit_events e
+              where e.organization_id=o.organization_id
+                and e.workspace_id=o.workspace_id
+                and e.actor_id=o.owner_id
+                and e.occurred_at >= o.created_at - interval '1 minute'
+                and e.occurred_at <= o.created_at + interval '1 minute'
+                and e.action='artifact.native_delivery.reserve'
+                and e.resource_type='storage_object'
+                and e.resource_id=o.id
+                and e.reason='brand_media_article_export'
+                and e.metadata->>'brandMediaExportRequestKey'=${requestKey}
+                and e.metadata->>'brandMediaExportInputDigest'=${inputDigest}
+                and e.metadata->>'brandMediaExportInstanceId'=${liveScope.instanceId}
+            )
+          order by o.id
+          for update skip locked
+        )
         update allrice_storage_objects o
         set state='deleted', deleted_at=clock_timestamp(), updated_at=clock_timestamp()
-        where o.organization_id=${liveScope.organizationId}
-          and o.workspace_id=${liveScope.workspaceId}
-          and o.owner_id=${liveScope.ownerId}
-          and o.category='exports'
-          and o.state='pending'
-          and not (o.id=any(${attemptObjectIds}::uuid[]))
-          and exists(
-            select 1 from allrice_audit_events e
-            where e.organization_id=o.organization_id
-              and e.workspace_id=o.workspace_id
-              and e.actor_id=o.owner_id
-              and e.occurred_at >= o.created_at - interval '1 minute'
-              and e.occurred_at <= o.created_at + interval '1 minute'
-              and e.action='artifact.native_delivery.reserve'
-              and e.resource_type='storage_object'
-              and e.resource_id=o.id
-              and e.reason='brand_media_article_export'
-              and e.metadata->>'brandMediaExportRequestKey'=${requestKey}
-              and e.metadata->>'brandMediaExportInputDigest'=${inputDigest}
-              and e.metadata->>'brandMediaExportInstanceId'=${liveScope.instanceId}
-          )
-        returning id, organization_id, workspace_id, owner_id, object_key, category,
-          media_type, size_bytes, checksum, immutable, retention_until, deleted_at`;
+        from targets t
+        where o.id=t.id
+        returning o.id, o.organization_id, o.workspace_id, o.owner_id, o.object_key,
+          o.category, o.media_type, o.size_bytes, o.checksum, o.immutable,
+          o.retention_until, o.deleted_at`;
       const discardTombstones = siblingPendingRows.map((row) => ({
         ...toStorageObject(row),
         immutable: false,

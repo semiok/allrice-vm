@@ -105,8 +105,8 @@ const publishedUrl = z
     'URL must not contain whitespace or control characters',
   )
   .refine(
-    (value) => /^https?:\/\/[^/\\]/i.test(value),
-    'URL must specify a valid http:// or https:// host',
+    (value) => !value.includes('\\') && /^https?:\/\/[^/]/i.test(value),
+    'URL must specify a valid http:// or https:// host without backslashes',
   )
   .pipe(z.url({ protocol: /^https?$/ }));
 export const BrandMediaPublishedLinksSchema = z

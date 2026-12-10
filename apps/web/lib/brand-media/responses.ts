@@ -2,6 +2,7 @@ import {
   BrandMediaError,
   ArtifactReviewError,
   DataAccessError,
+  EmployeeAccessBusyError,
   QueueError,
   ReferenceSelectionUnavailableError,
   EmployeeModuleError,
@@ -58,6 +59,13 @@ export function brandMediaErrorResponse(error: unknown) {
           ? '当前员工尚未添加这个插件，或绑定已撤销。'
           : '插件的准确版本或绑定已变化，请核对当前版本；本次未自动升级。',
       retryable: false,
+    });
+  if (error instanceof EmployeeAccessBusyError)
+    return apiProblem({
+      status: 409,
+      code: 'CONFLICT',
+      message: '当前记录正在处理中，本次操作未生效，请稍后重试。',
+      retryable: true,
     });
   if (error instanceof DataAccessError && error.code === 'quota_exceeded')
     return apiProblem({

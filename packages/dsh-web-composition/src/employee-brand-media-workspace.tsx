@@ -448,7 +448,11 @@ function BrandCalendar({
                 <div>
                   {scheduled.length ? (
                     scheduled.map(({ article, time }) => (
-                      <div className={css['calendar-card']} key={article.id}>
+                      <article
+                        className={css['calendar-card']}
+                        aria-label={article.title}
+                        key={article.id}
+                      >
                         <small>
                           {Number(time.slice(8, 10))} 日 {time.slice(11)}
                         </small>
@@ -465,6 +469,7 @@ function BrandCalendar({
                             <Button
                               size="sm"
                               variant="outline"
+                              aria-label={`取消排期：${article.title}`}
                               data-brand-media-return={`calendar-unschedule-${article.id}`}
                               onClick={() => unschedule(article)}
                             >
@@ -472,7 +477,7 @@ function BrandCalendar({
                             </Button>
                           )}
                         </span>
-                      </div>
+                      </article>
                     ))
                   ) : (
                     <p className={css.empty}>这周没有排期</p>

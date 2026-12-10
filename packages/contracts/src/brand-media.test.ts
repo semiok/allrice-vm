@@ -633,6 +633,8 @@ describe('P3 exact module contracts', () => {
       'http:///a',
       'https:////a',
       'https://\\a',
+      'https://foo\\bar',
+      'https://example.com\\path',
       'javascript:alert(1)',
       'ftp://example.com/file',
       'data:text/html,<h1>x</h1>',

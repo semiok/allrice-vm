@@ -13,6 +13,7 @@ import {
   DataAccessError,
   dEntryAccountPublicationDigest,
   withDEntryAccountHttpPublication,
+  EmployeeAccessBusyError,
   EmployeeModuleError,
   IdentityError,
 } from '@allrice/database';
@@ -220,11 +221,20 @@ it('rejects a panel from a previous employee publication on every workspace endp
     POST(request('', publication), route),
     workspaceContext(request('/context'), route),
     events(request('/events'), route),
+    exportDeliverable(
+      request('/export', {
+        articleId: randomUUID(),
+        expectedRevision: 1,
+        requestId: randomUUID(),
+      }),
+      route,
+    ),
   ]))
     expect(response.status).toBe(403);
   expect(ports.read).not.toHaveBeenCalled();
   expect(ports.command).not.toHaveBeenCalled();
   expect(ports.observe).not.toHaveBeenCalled();
+  expect(ports.exportArticle).not.toHaveBeenCalled();
 });
 
 it('withholds a snapshot when one of its fixed sources loses access during the read', async () => {
@@ -753,4 +763,13 @@ it('exports an article via /workspace/export with live binding rechecks and maps
   const badBodyErr = await exportDeliverable(request('/export', input), route);
   expect(badBodyErr.status).toBe(409);
   expect((await badBodyErr.json()).error.message).toContain('文章正文暂不可读');
+
+  // Concurrency busy / lock contention maps to retryable 409 CONFLICT (never 413)
+  ports.exportArticle.mockRejectedValueOnce(new EmployeeAccessBusyError());
+  const busyErr = await exportDeliverable(request('/export', input), route);
+  expect(busyErr.status).toBe(409);
+  const busyBody = await busyErr.json();
+  expect(busyBody.error.code).toBe('CONFLICT');
+  expect(busyBody.error.retryable).toBe(true);
+  expect(busyBody.error.message).toContain('正在处理中');
 });
