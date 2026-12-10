@@ -2,6 +2,7 @@ import { readSubagentPluginGrant } from '@allrice/database/subagent-plugin';
 import type { AccountTeamToolHistory } from '../account-capabilities/team-lease-wire.js';
 import {
   readTeamTaskPluginGrant,
+  readTeamTaskEmployeeVersion,
   TeamTaskPluginConflict,
   lockTeamTaskEmployee,
 } from '@allrice/database/team-task-plugin';
@@ -48,6 +49,7 @@ import { DEntryDelegationReturnTextLimit } from '../account-delegation-wire.js';
 import type { createAccountTaskRuntime } from '../account-task-runtime.js';
 import {
   lockAccountTeamHistory,
+  lockCurrentTeamEmployees,
   teamReturnInstruction,
   teamReturnPreferenceMatches,
 } from '../account-team-return-authority.js';
@@ -89,11 +91,19 @@ export function withAccountTeamDelegationAuthority<T>(
     tx: Parameters<Parameters<typeof withDEntryBusinessAuthority>[2]>[1],
     binding: DEntryEmployeeSessionBinding,
     issuerLoginId: string,
+    verifiedPreferenceVersion?: number,
   ) => {
     // The same transaction that writes A4 holds the shared employee fence.
     // A lost database connection rolls back both the fence and the write.
     if (!(await lockTeamTaskEmployee(tx, binding)))
       throw new TeamTaskPluginConflict();
+    // Guest preference was verified outside PG against this monotonic seqlock
+    // version. Any committed in-process Team toggle invalidates preferenceRevision.
+    if (
+      verifiedPreferenceVersion !== undefined &&
+      readTeamTaskEmployeeVersion(binding) !== verifiedPreferenceVersion
+    )
+      throw denied();
     await assertDEntryAccountHostWriter(tx, host, true);
     const sender = await readCurrentPersonVmWakeEmployee(
       tx,
@@ -104,11 +114,6 @@ export function withAccountTeamDelegationAuthority<T>(
     if (sender?.workspaceId !== binding.workspaceId) throw denied();
     await assertDEntryA2WriteOpen(tx, binding);
     if ((await readTeamTaskPluginGrant(tx, binding, true)) !== grantEpoch)
-      throw denied();
-    const preference = z
-      .strictObject({ enabled: z.boolean(), revision: z.int().nonnegative() })
-      .parse(await readPreference(signal));
-    if (!preference.enabled || preference.revision !== preferenceRevision)
       throw denied();
     const history = input.history;
     if (
@@ -124,7 +129,10 @@ export function withAccountTeamDelegationAuthority<T>(
       grantEpoch,
       { subjects: history?.teamSubjects, returns: history?.teamReturns },
       signal,
-      { transactionLoginId: issuerLoginId },
+      {
+        transactionLoginId: issuerLoginId,
+        currentLoginSessionId: issuerLoginId,
+      },
     );
     assertCurrent();
     signal.throwIfAborted();
@@ -149,11 +157,34 @@ export function withAccountTeamDelegationAuthority<T>(
       await requireGrant(tx, current.binding, issuerLoginId);
       return { ...current, proof, issuerLoginId };
     })
-    .then((issuer) =>
-      issue(issuer, (tx, binding) =>
-        requireGrant(tx, binding, issuer.issuerLoginId),
-      ),
-    );
+    .then(async (issuer) => {
+      // Read the Guest preference strictly outside PostgreSQL so no PG tx or
+      // Quotas/Host/Queue row lock ever waits on remote Guest RPC I/O.
+      const verifiedPreferenceVersion = readTeamTaskEmployeeVersion(
+        issuer.binding,
+      );
+      if ((verifiedPreferenceVersion & 1) !== 0)
+        throw new TeamTaskPluginConflict();
+      const preference = z
+        .strictObject({ enabled: z.boolean(), revision: z.int().nonnegative() })
+        .parse(await readPreference(signal));
+      signal.throwIfAborted();
+      if (!preference.enabled || preference.revision !== preferenceRevision)
+        throw denied();
+      if (
+        readTeamTaskEmployeeVersion(issuer.binding) !==
+        verifiedPreferenceVersion
+      )
+        throw new TeamTaskPluginConflict();
+      return issue(issuer, (tx, binding) =>
+        requireGrant(
+          tx,
+          binding,
+          issuer.issuerLoginId,
+          verifiedPreferenceVersion,
+        ),
+      );
+    });
 }
 
 export async function readAccountDelegationStatus(
@@ -703,6 +734,10 @@ export function runAccountTeamDelegation(
       if (request.operation === 'list') {
         const roster = await readPersonAutomationRoster(issuer.context, signal);
         return getDatabase().begin(async (tx) => {
+          await tx`set local lock_timeout = '500ms'`;
+          await tx`set local statement_timeout = '1500ms'`;
+          // Acquire Host before Queue so list follows canonical VM -> Host -> Queue order.
+          await assertDEntryAccountHostWriter(tx, host, true);
           const current = await requireDEntryDelegationIssuer(
             tx,
             host,
@@ -724,22 +759,21 @@ export function runAccountTeamDelegation(
             )
               workspaces.add(workspaceId);
           }
-          const colleagues = [];
-          for (const { id, name, workspaceId } of roster) {
-            if (
-              id === current.binding.employeeInstanceId ||
-              !workspaces.has(workspaceId)
-            )
-              continue;
-            const employee = await readCurrentPersonVmWakeEmployee(
-              tx,
-              host,
-              id,
-              'dispatch',
-            );
-            if (employee?.workspaceId === workspaceId)
-              colleagues.push({ id, name });
-          }
+          const candidates = roster.filter(
+            ({ id, workspaceId }) =>
+              id !== current.binding.employeeInstanceId &&
+              workspaces.has(workspaceId),
+          );
+          const lockedEmployees = await lockCurrentTeamEmployees(
+            tx,
+            host,
+            candidates.map(({ id }) => id),
+            signal,
+            true,
+          );
+          const colleagues = candidates.flatMap(({ id, name, workspaceId }) =>
+            lockedEmployees.get(id) === workspaceId ? [{ id, name }] : [],
+          );
           signal.throwIfAborted();
           ports.rosterVerified?.(colleagues.map(({ id }) => id));
           return { colleagues };
@@ -773,6 +807,8 @@ export function runAccountTeamDelegation(
         operationId,
         signal,
         async (tx) => {
+          // Acquire Host before Queue so thread open follows canonical VM -> Host -> Queue order.
+          await assertDEntryAccountHostWriter(tx, host, true);
           const current = await requireDEntryDelegationIssuer(
             tx,
             host,

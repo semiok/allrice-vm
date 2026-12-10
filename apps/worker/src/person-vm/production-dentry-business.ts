@@ -183,6 +183,10 @@ export function createProductionDEntryBusiness(input: {
 }) {
   const host = Object.freeze({ ...input.host });
   const gate = createDEntryEmployeeSessionGate(input.session);
+  const verifiedPresets = new WeakMap<
+    BusinessTransaction,
+    { binding: DEntryEmployeeSessionBinding; signal: AbortSignal }
+  >();
   function readOrigin(
     address: Parameters<typeof readDEntryEmployeeSessionOrigin>[0],
     signal: AbortSignal,
@@ -227,11 +231,31 @@ export function createProductionDEntryBusiness(input: {
       ? await readDEntryEmployeeSessionOrigin(request.address, transaction)
       : await readOrigin(request.address, active);
     if (!before) return deny();
-    const preset =
-      transaction && input.sessionForDispatch
-        ? createDEntryEmployeeSessionGate(input.sessionForDispatch(transaction))
-        : gate;
-    await preset.assertPreset(before.binding, active);
+    if (transaction) {
+      const outerPreset = verifiedPresets.get(transaction);
+      if (
+        outerPreset &&
+        isDeepStrictEqual(outerPreset.binding, before.binding)
+      ) {
+        outerPreset.signal.throwIfAborted();
+        active.throwIfAborted();
+      } else if (input.sessionForDispatch) {
+        const preset = createDEntryEmployeeSessionGate(
+          input.sessionForDispatch(transaction),
+        );
+        await preset.assertPreset(before.binding, active);
+      } else if (request.source.kind === 'schedule-admission') {
+        // Queued schedule enqueue (authorizeQueuedSchedule) runs inside an open
+        // PG transaction to persist a queued row; live Guest preset verification
+        // runs strictly outside PG in scheduleAuthority.withCurrent before dispatch.
+      } else {
+        // Never issue a remote Guest sessions.inspect RPC inside an already
+        // open PG transaction without an out-of-PG preset proof.
+        return deny();
+      }
+    } else {
+      await gate.assertPreset(before.binding, active);
+    }
     if (request.source.kind === 'schedule-admission')
       await input.proof.assertScheduleAdmission(
         request.source.occurrenceId,
@@ -253,7 +277,16 @@ export function createProductionDEntryBusiness(input: {
           return deny();
         await input.assertHostCurrent(locked, tx);
         locked.throwIfAborted();
-        return work(scope, tx, locked);
+        if (!transaction)
+          verifiedPresets.set(tx, {
+            binding: scope.origin.session,
+            signal: locked,
+          });
+        try {
+          return await work(scope, tx, locked);
+        } finally {
+          if (!transaction) verifiedPresets.delete(tx);
+        }
       },
       transaction ? (use) => use(transaction) : withTransaction,
       liveAttempt,
@@ -390,7 +423,7 @@ export function createProductionDEntryBusiness(input: {
     occurrenceId: string,
     signal: AbortSignal,
     run: (active: AbortSignal) => Promise<T>,
-    transaction?: DEntryBusinessTransaction,
+    transaction?: BusinessTransaction,
   ) {
     return withCurrent(
       {
@@ -403,7 +436,7 @@ export function createProductionDEntryBusiness(input: {
         if (!isDeepStrictEqual(scope.origin.session, binding)) return deny();
         return run(active);
       },
-      { withTransaction: transaction },
+      { transaction },
     );
   }
 
@@ -446,7 +479,7 @@ export function createProductionDEntryBusiness(input: {
           occurrenceId,
           signal,
           async (active) => active.throwIfAborted(),
-          (use) => use(tx),
+          tx,
         );
       },
       withCurrent<T>(
@@ -604,16 +637,32 @@ export function createProductionDEntryBusiness(input: {
           ),
       };
     },
-    /** Gate the native inbox ACK or a Session-bound schedule mutation. The
-     * adapter must join native persistence even when its signal is aborted. */
-    dispatch<T>(
+    /** Gate the native inbox ACK or a Session-bound schedule mutation without
+     * holding PostgreSQL locks across the remote Guest RPC. */
+    async dispatch<T>(
       request: DEntryBusinessRequest,
       signal: AbortSignal,
       run: (sessionId: string, signal: AbortSignal) => Promise<T>,
     ) {
-      return withCurrent(request, signal, (scope, _tx, active) =>
-        run(scope.origin.session.nativeSessionId, active),
+      using activeLink = createLinkedAbortSignal([input.lifetime, signal]);
+      const active = activeLink.signal;
+      const nativeSessionId = await withCurrent(
+        request,
+        active,
+        async (scope, _tx, locked) => {
+          locked.throwIfAborted();
+          return scope.origin.session.nativeSessionId;
+        },
       );
+      active.throwIfAborted();
+      const result = await run(nativeSessionId, active);
+      active.throwIfAborted();
+      await withCurrent(request, active, async (scope, _tx, locked) => {
+        locked.throwIfAborted();
+        if (scope.origin.session.nativeSessionId !== nativeSessionId)
+          return deny();
+      });
+      return result;
     },
     memoryIndex(request: DEntryBusinessRequest, signal: AbortSignal) {
       return withCurrent(request, signal, (scope, tx) =>

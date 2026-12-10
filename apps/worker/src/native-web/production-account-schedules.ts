@@ -23,6 +23,21 @@ import type { BusinessTransaction } from '../person-vm/production-dentry-busines
 type Directory = Omit<DEntryAccountDirectory, 'revision'>;
 const denied = () => new DataAccessError('authorization_denied');
 
+function accountScheduleLockKey(
+  host: Pick<DEntryAccountHostKey, 'organizationId' | 'personId' | 'vmId'>,
+  sessionId: string,
+  id: string,
+) {
+  return JSON.stringify([
+    'account-schedule-dispatch',
+    host.organizationId,
+    host.personId,
+    host.vmId,
+    sessionId,
+    id,
+  ]);
+}
+
 /** Order native edits with the provider's first write. A tool can edit only
  * its own Agent's schedules and executes after that Agent's first write. */
 export async function lockAccountSchedule(
@@ -32,20 +47,53 @@ export async function lockAccountSchedule(
   id: string,
   mutate = false,
 ) {
-  const key = JSON.stringify([
-    'account-schedule-dispatch',
-    host.organizationId,
-    host.personId,
-    host.vmId,
-    sessionId,
-    id,
-  ]);
+  const key = accountScheduleLockKey(host, sessionId, id);
   if (mutate) {
     await tx`select pg_advisory_xact_lock(hashtextextended(${key}, 0))`;
     return true;
   }
   const [result] = await tx<{ held: boolean }[]>`
     select pg_try_advisory_xact_lock_shared(hashtextextended(${key}, 0)) as held`;
+  return result?.held === true;
+}
+
+/** Acquire schedule advisory locks in one deterministic sorted unnest SQL RTT. */
+export async function lockAccountSchedules(
+  tx: BusinessTransaction,
+  host: Pick<DEntryAccountHostKey, 'organizationId' | 'personId' | 'vmId'>,
+  sessionId: string,
+  ids: Iterable<string>,
+  mutate = false,
+) {
+  const sorted = [...new Set(ids)].sort();
+  if (sorted.length === 0) return true;
+  if (sorted.length === 1)
+    return lockAccountSchedule(tx, host, sessionId, sorted[0]!, mutate);
+  const keys = sorted.map((id) => accountScheduleLockKey(host, sessionId, id));
+  if (mutate) {
+    await tx`
+      with ordered as materialized (
+        select k
+        from unnest(${keys}::text[]) with ordinality as t(k, ord)
+        order by ord
+      ), acquired as (
+        select pg_advisory_xact_lock(hashtextextended(k, 0))
+        from ordered
+      )
+      select count(*)::int as locked from acquired`;
+    return true;
+  }
+  const [result] = await tx<{ held: boolean }[]>`
+    with ordered as materialized (
+      select k
+      from unnest(${keys}::text[]) with ordinality as t(k, ord)
+      order by ord
+    )
+    select coalesce(
+      bool_and(pg_try_advisory_xact_lock_shared(hashtextextended(k, 0))),
+      true
+    ) as held
+    from ordered`;
   return result?.held === true;
 }
 

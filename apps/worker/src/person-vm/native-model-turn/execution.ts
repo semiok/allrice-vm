@@ -1,8 +1,9 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import {
   AccountAuthorityLeaseBusy,
   awaitAccountAuthorityRead,
 } from '../../d-entry/account-stream-authority.js';
-import { lockAccountSchedule } from '../../native-web/production-account-schedules.js';
+import { lockAccountSchedules } from '../../native-web/production-account-schedules.js';
 import {
   boundBusinessFirstWrite,
   type BusinessTransaction,
@@ -1523,6 +1524,15 @@ export function createProductionNativeModelExecution(
             return reject();
         }
       }
+      const preparedLegacySchedule = new AsyncLocalStorage<{
+        callId: string;
+        signal: AbortSignal;
+        resolved?:
+          | Awaited<ReturnType<typeof readScheduledAttempt>>
+          | Awaited<ReturnType<typeof readAccountRecoveryAttempt>>
+          | Awaited<ReturnType<typeof resolveSession>>;
+      }>();
+      const callsWithPreparedReferences = new WeakSet<object>();
       const assertCallRoute = (
         call: ModelCallBinding,
         signal: AbortSignal,
@@ -1610,25 +1620,34 @@ export function createProductionNativeModelExecution(
                       transaction,
                     ),
               }
-            : owned.scope.scheduled
-              ? await readScheduledAttempt(
-                  owned.scope.context,
-                  owned.scope.scheduled,
-                  call.native.sessionId,
-                  call.native.attemptKind ?? 'assistant',
-                  active,
-                )
-              : await (
-                  owned.business?.recovering || owned.accountChild
-                    ? readAccountRecoveryAttempt
-                    : resolveSession
-                )(
-                  owned.scope,
-                  call.native.sessionId,
-                  call.native.attemptKind ?? 'assistant',
-                  active,
-                  owned.accountChild,
-                );
+            : await (async () => {
+                const preparedLegacy = preparedLegacySchedule.getStore();
+                if (
+                  preparedLegacy?.callId === call.native.callId &&
+                  preparedLegacy.resolved
+                ) {
+                  preparedLegacy.signal.throwIfAborted();
+                  return preparedLegacy.resolved;
+                }
+                if (transaction) throw new AccountAuthorityLeaseBusy();
+                return owned.scope.scheduled
+                  ? readScheduledAttempt(
+                      owned.scope.context,
+                      owned.scope.scheduled,
+                      call.native.sessionId,
+                      call.native.attemptKind ?? 'assistant',
+                      active,
+                    )
+                  : (owned.business?.recovering || owned.accountChild
+                      ? readAccountRecoveryAttempt
+                      : resolveSession)(
+                      owned.scope,
+                      call.native.sessionId,
+                      call.native.attemptKind ?? 'assistant',
+                      active,
+                      owned.accountChild,
+                    );
+              })();
           if (
             !attempt ||
             attempt.kind !== call.native.attemptKind ||
@@ -1707,10 +1726,89 @@ export function createProductionNativeModelExecution(
           run(signal, async (active) => {
             const owned = calls.get(call.native.callId);
             const account = owned?.account;
+            if (!owned) return send();
+            if (!account) {
+              if (!owned.scheduled) return send();
+              if (
+                !owned.delivery ||
+                !owned.persisted ||
+                JSON.stringify(call) !== JSON.stringify(owned.call)
+              )
+                return reject();
+              const profile = host.startup.catalog(
+                call.vm,
+                call.employeeInstanceId,
+              );
+              const scope = new AbortController();
+              using currentLink = createLinkedAbortSignal([
+                active,
+                owned.delivery,
+                profile.revoked,
+                scope.signal,
+              ]);
+              const current = currentLink.signal;
+              try {
+                await assertOwnerSchedule(
+                  profile.owner,
+                  async (checking) => {
+                    checking.throwIfAborted();
+                    owned.scope.assertObservedNow();
+                    const now = host.startup.catalog(
+                      call.vm,
+                      call.employeeInstanceId,
+                    );
+                    now.revoked.throwIfAborted();
+                    if (
+                      now.owner !== profile.owner ||
+                      now.bindingRef !== profile.bindingRef ||
+                      calls.get(call.native.callId) !== owned
+                    )
+                      return reject();
+                  },
+                  call.native.sessionId,
+                  owned.scheduled,
+                  current,
+                );
+                const resolved = owned.scope.scheduled
+                  ? await readScheduledAttempt(
+                      owned.scope.context,
+                      owned.scope.scheduled,
+                      call.native.sessionId,
+                      call.native.attemptKind ?? 'assistant',
+                      current,
+                    )
+                  : await (
+                      owned.business?.recovering || owned.accountChild
+                        ? readAccountRecoveryAttempt
+                        : resolveSession
+                    )(
+                      owned.scope,
+                      call.native.sessionId,
+                      call.native.attemptKind ?? 'assistant',
+                      current,
+                      owned.accountChild,
+                    );
+                await preparedLegacySchedule.run(
+                  { callId: call.native.callId, signal: current, resolved },
+                  send,
+                );
+              } finally {
+                scope.abort();
+              }
+              return;
+            }
+            const needsPreparedFirstWrite = Boolean(
+              !owned.scheduled &&
+              owned.business &&
+              account.withPreparedFirstWrite &&
+              (account.goal ||
+                callsWithPreparedReferences.has(owned) ||
+                owned.vocationalFileRequest),
+            );
             if (
-              !owned ||
-              !account ||
-              (!owned.scheduled && !account.withTeamFirstWrite)
+              !owned.scheduled &&
+              !account.withTeamFirstWrite &&
+              !needsPreparedFirstWrite
             )
               return send();
             if (
@@ -1734,9 +1832,16 @@ export function createProductionNativeModelExecution(
               if (calls.get(call.native.callId) !== owned) return reject();
               return account.withTeamFirstWrite?.(current, send) ?? send();
             };
-            if (!owned.scheduled) return await write();
-            if (!account.withPreparedScheduleWrite) return reject();
-            await account.withPreparedScheduleWrite(current, write);
+            if (owned.scheduled) {
+              if (!account.withPreparedScheduleWrite) return reject();
+              await account.withPreparedScheduleWrite(current, write);
+              return;
+            }
+            if (needsPreparedFirstWrite) {
+              await account.withPreparedFirstWrite!(current, write);
+              return;
+            }
+            await write();
           });
 
       const withGoalDispatch: Installed['withGoalDispatch'] = (
@@ -1800,6 +1905,13 @@ export function createProductionNativeModelExecution(
             !currentCall.account.readPreparedScheduleWrite?.()
           )
             throw new AccountAuthorityLeaseBusy();
+          if (
+            tx &&
+            currentCall &&
+            !currentCall.account &&
+            preparedLegacySchedule.getStore()?.callId !== call.native.callId
+          )
+            throw new AccountAuthorityLeaseBusy();
           if (tx) await boundBusinessFirstWrite(tx);
           using readingLink = createLinkedAbortSignal([active], {
             timeoutMs: 5_000,
@@ -1852,22 +1964,20 @@ export function createProductionNativeModelExecution(
             current: AbortSignal,
             tx?: BusinessTransaction,
             directGuard?: () => boolean,
-            recheckLegacyCatalog = false,
           ) => {
             const scheduleWriteCurrent: (() => boolean) | undefined =
               preparedSchedule?.scheduleWriteCurrent ?? directGuard;
             if (owned.account) {
               if (!tx) return reject();
-              for (const id of [...ids].sort())
-                if (
-                  !(await lockAccountSchedule(
-                    tx,
-                    call.vm,
-                    call.native.sessionId,
-                    id,
-                  ))
-                )
-                  throw new AccountAuthorityLeaseBusy();
+              if (
+                !(await lockAccountSchedules(
+                  tx,
+                  call.vm,
+                  call.native.sessionId,
+                  ids,
+                ))
+              )
+                throw new AccountAuthorityLeaseBusy();
               // Pre-lock scheduleWriteGuard registered before outside-PG
               // schedule/catalog is mandatory; fail closed if absent or stale.
               if (scheduleWriteCurrent?.() === false)
@@ -1875,15 +1985,6 @@ export function createProductionNativeModelExecution(
               if (!scheduleWriteCurrent) throw new AccountAuthorityLeaseBusy();
             }
             const observe = (checking: AbortSignal) => verify(checking, tx);
-            if (recheckLegacyCatalog) {
-              await assertOwnerSchedule(
-                profile.owner,
-                observe,
-                call.native.sessionId,
-                owned.scheduled!,
-                current,
-              );
-            }
             await observe(current);
             const lockTeam = owned.account?.lockPluginModelDispatch;
             if (lockTeam && !tx) return reject();
@@ -1933,10 +2034,22 @@ export function createProductionNativeModelExecution(
             return;
           }
           if (!profile.endpoint) return reject();
-          // Legacy non-account D-Entry scheduled path (no PG advisory lock
-          // `lockAccountSchedule`; holds row-level FOR SHARE via
-          // `withDEntryScheduledRootAuthority` to fence `allrice_chat_sessions`
-          // archival during the final native catalog check).
+          // Legacy non-account D-Entry scheduled path: always verify the remote
+          // Guest schedule catalog strictly outside PG before taking row locks.
+          const preparedLegacy = preparedLegacySchedule.getStore();
+          if (preparedLegacy?.callId === call.native.callId) {
+            preparedLegacy.signal.throwIfAborted();
+          } else if (transaction) {
+            throw new AccountAuthorityLeaseBusy();
+          } else {
+            await assertOwnerSchedule(
+              profile.owner,
+              (checking) => verify(checking),
+              call.native.sessionId,
+              owned.scheduled,
+              locked,
+            );
+          }
           await withDEntryScheduledRootAuthority(
             call.vm,
             profile.endpoint,
@@ -1950,7 +2063,7 @@ export function createProductionNativeModelExecution(
                     owned.scope.scheduled.rootOriginDigest)
               )
                 return reject();
-              await verifyAndDispatch(current, undefined, undefined, true);
+              await verifyAndDispatch(current);
             },
             {
               transaction,
@@ -3046,12 +3159,27 @@ export function createProductionNativeModelExecution(
         ],
         accountWebSearchEnabled: authorizeAccountSearch !== undefined,
         readMemoryIndex,
-        prepareReferences: createTurnReferenceContext({
-          calls,
-          prepareFileMentions,
-          readAuthorizedCall,
-          vocational,
-        }),
+        prepareReferences: (() => {
+          const basePrepareReferences = createTurnReferenceContext({
+            calls,
+            prepareFileMentions,
+            readAuthorizedCall,
+            vocational,
+          });
+          return async (call, messages, signal) => {
+            const entry = calls.get(call.native.callId);
+            const runPrepare = () =>
+              basePrepareReferences(call, messages, signal);
+            const prepared =
+              entry?.account?.withPreparedFirstWrite &&
+              entry.vocationalFileRequest
+                ? await entry.account.withPreparedFirstWrite(signal, runPrepare)
+                : await runPrepare();
+            if (prepared && entry && calls.get(call.native.callId) === entry)
+              callsWithPreparedReferences.add(entry);
+            return prepared;
+          };
+        })(),
         async withMemoryIndex(call, signal, authority, start) {
           if (!authority) return reject();
           await readMemoryIndex(call, signal, 'dispatch', { authority, start });

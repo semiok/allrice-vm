@@ -579,11 +579,39 @@ export function createIntakeMethods(
       confirmPreference: (signal: AbortSignal) => Promise<boolean>,
       signal: AbortSignal,
     ) {
-      const {
-        dEntryTeamReturnRequestId,
-        dEntryTeamReturnContext,
-        readDEntryTeamReturns,
-      } = await import('../d-entry-team-returns.ts');
+      const [
+        {
+          dEntryTeamReturnRequestId,
+          dEntryTeamReturnContext,
+          readDEntryTeamReturns,
+        },
+        {
+          lockTeamTaskEmployee,
+          readTeamTaskEmployeeVersion,
+          readTeamTaskPluginGrant,
+          TeamTaskPluginConflict,
+        },
+      ] = await Promise.all([
+        import('../d-entry-team-returns.ts'),
+        import('../team-task-plugin.ts'),
+      ]);
+      const employee = {
+        organizationId: host.organizationId,
+        personId: host.personId,
+        workspaceId: delivery.workspaceId,
+        employeeInstanceId: delivery.employeeInstanceId,
+      };
+      // Verify the Guest preference strictly outside PostgreSQL and bind it to
+      // the employee's in-process mutation seqlock before opening the tx.
+      const mutationVersion = readTeamTaskEmployeeVersion(employee);
+      if ((mutationVersion & 1) !== 0) throw new TeamTaskPluginConflict();
+      const checking = AbortSignal.any([signal, AbortSignal.timeout(500)]);
+      const preferenceConfirmed = await confirmPreference(checking);
+      checking.throwIfAborted();
+      if (readTeamTaskEmployeeVersion(employee) !== mutationVersion)
+        throw new TeamTaskPluginConflict();
+      if (!preferenceConfirmed) return deny();
+
       const requestId = dEntryTeamReturnRequestId(delivery.runId);
       return enqueue(
         { ...host, nativeSessionId: delivery.nativeSessionId },
@@ -610,28 +638,20 @@ export function createIntakeMethods(
         async (tx, binding) => {
           await tx`set local lock_timeout = '500ms'`;
           await tx`set local statement_timeout = '1500ms'`;
-          const [
-            {
-              lockTeamTaskEmployee,
-              readTeamTaskPluginGrant,
-              TeamTaskPluginConflict,
-            },
-            { assertDEntryA2WriteOpen },
-            { getEmployeeInstance },
-          ] = await Promise.all([
-            import('../team-task-plugin.ts'),
-            import('../d-entry-a2-write-revocation.ts'),
-            import('../employees/employee-instances.ts'),
-          ]);
-          if (!(await lockTeamTaskEmployee(tx, binding)))
-            throw new TeamTaskPluginConflict();
-          // Check the Guest preference before taking the Host row fence.
+          const [{ assertDEntryA2WriteOpen }, { getEmployeeInstance }] =
+            await Promise.all([
+              import('../d-entry-a2-write-revocation.ts'),
+              import('../employees/employee-instances.ts'),
+            ]);
           if (
-            !(await confirmPreference(
-              AbortSignal.any([signal, AbortSignal.timeout(500)]),
-            ))
+            binding.workspaceId !== employee.workspaceId ||
+            binding.employeeInstanceId !== employee.employeeInstanceId
           )
             return deny();
+          if (!(await lockTeamTaskEmployee(tx, binding)))
+            throw new TeamTaskPluginConflict();
+          if (readTeamTaskEmployeeVersion(binding) !== mutationVersion)
+            throw new TeamTaskPluginConflict();
           const [current] = await readDEntryTeamReturns(
             tx,
             host,
