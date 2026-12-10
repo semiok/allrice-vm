@@ -65,10 +65,27 @@ export function advance(
   });
 }
 
+/** Canonical A4 lock order: person_virtual_machines (FOR SHARE) ->
+ * allrice_d_entry_account_hosts (FOR SHARE/UPDATE) ->
+ * allrice_d_entry_task_quotas (FOR UPDATE via lockQuota) ->
+ * allrice_d_entry_task_queue (FOR SHARE/UPDATE) ->
+ * allrice_d_entry_account_execution_fences (FOR SHARE/UPDATE). */
 export async function lockQuota(tx: TransactionSql, personId: string) {
   const [row] = await tx<{ active_limit: number }[]>`select active_limit
     from allrice_d_entry_task_quotas where person_id=${personId} for update`;
   return row?.active_limit ?? null;
+}
+
+/** Caller must already hold lockQuota(tx, personId) or follow the canonical
+ * quotas -> queue lock order before touching allrice_d_entry_task_queue. */
+export async function allocateQuotaPosition(
+  tx: TransactionSql,
+  personId: string,
+) {
+  const [row] = await tx<{ next_position: string }[]>`
+    update allrice_d_entry_task_quotas set next_position=next_position+1
+    where person_id=${personId} returning next_position`;
+  return row?.next_position ?? null;
 }
 
 // After replacement, an unarmed old-VM reservation in this organization
@@ -156,13 +173,19 @@ export type TransitionOptions = {
   postpone?: true;
 };
 
+/** Caller must acquire lockQuota(tx, host.personId) first and pass its
+ * returned active_limit so quotas -> queue ordering is structurally enforced
+ * before locking allrice_d_entry_task_queue (including postpone: true). */
 export async function lockTransitionRow(
   tx: TransactionSql,
   host: DEntryTaskHost,
   ticket: DEntryTaskClaim,
   from: readonly DEntryTaskQueueState[],
   options: TransitionOptions,
+  quotaLimit: number,
 ) {
+  if (!Number.isInteger(quotaLimit) || quotaLimit <= 0)
+    throw Error('D_ENTRY_TASK_QUOTA_LOCK_REQUIRED');
   const [previous] = await tx<Row[]>`select * from allrice_d_entry_task_queue
     where id=${ticket.id} and person_id=${host.personId} and organization_id=${host.organizationId}
       and vm_id=${host.vmId} and claim_instance_id=${host.instanceId} and claim_epoch=${host.leaseEpoch}
@@ -183,11 +206,14 @@ export async function writeTransitionRow(
   options: TransitionOptions,
   release: boolean,
 ) {
-  const [priority] = options.postpone
-    ? await tx<{ next_position: string }[]>`
-    update allrice_d_entry_task_quotas set next_position=next_position+1
-    where person_id=${host.personId} returning next_position`
-    : [];
+  if (previous.person_id !== host.personId)
+    throw Error('D_ENTRY_TASK_QUEUE_LOST_TRANSITION');
+  let postponedPosition: string | null = null;
+  if (options.postpone) {
+    postponedPosition = await allocateQuotaPosition(tx, host.personId);
+    if (postponedPosition === null)
+      throw Error('D_ENTRY_TASK_QUEUE_LOST_TRANSITION');
+  }
   const [row] = await tx<Row[]>`
     update allrice_d_entry_task_queue set
       ${
@@ -225,7 +251,7 @@ export async function writeTransitionRow(
             : tx``
       }
       ${options.input ? tx`input=${tx.json(options.input)},` : tx``}
-      ${priority ? tx`dispatch_position=${priority.next_position},eligible_at=clock_timestamp()+interval '1 second',` : tx``}
+      ${postponedPosition !== null ? tx`dispatch_position=${postponedPosition},eligible_at=clock_timestamp()+interval '1 second',` : tx``}
       state=${to}, updated_at=clock_timestamp()
     where id=${previous.id}
     returning *`;

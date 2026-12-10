@@ -59,7 +59,10 @@ export function dEntryDelegationDeliveryIds(
 }
 
 /** Only a genuine human turn on the issuing generation can submit work. The
- * accepted task subsequently lives under the recipient and the original login. */
+ * accepted task subsequently lives under the recipient and the original login.
+ * Takes FOR SHARE on allrice_d_entry_task_queue; callers that also lock or
+ * update allrice_d_entry_task_quotas in the same transaction must acquire
+ * lockQuota(tx, host.personId) first (VM -> Host -> Quotas -> Queue). */
 export async function requireDEntryDelegationIssuer(
   tx: TransactionSql,
   host: DEntryAccountHostKey,

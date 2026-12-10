@@ -102,10 +102,20 @@ export function createExecutionMethods(
     { from, to }: QueueTransition,
     options: TransitionOptions = {},
   ) {
-    return hostTransaction(host, async (writer) => {
+    return hostTransaction(host, async (writer, quotaLimit) => {
       const { tx } = writer;
       const release = !active.some((state) => state === to);
-      const previous = await lockTransitionRow(tx, host, ticket, from, options);
+      // hostTransaction already holds lockQuota(tx, host.personId); pass its
+      // active_limit into lockTransitionRow so quotas -> queue ordering is
+      // structurally enforced (including postpone: true / retryUnsent).
+      const previous = await lockTransitionRow(
+        tx,
+        host,
+        ticket,
+        from,
+        options,
+        quotaLimit,
+      );
       if (!previous) return null;
       // Delegation recovers its original receipt under its own witness checks.
       // The ordinary prompt path still requires a current dispatch attempt.
