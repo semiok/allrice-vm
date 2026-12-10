@@ -1,8 +1,13 @@
+import { mkdtemp, realpath, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { setImmediate as turn } from 'node:timers/promises';
 import { afterEach, expect, it, vi } from 'vitest';
 import {
+  PersonVmDiskPool,
   PersonVmError,
   type DiskPoolRefill,
+  type PersonVmDiskPoolOptions,
   type PersonVmDiskPreparationTarget,
 } from '@allrice/person-vm';
 import {
@@ -333,6 +338,159 @@ it('parks a full anonymous pool until a claim requests refill', async () => {
   } finally {
     await owner.close();
     vi.useRealTimers();
+  }
+});
+
+it('passes { skipCooldown: true } on pause, settles immediately during cooldown, and never restarts refill on cooldown wake while paused', async () => {
+  vi.useFakeTimers();
+  const hold = latch();
+  let call = 0;
+  const refill = vi.fn(async () => {
+    call += 1;
+    if (call === 1) {
+      await hold.promise;
+      return 'retry' as const;
+    }
+    return 'settled' as const;
+  });
+  const foregroundOptions: Array<{ skipCooldown?: boolean } | undefined> = [];
+  const owner = startProductionAccountDiskPoolRefill({
+    lifetime: new AbortController().signal,
+    refill,
+    async inForeground(work, options) {
+      foregroundOptions.push(options);
+      return work();
+    },
+    checkRefillSettled,
+    observe: vi.fn(),
+  });
+  try {
+    expect(refill).toHaveBeenCalledOnce();
+    const pausing = owner.pause(new AbortController().signal, {
+      skipCooldown: true,
+    });
+    expect(foregroundOptions).toEqual([{ skipCooldown: true }]);
+    hold.resolve();
+    await pausing;
+
+    // Even when a cooldown timer expires and invokes requestRefill() while paused,
+    // refill MUST NOT run until resume() is explicitly called.
+    owner.requestRefill();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(refill).toHaveBeenCalledOnce();
+
+    // A second pause while idle and in cooldown returns immediately.
+    await owner.pause(new AbortController().signal, { skipCooldown: true });
+    expect(refill).toHaveBeenCalledOnce();
+
+    owner.resume();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(refill).toHaveBeenCalledTimes(2);
+  } finally {
+    hold.resolve();
+    await owner.close();
+    vi.useRealTimers();
+  }
+});
+
+it('wires PersonVmDiskPool cooldown expiry through requestRefill without bypassing pause', async () => {
+  vi.useFakeTimers();
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'ar-acc-cool-')));
+  const files = new Set<string>();
+  const secondDiskCreated = latch();
+  const platform: PersonVmDiskPoolOptions['platform'] = {
+    async readCapacity() {
+      return {
+        availableBytes: 1_000n,
+        allocatedBytes: BigInt(files.size * 10),
+        allocatedBytesByRef: new Map([...files].map((ref) => [ref, 10n])),
+      };
+    },
+    async createEncryptedDisk(ref, _signal, beforeKeyWrite) {
+      await beforeKeyWrite?.();
+      files.add(ref);
+      if (files.size === 2) secondDiskCreated.resolve();
+    },
+    mountDisk: async (ref) => ref,
+    seedPublicCache: async () => {},
+    unmountDisk: async () => {},
+    inspectStock: async ({ ref }) => ref,
+    destroyStock: async ({ ref }) => {
+      files.delete(ref);
+    },
+    inspectBinding: async () => 'unknown',
+    bindDisk: async () => {
+      throw Error('unexpected bind');
+    },
+  };
+  let owner:
+    ReturnType<typeof startProductionAccountDiskPoolRefill> | undefined;
+  const pool = new PersonVmDiskPool(
+    root,
+    {
+      withLock: (_kind, signal, work) =>
+        work({
+          signal,
+          ownerSignal: signal,
+          assertOwned: async () => {},
+          foregroundStarting: async () => false,
+        }),
+    },
+    () => {},
+    {
+      platform,
+      source: 'synthetic@digest',
+      targetReadyDisks: 2,
+      minimumFreeBytes: 100n,
+      reserveBytes: 100n,
+      cleanupTimeoutMs: 5_000,
+      onForegroundCooldownExpired: () => owner?.requestRefill(),
+    },
+  );
+  try {
+    // Seed 1 ready disk first so cooldown applies to slot 2.
+    await expect(
+      pool.refill(new AbortController().signal, { lane: 'account' }),
+    ).resolves.toBe('continue');
+    expect(files.size).toBe(1);
+
+    // Simulate a new-account first-entry completion arming the 20s cooldown.
+    await pool.inForeground(async () => {}, { cooldown: true });
+
+    const deferredOnce = latch();
+    const refill = vi.fn(async (signal: AbortSignal) => {
+      const outcome = await pool.refill(signal, { lane: 'account' });
+      if (outcome === 'retry') deferredOnce.resolve();
+      return outcome;
+    });
+    owner = startProductionAccountDiskPoolRefill({
+      lifetime: new AbortController().signal,
+      refill,
+      inForeground: (work, options) =>
+        pool.inForeground(work, { ...options, skipCooldown: true }),
+      checkRefillSettled: async () => true,
+      observe: vi.fn(),
+    });
+    // Initial refill attempt defers due to cooldown (still 1 disk).
+    await deferredOnce.promise;
+    expect(files.size).toBe(1);
+
+    // Maintenance pause with skipCooldown settles immediately without waiting 20s.
+    await owner.pause(new AbortController().signal, { skipCooldown: true });
+    // Advance past 20s so onForegroundCooldownExpired calls requestRefill while paused.
+    await vi.advanceTimersByTimeAsync(25_000);
+    expect(files.size).toBe(1);
+    expect(refill).toHaveBeenCalledOnce();
+
+    // Resume triggers refill immediately (cooldown already expired and pause did not re-arm it).
+    owner.resume();
+    await secondDiskCreated.promise;
+    expect(files.size).toBe(2);
+  } finally {
+    pool.close();
+    await owner?.close();
+    vi.useRealTimers();
+    await rm(root, { recursive: true, force: true });
   }
 });
 

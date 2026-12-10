@@ -2171,3 +2171,381 @@ it('reports claim and bind timing via optional callback and ignores callback err
     f.serviceFor(throwingPool).create(context(), signal()),
   ).resolves.toMatchObject({ phase: 'stopped' });
 });
+
+it('keeps foreground active through Phase B and defers non-empty refill for 20s only after first-entry start', async () => {
+  vi.useFakeTimers();
+  try {
+    const f = await fixture();
+    const onExpired = vi.fn();
+    const pool = new PersonVmDiskPool(f.root, f.locks, f.events, {
+      platform: f.platform,
+      source: 'public@digest/manifest',
+      targetReadyDisks: 3,
+      minimumFreeBytes: 200n,
+      reserveBytes: 300n,
+      cleanupTimeoutMs: 5_000,
+      onForegroundCooldownExpired: onExpired,
+    });
+    const phaseBEntered = gate();
+    const phaseBRelease = gate();
+    const service = new PersonVmService({
+      ...f.h.options,
+      diskPool: pool,
+      runtime: {
+        ...f.h.options.runtime!,
+        afterAccountPhysicalStart: async () => {
+          phaseBEntered.release();
+          await phaseBRelease.promise;
+        },
+      },
+    });
+    try {
+      // Seed 2 ready disks so 1 ready disk remains after first-entry claim.
+      await expect(pool.refill(signal())).resolves.toBe('continue');
+      await expect(pool.refill(signal())).resolves.toBe('continue');
+      const rc = context();
+      await service.create(rc, signal());
+      expect(
+        (await f.ledger.read(signal())).slots.filter(
+          ({ entry }) => entry?.state === 'ready',
+        ),
+      ).toHaveLength(1);
+
+      const starting = service.start(rc, signal());
+      await phaseBEntered.promise;
+      // Phase B must remain under foreground protection so refill cannot race it.
+      await expect(pool.refill(signal())).resolves.toBe('retry');
+      expect(f.platform.disks.size).toBe(2);
+      expect(onExpired).not.toHaveBeenCalled();
+
+      phaseBRelease.release();
+      await starting;
+
+      // Immediately after first-entry completes, 20s cooldown defers non-empty refill.
+      await vi.advanceTimersByTimeAsync(10_000);
+      await expect(pool.refill(signal())).resolves.toBe('retry');
+      expect(f.platform.disks.size).toBe(2);
+      expect(onExpired).not.toHaveBeenCalled();
+
+      // At 20s, cooldown expires and notifies the caller to resume refill.
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(onExpired).toHaveBeenCalledOnce();
+      await expect(pool.refill(signal())).resolves.toBe('continue');
+      expect(f.platform.disks.size).toBe(3);
+    } finally {
+      phaseBRelease.release();
+      pool.close();
+    }
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('never blocks refill during cooldown when readyDisks === 0 and re-applies remaining cooldown once 1 disk is ready', async () => {
+  vi.useFakeTimers();
+  try {
+    const f = await fixture();
+    const onExpired = vi.fn();
+    const pool = new PersonVmDiskPool(f.root, f.locks, f.events, {
+      platform: f.platform,
+      source: 'public@digest/manifest',
+      targetReadyDisks: 3,
+      minimumFreeBytes: 200n,
+      reserveBytes: 300n,
+      cleanupTimeoutMs: 5_000,
+      onForegroundCooldownExpired: onExpired,
+    });
+    const service = f.serviceFor(pool);
+    try {
+      // Seed 1 ready disk and claim it via a new-account first-entry start -> ready === 0.
+      await expect(pool.refill(signal())).resolves.toBe('continue');
+      const rc = context();
+      await service.create(rc, signal());
+      await service.start(rc, signal());
+      expect(
+        (await f.ledger.read(signal())).slots.filter(
+          ({ entry }) => entry?.state === 'ready',
+        ),
+      ).toHaveLength(0);
+
+      // Well inside the 20s cooldown window, ready === 0 MUST immediately refill.
+      await vi.advanceTimersByTimeAsync(2_000);
+      await expect(pool.refill(signal())).resolves.toBe('continue');
+      expect(
+        (await f.ledger.read(signal())).slots.filter(
+          ({ entry }) => entry?.state === 'ready',
+        ),
+      ).toHaveLength(1);
+
+      // Now ready === 1 and 18s of cooldown remain -> slot 2 is deferred until expiry.
+      await expect(pool.refill(signal())).resolves.toBe('retry');
+      await vi.advanceTimersByTimeAsync(18_000);
+      expect(onExpired).toHaveBeenCalledOnce();
+      await expect(pool.refill(signal())).resolves.toBe('continue');
+      expect(
+        (await f.ledger.read(signal())).slots.filter(
+          ({ entry }) => entry?.state === 'ready',
+        ),
+      ).toHaveLength(2);
+    } finally {
+      pool.close();
+    }
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('caps cumulative cooldown deferral at 60s across bursty first-entry arrivals and prevents starvation', async () => {
+  vi.useFakeTimers();
+  try {
+    const f = await fixture();
+    const onExpired = vi.fn();
+    const pool = new PersonVmDiskPool(f.root, f.locks, f.events, {
+      platform: f.platform,
+      source: 'public@digest/manifest',
+      targetReadyDisks: 3,
+      minimumFreeBytes: 200n,
+      reserveBytes: 300n,
+      cleanupTimeoutMs: 5_000,
+      onForegroundCooldownExpired: onExpired,
+    });
+    try {
+      await expect(pool.refill(signal())).resolves.toBe('continue');
+      const triggerFirstEntry = () =>
+        pool.inForeground(async () => {}, { cooldown: true });
+
+      // Burst every 15s: t=0, 15s, 30s, 45s, 55s -> must hard-cap at t=60s.
+      await triggerFirstEntry();
+      for (const stepMs of [15_000, 15_000, 15_000, 10_000]) {
+        await vi.advanceTimersByTimeAsync(stepMs);
+        await expect(pool.refill(signal())).resolves.toBe('retry');
+        await triggerFirstEntry();
+      }
+      // At t=59_999ms still within the 60s cap.
+      await vi.advanceTimersByTimeAsync(4_999);
+      await expect(pool.refill(signal())).resolves.toBe('retry');
+      expect(onExpired).not.toHaveBeenCalled();
+
+      // At t=60_000ms the 60s hard cap expires; even an arrival at t=60_000ms
+      // cannot re-arm cooldown before refill gets its turn.
+      await vi.advanceTimersByTimeAsync(1);
+      expect(onExpired).toHaveBeenCalledOnce();
+      await triggerFirstEntry();
+      await expect(pool.refill(signal())).resolves.toBe('continue');
+      expect(
+        (await f.ledger.read(signal())).slots.filter(
+          ({ entry }) => entry?.state === 'ready',
+        ),
+      ).toHaveLength(2);
+
+      // After refill passed the gate, a fresh independent burst gets a new 20s window.
+      await vi.advanceTimersByTimeAsync(30_000);
+      await triggerFirstEntry();
+      await expect(pool.refill(signal())).resolves.toBe('retry');
+      await vi.advanceTimersByTimeAsync(20_000);
+      await expect(pool.refill(signal())).resolves.toBe('continue');
+    } finally {
+      pool.close();
+    }
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('still enforces the 60s cumulative cap when overlapping long foreground starts span past cooldown expiry', async () => {
+  vi.useFakeTimers();
+  try {
+    const f = await fixture();
+    const onExpired = vi.fn();
+    const pool = new PersonVmDiskPool(f.root, f.locks, f.events, {
+      platform: f.platform,
+      source: 'public@digest/manifest',
+      targetReadyDisks: 3,
+      minimumFreeBytes: 200n,
+      reserveBytes: 300n,
+      cleanupTimeoutMs: 5_000,
+      onForegroundCooldownExpired: onExpired,
+    });
+    try {
+      await expect(pool.refill(signal())).resolves.toBe('continue');
+      // t=0: first-entry #1 finishes -> windowStart=0, cooldownUntil=20s.
+      await pool.inForeground(async () => {}, { cooldown: true });
+      await expect(pool.refill(signal())).resolves.toBe('retry');
+
+      // t=10s..35s: first-entry #2 runs in foreground spanning past t=20s.
+      await vi.advanceTimersByTimeAsync(10_000);
+      const user2 = gate();
+      const run2 = pool.inForeground(() => user2.promise, { cooldown: true });
+      await vi.advanceTimersByTimeAsync(10_000); // t=20s: timer fires while user2 is active.
+      await expect(pool.refill(signal())).resolves.toBe('retry');
+      await vi.advanceTimersByTimeAsync(15_000); // t=35s: user2 finishes.
+      user2.release();
+      await run2;
+      // Window must still anchor at t=0 (deadline 60s), so cooldownUntil is 55s.
+      await expect(pool.refill(signal())).resolves.toBe('retry');
+
+      // t=45s..70s: first-entry #3 runs in foreground spanning past t=55s and hard deadline t=60s.
+      await vi.advanceTimersByTimeAsync(10_000);
+      const user3 = gate();
+      const run3 = pool.inForeground(() => user3.promise, { cooldown: true });
+      await vi.advanceTimersByTimeAsync(10_000); // t=55s
+      await expect(pool.refill(signal())).resolves.toBe('retry');
+      await vi.advanceTimersByTimeAsync(15_000); // t=70s > 60s hard deadline.
+      const beforeExit = onExpired.mock.calls.length;
+      user3.release();
+      await run3;
+      // Exiting past the 60s hard cap must NOT arm a fresh cooldown and must wake refill immediately.
+      await vi.advanceTimersByTimeAsync(0);
+      expect(onExpired.mock.calls.length).toBe(beforeExit + 1);
+      await expect(pool.refill(signal())).resolves.toBe('continue');
+      expect(
+        (await f.ledger.read(signal())).slots.filter(
+          ({ entry }) => entry?.state === 'ready',
+        ),
+      ).toHaveLength(2);
+    } finally {
+      pool.close();
+    }
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('does not arm cooldown for restoreEgress, prewarm, existing-account resume, create-only, failed start, or skipCooldown', async () => {
+  vi.useFakeTimers();
+  try {
+    const f = await fixture();
+    const onExpired = vi.fn();
+    const pool = new PersonVmDiskPool(f.root, f.locks, f.events, {
+      platform: f.platform,
+      source: 'public@digest/manifest',
+      targetReadyDisks: 3,
+      minimumFreeBytes: 200n,
+      reserveBytes: 300n,
+      cleanupTimeoutMs: 5_000,
+      onForegroundCooldownExpired: onExpired,
+    });
+    const service = f.serviceFor(pool);
+    try {
+      await expect(pool.refill(signal())).resolves.toBe('continue');
+
+      // 1. Plain inForeground (same call pattern as restoreEgress) must not arm cooldown.
+      await pool.inForeground(async () => {});
+      await expect(pool.refill(signal())).resolves.toBe('continue');
+
+      // 2. Maintenance pause skipCooldown: true must not arm cooldown even if scope.armCooldown() is called.
+      await pool.inForeground(
+        async (scope) => {
+          scope.armCooldown();
+        },
+        { cooldown: true, skipCooldown: true },
+      );
+      await expect(pool.refill(signal())).resolves.toBe('continue');
+
+      // 3. prewarm() claims 1 of 3 disks (2 ready remain) and must NOT arm cooldown.
+      const prewarmed = context();
+      await service.prewarm(prewarmed, { trigger: 'page' }, signal());
+      await expect(pool.refill(signal())).resolves.toBe('continue');
+
+      // 4. create() alone claims 1 of 3 disks (2 ready remain) and must NOT arm cooldown.
+      const createdOnly = context();
+      await service.create(createdOnly, signal());
+      await expect(pool.refill(signal())).resolves.toBe('continue');
+
+      // 5. Existing account restart (row.nativeCreated === true) must NOT arm cooldown.
+      // First stop prewarmed VM, leave 2 ready disks in pool, then start() it again.
+      const prewarmedRow = (await f.store.read(prewarmed.actor.id))!;
+      f.h.states.set(prewarmedRow.vmId, 'stopped');
+      await service.stop(prewarmed, signal());
+      const other = context();
+      await service.create(other, signal());
+      await service.start(prewarmed, signal());
+      await expect(pool.refill(signal())).resolves.toBe('continue');
+
+      // 6. Failed first-entry start must NOT arm cooldown.
+      const failingStart = new PersonVmService({
+        ...f.h.options,
+        diskPool: pool,
+        runtime: {
+          ...f.h.options.runtime!,
+          afterAccountPhysicalStart: async () => {
+            throw new Error('synthetic phase B failure');
+          },
+        },
+      });
+      await expect(failingStart.start(other, signal())).rejects.toThrow(
+        'synthetic phase B failure',
+      );
+      const another = context();
+      await service.create(another, signal());
+      await expect(pool.refill(signal())).resolves.toBe('continue');
+
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(onExpired).not.toHaveBeenCalled();
+    } finally {
+      pool.close();
+    }
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('keeps claim() and canPrepare() completely unblocked during active foreground cooldown', async () => {
+  vi.useFakeTimers();
+  try {
+    const f = await fixture();
+    const pool = new PersonVmDiskPool(f.root, f.locks, f.events, {
+      platform: f.platform,
+      source: 'public@digest/manifest',
+      targetReadyDisks: 3,
+      minimumFreeBytes: 200n,
+      reserveBytes: 300n,
+      cleanupTimeoutMs: 5_000,
+    });
+    try {
+      await expect(pool.refill(signal())).resolves.toBe('continue');
+      await expect(pool.refill(signal())).resolves.toBe('continue');
+
+      // Arm 20s cooldown while 2 ready disks exist.
+      await pool.inForeground(async () => {}, { cooldown: true });
+      // Background refill IS deferred by cooldown...
+      await expect(pool.refill(signal())).resolves.toBe('retry');
+
+      // ...but canPrepare(), foreground claim(), and admin claim() MUST NOT be blocked.
+      const firstOwner = {
+        personId: randomUUID(),
+        organizationId: randomUUID(),
+        vmId: randomUUID(),
+      };
+      const secondOwner = {
+        personId: randomUUID(),
+        organizationId: randomUUID(),
+        vmId: randomUUID(),
+      };
+      await expect(
+        pool.canPrepare(firstOwner.personId, signal()),
+      ).resolves.toBe(true);
+      await expect(
+        pool.claim(firstOwner, randomUUID(), 'foreground', {
+          signal: signal(),
+          assertCurrent: async () => {},
+          assertOwner: async () => {},
+        }),
+      ).resolves.toBe(true);
+      await expect(
+        pool.canPrepare(secondOwner.personId, signal()),
+      ).resolves.toBe(true);
+      await expect(
+        pool.claim(secondOwner, randomUUID(), 'admin', {
+          signal: signal(),
+          assertCurrent: async () => {},
+          assertOwner: async () => {},
+        }),
+      ).resolves.toBe(true);
+    } finally {
+      pool.close();
+    }
+  } finally {
+    vi.useRealTimers();
+  }
+});

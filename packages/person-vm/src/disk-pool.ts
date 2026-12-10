@@ -24,6 +24,28 @@ import {
   type PersonVmStartupTimingObserver,
 } from './startup-timing.ts';
 
+/** Post-first-entry foreground refill cooldown defaults (Opus P1-6).
+ * - 20_000 ms covers the post-ready /first-entry create and initial workbench
+ *   bootstrap tail (~3.1-6.5 s observed on Dev PR0 baseline plus interactive
+ *   settling margin) without background sparseimage I/O contending with the
+ *   newly booted account session.
+ * - 60_000 ms caps cumulative deferral across bursty new-account starts
+ *   (3 x 20 s) so background refill can never starve indefinitely. */
+const DEFAULT_FOREGROUND_COOLDOWN_MS = 20_000;
+const DEFAULT_FOREGROUND_COOLDOWN_MAX_MS = 60_000;
+
+export type DiskPoolForegroundScope = Readonly<{
+  /** Mark this foreground operation as a new-account first-entry cold start
+   * so post-foreground refill cooldown is armed upon normal completion. */
+  armCooldown(): void;
+}>;
+export type DiskPoolForegroundOptions = Readonly<{
+  /** Arm the post-foreground refill cooldown on normal completion. Only set
+   * for new-account first-entry cold starts (Opus P1-6). */
+  cooldown?: boolean;
+  /** Explicitly skip arming cooldown (e.g. maintenance pause). */
+  skipCooldown?: boolean;
+}>;
 export type PersonVmDiskPoolOptions = Readonly<{
   platform: DiskPoolPlatform;
   source: string;
@@ -32,6 +54,16 @@ export type PersonVmDiskPoolOptions = Readonly<{
   reserveBytes: bigint;
   cleanupTimeoutMs: number;
   onStartupTiming?: PersonVmStartupTimingObserver;
+  /** Cooldown window after a new-account first-entry start exits foreground
+   * before non-empty pool refill resumes (default 20_000 ms; 0 disables). */
+  foregroundCooldownMs?: number;
+  /** Hard cap on cumulative cooldown deferral across consecutive first-entry
+   * starts (default 60_000 ms). */
+  foregroundCooldownMaxMs?: number;
+  /** Notification fired once the cooldown timer expires (e.g. requestRefill). */
+  onForegroundCooldownExpired?: () => void;
+  /** Clock override for deterministic cooldown testing. */
+  now?: () => number;
 }>;
 export type DiskPoolRefill = 'settled' | 'retry' | 'continue';
 type Claiming = DiskPoolClaim & { state: 'claiming' };
@@ -112,6 +144,13 @@ const unsettledAccountStock = (entry: DiskPoolRecord | null) =>
 export class PersonVmDiskPool {
   private readonly ledger: DiskPoolLedger;
   private foreground = 0;
+  private cooldownWindowStartedAt: number | null = null;
+  private cooldownUntil = 0;
+  private cooldownCapped = false;
+  private refillDeferredSinceWindowStart = false;
+  private cooldownExpiryNotified = false;
+  private cooldownTimer: ReturnType<typeof setTimeout> | undefined;
+  private closed = false;
   constructor(
     root: string,
     private readonly locks: DiskPoolLocks,
@@ -129,13 +168,139 @@ export class PersonVmDiskPool {
     this.observe({ ...event, at: new Date().toISOString() });
   }
 
-  async inForeground<T>(work: () => Promise<T>) {
-    if (!this.enabled) return work();
+  private nowMs() {
+    return this.options?.now?.() ?? Date.now();
+  }
+
+  private cooldownConfig() {
+    if (!this.options) return null;
+    const cooldownMs =
+      this.options.foregroundCooldownMs ?? DEFAULT_FOREGROUND_COOLDOWN_MS;
+    const maxCooldownMs =
+      this.options.foregroundCooldownMaxMs ??
+      DEFAULT_FOREGROUND_COOLDOWN_MAX_MS;
+    if (
+      !Number.isFinite(cooldownMs) ||
+      !Number.isFinite(maxCooldownMs) ||
+      cooldownMs <= 0 ||
+      maxCooldownMs <= 0
+    )
+      return null;
+    return {
+      cooldownMs: Math.min(cooldownMs, maxCooldownMs),
+      maxCooldownMs,
+    };
+  }
+
+  private clearCooldownTimer() {
+    if (this.cooldownTimer !== undefined) {
+      clearTimeout(this.cooldownTimer);
+      this.cooldownTimer = undefined;
+    }
+  }
+
+  private resetCooldownState() {
+    this.clearCooldownTimer();
+    this.cooldownWindowStartedAt = null;
+    this.cooldownUntil = 0;
+    this.cooldownCapped = false;
+    this.refillDeferredSinceWindowStart = false;
+    this.cooldownExpiryNotified = false;
+  }
+
+  private isCooldownActive(now = this.nowMs()) {
+    return this.cooldownUntil > now;
+  }
+
+  private armForegroundCooldown() {
+    if (this.closed) return;
+    const config = this.cooldownConfig();
+    if (!config) return;
+    const now = this.nowMs();
+    // If an earlier burst already hit the cumulative cap and no refill has
+    // passed the cooldown gate yet, refuse to extend or start a new window so
+    // background refill cannot be starved by continuous arrivals.
+    if (this.cooldownCapped && now >= this.cooldownUntil) {
+      if (this.refillDeferredSinceWindowStart && !this.cooldownExpiryNotified)
+        this.scheduleCooldownWake(0);
+      return;
+    }
+    if (
+      this.cooldownWindowStartedAt === null ||
+      (!this.cooldownCapped &&
+        !this.refillDeferredSinceWindowStart &&
+        now >= this.cooldownUntil)
+    ) {
+      this.cooldownWindowStartedAt = now;
+      this.cooldownCapped = false;
+      this.refillDeferredSinceWindowStart = false;
+    }
+    const hardDeadline = this.cooldownWindowStartedAt + config.maxCooldownMs;
+    if (now >= hardDeadline) {
+      this.cooldownCapped = true;
+      if (this.refillDeferredSinceWindowStart && !this.cooldownExpiryNotified)
+        this.scheduleCooldownWake(0);
+      return;
+    }
+    const requestedUntil = now + config.cooldownMs;
+    const nextUntil = Math.min(requestedUntil, hardDeadline);
+    if (requestedUntil >= hardDeadline) this.cooldownCapped = true;
+    if (nextUntil <= now) return;
+    if (nextUntil <= this.cooldownUntil && this.cooldownTimer !== undefined)
+      return;
+    this.cooldownUntil = nextUntil;
+    this.cooldownExpiryNotified = false;
+    this.scheduleCooldownWake(nextUntil - now);
+  }
+
+  private scheduleCooldownWake(delayMs: number) {
+    this.clearCooldownTimer();
+    if (this.closed) return;
+    const timer = setTimeout(
+      () => {
+        if (this.cooldownTimer !== timer) return;
+        this.cooldownTimer = undefined;
+        if (this.closed) return;
+        const remaining = this.cooldownUntil - this.nowMs();
+        if (remaining > 0) {
+          this.scheduleCooldownWake(remaining);
+          return;
+        }
+        this.cooldownExpiryNotified = true;
+        this.options?.onForegroundCooldownExpired?.();
+      },
+      Math.max(0, Math.ceil(delayMs)),
+    );
+    timer.unref();
+    this.cooldownTimer = timer;
+  }
+
+  close() {
+    this.closed = true;
+    this.resetCooldownState();
+  }
+
+  async inForeground<T>(
+    work: (scope: DiskPoolForegroundScope) => Promise<T>,
+    options?: DiskPoolForegroundOptions,
+  ) {
+    if (!this.enabled) return work({ armCooldown() {} });
+    const skipCooldown = options?.skipCooldown === true;
+    let shouldArmCooldown = !skipCooldown && options?.cooldown === true;
+    const scope: DiskPoolForegroundScope = {
+      armCooldown() {
+        if (!skipCooldown) shouldArmCooldown = true;
+      },
+    };
     this.foreground += 1;
+    let succeeded = false;
     try {
-      return await work();
+      const result = await work(scope);
+      succeeded = true;
+      return result;
     } finally {
       this.foreground -= 1;
+      if (succeeded && shouldArmCooldown) this.armForegroundCooldown();
     }
   }
 
@@ -509,6 +674,7 @@ export class PersonVmDiskPool {
     fill: DiskPoolLock,
     options: PersonVmDiskPoolOptions,
     signal: AbortSignal,
+    shouldYield: () => boolean = () => this.foreground > 0,
   ) {
     signal.throwIfAborted();
     const { ref, source } = slot.entry!;
@@ -521,7 +687,7 @@ export class PersonVmDiskPool {
       reason === 'source-changed'
         ? () => {
             signal.throwIfAborted();
-            if (this.foreground) throw new DiskPoolForegroundDeferred();
+            if (shouldYield()) throw new DiskPoolForegroundDeferred();
             return Promise.resolve();
           }
         : undefined,
@@ -554,6 +720,7 @@ export class PersonVmDiskPool {
     options: PersonVmDiskPoolOptions,
     foregroundStarting: () => Promise<boolean>,
     retryPreflightErrors: boolean,
+    enforceCooldown = false,
   ) {
     const entry = reservation.entry!;
     const active = fill.signal;
@@ -567,15 +734,18 @@ export class PersonVmDiskPool {
       undefined;
     let inspecting = false;
     let nextForegroundProbe = 0;
+    const deferredByForeground = () =>
+      this.foreground > 0 || (enforceCooldown && this.isCooldownActive());
     const checkpoint = async (force = false) => {
       active.throwIfAborted();
-      if (this.foreground) throw new DiskPoolForegroundDeferred();
+      if (deferredByForeground()) throw new DiskPoolForegroundDeferred();
       if (force || performance.now() >= nextForegroundProbe) {
         const busy = await foregroundStarting();
         // The local marker is checked at every write boundary. Remote
         // starting hints share this connection and are sampled at most 1 Hz.
         nextForegroundProbe = performance.now() + 1000;
-        if (busy || this.foreground) throw new DiskPoolForegroundDeferred();
+        if (busy || deferredByForeground())
+          throw new DiskPoolForegroundDeferred();
       }
       active.throwIfAborted();
     };
@@ -812,20 +982,37 @@ export class PersonVmDiskPool {
     const unsettledStock =
       lane === 'account' ? unsettledAccountStock : unsettledFill;
     const delayed = () => {
+      if (this.cooldownWindowStartedAt !== null) {
+        this.refillDeferredSinceWindowStart = true;
+        this.cooldownExpiryNotified = false;
+      }
       this.emit({ event: 'foreground-deferred' });
       return 'retry' as const;
     };
     if (this.foreground) return delayed();
     const target = options.targetReadyDisks ?? diskPoolSize;
+    if (this.isCooldownActive()) {
+      const preflight = await this.readStockLedger(
+        signal,
+        retryPreflightErrors,
+      );
+      const hasUnsettled = preflight.slots.some(({ entry }) =>
+        unsettledStock(entry),
+      );
+      const readyCurrent = preflight.slots.filter(
+        ({ entry }) =>
+          entry?.state === 'ready' && entry.source === options.source,
+      ).length;
+      // Never defer refill when no usable ready disk exists (readyDisks === 0);
+      // only honor the post-first-entry cooldown when at least one ready disk
+      // is already buffered for the next arrival (Opus P1-6).
+      if (!hasUnsettled && readyCurrent > 0) return delayed();
+    }
     const result = await this.locks.withLock<DiskPoolRefill>(
       'fill',
       signal,
       async (fill) => {
         const active = fill.signal;
-        const foregroundStarting = async () =>
-          this.foreground > 0 ||
-          (await fill.foregroundStarting()) ||
-          this.foreground > 0;
         const snapshot = await this.readStockLedger(
           active,
           retryPreflightErrors,
@@ -837,9 +1024,20 @@ export class PersonVmDiskPool {
         const ready = snapshot.slots.filter(
           ({ entry }) => entry?.state === 'ready',
         );
+        const readyCurrentCount = ready.filter(
+          ({ entry }) => entry!.source === options.source,
+        ).length;
+        const enforceCooldown = readyCurrentCount > 0;
+        const cooldownBlocked = () =>
+          enforceCooldown && this.isCooldownActive();
+        const shouldYield = () => this.foreground > 0 || cooldownBlocked();
+        const foregroundStarting = async () =>
+          shouldYield() || (await fill.foregroundStarting()) || shouldYield();
         const obsolete = ready.find(
           ({ entry }) => entry!.source !== options.source,
         );
+        if (cooldownBlocked() && ready.length < target && !obsolete)
+          return delayed();
         const capacity =
           options.targetReadyDisks !== undefined && ready.length
             ? await this.capacity(active, options, { retryPreflightErrors })
@@ -859,7 +1057,10 @@ export class PersonVmDiskPool {
         const excess =
           overBudget ?? (ready.length > target ? ready.at(-1) : undefined);
         const retire = obsolete ?? excess;
-        if (!retire && ready.length >= target) return 'settled';
+        if (!retire && ready.length >= target) {
+          if (!this.isCooldownActive()) this.resetCooldownState();
+          return 'settled';
+        }
         if (!retire && !snapshot.slots.some(({ entry }) => vacant(entry)))
           return 'retry';
         if (await foregroundStarting()) return delayed();
@@ -872,10 +1073,12 @@ export class PersonVmDiskPool {
           } catch (error) {
             if (!(error instanceof DiskPoolBudgetExceeded)) throw error;
             this.capacityDeferred(error.capacity);
+            if (!this.isCooldownActive()) this.resetCooldownState();
             return 'settled';
           }
           if (await foregroundStarting()) return delayed();
         }
+        if (!this.isCooldownActive()) this.resetCooldownState();
         try {
           if (retire?.entry?.state === 'ready') {
             await this.retireStock(
@@ -886,6 +1089,7 @@ export class PersonVmDiskPool {
               fill,
               options,
               active,
+              shouldYield,
             );
             active.throwIfAborted();
             if (excess || ready.length - 1 >= target) return 'continue';
@@ -910,12 +1114,12 @@ export class PersonVmDiskPool {
         const reservation = await this.inventory<DiskPoolSlot | null>(
           active,
           async (lock) => {
-            if (this.foreground) return null;
+            if (shouldYield()) return null;
             const { slots } = await this.readStockLedger(
               lock.signal,
               retryPreflightErrors,
             );
-            if (this.foreground) return null;
+            if (shouldYield()) return null;
             if (slots.some(({ entry }) => unsettledStock(entry))) {
               this.emit({ event: 'interrupted-fill' });
               return null;
@@ -929,7 +1133,7 @@ export class PersonVmDiskPool {
             } as const;
             await fill.assertOwned();
             await lock.assertOwned();
-            if (this.foreground) return null;
+            if (shouldYield()) return null;
             await this.ledger.append(slot, entry, lock.signal);
             const elected = { ...slot, entry, revision: slot.revision + 1 };
             // Only the durable append acknowledgement proves that this exact
@@ -966,8 +1170,9 @@ export class PersonVmDiskPool {
             options,
             foregroundStarting,
             retryPreflightErrors,
+            enforceCooldown,
           );
-        return this.foreground ? delayed() : 'retry';
+        return shouldYield() ? delayed() : 'retry';
       },
     );
     return result ?? 'retry';

@@ -16,6 +16,7 @@ import {
   ApfsPersonVmDisk,
   MicrosandboxPersonVm,
   PersonVmAdmissionHost,
+  PersonVmDiskPool,
   PersonVmError,
   PersonVmService,
   PostgresPersonVmStore,
@@ -534,6 +535,13 @@ it('installs the actual service disk preparation and joins it before Host close 
   } finally {
     draining.release();
   }
+});
+
+it('closes the disk pool cooldown timer when the production Host closes', async () => {
+  const closePool = vi.spyOn(PersonVmDiskPool.prototype, 'close');
+  const { host } = await open();
+  await host.close();
+  expect(closePool).toHaveBeenCalledOnce();
 });
 
 it('an already cancelled lifetime returns the original reason without constructing sources', async () => {

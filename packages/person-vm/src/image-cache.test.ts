@@ -38,6 +38,12 @@ const faults = vi.hoisted(() => ({
   beforeLink: undefined as ((from: string, to: string) => void) | undefined,
   removeCopyStage: undefined as (() => void) | undefined,
   afterRename: undefined as ((from: string, to: string) => void) | undefined,
+  onStagedOpen: undefined as
+    | ((
+        path: string,
+        file: Awaited<ReturnType<typeof Filesystem.open>>,
+      ) => void)
+    | undefined,
 }));
 
 vi.mock('node:fs/promises', async (original) => {
@@ -65,12 +71,11 @@ vi.mock('node:fs/promises', async (original) => {
     },
     async open(...args: Parameters<typeof filesystem.open>) {
       const file = await filesystem.open(...args);
-      if (
-        faults.cacheWrite &&
-        args[1] === 'wx' &&
-        String(args[0]).includes('/.public-oci-')
-      )
-        vi.spyOn(file, 'writeFile').mockRejectedValueOnce(faults.cacheWrite);
+      if (args[1] === 'wx' && String(args[0]).includes('/.public-oci-')) {
+        if (faults.cacheWrite)
+          vi.spyOn(file, 'writeFile').mockRejectedValueOnce(faults.cacheWrite);
+        faults.onStagedOpen?.(String(args[0]), file);
+      }
       return file;
     },
     async rename(from: string, to: string) {
@@ -102,6 +107,7 @@ afterEach(async () => {
   faults.beforeLink = undefined;
   faults.removeCopyStage = undefined;
   faults.afterRename = undefined;
+  faults.onStagedOpen = undefined;
   for (const path of roots.splice(0)) {
     await removeFixture(path);
     await rm(path, { recursive: true, force: true });
@@ -115,6 +121,7 @@ async function fixture(
     abi?: number;
     corruptDerivation?: boolean;
     metadataSpacing?: number;
+    blobContents?: Buffer | string;
   } = {},
 ) {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'pc-')));
@@ -145,7 +152,10 @@ async function fixture(
   const imageDigest = digest(ociManifest);
   const image = 'docker.io/library/node@' + imageDigest;
   const metadataPath = 'manifests/' + hash(image) + '.json';
-  const entries = {
+  const activeBlob = opts.blobContents ?? blob;
+  const activeBlobPath =
+    'flat/blobs/' + digest(activeBlob).replace(':', '_') + '.raw';
+  const entries: Record<string, Buffer | string> = {
     [metadataPath]: JSON.stringify(
       {
         manifest_digest: imageDigest,
@@ -188,11 +198,11 @@ async function fixture(
             ]),
       ),
       materializer_abi: opts.abi ?? 2,
-      artifact_digest: digest(blob),
-      virtual_size_bytes: Buffer.byteLength(blob),
+      artifact_digest: digest(activeBlob),
+      virtual_size_bytes: Buffer.byteLength(activeBlob),
     }),
     [layerPath]: layer,
-    [blobPath]: blob,
+    [activeBlobPath]: activeBlob,
     ...(opts.extra ? { [opts.extra]: 'not public OCI payload' } : {}),
   };
   const manifest = JSON.stringify({
@@ -210,7 +220,7 @@ async function fixture(
   });
   const manifestSha256 = hash(manifest);
   const directory = join(root, 'published', manifestSha256);
-  const files: Record<string, string> = {
+  const files: Record<string, Buffer | string> = {
     ...entries,
     'manifest.json': manifest,
   };
@@ -236,7 +246,15 @@ async function fixture(
     await mkdir(native, { mode: 0o700 });
     return { mount, native, cache: join(native, 'cache') };
   };
-  return { root, image, source, person, files, metadataPath };
+  return {
+    root,
+    image,
+    source,
+    person,
+    files,
+    metadataPath,
+    blobPath: activeBlobPath,
+  };
 }
 const active = () => new AbortController().signal;
 
@@ -854,6 +872,150 @@ it('keeps the ordinary unbudgeted seed cancellation reason when copy cleanup als
   await expect(
     seedPublicImageCache(f.source, f.image, person.native, stop.signal),
   ).rejects.toBe(reason);
+});
+
+it('batches budgeted beforeWrite and output.sync at 16 MiB strides with exact partial-tail flush', async () => {
+  const stride = 16 * 1024 * 1024;
+  const remainder = 3 * 1024 * 1024 + 123;
+  const payload = Buffer.alloc(2 * stride + remainder);
+  // Fill with non-repeating byte pattern so any slice/offset bug fails SHA-256.
+  for (let i = 0; i < payload.length; i += 4096) {
+    payload.writeUInt32LE(i, i);
+  }
+  const f = await fixture({ blobContents: payload });
+  const person = await f.person('stride-tail');
+  const syncsByFile = new Map<string, number>();
+  const writesByFile = new Map<string, number>();
+  const trace: string[] = [];
+  faults.onStagedOpen = (path, file) => {
+    const origWrite = file.writeFile.bind(file);
+    const origSync = file.sync.bind(file);
+    vi.spyOn(file, 'writeFile').mockImplementation(async (data) => {
+      writesByFile.set(
+        path,
+        (writesByFile.get(path) ?? 0) + (data as Buffer).length,
+      );
+      return origWrite(data);
+    });
+    vi.spyOn(file, 'sync').mockImplementation(async () => {
+      syncsByFile.set(path, (syncsByFile.get(path) ?? 0) + 1);
+      trace.push(`sync:${writesByFile.get(path) ?? 0}`);
+      return origSync();
+    });
+  };
+  const beforeWrites: bigint[] = [];
+  let checkpoints = 0;
+  await seedPublicImageCache(f.source, f.image, person.native, active(), {
+    bytes: BigInt(payload.length) + 1024n * 1024n,
+    blockBytes: 4096n,
+    async checkpoint() {
+      checkpoints += 1;
+    },
+    async beforeWrite(bytes) {
+      beforeWrites.push(bytes);
+      if (bytes > 0n) trace.push(`before:${bytes}`);
+    },
+  });
+
+  // Initial beforeWrite(0n) must remain present, and the 35 MiB + 123 byte
+  // blob must emit exact [16 MiB, 16 MiB, 3 MiB + 123] strides.
+  expect(beforeWrites[0]).toBe(0n);
+  const largeStrides = beforeWrites.filter((b) => b > 10_000n);
+  expect(largeStrides).toEqual([
+    BigInt(stride),
+    BigInt(stride),
+    BigInt(remainder),
+  ]);
+  // Pre-write authorization must precede each stride's post-write sync.
+  const blobTrace = trace.slice(-6);
+  expect(blobTrace).toEqual([
+    `before:${stride}`,
+    `sync:${stride}`,
+    `before:${stride}`,
+    `sync:${2 * stride}`,
+    `before:${remainder}`,
+    `sync:${payload.length}`,
+  ]);
+  // 4 files total: 3 tiny files (1 sync each) + 1 large blob (3 syncs).
+  const syncCounts = [...syncsByFile.values()].sort((a, b) => a - b);
+  expect(syncCounts).toEqual([1, 1, 1, 3]);
+  // Sub-stride checkpoint ran between 256 KiB write chunks.
+  expect(checkpoints).toBeGreaterThan(100);
+  // Copied bytes match source SHA-256 identically and pass full verify.
+  const copied = await readFile(join(person.cache, f.blobPath));
+  expect(copied.length).toBe(payload.length);
+  expect(hash(copied)).toBe(hash(payload));
+  await expect(
+    verifySeededPublicImageCache(f.source, f.image, person.native, active()),
+  ).resolves.toBeUndefined();
+});
+
+it('flushes exact 16 MiB files once with no empty tail and yields mid-stride on foreground checkpoint', async () => {
+  const stride = 16 * 1024 * 1024;
+  const payload = Buffer.alloc(stride, 0x5a);
+  const f = await fixture({ blobContents: payload });
+  const exactPerson = await f.person('exact-16m');
+  const syncs: number[] = [];
+  faults.onStagedOpen = (_path, file) => {
+    let count = 0;
+    const origSync = file.sync.bind(file);
+    vi.spyOn(file, 'sync').mockImplementation(async () => {
+      count += 1;
+      return origSync();
+    });
+    const origClose = file.close.bind(file);
+    vi.spyOn(file, 'close').mockImplementation(async () => {
+      syncs.push(count);
+      return origClose();
+    });
+  };
+  const positiveWrites: bigint[] = [];
+  await seedPublicImageCache(f.source, f.image, exactPerson.native, active(), {
+    bytes: BigInt(stride) + 1024n * 1024n,
+    blockBytes: 4096n,
+    async beforeWrite(bytes) {
+      if (bytes > 0n) positiveWrites.push(bytes);
+    },
+  });
+  expect(positiveWrites.filter((b) => b > 10_000n)).toEqual([BigInt(stride)]);
+  expect(syncs).toEqual([1, 1, 1, 1]);
+
+  // Mid-stride foreground yield must interrupt well before 16 MiB and clean up staging.
+  faults.onStagedOpen = undefined;
+  const yieldPerson = await f.person('yield-mid-stride');
+  let checks = 0;
+  await expect(
+    seedPublicImageCache(f.source, f.image, yieldPerson.native, active(), {
+      bytes: BigInt(stride) + 1024n * 1024n,
+      blockBytes: 4096n,
+      async checkpoint() {
+        if (++checks === 3) throw new DiskPoolForegroundDeferred();
+      },
+    }),
+  ).rejects.toBeInstanceOf(DiskPoolForegroundDeferred);
+  expect(checks).toBe(3);
+  expect(await readdir(yieldPerson.native)).toEqual([]);
+});
+
+it('verifies multi-chunk (>4 MiB) seeded files with full SHA-256 and detects tail corruption', async () => {
+  const payload = Buffer.alloc(5 * 1024 * 1024 + 17, 0x33);
+  payload[0] = 0x11;
+  payload[payload.length - 1] = 0x77;
+  const f = await fixture({ blobContents: payload });
+  const person = await f.person('verify-2m');
+  await seedPublicImageCache(f.source, f.image, person.native, active());
+  await expect(
+    verifySeededPublicImageCache(f.source, f.image, person.native, active()),
+  ).resolves.toBeUndefined();
+
+  // Flip the very last byte (in the 3rd 2 MiB read chunk) -> MUST fail full SHA-256.
+  const diskBlob = join(person.cache, f.blobPath);
+  const corrupted = Buffer.from(payload);
+  corrupted[corrupted.length - 1] = 0x78;
+  await writeFile(diskBlob, corrupted, { mode: 0o600 });
+  await expect(
+    verifySeededPublicImageCache(f.source, f.image, person.native, active()),
+  ).rejects.toMatchObject({ code: 'PROVIDER_FAILED' });
 });
 
 it.skipIf(

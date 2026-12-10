@@ -80,7 +80,10 @@ export class ProductionAccountDiskPoolPauseFailed extends PersonVmError {
 export function startProductionAccountDiskPoolRefill(input: {
   lifetime: AbortSignal;
   refill(signal: AbortSignal): Promise<DiskPoolRefill>;
-  inForeground(work: () => Promise<DiskPoolRefill>): Promise<DiskPoolRefill>;
+  inForeground(
+    work: () => Promise<DiskPoolRefill>,
+    options?: { skipCooldown?: boolean },
+  ): Promise<DiskPoolRefill>;
   checkRefillSettled(signal: AbortSignal): Promise<boolean>;
   observe(event: 'prepare-failed' | 'cleanup-incomplete'): void;
 }) {
@@ -173,7 +176,7 @@ export function startProductionAccountDiskPoolRefill(input: {
   })();
   void work.catch(() => input.observe('cleanup-incomplete'));
   return {
-    async pause(wait: AbortSignal) {
+    async pause(wait: AbortSignal, options?: { skipCooldown?: boolean }) {
       wait.throwIfAborted();
       paused = true;
       wake?.();
@@ -190,7 +193,11 @@ export function startProductionAccountDiskPoolRefill(input: {
         // request alive through detach and ledger settlement, even if the
         // maintenance caller times out. Aborting APFS create after the key
         // write could leave a disk without the receipt needed to retire it.
-        if (refill) await input.inForeground(() => refill);
+        // Maintenance pause always bypasses user cooldown (Opus P1-6).
+        if (refill)
+          await input.inForeground(() => refill, {
+            skipCooldown: options?.skipCooldown ?? true,
+          });
         wait.throwIfAborted();
         assertCleanupConfirmed();
         const settled = await input
