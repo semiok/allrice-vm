@@ -632,6 +632,7 @@ describe('P3 exact module contracts', () => {
       'https://mp.weixin.qq.com/s/c1\u009fchar',
       'http:///a',
       'https:////a',
+      'https://\\a',
       'javascript:alert(1)',
       'ftp://example.com/file',
       'data:text/html,<h1>x</h1>',

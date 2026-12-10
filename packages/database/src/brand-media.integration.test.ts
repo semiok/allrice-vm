@@ -1327,6 +1327,18 @@ suite('MET-224 s1.3 business storage contract', () => {
         expect(pendingAfterExpire).toHaveLength(0);
 
         // 3. Concurrent same-requestId exports produce exactly 1 created + 1 replayed and 0 leaked pending objects
+        // 3. Concurrent same-requestId exports under TIGHT 1.5x remaining quota (P1-3)
+        //    produce exactly 1 created + 1 replayed, zero quota_exceeded, and 0 pending objects
+        const [usedRow] = await f.db<{ used: string }[]>`
+          select coalesce(sum(size_bytes) filter (where state<>'deleted'), 0)::text as used
+          from allrice_storage_objects
+          where organization_id=${actor.context.organizationId} and workspace_id=${actor.scope.workspaceId}`;
+        const tightLimit =
+          BigInt(usedRow!.used) +
+          BigInt(Math.floor(recovered.deliverable.sizeBytes * 1.5));
+        await f.db`insert into allrice_storage_quotas(organization_id,workspace_id,limit_bytes)
+          values(${actor.context.organizationId},${actor.scope.workspaceId},${tightLimit.toString()})
+          on conflict(organization_id,workspace_id) do update set limit_bytes=excluded.limit_bytes`;
         const concurrentReqId = randomUUID();
         const [r1, r2] = await Promise.all([
           exportBrandMediaArticle(
@@ -1360,6 +1372,44 @@ suite('MET-224 s1.3 business storage contract', () => {
           select id from allrice_storage_objects
           where workspace_id=${actor.scope.workspaceId} and category='exports' and state='pending'`;
         expect(pendingAfterRace).toHaveLength(0);
+        await f.db`delete from allrice_storage_quotas
+          where organization_id=${actor.context.organizationId} and workspace_id=${actor.scope.workspaceId}`;
+
+        // 3b. Large (>9 MB) non-exported reference pin + uppercase upload UUID (P1-2 & P2-1)
+        const largeRefObjId = randomUUID();
+        const largeRefKey = makeObjectKey({
+          organizationId: actor.context.organizationId,
+          workspaceId: actor.scope.workspaceId,
+          ownerId: actor.context.actor.id,
+          category: 'uploads',
+          objectId: largeRefObjId,
+        });
+        const largeRefChecksum = sha(Buffer.from('large-ref-placeholder'));
+        await f.db`insert into allrice_storage_objects
+          (id,organization_id,workspace_id,owner_id,object_key,category,media_type,size_bytes,checksum,visibility,state,immutable)
+          values(${largeRefObjId},${actor.context.organizationId},${actor.scope.workspaceId},${actor.context.actor.id},${largeRefKey},'uploads','application/pdf',${12 * 1024 * 1024},${largeRefChecksum},'private','ready',true)`;
+        const upperImg = await seedUploadedImage(actor);
+        const edgeArticle = await article(actor.base);
+        await f.db`update allrice_brand_media_articles
+          set body_file=${f.db.json(aiBody)},
+            reference_pins=${f.db.json([{ origin: 'upload', file: { objectId: largeRefObjId.toUpperCase(), checksum: largeRefChecksum } }])},
+            images=${f.db.json([{ origin: 'upload', source: 'uploaded', file: { objectId: upperImg.objectId.toUpperCase(), checksum: upperImg.checksum } }])},
+            revision=revision+1
+          where id=${edgeArticle.id}`;
+        await publication(edgeArticle.id, 2, { action: 'schedule', schedule });
+        const edgeExported = await exportBrandMediaArticle(
+          actor.context,
+          {
+            ...actor.scope,
+            articleId: edgeArticle.id,
+            expectedRevision: 3,
+            requestId: randomUUID(),
+          },
+          storage,
+          actor.access,
+          f.db,
+        );
+        expect(edgeExported.images).toHaveLength(1);
 
         // 4. Frozen-source replay ACL (P0-1): article unschedules, removes secretRef,
         //    and enterprise source is archived -> replaying retryRequestId MUST still fail closed!

@@ -92,7 +92,10 @@ type SourceFileRequirement = {
   mustBeUpload: boolean;
   mustBeImage: boolean;
   mustAllowWebp: boolean;
+  mustFitExportLimit: boolean;
 };
+
+const normId = (id: string) => id.toLowerCase();
 
 type SourceStorageRow = {
   id: string;
@@ -360,22 +363,21 @@ function mergeFileRequirement(
   map: Map<string, SourceFileRequirement>,
   req: SourceFileRequirement,
 ) {
-  const existing = map.get(req.objectId);
+  const objectId = normId(req.objectId);
+  const versionId = req.versionId ? normId(req.versionId) : undefined;
+  const existing = map.get(objectId);
   if (!existing) {
-    map.set(req.objectId, { ...req });
+    map.set(objectId, { ...req, objectId, versionId });
     return;
   }
   if (existing.checksum !== req.checksum) fail('source_changed');
-  if (
-    existing.versionId &&
-    req.versionId &&
-    existing.versionId !== req.versionId
-  )
+  if (existing.versionId && versionId && existing.versionId !== versionId)
     fail('source_reference_invalid');
-  existing.versionId ??= req.versionId;
+  existing.versionId ??= versionId;
   existing.mustBeUpload ||= req.mustBeUpload;
   existing.mustBeImage ||= req.mustBeImage;
   existing.mustAllowWebp &&= req.mustAllowWebp;
+  existing.mustFitExportLimit ||= req.mustFitExportLimit;
 }
 
 /** Single-pass O(1) SQL source authorization for export & replay.
@@ -397,11 +399,13 @@ async function assertExportSources(
 
   const addRefPin = (pin: BrandMediaArticle['references'][number]) => {
     if (pin.origin === 'reference') {
-      const priorSource = refReqs.get(pin.revisionId);
-      if (priorSource && priorSource !== pin.sourceId) {
+      const revisionId = normId(pin.revisionId);
+      const sourceId = normId(pin.sourceId);
+      const priorSource = refReqs.get(revisionId);
+      if (priorSource && priorSource !== sourceId) {
         fail('source_reference_invalid');
       }
-      refReqs.set(pin.revisionId, pin.sourceId);
+      refReqs.set(revisionId, sourceId);
       return;
     }
     if (pin.origin === 'upload') {
@@ -411,6 +415,7 @@ async function assertExportSources(
         mustBeUpload: true,
         mustBeImage: false,
         mustAllowWebp: true,
+        mustFitExportLimit: false,
       });
       return;
     }
@@ -421,6 +426,7 @@ async function assertExportSources(
       mustBeUpload: false,
       mustBeImage: false,
       mustAllowWebp: true,
+      mustFitExportLimit: false,
     });
   };
 
@@ -431,6 +437,7 @@ async function assertExportSources(
     mustBeUpload: false,
     mustBeImage: false,
     mustAllowWebp: true,
+    mustFitExportLimit: true,
   });
   for (const image of frozen.images) {
     if ('origin' in image) {
@@ -440,6 +447,7 @@ async function assertExportSources(
         mustBeUpload: true,
         mustBeImage: true,
         mustAllowWebp: false,
+        mustFitExportLimit: true,
       });
     } else {
       mergeFileRequirement(fileReqs, {
@@ -449,6 +457,7 @@ async function assertExportSources(
         mustBeUpload: false,
         mustBeImage: true,
         mustAllowWebp: true,
+        mustFitExportLimit: true,
       });
     }
   }
@@ -544,15 +553,17 @@ async function assertExportSources(
     ) {
       throw new DataAccessError('authorization_denied');
     }
-    parsedTickets.set(row.version_id, ticket);
-    verifiedAiVersionIds.add(row.version_id);
-    const list = aiByObject.get(row.object_id);
+    parsedTickets.set(normId(row.version_id), ticket);
+    verifiedAiVersionIds.add(normId(row.version_id));
+    const objKey = normId(row.object_id);
+    const list = aiByObject.get(objKey);
     if (list) list.push(row);
-    else aiByObject.set(row.object_id, [row]);
+    else aiByObject.set(objKey, [row]);
   }
 
   const dfsState = new Map<string, 'visiting' | 'visited'>();
-  const visitObject = (objectId: string) => {
+  const visitObject = (rawObjectId: string) => {
+    const objectId = normId(rawObjectId);
     const current = dfsState.get(objectId);
     if (current === 'visiting') {
       throw new DataAccessError('authorization_denied');
@@ -561,7 +572,7 @@ async function assertExportSources(
     dfsState.set(objectId, 'visiting');
     const aiRows = aiByObject.get(objectId) ?? [];
     for (const row of aiRows) {
-      const ticket = parsedTickets.get(row.version_id)!;
+      const ticket = parsedTickets.get(normId(row.version_id))!;
       const children: string[] = [];
       if (ticket.sources?.body) {
         mergeFileRequirement(fileReqs, {
@@ -571,8 +582,9 @@ async function assertExportSources(
           mustBeUpload: false,
           mustBeImage: false,
           mustAllowWebp: true,
+          mustFitExportLimit: false,
         });
-        children.push(ticket.sources.body.objectId);
+        children.push(normId(ticket.sources.body.objectId));
       }
       for (const pin of [
         ...(ticket.sources?.references ?? []),
@@ -580,7 +592,7 @@ async function assertExportSources(
       ]) {
         addRefPin(pin);
         if (pin.origin !== 'reference') {
-          children.push(pin.file.objectId);
+          children.push(normId(pin.file.objectId));
         }
       }
       for (const childId of children) {
@@ -595,9 +607,10 @@ async function assertExportSources(
 
   const allRefIds = [...refReqs.keys()].sort();
   const allSourceFileIds = [...fileReqs.keys()].sort();
-  const extraExportedSet = new Set(extraExportedIds);
+  const normalizedExtraExportedIds = extraExportedIds.map(normId);
+  const extraExportedSet = new Set(normalizedExtraExportedIds);
   const allFileIds = [
-    ...new Set([...allSourceFileIds, ...extraExportedIds]),
+    ...new Set([...allSourceFileIds, ...normalizedExtraExportedIds]),
   ].sort();
 
   // Step 3: Single-round global-lock-order authorization (exact parity with
@@ -803,11 +816,19 @@ async function assertExportSources(
       and not exists(select 1 from allrice_company_asset_materials m where m.object_id=o.id)
       and not exists(select 1 from allrice_company_run_assets a where a.material_object_id=o.id)
     order by o.id ${lock ? tx`for share of o,w` : tx``}`;
-  const storageById = new Map(storageRows.map((row) => [row.id, row]));
+  const storageById = new Map(storageRows.map((row) => [normId(row.id), row]));
 
   const generatedImages = frozen.images.flatMap((image) =>
     image.source === 'generated' && 'operationId' in image && image.operationId
-      ? [{ file: image.file, operationId: image.operationId }]
+      ? [
+          {
+            file: {
+              ...image.file,
+              objectId: normId(image.file.objectId),
+            },
+            operationId: normId(image.operationId),
+          },
+        ]
       : [],
   );
   const generatedOpIds = [
@@ -876,9 +897,10 @@ async function assertExportSources(
     order by dv.object_id, dv.id ${lock ? tx`for share of dv` : tx``}`;
   const versionsByObject = new Map<string, (typeof versionRows)[number][]>();
   for (const row of versionRows) {
-    const list = versionsByObject.get(row.object_id);
+    const objKey = normId(row.object_id);
+    const list = versionsByObject.get(objKey);
     if (list) list.push(row);
-    else versionsByObject.set(row.object_id, [row]);
+    else versionsByObject.set(objKey, [row]);
   }
 
   const allObjects = new Map<string, StorageObject>();
@@ -886,7 +908,10 @@ async function assertExportSources(
     const stored = storageById.get(objectId);
     if (!stored) fail('source_unavailable');
     if (stored.checksum !== req.checksum) fail('source_changed');
-    if (Number(stored.size_bytes) > platformFileMaximumBytes)
+    if (
+      req.mustFitExportLimit &&
+      Number(stored.size_bytes) > platformFileMaximumBytes
+    )
       fail('export_file_too_large');
     if (req.mustBeUpload && stored.category !== 'uploads')
       fail('source_reference_invalid');
@@ -900,7 +925,7 @@ async function assertExportSources(
     const versions = versionsByObject.get(objectId) ?? [];
     if (versions.length > 0) {
       const version = req.versionId
-        ? versions.find((row) => row.id === req.versionId)
+        ? versions.find((row) => normId(row.id) === req.versionId)
         : versions[0];
       if (
         req.mustBeUpload ||
@@ -917,7 +942,7 @@ async function assertExportSources(
           candidate.artifact_request_id?.startsWith(
             brandMediaAiDeliveryPrefix,
           ) &&
-          !verifiedAiVersionIds.has(candidate.id)
+          !verifiedAiVersionIds.has(normId(candidate.id))
         ) {
           // Concurrent AI artifact appeared after Step 1 expansion: fail-closed.
           fail('source_changed');
@@ -943,7 +968,7 @@ async function assertExportSources(
         and i.status='succeeded'
         and coalesce(s.employee_instance_id, s.employee_assignment_id)=${scope.instanceId}
       order by i.id ${lock ? tx`for share of i` : tx``}`;
-    const opById = new Map(operations.map((row) => [row.id, row]));
+    const opById = new Map(operations.map((row) => [normId(row.id), row]));
     for (const image of generatedImages) {
       const op = opById.get(image.operationId);
       if (!op) fail('source_unavailable');
@@ -955,7 +980,8 @@ async function assertExportSources(
       }
       if (
         !receipt ||
-        receipt.objectId !== image.file.objectId ||
+        !receipt.objectId ||
+        normId(receipt.objectId) !== image.file.objectId ||
         receipt.checksum !== image.file.checksum
       ) {
         fail('source_changed');
@@ -963,17 +989,17 @@ async function assertExportSources(
     }
   }
 
-  const bodyObject = allObjects.get(frozen.body.objectId);
+  const bodyObject = allObjects.get(normId(frozen.body.objectId));
   if (!bodyObject) fail('source_unavailable');
   if (
     bodyObject.mediaType !== 'text/plain' &&
     bodyObject.mediaType !== 'text/markdown' &&
     !bodyObject.mediaType.startsWith('text/')
   ) {
-    fail('source_text_unavailable');
+    fail('body_text_unavailable');
   }
   const imageObjects = frozen.images.map((image) => {
-    const object = allObjects.get(image.file.objectId);
+    const object = allObjects.get(normId(image.file.objectId));
     if (!object) fail('source_unavailable');
     return { image, object };
   });
@@ -1035,9 +1061,9 @@ async function verifyReplayedExport(
       exportedIds,
     );
   for (const item of exported) {
-    const storageRow = exportedStorage.get(item.objectId);
-    const versionRow = (versionsByObject.get(item.objectId) ?? []).find(
-      (row) => row.id === item.versionId,
+    const storageRow = exportedStorage.get(normId(item.objectId));
+    const versionRow = (versionsByObject.get(normId(item.objectId)) ?? []).find(
+      (row) => normId(row.id) === normId(item.versionId),
     );
     if (
       !storageRow ||
@@ -1088,17 +1114,9 @@ function sameArticleAndFrozenSources(
   ) {
     return false;
   }
-  const sameImages = current.images.every((img, index) => {
-    const exp = expectedFrozen.images[index]!;
-    return (
-      img.file.objectId === exp.file.objectId &&
-      img.file.checksum === exp.file.checksum &&
-      img.source === exp.source &&
-      'origin' in img === 'origin' in exp
-    );
-  });
-  if (!sameImages) return false;
   return (
+    brandContentDigest(current.images) ===
+      brandContentDigest(expectedFrozen.images) &&
     brandContentDigest(current.references) ===
       brandContentDigest(expectedFrozen.references) &&
     brandContentDigest(currentTopicRefs) ===
@@ -1283,7 +1301,7 @@ export async function exportBrandMediaArticle(
   try {
     bodyText = new TextDecoder('utf-8', { fatal: true }).decode(bodyBytes);
   } catch {
-    fail('source_text_unavailable');
+    fail('body_text_unavailable');
   }
 
   const stem = sanitizeBrandMediaExportStem(article.title);
@@ -1483,8 +1501,40 @@ export async function exportBrandMediaArticle(
       (total, item) => total + item.object.sizeBytes,
       0,
     );
+    // Deduct at most 1x neededBytes already reserved in-flight by an identical
+    // (scope, requestKey, inputDigest) retry so tight 1.0x-1.99x quotas do not
+    // double-charge concurrent same-requestId retries (the race loser reclaims
+    // its pending objects in Phase 5).
     const [budget] = await tx<{ available: boolean }[]>`
-      select (q.limit_bytes is null or q.limit_bytes - coalesce(sum(o.size_bytes) filter (where o.state<>'deleted'), 0) >= ${neededBytes}) as available
+      with same_request_pending as (
+        select coalesce(sum(o.size_bytes), 0)::bigint as bytes
+        from allrice_storage_objects o
+        where o.organization_id=${liveScope.organizationId}
+          and o.workspace_id=${liveScope.workspaceId}
+          and o.owner_id=${liveScope.ownerId}
+          and o.category='exports'
+          and o.state='pending'
+          and exists(
+            select 1 from allrice_audit_events e
+            where e.organization_id=o.organization_id
+              and e.workspace_id=o.workspace_id
+              and e.actor_id=o.owner_id
+              and e.action='artifact.native_delivery.reserve'
+              and e.resource_type='storage_object'
+              and e.resource_id=o.id
+              and e.reason='brand_media_article_export'
+              and e.metadata->>'brandMediaExportRequestKey'=${requestKey}
+              and e.metadata->>'brandMediaExportInputDigest'=${inputDigest}
+              and e.metadata->>'brandMediaExportInstanceId'=${liveScope.instanceId}
+          )
+      )
+      select (
+        q.limit_bytes is null
+        or q.limit_bytes - (
+          coalesce(sum(o.size_bytes) filter (where o.state<>'deleted'), 0)
+          - least((select bytes from same_request_pending), ${neededBytes}::bigint)
+        ) >= ${neededBytes}
+      ) as available
       from allrice_workspaces w
       left join allrice_storage_quotas q
         on q.organization_id=w.organization_id and q.workspace_id=w.id
@@ -1502,6 +1552,11 @@ export async function exportBrandMediaArticle(
       size_bytes: item.object.sizeBytes,
       checksum: item.object.checksum,
     }));
+    const reserveMeta = {
+      brandMediaExportRequestKey: requestKey,
+      brandMediaExportInputDigest: inputDigest,
+      brandMediaExportInstanceId: liveScope.instanceId,
+    };
     await tx`
       insert into allrice_storage_objects
         (id, organization_id, workspace_id, owner_id, object_key, category, media_type, size_bytes, checksum, visibility, immutable)
@@ -1511,9 +1566,9 @@ export async function exportBrandMediaArticle(
         as row(id uuid, object_key text, media_type text, size_bytes bigint, checksum text)`;
     await tx`
       insert into allrice_audit_events
-        (organization_id, workspace_id, actor_id, action, resource_type, resource_id, decision, reason)
+        (organization_id, workspace_id, actor_id, action, resource_type, resource_id, decision, reason, metadata)
       select ${liveScope.organizationId}, ${liveScope.workspaceId}, ${liveScope.ownerId},
-        'artifact.native_delivery.reserve', 'storage_object', row.id, 'allowed', 'brand_media_article_export'
+        'artifact.native_delivery.reserve', 'storage_object', row.id, 'allowed', 'brand_media_article_export', ${tx.json(reserveMeta)}
       from jsonb_to_recordset(${tx.json(insertRows)}::jsonb) as row(id uuid)`;
 
     assertRequestLive(access, assertLogin, sources.assertSourcesDeadline);

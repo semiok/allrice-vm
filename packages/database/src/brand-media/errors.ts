@@ -9,6 +9,7 @@ export class BrandMediaError extends Error {
       | 'source_too_long'
       | 'source_text_unavailable'
       | 'body_required'
+      | 'body_text_unavailable'
       | 'export_requires_scheduled_or_published'
       | 'export_file_too_large'
       | 'invalid_state'

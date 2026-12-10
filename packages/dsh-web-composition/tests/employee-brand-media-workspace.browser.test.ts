@@ -761,7 +761,16 @@ suite('BrandMedia workspace reading and rewrite continuity', () => {
           path: join(artifacts, `brand-published-${width}-${theme}.png`),
         });
 
-        // 4. Export to deliverables from published article
+        // 4. Export to deliverables from published article & verify workbench-files-changed event
+        await page.evaluate(() => {
+          (
+            window as unknown as { __brandFilesChanged?: number }
+          ).__brandFilesChanged = 0;
+          window.addEventListener('allrice:workbench-files-changed', () => {
+            const win = window as unknown as { __brandFilesChanged: number };
+            win.__brandFilesChanged += 1;
+          });
+        });
         await workspace
           .getByRole('button', { name: '导出为交付成果', exact: true })
           .click();
@@ -779,6 +788,13 @@ suite('BrandMedia workspace reading and rewrite continuity', () => {
           )
           .waitFor();
         expect(exportRequests).toHaveLength(1);
+        expect(
+          await page.evaluate(
+            () =>
+              (window as unknown as { __brandFilesChanged?: number })
+                .__brandFilesChanged,
+          ),
+        ).toBe(1);
 
         // 5. Unpublish returns to scheduled and clears platform links
         await workspace

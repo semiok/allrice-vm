@@ -1041,6 +1041,10 @@ function BrandMediaWorkspaceContent({
   const [operation, setOperation] = useState<Operation>();
   const [busy, setBusy] = useState(false);
   const [needsRevision, setNeedsRevision] = useState(false);
+  const [conflictRefreshAt, setConflictRefreshAt] = useState<{
+    article: number;
+    calendar: number;
+  }>();
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [savedTopic, setSavedTopic] = useState<BrandMediaWorkspaceTopic>();
@@ -1433,6 +1437,7 @@ function BrandMediaWorkspaceContent({
     }
     setError('');
     setNeedsRevision(false);
+    setConflictRefreshAt(undefined);
     setOperation(next);
   }
 
@@ -1440,6 +1445,7 @@ function BrandMediaWorkspaceContent({
     if (inFlight.current) return;
     setError('');
     setNeedsRevision(false);
+    setConflictRefreshAt(undefined);
     setOperation(undefined);
   }
 
@@ -1629,6 +1635,9 @@ function BrandMediaWorkspaceContent({
           });
         });
         panel.signal.throwIfAborted();
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(new Event('allrice:workbench-files-changed'));
+        }
         if (!ownsView()) return;
         const imageSuffix =
           exported.images.length > 0
@@ -1645,7 +1654,13 @@ function BrandMediaWorkspaceContent({
             error instanceof EmployeeBrandMediaRequestError &&
             error.status === 409
           ) {
-            if (ownsView()) setNeedsRevision(true);
+            if (ownsView()) {
+              setNeedsRevision(true);
+              setConflictRefreshAt({
+                article: revision.article,
+                calendar: revision.calendar,
+              });
+            }
             refresh(
               ['article', 'articles', 'calendar'],
               submittedView ? new Set([submittedView.id]) : undefined,
@@ -1849,8 +1864,13 @@ function BrandMediaWorkspaceContent({
           error instanceof EmployeeBrandMediaRequestError &&
           error.status === 409
         ) {
-          if (operation.kind !== 'add-topic' && ownsView())
+          if (operation.kind !== 'add-topic' && ownsView()) {
             setNeedsRevision(true);
+            setConflictRefreshAt({
+              article: revision.article,
+              calendar: revision.calendar,
+            });
+          }
           refresh(
             operation.kind === 'topic'
               ? ['topics']
@@ -1966,6 +1986,7 @@ function BrandMediaWorkspaceContent({
     'article' in operation &&
     operation.article &&
     refreshedArticle.id === operation.article.id &&
+    refreshedArticle.revision !== operation.article.revision &&
     (operation.kind === 'schedule' ||
     operation.kind === 'upload' ||
     (operation.kind === 'ai' && operation.input.operation === 'image')
@@ -1981,6 +2002,54 @@ function BrandMediaWorkspaceContent({
             : false)
       ? refreshedArticle
       : undefined;
+
+  useEffect(() => {
+    if (
+      !needsRevision ||
+      !conflictRefreshAt ||
+      !operation ||
+      !('article' in operation) ||
+      !operation.article
+    ) {
+      return;
+    }
+    const fromCalendar =
+      operation.kind === 'unschedule' && Boolean(operation.fromCalendar);
+    const settled = fromCalendar
+      ? revision.calendar > conflictRefreshAt.calendar &&
+        list?.view === 'calendar'
+      : revision.article > conflictRefreshAt.article && Boolean(detail);
+    if (!settled) return;
+    setConflictRefreshAt(undefined);
+    // If the refreshed article has the exact same revision, the 409 was a
+    // non-version conflict (e.g. source_unavailable); release the stale-revision
+    // lock with a fresh requestId while keeping the error message visible.
+    if (
+      refreshedArticle &&
+      refreshedArticle.revision === operation.article.revision
+    ) {
+      setNeedsRevision(false);
+      if (
+        operation.kind === 'schedule' ||
+        operation.kind === 'unschedule' ||
+        operation.kind === 'publish' ||
+        operation.kind === 'unpublish' ||
+        operation.kind === 'export' ||
+        operation.kind === 'upload'
+      ) {
+        setOperation({ ...operation, requestId: crypto.randomUUID() });
+      }
+    }
+  }, [
+    needsRevision,
+    conflictRefreshAt,
+    operation,
+    revision.article,
+    revision.calendar,
+    list,
+    detail,
+    refreshedArticle,
+  ]);
 
   function adoptRevision() {
     if (!operation || !latestArticle) return;
@@ -2006,6 +2075,7 @@ function BrandMediaWorkspaceContent({
       setOperation({ ...operation, article: latestArticle, requestId });
     setError('');
     setNeedsRevision(false);
+    setConflictRefreshAt(undefined);
   }
 
   function editTopic(

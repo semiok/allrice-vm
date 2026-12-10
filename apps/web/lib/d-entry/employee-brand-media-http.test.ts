@@ -745,4 +745,12 @@ it('exports an article via /workspace/export with live binding rechecks and maps
   const tooLargeErr = await exportDeliverable(request('/export', input), route);
   expect(tooLargeErr.status).toBe(413);
   expect((await tooLargeErr.json()).error.message).toContain('文件大小上限');
+
+  // Unreadable article body maps to 409 with body-specific Chinese message
+  ports.exportArticle.mockRejectedValueOnce(
+    new BrandMediaError('body_text_unavailable'),
+  );
+  const badBodyErr = await exportDeliverable(request('/export', input), route);
+  expect(badBodyErr.status).toBe(409);
+  expect((await badBodyErr.json()).error.message).toContain('文章正文暂不可读');
 });

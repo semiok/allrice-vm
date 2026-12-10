@@ -63,8 +63,7 @@ export function brandMediaErrorResponse(error: unknown) {
     return apiProblem({
       status: 413,
       code: 'QUOTA_EXCEEDED',
-      message:
-        '当前工作区存储空间配额不足，无法导出为交付成果，请清理空间后重试。',
+      message: '当前工作区存储空间配额不足，请清理空间后重试。',
       retryable: false,
     });
   if (error instanceof BrandMediaError)
@@ -92,6 +91,8 @@ export function brandMediaErrorResponse(error: unknown) {
         source_text_unavailable:
           '参考资料的正文暂不可读，请使用含可提取文字的文档或上传纯文本。',
         body_required: '文章暂无正文，请先生成正文后再导出为交付成果。',
+        body_text_unavailable:
+          '文章正文暂不可读或编码格式无效，请重新生成正文后再导出。',
         export_requires_scheduled_or_published:
           '请先为文章排期或标记已发布，再导出为交付成果。',
         export_file_too_large:
