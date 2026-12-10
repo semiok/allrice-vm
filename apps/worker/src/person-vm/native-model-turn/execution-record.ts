@@ -152,10 +152,13 @@ export async function persistExecution(
     active.throwIfAborted();
     const canCreate =
       !provenance.recoveredOriginalRequestId && !business?.recovering;
+    // Targetless ON CONFLICT DO NOTHING lets PostgreSQL arbitrate both pkey(id)
+    // and the superkey unique(organization_id, workspace_id, id) during concurrent
+    // Run creation; the locked readback below enforces full scope and execution_spec match.
     const [created] = canCreate
       ? await tx`insert into allrice_runs(id,organization_id,workspace_id,owner_id,state,execution_spec,started_at)
         values (${execution.runId},${vm.organizationId},${identity.workspaceId},${vm.personId},'running',${tx.json(runSource)},clock_timestamp())
-        on conflict (id) do nothing returning id`
+        on conflict do nothing returning id`
       : [];
     if (!created) {
       // The insert owns a new Run. Existing Runs need the sequence writer
