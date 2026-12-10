@@ -151,6 +151,7 @@ integration('employee assignment and default concurrency guarantees', () => {
     workspaceId: string,
     expectedWaiters: number,
     launch: () => Promise<T>,
+    whileBlocked?: () => Promise<void>,
   ): Promise<T> {
     let release!: () => void;
     const wait = new Promise<void>((resolve) => {
@@ -193,11 +194,33 @@ integration('employee assignment and default concurrency guarantees', () => {
           { timeout: 10_000 },
         )
         .toBeGreaterThanOrEqual(expectedWaiters);
+      if (whileBlocked) await whileBlocked();
     } finally {
       release();
       await locker;
     }
     return running;
+  }
+
+  async function waitUntilBlockedBy(blockerPid: number, expectedWaiters = 1) {
+    await expect
+      .poll(
+        async () => {
+          const [row] = await fixture.db<{ count: number }[]>`
+            with recursive blocked as (
+              select pid from pg_stat_activity
+              where ${blockerPid} = any(pg_blocking_pids(pid))
+              union
+              select a.pid from pg_stat_activity a
+              join blocked b on b.pid = any(pg_blocking_pids(a.pid))
+            )
+            select count(*)::int as count from blocked
+          `;
+          return row?.count ?? 0;
+        },
+        { timeout: 10_000 },
+      )
+      .toBeGreaterThanOrEqual(expectedWaiters);
   }
 
   it('serializes concurrent setDefaultEmployee double-clicks without 23505 or 40P01', async () => {
@@ -487,6 +510,14 @@ integration('employee assignment and default concurrency guarantees', () => {
     expect(compiled.valid).toBe(true);
     await p2.preview();
 
+    const assertLargerWorkspaceUnlocked = async () => {
+      const largerKey = `employee-deployments:${tenantA.organizationId}:${tenantA.workspaceId}`;
+      const [probe] = await fixture.db<{ acquired: boolean }[]>`
+        select pg_try_advisory_xact_lock(hashtextextended(${largerKey}, 0)) as acquired
+      `;
+      expect(probe?.acquired).toBe(true);
+    };
+
     const [disabled, published] = await runBehindDeploymentLock(
       tenantB.organizationId,
       tenantB.workspaceId,
@@ -503,6 +534,7 @@ integration('employee assignment and default concurrency guarantees', () => {
             expectedRevisionId: saved!.currentDraft!.id,
           }),
         ]),
+      assertLargerWorkspaceUnlocked,
     );
     expect(disabled.disabledWorkspaceCount).toBe(2);
     expect(published.valid).toBe(true);
@@ -536,6 +568,7 @@ integration('employee assignment and default concurrency guarantees', () => {
             reason: 'Cross-org rollback lock ordering check',
           }),
         ]),
+      assertLargerWorkspaceUnlocked,
     );
     expect(disabled3.disabledWorkspaceCount).toBe(2);
     expect(rolledBack.revisionId).toBe(p2.revisionId);
@@ -864,9 +897,11 @@ integration('employee assignment and default concurrency guarantees', () => {
 
       // O(1) SQL budget: 50 users uses the exact same wire SQL query count as 1 user
       // (including listEmployeeHub at the end of manageEmployeeAssignments, no O(N) loop).
+      expect(grantCounts[0]).toBeLessThanOrEqual(grantCounts[1]!);
       expect(grantCounts[50]).toBe(grantCounts[1]);
       expect(grantCounts[8]).toBe(grantCounts[1]);
       expect(grantCounts[50]).toBeLessThanOrEqual(45);
+      expect(revokeCounts[0]).toBeLessThanOrEqual(revokeCounts[1]!);
       expect(revokeCounts[50]).toBe(revokeCounts[1]);
       expect(revokeCounts[8]).toBe(revokeCounts[1]);
       expect(revokeCounts[50]).toBeLessThanOrEqual(45);
@@ -992,5 +1027,421 @@ integration('employee assignment and default concurrency guarantees', () => {
       },
     );
     expect(included.changedCount).toBe(12);
+  }, 45_000);
+
+  it('prevents 40P01 between changeAdminTenantEmployee(default/withdraw) and withContentLocks order-by-id readers', async () => {
+    const company = await createManagedOrganization(adminContext, {
+      name: '默认与撤回锁序公司',
+      businessContext:
+        '验证 P1-1 tenant-employees 与 withContentLocks 同序无死锁',
+    });
+    const member = (
+      await importOrganizationPeople(adminContext, company.organizationId, {
+        people: [
+          {
+            username: `tenant-lock-${randomUUID().slice(0, 8)}`,
+            displayName: '锁序成员',
+            jobTitle: '运营',
+            responsibilities: '测试',
+          },
+        ],
+      })
+    ).created[0]!;
+
+    const p1 = await createEmployeeAdministrationFixture(fixture.db, {
+      name: 'Tenant Lock Employee A',
+    });
+    const p2 = await createEmployeeAdministrationFixture(fixture.db, {
+      name: 'Tenant Lock Employee B',
+    });
+    await p1.preview();
+    expect((await p1.publish()).valid).toBe(true);
+    await p2.preview();
+    expect((await p2.publish()).valid).toBe(true);
+
+    for (const p of [p1, p2]) {
+      await changeAdminTenantEmployee(adminContext, company.organizationId, {
+        workspaceId: company.defaultWorkspaceId,
+        employeeId: p.employeeId,
+        revisionId: p.revisionId,
+        expectedVersion: null,
+        action: 'assign',
+      });
+    }
+
+    const assignmentRows = await fixture.db<
+      {
+        id: string;
+        platform_employee_id: string;
+        deployment_id: string;
+        version: string;
+        revision_id: string;
+      }[]
+    >`
+      select a.id, d.employee_id as platform_employee_id, d.id as deployment_id,
+        md5(to_jsonb(d)::text) as version, d.revision_id
+      from allrice_employee_assignments a
+      join allrice_platform_employee_tenant_assignments d
+        on d.tenant_employee_id = a.employee_id
+       and d.workspace_id = a.workspace_id
+      where a.organization_id = ${company.organizationId}
+        and a.workspace_id = ${company.defaultWorkspaceId}
+        and a.user_id = ${member.userId} and a.active
+      order by a.id
+    `;
+    expect(assignmentRows).toHaveLength(2);
+    // smaller has A_new.id < A_old.id (exact P1-1 counterexample when switching default larger -> smaller).
+    const smaller = assignmentRows[0]!;
+    const larger = assignmentRows[1]!;
+
+    await changeAdminTenantEmployee(adminContext, company.organizationId, {
+      workspaceId: company.defaultWorkspaceId,
+      employeeId: larger.platform_employee_id,
+      revisionId: larger.revision_id,
+      expectedVersion: larger.version,
+      action: 'default',
+    });
+
+    const pairIds = [smaller.id, larger.id];
+
+    // 1. Deterministic lock-order proof for changeAdminTenantEmployee(default) vs withContentLocks.
+    // Reader holds pairIds[0] (smaller.id) FOR SHARE, waits until writer blocks on pairIds[0],
+    // then acquires pairIds[1] (larger.id) FOR SHARE. Any writer locking larger.id before smaller.id
+    // deadlocks 100% deterministically here.
+    for (let round = 0; round < 2; round++) {
+      const target = round === 0 ? smaller : larger;
+      const [dep] = await fixture.db<{ version: string }[]>`
+        select md5(to_jsonb(d)::text) as version
+        from allrice_platform_employee_tenant_assignments d
+        where d.id = ${target.deployment_id}
+      `;
+      let releaseReader!: () => void;
+      const readerWait = new Promise<void>((resolve) => {
+        releaseReader = resolve;
+      });
+      let notifyPid!: (pid: number) => void;
+      const readerPidPromise = new Promise<number>((resolve) => {
+        notifyPid = resolve;
+      });
+      const contentReader = fixture.db.begin(async (tx) => {
+        await tx`select id from allrice_employee_assignments where id = ${pairIds[0]!} for share`;
+        const [row] = await tx<
+          { pid: number }[]
+        >`select pg_backend_pid() as pid`;
+        notifyPid(row!.pid);
+        await readerWait;
+        await tx`select id from allrice_employee_assignments where id = any(${tx.array(pairIds)}::uuid[]) order by id for share`;
+      });
+      const readerPid = await readerPidPromise;
+      const writer = changeAdminTenantEmployee(
+        adminContext,
+        company.organizationId,
+        {
+          workspaceId: company.defaultWorkspaceId,
+          employeeId: target.platform_employee_id,
+          revisionId: target.revision_id,
+          expectedVersion: dep!.version,
+          action: 'default',
+        },
+      );
+      try {
+        await waitUntilBlockedBy(readerPid, 1);
+      } finally {
+        releaseReader();
+      }
+      await expect(Promise.all([contentReader, writer])).resolves.toBeDefined();
+    }
+
+    // 2. Deterministic lock-order proof for changeAdminTenantEmployee(withdraw current default larger
+    // -> auto-promote smaller) vs withContentLocks + D order-by-id FOR SHARE.
+    const [largerDep] = await fixture.db<
+      {
+        version: string;
+        is_default: boolean;
+      }[]
+    >`
+      select md5(to_jsonb(d)::text) as version, d.is_default
+      from allrice_platform_employee_tenant_assignments d
+      where d.id = ${larger.deployment_id}
+    `;
+    expect(largerDep?.is_default).toBe(true);
+
+    let releaseWithdrawReader!: () => void;
+    const withdrawReaderWait = new Promise<void>((resolve) => {
+      releaseWithdrawReader = resolve;
+    });
+    let notifyWithdrawPid!: (pid: number) => void;
+    const withdrawReaderPidPromise = new Promise<number>((resolve) => {
+      notifyWithdrawPid = resolve;
+    });
+    const withdrawContentReader = fixture.db.begin(async (tx) => {
+      // Exact withContentLocks order: hold the smaller assignment id first, wait
+      // until withdraw+auto-promote blocks on it, then acquire the larger id.
+      await tx`select id from allrice_employee_assignments where id = ${pairIds[0]!} for share`;
+      const [row] = await tx<{ pid: number }[]>`select pg_backend_pid() as pid`;
+      notifyWithdrawPid(row!.pid);
+      await withdrawReaderWait;
+      await tx`select id from allrice_employee_assignments where id = any(${tx.array(pairIds)}::uuid[]) order by id for share`;
+    });
+    const withdrawReaderPid = await withdrawReaderPidPromise;
+    const withdrawWriter = changeAdminTenantEmployee(
+      adminContext,
+      company.organizationId,
+      {
+        workspaceId: company.defaultWorkspaceId,
+        employeeId: larger.platform_employee_id,
+        revisionId: larger.revision_id,
+        expectedVersion: largerDep!.version,
+        action: 'withdraw',
+      },
+    );
+    try {
+      await waitUntilBlockedBy(withdrawReaderPid, 1);
+    } finally {
+      releaseWithdrawReader();
+    }
+    await expect(
+      Promise.all([withdrawContentReader, withdrawWriter]),
+    ).resolves.toBeDefined();
+
+    const finalAssignments = await fixture.db<
+      { id: string; active: boolean; is_default: boolean }[]
+    >`
+      select id, active, is_default from allrice_employee_assignments
+      where id = any(${fixture.db.array(pairIds)}::uuid[])
+      order by id
+    `;
+    expect(finalAssignments).toEqual([
+      { id: smaller.id, active: true, is_default: true },
+      { id: larger.id, active: false, is_default: false },
+    ]);
+  }, 30_000);
+
+  it('prevents 40P01 between disablePlatformEmployee and E->D publication readers', async () => {
+    for (let round = 0; round < 3; round++) {
+      const tenant = await seedTenantWorkspace();
+      const source = await createEmployeeAdministrationFixture(fixture.db, {
+        name: `Disable Publication Race ${round}`,
+      });
+      await source.preview();
+      expect(
+        (
+          await publishPlatformEmployee(source.employeeId, {
+            workspaceIds: [tenant.workspaceId],
+          })
+        ).valid,
+      ).toBe(true);
+
+      const [dep] = await fixture.db<
+        { id: string; tenant_employee_id: string }[]
+      >`
+        select id, tenant_employee_id from allrice_platform_employee_tenant_assignments
+        where employee_id = ${source.employeeId}
+          and workspace_id = ${tenant.workspaceId} and active
+      `;
+      expect(dep).toBeTruthy();
+
+      let releasePub!: () => void;
+      const pubWait = new Promise<void>((resolve) => {
+        releasePub = resolve;
+      });
+      let notifyPubPid!: (pid: number) => void;
+      const pubPidPromise = new Promise<number>((resolve) => {
+        notifyPubPid = resolve;
+      });
+
+      // Emulates readWakeRosterEntries('publication'): locks E (FOR SHARE), waits until
+      // disablePlatformEmployee blocks on E, then locks D (FOR SHARE) without NOWAIT.
+      // Any disablePlatformEmployee locking D before E deadlocks 100% deterministically here.
+      const publicationReader = fixture.db.begin(async (tx) => {
+        await tx`select id from allrice_employees where id = ${dep!.tenant_employee_id} for share`;
+        const [row] = await tx<
+          { pid: number }[]
+        >`select pg_backend_pid() as pid`;
+        notifyPubPid(row!.pid);
+        await pubWait;
+        await tx`select active from allrice_platform_employee_tenant_assignments where id = ${dep!.id} for share`;
+      });
+      const pubPid = await pubPidPromise;
+      const disabler = disablePlatformEmployee(
+        source.employeeId,
+        { reason: 'P1-2 E->D lock ordering regression check' },
+        'platform-admin',
+      );
+      try {
+        await waitUntilBlockedBy(pubPid, 1);
+      } finally {
+        releasePub();
+      }
+
+      const [, disableResult] = await Promise.all([
+        publicationReader,
+        disabler,
+      ]);
+      expect(disableResult.disabledWorkspaceCount).toBe(1);
+    }
+  }, 30_000);
+
+  it('prevents 40P01 between manageEmployeeAssignments/changeOrganizationAiAssignments and withContentLocks order-by-id readers', async () => {
+    const tenant = await seedTenantWorkspace();
+    const rice = await ensureDefaultEmployee(
+      tenant.context,
+      tenant.workspaceId,
+    );
+    expect(rice).not.toBeNull();
+    const members = await Promise.all(
+      Array.from({ length: 8 }, () => tenant.addMember('member')),
+    );
+    for (const m of members) {
+      await ensureDefaultEmployee(m.context, tenant.workspaceId);
+    }
+    const employee = await createEmployee(tenant.context, {
+      workspaceId: tenant.workspaceId,
+      name: 'Pre-Lock Order Employee',
+      description: 'Validates P2-1 pre-lock order against withContentLocks',
+      partnerProfile: DefaultPartnerProfile,
+    });
+    const allUserIds = members.map((m) => m.userId);
+    await manageEmployeeAssignments(tenant.context, {
+      workspaceId: tenant.workspaceId,
+      employeeId: employee.employeeId,
+      userIds: allUserIds,
+    });
+
+    const removedUserIds = allUserIds.slice(4);
+    const targetAssignmentIds = (
+      await fixture.db<{ id: string }[]>`
+        select a.id from allrice_employee_assignments a
+        where a.organization_id = ${tenant.organizationId}
+          and a.workspace_id = ${tenant.workspaceId}
+          and (
+            (a.employee_id = ${employee.employeeId} and a.user_id = any(${fixture.db.array(allUserIds)}::uuid[]))
+            or (a.employee_id = ${rice!.employeeId} and a.user_id = any(${fixture.db.array(removedUserIds)}::uuid[]))
+          )
+        order by a.id
+      `
+    ).map((row) => row.id);
+    expect(targetAssignmentIds).toHaveLength(12);
+
+    // Hold the smallest assignment ID FOR SHARE, wait until manageEmployeeAssignments
+    // (removing half, updating half, and restoring Rice defaults) blocks on it, then
+    // acquire all remaining assignment IDs in order by id FOR SHARE.
+    let releaseReader!: () => void;
+    const readerWait = new Promise<void>((resolve) => {
+      releaseReader = resolve;
+    });
+    let notifyReaderPid!: (pid: number) => void;
+    const readerPidPromise = new Promise<number>((resolve) => {
+      notifyReaderPid = resolve;
+    });
+    const contentReader = fixture.db.begin(async (tx) => {
+      await tx`select id from allrice_employee_assignments where id = ${targetAssignmentIds[0]!} for share`;
+      const [row] = await tx<{ pid: number }[]>`select pg_backend_pid() as pid`;
+      notifyReaderPid(row!.pid);
+      await readerWait;
+      await tx`select id from allrice_employee_assignments where id = any(${tx.array(targetAssignmentIds)}::uuid[]) order by id for share`;
+    });
+    const readerPid = await readerPidPromise;
+    const manager = manageEmployeeAssignments(tenant.context, {
+      workspaceId: tenant.workspaceId,
+      employeeId: employee.employeeId,
+      userIds: allUserIds.slice(0, 4),
+    });
+    try {
+      await waitUntilBlockedBy(readerPid, 1);
+    } finally {
+      releaseReader();
+    }
+    await expect(Promise.all([contentReader, manager])).resolves.toBeDefined();
+
+    // Deterministic P2-1 / PG-C03 proof for changeOrganizationAiAssignments vs withContentLocks.
+    const company = await createManagedOrganization(adminContext, {
+      name: '并发组织分配公司',
+      businessContext: '测试 PG-C03/P2-1 并发与 withContentLocks 无死锁',
+    });
+    const imported = await importOrganizationPeople(
+      adminContext,
+      company.organizationId,
+      {
+        people: Array.from({ length: 8 }, (_, idx) => ({
+          username: `conc-org-${idx}-${randomUUID().slice(0, 6)}`,
+          displayName: `并发成员 ${idx}`,
+          jobTitle: '运营',
+          responsibilities: '测试',
+        })),
+      },
+    );
+    const orgSource = await createEmployeeAdministrationFixture(fixture.db, {
+      name: 'Concurrent Org Employee',
+    });
+    await orgSource.preview();
+    expect((await orgSource.publish()).valid).toBe(true);
+    const orgUserIds = imported.created.map((p) => p.userId);
+    await changeOrganizationAiAssignments(
+      adminContext,
+      company.organizationId,
+      {
+        workspaceId: company.defaultWorkspaceId,
+        employeeId: orgSource.employeeId,
+        revisionId: orgSource.revisionId,
+        expectedVersion: null,
+        action: 'include',
+        target: { type: 'selected', userIds: orgUserIds },
+      },
+    );
+    const [orgDep] = await fixture.db<{ version: string }[]>`
+      select md5(to_jsonb(d)::text) as version
+      from allrice_platform_employee_tenant_assignments d
+      where d.employee_id = ${orgSource.employeeId}
+        and d.organization_id = ${company.organizationId}
+        and d.workspace_id = ${company.defaultWorkspaceId}
+    `;
+    const orgAssignIds = (
+      await fixture.db<{ id: string }[]>`
+        select id from allrice_employee_assignments
+        where organization_id = ${company.organizationId}
+          and workspace_id = ${company.defaultWorkspaceId}
+          and user_id = any(${fixture.db.array(orgUserIds)}::uuid[])
+        order by id
+      `
+    ).map((row) => row.id);
+    expect(orgAssignIds).toHaveLength(8);
+
+    let releaseOrgReader!: () => void;
+    const orgReaderWait = new Promise<void>((resolve) => {
+      releaseOrgReader = resolve;
+    });
+    let notifyOrgReaderPid!: (pid: number) => void;
+    const orgReaderPidPromise = new Promise<number>((resolve) => {
+      notifyOrgReaderPid = resolve;
+    });
+    const orgContentReader = fixture.db.begin(async (tx) => {
+      await tx`select id from allrice_employee_assignments where id = ${orgAssignIds[0]!} for share`;
+      const [row] = await tx<{ pid: number }[]>`select pg_backend_pid() as pid`;
+      notifyOrgReaderPid(row!.pid);
+      await orgReaderWait;
+      await tx`select id from allrice_employee_assignments where id = any(${tx.array(orgAssignIds)}::uuid[]) order by id for share`;
+    });
+    const orgReaderPid = await orgReaderPidPromise;
+    const orgWriter = changeOrganizationAiAssignments(
+      adminContext,
+      company.organizationId,
+      {
+        workspaceId: company.defaultWorkspaceId,
+        employeeId: orgSource.employeeId,
+        revisionId: orgSource.revisionId,
+        expectedVersion: orgDep!.version,
+        action: 'exclude',
+        target: { type: 'selected', userIds: [...orgUserIds].reverse() },
+      },
+    );
+    try {
+      await waitUntilBlockedBy(orgReaderPid, 1);
+    } finally {
+      releaseOrgReader();
+    }
+    await expect(
+      Promise.all([orgContentReader, orgWriter]),
+    ).resolves.toBeDefined();
   }, 45_000);
 });

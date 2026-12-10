@@ -246,6 +246,15 @@ export async function changeOrganizationAiAssignments(
       if (newDefault && (changedCount || deployment.inherit_by_default))
         grantedPeople = eligibleGrants;
     } else if (people.length) {
+      // Pre-lock existing rows in canonical id order to avoid inverted row locks
+      // against withContentLocks (order by id for share); new rows insert by u.id.
+      await tx`select a.id from allrice_employee_assignments a
+        where a.organization_id=${organizationId}
+          and a.workspace_id=${change.workspaceId}
+          and a.employee_id=${deployment.tenant_employee_id}
+          and a.user_id=any(${tx.array(people)}::uuid[])
+        order by a.id
+        for no key update of a`;
       const changed = await tx<
         { user_id: string }[]
       >`insert into allrice_employee_assignments

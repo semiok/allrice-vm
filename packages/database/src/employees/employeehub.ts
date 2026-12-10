@@ -1076,6 +1076,46 @@ export async function manageEmployeeAssignments(
           recheckEmployeeAssignmentWriter(context, workspaceId, transaction),
       },
     );
+    // Pre-lock every assignment row this transaction may update (deactivated
+    // rows, existing upsert targets, and candidate Rice defaults for removed
+    // users) in strict id order so concurrent withContentLocks (order by id
+    // for share) never sees an inverted lock order.
+    await transaction`
+      select a.id
+      from allrice_employee_assignments a
+      left join allrice_employees rice_emp
+        on rice_emp.id = a.employee_id
+        and rice_emp.organization_id = a.organization_id
+        and rice_emp.workspace_id = a.workspace_id
+        and rice_emp.employee_key = ${riceEmployeeKey}
+      where a.organization_id = ${context.organizationId}
+        and a.workspace_id = ${workspaceId}
+        and (
+          (
+            a.employee_id = ${employee.id}
+            and (
+              a.active
+              ${userIds.length > 0 ? transaction`or a.user_id = any(${transaction.array(userIds)}::uuid[])` : transaction``}
+            )
+          )
+          or (
+            rice_emp.id is not null
+            and a.active
+            and a.selection_mode <> 'exclude'
+            and exists (
+              select 1 from allrice_employee_assignments removing
+              where removing.organization_id = a.organization_id
+                and removing.workspace_id = a.workspace_id
+                and removing.employee_id = ${employee.id}
+                and removing.user_id = a.user_id
+                and removing.active
+                ${userIds.length > 0 ? transaction`and not (removing.user_id = any(${transaction.array(userIds)}::uuid[]))` : transaction``}
+            )
+          )
+        )
+      order by a.id
+      for no key update of a
+    `;
     const removedDefaults =
       userIds.length === 0
         ? await transaction<{ user_id: string }[]>`
@@ -1155,19 +1195,28 @@ export async function manageEmployeeAssignments(
       affectedPeople,
     );
     await transaction`
+      with target_sessions as materialized (
+        select session.id, assignment.employee_version_id
+        from allrice_chat_sessions session
+        join allrice_employee_assignments assignment
+          on assignment.id = session.employee_assignment_id
+        join allrice_employee_versions version
+          on version.id = assignment.employee_version_id
+        where assignment.organization_id = ${context.organizationId}
+          and assignment.workspace_id = ${workspaceId}
+          and assignment.employee_id = ${employee.id}
+          and assignment.active
+          and allrice_native_session_version_compatible(session.native_root_origin, version.manifest)
+          and session.organization_id = assignment.organization_id
+          and session.workspace_id = assignment.workspace_id
+          and session.employee_version_id <> assignment.employee_version_id
+        order by session.id
+        for no key update of session
+      )
       update allrice_chat_sessions session
-      set employee_version_id = assignment.employee_version_id
-      from allrice_employee_assignments assignment, allrice_employee_versions version
-      where assignment.id = session.employee_assignment_id
-        and assignment.organization_id = ${context.organizationId}
-        and assignment.workspace_id = ${workspaceId}
-        and assignment.employee_id = ${employee.id}
-        and assignment.active
-        and version.id=assignment.employee_version_id
-        and allrice_native_session_version_compatible(session.native_root_origin,version.manifest)
-        and session.organization_id = assignment.organization_id
-        and session.workspace_id = assignment.workspace_id
-        and session.employee_version_id <> assignment.employee_version_id
+      set employee_version_id = target_sessions.employee_version_id
+      from target_sessions
+      where session.id = target_sessions.id
     `;
     await restoreRiceDefaultsForUsers(
       transaction,
@@ -1254,10 +1303,51 @@ export async function updateEmployeeStatus(
     `;
     await checkRoster?.({ employeeId: employee.id });
     if (update.status === 'archived') {
-      await transaction`update allrice_platform_employee_tenant_assignments
-        set active=false,is_default=false,updated_at=clock_timestamp()
-        where organization_id=${context.organizationId} and workspace_id=${workspaceId}
-          and tenant_employee_id=${employee.id} and active`;
+      await transaction`
+        with targets as materialized (
+          select id from allrice_platform_employee_tenant_assignments
+          where organization_id = ${context.organizationId}
+            and workspace_id = ${workspaceId}
+            and tenant_employee_id = ${employee.id} and active
+          order by id
+          for update
+        )
+        update allrice_platform_employee_tenant_assignments d
+        set active = false, is_default = false, updated_at = clock_timestamp()
+        from targets
+        where d.id = targets.id
+      `;
+      // Pre-lock both the archived employee's active assignments and candidate
+      // Rice rows for those users in strict id order to match withContentLocks.
+      await transaction`
+        select a.id
+        from allrice_employee_assignments a
+        left join allrice_employees rice_emp
+          on rice_emp.id = a.employee_id
+          and rice_emp.organization_id = a.organization_id
+          and rice_emp.workspace_id = a.workspace_id
+          and rice_emp.employee_key = ${riceEmployeeKey}
+        where a.organization_id = ${context.organizationId}
+          and a.workspace_id = ${workspaceId}
+          and (
+            (a.employee_id = ${employee.id} and a.active)
+            or (
+              rice_emp.id is not null
+              and a.active
+              and a.selection_mode <> 'exclude'
+              and exists (
+                select 1 from allrice_employee_assignments removing
+                where removing.organization_id = a.organization_id
+                  and removing.workspace_id = a.workspace_id
+                  and removing.employee_id = ${employee.id}
+                  and removing.user_id = a.user_id
+                  and removing.active
+              )
+            )
+          )
+        order by a.id
+        for no key update of a
+      `;
     }
     const removed =
       update.status === 'archived'
