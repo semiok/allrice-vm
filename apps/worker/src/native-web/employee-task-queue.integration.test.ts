@@ -15,7 +15,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { channel } from 'node:diagnostics_channel';
 import { EventEmitter, once } from 'node:events';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import {
   type ClientRequest,
@@ -118,19 +118,25 @@ import {
   createNativeModelCallReferences,
   createOwnedModelTransport,
   createPostgresModelGatewayStore,
+  GatewayLlmAdapter,
   ModelGatewayError,
   type ModelCallBinding,
 } from '@allrice/model-gateway';
 import type { DEntryEmployeeSessionNativePort } from '@allrice/d-entry-principal/policy';
-import { assembleContextFor } from '@deepseek-ai/dsh-agent';
+import { Context } from '@deepseek-ai/cordis';
+import AgentRegistry, { assembleContextFor } from '@deepseek-ai/dsh-agent';
+import AgentLoop from '@deepseek-ai/dsh-agent-loop';
 import { TYPERT_REMOTE as NativeSession } from '@deepseek-ai/dsh-api-session-controller/remote';
 import type { SessionRequestId } from '@deepseek-ai/dsh-api-session-controller/types';
-import {
+import LlmRuntime, {
   createAssistantMessage,
   createToolResultMessage,
   createUserMessage,
+  type GenerateOptions,
 } from '@deepseek-ai/dsh-llm';
 import { MessageId, ToolCallId } from '@deepseek-ai/dsh-llm/brand';
+import * as jsonlPersistence from '@deepseek-ai/dsh-session-persistence-jsonl';
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection';
 import type { SessionEvent } from '@deepseek-ai/dsh-session/types';
 import {
   createEveryScheduleRecord,
@@ -142,7 +148,11 @@ import {
   SessionId,
   SessionLogOffset,
   SessionSeq,
+  SessionStore,
 } from '@deepseek-ai/dsh-session';
+import SkillRegistry from '@deepseek-ai/dsh-skill';
+import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
+import ToolRuntime from '@deepseek-ai/dsh-tools';
 import {
   afterAll,
   beforeAll,
@@ -188,7 +198,10 @@ import {
   createProductionNativeMemorySource,
   selectNativeMemoryConfiguration,
 } from '../person-vm/production-native-memory.js';
-import { vocationalTools } from '../person-vm/production-vocational-tools.js';
+import {
+  prepareVocationalAdmission,
+  vocationalTools,
+} from '../person-vm/production-vocational-tools.js';
 import { dEntryNativeRunJournalSelection } from '../person-vm/retained-native-run-reader.js';
 import { searchWhileAuthorized } from '../person-vm/production-web-search.js';
 import {
@@ -201,7 +214,12 @@ import {
   lockAccountSchedule,
   lockAccountSchedules,
 } from './production-account-schedules.js';
+import { readStageAAccountGuestFiles } from './account-guest-artifacts.js';
+import type * as ProductionGuest from './account-guest-control.js';
 import { nativeInboxFacts } from './account-guest-control.js';
+import type * as AccountTerminalProvider from './account-terminal-provider.js';
+import type { createAccountVocationalTools } from './account-capabilities/registry.js';
+import { DEntryDelegationToolName } from './account-delegation-wire.js';
 import {
   brandMediaImageBeforeSend,
   openBrandMediaImageMeter,
@@ -16209,6 +16227,1200 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         delete process.env.ALLRICE_STORAGE_ROOT;
       else process.env.ALLRICE_STORAGE_ROOT = prevStorageRoot;
       await rm(storageRoot, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  it('completes teamReturnToLead with enabled official vocational skills end-to-end (zero D_ENTRY_ACCOUNT_GUEST_REVOKED, zero vocational_admission denial, zero UX-2 tool churn) and keeps non-delegated revocation fail-closed', async (test) => {
+    const f = await setup();
+    await openModelGate(test);
+    const active = AbortSignal.any([test.signal, AbortSignal.timeout(45_000)]);
+    const db = isolated.db;
+    const host = f.initial;
+    const queue = createDEntryTaskQueue(db, f.hostStore);
+    await queue.configureAccount(host.personId, 2);
+
+    // 1. Enable Team plugin and real official vocational skill (`market-data`) on Lead Employee A.
+    const employeeA = await requireEmployeePanelsAccess(
+      f.context,
+      {
+        workspaceId: f.a.workspaceId,
+        employeeInstanceId: f.a.employeeInstanceId,
+      },
+      db,
+    );
+    await changeTeamTaskPlugin(
+      f.context,
+      employeeA,
+      {
+        operation: 'install',
+        revision: 0,
+        employeeIds: [f.a.employeeInstanceId, f.b.employeeInstanceId],
+      },
+      active,
+      db,
+    );
+    const teamEpoch = await db.begin((tx) => readTeamTaskPluginGrant(tx, f.a));
+    if (!teamEpoch) throw Error('Expected live Team grant epoch for Lead A');
+
+    const { skills } = await readOfficialSkillSources(
+      active,
+      vocationalManagedTools,
+    );
+    const market = skills.find(({ name }) => name === 'market-data');
+    if (!market) throw Error('Expected official market-data skill');
+    const marketTools = vocationalTools.filter(({ ref }) =>
+      market.requiredToolRefs.includes(ref),
+    );
+    expect(marketTools.length).toBeGreaterThanOrEqual(2);
+    const marketQuoteTool = marketTools.find(
+      ({ ref }) => ref === 'market.quote',
+    )!;
+    expect(marketQuoteTool).toBeDefined();
+
+    const verifySelection = async (
+      candidate: typeof f.context,
+      tx: TransactionSql,
+    ) => {
+      await requireEmployeePanelsAccess(
+        candidate,
+        {
+          employeeInstanceId: f.a.employeeInstanceId,
+          workspaceId: f.a.workspaceId,
+          threadId: f.a.threadId,
+        },
+        tx,
+        { activeThread: true },
+      );
+    };
+    const installedMarket = await manageOfficialVocationalSkill(
+      f.context,
+      {
+        source: 'official',
+        workspaceId: f.a.workspaceId,
+        installationId: market.id,
+        requestId: randomUUID(),
+        expectedRevision: 0,
+        operation: 'install',
+      },
+      verifySelection,
+      vocationalManagedTools,
+    );
+    const enabledMarket = await manageOfficialVocationalSkill(
+      f.context,
+      {
+        source: 'official',
+        workspaceId: f.a.workspaceId,
+        installationId: market.id,
+        requestId: randomUUID(),
+        expectedRevision: installedMarket.revision,
+        operation: 'enable',
+        instanceId: f.a.employeeInstanceId,
+      },
+      verifySelection,
+      vocationalManagedTools,
+    );
+    expect(enabledMarket.enabledEmployeeIds).toContain(f.a.employeeInstanceId);
+
+    // 2. Start real Worker reverse HTTP endpoint backed by real sessions.ts / team-lease.ts / PG.
+    const secret = 'e'.repeat(64);
+    const capability = 'vocational-team-return-e2e';
+    const vocationalReads: Array<{
+      mode: boolean | 'projection';
+      refs: string[] | undefined;
+    }> = [];
+    const [hostRow] = await db<{ job_id: string }[]>`
+      select job_id from allrice_d_entry_account_hosts where person_id=${host.personId}`;
+    const hostJobId = hostRow!.job_id;
+    const leaseSockets: Array<() => void> = [];
+    const reverse = createServer((request, reply) => {
+      void (async () => {
+        try {
+          const chunks: Buffer[] = [];
+          for await (const chunk of request) chunks.push(Buffer.from(chunk));
+          const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+            generation: string;
+            command: string;
+            args: Record<string, unknown>;
+          };
+          expect(request.url).toBe('/v1/account-control');
+          expect(request.headers['x-allrice-account-control']).toBe(secret);
+          expect(body.generation).toBe(host.generation);
+          const json = (value: unknown, status = 200) =>
+            reply
+              .writeHead(status, { 'content-type': 'application/json' })
+              .end(JSON.stringify(value));
+          if (body.command === 'read-session') {
+            const result = await readAccountGuestSession({
+              session: f.a,
+              request: body.args as Parameters<
+                typeof readAccountGuestSession
+              >[0]['request'],
+              adapter: { vocationalTools },
+              requestId: randomUUID(),
+              signal: active,
+            });
+            if (body.args.vocational) {
+              vocationalReads.push({
+                mode: body.args.vocational as boolean | 'projection',
+                refs: result.vocational,
+              });
+            }
+            return json(result);
+          }
+          if (body.command === 'read-ant-collab-grant') {
+            return json(
+              await readAccountGuestTeamGrant(
+                f.a,
+                body.args.forExecution === true ? true : undefined,
+              ),
+            );
+          }
+          if (body.command === 'read-subagent-grant') {
+            return json(
+              await readAccountGuestSubagentGrant(
+                f.a,
+                undefined,
+                active,
+                body.args.returnProjection === true ? true : undefined,
+              ),
+            );
+          }
+          if (body.command === 'watch-tool-grants') {
+            const stop = new AbortController();
+            const entryStop = new AbortController();
+            const closeLease = () => {
+              stop.abort();
+              entryStop.abort();
+            };
+            leaseSockets.push(closeLease);
+            request.once('close', closeLease);
+            const job = { jobId: hostJobId };
+            const entry = {
+              host,
+              job,
+              stop: entryStop,
+              unpublished: false,
+            } as unknown as Entry;
+            await streamAccountToolGrants(
+              {
+                entry,
+                job,
+                origin: { binding: f.a },
+                id: f.a.nativeSessionId,
+                receivedAt: nodePerformance.now(),
+                verify: async () => {},
+              } as unknown as Parameters<typeof streamAccountToolGrants>[0],
+              reply,
+              AbortSignal.any([active, stop.signal]),
+            ).catch(() => {});
+            return;
+          }
+          return json(null, 404);
+        } catch {
+          if (!reply.headersSent) reply.writeHead(403).end();
+        }
+      })();
+    });
+
+    // 3. Boot real DSH runtime + real staged production account-guest-control.js
+    //    + real allrice-native-web-owner.mjs prompt/delegation observers + GatewayLlmAdapter.
+    const sessionDir = await mkdtemp(
+      join(tmpdir(), 'allrice-team-return-vocational-e2e-'),
+    );
+    const guestDir = join(sessionDir, 'staged-guest');
+    const stagedFiles = await readStageAAccountGuestFiles(guestDir);
+    await Promise.all(
+      stagedFiles.map(async ({ path, contents, mode }) => {
+        await mkdir(dirname(path), { recursive: true });
+        await writeFile(path, contents, { mode });
+      }),
+    );
+    const guestRequire = createRequire(import.meta.url);
+    const terminalPlugin = guestRequire(
+      join(guestDir, 'account-terminal-provider.js'),
+    ) as typeof AccountTerminalProvider;
+    const guestControlPlugin = guestRequire(
+      join(guestDir, 'account-guest-control.js'),
+    ) as typeof ProductionGuest;
+    const ctx = new Context();
+    const ownerModuleUrl = new URL(
+      '../../dsh/allrice-native-web-owner.mjs',
+      import.meta.url,
+    );
+    const ownerModule = (await import(ownerModuleUrl.href)) as {
+      observeNativePrompts(
+        scope: unknown,
+        lifetime: AbortSignal,
+        capture: () => boolean,
+      ): ((value: unknown, req: { signal: AbortSignal }) => Response) & {
+        attest(
+          session: unknown,
+          id: string,
+          cursor: number,
+          turn: number,
+          human: unknown,
+        ): { human: unknown; proofState: string };
+        canCompactBeforeStep(occurrence: unknown): boolean;
+        hasVocationalClaim(session: unknown, origin: unknown): boolean;
+        claimed(session: unknown, message: unknown, turn: number): boolean;
+      };
+      observeDelegatedInputs(
+        scope: unknown,
+        observedClaim?: (
+          session: unknown,
+          message: unknown,
+          turn: number,
+        ) => boolean,
+      ): {
+        antOrigin(id: string): unknown;
+        antBusy(lead?: string): { busy: boolean; revision: number };
+        antChildren(lead: string): string[];
+        drainAntChildren(lead: string, drain: unknown): Promise<void>;
+        brandMediaOrigin(id: string, phase: string): unknown;
+        toolTurn(id: string): 'human' | 'schedule' | 'mixed' | 'goal' | 'other';
+        turn(session: unknown): number | null;
+        isTeamChild(id: string): boolean;
+      };
+      observePromptOrigins(
+        scope: unknown,
+        live: unknown,
+        cursor: number,
+        turn: number | null,
+        purpose: string,
+        delegations: unknown,
+        signal: AbortSignal,
+        canCompactBeforeStep?: (occurrence: unknown) => boolean,
+      ): Promise<{
+        delegated: boolean;
+        inherited: unknown[];
+        scheduled?: unknown[];
+        request: {
+          human: {
+            occurrence: unknown;
+            sequence: number;
+            digest: string;
+          } | null;
+          toolSchemas?: Array<{
+            name: string;
+            description: string;
+            parameters: unknown;
+          }>;
+        } | null;
+      } | null>;
+    };
+
+    const routes = new Map<string, (req: Request) => Promise<Response>>();
+    let nextModelReply:
+      | {
+          calls?: Array<{ id: ToolCallId; name: string; arguments: string }>;
+          text: string;
+        }
+      | undefined;
+    const outboundToolNames: string[][] = [];
+    const llmServer = createServer((req, res) => {
+      void (async () => {
+        const bodyChunks: Buffer[] = [];
+        for await (const chunk of req) bodyChunks.push(Buffer.from(chunk));
+        const parsed = JSON.parse(
+          Buffer.concat(bodyChunks).toString('utf8'),
+        ) as {
+          tools?: Array<{ name: string }>;
+        };
+        outboundToolNames.push((parsed.tools ?? []).map(({ name }) => name));
+        const plan = nextModelReply;
+        if (plan?.calls?.length) {
+          const calls = plan.calls;
+          nextModelReply = { text: plan.text };
+          res.writeHead(200, { 'content-type': 'application/x-ndjson' });
+          res.end(
+            [
+              ...calls.flatMap((call, index) => [
+                { type: 'block-start', index, blockType: 'tool-call' },
+                {
+                  type: 'tool-call-delta',
+                  index,
+                  id: call.id,
+                  name: call.name,
+                  argumentsDelta: call.arguments,
+                },
+                {
+                  type: 'block-end',
+                  index,
+                  block: { type: 'tool-call', ...call },
+                },
+              ]),
+              { type: 'finish', reason: { kind: 'tool-calls' } },
+            ]
+              .map((frame) => JSON.stringify(frame))
+              .join('\n') + '\n',
+          );
+          return;
+        }
+        const text = plan?.text ?? 'ok';
+        res.writeHead(200, { 'content-type': 'application/x-ndjson' });
+        res.end(
+          [
+            { type: 'block-start', index: 0, blockType: 'text' },
+            { type: 'text-delta', index: 0, text },
+            { type: 'block-end', index: 0, block: { type: 'text', text } },
+            { type: 'finish', reason: { kind: 'stop' } },
+          ]
+            .map((frame) => JSON.stringify(frame))
+            .join('\n') + '\n',
+        );
+      })();
+    });
+
+    const leadSessionId = SessionId(f.a.nativeSessionId);
+    const activeObservers: Array<{ cancel(): Promise<unknown> }> = [];
+    let activeTurnKind: 'human' | 'teamReturn' = 'human';
+    let activeTaskId = '';
+    let activeClaimId = '';
+    let beforeVocationalPrepare: (() => Promise<void>) | undefined;
+    let lastVocationalPrepareError: unknown;
+    let currentAttempt:
+      { id: string; turn: number; cursor: number } | undefined;
+    const recordedAdmissions: Array<{
+      turnKind: 'human' | 'teamReturn';
+      hasClaim: boolean;
+      vocationalVersionsCount: number;
+      admittedRefs: string[];
+    }> = [];
+
+    try {
+      reverse.listen(0, '127.0.0.1');
+      await once(reverse, 'listening');
+      const reversePort = (reverse.address() as AddressInfo).port;
+      llmServer.listen(0, '127.0.0.1');
+      await once(llmServer, 'listening');
+      const llmPort = (llmServer.address() as AddressInfo).port;
+
+      await ctx.plugin(AgentRegistry);
+      await ctx.plugin(jsonlPersistence, {
+        root: sessionDir,
+        compression: 'none',
+      });
+      await ctx.plugin(SessionStore);
+      await ctx.plugin(SessionProjectionRegistry);
+      await ctx.plugin(SkillRegistry, {});
+      await ctx.plugin(SystemPrompt, {});
+      await ctx.plugin(ToolRuntime, {});
+      await ctx.plugin(LlmRuntime);
+      await ctx.plugin(AgentLoop, {});
+      const origStateOf = ctx.sessionProjections.stateOf.bind(
+        ctx.sessionProjections,
+      );
+      vi.spyOn(ctx.sessionProjections, 'stateOf').mockImplementation(((
+        session: Parameters<typeof origStateOf>[0],
+        key: Parameters<typeof origStateOf>[1],
+      ) =>
+        key === 'agentPreset'
+          ? f.a.preset.agentPreset
+          : origStateOf(session, key)) as typeof origStateOf);
+      const storageTables = new Map<string, Map<string, unknown>>();
+      const services = {
+        agentPresets: { composedPreset: () => f.a.preset.agentPreset },
+        attachments: { publish() {} },
+        connection: {
+          fetch: {
+            register(route: {
+              path: string;
+              fetch: (req: Request) => Promise<Response>;
+            }) {
+              routes.set(route.path, route.fetch);
+            },
+          },
+        },
+        shellEnv: { collect: () => ({}) },
+        workingDirectory: { ensure: async () => f.a.cwd },
+        sandboxPolicy: { resolve: () => ({ mode: 'workspace-write' }) },
+        storageDomain: {
+          async open() {
+            return {
+              table(name: string) {
+                let table = storageTables.get(name);
+                if (!table) storageTables.set(name, (table = new Map()));
+                return {
+                  get: (key: string) => table.get(key),
+                  put: async (key: string, value: unknown) => {
+                    table.set(key, value);
+                  },
+                  entries: () => table.entries(),
+                };
+              },
+              async close() {},
+            };
+          },
+        },
+        workspaceRegistry: {
+          list: () => [
+            {
+              id: f.a.nativeWorkspaceId,
+              path: f.a.cwd,
+              sessionIds: [leadSessionId],
+            },
+          ],
+        },
+        subagents: {
+          getProvider: () => ({
+            name: 'spawn',
+            capabilities: { depthLimit: true },
+          }),
+          resolveMaxDepth: () => 1,
+        },
+        sessionController: {
+          async inspect(targetId: SessionId) {
+            const session = ctx.sessions.get(targetId);
+            if (!session) throw Error('Missing test session');
+            return {
+              meta: session.header,
+              inheritedEventCount: session.inheritedEventCount,
+              events: session.snapshotEvents(),
+            };
+          },
+        },
+        sessionQuery: {
+          async observeSession(targetId: SessionId) {
+            const live = ctx.sessions.get(targetId);
+            if (!live) throw Error('Missing live test session');
+            return {
+              source: 'live' as const,
+              header: live.header,
+              events: live.snapshotEvents(),
+              inheritedEventCount: live.inheritedEventCount,
+              cursor: live.seq - 1,
+              [Symbol.dispose]() {},
+            };
+          },
+        },
+      };
+      for (const name of [
+        ...guestControlPlugin.inject,
+        'sessionController',
+        'sessionQuery',
+      ]) {
+        if (name !== 'subprocess' && !ctx.get(name))
+          ctx.provide(name, services[name as keyof typeof services] ?? {});
+      }
+
+      const cliPath = import.meta.filename;
+      await ctx.plugin(terminalPlugin, { cliPath });
+      await ctx.plugin(guestControlPlugin, {
+        host,
+        seal: { runtimeDigest: 'fixture', bwrapSha256: 'fixture' },
+        employees: [],
+        presets: [],
+        plugins: [
+          { name: '@deepseek-ai/dsh-tool-bash' },
+          {
+            name: '@deepseek-ai/dsh-tool-todo',
+            config: { allowParallelInProgress: true },
+          },
+          { name: '@deepseek-ai/dsh-tool-skill' },
+        ],
+        cliPath,
+        reverseOrigin: 'http://127.0.0.1:' + reversePort,
+        secret,
+        egressCapability: capability,
+        attachmentUploadMaxBytes: 1024,
+        previewMaxBytes: 1024,
+      });
+
+      const ready = ctx.get('allriceAccountGuestReady') as {
+        allowsVocationalClaim(id: string): boolean;
+        prepareTeamModelRequest(
+          request: GenerateOptions,
+          isTeamCompaction?: (
+            sessionId: string,
+            signal: AbortSignal,
+          ) => Promise<boolean>,
+          nativeSubagent?: { epoch?: string; tools: boolean },
+        ): Promise<{ request: GenerateOptions } | undefined>;
+        setAntProof(...args: unknown[]): () => void;
+      } & ReturnType<typeof createAccountVocationalTools>['tools'];
+
+      const promptFacts = ownerModule.observeNativePrompts(
+        ctx,
+        active,
+        () => true,
+      );
+      const delegations = ownerModule.observeDelegatedInputs(
+        ctx,
+        promptFacts.claimed,
+      );
+      const releaseAntProof = ready.setAntProof(
+        delegations.antOrigin,
+        delegations.antBusy,
+        delegations.antChildren,
+        delegations.drainAntChildren,
+        delegations.brandMediaOrigin,
+        delegations.toolTurn,
+      );
+      const releaseVocational = await ready.setVocationalTools(
+        vocationalTools,
+        (definition) => definition,
+      );
+      ctx.on(
+        'agent/assistant-stream',
+        ({ agent, frame }) => {
+          if (frame.type === 'start' && agent.id === leadSessionId) {
+            currentAttempt = {
+              id: frame.attemptId,
+              turn: frame.turn,
+              cursor: agent.session.seq - 1,
+            };
+          }
+        },
+        { global: true },
+      );
+
+      // Register GatewayLlmAdapter with exact allrice-native-web-owner.mjs
+      // prepareVocationalModelRequest + prepareTeamModelRequest + Worker prepareVocationalAdmission flow.
+      ctx.llm.registerAdapter(
+        ['fixture'],
+        new GatewayLlmAdapter(`http://127.0.0.1:${llmPort}/v1/stream`, 'test', {
+          provider: 'fixture',
+          model: 'model',
+          modelInfo: {
+            provider: 'fixture',
+            id: 'model',
+            name: 'Fixture',
+            toolUpdate: 'in-history',
+          },
+          async prepareTeamModelRequest(request) {
+            const signal = request.signal
+              ? AbortSignal.any([request.signal, active])
+              : active;
+            const session = request.sessionId
+              ? ctx.sessions.get(request.sessionId)
+              : undefined;
+            const turn = session ? delegations.turn(session) : null;
+            const readVocational =
+              !request.purpose &&
+              !!session &&
+              turn != null &&
+              Boolean(
+                request.tools?.some(({ name }) =>
+                  name.startsWith('mcp__allrice__vocational_'),
+                ),
+              );
+            const adopted = readVocational
+              ? await ownerModule.observePromptOrigins(
+                  ctx,
+                  session,
+                  session.seq - 1,
+                  turn,
+                  request.purpose ?? 'assistant',
+                  delegations,
+                  signal,
+                  promptFacts.canCompactBeforeStep,
+                )
+              : null;
+            if (beforeVocationalPrepare) {
+              const hook = beforeVocationalPrepare;
+              beforeVocationalPrepare = undefined;
+              await hook();
+            }
+            let projected: GenerateOptions;
+            try {
+              projected =
+                (await ready.prepareVocationalModelRequest(
+                  request,
+                  readVocational &&
+                    promptFacts.hasVocationalClaim(session, adopted),
+                  signal,
+                )) ?? request;
+            } catch (error) {
+              lastVocationalPrepareError = error;
+              throw error;
+            }
+            return (
+              (await ready.prepareTeamModelRequest(projected, undefined, {
+                tools: false,
+              })) ?? { request: projected }
+            );
+          },
+          async resolveCallReference(_callInput, callSignal) {
+            const signal = callSignal ?? active;
+            const session = ctx.sessions.get(leadSessionId)!;
+            const turn = delegations.turn(session);
+            const origin = await ownerModule.observePromptOrigins(
+              ctx,
+              session,
+              session.seq - 1,
+              turn,
+              'assistant',
+              delegations,
+              signal,
+              promptFacts.canCompactBeforeStep,
+            );
+            const hasClaim = promptFacts.hasVocationalClaim(session, origin);
+            const vocationalToolVersions = hasClaim
+              ? (origin?.request?.toolSchemas ?? []).flatMap((schema) => {
+                  const def = vocationalTools.find(
+                    ({ name }) => name === schema.name,
+                  );
+                  return def ? [{ name: def.name, version: def.version }] : [];
+                })
+              : undefined;
+            const attested = currentAttempt
+              ? promptFacts.attest(
+                  session,
+                  currentAttempt.id,
+                  currentAttempt.cursor,
+                  currentAttempt.turn,
+                  origin?.request?.human,
+                )
+              : { human: null, proofState: 'no-matching-attempt' };
+            const observation = {
+              request: {
+                provider: 'fixture',
+                model: 'model',
+                digest: 'sha256:' + '1'.repeat(64),
+              },
+              human: attested.human as never,
+              proofState: attested.proofState as never,
+              firstMemoryAttempt: false,
+              originalHuman: null,
+              memoryToolVersions: null,
+              ...(vocationalToolVersions && { vocationalToolVersions }),
+            };
+            // Mirror production account-model.ts:1758-1770:
+            // ordinary human turn provides memoryPrompt; teamReturnToLead has origin.kind='delegation'
+            // so memoryPrompt is undefined!
+            const admission = await prepareVocationalAdmission(
+              {
+                context: f.context,
+                session: f.a,
+                memoryPrompt:
+                  activeTurnKind === 'human'
+                    ? ({ revoked: active } as never)
+                    : undefined,
+                vocationalSource: {
+                  instanceId: host.instanceId,
+                  leaseEpoch: host.leaseEpoch,
+                  generation: host.generation,
+                  taskId: activeTaskId,
+                  taskClaimId: activeClaimId,
+                  loginSessionId: f.context.sessionId!,
+                },
+                goal: undefined,
+                messages: undefined,
+                execution: {
+                  runId: activeTaskId,
+                  executionId: activeTaskId,
+                },
+                attempt: { delegated: false },
+                lockVocationalAdmission: async () => {},
+                assertAdmission: async () => {},
+              },
+              observation,
+              signal,
+            );
+            recordedAdmissions.push({
+              turnKind: activeTurnKind,
+              hasClaim,
+              vocationalVersionsCount: vocationalToolVersions?.length ?? 0,
+              admittedRefs: Object.keys(admission?.declarations ?? {}).sort(),
+            });
+            return 'v'.repeat(43);
+          },
+        }),
+      );
+
+      const controlFetch = routes.get('/api/allrice-account/control')!;
+      const callControl = async (command: string, args: unknown) => {
+        const res = await controlFetch(
+          new Request('http://127.0.0.1/api/allrice-account/control', {
+            method: 'POST',
+            headers: {
+              'content-type': 'application/json',
+              'x-allrice-account-control': secret,
+            },
+            body: JSON.stringify({
+              generation: host.generation,
+              command,
+              args,
+            }),
+          }),
+        );
+        expect(res.status).toBe(200);
+        return res.json() as Promise<{ value: unknown }>;
+      };
+
+      const owner = await ctx.agents.create({
+        sessionId: leadSessionId,
+        agentOptions: { provider: 'fixture', model: 'model' },
+        meta: { cwd: f.a.cwd },
+      });
+      try {
+        await callControl('set-ant-collab', {
+          id: f.a.nativeSessionId,
+          grantEpoch: teamEpoch,
+          state: { enabled: true, revision: 0 },
+        });
+        const openPromptObserver = (scopeId: string, requestId: string) => {
+          const response = promptFacts(
+            {
+              id: randomUUID(),
+              action: 'observe-prompt',
+              sessionId: leadSessionId,
+              scopeId,
+              requestId,
+            },
+            { signal: active },
+          );
+          const reader = response.body!.getReader();
+          activeObservers.push(reader);
+          return reader;
+        };
+
+        // --- TURN 1: Ordinary human turn with enabled official vocational skill + Team delegation ---
+        const leadReqId = randomUUID();
+        const leadPromptTask = await f.prompt(
+          f.a,
+          leadReqId,
+          '请委派同事 B 回报确认码 42。',
+        );
+        const leadClaim = (await queue.reserve(host))!;
+        const leadArmed = (await queue.arm(host, leadClaim, 'dispatch'))!;
+        const leadScope = leadArmed.attempt!.attemptId;
+        activeTurnKind = 'human';
+        activeTaskId = leadArmed.id;
+        activeClaimId = leadArmed.claimId;
+        openPromptObserver(leadScope, leadReqId);
+        nextModelReply = { text: '已派给同事 B 处理。' };
+        owner.agent.send(
+          createUserMessage({
+            content: [{ type: 'text', text: '请委派同事 B 回报确认码 42。' }],
+            source: {
+              kind: 'user',
+              rpcId: leadReqId,
+              principal: { kind: 'allrice-d-entry', scopeId: leadScope },
+            } as never,
+          }),
+          'next-turn',
+          true,
+        );
+        await owner.agent.whenIdle();
+        expect(
+          owner.agent.session
+            .snapshotEvents()
+            .findLast(({ type }) => type === 'turn/end')?.data,
+        ).toMatchObject({ reason: { kind: 'completed' } });
+        const afterTurn1Seq = owner.agent.session.seq;
+        const turn1HeaderNames = (
+          owner.agent.session.requestHeader()?.tools ?? []
+        ).map(({ name }) => name);
+        expect(turn1HeaderNames).toContain(marketQuoteTool.name);
+        expect(turn1HeaderNames).toContain(DEntryDelegationToolName);
+        expect(recordedAdmissions.at(-1)).toMatchObject({
+          turnKind: 'human',
+          hasClaim: true,
+          admittedRefs: expect.arrayContaining(market.requiredToolRefs),
+        });
+
+        // Mark Lead Turn 1 accepted, run real colleague delegation + completion -> enqueue real teamReturnToLead!
+        const leadUserEvent = owner.agent.session
+          .snapshotEvents()
+          .findLast(({ type }) => type === 'user/message')!;
+        const leadAccepted = {
+          executionId: leadArmed.id,
+          attemptId: leadArmed.attempt!.attemptId,
+          receiptId:
+            leadUserEvent.type === 'user/message'
+              ? leadUserEvent.data.id
+              : randomUUID(),
+          messageId:
+            leadUserEvent.type === 'user/message'
+              ? leadUserEvent.data.id
+              : randomUUID(),
+          cursor: leadUserEvent.seq,
+        };
+        expect(await queue.accepted(host, leadArmed, leadAccepted)).toBe(true);
+        await db`insert into allrice_runs (id,organization_id,workspace_id,owner_id,state,execution_spec)
+          values (${leadPromptTask.id},${host.organizationId},${f.a.workspaceId},${host.personId},'running','{}')`;
+        await db`insert into allrice_d_entry_business_run_origins (run_id,origin)
+          values (${leadPromptTask.id},${db.json({
+            employee: {
+              session: f.a,
+              rootNativeSessionId: f.a.nativeSessionId,
+            },
+            source: { kind: 'human', loginSessionId: f.context.sessionId },
+          })})`;
+        const delegRequestId = randomUUID();
+        const delegatedTask = await queue.enqueueDelegation(
+          host,
+          f.b,
+          {
+            requestId: delegRequestId,
+            input: {
+              delegation: {
+                runId: leadPromptTask.id,
+                nativeSessionId: f.a.nativeSessionId,
+                callId: randomUUID(),
+              },
+              teamReturnAuthorization: {
+                grantEpoch: teamEpoch,
+                preferenceRevision: 1,
+              },
+              request: {
+                sessionId: f.b.nativeSessionId,
+                requestId: delegRequestId,
+                mode: 'queue',
+                content: [{ type: 'text', text: '请回报确认码 42' }],
+              },
+            },
+          },
+          active,
+        );
+        const memberClaim = (await queue.reserve(host))!;
+        expect(memberClaim.id).toBe(delegatedTask.id);
+        const memberArmed = (await queue.arm(host, memberClaim, 'dispatch'))!;
+        const memberAccepted = acceptance(memberArmed);
+        expect(await queue.accepted(host, memberArmed, memberAccepted)).toBe(
+          true,
+        );
+        await db`insert into allrice_runs (id,organization_id,workspace_id,owner_id,state,execution_spec)
+          values (${delegatedTask.id},${host.organizationId},${f.b.workspaceId},${host.personId},'succeeded','{}')`;
+        await db`update allrice_runs set state='succeeded' where id=${leadPromptTask.id}`;
+        expect(
+          await queue.terminal(
+            host,
+            memberArmed,
+            'succeeded',
+            memberAccepted.receiptId,
+            memberAccepted,
+          ),
+        ).toBe(true);
+        expect(
+          await queue.terminal(
+            host,
+            leadArmed,
+            'succeeded',
+            leadAccepted.receiptId,
+            leadAccepted,
+          ),
+        ).toBe(true);
+
+        const [delivery] = await readDEntryTeamReturns(
+          db,
+          host,
+          leadPromptTask.id,
+        );
+        expect(delivery).toBeDefined();
+        const returnText =
+          teamReturnInstruction +
+          '\n' +
+          JSON.stringify({
+            originatingRunId: leadPromptTask.id,
+            reports: [
+              {
+                delegationId: delegatedTask.id,
+                employee: 'Colleague B',
+                status: 'succeeded',
+                task: '请回报确认码 42',
+                result: '确认码 42',
+              },
+            ],
+          });
+        const returnTask = await queue.enqueueTeamReturn(
+          host,
+          delivery!,
+          returnText,
+          teamEpoch,
+          [delegatedTask.id],
+          async () => true,
+          active,
+        );
+        const returnClaim = (await queue.reserve(host))!;
+        expect(returnClaim.id).toBe(returnTask.id);
+        const returnArmed = (await queue.arm(host, returnClaim, 'dispatch'))!;
+        const returnAccepted = acceptance(returnArmed);
+        expect(await queue.accepted(host, returnArmed, returnAccepted)).toBe(
+          true,
+        );
+
+        // Confirm real PG Worker state reproduces the exact PR #368 condition:
+        // active teamReturnOnly delegation -> vocational:true returns [] while vocational:'projection' returns market-data!
+        expect(
+          await db.begin((tx) => readActiveDelegationState(tx, f.a)),
+        ).toEqual({ taskId: returnTask.id, teamReturnOnly: true });
+        expect(
+          (
+            await readAccountGuestSession({
+              session: f.a,
+              request: { id: f.a.nativeSessionId, vocational: true },
+              adapter: { vocationalTools },
+              requestId: randomUUID(),
+              signal: active,
+            })
+          ).vocational,
+        ).toEqual([]);
+        expect(
+          (
+            await readAccountGuestSession({
+              session: f.a,
+              request: { id: f.a.nativeSessionId, vocational: 'projection' },
+              adapter: { vocationalTools },
+              requestId: randomUUID(),
+              signal: active,
+            })
+          ).vocational,
+        ).toEqual(expect.arrayContaining(market.requiredToolRefs));
+
+        // --- TURN 2: teamReturnToLead on Lead A ---
+        const returnScope = returnArmed.attempt!.attemptId;
+        const returnReqId = returnArmed.requestId as SessionRequestId;
+        await callControl('prepare-delegated-tool-prompt', {
+          binding: {
+            nativeSessionId: f.a.nativeSessionId,
+            parentNativeSessionId: f.a.parentNativeSessionId,
+            cwd: f.a.cwd,
+            preset: f.a.preset,
+          },
+          scopeId: returnScope,
+          requestId: returnReqId,
+          teamReturn: {
+            teamEpoch,
+            runId: leadPromptTask.id,
+            preferenceRevision: 1,
+            memberIds: [f.b.employeeInstanceId],
+          },
+        });
+        vocationalReads.length = 0;
+        activeTurnKind = 'teamReturn';
+        activeTaskId = returnArmed.id;
+        activeClaimId = returnArmed.claimId;
+        openPromptObserver(returnScope, returnReqId);
+        // Step 1: attempt a forbidden vocational tool call during teamReturn;
+        // Step 2: summarize the team return result cleanly.
+        const blockedCallId = ToolCallId(randomUUID());
+        nextModelReply = {
+          calls: [
+            {
+              id: blockedCallId,
+              name: marketQuoteTool.name,
+              arguments: JSON.stringify({ symbol: 'AAPL' }),
+            },
+          ],
+          text: '已收到同事 B 回报的确认码 42。',
+        };
+        owner.agent.send(
+          createUserMessage({
+            content: [{ type: 'text', text: returnText }],
+            source: {
+              kind: 'user',
+              rpcId: returnReqId,
+              principal: { kind: 'allrice-d-entry', scopeId: returnScope },
+            } as never,
+          }),
+          'next-turn',
+          true,
+        );
+        await owner.agent.whenIdle();
+
+        // Turn 2 MUST succeed with zero D_ENTRY_ACCOUNT_GUEST_REVOKED, zero non-projection vocational reads,
+        // omitted vocationalToolVersions (so Worker prepareVocationalAdmission returns undefined), and fenced execution.
+        expect(
+          owner.agent.session
+            .snapshotEvents()
+            .findLast(({ type }) => type === 'turn/end')?.data,
+        ).toMatchObject({ reason: { kind: 'completed' } });
+        expect(vocationalReads.every(({ mode }) => mode === 'projection')).toBe(
+          true,
+        );
+        expect(vocationalReads.length).toBeGreaterThanOrEqual(1);
+        const turn2Admissions = recordedAdmissions.filter(
+          ({ turnKind }) => turnKind === 'teamReturn',
+        );
+        expect(turn2Admissions.length).toBeGreaterThanOrEqual(2);
+        for (const entry of turn2Admissions) {
+          expect(entry).toEqual({
+            turnKind: 'teamReturn',
+            hasClaim: false,
+            vocationalVersionsCount: 0,
+            admittedRefs: [],
+          });
+        }
+        const blockedToolResult = owner.agent.session
+          .snapshotEvents()
+          .find(
+            (event) =>
+              event.type === 'tool/result' &&
+              event.data.message.toolCallId === blockedCallId,
+          );
+        expect(
+          blockedToolResult?.type === 'tool/result' &&
+            blockedToolResult.data.message.isError,
+        ).toBe(true);
+        expect(
+          blockedToolResult?.type === 'tool/result'
+            ? JSON.stringify(blockedToolResult.data.message.content)
+            : '',
+        ).toContain('D_ENTRY_ACCOUNT_EMPLOYEE_TOOL_UNAVAILABLE');
+        // Team delegation tool is stripped from outbound LLM payload during teamReturn.
+        expect(outboundToolNames.at(-1)).not.toContain(
+          DEntryDelegationToolName,
+        );
+
+        // Complete teamReturn task in PG.
+        await db`insert into allrice_runs (id,organization_id,workspace_id,owner_id,state,execution_spec)
+          values (${returnTask.id},${host.organizationId},${f.a.workspaceId},${host.personId},'succeeded','{}')`;
+        expect(
+          await queue.terminal(
+            host,
+            returnArmed,
+            'succeeded',
+            returnAccepted.receiptId,
+            returnAccepted,
+          ),
+        ).toBe(true);
+
+        // --- TURN 3: Follow-up human turn proves zero UX-2 tool churn and restored strict checks ---
+        const followReqId = randomUUID();
+        const followTask = await f.prompt(
+          f.a,
+          followReqId,
+          '收到，继续查行情。',
+        );
+        const followClaim = (await queue.reserve(host))!;
+        const followArmed = (await queue.arm(host, followClaim, 'dispatch'))!;
+        const followScope = followArmed.attempt!.attemptId;
+        vocationalReads.length = 0;
+        activeTurnKind = 'human';
+        activeTaskId = followTask.id;
+        activeClaimId = followArmed.claimId;
+        openPromptObserver(followScope, followReqId);
+        nextModelReply = { text: '好的，准备查询行情。' };
+        owner.agent.send(
+          createUserMessage({
+            content: [{ type: 'text', text: '收到，继续查行情。' }],
+            source: {
+              kind: 'user',
+              rpcId: followReqId,
+              principal: { kind: 'allrice-d-entry', scopeId: followScope },
+            } as never,
+          }),
+          'next-turn',
+          true,
+        );
+        await owner.agent.whenIdle();
+        expect(
+          owner.agent.session
+            .snapshotEvents()
+            .findLast(({ type }) => type === 'turn/end')?.data,
+        ).toMatchObject({ reason: { kind: 'completed' } });
+        expect(vocationalReads.some(({ mode }) => mode === true)).toBe(true);
+        expect(recordedAdmissions.at(-1)).toMatchObject({
+          turnKind: 'human',
+          hasClaim: true,
+          admittedRefs: expect.arrayContaining(market.requiredToolRefs),
+        });
+        // Zero UX-2 tool-registry churn events across Turn 1 -> Turn 2 (teamReturn) -> Turn 3 (human)!
+        const churnEvents = owner.agent.session
+          .snapshotEvents()
+          .filter(
+            (event) =>
+              event.seq > afterTurn1Seq &&
+              event.type === 'developer/message' &&
+              event.data.message.source.kind === 'tool-registry',
+          );
+        expect(churnEvents).toEqual([]);
+
+        const followAccepted = acceptance(followArmed);
+        expect(await queue.accepted(host, followArmed, followAccepted)).toBe(
+          true,
+        );
+        expect(
+          await queue.terminal(
+            host,
+            followArmed,
+            'succeeded',
+            followAccepted.receiptId,
+            followAccepted,
+          ),
+        ).toBe(true);
+
+        // --- TURN 4 (Negative): genuine mid-turn revocation on a non-delegated human turn MUST throw D_ENTRY_ACCOUNT_GUEST_REVOKED ---
+        const revokedReqId = randomUUID();
+        const revokedTask = await f.prompt(
+          f.a,
+          revokedReqId,
+          '再查一次 AAPL 报价。',
+        );
+        const revokedClaim = (await queue.reserve(host))!;
+        const revokedArmed = (await queue.arm(host, revokedClaim, 'dispatch'))!;
+        const revokedScope = revokedArmed.attempt!.attemptId;
+        vocationalReads.length = 0;
+        lastVocationalPrepareError = undefined;
+        activeTurnKind = 'human';
+        activeTaskId = revokedTask.id;
+        activeClaimId = revokedArmed.claimId;
+        openPromptObserver(revokedScope, revokedReqId);
+        // Disable market-data in PostgreSQL right after system-prompt/assemble announces it,
+        // before prepareVocationalModelRequest runs its non-projection refresh.
+        beforeVocationalPrepare = async () => {
+          await manageOfficialVocationalSkill(
+            f.context,
+            {
+              source: 'official',
+              workspaceId: f.a.workspaceId,
+              installationId: market.id,
+              requestId: randomUUID(),
+              expectedRevision: enabledMarket.revision,
+              operation: 'disable',
+              instanceId: f.a.employeeInstanceId,
+            },
+            verifySelection,
+            vocationalManagedTools,
+          );
+          expect(ready.allowsVocationalClaim(f.a.nativeSessionId)).toBe(true);
+        };
+        nextModelReply = { text: 'should not be sent after revocation' };
+        owner.agent.send(
+          createUserMessage({
+            content: [{ type: 'text', text: '再查一次 AAPL 报价。' }],
+            source: {
+              kind: 'user',
+              rpcId: revokedReqId,
+              principal: { kind: 'allrice-d-entry', scopeId: revokedScope },
+            } as never,
+          }),
+          'next-turn',
+          true,
+        );
+        await owner.agent.whenIdle();
+        expect(lastVocationalPrepareError).toBeInstanceOf(Error);
+        expect((lastVocationalPrepareError as Error).message).toBe(
+          'D_ENTRY_ACCOUNT_GUEST_REVOKED',
+        );
+        expect(
+          vocationalReads.some(
+            ({ mode, refs }) =>
+              mode === true &&
+              !market.requiredToolRefs.some((ref) => refs?.includes(ref)),
+          ),
+        ).toBe(true);
+        expect(
+          owner.agent.session
+            .snapshotEvents()
+            .findLast(({ type }) => type === 'turn/end')?.data,
+        ).toMatchObject({ reason: { kind: 'error' } });
+      } finally {
+        await owner.dispose();
+        await releaseVocational();
+        releaseAntProof();
+      }
+    } finally {
+      for (const close of leaseSockets) close();
+      await Promise.allSettled(activeObservers.map((r) => r.cancel()));
+      await ctx.fiber.dispose();
+      reverse.closeAllConnections();
+      await new Promise<void>((resolve) => reverse.close(() => resolve()));
+      llmServer.closeAllConnections();
+      await new Promise<void>((resolve) => llmServer.close(() => resolve()));
+      await rm(sessionDir, { recursive: true, force: true });
     }
   }, 60_000);
 });

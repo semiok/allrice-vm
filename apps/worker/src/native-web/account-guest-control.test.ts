@@ -28,6 +28,7 @@ import type { SessionRequestId } from '@deepseek-ai/dsh-api-session-controller/t
 import LlmRuntime, {
   createAssistantMessage,
   createUserMessage,
+  type GenerateOptions,
 } from '@deepseek-ai/dsh-llm';
 import {
   SessionId,
@@ -2723,6 +2724,501 @@ it('batches read-delegation-results over one reverse read-sessions call, rejects
     expect(legacy.status).toBe(200);
     expect(await legacy.json()).toEqual({ value: 'Batch delegation reply' });
     expect(reverseCalls.at(-1)?.command).toBe('read-session');
+  } finally {
+    await ctx.fiber.dispose();
+    reverse.closeAllConnections();
+    await new Promise<void>((resolve) => reverse.close(() => resolve()));
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+it('bypasses non-projection vocational refresh on delegation-fenced teamReturnToLead while keeping normal-turn revocation fail-closed', async () => {
+  const directory = await mkdtemp(
+    join(tmpdir(), 'allrice-account-guest-team-return-vocational-'),
+  );
+  const ctx = new Context();
+  const host = {
+    organizationId: randomUUID(),
+    personId: randomUUID(),
+    vmId: randomUUID(),
+    generation: randomUUID(),
+    instanceId: randomUUID(),
+    leaseEpoch: 1,
+  };
+  const binding = {
+    organizationId: host.organizationId,
+    personId: host.personId,
+    vmId: host.vmId,
+    employeeInstanceId: randomUUID(),
+    workspaceId: randomUUID(),
+    threadId: randomUUID(),
+    nativeSessionId: randomUUID(),
+    nativeWorkspaceId: randomUUID(),
+    cwd: '/work/employees/lead',
+    parentNativeSessionId: null,
+    preset: {
+      employeeRevision: 1,
+      employeeVersionId: randomUUID(),
+      agentPreset: 'fixture-preset',
+    },
+  } satisfies DEntryEmployeeSessionBinding;
+  const vocationalRef = 'market.quote';
+  const vocationalToolName = 'mcp__allrice__vocational_market_quote';
+  const vocationalDefinition = {
+    ref: vocationalRef,
+    name: vocationalToolName,
+    description: 'Fetch market quote',
+    parameters: {
+      type: 'object',
+      properties: { symbol: { type: 'string' } },
+      required: ['symbol'],
+    },
+    version: 'sha256:' + 'c'.repeat(64),
+  };
+  let headerTools: GenerateOptions['tools'];
+  let mockSeq = 1;
+  const agent = {
+    id: SessionId(binding.nativeSessionId),
+    options: {},
+    session: {
+      id: SessionId(binding.nativeSessionId),
+      get seq() {
+        return SessionSeq(mockSeq);
+      },
+      inheritedEventCount: 0,
+      header: { id: SessionId(binding.nativeSessionId), cwd: binding.cwd },
+      requestHeader: () => (headerTools ? { tools: headerTools } : undefined),
+      snapshotEvents: () => [],
+    },
+  } as unknown as Agent;
+  const secret = 'd'.repeat(64);
+  let skillEnabled = true;
+  let activeTeamReturnDelegation = false;
+  const vocationalReads: Array<boolean | 'projection'> = [];
+  let currentToolTurn: 'human' | 'schedule' | 'mixed' | 'goal' | 'other' =
+    'human';
+  const childAgent = {
+    id: SessionId(randomUUID()),
+    options: { subagentDepth: 1 },
+    session: {
+      id: SessionId(randomUUID()),
+      seq: SessionSeq(1),
+      inheritedEventCount: 0,
+      header: {
+        id: SessionId(randomUUID()),
+        cwd: binding.cwd,
+        parentSession: agent.id,
+      },
+      requestHeader: () => undefined,
+      snapshotEvents: () => [],
+    },
+  } as unknown as Agent;
+  const reverse = createServer(async (request, reply) => {
+    try {
+      const chunks: Buffer[] = [];
+      for await (const chunk of request) chunks.push(Buffer.from(chunk));
+      const body = AccountGuestReadSessionRequestSchema.parse(
+        JSON.parse(Buffer.concat(chunks).toString()),
+      );
+      expect(request.url).toBe('/v1/account-control');
+      expect(request.headers['x-allrice-account-control']).toBe(secret);
+      expect(body.generation).toBe(host.generation);
+      const mode = body.args.vocational;
+      if (mode) vocationalReads.push(mode);
+      // Mirror Worker account-host/sessions.ts:250-252:
+      // non-projection reads return [] during active delegation;
+      // projection reads return live enabled tools during teamReturnOnly.
+      const allowed =
+        !mode || !skillEnabled
+          ? []
+          : activeTeamReturnDelegation && mode !== 'projection'
+            ? []
+            : [vocationalRef];
+      reply.writeHead(200, { 'content-type': 'application/json' }).end(
+        JSON.stringify({
+          binding,
+          peerEmployeeIds: [],
+          ...(mode && { vocational: allowed }),
+        }),
+      );
+    } catch {
+      reply.writeHead(403).end();
+    }
+  });
+  const routes = new Map<string, (req: Request) => Promise<Response>>();
+  try {
+    reverse.listen(0, '127.0.0.1');
+    await once(reverse, 'listening');
+    const address = reverse.address();
+    if (!address || typeof address === 'string')
+      throw Error('Missing TCP port');
+    await stageAccountGuest(directory);
+    const require = createRequire(import.meta.url);
+    const terminal = require(
+      join(directory, 'account-terminal-provider.js'),
+    ) as typeof AccountTerminalProvider;
+    const control = require(
+      join(directory, 'account-guest-control.js'),
+    ) as typeof ProductionGuest;
+
+    await ctx.plugin(SystemPrompt, {});
+    await ctx.plugin(SessionProjectionRegistry);
+    await ctx.plugin(SkillRegistry, {});
+    await ctx.plugin(ToolRuntime, {});
+    vi.spyOn(ctx.sessionProjections, 'stateOf').mockReturnValue(
+      binding.preset.agentPreset,
+    );
+    const services = {
+      agentPresets: { composedPreset: () => binding.preset.agentPreset },
+      agents: {
+        get: (id: string) =>
+          id === agent.id
+            ? agent
+            : id === childAgent.id
+              ? childAgent
+              : undefined,
+      },
+      attachments: { publish() {} },
+      connection: {
+        fetch: {
+          register(route: {
+            path: string;
+            fetch: (req: Request) => Promise<Response>;
+          }) {
+            routes.set(route.path, route.fetch);
+          },
+        },
+      },
+      shellEnv: { collect: () => ({}) },
+      workingDirectory: { ensure: async () => binding.cwd },
+      sandboxPolicy: { resolve: () => ({ mode: 'workspace-write' }) },
+      storageDomain: {
+        async open() {
+          return { table: () => new Map(), async close() {} };
+        },
+      },
+      subagents: {
+        getProvider: () => ({
+          name: 'spawn',
+          capabilities: { depthLimit: true },
+        }),
+        resolveMaxDepth: () => 1,
+      },
+      sessionController: {
+        async inspect() {
+          return { meta: {}, inheritedEventCount: 0, events: [] };
+        },
+      },
+    };
+    for (const name of control.inject) {
+      if (name !== 'subprocess' && !ctx.get(name))
+        ctx.provide(name, services[name as keyof typeof services] ?? {});
+    }
+    const cliPath = import.meta.filename;
+    await ctx.plugin(terminal, { cliPath });
+    await ctx.plugin(control, {
+      host,
+      seal: { runtimeDigest: 'fixture', bwrapSha256: 'fixture' },
+      employees: [],
+      presets: [],
+      plugins: [
+        { name: '@deepseek-ai/dsh-tool-bash' },
+        {
+          name: '@deepseek-ai/dsh-tool-todo',
+          config: { allowParallelInProgress: true },
+        },
+        { name: '@deepseek-ai/dsh-tool-skill' },
+      ],
+      cliPath,
+      reverseOrigin: 'http://127.0.0.1:' + address.port,
+      secret,
+      egressCapability: 'fixture',
+      attachmentUploadMaxBytes: 1024,
+      previewMaxBytes: 1024,
+    });
+    const ready = ctx.get('allriceAccountGuestReady') as {
+      allowsVocationalClaim(id: string): boolean;
+      setAntProof(...args: unknown[]): () => void;
+    } & ReturnType<typeof createAccountVocationalTools>['tools'];
+    const releaseAntProof = ready.setAntProof(
+      () => null,
+      () => ({ busy: false, revision: 0 }),
+      undefined,
+      undefined,
+      () => null,
+      () => currentToolTurn,
+    );
+    const releaseVocational = await ready.setVocationalTools(
+      [vocationalDefinition],
+      (tool) => tool,
+    );
+    const controlFetch = routes.get('/api/allrice-account/control')!;
+    const signal = new AbortController().signal;
+    const makeRequest = (
+      tools: NonNullable<typeof headerTools>,
+      sessionId: string = agent.id,
+    ) => ({
+      provider: 'openai-codex',
+      model: 'gpt-6.2-sol',
+      sessionId: SessionId(sessionId),
+      signal,
+      messages: [
+        createUserMessage({
+          content: [{ type: 'text', text: '团队任务的结果已返回。' }],
+          source: { kind: 'user' },
+        }),
+      ],
+      tools,
+    });
+    try {
+      // Turn 1: ordinary human turn enables and verifies vocational tools strictly.
+      expect(ready.allowsVocationalClaim(agent.id)).toBe(true);
+      const turn1Tools = (
+        await ctx.systemPrompt.assemble({ scope: agent, agent, signal })
+      ).tools;
+      headerTools = turn1Tools;
+      expect(turn1Tools.map(({ name }) => name)).toContain(vocationalToolName);
+      vocationalReads.length = 0;
+      const humanPrepared = await ready.prepareVocationalModelRequest(
+        makeRequest(turn1Tools),
+        true,
+        signal,
+      );
+      expect(vocationalReads).toEqual([true]);
+      expect(humanPrepared.tools?.map(({ name }) => name)).toContain(
+        vocationalToolName,
+      );
+
+      // Negative gate on ordinary human turn: genuine revocation MUST throw D_ENTRY_ACCOUNT_GUEST_REVOKED.
+      skillEnabled = false;
+      vocationalReads.length = 0;
+      await expect(
+        ready.prepareVocationalModelRequest(
+          makeRequest(turn1Tools),
+          true,
+          signal,
+        ),
+      ).rejects.toThrow('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+      expect(vocationalReads).toEqual([true]);
+
+      // Re-enable before Turn 2.
+      skillEnabled = true;
+      headerTools = (
+        await ctx.systemPrompt.assemble({ scope: agent, agent, signal })
+      ).tools;
+      expect(headerTools.map(({ name }) => name)).toContain(vocationalToolName);
+
+      // Turn 2: real prepare-delegated-tool-prompt + inbox claim activates delegationFence.
+      activeTeamReturnDelegation = true;
+      const returnScope = randomUUID();
+      const returnReqId = randomUUID() as SessionRequestId;
+      const prepResponse = await controlFetch(
+        new Request('http://127.0.0.1/api/allrice-account/control', {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'x-allrice-account-control': secret,
+          },
+          body: JSON.stringify({
+            generation: host.generation,
+            command: 'prepare-delegated-tool-prompt',
+            args: {
+              binding: {
+                nativeSessionId: binding.nativeSessionId,
+                parentNativeSessionId: binding.parentNativeSessionId,
+                cwd: binding.cwd,
+                preset: binding.preset,
+              },
+              scopeId: returnScope,
+              requestId: returnReqId,
+              teamReturn: {
+                teamEpoch: randomUUID(),
+                runId: randomUUID(),
+                preferenceRevision: 1,
+                memberIds: [randomUUID()],
+              },
+            },
+          }),
+        }),
+      );
+      expect(prepResponse.status).toBe(200);
+      const returnMessage = createUserMessage({
+        content: [{ type: 'text', text: '团队任务的结果已返回。' }],
+        source: {
+          kind: 'user',
+          rpcId: returnReqId,
+          principal: { kind: 'allrice-d-entry', scopeId: returnScope },
+        } as never,
+      });
+      ctx.emit('agent/inbox/claimed', {
+        agent,
+        message: returnMessage,
+        turn: 2,
+      });
+
+      expect(ready.allowsVocationalClaim(agent.id)).toBe(false);
+      vocationalReads.length = 0;
+      const turn2Tools = (
+        await ctx.systemPrompt.assemble({ scope: agent, agent, signal })
+      ).tools;
+      expect(vocationalReads).toEqual(['projection']);
+      const byName = (tools: NonNullable<GenerateOptions['tools']>) =>
+        [...tools].sort((a, b) => a.name.localeCompare(b.name));
+      expect(byName(turn2Tools)).toEqual(byName(headerTools));
+
+      // Even if a caller passes eligible=true, delegationFence forces eligible=false:
+      // zero non-projection refresh, zero D_ENTRY_ACCOUNT_GUEST_REVOKED, tools stripped, mounted tool retained.
+      vocationalReads.length = 0;
+      const teamReturnPrepared = await ready.prepareVocationalModelRequest(
+        makeRequest(turn2Tools),
+        true,
+        signal,
+      );
+      expect(vocationalReads).toEqual([]);
+      expect(teamReturnPrepared.tools?.map(({ name }) => name)).not.toContain(
+        vocationalToolName,
+      );
+      expect(ctx.tools.get(vocationalToolName, agent)).toBeDefined();
+
+      // Execution guard still blocks vocational tool execution during teamReturnToLead.
+      expect(
+        await ctx.tools.execute({
+          name: vocationalToolName,
+          arguments: { symbol: 'AAPL' },
+          callId: 'blocked-return-vocational' as ToolExecutionInput['callId'],
+          agent,
+          signal,
+        }),
+      ).toMatchObject({
+        isError: true,
+        error: { message: 'D_ENTRY_ACCOUNT_EMPLOYEE_TOOL_UNAVAILABLE' },
+      });
+
+      // Turn 3: turn/end releases delegationFence; normal human revocation check is strict again.
+      ctx.emit('session/event', agent.session, {
+        type: 'turn/end',
+        seq: SessionSeq(1),
+        time: Date.now(),
+        data: { turn: 2, reason: { kind: 'completed' } },
+      } as never);
+      activeTeamReturnDelegation = false;
+      // Non-human tool turns (schedule/goal/mixed) and child subagents also fence vocational claims.
+      for (const nonHuman of ['schedule', 'goal', 'mixed', 'other'] as const) {
+        currentToolTurn = nonHuman;
+        expect(ready.allowsVocationalClaim(agent.id)).toBe(false);
+        vocationalReads.length = 0;
+        const fenced = await ready.prepareVocationalModelRequest(
+          makeRequest(turn2Tools),
+          true,
+          signal,
+        );
+        expect(vocationalReads).toEqual([]);
+        expect(fenced.tools?.map(({ name }) => name)).not.toContain(
+          vocationalToolName,
+        );
+      }
+      currentToolTurn = 'human';
+      expect(ready.allowsVocationalClaim(childAgent.id)).toBe(false);
+
+      // Genuine vocational disable during teamReturnToLead crops immediately via projection without crashing.
+      skillEnabled = false;
+      const cropScope = randomUUID();
+      const cropReqId = randomUUID() as SessionRequestId;
+      const cropPrep = await controlFetch(
+        new Request('http://127.0.0.1/api/allrice-account/control', {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'x-allrice-account-control': secret,
+          },
+          body: JSON.stringify({
+            generation: host.generation,
+            command: 'prepare-delegated-tool-prompt',
+            args: {
+              binding: {
+                nativeSessionId: binding.nativeSessionId,
+                parentNativeSessionId: binding.parentNativeSessionId,
+                cwd: binding.cwd,
+                preset: binding.preset,
+              },
+              scopeId: cropScope,
+              requestId: cropReqId,
+              teamReturn: {
+                teamEpoch: randomUUID(),
+                runId: randomUUID(),
+                preferenceRevision: 1,
+                memberIds: [randomUUID()],
+              },
+            },
+          }),
+        }),
+      );
+      expect(cropPrep.status).toBe(200);
+      ctx.emit('agent/inbox/claimed', {
+        agent,
+        message: createUserMessage({
+          content: [{ type: 'text', text: '团队任务的结果已返回。' }],
+          source: {
+            kind: 'user',
+            rpcId: cropReqId,
+            principal: { kind: 'allrice-d-entry', scopeId: cropScope },
+          } as never,
+        }),
+        turn: 3,
+      });
+      activeTeamReturnDelegation = true;
+      vocationalReads.length = 0;
+      const croppedTurnTools = (
+        await ctx.systemPrompt.assemble({ scope: agent, agent, signal })
+      ).tools;
+      expect(vocationalReads).toEqual(['projection']);
+      expect(croppedTurnTools.map(({ name }) => name)).not.toContain(
+        vocationalToolName,
+      );
+      expect(ctx.tools.get(vocationalToolName, agent)).toBeUndefined();
+      mockSeq = 2;
+      ctx.emit('session/event', agent.session, {
+        type: 'turn/end',
+        seq: SessionSeq(2),
+        time: Date.now(),
+        data: { turn: 3, reason: { kind: 'completed' } },
+      } as never);
+      activeTeamReturnDelegation = false;
+      skillEnabled = true;
+      headerTools = (
+        await ctx.systemPrompt.assemble({ scope: agent, agent, signal })
+      ).tools;
+      expect(headerTools.map(({ name }) => name)).toContain(vocationalToolName);
+
+      // Turn 4: after turn/end releases delegationFence, normal human revocation check is strict again.
+      expect(ready.allowsVocationalClaim(agent.id)).toBe(true);
+      skillEnabled = false;
+      vocationalReads.length = 0;
+      await expect(
+        ready.prepareVocationalModelRequest(
+          makeRequest(turn2Tools),
+          true,
+          signal,
+        ),
+      ).rejects.toThrow('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+      expect(vocationalReads).toEqual([true]);
+
+      // Missing agent with eligible=true stays fail-closed.
+      await expect(
+        ready.prepareVocationalModelRequest(
+          makeRequest(turn2Tools, randomUUID()),
+          true,
+          signal,
+        ),
+      ).rejects.toThrow('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+
+      // Unset readToolTurn (after releasing ant proof) fails closed on allowsVocationalClaim.
+      releaseAntProof();
+      expect(ready.allowsVocationalClaim(agent.id)).toBe(false);
+    } finally {
+      await releaseVocational();
+      releaseAntProof();
+    }
   } finally {
     await ctx.fiber.dispose();
     reverse.closeAllConnections();

@@ -936,6 +936,10 @@ export function observeNativePrompts(scope, lifetime, capture) {
     witness.tools.memory_remember ===
       memoryTool(witness.agent, 'memory_remember');
   const inboxClaims = new WeakMap();
+  const vocationalClaimAllowed = (sessionId) =>
+    scope
+      .get?.('allriceAccountGuestReady')
+      ?.allowsVocationalClaim?.(sessionId) !== false;
   const headers = {
     'cache-control': 'no-store',
     'content-type': 'text/plain; charset=utf-8',
@@ -1306,7 +1310,8 @@ export function observeNativePrompts(scope, lifetime, capture) {
           if (
             claimed?.turn !== attempt.turn ||
             claimed.messageId !== attempt.human.occurrence.messageId ||
-            !isNativeOrdinaryRoot(session.header)
+            !isNativeOrdinaryRoot(session.header) ||
+            !vocationalClaimAllowed(session.id)
           )
             return false;
           let originalArgs;
@@ -1724,7 +1729,8 @@ export function observeNativePrompts(scope, lifetime, capture) {
         occurrence.parentSessionId ||
         origin.delegated ||
         origin.inherited.length ||
-        origin.scheduled?.length
+        origin.scheduled?.length ||
+        !vocationalClaimAllowed(session.id)
       )
         return false;
       const native = original(session);
@@ -3625,6 +3631,9 @@ export function applyNativeWebOwner(
                   !refs ||
                   !human ||
                   !current() ||
+                  ctx
+                    .get('allriceAccountGuestReady')
+                    ?.allowsVocationalClaim?.(found.session.id) === false ||
                   promptFacts.attest(
                     found.session,
                     value.nativeAttemptId,
