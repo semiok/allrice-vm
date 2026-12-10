@@ -182,6 +182,15 @@ export {
   createDEntryReconciliationExport,
   publishDEntryReconciliationExport,
 } from './d-entry-reconciliation-source.ts';
+export {
+  requiredVocationalToolRefsDeclared,
+  vocationalToolFeatureEnabled,
+} from './d-entry-tool-operation-claim.ts';
+export {
+  cloudGrantPrepareLockKey,
+  managedVocationalBrowserSkills,
+  prepareTenantCloudGrants,
+} from './employees/development-cloud-grants.ts';
 export type { DEntryDataAction } from './d-entry-data-action.ts';
 export { withDEntryDataAction } from './d-entry-data-action.ts';
 export { dEntryFrozenCloudCommandArguments } from './cloud-authority.ts';

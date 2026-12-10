@@ -15,6 +15,7 @@ import {
   readCurrentPersonVmWakeEmployee,
   readDEntryActiveDelegationSessions,
   readDEntryEmployeeSessionOrigin,
+  vocationalToolFeatureEnabled,
   withDatabaseShortRead,
 } from '@allrice/database';
 import type { z } from 'zod';
@@ -243,8 +244,9 @@ export async function readAccountGuestVocational(
       skills.flatMap(({ source }) =>
         accountVocationalToolRefs(source).filter(
           (ref) =>
-            ref !== employeeSkillAuthorRef ||
-            adapter.vocationalTools?.some((tool) => tool.ref === ref),
+            vocationalToolFeatureEnabled(ref) &&
+            (ref !== employeeSkillAuthorRef ||
+              adapter.vocationalTools?.some((tool) => tool.ref === ref)),
         ),
       ),
     ),

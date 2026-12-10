@@ -63,6 +63,8 @@ import {
   cancelEmployeeAccessRuns,
   employeeAccessTransaction,
 } from './employee-access-cancellation.ts';
+import { prepareTenantCloudGrants } from './development-cloud-grants.ts';
+import { ensureWorkspaceManagedBrowserReady } from '../tenant-employee-access.ts';
 import {
   assertEmployeeChatRun,
   assertEmployeeChatHumanSource,
@@ -1112,7 +1114,11 @@ export async function createEmployeeInstance(
       await getEmployeeInstance(scope, prior.id, tx);
       const [saved] =
         await tx`select response from allrice_employee_instance_revisions where instance_id=${prior.id} and revision=1`;
-      return EmployeeInstanceSchema.parse(saved?.response);
+      return {
+        result: EmployeeInstanceSchema.parse(saved?.response),
+        released,
+        ownerId,
+      };
     }
     if (released) {
       if (existingAssignment) throw new DataAccessError('authorization_denied');
@@ -1152,9 +1158,26 @@ export async function createEmployeeInstance(
     });
     if (!assigned && !(await readContentPrincipal(scope, tx))?.writable)
       throw new DataAccessError('authorization_denied');
-    return result;
+    if (released)
+      await prepareTenantCloudGrants(tx, {
+        organizationId: scope.organizationId,
+        workspaceId: scope.workspaceId,
+        personIds: [ownerId],
+        kinds: ['browser'],
+      });
+    return { result, released, ownerId };
   };
-  return transaction ? create(transaction) : getDatabase().begin(create);
+  if (transaction) return (await create(transaction)).result;
+  const created = await getDatabase().begin(create);
+  if (created.released)
+    await ensureWorkspaceManagedBrowserReady(
+      {
+        organizationId: scope.organizationId,
+        workspaceId: scope.workspaceId,
+      },
+      created.ownerId,
+    );
+  return created.result;
 }
 
 /** Persist the ownership and version expected by existing readers. Using the

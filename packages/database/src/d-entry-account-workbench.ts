@@ -25,6 +25,7 @@ import {
   requireDEntryNativeIdentity,
 } from './d-entry.ts';
 import { readDEntryReleasePolicy } from './d-entry-release-policy.ts';
+import { ensureWorkspaceManagedBrowserReady } from './tenant-employee-access.ts';
 
 const denied = () => new DataAccessError('authorization_denied');
 
@@ -90,14 +91,14 @@ async function firstEmployeeAvailable(
 
 /** The existing employee writer and first private thread share the per-user
  * admission lock and one commit. A lost reply returns to ordinary discovery. */
-export function createDEntryFirstEmployee(
+export async function createDEntryFirstEmployee(
   context: RequestContext,
   workspaceId: string,
   host: DEntryAccountHostKey,
   jobId: string,
   signal: AbortSignal,
 ) {
-  return getDatabase().begin(async (tx) => {
+  const created = await getDatabase().begin(async (tx) => {
     if (!(await firstEmployeeAvailable(context, workspaceId, tx, true, signal)))
       return null;
     if (
@@ -151,6 +152,12 @@ export function createDEntryFirstEmployee(
       threadId: thread.id,
     };
   });
+  if (created && !signal.aborted)
+    await ensureWorkspaceManagedBrowserReady(
+      { organizationId: context.organizationId, workspaceId },
+      context.actor.id,
+    );
+  return created;
 }
 
 function readExistingAccountThread(

@@ -53,6 +53,7 @@ import { createRuntimeOperationLedger } from './runtime-ledger/ledger.ts';
 import { ensureRuntimeOperationRoot } from './runtime-ledger/root-service.ts';
 import { cloudStableId } from './cloud-execution.ts';
 import { checkDEntryBrowserRun } from './d-entry-browser-run.ts';
+import { cloudGrantPrepareLockKey } from './employees/development-cloud-grants.ts';
 import {
   sealBrowserDirectInput,
   openBrowserDirectInput,
@@ -101,7 +102,12 @@ export async function installBrowserControlGrant(
       and (m.workspace_id is null or m.workspace_id=t.workspace_id) and m.user_id=${UuidSchema.parse(input.ownerId)} and m.active
       where t.id=${UuidSchema.parse(input.targetId)} and t.organization_id=${organizationId} and t.workspace_id=${workspaceId}
       and t.kind='cloud_sandbox' and t.state<>'revoked' and t.capabilities ? 'browser.navigate' for share of t,m`;
-    if (!valid) throw new RuntimePolicyError('browser_target_denied');
+    if (!valid || !workspaceId)
+      throw new RuntimePolicyError('browser_target_denied');
+    // Serialize with automatic cloud browser grant preparation after target and
+    // membership locks so global lock order stays targets/memberships ->
+    // cloud-grant-prepare -> allrice_browser_control_grants.
+    await tx`select pg_advisory_xact_lock(hashtextextended(${cloudGrantPrepareLockKey(organizationId, workspaceId, 'browser')},0))`;
     await tx`insert into allrice_browser_control_grants(id,organization_id,workspace_id,owner_id,target_id,version,profile,enabled)
       values(${id},${organizationId},${workspaceId},${input.ownerId},${input.targetId},1,${tx.json(profile)},${input.enabled})`;
     await tx`insert into allrice_audit_events(organization_id,workspace_id,actor_id,action,resource_type,resource_id,decision,reason,metadata)
@@ -121,10 +127,16 @@ export async function revokeBrowserControlGrant(
       ownerId = administration?.subjectId ?? ctx.actor.id;
     if (administration) {
       await requireTenantManagementScope(ctx, administration, tx);
+      await tx`select pg_advisory_xact_lock(hashtextextended(${cloudGrantPrepareLockKey(organizationId, administration.workspaceId, 'browser')},0))`;
       const [current] =
-        await tx`select id from allrice_browser_control_grants where id=${UuidSchema.parse(id)} and organization_id=${organizationId} and workspace_id=${workspaceId} and owner_id=${ownerId} and version=${administration.expectedVersion} and enabled and revoked_at is null for update`;
+        await tx`select id from allrice_browser_control_grants where id=${UuidSchema.parse(id)} and organization_id=${organizationId} and workspace_id=${administration.workspaceId} and owner_id=${ownerId} and version=${administration.expectedVersion} and enabled and revoked_at is null for update`;
       if (!current) throw new RuntimePolicyError('browser_grant_unavailable');
-    } else await browserIdentity(tx, ctx, true);
+    } else {
+      await browserIdentity(tx, ctx, true);
+      if (!workspaceId)
+        throw new RuntimePolicyError('browser_grant_unavailable');
+      await tx`select pg_advisory_xact_lock(hashtextextended(${cloudGrantPrepareLockKey(organizationId, workspaceId, 'browser')},0))`;
+    }
     const changed =
       await tx`update allrice_browser_control_grants set enabled=false,revoked_at=coalesce(revoked_at,clock_timestamp())
       where id=${UuidSchema.parse(id)} and organization_id=${organizationId} and workspace_id=${workspaceId} and transport='cloud' returning id,owner_id`;
