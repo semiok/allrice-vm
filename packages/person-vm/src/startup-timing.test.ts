@@ -410,15 +410,13 @@ describe('person-vm bootstrap, staging, and service timing integration', () => {
     });
   });
 
-  it('emits check exactly 3 times in account ensurePostStartAccount without altering start view', async () => {
+  it('emits check exactly 2 times in account ensurePostStartAccount without altering start view', async () => {
     const h = harness();
     const store = new MemoryStore();
     const recorded: PersonVmStartupTimingEvent[] = [];
     const runtime = {
       ...h.runtime,
-      afterAccountPhysicalStart: vi.fn(async (_binding, check, active) => {
-        await check(active);
-      }),
+      afterAccountPhysicalStart: vi.fn(async () => {}),
     };
     const service = new PersonVmService({
       store,
@@ -441,7 +439,7 @@ describe('person-vm bootstrap, staging, and service timing integration', () => {
     expect(started.ready).toBe(true);
 
     const checks = recorded.filter((event) => event.phase === 'check');
-    expect(checks).toHaveLength(3);
+    expect(checks).toHaveLength(2);
     expect(recorded.map((event) => event.phase)).toEqual(
       expect.arrayContaining([
         'diskCreate',

@@ -60,9 +60,11 @@ import {
   selectedReadonlyRuntimeDisk,
   verifyReadonlyCommandMemoryDirectory,
   verifyReadonlyDshDirectory,
+  withIssuedPersonVmWorkDisk,
   withVerifiedPersonVmWorkDisk,
   type LaunchImageProof,
   type PersonVmLaunchProfile,
+  type PersonVmWorkDiskCustody,
   type PersonVmWorkDiskOwner,
   type ReadonlyCommandMemoryDirectory,
   type ReadonlyDshDirectory,
@@ -276,7 +278,7 @@ export interface PersonVmNativePort extends PersonVmGuestBootstrapPort {
     receipt: PersonVmEgressReceipt,
     signal: AbortSignal,
     web?: PersonVmWebEndpointReceipt,
-  ): Promise<void>;
+  ): Promise<Readonly<{ webChecked?: true }> | void>;
   prepareWebEndpoints?(
     binding: PersonVmBinding,
     roster: PersonVmWebRoster,
@@ -648,6 +650,7 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     signal: AbortSignal,
     create = false,
     paths = this.homes.get(binding.vmId),
+    custody?: PersonVmWorkDiskCustody,
   ) {
     const c = this.options.readonlyDshDirectory;
     const home = paths?.home;
@@ -670,15 +673,18 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
       (await this.resolveVolumes!(
         this.launch,
         signal,
-        owner && {
-          receipt: await issuePersonVmWorkDisk(
-            owner,
-            binding,
-            dirname(paths.config),
-            signal,
-          ),
-          binding,
-        },
+        owner &&
+          (custody
+            ? { custody, binding, owner, mount: dirname(paths.config) }
+            : {
+                receipt: await issuePersonVmWorkDisk(
+                  owner,
+                  binding,
+                  dirname(paths.config),
+                  signal,
+                ),
+                binding,
+              }),
       ));
     const selectedDisk = await selectedReadonlyRuntimeDisk(
       home,
@@ -742,6 +748,103 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     );
     return artifact;
   }
+  private async verifyLiveGuestMountsAndInspect(
+    binding: PersonVmBinding,
+    name: string,
+    verified: NonNullable<
+      Awaited<ReturnType<MicrosandboxPersonVm['artifact']>>
+    >,
+    active: AbortSignal,
+    assertCustody: () => Promise<void>,
+    paths: NativePaths | undefined,
+    account?: AccountArtifactScope,
+  ) {
+    const c = this.options.readonlyDshDirectory;
+    const mounts = readonlyArtifactMounts(
+      c,
+      this.options.readonlyCommandMemoryDirectory,
+      verified.disk,
+      verified.launch,
+    );
+    // Disk custody holds a shared VM row lock. Mount probes must use
+    // that transaction's fence. Renewing the outer startup lease here
+    // writes the same row on another connection.
+    const probeAccount =
+      account?.stage === 'before-layout'
+        ? {
+            ...account,
+            scope: { ...account.scope, assertCurrent: assertCustody },
+          }
+        : account;
+    const targets = mounts.map((mount) => mount.guest);
+    if (verified.launch?.workDisk) targets.push('/');
+    const verifyTwoStep = async () => {
+      let report = await this.readLiveMountReport(
+        binding,
+        active,
+        targets,
+        probeAccount,
+      );
+      if (verified.launch?.workDisk && guestHasA2PrivateMount(report))
+        report = await this.readLiveMountReport(
+          binding,
+          active,
+          [...targets, LINUX_EMPLOYEE_GUEST.private],
+          probeAccount,
+        );
+      if (account?.stage === 'host-start' && !guestHasA2PrivateMount(report))
+        throw new PersonVmAccountAttestationFailed();
+      assertArtifactFact(account, () =>
+        assertReadonlyGuestMounts(report, mounts),
+      );
+    };
+    if (account?.stage === 'host-start' && verified.launch?.workDisk) {
+      let report: string | undefined;
+      try {
+        report = await this.readLiveMountReport(
+          binding,
+          active,
+          [...targets, LINUX_EMPLOYEE_GUEST.private],
+          probeAccount,
+        );
+      } catch (error) {
+        active.throwIfAborted();
+        // mount-proof exits non-zero (PROVIDER_FAILED) when the A2 private path
+        // is missing or not a directory. Fall back ONLY on that probe failure so
+        // missing A2 still reports PersonVmAccountAttestationFailed, while live
+        // mount tampering or assertion errors fail closed without retrying.
+        if (
+          error instanceof PersonVmAccountAttestationFailed ||
+          !(error instanceof PersonVmError && error.code === 'PROVIDER_FAILED')
+        )
+          throw error;
+      }
+      if (report === undefined) {
+        await verifyTwoStep();
+      } else {
+        if (!guestHasA2PrivateMount(report))
+          throw new PersonVmAccountAttestationFailed();
+        assertArtifactFact(account, () =>
+          assertReadonlyGuestMounts(report, mounts),
+        );
+      }
+    } else {
+      await verifyTwoStep();
+    }
+    const live = await this.inspectJson(binding, active, paths);
+    assertArtifactFact(account, () =>
+      assertReadonlyArtifactInspection(
+        live,
+        name,
+        c,
+        true,
+        this.options.readonlyCommandMemoryDirectory,
+        verified.disk,
+        verified.launch,
+      ),
+    );
+    return live;
+  }
   private async inspectAndAssertArtifact(
     binding: PersonVmBinding,
     signal: AbortSignal,
@@ -750,7 +853,74 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     account?: AccountArtifactScope,
   ) {
     const c = this.options.readonlyDshDirectory;
-    const name = this.name(binding, account?.paths);
+    const paths = account?.paths ?? this.homes.get(binding.vmId);
+    const name = this.name(binding, paths);
+    const owner = this.options.launch?.workDisk;
+    if (running && this.launch && owner) {
+      if (
+        !paths ||
+        !paths.home ||
+        (this.options.launch?.organizationId !== undefined &&
+          this.options.launch.organizationId !== binding.organizationId)
+      )
+        throw new PersonVmError('PROVIDER_FAILED');
+      // Warm static read-only volume and runtime-disk SHA-256 caches BEFORE
+      // acquiring the PG FOR SHARE work-disk custody lock so a cold Worker
+      // restart never hashes large ext4 volumes while holding row locks.
+      await this.resolveVolumes!(this.launch, signal);
+      if (c && this.options.readonlyDshRuntimeDisk) {
+        const warmDisk = await selectedReadonlyRuntimeDisk(
+          paths.home,
+          this.options.readonlyDshRuntimeDisk,
+          false,
+          signal,
+        );
+        if (warmDisk)
+          await this.verifyRuntimeDisk(warmDisk, c, this.options.image, signal);
+      }
+      const [verified, snapshot] = await withIssuedPersonVmWorkDisk(
+        owner,
+        binding,
+        dirname(paths.config),
+        signal,
+        async (custody, active, assertCustody) => {
+          const [artifact, inspection] = await this.inspectWithArtifact(
+            binding,
+            active,
+            account?.paths,
+            custody,
+          );
+          if (artifact.status === 'rejected') throw artifact.reason;
+          if (inspection.status === 'rejected') throw inspection.reason;
+          active.throwIfAborted();
+          assertArtifactFact(account, () =>
+            assertReadonlyArtifactInspection(
+              inspection.value,
+              name,
+              c,
+              true,
+              this.options.readonlyCommandMemoryDirectory,
+              artifact.value?.disk,
+              artifact.value?.launch,
+            ),
+          );
+          if (!artifact.value?.launch)
+            throw new PersonVmError('PROVIDER_FAILED');
+          const live = await this.verifyLiveGuestMountsAndInspect(
+            binding,
+            name,
+            artifact.value,
+            active,
+            assertCustody,
+            account?.paths,
+            account,
+          );
+          return [artifact.value, live] as const;
+        },
+      );
+      if (web) assertWebEndpointInspection(snapshot, name, web, true);
+      return [verified, snapshot] as const;
+    }
     const [artifact, inspection] = await this.inspectWithArtifact(
       binding,
       signal,
@@ -775,64 +945,20 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     let snapshot = inspection.value;
     if (running && artifact.value?.launch) {
       const verified = artifact.value;
-      const mounts = readonlyArtifactMounts(
-        c,
-        this.options.readonlyCommandMemoryDirectory,
-        artifact.value.disk,
-        artifact.value.launch,
-      );
       snapshot = await this.withWorkDisk(
         binding,
         verified,
         signal,
-        async (active, assertCustody) => {
-          // Disk custody holds a shared VM row lock. Mount probes must use
-          // that transaction's fence. Renewing the outer startup lease here
-          // writes the same row on another connection.
-          const probeAccount =
-            account?.stage === 'before-layout'
-              ? {
-                  ...account,
-                  scope: { ...account.scope, assertCurrent: assertCustody },
-                }
-              : account;
-          const targets = mounts.map((mount) => mount.guest);
-          if (verified.launch?.workDisk) targets.push('/');
-          let report = await this.readLiveMountReport(
+        (active, assertCustody) =>
+          this.verifyLiveGuestMountsAndInspect(
             binding,
+            name,
+            verified,
             active,
-            targets,
-            probeAccount,
-          );
-          if (verified.launch?.workDisk && guestHasA2PrivateMount(report))
-            report = await this.readLiveMountReport(
-              binding,
-              active,
-              [...targets, LINUX_EMPLOYEE_GUEST.private],
-              probeAccount,
-            );
-          if (
-            account?.stage === 'host-start' &&
-            !guestHasA2PrivateMount(report)
-          )
-            throw new PersonVmAccountAttestationFailed();
-          assertArtifactFact(account, () =>
-            assertReadonlyGuestMounts(report, mounts),
-          );
-          const live = await this.inspectJson(binding, active, account?.paths);
-          assertArtifactFact(account, () =>
-            assertReadonlyArtifactInspection(
-              live,
-              name,
-              c,
-              true,
-              this.options.readonlyCommandMemoryDirectory,
-              verified.disk,
-              verified.launch,
-            ),
-          );
-          return live;
-        },
+            assertCustody,
+            account?.paths,
+            account,
+          ),
         account?.paths,
       );
     }
@@ -935,10 +1061,11 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     binding: PersonVmBinding,
     signal: AbortSignal,
     paths = this.homes.get(binding.vmId),
+    custody?: PersonVmWorkDiskCustody,
   ) {
     // Join both reads even if the sealed reference rejects before the CLI.
     return Promise.allSettled([
-      this.artifact(binding, signal, false, paths),
+      this.artifact(binding, signal, false, paths, custody),
       this.inspectJson(binding, signal, paths),
     ]);
   }
@@ -1387,10 +1514,11 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
       timing,
     );
     await measurePersonVmStartupTiming(
-      () => this.assertArtifact(binding, signal),
+      () => this.assertArtifact(binding, signal, true, web),
       (durationMs) => ({ phase: 'postCreateVerify', durationMs }),
       timing,
     );
+    return web ? Object.freeze({ webChecked: true as const }) : undefined;
   }
   private mountArguments(
     artifact: Awaited<ReturnType<MicrosandboxPersonVm['artifact']>>,

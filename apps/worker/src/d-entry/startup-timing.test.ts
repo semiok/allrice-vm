@@ -491,16 +491,22 @@ describe('account-first-entry end-to-end observability without behavior change',
         },
       },
       disk: {
-        async inspect() {
-          return { state: 'ready', disk: { vmId, tier: 'warm' } };
-        },
-        async inspectMount() {
-          return {
-            state: 'attached',
-            mount: `/Volumes/${vmId}`,
-            image: { device: 'disk99', inode: '1001' },
-          };
-        },
+        inspect: vi.fn(async () => {
+          throw new Error(
+            'inspect must not run when inspectAttachedMount exists',
+          );
+        }),
+        inspectMount: vi.fn(async () => {
+          throw new Error(
+            'inspectMount must not run when inspectAttachedMount exists',
+          );
+        }),
+        inspectAttachedMount: vi.fn(async (id: string) => ({
+          state: 'attached' as const,
+          mount: `/Volumes/${id}`,
+          disk: { vmId: id, tier: 'warm' as const },
+          image: { device: 'disk99', inode: '1001' },
+        })),
       },
       resolveLaunchProfile: () => launchProfile,
       memoryGuestPlan: async () => ({
@@ -749,8 +755,8 @@ describe('account-first-entry end-to-end observability without behavior change',
     expect(report.operation).toBe('account-first-entry');
     expect(report.outcome).toBe('ready');
     expect(report.poolHit).toBe(true);
-    expect(report.checkCount).toBe(3);
-    expect(report.checkDurationsMs).toHaveLength(3);
+    expect(report.checkCount).toBe(2);
+    expect(report.checkDurationsMs).toHaveLength(2);
     expect(report.attestCount).toBe(3);
     expect(report.attestDurationsMs).toHaveLength(3);
     expect(report.stageFileCount).toBe(12);
@@ -954,16 +960,22 @@ describe('account-first-entry end-to-end observability without behavior change',
         },
       },
       disk: {
-        async inspect() {
-          return { state: 'ready', disk: { vmId, tier: 'warm' } };
-        },
-        async inspectMount() {
-          return {
-            state: 'attached',
-            mount: `/Volumes/${vmId}`,
-            image: { device: 'disk99', inode: '1001' },
-          };
-        },
+        inspect: vi.fn(async () => {
+          throw new Error(
+            'inspect must not run when inspectAttachedMount exists',
+          );
+        }),
+        inspectMount: vi.fn(async () => {
+          throw new Error(
+            'inspectMount must not run when inspectAttachedMount exists',
+          );
+        }),
+        inspectAttachedMount: vi.fn(async (id: string) => ({
+          state: 'attached' as const,
+          mount: `/Volumes/${id}`,
+          disk: { vmId: id, tier: 'warm' as const },
+          image: { device: 'disk99', inode: '1001' },
+        })),
       },
       resolveLaunchProfile: () => ({
         imageRef: 'ghcr.io/test/image@sha256:' + 'b'.repeat(64),
@@ -1127,8 +1139,8 @@ describe('account-first-entry end-to-end observability without behavior change',
       expect(syncActiveInOnReady).toBe(false);
       expect(asyncActiveInOnReady).toBe(false);
       expect(reports).toHaveLength(1);
-      // Only the 1 check inside afterAccountPhysicalStart; neither onReady emit leaks in.
-      expect(reports[0]!.checkCount).toBe(1);
+      // afterAccountPhysicalStart no longer repeats check #2; neither onReady emit leaks in.
+      expect(reports[0]!.checkCount).toBe(0);
     } finally {
       lifetimeController.abort();
       await owner.close();

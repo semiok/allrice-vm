@@ -213,7 +213,10 @@ function unavailable(): never {
 export function createStageAAccountRuntime(input: {
   native: Native;
   vmStore: Pick<PersonVmStore, 'read'>;
-  disk: Pick<PersonVmDiskPort, 'inspect' | 'inspectMount'>;
+  disk: Pick<
+    PersonVmDiskPort,
+    'inspect' | 'inspectMount' | 'inspectAttachedMount'
+  >;
   resolveLaunchProfile(organizationId: string): PersonVmLaunchProfile;
   memoryGuestPlan: PersonVmRuntimePort['memoryGuestPlan'];
   control: StageAAccountControlPort;
@@ -390,12 +393,26 @@ export function createStageAAccountRuntime(input: {
 
   async function attachedMount(scope: PersonVmStartingScope) {
     await scope.assertCurrent();
-    const known = await input.disk.inspect(scope.binding.vmId, scope.signal);
-    if (known.state !== 'ready' || !input.disk.inspectMount)
-      return unavailable();
-    const actual = await input.disk.inspectMount(known.disk, scope.signal);
+    const actual = input.disk.inspectAttachedMount
+      ? await input.disk.inspectAttachedMount(scope.binding.vmId, scope.signal)
+      : await (async () => {
+          const known = await input.disk.inspect(
+            scope.binding.vmId,
+            scope.signal,
+          );
+          if (known.state !== 'ready' || !input.disk.inspectMount)
+            return unavailable();
+          const mounted = await input.disk.inspectMount(
+            known.disk,
+            scope.signal,
+          );
+          return mounted.state === 'unknown'
+            ? mounted
+            : { ...mounted, disk: known.disk };
+        })();
     await scope.assertCurrent();
-    if (actual.state !== 'attached') return unavailable();
+    if (actual.state !== 'attached' || actual.disk.vmId !== scope.binding.vmId)
+      return unavailable();
     return actual.mount;
   }
 
@@ -1249,14 +1266,8 @@ export function createStageAAccountRuntime(input: {
         input.onStartupTiming,
       );
     },
-    async afterAccountPhysicalStart(binding, check, signal, context) {
-      if (isPersonVmStartupTimingWrapped(check)) await check(signal);
-      else
-        await measurePersonVmStartupTiming(
-          () => check(signal),
-          (durationMs) => ({ phase: 'check', durationMs }),
-          input.onStartupTiming,
-        );
+    async afterAccountPhysicalStart(binding, _check, signal, context) {
+      signal.throwIfAborted();
       lifetime.throwIfAborted();
       const active = AbortSignal.any([
         signal,

@@ -361,4 +361,127 @@ describe('APFS adapter protocol and private filesystem (not actual encryption ac
       hash(await readFile(join(volume, 'warm', vmId + '.sparseimage'))),
     ).toBe(original);
   });
+
+  it('inspectAttachedMount preserves all four privateDirectory checks, tier/image matching, and uses one imageinfo', async () => {
+    const root = await directory();
+    const volume = join(root, 'volume');
+    const keys = new FilePersonVmKeyStore(join(root, 'keys'));
+    const ref = { vmId: randomUUID(), tier: 'warm' as const };
+    const calls: Command[] = [];
+    const attachments = new Map<string, string>();
+    const disk = new ApfsPersonVmDisk({
+      root: volume,
+      keys,
+      capacityGiB: 8,
+      runner: async (command) => {
+        calls.push(command);
+        if (command.executable === '/usr/bin/plutil')
+          return Buffer.from(command.input!).toString();
+        if (command.args[0] === 'info')
+          return JSON.stringify({
+            images: [...attachments].map(([image, mount]) => ({
+              'image-path': image,
+              'system-entities': [{ 'mount-point': mount }],
+            })),
+          });
+        if (command.args[0] === 'create')
+          await writeFile(command.args.at(-1)!, 'synthetic-image');
+        if (command.args[0] === 'attach')
+          attachments.set(
+            command.args[1]!,
+            command.args[command.args.indexOf('-mountpoint') + 1]!,
+          );
+        if (command.args[0] === 'detach') {
+          for (const [image, mount] of attachments)
+            if (mount === command.args[1]) attachments.delete(image);
+        }
+        return '';
+      },
+    });
+
+    const createdImage = await disk.create(ref, signal());
+    expect(createdImage).toBeDefined();
+
+    // Absent mount still runs only 1 imageinfo + 1 info and returns disk+image.
+    const beforeAttachCalls = calls.length;
+    await expect(
+      disk.inspectAttachedMount(ref.vmId, signal()),
+    ).resolves.toEqual({
+      state: 'absent',
+      disk: ref,
+      image: createdImage,
+    });
+    expect(
+      calls
+        .slice(beforeAttachCalls)
+        .filter((call) => call.executable.endsWith('hdiutil'))
+        .map((call) => call.args[0]),
+    ).toEqual(['imageinfo', 'info']);
+
+    // Attached mount runs 1 imageinfo + 1 info (not 2 imageinfo).
+    const mount = await disk.attach(ref, signal());
+    const attachedCalls = calls.length;
+    await expect(
+      disk.inspectAttachedMount(ref.vmId, signal()),
+    ).resolves.toEqual({
+      state: 'attached',
+      mount,
+      disk: ref,
+      image: createdImage,
+    });
+    expect(
+      calls
+        .slice(attachedCalls)
+        .filter((call) => call.executable.endsWith('hdiutil'))
+        .map((call) => call.args[0]),
+    ).toEqual(['imageinfo', 'info']);
+
+    // Tier & image matching semantics match inspectMount.
+    await expect(
+      disk.inspectAttachedMount(ref.vmId, signal(), { tier: 'cold' }),
+    ).resolves.toEqual({ state: 'unknown' });
+    await expect(
+      disk.inspectAttachedMount(ref.vmId, signal(), {
+        tier: 'cold',
+        acrossTier: true,
+        image: createdImage!,
+      }),
+    ).resolves.toEqual({
+      state: 'attached',
+      mount,
+      disk: ref,
+      image: createdImage,
+    });
+    await expect(
+      disk.inspectAttachedMount(ref.vmId, signal(), {
+        image: { ...createdImage!, inode: 'wrong-inode' },
+      }),
+    ).resolves.toEqual({ state: 'unknown' });
+
+    // Every one of the four root directories (root, warm, cold, manifests) must
+    // still be verified by privateDirectory before calling hdiutil.
+    for (const subdir of ['cold', 'manifests', 'warm', ''] as const) {
+      const targetDir = join(root, `symlink-${subdir || 'root'}`);
+      const symlinkRoot = join(targetDir, 'volume');
+      const decoy = join(targetDir, 'decoy');
+      const isolatedDisk = new ApfsPersonVmDisk({
+        root: symlinkRoot,
+        keys,
+        capacityGiB: 8,
+        runner: async () => {
+          throw new Error('hdiutil must not run when privateDirectory fails');
+        },
+      });
+      const parent = subdir ? symlinkRoot : targetDir;
+      await import('node:fs/promises').then(async (fs) => {
+        await fs.mkdir(parent, { recursive: true, mode: 0o700 });
+        await fs.mkdir(decoy, { recursive: true, mode: 0o700 });
+      });
+      const badPath = subdir ? join(symlinkRoot, subdir) : symlinkRoot;
+      await symlink(decoy, badPath);
+      await expect(
+        isolatedDisk.inspectAttachedMount(ref.vmId, signal()),
+      ).rejects.toMatchObject({ code: 'PROVIDER_FAILED' });
+    }
+  });
 });

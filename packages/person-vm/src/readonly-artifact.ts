@@ -21,6 +21,7 @@ import type {
   PersonVmDiskIdentity,
   PersonVmDiskPort,
 } from './encrypted-disk.ts';
+import { createLinkedAbortSignal } from './linked-abort-signal.ts';
 import { LINUX_EMPLOYEE_GUEST } from './linux-employee-layout.ts';
 
 /** Expected hashes come from the trusted publisher receipt, never this file's contents. */
@@ -72,8 +73,13 @@ export type PersonVmWorkDiskReceipt = Readonly<{
   binding: PersonVmBinding;
   disk: WorkDiskIdentity;
 }>;
+/** Opaque handle bound to an active withIssuedPersonVmWorkDisk transaction.
+ * Automatically invalidated when the enclosing transaction exits. */
+export type PersonVmWorkDiskCustody = Readonly<{
+  binding: PersonVmBinding;
+}>;
 export type PersonVmWorkDiskOwner = Readonly<{
-  disk: Pick<PersonVmDiskPort, 'inspect'> &
+  disk: Pick<PersonVmDiskPort, 'inspect' | 'inspectAttachedMount'> &
     Required<Pick<PersonVmDiskPort, 'inspectMount'>>;
   provisionFresh?(
     binding: PersonVmBinding,
@@ -286,10 +292,17 @@ export function createReadonlyVolumeResolver(
   return async (
     profile: PersonVmLaunchProfile,
     signal: AbortSignal,
-    work?: Readonly<{
-      receipt: PersonVmWorkDiskReceipt;
-      binding: PersonVmBinding;
-    }>,
+    work?:
+      | Readonly<{
+          receipt: PersonVmWorkDiskReceipt;
+          binding: PersonVmBinding;
+        }>
+      | Readonly<{
+          custody: PersonVmWorkDiskCustody;
+          binding: PersonVmBinding;
+          owner: PersonVmWorkDiskOwner;
+          mount: string;
+        }>,
   ): Promise<SealedLaunch> => {
     try {
       await publishedDirectory(root);
@@ -313,7 +326,16 @@ export function createReadonlyVolumeResolver(
         mountProbe: Object.freeze({ hostPath: probe, sha256: probeSha256 }),
         readOnlyVolumes: Object.freeze(readOnlyVolumes),
         ...(work && {
-          workDisk: await verifyWorkDisk(work.receipt, work.binding, signal),
+          workDisk:
+            'custody' in work
+              ? await verifyWorkDiskCustody(
+                  work.custody,
+                  work.binding,
+                  work.owner,
+                  work.mount,
+                  signal,
+                )
+              : await verifyWorkDisk(work.receipt, work.binding, signal),
         }),
       });
     } catch (error) {
@@ -365,6 +387,18 @@ const issuedWorkDisks = new WeakMap<
   PersonVmWorkDiskReceipt,
   Readonly<{ owner: PersonVmWorkDiskOwner; mount: string }>
 >();
+const activeWorkDiskCustody = new WeakMap<
+  PersonVmWorkDiskCustody,
+  Readonly<{
+    owner: PersonVmWorkDiskOwner;
+    binding: PersonVmBinding;
+    mount: string;
+    disk: WorkDiskIdentity;
+    active: AbortSignal;
+    assertCurrent: () => Promise<void>;
+    alive: () => boolean;
+  }>
+>();
 
 async function assertSameLinuxMount(directory: number, file: number) {
   const ids = await Promise.all(
@@ -383,11 +417,26 @@ async function workDiskIdentity(
   signal: AbortSignal,
 ): Promise<WorkDiskIdentity> {
   signal.throwIfAborted();
-  const provisioned = await owner.disk.inspect(binding.vmId, signal);
-  if (provisioned.state !== 'ready' || provisioned.disk.vmId !== binding.vmId)
+  const attached = owner.disk.inspectAttachedMount
+    ? await owner.disk.inspectAttachedMount(binding.vmId, signal)
+    : await (async () => {
+        const provisioned = await owner.disk.inspect(binding.vmId, signal);
+        if (
+          provisioned.state !== 'ready' ||
+          provisioned.disk.vmId !== binding.vmId
+        )
+          invalid();
+        const mounted = await owner.disk.inspectMount(provisioned.disk, signal);
+        return mounted.state === 'unknown'
+          ? mounted
+          : { ...mounted, disk: provisioned.disk };
+      })();
+  if (
+    attached.state !== 'attached' ||
+    attached.disk.vmId !== binding.vmId ||
+    attached.mount !== mount
+  )
     invalid();
-  const attached = await owner.disk.inspectMount(provisioned.disk, signal);
-  if (attached.state !== 'attached' || attached.mount !== mount) invalid();
   const { device, inode } = attached.image;
   if (!/^\d+$/.test(device) || !/^\d+$/.test(inode)) invalid();
   const hostPath = join(mount, ACCOUNT_WORK_DISK_NAME);
@@ -454,6 +503,76 @@ export async function issuePersonVmWorkDisk(
     issuedWorkDisks.set(receipt, { owner, mount });
     return receipt;
   });
+}
+
+/** Hold a single work-disk custody transaction across artifact verification and
+ * live guest probing, binding an unforgeable handle that expires on exit. */
+export function withIssuedPersonVmWorkDisk<T>(
+  owner: PersonVmWorkDiskOwner,
+  binding: PersonVmBinding,
+  mount: string,
+  signal: AbortSignal,
+  operation: (
+    custody: PersonVmWorkDiskCustody,
+    active: AbortSignal,
+    assertCurrent: () => Promise<void>,
+  ) => Promise<T>,
+): Promise<T> {
+  const scope = Object.freeze({ ...binding });
+  return owner.withCurrent(scope, signal, async (active, assertCurrent) => {
+    const scopeEnded = new AbortController();
+    using link = createLinkedAbortSignal([active, scopeEnded.signal]);
+    const scoped = link.signal;
+    const disk = await workDiskIdentity(owner, scope, mount, scoped);
+    await assertCurrent();
+    scoped.throwIfAborted();
+    let closed = false;
+    const custody: PersonVmWorkDiskCustody = Object.freeze({
+      binding: scope,
+    });
+    activeWorkDiskCustody.set(custody, {
+      owner,
+      binding: scope,
+      mount,
+      disk,
+      active: scoped,
+      assertCurrent,
+      alive: () => !closed && !scoped.aborted,
+    });
+    try {
+      return await operation(custody, scoped, assertCurrent);
+    } finally {
+      closed = true;
+      activeWorkDiskCustody.delete(custody);
+      scopeEnded.abort(new PersonVmError('LEASE_LOST'));
+    }
+  });
+}
+
+async function verifyWorkDiskCustody(
+  custody: PersonVmWorkDiskCustody,
+  binding: PersonVmBinding,
+  owner: PersonVmWorkDiskOwner,
+  mount: string,
+  signal: AbortSignal,
+): Promise<WorkDiskIdentity> {
+  const proof = activeWorkDiskCustody.get(custody);
+  if (
+    !proof ||
+    !proof.alive() ||
+    proof.owner !== owner ||
+    proof.mount !== mount ||
+    !isDeepStrictEqual(proof.binding, binding) ||
+    !isDeepStrictEqual(custody.binding, binding)
+  )
+    invalid();
+  signal.throwIfAborted();
+  proof.active.throwIfAborted();
+  await proof.assertCurrent();
+  signal.throwIfAborted();
+  proof.active.throwIfAborted();
+  if (!proof.alive() || activeWorkDiskCustody.get(custody) !== proof) invalid();
+  return proof.disk;
 }
 
 async function verifyWorkDisk(

@@ -1,6 +1,7 @@
 import postgres from 'postgres';
 import { createHash, randomUUID } from 'node:crypto';
 import {
+  chmod,
   mkdir,
   mkdtemp,
   readFile,
@@ -10,6 +11,7 @@ import {
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { assertRuntimeFixtureDatabase } from '../../database/src/runtime-fixture-database.ts';
 import { PostgresPersonVmStore } from './store.ts';
@@ -18,7 +20,13 @@ import {
   PERSON_VM_COLD_MS,
   type PersonVmBinding,
 } from './contract.ts';
-import { context, harness, running, signal } from './test-support.ts';
+import {
+  context,
+  currentReceipt,
+  harness,
+  running,
+  signal,
+} from './test-support.ts';
 import { ApfsPersonVmDisk, FilePersonVmKeyStore } from './encrypted-disk.ts';
 import type { CommandRunner } from './process.ts';
 import { PersonVmService } from './person-vm.ts';
@@ -26,6 +34,14 @@ import { PersonVmDiskPool } from './disk-pool.ts';
 import { DiskPoolLedger } from './disk-pool-ledger.ts';
 import { MacosPersonVmDiskPool } from './disk-pool-macos.ts';
 import type { PersonVmStartingScope } from './guest-bootstrap.ts';
+import { MicrosandboxPersonVm } from './microsandbox.ts';
+import {
+  ACCOUNT_WORK_DISK_NAME,
+  checkedPersonVmLaunchProfile,
+  READONLY_GUEST_MOUNT_PROBE,
+  type PersonVmWorkDiskOwner,
+  type ReadonlyDshDirectory,
+} from './readonly-artifact.ts';
 import type { PersonVmWebRoster } from './web-endpoints.ts';
 
 // Actual adapter and filesystem renames, with a synthetic hdiutil protocol.
@@ -1964,6 +1980,511 @@ suite(
           { result: 'succeeded', error_code: null },
         ]),
       );
+    });
+    it('holds single FOR SHARE workDisk tx across attest without self-deadlock and handles concurrent lease renewal contention deterministically', async () => {
+      const root = await realpath(
+        await mkdtemp(join(tmpdir(), 'ar-workdisk-pg-')),
+      );
+      const socketRoot = await mkdtemp('/tmp/v');
+      let sandboxBinDir: string | undefined;
+      const custodyDb = postgres(process.env.ALLRICE_TEST_DATABASE_URL!, {
+        max: 2,
+        onnotice: () => {},
+        connection: { search_path: schema },
+      });
+      try {
+        const baseImage =
+          'docker.io/library/node@sha256:af0bb4bf5b7318e3269417a7684a9e116c3c22eaf05382578b0d0d33de597ad2';
+        const baseImageDigest = baseImage.slice(baseImage.indexOf('@') + 1);
+        const launchProfile = checkedPersonVmLaunchProfile({
+          imageRef: baseImage,
+          imageDigest: baseImageDigest,
+          platform: 'linux/arm64',
+          memoryMiB: 2048,
+          readOnlyVolumes: [],
+        });
+
+        // Build sealed probe & readonly DSH fixtures on local tmpfs.
+        const artifactRoot = join(root, 'artifacts');
+        const probeBytes = Buffer.from('pg-integration-mount-probe');
+        const probeSha256 = createHash('sha256')
+          .update(probeBytes)
+          .digest('hex');
+        const probeDir = join(artifactRoot, '.mount-probe', probeSha256);
+        await mkdir(probeDir, { recursive: true, mode: 0o700 });
+        const probePath = join(probeDir, 'volume.ext4');
+        await writeFile(probePath, probeBytes, { mode: 0o444 });
+
+        const artifactSha256 = createHash('sha256')
+          .update('pg-dsh-artifact')
+          .digest('hex');
+        const releaseDir = join(root, 'dsh', artifactSha256);
+        const hostDirectory = join(releaseDir, 'public');
+        const guestDirectory = `/opt/allrice/dsh/${artifactSha256}`;
+        await mkdir(join(hostDirectory, 'sandbox-bin'), {
+          recursive: true,
+          mode: 0o700,
+        });
+        const bwrapBytes = Buffer.from('#!/bin/sh\nexit 0\n');
+        const bwrapSha256 = createHash('sha256')
+          .update(bwrapBytes)
+          .digest('hex');
+        await writeFile(join(hostDirectory, 'sandbox-bin/bwrap'), bwrapBytes, {
+          mode: 0o555,
+        });
+        await chmod(join(hostDirectory, 'sandbox-bin'), 0o555);
+        sandboxBinDir = join(hostDirectory, 'sandbox-bin');
+        const descriptorBytes = Buffer.from(
+          JSON.stringify({
+            kind: 'allrice-dsh-readonly-directory-v2',
+            baseImage,
+            hostDirectory,
+            guestDirectory,
+            artifactSha256,
+            manifestSha256: '1'.repeat(64),
+            treeSha256: '2'.repeat(64),
+            dshVersion: '0.2.1-rc.2',
+            nodeVersion: '22.23.2',
+            publisherSha256: '3'.repeat(64),
+            gateSha256: '4'.repeat(64),
+            sandboxBackend: {
+              kind: 'bubblewrap',
+              path: 'sandbox-bin/bwrap',
+              mode: 0o555,
+              architecture: 'arm64',
+              packageVersion: '0.8.0-2+deb12u1',
+              packageSha256:
+                'd044ba1d7961d835669035fcd1e11121f1dc960a1a2e1c6489a93ea44e083557',
+              sha256: bwrapSha256,
+            },
+          }),
+        );
+        const descriptorPath = join(releaseDir, 'descriptor.json');
+        await writeFile(descriptorPath, descriptorBytes, { mode: 0o444 });
+        const readonlyDshDirectory: ReadonlyDshDirectory = {
+          descriptorPath,
+          hostDirectory,
+          guestDirectory,
+          artifactSha256,
+          manifestSha256: '1'.repeat(64),
+          sealedManifestSha256: createHash('sha256')
+            .update(descriptorBytes)
+            .digest('hex'),
+          treeSha256: '2'.repeat(64),
+        };
+
+        // Real ApfsPersonVmDisk with synthetic hdiutil runner counting imageinfo calls.
+        const attachments = new Map<string, string>();
+        let imageinfoCalls = 0;
+        const payload = 'pg-workdisk-image';
+        const disk = new ApfsPersonVmDisk({
+          root: join(root, 'volume'),
+          keys: new FilePersonVmKeyStore(join(root, 'keys')),
+          capacityGiB: 40,
+          runner: async ({ executable, args, input }) => {
+            if (executable === '/usr/bin/plutil')
+              return Buffer.from(input!).toString();
+            if (args[0] === 'info')
+              return JSON.stringify({
+                images: [...attachments].map(([image, mount]) => ({
+                  'image-path': image,
+                  'system-entities': [{ 'mount-point': mount }],
+                })),
+              });
+            if (args[0] === 'create') await writeFile(args.at(-1)!, payload);
+            else if (args[0] === 'imageinfo') {
+              imageinfoCalls += 1;
+              if ((await readFile(args[1]!, 'utf8')) !== payload)
+                throw new Error('corrupt image');
+            } else if (args[0] === 'attach')
+              attachments.set(args[1]!, args[args.indexOf('-mountpoint') + 1]!);
+            else if (args[0] === 'detach') {
+              for (const [image, mount] of attachments)
+                if (mount === args[1]) attachments.delete(image);
+            }
+            return '';
+          },
+        });
+
+        const rc = context();
+        const vmId = randomUUID();
+        const instanceId = randomUUID();
+        const binding: PersonVmBinding = {
+          organizationId: rc.organizationId,
+          personId: rc.actor.id,
+          vmId,
+          instanceId,
+          leaseEpoch: 1,
+        };
+        await disk.create({ vmId, tier: 'warm' }, signal());
+        const mount = await disk.attach({ vmId, tier: 'warm' }, signal());
+        const workPath = join(mount, ACCOUNT_WORK_DISK_NAME);
+        await writeFile(workPath, 'pg-work-ext4', { mode: 0o600 });
+
+        // Insert a real VM row that store.withLease will claim & renew.
+        await db`insert into person_virtual_machines
+          (vm_id, organization_id, person_id, instance_id, lease_epoch, phase,
+           disk_tier, disk_retained, native_created)
+          values (${vmId}, ${rc.organizationId}, ${rc.actor.id}, ${instanceId},
+            1, 'stopped', 'warm', true, false)`;
+
+        const holdDurationsMs: number[] = [];
+        let withCurrentCalls = 0;
+        let custodyBackendPid = 0;
+        const workDiskOwner: PersonVmWorkDiskOwner = {
+          disk,
+          async withCurrent(claimed, active, operation) {
+            withCurrentCalls += 1;
+            const startedAt = performance.now();
+            try {
+              const { value } = await custodyDb.begin(async (tx) => {
+                active.throwIfAborted();
+                const [backend] = await tx<{ pid: number }[]>`
+                  select pg_backend_pid() as pid`;
+                custodyBackendPid = backend!.pid;
+                // Mirror production packages/database/src/d-entry-account-cutover.ts:146-164.
+                await tx`set local lock_timeout = '500ms'`;
+                await tx`set local statement_timeout = '1500ms'`;
+                const [row] = await tx`
+                  select vm_id from person_virtual_machines
+                  where person_id = ${claimed.personId}
+                    and organization_id = ${claimed.organizationId}
+                    and vm_id = ${claimed.vmId}
+                    and instance_id = ${claimed.instanceId}
+                    and lease_epoch = ${claimed.leaseEpoch}
+                    and disk_retained
+                    and ((lease_owner is not null and lease_expires_at > clock_timestamp()
+                          and phase in ('starting', 'running', 'stopped', 'cold', 'failed'))
+                      or (phase = 'running' and lease_owner is null and native_created))
+                  for share`;
+                if (!row) throw new PersonVmError('LEASE_LOST');
+                const assertTx = async () => {
+                  active.throwIfAborted();
+                  await tx`select 1`;
+                  active.throwIfAborted();
+                };
+                await assertTx();
+                const result = await operation(active, assertTx);
+                await assertTx();
+                return { value: result };
+              });
+              return value;
+            } finally {
+              holdDurationsMs.push(performance.now() - startedAt);
+            }
+          },
+        };
+
+        const tag = (guest: string) => {
+          const slug = guest
+            .replaceAll('/', '_')
+            .replace(/^_+/, '')
+            .slice(0, 11);
+          const suffix = createHash('sha256')
+            .update(guest)
+            .digest('hex')
+            .slice(0, 8);
+          return slug ? slug + '_' + suffix : suffix;
+        };
+        const probeTarget = '/opt/allrice/readonly-volume-probe';
+        const probeTag = tag(probeTarget);
+        const workTag = tag('/work');
+        const dshTag = tag(guestDirectory);
+
+        let vmName = '';
+        let vmState = 'Absent';
+        let onProbeEntered: (() => Promise<void>) | undefined;
+        const cacheManifestSha = 'a'.repeat(64);
+        const inspectPayload = () => {
+          const config = {
+            image: { Oci: { reference: baseImage } },
+            manifest_digest: baseImageDigest,
+            resources: { memory_mib: 2048, max_memory_mib: 2048 },
+            mounts: [
+              {
+                type: 'Bind',
+                host: hostDirectory,
+                guest: guestDirectory,
+                options: {
+                  readonly: true,
+                  noexec: false,
+                  nosuid: false,
+                  nodev: false,
+                },
+                stat_virtualization: 'strict',
+                host_permissions: 'private',
+                follow_root_symlinks: false,
+                quota_mib: null,
+              },
+              {
+                type: 'DiskImage',
+                host: probePath,
+                guest: probeTarget,
+                format: 'Raw',
+                fstype: 'ext4',
+                options: {
+                  readonly: true,
+                  noexec: false,
+                  nosuid: false,
+                  nodev: false,
+                },
+              },
+              {
+                type: 'DiskImage',
+                host: workPath,
+                guest: '/work',
+                format: 'Raw',
+                fstype: 'ext4',
+                options: {
+                  readonly: false,
+                  noexec: false,
+                  nosuid: true,
+                  nodev: true,
+                },
+              },
+            ],
+          };
+          return JSON.stringify({
+            name: vmName,
+            status: vmState,
+            config,
+            active_config: vmState === 'Running' ? config : null,
+            pending_changes: [],
+          });
+        };
+
+        const native = new MicrosandboxPersonVm({
+          binary: '/fixture/msb',
+          libkrunfw: '/fixture/libkrunfw',
+          agentd: '/fixture/agentd',
+          image: baseImage,
+          memoryMiB: 2048,
+          socketRoot,
+          rootDiskGiB: 8,
+          readonlyDshDirectory,
+          publicImageCache: {
+            directory: join(root, 'cache', cacheManifestSha),
+            manifestSha256: cacheManifestSha,
+          },
+          refreshBoundPublicCache: async () => true,
+          launch: {
+            artifactRoot,
+            probeSha256,
+            organizationId: rc.organizationId,
+            profile: launchProfile,
+            workDisk: workDiskOwner,
+          },
+          runner: async ({ args }) => {
+            switch (args[0]) {
+              case '--version':
+                return 'microsandbox 0.7.16';
+              case 'list':
+                return JSON.stringify(
+                  vmName ? [{ name: vmName, status: vmState }] : [],
+                );
+              case 'create':
+                vmName = args[args.indexOf('--name') + 1]!;
+                vmState = 'Running';
+                return '';
+              case 'inspect':
+                return inspectPayload();
+              case 'exec': {
+                const sep = args.indexOf('--');
+                const cmd = args.slice(sep + 1);
+                if (cmd[0] === READONLY_GUEST_MOUNT_PROBE && onProbeEntered)
+                  await onProbeEntered();
+                return 'job-pg-1';
+              }
+              case 'wait':
+                return JSON.stringify({
+                  code: 0,
+                  timed_out: false,
+                  success: true,
+                });
+              case 'logs':
+                return JSON.stringify({
+                  id: 'job-pg-1',
+                  s: 'stdout',
+                  e: null,
+                  d: [
+                    `98 95 0:44 / ${guestDirectory} ro - virtiofs ${dshTag} ro`,
+                    `99 95 254:48 / ${probeTarget} ro - ext4 /dev/vdd ro`,
+                    '30 22 254:0 / / rw - ext4 /dev/vda rw',
+                    '103 95 254:80 / /work rw,nosuid,nodev - ext4 /dev/vdf rw',
+                    '---allrice-block-devices---',
+                    `vdd 254:48 1 ${probeTag}`,
+                    'vda 254:0 0 vda',
+                    `vdf 254:80 0 ${workTag}`,
+                    '---allrice-visible-mounts---',
+                    `98 ${guestDirectory}`,
+                    `99 ${probeTarget}`,
+                    '103 /work',
+                    '30 /',
+                    '',
+                  ].join('\n'),
+                });
+              default:
+                throw new Error(`Unexpected msb command: ${args.join(' ')}`);
+            }
+          },
+        });
+
+        await native.prepare(binding, mount, signal());
+
+        // Advance logical clock so lease.guard() visibly updates lease_expires_at.
+        let nowMs = Date.now();
+        await store.withLease(
+          rc.actor.id,
+          { now: () => new Date(nowMs), ttlMs: 30_000 },
+          async (lease) => {
+            await native.create(binding, currentReceipt(binding), signal());
+
+            // 1) Normal before-layout attest: outer lease.guard() (UPDATE) runs before/after
+            //    withWorkDisk FOR SHARE, never inside it -> zero self-deadlock, 1 tx, 1 imageinfo.
+            withCurrentCalls = 0;
+            imageinfoCalls = 0;
+            holdDurationsMs.length = 0;
+            const seal1 = await native.attestAccountGuest(
+              { binding, signal: signal(), assertCurrent: () => lease.guard() },
+              launchProfile,
+              { attachedMount: mount, stage: 'before-layout' },
+            );
+            expect(seal1.bwrapSha256).toBe(bwrapSha256);
+            expect(withCurrentCalls).toBe(1);
+            expect(imageinfoCalls).toBe(1);
+            expect(holdDurationsMs).toHaveLength(1);
+            expect(holdDurationsMs[0]!).toBeGreaterThanOrEqual(0);
+            console.info('[pr1-workdisk-for-share-hold-ms]', {
+              uncontendedHoldMs: Math.round(holdDurationsMs[0]! * 100) / 100,
+            });
+
+            // 2) Deterministic interleaving: while FOR SHARE is actively held inside
+            //    attestAccountGuest, fire concurrent lease.guard() (UPDATE lease_expires_at)
+            //    on the lease connection. Verify via pg_stat_activity / pg_blocking_pids
+            //    that PG deterministically blocks the renewal on custodyBackendPid's FOR SHARE
+            //    lock, then release the probe and confirm renewal succeeds cleanly.
+            const leaseAppName = workerNames.at(-1)!;
+            const [beforeRow] =
+              await db`select lease_expires_at from person_virtual_machines where person_id = ${rc.actor.id}`;
+            nowMs += 5_000;
+            let probeGateRelease!: () => void;
+            const probeGate = new Promise<void>((resolve) => {
+              probeGateRelease = resolve;
+            });
+            let probeEnteredResolve!: () => void;
+            const probeEntered = new Promise<void>((resolve) => {
+              probeEnteredResolve = resolve;
+            });
+            onProbeEntered = async () => {
+              probeEnteredResolve();
+              await probeGate;
+            };
+            withCurrentCalls = 0;
+            imageinfoCalls = 0;
+            holdDurationsMs.length = 0;
+
+            const attestPromise = native.attestAccountGuest(
+              { binding, signal: signal(), assertCurrent: () => lease.guard() },
+              launchProfile,
+              { attachedMount: mount, stage: 'before-layout' },
+            );
+            await probeEntered;
+            expect(custodyBackendPid).toBeGreaterThan(0);
+
+            // Fire concurrent renewal on the outer lease connection while FOR SHARE is held.
+            let renewalDone = false;
+            const renewalPromise = lease.guard().then(() => {
+              renewalDone = true;
+            });
+            // Deterministically observe PG blocking leaseAppName on custodyBackendPid's FOR SHARE lock.
+            let blockedByCustody = false;
+            for (let attempt = 0; attempt < 200; attempt += 1) {
+              const waiters = await admin<{ pid: number }[]>`
+                select pid from pg_stat_activity
+                where application_name = ${leaseAppName}
+                  and wait_event_type = 'Lock'
+                  and ${custodyBackendPid}::int = any(pg_blocking_pids(pid))`;
+              if (waiters.length > 0) {
+                blockedByCustody = true;
+                break;
+              }
+              await delay(10);
+            }
+            expect(blockedByCustody).toBe(true);
+            expect(renewalDone).toBe(false);
+
+            probeGateRelease();
+            const [seal2] = await Promise.all([attestPromise, renewalPromise]);
+            expect(seal2.bwrapSha256).toBe(bwrapSha256);
+            expect(renewalDone).toBe(true);
+            expect(withCurrentCalls).toBe(1);
+            expect(imageinfoCalls).toBe(1);
+            expect(holdDurationsMs).toHaveLength(1);
+            expect(holdDurationsMs[0]!).toBeGreaterThanOrEqual(0);
+            console.info('[pr1-workdisk-for-share-hold-ms]', {
+              contendedHoldMs: Math.round(holdDurationsMs[0]! * 100) / 100,
+            });
+            const [afterRow] =
+              await db`select lease_expires_at from person_virtual_machines where person_id = ${rc.actor.id}`;
+            expect(
+              new Date(afterRow!.lease_expires_at).getTime(),
+            ).toBeGreaterThan(new Date(beforeRow!.lease_expires_at).getTime());
+            onProbeEntered = undefined;
+
+            // 3) Reverse contention: another tx holds FOR NO KEY UPDATE on the VM row
+            //    across lock_timeout (500ms) -> withWorkDisk FOR SHARE fails deterministically
+            //    with PG 55P03 (lock_not_available), and succeeds once the lock is released.
+            let releaseWriter!: () => void;
+            const writerGate = new Promise<void>((resolve) => {
+              releaseWriter = resolve;
+            });
+            let writerLockedResolve!: () => void;
+            const writerLocked = new Promise<void>((resolve) => {
+              writerLockedResolve = resolve;
+            });
+            const competingWriter = db.begin(async (tx) => {
+              await tx`select vm_id from person_virtual_machines
+                where person_id = ${rc.actor.id} for no key update`;
+              writerLockedResolve();
+              await writerGate;
+            });
+            await writerLocked;
+            try {
+              await expect(
+                native.attestAccountGuest(
+                  {
+                    binding,
+                    signal: signal(),
+                    assertCurrent: async () => {},
+                  },
+                  launchProfile,
+                  { attachedMount: mount, stage: 'before-layout' },
+                ),
+              ).rejects.toMatchObject({ code: '55P03' });
+            } finally {
+              releaseWriter();
+              await competingWriter;
+            }
+
+            // Once competing row lock releases, attest succeeds again with 1 tx & 1 imageinfo.
+            withCurrentCalls = 0;
+            imageinfoCalls = 0;
+            const seal3 = await native.attestAccountGuest(
+              { binding, signal: signal(), assertCurrent: () => lease.guard() },
+              launchProfile,
+              { attachedMount: mount, stage: 'before-layout' },
+            );
+            expect(seal3.bwrapSha256).toBe(bwrapSha256);
+            expect(withCurrentCalls).toBe(1);
+            expect(imageinfoCalls).toBe(1);
+          },
+        );
+      } finally {
+        await custodyDb.end({ timeout: 2 });
+        if (sandboxBinDir) await chmod(sandboxBinDir, 0o700).catch(() => {});
+        await rm(root, { recursive: true, force: true });
+        await rm(socketRoot, { recursive: true, force: true });
+      }
     });
   },
 );
