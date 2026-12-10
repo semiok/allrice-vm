@@ -716,7 +716,7 @@ function ArticleDetail({
         data-brand-media-article-body
         style={{ minBlockSize: bodyPending ? pendingBodyHeight : undefined }}
       >
-        <h2 ref={title} tabIndex={-1}>
+        <h2 ref={title} tabIndex={-1} data-brand-media-article-heading="">
           {article.title}
         </h2>
         {body?.kind === 'text' ? (
@@ -1063,6 +1063,9 @@ function BrandMediaWorkspaceContent({
   const composition = useBrandMediaComposition();
   const focusArticle = useRef<HTMLElement | null>(null);
   const pendingTopicFocus = useRef<string | undefined>(undefined);
+  const pendingTransitionFocus = useRef<'article' | 'calendar' | undefined>(
+    undefined,
+  );
   const inFlight = useRef(false);
   const topicFormId = useId();
   const publishFormId = useId();
@@ -1312,6 +1315,18 @@ function BrandMediaWorkspaceContent({
       pendingTopicFocus.current = undefined;
       return created;
     }
+    if (pendingTransitionFocus.current === 'article') {
+      const heading = root?.querySelector<HTMLElement>(
+        '[data-brand-media-article-heading]',
+      );
+      if (heading?.isConnected) return heading;
+    }
+    if (pendingTransitionFocus.current === 'calendar') {
+      const activeTab = root?.querySelector<HTMLElement>(
+        '[role="tab"][aria-selected="true"]',
+      );
+      if (activeTab?.isConnected) return activeTab;
+    }
     if (trigger?.isConnected) return trigger;
     const control = trigger?.dataset.brandMediaReturn;
     return (
@@ -1324,6 +1339,35 @@ function BrandMediaWorkspaceContent({
       null
     );
   }, []);
+
+  useEffect(() => {
+    if (operation || !pendingTransitionFocus.current) return;
+    const targetKind = pendingTransitionFocus.current;
+    const frame = requestAnimationFrame(() => {
+      if (panel.signal.aborted) return;
+      const root = surface.current;
+      const target =
+        targetKind === 'article'
+          ? (root?.querySelector<HTMLElement>(
+              '[data-brand-media-article-heading]',
+            ) ??
+            root?.querySelector<HTMLElement>(
+              '[role="tab"][aria-selected="true"]',
+            ))
+          : root?.querySelector<HTMLElement>(
+              '[role="tab"][aria-selected="true"]',
+            );
+      const active = document.activeElement;
+      if (
+        target?.isConnected &&
+        (!active || active === document.body || !active.isConnected)
+      ) {
+        target.focus({ preventScroll: true });
+      }
+      pendingTransitionFocus.current = undefined;
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [operation, article?.revision, list, tab, panel.signal]);
 
   useEffect(() => {
     const button = surface.current?.querySelector<HTMLButtonElement>(
@@ -1383,7 +1427,10 @@ function BrandMediaWorkspaceContent({
   }
 
   function openOperation(next: Operation) {
-    if (!operation) pendingTopicFocus.current = undefined;
+    if (!operation) {
+      pendingTopicFocus.current = undefined;
+      pendingTransitionFocus.current = undefined;
+    }
     setError('');
     setNeedsRevision(false);
     setOperation(next);
@@ -1749,6 +1796,16 @@ function BrandMediaWorkspaceContent({
         delete uploadRetry.pending;
       panel.signal.throwIfAborted();
       if (result.kind === 'article') {
+        if (
+          operation.kind === 'unschedule' ||
+          operation.kind === 'publish' ||
+          operation.kind === 'unpublish'
+        ) {
+          pendingTransitionFocus.current =
+            operation.kind === 'unschedule' && operation.fromCalendar
+              ? 'calendar'
+              : 'article';
+        }
         refresh(
           operation.kind === 'topic'
             ? ['topics', 'articles', 'article', 'calendar']
@@ -1893,26 +1950,36 @@ function BrandMediaWorkspaceContent({
               operation.input.articleId,
               operation.input.requestId,
             ))));
+  const refreshedArticle =
+    operation && 'article' in operation && operation.article
+      ? article?.id === operation.article.id
+        ? article
+        : operation.kind === 'unschedule' &&
+            operation.fromCalendar &&
+            list?.view === 'calendar'
+          ? list.items.find((item) => item.id === operation.article.id)
+          : undefined
+      : undefined;
   const latestArticle =
     operation &&
-    article &&
+    refreshedArticle &&
     'article' in operation &&
     operation.article &&
-    article.id === operation.article.id &&
+    refreshedArticle.id === operation.article.id &&
     (operation.kind === 'schedule' ||
     operation.kind === 'upload' ||
     (operation.kind === 'ai' && operation.input.operation === 'image')
-      ? article.publication.state !== 'published'
+      ? refreshedArticle.publication.state !== 'published'
       : operation.kind === 'unschedule' || operation.kind === 'publish'
-        ? article.publication.state === 'scheduled'
+        ? refreshedArticle.publication.state === 'scheduled'
         : operation.kind === 'unpublish'
-          ? article.publication.state === 'published'
+          ? refreshedArticle.publication.state === 'published'
           : operation.kind === 'export'
-            ? (article.publication.state === 'scheduled' ||
-                article.publication.state === 'published') &&
-              Boolean(article.body)
+            ? (refreshedArticle.publication.state === 'scheduled' ||
+                refreshedArticle.publication.state === 'published') &&
+              Boolean(refreshedArticle.body)
             : false)
-      ? article
+      ? refreshedArticle
       : undefined;
 
   function adoptRevision() {
@@ -2923,6 +2990,7 @@ function BrandMediaWorkspaceContent({
           {publishOp && (
             <form
               id={publishFormId}
+              noValidate
               className={css['topic-fields']}
               onSubmit={(event) => {
                 event.preventDefault();

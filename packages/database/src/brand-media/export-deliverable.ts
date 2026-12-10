@@ -1,10 +1,14 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type postgres from 'postgres';
+import { z } from 'zod';
 import {
   BrandMediaAiTicketSchema,
   BrandMediaExportInputSchema,
   BrandMediaExportReceiptSchema,
   BrandMediaExportResultSchema,
+  BrandMediaFileSchema,
+  BrandMediaImagesSchema,
+  BrandMediaReferencesSchema,
   ContentOwnershipSchema,
   DEntryIdentitySchema,
   brandMediaRelease,
@@ -28,10 +32,7 @@ import { isPlatformAdmin } from '../platform-authority.ts';
 import { requireEmployeePanelsAccess } from '../employee-panels-access.ts';
 import { getEmployeeInstance } from '../employees/employee-instances.ts';
 import { readDEntryReleasePolicy } from '../d-entry-release-policy.ts';
-import {
-  EmployeeModuleError,
-  requireEmployeeModuleBinding,
-} from '../employees/employee-module-bindings.ts';
+import { requireEmployeeModuleBinding } from '../employees/employee-module-bindings.ts';
 import { employeeAccessTransaction } from '../employees/employee-access-cancellation.ts';
 import {
   BrandContentError,
@@ -54,7 +55,7 @@ import {
   brandMediaAiDeliveryPrefix,
 } from './account-root.ts';
 import { readBrandMediaSourceDeadline } from './delivery-access.ts';
-import { BrandMediaError, brandMediaFail as fail } from './errors.ts';
+import { brandMediaFail as fail } from './errors.ts';
 import { readArticle, readTopic, type BrandMediaScope } from './repository.ts';
 import type { DEntryBrandMediaAccess } from './server-wiring.ts';
 
@@ -63,6 +64,26 @@ type Db = ReturnType<typeof getDatabase>;
 
 type ImageFormat = 'png' | 'jpeg' | 'webp';
 type ImageMediaType = 'image/png' | 'image/jpeg' | 'image/webp';
+
+const BrandMediaExportFrozenSourcesSchema = z
+  .object({
+    body: BrandMediaFileSchema,
+    images: BrandMediaImagesSchema,
+    references: BrandMediaReferencesSchema,
+    topicReferences: BrandMediaReferencesSchema,
+  })
+  .strict();
+
+type BrandMediaExportFrozenSources = z.infer<
+  typeof BrandMediaExportFrozenSourcesSchema
+>;
+
+const BrandMediaExportStoredRecordSchema = z
+  .object({
+    receipt: BrandMediaExportReceiptSchema,
+    frozenSources: BrandMediaExportFrozenSourcesSchema,
+  })
+  .strict();
 
 type SourceFileRequirement = {
   objectId: string;
@@ -104,35 +125,16 @@ const sha256Hex = (data: string | Uint8Array) =>
 const sha256Checksum = (data: string | Uint8Array): StorageObject['checksum'] =>
   `sha256:${sha256Hex(data)}`;
 
-function deterministicExportObjectId(
-  scope: BrandMediaScope,
-  requestId: string,
-  slot: string,
-) {
-  const hash = sha256Hex(
-    JSON.stringify([
-      'brand-media-export',
-      scope.organizationId,
-      scope.workspaceId,
-      scope.ownerId,
-      scope.instanceId,
-      requestId,
-      slot,
-    ]),
-  );
-  return `${hash.slice(0, 8)}-${hash.slice(8, 12)}-8${hash.slice(13, 16)}-8${hash.slice(17, 20)}-${hash.slice(20, 32)}`;
-}
-
 /** Clean an article title into a safe cross-platform filename stem without
- * splitting surrogate pairs or allowing path traversal/dotfile names. */
+ * splitting surrogate pairs, keeping backticks, or allowing path traversal/dotfile names. */
 export function sanitizeBrandMediaExportStem(title: string): string {
   let stripped = '';
   for (const point of title) {
     const code = point.codePointAt(0) ?? 0;
-    stripped += code < 0x20 || code === 0x7f ? ' ' : point;
+    stripped += code < 0x20 || (code >= 0x7f && code <= 0x9f) ? ' ' : point;
   }
   const cleaned = stripped
-    .replace(/[\\/:*?"<>|]+/g, ' ')
+    .replace(/[\\/:*?"<>|`]+/g, ' ')
     .replace(/\s+/g, ' ')
     .replace(/^[.\s]+|[.\s]+$/g, '');
   let stem = '';
@@ -187,7 +189,12 @@ export function renderBrandMediaExportMarkdown(
 ): string {
   const normalized = rawBody.replace(/\r\n?/g, '\n').trim();
   if (!normalized) fail('body_required');
-  const titleHeading = `# ${article.title}`;
+  const safeTitle =
+    article.title
+      .replace(/[\r\n\t]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim() || sanitizeBrandMediaExportStem(article.title);
+  const titleHeading = `# ${safeTitle}`;
   let bodyContent = normalized;
   if (
     bodyContent === titleHeading ||
@@ -215,7 +222,8 @@ export function renderBrandMediaExportMarkdown(
     const lines = imageEntries.map((entry, index) => {
       const label = entry.role === 'cover' ? '封面图' : `配图 ${index}`;
       const origin = entry.source === 'generated' ? 'AI 生成' : '用户上传';
-      return `${index + 1}. ${label}：\`${entry.fileName}\`（${origin}）`;
+      const safeName = entry.fileName.replace(/`/g, '');
+      return `${index + 1}. ${label}：\`${safeName}\`（${origin}）`;
     });
     sections.push(
       `## 关联配图\n\n以下配图已随本文同步导出至当前对话「交付成果」与个人文件台（共 ${imageEntries.length} 张；若存在同名文件将自动编号）：\n\n${lines.join('\n')}`,
@@ -240,6 +248,17 @@ function toStorageObject(row: SourceStorageRow): StorageObject {
   };
 }
 
+function assertRequestLive(
+  access: DEntryBrandMediaAccess,
+  assertLogin?: () => void,
+  assertSourcesDeadline?: () => void,
+) {
+  access.signal.throwIfAborted();
+  access.assertLive?.();
+  assertLogin?.();
+  assertSourcesDeadline?.();
+}
+
 async function readLoginDeadline(tx: Tx, context: BrandContentIdentity) {
   const checkedAt = performance.now();
   const [login] = await tx<{ ms: number }[]>`select
@@ -262,7 +281,7 @@ async function authorizeExportAccess(
   access: DEntryBrandMediaAccess,
   lock: boolean,
 ) {
-  access.signal.throwIfAborted();
+  assertRequestLive(access);
   if (
     context.actor.type !== 'user' ||
     !context.sessionId ||
@@ -333,7 +352,7 @@ async function authorizeExportAccess(
     lock,
   );
   const assertLogin = await readLoginDeadline(tx, context);
-  access.signal.throwIfAborted();
+  assertRequestLive(access, assertLogin);
   return { scope, principal, assertLogin };
 }
 
@@ -359,93 +378,63 @@ function mergeFileRequirement(
   existing.mustAllowWebp &&= req.mustAllowWebp;
 }
 
-/** O(1) SQL batch source authorization for article export.
- * Enforces every ACL, policy, version, session, image-operation, knowledge
- * reference and recursive brand-media:ai-delivery source check fail-closed. */
-async function assertExportArticleSources(
+/** Single-pass O(1) SQL source authorization for export & replay.
+ * 1) Lock-free WITH RECURSIVE CTE expands arbitrary-depth AI lineage in 1 query.
+ * 2) In-memory 3-color DFS detects any cycle fail-closed (no depth cap, no fail-open).
+ * 3) Single sorted lock pass follows the exact repository global lock order
+ *    (matching server-wiring.ts:2019-2235) with zero cross-wave inversion. */
+async function assertExportSources(
   tx: Tx,
   context: BrandContentIdentity,
   principal: ContentPrincipal,
   scope: BrandMediaScope,
-  article: BrandMediaArticle,
+  frozen: BrandMediaExportFrozenSources,
   lock: boolean,
+  extraExportedIds: readonly string[] = [],
 ) {
-  if (!article.body) fail('body_required');
-  const topic = await readTopic(tx, scope, article.topicId, false);
-  const allObjects = new Map<string, StorageObject>();
-  const checkedFiles = new Map<string, SourceFileRequirement>();
-  const checkedRefKeys = new Set<string>();
-  const visitedAiRuns = new Set<string>();
-  const deadlineObjects = new Set<string>();
-  const deadlineRevisions = new Set<string>();
+  const fileReqs = new Map<string, SourceFileRequirement>();
+  const refReqs = new Map<string, string>(); // revisionId -> expected sourceId
 
-  let pendingFiles = new Map<string, SourceFileRequirement>();
-  let pendingRefs = new Map<string, { sourceId: string; revisionId: string }>();
-
-  const enqueueFile = (req: SourceFileRequirement) => {
-    const prior = checkedFiles.get(req.objectId);
-    if (prior) {
-      if (prior.checksum !== req.checksum) fail('source_changed');
-      if (prior.versionId && req.versionId && prior.versionId !== req.versionId)
+  const addRefPin = (pin: BrandMediaArticle['references'][number]) => {
+    if (pin.origin === 'reference') {
+      const priorSource = refReqs.get(pin.revisionId);
+      if (priorSource && priorSource !== pin.sourceId) {
         fail('source_reference_invalid');
-      const needsStricterCheck =
-        (req.versionId && !prior.versionId) ||
-        (req.mustBeUpload && !prior.mustBeUpload) ||
-        (req.mustBeImage && !prior.mustBeImage) ||
-        (!req.mustAllowWebp && prior.mustAllowWebp);
-      if (!needsStricterCheck) return;
-      mergeFileRequirement(pendingFiles, {
-        objectId: req.objectId,
-        checksum: prior.checksum,
-        versionId: prior.versionId ?? req.versionId,
-        mustBeUpload: prior.mustBeUpload || req.mustBeUpload,
-        mustBeImage: prior.mustBeImage || req.mustBeImage,
-        mustAllowWebp: prior.mustAllowWebp && req.mustAllowWebp,
-      });
+      }
+      refReqs.set(pin.revisionId, pin.sourceId);
       return;
     }
-    mergeFileRequirement(pendingFiles, req);
-  };
-
-  const queueRefPin = (pin: BrandMediaArticle['references'][number]) => {
-    if (pin.origin === 'reference') {
-      const key = `${pin.sourceId}:${pin.revisionId}`;
-      if (!checkedRefKeys.has(key))
-        pendingRefs.set(pin.revisionId, {
-          sourceId: pin.sourceId,
-          revisionId: pin.revisionId,
-        });
-    } else if (pin.origin === 'upload') {
-      enqueueFile({
+    if (pin.origin === 'upload') {
+      mergeFileRequirement(fileReqs, {
         objectId: pin.file.objectId,
         checksum: pin.file.checksum,
         mustBeUpload: true,
         mustBeImage: false,
         mustAllowWebp: true,
       });
-    } else {
-      enqueueFile({
-        objectId: pin.file.objectId,
-        versionId: pin.file.versionId,
-        checksum: pin.file.checksum,
-        mustBeUpload: false,
-        mustBeImage: false,
-        mustAllowWebp: true,
-      });
+      return;
     }
+    mergeFileRequirement(fileReqs, {
+      objectId: pin.file.objectId,
+      versionId: pin.file.versionId,
+      checksum: pin.file.checksum,
+      mustBeUpload: false,
+      mustBeImage: false,
+      mustAllowWebp: true,
+    });
   };
 
-  enqueueFile({
-    objectId: article.body.objectId,
-    versionId: article.body.versionId,
-    checksum: article.body.checksum,
+  mergeFileRequirement(fileReqs, {
+    objectId: frozen.body.objectId,
+    versionId: frozen.body.versionId,
+    checksum: frozen.body.checksum,
     mustBeUpload: false,
     mustBeImage: false,
     mustAllowWebp: true,
   });
-  for (const image of article.images) {
+  for (const image of frozen.images) {
     if ('origin' in image) {
-      enqueueFile({
+      mergeFileRequirement(fileReqs, {
         objectId: image.file.objectId,
         checksum: image.file.checksum,
         mustBeUpload: true,
@@ -453,7 +442,7 @@ async function assertExportArticleSources(
         mustAllowWebp: false,
       });
     } else {
-      enqueueFile({
+      mergeFileRequirement(fileReqs, {
         objectId: image.file.objectId,
         versionId: image.file.versionId,
         checksum: image.file.checksum,
@@ -463,378 +452,497 @@ async function assertExportArticleSources(
       });
     }
   }
-  for (const pin of [...article.references, ...topic.references])
-    queueRefPin(pin);
+  for (const pin of [...frozen.references, ...frozen.topicReferences]) {
+    addRefPin(pin);
+  }
 
-  const maxWaves = 8;
-  for (
-    let wave = 0;
-    wave < maxWaves && (pendingFiles.size > 0 || pendingRefs.size > 0);
-    wave++
-  ) {
-    const waveFiles = pendingFiles;
-    const waveRefs = pendingRefs;
-    pendingFiles = new Map();
-    pendingRefs = new Map();
+  const seedFileIds = [...fileReqs.keys()].sort();
 
-    // 1. Batch verify knowledge references in this wave (O(1) SQL).
-    if (waveRefs.size > 0) {
-      const refIds = [...waveRefs.keys()];
-      for (const revisionId of refIds) deadlineRevisions.add(revisionId);
-      const locators = await tx<
-        { id: string; source_id: string; publication: boolean }[]
-      >`
-        select r.id, s.id as source_id, s.publication_kind is not null as publication
-        from allrice_knowledge_revisions r
-        join allrice_knowledge_sources s on s.id=r.knowledge_source_id
-        where r.id=any(${refIds}::uuid[]) and r.file_object_id is not null and r.status='published'
-          and (s.organization_id=${scope.organizationId}
-            or (s.publication_kind is null and s.ownership->>'scope'='platform'))`;
-      const locatorById = new Map(locators.map((row) => [row.id, row]));
-      for (const [revisionId, expected] of waveRefs) {
-        const found = locatorById.get(revisionId);
-        if (!found) fail('source_unavailable');
-        if (found.source_id !== expected.sourceId)
-          fail('source_reference_invalid');
+  // Step 1: Single lock-free WITH RECURSIVE query expands all reachable AI
+  // delivery lineage (arbitrary depth, UNION deduplicates diamond DAGs).
+  const lineageRows = await tx<
+    {
+      object_id: string;
+      version_id: string;
+      artifact_run_id: string | null;
+      artifact_request_id: string;
+      ai_ticket: unknown;
+    }[]
+  >`
+    with recursive reachable(object_id) as (
+      select id from unnest(${seedFileIds}::uuid[]) as seed(id)
+      union
+      select child.id
+      from reachable r
+      join allrice_deliverable_versions dv on dv.object_id=r.object_id
+        and dv.organization_id=${scope.organizationId}
+        and dv.workspace_id=${scope.workspaceId}
+        and dv.owner_id=${scope.ownerId}
+      join allrice_workbench_artifacts a on a.version_id=dv.id
+        and a.organization_id=dv.organization_id
+        and a.workspace_id=dv.workspace_id
+        and a.owner_id=dv.owner_id
+        and a.request_id like ${brandMediaAiDeliveryPattern}
+      join allrice_d_entry_task_queue q on q.id=a.run_id and q.source='prompt'
+        and q.organization_id=a.organization_id
+        and q.workspace_id=a.workspace_id
+        and q.person_id=a.owner_id
+      cross join lateral (
+        select case
+          when (q.input#>>'{brandMediaAi,sources,body,objectId}') ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+          then (q.input#>>'{brandMediaAi,sources,body,objectId}')::uuid
+          else null
+        end as id
+        union
+        select case
+          when (pin->'file'->>'objectId') ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+          then (pin->'file'->>'objectId')::uuid
+          else null
+        end as id
+        from jsonb_array_elements(
+          coalesce(q.input#>'{brandMediaAi,sources,references}', '[]'::jsonb)
+          || coalesce(q.input#>'{brandMediaAi,sources,topicReferences}', '[]'::jsonb)
+        ) as pin
+      ) child
+      where child.id is not null
+    )
+    select dv.object_id, dv.id as version_id, a.run_id as artifact_run_id,
+      a.request_id as artifact_request_id, q.input->'brandMediaAi' as ai_ticket
+    from reachable r
+    join allrice_deliverable_versions dv on dv.object_id=r.object_id
+      and dv.organization_id=${scope.organizationId}
+      and dv.workspace_id=${scope.workspaceId}
+      and dv.owner_id=${scope.ownerId}
+    join allrice_workbench_artifacts a on a.version_id=dv.id
+      and a.organization_id=dv.organization_id
+      and a.workspace_id=dv.workspace_id
+      and a.owner_id=dv.owner_id
+      and a.request_id like ${brandMediaAiDeliveryPattern}
+    left join allrice_d_entry_task_queue q on q.id=a.run_id and q.source='prompt'
+      and q.organization_id=a.organization_id
+      and q.workspace_id=a.workspace_id
+      and q.person_id=a.owner_id
+    order by dv.object_id, dv.id`;
+
+  // Step 2: Validate every reachable AI ticket & run 3-color DFS to reject any
+  // cycle fail-closed while merging all transitive file/reference requirements.
+  const aiByObject = new Map<string, (typeof lineageRows)[number][]>();
+  const verifiedAiVersionIds = new Set<string>();
+  const parsedTickets = new Map<
+    string,
+    NonNullable<ReturnType<typeof BrandMediaAiTicketSchema.safeParse>['data']>
+  >();
+  for (const row of lineageRows) {
+    const ticket = BrandMediaAiTicketSchema.safeParse(row.ai_ticket).data;
+    if (
+      !ticket?.sources ||
+      ticket.input.operation === 'topics' ||
+      ticket.identity.organizationId !== scope.organizationId ||
+      ticket.identity.workspaceId !== scope.workspaceId ||
+      ticket.identity.personId !== scope.ownerId ||
+      ticket.identity.employeeInstanceId !== scope.instanceId
+    ) {
+      throw new DataAccessError('authorization_denied');
+    }
+    parsedTickets.set(row.version_id, ticket);
+    verifiedAiVersionIds.add(row.version_id);
+    const list = aiByObject.get(row.object_id);
+    if (list) list.push(row);
+    else aiByObject.set(row.object_id, [row]);
+  }
+
+  const dfsState = new Map<string, 'visiting' | 'visited'>();
+  const visitObject = (objectId: string) => {
+    const current = dfsState.get(objectId);
+    if (current === 'visiting') {
+      throw new DataAccessError('authorization_denied');
+    }
+    if (current === 'visited') return;
+    dfsState.set(objectId, 'visiting');
+    const aiRows = aiByObject.get(objectId) ?? [];
+    for (const row of aiRows) {
+      const ticket = parsedTickets.get(row.version_id)!;
+      const children: string[] = [];
+      if (ticket.sources?.body) {
+        mergeFileRequirement(fileReqs, {
+          objectId: ticket.sources.body.objectId,
+          versionId: ticket.sources.body.versionId,
+          checksum: ticket.sources.body.checksum,
+          mustBeUpload: false,
+          mustBeImage: false,
+          mustAllowWebp: true,
+        });
+        children.push(ticket.sources.body.objectId);
       }
-      const sourceIds = [
-        ...new Set(locators.map(({ source_id }) => source_id)),
-      ];
-      if (lock) {
-        await tx`select a.id from allrice_company_assets a
-          join allrice_company_asset_publications p on a.id=p.asset_id
-          join allrice_knowledge_revisions r on r.legacy_company_revision_id=p.revision_id
-            and r.legacy_company_asset_id=a.id
-          where r.id=any(${refIds}::uuid[]) order by a.id for share of a,p`;
-        const origins = await tx<{ id: string }[]>`
+      for (const pin of [
+        ...(ticket.sources?.references ?? []),
+        ...(ticket.sources?.topicReferences ?? []),
+      ]) {
+        addRefPin(pin);
+        if (pin.origin !== 'reference') {
+          children.push(pin.file.objectId);
+        }
+      }
+      for (const childId of children) {
+        visitObject(childId);
+      }
+    }
+    dfsState.set(objectId, 'visited');
+  };
+  for (const seedId of seedFileIds) {
+    visitObject(seedId);
+  }
+
+  const allRefIds = [...refReqs.keys()].sort();
+  const allSourceFileIds = [...fileReqs.keys()].sort();
+  const extraExportedSet = new Set(extraExportedIds);
+  const allFileIds = [
+    ...new Set([...allSourceFileIds, ...extraExportedIds]),
+  ].sort();
+
+  // Step 3: Single-round global-lock-order authorization (exact parity with
+  // server-wiring.ts:2019-2235). Zero cross-wave lock inversion.
+  let allRefSourceIds: string[] = [];
+  if (allRefIds.length > 0) {
+    const locators = await tx<
+      { id: string; source_id: string; publication: boolean }[]
+    >`
+      select r.id, s.id as source_id, s.publication_kind is not null as publication
+      from allrice_knowledge_revisions r
+      join allrice_knowledge_sources s on s.id=r.knowledge_source_id
+      where r.id=any(${allRefIds}::uuid[]) and r.file_object_id is not null and r.status='published'
+        and (s.organization_id=${scope.organizationId}
+          or (s.publication_kind is null and s.ownership->>'scope'='platform'))`;
+    const locatorById = new Map(locators.map((row) => [row.id, row]));
+    for (const [revisionId, expectedSourceId] of refReqs) {
+      const found = locatorById.get(revisionId);
+      if (!found) fail('source_unavailable');
+      if (found.source_id !== expectedSourceId)
+        fail('source_reference_invalid');
+    }
+    allRefSourceIds = [
+      ...new Set(locators.map(({ source_id }) => source_id)),
+    ].sort();
+  }
+
+  if (lock) {
+    if (allRefIds.length > 0) {
+      await tx`select a.id from allrice_company_assets a
+        join allrice_company_asset_publications p on a.id=p.asset_id
+        join allrice_knowledge_revisions r on r.legacy_company_revision_id=p.revision_id
+          and r.legacy_company_asset_id=a.id
+        where r.id=any(${allRefIds}::uuid[]) order by a.id for share of a,p`;
+    }
+    const origins = allRefSourceIds.length
+      ? await tx<{ id: string }[]>`
           select origin_object_id as id from allrice_workbench_reference_bindings
-            where source_id=any(${sourceIds}::uuid[]) and organization_id=${scope.organizationId}
+            where source_id=any(${allRefSourceIds}::uuid[]) and organization_id=${scope.organizationId}
           union
           select v.object_id from allrice_knowledge_revisions r
             join allrice_deliverable_versions v on v.id=r.source_artifact_version_id
               and v.organization_id=r.organization_id
-            where r.knowledge_source_id=any(${sourceIds}::uuid[])
-              and v.organization_id=${scope.organizationId}`;
-        const originIds = origins.map(({ id }) => id);
-        if (originIds.length > 0) {
-          await tx`select m.id from allrice_memberships m
-            where m.user_id=${scope.ownerId} and m.organization_id=${scope.organizationId} and m.active
-              and m.workspace_id<>${scope.workspaceId}
-              and exists(select 1 from allrice_storage_objects o where o.id=any(${originIds}::uuid[])
-                and o.workspace_id=m.workspace_id and o.organization_id=m.organization_id)
-            order by m.id for share`;
-          await tx`select object_id from allrice_workbench_file_policies
-            where organization_id=${scope.organizationId} and (
-              object_id=any(${originIds}::uuid[])
-              or reference_source_id in (select knowledge_source_id
-                from allrice_knowledge_revisions where file_object_id=any(${originIds}::uuid[]))
-              or series_id in (select series_id from allrice_deliverable_versions where object_id=any(${originIds}::uuid[]))
-            ) order by object_id for share`;
-          await tx`select o.id from allrice_storage_objects o
-            join allrice_workspaces w on w.id=o.workspace_id
-            where o.id=any(${originIds}::uuid[]) and o.organization_id=${scope.organizationId}
-            order by o.id for share of o,w`;
-        }
-        await tx`select source_id from allrice_workbench_reference_bindings
-          where source_id=any(${sourceIds}::uuid[]) and organization_id=${scope.organizationId}
-          order by source_id for share`;
-        const sources = await tx<{ ownership: unknown }[]>`
-          select ownership from allrice_knowledge_sources
-          where id=any(${sourceIds}::uuid[]) order by id for share`;
-        const departments = new Set(
-          principal.departmentId ? [principal.departmentId] : [],
-        );
-        for (const { ownership } of sources) {
-          const parsed = ContentOwnershipSchema.safeParse(ownership).data;
-          if (
-            parsed?.scope === 'department' &&
-            parsed.organizationId === scope.organizationId
-          )
-            departments.add(parsed.departmentId);
-        }
-        if (departments.size > 0) {
-          await tx`select id from allrice_departments where organization_id=${scope.organizationId}
-            and id=any(${[...departments]}::uuid[]) order by id for share`;
-        }
-        await tx`select object_id from allrice_workbench_file_policies
-          where reference_source_id=any(${sourceIds}::uuid[]) and organization_id=${scope.organizationId}
-          order by object_id for share`;
-        await tx`select id from allrice_knowledge_revisions
-          where id=any(${refIds}::uuid[]) and knowledge_source_id=any(${sourceIds}::uuid[])
-          order by id for share`;
-      }
-      const processing = await tx<{ revision_id: string; state: string }[]>`
-        select revision_id, state from allrice_knowledge_processing
-        where revision_id=any(${refIds}::uuid[]) order by revision_id
-        ${lock ? tx`for share` : tx``}`;
-      const stateByRev = new Map(
-        processing.map(({ revision_id, state }) => [revision_id, state]),
-      );
-      const readyRefs = await tx<
-        {
-          id: string;
-          source_id: string;
-          publication: boolean;
-          definition: unknown;
-          checksum: string;
-          size_bytes: number | string;
-        }[]
-      >`
-        select r.id, s.id as source_id, s.publication_kind is not null as publication,
-          r.definition, o.checksum, o.size_bytes
-        from allrice_knowledge_revisions r
-        join allrice_knowledge_sources s on s.id=r.knowledge_source_id and s.status='active'
-        join allrice_storage_objects o on o.id=r.file_object_id and o.state='ready'
-          and o.deleted_at is null and o.immutable
-          and (o.retention_until is null or o.retention_until>clock_timestamp())
-        where r.id=any(${refIds}::uuid[]) and r.status='published'
-          and (s.organization_id=${scope.organizationId}
-            or (s.publication_kind is null and s.ownership->>'scope'='platform'))
-          and (s.legacy_company_asset_id is null or exists(
-            select 1 from allrice_company_assets a
-            join allrice_company_asset_publications p
-              on p.asset_id=a.id and p.revision_id=r.legacy_company_revision_id
-            join allrice_company_asset_revisions cr on cr.asset_id=a.id and cr.id=p.revision_id
-            where a.id=r.legacy_company_asset_id and a.id=s.legacy_company_asset_id
-              and a.kind='template' and a.state='published' and cr.snapshot_object_id=o.id
-              and o.organization_id=cr.organization_id and o.retention_until is null
-              and cr.file_metadata->>'checksum'=o.checksum
-              and (cr.file_metadata->>'sizeBytes')::bigint=o.size_bytes
-              and cr.file_metadata->>'mediaType'=o.media_type
-          ))
-        order by s.id, r.id ${lock ? tx`for share of o` : tx``}`;
-      const activeSources = new Set(
-        (
-          await readDeliverableReferenceRevisions(
-            tx,
-            { ...context, workspaceId: scope.workspaceId },
-            principal,
-            sourceIds,
-          )
-        )
-          .filter(({ status }) => status === 'active')
-          .map(({ sourceId }) => sourceId),
-      );
-      const readyById = new Map(readyRefs.map((row) => [row.id, row]));
-      for (const [revisionId, expected] of waveRefs) {
-        const row = readyById.get(revisionId);
-        if (
-          !row ||
-          row.source_id !== expected.sourceId ||
-          !activeSources.has(row.source_id) ||
-          !Object.values(
-            projectReferenceReadCapabilities(true, row.publication, {
-              ...row,
-              size_bytes: Number(row.size_bytes),
-              state: stateByRev.get(row.id),
-            }),
-          ).some(Boolean)
-        ) {
-          fail('source_unavailable');
-        }
-        checkedRefKeys.add(`${expected.sourceId}:${revisionId}`);
-      }
+            where r.knowledge_source_id=any(${allRefSourceIds}::uuid[])
+              and v.organization_id=${scope.organizationId}`
+      : [];
+    const originIds = origins.map(({ id }) => id).sort();
+    const policyFileIds = [...new Set([...allFileIds, ...originIds])].sort();
+    if (originIds.length > 0) {
+      await tx`select m.id from allrice_memberships m
+        where m.user_id=${scope.ownerId} and m.organization_id=${scope.organizationId} and m.active
+          and m.workspace_id<>${scope.workspaceId}
+          and exists(select 1 from allrice_storage_objects o where o.id=any(${originIds}::uuid[])
+            and o.workspace_id=m.workspace_id and o.organization_id=m.organization_id)
+        order by m.id for share`;
     }
-
-    // 2. Batch verify files (body + images + file/upload pins + AI ticket inputs) in O(1) SQL.
-    if (waveFiles.size > 0) {
-      const fileIds = [...waveFiles.keys()];
-      for (const objectId of fileIds) deadlineObjects.add(objectId);
-      if (lock) {
-        await tx`select object_id from allrice_workbench_file_policies
-          where organization_id=${scope.organizationId} and (
-            object_id=any(${fileIds}::uuid[])
-            or reference_source_id in (select knowledge_source_id
-              from allrice_knowledge_revisions where file_object_id=any(${fileIds}::uuid[]))
-            or series_id in (select series_id from allrice_deliverable_versions where object_id=any(${fileIds}::uuid[]))
-          ) order by object_id for share`;
-      }
-      const policies = await readWorkbenchFilePolicies(tx, principal, fileIds);
-      for (const objectId of fileIds) {
-        if (policies.get(objectId)?.canRead === false)
-          throw new DataAccessError('authorization_denied');
-      }
-      const storageRows = await tx<SourceStorageRow[]>`
-        select o.id, o.organization_id, o.workspace_id, o.owner_id, o.object_key,
-          o.category, o.media_type, o.size_bytes, o.checksum, o.immutable,
-          o.retention_until, o.deleted_at
-        from allrice_storage_objects o
-        join allrice_workspaces w on w.id=o.workspace_id and w.archived_at is null
-        where o.id=any(${fileIds}::uuid[])
-          and o.organization_id=${scope.organizationId}
-          and o.workspace_id=${scope.workspaceId}
-          and o.owner_id=${scope.ownerId}
-          and o.state='ready' and o.deleted_at is null and o.immutable
-          and (o.retention_until is null or o.retention_until>clock_timestamp())
-          and not exists(select 1 from allrice_knowledge_revisions r where r.file_object_id=o.id)
-          and not exists(select 1 from allrice_company_asset_revisions r where r.snapshot_object_id=o.id)
-          and not exists(select 1 from allrice_company_asset_materials m where m.object_id=o.id)
-          and not exists(select 1 from allrice_company_run_assets a where a.material_object_id=o.id)
-        order by o.id ${lock ? tx`for share of o,w` : tx``}`;
-      const storageById = new Map(storageRows.map((row) => [row.id, row]));
-
-      if (lock) {
-        await tx`select s.id from allrice_chat_sessions s
-          join allrice_deliverable_versions dv on dv.session_id=s.id
-            and dv.organization_id=s.organization_id and dv.workspace_id=s.workspace_id and dv.owner_id=s.owner_id
-          where dv.object_id=any(${fileIds}::uuid[]) and s.organization_id=${scope.organizationId}
-            and s.workspace_id=${scope.workspaceId} and s.owner_id=${scope.ownerId}
-          order by s.id for share of s`;
-        await tx`select a.version_id from allrice_workbench_artifacts a
-          join allrice_deliverable_versions dv on dv.id=a.version_id
-            and dv.organization_id=a.organization_id and dv.workspace_id=a.workspace_id and dv.owner_id=a.owner_id
-          where dv.object_id=any(${fileIds}::uuid[]) and a.organization_id=${scope.organizationId}
-            and a.workspace_id=${scope.workspaceId} and a.owner_id=${scope.ownerId}
-          order by a.version_id for share of a`;
-      }
-      const versionRows = await tx<
-        {
-          id: string;
-          object_id: string;
-          session_id: string | null;
-          platform_test_run_id: string | null;
-          session_ok: boolean;
-          provenance_kind: string | null;
-          artifact_run_id: string | null;
-          artifact_request_id: string | null;
-          ai_ticket: unknown;
-        }[]
-      >`
-        select dv.id, dv.object_id, dv.session_id, dv.platform_test_run_id,
-          (s.id is not null and coalesce(s.employee_instance_id, s.employee_assignment_id)=${scope.instanceId}) as session_ok,
-          a.provenance->>'kind' as provenance_kind,
-          a.run_id as artifact_run_id,
-          a.request_id as artifact_request_id,
-          case when a.request_id like ${brandMediaAiDeliveryPattern} then q.input->'brandMediaAi' else null end as ai_ticket
-        from allrice_deliverable_versions dv
-        left join allrice_chat_sessions s on s.id=dv.session_id
-          and s.organization_id=dv.organization_id and s.workspace_id=dv.workspace_id and s.owner_id=dv.owner_id
-        left join allrice_workbench_artifacts a on a.version_id=dv.id
-          and a.organization_id=dv.organization_id and a.workspace_id=dv.workspace_id and a.owner_id=dv.owner_id
-        left join allrice_d_entry_task_queue q on q.id=a.run_id and q.source='prompt'
-          and q.organization_id=a.organization_id and q.workspace_id=a.workspace_id and q.person_id=a.owner_id
-          and a.request_id like ${brandMediaAiDeliveryPattern}
-        where dv.object_id=any(${fileIds}::uuid[])
-          and dv.organization_id=${scope.organizationId}
-          and dv.workspace_id=${scope.workspaceId}
-          and dv.owner_id=${scope.ownerId}
-        order by dv.object_id, dv.id ${lock ? tx`for share of dv` : tx``}`;
-      const versionsByObject = new Map<
-        string,
-        (typeof versionRows)[number][]
-      >();
-      for (const row of versionRows) {
-        const list = versionsByObject.get(row.object_id);
-        if (list) list.push(row);
-        else versionsByObject.set(row.object_id, [row]);
-      }
-
-      for (const [objectId, req] of waveFiles) {
-        const stored = storageById.get(objectId);
-        if (!stored) fail('source_unavailable');
-        if (stored.checksum !== req.checksum) fail('source_changed');
-        if (Number(stored.size_bytes) > platformFileMaximumBytes)
-          fail('source_too_long');
-        if (req.mustBeUpload && stored.category !== 'uploads')
-          fail('source_reference_invalid');
-        if (req.mustBeImage) {
-          const allowedTypes = req.mustAllowWebp
-            ? ['image/png', 'image/jpeg', 'image/webp']
-            : ['image/png', 'image/jpeg'];
-          if (!allowedTypes.includes(stored.media_type))
-            fail('source_reference_invalid');
+    if (policyFileIds.length > 0) {
+      await tx`select object_id from allrice_workbench_file_policies
+        where organization_id=${scope.organizationId} and (
+          object_id=any(${policyFileIds}::uuid[])
+          or reference_source_id in (select knowledge_source_id
+            from allrice_knowledge_revisions where file_object_id=any(${policyFileIds}::uuid[]))
+          or series_id in (select series_id from allrice_deliverable_versions where object_id=any(${policyFileIds}::uuid[]))
+        ) order by object_id for share`;
+    }
+    if (originIds.length > 0) {
+      await tx`select o.id from allrice_storage_objects o
+        join allrice_workspaces w on w.id=o.workspace_id
+        where o.id=any(${originIds}::uuid[]) and o.organization_id=${scope.organizationId}
+        order by o.id for share of o,w`;
+    }
+    if (allRefSourceIds.length > 0) {
+      await tx`select source_id from allrice_workbench_reference_bindings
+        where source_id=any(${allRefSourceIds}::uuid[]) and organization_id=${scope.organizationId}
+        order by source_id for share`;
+      const sources = await tx<{ ownership: unknown }[]>`
+        select ownership from allrice_knowledge_sources
+        where id=any(${allRefSourceIds}::uuid[]) or id in (
+          select knowledge_source_id from allrice_knowledge_revisions
+          where file_object_id=any(${originIds}::uuid[]) and organization_id=${scope.organizationId}
+        ) order by id for share`;
+      const departments = new Set(
+        principal.departmentId ? [principal.departmentId] : [],
+      );
+      for (const { ownership } of sources) {
+        const parsed = ContentOwnershipSchema.safeParse(ownership).data;
+        if (
+          parsed?.scope === 'department' &&
+          parsed.organizationId === scope.organizationId
+        ) {
+          departments.add(parsed.departmentId);
         }
-        const versions = versionsByObject.get(objectId) ?? [];
-        if (versions.length > 0) {
-          const version = req.versionId
-            ? versions.find((row) => row.id === req.versionId)
-            : versions[0];
-          if (
-            req.mustBeUpload ||
-            !version ||
-            !version.session_id ||
-            version.platform_test_run_id ||
-            !version.session_ok ||
-            version.provenance_kind === 'project_snapshot'
-          ) {
-            fail('source_unavailable');
-          }
-          for (const candidate of versions) {
-            if (
-              !candidate.artifact_request_id?.startsWith(
-                brandMediaAiDeliveryPrefix,
-              )
-            ) {
-              continue;
-            }
-            const ticket = BrandMediaAiTicketSchema.safeParse(
-              candidate.ai_ticket,
-            ).data;
-            if (
-              !ticket?.sources ||
-              ticket.input.operation === 'topics' ||
-              ticket.identity.organizationId !== scope.organizationId ||
-              ticket.identity.workspaceId !== scope.workspaceId ||
-              ticket.identity.personId !== scope.ownerId ||
-              ticket.identity.employeeInstanceId !== scope.instanceId
-            ) {
-              throw new DataAccessError('authorization_denied');
-            }
-            const aiRunId = candidate.artifact_run_id ?? objectId;
-            if (!visitedAiRuns.has(aiRunId)) {
-              visitedAiRuns.add(aiRunId);
-              if (ticket.sources.body) {
-                enqueueFile({
-                  objectId: ticket.sources.body.objectId,
-                  versionId: ticket.sources.body.versionId,
-                  checksum: ticket.sources.body.checksum,
-                  mustBeUpload: false,
-                  mustBeImage: false,
-                  mustAllowWebp: true,
-                });
-              }
-              for (const pin of [
-                ...ticket.sources.references,
-                ...(ticket.sources.topicReferences ?? []),
-              ]) {
-                queueRefPin(pin);
-              }
-            }
-          }
-        } else if (req.versionId || stored.category !== 'uploads') {
-          fail('source_unavailable');
-        }
-        allObjects.set(objectId, toStorageObject(stored));
-        checkedFiles.set(objectId, { ...req });
+      }
+      if (departments.size > 0) {
+        await tx`select id from allrice_departments where organization_id=${scope.organizationId}
+          and id=any(${[...departments].sort()}::uuid[]) order by id for share`;
+      }
+      await tx`select object_id from allrice_workbench_file_policies
+        where reference_source_id=any(${allRefSourceIds}::uuid[]) and organization_id=${scope.organizationId}
+        order by object_id for share`;
+      await tx`select id from allrice_knowledge_revisions
+        where id=any(${allRefIds}::uuid[]) and knowledge_source_id=any(${allRefSourceIds}::uuid[])
+        order by id for share`;
+    }
+  }
+
+  if (allRefIds.length > 0) {
+    const processing = await tx<{ revision_id: string; state: string }[]>`
+      select revision_id, state from allrice_knowledge_processing
+      where revision_id=any(${allRefIds}::uuid[]) order by revision_id
+      ${lock ? tx`for share` : tx``}`;
+    const stateByRev = new Map(
+      processing.map(({ revision_id, state }) => [revision_id, state]),
+    );
+    const readyRefs = await tx<
+      {
+        id: string;
+        source_id: string;
+        publication: boolean;
+        definition: unknown;
+        checksum: string;
+        size_bytes: number | string;
+      }[]
+    >`
+      select r.id, s.id as source_id, s.publication_kind is not null as publication,
+        r.definition, o.checksum, o.size_bytes
+      from allrice_knowledge_revisions r
+      join allrice_knowledge_sources s on s.id=r.knowledge_source_id and s.status='active'
+      join allrice_storage_objects o on o.id=r.file_object_id and o.state='ready'
+        and o.deleted_at is null and o.immutable
+        and (o.retention_until is null or o.retention_until>clock_timestamp())
+      where r.id=any(${allRefIds}::uuid[]) and r.status='published'
+        and (s.organization_id=${scope.organizationId}
+          or (s.publication_kind is null and s.ownership->>'scope'='platform'))
+        and (s.legacy_company_asset_id is null or exists(
+          select 1 from allrice_company_assets a
+          join allrice_company_asset_publications p
+            on p.asset_id=a.id and p.revision_id=r.legacy_company_revision_id
+          join allrice_company_asset_revisions cr on cr.asset_id=a.id and cr.id=p.revision_id
+          where a.id=r.legacy_company_asset_id and a.id=s.legacy_company_asset_id
+            and a.kind='template' and a.state='published' and cr.snapshot_object_id=o.id
+            and o.organization_id=cr.organization_id and o.retention_until is null
+            and cr.file_metadata->>'checksum'=o.checksum
+            and (cr.file_metadata->>'sizeBytes')::bigint=o.size_bytes
+            and cr.file_metadata->>'mediaType'=o.media_type
+        ))
+      order by s.id, r.id ${lock ? tx`for share of o` : tx``}`;
+    const activeSources = new Set(
+      (
+        await readDeliverableReferenceRevisions(
+          tx,
+          { ...context, workspaceId: scope.workspaceId },
+          principal,
+          allRefSourceIds,
+        )
+      )
+        .filter(({ status }) => status === 'active')
+        .map(({ sourceId }) => sourceId),
+    );
+    const readyById = new Map(readyRefs.map((row) => [row.id, row]));
+    for (const [revisionId, expectedSourceId] of refReqs) {
+      const row = readyById.get(revisionId);
+      if (
+        !row ||
+        row.source_id !== expectedSourceId ||
+        !activeSources.has(row.source_id) ||
+        !Object.values(
+          projectReferenceReadCapabilities(true, row.publication, {
+            ...row,
+            size_bytes: Number(row.size_bytes),
+            state: stateByRev.get(row.id),
+          }),
+        ).some(Boolean)
+      ) {
+        fail('source_unavailable');
       }
     }
   }
-  if (pendingFiles.size > 0 || pendingRefs.size > 0)
-    throw new DataAccessError('authorization_denied');
 
-  // 3. Batch verify generated image operations in O(1) SQL.
-  const generatedImages = article.images.flatMap((image) =>
+  // Batch verify storage objects, policies, sessions, artifacts, versions for
+  // ALL source files + AI ancestors + extraExportedIds in ONE sorted pass.
+  const policies = await readWorkbenchFilePolicies(tx, principal, allFileIds);
+  for (const objectId of allFileIds) {
+    if (policies.get(objectId)?.canRead === false) {
+      throw new DataAccessError('authorization_denied');
+    }
+  }
+
+  const storageRows = await tx<SourceStorageRow[]>`
+    select o.id, o.organization_id, o.workspace_id, o.owner_id, o.object_key,
+      o.category, o.media_type, o.size_bytes, o.checksum, o.immutable,
+      o.retention_until, o.deleted_at
+    from allrice_storage_objects o
+    join allrice_workspaces w on w.id=o.workspace_id and w.archived_at is null
+    where o.id=any(${allFileIds}::uuid[])
+      and o.organization_id=${scope.organizationId}
+      and o.workspace_id=${scope.workspaceId}
+      and o.owner_id=${scope.ownerId}
+      and o.state='ready' and o.deleted_at is null and o.immutable
+      and (o.retention_until is null or o.retention_until>clock_timestamp())
+      and not exists(select 1 from allrice_knowledge_revisions r where r.file_object_id=o.id)
+      and not exists(select 1 from allrice_company_asset_revisions r where r.snapshot_object_id=o.id)
+      and not exists(select 1 from allrice_company_asset_materials m where m.object_id=o.id)
+      and not exists(select 1 from allrice_company_run_assets a where a.material_object_id=o.id)
+    order by o.id ${lock ? tx`for share of o,w` : tx``}`;
+  const storageById = new Map(storageRows.map((row) => [row.id, row]));
+
+  const generatedImages = frozen.images.flatMap((image) =>
     image.source === 'generated' && 'operationId' in image && image.operationId
       ? [{ file: image.file, operationId: image.operationId }]
       : [],
   );
+  const generatedOpIds = [
+    ...new Set(generatedImages.map((image) => image.operationId)),
+  ].sort();
+
+  if (lock) {
+    await tx`select s.id from allrice_chat_sessions s
+      where s.organization_id=${scope.organizationId}
+        and s.workspace_id=${scope.workspaceId}
+        and s.owner_id=${scope.ownerId}
+        and (
+          s.id in (
+            select dv.session_id from allrice_deliverable_versions dv
+            where dv.object_id=any(${allFileIds}::uuid[])
+              and dv.organization_id=${scope.organizationId}
+              and dv.workspace_id=${scope.workspaceId}
+              and dv.owner_id=${scope.ownerId}
+              and dv.session_id is not null
+          )
+          ${
+            generatedOpIds.length > 0
+              ? tx`or s.id in (
+                  select i.session_id from allrice_image_operations i
+                  where i.id=any(${generatedOpIds}::uuid[])
+                    and i.organization_id=${scope.organizationId}
+                    and i.workspace_id=${scope.workspaceId}
+                    and i.owner_id=${scope.ownerId}
+                )`
+              : tx``
+          }
+        )
+      order by s.id for share of s`;
+    await tx`select a.version_id from allrice_workbench_artifacts a
+      join allrice_deliverable_versions dv on dv.id=a.version_id
+        and dv.organization_id=a.organization_id and dv.workspace_id=a.workspace_id and dv.owner_id=a.owner_id
+      where dv.object_id=any(${allFileIds}::uuid[]) and a.organization_id=${scope.organizationId}
+        and a.workspace_id=${scope.workspaceId} and a.owner_id=${scope.ownerId}
+      order by a.version_id for share of a`;
+  }
+
+  const versionRows = await tx<
+    {
+      id: string;
+      object_id: string;
+      session_id: string | null;
+      platform_test_run_id: string | null;
+      session_ok: boolean;
+      provenance_kind: string | null;
+      artifact_request_id: string | null;
+    }[]
+  >`
+    select dv.id, dv.object_id, dv.session_id, dv.platform_test_run_id,
+      (s.id is not null and coalesce(s.employee_instance_id, s.employee_assignment_id)=${scope.instanceId}) as session_ok,
+      a.provenance->>'kind' as provenance_kind,
+      a.request_id as artifact_request_id
+    from allrice_deliverable_versions dv
+    left join allrice_chat_sessions s on s.id=dv.session_id
+      and s.organization_id=dv.organization_id and s.workspace_id=dv.workspace_id and s.owner_id=dv.owner_id
+    left join allrice_workbench_artifacts a on a.version_id=dv.id
+      and a.organization_id=dv.organization_id and a.workspace_id=dv.workspace_id and a.owner_id=dv.owner_id
+    where dv.object_id=any(${allFileIds}::uuid[])
+      and dv.organization_id=${scope.organizationId}
+      and dv.workspace_id=${scope.workspaceId}
+      and dv.owner_id=${scope.ownerId}
+    order by dv.object_id, dv.id ${lock ? tx`for share of dv` : tx``}`;
+  const versionsByObject = new Map<string, (typeof versionRows)[number][]>();
+  for (const row of versionRows) {
+    const list = versionsByObject.get(row.object_id);
+    if (list) list.push(row);
+    else versionsByObject.set(row.object_id, [row]);
+  }
+
+  const allObjects = new Map<string, StorageObject>();
+  for (const [objectId, req] of fileReqs) {
+    const stored = storageById.get(objectId);
+    if (!stored) fail('source_unavailable');
+    if (stored.checksum !== req.checksum) fail('source_changed');
+    if (Number(stored.size_bytes) > platformFileMaximumBytes)
+      fail('export_file_too_large');
+    if (req.mustBeUpload && stored.category !== 'uploads')
+      fail('source_reference_invalid');
+    if (req.mustBeImage) {
+      const allowedTypes = req.mustAllowWebp
+        ? ['image/png', 'image/jpeg', 'image/webp']
+        : ['image/png', 'image/jpeg'];
+      if (!allowedTypes.includes(stored.media_type))
+        fail('source_reference_invalid');
+    }
+    const versions = versionsByObject.get(objectId) ?? [];
+    if (versions.length > 0) {
+      const version = req.versionId
+        ? versions.find((row) => row.id === req.versionId)
+        : versions[0];
+      if (
+        req.mustBeUpload ||
+        !version ||
+        !version.session_id ||
+        version.platform_test_run_id ||
+        !version.session_ok ||
+        version.provenance_kind === 'project_snapshot'
+      ) {
+        fail('source_unavailable');
+      }
+      for (const candidate of versions) {
+        if (
+          candidate.artifact_request_id?.startsWith(
+            brandMediaAiDeliveryPrefix,
+          ) &&
+          !verifiedAiVersionIds.has(candidate.id)
+        ) {
+          // Concurrent AI artifact appeared after Step 1 expansion: fail-closed.
+          fail('source_changed');
+        }
+      }
+    } else if (req.versionId || stored.category !== 'uploads') {
+      fail('source_unavailable');
+    }
+    allObjects.set(objectId, toStorageObject(stored));
+  }
+
   if (generatedImages.length > 0) {
-    const opIds = [
-      ...new Set(generatedImages.map((image) => image.operationId)),
-    ];
     const operations = await tx<
       { id: string; result: { modelContent?: string } | null }[]
     >`
       select i.id, i.result from allrice_image_operations i
       join allrice_chat_sessions s on s.id=i.session_id
         and s.organization_id=i.organization_id and s.workspace_id=i.workspace_id and s.owner_id=i.owner_id
-      where i.id=any(${opIds}::uuid[])
+      where i.id=any(${generatedOpIds}::uuid[])
         and i.organization_id=${scope.organizationId}
         and i.workspace_id=${scope.workspaceId}
         and i.owner_id=${scope.ownerId}
         and i.status='succeeded'
         and coalesce(s.employee_instance_id, s.employee_assignment_id)=${scope.instanceId}
-      order by i.id ${lock ? tx`for share of i,s` : tx``}`;
+      order by i.id ${lock ? tx`for share of i` : tx``}`;
     const opById = new Map(operations.map((row) => [row.id, row]));
     for (const image of generatedImages) {
       const op = opById.get(image.operationId);
@@ -855,7 +963,7 @@ async function assertExportArticleSources(
     }
   }
 
-  const bodyObject = allObjects.get(article.body.objectId);
+  const bodyObject = allObjects.get(frozen.body.objectId);
   if (!bodyObject) fail('source_unavailable');
   if (
     bodyObject.mediaType !== 'text/plain' &&
@@ -864,99 +972,84 @@ async function assertExportArticleSources(
   ) {
     fail('source_text_unavailable');
   }
-  const imageObjects = article.images.map((image) => {
+  const imageObjects = frozen.images.map((image) => {
     const object = allObjects.get(image.file.objectId);
     if (!object) fail('source_unavailable');
     return { image, object };
   });
+
+  // Cover every source file, AI ancestor, reference AND any replayed exported
+  // object in the retention expiry barrier.
   const assertSourcesDeadline = await readBrandMediaSourceDeadline(
     tx,
-    [...deadlineObjects],
-    [...deadlineRevisions],
+    allFileIds,
+    allRefIds,
   );
-  return { bodyObject, imageObjects, assertSourcesDeadline };
+  const exportedStorage = new Map<string, SourceStorageRow>();
+  for (const id of extraExportedSet) {
+    const row = storageById.get(id);
+    if (row) exportedStorage.set(id, row);
+  }
+  return {
+    bodyObject,
+    imageObjects,
+    exportedStorage,
+    versionsByObject,
+    assertSourcesDeadline,
+  };
 }
 
+function parseStoredExportRecord(rawResponse: unknown) {
+  const stored = BrandMediaExportStoredRecordSchema.safeParse(rawResponse);
+  if (stored.success) return stored.data;
+  fail('request_conflict');
+}
+
+/** Fail-closed replay verification against the FROZEN export-time sources
+ * (never trusting mutable later article revisions) and the exported objects
+ * themselves (policies, immutability, retention deadline, session scope). */
 async function verifyReplayedExport(
   tx: Tx,
   context: BrandContentIdentity,
   principal: ContentPrincipal,
   scope: BrandMediaScope,
+  threadId: string,
   rawResponse: unknown,
   lock: boolean,
 ) {
-  const parsed = BrandMediaExportReceiptSchema.safeParse(rawResponse);
-  if (!parsed.success) fail('request_conflict');
-  const saved = parsed.data;
-  const article = await readArticle(tx, scope, saved.articleId, false);
-  const { assertSourcesDeadline } = await assertExportArticleSources(
-    tx,
-    context,
-    principal,
-    scope,
-    article,
-    lock,
-  );
+  const stored = parseStoredExportRecord(rawResponse);
+  const saved = stored.receipt;
+  if (saved.sessionId !== threadId) {
+    throw new DataAccessError('authorization_denied');
+  }
   const exported = [saved.deliverable, ...saved.images];
   const exportedIds = exported.map((item) => item.objectId);
-  if (lock) {
-    await tx`select object_id from allrice_workbench_file_policies
-      where organization_id=${scope.organizationId} and (
-        object_id=any(${exportedIds}::uuid[])
-        or series_id in (select series_id from allrice_deliverable_versions where object_id=any(${exportedIds}::uuid[]))
-      ) order by object_id for share`;
-  }
-  const exportedPolicies = await readWorkbenchFilePolicies(
-    tx,
-    principal,
-    exportedIds,
-  );
-  for (const objectId of exportedIds) {
-    if (exportedPolicies.get(objectId)?.canRead === false) {
-      throw new DataAccessError('authorization_denied');
-    }
-  }
-  const rows = await tx<
-    {
-      object_id: string;
-      checksum: string;
-      version_id: string;
-      session_id: string | null;
-      session_ok: boolean;
-    }[]
-  >`
-    select o.id as object_id, o.checksum, dv.id as version_id, dv.session_id,
-      (s.id is not null and coalesce(s.employee_instance_id, s.employee_assignment_id)=${scope.instanceId}) as session_ok
-    from allrice_storage_objects o
-    join allrice_deliverable_versions dv on dv.object_id=o.id
-      and dv.organization_id=o.organization_id and dv.workspace_id=o.workspace_id and dv.owner_id=o.owner_id
-    left join allrice_chat_sessions s on s.id=dv.session_id
-      and s.organization_id=dv.organization_id and s.workspace_id=dv.workspace_id and s.owner_id=dv.owner_id
-    where o.id=any(${exportedIds}::uuid[])
-      and o.organization_id=${scope.organizationId}
-      and o.workspace_id=${scope.workspaceId}
-      and o.owner_id=${scope.ownerId}
-      and o.state='ready' and o.deleted_at is null
-      and (o.retention_until is null or o.retention_until>clock_timestamp())
-    order by o.id ${lock ? tx`for share of o,dv` : tx``}`;
-  const rowByObject = new Map(rows.map((row) => [row.object_id, row]));
+  const { exportedStorage, versionsByObject, assertSourcesDeadline } =
+    await assertExportSources(
+      tx,
+      context,
+      principal,
+      scope,
+      stored.frozenSources,
+      lock,
+      exportedIds,
+    );
   for (const item of exported) {
-    const row = rowByObject.get(item.objectId);
+    const storageRow = exportedStorage.get(item.objectId);
+    const versionRow = (versionsByObject.get(item.objectId) ?? []).find(
+      (row) => row.id === item.versionId,
+    );
     if (
-      !row ||
-      !row.session_ok ||
-      row.checksum !== item.checksum ||
-      row.version_id !== item.versionId ||
-      row.session_id !== saved.sessionId
+      !storageRow ||
+      !storageRow.immutable ||
+      storageRow.checksum !== item.checksum ||
+      !versionRow ||
+      !versionRow.session_ok ||
+      versionRow.platform_test_run_id !== null ||
+      versionRow.session_id !== saved.sessionId
     ) {
       fail('source_unavailable');
     }
-  }
-  if (lock) {
-    // Follow authorizeAccountBrandMediaHistory lock order: pin sources & exported
-    // storage objects first, then pin article revision last so we never invert.
-    const pinned = await readArticle(tx, scope, saved.articleId, 'share');
-    if (pinned.revision !== article.revision) fail('version_conflict');
   }
   return {
     receipt: saved,
@@ -964,9 +1057,11 @@ async function verifyReplayedExport(
   };
 }
 
-function sameArticleSnapshot(
+function sameArticleAndFrozenSources(
   current: BrandMediaArticle,
   expected: BrandMediaArticle,
+  currentTopicRefs: BrandMediaArticle['references'],
+  expectedFrozen: BrandMediaExportFrozenSources,
 ) {
   if (
     current.revision !== expected.revision ||
@@ -977,10 +1072,10 @@ function sameArticleSnapshot(
       expected.publication.schedule?.plannedAt ||
     current.publication.schedule?.timezone !==
       expected.publication.schedule?.timezone ||
-    current.body?.objectId !== expected.body?.objectId ||
-    current.body?.versionId !== expected.body?.versionId ||
-    current.body?.checksum !== expected.body?.checksum ||
-    current.images.length !== expected.images.length
+    current.body?.objectId !== expectedFrozen.body.objectId ||
+    current.body?.versionId !== expectedFrozen.body.versionId ||
+    current.body?.checksum !== expectedFrozen.body.checksum ||
+    current.images.length !== expectedFrozen.images.length
   ) {
     return false;
   }
@@ -993,8 +1088,8 @@ function sameArticleSnapshot(
   ) {
     return false;
   }
-  return current.images.every((img, index) => {
-    const exp = expected.images[index]!;
+  const sameImages = current.images.every((img, index) => {
+    const exp = expectedFrozen.images[index]!;
     return (
       img.file.objectId === exp.file.objectId &&
       img.file.checksum === exp.file.checksum &&
@@ -1002,19 +1097,12 @@ function sameArticleSnapshot(
       'origin' in img === 'origin' in exp
     );
   });
-}
-
-function shouldDiscardExportOnFailure(error: unknown) {
+  if (!sameImages) return false;
   return (
-    error instanceof BrandMediaError ||
-    error instanceof EmployeeModuleError ||
-    error instanceof BrandContentError ||
-    error instanceof ReferenceRuntimeError ||
-    error instanceof DataAccessError ||
-    (error instanceof ArtifactReviewError &&
-      ['content_changed', 'preview_too_large', 'artifact_not_found'].includes(
-        error.code,
-      ))
+    brandContentDigest(current.references) ===
+      brandContentDigest(expectedFrozen.references) &&
+    brandContentDigest(currentTopicRefs) ===
+      brandContentDigest(expectedFrozen.topicReferences)
   );
 }
 
@@ -1104,12 +1192,11 @@ export async function exportBrandMediaArticle(
           context,
           principal,
           scope,
+          threadId,
           existing.response,
           false,
         );
-        assertLogin();
-        replayed.assertSourcesDeadline?.();
-        access.signal.throwIfAborted();
+        assertRequestLive(access, assertLogin, replayed.assertSourcesDeadline);
         return {
           kind: 'replay' as const,
           result: BrandMediaExportResultSchema.parse({
@@ -1128,21 +1215,27 @@ export async function exportBrandMediaArticle(
         fail('export_requires_scheduled_or_published');
       }
       if (!article.body) fail('body_required');
-      const sources = await assertExportArticleSources(
+      const topic = await readTopic(tx, scope, article.topicId, false);
+      const frozenSources: BrandMediaExportFrozenSources = {
+        body: article.body,
+        images: article.images,
+        references: article.references,
+        topicReferences: topic.references,
+      };
+      const sources = await assertExportSources(
         tx,
         context,
         principal,
         scope,
-        article,
+        frozenSources,
         false,
       );
-      assertLogin();
-      sources.assertSourcesDeadline?.();
-      access.signal.throwIfAborted();
+      assertRequestLive(access, assertLogin, sources.assertSourcesDeadline);
       return {
         kind: 'export' as const,
         scope,
         article,
+        frozenSources,
         bodyObject: sources.bodyObject,
         imageObjects: sources.imageObjects,
         assertLogin,
@@ -1153,15 +1246,18 @@ export async function exportBrandMediaArticle(
   );
   if (prepared.kind === 'replay') return prepared.result;
 
-  const { scope, article, bodyObject, imageObjects } = prepared;
-  const checkLiveBeforeIo = () => {
-    access.signal.throwIfAborted();
-    prepared.assertLogin();
-    prepared.assertSourcesDeadline?.();
-  };
+  const { scope, article, frozenSources, bodyObject, imageObjects } = prepared;
+  const checkLiveBeforeIo = () =>
+    assertRequestLive(
+      access,
+      prepared.assertLogin,
+      prepared.assertSourcesDeadline,
+    );
 
-  // Phase 2: Read verified source bytes and build deterministic export items
+  // Phase 2: Read verified source bytes and build per-attempt export payloads
   // completely outside any SQL transaction (zero locks held during I/O).
+  // Per-attempt randomUUID() object IDs guarantee failed/aborted/swept attempts
+  // never poison requestId and concurrent same-requestId attempts never collide.
   const readSourceBytes = async (object: StorageObject) => {
     checkLiveBeforeIo();
     try {
@@ -1174,7 +1270,7 @@ export async function exportBrandMediaArticle(
       return bytes;
     } catch (error) {
       if (error instanceof ArtifactReviewError) {
-        if (error.code === 'preview_too_large') fail('source_too_long');
+        if (error.code === 'preview_too_large') fail('export_file_too_large');
         if (error.code === 'content_changed') fail('source_changed');
         fail('source_unavailable');
       }
@@ -1205,11 +1301,10 @@ export async function exportBrandMediaArticle(
     const role = index === 0 ? ('cover' as const) : ('image' as const);
     const suffix = index === 0 ? '封面图' : `配图${index}`;
     const requestedFileName = `${stem}-${suffix}.${ext}`;
-    const slot = `image:${index}`;
-    const objectId = deterministicExportObjectId(scope, input.requestId, slot);
+    const objectId = randomUUID();
     const checksum = sha256Checksum(bytes);
     plannedImages.push({
-      slot,
+      slot: `image:${index}`,
       role,
       requestedFileName,
       format,
@@ -1249,12 +1344,8 @@ export async function exportBrandMediaArticle(
   );
   const markdownBytes = Buffer.from(markdown, 'utf8');
   if (markdownBytes.byteLength > platformFileMaximumBytes)
-    fail('source_too_long');
-  const markdownObjectId = deterministicExportObjectId(
-    scope,
-    input.requestId,
-    'article:markdown',
-  );
+    fail('export_file_too_large');
+  const markdownObjectId = randomUUID();
   const plannedMarkdown: PlannedExportItem = {
     slot: 'article:markdown',
     role: 'article',
@@ -1283,11 +1374,12 @@ export async function exportBrandMediaArticle(
     },
   };
   const plannedAll: PlannedExportItem[] = [plannedMarkdown, ...plannedImages];
-  const plannedIds = plannedAll.map((item) => item.object.id);
+  const attemptObjectIds = plannedAll.map((item) => item.object.id);
   const requestLock = brandContentDigest({ ...scope, requestId: requestKey });
 
-  // Phase 3: Reserve storage objects & quota in one short O(1) SQL transaction.
-  // Global lock order: quota mutex (seed 42) -> scope/thread/binding -> request lock (seed 0) -> article/sources -> storage objects.
+  // Phase 3: Reserve THIS attempt's private storage objects & quota in one
+  // short O(1) SQL transaction.
+  // Global lock order: quota mutex (seed 42) -> scope/thread/binding -> request lock (seed 0) -> sources -> article -> storage objects.
   const reserved = await runExportTransaction(db, async (tx) => {
     await lockWorkspaceStorageQuota(
       tx,
@@ -1316,12 +1408,11 @@ export async function exportBrandMediaArticle(
         context,
         principal,
         liveScope,
+        threadId,
         existingReceipt.response,
         true,
       );
-      assertLogin();
-      replayed.assertSourcesDeadline?.();
-      access.signal.throwIfAborted();
+      assertRequestLive(access, assertLogin, replayed.assertSourcesDeadline);
       return {
         kind: 'replay' as const,
         result: BrandMediaExportResultSchema.parse({
@@ -1339,13 +1430,28 @@ export async function exportBrandMediaArticle(
     );
     if (snapshotArticle.revision !== input.expectedRevision)
       fail('version_conflict');
-    if (!sameArticleSnapshot(snapshotArticle, article)) fail('source_changed');
-    const sources = await assertExportArticleSources(
+    const snapshotTopic = await readTopic(
+      tx,
+      liveScope,
+      snapshotArticle.topicId,
+      false,
+    );
+    if (
+      !sameArticleAndFrozenSources(
+        snapshotArticle,
+        article,
+        snapshotTopic.references,
+        frozenSources,
+      )
+    ) {
+      fail('source_changed');
+    }
+    const sources = await assertExportSources(
       tx,
       context,
       principal,
       liveScope,
-      snapshotArticle,
+      frozenSources,
       true,
     );
     const currentArticle = await readArticle(
@@ -1356,158 +1462,128 @@ export async function exportBrandMediaArticle(
     );
     if (currentArticle.revision !== input.expectedRevision)
       fail('version_conflict');
-    if (!sameArticleSnapshot(currentArticle, article)) fail('source_changed');
-
-    const existingRows = await tx<
-      {
-        id: string;
-        owner_id: string;
-        object_key: string;
-        category: string;
-        media_type: string;
-        size_bytes: number | string;
-        checksum: string;
-        visibility: string;
-        immutable: boolean;
-        state: string;
-        deleted_at: Date | null;
-      }[]
-    >`
-      select id, owner_id, object_key, category, media_type, size_bytes,
-        checksum, visibility, immutable, state, deleted_at
-      from allrice_storage_objects
-      where id=any(${plannedIds}::uuid[])
-        and organization_id=${liveScope.organizationId}
-        and workspace_id=${liveScope.workspaceId}
-      order by id for update`;
-    const existingById = new Map(existingRows.map((row) => [row.id, row]));
-    const toInsert: PlannedExportItem[] = [];
-    const readyIds = new Set<string>();
-    for (const item of plannedAll) {
-      const prior = existingById.get(item.object.id);
-      if (prior) {
-        if (
-          prior.owner_id !== liveScope.ownerId ||
-          prior.object_key !== item.object.key ||
-          prior.category !== 'exports' ||
-          prior.media_type !== item.object.mediaType ||
-          Number(prior.size_bytes) !== item.object.sizeBytes ||
-          prior.checksum !== item.object.checksum ||
-          prior.visibility !== 'private' ||
-          !prior.immutable ||
-          !['pending', 'ready'].includes(prior.state) ||
-          prior.deleted_at !== null
-        ) {
-          fail('request_conflict');
-        }
-        if (prior.state === 'ready') readyIds.add(item.object.id);
-      } else {
-        toInsert.push(item);
-      }
+    const currentTopic = await readTopic(
+      tx,
+      liveScope,
+      currentArticle.topicId,
+      false,
+    );
+    if (
+      !sameArticleAndFrozenSources(
+        currentArticle,
+        article,
+        currentTopic.references,
+        frozenSources,
+      )
+    ) {
+      fail('source_changed');
     }
 
-    if (toInsert.length > 0) {
-      const neededBytes = toInsert.reduce(
-        (total, item) => total + item.object.sizeBytes,
-        0,
-      );
-      const [budget] = await tx<{ available: boolean }[]>`
-        select (q.limit_bytes is null or q.limit_bytes - coalesce(sum(o.size_bytes) filter (where o.state<>'deleted'), 0) >= ${neededBytes}) as available
-        from allrice_workspaces w
-        left join allrice_storage_quotas q
-          on q.organization_id=w.organization_id and q.workspace_id=w.id
-        left join allrice_storage_objects o
-          on o.organization_id=w.organization_id and o.workspace_id=w.id
-        where w.organization_id=${liveScope.organizationId}
-          and w.id=${liveScope.workspaceId} and w.archived_at is null
-        group by q.limit_bytes`;
-      if (!budget?.available) throw new DataAccessError('quota_exceeded');
+    const neededBytes = plannedAll.reduce(
+      (total, item) => total + item.object.sizeBytes,
+      0,
+    );
+    const [budget] = await tx<{ available: boolean }[]>`
+      select (q.limit_bytes is null or q.limit_bytes - coalesce(sum(o.size_bytes) filter (where o.state<>'deleted'), 0) >= ${neededBytes}) as available
+      from allrice_workspaces w
+      left join allrice_storage_quotas q
+        on q.organization_id=w.organization_id and q.workspace_id=w.id
+      left join allrice_storage_objects o
+        on o.organization_id=w.organization_id and o.workspace_id=w.id
+      where w.organization_id=${liveScope.organizationId}
+        and w.id=${liveScope.workspaceId} and w.archived_at is null
+      group by q.limit_bytes`;
+    if (!budget?.available) throw new DataAccessError('quota_exceeded');
 
-      const insertRows = toInsert.map((item) => ({
-        id: item.object.id,
-        object_key: item.object.key,
-        media_type: item.object.mediaType,
-        size_bytes: item.object.sizeBytes,
-        checksum: item.object.checksum,
-      }));
-      await tx`
-        insert into allrice_storage_objects
-          (id, organization_id, workspace_id, owner_id, object_key, category, media_type, size_bytes, checksum, visibility, immutable)
-        select row.id, ${liveScope.organizationId}, ${liveScope.workspaceId}, ${liveScope.ownerId},
-          row.object_key, 'exports', row.media_type, row.size_bytes, row.checksum, 'private', true
-        from jsonb_to_recordset(${tx.json(insertRows)}::jsonb)
-          as row(id uuid, object_key text, media_type text, size_bytes bigint, checksum text)`;
-      await tx`
-        insert into allrice_audit_events
-          (organization_id, workspace_id, actor_id, action, resource_type, resource_id, decision, reason)
-        select ${liveScope.organizationId}, ${liveScope.workspaceId}, ${liveScope.ownerId},
-          'artifact.native_delivery.reserve', 'storage_object', row.id, 'allowed', 'brand_media_article_export'
-        from jsonb_to_recordset(${tx.json(insertRows)}::jsonb) as row(id uuid)`;
-    }
+    const insertRows = plannedAll.map((item) => ({
+      id: item.object.id,
+      object_key: item.object.key,
+      media_type: item.object.mediaType,
+      size_bytes: item.object.sizeBytes,
+      checksum: item.object.checksum,
+    }));
+    await tx`
+      insert into allrice_storage_objects
+        (id, organization_id, workspace_id, owner_id, object_key, category, media_type, size_bytes, checksum, visibility, immutable)
+      select row.id, ${liveScope.organizationId}, ${liveScope.workspaceId}, ${liveScope.ownerId},
+        row.object_key, 'exports', row.media_type, row.size_bytes, row.checksum, 'private', true
+      from jsonb_to_recordset(${tx.json(insertRows)}::jsonb)
+        as row(id uuid, object_key text, media_type text, size_bytes bigint, checksum text)`;
+    await tx`
+      insert into allrice_audit_events
+        (organization_id, workspace_id, actor_id, action, resource_type, resource_id, decision, reason)
+      select ${liveScope.organizationId}, ${liveScope.workspaceId}, ${liveScope.ownerId},
+        'artifact.native_delivery.reserve', 'storage_object', row.id, 'allowed', 'brand_media_article_export'
+      from jsonb_to_recordset(${tx.json(insertRows)}::jsonb) as row(id uuid)`;
 
-    assertLogin();
-    sources.assertSourcesDeadline?.();
-    access.signal.throwIfAborted();
+    assertRequestLive(access, assertLogin, sources.assertSourcesDeadline);
     return {
       kind: 'reserved' as const,
-      readyIds,
-      createdPendingIds: toInsert.map((item) => item.object.id),
       assertLogin,
       assertSourcesDeadline: sources.assertSourcesDeadline,
     };
   });
   if (reserved.kind === 'replay') return reserved.result;
 
-  const abandonPending = async () => {
-    if (reserved.createdPendingIds.length === 0) return;
-    const tombstones = await db.begin(async (tx) => {
-      await tx`select pg_advisory_xact_lock(hashtextextended(${requestLock}, 0))`;
-      const [committed] = await tx`
-        select 1 from allrice_brand_content_requests
-        where organization_id=${scope.organizationId} and workspace_id=${scope.workspaceId}
-          and owner_id=${scope.ownerId} and instance_id=${scope.instanceId}
-          and request_id=${requestKey}`;
-      if (committed) return [];
-      const rows = await tx<SourceStorageRow[]>`
-        update allrice_storage_objects
-        set state='deleted', deleted_at=clock_timestamp(), updated_at=clock_timestamp()
-        where id=any(${reserved.createdPendingIds}::uuid[])
-          and organization_id=${scope.organizationId}
-          and workspace_id=${scope.workspaceId}
-          and owner_id=${scope.ownerId}
-          and category='exports'
-          and state='pending'
-        returning id, organization_id, workspace_id, owner_id, object_key, category,
-          media_type, size_bytes, checksum, immutable, retention_until, deleted_at`;
-      return rows.map((row) => ({
-        ...toStorageObject(row),
-        immutable: false,
-        deletedAt: row.deleted_at?.toISOString() ?? new Date().toISOString(),
-      }));
-    });
+  const tombstoneAttemptInTx = async (tx: Tx) => {
+    const rows = await tx<SourceStorageRow[]>`
+      update allrice_storage_objects
+      set state='deleted', deleted_at=clock_timestamp(), updated_at=clock_timestamp()
+      where id=any(${attemptObjectIds}::uuid[])
+        and organization_id=${scope.organizationId}
+        and workspace_id=${scope.workspaceId}
+        and owner_id=${scope.ownerId}
+        and category='exports'
+        and state='pending'
+      returning id, organization_id, workspace_id, owner_id, object_key, category,
+        media_type, size_bytes, checksum, immutable, retention_until, deleted_at`;
+    return rows.map((row) => ({
+      ...toStorageObject(row),
+      immutable: false,
+      deletedAt: row.deleted_at?.toISOString() ?? new Date().toISOString(),
+    }));
+  };
+
+  const deleteTombstonesFromStorage = async (tombstones: StorageObject[]) => {
     for (const tombstone of tombstones) {
       await storage.delete(tombstone).catch(() => undefined);
     }
   };
 
+  const abandonAttemptPending = async () => {
+    const tombstones = await db.begin((tx) => tombstoneAttemptInTx(tx));
+    await deleteTombstonesFromStorage(tombstones);
+  };
+
   try {
-    // Phase 4: Write export payloads to object storage outside any DB transaction.
+    // Phase 4: Write THIS attempt's export payloads to object storage outside
+    // any DB transaction.
     for (const item of plannedAll) {
-      if (reserved.readyIds.has(item.object.id)) continue;
-      access.signal.throwIfAborted();
-      reserved.assertLogin();
-      reserved.assertSourcesDeadline?.();
-      await writeDEntryToolStorage(
-        storage,
-        item.object,
-        item.bytes,
-        access.signal,
+      assertRequestLive(
+        access,
+        reserved.assertLogin,
+        reserved.assertSourcesDeadline,
       );
+      try {
+        await writeDEntryToolStorage(
+          storage,
+          item.object,
+          item.bytes,
+          access.signal,
+        );
+      } catch (error) {
+        if (error instanceof RuntimePolicyError) {
+          if (error.code === 'quota_exceeded')
+            throw new DataAccessError('quota_exceeded');
+          fail('request_conflict');
+        }
+        throw error;
+      }
     }
 
     // Phase 5: Reauthorize under locks, allocate filenames, insert deliverable
     // versions, promote storage objects to ready, and persist idempotent receipt.
-    return await runExportTransaction(db, async (tx) => {
+    const outcome = await runExportTransaction(db, async (tx) => {
       await lockWorkspaceStorageQuota(
         tx,
         scope.organizationId,
@@ -1535,16 +1611,21 @@ export async function exportBrandMediaArticle(
           context,
           principal,
           liveScope,
+          threadId,
           existingReceipt.response,
           true,
         );
-        assertLogin();
-        replayed.assertSourcesDeadline?.();
-        access.signal.throwIfAborted();
-        return BrandMediaExportResultSchema.parse({
-          ...replayed.receipt,
-          replayed: true,
-        });
+        assertRequestLive(access, assertLogin, replayed.assertSourcesDeadline);
+        // Concurrent sibling won the race: immediately reclaim THIS attempt's
+        // unused pending objects inside the same transaction.
+        const discardTombstones = await tombstoneAttemptInTx(tx);
+        return {
+          result: BrandMediaExportResultSchema.parse({
+            ...replayed.receipt,
+            replayed: true,
+          }),
+          discardTombstones,
+        };
       }
 
       const snapshotArticle = await readArticle(
@@ -1555,14 +1636,28 @@ export async function exportBrandMediaArticle(
       );
       if (snapshotArticle.revision !== input.expectedRevision)
         fail('version_conflict');
-      if (!sameArticleSnapshot(snapshotArticle, article))
+      const snapshotTopic = await readTopic(
+        tx,
+        liveScope,
+        snapshotArticle.topicId,
+        false,
+      );
+      if (
+        !sameArticleAndFrozenSources(
+          snapshotArticle,
+          article,
+          snapshotTopic.references,
+          frozenSources,
+        )
+      ) {
         fail('source_changed');
-      const sources = await assertExportArticleSources(
+      }
+      const sources = await assertExportSources(
         tx,
         context,
         principal,
         liveScope,
-        snapshotArticle,
+        frozenSources,
         true,
       );
       const currentArticle = await readArticle(
@@ -1573,7 +1668,22 @@ export async function exportBrandMediaArticle(
       );
       if (currentArticle.revision !== input.expectedRevision)
         fail('version_conflict');
-      if (!sameArticleSnapshot(currentArticle, article)) fail('source_changed');
+      const currentTopic = await readTopic(
+        tx,
+        liveScope,
+        currentArticle.topicId,
+        false,
+      );
+      if (
+        !sameArticleAndFrozenSources(
+          currentArticle,
+          article,
+          currentTopic.references,
+          frozenSources,
+        )
+      ) {
+        fail('source_changed');
+      }
 
       const lockedObjects = await tx<
         {
@@ -1588,34 +1698,33 @@ export async function exportBrandMediaArticle(
       >`
         select id, state, checksum, size_bytes, media_type, object_key, deleted_at
         from allrice_storage_objects
-        where id=any(${plannedIds}::uuid[])
+        where id=any(${attemptObjectIds}::uuid[])
           and organization_id=${liveScope.organizationId}
           and workspace_id=${liveScope.workspaceId}
           and owner_id=${liveScope.ownerId}
           and category='exports' and visibility='private' and immutable
         order by id for update`;
       const lockedById = new Map(lockedObjects.map((row) => [row.id, row]));
-      const pendingToPromote: string[] = [];
       for (const item of plannedAll) {
         const row = lockedById.get(item.object.id);
         if (
           !row ||
           row.deleted_at !== null ||
+          row.state !== 'pending' ||
           row.checksum !== item.object.checksum ||
           Number(row.size_bytes) !== item.object.sizeBytes ||
           row.media_type !== item.object.mediaType ||
-          row.object_key !== item.object.key ||
-          !['pending', 'ready'].includes(row.state)
+          row.object_key !== item.object.key
         ) {
           fail('request_conflict');
         }
-        if (row.state === 'pending') pendingToPromote.push(item.object.id);
       }
 
-      // Single O(1) query for occupied filenames, then allocate in-memory.
+      // Single O(1) query for occupied filenames, then allocate in-memory
+      // while holding the workspace storage-quota mutex (seed 42).
       const occupiedRows = await tx<{ file_name: string }[]>`
         with ${personalWorkbenchOrigins(tx, liveScope)}
-        select file_name from origins where not (id=any(${plannedIds}::uuid[]))
+        select file_name from origins where not (id=any(${attemptObjectIds}::uuid[]))
         union
         select p.file_name from allrice_workbench_file_policies p
         join allrice_storage_objects o on o.id=p.object_id
@@ -1623,7 +1732,7 @@ export async function exportBrandMediaArticle(
         where p.organization_id=${liveScope.organizationId}
           and p.workspace_id=${liveScope.workspaceId}
           and p.owner_id=${liveScope.ownerId}
-          and not (p.object_id=any(${plannedIds}::uuid[]))
+          and not (p.object_id=any(${attemptObjectIds}::uuid[]))
           and p.upload_request_id is not null and p.upload_digest is not null
           and o.category='uploads' and o.state='pending' and o.deleted_at is null
           and (o.retention_until is null or o.retention_until>clock_timestamp())`;
@@ -1670,20 +1779,17 @@ export async function exportBrandMediaArticle(
         from jsonb_to_recordset(${tx.json(versionInsertRows)}::jsonb)
           as row(id uuid, object_id uuid, series_id uuid, file_name text, format text)`;
 
-      if (pendingToPromote.length > 0) {
-        const promoted = await tx<{ id: string }[]>`
-          update allrice_storage_objects
-          set state='ready', updated_at=clock_timestamp()
-          where id=any(${pendingToPromote}::uuid[])
-            and organization_id=${liveScope.organizationId}
-            and workspace_id=${liveScope.workspaceId}
-            and owner_id=${liveScope.ownerId}
-            and category='exports' and state='pending'
-            and visibility='private' and immutable and deleted_at is null
-          returning id`;
-        if (promoted.length !== pendingToPromote.length)
-          fail('request_conflict');
-      }
+      const promoted = await tx<{ id: string }[]>`
+        update allrice_storage_objects
+        set state='ready', updated_at=clock_timestamp()
+        where id=any(${attemptObjectIds}::uuid[])
+          and organization_id=${liveScope.organizationId}
+          and workspace_id=${liveScope.workspaceId}
+          and owner_id=${liveScope.ownerId}
+          and category='exports' and state='pending'
+          and visibility='private' and immutable and deleted_at is null
+        returning id`;
+      if (promoted.length !== attemptObjectIds.length) fail('request_conflict');
 
       const [articleDeliverable, ...imageDeliverables] = deliverables;
       const receipt: BrandMediaExportReceipt =
@@ -1694,12 +1800,16 @@ export async function exportBrandMediaArticle(
           deliverable: articleDeliverable!,
           images: imageDeliverables,
         });
+      const storedRecord = BrandMediaExportStoredRecordSchema.parse({
+        receipt,
+        frozenSources,
+      });
 
       await tx`
         insert into allrice_brand_content_requests
           (organization_id, workspace_id, owner_id, instance_id, request_id, input_digest, authority, response)
         values (${liveScope.organizationId}, ${liveScope.workspaceId}, ${liveScope.ownerId}, ${liveScope.instanceId},
-          ${requestKey}, ${inputDigest}, 'user', ${tx.json(receipt)})`;
+          ${requestKey}, ${inputDigest}, 'user', ${tx.json(storedRecord)})`;
 
       await tx`
         insert into allrice_audit_events
@@ -1720,18 +1830,22 @@ export async function exportBrandMediaArticle(
             requestId: input.requestId,
           })})`;
 
-      assertLogin();
-      sources.assertSourcesDeadline?.();
-      access.signal.throwIfAborted();
-      return BrandMediaExportResultSchema.parse({
-        ...receipt,
-        replayed: false,
-      });
+      assertRequestLive(access, assertLogin, sources.assertSourcesDeadline);
+      return {
+        result: BrandMediaExportResultSchema.parse({
+          ...receipt,
+          replayed: false,
+        }),
+        discardTombstones: [] as StorageObject[],
+      };
     });
-  } catch (error) {
-    if (shouldDiscardExportOnFailure(error)) {
-      await abandonPending().catch(() => undefined);
+
+    if (outcome.discardTombstones.length > 0) {
+      await deleteTombstonesFromStorage(outcome.discardTombstones);
     }
+    return outcome.result;
+  } catch (error) {
+    await abandonAttemptPending().catch(() => undefined);
     throw error;
   }
 }

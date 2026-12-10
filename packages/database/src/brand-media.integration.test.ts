@@ -7,9 +7,11 @@ import {
   brandMediaRelease,
   makeObjectKey,
   transitionBrandMediaPublication,
+  type BrandMediaArticle,
   type BrandMediaPublicationChange,
   type DEntryIdentity,
 } from '@allrice/contracts';
+import { DataAccessError } from './data.ts';
 import * as dbClient from './core/client.ts';
 import {
   createRuntimeFixtureDatabase,
@@ -402,7 +404,7 @@ suite('MET-224 s1.3 business storage contract', () => {
       bytes: Buffer,
       sources: {
         body: { objectId: string; versionId: string; checksum: string } | null;
-        references: never[];
+        references: BrandMediaArticle['references'];
       },
       extra?: { operationId?: string; articleId?: string },
     ) {
@@ -520,8 +522,8 @@ suite('MET-224 s1.3 business storage contract', () => {
 
     it('sanitizes filenames cleanly and renders deterministic Markdown', () => {
       expect(
-        sanitizeBrandMediaExportStem('  ../冬日:品牌/新品*?指南\\  '),
-      ).toBe('冬日 品牌 新品 指南');
+        sanitizeBrandMediaExportStem('  ../冬日:品牌/新品*?指南\\`code`  '),
+      ).toBe('冬日 品牌 新品 指南 code');
       expect(sanitizeBrandMediaExportStem('...///...')).toBe('品牌自媒体稿件');
       const md = renderBrandMediaExportMarkdown(
         {
@@ -530,7 +532,7 @@ suite('MET-224 s1.3 business storage contract', () => {
           instanceId: randomUUID(),
           topicId: randomUUID(),
           revision: 3,
-          title: '冬季新品',
+          title: '冬季新品\n副标题',
           requirements: '',
           body: null,
           references: [],
@@ -546,7 +548,7 @@ suite('MET-224 s1.3 business storage contract', () => {
           createdAt: '2026-11-16T00:00:00Z',
           updatedAt: '2026-11-16T00:00:00Z',
         },
-        '# 冬季新品\n\n这是第一段正文。',
+        '# 冬季新品 副标题\n\n这是第一段正文。',
         [
           {
             fileName: '冬季新品-封面图.png',
@@ -555,8 +557,9 @@ suite('MET-224 s1.3 business storage contract', () => {
           },
         ],
       );
-      expect(md).toContain('# 冬季新品');
-      expect(md).not.toContain('# 冬季新品\n\n# 冬季新品');
+      expect(md).toContain('# 冬季新品 副标题');
+      expect(md).not.toContain('# 冬季新品\n副标题');
+      expect(md).not.toContain('# 冬季新品 副标题\n\n# 冬季新品 副标题');
       expect(md).toContain('微信公众号：https://mp.weixin.qq.com/s/demo');
       expect(md).toContain('这是第一段正文。');
       expect(md).toContain('冬季新品-封面图.png');
@@ -1020,10 +1023,418 @@ suite('MET-224 s1.3 business storage contract', () => {
           counts.push(sqlCount);
         }
         // 1 image vs 8 images execute the exact same constant O(1) number of SQL queries
-        // across the 3 short transactions (snapshot + reserve + promote, ~38 queries/tx).
+        // across the 3 short transactions (snapshot + reserve + promote).
         expect(counts[1]).toBe(counts[2]);
         expect(counts[0]).toBeLessThanOrEqual(counts[1]!);
         expect(counts[2]!).toBeLessThanOrEqual(120);
+      } finally {
+        spy.mockRestore();
+      }
+    }, 120000);
+
+    it('supports deep (>8) AI rewrite lineage in O(1) SQL, rejects cycles, transitive revocation, and conflicting reference sourceIds fail-closed', async () => {
+      const spy = vi.spyOn(dbClient, 'getDatabase').mockReturnValue(f.db);
+      try {
+        const actor = await setupWorkspaceActor();
+        const storage = runtimeFixtureStorage(f.db)!;
+        const { id: articleId } = await article(actor.base);
+        const rootRef = await publishReference(
+          actor.context,
+          {
+            workspaceId: actor.scope.workspaceId,
+            requestId: randomUUID(),
+            origin: 'upload',
+            fileName: '深层血缘企业参考.txt',
+            mediaType: 'text/plain',
+            contentBase64: Buffer.from('深层血缘机密资料').toString('base64'),
+            audience: { scope: 'personal', departmentIds: [] },
+          },
+          storage,
+        );
+        const rootClaim = await claimReferenceProcessing();
+        await finishReferenceProcessing(
+          rootClaim!,
+          [{ content: '深层血缘机密资料', start: 0, end: 8 }],
+          {
+            text: '深层血缘机密资料',
+            kind: 'text',
+            warnings: [],
+            units: [{ label: '正文', start: 0, end: 8 }],
+          },
+        );
+
+        // Build a 10-step AI rewrite chain (depth > 8) anchored on rootRef.
+        let prev = await seedAiDelivery(
+          actor,
+          'text',
+          Buffer.from('第 1 版正文', 'utf8'),
+          {
+            body: null,
+            references: [
+              {
+                origin: 'reference',
+                sourceId: rootRef.sourceId,
+                revisionId: rootRef.revisionId,
+              },
+            ],
+          },
+        );
+        for (let step = 2; step <= 10; step++) {
+          prev = await seedAiDelivery(
+            actor,
+            'text',
+            Buffer.from(`第 ${step} 版正文`, 'utf8'),
+            { body: prev, references: [] },
+          );
+        }
+        await f.db`update allrice_brand_media_articles
+          set body_file=${f.db.json(prev)}, revision=revision+1 where id=${articleId}`;
+        await publication(articleId, 2, { action: 'schedule', schedule });
+
+        // Depth-10 export succeeds cleanly without hitting any wave cap!
+        const ok = await exportBrandMediaArticle(
+          actor.context,
+          {
+            ...actor.scope,
+            articleId,
+            expectedRevision: 3,
+            requestId: randomUUID(),
+          },
+          storage,
+          actor.access,
+          f.db,
+        );
+        expect(ok.replayed).toBe(false);
+
+        // Archiving the transitive rootRef 10 hops down fails closed!
+        await f.db`update allrice_knowledge_sources
+          set status='archived'
+          where id=${rootRef.sourceId}`;
+        await expect(
+          exportBrandMediaArticle(
+            actor.context,
+            {
+              ...actor.scope,
+              articleId,
+              expectedRevision: 3,
+              requestId: randomUUID(),
+            },
+            storage,
+            actor.access,
+            f.db,
+          ),
+        ).rejects.toMatchObject({ code: 'source_unavailable' });
+
+        // Cyclic AI lineage (A -> B -> A) fails closed with authorization_denied
+        const cycleArticle = await article(actor.base);
+        const nodeA = await seedAiDelivery(
+          actor,
+          'text',
+          Buffer.from('环路节点 A', 'utf8'),
+          { body: null, references: [] },
+        );
+        const nodeB = await seedAiDelivery(
+          actor,
+          'text',
+          Buffer.from('环路节点 B', 'utf8'),
+          { body: nodeA, references: [] },
+        );
+        // Point nodeA's ticket back to nodeB to create a cycle A -> B -> A
+        await f.db`update allrice_d_entry_task_queue q
+          set input=jsonb_set(q.input, '{brandMediaAi,sources,body}', ${f.db.json(nodeB)})
+          from allrice_workbench_artifacts a
+          where a.version_id=${nodeA.versionId} and q.id=a.run_id`;
+        await f.db`update allrice_brand_media_articles
+          set body_file=${f.db.json(nodeA)}, revision=revision+1 where id=${cycleArticle.id}`;
+        await publication(cycleArticle.id, 2, { action: 'schedule', schedule });
+        await expect(
+          exportBrandMediaArticle(
+            actor.context,
+            {
+              ...actor.scope,
+              articleId: cycleArticle.id,
+              expectedRevision: 3,
+              requestId: randomUUID(),
+            },
+            storage,
+            actor.access,
+            f.db,
+          ),
+        ).rejects.toMatchObject({ code: 'authorization_denied' });
+
+        // Conflicting sourceId for the same revisionId across article vs topic fails closed
+        const refArticle = await article(actor.base);
+        const refBody = await seedAiDelivery(
+          actor,
+          'text',
+          Buffer.from('冲突引用正文', 'utf8'),
+          { body: null, references: [] },
+        );
+        const revId = randomUUID();
+        const badSourceId = randomUUID();
+        const otherSourceId = randomUUID();
+        await f.db`update allrice_brand_media_topics t
+          set reference_pins=${f.db.json([{ origin: 'reference', sourceId: otherSourceId, revisionId: revId }])}
+          from allrice_brand_media_articles a
+          where a.id=${refArticle.id} and t.id=a.topic_id`;
+        await f.db`update allrice_brand_media_articles
+          set body_file=${f.db.json(refBody)},
+            reference_pins=${f.db.json([{ origin: 'reference', sourceId: badSourceId, revisionId: revId }])},
+            revision=revision+1
+          where id=${refArticle.id}`;
+        await publication(refArticle.id, 2, { action: 'schedule', schedule });
+        await expect(
+          exportBrandMediaArticle(
+            actor.context,
+            {
+              ...actor.scope,
+              articleId: refArticle.id,
+              expectedRevision: 3,
+              requestId: randomUUID(),
+            },
+            storage,
+            actor.access,
+            f.db,
+          ),
+        ).rejects.toMatchObject({ code: 'source_reference_invalid' });
+      } finally {
+        spy.mockRestore();
+      }
+    }, 120000);
+
+    it('enforces frozen-source replay ACLs, non-poisoning retry after failure/abort, concurrent same-requestId dedup, and cross-scope isolation', async () => {
+      const spy = vi.spyOn(dbClient, 'getDatabase').mockReturnValue(f.db);
+      try {
+        const actor = await setupWorkspaceActor();
+        const storage = runtimeFixtureStorage(f.db)!;
+        const { id: articleId } = await article(actor.base);
+        const aiBody = await seedAiDelivery(
+          actor,
+          'text',
+          Buffer.from('冻结来源与并发幂等正文', 'utf8'),
+          { body: null, references: [] },
+        );
+        const secretRef = await publishReference(
+          actor.context,
+          {
+            workspaceId: actor.scope.workspaceId,
+            requestId: randomUUID(),
+            origin: 'upload',
+            fileName: '重放隔离机密资料.txt',
+            mediaType: 'text/plain',
+            contentBase64: Buffer.from('冻结来源机密内容').toString('base64'),
+            audience: { scope: 'personal', departmentIds: [] },
+          },
+          storage,
+        );
+        const secretClaim = await claimReferenceProcessing();
+        await finishReferenceProcessing(
+          secretClaim!,
+          [{ content: '冻结来源机密内容', start: 0, end: 8 }],
+          {
+            text: '冻结来源机密内容',
+            kind: 'text',
+            warnings: [],
+            units: [{ label: '正文', start: 0, end: 8 }],
+          },
+        );
+        await f.db`update allrice_brand_media_articles
+          set body_file=${f.db.json(aiBody)},
+            reference_pins=${f.db.json([{ origin: 'reference', sourceId: secretRef.sourceId, revisionId: secretRef.revisionId }])},
+            revision=revision+1
+          where id=${articleId}`;
+        await publication(articleId, 2, { action: 'schedule', schedule });
+
+        // 1. Transient Phase 4 storage error cleans up pending objects AND does NOT poison requestId!
+        const retryRequestId = randomUUID();
+        let failFirstPut = true;
+        const flakyStorage = {
+          get: storage.get.bind(storage),
+          delete: storage.delete.bind(storage),
+          exists: storage.exists.bind(storage),
+          put: async (
+            object: Parameters<typeof storage.put>[0],
+            stream: Parameters<typeof storage.put>[1],
+          ) => {
+            if (failFirstPut) {
+              failFirstPut = false;
+              throw new Error('transient object storage outage');
+            }
+            return storage.put(object, stream);
+          },
+        };
+        await expect(
+          exportBrandMediaArticle(
+            actor.context,
+            {
+              ...actor.scope,
+              articleId,
+              expectedRevision: 3,
+              requestId: retryRequestId,
+            },
+            flakyStorage,
+            actor.access,
+            f.db,
+          ),
+        ).rejects.toThrow('transient object storage outage');
+        const pendingAfterFail = await f.db`
+          select id from allrice_storage_objects
+          where workspace_id=${actor.scope.workspaceId} and category='exports' and state='pending'`;
+        expect(pendingAfterFail).toHaveLength(0);
+
+        // Retrying the EXACT SAME requestId now succeeds cleanly!
+        const recovered = await exportBrandMediaArticle(
+          actor.context,
+          {
+            ...actor.scope,
+            articleId,
+            expectedRevision: 3,
+            requestId: retryRequestId,
+          },
+          storage,
+          actor.access,
+          f.db,
+        );
+        expect(recovered.replayed).toBe(false);
+
+        // 2. Portal credential expiry during I/O (`assertLive`) fails closed and cleans up pending rows
+        let liveCalls = 0;
+        const expiringAccess = {
+          ...actor.access,
+          assertLive() {
+            liveCalls++;
+            if (liveCalls >= 4)
+              throw new DataAccessError('authentication_required');
+          },
+        };
+        await expect(
+          exportBrandMediaArticle(
+            actor.context,
+            {
+              ...actor.scope,
+              articleId,
+              expectedRevision: 3,
+              requestId: randomUUID(),
+            },
+            storage,
+            expiringAccess,
+            f.db,
+          ),
+        ).rejects.toMatchObject({ code: 'authentication_required' });
+        const pendingAfterExpire = await f.db`
+          select id from allrice_storage_objects
+          where workspace_id=${actor.scope.workspaceId} and category='exports' and state='pending'`;
+        expect(pendingAfterExpire).toHaveLength(0);
+
+        // 3. Concurrent same-requestId exports produce exactly 1 created + 1 replayed and 0 leaked pending objects
+        const concurrentReqId = randomUUID();
+        const [r1, r2] = await Promise.all([
+          exportBrandMediaArticle(
+            actor.context,
+            {
+              ...actor.scope,
+              articleId,
+              expectedRevision: 3,
+              requestId: concurrentReqId,
+            },
+            storage,
+            actor.access,
+            f.db,
+          ),
+          exportBrandMediaArticle(
+            actor.context,
+            {
+              ...actor.scope,
+              articleId,
+              expectedRevision: 3,
+              requestId: concurrentReqId,
+            },
+            storage,
+            actor.access,
+            f.db,
+          ),
+        ]);
+        expect([r1.replayed, r2.replayed].sort()).toEqual([false, true]);
+        expect(r1.deliverable).toEqual(r2.deliverable);
+        const pendingAfterRace = await f.db`
+          select id from allrice_storage_objects
+          where workspace_id=${actor.scope.workspaceId} and category='exports' and state='pending'`;
+        expect(pendingAfterRace).toHaveLength(0);
+
+        // 4. Frozen-source replay ACL (P0-1): article unschedules, removes secretRef,
+        //    and enterprise source is archived -> replaying retryRequestId MUST still fail closed!
+        await publication(articleId, 3, { action: 'unschedule' });
+        await f.db`update allrice_brand_media_articles
+          set reference_pins='[]'::jsonb, revision=revision+1 where id=${articleId}`;
+        await f.db`update allrice_knowledge_sources
+          set status='archived'
+          where id=${secretRef.sourceId}`;
+        await expect(
+          exportBrandMediaArticle(
+            actor.context,
+            {
+              ...actor.scope,
+              articleId,
+              expectedRevision: 3,
+              requestId: retryRequestId,
+            },
+            storage,
+            actor.access,
+            f.db,
+          ),
+        ).rejects.toMatchObject({ code: 'source_unavailable' });
+
+        // 5. Archived-session, revoked-binding, and cross-actor isolation
+        await f.db`update allrice_chat_sessions set archived_at=clock_timestamp() where id=${actor.threadId}`;
+        await expect(
+          exportBrandMediaArticle(
+            actor.context,
+            {
+              ...actor.scope,
+              articleId,
+              expectedRevision: 5,
+              requestId: randomUUID(),
+            },
+            storage,
+            actor.access,
+            f.db,
+          ),
+        ).rejects.toMatchObject({ code: 'authorization_denied' });
+
+        // Revoked module binding fails closed
+        await f.db`update allrice_chat_sessions set archived_at=null where id=${actor.threadId}`;
+        await f.db`update allrice_employee_module_bindings set revoked_at=clock_timestamp() where instance_id=${actor.scope.instanceId}`;
+        await expect(
+          exportBrandMediaArticle(
+            actor.context,
+            {
+              ...actor.scope,
+              articleId,
+              expectedRevision: 5,
+              requestId: randomUUID(),
+            },
+            storage,
+            actor.access,
+            f.db,
+          ),
+        ).rejects.toMatchObject({ code: 'module_unavailable' });
+
+        // Cross-actor / cross-workspace isolation
+        const outsider = await setupWorkspaceActor();
+        await expect(
+          exportBrandMediaArticle(
+            outsider.context,
+            {
+              ...actor.scope,
+              articleId,
+              expectedRevision: 5,
+              requestId: randomUUID(),
+            },
+            storage,
+            outsider.access,
+            f.db,
+          ),
+        ).rejects.toMatchObject({ code: 'authorization_denied' });
       } finally {
         spy.mockRestore();
       }

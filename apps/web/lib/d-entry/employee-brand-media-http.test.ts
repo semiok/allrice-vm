@@ -694,7 +694,12 @@ it('exports an article via /workspace/export with live binding rechecks and maps
     context,
     { ...input, ...target },
     expect.anything(),
-    { identity, bindingRevision, signal: req.signal },
+    {
+      identity,
+      bindingRevision,
+      signal: req.signal,
+      assertLive: expect.any(Function),
+    },
   );
 
   // Forged workspaceId in body is rejected
@@ -723,10 +728,21 @@ it('exports an article via /workspace/export with live binding rechecks and maps
   expect(draftErr.status).toBe(409);
   expect((await draftErr.json()).error.message).toContain('排期');
 
-  // Storage quota exceeded maps to 413
+  // Storage quota exceeded maps to 413 with clear Chinese message
   ports.exportArticle.mockRejectedValueOnce(
     new DataAccessError('quota_exceeded'),
   );
   const quotaErr = await exportDeliverable(request('/export', input), route);
   expect(quotaErr.status).toBe(413);
+  const quotaBody = await quotaErr.json();
+  expect(quotaBody.error.code).toBe('QUOTA_EXCEEDED');
+  expect(quotaBody.error.message).toContain('存储空间配额不足');
+
+  // File size over limit maps to 413 with export-specific Chinese message
+  ports.exportArticle.mockRejectedValueOnce(
+    new BrandMediaError('export_file_too_large'),
+  );
+  const tooLargeErr = await exportDeliverable(request('/export', input), route);
+  expect(tooLargeErr.status).toBe(413);
+  expect((await tooLargeErr.json()).error.message).toContain('文件大小上限');
 });

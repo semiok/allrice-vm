@@ -463,6 +463,7 @@ suite('BrandMedia workspace reading and rewrite continuity', () => {
       ]);
       const exportRequests: string[] = [];
       const commandActions: string[] = [];
+      let conflictFirstCalendarUnschedule = true;
       await page.route('**/api/v1/**', async (route) => {
         const url = new URL(route.request().url());
         const method = route.request().method();
@@ -576,6 +577,29 @@ suite('BrandMedia workspace reading and rewrite continuity', () => {
             const current = articles.get(payload.articleId);
             if (!current || current.revision !== payload.expectedRevision)
               return route.fulfill({ status: 409, json: {} });
+            if (
+              payload.change.action === 'unschedule' &&
+              payload.articleId === withoutBody.id &&
+              conflictFirstCalendarUnschedule
+            ) {
+              conflictFirstCalendarUnschedule = false;
+              // Simulate another edit bumping revision while still scheduled
+              articles.set(current.id, {
+                ...current,
+                revision: current.revision + 1,
+              });
+              return route.fulfill({
+                status: 409,
+                json: {
+                  error: {
+                    code: 'CONFLICT',
+                    message: '记录已更新，请刷新后继续；本次没有覆盖。',
+                    requestId: randomUUID(),
+                    retryable: false,
+                  },
+                },
+              });
+            }
             const next: BrandMediaArticle = {
               ...current,
               revision: current.revision + 1,
@@ -633,7 +657,8 @@ suite('BrandMedia workspace reading and rewrite continuity', () => {
         await page.goto(origin + (theme === 'dark' ? '?dark' : ''));
         const workspace = page.getByRole('main', { name: '品牌自媒体工作区' });
 
-        // 1. Cancel schedule directly from Calendar card -> card removed
+        // 1. Cancel schedule directly from Calendar card -> handle 409 conflict
+        //    via「按最新版本继续」, then confirm card removed & focus preserved
         await workspace
           .getByRole('button', { name: withoutBody.title, exact: true })
           .waitFor();
@@ -652,6 +677,16 @@ suite('BrandMedia workspace reading and rewrite continuity', () => {
         await unscheduleDialog
           .getByRole('button', { name: '确认取消排期', exact: true })
           .click();
+        // Calendar 409 recovery button appears and lets user adopt latest revision
+        const adoptButton = unscheduleDialog.getByRole('button', {
+          name: '按最新版本继续',
+          exact: true,
+        });
+        await adoptButton.waitFor();
+        await adoptButton.click();
+        await unscheduleDialog
+          .getByRole('button', { name: '确认取消排期', exact: true })
+          .click();
         await workspace
           .getByText('排期已取消，文章已退回草稿。', { exact: true })
           .waitFor();
@@ -660,6 +695,11 @@ suite('BrandMedia workspace reading and rewrite continuity', () => {
             .getByRole('button', { name: withoutBody.title, exact: true })
             .count(),
         ).toBe(0);
+        await expect
+          .poll(() =>
+            page.evaluate(() => document.activeElement !== document.body),
+          )
+          .toBe(true);
 
         // 2. Open scheduled article with body in Articles tab
         await workspace
@@ -698,7 +738,11 @@ suite('BrandMedia workspace reading and rewrite continuity', () => {
         await page.screenshot({
           path: join(artifacts, `brand-publish-dialog-${width}-${theme}.png`),
         });
-        await wechatInput.fill('https://mp.weixin.qq.com/s/demo-article');
+        // Full-width space (\u3000) & NBSP (\u00A0) around valid URL submit cleanly
+        // without browser native <input type="url"> blocking submission
+        await wechatInput.fill(
+          '\u3000https://mp.weixin.qq.com/s/demo-article\u00A0',
+        );
         expect(await confirmPublish.isDisabled()).toBe(false);
         await confirmPublish.click();
         await workspace
@@ -708,6 +752,11 @@ suite('BrandMedia workspace reading and rewrite continuity', () => {
         await workspace
           .getByRole('button', { name: '撤回发布', exact: true })
           .waitFor();
+        await expect
+          .poll(() =>
+            page.evaluate(() => document.activeElement !== document.body),
+          )
+          .toBe(true);
         await page.screenshot({
           path: join(artifacts, `brand-published-${width}-${theme}.png`),
         });
@@ -786,6 +835,7 @@ suite('BrandMedia workspace reading and rewrite continuity', () => {
           .click();
 
         expect(commandActions).toEqual([
+          'unschedule',
           'unschedule',
           'publish',
           'unpublish',

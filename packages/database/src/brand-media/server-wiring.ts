@@ -166,7 +166,7 @@ type DEntryBrandMediaPanel = Readonly<{
 }>;
 
 export type DEntryBrandMediaAccess = DEntryBrandMediaPanel &
-  Readonly<{ bindingRevision: number }>;
+  Readonly<{ bindingRevision: number; assertLive?: () => void }>;
 
 async function holdDEntryBrandMediaPanel(
   tx: Tx,

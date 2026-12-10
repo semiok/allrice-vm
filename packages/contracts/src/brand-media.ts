@@ -93,7 +93,7 @@ function hasWhitespaceOrControlChar(value: string) {
   if (/\s/.test(value)) return true;
   for (let index = 0; index < value.length; index++) {
     const code = value.charCodeAt(index);
-    if (code < 0x20 || code === 0x7f) return true;
+    if (code < 0x20 || (code >= 0x7f && code <= 0x9f)) return true;
   }
   return false;
 }
@@ -103,6 +103,10 @@ const publishedUrl = z
   .refine(
     (value) => !hasWhitespaceOrControlChar(value),
     'URL must not contain whitespace or control characters',
+  )
+  .refine(
+    (value) => /^https?:\/\/[^/]/i.test(value),
+    'URL must specify a valid http:// or https:// host',
   )
   .pipe(z.url({ protocol: /^https?$/ }));
 export const BrandMediaPublishedLinksSchema = z

@@ -10,6 +10,7 @@ export class BrandMediaError extends Error {
       | 'source_text_unavailable'
       | 'body_required'
       | 'export_requires_scheduled_or_published'
+      | 'export_file_too_large'
       | 'invalid_state'
       | 'source_unavailable'
       | 'source_changed'

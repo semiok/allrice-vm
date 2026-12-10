@@ -145,8 +145,7 @@ async function brandMediaRequest(
 function errorResponse(error: unknown) {
   const response =
     error instanceof ReferenceLibraryError ||
-    error instanceof WorkbenchFileError ||
-    (error instanceof DataAccessError && error.code === 'quota_exceeded')
+    error instanceof WorkbenchFileError
       ? workbenchFileError(error)
       : brandMediaErrorResponse(error);
   for (const [header, value] of Object.entries(workbenchFileHeaders))
@@ -536,7 +535,7 @@ export async function exportEmployeeBrandMedia(
   route: PanelRoute,
 ) {
   try {
-    const { target, current, assertBinding } = await brandMediaRequest(
+    const { scope, target, current, assertBinding } = await brandMediaRequest(
       request,
       route,
       true,
@@ -550,7 +549,7 @@ export async function exportEmployeeBrandMedia(
       context,
       input,
       getStorageAdapter(),
-      access,
+      { ...access, assertLive: scope.assertPortalCredential },
     );
     await current();
     await assertBinding(request.signal);
