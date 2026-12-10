@@ -1,0 +1,424 @@
+import { Context, Service } from '@deepseek-ai/cordis';
+import { describe, expect, it, vi } from 'vitest';
+import { bindCancelledQueuedPromptConvergence } from './employee-account-task-queue';
+
+function createHarness(
+  remoteResult: (
+    req?: { requestId?: string; mode?: string; content?: unknown },
+    signal?: AbortSignal,
+  ) => Promise<unknown>,
+  options?: { failBeforePrompt?: boolean },
+) {
+  const root = new Context();
+
+  class FakeRemoteSession extends Service {
+    constructor(ctx: Context) {
+      super(ctx, 'remote.session');
+      Object.defineProperty(this, 'prompt', {
+        configurable: true,
+        enumerable: true,
+        get() {
+          return (
+            req?: { requestId?: string; mode?: string; content?: unknown },
+            signal?: AbortSignal,
+          ) => remoteResult(req, signal);
+        },
+      });
+    }
+  }
+
+  const released: unknown[] = [];
+  const draftMap = new Map<string, { id: string }>([
+    ['att-1', { id: 'att-1' }],
+    ['att-2', { id: 'att-2' }],
+  ]);
+
+  class FakeConversation extends Service {
+    constructor(ctx: Context) {
+      super(ctx, 'conversation');
+    }
+    resolveDraftAttachments(ids: readonly string[]) {
+      return ids
+        .map((id) => draftMap.get(id))
+        .filter((item): item is { id: string } => item !== undefined);
+    }
+    releaseDraftAttachments(attachments: readonly unknown[]) {
+      released.push(...attachments);
+    }
+    async sendSession(
+      session: {
+        beginSubmission(input: unknown): {
+          requestId: string;
+          abandon(): void;
+        };
+        prompt(
+          content: unknown,
+          mode: 'queue' | 'steer',
+          signal?: AbortSignal,
+          requestId?: string,
+        ): Promise<{ ok: boolean; error?: unknown }>;
+      },
+      text: string,
+      _attachmentIds: readonly string[],
+      mode: 'queue' | 'steer',
+      signal?: AbortSignal,
+    ) {
+      const submission = session.beginSubmission({ mode, text });
+      if (options?.failBeforePrompt) {
+        submission.abandon();
+        return { kind: 'error' as const };
+      }
+      const outcome = await session.prompt(
+        [{ type: 'text', text }],
+        mode,
+        signal,
+        submission.requestId,
+      );
+      if (!outcome.ok) return { kind: 'error' as const };
+      return { kind: 'success' as const };
+    }
+  }
+
+  const remoteSession = new FakeRemoteSession(root);
+  const conversation = new FakeConversation(root);
+
+  let nextId = 0;
+  let promptError: unknown = null;
+  const retired: string[] = [];
+  const pending = new Set<string>();
+  const session = {
+    beginSubmission() {
+      const requestId = `req-${++nextId}`;
+      pending.add(requestId);
+      return {
+        requestId,
+        abandon() {
+          if (pending.delete(requestId)) retired.push(requestId);
+        },
+      };
+    },
+    async prompt(
+      content: unknown,
+      mode: 'queue' | 'steer',
+      signal?: AbortSignal,
+      requestId?: string,
+    ) {
+      promptError = null;
+      const invoke = (
+        root.get('remote.session') as {
+          prompt: (
+            req: {
+              requestId: string;
+              mode: 'queue' | 'steer';
+              content: unknown;
+            },
+            sig?: AbortSignal,
+          ) => Promise<{ ok: boolean; error?: unknown }>;
+        }
+      ).prompt;
+      const result = await invoke(
+        { requestId: requestId ?? 'direct', mode, content },
+        signal,
+      );
+      if (!result.ok) {
+        if (requestId !== undefined && pending.delete(requestId)) {
+          retired.push(requestId);
+        }
+        promptError = { op: 'send', error: result.error };
+        return result;
+      }
+      return result;
+    },
+    getPromptError() {
+      return promptError;
+    },
+    getPending() {
+      return [...pending];
+    },
+    getRetired() {
+      return [...retired];
+    },
+  };
+
+  return { root, conversation, remoteSession, session, released };
+}
+
+describe('bindCancelledQueuedPromptConvergence', () => {
+  it('silently converges ENTRY_TASK_CANCELLED without setting promptError and releases echo and attachments', async () => {
+    const harness = createHarness(async () => ({
+      ok: false,
+      error: {
+        code: 'gateway/cancelled',
+        message: 'ENTRY_TASK_CANCELLED',
+        details: {},
+      },
+    }));
+    await harness.root.plugin((ctx) => {
+      bindCancelledQueuedPromptConvergence(ctx);
+    });
+
+    const conversation = harness.root.get(
+      'conversation',
+    ) as unknown as FakeConversationLike;
+    const outcome = await conversation.sendSession(
+      harness.session,
+      '请整理这周的数据。',
+      ['att-1'],
+      'queue',
+    );
+
+    expect(outcome).toEqual({ kind: 'success' });
+    expect(harness.session.getPromptError()).toBeNull();
+    expect(harness.session.getPending()).toEqual([]);
+    expect(harness.session.getRetired()).toEqual(['req-1']);
+    expect(harness.released).toEqual([{ id: 'att-1' }]);
+  });
+
+  it('preserves failure semantics and promptError for uncertain/failed tasks', async () => {
+    const harness = createHarness(async () => ({
+      ok: false,
+      error: {
+        code: 'gateway/unavailable',
+        message: 'ENTRY_ACTION_UNAVAILABLE',
+        details: {},
+      },
+    }));
+    await harness.root.plugin((ctx) => {
+      bindCancelledQueuedPromptConvergence(ctx);
+    });
+
+    const conversation = harness.root.get(
+      'conversation',
+    ) as unknown as FakeConversationLike;
+    const outcome = await conversation.sendSession(
+      harness.session,
+      '失败任务',
+      ['att-1'],
+      'queue',
+    );
+
+    expect(outcome).toEqual({ kind: 'error' });
+    expect(harness.session.getPromptError()).toEqual({
+      op: 'send',
+      error: {
+        code: 'gateway/unavailable',
+        message: 'ENTRY_ACTION_UNAVAILABLE',
+        details: {},
+      },
+    });
+    expect(harness.session.getPending()).toEqual([]);
+    expect(harness.released).toEqual([]);
+  });
+
+  it('does not suppress generic caller-abort gateway/cancelled errors', async () => {
+    const harness = createHarness(async () => ({
+      ok: false,
+      error: {
+        code: 'gateway/cancelled',
+        message: 'client api: Remote invocation "session/prompt" was aborted',
+        details: {},
+      },
+    }));
+    await harness.root.plugin((ctx) => {
+      bindCancelledQueuedPromptConvergence(ctx);
+    });
+
+    const conversation = harness.root.get(
+      'conversation',
+    ) as unknown as FakeConversationLike;
+    const outcome = await conversation.sendSession(
+      harness.session,
+      '被中止的请求',
+      [],
+      'queue',
+    );
+
+    expect(outcome).toEqual({ kind: 'error' });
+    expect(harness.session.getPromptError()).toMatchObject({
+      op: 'send',
+      error: {
+        code: 'gateway/cancelled',
+      },
+    });
+  });
+
+  it('passes through direct remote.session.prompt calls outside sendSession and restores on dispose', async () => {
+    const remoteFn = vi.fn(async () => ({
+      ok: false,
+      error: {
+        code: 'gateway/cancelled',
+        message: 'ENTRY_TASK_CANCELLED',
+        details: {},
+      },
+    }));
+    const harness = createHarness(remoteFn);
+    const scope = harness.root.plugin((ctx) => {
+      bindCancelledQueuedPromptConvergence(ctx);
+    });
+    await scope;
+
+    const direct = await (
+      harness.root.get('remote.session') as {
+        prompt: (req: { requestId: string }) => Promise<unknown>;
+      }
+    ).prompt({ requestId: 'direct-1' });
+    expect(direct).toEqual({
+      ok: false,
+      error: {
+        code: 'gateway/cancelled',
+        message: 'ENTRY_TASK_CANCELLED',
+        details: {},
+      },
+    });
+
+    await scope.dispose();
+    expect(Object.hasOwn(harness.conversation, 'sendSession')).toBe(false);
+    // After dispose, remote.session.prompt must behave identically to the
+    // original unwrapped getter even on ENTRY_TASK_CANCELLED.
+    const afterDispose = await (
+      harness.root.get('remote.session') as {
+        prompt: (req: { requestId: string }) => Promise<unknown>;
+      }
+    ).prompt({ requestId: 'req-1' });
+    expect(afterDispose).toEqual({
+      ok: false,
+      error: {
+        code: 'gateway/cancelled',
+        message: 'ENTRY_TASK_CANCELLED',
+        details: {},
+      },
+    });
+  });
+
+  it('isolates concurrent queued sends when cancelling one while the sibling succeeds', async () => {
+    const resolvers = new Map<string, (value: unknown) => void>();
+    const harness = createHarness(
+      (req) =>
+        new Promise((resolve) => {
+          resolvers.set(req?.requestId ?? 'unknown', resolve);
+        }),
+    );
+    await harness.root.plugin((ctx) => {
+      bindCancelledQueuedPromptConvergence(ctx);
+    });
+
+    const conversation = harness.root.get(
+      'conversation',
+    ) as unknown as FakeConversationLike;
+    const first = conversation.sendSession(
+      harness.session,
+      '排队消息 1',
+      ['att-1'],
+      'queue',
+    );
+    const second = conversation.sendSession(
+      harness.session,
+      '排队消息 2',
+      ['att-2'],
+      'queue',
+    );
+
+    expect([...resolvers.keys()]).toEqual(['req-1', 'req-2']);
+    resolvers.get('req-1')!({
+      ok: false,
+      error: {
+        code: 'gateway/cancelled',
+        message: 'ENTRY_TASK_CANCELLED',
+        details: {},
+      },
+    });
+    expect(await first).toEqual({ kind: 'success' });
+    expect(harness.session.getPromptError()).toBeNull();
+    expect(harness.session.getPending()).toEqual(['req-2']);
+    expect(harness.session.getRetired()).toEqual(['req-1']);
+    expect(harness.released).toEqual([{ id: 'att-1' }]);
+
+    resolvers.get('req-2')!({ ok: true, value: { accepted: true } });
+    expect(await second).toEqual({ kind: 'success' });
+    expect(harness.session.getPromptError()).toBeNull();
+    expect(harness.released).toEqual([{ id: 'att-1' }]);
+  });
+
+  it('cleans up tracked request ids when submission is abandoned before prompt RPC', async () => {
+    const harness = createHarness(
+      async () => ({
+        ok: false,
+        error: {
+          code: 'gateway/cancelled',
+          message: 'ENTRY_TASK_CANCELLED',
+          details: {},
+        },
+      }),
+      { failBeforePrompt: true },
+    );
+    await harness.root.plugin((ctx) => {
+      bindCancelledQueuedPromptConvergence(ctx);
+    });
+
+    const conversation = harness.root.get(
+      'conversation',
+    ) as unknown as FakeConversationLike;
+    const outcome = await conversation.sendSession(
+      harness.session,
+      '附件序列化失败',
+      ['att-1'],
+      'queue',
+    );
+    expect(outcome).toEqual({ kind: 'error' });
+    expect(harness.session.getRetired()).toEqual(['req-1']);
+
+    // Reusing the abandoned requestId via direct RPC must not be intercepted.
+    const direct = await (
+      harness.root.get('remote.session') as {
+        prompt: (req: { requestId: string }) => Promise<unknown>;
+      }
+    ).prompt({ requestId: 'req-1' });
+    expect(direct).toEqual({
+      ok: false,
+      error: {
+        code: 'gateway/cancelled',
+        message: 'ENTRY_TASK_CANCELLED',
+        details: {},
+      },
+    });
+  });
+
+  it('skips patching atomically when conversation.sendSession is non-configurable', async () => {
+    const harness = createHarness(async () => ({
+      ok: false,
+      error: {
+        code: 'gateway/cancelled',
+        message: 'ENTRY_TASK_CANCELLED',
+        details: {},
+      },
+    }));
+    const originalPromptGetter = Object.getOwnPropertyDescriptor(
+      harness.remoteSession,
+      'prompt',
+    )?.get;
+    Object.defineProperty(harness.conversation, 'sendSession', {
+      configurable: false,
+      enumerable: false,
+      writable: false,
+      value: harness.conversation.sendSession,
+    });
+
+    await harness.root.plugin((ctx) => {
+      bindCancelledQueuedPromptConvergence(ctx);
+    });
+
+    expect(
+      Object.getOwnPropertyDescriptor(harness.remoteSession, 'prompt')?.get,
+    ).toBe(originalPromptGetter);
+  });
+});
+
+type FakeConversationLike = {
+  sendSession(
+    session: unknown,
+    text: string,
+    attachmentIds: readonly string[],
+    mode: 'queue' | 'steer',
+    signal?: AbortSignal,
+  ): Promise<{ kind: 'success' | 'error' }>;
+};

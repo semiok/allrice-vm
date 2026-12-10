@@ -77,9 +77,8 @@
   flex: none;
 }
 
-/* Title over the frequency line, both truncated before the open control, on
-   the delivery card's own steps (`.fileName` 13/20 at 500 over the 10/16
-   tertiary `.description`). */
+/* Title over the frequency/status line, both truncated before the open control,
+   raised to 14/20 at 500 over 12/18 secondary for CJK legibility. */
 .body {
   display: flex;
   flex: 1 1 auto;
@@ -90,7 +89,7 @@
 
 .title {
   overflow: hidden;
-  font-size: 13px;
+  font-size: 14px;
   line-height: 20px;
   font-weight: 500;
   text-overflow: ellipsis;
@@ -99,9 +98,9 @@
 
 .frequency {
   overflow: hidden;
-  color: var(--dsw-alias-label-tertiary);
-  font-size: 10px;
-  line-height: 16px;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12px;
+  line-height: 18px;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -110,9 +109,9 @@
    happened instead of repeating the rule it was created with. */
 .status {
   overflow: hidden;
-  color: var(--dsw-alias-label-tertiary);
+  color: var(--dsw-alias-label-secondary);
   font-size: 12px;
-  line-height: 20px;
+  line-height: 18px;
   text-overflow: ellipsis;
   white-space: nowrap;
 }

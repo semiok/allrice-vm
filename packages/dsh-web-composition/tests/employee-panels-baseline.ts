@@ -1,9 +1,9 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { build, type Loader } from 'esbuild';
+import { build, type Loader, type PluginBuild } from 'esbuild';
 import { createLegacySidebarSnapshot } from './legacy-sidebar-baseline';
 
 export const panelsRev2Head = '4c2e1069e087e645365100850756afe742c35e3d';
@@ -99,7 +99,32 @@ export async function writeEmployeePanelsBaseline(
     write: false,
     minify: true,
     outdir: join(artifacts, 'rev2-assets'),
-    plugins: [{ ...snapshot, name: 'pinned-rev2-panels' }],
+    plugins: [
+      {
+        name: 'pinned-rev2-panels-json',
+        setup(plugin: PluginBuild) {
+          plugin.onLoad({ filter: /\.json$/ }, ({ path }) => {
+            const key = relative(repoRoot, path).replaceAll('\\', '/');
+            if (!/^(?:apps\/web\/|packages\/(?:ui|contracts)\/)/.test(key))
+              return;
+            return {
+              contents: execFileSync(
+                'git',
+                ['show', `${panelsRev2Head}:${key}`],
+                {
+                  cwd: repoRoot,
+                  encoding: 'utf8',
+                  maxBuffer: 4 * 1024 * 1024,
+                },
+              ),
+              loader: 'json',
+              resolveDir: resolve(path, '..'),
+            };
+          });
+        },
+      },
+      { ...snapshot, name: 'pinned-rev2-panels' },
+    ],
     loader: {
       '.woff': 'dataurl',
       '.woff2': 'dataurl',

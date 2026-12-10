@@ -103,3 +103,18 @@
   :global(li > button[aria-describedby]:focus-visible) {
   outline-offset: calc(-1 * var(--ar-focus-ring-width));
 }
+
+.scheduleCardScope
+  :global(
+    [data-tool='schedule_create'] > div > span:nth-child(2) > span:nth-child(1)
+  ) {
+  font: var(--ar-font-label);
+}
+
+.scheduleCardScope
+  :global(
+    [data-tool='schedule_create'] > div > span:nth-child(2) > span:nth-child(2)
+  ) {
+  color: var(--dsw-alias-label-secondary);
+  font: var(--ar-font-caption);
+}

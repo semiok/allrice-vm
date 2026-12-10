@@ -1290,7 +1290,9 @@
           "source": "packages/client/ui-schedule/src/client/ScheduleCreateCard.module.css",
           "target": "apps/web/app/chatflow/dsh-upstream/automation/ScheduleCreateCard.module.css",
           "upstreamSha256": "05da6b5ba044b07461a7d88c3da9bd516b0018dafc6ba05c76f43b8db3fc7c2e",
-          "sha256": "05da6b5ba044b07461a7d88c3da9bd516b0018dafc6ba05c76f43b8db3fc7c2e"
+          "sha256": "c6cbc312e77ef98e6afc851193ccdb304c741cf86a76aae3136d925945f3dda4",
+          "patch": "scripts/dsh-ui-patches/automation-ScheduleCreateCard.module.css.patch",
+          "patchSha256": "87a40d7dd960b1d7468f8f1a6c7813dc5caa8047c925648a04d621a81317f0c3"
         }
       ]
     },

@@ -838,8 +838,9 @@ it('pushes committed root grants after the feed barrier and fences a disconnecte
   let delegating: string | undefined;
   const query = vi.fn(async (strings: TemplateStringsArray) =>
     delegating &&
-    strings[0]?.includes('select id from allrice_d_entry_task_queue')
-      ? [{ id: delegating }]
+    strings.join('').includes('from allrice_d_entry_task_queue') &&
+    strings.join('').includes("source='delegation'")
+      ? [{ id: delegating, teamReturn: false }]
       : [],
   );
   const sql = Object.assign(query, {

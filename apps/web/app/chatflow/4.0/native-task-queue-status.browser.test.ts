@@ -1129,4 +1129,241 @@ suite('A4 queue display with the real hook and native button', () => {
       await page.close();
     }
   });
+
+  it.each([
+    [1440, 'light'],
+    [1440, 'dark'],
+    [390, 'light'],
+    [390, 'dark'],
+  ] as const)(
+    'renders queued items as rounded cards with right-aligned actions and clean edit layout at %ipx in %s',
+    async (width, theme) => {
+      const page = await browser.newPage({ viewport: { width, height: 800 } });
+      const ids = {
+        thread: randomUUID(),
+        login: randomUUID(),
+        viewer: randomUUID(),
+        organization: randomUUID(),
+      };
+      const shortTask = {
+        id: randomUUID(),
+        workspaceId: randomUUID(),
+        employeeInstanceId: randomUUID(),
+        threadId: ids.thread,
+        source: 'prompt',
+        state: 'queued',
+        enqueuedAt: '2026-12-09T00:00:00.000Z',
+        editableText: '短消息',
+      };
+      const longTask = {
+        ...shortTask,
+        id: randomUUID(),
+        editableText:
+          '这是一条很长的排队消息内容用于验证单行省略号截断并且右侧编辑与取消按钮始终右对齐不会挤压换行或撑爆宽屏与移动端窄屏宽度。'.repeat(
+            3,
+          ),
+      };
+      try {
+        await page.route('**/api/v1/me/native-task-queue*', async (route) => {
+          await route.fulfill({
+            json: {
+              activeLimit: 4,
+              nextCursor: null,
+              tasks: [shortTask, longTask],
+            },
+          });
+        });
+        await page.goto(origin + '/?' + new URLSearchParams({ ...ids, theme }));
+        const queue = page.getByRole('group', { name: '任务队列' });
+        const items = queue.getByRole('listitem');
+        await items.first().waitFor();
+        expect(await items.count()).toBe(2);
+
+        const metrics = await items.evaluateAll((nodes) => {
+          const bodyBg = getComputedStyle(document.body).backgroundColor;
+          return {
+            bodyBg,
+            pageOverflow:
+              document.documentElement.scrollWidth >
+              document.documentElement.clientWidth,
+            rows: nodes.map((item) => {
+              const style = getComputedStyle(item);
+              const rect = item.getBoundingClientRect();
+              const status = item.querySelector('[role="status"]');
+              const preview = status?.nextElementSibling as HTMLElement | null;
+              const actions = item.querySelector('button')?.parentElement;
+              const statusRect = status?.getBoundingClientRect();
+              const previewRect = preview?.getBoundingClientRect();
+              const actionsRect = actions?.getBoundingClientRect();
+              return {
+                backgroundColor: style.backgroundColor,
+                borderRadius: style.borderRadius,
+                borderTopWidth: style.borderTopWidth,
+                paddingTop: Number.parseFloat(style.paddingTop),
+                paddingLeft: Number.parseFloat(style.paddingLeft),
+                paddingRight: Number.parseFloat(style.paddingRight),
+                itemRight: rect.right,
+                actionsRight: actionsRect?.right ?? 0,
+                actionsLeft: actionsRect?.left ?? 0,
+                statusTop: statusRect?.top ?? 0,
+                actionsTop: actionsRect?.top ?? 0,
+                previewEllipsized: preview
+                  ? preview.scrollWidth > preview.clientWidth
+                  : false,
+                previewRight: previewRect?.right ?? 0,
+                overflowX: item.scrollWidth > item.clientWidth + 1,
+              };
+            }),
+          };
+        });
+
+        expect(metrics.pageOverflow).toBe(false);
+        for (const row of metrics.rows) {
+          expect(row.backgroundColor).not.toBe('rgba(0, 0, 0, 0)');
+          expect(row.backgroundColor).not.toBe(metrics.bodyBg);
+          expect(row.borderRadius).toBe('12px');
+          expect(row.borderTopWidth).toBe('1px');
+          expect(row.paddingTop).toBeGreaterThanOrEqual(8);
+          expect(row.paddingLeft).toBeGreaterThanOrEqual(12);
+          expect(row.overflowX).toBe(false);
+          // Actions align to the right inner edge of the card on the same row.
+          expect(
+            Math.abs(row.itemRight - row.paddingRight - row.actionsRight),
+          ).toBeLessThanOrEqual(2);
+          expect(Math.abs(row.statusTop - row.actionsTop)).toBeLessThanOrEqual(
+            8,
+          );
+        }
+        // Long message ellipsizes cleanly without pushing buttons out of view.
+        expect(metrics.rows[1]!.previewEllipsized).toBe(true);
+
+        // Edit mode must also stay inside the card with zero horizontal overflow.
+        await items
+          .first()
+          .getByRole('button', { name: '编辑', exact: true })
+          .click();
+        await queue
+          .getByRole('textbox', { name: '编辑排队消息', exact: true })
+          .waitFor();
+        const editOverflow = await page.evaluate(
+          () =>
+            document.documentElement.scrollWidth >
+            document.documentElement.clientWidth,
+        );
+        expect(editOverflow).toBe(false);
+      } finally {
+        await page.close();
+      }
+    },
+  );
+
+  it.each(['light', 'dark'] as const)(
+    'keeps uncertain, schedule/non-text, load-more, and read-error rows aligned without overflow at 390px in %s',
+    async (theme) => {
+      const page = await browser.newPage({
+        viewport: { width: 390, height: 844 },
+      });
+      const ids = {
+        thread: randomUUID(),
+        login: randomUUID(),
+        viewer: randomUUID(),
+        organization: randomUUID(),
+      };
+      const base = {
+        workspaceId: randomUUID(),
+        employeeInstanceId: randomUUID(),
+        threadId: ids.thread,
+        enqueuedAt: '2026-12-09T00:00:00.000Z',
+      };
+      let failRead = false;
+      try {
+        await page.route('**/api/v1/me/native-task-queue*', async (route) => {
+          if (failRead) {
+            await route.fulfill({
+              status: 503,
+              json: { error: 'unavailable' },
+            });
+            return;
+          }
+          await route.fulfill({
+            json: {
+              activeLimit: 4,
+              nextCursor: '100',
+              tasks: [
+                {
+                  ...base,
+                  id: randomUUID(),
+                  source: 'prompt',
+                  state: 'uncertain',
+                },
+                {
+                  ...base,
+                  id: randomUUID(),
+                  source: 'schedule',
+                  state: 'queued',
+                },
+                {
+                  ...base,
+                  id: randomUUID(),
+                  source: 'prompt',
+                  state: 'queued',
+                },
+              ],
+            },
+          });
+        });
+        await page.goto(origin + '/?' + new URLSearchParams({ ...ids, theme }));
+        const queue = page.getByRole('group', { name: '任务队列' });
+        const items = queue.getByRole('listitem');
+        await items.first().waitFor();
+        expect(await items.count()).toBe(3);
+        const loadMore = queue.getByRole('button', {
+          name: '加载更多任务',
+          exact: true,
+        });
+        await loadMore.waitFor();
+
+        const layout = await items.evaluateAll((nodes) => ({
+          pageOverflow:
+            document.documentElement.scrollWidth >
+            document.documentElement.clientWidth,
+          rows: nodes.map((item) => {
+            const style = getComputedStyle(item);
+            const rect = item.getBoundingClientRect();
+            const button = item.querySelector('button');
+            const buttonRect = button?.getBoundingClientRect();
+            return {
+              borderRadius: style.borderRadius,
+              paddingRight: Number.parseFloat(style.paddingRight),
+              itemRight: rect.right,
+              buttonRight: buttonRect?.right ?? 0,
+              overflowX: item.scrollWidth > item.clientWidth + 1,
+            };
+          }),
+        }));
+        expect(layout.pageOverflow).toBe(false);
+        for (const row of layout.rows) {
+          expect(row.borderRadius).toBe('12px');
+          expect(row.overflowX).toBe(false);
+          expect(
+            Math.abs(row.itemRight - row.paddingRight - row.buttonRight),
+          ).toBeLessThanOrEqual(2);
+        }
+
+        // Trigger a read failure on load-more to verify StatusNotice fits 390px.
+        failRead = true;
+        await loadMore.click();
+        await queue.getByText('任务队列读取失败', { exact: true }).waitFor();
+        expect(
+          await page.evaluate(
+            () =>
+              document.documentElement.scrollWidth >
+              document.documentElement.clientWidth,
+          ),
+        ).toBe(false);
+      } finally {
+        await page.close();
+      }
+    },
+  );
 });
