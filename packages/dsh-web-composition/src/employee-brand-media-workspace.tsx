@@ -1073,6 +1073,8 @@ function BrandMediaWorkspaceContent({
   const inFlight = useRef(false);
   const topicFormId = useId();
   const publishFormId = useId();
+  const publishWechatErrorId = useId();
+  const publishXhsErrorId = useId();
 
   const rememberPosition = useCallback(() => {
     const scroller = scrollArea.current;
@@ -3102,6 +3104,9 @@ function BrandMediaWorkspaceContent({
                   value={publishOp.wechat}
                   disabled={busy}
                   aria-invalid={Boolean(publishWechatCheck?.error)}
+                  aria-describedby={
+                    publishWechatCheck?.error ? publishWechatErrorId : undefined
+                  }
                   onChange={(event) =>
                     setOperation({
                       ...publishOp,
@@ -3111,7 +3116,11 @@ function BrandMediaWorkspaceContent({
                   }
                 />
                 {publishWechatCheck?.error && (
-                  <span className={css['field-error']} role="alert">
+                  <span
+                    id={publishWechatErrorId}
+                    className={css['field-error']}
+                    aria-live="polite"
+                  >
                     {publishWechatCheck.error}
                   </span>
                 )}
@@ -3125,6 +3134,9 @@ function BrandMediaWorkspaceContent({
                   value={publishOp.xiaohongshu}
                   disabled={busy}
                   aria-invalid={Boolean(publishXhsCheck?.error)}
+                  aria-describedby={
+                    publishXhsCheck?.error ? publishXhsErrorId : undefined
+                  }
                   onChange={(event) =>
                     setOperation({
                       ...publishOp,
@@ -3134,7 +3146,11 @@ function BrandMediaWorkspaceContent({
                   }
                 />
                 {publishXhsCheck?.error && (
-                  <span className={css['field-error']} role="alert">
+                  <span
+                    id={publishXhsErrorId}
+                    className={css['field-error']}
+                    aria-live="polite"
+                  >
                     {publishXhsCheck.error}
                   </span>
                 )}

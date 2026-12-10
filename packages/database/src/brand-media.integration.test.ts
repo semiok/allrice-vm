@@ -1327,8 +1327,8 @@ suite('MET-224 s1.3 business storage contract', () => {
         expect(pendingAfterExpire).toHaveLength(0);
 
         // 3. Concurrent same-requestId exports produce exactly 1 created + 1 replayed and 0 leaked pending objects
-        // 3. Concurrent same-requestId exports under TIGHT 1.5x remaining quota (P1-3)
-        //    produce exactly 1 created + 1 replayed, zero quota_exceeded, and 0 pending objects
+        // 3. 3-way concurrent same-requestId exports under TIGHT 1.5x remaining quota (P1-2)
+        //    produce exactly 1 created + 2 replayed, zero quota_exceeded, and 0 pending objects
         const [usedRow] = await f.db<{ used: string }[]>`
           select coalesce(sum(size_bytes) filter (where state<>'deleted'), 0)::text as used
           from allrice_storage_objects
@@ -1340,7 +1340,19 @@ suite('MET-224 s1.3 business storage contract', () => {
           values(${actor.context.organizationId},${actor.scope.workspaceId},${tightLimit.toString()})
           on conflict(organization_id,workspace_id) do update set limit_bytes=excluded.limit_bytes`;
         const concurrentReqId = randomUUID();
-        const [r1, r2] = await Promise.all([
+        const [r1, r2, r3] = await Promise.all([
+          exportBrandMediaArticle(
+            actor.context,
+            {
+              ...actor.scope,
+              articleId,
+              expectedRevision: 3,
+              requestId: concurrentReqId,
+            },
+            storage,
+            actor.access,
+            f.db,
+          ),
           exportBrandMediaArticle(
             actor.context,
             {
@@ -1366,12 +1378,96 @@ suite('MET-224 s1.3 business storage contract', () => {
             f.db,
           ),
         ]);
-        expect([r1.replayed, r2.replayed].sort()).toEqual([false, true]);
+        expect([r1.replayed, r2.replayed, r3.replayed].sort()).toEqual([
+          false,
+          true,
+          true,
+        ]);
         expect(r1.deliverable).toEqual(r2.deliverable);
+        expect(r1.deliverable).toEqual(r3.deliverable);
         const pendingAfterRace = await f.db`
           select id from allrice_storage_objects
           where workspace_id=${actor.scope.workspaceId} and category='exports' and state='pending'`;
         expect(pendingAfterRace).toHaveLength(0);
+
+        // 3a. Crash-orphaned pending reservation for the same requestId under tight 1.5x quota
+        //     is immediately reclaimed inside Phase 5 winner commit (no 1-hour quota leak)
+        const [usedBeforeOrphan] = await f.db<{ used: string }[]>`
+          select coalesce(sum(size_bytes) filter (where state<>'deleted'), 0)::text as used
+          from allrice_storage_objects
+          where organization_id=${actor.context.organizationId} and workspace_id=${actor.scope.workspaceId}`;
+        const orphanLimit =
+          BigInt(usedBeforeOrphan!.used) +
+          BigInt(Math.floor(recovered.deliverable.sizeBytes * 1.5));
+        await f.db`insert into allrice_storage_quotas(organization_id,workspace_id,limit_bytes)
+          values(${actor.context.organizationId},${actor.scope.workspaceId},${orphanLimit.toString()})
+          on conflict(organization_id,workspace_id) do update set limit_bytes=excluded.limit_bytes`;
+        const orphanReqId = randomUUID();
+        let capturedReserveMeta: unknown = null;
+        let capturedOrphanId: string | null = null;
+        // Simulate attempt #1 crashing after Phase 3 by inspecting reserve via a crash-storage
+        const crashAfterReserveStorage = {
+          get: storage.get.bind(storage),
+          delete: storage.delete.bind(storage),
+          exists: storage.exists.bind(storage),
+          put: async (object: Parameters<typeof storage.put>[0]) => {
+            capturedOrphanId = object.id;
+            const [audit] = await f.db<{ metadata: unknown }[]>`
+              select metadata from allrice_audit_events
+              where resource_id=${object.id} and action='artifact.native_delivery.reserve'`;
+            capturedReserveMeta = audit?.metadata ?? null;
+            throw new Error('simulated process crash');
+          },
+        };
+        await expect(
+          exportBrandMediaArticle(
+            actor.context,
+            {
+              ...actor.scope,
+              articleId,
+              expectedRevision: 3,
+              requestId: orphanReqId,
+            },
+            crashAfterReserveStorage,
+            actor.access,
+            f.db,
+          ),
+        ).rejects.toThrow('simulated process crash');
+        expect(capturedOrphanId).toBeTruthy();
+        expect(capturedReserveMeta).toBeTruthy();
+        // Re-insert an uncleaned crash-orphan pending object + reserve audit (as if SIGKILL skipped catch)
+        const sigkillOrphanId = randomUUID();
+        const sigkillOrphanKey = makeObjectKey({
+          organizationId: actor.context.organizationId,
+          workspaceId: actor.scope.workspaceId,
+          ownerId: actor.context.actor.id,
+          category: 'exports',
+          objectId: sigkillOrphanId,
+        });
+        await f.db`insert into allrice_storage_objects
+          (id,organization_id,workspace_id,owner_id,object_key,category,media_type,size_bytes,checksum,visibility,state,immutable)
+          values(${sigkillOrphanId},${actor.context.organizationId},${actor.scope.workspaceId},${actor.context.actor.id},${sigkillOrphanKey},'exports','text/markdown',${recovered.deliverable.sizeBytes},${recovered.deliverable.checksum},'private','pending',true)`;
+        await f.db`insert into allrice_audit_events
+          (organization_id,workspace_id,actor_id,action,resource_type,resource_id,decision,reason,metadata)
+          values(${actor.context.organizationId},${actor.scope.workspaceId},${actor.context.actor.id},'artifact.native_delivery.reserve','storage_object',${sigkillOrphanId},'allowed','brand_media_article_export',${f.db.json(capturedReserveMeta as Record<string, string>)})`;
+
+        // Attempt #2 with the same orphanReqId succeeds under 1.5x quota AND reclaims sigkillOrphanId!
+        const orphanRecovered = await exportBrandMediaArticle(
+          actor.context,
+          {
+            ...actor.scope,
+            articleId,
+            expectedRevision: 3,
+            requestId: orphanReqId,
+          },
+          storage,
+          actor.access,
+          f.db,
+        );
+        expect(orphanRecovered.replayed).toBe(false);
+        const [orphanRow] = await f.db<{ state: string }[]>`
+          select state from allrice_storage_objects where id=${sigkillOrphanId}`;
+        expect(orphanRow?.state).toBe('deleted');
         await f.db`delete from allrice_storage_quotas
           where organization_id=${actor.context.organizationId} and workspace_id=${actor.scope.workspaceId}`;
 
@@ -1410,6 +1506,37 @@ suite('MET-224 s1.3 business storage contract', () => {
           f.db,
         );
         expect(edgeExported.images).toHaveLength(1);
+
+        // 3c. Corrupted non-string image_operations modelContent fails closed with source_changed (not TypeError)
+        const corruptOpId = randomUUID();
+        const corruptImg = await seedAiDelivery(
+          actor,
+          'png',
+          pngBytes,
+          { body: aiBody, references: [] },
+          { operationId: corruptOpId, articleId: edgeArticle.id },
+        );
+        await f.db`update allrice_image_operations
+          set result=${f.db.json({ modelContent: JSON.stringify({ objectId: 12345, checksum: corruptImg.checksum }) })}
+          where id=${corruptOpId}`;
+        await f.db`update allrice_brand_media_articles
+          set images=${f.db.json([{ source: 'generated', operationId: corruptOpId, file: corruptImg }])},
+            revision=revision+1
+          where id=${edgeArticle.id}`;
+        await expect(
+          exportBrandMediaArticle(
+            actor.context,
+            {
+              ...actor.scope,
+              articleId: edgeArticle.id,
+              expectedRevision: 4,
+              requestId: randomUUID(),
+            },
+            storage,
+            actor.access,
+            f.db,
+          ),
+        ).rejects.toMatchObject({ code: 'source_changed' });
 
         // 4. Frozen-source replay ACL (P0-1): article unschedules, removes secretRef,
         //    and enterprise source is archived -> replaying retryRequestId MUST still fail closed!

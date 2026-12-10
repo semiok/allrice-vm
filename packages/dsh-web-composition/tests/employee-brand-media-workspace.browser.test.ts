@@ -464,6 +464,15 @@ suite('BrandMedia workspace reading and rewrite continuity', () => {
       const exportRequests: string[] = [];
       const commandActions: string[] = [];
       let conflictFirstCalendarUnschedule = true;
+      let failFirstExportNonVersion409 = true;
+      let releaseSlowExport: (() => void) | undefined;
+      let slowExportStarted: (() => void) | undefined;
+      const waitForSlowExportStart = new Promise<void>(
+        (resolve) => (slowExportStarted = resolve),
+      );
+      const waitForSlowExportRelease = new Promise<void>(
+        (resolve) => (releaseSlowExport = resolve),
+      );
       await page.route('**/api/v1/**', async (route) => {
         const url = new URL(route.request().url());
         const method = route.request().method();
@@ -525,6 +534,20 @@ suite('BrandMedia workspace reading and rewrite continuity', () => {
           };
           exportRequests.push(payload.requestId);
           const current = articles.get(payload.articleId);
+          if (failFirstExportNonVersion409) {
+            failFirstExportNonVersion409 = false;
+            return route.fulfill({
+              status: 409,
+              json: {
+                error: {
+                  code: 'CONFLICT',
+                  message: '固定资料、来源记录或交付文件已不可用，请重新核对。',
+                  requestId: randomUUID(),
+                  retryable: false,
+                },
+              },
+            });
+          }
           if (!current || current.revision !== payload.expectedRevision)
             return route.fulfill({
               status: 409,
@@ -537,6 +560,8 @@ suite('BrandMedia workspace reading and rewrite continuity', () => {
                 },
               },
             });
+          slowExportStarted?.();
+          await waitForSlowExportRelease;
           const exported: BrandMediaExportResult = {
             articleId: current.id,
             articleRevision: current.revision,
@@ -730,10 +755,14 @@ suite('BrandMedia workspace reading and rewrite continuity', () => {
           exact: true,
         });
         await wechatInput.fill('javascript:alert(1)');
-        await publishDialog
-          .getByRole('alert')
-          .filter({ hasText: '请输入以 http:// 或 https:// 开头的有效链接' })
-          .waitFor();
+        const wechatErrId = await wechatInput.getAttribute('aria-describedby');
+        expect(wechatErrId).toBeTruthy();
+        const wechatErrNode = publishDialog.locator(`[id="${wechatErrId!}"]`);
+        await wechatErrNode.waitFor();
+        expect(await wechatErrNode.getAttribute('aria-live')).toBe('polite');
+        expect(await wechatErrNode.textContent()).toContain(
+          '请输入以 http:// 或 https:// 开头的有效链接',
+        );
         expect(await confirmPublish.isDisabled()).toBe(true);
         await page.screenshot({
           path: join(artifacts, `brand-publish-dialog-${width}-${theme}.png`),
@@ -761,7 +790,13 @@ suite('BrandMedia workspace reading and rewrite continuity', () => {
           path: join(artifacts, `brand-published-${width}-${theme}.png`),
         });
 
-        // 4. Export to deliverables from published article & verify workbench-files-changed event
+        // 4. Export flows:
+        //    (a) Escape pressed while focus is still on <main> outside [role="dialog"]
+        //        closes the dialog without closing BrandMedia workspace
+        //    (b) Non-version-conflict 409 unlocks without showing「按最新版本继续」
+        //        and rotates requestId
+        //    (c) Slow export guards against rapid double-click and blocks Escape while busy,
+        //        then dispatches allrice:workbench-files-changed on completion
         await page.evaluate(() => {
           (
             window as unknown as { __brandFilesChanged?: number }
@@ -778,16 +813,54 @@ suite('BrandMedia workspace reading and rewrite continuity', () => {
           name: '导出为交付成果',
         });
         await exportDialog.waitFor();
-        await exportDialog
-          .getByRole('button', { name: '确认导出', exact: true })
+        // Simulate Escape firing on <main> before async dialog autofocus settles
+        await workspace
+          .getByRole('button', { name: '导出为交付成果', exact: true })
+          .evaluate((node: HTMLButtonElement) => node.focus());
+        await page.keyboard.press('Escape');
+        await exportDialog.waitFor({ state: 'hidden' });
+        expect(await workspace.isVisible()).toBe(true);
+
+        // Reopen export dialog -> first submit hits non-version-conflict 409 (same revision)
+        await workspace
+          .getByRole('button', { name: '导出为交付成果', exact: true })
           .click();
+        await exportDialog.waitFor();
+        const confirmExport = exportDialog.getByRole('button', {
+          name: '确认导出',
+          exact: true,
+        });
+        await confirmExport.click();
+        await exportDialog
+          .getByText('固定资料、来源记录或交付文件已不可用，请重新核对。', {
+            exact: true,
+          })
+          .waitFor();
+        expect(
+          await exportDialog
+            .getByRole('button', { name: '按最新版本继续', exact: true })
+            .count(),
+        ).toBe(0);
+        // After refresh settles with same revision, button unlocks and rotates requestId
+        await expect.poll(() => confirmExport.isDisabled()).toBe(false);
+        await confirmExport.click();
+        await waitForSlowExportStart;
+        // Rapid duplicate click while busy is ignored & Escape while busy does not close
+        await exportDialog
+          .getByRole('button', { name: '正在导出…', exact: true })
+          .evaluate((node: HTMLButtonElement) => node.click());
+        await page.keyboard.press('Escape');
+        expect(await exportDialog.isVisible()).toBe(true);
+        expect(exportRequests).toHaveLength(2);
+        expect(exportRequests[1]).not.toBe(exportRequests[0]);
+        releaseSlowExport?.();
         await workspace
           .getByText(
             `已导出为交付成果：${withBody.title}.md及 1 张配图，可在对话「交付成果」和个人文件台查看下载。`,
             { exact: true },
           )
           .waitFor();
-        expect(exportRequests).toHaveLength(1);
+        expect(exportRequests).toHaveLength(2);
         expect(
           await page.evaluate(
             () =>
@@ -859,6 +932,7 @@ suite('BrandMedia workspace reading and rewrite continuity', () => {
         ]);
         expect(pageErrors).toEqual([]);
       } finally {
+        releaseSlowExport?.();
         await page.close();
       }
     },
