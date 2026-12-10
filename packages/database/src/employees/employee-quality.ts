@@ -471,7 +471,7 @@ export async function updateEmployeeRelease(
     if (stage !== 'disabled') {
       const granted = await transaction<{ id: string; user_id: string }[]>`
         with prior as (
-          select id,active,user_id from allrice_employee_assignments
+          select id,active,is_default,user_id from allrice_employee_assignments
           where organization_id = ${context.organizationId}
             and workspace_id = ${workspaceId}
             and employee_id = ${update.employeeId}
@@ -484,6 +484,7 @@ export async function updateEmployeeRelease(
               then ${candidateVersionId}::uuid
             else ${stableVersionId}::uuid
           end,
+          is_default = (prior.active and prior.is_default),
           active = true, updated_at = now()
           from prior where a.id=prior.id
           returning a.id,prior.user_id,not prior.active as granted

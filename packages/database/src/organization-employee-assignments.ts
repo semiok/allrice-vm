@@ -252,6 +252,7 @@ export async function changeOrganizationAiAssignments(
         (organization_id,workspace_id,employee_id,employee_version_id,user_id,active,is_default,selection_mode,assigned_by)
         select ${organizationId},${change.workspaceId},${deployment.tenant_employee_id},${deployment.tenant_employee_version_id},u.id,false,false,${change.action},${context.actor.id}
         from allrice_users u where u.id=any(${tx.array(people)}::uuid[])
+        order by u.id
         on conflict(organization_id,workspace_id,user_id,employee_id) do update
           set selection_mode=excluded.selection_mode,assigned_by=excluded.assigned_by,updated_at=clock_timestamp()
           where allrice_employee_assignments.selection_mode<>excluded.selection_mode returning user_id`;

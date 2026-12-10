@@ -961,6 +961,44 @@ export async function publishEmployeeVersion(
   });
 }
 
+async function restoreRiceDefaultsForUsers(
+  transaction: TransactionSql,
+  organizationId: string,
+  workspaceId: string,
+  userIds: readonly string[],
+) {
+  const uniqueUserIds = [...new Set(userIds)].sort();
+  if (uniqueUserIds.length === 0) return;
+  await transaction`
+    with targets as materialized (
+      select rice.id
+      from allrice_employee_assignments rice
+      join allrice_employees e
+        on e.id = rice.employee_id
+        and e.organization_id = rice.organization_id
+        and e.workspace_id = rice.workspace_id
+      where e.employee_key = ${riceEmployeeKey}
+        and rice.organization_id = ${organizationId}
+        and rice.workspace_id = ${workspaceId}
+        and rice.user_id = any(${transaction.array(uniqueUserIds)}::uuid[])
+        and rice.active and rice.selection_mode <> 'exclude'
+        and not exists (
+          select 1 from allrice_employee_assignments current_default
+          where current_default.organization_id = rice.organization_id
+            and current_default.workspace_id = rice.workspace_id
+            and current_default.user_id = rice.user_id
+            and current_default.active and current_default.is_default
+        )
+      order by rice.id
+      for no key update of rice
+    )
+    update allrice_employee_assignments rice
+    set is_default = true, active = true, updated_at = now()
+    from targets
+    where rice.id = targets.id
+  `;
+}
+
 export async function manageEmployeeAssignments(
   context: RequestContext,
   input: unknown,
@@ -1014,7 +1052,7 @@ export async function manageEmployeeAssignments(
         from allrice_memberships m
         where m.organization_id = ${context.organizationId}
           and (m.workspace_id is null or m.workspace_id = ${workspaceId})
-          and m.active and m.user_id in ${transaction(userIds)}
+          and m.active and m.user_id = any(${transaction.array(userIds)}::uuid[])
       `;
       if (
         new Set(members.map((member) => member.user_id)).size !== userIds.length
@@ -1041,21 +1079,35 @@ export async function manageEmployeeAssignments(
     const removedDefaults =
       userIds.length === 0
         ? await transaction<{ user_id: string }[]>`
-            update allrice_employee_assignments
-            set active = false, is_default = false, selection_mode='exclude', updated_at = now()
-            where organization_id = ${context.organizationId}
-              and workspace_id = ${workspaceId}
-              and employee_id = ${employee.id} and active
-            returning user_id
+            with targets as materialized (
+              select id from allrice_employee_assignments
+              where organization_id = ${context.organizationId}
+                and workspace_id = ${workspaceId}
+                and employee_id = ${employee.id} and active
+              order by id
+              for no key update
+            )
+            update allrice_employee_assignments a
+            set active = false, is_default = false, selection_mode = 'exclude', updated_at = now()
+            from targets
+            where a.id = targets.id
+            returning a.user_id
           `
         : await transaction<{ user_id: string }[]>`
-            update allrice_employee_assignments
-            set active = false, is_default = false, selection_mode='exclude', updated_at = now()
-            where organization_id = ${context.organizationId}
-              and workspace_id = ${workspaceId}
-              and employee_id = ${employee.id} and active
-              and user_id not in ${transaction(userIds)}
-            returning user_id
+            with targets as materialized (
+              select id from allrice_employee_assignments
+              where organization_id = ${context.organizationId}
+                and workspace_id = ${workspaceId}
+                and employee_id = ${employee.id} and active
+                and not (user_id = any(${transaction.array(userIds)}::uuid[]))
+              order by id
+              for no key update
+            )
+            update allrice_employee_assignments a
+            set active = false, is_default = false, selection_mode = 'exclude', updated_at = now()
+            from targets
+            where a.id = targets.id
+            returning a.user_id
           `;
     await cancelEmployeeAccessRuns(
       transaction,
@@ -1068,25 +1120,33 @@ export async function manageEmployeeAssignments(
       '管理员已移除本人的 AI 员工',
       context,
     );
-    const affectedPeople: string[] = [];
-    for (const assignedUserId of userIds) {
-      const [assigned] = await transaction<{ user_id: string }[]>`
-        insert into allrice_employee_assignments (
-          organization_id, workspace_id, employee_id, employee_version_id,
-          user_id, is_default, active, assigned_by, assigned_at, selection_mode
-        ) values (
-          ${context.organizationId}, ${workspaceId}, ${employee.id},
-          ${employee.version_id}, ${assignedUserId}, false, true,
-          ${actorId}, now(), 'include'
-        )
-        on conflict (organization_id, workspace_id, user_id, employee_id)
-        do update set employee_version_id = excluded.employee_version_id,
-          active = true, selection_mode='include', assigned_by = excluded.assigned_by,
-          assigned_at = excluded.assigned_at, updated_at = now()
-        returning user_id
-      `;
-      if (assigned) affectedPeople.push(assigned.user_id);
-    }
+    const affectedPeople =
+      userIds.length === 0
+        ? []
+        : (
+            await transaction<{ user_id: string }[]>`
+              insert into allrice_employee_assignments (
+                organization_id, workspace_id, employee_id, employee_version_id,
+                user_id, is_default, active, assigned_by, assigned_at, selection_mode
+              )
+              select
+                ${context.organizationId}, ${workspaceId}, ${employee.id},
+                ${employee.version_id}, u.user_id, false, true,
+                ${actorId}, now(), 'include'
+              from unnest(${transaction.array(userIds)}::uuid[]) as u(user_id)
+              order by u.user_id
+              on conflict (organization_id, workspace_id, user_id, employee_id)
+              do update set employee_version_id = excluded.employee_version_id,
+                is_default = (
+                  allrice_employee_assignments.active
+                  and allrice_employee_assignments.is_default
+                ),
+                active = true, selection_mode = 'include',
+                assigned_by = excluded.assigned_by,
+                assigned_at = excluded.assigned_at, updated_at = now()
+              returning user_id
+            `
+          ).map((assigned) => assigned.user_id);
     await checkRoster({ employeeId: employee.id, grantedPeople });
     await notifyNativeRosterInserts(
       transaction,
@@ -1109,28 +1169,12 @@ export async function manageEmployeeAssignments(
         and session.workspace_id = assignment.workspace_id
         and session.employee_version_id <> assignment.employee_version_id
     `;
-    for (const removed of removedDefaults) {
-      await transaction`
-        update allrice_employee_assignments rice
-        set is_default = true, active = true, updated_at = now()
-        from allrice_employees e
-        where e.id = rice.employee_id
-          and e.organization_id = rice.organization_id
-          and e.workspace_id = rice.workspace_id
-          and e.employee_key = ${riceEmployeeKey}
-          and rice.organization_id = ${context.organizationId}
-          and rice.workspace_id = ${workspaceId}
-          and rice.user_id = ${removed.user_id}
-          and rice.active and rice.selection_mode<>'exclude'
-          and not exists (
-            select 1 from allrice_employee_assignments current_default
-            where current_default.organization_id = rice.organization_id
-              and current_default.workspace_id = rice.workspace_id
-              and current_default.user_id = rice.user_id
-              and current_default.active and current_default.is_default
-          )
-      `;
-    }
+    await restoreRiceDefaultsForUsers(
+      transaction,
+      context.organizationId,
+      workspaceId,
+      removedDefaults.map((removed) => removed.user_id),
+    );
     await transaction`
       insert into allrice_audit_events (
         organization_id, workspace_id, actor_id, action, resource_type,
@@ -1218,14 +1262,21 @@ export async function updateEmployeeStatus(
     const removed =
       update.status === 'archived'
         ? await transaction<{ user_id: string }[]>`
-        update allrice_employee_assignments
-        set active = false, is_default = false, updated_at = now()
-        where organization_id = ${context.organizationId}
-          and workspace_id = ${workspaceId}
-          and employee_id = ${employee.id}
-          and active
-        returning user_id
-      `
+            with targets as materialized (
+              select id from allrice_employee_assignments
+              where organization_id = ${context.organizationId}
+                and workspace_id = ${workspaceId}
+                and employee_id = ${employee.id}
+                and active
+              order by id
+              for no key update
+            )
+            update allrice_employee_assignments a
+            set active = false, is_default = false, updated_at = now()
+            from targets
+            where a.id = targets.id
+            returning a.user_id
+          `
         : [];
     if (update.status === 'archived')
       await cancelEmployeeAccessRuns(
@@ -1238,28 +1289,12 @@ export async function updateEmployeeStatus(
         '管理员已停用 AI 员工',
         context,
       );
-    for (const assignment of removed) {
-      await transaction`
-        update allrice_employee_assignments rice
-        set is_default = true, active = true, updated_at = now()
-        from allrice_employees e
-        where e.id = rice.employee_id
-          and e.organization_id = rice.organization_id
-          and e.workspace_id = rice.workspace_id
-          and e.employee_key = ${riceEmployeeKey}
-          and rice.organization_id = ${context.organizationId}
-          and rice.workspace_id = ${workspaceId}
-          and rice.user_id = ${assignment.user_id}
-          and rice.active and rice.selection_mode<>'exclude'
-          and not exists (
-            select 1 from allrice_employee_assignments current_default
-            where current_default.organization_id = rice.organization_id
-              and current_default.workspace_id = rice.workspace_id
-              and current_default.user_id = rice.user_id
-              and current_default.active and current_default.is_default
-          )
-      `;
-    }
+    await restoreRiceDefaultsForUsers(
+      transaction,
+      context.organizationId,
+      workspaceId,
+      removed.map((assignment) => assignment.user_id),
+    );
     await transaction`
       insert into allrice_audit_events (
         organization_id, workspace_id, actor_id, action, resource_type,
@@ -1284,47 +1319,68 @@ export async function assignEmployeeVersion(
   const actorId = await requireEmployeeAdmin(context, workspaceId);
   const assignmentId = UuidSchema.parse(assignmentIdInput);
   const sql = getDatabase();
-  const rows = await sql<EmployeeAssignmentRow[]>`
-    update allrice_employee_assignments a
-    set employee_version_id = ${update.employeeVersionId}, updated_at = now()
-    from allrice_employee_versions v, allrice_employees e
-    where a.id = ${assignmentId}
-      and a.organization_id = ${context.organizationId}
-      and a.workspace_id = ${workspaceId}
-      and a.active
-      and v.id = ${update.employeeVersionId}
-      and v.organization_id = a.organization_id
-      and v.workspace_id = a.workspace_id
-      and v.employee_id = a.employee_id
-      and v.provider_snapshot ->> 'provider' in ('codex', 'dsh')
-      and e.id = a.employee_id
-    returning a.id as assignment_id, a.user_id, a.organization_id,
-      a.workspace_id, a.is_default, a.active, e.employee_key, v.*
-  `;
-  const row = rows[0];
-  if (!row) throw new EmployeeHubError('not_found');
-  await sql`
-    update allrice_chat_sessions session
-    set employee_version_id = ${update.employeeVersionId}
-    from allrice_employee_versions version
-    where session.organization_id = ${context.organizationId}
-      and session.workspace_id = ${workspaceId}
-      and session.employee_assignment_id = ${assignmentId}
-      and session.employee_version_id <> ${update.employeeVersionId}
-      and version.id=${update.employeeVersionId}
-      and allrice_native_session_version_compatible(session.native_root_origin,version.manifest)
-  `;
-  await sql`
-    insert into allrice_audit_events (
-      organization_id, workspace_id, actor_id, action, resource_type,
-      resource_id, decision, reason, request_id, metadata
-    ) values (
-      ${context.organizationId}, ${workspaceId}, ${actorId},
-      'employee.assignment.version', 'employee_assignment', ${assignmentId},
-      'allowed', 'admin_selected_published_version', ${context.requestId},
-      ${sql.json({ employeeVersionId: update.employeeVersionId })}
-    )
-  `;
+  const row = await employeeAccessTransaction(sql, async (transaction) => {
+    await transaction`select pg_advisory_xact_lock(hashtextextended(${`employee-deployments:${context.organizationId}:${workspaceId}`},0))`;
+    const [target] = await transaction<{ id: string }[]>`
+      select id from allrice_employee_assignments
+      where id = ${assignmentId}
+        and organization_id = ${context.organizationId}
+        and workspace_id = ${workspaceId}
+        and active
+      for no key update
+    `;
+    if (!target) throw new EmployeeHubError('not_found');
+    const rows = await transaction<EmployeeAssignmentRow[]>`
+      update allrice_employee_assignments a
+      set employee_version_id = ${update.employeeVersionId}, updated_at = now()
+      from allrice_employee_versions v, allrice_employees e
+      where a.id = ${assignmentId}
+        and a.organization_id = ${context.organizationId}
+        and a.workspace_id = ${workspaceId}
+        and a.active
+        and v.id = ${update.employeeVersionId}
+        and v.organization_id = a.organization_id
+        and v.workspace_id = a.workspace_id
+        and v.employee_id = a.employee_id
+        and v.provider_snapshot ->> 'provider' in ('codex', 'dsh')
+        and e.id = a.employee_id
+      returning a.id as assignment_id, a.user_id, a.organization_id,
+        a.workspace_id, a.is_default, a.active, e.employee_key, v.*
+    `;
+    const updated = rows[0];
+    if (!updated) throw new EmployeeHubError('not_found');
+    await transaction`
+      with target_sessions as materialized (
+        select session.id
+        from allrice_chat_sessions session
+        join allrice_employee_versions version
+          on version.id = ${update.employeeVersionId}
+        where session.organization_id = ${context.organizationId}
+          and session.workspace_id = ${workspaceId}
+          and session.employee_assignment_id = ${assignmentId}
+          and session.employee_version_id <> ${update.employeeVersionId}
+          and allrice_native_session_version_compatible(session.native_root_origin, version.manifest)
+        order by session.id
+        for no key update of session
+      )
+      update allrice_chat_sessions session
+      set employee_version_id = ${update.employeeVersionId}
+      from target_sessions
+      where session.id = target_sessions.id
+    `;
+    await transaction`
+      insert into allrice_audit_events (
+        organization_id, workspace_id, actor_id, action, resource_type,
+        resource_id, decision, reason, request_id, metadata
+      ) values (
+        ${context.organizationId}, ${workspaceId}, ${actorId},
+        'employee.assignment.version', 'employee_assignment', ${assignmentId},
+        'allowed', 'admin_selected_published_version', ${context.requestId},
+        ${transaction.json({ employeeVersionId: update.employeeVersionId })}
+      )
+    `;
+    return updated;
+  });
   return redactEmployeeSecrets(publicVersionSnapshot(row));
 }
 
@@ -1338,27 +1394,37 @@ export async function setDefaultEmployee(
   const actorId = userId(context);
   const assignmentId = UuidSchema.parse(assignmentIdInput);
   const sql = getDatabase();
-  await sql.begin(async (transaction) => {
-    const target = await transaction<{ id: string }[]>`
-      select id from allrice_employee_assignments
-      where id = ${assignmentId}
-        and organization_id = ${context.organizationId}
-        and workspace_id = ${workspaceId}
-        and user_id = ${actorId} and active
-      for update
-    `;
-    if (!target[0]) throw new EmployeeHubError('not_found');
-    await transaction`
-      update allrice_employee_assignments set is_default = false,
-        updated_at = now()
+  await employeeAccessTransaction(sql, async (transaction) => {
+    await transaction`select pg_advisory_xact_lock(hashtextextended(${`employee-deployments:${context.organizationId}:${workspaceId}`},0))`;
+    const locked = await transaction<{ id: string; is_default: boolean }[]>`
+      select id, is_default from allrice_employee_assignments
       where organization_id = ${context.organizationId}
-        and workspace_id = ${workspaceId} and user_id = ${actorId}
-        and active and is_default
+        and workspace_id = ${workspaceId}
+        and user_id = ${actorId}
+        and active
+        and (id = ${assignmentId} or is_default)
+      order by id
+      for no key update
     `;
-    await transaction`
-      update allrice_employee_assignments set is_default = true,
-        updated_at = now() where id = ${assignmentId}
-    `;
+    const target = locked.find((row) => row.id === assignmentId);
+    if (!target) throw new EmployeeHubError('not_found');
+    const clearIds = locked
+      .filter((row) => row.id !== assignmentId && row.is_default)
+      .map((row) => row.id);
+    if (clearIds.length > 0) {
+      await transaction`
+        update allrice_employee_assignments
+        set is_default = false, updated_at = now()
+        where id = any(${transaction.array(clearIds)}::uuid[])
+      `;
+    }
+    if (!target.is_default) {
+      await transaction`
+        update allrice_employee_assignments
+        set is_default = true, updated_at = now()
+        where id = ${assignmentId}
+      `;
+    }
     await transaction`
       insert into allrice_audit_events (
         organization_id, workspace_id, actor_id, action, resource_type,

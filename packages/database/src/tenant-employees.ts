@@ -192,8 +192,14 @@ export async function changeAdminTenantEmployee(
           employeeId: existing.tenant_employee_id,
         });
         await tx`update allrice_platform_employee_tenant_assignments set active=false,is_default=false,updated_at=clock_timestamp() where id=${existing.id}`;
-        await tx`update allrice_employee_assignments set active=false,is_default=false,updated_at=clock_timestamp()
-          where organization_id=${organizationId} and workspace_id=${change.workspaceId} and employee_id=${existing.tenant_employee_id}`;
+        await tx`update allrice_employees set status='archived',updated_at=clock_timestamp() where organization_id=${organizationId} and workspace_id=${change.workspaceId} and id=${existing.tenant_employee_id}`;
+        await tx`with targets as materialized (
+            select id from allrice_employee_assignments
+            where organization_id=${organizationId} and workspace_id=${change.workspaceId} and employee_id=${existing.tenant_employee_id}
+            order by id for no key update
+          )
+          update allrice_employee_assignments a set active=false,is_default=false,updated_at=clock_timestamp()
+          from targets where a.id=targets.id`;
         await cancelEmployeeAccessRuns(
           tx,
           {
@@ -204,7 +210,6 @@ export async function changeAdminTenantEmployee(
           '管理员已撤销公司 AI 员工配发',
           context,
         );
-        await tx`update allrice_employees set status='archived',updated_at=clock_timestamp() where organization_id=${organizationId} and workspace_id=${change.workspaceId} and id=${existing.tenant_employee_id}`;
       }
     }
     // Keep a workspace default on the existing deployment record. The explicit
