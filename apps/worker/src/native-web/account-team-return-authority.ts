@@ -15,11 +15,13 @@ import {
   readCurrentPersonVmWakeEmployee,
   readDEntryLoginDispatchDeadline,
   readDEntryTeamReturns,
+  readPersonVmWakeRoster,
   type DEntryTaskClaim,
   type DEntryTeamReturn,
 } from '@allrice/database';
 import {
   lockTeamTaskEmployee,
+  readTeamTaskEmployeeVersion,
   readTeamTaskPluginGrant,
 } from '@allrice/database/team-task-plugin';
 import { z } from 'zod';
@@ -42,6 +44,14 @@ type TeamReturnPreferenceRead = (
 export type ReadTeamReturnPreference = TeamReturnPreferenceRead & {
   checkReady?: TeamReturnPreferenceRead;
 };
+
+/** Preference snapshot verified strictly outside PG and bound to the
+ * in-process per-employee Team mutation seqlock. */
+export type VerifiedTeamReturnPreference = Readonly<{
+  snapshot: unknown;
+  mutationVersion: number;
+  signal?: AbortSignal;
+}>;
 
 /** Only a committed authority change allows removing a native inbox item. */
 export class AccountTeamReturnRevoked extends DataAccessError {
@@ -99,7 +109,154 @@ export async function warmAccountTeamReturnPreference(
   preparing.throwIfAborted();
 }
 
-/** Check the original preference under the caller's existing Host fence.
+/** Read and verify the Guest Team return preference strictly outside PG,
+ * binding the snapshot to the employee's in-process mutation seqlock. */
+export async function prepareAccountTeamReturnPreference(
+  binding: DEntryEmployeeSessionBinding,
+  task: DEntryTaskClaim,
+  signal: AbortSignal,
+  readPreference?: ReadTeamReturnPreference,
+  options: { warm?: boolean } = {},
+): Promise<VerifiedTeamReturnPreference | undefined> {
+  if (task.input.teamReturnToLead !== true) return undefined;
+  if (!readPreference) throw new DataAccessError('authorization_denied');
+  const proof = DEntryTeamReturnAuthorizationSchema.parse(
+    task.input.teamReturnAuthorization,
+  );
+  let mutationVersion = readTeamTaskEmployeeVersion(binding);
+  if ((mutationVersion & 1) !== 0) throw new NativePromptReprepare();
+  const warm = options.warm === true;
+  const checking = AbortSignal.any([
+    signal,
+    AbortSignal.timeout(warm ? 2_500 : 500),
+  ]);
+  checking.throwIfAborted();
+  const read = warm
+    ? readPreference
+    : (readPreference.checkReady ?? readPreference);
+  let snapshot = await read(
+    binding.nativeSessionId,
+    proof.grantEpoch,
+    checking,
+  );
+  checking.throwIfAborted();
+  if (readTeamTaskEmployeeVersion(binding) !== mutationVersion) {
+    if (warm && readPreference.checkReady) {
+      mutationVersion = readTeamTaskEmployeeVersion(binding);
+      if ((mutationVersion & 1) !== 0) throw new NativePromptReprepare();
+      const rechecking = AbortSignal.any([signal, AbortSignal.timeout(500)]);
+      snapshot = await readPreference.checkReady(
+        binding.nativeSessionId,
+        proof.grantEpoch,
+        rechecking,
+      );
+      rechecking.throwIfAborted();
+      if (readTeamTaskEmployeeVersion(binding) !== mutationVersion)
+        throw new NativePromptReprepare();
+    } else {
+      throw new NativePromptReprepare();
+    }
+  }
+  if (snapshot === null) throw new NativePromptReprepare();
+  if (!teamReturnPreferenceMatches(snapshot, proof.preferenceRevision))
+    throw new AccountTeamReturnRevoked();
+  return { snapshot, mutationVersion };
+}
+
+/** Batch-lock current active Team employees in deterministic sorted ID order
+ * via a single unnest query, then verify deployments and 4.0 release policy. */
+export async function lockCurrentTeamEmployees(
+  tx: EmployeeInboxTransaction,
+  host: DEntryAccountHostKey,
+  employeeInstanceIds: readonly string[],
+  signal: AbortSignal,
+  allowPartial = false,
+): Promise<Map<string, string>> {
+  const uniqueIds = [...new Set(employeeInstanceIds)].sort();
+  const result = new Map<string, string>();
+  if (uniqueIds.length === 0) return result;
+  signal.throwIfAborted();
+  if (uniqueIds.length === 1) {
+    const current = await readCurrentPersonVmWakeEmployee(
+      tx,
+      host,
+      uniqueIds[0]!,
+      'dispatch',
+      signal,
+    );
+    if (current) result.set(current.employeeInstanceId, current.workspaceId);
+    return result;
+  }
+  const rows = await tx<
+    {
+      workspace_id: string;
+      instance_id: string;
+      revision: number;
+      version_id: string;
+    }[]
+  >`
+    select i.workspace_id, i.id as instance_id, i.revision, a.employee_version_id as version_id
+    from unnest(${uniqueIds}::uuid[]) with ordinality as wanted(id, ord)
+    join allrice_employee_instances i on i.id=wanted.id
+      and i.organization_id=${host.organizationId}
+      and i.owner_id=${host.personId}
+      and i.archived_at is null
+    join allrice_employee_assignments a on a.id=i.assignment_id
+      and a.organization_id=i.organization_id and a.workspace_id=i.workspace_id
+      and a.user_id=i.owner_id and a.active
+    join allrice_employees e on e.id=a.employee_id
+      and e.organization_id=i.organization_id and e.workspace_id=i.workspace_id
+      and e.status='active'
+    join allrice_users u on u.id=i.owner_id and u.status='active'
+    join allrice_organizations o on o.id=i.organization_id and o.archived_at is null
+    join allrice_workspaces ws on ws.id=i.workspace_id and ws.organization_id=o.id
+      and ws.archived_at is null
+    join lateral (
+      select m.id from allrice_memberships m
+      where m.organization_id=o.id and m.user_id=u.id
+        and m.active and m.role in ('admin','member')
+        and (m.workspace_id is null or m.workspace_id=ws.id)
+      order by m.id limit 1 for share of m nowait
+    ) membership on true
+    where not exists (
+      select 1 from allrice_platform_employee_tenant_assignments d
+      where d.organization_id=o.id and d.workspace_id=ws.id
+        and d.tenant_employee_id=e.id and not d.active
+    )
+    order by wanted.ord
+    for share of i,a,u,o,ws,e nowait`;
+  signal.throwIfAborted();
+  if (!rows.length || (!allowPartial && rows.length !== uniqueIds.length))
+    return result;
+  const expected = rows.map((row) => ({
+    workspaceId: row.workspace_id,
+    employeeInstanceId: row.instance_id,
+    employeeRevision: row.revision,
+    employeeVersionId: row.version_id,
+  }));
+  const roster = await readPersonVmWakeRoster(tx, host, expected, 'dispatch');
+  signal.throwIfAborted();
+  if (roster) {
+    for (const entry of roster.entries)
+      result.set(entry.employeeInstanceId, entry.workspaceId);
+    return result;
+  }
+  if (!allowPartial) return result;
+  for (const entry of expected) {
+    signal.throwIfAborted();
+    const current = await readCurrentPersonVmWakeEmployee(
+      tx,
+      host,
+      entry.employeeInstanceId,
+      'dispatch',
+    );
+    if (current) result.set(current.employeeInstanceId, current.workspaceId);
+  }
+  return result;
+}
+
+/** Check the original preference under the caller's existing Host fence
+ * without issuing any remote Guest RPC inside PostgreSQL.
  * The same proof governs inbox delivery, native resume and the first model write. */
 export async function assertAccountTeamReturn(
   tx: EmployeeInboxTransaction,
@@ -107,12 +264,12 @@ export async function assertAccountTeamReturn(
   binding: DEntryEmployeeSessionBinding,
   task: DEntryTaskClaim,
   signal: AbortSignal,
-  readPreference?: ReadTeamReturnPreference,
+  preference?: VerifiedTeamReturnPreference,
   allowRedaction = false,
 ) {
   if (task.input.teamReturnToLead !== true) return;
   const denied = () => new DataAccessError('authorization_denied');
-  if (!readPreference) throw denied();
+  if (!preference) throw denied();
   const proof = DEntryTeamReturnAuthorizationSchema.parse(
     task.input.teamReturnAuthorization,
   );
@@ -120,18 +277,16 @@ export async function assertAccountTeamReturn(
   await tx`set local statement_timeout = '1500ms'`;
   if (!(await lockTeamTaskEmployee(tx, binding)))
     throw new NativePromptReprepare();
+  preference.signal?.throwIfAborted();
+  if (readTeamTaskEmployeeVersion(binding) !== preference.mutationVersion)
+    throw new NativePromptReprepare();
   await assertDEntryA2WriteOpen(tx, binding, { pinRoot: true, signal });
   if ((await readTeamTaskPluginGrant(tx, binding, true)) !== proof.grantEpoch)
     throw new AccountTeamReturnRevoked();
-  const checking = AbortSignal.any([signal, AbortSignal.timeout(500)]);
-  const preference = await (readPreference.checkReady ?? readPreference)(
-    binding.nativeSessionId,
-    proof.grantEpoch,
-    checking,
-  );
-  checking.throwIfAborted();
-  if (preference === null) throw new NativePromptReprepare();
-  if (!teamReturnPreferenceMatches(preference, proof.preferenceRevision))
+  if (preference.snapshot === null) throw new NativePromptReprepare();
+  if (
+    !teamReturnPreferenceMatches(preference.snapshot, proof.preferenceRevision)
+  )
     throw new AccountTeamReturnRevoked();
 
   const issuer = DEntryDelegationOriginSchema.parse(task.input.delegation);
@@ -149,25 +304,32 @@ export async function assertAccountTeamReturn(
     : (task.input.teamReturnDisclosedMemberIds ??
       task.input.teamReturnMemberIds);
   const memberIds = z.array(z.uuid()).parse(reported);
-  const eligible: string[] = [];
-  for (const id of memberIds) {
-    signal.throwIfAborted();
-    const member = delivery.members.find((candidate) => candidate.id === id);
+  const membersById = new Map(
+    delivery.members.map((candidate) => [candidate.id, candidate]),
+  );
+  const selectedMembers = memberIds.map((id) => {
+    const member = membersById.get(id);
     if (
       !member ||
       !isDeepStrictEqual(member.authorization, delivery.authorization)
     )
       throw denied();
-    // Freeze writers can lock each member's own deployment independently
-    // from the lead, task and thread. Keep that authority pinned to first write.
-    const current = await readCurrentPersonVmWakeEmployee(
-      tx,
-      host,
-      member.employeeInstanceId,
-      'dispatch',
-    );
-    if (current?.workspaceId === member.workspaceId) eligible.push(id);
-  }
+    return member;
+  });
+  // Freeze writers can lock each member's own deployment independently
+  // from the lead, task and thread. Pin all members in deterministic sorted order.
+  const lockedEmployees = await lockCurrentTeamEmployees(
+    tx,
+    host,
+    selectedMembers.map((member) => member.employeeInstanceId),
+    signal,
+    allowRedaction,
+  );
+  const eligible = selectedMembers.flatMap((member) =>
+    lockedEmployees.get(member.employeeInstanceId) === member.workspaceId
+      ? [member.id]
+      : [],
+  );
   const authorized = await assertDEntryTeamReturnDisclosures(
     tx,
     host,
@@ -199,7 +361,11 @@ export function accountTeamReturnHistoryProof(
 }
 
 /** Revalidate the members actually sealed on one accepted historical report
- * under the caller's first-write transaction, without reading other results. */
+ * under the caller's first-write transaction, without reading other results.
+ * When `currentLoginSessionId` is supplied (same authenticated user on a fresh
+ * login session after logout/expiry), live authority checks validate that
+ * current login session while historical provenance still binds report, lead,
+ * and members to their original `receipt.loginSessionId`. */
 export async function assertHistoricalAccountTeamReturn(
   tx: EmployeeInboxTransaction,
   host: DEntryAccountHostKey,
@@ -207,6 +373,8 @@ export async function assertHistoricalAccountTeamReturn(
   epoch: string,
   { runId, preferenceRevision, memberIds }: TeamHistoryReturn,
   signal: AbortSignal,
+  currentLoginSessionId?: string,
+  precheckedLoginDeadline?: number,
 ) {
   const denied = () => new DataAccessError('authorization_denied');
   const [receipt] = await tx<
@@ -265,33 +433,39 @@ export async function assertHistoricalAccountTeamReturn(
       and input->'delegation'->>'nativeSessionId'=${root.nativeSessionId}
     order by employee_instance_id, id`
     : [];
-  // Pin the roster, deployments and membership before checking A2 freezes.
-  // Their revocation writers acquire those rows before publishing a freeze.
+  // Pin the roster, deployments and membership in one sorted batch before
+  // checking A2 freezes. Their revocation writers acquire those rows first.
   if (members.length !== memberIds.length) throw denied();
+  const lockedEmployees = await lockCurrentTeamEmployees(
+    tx,
+    host,
+    members.map((member) => member.employeeInstanceId),
+    signal,
+    false,
+  );
   for (const member of members) {
-    signal.throwIfAborted();
-    const current = await readCurrentPersonVmWakeEmployee(
-      tx,
-      host,
-      member.employeeInstanceId,
-      'dispatch',
-    );
-    if (current?.workspaceId !== member.workspaceId) throw denied();
+    if (lockedEmployees.get(member.employeeInstanceId) !== member.workspaceId)
+      throw denied();
   }
+  const effectiveLoginSessionId =
+    currentLoginSessionId ?? receipt.loginSessionId;
   const delivery: DEntryTeamReturn = {
     runId,
     workspaceId: root.workspaceId,
     employeeInstanceId: root.employeeInstanceId,
     threadId: root.threadId,
     nativeSessionId: root.nativeSessionId,
-    loginSessionId: receipt.loginSessionId,
+    loginSessionId: effectiveLoginSessionId,
     authorization: authorization.data,
     members: members.map((member) => ({ ...member, description: null })),
   };
-  const deadline = await readDEntryLoginDispatchDeadline(
-    tx,
-    dEntryTeamReturnContext(host, delivery),
-  );
+  const deadline =
+    currentLoginSessionId !== undefined && precheckedLoginDeadline !== undefined
+      ? precheckedLoginDeadline
+      : await readDEntryLoginDispatchDeadline(
+          tx,
+          dEntryTeamReturnContext(host, delivery),
+        );
   await assertDEntryTeamReturnDisclosures(
     tx,
     host,
@@ -299,24 +473,26 @@ export async function assertHistoricalAccountTeamReturn(
     memberIds,
     signal,
   );
-  return { deadline, loginSessionId: receipt.loginSessionId };
+  return { deadline, loginSessionId: effectiveLoginSessionId };
 }
 
-async function assertRosterSubjectWriteOpen(
+async function assertRosterSubjectsWriteOpen(
   tx: EmployeeInboxTransaction,
   root: DEntryEmployeeSessionBinding,
-  id: string,
-  workspaceId: string,
+  subjects: readonly { id: string; workspaceId: string }[],
 ) {
+  if (subjects.length === 0) return;
+  const ids = subjects.map(({ id }) => id);
+  const workspaceIds = subjects.map(({ workspaceId }) => workspaceId);
   // The dispatch roster read already pins all three revocation writers.
   // A roster member need not have opened a native conversation.
   const [frozen] = await tx`
     select 1
-    from allrice_employee_instances i
+    from unnest(${ids}::uuid[], ${workspaceIds}::uuid[]) as s(id, workspace_id)
+    join allrice_employee_instances i on i.id=s.id and i.workspace_id=s.workspace_id
     join allrice_employee_assignments a on a.id=i.assignment_id
     join allrice_d_entry_a2_revocation_freezes f on f.organization_id=i.organization_id
-    where i.id=${id} and i.workspace_id=${workspaceId}
-      and i.organization_id=${root.organizationId} and i.owner_id=${root.personId}
+    where i.organization_id=${root.organizationId} and i.owner_id=${root.personId}
       and (
         (f.scope_kind='instance' and f.workspace_id=i.workspace_id and f.subject_id=i.id)
         or (f.scope_kind='assignment' and f.workspace_id=i.workspace_id and f.subject_id=a.employee_id)
@@ -385,12 +561,14 @@ export async function lockAccountTeamHistory(
   {
     exclude,
     transactionLoginId,
+    currentLoginSessionId,
     deny = (): never => {
       throw new DataAccessError('authorization_denied');
     },
   }: {
     exclude?: (kind: 'subjects' | 'returns', id: string) => void;
     transactionLoginId?: string;
+    currentLoginSessionId?: string;
     deny?: () => never;
   } = {},
 ) {
@@ -400,18 +578,62 @@ export async function lockAccountTeamHistory(
     exclude(kind, id);
     rejected = true;
   }
-  for (const id of [...new Set(history.subjects)].sort()) {
-    signal.throwIfAborted();
-    const employee =
-      id !== root.employeeInstanceId &&
-      (await readCurrentPersonVmWakeEmployee(tx, host, id, 'dispatch'));
-    if (employee)
-      await assertRosterSubjectWriteOpen(tx, root, id, employee.workspaceId);
-    else recordRevocation('subjects', id);
+  const uniqueSubjects = [...new Set(history.subjects)].sort();
+  if (uniqueSubjects.length > 0) {
+    const candidateIds = uniqueSubjects.filter(
+      (id) => id !== root.employeeInstanceId,
+    );
+    const lockedSubjects = await lockCurrentTeamEmployees(
+      tx,
+      host,
+      candidateIds,
+      signal,
+      true,
+    );
+    const activeSubjects: { id: string; workspaceId: string }[] = [];
+    for (const id of uniqueSubjects) {
+      signal.throwIfAborted();
+      const workspaceId =
+        id !== root.employeeInstanceId ? lockedSubjects.get(id) : undefined;
+      if (workspaceId) activeSubjects.push({ id, workspaceId });
+      else recordRevocation('subjects', id);
+    }
+    if (activeSubjects.length > 0)
+      await assertRosterSubjectsWriteOpen(tx, root, activeSubjects);
   }
   const deadlines: { runId: string; deadline: number }[] = [];
   const historyLogins = new Set<string>();
-  for (const report of history.returns ?? []) {
+  const returns = history.returns ?? [];
+  let currentLoginDeadline: number | undefined;
+  if (returns.length > 0 && currentLoginSessionId) {
+    try {
+      currentLoginDeadline = await readDEntryLoginDispatchDeadline(
+        tx,
+        dEntryTeamReturnContext(host, {
+          runId: returns[0]!.runId,
+          workspaceId: root.workspaceId,
+          employeeInstanceId: root.employeeInstanceId,
+          threadId: root.threadId,
+          nativeSessionId: root.nativeSessionId,
+          loginSessionId: currentLoginSessionId,
+          authorization: {
+            grantEpoch: epoch,
+            preferenceRevision: returns[0]!.preferenceRevision,
+          },
+          members: [],
+        }),
+      );
+    } catch (error) {
+      if (
+        error instanceof DataAccessError &&
+        !(error instanceof DEntryA2WriteFrozenError)
+      )
+        return deny();
+      throw error;
+    }
+    historyLogins.add(currentLoginSessionId);
+  }
+  for (const report of returns) {
     signal.throwIfAborted();
     try {
       const { deadline, loginSessionId } =
@@ -422,8 +644,11 @@ export async function lockAccountTeamHistory(
           epoch,
           report,
           signal,
+          currentLoginSessionId,
+          currentLoginDeadline,
         );
-      deadlines.push({ runId: report.runId, deadline });
+      if (currentLoginDeadline === undefined)
+        deadlines.push({ runId: report.runId, deadline });
       historyLogins.add(loginSessionId);
     } catch (error) {
       if (
@@ -446,6 +671,8 @@ export async function lockAccountTeamHistory(
   }
   return () => {
     const now = performance.now();
+    if (currentLoginDeadline !== undefined && now >= currentLoginDeadline)
+      return deny();
     for (const { runId, deadline } of deadlines)
       if (now >= deadline) recordRevocation('returns', runId);
     if (rejected) return deny();
@@ -465,15 +692,17 @@ export async function prepareAccountTeamReturn(
   readPreference: ReadTeamReturnPreference,
   preparing?: AbortSignal,
 ) {
-  if (preparing)
-    await warmAccountTeamReturnPreference(
-      binding,
-      task,
-      preparing,
-      readPreference,
-    );
+  if (task.input.teamReturnToLead !== true) return;
+  const verified = await prepareAccountTeamReturnPreference(
+    binding,
+    task,
+    preparing ?? AbortSignal.timeout(2_500),
+    readPreference,
+    { warm: Boolean(preparing && readPreference.checkReady) },
+  );
+  if (!verified) return;
   const report = await withInboxAuthority((signal, tx) =>
-    sealAccountTeamReturn(tx, host, binding, task, signal, readPreference),
+    sealAccountTeamReturn(tx, host, binding, task, signal, verified),
   );
   if (!report) return;
   return {
@@ -486,7 +715,7 @@ export async function prepareAccountTeamReturn(
         binding,
         task,
         signal,
-        readPreference,
+        verified,
         true,
       );
       if (!isDeepStrictEqual(report.memberIds, authorized))
@@ -560,7 +789,7 @@ async function sealAccountTeamReturn(
   binding: DEntryEmployeeSessionBinding,
   task: DEntryTaskClaim,
   signal: AbortSignal,
-  readPreference: ReadTeamReturnPreference,
+  preference: VerifiedTeamReturnPreference,
 ) {
   const authorized = await assertAccountTeamReturn(
     tx,
@@ -568,7 +797,7 @@ async function sealAccountTeamReturn(
     binding,
     task,
     signal,
-    readPreference,
+    preference,
     true,
   );
   if (!authorized) return;

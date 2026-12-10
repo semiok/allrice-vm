@@ -632,7 +632,14 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               !withoutSubagents || turn.armed?.input.teamReturnToLead === true,
             );
             if (pluginDispatch) {
-              const check = () => db.begin((tx) => pluginDispatch(tx));
+              const check = () =>
+                modelExecution.authority.withFirstWritePreparation!(
+                  modelCall,
+                  active,
+                  async () => {
+                    await db.begin((tx) => pluginDispatch(tx));
+                  },
+                );
               if (turn.armed?.input.teamReturnToLead === true) {
                 // The local provider fixture stands in for the transport.
                 // Apply its predispatch retry policy to the real write guard.

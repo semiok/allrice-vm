@@ -29,7 +29,7 @@ import { deferredPromptFact, waitForPromptFact } from './prompt-observation.js';
 import {
   assertAccountTeamReturn,
   AccountTeamReturnRevoked,
-  warmAccountTeamReturnPreference,
+  prepareAccountTeamReturnPreference,
   type ReadTeamReturnPreference,
 } from './account-team-return-authority.js';
 
@@ -360,12 +360,15 @@ export function createAccountRecoveryAuthority(
         ))
       )
         throw new AccountTeamReturnRevoked();
-      await warmAccountTeamReturnPreference(
-        binding,
-        task,
-        signal,
-        readTeamReturnPreference,
-      );
+      const verifiedTeamReturnPreference = teamReturn
+        ? await prepareAccountTeamReturnPreference(
+            binding,
+            task,
+            signal,
+            readTeamReturnPreference,
+            { warm: Boolean(readTeamReturnPreference?.checkReady) },
+          )
+        : undefined;
       return withDEntryBusinessAuthority(
         {
           address: binding,
@@ -417,7 +420,7 @@ export function createAccountRecoveryAuthority(
             binding,
             task,
             active,
-            readTeamReturnPreference,
+            verifiedTeamReturnPreference,
           );
           // Team return has no A3 write in this callback. Only the final
           // exact Guest resume needs the shared Host fence.

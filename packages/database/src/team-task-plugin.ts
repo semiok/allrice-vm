@@ -13,7 +13,6 @@ import {
 } from '@allrice/contracts/team-task-plugin';
 import type { Sql, TransactionSql } from 'postgres';
 import { z } from 'zod';
-import { withDedicatedCallerTransaction } from './business-runtime/caller-transaction.ts';
 import { readContentPrincipal } from './content-maintenance.ts';
 import { getDatabase } from './core/client.ts';
 import { DataAccessError } from './data.ts';
@@ -90,6 +89,149 @@ function teamTaskEmployeeLockKey(employee: Employee) {
   ]);
 }
 
+type TeamTaskEmployeeFence = {
+  version: number;
+  writing: boolean;
+  readbacks: number;
+  writers: {
+    grant(): void;
+  }[];
+  readbackWaiters: {
+    grant(): void;
+  }[];
+};
+
+const maxCompletedTeamTaskVersions = 4096;
+let globalTeamTaskMutationSeq = 0;
+let teamTaskVersionFloor = 0;
+const activeTeamTaskEmployeeFences = new Map<string, TeamTaskEmployeeFence>();
+const completedTeamTaskEmployeeVersions = new Map<string, number>();
+
+function readTeamTaskEmployeeVersionByKey(key: string) {
+  return (
+    activeTeamTaskEmployeeFences.get(key)?.version ??
+    completedTeamTaskEmployeeVersions.get(key) ??
+    teamTaskVersionFloor
+  );
+}
+
+function recordCompletedTeamTaskVersion(key: string, version: number) {
+  completedTeamTaskEmployeeVersions.delete(key);
+  completedTeamTaskEmployeeVersions.set(key, version);
+  while (
+    completedTeamTaskEmployeeVersions.size > maxCompletedTeamTaskVersions
+  ) {
+    const oldest = completedTeamTaskEmployeeVersions.entries().next().value;
+    if (!oldest) break;
+    completedTeamTaskEmployeeVersions.delete(oldest[0]);
+    if (oldest[1] > teamTaskVersionFloor) teamTaskVersionFloor = oldest[1];
+  }
+}
+
+function pumpTeamTaskEmployeeFence(key: string, fence: TeamTaskEmployeeFence) {
+  if (fence.writing) return;
+  if (fence.readbacks === 0 && fence.writers.length > 0) {
+    const next = fence.writers.shift()!;
+    fence.writing = true;
+    fence.version = (globalTeamTaskMutationSeq += 2) - 1;
+    next.grant();
+    return;
+  }
+  if (fence.writers.length === 0 && fence.readbackWaiters.length > 0) {
+    const waiters = fence.readbackWaiters.splice(0);
+    fence.readbacks += waiters.length;
+    for (const waiter of waiters) waiter.grant();
+    return;
+  }
+  if (
+    fence.readbacks === 0 &&
+    fence.writers.length === 0 &&
+    fence.readbackWaiters.length === 0
+  ) {
+    activeTeamTaskEmployeeFences.delete(key);
+  }
+}
+
+async function acquireTeamTaskEmployeeFence(
+  key: string,
+  mode: 'mutation' | 'readback',
+  signal: AbortSignal,
+) {
+  signal.throwIfAborted();
+  let fence = activeTeamTaskEmployeeFences.get(key);
+  if (!fence) {
+    fence = {
+      version: readTeamTaskEmployeeVersionByKey(key),
+      writing: false,
+      readbacks: 0,
+      writers: [],
+      readbackWaiters: [],
+    };
+    activeTeamTaskEmployeeFences.set(key, fence);
+  }
+  const acquiredImmediately =
+    mode === 'mutation'
+      ? !fence.writing && fence.readbacks === 0 && fence.writers.length === 0
+      : !fence.writing && fence.writers.length === 0;
+  if (acquiredImmediately) {
+    if (mode === 'mutation') {
+      fence.writing = true;
+      fence.version = (globalTeamTaskMutationSeq += 2) - 1;
+    } else {
+      fence.readbacks += 1;
+    }
+  } else {
+    const queue = mode === 'mutation' ? fence.writers : fence.readbackWaiters;
+    await new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const waiter = {
+        grant() {
+          if (settled) return;
+          settled = true;
+          signal.removeEventListener('abort', onAbort);
+          resolve();
+        },
+      };
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        const index = queue.indexOf(waiter);
+        if (index !== -1) queue.splice(index, 1);
+        pumpTeamTaskEmployeeFence(key, fence!);
+        reject(signal.reason);
+      };
+      queue.push(waiter);
+      signal.addEventListener('abort', onAbort, { once: true });
+      if (signal.aborted) onAbort();
+    });
+  }
+  let released = false;
+  const release = () => {
+    if (released) return;
+    released = true;
+    if (mode === 'mutation') {
+      fence!.writing = false;
+      const finished = (globalTeamTaskMutationSeq += 2);
+      fence!.version = finished;
+      recordCompletedTeamTaskVersion(key, finished);
+    } else {
+      fence!.readbacks -= 1;
+    }
+    pumpTeamTaskEmployeeFence(key, fence!);
+  };
+  if (signal.aborted) {
+    release();
+    signal.throwIfAborted();
+  }
+  return release;
+}
+
+/** Monotonic in-process seqlock version for an employee's Team preference.
+ * Odd values indicate an in-flight mutation; even values indicate idle state. */
+export function readTeamTaskEmployeeVersion(employee: Employee) {
+  return readTeamTaskEmployeeVersionByKey(teamTaskEmployeeLockKey(employee));
+}
+
 /** Fence changes to an employee's opt-in against model dispatch and delegation
  * in every one of that employee's conversations. */
 export async function lockTeamTaskEmployee(
@@ -102,62 +244,75 @@ export async function lockTeamTaskEmployee(
     await tx`select pg_advisory_xact_lock(hashtextextended(${key}, 0))`;
     return true;
   }
+  const before = activeTeamTaskEmployeeFences.get(key);
+  if (before && (before.writing || before.writers.length > 0)) return false;
   const [row] = await tx<{ held: boolean }[]>`
     select pg_try_advisory_xact_lock_shared(hashtextextended(${key}, 0)) as held`;
-  return row?.held === true;
+  if (row?.held !== true) return false;
+  const after = activeTeamTaskEmployeeFences.get(key);
+  if (after && (after.writing || after.writers.length > 0)) return false;
+  return true;
 }
 
-function withTeamTaskEmployeePreferenceLock<T>(
+async function drainTeamTaskEmployeePgReaders(
   employee: Employee,
   signal: AbortSignal,
-  mode: 'mutation' | 'readback',
-  invoke: () => Promise<T>,
 ) {
-  // The native RPC reads authority through the shared pool. Use a separate
-  // connection for the employee lock while that RPC is in flight.
-  return withDedicatedCallerTransaction(
-    getDatabase(),
-    async (tx) => {
-      await tx`set local lock_timeout = '3500ms'`;
-      if (mode === 'mutation') {
-        await lockTeamTaskEmployee(tx, employee, true);
-      } else {
-        // Join any earlier write while allowing other readers, including
-        // model dispatch, to use the same employee's committed preference.
-        const key = teamTaskEmployeeLockKey(employee);
-        await tx`select pg_advisory_xact_lock_shared(hashtextextended(${key}, 0))`;
-      }
+  signal.throwIfAborted();
+  const key = teamTaskEmployeeLockKey(employee);
+  try {
+    await getDatabase().begin(async (tx) => {
       signal.throwIfAborted();
-      return invoke();
-    },
-    signal,
-  );
+      await tx`set local lock_timeout = '3500ms'`;
+      const query = tx`select pg_advisory_xact_lock(hashtextextended(${key}, 0))`;
+      const onAbort = () => {
+        void query.cancel();
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      try {
+        if (signal.aborted) onAbort();
+        await query;
+      } finally {
+        signal.removeEventListener('abort', onAbort);
+      }
+    });
+  } catch (error) {
+    if (signal.aborted) throw signal.reason;
+    throw error;
+  }
+  signal.throwIfAborted();
 }
 
-export function withTeamTaskEmployeeMutation<T>(
+export async function withTeamTaskEmployeeMutation<T>(
   employee: Employee,
   signal: AbortSignal,
   invoke: () => Promise<T>,
 ) {
-  return withTeamTaskEmployeePreferenceLock(
-    employee,
-    signal,
-    'mutation',
-    invoke,
-  );
+  const key = teamTaskEmployeeLockKey(employee);
+  const release = await acquireTeamTaskEmployeeFence(key, 'mutation', signal);
+  try {
+    // Drain any in-flight short PG transactions holding shared advisory locks
+    // before invoking the Guest RPC, then commit immediately so ZERO PG
+    // connections or advisory locks are held while awaiting the Guest.
+    await drainTeamTaskEmployeePgReaders(employee, signal);
+    return await invoke();
+  } finally {
+    release();
+  }
 }
 
-export function withTeamTaskEmployeeReadback<T>(
+export async function withTeamTaskEmployeeReadback<T>(
   employee: Employee,
   signal: AbortSignal,
   invoke: () => Promise<T>,
 ) {
-  return withTeamTaskEmployeePreferenceLock(
-    employee,
-    signal,
-    'readback',
-    invoke,
-  );
+  const key = teamTaskEmployeeLockKey(employee);
+  const release = await acquireTeamTaskEmployeeFence(key, 'readback', signal);
+  try {
+    return await invoke();
+  } finally {
+    release();
+  }
 }
 
 function view(state: Setting, workspaceId: string): TeamTaskPluginView {
@@ -225,7 +380,9 @@ export function changeTeamTaskPlugin(
         : change.operation === 'configure'
           ? change.employeeChanges
           : [];
-    for (const { employeeId } of changes) {
+    for (const { employeeId } of [...changes].sort((a, b) =>
+      a.employeeId.localeCompare(b.employeeId),
+    )) {
       if (employeeId === identity.employeeInstanceId) continue;
       await requireEmployeePanelsAccess(
         context,

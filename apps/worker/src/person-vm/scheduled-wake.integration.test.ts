@@ -804,15 +804,17 @@ suite('scheduled wake host intent on real PostgreSQL', () => {
         const { reference: pendingReference } = await pending.json();
         revokeBeforeDispatch = async () => {
           if (origin === 'running') {
-            // This callback runs inside the final native read after wire
-            // readiness. The original root must not be archivable here.
+            // PG-B07: remote Guest readScheduleCatalog runs strictly outside PG
+            // so allrice_chat_sessions is NOT locked during the Guest RPC, yet
+            // catalog revocation (or concurrent archival before the PG fence)
+            // still blocks first-byte upstream dispatch.
             duringFirstWireRead = async () => {
-              await expect(
-                db.begin(async (tx) => {
-                  await tx`set local lock_timeout = '100ms'`;
-                  await tx`update allrice_chat_sessions set archived_at=now() where id=${threadId}`;
-                }),
-              ).rejects.toMatchObject({ code: '55P03' });
+              await db.begin(async (tx) => {
+                await tx`set local lock_timeout = '100ms'`;
+                const [unlocked] =
+                  await tx`select id from allrice_chat_sessions where id=${threadId} for update nowait`;
+                expect(unlocked?.id).toBe(threadId);
+              });
               catalog = [];
             };
           } else if (retained) catalog = [];

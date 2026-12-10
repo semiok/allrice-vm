@@ -2468,4 +2468,645 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
       ).rejects.toThrow();
     },
   );
+
+  it('keeps sessions.inspect and business.dispatch strictly outside PG for Goal+@file and ConfirmedMemory+@file (PG-B02)', async () => {
+    const f = await setup();
+    const db = f.db;
+    const { organizationId, workspaceId, personId } = f.a.address;
+    await f.seedMemory(f.a, '记忆核对摘要');
+    const published = await publishReference(
+      f.context,
+      {
+        origin: 'upload',
+        workspaceId,
+        requestId: randomUUID(),
+        audience: { scope: 'personal', departmentIds: [] },
+        fileName: 'pg-b02-ref.txt',
+        mediaType: 'text/plain',
+        contentBase64: Buffer.from('pg-b02-reference-payload').toString(
+          'base64',
+        ),
+      },
+      runtimeFixtureStorage(db),
+    );
+    const refEntry = await f.business.enterpriseReference(
+      f.request(f.a.address),
+      published.revisionId,
+      signal,
+    );
+    const mentionPin = {
+      kind: 'material' as const,
+      sourceId: published.sourceId,
+      revisionId: published.revisionId,
+      revision: refEntry.selection.revision,
+      checksum: refEntry.object.checksum,
+    };
+
+    // Instrument sessions.inspect to fail immediately if ever invoked while an
+    // explicit business transaction is open.
+    let openTxDepth = 0;
+    let inspectCalls = 0;
+    let inTxInspectCalls = 0;
+    const probedSession: DEntryEmployeeSessionNativePort = {
+      ...f.session,
+      async inspect(id, workspace, active, verify, liveModel) {
+        inspectCalls += 1;
+        if (openTxDepth > 0) {
+          inTxInspectCalls += 1;
+          throw Error('IN_TX_GUEST_INSPECT_VIOLATION');
+        }
+        return f.session.inspect(id, workspace, active, verify, liveModel);
+      },
+    };
+
+    // 1. Confirmed Memory -> nested withReferences({ transaction: tx })
+    const memBusiness = createProductionDEntryBusiness({
+      host: f.host,
+      session: probedSession,
+      lifetime: signal,
+      async assertHostCurrent() {},
+      proof: {
+        async assertBuiltinModule() {},
+        async assertScheduleAdmission() {},
+        async assertSource() {},
+      },
+    });
+    const humanReq = f.request(f.a.address);
+    const humanCall = f.call(f.a);
+    await f.issue(humanReq, humanCall, memBusiness);
+    const humanAdmission = await memBusiness.bindModel(
+      humanReq,
+      humanCall,
+      signal,
+    );
+    const inspectBeforeMemRef = inspectCalls;
+    const memRefResult = await humanAdmission.withConfirmedMemory(
+      signal,
+      async (index, tx, active) => {
+        openTxDepth += 1;
+        try {
+          return await humanAdmission.withReferences(
+            [mentionPin],
+            active,
+            async (files, innerTx) => {
+              expect(innerTx).toBe(tx);
+              await humanAdmission.assertCurrent(active, innerTx);
+              return { index, objectId: files[0]?.object.id };
+            },
+            { transaction: tx },
+          );
+        } finally {
+          openTxDepth -= 1;
+        }
+      },
+    );
+    expect(memRefResult.index).toContain('记忆核对摘要');
+    expect(memRefResult.objectId).toBe(refEntry.object.id);
+    expect(inTxInspectCalls).toBe(0);
+    // Only the single outer out-of-PG sessions.inspect runs before BEGIN.
+    expect(inspectCalls - inspectBeforeMemRef).toBe(1);
+
+    // Fail-closed: calling withReferences({ transaction: externalTx }) without
+    // an enclosing out-of-PG preset proof or sessionForDispatch denies with 0 in-tx RPCs.
+    const inspectBeforeExternal = inspectCalls;
+    await expect(
+      db.begin(async (externalTx) => {
+        openTxDepth += 1;
+        try {
+          await humanAdmission.withReferences(
+            [mentionPin],
+            signal,
+            async () => {},
+            { transaction: externalTx },
+          );
+        } finally {
+          openTxDepth -= 1;
+        }
+      }),
+    ).rejects.toThrow('D_ENTRY_BUSINESS_ATTRIBUTION_DENIED');
+    expect(inspectCalls - inspectBeforeExternal).toBe(0);
+    expect(inTxInspectCalls).toBe(0);
+
+    // 2. Goal first-write (account-model withPreparedGoalWrite -> withDispatch
+    //    -> nested withReferences({ transaction: tx }) + unprepared externalTx fail-closed)
+    const host = { ...f.host, generation: randomUUID() };
+    const nativeInstanceId = 'native-goal-pg-b02';
+    const store = createDEntryAccountHostStore(db, undefined, {
+      requireCutover: true,
+    });
+    const queue = createDEntryTaskQueue(db, store, { requireCutover: true });
+    const gate = createDEntryCutoverGateStore(db);
+    const plan = {
+      cutoverId: randomUUID(),
+      generation: '41',
+      fence: randomUUID(),
+      plan: 'c'.repeat(64),
+    };
+    const gateReceipt = 'd'.repeat(64);
+    await gate.freeze(plan);
+    await gate.openOnce(plan, gateReceipt, async () => gateReceipt);
+    try {
+      await db`insert into allrice_d_entry_account_hosts
+          (person_id,organization_id,vm_id,instance_id,lease_epoch,generation,phase,job_id,last_activity_at)
+          values (${host.personId},${host.organizationId},${host.vmId},${host.instanceId},${host.leaseEpoch},
+            ${host.generation},'running',${nativeInstanceId},clock_timestamp())`;
+      const activation = await queue.reserveGoal(
+        host,
+        f.context,
+        f.a.address,
+        {
+          requestId: randomUUID(),
+          mutation: {
+            operation: 'create',
+            objective: '核对 Goal + @文件 零事务内 RPC',
+            maxGoalRounds: 2,
+          },
+        },
+        signal,
+      );
+      if (!activation) throw Error('fixture_goal_not_reserved');
+      const goalMutation = {
+        scope: activation.scope,
+        operation: 'create' as const,
+        goalId: 'native-goal-b02',
+        revision: 1,
+        maxRounds: 2,
+        nextRound: 1,
+        mutationCursor: 4,
+        receiptId: randomUUID(),
+      };
+      expect(
+        await queue.recordGoalMutation(host, activation, goalMutation),
+      ).toBe(true);
+      const goalReceipt: DEntryGoalModelReceipt = {
+        scope: activation.scope,
+        runId: dEntryGoalRunId(activation.scope, {
+          goalId: goalMutation.goalId,
+          revision: goalMutation.revision,
+          round: 1,
+        }),
+        goalId: goalMutation.goalId,
+        revision: 1,
+        round: 1,
+        messageId: randomUUID(),
+        cursor: 11,
+        nativeTurn: 1,
+        nativeTurnStartSequence: 10,
+        nativeAttemptId: randomUUID(),
+        nativeAttemptCursor: 13,
+        nativeInstanceId,
+        receiptId: randomUUID(),
+      };
+      expect(
+        await queue.recordGoalRound(
+          host,
+          activation,
+          dEntryGoalRoundFromModelReceipt(goalReceipt),
+        ),
+      ).toBe(true);
+      const modelAdapterId = 'b'.repeat(64);
+      const recipient = 'r'.repeat(43);
+      const goalGuest: AccountNativeModelGuest = {
+        nativeInstanceId,
+        modelAdapterId,
+        revoked: signal,
+        async readNativeAttemptFor() {
+          if (openTxDepth > 0) throw Error('IN_TX_GUEST_ATTEMPT_VIOLATION');
+          return {
+            kind: 'assistant',
+            id: LlmAttemptId(goalReceipt.nativeAttemptId),
+            cursor: SessionSeq(goalReceipt.nativeAttemptCursor),
+            turn: goalReceipt.nativeTurn,
+            sourceTurn: goalReceipt.nativeTurn,
+            rootSessionId: f.a.address.nativeSessionId,
+            recipient,
+            prompts: [],
+            promptIds: [],
+            observation: null,
+            scheduled: undefined,
+            delegated: false,
+            inheritedPromptIndexes: [],
+            goal: {
+              goalId: goalReceipt.goalId,
+              revision: goalReceipt.revision,
+              round: goalReceipt.round,
+              messageId: goalReceipt.messageId,
+              cursor: goalReceipt.cursor,
+              nativeTurn: goalReceipt.nativeTurn,
+              nativeTurnStartSequence: goalReceipt.nativeTurnStartSequence,
+            },
+          };
+        },
+        readScheduleCatalog: vi.fn(),
+        readScheduleDelivery: vi.fn(),
+        readManagedModelImageFor: vi.fn(),
+      };
+      const authorizeGoal = createProductionAccountModel({
+        runJournalOwners: () => [],
+        async currentModel() {
+          return {
+            key: host,
+            guest: goalGuest,
+            sessions: probedSession,
+            async readAcceptedMessage() {
+              return null;
+            },
+            async readGoalAttempt() {
+              return goalReceipt;
+            },
+          };
+        },
+      });
+      const goalSelection = await authorizeGoal(
+        host,
+        {
+          sessionId: f.a.address.nativeSessionId,
+          adapterId: modelAdapterId,
+          recipient,
+        },
+        'assistant',
+        signal,
+      );
+      expect(goalSelection.withPreparedFirstWrite).toBeDefined();
+      const goalProposed = f.call(f.a);
+      const goalBound = await goalSelection.bind(
+        {
+          ...goalProposed,
+          context: goalSelection.context,
+          execution: goalSelection.execution,
+          native: {
+            ...goalProposed.native,
+            instanceId: nativeInstanceId,
+            profile: modelAdapterId,
+            attemptKind: 'assistant',
+            attemptId: goalReceipt.nativeAttemptId,
+            attemptTurn: goalReceipt.nativeTurn,
+            attemptCursor: goalReceipt.nativeAttemptCursor,
+            goal: {
+              messageId: goalReceipt.messageId,
+              receiptId: goalReceipt.receiptId,
+            },
+          },
+        },
+        signal,
+      );
+      await persistExecution(
+        goalBound.call,
+        {
+          identity: goalSelection.identity,
+          requestId: goalReceipt.messageId,
+          adapterId: modelAdapterId,
+        },
+        [goalReceipt.messageId],
+        [],
+        false,
+        {
+          build: null,
+          observation: null,
+          prompts: [],
+          accountGoal: goalReceipt,
+        },
+        signal,
+        goalBound,
+      );
+      const inspectBeforeGoalWrite = inspectCalls;
+      let resolvedGoalObjectId: string | undefined;
+      await goalSelection.withPreparedFirstWrite!(signal, () =>
+        db.begin((outerTx) =>
+          goalBound.withDispatch(
+            signal,
+            async (tx, active) => {
+              openTxDepth += 1;
+              try {
+                await goalBound.withReferences(
+                  [mentionPin],
+                  active,
+                  async (files, innerTx) => {
+                    expect(innerTx).toBe(tx);
+                    await goalBound.assertCurrent(active, innerTx);
+                    resolvedGoalObjectId = files[0]?.object.id;
+                  },
+                  { transaction: tx },
+                );
+              } finally {
+                openTxDepth -= 1;
+              }
+            },
+            outerTx,
+          ),
+        ),
+      );
+      expect(resolvedGoalObjectId).toBe(refEntry.object.id);
+      expect(inTxInspectCalls).toBe(0);
+      // Prepared Goal write runs exactly 1 out-of-PG sessions.inspect and 0 in-tx.
+      expect(inspectCalls - inspectBeforeGoalWrite).toBe(1);
+
+      // Unprepared external tx directly calling goalBound.withReferences(..., { transaction })
+      // fails closed with LEASE_CONFLICT and ZERO in-tx sessions.inspect RPCs.
+      const inspectBeforeUnpreparedGoal = inspectCalls;
+      await expect(
+        db.begin(async (externalTx) => {
+          openTxDepth += 1;
+          try {
+            await goalBound.withReferences(
+              [mentionPin],
+              signal,
+              async () => {},
+              { transaction: externalTx },
+            );
+          } finally {
+            openTxDepth -= 1;
+          }
+        }),
+      ).rejects.toMatchObject({ code: 'LEASE_CONFLICT' });
+      expect(inspectCalls - inspectBeforeUnpreparedGoal).toBe(0);
+      expect(inTxInspectCalls).toBe(0);
+
+      // 2b. P0-1 regression: non-Goal human account turn (!messages && !goal)
+      //     with external PG tx (vocationalFiles publishDEntryVocationalInputs /
+      //     withDEntryVocationalInputTransaction and Adopted Memory dispatchRoot + @file)
+      //     succeeds under withPreparedFirstWrite with 0 in-tx sessions.inspect,
+      //     and fails closed without it.
+      const humanQueue = createDEntryTaskQueue(db, store, {
+        requireCutover: true,
+      });
+      await humanQueue.configureAccount(host.personId, 2);
+      const humanPromptReqId = randomUUID();
+      await humanQueue.enqueuePrompt(
+        f.context,
+        f.b.address,
+        { requestId: humanPromptReqId, input: { text: '分析附件数据' } },
+        signal,
+      );
+      const humanReserved = (await humanQueue.reserve(host))!;
+      const humanArmed = (await humanQueue.arm(
+        host,
+        humanReserved,
+        'dispatch',
+      ))!;
+      const humanMsgId = randomUUID();
+      expect(
+        await humanQueue.accepted(host, humanArmed, {
+          messageId: humanMsgId,
+          receiptId: humanMsgId,
+          cursor: 20,
+        }),
+      ).toBe(true);
+      const humanAttemptId = randomUUID();
+      const humanGuest: AccountNativeModelGuest = {
+        nativeInstanceId,
+        modelAdapterId,
+        revoked: signal,
+        async readNativeAttemptFor() {
+          if (openTxDepth > 0) throw Error('IN_TX_GUEST_ATTEMPT_VIOLATION');
+          return {
+            kind: 'assistant',
+            id: LlmAttemptId(humanAttemptId),
+            cursor: SessionSeq(21),
+            turn: 1,
+            sourceTurn: 1,
+            rootSessionId: f.b.address.nativeSessionId,
+            recipient,
+            prompts: [
+              {
+                sessionId: f.b.address.nativeSessionId,
+                messageId: humanMsgId,
+                requestId: humanPromptReqId,
+                scopeId: randomUUID(),
+                turn: 1,
+              },
+            ],
+            promptIds: [humanPromptReqId],
+            observation: null,
+            scheduled: undefined,
+            delegated: false,
+            inheritedPromptIndexes: [],
+          };
+        },
+        readScheduleCatalog: vi.fn(),
+        readScheduleDelivery: vi.fn(),
+        readManagedModelImageFor: vi.fn(),
+      };
+      const authorizeHuman = createProductionAccountModel({
+        runJournalOwners: () => [],
+        async currentModel() {
+          return {
+            key: host,
+            guest: humanGuest,
+            sessions: probedSession,
+            async readAcceptedMessage() {
+              return null;
+            },
+          };
+        },
+      });
+      const humanSelection = await authorizeHuman(
+        host,
+        {
+          sessionId: f.b.address.nativeSessionId,
+          adapterId: modelAdapterId,
+          recipient,
+        },
+        'assistant',
+        signal,
+      );
+      expect(humanSelection.withPreparedFirstWrite).toBeDefined();
+      const humanBound = await humanSelection.bind(
+        {
+          ...f.call(f.b),
+          context: humanSelection.context,
+          execution: humanSelection.execution,
+          native: {
+            ...f.call(f.b).native,
+            instanceId: nativeInstanceId,
+            profile: modelAdapterId,
+            attemptKind: 'assistant',
+            attemptId: humanAttemptId,
+            attemptTurn: 1,
+            attemptCursor: 21,
+          },
+        },
+        signal,
+      );
+      await persistExecution(
+        humanBound.call,
+        {
+          identity: humanSelection.identity,
+          requestId: humanPromptReqId,
+          adapterId: modelAdapterId,
+        },
+        [humanPromptReqId],
+        [],
+        false,
+        {
+          build: null,
+          observation: null,
+          prompts: [
+            {
+              sessionId: f.b.address.nativeSessionId,
+              messageId: humanMsgId,
+              requestId: humanPromptReqId,
+              scopeId: randomUUID(),
+              turn: 1,
+            },
+          ],
+        },
+        signal,
+        humanBound,
+      );
+      const inspectBeforeHumanExtTx = inspectCalls;
+      const humanExtRefId = await humanSelection.withPreparedFirstWrite!(
+        signal,
+        () =>
+          db.begin(async (externalTx) => {
+            openTxDepth += 1;
+            try {
+              return await humanBound.withDispatch(
+                signal,
+                (tx, active) =>
+                  humanBound.withReferences(
+                    [mentionPin],
+                    active,
+                    async (files, innerTx) => {
+                      expect(innerTx).toBe(tx);
+                      return files[0]?.object.id;
+                    },
+                    { transaction: tx },
+                  ),
+                externalTx,
+              );
+            } finally {
+              openTxDepth -= 1;
+            }
+          }),
+      );
+      expect(humanExtRefId).toBe(refEntry.object.id);
+      expect(inspectCalls - inspectBeforeHumanExtTx).toBe(1);
+      expect(inTxInspectCalls).toBe(0);
+
+      // Without withPreparedFirstWrite, external tx fails closed with 0 in-tx RPCs.
+      const inspectBeforeUnpreparedHuman = inspectCalls;
+      await expect(
+        db.begin(async (externalTx) => {
+          openTxDepth += 1;
+          try {
+            await humanBound.withDispatch(signal, async () => {}, externalTx);
+          } finally {
+            openTxDepth -= 1;
+          }
+        }),
+      ).rejects.toMatchObject({ code: 'LEASE_CONFLICT' });
+      expect(inspectCalls - inspectBeforeUnpreparedHuman).toBe(0);
+      expect(inTxInspectCalls).toBe(0);
+
+      // 2c. P1-2 regression: authorizeQueuedSchedule reuses the caller's open PG tx
+      //     with ZERO nested PG connection checkouts and ZERO in-tx sessions.inspect RPCs.
+      let hostCheckInTxCalls = 0;
+      let hostCheckOutOfTxCalls = 0;
+      const queuedScheduleBusiness = createProductionDEntryBusiness({
+        host,
+        session: probedSession,
+        lifetime: signal,
+        async assertHostCurrent(_active, tx) {
+          if (tx) hostCheckInTxCalls += 1;
+          else hostCheckOutOfTxCalls += 1;
+        },
+        proof: {
+          async assertBuiltinModule() {},
+          async assertScheduleAdmission() {},
+          async assertSource() {},
+        },
+      });
+      const inspectBeforeQueuedSchedule = inspectCalls;
+      await db.begin(async (externalTx) => {
+        openTxDepth += 1;
+        try {
+          await queuedScheduleBusiness.scheduleAuthority.authorizeQueuedSchedule(
+            externalTx,
+            f.a.address,
+            'p1-2-occurrence',
+            signal,
+          );
+        } finally {
+          openTxDepth -= 1;
+        }
+      });
+      expect(hostCheckInTxCalls).toBeGreaterThanOrEqual(1);
+      expect(hostCheckOutOfTxCalls).toBe(0);
+      expect(inspectCalls - inspectBeforeQueuedSchedule).toBe(0);
+      expect(inTxInspectCalls).toBe(0);
+    } finally {
+      await db`delete from allrice_d_entry_account_hosts where person_id=${personId}`;
+      await db`delete from allrice_settings where scope_type='system' and key='d_entry_account_cutover'`;
+    }
+
+    // 3. business.dispatch runs remote Guest callback with ZERO PG tx / row locks held,
+    //    and rechecks authority after the callback completes.
+    let releaseDispatch!: () => void;
+    const inDispatch = new Promise<void>((resolve) => {
+      releaseDispatch = resolve;
+    });
+    let enteredDispatch!: () => void;
+    const dispatchEntered = new Promise<void>((resolve) => {
+      enteredDispatch = resolve;
+    });
+    const dispatched = memBusiness.dispatch(
+      humanReq,
+      signal,
+      async (sessionId) => {
+        expect(sessionId).toBe(f.a.address.nativeSessionId);
+        enteredDispatch();
+        await inDispatch;
+        return 'guest-rpc-reply';
+      },
+    );
+    await dispatchEntered;
+    // While business.dispatch awaits the Guest callback, the thread row is NOT
+    // locked in PG and no idle-in-transaction connection exists for this db.
+    const appName = String(db.options.connection.application_name);
+    const [idle] = await db<{ n: number }[]>`
+        select count(*)::int as n from pg_stat_activity
+        where datname = current_database()
+          and application_name = ${appName}
+          and state = 'idle in transaction'
+          and pid <> pg_backend_pid()`;
+    expect(idle?.n).toBe(0);
+    await db.begin(async (tx) => {
+      await tx`set local lock_timeout = '50ms'`;
+      const [unlocked] =
+        await tx`select id from allrice_chat_sessions where id=${f.a.address.threadId} for update nowait`;
+      expect(unlocked?.id).toBe(f.a.address.threadId);
+    });
+    releaseDispatch();
+    await expect(dispatched).resolves.toBe('guest-rpc-reply');
+
+    // Revoking the thread while business.dispatch awaits Guest RPC causes
+    // post-RPC authority verification to fail closed.
+    let releaseRevoked!: () => void;
+    const holdRevoked = new Promise<void>((resolve) => {
+      releaseRevoked = resolve;
+    });
+    let enteredRevoked!: () => void;
+    const revokedEntered = new Promise<void>((resolve) => {
+      enteredRevoked = resolve;
+    });
+    const revokedDispatch = memBusiness
+      .dispatch(humanReq, signal, async () => {
+        enteredRevoked();
+        await holdRevoked;
+        return 'should-not-leak';
+      })
+      .catch((error: unknown) => error);
+    await revokedEntered;
+    await db`update allrice_employee_instances set archived_at=clock_timestamp() where id=${f.a.employee.id}`;
+    try {
+      releaseRevoked();
+      expect(await revokedDispatch).toMatchObject({
+        code: 'instance_archived',
+      });
+    } finally {
+      await db`update allrice_employee_instances set archived_at=null where id=${f.a.employee.id}`;
+    }
+    expect(organizationId).toBe(f.host.organizationId);
+  }, 30_000);
 });
