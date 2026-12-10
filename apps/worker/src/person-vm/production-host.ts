@@ -375,6 +375,7 @@ export function createProductionPersonVmHost(input: {
     ReturnType<typeof startProductionDiskPreprovision> | undefined;
   let accountDiskPool:
     ReturnType<typeof startProductionAccountDiskPoolRefill> | undefined;
+  let diskPoolOwner: PersonVmDiskPool | undefined;
   let gracefulStop = false;
   let pauseIdle = false;
   const inspectingIdle = new Set<string>();
@@ -612,6 +613,7 @@ export function createProductionPersonVmHost(input: {
         independentCloseFailures.push(...failures);
       }
       // Each close fences its own ingress synchronously and joins owned work.
+      diskPoolOwner?.close();
       const installation = installed,
         preparation = accountDiskPool ?? diskPreprovision,
         authorityOwner = current,
@@ -938,8 +940,12 @@ export function createProductionPersonVmHost(input: {
           )
             accountDiskPool?.requestRefill();
         },
-        providers.diskPool,
+        providers.diskPool && {
+          ...providers.diskPool,
+          onForegroundCooldownExpired: () => accountDiskPool?.requestRefill(),
+        },
       );
+      diskPoolOwner = diskPool;
       const runtime: PersonVmRuntimePort = {
         memoryGuestPlan: (...args) => requireStartup().memoryGuestPlan(...args),
         start: (...args) => requireStartup().start(...args),
@@ -1942,7 +1948,8 @@ export function createProductionPersonVmHost(input: {
         accountDiskPool = startProductionAccountDiskPoolRefill({
           lifetime,
           refill: (signal) => diskPool.refill(signal, { lane: 'account' }),
-          inForeground: (work) => diskPool.inForeground(work),
+          inForeground: (work, options) =>
+            diskPool.inForeground(work, { ...options, skipCooldown: true }),
           checkRefillSettled: (signal) =>
             diskPool.checkRefillSettled(
               signal,
@@ -1976,7 +1983,7 @@ export function createProductionPersonVmHost(input: {
       async function pauseAccountDiskPool(signal: AbortSignal) {
         if (!accountDiskPool) return;
         try {
-          await accountDiskPool.pause(signal);
+          await accountDiskPool.pause(signal, { skipCooldown: true });
         } catch (cause) {
           throw new ProductionAccountDiskPoolPauseFailed(cause);
         }

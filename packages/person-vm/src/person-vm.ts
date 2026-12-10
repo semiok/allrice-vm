@@ -1220,7 +1220,15 @@ export class PersonVmService
     target?: PersonVmPrewarmFence,
     observer: PersonVmPrewarmObserver | undefined = target,
   ) {
-    return this.startForSelection(context, signal, target, observer);
+    return this.startForSelection(
+      context,
+      signal,
+      target,
+      observer,
+      undefined,
+      false,
+      true,
+    );
   }
   private async startForSelection(
     context: RequestContext,
@@ -1229,113 +1237,136 @@ export class PersonVmService
     observer: PersonVmPrewarmObserver | undefined = target,
     selectedStartup?: SelectedStartup,
     foregroundOpen = false,
+    allowFirstEntryCooldown = false,
   ) {
-    return withPersonVmStartupTiming(this.options.onStartupTiming, async () => {
-      const startup = target?.orphanedStart;
-      let started: PersonVmBinding | undefined;
-      const view = await measurePersonVmStartupTimingExcluded(
-        () =>
-          this.leased(
-            context,
-            'start',
-            signal,
-            async (lease, _identity, current) => {
-              this.assertPrewarmTarget(lease.row, target);
-              if (target) await target.assertAuthority(current);
-              try {
-                const result = await this.startOwned(
-                  context,
-                  lease,
-                  current,
-                  target,
-                  observer,
-                  selectedStartup,
-                  foregroundOpen ? target?.dispatchUpgradeStop : undefined,
-                );
-                if (this.options.runtime?.afterAccountPhysicalStart)
-                  started = bindingOf(this.required(lease.row));
-                return result;
-              } catch (error) {
-                const row = lease.row;
-                if (
-                  startup &&
-                  lease.ownerToken &&
-                  !current.aborted &&
-                  row?.instanceId &&
-                  (row.phase === 'starting' ||
-                    row.phase === 'stopped' ||
-                    row.phase === 'failed') &&
-                  sameVmBinding(bindingOf(row), startup.predecessor) &&
-                  error instanceof PersonVmError &&
-                  [
-                    'ACTIVITY_UNKNOWN',
-                    'CLEANUP_INCOMPLETE',
-                    'PROVIDER_FAILED',
-                    'RUNTIME_NOT_READY',
-                    'VM_ACTIVE',
-                    'EGRESS_UNAVAILABLE',
-                    'WEB_ENDPOINTS_PREPARING',
-                  ].includes(error.code)
-                )
-                  startup.observeFailure?.(lease.ownerToken, row.phase);
-                throw error;
-              }
-            },
-            {
-              joinOfflinePreparation: true,
-              ...(target && {
-                beforeClaim: (row, ownerToken, active) => {
-                  signal.throwIfAborted();
-                  active.throwIfAborted();
-                  if (row) this.checkOrganization(row, context.organizationId);
-                  this.assertPrewarmTarget(row, target);
-                  if (!startup) return;
+    const run = (foregroundScope?: { armCooldown(): void }) =>
+      withPersonVmStartupTiming(this.options.onStartupTiming, async () => {
+        const startup = target?.orphanedStart;
+        let started: PersonVmBinding | undefined;
+        let createdNative = false;
+        const view = await measurePersonVmStartupTimingExcluded(
+          () =>
+            this.leased(
+              context,
+              'start',
+              signal,
+              async (lease, _identity, current) => {
+                this.assertPrewarmTarget(lease.row, target);
+                if (target) await target.assertAuthority(current);
+                try {
+                  const result = await this.startOwned(
+                    context,
+                    lease,
+                    current,
+                    target,
+                    observer,
+                    selectedStartup,
+                    foregroundOpen ? target?.dispatchUpgradeStop : undefined,
+                    () => {
+                      createdNative = true;
+                    },
+                  );
+                  if (this.options.runtime?.afterAccountPhysicalStart)
+                    started = bindingOf(this.required(lease.row));
+                  return result;
+                } catch (error) {
+                  const row = lease.row;
                   if (
-                    row?.phase !== 'starting' ||
-                    !row.instanceId ||
-                    !row.diskRetained ||
-                    target?.vmId !== row.vmId ||
-                    target.instanceId !== null ||
-                    target.leaseEpoch !== row.leaseEpoch + 1 ||
-                    !sameVmBinding(bindingOf(row), startup.predecessor)
+                    startup &&
+                    lease.ownerToken &&
+                    !current.aborted &&
+                    row?.instanceId &&
+                    (row.phase === 'starting' ||
+                      row.phase === 'stopped' ||
+                      row.phase === 'failed') &&
+                    sameVmBinding(bindingOf(row), startup.predecessor) &&
+                    error instanceof PersonVmError &&
+                    [
+                      'ACTIVITY_UNKNOWN',
+                      'CLEANUP_INCOMPLETE',
+                      'PROVIDER_FAILED',
+                      'RUNTIME_NOT_READY',
+                      'VM_ACTIVE',
+                      'EGRESS_UNAVAILABLE',
+                      'WEB_ENDPOINTS_PREPARING',
+                    ].includes(error.code)
                   )
-                    throw new PersonVmError('LEASE_LOST');
-                  startup.observeLease(ownerToken, active);
-                },
-              }),
-              ...(startup && {
-                observeRelease(ownerToken, rowVersion, stage) {
-                  startup.observeRelease?.(ownerToken, rowVersion, stage);
-                },
-              }),
-            },
-          ),
-        PERSON_VM_DISJOINT_START_PHASES,
-        (durationMs) => ({ phase: 'leaseWait', durationMs }),
-        this.options.onStartupTiming,
-      );
-      if (started) {
-        const binding = started;
-        await this.ensurePostStartAccount(
-          binding,
-          async (active) => {
-            await target?.assertAuthority(active);
-            await this.assertCurrentBinding(context, binding, active);
-          },
-          signal,
-          context,
+                    startup.observeFailure?.(lease.ownerToken, row.phase);
+                  throw error;
+                }
+              },
+              {
+                joinOfflinePreparation: true,
+                ...(target && {
+                  beforeClaim: (row, ownerToken, active) => {
+                    signal.throwIfAborted();
+                    active.throwIfAborted();
+                    if (row)
+                      this.checkOrganization(row, context.organizationId);
+                    this.assertPrewarmTarget(row, target);
+                    if (!startup) return;
+                    if (
+                      row?.phase !== 'starting' ||
+                      !row.instanceId ||
+                      !row.diskRetained ||
+                      target?.vmId !== row.vmId ||
+                      target.instanceId !== null ||
+                      target.leaseEpoch !== row.leaseEpoch + 1 ||
+                      !sameVmBinding(bindingOf(row), startup.predecessor)
+                    )
+                      throw new PersonVmError('LEASE_LOST');
+                    startup.observeLease(ownerToken, active);
+                  },
+                }),
+                ...(startup && {
+                  observeRelease(ownerToken, rowVersion, stage) {
+                    startup.observeRelease?.(ownerToken, rowVersion, stage);
+                  },
+                }),
+              },
+            ),
+          PERSON_VM_DISJOINT_START_PHASES,
+          (durationMs) => ({ phase: 'leaseWait', durationMs }),
+          this.options.onStartupTiming,
         );
-        if (selectedStartup?.editor) {
-          const row = this.required(
-            await this.options.store.read(binding.personId, signal),
+        if (started) {
+          const binding = started;
+          await this.ensurePostStartAccount(
+            binding,
+            async (active) => {
+              await target?.assertAuthority(active);
+              await this.assertCurrentBinding(context, binding, active);
+            },
+            signal,
+            context,
           );
-          if (!sameVmBinding(bindingOf(row), binding))
-            throw new PersonVmError('LEASE_LOST');
-          await this.ready(row, signal, context, false, selectedStartup.editor);
+          if (selectedStartup?.editor) {
+            const row = this.required(
+              await this.options.store.read(binding.personId, signal),
+            );
+            if (!sameVmBinding(bindingOf(row), binding))
+              throw new PersonVmError('LEASE_LOST');
+            await this.ready(
+              row,
+              signal,
+              context,
+              false,
+              selectedStartup.editor,
+            );
+          }
         }
-      }
-      return view;
-    });
+        // Only a brand-new account first-entry start (direct start() that
+        // performed initial native creation, not prewarm/restore/existing
+        // resume) arms the post-foreground refill cooldown (Opus P1-6).
+        if (allowFirstEntryCooldown && createdNative && !startup)
+          foregroundScope?.armCooldown();
+        return view;
+      });
+    // Keep foreground protection active across both Phase A (leased start)
+    // and Phase B (ensurePostStartAccount) so pool refill never races boot.
+    return this.options.diskPool
+      ? this.options.diskPool.inForeground(run)
+      : run();
   }
 
   private async ensurePostStartAccount(
@@ -1468,6 +1499,7 @@ export class PersonVmService
     observer?: PersonVmPrewarmObserver,
     selectedStartup?: SelectedStartup,
     dispatchUpgradeStop?: PersonVmPrewarmFence['dispatchUpgradeStop'],
+    onNativeCreated?: () => void,
   ) {
     const timing = this.options.onStartupTiming;
     const trackTiming = hasActivePersonVmStartupTiming(timing);
@@ -1913,6 +1945,7 @@ export class PersonVmService
           : await native.create(binding, receipt, signal);
         if (web && created?.webChecked === true) checkedWebAfterStart = true;
         createdNative = true;
+        onNativeCreated?.();
         row.nativeCreated = true;
         await lease.save(row);
       } else if (

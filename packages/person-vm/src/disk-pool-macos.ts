@@ -504,7 +504,8 @@ export class MacosPersonVmDiskPool implements DiskPoolPlatform {
       const allocatedBytes = current.blocks * 512n;
       const chunk = roundBytes(nextBytes, bsize);
       // Include a distinct band for image/filesystem metadata and count the
-      // prior guest fsync in the backing allocation before the next write.
+      // prior guest fsync in the backing allocation before the next 16 MiB
+      // stride (or exact partial tail) is written (Opus P2-3).
       const growth =
         roundBytes(chunk, sparseImageBandBytes) + sparseImageBandBytes;
       const fixed =
@@ -529,6 +530,12 @@ export class MacosPersonVmDiskPool implements DiskPoolPlatform {
         {
           bytes,
           blockBytes: bsize,
+          ...(checkpoint && {
+            async checkpoint() {
+              signal.throwIfAborted();
+              await checkpoint();
+            },
+          }),
           beforeWrite: async (chunk) => {
             await sample(chunk);
           },
