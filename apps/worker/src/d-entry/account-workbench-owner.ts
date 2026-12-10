@@ -124,7 +124,64 @@ const archiveEndpoint = Workspace.methods['workspace/archiveSession'];
 const archiveInput = archiveEndpoint.input({ strict: true }).create();
 const archiveResult = archiveEndpoint.result.create();
 const reconnectGraceMs = 60_000;
+// Bounded long-poll ceiling for an already in-flight first-entry / prepare
+// attempt (runs with 0 PG transactions held). Sized below Next.js proxy
+// observation (12_000 ms, 4 s headroom) and prewarmHttpTimeoutMs (15_000 ms,
+// 7 s headroom) for pre/post re-authentication and RTT, while bounding
+// orphaned SSR waits.
+const accountPreparationLongPollMs = 8_000;
 type WorkbenchRuntime = ReturnType<typeof createStageAAccountPersonVm>;
+
+type AttemptWaitSignal = {
+  readonly settled: Promise<void>;
+  settle(): void;
+  wait(timeoutMs: number, caller: AbortSignal): Promise<void>;
+};
+
+function createAttemptWaitSignal(): AttemptWaitSignal {
+  let done = false;
+  let resolveSettled!: () => void;
+  const settled = new Promise<void>((resolve) => {
+    resolveSettled = resolve;
+  });
+  const waiters = new Set<() => void>();
+  return {
+    settled,
+    settle() {
+      if (done) return;
+      done = true;
+      resolveSettled();
+      for (const wake of waiters) wake();
+      waiters.clear();
+    },
+    async wait(timeoutMs: number, caller: AbortSignal) {
+      caller.throwIfAborted();
+      if (done) return;
+      const stop = new AbortController();
+      using waitLink = createLinkedAbortSignal([caller, stop.signal]);
+      let wake: (() => void) | undefined;
+      const woken = new Promise<void>((resolve) => {
+        wake = resolve;
+        waiters.add(resolve);
+      });
+      try {
+        if (!done) {
+          await Promise.race([
+            woken,
+            delay(timeoutMs, undefined, {
+              signal: waitLink.signal,
+              ref: false,
+            }).catch(() => {}),
+          ]);
+        }
+      } finally {
+        if (wake) waiters.delete(wake);
+        stop.abort();
+      }
+      caller.throwIfAborted();
+    },
+  };
+}
 
 function accountHostNeedsPreparation(error: unknown) {
   return (
@@ -167,7 +224,36 @@ export function createStageAAccountWorkbenchOwner(input: {
   onStartupTiming?: (report: DEntryStartupTimingReport) => void;
 }) {
   const closing = new AbortController();
-  const shutdown = () => closing.abort(new DEntryNativeUnavailable());
+  const setups = new Map<
+    string,
+    {
+      state: 'preparing' | 'ready' | 'failed';
+      expires: number;
+      proofId: string;
+      logins: Set<string>;
+      settled: Promise<void>;
+      settle: () => void;
+      wait: (timeoutMs: number, caller: AbortSignal) => Promise<void>;
+      ready?: { host: DEntryAccountHostKey; jobId: string };
+    }
+  >();
+
+  const preparations = new Map<
+    string,
+    {
+      state: 'preparing' | 'failed';
+      login: string;
+      threadId: string;
+      settled: Promise<void>;
+      settle: () => void;
+      wait: (timeoutMs: number, caller: AbortSignal) => Promise<void>;
+    }
+  >();
+  const shutdown = () => {
+    closing.abort(new DEntryNativeUnavailable());
+    for (const attempt of setups.values()) attempt.settle();
+    for (const attempt of preparations.values()) attempt.settle();
+  };
   input.lifetime.addEventListener('abort', shutdown, { once: true });
   if (input.lifetime.aborted) shutdown();
   const lifetime = closing.signal;
@@ -180,21 +266,6 @@ export function createStageAAccountWorkbenchOwner(input: {
   >();
   const joined = new Set<Promise<void>>();
   const { runtime } = input;
-  const setups = new Map<
-    string,
-    {
-      state: 'preparing' | 'ready' | 'failed';
-      expires: number;
-      proofId: string;
-      logins: Set<string>;
-      ready?: { host: DEntryAccountHostKey; jobId: string };
-    }
-  >();
-
-  const preparations = new Map<
-    string,
-    { state: 'preparing' | 'failed'; login: string; threadId: string }
-  >();
 
   async function readyHost(context: RequestContext, signal: AbortSignal) {
     const binding = await runtime.service.resolve(context, signal);
@@ -391,207 +462,304 @@ export function createStageAAccountWorkbenchOwner(input: {
       }
       const start = input.startFirstVm;
       if (!start) throw new DEntryNativeUnavailable();
-      if (prior?.state === 'preparing') return { state: prior.state };
-      if (prior && prior.expires > Date.now()) {
-        if (prior.ready) {
+      let currentPrior = prior;
+      let waited = false;
+      if (currentPrior?.state === 'preparing') {
+        waited = true;
+        await currentPrior.wait(accountPreparationLongPollMs, caller);
+        if (!(await isDEntryFirstEmployee(context, workspaceId, caller))) {
+          setups.delete(key);
+          return { state: 'existing' };
+        }
+        currentPrior = setups.get(key);
+        if (!currentPrior || currentPrior.state === 'preparing')
+          return { state: 'preparing' };
+      }
+      if (currentPrior && currentPrior.expires > Date.now()) {
+        if (currentPrior.ready) {
           const current = fields.retry
             ? await firstHost(context, caller).catch(() => null)
-            : prior.ready;
+            : currentPrior.ready;
           const physical = current
             ? null
             : await runtime.service.read(context, caller).catch(() => null);
           caller.throwIfAborted();
-          if (setups.get(key) !== prior) return { state: 'preparing' };
+          if (setups.get(key) !== currentPrior) return { state: 'preparing' };
           if (
             current
-              ? sameDEntryAccountHost(current.host, prior.ready.host) &&
-                current.jobId === prior.ready.jobId
+              ? sameDEntryAccountHost(current.host, currentPrior.ready.host) &&
+                current.jobId === currentPrior.ready.jobId
               : !physical ||
                 physical.phase === 'running' ||
                 physical.phase === 'starting'
           ) {
-            prior.logins.add(login);
-            return { state: 'ready', proofId: prior.proofId };
+            currentPrior.logins.add(login);
+            return { state: 'ready', proofId: currentPrior.proofId };
           }
         } else if (!fields.retry) return { state: 'failed' };
       }
+      if (waited) {
+        // Never spawn a new detached VM cold start with a potentially stale
+        // post-wait context; return to HTTP so a fresh authenticated call
+        // admits any replacement attempt.
+        return currentPrior &&
+          !currentPrior.ready &&
+          currentPrior.expires > Date.now()
+          ? { state: 'failed' }
+          : { state: 'preparing' };
+      }
+      const waitSignal = createAttemptWaitSignal();
       const attempt: NonNullable<typeof prior> = {
         state: 'preparing',
         expires: 0,
         proofId: randomUUID(),
         logins: new Set(),
+        settled: waitSignal.settled,
+        settle: waitSignal.settle,
+        wait: waitSignal.wait,
       };
+      const { settle } = waitSignal;
       setups.set(key, attempt);
       const task = (async () => {
-        const timing = dEntryStartupTiming(
-          'account-first-entry',
-          input.onStartupTiming,
-        );
-        const timingScope = createPersonVmStartupTimingScope(
-          timing.observePersonVm,
-        );
-        let failedPhase = 'preflight';
+        let timingScope:
+          ReturnType<typeof createPersonVmStartupTimingScope> | undefined;
         try {
-          const { host, jobId } = await timingScope.run(() =>
-            startWhenAdmitted(
-              (active) =>
-                readyOrResume(context, active, () =>
-                  firstHost(context, active),
-                ),
-              async (boot) => {
-                failedPhase = 'start';
-                const startStartedAt = performance.now();
-                const disjointBeforeStart =
-                  readActivePersonVmStartupTimingTotal(
-                    PERSON_VM_DISJOINT_START_PHASES,
-                  );
-                try {
-                  await start(context, boot);
-                } finally {
-                  const disjointDelta =
+          const timing = dEntryStartupTiming(
+            'account-first-entry',
+            input.onStartupTiming,
+          );
+          timingScope = createPersonVmStartupTimingScope(
+            timing.observePersonVm,
+          );
+          let failedPhase = 'preflight';
+          try {
+            const { host, jobId } = await timingScope.run(() =>
+              startWhenAdmitted(
+                (active) =>
+                  readyOrResume(context, active, () =>
+                    firstHost(context, active),
+                  ),
+                async (boot) => {
+                  failedPhase = 'start';
+                  const startStartedAt = performance.now();
+                  const disjointBeforeStart =
                     readActivePersonVmStartupTimingTotal(
                       PERSON_VM_DISJOINT_START_PHASES,
-                    ) - disjointBeforeStart;
-                  timing.addPhase(
-                    'startOverhead',
-                    Math.max(
-                      0,
-                      performance.now() - startStartedAt - disjointDelta,
-                    ),
-                  );
-                }
-                failedPhase = 'firstHost';
-                const firstHostStartedAt = performance.now();
-                try {
-                  return await firstHost(context, boot);
-                } finally {
-                  timing.addPhase(
-                    'firstHost',
-                    performance.now() - firstHostStartedAt,
-                  );
-                }
-              },
-              timing,
-              false,
-              (phase) => {
-                failedPhase = phase;
-              },
-            ),
-          );
-          attempt.ready = { host, jobId };
-          attempt.state = 'ready';
-          timing.ready();
+                    );
+                  try {
+                    await start(context, boot);
+                  } finally {
+                    const disjointDelta =
+                      readActivePersonVmStartupTimingTotal(
+                        PERSON_VM_DISJOINT_START_PHASES,
+                      ) - disjointBeforeStart;
+                    timing.addPhase(
+                      'startOverhead',
+                      Math.max(
+                        0,
+                        performance.now() - startStartedAt - disjointDelta,
+                      ),
+                    );
+                  }
+                  failedPhase = 'firstHost';
+                  const firstHostStartedAt = performance.now();
+                  try {
+                    return await firstHost(context, boot);
+                  } finally {
+                    timing.addPhase(
+                      'firstHost',
+                      performance.now() - firstHostStartedAt,
+                    );
+                  }
+                },
+                timing,
+                false,
+                (phase) => {
+                  failedPhase = phase;
+                },
+              ),
+            );
+            attempt.ready = { host, jobId };
+            attempt.state = 'ready';
+            timing.ready();
+          } catch {
+            attempt.state = 'failed';
+            timing.fail(failedPhase);
+          } finally {
+            attempt.expires = Date.now() + 60_000;
+            setTimeout(() => {
+              if (setups.get(key) === attempt) setups.delete(key);
+            }, 60_000).unref();
+          }
         } catch {
           attempt.state = 'failed';
-          timing.fail(failedPhase);
-        } finally {
-          timingScope.close();
           attempt.expires = Date.now() + 60_000;
           setTimeout(() => {
             if (setups.get(key) === attempt) setups.delete(key);
           }, 60_000).unref();
+        } finally {
+          try {
+            timingScope?.close();
+          } finally {
+            settle();
+          }
         }
       })();
       joined.add(task);
       void task.then(() => joined.delete(task));
       return { state: 'preparing' };
     },
-    async prepare(context, { selection, retry }, signal) {
+    async prepare(context, { selection, retry }, signal, options) {
       using callerLink = createLinkedAbortSignal([signal, lifetime]);
       const caller = callerLink.signal;
       if (!context.sessionId || context.workspaceId !== selection.workspaceId)
         throw denied();
-      const identity = await requireDEntryNativeIdentity(
-        context,
-        selection,
-      ).catch((error: unknown) => {
-        if (
-          error instanceof EmployeeInstanceError &&
-          error.code === 'instance_archived'
-        )
-          throw new DataAccessError('not_found');
-        throw error;
-      });
+      const readIdentity = () =>
+        requireDEntryNativeIdentity(context, selection).catch(
+          (error: unknown) => {
+            if (
+              error instanceof EmployeeInstanceError &&
+              error.code === 'instance_archived'
+            )
+              throw new DataAccessError('not_found');
+            throw error;
+          },
+        );
+      const identity = await readIdentity();
       caller.throwIfAborted();
+      const allowLongPoll = options?.longPoll !== false;
       const key = identity.organizationId + ':' + identity.personId;
-      if (preparations.get(key)?.state === 'preparing')
-        return { state: 'preparing' };
-      try {
-        await readyHost(context, caller);
-        caller.throwIfAborted();
-        return { state: 'ready' };
-      } catch (error) {
-        caller.throwIfAborted();
-        if (!accountHostNeedsPreparation(error)) throw error;
+      let waited = false;
+      const inFlight = preparations.get(key);
+      if (inFlight?.state === 'preparing') {
+        if (!allowLongPoll) return { state: 'preparing' };
+        waited = true;
+        await inFlight.wait(accountPreparationLongPollMs, caller);
+        if (preparations.get(key)?.state === 'preparing')
+          return { state: 'preparing' };
       }
-      const prior = preparations.get(key);
-      if (prior?.state === 'preparing') return { state: 'preparing' };
-      if (
-        prior?.login === context.sessionId &&
-        prior.threadId === selection.threadId &&
-        !retry
-      )
-        return { state: 'failed' };
+      for (;;) {
+        try {
+          await readyHost(context, caller);
+          caller.throwIfAborted();
+          if (waited) {
+            await readIdentity();
+            caller.throwIfAborted();
+          }
+          return { state: 'ready' };
+        } catch (error) {
+          caller.throwIfAborted();
+          if (!accountHostNeedsPreparation(error)) throw error;
+        }
+        const prior = preparations.get(key);
+        if (prior?.state === 'preparing') {
+          if (!allowLongPoll || waited) return { state: 'preparing' };
+          waited = true;
+          await prior.wait(accountPreparationLongPollMs, caller);
+          if (preparations.get(key)?.state === 'preparing')
+            return { state: 'preparing' };
+          continue;
+        }
+        if (
+          prior?.login === context.sessionId &&
+          prior.threadId === selection.threadId &&
+          !retry
+        )
+          return { state: 'failed' };
+        if (waited) {
+          // Never spawn a new detached VM cold start with a potentially stale
+          // post-wait context; return to HTTP so a fresh authenticated call
+          // admits any replacement attempt.
+          return prior?.state === 'failed' &&
+            prior.login === context.sessionId &&
+            prior.threadId === selection.threadId
+            ? { state: 'failed' }
+            : { state: 'preparing' };
+        }
+        break;
+      }
 
-      const attempt: NonNullable<typeof prior> = {
+      const waitSignal = createAttemptWaitSignal();
+      const attempt: NonNullable<ReturnType<typeof preparations.get>> = {
         state: 'preparing',
         login: context.sessionId,
         threadId: selection.threadId,
+        settled: waitSignal.settled,
+        settle: waitSignal.settle,
+        wait: waitSignal.wait,
       };
+      const { settle } = waitSignal;
       preparations.set(key, attempt);
       const start = input.startVm;
       // The admitted tenant and login travel to the Worker owner. The HTTP
       // connection owns only its observation, including on a cold document GET.
       const task = (async () => {
-        const timing = dEntryStartupTiming(
-          'account-prepare',
-          input.onStartupTiming,
-        );
-        const timingScope = createPersonVmStartupTimingScope(
-          timing.observePersonVm,
-        );
-        let failedPhase = 'preflight';
+        let timingScope:
+          ReturnType<typeof createPersonVmStartupTimingScope> | undefined;
         try {
-          await timingScope.run(() =>
-            startWhenAdmitted(
-              async (active) => {
-                await readyOrResume(
-                  context,
-                  active,
-                  () => readyHost(context, active),
-                  identity,
-                );
-              },
-              (boot) => {
-                failedPhase = 'start';
-                return start
-                  ? start(context, identity, boot)
-                  : runtime.service.start(context, boot);
-              },
-              timing,
-              true,
-              (phase) => {
-                failedPhase = phase;
-              },
-            ),
+          const timing = dEntryStartupTiming(
+            'account-prepare',
+            input.onStartupTiming,
           );
-          preparations.delete(key);
-          timing.ready();
-        } catch (error) {
-          timing.fail(failedPhase);
-          if (lifetime.aborted) {
-            preparations.delete(key);
-            return;
-          }
-          attempt.state = 'failed';
-          console.warn('[d-entry] account preparation failed', {
-            code: error instanceof PersonVmError ? error.code : 'UNAVAILABLE',
-          });
-          setTimeout(() => {
+          timingScope = createPersonVmStartupTimingScope(
+            timing.observePersonVm,
+          );
+          let failedPhase = 'preflight';
+          try {
+            await timingScope.run(() =>
+              startWhenAdmitted(
+                async (active) => {
+                  await readyOrResume(
+                    context,
+                    active,
+                    () => readyHost(context, active),
+                    identity,
+                  );
+                },
+                (boot) => {
+                  failedPhase = 'start';
+                  return start
+                    ? start(context, identity, boot)
+                    : runtime.service.start(context, boot);
+                },
+                timing,
+                true,
+                (phase) => {
+                  failedPhase = phase;
+                },
+              ),
+            );
             if (preparations.get(key) === attempt) preparations.delete(key);
-          }, 60_000).unref();
+            timing.ready();
+          } catch (error) {
+            timing.fail(failedPhase);
+            if (lifetime.aborted) {
+              if (preparations.get(key) === attempt) preparations.delete(key);
+              return;
+            }
+            attempt.state = 'failed';
+            console.warn('[d-entry] account preparation failed', {
+              code: error instanceof PersonVmError ? error.code : 'UNAVAILABLE',
+            });
+            setTimeout(() => {
+              if (preparations.get(key) === attempt) preparations.delete(key);
+            }, 60_000).unref();
+          }
+        } catch {
+          if (lifetime.aborted) {
+            if (preparations.get(key) === attempt) preparations.delete(key);
+          } else {
+            attempt.state = 'failed';
+            setTimeout(() => {
+              if (preparations.get(key) === attempt) preparations.delete(key);
+            }, 60_000).unref();
+          }
         } finally {
-          timingScope.close();
+          try {
+            timingScope?.close();
+          } finally {
+            settle();
+          }
         }
       })();
       joined.add(task);
@@ -1366,6 +1534,8 @@ export function createStageAAccountWorkbenchOwner(input: {
         if (errors.length)
           throw new AggregateError(errors, 'Account workbench shutdown failed');
       } finally {
+        for (const attempt of setups.values()) attempt.settle();
+        for (const attempt of preparations.values()) attempt.settle();
         setups.clear();
         preparations.clear();
         for (const { timer } of expired.values()) clearTimeout(timer);

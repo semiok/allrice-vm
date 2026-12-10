@@ -82,6 +82,20 @@ suite('4.1 single-document workbench entry', () => {
         let phase = 'loading the fixture';
         const errors: string[] = [];
         page.on('pageerror', (error) => errors.push(error.message));
+        const timingLogs: Array<{ flow?: string; phase?: string }> = [];
+        page.on('console', (message) => {
+          if (message.type() !== 'info') return;
+          const text = message.text();
+          if (!text.startsWith('[d-entry.client-timing] ')) return;
+          try {
+            const payload = JSON.parse(
+              text.slice('[d-entry.client-timing] '.length),
+            ) as { flow?: string; phase?: string };
+            timingLogs.push(payload);
+          } catch {
+            // Ignore unrelated console lines.
+          }
+        });
         let requests = 0;
         let prepareCalls = 0;
         let createCalls = 0;
@@ -398,6 +412,46 @@ suite('4.1 single-document workbench entry', () => {
           );
           expect(await page.getByRole('alert').count()).toBe(0);
           expect(requests).toBe(2);
+          await expect
+            .poll(
+              () =>
+                timingLogs
+                  .filter((entry) => entry.flow === 'account-opening')
+                  .map((entry) => entry.phase),
+              { timeout: 2_000 },
+            )
+            .toEqual(
+              expect.arrayContaining([
+                'first-prepare-start',
+                'prepare-settled',
+                'navigate-to-account',
+              ]),
+            );
+          await expect
+            .poll(
+              () =>
+                timingLogs
+                  .filter((entry) => entry.flow === 'account-first-entry')
+                  .map((entry) => entry.phase),
+              { timeout: 2_000 },
+            )
+            .toEqual(
+              expect.arrayContaining([
+                'first-prepare-start',
+                'prepare-settled',
+                'create-start',
+                'navigate-to-account',
+              ]),
+            );
+          const serializedTimings = JSON.stringify(timingLogs);
+          expect(serializedTimings).not.toContain(originalProof);
+          expect(serializedTimings).not.toContain(renewedProof);
+          expect(serializedTimings).not.toContain('"sessionId"');
+          expect(serializedTimings).not.toContain('"organizationId"');
+          expect(serializedTimings).not.toContain('"workspaceId"');
+          expect(serializedTimings).not.toContain(
+            '11111111-1111-4111-8111-111111111111',
+          );
         } catch (cause) {
           throw new Error(
             `${width}px: ${phase}, url=${page.url()}, requests=${requests}, errors=${errors.join(', ')}`,

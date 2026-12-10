@@ -808,7 +808,7 @@ it.each(['unclaimed', 'discarded', 'unrelated'])(
   },
 );
 
-function promptFixture(capture = false, tools = new Map()) {
+function promptFixture(capture = false, tools = new Map(), account) {
   const events = new EventEmitter();
   const agent = {
     session: { id: 'root', header: {}, seq: 5 },
@@ -821,6 +821,10 @@ function promptFixture(capture = false, tools = new Map()) {
       on: events.on.bind(events),
       agents: { get: () => agent },
       tools,
+      ...(account !== undefined && {
+        get: (name) =>
+          name === 'allriceAccountGuestReady' ? account : undefined,
+      }),
     },
     lifetime.signal,
     capture ? () => true : undefined,
@@ -930,6 +934,39 @@ it('attests vocational declarations only for the exact current direct human clai
     step();
     expect(allows(origin)).toBe(false);
     expect(allows({ ...origin, request: { human: null } })).toBe(false);
+  } finally {
+    f.lifetime.abort();
+  }
+});
+
+it('suppresses vocational claims when allriceAccountGuestReady fences a delegated/teamReturn root turn', () => {
+  let allowed = true;
+  const f = promptFixture(true, new Map(), {
+    allowsVocationalClaim: (id) => id === 'root' && allowed,
+  });
+  const { session } = f.agent;
+  const teamReturnNotice = f.message(f.issue());
+  const occurrence = nativePromptOccurrence(session, teamReturnNotice, 1);
+  const origin = {
+    request: { human: { occurrence } },
+    delegated: false,
+    inherited: [],
+  };
+  try {
+    f.emit('claimed', teamReturnNotice, 1);
+    f.events.emit('session/event', session, {
+      type: 'step/start',
+      data: { turn: 1 },
+    });
+    f.events.emit('agent/assistant-stream', {
+      agent: f.agent,
+      frame: { type: 'start', attemptId: 'active', turn: 1, step: 1 },
+    });
+    expect(f.observe.hasVocationalClaim(session, origin)).toBe(true);
+    allowed = false;
+    expect(f.observe.hasVocationalClaim(session, origin)).toBe(false);
+    allowed = true;
+    expect(f.observe.hasVocationalClaim(session, origin)).toBe(true);
   } finally {
     f.lifetime.abort();
   }

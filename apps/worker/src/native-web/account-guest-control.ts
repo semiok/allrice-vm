@@ -659,6 +659,10 @@ export async function apply(ctx: Context, config: Configuration) {
   let managedCarrier: ManagedCarrierOffer | undefined;
   let readToolTurn: ((id: string) => AccountToolTurn) | undefined;
   const delegationFence = createAccountDelegationToolFence();
+  const isHumanRootTurn = (agent: Agent) =>
+    agent.session.header.parentSession === undefined &&
+    !delegationFence.blocks(agent) &&
+    readToolTurn?.(agent.id) === 'human';
   const turnReader =
     config.turnContext && createAccountGuestTurnReader(config, z);
   const turnContext =
@@ -666,10 +670,7 @@ export async function apply(ctx: Context, config: Configuration) {
     createGuestTurnContext({
       lifetime: closing.signal,
       modelSelection: config.modelSelection,
-      eligible: (agent) =>
-        agent.session.header.parentSession === undefined &&
-        !delegationFence.blocks(agent) &&
-        readToolTurn?.(agent.id) === 'human',
+      eligible: isHumanRootTurn,
       assertBinding(agent, binding) {
         if (
           binding.personId !== host.personId ||
@@ -2166,7 +2167,25 @@ export async function apply(ctx: Context, config: Configuration) {
     prepareTeamModelRequest,
     pinTeamWritePreference: ant.pinWritePreference,
     subagentChildEpoch: subagentAuthority.childEpoch,
-    ...vocational.tools,
+    setVocationalTools: vocational.tools.setVocationalTools,
+    allowsVocationalClaim(id: string) {
+      const agent = ctx.agents.get(id as SessionId);
+      return agent !== undefined && isHumanRootTurn(agent);
+    },
+    prepareVocationalModelRequest(
+      request: GenerateOptions,
+      eligible: boolean,
+      active?: AbortSignal,
+    ) {
+      const agent = request.sessionId
+        ? ctx.agents.get(request.sessionId as SessionId)
+        : undefined;
+      return vocational.tools.prepareVocationalModelRequest(
+        request,
+        eligible && (!agent || isHumanRootTurn(agent)),
+        active,
+      );
+    },
     ...(turnContext && {
       acceptManagedCarrier(value: unknown) {
         if (value === undefined) {
