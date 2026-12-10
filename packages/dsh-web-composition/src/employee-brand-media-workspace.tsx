@@ -2677,14 +2677,32 @@ function BrandMediaWorkspaceContent({
         }
       }}
       onKeyDown={(event) => {
+        if (event.key !== 'Escape') return;
+        const hasDialog = Boolean(
+          operation ||
+          event.currentTarget.ownerDocument.querySelector(
+            '[data-brand-media-dialog]',
+          ),
+        );
+        if (!hasDialog) return;
+        event.stopPropagation();
         if (
-          event.key === 'Escape' &&
-          (operation ||
-            event.currentTarget.ownerDocument.querySelector(
-              '[data-brand-media-dialog]',
-            ))
+          operation &&
+          !busy &&
+          !event.defaultPrevented &&
+          !event.repeat &&
+          !event.shiftKey &&
+          !event.ctrlKey &&
+          !event.altKey &&
+          !event.metaKey &&
+          !composition.current?.guards(event.nativeEvent) &&
+          !(
+            event.target instanceof Element &&
+            event.target.closest('[role="dialog"]')
+          )
         ) {
-          event.stopPropagation();
+          event.preventDefault();
+          closeOperation();
         }
       }}
       className={css.surface}
