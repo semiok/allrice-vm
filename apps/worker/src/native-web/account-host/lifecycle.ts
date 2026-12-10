@@ -384,7 +384,8 @@ export function createAccountHostLifecycle(
   }
 
   function requestAttachment(entry: Entry, job: PersonVmManagedJob) {
-    if (entry.reattaching || Date.now() < (entry.nextAttachAt ?? 0)) return;
+    if (entry.reattaching) return entry.reattaching;
+    if (Date.now() < (entry.nextAttachAt ?? 0)) return;
     const oldOwner = entry.owner;
     if (
       oldOwner &&
@@ -410,8 +411,7 @@ export function createAccountHostLifecycle(
       stage = 'open-account-carrier';
       await openControl(entry, job, active);
     });
-    entry.reattaching = attempt;
-    void attempt
+    const settled = attempt
       .catch((error: unknown) => {
         if (
           error instanceof AccountGuestIdentityMismatch ||
@@ -428,8 +428,10 @@ export function createAccountHostLifecycle(
       })
       .finally(() => {
         attemptLifetime.dispose();
-        if (entry.reattaching === attempt) entry.reattaching = undefined;
+        if (entry.reattaching === settled) entry.reattaching = undefined;
       });
+    entry.reattaching = settled;
+    return settled;
   }
 
   async function retire(
@@ -621,7 +623,7 @@ export function createAccountHostLifecycle(
       )
         throw unavailable();
       entry.job = job;
-      requestAttachment(entry, job);
+      return requestAttachment(entry, job);
     },
     async recoverRetained(host, jobId, signal, read) {
       if (entries.has(host.personId)) return;
@@ -792,7 +794,7 @@ export function createAccountHostLifecycle(
       const guest = entry.guest;
       if (!guest || guest.revoked?.aborted) {
         if (!entry.stop.signal.aborted && !entry.opening)
-          requestAttachment(entry, entry.job);
+          void requestAttachment(entry, entry.job);
         return null;
       }
       if (options?.shortRead) {

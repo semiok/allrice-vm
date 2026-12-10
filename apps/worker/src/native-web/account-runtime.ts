@@ -1,4 +1,4 @@
-import { setTimeout as delay } from 'node:timers/promises';
+import { addAbortListener } from 'node:events';
 import {
   DEntryAccountWorkbenchRootSchema,
   sameDEntryAccountHost,
@@ -26,6 +26,7 @@ import {
   PersonVmError,
   PersonVmService,
   PostgresPersonVmStore,
+  createLinkedAbortSignal,
   emitPersonVmStartupTiming,
   isPersonVmStartupTimingWrapped,
   measurePersonVmStartupTiming,
@@ -136,7 +137,7 @@ export interface StageAAccountControlPort {
     host: DEntryAccountHostKey,
     job: PersonVmManagedJob,
     signal: AbortSignal,
-  ): void;
+  ): void | Promise<void>;
   recoverRetained?(
     host: DEntryAccountHostKey,
     jobId: string,
@@ -171,6 +172,100 @@ export interface StageAAccountControlPort {
 }
 
 const accountHome = '/var/lib/allrice/host-private/dsh';
+
+// Overall deadline for afterAccountPhysicalStart waiting on the Account Host
+// carrier to become ready (preserves the existing 60 s startup recovery cap).
+const AFTER_PHYSICAL_START_TIMEOUT_MS = 60_000;
+
+// Heartbeat fallback schedule when an active local opening/reattach signal is
+// tracked in this Worker (1_000 ms -> 2_000 ms cap). The settle notification
+// wakes the waiter immediately upon carrier readiness; the heartbeat only
+// guards against a missed wakeup or a silent host exit without creating a
+// 200 ms observe()/hdiutil/PG reserve storm during ~4 s Guest boot.
+const ACTIVE_OPENING_HEARTBEAT_SCHEDULE_MS = [1_000, 2_000] as const;
+
+// Capped backoff schedule when no active local opening/reattach signal exists
+// in this Worker (e.g., cross-generation stop/reattach, another process owning
+// launch, or a void-returning control stub). Starts short (250 ms) for prompt
+// recovery and caps strictly at 1_000 ms (Opus P2-4) to avoid blind multi-second
+// stalls. Each wait uses a per-wait AbortController so losing timers (.unref())
+// and abort listeners are deterministically cleared.
+const NO_LOCAL_OPENING_BACKOFF_SCHEDULE_MS = [250, 500, 1_000] as const;
+
+type OpeningWaitSignal = {
+  readonly host: DEntryAccountHostKey;
+  settled: boolean;
+  readonly waiters: Set<() => void>;
+};
+
+function selectScheduledDelayMs(
+  schedule: readonly number[],
+  attempt: number,
+): number {
+  return schedule[Math.min(attempt, schedule.length - 1)]!;
+}
+
+function unrefDelay(delayMs: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    let done = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let abortSubscription: Disposable | undefined;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      timer = undefined;
+      abortSubscription?.[Symbol.dispose]();
+      abortSubscription = undefined;
+      resolve();
+    };
+    abortSubscription = addAbortListener(signal, finish);
+    if (done) {
+      abortSubscription[Symbol.dispose]();
+      abortSubscription = undefined;
+      return;
+    }
+    if (signal.aborted) {
+      finish();
+      return;
+    }
+    timer = setTimeout(finish, delayMs);
+    timer.unref?.();
+  });
+}
+
+async function waitForNextAcquire(
+  active: AbortSignal,
+  delayMs: number,
+  opening?: OpeningWaitSignal,
+): Promise<'settled' | 'timeout'> {
+  active.throwIfAborted();
+  if (opening?.settled) return 'settled';
+  const waitAbort = new AbortController();
+  using waitLink = createLinkedAbortSignal([active, waitAbort.signal]);
+  let onOpeningSettled: (() => void) | undefined;
+  try {
+    if (!opening) {
+      await unrefDelay(delayMs, waitLink.signal);
+      active.throwIfAborted();
+      return 'timeout';
+    }
+    const settled = new Promise<'settled'>((resolve) => {
+      onOpeningSettled = () => resolve('settled');
+      opening.waiters.add(onOpeningSettled);
+    });
+    const timer = unrefDelay(delayMs, waitLink.signal).then(
+      () => 'timeout' as const,
+    );
+    const outcome = await Promise.race([settled, timer]);
+    active.throwIfAborted();
+    return outcome;
+  } finally {
+    if (onOpeningSettled) opening?.waiters.delete(onOpeningSettled);
+    if (!waitAbort.signal.aborted) waitAbort.abort();
+  }
+}
 
 class RetainedAccountJobUnavailable extends PersonVmError {
   constructor(cause: PersonVmError) {
@@ -303,6 +398,98 @@ export function createStageAAccountRuntime(input: {
   const closing = new AbortController();
   const lifetime = AbortSignal.any([input.lifetime, closing.signal]);
   const routes = createAccountAuthorityCache(lifetime);
+  const openingSignals = new Map<string, OpeningWaitSignal>();
+  type SettlementListener = {
+    readonly binding: PersonVmBinding;
+    readonly notify: (host: DEntryAccountHostKey) => void;
+  };
+  const settlementListeners = new Map<string, Set<SettlementListener>>();
+  function registerSettlementListener(
+    binding: PersonVmBinding,
+    listener: SettlementListener,
+  ) {
+    let listeners = settlementListeners.get(binding.personId);
+    if (!listeners) {
+      listeners = new Set();
+      settlementListeners.set(binding.personId, listeners);
+    }
+    listeners.add(listener);
+    return listeners;
+  }
+  function unregisterSettlementListener(
+    personId: string,
+    listeners: Set<SettlementListener>,
+    listener: SettlementListener,
+  ) {
+    listeners.delete(listener);
+    if (listeners.size === 0 && settlementListeners.get(personId) === listeners)
+      settlementListeners.delete(personId);
+  }
+  function hasSettlementListenerForVm(binding: PersonVmBinding) {
+    const listeners = settlementListeners.get(binding.personId);
+    if (!listeners) return false;
+    for (const entry of listeners) {
+      if (sameDEntryAccountVm(entry.binding, binding)) return true;
+    }
+    return false;
+  }
+  function notifySettlement(host: DEntryAccountHostKey) {
+    const listeners = settlementListeners.get(host.personId);
+    if (!listeners) return;
+    for (const listener of [...listeners]) listener.notify(host);
+  }
+  function clearOpeningSignal(
+    personId: string,
+    predicate?: (entry: OpeningWaitSignal) => boolean,
+  ) {
+    const current = openingSignals.get(personId);
+    if (!current || (predicate && !predicate(current))) return;
+    current.settled = true;
+    openingSignals.delete(personId);
+    const callbacks = [...current.waiters];
+    current.waiters.clear();
+    for (const wake of callbacks) wake();
+  }
+  function trackOpeningSignal(
+    host: DEntryAccountHostKey,
+    pending: Promise<unknown>,
+    options?: { keepExisting?: boolean; notifyOnSettle?: boolean },
+  ) {
+    const existing = openingSignals.get(host.personId);
+    if (
+      options?.keepExisting &&
+      existing &&
+      !existing.settled &&
+      sameDEntryAccountHost(existing.host, host)
+    )
+      return existing;
+    if (existing) clearOpeningSignal(host.personId);
+    const entry: OpeningWaitSignal = {
+      host,
+      settled: false,
+      waiters: new Set(),
+    };
+    openingSignals.set(host.personId, entry);
+    const finish = () => {
+      if (entry.settled) return;
+      entry.settled = true;
+      if (openingSignals.get(host.personId) === entry)
+        openingSignals.delete(host.personId);
+      if (options?.notifyOnSettle) notifySettlement(host);
+      const callbacks = [...entry.waiters];
+      entry.waiters.clear();
+      for (const wake of callbacks) wake();
+    };
+    void pending.then(finish, finish);
+    return entry;
+  }
+  function activeOpeningSignal(
+    host: DEntryAccountHostKey,
+  ): OpeningWaitSignal | undefined {
+    const current = openingSignals.get(host.personId);
+    if (!current || current.settled) return undefined;
+    return sameDEntryAccountHost(current.host, host) ? current : undefined;
+  }
   const emptyPhysical = new Map<string, PersonVmBinding>();
   const firstStops = new Map<
     string,
@@ -557,10 +744,16 @@ export function createStageAAccountRuntime(input: {
           (durationMs) => ({ phase: 'launchPrep', durationMs }),
           input.onStartupTiming,
         );
-        input.control.adopt?.(host, job, signal);
-        return (await exactControl(host, job.jobId, signal))
-          ? { kind: 'ready', host, jobId: job.jobId }
-          : { kind: 'waiting' };
+        const adopted = input.control.adopt?.(host, job, signal);
+        const opening = adopted
+          ? trackOpeningSignal(host, adopted, { notifyOnSettle: true })
+          : undefined;
+        if (await exactControl(host, job.jobId, signal)) {
+          if (opening)
+            clearOpeningSignal(host.personId, (entry) => entry === opening);
+          return { kind: 'ready', host, jobId: job.jobId };
+        }
+        return { kind: 'waiting' };
       } catch (cause) {
         // Only a generation whose managed exec was never dispatched — or whose
         // unregistered orphan job was confirmed cancelled before returning —
@@ -573,6 +766,9 @@ export function createStageAAccountRuntime(input: {
             cause.code === 'CLEANUP_INCOMPLETE'
           );
         if (!dispatched || orphanCleaned) {
+          clearOpeningSignal(host.personId, (entry) =>
+            sameDEntryAccountHost(entry.host, host),
+          );
           input.control.abandonUnlaunched?.(host);
           if (ownsEmptyPhysical(host)) {
             // Keep the original no-job Host reservation until physical stop
@@ -654,6 +850,9 @@ export function createStageAAccountRuntime(input: {
       }
       const stopped = await input.readPhysicalStop?.(key, signal);
       if (stopped && sameDEntryAccountHost(stopped.host, key)) {
+        clearOpeningSignal(key.personId, (entry) =>
+          sameDEntryAccountVm(entry.host, key),
+        );
         await input.control.retireAfterPhysicalStop(key, signal);
         return { kind: 'stopped', proof: stopped };
       }
@@ -702,7 +901,12 @@ export function createStageAAccountRuntime(input: {
       const proof = result.joined
         ? { kind: 'job-joined' as const, host: key, jobId, receiptId: jobId }
         : undefined;
-      if (proof) await input.control.retireAfterJobJoin?.(key, jobId, signal);
+      if (proof) {
+        clearOpeningSignal(key.personId, (entry) =>
+          sameDEntryAccountHost(entry.host, key),
+        );
+        await input.control.retireAfterJobJoin?.(key, jobId, signal);
+      }
       if (idle) {
         if (!proof && result.job.state !== 'running')
           return { kind: 'waiting' };
@@ -722,8 +926,11 @@ export function createStageAAccountRuntime(input: {
       await input.restoreEgress?.(key, signal);
       const attach = input.native.attachAccountGuestJob?.bind(input.native);
       if (attach) {
-        const retired = await input.control
-          .recoverRetained?.(key, jobId, signal, async (active) => {
+        const recovery = input.control.recoverRetained?.(
+          key,
+          jobId,
+          signal,
+          async (active) => {
             const retained = physicalScope(key, active);
             const attestRetained = () =>
               input.native.attestAccountGuest(
@@ -756,24 +963,26 @@ export function createStageAAccountRuntime(input: {
               },
             );
             return { scope: physicalScope(key, lifetime), mount, job };
-          })
-          .catch(async (error: unknown) => {
-            if (!(error instanceof RetainedAccountJobUnavailable)) throw error;
-            // An overlapping observer can join the job after our running
-            // sample and before attach. Only a second exact join proves it.
-            const refreshed = await input.native.inspectAccountGuestJob(
-              scope,
-              jobId,
-              mount,
-            );
-            if (!refreshed.joined) throw error;
-            return {
-              kind: 'job-joined',
-              host: key,
-              jobId,
-              receiptId: jobId,
-            } as const;
-          });
+          },
+        );
+        if (recovery) trackOpeningSignal(key, recovery, { keepExisting: true });
+        const retired = await recovery?.catch(async (error: unknown) => {
+          if (!(error instanceof RetainedAccountJobUnavailable)) throw error;
+          // An overlapping observer can join the job after our running
+          // sample and before attach. Only a second exact join proves it.
+          const refreshed = await input.native.inspectAccountGuestJob(
+            scope,
+            jobId,
+            mount,
+          );
+          if (!refreshed.joined) throw error;
+          return {
+            kind: 'job-joined',
+            host: key,
+            jobId,
+            receiptId: jobId,
+          } as const;
+        });
         if (retired) {
           signal.throwIfAborted();
           if (
@@ -782,6 +991,9 @@ export function createStageAAccountRuntime(input: {
             retired.receiptId !== jobId
           )
             return unavailable();
+          clearOpeningSignal(key.personId, (entry) =>
+            sameDEntryAccountHost(entry.host, key),
+          );
           await input.control.retireAfterJobJoin?.(key, jobId, signal);
           return { kind: 'stopped', proof: retired };
         }
@@ -1269,34 +1481,103 @@ export function createStageAAccountRuntime(input: {
     async afterAccountPhysicalStart(binding, _check, signal, context) {
       signal.throwIfAborted();
       lifetime.throwIfAborted();
-      const active = AbortSignal.any([
-        signal,
-        lifetime,
-        AbortSignal.timeout(60_000),
-      ]);
-      const operation = measurePersonVmStartupTimingExcluded(
-        async () => {
-          for (;;) {
-            emitPersonVmStartupTiming(
-              { phase: 'acquire' },
-              input.onStartupTiming,
-            );
-            const result = await supervisor.acquire(binding, active, context);
-            active.throwIfAborted();
-            if (result.kind === 'ready') return;
-            if (result.kind !== 'waiting') return unavailable();
-            await delay(200, undefined, { signal: active, ref: false });
-          }
+      using activeLink = createLinkedAbortSignal([signal, lifetime], {
+        timeoutMs: AFTER_PHYSICAL_START_TIMEOUT_MS,
+      });
+      const active = activeLink.signal;
+      let settledHostDuringAcquire: DEntryAccountHostKey | undefined;
+      const settlementListener: SettlementListener = {
+        binding,
+        notify(host) {
+          if (sameDEntryAccountVm(host, binding))
+            settledHostDuringAcquire = host;
         },
-        ['launchPrep', 'attest', 'stage', 'dispatch'],
-        (durationMs) => ({ phase: 'guestReadyWait', durationMs }),
-        input.onStartupTiming,
-      );
-      starting.add(operation);
+      };
+      const listeners = registerSettlementListener(binding, settlementListener);
+      let operation: Promise<void> | undefined;
       try {
+        operation = measurePersonVmStartupTimingExcluded(
+          async () => {
+            let activeOpeningWaits = 0;
+            let noSignalWaits = 0;
+            let lastOpening: OpeningWaitSignal | undefined;
+            let retriedImmediately = false;
+            for (;;) {
+              settledHostDuringAcquire = undefined;
+              emitPersonVmStartupTiming(
+                { phase: 'acquire' },
+                input.onStartupTiming,
+              );
+              const result = await supervisor.acquire(binding, active, context);
+              active.throwIfAborted();
+              if (result.kind === 'ready') {
+                clearOpeningSignal(result.host.personId, (entry) =>
+                  sameDEntryAccountHost(entry.host, result.host),
+                );
+                return;
+              }
+              if (result.kind !== 'waiting') return unavailable();
+              if (
+                !retriedImmediately &&
+                settledHostDuringAcquire &&
+                sameDEntryAccountHost(settledHostDuringAcquire, result.host)
+              ) {
+                retriedImmediately = true;
+                activeOpeningWaits = 0;
+                noSignalWaits = 0;
+                lastOpening = undefined;
+                continue;
+              }
+              retriedImmediately = false;
+              const opening = activeOpeningSignal(result.host);
+              let delayMs: number;
+              if (opening) {
+                if (opening !== lastOpening) activeOpeningWaits = 0;
+                lastOpening = opening;
+                noSignalWaits = 0;
+                delayMs = selectScheduledDelayMs(
+                  ACTIVE_OPENING_HEARTBEAT_SCHEDULE_MS,
+                  activeOpeningWaits++,
+                );
+              } else {
+                lastOpening = undefined;
+                activeOpeningWaits = 0;
+                delayMs = selectScheduledDelayMs(
+                  NO_LOCAL_OPENING_BACKOFF_SCHEDULE_MS,
+                  noSignalWaits++,
+                );
+              }
+              const outcome = await waitForNextAcquire(
+                active,
+                delayMs,
+                opening,
+              );
+              active.throwIfAborted();
+              if (outcome === 'settled') {
+                activeOpeningWaits = 0;
+                noSignalWaits = 0;
+                lastOpening = undefined;
+              }
+            }
+          },
+          ['launchPrep', 'attest', 'stage', 'dispatch'],
+          (durationMs) => ({ phase: 'guestReadyWait', durationMs }),
+          input.onStartupTiming,
+        );
+        starting.add(operation);
         await operation;
       } finally {
-        starting.delete(operation);
+        if (operation) starting.delete(operation);
+        unregisterSettlementListener(
+          binding.personId,
+          listeners,
+          settlementListener,
+        );
+        if (!hasSettlementListenerForVm(binding)) {
+          clearOpeningSignal(binding.personId, (entry) =>
+            sameDEntryAccountVm(entry.host, binding),
+          );
+        }
         // A disconnected first page must not detach the account supervisor
         // from a job already acknowledged by the provider.
         if (input.onSupervisorError && !lifetime.aborted)
@@ -1314,6 +1595,9 @@ export function createStageAAccountRuntime(input: {
       }
     },
     async retireAfterNativeStop(binding, signal) {
+      clearOpeningSignal(binding.personId, (entry) =>
+        sameDEntryAccountVm(entry.host, binding),
+      );
       await input.control.retireAfterPhysicalStop(binding, signal);
       if (ownsEmptyPhysical(binding)) emptyPhysical.delete(binding.personId);
       clearFirstCleanup(binding);
@@ -1354,6 +1638,9 @@ export function createStageAAccountRuntime(input: {
         ...[...watches.values()].map(({ joined }) => joined),
         ...starting,
       ]);
+      for (const personId of [...openingSignals.keys()])
+        clearOpeningSignal(personId);
+      settlementListeners.clear();
     },
     /** Build the A6 address from a Worker-authenticated business selection.
      * The account control supplies its Workspace. A1 checks the same writer
