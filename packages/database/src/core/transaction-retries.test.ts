@@ -3,6 +3,7 @@ import type { getDatabase } from './client.ts';
 import {
   recordTransactionRetry,
   transactionRetryCounts,
+  withRetryableTransaction,
 } from './transaction-retries.ts';
 import { employeeAccessTransaction } from '../employees/employee-access-cancellation.ts';
 import { retryArchiveTransaction } from '../workspace/session-archive.ts';
@@ -110,5 +111,67 @@ describe('MET-210 #4 transaction retry counters', () => {
     expect(failing).toHaveBeenCalledTimes(3);
     expect(delta('session_archive:40P01:retrying', before)).toBe(2);
     expect(delta('session_archive:40P01:exhausted', before)).toBe(1);
+  });
+
+  it('retries 40001, 40P01, and 55P03 in withRetryableTransaction and stops on non-retryable or aborted errors', async () => {
+    const before = transactionRetryCounts();
+    const begin = vi
+      .fn()
+      .mockRejectedValueOnce(rollback('40001'))
+      .mockRejectedValueOnce(rollback('40P01'))
+      .mockRejectedValueOnce(rollback('55P03'))
+      .mockResolvedValueOnce('settled');
+    const sql = { begin } as unknown as ReturnType<typeof getDatabase>;
+    const ok = withRetryableTransaction(sql, vi.fn(), {
+      site: 'unit_retryable',
+      maxAttempts: 4,
+    });
+    await vi.runAllTimersAsync();
+    await expect(ok).resolves.toBe('settled');
+    expect(begin).toHaveBeenCalledTimes(4);
+    expect(delta('unit_retryable:40001:retrying', before)).toBe(1);
+    expect(delta('unit_retryable:40P01:retrying', before)).toBe(1);
+    expect(delta('unit_retryable:55P03:retrying', before)).toBe(1);
+
+    begin.mockReset().mockRejectedValueOnce(rollback('55P03'));
+    await expect(
+      withRetryableTransaction(sql, vi.fn(), {
+        site: 'unit_no_lock_retry',
+        retryLockTimeout: false,
+      }),
+    ).rejects.toMatchObject({ code: '55P03' });
+    expect(begin).toHaveBeenCalledTimes(1);
+
+    const businessError = new Error('not retryable');
+    begin.mockReset().mockRejectedValueOnce(businessError);
+    await expect(
+      withRetryableTransaction(sql, vi.fn(), { site: 'unit_non_retryable' }),
+    ).rejects.toBe(businessError);
+    expect(begin).toHaveBeenCalledTimes(1);
+
+    const stop = new AbortController();
+    stop.abort();
+    await expect(
+      withRetryableTransaction(sql, vi.fn(), {
+        site: 'unit_aborted',
+        signal: stop.signal,
+      }),
+    ).rejects.toMatchObject({ name: 'AbortError' });
+
+    const beforeAttempt = vi
+      .fn<() => Promise<void>>()
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(new Error('liveness lost before retry'));
+    begin.mockReset().mockRejectedValueOnce(rollback('55P03'));
+    const abortedRetry = expect(
+      withRetryableTransaction(sql, vi.fn(), {
+        site: 'unit_before_attempt',
+        beforeAttempt,
+      }),
+    ).rejects.toThrow('liveness lost before retry');
+    await vi.runAllTimersAsync();
+    await abortedRetry;
+    expect(beforeAttempt).toHaveBeenCalledTimes(2);
+    expect(begin).toHaveBeenCalledTimes(1);
   });
 });

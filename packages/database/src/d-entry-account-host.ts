@@ -25,6 +25,7 @@ import {
   withDatabaseShortRead,
   withDatabaseShortReadProjection,
 } from './core/client.ts';
+import { withRetryableTransaction } from './core/transaction-retries.ts';
 import {
   recordLockedDEntryA2ScheduleWrite,
   settleDEntryA2WritesAfterVmStop,
@@ -843,8 +844,10 @@ export function createDEntryAccountHostStore(
     },
 
     /** The physical lease cannot change between exec dispatch and receipt
-     * ownership. A lost COMMIT or missing result leaves the generation
-     * reserved; only real stop evidence can make it replaceable. */
+     * ownership. Verify authority in a short transaction, dispatch outside PG
+     * locks, then register the job id in a second short transaction. If the
+     * generation or VM changed while dispatch ran, invoke onOrphanJob so the
+     * launched Guest process is cleaned up instead of leaking. */
     async dispatchManagedJob(
       key: DEntryAccountHostKey,
       signal: AbortSignal,
@@ -853,39 +856,88 @@ export function createDEntryAccountHostStore(
         tx: TransactionSql,
         active: AbortSignal,
       ) => Promise<void>,
+      onOrphanJob?: (jobId: string, error: unknown) => Promise<void>,
     ) {
       signal.throwIfAborted();
-      return sql.begin(async (tx) => {
-        using activeLink = createLinkedAbortSignal([signal], {
-          timeoutMs: 10_000,
-        });
-        const active = activeLink.signal;
-        await tx`set local lock_timeout='500ms'`;
-        await tx`set local statement_timeout='1500ms'`;
-        if (options.requireCutover)
-          await assertDEntryCutoverAdmission(tx, 'account');
-        await lockCurrentVm(tx, key);
-        const row = await exact(tx, key, ['starting']);
-        if (row.jobId !== null) denied();
-        await assertAuthority?.(tx, active);
-        active.throwIfAborted();
-        const jobId = await dispatch(active);
-        if (!jobId || jobId.length > 256 || /[\s\0]/.test(jobId)) denied();
-        // Persist a returned ID even if cancellation arrived with it.
-        await tx`update allrice_d_entry_account_hosts set job_id=${jobId}
-          where person_id=${key.personId} and generation=${key.generation}`;
-        return jobId;
+      using activeLink = createLinkedAbortSignal([signal], {
+        timeoutMs: 10_000,
       });
+      const active = activeLink.signal;
+      await withRetryableTransaction(
+        sql,
+        async (tx) => {
+          await tx`set local lock_timeout='500ms'`;
+          await tx`set local statement_timeout='1500ms'`;
+          if (options.requireCutover)
+            await assertDEntryCutoverAdmission(tx, 'account');
+          await lockCurrentVm(tx, key);
+          const row = await exact(tx, key, ['starting']);
+          if (row.jobId !== null) denied();
+          await assertAuthority?.(tx, active);
+          active.throwIfAborted();
+        },
+        { site: 'account_host_dispatch_precheck', signal: active },
+      );
+      active.throwIfAborted();
+      const jobId = await dispatch(active);
+      if (!jobId || jobId.length > 256 || /[\s\0]/.test(jobId)) denied();
+      // Persist a returned ID even if caller disconnect arrived with it, while
+      // still re-verifying DB-level authority (login, rollout, first-employee
+      // fence) under locks before publishing job_id.
+      try {
+        await withRetryableTransaction(
+          sql,
+          async (tx) => {
+            await tx`set local lock_timeout='500ms'`;
+            await tx`set local statement_timeout='1500ms'`;
+            if (options.requireCutover)
+              await assertDEntryCutoverAdmission(tx, 'account');
+            await lockCurrentVm(tx, key);
+            const row = await exact(tx, key, ['starting']);
+            if (row.jobId !== null && row.jobId !== jobId) denied();
+            if (assertAuthority) {
+              using regLink = createLinkedAbortSignal([], { timeoutMs: 2_000 });
+              await assertAuthority(tx, regLink.signal);
+            }
+            await tx`update allrice_d_entry_account_hosts set job_id=${jobId}
+              where person_id=${key.personId} and generation=${key.generation}`;
+          },
+          { site: 'account_host_dispatch_register' },
+        );
+      } catch (error) {
+        if (onOrphanJob) {
+          try {
+            await onOrphanJob(jobId, error);
+          } catch (cleanup) {
+            throw new AggregateError(
+              [error, cleanup],
+              'D_ENTRY_ACCOUNT_HOST_ORPHAN_CLEANUP_FAILED',
+              { cause: error },
+            );
+          }
+        }
+        throw error;
+      }
+      return jobId;
     },
 
     async registerJob(key: DEntryAccountHostKey, jobId: string) {
-      return sql.begin(async (tx) => {
-        await lockCurrentVm(tx, key);
-        const row = await exact(tx, key, ['starting', 'running']);
-        if (row.jobId !== null && row.jobId !== jobId) denied();
-        await tx`update allrice_d_entry_account_hosts set job_id=${jobId}
-          where person_id=${key.personId} and generation=${key.generation}`;
-      });
+      if (!jobId || jobId.length > 256 || /[\s\0]/.test(jobId)) denied();
+      return withRetryableTransaction(
+        sql,
+        async (tx) => {
+          await tx`set local lock_timeout='500ms'`;
+          await tx`set local statement_timeout='1500ms'`;
+          if (options.requireCutover)
+            await assertDEntryCutoverAdmission(tx, 'account');
+          await lockCurrentVm(tx, key);
+          const row = await exact(tx, key, ['starting', 'running']);
+          if (row.jobId !== null && row.jobId !== jobId) denied();
+          await tx`update allrice_d_entry_account_hosts set job_id=${jobId}
+            where person_id=${key.personId} and generation=${key.generation}`;
+        },
+        { site: 'account_host_register_job' },
+      );
     },
 
     /** An already-published job still needs current physical and A3 evidence.
@@ -1220,80 +1272,86 @@ export function createDEntryAccountHostStore(
     },
 
     async confirmStopped(proof: DEntryAccountHostStop) {
-      return sql.begin(async (tx) => {
-        const key = proof.host;
-        let physical:
-          | {
-              exact: boolean;
-              terminal: boolean;
-              advanced: boolean;
-            }
-          | undefined;
-        if (proof.kind === 'vm-stopped') {
-          [physical] = await tx<NonNullable<typeof physical>[]>`select
-              (vm.instance_id=${key.instanceId} and vm.lease_epoch=${key.leaseEpoch}) as exact,
-              (vm.phase in ('stopped','cold') and vm.stopped_at is not null
-                and vm.egress_receipt is null) as terminal,
-              (vm.lease_epoch>${key.leaseEpoch} and vm.instance_id is distinct from ${key.instanceId}::uuid) as advanced
-            from person_virtual_machines vm
-            where vm.person_id=${key.personId} and vm.organization_id=${key.organizationId}
-              and vm.vm_id=${key.vmId} for share of vm`;
+      return withRetryableTransaction(
+        sql,
+        async (tx) => {
+          await tx`set local lock_timeout='500ms'`;
+          await tx`set local statement_timeout='1500ms'`;
+          const key = proof.host;
+          let physical:
+            | {
+                exact: boolean;
+                terminal: boolean;
+                advanced: boolean;
+              }
+            | undefined;
+          if (proof.kind === 'vm-stopped') {
+            [physical] = await tx<NonNullable<typeof physical>[]>`select
+                (vm.instance_id=${key.instanceId} and vm.lease_epoch=${key.leaseEpoch}) as exact,
+                (vm.phase in ('stopped','cold') and vm.stopped_at is not null
+                  and vm.egress_receipt is null) as terminal,
+                (vm.lease_epoch>${key.leaseEpoch} and vm.instance_id is distinct from ${key.instanceId}::uuid) as advanced
+              from person_virtual_machines vm
+              where vm.person_id=${key.personId} and vm.organization_id=${key.organizationId}
+                and vm.vm_id=${key.vmId} for share of vm`;
+            if (
+              !physical ||
+              !((physical.exact && physical.terminal) || physical.advanced)
+            )
+              return false;
+          }
+          const row = await lockHost(tx, proof.host.personId);
+          if (!row || !sameDEntryAccountHost(row.key, proof.host)) return false;
           if (
-            !physical ||
-            !((physical.exact && physical.terminal) || physical.advanced)
+            (proof.kind === 'job-joined' &&
+              row.jobId !== null &&
+              row.jobId !== proof.jobId) ||
+            (proof.kind === 'launch-fenced' && row.jobId !== null) ||
+            (row.stopReason === 'idle' && proof.kind !== 'vm-stopped')
           )
             return false;
-        }
-        const row = await lockHost(tx, proof.host.personId);
-        if (!row || !sameDEntryAccountHost(row.key, proof.host)) return false;
-        if (
-          (proof.kind === 'job-joined' &&
-            row.jobId !== null &&
-            row.jobId !== proof.jobId) ||
-          (proof.kind === 'launch-fenced' && row.jobId !== null) ||
-          (row.stopReason === 'idle' && proof.kind !== 'vm-stopped')
-        )
-          return false;
-        if (
-          proof.kind === 'vm-stopped' &&
-          physical &&
-          ((physical.exact && physical.terminal) || physical.advanced)
-        ) {
-          // Starting another native instance advances the epoch. The exact old
-          // A3 key binds its instance, while the append-only terminal audit
-          // preserves the old cleanup commit after the physical row advances.
-          const [audit] = await tx<{ request_id: string }[]>`
-            ${terminalVmStopAudit(tx, key)}`;
-          if (physical.advanced && audit?.request_id !== proof.receiptId)
-            return false;
-          if (audit) {
-            const receiptId = physical.exact
-              ? proof.receiptId
-              : audit.request_id;
-            await settleDEntryA2WritesAfterVmStop(tx, key, receiptId);
+          if (
+            proof.kind === 'vm-stopped' &&
+            physical &&
+            ((physical.exact && physical.terminal) || physical.advanced)
+          ) {
+            // Starting another native instance advances the epoch. The exact old
+            // A3 key binds its instance, while the append-only terminal audit
+            // preserves the old cleanup commit after the physical row advances.
+            const [audit] = await tx<{ request_id: string }[]>`
+              ${terminalVmStopAudit(tx, key)}`;
+            if (physical.advanced && audit?.request_id !== proof.receiptId)
+              return false;
+            if (audit) {
+              const receiptId = physical.exact
+                ? proof.receiptId
+                : audit.request_id;
+              await settleDEntryA2WritesAfterVmStop(tx, key, receiptId);
+              await recordJoinedGoalHost(
+                tx,
+                key,
+                'vm-stopped',
+                row.jobId,
+                receiptId,
+              );
+            }
+          } else if (proof.kind === 'job-joined') {
             await recordJoinedGoalHost(
               tx,
               key,
-              'vm-stopped',
+              'job-joined',
               row.jobId,
-              receiptId,
+              proof.receiptId,
             );
           }
-        } else if (proof.kind === 'job-joined') {
-          await recordJoinedGoalHost(
-            tx,
-            key,
-            'job-joined',
-            row.jobId,
-            proof.receiptId,
-          );
-        }
-        if (row.phase === 'stopped') return true;
-        await tx`update allrice_d_entry_account_hosts set phase='stopped',
-          stop_reason=${row.stopReason ?? 'crash'},stop_receipt=${proof.receiptId}
-          where person_id=${proof.host.personId} and generation=${proof.host.generation}`;
-        return true;
-      });
+          if (row.phase === 'stopped') return true;
+          await tx`update allrice_d_entry_account_hosts set phase='stopped',
+            stop_reason=${row.stopReason ?? 'crash'},stop_receipt=${proof.receiptId}
+            where person_id=${proof.host.personId} and generation=${proof.host.generation}`;
+          return true;
+        },
+        { site: 'account_host_confirm_stopped' },
+      );
     },
 
     async readRecoveryCandidates(key: DEntryAccountHostKey) {

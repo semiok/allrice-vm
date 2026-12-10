@@ -13,6 +13,7 @@ import {
   createEmployeeInstance,
   createSession,
   dEntryReleasePolicyKey,
+  revokeSession,
 } from '@allrice/database';
 import {
   createModelGateway,
@@ -284,6 +285,8 @@ suite(
       return {
         address,
         db,
+        login,
+        employee,
         bind,
         issue,
         persist,
@@ -1283,5 +1286,797 @@ suite(
           where run_id=${replayRunId} and event_type='step.started'`,
       ).toEqual([{ id: replayExecutionId }]);
     }, 30_000);
+
+    type TitleRaceContext = {
+      db: typeof fixture.db;
+      key: {
+        organizationId: string;
+        personId: string;
+        vmId: string;
+        instanceId: string;
+        leaseEpoch: number;
+        generation: string;
+      };
+      taskId: string;
+      queue: ReturnType<typeof createDEntryTaskQueue>;
+      runningClaim: NonNullable<
+        Awaited<ReturnType<ReturnType<typeof createDEntryTaskQueue>['reserve']>>
+      >;
+      f: Awaited<ReturnType<typeof account>>;
+    };
+
+    async function runTitleRaceCase(options: {
+      kind: 'session-title' | 'assistant';
+      delegation?: boolean;
+      retryAfter500?: boolean;
+      onBeforeStream?: (ctx: TitleRaceContext) => Promise<void>;
+      onBeforeFirstToken?: (ctx: TitleRaceContext) => Promise<void>;
+      onBeforeRetry?: (ctx: TitleRaceContext) => Promise<void>;
+      onBeforeTerminal?: (ctx: TitleRaceContext) => Promise<void>;
+    }) {
+      const f = await account();
+      const { db } = f;
+      const lifetime = new AbortController();
+      const active = lifetime.signal;
+      const cleanup: (() => void | Promise<void>)[] = [];
+      const observedFailures: unknown[] = [];
+      try {
+        const key = { ...f.proposed.vm, generation: randomUUID() };
+        const jobId = randomUUID();
+        await db`insert into allrice_settings(scope_type,key,value)
+              values ('system','d_entry_account_cutover',${db.json({
+                state: 'new-open',
+                cutoverId: randomUUID(),
+                fence: 'test',
+                plan: 'a'.repeat(64),
+                activation: 'b'.repeat(64),
+                generation: '1',
+              })}) on conflict (scope_type,scope_id,key) do update set value=excluded.value`;
+        await db`insert into allrice_d_entry_account_hosts
+              (person_id,organization_id,vm_id,instance_id,lease_epoch,generation,phase,job_id,last_activity_at)
+              values (${key.personId},${key.organizationId},${key.vmId},${key.instanceId},${key.leaseEpoch},
+                ${key.generation},'running',${jobId},clock_timestamp())`;
+        const hostStore = createDEntryAccountHostStore(db, undefined, {
+          requireCutover: true,
+        });
+        const queue = createDEntryTaskQueue(db, hostStore, {
+          requireCutover: true,
+        });
+        const requestId = randomUUID();
+        const text = 'E2E-1b session title race fixture';
+        const prompted = await queue.enqueuePrompt(
+          f.proposed.context,
+          f.address,
+          { requestId, input: { text } },
+          active,
+        );
+        const taskId = prompted.id;
+        if (options.delegation) {
+          const issuer = {
+            runId: randomUUID(),
+            nativeSessionId: randomUUID(),
+            callId: 'delegation-call-' + randomUUID(),
+          };
+          await db`update allrice_d_entry_task_queue
+                set source='delegation',
+                    input=jsonb_set(input, '{delegation}', ${db.json(issuer)})
+                where id=${taskId}`;
+        }
+        const claim = await queue.reserve(key);
+        expect(claim?.id).toBe(taskId);
+        const armed = (await queue.arm(key, claim!, 'dispatch'))!;
+        const messageId = armed.attempt!.attemptId;
+        const acceptedCursor = SessionSeq(7);
+        expect(
+          await queue.accepted(key, armed, {
+            receiptId: randomUUID(),
+            messageId,
+            cursor: acceptedCursor,
+          }),
+        ).toBe(true);
+        const runningClaim = (await queue.readModelAdmission(
+          key,
+          f.address,
+          options.delegation ? 'delegation' : 'prompt',
+          messageId,
+          acceptedCursor,
+        ))!;
+        expect(runningClaim.id).toBe(taskId);
+
+        const observed = createDedicatedPostgresClient(db.options, {
+          max: 10,
+          lockTimeoutMs: 500,
+          statementTimeoutMs: 1_500,
+        });
+        cleanup.push(() => observed.end());
+        const pool = createPostgresShortReadPool(observed.options, {
+          max: 4,
+          retain: true,
+        });
+        cleanup.push(() => pool.close());
+        const shortRead: NonNullable<
+          ReturnType<PersonVmSqlFactory>['shortRead']
+        > = (sig, read, opts) => pool.read(sig, read, undefined, opts);
+        const instrumented = Object.assign(observed, { shortRead });
+        vi.mocked(database.getDatabase).mockReturnValue(instrumented);
+        cleanup.push(closeDEntryAuthorityFeeds);
+        const openSql = () =>
+          Object.assign(createDedicatedDatabase(instrumented), {
+            shortRead,
+          });
+        const vmStore = new PostgresPersonVmStore(openSql);
+        const current = createProductionPersonVmAuthority(active);
+        cleanup.push(() => current.close());
+        const vmBinding = f.proposed.vm;
+        const vmFixture = harness(vmStore).options;
+        const egressReceipt = await vmFixture.egress!.prepare(
+          vmBinding,
+          { gatewayPorts: [38991], mount: '/work' },
+          active,
+        );
+        await db`update person_virtual_machines set egress_receipt=${db.json(egressReceipt)}
+              where vm_id=${vmBinding.vmId}`;
+        const vm = new PersonVmService({
+          ...vmFixture,
+          authority: current.authority,
+        });
+        const admission = vm.createAdmissionHost({ openSql });
+        const entry = {
+          host: key,
+          stop: lifetime,
+          job: { jobId },
+        } as Entry;
+        const native = createAccountHostNative(
+          {
+            vmStore,
+            store: createDEntryAccountHostStore(instrumented),
+          } as unknown as AccountHostInput,
+          new Map([[key.personId, entry]]),
+        );
+        const recipient = 't'.repeat(43);
+        const attemptId =
+          options.kind === 'session-title' ? randomUUID() : messageId;
+        const attemptCursor =
+          options.kind === 'session-title' ? SessionSeq(15) : acceptedCursor;
+        const guest: AccountNativeModelGuest = {
+          nativeInstanceId: jobId,
+          modelAdapterId: 'a'.repeat(64),
+          revoked: active,
+          readNativeAttemptFor: (async (
+            _context,
+            _address,
+            sig,
+            requestedKind,
+            check,
+          ) => {
+            await check?.(sig);
+            if (requestedKind !== options.kind) return null;
+            return {
+              kind: options.kind,
+              id: attemptId,
+              turn: options.kind === 'session-title' ? null : 1,
+              cursor: attemptCursor,
+              sourceTurn: 1,
+              rootSessionId: f.address.nativeSessionId,
+              delegated: false,
+              inheritedPromptIndexes: [],
+              observation: null,
+              recipient,
+              prompts: [
+                {
+                  sessionId: f.address.nativeSessionId,
+                  scopeId: messageId,
+                  requestId,
+                  messageId,
+                  turn: 1,
+                },
+              ],
+              promptIds: [],
+              scheduled: undefined,
+            };
+          }) as AccountNativeModelGuest['readNativeAttemptFor'],
+          async readScheduleCatalog() {
+            return [];
+          },
+          async readScheduleDelivery() {
+            return undefined;
+          },
+          async readManagedModelImageFor() {
+            throw Error('No image expected');
+          },
+        };
+        const owner: ProductionAccountModelOwner = {
+          runJournalOwners: () => [],
+          async currentModel(_key, sig, tx) {
+            const opts = tx
+              ? { transaction: tx }
+              : { shortRead: true as const };
+            await native.readExact(entry, sig, false, undefined, opts);
+            return {
+              key,
+              guest,
+              sessions: {
+                ...f.session,
+                async inspect(id, workspaceId, sig2, check) {
+                  const verify =
+                    check ??
+                    (() =>
+                      native.assertExact(entry, sig2, false, undefined, {
+                        shortRead: true,
+                      }));
+                  await verify(sig2);
+                  const obs = await f.session.inspect(id, workspaceId, sig2);
+                  await verify(sig2);
+                  return obs;
+                },
+              },
+              async readAcceptedMessage() {
+                return null;
+              },
+            };
+          },
+        };
+        const execution = createProductionNativeModelExecution();
+        const references = createNativeModelCallReferences(
+          execution.authority,
+          active,
+        );
+        const route = {
+          provider: 'deepseek',
+          model: 'fixture',
+          transport: 'sse' as const,
+          classify: () => ({
+            kind: 'model' as const,
+            protocol: 'openai-chat-completions' as const,
+          }),
+        };
+        const egress = createProductionEgressAuthority({
+          startup: {
+            catalog() {
+              throw Error('Unexpected legacy model');
+            },
+          },
+          modelAuthority: execution.authority,
+          modelRoute: route,
+          accountHost: true,
+          lifetime: active,
+        });
+        const upstream = await upstreamFixture();
+        cleanup.push(() => upstream.close());
+        const transport = createOwnedModelTransport('e2e1b-title-race-fixture');
+        cleanup.push(() => transport.close());
+        const store = createPostgresModelGatewayStore(instrumented);
+        let retryServerRequests = 0;
+        let retryServerUrl: string | undefined;
+        if (options.retryAfter500) {
+          const retryServer = createServer((_req, res) => {
+            retryServerRequests += 1;
+            if (retryServerRequests === 1) {
+              res.writeHead(500, { 'content-type': 'application/json' });
+              res.end(JSON.stringify({ error: 'transient upstream 500' }));
+              return;
+            }
+            res.writeHead(200, { 'content-type': 'text/event-stream' });
+            res.end('data: [DONE]\n\n');
+          });
+          cleanup.push(() => closeServer(retryServer));
+          retryServerUrl = await listen(retryServer);
+        }
+        const gateway = createModelGateway({
+          ownerId: randomUUID(),
+          admission: {
+            boundary: admission,
+            participant: admission.participant('gateway'),
+          },
+          store,
+          authority: {
+            ...execution.authority,
+            withAccountModelDispatch: createProductionAccountModelDispatch(
+              execution.authority,
+              { matches: () => true, accountModelSelection: undefined },
+            ),
+          },
+          provider: {
+            classify: route.classify,
+            fetchOwned(...args) {
+              return transport.fetchOwned(...args);
+            },
+            requireTransportProof: true,
+            async *stream(_call, _input, sig) {
+              const targetUrl =
+                (retryServerUrl ?? upstream.url) + '/v1/chat/completions';
+              const reply = await fetch(targetUrl, {
+                method: 'POST',
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({ model: route.model }),
+                signal: sig,
+              });
+              await reply.text();
+              if (options.retryAfter500) {
+                await options.onBeforeRetry?.({
+                  db,
+                  key,
+                  taskId,
+                  queue,
+                  runningClaim,
+                  f,
+                });
+                const retryReply = await fetch(targetUrl, {
+                  method: 'POST',
+                  headers: { 'content-type': 'application/json' },
+                  body: JSON.stringify({ model: route.model }),
+                  signal: sig,
+                });
+                await retryReply.text();
+              }
+              await options.onBeforeFirstToken?.({
+                db,
+                key,
+                taskId,
+                queue,
+                runningClaim,
+                f,
+              });
+              yield {
+                type: 'text-delta',
+                index: 0,
+                text: 'AI Generated Title',
+              };
+              await options.onBeforeTerminal?.({
+                db,
+                key,
+                taskId,
+                queue,
+                runningClaim,
+                f,
+              });
+              yield { type: 'finish', reason: { kind: 'stop' } };
+            },
+          },
+        });
+        cleanup.push(() => gateway.close());
+        const attached = await execution.attach(
+          {
+            lifetime: active,
+            current,
+            issueReference: gateway.issueReference,
+            reserveNativeModelCall: store.reserveNativeCall!,
+            providers: {
+              applicationBuild: { manifestDigest: 'fixture-build' },
+            },
+            account: owner,
+          } as unknown as Parameters<typeof execution.attach>[0],
+          {
+            route,
+            routeRevoked: active,
+            assertRouteCurrent: async () => active,
+            readModelMetadata: vi.fn(),
+            confirmTransportStopped: vi.fn(),
+            bindReference(call, sig) {
+              egress.bindModelCall(call, sig, 'model-reference');
+            },
+            issueCall: references.issue,
+          },
+        );
+        cleanup.push(() => attached.close());
+        const referencePath =
+          options.kind === 'session-title'
+            ? '/v1/reference/session-title'
+            : '/v1/reference';
+        const referenceRoute = attached.references!.find(
+          (r) => r.path === referencePath,
+        )!;
+        const stream: { binding?: ModelCallBinding } = {};
+        const server = createServer((request, response) => {
+          const handle = async (req: IncomingMessage) => {
+            if (req.url === referencePath) {
+              const resolved = await referenceRoute.resolve!(
+                req,
+                vmBinding,
+                active,
+                () => {},
+              );
+              await vm.assertAdmissionBinding(
+                resolved.context,
+                vmBinding,
+                active,
+              );
+              await egress.authority.allow(
+                resolved.context,
+                vmBinding,
+                'model-reference',
+                active,
+              );
+              await resolved.dispatch(response, active);
+              return;
+            }
+            const call = stream.binding;
+            if (!call) throw Error('Missing stream binding');
+            await gateway.handle(req, response, call, active);
+          };
+          void handle(request).catch((error: unknown) => {
+            observedFailures.push(error);
+            if (response.headersSent) response.destroy(error as Error);
+            else response.writeHead(403).end(String(error));
+          });
+        });
+        cleanup.push(() => closeServer(server));
+        const url = await listen(server);
+        const issued = await fetch(url + referencePath, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            sessionId: f.address.nativeSessionId,
+            adapterId: guest.modelAdapterId,
+            provider: route.provider,
+            model: route.model,
+            recipient,
+          }),
+        });
+        expect(issued.status, await issued.clone().text()).toBe(200);
+        const { reference } = (await issued.json()) as {
+          reference: string;
+        };
+        const headers = {
+          [MODEL_CALL_REFERENCE_HEADER]: reference,
+          [MODEL_CALL_RECIPIENT_HEADER]: recipient,
+        };
+        stream.binding = await references.resolveCall(
+          headers,
+          vmBinding,
+          active,
+        );
+        await attached.redeem!(stream.binding, active);
+        await options.onBeforeStream?.({
+          db,
+          key,
+          taskId,
+          queue,
+          runningClaim,
+          f,
+        });
+        let status: number | undefined;
+        let body = '';
+        let streamError: unknown;
+        try {
+          const res = await fetch(url + '/v1/stream', {
+            method: 'POST',
+            headers: {
+              'content-type': 'application/json',
+              'x-allrice-model-contract': String(
+                MODEL_GATEWAY_CONTRACT_VERSION,
+              ),
+            },
+            body: JSON.stringify({
+              messages: [{ role: 'user', content: [{ type: 'text', text }] }],
+              ...(options.kind === 'session-title' && {
+                purpose: 'session-title',
+              }),
+            }),
+          });
+          status = res.status;
+          body = await res.text();
+        } catch (error) {
+          streamError = error;
+        }
+        const [attemptRow] = await db<{ n: number }[]>`
+              select count(*)::int as n
+              from allrice_model_gateway_attempts a
+              join allrice_model_gateway_calls c on c.id=a.call_id
+              where c.person_id=${key.personId}
+                and c.binding->'execution'->>'runId'=${taskId}
+                and a.kind='model'`;
+        const attemptCount = attemptRow?.n ?? 0;
+        return {
+          status,
+          body,
+          streamError,
+          upstreamCount: options.retryAfter500
+            ? retryServerRequests
+            : upstream.requests.length,
+          attemptCount,
+          observedFailures,
+          key,
+          f,
+          queue,
+          taskId,
+          runningClaim,
+          messageId,
+          acceptedCursor,
+        };
+      } finally {
+        lifetime.abort();
+        while (cleanup.length) await cleanup.pop()!();
+        vi.mocked(database.getDatabase).mockReturnValue(fixture.db);
+      }
+    }
+
+    const expectDeniedTitleDelivery = (
+      res: Awaited<ReturnType<typeof runTitleRaceCase>>,
+    ) => {
+      expect(res.body).not.toContain('"kind":"stop"');
+      expect(
+        res.streamError !== undefined ||
+          res.status === 403 ||
+          res.body.includes('"AUTHORIZATION_DENIED"') ||
+          res.observedFailures.length > 0,
+      ).toBe(true);
+    };
+
+    it(
+      'allows already-dispatched session-title terminal delivery across 306ms, 350ms+, delegation, and mid-stream windows (E2E-1b)',
+      { timeout: 60_000 },
+      async () => {
+        // 1) 306ms window: allrice_runs='succeeded', task_queue='running' -> session-title deliverTerminal succeeds
+        const win306 = await runTitleRaceCase({
+          kind: 'session-title',
+          async onBeforeTerminal({ db, taskId }) {
+            await db`update allrice_runs set state='succeeded', completed_at=clock_timestamp() where id=${taskId}`;
+          },
+        });
+        expect(win306.streamError).toBeUndefined();
+        expect(win306.status).toBe(200);
+        expect(win306.body).toContain('AI Generated Title');
+        expect(win306.body).toContain('"kind":"stop"');
+        expect(win306.observedFailures).toEqual([]);
+
+        // 2) 350ms+ window (human prompt): allrice_runs='succeeded', task_queue='succeeded' (claim_id=NULL), fences='finished' -> succeeds
+        const win350 = await runTitleRaceCase({
+          kind: 'session-title',
+          async onBeforeTerminal({ db, key, taskId, queue, runningClaim }) {
+            await db`update allrice_runs set state='succeeded', completed_at=clock_timestamp() where id=${taskId}`;
+            expect(
+              await queue.terminal(
+                key,
+                runningClaim,
+                'succeeded',
+                randomUUID(),
+              ),
+            ).toBe(true);
+            const [row] = await db<
+              { state: string; claim_id: string | null }[]
+            >`select state, claim_id from allrice_d_entry_task_queue where id=${taskId}`;
+            expect(row).toEqual({ state: 'succeeded', claim_id: null });
+          },
+        });
+        expect(win350.streamError).toBeUndefined();
+        expect(win350.status).toBe(200);
+        expect(win350.body).toContain('AI Generated Title');
+        expect(win350.body).toContain('"kind":"stop"');
+        expect(win350.observedFailures).toEqual([]);
+
+        // 3) 350ms+ window (delegation source, exact E2E-1b production reproduction) -> succeeds
+        const win350Delegation = await runTitleRaceCase({
+          kind: 'session-title',
+          delegation: true,
+          async onBeforeTerminal({ db, key, taskId, queue, runningClaim }) {
+            await db`update allrice_runs set state='succeeded', completed_at=clock_timestamp() where id=${taskId}`;
+            expect(
+              await queue.terminal(
+                key,
+                runningClaim,
+                'succeeded',
+                randomUUID(),
+              ),
+            ).toBe(true);
+          },
+        });
+        expect(win350Delegation.streamError).toBeUndefined();
+        expect(win350Delegation.status).toBe(200);
+        expect(win350Delegation.body).toContain('AI Generated Title');
+        expect(win350Delegation.body).toContain('"kind":"stop"');
+        expect(win350Delegation.observedFailures).toEqual([]);
+
+        // 4) Mid-stream before first token (P2-3): run+task succeed before first text-delta -> succeeds
+        const midStream = await runTitleRaceCase({
+          kind: 'session-title',
+          async onBeforeFirstToken({ db, key, taskId, queue, runningClaim }) {
+            await db`update allrice_runs set state='succeeded', completed_at=clock_timestamp() where id=${taskId}`;
+            expect(
+              await queue.terminal(
+                key,
+                runningClaim,
+                'succeeded',
+                randomUUID(),
+              ),
+            ).toBe(true);
+          },
+        });
+        expect(midStream.streamError).toBeUndefined();
+        expect(midStream.status).toBe(200);
+        expect(midStream.body).toContain('AI Generated Title');
+        expect(midStream.body).toContain('"kind":"stop"');
+        expect(midStream.observedFailures).toEqual([]);
+
+        // 5) Cross-tenant / cross-user / wrong host generation / wrong epoch mismatch on assertSessionTitleTerminalDelivery -> REJECTED!
+        const expected = {
+          taskId: win350.taskId,
+          claimId: win350.runningClaim.claimId,
+          attemptId: win350.runningClaim.attempt!.attemptId,
+          source: 'prompt' as const,
+          messageId: win350.messageId,
+          cursor: win350.acceptedCursor,
+        };
+        await expect(
+          win350.queue.assertSessionTitleTerminalDelivery(
+            { ...win350.key, organizationId: randomUUID() },
+            win350.f.address,
+            expected,
+          ),
+        ).rejects.toThrow();
+        await expect(
+          win350.queue.assertSessionTitleTerminalDelivery(
+            { ...win350.key, personId: randomUUID() },
+            win350.f.address,
+            expected,
+          ),
+        ).rejects.toThrow();
+        await expect(
+          win350.queue.assertSessionTitleTerminalDelivery(
+            win350.key,
+            { ...win350.f.address, workspaceId: randomUUID() },
+            expected,
+          ),
+        ).rejects.toThrow();
+        await expect(
+          win350.queue.assertSessionTitleTerminalDelivery(
+            { ...win350.key, generation: randomUUID() },
+            win350.f.address,
+            expected,
+          ),
+        ).rejects.toThrow();
+        await expect(
+          win350.queue.assertSessionTitleTerminalDelivery(
+            { ...win350.key, leaseEpoch: win350.key.leaseEpoch + 1 },
+            win350.f.address,
+            expected,
+          ),
+        ).rejects.toThrow();
+      },
+    );
+
+    it(
+      'rejects pre-dispatch, SDK retry after 500, and non-session-title calls on succeeded runs (E2E-1b)',
+      { timeout: 60_000 },
+      async () => {
+        // 1) Pre-dispatch session-title when task/run already succeeded -> REJECTED before upstream!
+        const preDispatch = await runTitleRaceCase({
+          kind: 'session-title',
+          async onBeforeStream({ db, key, taskId, queue, runningClaim }) {
+            await db`update allrice_runs set state='succeeded', completed_at=clock_timestamp() where id=${taskId}`;
+            await queue.terminal(key, runningClaim, 'succeeded', randomUUID());
+          },
+        });
+        expect(preDispatch.upstreamCount).toBe(0);
+        expectDeniedTitleDelivery(preDispatch);
+
+        // 2) SDK retry Attempt #2 after Attempt #1 failed with HTTP 500 on now-succeeded run/task (P0-1)
+        // MUST be blocked at attempt-authorization with ZERO 2nd attempt row and ZERO 2nd upstream request!
+        const sdkRetry = await runTitleRaceCase({
+          kind: 'session-title',
+          retryAfter500: true,
+          async onBeforeRetry({ db, key, taskId, queue, runningClaim }) {
+            await db`update allrice_runs set state='succeeded', completed_at=clock_timestamp() where id=${taskId}`;
+            expect(
+              await queue.terminal(
+                key,
+                runningClaim,
+                'succeeded',
+                randomUUID(),
+              ),
+            ).toBe(true);
+          },
+        });
+        expect(sdkRetry.upstreamCount).toBe(1);
+        expect(sdkRetry.attemptCount).toBe(1);
+        expectDeniedTitleDelivery(sdkRetry);
+
+        // 3) Non-session-title ('assistant') call when run/task succeeded -> REJECTED!
+        const assistantSucceeded = await runTitleRaceCase({
+          kind: 'assistant',
+          async onBeforeTerminal({ db, key, taskId, queue, runningClaim }) {
+            await db`update allrice_runs set state='succeeded' where id=${taskId}`;
+            await queue.terminal(key, runningClaim, 'succeeded', randomUUID());
+          },
+        });
+        expectDeniedTitleDelivery(assistantSucceeded);
+      },
+    );
+
+    it(
+      'fails closed for session-title terminal delivery on canceled and failed task or run states (E2E-1b)',
+      { timeout: 60_000 },
+      async () => {
+        // 1) task_queue='cancelled' -> REJECTED!
+        const taskCancelled = await runTitleRaceCase({
+          kind: 'session-title',
+          async onBeforeTerminal({ db, taskId }) {
+            await db`update allrice_runs set state='succeeded' where id=${taskId}`;
+            await db`update allrice_d_entry_task_queue set state='cancelled', claim_id=null where id=${taskId}`;
+          },
+        });
+        expectDeniedTitleDelivery(taskCancelled);
+
+        // 2) task_queue='failed' -> REJECTED!
+        const taskFailed = await runTitleRaceCase({
+          kind: 'session-title',
+          async onBeforeTerminal({ db, key, taskId, queue, runningClaim }) {
+            await db`update allrice_runs set state='succeeded' where id=${taskId}`;
+            await queue.terminal(key, runningClaim, 'failed', randomUUID());
+          },
+        });
+        expectDeniedTitleDelivery(taskFailed);
+
+        // 3) allrice_runs='canceled' -> REJECTED!
+        const runCanceled = await runTitleRaceCase({
+          kind: 'session-title',
+          async onBeforeTerminal({ db, taskId }) {
+            await db`update allrice_runs set state='canceled' where id=${taskId}`;
+          },
+        });
+        expectDeniedTitleDelivery(runCanceled);
+
+        // 4) allrice_runs='failed' -> REJECTED!
+        const runFailed = await runTitleRaceCase({
+          kind: 'session-title',
+          async onBeforeTerminal({ db, taskId }) {
+            await db`update allrice_runs set state='failed' where id=${taskId}`;
+          },
+        });
+        expectDeniedTitleDelivery(runFailed);
+      },
+    );
+
+    it(
+      'fails closed for session-title terminal delivery on archived thread/employee, revoked login, and superseded fence (E2E-1b)',
+      { timeout: 60_000 },
+      async () => {
+        // 5) archived chat session -> REJECTED!
+        const archivedThread = await runTitleRaceCase({
+          kind: 'session-title',
+          async onBeforeTerminal({ db, key, taskId, queue, runningClaim, f }) {
+            await db`update allrice_runs set state='succeeded' where id=${taskId}`;
+            await queue.terminal(key, runningClaim, 'succeeded', randomUUID());
+            await db`update allrice_chat_sessions set archived_at=now() where id=${f.address.threadId}`;
+          },
+        });
+        expectDeniedTitleDelivery(archivedThread);
+
+        // 6) archived employee -> REJECTED!
+        const archivedEmployee = await runTitleRaceCase({
+          kind: 'session-title',
+          async onBeforeTerminal({ db, key, taskId, queue, runningClaim, f }) {
+            await db`update allrice_runs set state='succeeded' where id=${taskId}`;
+            await queue.terminal(key, runningClaim, 'succeeded', randomUUID());
+            await db`update allrice_employee_instances set archived_at=now() where id=${f.employee.id}`;
+          },
+        });
+        expectDeniedTitleDelivery(archivedEmployee);
+
+        // 7) revoked login session -> REJECTED!
+        const revokedLogin = await runTitleRaceCase({
+          kind: 'session-title',
+          async onBeforeTerminal({ db, key, taskId, queue, runningClaim, f }) {
+            await db`update allrice_runs set state='succeeded' where id=${taskId}`;
+            await queue.terminal(key, runningClaim, 'succeeded', randomUUID());
+            await revokeSession(f.login.token);
+          },
+        });
+        expectDeniedTitleDelivery(revokedLogin);
+
+        // 8) superseded execution fence -> REJECTED!
+        const supersededFence = await runTitleRaceCase({
+          kind: 'session-title',
+          async onBeforeTerminal({ db, key, taskId, queue, runningClaim }) {
+            await db`update allrice_runs set state='succeeded' where id=${taskId}`;
+            await queue.terminal(key, runningClaim, 'succeeded', randomUUID());
+            await db`update allrice_d_entry_account_execution_fences
+              set superseded_by=${randomUUID()}
+              where execution_id=${taskId} and generation=${key.generation}`;
+          },
+        });
+        expectDeniedTitleDelivery(supersededFence);
+      },
+    );
   },
 );

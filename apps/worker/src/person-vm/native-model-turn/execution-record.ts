@@ -289,13 +289,22 @@ export async function assertPersistedExecution(
   accountSchedule?: DEntryTaskScheduleTurn,
   accountGoal?: DEntryGoalModelReceipt,
   transaction?: BusinessTransaction,
+  allowSucceededTerminal = false,
 ) {
+  const allowSucceeded =
+    allowSucceededTerminal && call.native.attemptKind === 'session-title';
   const projection = await readDEntryNativeExecution(
     call.context,
     call.execution,
     signal,
     business ? undefined : scheduled?.readPin,
-    business && ((active) => business.assertCurrent(active, transaction)),
+    business &&
+      ((active) =>
+        business.assertCurrent(
+          active,
+          transaction,
+          allowSucceeded ? { allowSucceededTerminal: true } : undefined,
+        )),
     transaction,
   );
   assertExecutionProjection(
@@ -305,6 +314,8 @@ export async function assertPersistedExecution(
     business?.recovering,
     accountSchedule,
     accountGoal,
+    allowSucceeded,
+    Boolean(business),
   );
 }
 
@@ -315,6 +326,8 @@ function assertExecutionProjection(
   recovering?: boolean,
   accountSchedule?: DEntryTaskScheduleTurn,
   accountGoal?: DEntryGoalModelReceipt,
+  allowSucceededTerminal = false,
+  accountAttributed = false,
 ) {
   if (
     (accountGoal
@@ -356,7 +369,12 @@ function assertExecutionProjection(
     attempt.profile !== call.native.profile ||
     attempt.sessionId !== call.native.sessionId ||
     attempt.attemptId !== call.native.attemptId ||
-    (state !== 'running' && call.native.attemptKind !== 'session-title')
+    (state !== 'running' &&
+      !(
+        call.native.attemptKind === 'session-title' &&
+        state === 'succeeded' &&
+        (allowSucceededTerminal || !accountAttributed)
+      ))
   )
     return reject();
 }
@@ -377,7 +395,16 @@ export async function readAccountExecutionInTransaction(
     async (active) => active.throwIfAborted(),
     tx,
   );
-  assertExecutionProjection(call, projection);
+  assertExecutionProjection(
+    call,
+    projection,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    false,
+    true,
+  );
   return projection;
 }
 
@@ -418,9 +445,22 @@ export function assertAccountExecutionProjection(
   projection: NativeExecutionProjection,
   business: NativeModelBusinessAdmission,
   signal: AbortSignal,
+  allowSucceededTerminal = false,
 ) {
-  return business.withDispatch(signal, (tx, active) =>
-    assertAccountExecutionInTransaction(call, projection, tx, active),
+  const allowSucceeded =
+    allowSucceededTerminal && call.native.attemptKind === 'session-title';
+  return business.withDispatch(
+    signal,
+    (tx, active) =>
+      assertAccountExecutionInTransaction(
+        call,
+        projection,
+        tx,
+        active,
+        allowSucceeded,
+      ),
+    undefined,
+    allowSucceeded ? { allowSucceededTerminal: true } : undefined,
   );
 }
 
@@ -429,14 +469,18 @@ export async function assertAccountExecutionInTransaction(
   projection: NativeExecutionProjection,
   tx: BusinessTransaction,
   signal: AbortSignal,
+  allowSucceededTerminal = false,
 ) {
+  const allowSucceeded =
+    allowSucceededTerminal && call.native.attemptKind === 'session-title';
   const [row] = await tx`select 1
       from allrice_runs r
       join allrice_run_events e on e.run_id=r.id and e.id=${call.execution.executionId}
         and e.event_type='step.started'
       where r.id=${call.execution.runId} and r.organization_id=${call.context.organizationId}
         and r.workspace_id=${call.context.workspaceId} and r.owner_id=${call.vm.personId}
-        and r.state='running' and r.execution_spec=${tx.json(projection.prompt)}
+        and ${allowSucceeded ? tx`r.state in ('running', 'succeeded')` : tx`r.state='running'`}
+        and r.execution_spec=${tx.json(projection.prompt)}
         and e.payload=${tx.json(projection.attempt)}`;
   signal.throwIfAborted();
   if (!row) return reject();

@@ -7,7 +7,10 @@ import { createQueueTransactions } from './d-entry-task-queue/transactions.ts';
 import type { DEntryTaskHostAuthority } from './d-entry-task-queue/types.ts';
 
 export { subscribeDEntryTaskWakeups } from './d-entry-task-queue/wakeups.ts';
-export { readLockedDEntryTaskModelAdmission } from './d-entry-task-queue/model-admission.ts';
+export {
+  readLockedDEntryTaskModelAdmission,
+  readLockedDEntryTaskSucceededTerminal,
+} from './d-entry-task-queue/model-admission.ts';
 export { assertDEntryTeamReturnDisclosures } from './d-entry-task-queue/intake.ts';
 export type { AuthorizeQueuedSchedule } from './d-entry-task-queue/intake.ts';
 export { readLockedDEntryGoalModelAdmission } from './d-entry-task-queue/goal-admission.ts';

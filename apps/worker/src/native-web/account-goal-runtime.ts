@@ -99,6 +99,8 @@ export function createAccountGoalRuntime({
     }
   >();
   const pending = new Map<string, Set<symbol>>();
+  const clearing = new Set<string>();
+  const mutating = new Map<string, number>();
   const starts = new Map<
     string,
     {
@@ -220,25 +222,40 @@ export function createAccountGoalRuntime({
       expected: GoalRef,
       line: string,
       signal: AbortSignal,
-      transaction: NonNullable<Parameters<Queue['listGoalActivations']>[2]>,
+      authorize: (
+        active: AbortSignal,
+        verify: (
+          tx: NonNullable<Parameters<Queue['listGoalActivations']>[2]>,
+        ) => Promise<void>,
+      ) => Promise<void>,
       selection: AbortSignal,
     ) {
       const active = AbortSignal.any([signal, lifetime]);
-      const tasks = await queue.listGoalActivations(
-        host,
-        { nativeSessionId: binding.nativeSessionId, previousGenerations: true },
-        transaction,
-      );
-      if (tasks.length) throw denied();
-      // Commit the selected root to this authenticated clear before invoking
-      // the Guest. Later navigation cannot change the accepted operation.
-      selection.throwIfAborted();
-      active.throwIfAborted();
-      return invoke(
-        'goal-clear',
-        { id: binding.nativeSessionId, expected, line },
-        active,
-      );
+      const sessionId = binding.nativeSessionId;
+      if (clearing.has(sessionId) || mutating.has(sessionId)) throw denied();
+      clearing.add(sessionId);
+      try {
+        await authorize(active, async (transaction) => {
+          const tasks = await queue.listGoalActivations(
+            host,
+            { nativeSessionId: sessionId, previousGenerations: true },
+            transaction,
+          );
+          if (tasks.length) throw denied();
+        });
+        // The short authority transaction has committed and released PG locks.
+        // Commit the selected root to this authenticated clear before invoking
+        // the Guest. Later navigation cannot change the accepted operation.
+        selection.throwIfAborted();
+        active.throwIfAborted();
+        return await invoke(
+          'goal-clear',
+          { id: sessionId, expected, line },
+          active,
+        );
+      } finally {
+        clearing.delete(sessionId);
+      }
     },
     async mutate(
       context: RequestContext,
@@ -250,11 +267,10 @@ export function createAccountGoalRuntime({
       approve?: (value: JsonValue) => void,
     ) {
       const active = AbortSignal.any([signal, lifetime]);
-      const key = requestKey(
-        binding.nativeSessionId,
-        context.sessionId,
-        requestId,
-      );
+      const sessionId = binding.nativeSessionId;
+      if (clearing.has(sessionId)) throw denied();
+      mutating.set(sessionId, (mutating.get(sessionId) ?? 0) + 1);
+      const key = requestKey(sessionId, context.sessionId, requestId);
       const operation = Symbol();
       const inFlight = pending.get(key) ?? new Set<symbol>();
       inFlight.add(operation);
@@ -323,6 +339,9 @@ export function createAccountGoalRuntime({
         }
         return line === undefined ? result.value : result.commandResult;
       } finally {
+        const remaining = (mutating.get(sessionId) ?? 1) - 1;
+        if (remaining <= 0) mutating.delete(sessionId);
+        else mutating.set(sessionId, remaining);
         inFlight.delete(operation);
         if (!inFlight.size) pending.delete(key);
       }

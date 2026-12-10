@@ -11,6 +11,8 @@ import {
   assertDEntryCutoverAdmission,
   createDEntryCutoverGateStore,
   createDEntryAccountHostStore,
+  createDEntryTaskQueue,
+  DEntryAccountHostFenceError,
   authenticateSession,
   createChatSession,
   createEmployeeInstance,
@@ -46,6 +48,12 @@ import {
 } from './account-host-supervisor.js';
 
 import { createStageAAccountRuntime } from './account-runtime.js';
+import { createEmployeeSessionAuthority } from './employee-session-authority.js';
+import { createAccountHostDocument } from './account-host/document.js';
+import { createAccountHostInbox } from './account-host/inbox.js';
+import { createAccountHostNative } from './account-host/native.js';
+import type { AccountHostInput, Entry } from './account-host/state.js';
+import type { NativeWebOwner } from './owner.js';
 import {
   startCurrentDEntryPersonVmHost,
   startDEntryPersonVmHost,
@@ -1448,13 +1456,14 @@ suite('MET-299 A3 account Host supervisor on real PostgreSQL', () => {
       const jobId = 'managed-' + randomUUID();
       const exit = { exitCode: 137, timedOut: false };
       await receipt(scope.signal, async () => {
-        // The physical stop writer cannot overtake exec dispatch.
-        await expect(
-          fixture.db.begin(
-            (tx) => tx`
-        select vm_id from person_virtual_machines where vm_id=${vm.vmId} for update nowait`,
-          ),
-        ).rejects.toMatchObject({ code: '55P03' });
+        // PG-B05: VM and Host locks must NOT be held across remote launch RPC.
+        const locked = await fixture.db.begin(async (tx) => {
+          await tx`set local lock_timeout = '500ms'`;
+          const [row] = await tx<{ vm_id: string }[]>`
+            select vm_id from person_virtual_machines where vm_id=${vm.vmId} for update nowait`;
+          return row?.vm_id;
+        });
+        expect(locked).toBe(vm.vmId);
         current.add(jobId);
         return jobId;
       });
@@ -1933,4 +1942,746 @@ suite('MET-299 A3 account Host supervisor on real PostgreSQL', () => {
     ).resolves.toMatchObject({ activation: receipt });
     expect(verifyAgain).not.toHaveBeenCalled();
   });
+
+  it(
+    'decouples dispatchManagedJob from PG VM/Host locks across delayed launch RPC and cleans up orphan jobs on generation change (PG-B05)',
+    { timeout: 30_000 },
+    async () => {
+      const f = await createRunAuthorityFixture(fixture.db, {
+        configure: false,
+      });
+      const vm = {
+        organizationId: f.org,
+        personId: f.user,
+        vmId: randomUUID(),
+        instanceId: randomUUID(),
+        leaseEpoch: 1,
+      };
+      await fixture.db`insert into person_virtual_machines
+        (person_id,vm_id,organization_id,phase,disk_tier,native_created,instance_id,lease_epoch,egress_receipt)
+        values (${vm.personId},${vm.vmId},${vm.organizationId},'running','warm',true,${vm.instanceId},1,'{}')`;
+      const store = createDEntryAccountHostStore(fixture.db);
+      const gen1 = await store.reserve(vm);
+      expect(gen1.kind).toBe('launch');
+      if (gen1.kind !== 'launch') throw Error('expected launch');
+
+      // 1) Delayed 1000ms dispatch must NOT block concurrent host reads or writes (no 55P03)
+      const entered = barrier();
+      const job1 = 'managed-' + randomUUID();
+      const dispatching = store.dispatchManagedJob(
+        gen1.record.key,
+        signal(),
+        async () => {
+          entered.done();
+          await delay(1000);
+          return job1;
+        },
+        async (tx) => {
+          await tx`select vm_id from person_virtual_machines where vm_id=${vm.vmId} for share`;
+        },
+      );
+      await entered.pending;
+      const readDuringDispatch = await store.read(vm.personId);
+      expect(readDuringDispatch).toMatchObject({
+        phase: 'starting',
+        jobId: null,
+      });
+      await fixture.db.begin(async (tx) => {
+        await tx`set local lock_timeout = '500ms'`;
+        const [vmRow] = await tx<{ vm_id: string }[]>`
+          select vm_id from person_virtual_machines where vm_id=${vm.vmId} for update`;
+        const [hostRow] = await tx<{ generation: string }[]>`
+          select generation from allrice_d_entry_account_hosts where person_id=${vm.personId} for update`;
+        expect(vmRow?.vm_id).toBe(vm.vmId);
+        expect(hostRow?.generation).toBe(gen1.record.key.generation);
+      });
+      await dispatching;
+      expect(await store.read(vm.personId)).toMatchObject({
+        phase: 'starting',
+        jobId: job1,
+      });
+
+      // 2) Generation superseded during 1000ms dispatch must NOT overwrite new generation job_id and must invoke onOrphanJob
+      await store.confirmStopped({
+        kind: 'job-joined',
+        host: gen1.record.key,
+        jobId: job1,
+        receiptId: randomUUID(),
+      });
+      const gen2 = await store.reserve(vm);
+      if (gen2.kind !== 'launch') throw Error('expected gen2 launch');
+      const orphanEntered = barrier();
+      const orphanJobId = 'orphan-' + randomUUID();
+      const onOrphanJob = vi.fn(async () => {});
+      const supersededDispatch = store.dispatchManagedJob(
+        gen2.record.key,
+        signal(),
+        async () => {
+          orphanEntered.done();
+          await delay(1000);
+          return orphanJobId;
+        },
+        async () => {},
+        onOrphanJob,
+      );
+      await orphanEntered.pending;
+      // Supersede gen2 while dispatch is in flight outside PG.
+      await store.confirmStopped({
+        kind: 'launch-fenced',
+        host: gen2.record.key,
+        receiptId: randomUUID(),
+      });
+      const gen3 = await store.reserve(vm);
+      if (gen3.kind !== 'launch') throw Error('expected gen3 launch');
+      const gen3JobId = 'gen3-' + randomUUID();
+      await store.registerJob(gen3.record.key, gen3JobId);
+
+      await expect(supersededDispatch).rejects.toBeInstanceOf(
+        DEntryAccountHostFenceError,
+      );
+      expect(onOrphanJob).toHaveBeenCalledExactlyOnceWith(
+        orphanJobId,
+        expect.any(DEntryAccountHostFenceError),
+      );
+      expect(await store.read(vm.personId)).toMatchObject({
+        phase: 'starting',
+        jobId: gen3JobId,
+        key: { generation: gen3.record.key.generation },
+      });
+
+      // 3) Phase-3 assertAuthority re-check rejects if authority revoked during 1s dispatch and triggers onOrphanJob (P1-1)
+      await store.confirmStopped({
+        kind: 'job-joined',
+        host: gen3.record.key,
+        jobId: gen3JobId,
+        receiptId: randomUUID(),
+      });
+      const gen4 = await store.reserve(vm);
+      if (gen4.kind !== 'launch') throw Error('expected gen4 launch');
+      let authorityChecks = 0;
+      const authOrphanJobId = 'orphan-auth-' + randomUUID();
+      const onAuthOrphan = vi.fn(async () => {});
+      await expect(
+        store.dispatchManagedJob(
+          gen4.record.key,
+          signal(),
+          async () => {
+            await delay(100);
+            return authOrphanJobId;
+          },
+          async () => {
+            authorityChecks += 1;
+            if (authorityChecks === 2)
+              throw new PersonVmError('AUTHORIZATION_DENIED');
+          },
+          onAuthOrphan,
+        ),
+      ).rejects.toMatchObject({ code: 'AUTHORIZATION_DENIED' });
+      expect(authorityChecks).toBe(2);
+      expect(onAuthOrphan).toHaveBeenCalledExactlyOnceWith(
+        authOrphanJobId,
+        expect.objectContaining({ code: 'AUTHORIZATION_DENIED' }),
+      );
+      expect(await store.read(vm.personId)).toMatchObject({
+        phase: 'starting',
+        jobId: null,
+        key: { generation: gen4.record.key.generation },
+      });
+
+      // 4) confirmStopped('job-joined') succeeds both when job_id is null (rolled back) and when job_id matches (lost COMMIT) (P1-2)
+      expect(
+        await store.confirmStopped({
+          kind: 'job-joined',
+          host: gen4.record.key,
+          jobId: authOrphanJobId,
+          receiptId: gen4.record.key.generation,
+        }),
+      ).toBe(true);
+      const gen5 = await store.reserve(vm);
+      if (gen5.kind !== 'launch') throw Error('expected gen5 launch');
+      const gen5JobId = 'lost-commit-' + randomUUID();
+      await store.registerJob(gen5.record.key, gen5JobId);
+      expect(
+        await store.confirmStopped({
+          kind: 'job-joined',
+          host: gen5.record.key,
+          jobId: gen5JobId,
+          receiptId: gen5.record.key.generation,
+        }),
+      ).toBe(true);
+    },
+  );
+
+  it(
+    'settles ownsEmptyPhysical first-employee host on lost Phase-3 COMMIT and self-heals via watchAccount after transient stop error (PG-B05 P1-1)',
+    { timeout: 30_000 },
+    async () => {
+      async function runFirstEmployeeLostCommit(transientStopFailure: boolean) {
+        const vm = await makeVm();
+        const baseStore = createDEntryAccountHostStore(fixture.db);
+        const runtimeDigest = 'b'.repeat(64);
+        const readonly = {
+          runtimeDigest,
+          bwrapSha256: 'a'.repeat(64),
+          cliSha256: undefined,
+        };
+        const home = '/var/lib/allrice/host-private/dsh';
+        let persistedOrphanJobId: string | null = null;
+        const lostCommitStore: typeof baseStore = {
+          ...baseStore,
+          async dispatchManagedJob(
+            host,
+            active,
+            dispatch,
+            assertAuthority,
+            onOrphanJob,
+          ) {
+            // Let Phase 1, Phase 2 (dispatch), and Phase 3 (UPDATE job_id)
+            // genuinely commit in PG, then simulate a lost Phase-3 COMMIT ACK.
+            const committedJobId = await baseStore.dispatchManagedJob(
+              host,
+              active,
+              dispatch,
+              assertAuthority,
+              onOrphanJob,
+            );
+            persistedOrphanJobId = committedJobId;
+            const lostAck = new Error('simulated_lost_phase3_commit_ack');
+            await onOrphanJob?.(committedJobId, lostAck);
+            throw lostAck;
+          },
+        };
+        let stopCalls = 0;
+        const stopUnlaunchedFirstHost = vi.fn(async () => {
+          stopCalls += 1;
+          if (transientStopFailure && stopCalls === 1)
+            throw new Error('transient_first_host_stop_error');
+          await fixture.db`update person_virtual_machines
+            set phase='stopped', stopped_at=clock_timestamp(),
+                egress_receipt=null, lease_owner=null, lease_expires_at=null
+            where person_id=${vm.personId} and vm_id=${vm.vmId}`;
+        });
+        const supervisorErrors: unknown[] = [];
+        const cancelAndWait = vi.fn(async () => ({
+          exitCode: 137,
+          timedOut: false,
+        }));
+        const assembly = createStageAAccountRuntime({
+          accountStore: lostCommitStore,
+          requireCutover: false,
+          lifetime: signal(),
+          vmStore: new PostgresPersonVmStore(() =>
+            database.createDedicatedDatabase(fixture.db),
+          ),
+          disk: {
+            inspect: async () => ({
+              state: 'ready',
+              disk: { vmId: vm.vmId, tier: 'warm' },
+            }),
+            inspectMount: async () => ({
+              state: 'attached',
+              mount: '/isolated-mount',
+              image: { device: '1', inode: '2' },
+            }),
+          },
+          resolveLaunchProfile: () => ({
+            imageRef: 'fixture@sha256:' + runtimeDigest,
+            imageDigest: 'sha256:' + runtimeDigest,
+            platform: 'linux/arm64' as const,
+            memoryMiB: 2048,
+            readOnlyVolumes: [],
+          }),
+          memoryGuestPlan: async () => ({
+            files: [],
+            initialize: { executable: 'node', args: [] },
+            launcher: '/launcher',
+            env: {},
+          }),
+          stopUnlaunchedFirstHost,
+          onSupervisorError: (error) => {
+            supervisorErrors.push(error);
+          },
+          native: {
+            attestAccountGuest: async () => readonly,
+            async launchPreparedAccountGuest(
+              scope,
+              _plan,
+              _command,
+              _profile,
+              _mount,
+              receipt,
+            ) {
+              const jobId = 'first-orphan-' + randomUUID();
+              try {
+                await receipt(scope.signal, async () => jobId);
+              } catch (cause) {
+                // Mirror MicrosandboxPersonVm: cancelAndWait joins orphan job cleanly.
+                await cancelAndWait();
+                throw cause;
+              }
+              return {
+                binding: scope.binding,
+                jobId,
+                wait: async () => ({ exitCode: 0, timedOut: false }),
+                cancelAndWait,
+              };
+            },
+            inspectAccountGuestJob: async () => {
+              throw Error('unexpected inspectAccountGuestJob');
+            },
+          },
+          control: {
+            command: async () => ({
+              executable: 'node',
+              args: [
+                '/opt/allrice/dsh/' +
+                  runtimeDigest +
+                  '/node_modules/@deepseek-ai/dsh/lib/bin.js',
+              ],
+              workdir: home,
+              env: { DSH_HOME: home },
+            }),
+            get: async () => null,
+            retireAfterPhysicalStop: async () => {},
+          },
+        });
+        try {
+          // Enter the exact empty-account first-employee path (ownsEmptyPhysical = true).
+          await assembly.runtime.start(
+            vm,
+            signal(),
+            {
+              binding: vm,
+              signal: signal(),
+              assertCurrent: async () => {},
+              launch: async () => ({
+                binding: vm,
+                jobId: 'provision-' + randomUUID(),
+                wait: async () => ({ exitCode: 0, timedOut: false }),
+                cancelAndWait: async () => ({ exitCode: 0, timedOut: false }),
+              }),
+            },
+            {
+              context: {
+                requestId: randomUUID(),
+                sessionId: randomUUID(),
+                actor: { type: 'user', id: vm.personId },
+                organizationId: vm.organizationId,
+                workspaceId: null,
+                memberships: [],
+                authenticatedAt: new Date().toISOString(),
+              },
+              receipt: {
+                binding: vm,
+                endpoints: [],
+                rosterDigest: '0'.repeat(64),
+              },
+            },
+          );
+
+          if (!transientStopFailure) {
+            await expect(
+              assembly.supervisor.acquire(vm, signal()),
+            ).rejects.toThrow('simulated_lost_phase3_commit_ack');
+            expect(cancelAndWait).toHaveBeenCalledTimes(1);
+            expect(stopUnlaunchedFirstHost).toHaveBeenCalledTimes(1);
+            expect(persistedOrphanJobId).toBeTruthy();
+            expect(await baseStore.read(vm.personId)).toMatchObject({
+              phase: 'stopped',
+              jobId: persistedOrphanJobId,
+            });
+            expect(supervisorErrors).toEqual([]);
+          } else {
+            await expect(
+              assembly.supervisor.acquire(vm, signal()),
+            ).rejects.toMatchObject({ code: 'CLEANUP_INCOMPLETE' });
+            expect(cancelAndWait).toHaveBeenCalledTimes(1);
+            expect(stopUnlaunchedFirstHost).toHaveBeenCalledTimes(1);
+            // Host is still starting with persisted job_id until watchAccount self-heals.
+            expect(await baseStore.read(vm.personId)).toMatchObject({
+              phase: 'starting',
+              jobId: persistedOrphanJobId,
+            });
+            await vi.waitFor(
+              async () => {
+                expect(await baseStore.read(vm.personId)).toMatchObject({
+                  phase: 'stopped',
+                  jobId: persistedOrphanJobId,
+                });
+              },
+              { timeout: 5_000 },
+            );
+            expect(stopUnlaunchedFirstHost).toHaveBeenCalledTimes(2);
+            expect(supervisorErrors).toEqual([]);
+          }
+        } finally {
+          await assembly.close();
+        }
+      }
+
+      // (a) Immediate first-employee cleanup on lost Phase-3 COMMIT.
+      await runFirstEmployeeLostCommit(false);
+      // (b) Transient stopUnlaunchedFirstHost failure self-heals via watchAccount.
+      await runFirstEmployeeLostCommit(true);
+    },
+  );
+
+  it(
+    'releases PG Account Host write locks before delayed workspace-enroll and goal-clear RPCs while failing closed (PG-B03)',
+    { timeout: 30_000 },
+    async () => {
+      const f = await createRunAuthorityFixture(fixture.db, {
+        configure: false,
+      });
+      const login = await createSession(f.user);
+      const context = await authenticateSession(login.token, {
+        organizationId: f.org,
+        workspaceId: f.workspace,
+      });
+      if (!context) throw Error('fixture_login');
+      await fixture.db`insert into allrice_settings(scope_type,key,value)
+        values ('system',${dEntryReleasePolicyKey},${fixture.db.json({
+          revision: randomUUID(),
+          defaultGeneration: '3.x',
+          selections: [{ organizationId: f.org, personId: f.user }],
+        })})
+        on conflict (scope_type,scope_id,key) do update set value=excluded.value`;
+      await fixture.db`insert into allrice_settings(scope_type,key,value)
+        values ('system','d_entry_account_cutover',${fixture.db.json({
+          state: 'new-open',
+          cutoverId: randomUUID(),
+          fence: 'pg-b03-test',
+          plan: 'a'.repeat(64),
+          activation: 'b'.repeat(64),
+          generation: '1',
+        })})
+        on conflict (scope_type,scope_id,key) do update set value=excluded.value`;
+      const employee = await createEmployeeInstance(context, {
+        expectedOwnerId: f.user,
+        workspaceId: f.workspace,
+        requestId: randomUUID(),
+        profile: { name: 'PG-B03 Host Employee' },
+      });
+      const thread = await createChatSession(
+        context,
+        {
+          workspaceId: f.workspace,
+          employeeInstanceId: employee.id,
+          title: 'PG-B03 Goal Clear',
+        },
+        { executionGeneration: '4.0' },
+      );
+      const host: DEntryAccountHostKey = {
+        organizationId: f.org,
+        personId: f.user,
+        vmId: randomUUID(),
+        instanceId: randomUUID(),
+        leaseEpoch: 1,
+        generation: randomUUID(),
+      };
+      const jobId = 'job-' + randomUUID();
+      await fixture.db`insert into person_virtual_machines
+        (person_id,vm_id,organization_id,phase,disk_tier,native_created,instance_id,lease_epoch,egress_receipt)
+        values (${host.personId},${host.vmId},${host.organizationId},'running','warm',true,${host.instanceId},1,'{}')`;
+      await fixture.db`insert into allrice_d_entry_account_hosts
+        (person_id,organization_id,vm_id,instance_id,lease_epoch,generation,phase,job_id,last_activity_at)
+        values (${host.personId},${host.organizationId},${host.vmId},${host.instanceId},${host.leaseEpoch},
+          ${host.generation},'running',${jobId},clock_timestamp())`;
+      const nativeWorkspaceId = randomUUID();
+      const preset = dEntryEmployeeAgentPresetId(
+        employee.id,
+        1,
+        employee.source.employeeVersionId,
+      );
+      let nativeSessionId = '';
+      const opened = await createEmployeeSessionAuthority({
+        async ensurePreset() {},
+        async create({ workspaceId, agentPreset }) {
+          nativeSessionId = randomUUID();
+          expect(workspaceId).toBe(nativeWorkspaceId);
+          expect(agentPreset).toBe(preset);
+          return { sessionId: nativeSessionId, agentPreset };
+        },
+        async inspect(id) {
+          return {
+            nativeSessionId: id,
+            parentNativeSessionId: null,
+            nativeWorkspaceId,
+            cwd: '/work/employees/' + employee.id,
+            agentPreset: preset,
+            liveAgentPreset: preset,
+            started: false,
+            subagent: false,
+          };
+        },
+        async selectBlankPreset() {},
+      }).open(
+        context,
+        host,
+        {
+          organizationId: f.org,
+          personId: f.user,
+          vmId: host.vmId,
+          workspaceId: f.workspace,
+          employeeInstanceId: employee.id,
+          threadId: thread.id,
+          nativeWorkspaceId,
+          cwd: '/work/employees/' + employee.id,
+        },
+        signal(),
+      );
+      nativeSessionId = opened.nativeSessionId;
+
+      const store = createDEntryAccountHostStore(fixture.db);
+      const vmStore = new PostgresPersonVmStore(() => fixture.db);
+      const life = new AbortController();
+      let enrollCalls = 0;
+      let enrollEntered = barrier();
+      const goalClearEntered = barrier();
+      const owner = {
+        nativeInstanceId: jobId,
+        revoked: life.signal,
+        async readAccountControl(
+          _secret: string,
+          body: string,
+          check: (signal: AbortSignal) => Promise<void>,
+          controlSignal: AbortSignal,
+        ) {
+          await check(controlSignal);
+          const { command } = JSON.parse(body) as {
+            command: string;
+            args: Record<string, unknown>;
+          };
+          if (command === 'workspace-enroll') {
+            enrollCalls += 1;
+            enrollEntered.done();
+            await delay(850);
+            return { value: nativeWorkspaceId };
+          }
+          if (command === 'inspect-session') {
+            return {
+              value: {
+                nativeSessionId,
+                parentNativeSessionId: null,
+                nativeWorkspaceId,
+                cwd: '/work/employees/' + employee.id,
+                agentPreset: preset,
+                liveAgentPreset: preset,
+                started: false,
+                subagent: false,
+              },
+            };
+          }
+          if (command === 'goal-clear') {
+            goalClearEntered.done();
+            await delay(850);
+            return { value: { cleared: true } };
+          }
+          throw Error(`Unexpected command ${command}`);
+        },
+      } as unknown as NativeWebOwner;
+
+      const managedJob = {
+        binding: host,
+        jobId,
+        wait: async () => ({ exitCode: 0, timedOut: false }),
+        cancelAndWait: async () => ({ exitCode: 0, timedOut: false }),
+      };
+      const entry: Entry = {
+        host,
+        secret: 'fixture-secret',
+        launch: {} as Entry['launch'],
+        web: {} as Entry['web'],
+        stop: new AbortController(),
+        profiles: new Map(),
+        job: managedJob,
+        owner,
+        goalAvailable: true,
+        goalExpected: true,
+      };
+      const entries = new Map<string, Entry>([[host.personId, entry]]);
+      const input: AccountHostInput = {
+        native: {
+          openAccountWebGuest: async () => {
+            throw Error('unexpected');
+          },
+        },
+        vmStore,
+        store,
+        lifetime: life.signal,
+        readEgress: async () => ({
+          origin: 'http://127.0.0.1',
+          capability: '',
+        }),
+        configuration: {
+          publicOrigin: 'http://127.0.0.1',
+          cliPath: '/bin/true',
+          startupTimeoutMs: 5_000,
+          terminalEnabled: false,
+          cleanupTimeoutMs: 1_000,
+          nativeMemoryEnabled: false,
+          nativeGoalEnabled: true,
+        },
+        prepareGuestModelAdapter: async () => {
+          throw Error('unexpected');
+        },
+      };
+      const native = createAccountHostNative(input, entries);
+      const inbox = createAccountHostInbox(input, entries, native);
+      const guest = inbox.guestControl(entry, managedJob, owner);
+      entry.guest = guest;
+      const openDoc = createAccountHostDocument(
+        input,
+        { entries, uploads: new Map() },
+        native,
+        inbox,
+        {
+          attached: () => guest,
+          get: async () => guest,
+          command: async () => ({
+            executable: '/bin/true',
+            args: [],
+            env: {},
+          }),
+          retireAfterPhysicalStop: async () => {},
+        } as unknown as Parameters<typeof createAccountHostDocument>[4],
+      );
+
+      const assertNoWriterTimeout = async () => {
+        await store.withWriter(host, async ({ tx }) => {
+          await tx`set local lock_timeout = '500ms'`;
+          const [locked] =
+            await tx`select generation from allrice_d_entry_account_hosts where person_id=${host.personId} for update`;
+          expect(locked?.generation).toBe(host.generation);
+        });
+        await fixture.db.begin(async (tx) => {
+          await tx`set local lock_timeout = '500ms'`;
+          await assertDEntryAccountHostWriter(tx, host, false);
+        });
+      };
+
+      // 1) workspace-enroll (850ms delay) with concurrent singleflight & writer check (no 55P03)
+      const employeeIdentity = {
+        organizationId: f.org,
+        workspaceId: f.workspace,
+        personId: f.user,
+        employeeInstanceId: employee.id,
+        employeeVersionId: employee.source.employeeVersionId,
+        employeeRevision: 1,
+        threadId: thread.id,
+      };
+      const [enrollA, enrollB] = [
+        guest.enrollEmployee!(context, employeeIdentity, life.signal),
+        guest.enrollEmployee!(context, employeeIdentity, life.signal),
+      ];
+      await enrollEntered.pending;
+      await assertNoWriterTimeout();
+      const [resA, resB] = await Promise.all([enrollA, enrollB]);
+      expect(resA).toBe(nativeWorkspaceId);
+      expect(resB).toBe(nativeWorkspaceId);
+      expect(enrollCalls).toBe(1);
+      expect(entry.profiles.has(employee.id)).toBe(true);
+
+      // 1b) Singleflight cancellation safety (P1-3):
+      // (a) Caller A aborts while Caller B awaits -> Caller B still succeeds.
+      enrollEntered = barrier();
+      const abortA = new AbortController();
+      const sfA = guest.enrollEmployee!(
+        context,
+        employeeIdentity,
+        abortA.signal,
+      );
+      const sfB = guest.enrollEmployee!(context, employeeIdentity, life.signal);
+      await enrollEntered.pending;
+      abortA.abort();
+      await expect(sfA).rejects.toMatchObject({ name: 'AbortError' });
+      await expect(sfB).resolves.toBe(nativeWorkspaceId);
+
+      // (b) Sole Caller C aborts and Caller D immediately enters -> Caller D is NOT poisoned.
+      enrollEntered = barrier();
+      const abortC = new AbortController();
+      const sfC = guest.enrollEmployee!(
+        context,
+        employeeIdentity,
+        abortC.signal,
+      );
+      await enrollEntered.pending;
+      enrollEntered = barrier();
+      abortC.abort();
+      const sfD = guest.enrollEmployee!(context, employeeIdentity, life.signal);
+      await expect(sfC).rejects.toMatchObject({ name: 'AbortError' });
+      await expect(sfD).resolves.toBe(nativeWorkspaceId);
+
+      // 2) goal-clear (850ms delay) with concurrent writer check (no 55P03)
+      const doc = await openDoc({
+        host,
+        jobId,
+        context,
+        workspaceId: f.workspace,
+        signal: life.signal,
+      });
+      if (!doc.goal) throw Error('expected goal control');
+      const clearing = doc.goal.clear(
+        context,
+        nativeSessionId,
+        { id: 'goal-1', revision: 1 },
+        '/goal clear',
+        life.signal,
+        life.signal,
+      );
+      await goalClearEntered.pending;
+      await assertNoWriterTimeout();
+      await expect(clearing).resolves.toEqual({ cleared: true });
+
+      // 3) Fail-closed: goal.clear refuses when an active goal activation exists
+      const queue = createDEntryTaskQueue(fixture.db, store);
+      const reserved = await queue.reserveGoal(
+        host,
+        context,
+        (await readDEntryEmployeeSessionOrigin({
+          ...host,
+          nativeSessionId,
+        }))!.binding,
+        {
+          requestId: randomUUID(),
+          mutation: {
+            operation: 'create',
+            objective: 'Finish report',
+          },
+        },
+        life.signal,
+      );
+      expect(reserved).not.toBeNull();
+      await expect(
+        doc.goal.clear(
+          context,
+          nativeSessionId,
+          { id: 'goal-1', revision: 1 },
+          '/goal clear',
+          life.signal,
+          life.signal,
+        ),
+      ).rejects.toThrow();
+
+      // 4) Fail-closed: workspace-enroll rejects if employee archived during 850ms RPC
+      try {
+        entry.profiles.delete(employee.id);
+        enrollEntered = barrier();
+        const archivedEnroll = guest.enrollEmployee!(
+          context,
+          employeeIdentity,
+          life.signal,
+        );
+        await enrollEntered.pending;
+        await fixture.db`update allrice_employee_instances set archived_at=now() where id=${employee.id}`;
+        await expect(archivedEnroll).rejects.toMatchObject({
+          code: 'authorization_denied',
+        });
+        expect(entry.profiles.has(employee.id)).toBe(false);
+      } finally {
+        life.abort();
+        entry.stop.abort();
+      }
+    },
+  );
 });

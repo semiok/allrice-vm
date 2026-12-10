@@ -33,6 +33,7 @@ import {
   type DEntryEmployeeSessionNativePort,
 } from '@allrice/d-entry-principal/policy';
 import {
+  createLinkedAbortSignal,
   PostgresPersonVmStore,
   type PersonVmBinding,
 } from '@allrice/person-vm';
@@ -245,13 +246,32 @@ export function createEmployeeSessionAuthority(
       if (plan.kind === 'existing') {
         const { binding, preset } = plan.existing;
         await prepare(context, host, target, binding, preset, signal);
+        using presetLink = createLinkedAbortSignal([signal], {
+          timeoutMs: nativePromptPreparationMs,
+        });
+        await gate.assertPreset(binding, presetLink.signal);
         return withAuthority(
           context,
           host,
           target,
           signal,
-          async (_tx, _current, active) => {
-            await gate.assertPreset(binding, active);
+          async (tx, _current, active) => {
+            const currentRoot = await readLockedOrigin(
+              tx,
+              target,
+              binding.nativeSessionId,
+            );
+            if (
+              currentRoot.binding.parentNativeSessionId !== null ||
+              currentRoot.binding.preset.agentPreset !==
+                binding.preset.agentPreset ||
+              currentRoot.binding.preset.employeeVersionId !==
+                binding.preset.employeeVersionId ||
+              currentRoot.binding.preset.employeeRevision !==
+                binding.preset.employeeRevision
+            )
+              return deny();
+            active.throwIfAborted();
             return binding;
           },
         );
@@ -296,6 +316,13 @@ export function createEmployeeSessionAuthority(
           }
           throw error;
         });
+      // Verify the live Guest preset outside PG before acquiring authority locks.
+      // Root claims and presets are immutable; the locked transaction below
+      // rechecks current revision, principal, VM/Host, and thread before pinning.
+      using presetLink = createLinkedAbortSignal([signal], {
+        timeoutMs: nativePromptPreparationMs,
+      });
+      await gate.assertPreset(binding, presetLink.signal);
       return withAuthority(
         context,
         host,
@@ -303,7 +330,7 @@ export function createEmployeeSessionAuthority(
         signal,
         async (tx, current, active) => {
           assertRevision(currentPreset, current);
-          await gate.assertPreset(binding, active);
+          active.throwIfAborted();
           return pinDEntryEmployeeSession(tx, binding);
         },
       );
@@ -324,17 +351,35 @@ export function createEmployeeSessionAuthority(
         parentNativeSessionId,
         signal,
       );
+      using inspectLink = createLinkedAbortSignal([signal], {
+        timeoutMs: nativePromptPreparationMs,
+      });
+      const child = await gate.inherit(
+        parent.binding,
+        childNativeSessionId,
+        inspectLink.signal,
+      );
       return withAuthority(
         context,
         host,
         target,
         signal,
         async (tx, _current, active) => {
-          const child = await gate.inherit(
-            parent.binding,
-            childNativeSessionId,
-            active,
+          const currentParent = await readLockedOrigin(
+            tx,
+            target,
+            parentNativeSessionId,
           );
+          if (
+            currentParent.binding.preset.agentPreset !==
+              parent.binding.preset.agentPreset ||
+            currentParent.binding.preset.employeeRevision !==
+              parent.binding.preset.employeeRevision ||
+            currentParent.binding.preset.employeeVersionId !==
+              parent.binding.preset.employeeVersionId
+          )
+            return deny();
+          active.throwIfAborted();
           return pinDEntryEmployeeSession(tx, child);
         },
       );
@@ -545,13 +590,30 @@ export function createEmployeeSessionAuthority(
         signal,
       );
       await prepare(context, host, target, binding, preset, signal);
+      using presetLink = createLinkedAbortSignal([signal], {
+        timeoutMs: nativePromptPreparationMs,
+      });
+      await gate.assertPreset(binding, presetLink.signal);
       return withAuthority(
         context,
         host,
         target,
         signal,
         async (tx, current, active) => {
-          await gate.assertPreset(binding, active);
+          const currentOrigin = await readLockedOrigin(
+            tx,
+            target,
+            nativeSessionId,
+          );
+          if (
+            currentOrigin.binding.preset.agentPreset !==
+              binding.preset.agentPreset ||
+            currentOrigin.binding.preset.employeeRevision !==
+              binding.preset.employeeRevision ||
+            currentOrigin.binding.preset.employeeVersionId !==
+              binding.preset.employeeVersionId
+          )
+            return deny();
           active.throwIfAborted();
           return send(binding.nativeSessionId, active, {
             current,

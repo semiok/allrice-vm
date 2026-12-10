@@ -163,24 +163,36 @@ it('leaves the writer and Guest idle when the Goal scan is empty', async () => {
 it('requires a joined root across generations and a still-selected root before clearing', async () => {
   const f = fixture();
   const selection = new AbortController();
-  const transaction = {} as Parameters<typeof f.runtime.clear>[4];
   const binding = {
     nativeSessionId: f.row.scope.nativeSessionId,
   } as DEntryEmployeeSessionBinding;
+  let txOpen = false;
+  let txOpenDuringInvoke: boolean | undefined;
+  const authorize: Parameters<typeof f.runtime.clear>[4] = async (
+    _active,
+    verify,
+  ) => {
+    txOpen = true;
+    try {
+      await verify({} as Parameters<typeof verify>[0]);
+    } finally {
+      txOpen = false;
+    }
+  };
   const clear = () =>
     f.runtime.clear(
       binding,
       { id: 'goal', revision: 1 },
       '/goal clear',
       f.life.signal,
-      transaction,
+      authorize,
       selection.signal,
     );
   await expect(clear()).rejects.toThrow();
   expect(f.queue.listGoalActivations).toHaveBeenCalledWith(
     f.host,
     { nativeSessionId: binding.nativeSessionId, previousGenerations: true },
-    transaction,
+    expect.anything(),
   );
   const checked = deferred<DEntryGoalActivation[]>();
   f.queue.listGoalActivations.mockReturnValueOnce(checked.promise);
@@ -189,6 +201,105 @@ it('requires a joined root across generations and a still-selected root before c
   checked.resolve([]);
   await expect(pending).rejects.toThrow();
   expect(f.invoke).not.toHaveBeenCalled();
+
+  const liveSelection = new AbortController();
+  f.queue.listGoalActivations.mockResolvedValueOnce([]);
+  f.invoke.mockImplementationOnce(async () => {
+    txOpenDuringInvoke = txOpen;
+    return { ok: true };
+  });
+  await f.runtime.clear(
+    binding,
+    { id: 'goal', revision: 1 },
+    '/goal clear',
+    f.life.signal,
+    authorize,
+    liveSelection.signal,
+  );
+  expect(txOpenDuringInvoke).toBe(false);
+});
+
+it('fences concurrent goal clear and mutate on the same session while PG locks are released', async () => {
+  const f = fixture();
+  const binding = {
+    nativeSessionId: f.row.scope.nativeSessionId,
+  } as DEntryEmployeeSessionBinding;
+  const invokeStarted = deferred<void>();
+  const releaseInvoke = deferred<void>();
+  f.queue.listGoalActivations.mockResolvedValue([]);
+  f.invoke.mockImplementationOnce(async () => {
+    invokeStarted.resolve();
+    await releaseInvoke.promise;
+    return { ok: true };
+  });
+  const clearing = f.runtime.clear(
+    binding,
+    { id: 'goal', revision: 1 },
+    '/goal clear',
+    f.life.signal,
+    async (_active, verify) => verify({} as Parameters<typeof verify>[0]),
+    f.life.signal,
+  );
+  await invokeStarted.promise;
+  // Concurrent clear or mutate on the same session must fail closed while
+  // goal-clear RPC is executing outside PG locks.
+  await expect(
+    f.runtime.clear(
+      binding,
+      { id: 'goal', revision: 1 },
+      '/goal clear',
+      f.life.signal,
+      async (_active, verify) => verify({} as Parameters<typeof verify>[0]),
+      f.life.signal,
+    ),
+  ).rejects.toThrow();
+  await expect(
+    f.runtime.mutate(
+      { sessionId: f.row.scope.loginSessionId } as RequestContext,
+      binding,
+      f.row.requestId,
+      f.row.request,
+      f.life.signal,
+    ),
+  ).rejects.toThrow();
+  releaseInvoke.resolve();
+  await clearing;
+
+  // Cleanup on authorize() or invoke('goal-clear') error must release the fence.
+  await expect(
+    f.runtime.clear(
+      binding,
+      { id: 'goal', revision: 1 },
+      '/goal clear',
+      f.life.signal,
+      async () => {
+        throw new Error('authorize failed');
+      },
+      f.life.signal,
+    ),
+  ).rejects.toThrow('authorize failed');
+  f.invoke.mockRejectedValueOnce(new Error('guest rpc failed'));
+  await expect(
+    f.runtime.clear(
+      binding,
+      { id: 'goal', revision: 1 },
+      '/goal clear',
+      f.life.signal,
+      async (_active, verify) => verify({} as Parameters<typeof verify>[0]),
+      f.life.signal,
+    ),
+  ).rejects.toThrow('guest rpc failed');
+  f.invoke.mockResolvedValueOnce({ ok: true });
+  await expect(
+    f.runtime.clear(
+      binding,
+      { id: 'goal', revision: 1 },
+      '/goal clear',
+      f.life.signal,
+      async (_active, verify) => verify({} as Parameters<typeof verify>[0]),
+      f.life.signal,
+    ),
+  ).resolves.toEqual({ ok: true });
 });
 
 it('keeps the same Worker reservation while the original request is in flight', async () => {

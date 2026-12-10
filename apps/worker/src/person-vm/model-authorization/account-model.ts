@@ -725,6 +725,7 @@ export function createProductionAccountModel(
     };
     const exactTaskId = task.id;
     const exactClaimId = task.claimId;
+    const exactAttemptId = task.attempt?.attemptId;
     async function assertManagedAttempt(signal: AbortSignal) {
       await assertAdmission(signal);
       const current = await guest.readNativeAttemptFor(
@@ -1030,7 +1031,46 @@ export function createProductionAccountModel(
       });
       return denied();
     }
-    async function assertTask(signal: AbortSignal, tx?: BusinessTransaction) {
+    async function assertTask(
+      signal: AbortSignal,
+      tx?: BusinessTransaction,
+      allowSucceededTerminal = false,
+    ) {
+      if (
+        allowSucceededTerminal &&
+        kind === 'session-title' &&
+        !goal &&
+        !scheduledOnly &&
+        exactAttemptId &&
+        messageId &&
+        (acceptedTask.source === 'prompt' ||
+          acceptedTask.source === 'delegation')
+      ) {
+        try {
+          await queue.assertSessionTitleTerminalDelivery(
+            key,
+            root.binding,
+            {
+              taskId: exactTaskId,
+              claimId: exactClaimId,
+              attemptId: exactAttemptId,
+              source: acceptedTask.source,
+              messageId,
+              cursor: acceptedCursor,
+            },
+            tx,
+          );
+        } catch (error) {
+          if (
+            error instanceof DataAccessError &&
+            error.code === 'authorization_denied'
+          )
+            return denied();
+          throw error;
+        }
+        signal.throwIfAborted();
+        return;
+      }
       const current = await readAdmission(tx);
       if (current?.id !== exactTaskId || current.claimId !== exactClaimId)
         return denied();
@@ -1205,7 +1245,9 @@ export function createProductionAccountModel(
     async function withTeamReturnDelivery(
       signal: AbortSignal,
       write: (active: AbortSignal) => Promise<void>,
+      allowSucceededTerminal = false,
     ) {
+      const allowSucceeded = allowSucceededTerminal && kind === 'session-title';
       let written: Promise<void> | undefined;
       let retrying = false;
       const canceled = new AbortController();
@@ -1251,11 +1293,16 @@ export function createProductionAccountModel(
                   ))
                 )
                   return denied();
-                const assertCurrent = await lockAdmission(active, tx);
+                const assertCurrent = await lockAdmission(
+                  active,
+                  tx,
+                  undefined,
+                  allowSucceeded,
+                );
                 const [running] = await tx`select id from allrice_runs
             where id=${runId} and organization_id=${identity.organizationId}
               and workspace_id=${identity.workspaceId} and owner_id=${identity.personId}
-              and state='running' for share`;
+              and ${allowSucceeded ? tx`state in ('running', 'succeeded')` : tx`state='running'`} for share`;
                 if (!running) return denied();
                 const deadline = await readDEntryLoginDispatchDeadline(
                   tx,
@@ -1367,6 +1414,7 @@ export function createProductionAccountModel(
     async function assertAdmission(
       signal: AbortSignal,
       tx?: BusinessTransaction,
+      allowSucceededTerminal = false,
     ) {
       if (ordinaryHuman && !tx) {
         // Permit retirement can queue for the VM while another lane persists
@@ -1396,7 +1444,7 @@ export function createProductionAccountModel(
           assertLocalHostLifetime(active);
           await boundBusinessFirstWrite(tx);
           await assertReadyHost(active, tx);
-          await assertTask(active, tx);
+          await assertTask(active, tx, allowSucceededTerminal);
         });
         // A cancelled checkout is still owned by postgres. Its callback
         // checks the closed proof before issuing any SQL on that connection.
@@ -1405,11 +1453,12 @@ export function createProductionAccountModel(
         return;
       }
       await assertHostCurrent(signal, tx);
-      await assertTask(signal, tx);
+      await assertTask(signal, tx, allowSucceededTerminal);
     }
-    async function lockVocationalAdmission(
+    async function lockTaskAdmission(
       signal: AbortSignal,
       tx: BusinessTransaction,
+      allowSucceededTerminal = false,
     ) {
       // Keep the exact admitted task and Guest pinned on this transaction.
       // The original model recipient may already be released by tool time.
@@ -1417,7 +1466,13 @@ export function createProductionAccountModel(
       const active = activeLink.signal;
       active.throwIfAborted();
       await assertDEntryAccountHostWriter(tx, key, true);
-      await assertTask(active, tx);
+      await assertTask(active, tx, allowSucceededTerminal);
+    }
+    function lockVocationalAdmission(
+      signal: AbortSignal,
+      tx: BusinessTransaction,
+    ) {
+      return lockTaskAdmission(signal, tx, false);
     }
     async function lockPluginModelDispatch(
       signal: AbortSignal,
@@ -1445,10 +1500,11 @@ export function createProductionAccountModel(
       signal: AbortSignal,
       tx: BusinessTransaction,
       readLockedPrincipal?: () => Promise<ContentPrincipal | null>,
+      allowSucceededTerminal = false,
     ) {
       using authorization = createLinkedAbortSignal([signal, guest.revoked]);
       const active = authorization.signal;
-      await lockVocationalAdmission(active, tx);
+      await lockTaskAdmission(active, tx, allowSucceededTerminal);
       const assertCurrent = await lockPluginModelDispatch(
         active,
         tx,
@@ -1515,7 +1571,13 @@ export function createProductionAccountModel(
       assertHostCurrent: assertAdmission,
       withHostWriter: (write) => store.withWriter(key, ({ tx }) => write(tx)),
       proof: {
-        async assertSource(actual, selected, signal, tx) {
+        async assertSource(
+          actual,
+          selected,
+          signal,
+          tx,
+          allowSucceededTerminal,
+        ) {
           if (
             actual !== request.source ||
             selected.nativeSessionId !== session.nativeSessionId
@@ -1523,7 +1585,8 @@ export function createProductionAccountModel(
             return denied();
           // The ordinary path did this before reading the native preset
           // and repeats it under locks before using the result.
-          if (!ordinaryHuman || tx) await assertAdmission(signal, tx);
+          if (!ordinaryHuman || tx)
+            await assertAdmission(signal, tx, allowSucceededTerminal);
           if (messages) {
             const prepared = preparedFirstWrite.getStore();
             if (prepared?.attempt === attempt) {

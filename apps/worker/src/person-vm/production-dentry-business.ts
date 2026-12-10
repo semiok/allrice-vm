@@ -102,11 +102,13 @@ export type NativeModelBusinessAdmission = Readonly<{
   assertCurrent(
     signal: AbortSignal,
     transaction?: BusinessTransaction,
+    options?: { allowSucceededTerminal?: true },
   ): Promise<void>;
   withDispatch<T>(
     signal: AbortSignal,
     run: (tx: BusinessTransaction, signal: AbortSignal) => Promise<T>,
     transaction?: BusinessTransaction,
+    options?: { allowSucceededTerminal?: true },
   ): Promise<T>;
   withReferences<T>(
     targets: readonly EmployeeFileMentionTarget[],
@@ -147,6 +149,7 @@ export type AccountBusinessProof = Readonly<{
     session: DEntryEmployeeSessionBinding,
     signal: AbortSignal,
     transaction?: BusinessTransaction,
+    allowSucceededTerminal?: boolean,
   ): Promise<void>;
   assertBuiltinModule(
     module: 'enterprise-materials' | 'deliverables' | 'memory',
@@ -176,6 +179,7 @@ export function createProductionDEntryBusiness(input: {
   assertHostCurrent(
     signal: AbortSignal,
     tx?: BusinessTransaction,
+    allowSucceededTerminal?: boolean,
   ): Promise<void>;
   /** A8 supplies its existing account-generation writer for the atomic Run
    * receipt. The same connection carries the business locks and the ledger. */
@@ -209,6 +213,7 @@ export function createProductionDEntryBusiness(input: {
       withTransaction?: DEntryBusinessTransaction;
       transaction?: BusinessTransaction;
       liveAttempt?: DEntryLiveModelAttempt;
+      allowSucceededTerminal?: boolean;
     } = {},
   ) {
     if (
@@ -218,14 +223,19 @@ export function createProductionDEntryBusiness(input: {
       request.address.personId !== host.personId
     )
       return deny();
-    const { transaction, withTransaction, liveAttempt } = options;
+    const {
+      transaction,
+      withTransaction,
+      liveAttempt,
+      allowSucceededTerminal = false,
+    } = options;
     using activeLink = createLinkedAbortSignal([input.lifetime, signal]);
     const active = activeLink.signal;
     // First-write context already holds a connection. Carry it through the
     // preliminary Host, session and A4 checks as well as the locked proof.
     active.throwIfAborted();
     if (transaction) await boundBusinessFirstWrite(transaction);
-    await input.assertHostCurrent(active, transaction);
+    await input.assertHostCurrent(active, transaction, allowSucceededTerminal);
     active.throwIfAborted();
     const before = transaction
       ? await readDEntryEmployeeSessionOrigin(request.address, transaction)
@@ -268,6 +278,7 @@ export function createProductionDEntryBusiness(input: {
         before.binding,
         active,
         transaction,
+        allowSucceededTerminal,
       );
     return await withDEntryBusinessAuthority(
       request,
@@ -275,7 +286,7 @@ export function createProductionDEntryBusiness(input: {
       async (scope, tx, locked) => {
         if (!isDeepStrictEqual(scope.origin.session, before.binding))
           return deny();
-        await input.assertHostCurrent(locked, tx);
+        await input.assertHostCurrent(locked, tx, allowSucceededTerminal);
         locked.throwIfAborted();
         if (!transaction)
           verifiedPresets.set(tx, {
@@ -290,6 +301,7 @@ export function createProductionDEntryBusiness(input: {
       },
       transaction ? (use) => use(transaction) : withTransaction,
       liveAttempt,
+      allowSucceededTerminal,
     );
   }
 
@@ -377,7 +389,16 @@ export function createProductionDEntryBusiness(input: {
       signal: AbortSignal,
     ) => Promise<T>,
     transaction?: BusinessTransaction,
+    options?: { allowSucceededTerminal?: true },
   ) {
+    const allowSucceeded =
+      options?.allowSucceededTerminal === true &&
+      call.native.attemptKind === 'session-title';
+    const liveAttempt = {
+      callId: call.native.callId,
+      executionId: call.execution.executionId,
+      nativeInstanceId: call.native.instanceId,
+    };
     return withCurrent(
       request,
       signal,
@@ -388,16 +409,19 @@ export function createProductionDEntryBusiness(input: {
           scope,
           call.execution.runId,
           request.source,
+          allowSucceeded ? 'succeeded' : false,
+          {
+            ...liveAttempt,
+            instanceId: request.host.instanceId,
+            leaseEpoch: request.host.leaseEpoch,
+          },
         );
         return run(scope, tx, active);
       },
       {
         transaction,
-        liveAttempt: {
-          callId: call.native.callId,
-          executionId: call.execution.executionId,
-          nativeInstanceId: call.native.instanceId,
-        },
+        allowSucceededTerminal: allowSucceeded,
+        liveAttempt,
       },
     );
   }
@@ -407,6 +431,7 @@ export function createProductionDEntryBusiness(input: {
     call: ModelCallBinding,
     signal: AbortSignal,
     transaction?: BusinessTransaction,
+    options?: { allowSucceededTerminal?: true },
   ) {
     return withModelDispatch(
       request,
@@ -414,6 +439,7 @@ export function createProductionDEntryBusiness(input: {
       signal,
       async () => {},
       transaction,
+      options,
     );
   }
 
@@ -548,15 +574,16 @@ export function createProductionDEntryBusiness(input: {
           withCurrent(request, active, async (scope) => {
             assertModelScope(request, scope, call);
           }),
-        assertCurrent: (active, transaction) =>
-          assertModelCall(request, call, active, transaction),
-        withDispatch: (active, run, transaction) =>
+        assertCurrent: (active, transaction, options) =>
+          assertModelCall(request, call, active, transaction, options),
+        withDispatch: (active, run, transaction, options) =>
           withModelDispatch(
             request,
             call,
             active,
             (_scope, tx, signal) => run(tx, signal),
             transaction,
+            options,
           ),
         withReferences: (targets, active, use, dispatch) =>
           withModelDispatch(

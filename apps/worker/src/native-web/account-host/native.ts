@@ -244,8 +244,7 @@ export function createAccountHostNative(
         source: { kind: 'human', context },
       },
       signal,
-      (...args) =>
-        PostgresPersonVmStore.withDedicatedReads(() => apply(...args)),
+      apply,
       (run) => input.store.withWriter(entry.host, ({ tx }) => run(tx)),
     );
   }
