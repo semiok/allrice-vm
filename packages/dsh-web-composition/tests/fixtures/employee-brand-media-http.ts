@@ -1,10 +1,13 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { createServer, type ServerResponse } from 'node:http';
 import {
+  BrandMediaExportInputSchema,
   BrandMediaUserCommandSchema,
   WorkbenchFileUploadSchema,
   brandMediaRelease,
+  transitionBrandMediaPublication,
   type BrandMediaArticle,
+  type BrandMediaExportResult,
   type BrandMediaTopic,
 } from '@allrice/contracts';
 export const brandMediaFixtureScope = {
@@ -104,6 +107,7 @@ export async function startBrandMediaBrowserApi() {
   const calls = { writes: 0, uploads: 0, denied: 0, previews: 0, downloads: 0 };
   const uploadRequests: string[] = [];
   const uploadReceipts = new Map<string, string>();
+  const exportReceipts = new Map<string, BrandMediaExportResult>();
   const expiredUploads = new Set<string>();
   let interruptUpload = false;
   let expireUpload = false;
@@ -331,6 +335,74 @@ export async function startBrandMediaBrowserApi() {
           }
           return json({ objectId: id });
         }
+        if (url.pathname === workspace + '/export') {
+          const input = BrandMediaExportInputSchema.parse({ ...raw, ...ids });
+          const prior = exportReceipts.get(input.requestId);
+          if (prior) return json({ ...prior, replayed: true });
+          const current = articles.get(input.articleId);
+          if (!current) return json({}, 404);
+          if (current.revision !== input.expectedRevision) return json({}, 409);
+          if (
+            current.publication.state !== 'scheduled' &&
+            current.publication.state !== 'published'
+          )
+            return json(
+              {
+                error: {
+                  code: 'CONFLICT',
+                  message: '请先为文章排期或标记已发布，再导出为交付成果。',
+                  requestId: randomUUID(),
+                  retryable: false,
+                },
+              },
+              409,
+            );
+          if (!current.body)
+            return json(
+              {
+                error: {
+                  code: 'CONFLICT',
+                  message: '文章暂无正文，请先生成正文后再导出为交付成果。',
+                  requestId: randomUUID(),
+                  retryable: false,
+                },
+              },
+              409,
+            );
+          const bodyFile = files.get(current.body.objectId);
+          const markdownBytes = Buffer.from(
+            `# ${current.title}\n\n${bodyFile?.bytes.toString('utf8') ?? ''}\n`,
+          );
+          const objectId = randomUUID();
+          const versionId = randomUUID();
+          const fileName = `${current.title.slice(0, 80)}.md`;
+          files.set(objectId, {
+            name: fileName,
+            type: 'text/markdown',
+            bytes: markdownBytes,
+          });
+          const exported: BrandMediaExportResult = {
+            articleId: current.id,
+            articleRevision: current.revision,
+            sessionId: scope.threadId,
+            deliverable: {
+              objectId,
+              versionId,
+              seriesId: versionId,
+              fileName,
+              format: 'markdown',
+              mediaType: 'text/markdown',
+              sizeBytes: markdownBytes.byteLength,
+              checksum: checksum(markdownBytes),
+              role: 'article',
+            },
+            images: [],
+            replayed: false,
+          };
+          exportReceipts.set(input.requestId, exported);
+          calls.writes++;
+          return json(exported);
+        }
         const input = BrandMediaUserCommandSchema.parse({ ...raw, ...ids });
         let article: BrandMediaArticle;
         if (input.operation === 'article.start') {
@@ -348,16 +420,16 @@ export async function startBrandMediaBrowserApi() {
           if (!previous || previous.revision !== input.expectedRevision)
             return json({}, 409);
           article = { ...previous, revision: previous.revision + 1 };
-          if (
-            input.operation === 'article.publication' &&
-            input.change.action === 'schedule'
-          )
-            article.publication = {
-              state: 'scheduled',
-              schedule: input.change.schedule,
-              links: null,
-            };
-          else if (input.operation === 'article.references')
+          if (input.operation === 'article.publication') {
+            try {
+              article.publication = transitionBrandMediaPublication(
+                previous.publication,
+                input.change,
+              );
+            } catch {
+              return json({}, 409);
+            }
+          } else if (input.operation === 'article.references')
             article.references = input.references;
           else if (input.operation === 'article.image.add')
             article.images = [...article.images, input.image];

@@ -5,6 +5,7 @@ import {
   BrandMediaAiActionSchema,
   BrandMediaAiRunSchema,
   BrandMediaAiTicketSchema,
+  BrandMediaExportInputSchema,
   BrandMediaReadInputSchema,
   BrandMediaWorkspaceBootstrapInputSchema,
   BrandMediaWorkspaceCommandSchema,
@@ -25,6 +26,7 @@ import {
   DataAccessError,
   EmployeeInstanceError,
   EmployeeModuleError,
+  exportBrandMediaArticle,
   hasDEntryAccountHttpPublication,
   IdentityError,
   isPlatformAdmin,
@@ -143,8 +145,7 @@ async function brandMediaRequest(
 function errorResponse(error: unknown) {
   const response =
     error instanceof ReferenceLibraryError ||
-    error instanceof WorkbenchFileError ||
-    (error instanceof DataAccessError && error.code === 'quota_exceeded')
+    error instanceof WorkbenchFileError
       ? workbenchFileError(error)
       : brandMediaErrorResponse(error);
   for (const [header, value] of Object.entries(workbenchFileHeaders))
@@ -520,6 +521,35 @@ export async function commandEmployeeBrandMedia(
       input,
       undefined,
       access,
+    );
+    await current();
+    await assertBinding(request.signal);
+    return Response.json(result, { headers: workbenchFileHeaders });
+  } catch (error) {
+    return errorResponse(error);
+  }
+}
+
+export async function exportEmployeeBrandMedia(
+  request: Request,
+  route: PanelRoute,
+) {
+  try {
+    const { scope, target, current, assertBinding } = await brandMediaRequest(
+      request,
+      route,
+      true,
+    );
+    const fields = z
+      .record(z.string(), z.unknown())
+      .parse(await request.json());
+    const input = BrandMediaExportInputSchema.parse(withTarget(fields, target));
+    const { context, access } = await current();
+    const result = await exportBrandMediaArticle(
+      context,
+      input,
+      getStorageAdapter(),
+      { ...access, assertLive: scope.assertPortalCredential },
     );
     await current();
     await assertBinding(request.signal);

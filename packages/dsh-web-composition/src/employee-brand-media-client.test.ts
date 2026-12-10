@@ -179,3 +179,95 @@ it.each(['server', 'carrier'] as const)(
     expect(cancel).toHaveBeenCalledTimes(by === 'carrier' ? 1 : 0);
   },
 );
+
+it('posts explicit article export to /workspace/export and parses replay receipts', async () => {
+  const { client, fetcher, scope, grant, active } = setup();
+  const input = {
+    articleId: randomUUID(),
+    expectedRevision: 3,
+    requestId: randomUUID(),
+  };
+  const payload = {
+    articleId: input.articleId,
+    articleRevision: 3,
+    sessionId: scope.threadId,
+    deliverable: {
+      objectId: randomUUID(),
+      versionId: randomUUID(),
+      seriesId: randomUUID(),
+      fileName: '品牌故事.md',
+      format: 'markdown',
+      mediaType: 'text/markdown',
+      sizeBytes: 256,
+      checksum: 'sha256:' + 'a'.repeat(64),
+      role: 'article',
+    },
+    images: [],
+    replayed: true,
+  };
+  fetcher.mockResolvedValueOnce(Response.json(payload));
+  expect(await client.exportDeliverable(input)).toEqual(payload);
+  const [path, init] = fetcher.mock.calls[0]!;
+  const url = new URL(String(path), 'https://allrice.test');
+  expect(url.pathname).toBe(
+    `/api/v1/d-entry/panels/${scope.employeeInstanceId}/brand-media/workspace/export`,
+  );
+  expect(Object.fromEntries(url.searchParams)).toEqual({
+    workspaceId: scope.workspaceId,
+    threadId: scope.threadId,
+  });
+  expect(init).toMatchObject({
+    method: 'POST',
+    signal: active.signal,
+    body: JSON.stringify(input),
+    headers: {
+      'content-type': 'application/json',
+      'x-allrice-expected-viewer-id': scope.personId,
+      'x-allrice-module-binding-revision': String(grant.revision),
+    },
+  });
+
+  // Preserves status, code, retryable, and structured BrandMedia reason header
+  fetcher.mockResolvedValueOnce(
+    Response.json(
+      {
+        error: {
+          code: 'CONFLICT',
+          message: '当前记录正在处理中，本次操作未生效，请稍后重试。',
+          requestId: randomUUID(),
+          retryable: true,
+        },
+      },
+      { status: 409 },
+    ),
+  );
+  await expect(client.exportDeliverable(input)).rejects.toMatchObject({
+    status: 409,
+    code: 'CONFLICT',
+    retryable: true,
+    reason: undefined,
+    message: '当前记录正在处理中，本次操作未生效，请稍后重试。',
+  });
+  fetcher.mockResolvedValueOnce(
+    Response.json(
+      {
+        error: {
+          code: 'CONFLICT',
+          message: '这个请求标识已用于另一项操作，请核对原结果。',
+          requestId: randomUUID(),
+          retryable: false,
+        },
+      },
+      {
+        status: 409,
+        headers: { 'x-allrice-brand-media-reason': 'request_conflict' },
+      },
+    ),
+  );
+  await expect(client.exportDeliverable(input)).rejects.toMatchObject({
+    status: 409,
+    code: 'CONFLICT',
+    retryable: false,
+    reason: 'request_conflict',
+  });
+});

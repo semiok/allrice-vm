@@ -2,6 +2,7 @@ import {
   ApiErrorSchema,
   BrandMediaAiActionSchema,
   BrandMediaAiRunSchema,
+  BrandMediaExportResultSchema,
   BrandMediaReadInputSchema,
   BrandMediaWorkspaceMutationResultSchema,
   BrandMediaWorkspaceReadResultSchema,
@@ -10,6 +11,7 @@ import {
   UuidSchema,
   WorkbenchFileUploadSchema,
   brandMediaRelease,
+  type BrandMediaExportInput,
   type BrandMediaReadInput,
   type BrandMediaAiInput,
   type BrandMediaArticle,
@@ -52,6 +54,9 @@ export class EmployeeBrandMediaRequestError extends Error {
   constructor(
     readonly status: number,
     message: string,
+    readonly code?: string,
+    readonly retryable?: boolean,
+    readonly reason?: string,
   ) {
     super(message);
   }
@@ -125,6 +130,9 @@ export function createEmployeeBrandMediaClient(
     throw new EmployeeBrandMediaRequestError(
       response.status,
       error?.message ?? '品牌自媒体请求失败，请重试。',
+      error?.code,
+      error?.retryable,
+      response.headers.get('x-allrice-brand-media-reason') ?? undefined,
     );
   }
 
@@ -289,6 +297,9 @@ export function createEmployeeBrandMediaClient(
     },
     async command(input: WithoutScope<BrandMediaWorkspaceCommand>) {
       return receipt.parse(await json('', input));
+    },
+    async exportDeliverable(input: WithoutScope<BrandMediaExportInput>) {
+      return BrandMediaExportResultSchema.parse(await json('/export', input));
     },
     async upload(input: z.input<typeof upload>) {
       return DeliverableUploadResultProjectionSchema.parse(

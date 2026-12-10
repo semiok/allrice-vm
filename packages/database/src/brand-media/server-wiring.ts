@@ -151,6 +151,11 @@ import {
 import type { StoragePort } from '@allrice/contracts';
 
 export { BrandMediaError } from './errors.ts';
+export {
+  exportBrandMediaArticle,
+  renderBrandMediaExportMarkdown,
+  sanitizeBrandMediaExportStem,
+} from './export-deliverable.ts';
 type Tx = postgres.TransactionSql;
 type Db = ReturnType<typeof getDatabase>;
 
@@ -161,7 +166,7 @@ type DEntryBrandMediaPanel = Readonly<{
 }>;
 
 export type DEntryBrandMediaAccess = DEntryBrandMediaPanel &
-  Readonly<{ bindingRevision: number }>;
+  Readonly<{ bindingRevision: number; assertLive?: () => void }>;
 
 async function holdDEntryBrandMediaPanel(
   tx: Tx,

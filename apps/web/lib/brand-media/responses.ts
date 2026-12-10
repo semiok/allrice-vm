@@ -1,6 +1,8 @@
 import {
   BrandMediaError,
   ArtifactReviewError,
+  DataAccessError,
+  EmployeeAccessBusyError,
   QueueError,
   ReferenceSelectionUnavailableError,
   EmployeeModuleError,
@@ -58,10 +60,34 @@ export function brandMediaErrorResponse(error: unknown) {
           : '插件的准确版本或绑定已变化，请核对当前版本；本次未自动升级。',
       retryable: false,
     });
-  if (error instanceof BrandMediaError)
+  if (error instanceof EmployeeAccessBusyError)
     return apiProblem({
-      status: error.code === 'not_found' ? 404 : 409,
-      code: error.code === 'not_found' ? 'RESOURCE_NOT_FOUND' : 'CONFLICT',
+      status: 409,
+      code: 'CONFLICT',
+      message: '当前记录正在处理中，本次操作未生效，请稍后重试。',
+      retryable: true,
+    });
+  if (error instanceof DataAccessError && error.code === 'quota_exceeded')
+    return apiProblem({
+      status: 413,
+      code: 'QUOTA_EXCEEDED',
+      message: '当前工作区存储空间配额不足，请清理空间后重试。',
+      retryable: false,
+    });
+  if (error instanceof BrandMediaError) {
+    const response = apiProblem({
+      status:
+        error.code === 'not_found'
+          ? 404
+          : error.code === 'export_file_too_large'
+            ? 413
+            : 409,
+      code:
+        error.code === 'not_found'
+          ? 'RESOURCE_NOT_FOUND'
+          : error.code === 'export_file_too_large'
+            ? 'VALIDATION_FAILED'
+            : 'CONFLICT',
       message: {
         not_found: '未找到当前员工的品牌自媒体记录。',
         version_conflict: '记录已更新，请刷新后继续；本次没有覆盖。',
@@ -72,6 +98,13 @@ export function brandMediaErrorResponse(error: unknown) {
         source_too_long: '稿件或参考资料超出单次生成的字数上限，请拆分后重试。',
         source_text_unavailable:
           '参考资料的正文暂不可读，请使用含可提取文字的文档或上传纯文本。',
+        body_required: '文章暂无正文，请先生成正文后再导出为交付成果。',
+        body_text_unavailable:
+          '文章正文暂不可读或编码格式无效，请重新生成正文后再导出。',
+        export_requires_scheduled_or_published:
+          '请先为文章排期或标记已发布，再导出为交付成果。',
+        export_file_too_large:
+          '导出正文或配图超过单个文件大小上限，无法导出为交付成果。',
         invalid_state: '当前状态不允许这项操作，已发布文章请先改回已排期。',
         source_unavailable:
           '固定资料、来源记录或交付文件已不可用，请重新核对。',
@@ -80,5 +113,8 @@ export function brandMediaErrorResponse(error: unknown) {
       }[error.code],
       retryable: false,
     });
+    response.headers.set('x-allrice-brand-media-reason', error.code);
+    return response;
+  }
   return brandContentErrorResponse(error);
 }

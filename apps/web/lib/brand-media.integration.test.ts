@@ -141,7 +141,9 @@ import { POST as accountControl } from '../app/api/v1/d-entry/account/[operation
 import * as nativeBusiness from '../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/brand-media/workspace/route';
 import * as nativeContext from '../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/brand-media/workspace/context/route';
 import * as nativeEvents from '../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/brand-media/workspace/events/route';
+import * as nativeExport from '../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/brand-media/workspace/export/route';
 import * as nativeUpload from '../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/brand-media/workspace/files/route';
+import { readWorkbenchDeliverables } from '../../../packages/database/src/workbench-files.ts';
 import * as sessionListHttp from '../app/api/v1/sessions/route';
 
 const jpeg =
@@ -5487,6 +5489,260 @@ suite(
           await f.db`select id from allrice_knowledge_sources where organization_id=${a.context.organizationId} and publication_kind is not null`,
         ).toHaveLength(0);
         expect(imageProvider.generate).not.toHaveBeenCalled();
+      });
+
+      it('runs native workspace unschedule, publish with URL validation, export to deliverables, and unpublish end-to-end', async () => {
+        const a = await actor();
+        const { binding } = await install(a);
+        const policy = {
+          revision: randomUUID(),
+          defaultGeneration: '3.x',
+          selections: [
+            {
+              organizationId: a.context.organizationId,
+              personId: a.context.actor.id,
+            },
+          ],
+        };
+        await f.db`insert into allrice_settings(scope_type,key,value)
+          values('system','d_entry_rollout_policy',${f.db.json(policy)})
+          on conflict(scope_type,scope_id,key) do update set value=excluded.value`;
+        const selection = {
+          workspaceId: a.scope.workspaceId,
+          employeeInstanceId: a.scope.instanceId,
+        };
+        const thread = await createChatSession(a.context, selection, {
+          executionGeneration: '4.0',
+        });
+        const identity = await requireDEntryNativeIdentity(a.context, {
+          ...selection,
+          threadId: thread.id,
+        });
+        const nativeRoute = {
+          params: Promise.resolve({
+            panelEmployeeInstanceId: selection.employeeInstanceId,
+          }),
+        };
+        const nativePost = (path: string, body: object) => {
+          browser.token = a.token;
+          const query = new URLSearchParams({
+            workspaceId: selection.workspaceId,
+            threadId: thread.id,
+          });
+          return new Request(
+            `https://example.test/api/v1/d-entry/panels/${selection.employeeInstanceId}/brand-media/workspace${path}?${query}`,
+            {
+              method: 'POST',
+              headers: {
+                origin: 'https://example.test',
+                'content-type': 'application/json',
+                'x-allrice-organization-id': a.context.organizationId,
+                'x-allrice-workspace-id': selection.workspaceId,
+                'x-allrice-expected-viewer-id': a.context.actor.id,
+                'x-allrice-expected-session-id': a.context.sessionId!,
+                'x-allrice-module-binding-revision': String(binding.revision),
+                'x-allrice-employee-revision': String(
+                  identity.employeeRevision,
+                ),
+                'x-allrice-employee-version-id': identity.employeeVersionId,
+              },
+              body: JSON.stringify(body),
+            },
+          );
+        };
+
+        // Create topic, article, and attach body
+        const createdTopic = await nativeBusiness.POST(
+          nativePost('', {
+            operation: 'topic.add',
+            requestId: randomUUID(),
+            candidate: {
+              title: '春季品牌故事',
+              summary: '展示新品与用户口碑',
+            },
+            sourceRunId: null,
+            publicationPlatform: 'wechat',
+          }),
+          nativeRoute,
+        );
+        expect(createdTopic.status).toBe(200);
+        const { result: topicResult } = await createdTopic.json();
+        const started = await nativeBusiness.POST(
+          nativePost('', {
+            operation: 'article.start',
+            requestId: randomUUID(),
+            topicId: topicResult.topic.id,
+            expectedRevision: topicResult.topic.revision,
+            requirements: '简洁明了',
+            references: [],
+          }),
+          nativeRoute,
+        );
+        expect(started.status).toBe(200);
+        const { result: articleResult } = await started.json();
+        const art = articleResult.article as BrandMediaArticle;
+        const bodyPin = await file(a);
+        await f.db`update allrice_brand_media_articles set body_file=${f.db.json(bodyPin)},revision=revision+1 where id=${art.id}`;
+
+        // Schedule -> Unschedule -> Re-schedule
+        const scheduledRes = await nativeBusiness.POST(
+          nativePost('', {
+            operation: 'article.publication',
+            requestId: randomUUID(),
+            articleId: art.id,
+            expectedRevision: 2,
+            change: { action: 'schedule', schedule },
+          }),
+          nativeRoute,
+        );
+        expect(scheduledRes.status).toBe(200);
+        expect(
+          (await scheduledRes.json()).result.article.publication.state,
+        ).toBe('scheduled');
+
+        const unscheduledRes = await nativeBusiness.POST(
+          nativePost('', {
+            operation: 'article.publication',
+            requestId: randomUUID(),
+            articleId: art.id,
+            expectedRevision: 3,
+            change: { action: 'unschedule' },
+          }),
+          nativeRoute,
+        );
+        expect(unscheduledRes.status).toBe(200);
+        expect(
+          (await unscheduledRes.json()).result.article.publication.state,
+        ).toBe('draft');
+
+        // Draft cannot export
+        const draftExport = await nativeExport.POST(
+          nativePost('/export', {
+            articleId: art.id,
+            expectedRevision: 4,
+            requestId: randomUUID(),
+          }),
+          nativeRoute,
+        );
+        expect(draftExport.status).toBe(409);
+
+        // Re-schedule
+        const rescheduledRes = await nativeBusiness.POST(
+          nativePost('', {
+            operation: 'article.publication',
+            requestId: randomUUID(),
+            articleId: art.id,
+            expectedRevision: 4,
+            change: { action: 'schedule', schedule },
+          }),
+          nativeRoute,
+        );
+        expect(rescheduledRes.status).toBe(200);
+
+        // Invalid publish URL rejected (422)
+        const badPublish = await nativeBusiness.POST(
+          nativePost('', {
+            operation: 'article.publication',
+            requestId: randomUUID(),
+            articleId: art.id,
+            expectedRevision: 5,
+            change: {
+              action: 'publish',
+              links: { wechat: 'javascript:alert(1)', xiaohongshu: null },
+            },
+          }),
+          nativeRoute,
+        );
+        expect(badPublish.status).toBe(422);
+
+        // Valid publish with wechat link & null xiaohongshu
+        const publishedRes = await nativeBusiness.POST(
+          nativePost('', {
+            operation: 'article.publication',
+            requestId: randomUUID(),
+            articleId: art.id,
+            expectedRevision: 5,
+            change: {
+              action: 'publish',
+              links: {
+                wechat: 'https://mp.weixin.qq.com/s/spring-story',
+                xiaohongshu: null,
+              },
+            },
+          }),
+          nativeRoute,
+        );
+        expect(publishedRes.status).toBe(200);
+        expect(
+          (await publishedRes.json()).result.article.publication,
+        ).toMatchObject({
+          state: 'published',
+          links: {
+            wechat: 'https://mp.weixin.qq.com/s/spring-story',
+            xiaohongshu: null,
+          },
+        });
+
+        // Export to deliverables + idempotent replay
+        const exportReqId = randomUUID();
+        const exportRes = await nativeExport.POST(
+          nativePost('/export', {
+            articleId: art.id,
+            expectedRevision: 6,
+            requestId: exportReqId,
+          }),
+          nativeRoute,
+        );
+        expect(exportRes.status).toBe(200);
+        const exported = await exportRes.json();
+        expect(exported.replayed).toBe(false);
+        expect(exported.deliverable.fileName).toBe('春季品牌故事.md');
+
+        const replayRes = await nativeExport.POST(
+          nativePost('/export', {
+            articleId: art.id,
+            expectedRevision: 6,
+            requestId: exportReqId,
+          }),
+          nativeRoute,
+        );
+        expect(replayRes.status).toBe(200);
+        expect((await replayRes.json()).replayed).toBe(true);
+
+        // Appears in deliverables panel and is downloadable
+        const deliverables = await readWorkbenchDeliverables(a.context, {
+          workspaceId: a.scope.workspaceId,
+          employeeInstanceId: a.scope.instanceId,
+          category: 'artifact',
+        });
+        expect(
+          deliverables.files.some(
+            (item) => item.objectId === exported.deliverable.objectId,
+          ),
+        ).toBe(true);
+
+        // Unpublish -> returns to scheduled with links cleared
+        const unpublishedRes = await nativeBusiness.POST(
+          nativePost('', {
+            operation: 'article.publication',
+            requestId: randomUUID(),
+            articleId: art.id,
+            expectedRevision: 6,
+            change: { action: 'unpublish' },
+          }),
+          nativeRoute,
+        );
+        expect(unpublishedRes.status).toBe(200);
+        expect(
+          (await unpublishedRes.json()).result.article.publication,
+        ).toEqual({
+          state: 'scheduled',
+          schedule: {
+            plannedAt: '2026-11-24T12:00:00.000000Z',
+            timezone: 'Asia/Shanghai',
+          },
+          links: null,
+        });
       });
     });
   },

@@ -91,8 +91,11 @@
 .primary-button[data-variant='default']:enabled:hover {
   background: var(--dsw-static-neutral-900);
 }
-.help,
 .article-tools {
+  margin-inline-start: auto;
+  flex-wrap: wrap;
+}
+.help {
   margin-inline-start: auto;
 }
 .scroll-area {
@@ -496,9 +499,22 @@
   border-top: 1px solid var(--dsw-alias-border-l2);
 }
 .field {
+  position: relative;
   display: flex;
   flex-direction: column;
   gap: 6px;
+}
+.field-error {
+  color: var(--dsw-alias-state-error-primary);
+  font: var(--ar-font-caption);
+}
+.field-error:empty {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
 }
 .mobile-back {
   display: none;

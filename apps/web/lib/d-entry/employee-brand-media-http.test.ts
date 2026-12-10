@@ -13,6 +13,7 @@ import {
   DataAccessError,
   dEntryAccountPublicationDigest,
   withDEntryAccountHttpPublication,
+  EmployeeAccessBusyError,
   EmployeeModuleError,
   IdentityError,
 } from '@allrice/database';
@@ -24,6 +25,7 @@ import {
 import { GET as workspaceContext } from '../../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/brand-media/workspace/context/route';
 import { GET as events } from '../../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/brand-media/workspace/events/route';
 import { POST as upload } from '../../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/brand-media/workspace/files/route';
+import { POST as exportDeliverable } from '../../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/brand-media/workspace/export/route';
 import { resolvePortal } from '../portal/config';
 import {
   createPortalSession,
@@ -38,6 +40,7 @@ const ports = vi.hoisted(() => ({
   read: vi.fn(),
   listBrands: vi.fn<typeof Database.listBrandContentBrands>(),
   command: vi.fn(),
+  exportArticle: vi.fn<typeof Database.exportBrandMediaArticle>(),
   upload: vi.fn<typeof Database.uploadWorkbenchFile>(),
   qualify: vi.fn(),
   qualifyRead: vi.fn<typeof Database.requireDEntryBrandMediaReadAccess>(),
@@ -52,6 +55,7 @@ vi.mock('@allrice/database', async (original) => ({
   readBrandMedia: ports.read,
   listBrandContentBrands: ports.listBrands,
   commandBrandMediaUser: ports.command,
+  exportBrandMediaArticle: ports.exportArticle,
   uploadWorkbenchFile: ports.upload,
   requireDEntryBrandMediaReadAccess: ports.qualifyRead,
   isPlatformAdmin: ports.platformAdmin,
@@ -217,11 +221,20 @@ it('rejects a panel from a previous employee publication on every workspace endp
     POST(request('', publication), route),
     workspaceContext(request('/context'), route),
     events(request('/events'), route),
+    exportDeliverable(
+      request('/export', {
+        articleId: randomUUID(),
+        expectedRevision: 1,
+        requestId: randomUUID(),
+      }),
+      route,
+    ),
   ]))
     expect(response.status).toBe(403);
   expect(ports.read).not.toHaveBeenCalled();
   expect(ports.command).not.toHaveBeenCalled();
   expect(ports.observe).not.toHaveBeenCalled();
+  expect(ports.exportArticle).not.toHaveBeenCalled();
 });
 
 it('withholds a snapshot when one of its fixed sources loses access during the read', async () => {
@@ -656,4 +669,123 @@ it('rejects stream readiness for an account that has become a platform administr
     },
   );
   expect((await events(request('/events'), route)).status).toBe(403);
+});
+
+it('exports an article via /workspace/export with live binding rechecks and maps export errors cleanly', async () => {
+  const input = {
+    articleId: randomUUID(),
+    expectedRevision: 2,
+    requestId: randomUUID(),
+  };
+  const receipt = {
+    articleId: input.articleId,
+    articleRevision: 2,
+    sessionId: selection.threadId,
+    deliverable: {
+      objectId: randomUUID(),
+      versionId: randomUUID(),
+      seriesId: randomUUID(),
+      fileName: '测试稿件.md',
+      format: 'markdown' as const,
+      mediaType: 'text/markdown' as const,
+      sizeBytes: 120,
+      checksum: `sha256:${'a'.repeat(64)}` as const,
+      role: 'article' as const,
+    },
+    images: [],
+    replayed: false,
+  };
+  ports.exportArticle.mockResolvedValueOnce(receipt);
+  const req = request('/export', input);
+  const res = await exportDeliverable(req, route);
+  expect(res.status).toBe(200);
+  expect(await res.json()).toEqual(receipt);
+  expect(ports.exportArticle).toHaveBeenCalledWith(
+    context,
+    { ...input, ...target },
+    expect.anything(),
+    {
+      identity,
+      bindingRevision,
+      signal: req.signal,
+      assertLive: expect.any(Function),
+    },
+  );
+
+  // Forged workspaceId in body is rejected
+  expect(
+    (
+      await exportDeliverable(
+        request('/export', { ...input, workspaceId: selection.workspaceId }),
+        route,
+      )
+    ).status,
+  ).toBe(403);
+
+  // Missing body maps to 409 with clear Chinese error
+  ports.exportArticle.mockRejectedValueOnce(
+    new BrandMediaError('body_required'),
+  );
+  const noBody = await exportDeliverable(request('/export', input), route);
+  expect(noBody.status).toBe(409);
+  expect((await noBody.json()).error.message).toContain('暂无正文');
+
+  // Draft article maps to 409 with clear Chinese error
+  ports.exportArticle.mockRejectedValueOnce(
+    new BrandMediaError('export_requires_scheduled_or_published'),
+  );
+  const draftErr = await exportDeliverable(request('/export', input), route);
+  expect(draftErr.status).toBe(409);
+  expect((await draftErr.json()).error.message).toContain('排期');
+
+  // Storage quota exceeded maps to 413 with clear Chinese message
+  ports.exportArticle.mockRejectedValueOnce(
+    new DataAccessError('quota_exceeded'),
+  );
+  const quotaErr = await exportDeliverable(request('/export', input), route);
+  expect(quotaErr.status).toBe(413);
+  const quotaBody = await quotaErr.json();
+  expect(quotaBody.error.code).toBe('QUOTA_EXCEEDED');
+  expect(quotaBody.error.message).toContain('存储空间配额不足');
+
+  // File size over limit maps to 413 with export-specific Chinese message
+  ports.exportArticle.mockRejectedValueOnce(
+    new BrandMediaError('export_file_too_large'),
+  );
+  const tooLargeErr = await exportDeliverable(request('/export', input), route);
+  expect(tooLargeErr.status).toBe(413);
+  expect((await tooLargeErr.json()).error.message).toContain('文件大小上限');
+
+  // Unreadable article body maps to 409 with body-specific Chinese message & reason header
+  ports.exportArticle.mockRejectedValueOnce(
+    new BrandMediaError('body_text_unavailable'),
+  );
+  const badBodyErr = await exportDeliverable(request('/export', input), route);
+  expect(badBodyErr.status).toBe(409);
+  expect(badBodyErr.headers.get('x-allrice-brand-media-reason')).toBe(
+    'body_text_unavailable',
+  );
+  expect((await badBodyErr.json()).error.message).toContain('文章正文暂不可读');
+
+  // Request conflict exposes structured reason header so UI rotates requestId only when needed
+  ports.exportArticle.mockRejectedValueOnce(
+    new BrandMediaError('request_conflict'),
+  );
+  const reqConflictErr = await exportDeliverable(
+    request('/export', input),
+    route,
+  );
+  expect(reqConflictErr.status).toBe(409);
+  expect(reqConflictErr.headers.get('x-allrice-brand-media-reason')).toBe(
+    'request_conflict',
+  );
+
+  // Concurrency busy / lock contention maps to retryable 409 CONFLICT (never 413)
+  ports.exportArticle.mockRejectedValueOnce(new EmployeeAccessBusyError());
+  const busyErr = await exportDeliverable(request('/export', input), route);
+  expect(busyErr.status).toBe(409);
+  const busyBody = await busyErr.json();
+  expect(busyBody.error.code).toBe('CONFLICT');
+  expect(busyBody.error.retryable).toBe(true);
+  expect(busyBody.error.message).toContain('正在处理中');
 });

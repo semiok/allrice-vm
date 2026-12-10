@@ -20,6 +20,7 @@ import {
   TextShimmer,
 } from '@deepseek-ai/dsh-client-ui-primitives';
 import {
+  BrandMediaPublishedLinksInputSchema,
   BrandMediaPublicationPlatformSchema,
   platformFileMaximumBytes,
   type BrandMediaAiInput,
@@ -165,6 +166,29 @@ type Operation =
       requestId: string;
     }
   | {
+      kind: 'unschedule';
+      article: BrandMediaArticle;
+      fromCalendar?: boolean;
+      requestId: string;
+    }
+  | {
+      kind: 'publish';
+      article: BrandMediaArticle;
+      wechat: string;
+      xiaohongshu: string;
+      requestId: string;
+    }
+  | {
+      kind: 'unpublish';
+      article: BrandMediaArticle;
+      requestId: string;
+    }
+  | {
+      kind: 'export';
+      article: BrandMediaArticle;
+      requestId: string;
+    }
+  | {
       kind: 'upload';
       article: BrandMediaArticle;
       media: UploadKind;
@@ -193,6 +217,43 @@ function combineReferences(
 export type BrandMediaUploadRetry = {
   pending?: { fingerprint: string; requestId: string };
 };
+
+type ConflictProbe =
+  | {
+      token: number;
+      articleId: string;
+      reason?: string;
+      status: 'loading';
+    }
+  | {
+      token: number;
+      articleId: string;
+      reason?: string;
+      status: 'loaded';
+      article: BrandMediaArticle | null;
+    }
+  | {
+      token: number;
+      articleId: string;
+      reason?: string;
+      status: 'failed';
+    };
+
+function terminalConflictMessage(fresh: BrandMediaArticle | null) {
+  if (!fresh) {
+    return '文章已被删除，当前操作不再适用，请关闭弹窗查看最新列表。';
+  }
+  if (fresh.publication.state === 'draft') {
+    return '文章已更新为草稿，当前操作不再适用，请关闭弹窗查看最新状态。';
+  }
+  if (fresh.publication.state === 'scheduled') {
+    return '文章已更新为已排期，当前操作不再适用，请关闭弹窗查看最新状态。';
+  }
+  if (fresh.publication.state === 'published') {
+    return '文章已更新为已发布，当前操作不再适用，请关闭弹窗查看最新状态。';
+  }
+  return '文章状态或正文已更新，当前操作不再适用，请关闭弹窗查看最新状态。';
+}
 
 function message(error: unknown) {
   return error instanceof Error
@@ -276,6 +337,38 @@ function scheduledTime(publication: BrandMediaPublication, timezone: string) {
   return localDate(date, timezone) + 'T' + time;
 }
 
+function validatePublishedLink(raw: string): {
+  value: string | null;
+  error: string;
+} {
+  const trimmed = raw.trim();
+  if (!trimmed) return { value: null, error: '' };
+  const parsed =
+    BrandMediaPublishedLinksInputSchema.shape.wechat.safeParse(trimmed);
+  if (!parsed.success) {
+    return {
+      value: null,
+      error: '请输入以 http:// 或 https:// 开头的有效链接（不可包含空格）。',
+    };
+  }
+  return { value: parsed.data, error: '' };
+}
+
+function formatScheduledSummary(
+  publication: BrandMediaPublication,
+  timezone: string,
+) {
+  if (!publication.schedule) return '';
+  return new Intl.DateTimeFormat('zh-CN', {
+    timeZone: timezone,
+    month: 'numeric',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    hourCycle: 'h23',
+  }).format(new Date(publication.schedule.plannedAt));
+}
+
 function compactDay(day: string) {
   return day.slice(5).split('-').map(Number).join('/');
 }
@@ -318,6 +411,7 @@ function BrandCalendar({
   timezone,
   setMonth,
   openArticle,
+  unschedule,
   rowsRef,
   pendingRows,
   pending,
@@ -328,6 +422,7 @@ function BrandCalendar({
   timezone: string;
   setMonth: (month: string) => void;
   openArticle: (id: string) => void;
+  unschedule: (article: BrandMediaArticle) => void;
   rowsRef: React.Ref<HTMLDivElement>;
   pendingRows?: number[];
   pending: boolean;
@@ -390,23 +485,44 @@ function BrandCalendar({
                 </div>
                 <div>
                   {scheduled.length ? (
-                    scheduled.map(({ article, time }) => (
-                      <div className={css['calendar-card']} key={article.id}>
-                        <small>
-                          {Number(time.slice(8, 10))} 日 {time.slice(11)}
-                        </small>
-                        <Button
-                          className={css['record-button']}
-                          onClick={() => openArticle(article.id)}
+                    scheduled.map(({ article, time }) => {
+                      const titleId = `brand-calendar-article-${article.id}`;
+                      return (
+                        <article
+                          className={css['calendar-card']}
+                          aria-label={article.title}
+                          key={article.id}
                         >
-                          {article.title}
-                        </Button>
-                        <span className={css.actions}>
-                          <PublicationTag state={article.publication.state} />
-                          <PublicationLinks publication={article.publication} />
-                        </span>
-                      </div>
-                    ))
+                          <small>
+                            {Number(time.slice(8, 10))} 日 {time.slice(11)}
+                          </small>
+                          <Button
+                            id={titleId}
+                            className={css['record-button']}
+                            onClick={() => openArticle(article.id)}
+                          >
+                            {article.title}
+                          </Button>
+                          <span className={css.actions}>
+                            <PublicationTag state={article.publication.state} />
+                            <PublicationLinks
+                              publication={article.publication}
+                            />
+                            {article.publication.state === 'scheduled' && (
+                              <Button
+                                size="sm"
+                                variant="outline"
+                                aria-describedby={titleId}
+                                data-brand-media-return={`calendar-unschedule-${article.id}`}
+                                onClick={() => unschedule(article)}
+                              >
+                                取消排期
+                              </Button>
+                            )}
+                          </span>
+                        </article>
+                      );
+                    })
                   ) : (
                     <p className={css.empty}>这周没有排期</p>
                   )}
@@ -421,12 +537,17 @@ function BrandCalendar({
 
 function ArticleDetail({
   article,
+  timezone,
   panel,
   client,
   fileAccess: access,
   sourceDenied,
   onBack,
   schedule,
+  unschedule,
+  publish,
+  unpublish,
+  exportDeliverable,
   upload,
   addImage,
   instructions,
@@ -438,14 +559,20 @@ function ArticleDetail({
   aiEnabled,
   aiStatus,
   pendingBodyHeight,
+  dialogOpen,
 }: {
   article: BrandMediaArticle;
+  timezone: string;
   panel: EmployeePluginPanel;
   client: ReturnType<typeof createEmployeeBrandMediaClient>;
   fileAccess: ReturnType<typeof useBrandMediaFileAccess>;
   sourceDenied: (cause: unknown) => void;
   onBack: () => void;
   schedule: () => void;
+  unschedule: () => void;
+  publish: () => void;
+  unpublish: () => void;
+  exportDeliverable: () => void;
   upload: (media: UploadKind, manualOnly?: boolean) => void;
   addImage: () => void;
   instructions: string;
@@ -457,6 +584,7 @@ function ArticleDetail({
   aiEnabled: boolean;
   aiStatus: (run: BrandMediaAiRun | undefined) => ReactNode;
   pendingBodyHeight?: number;
+  dialogOpen: boolean;
 }) {
   const { objectId, checksum } = article.body ?? {};
   const { denied, epoch } = article.body
@@ -483,8 +611,18 @@ function ArticleDetail({
   const [fileError, setFileError] = useState('');
   const loadedDraft = aiRuns.find(({ input }) => input.operation === 'draft');
   const title = useRef<HTMLHeadingElement>(null);
+  const dialogOpenRef = useRef(dialogOpen);
+  dialogOpenRef.current = dialogOpen;
   useEffect(() => {
-    title.current?.focus({ preventScroll: true });
+    if (
+      dialogOpenRef.current ||
+      !title.current ||
+      title.current.closest('[aria-hidden="true"]') ||
+      title.current.ownerDocument.querySelector('[data-brand-media-dialog]')
+    ) {
+      return;
+    }
+    title.current.focus({ preventScroll: true });
   }, [article.id]);
   const writable = article.publication.state !== 'published';
   async function copyBody() {
@@ -557,6 +695,11 @@ function ArticleDetail({
         </Button>
         <PublicationTag state={article.publication.state} />
         <small>版本 {article.revision}</small>
+        {article.publication.schedule && (
+          <small>
+            排期 {formatScheduledSummary(article.publication, timezone)}
+          </small>
+        )}
         <PublicationLinks publication={article.publication} />
         <span className={css['article-tools']}>
           {article.body && (
@@ -564,7 +707,22 @@ function ArticleDetail({
               {copied ? '已复制' : '复制正文'}
             </Button>
           )}
-          {writable && (
+          {(article.publication.state === 'scheduled' ||
+            article.publication.state === 'published') && (
+            <Button
+              size="sm"
+              variant={
+                article.publication.state === 'published'
+                  ? 'primary'
+                  : 'outline'
+              }
+              data-brand-media-return="export"
+              onClick={exportDeliverable}
+            >
+              导出为交付成果
+            </Button>
+          )}
+          {article.publication.state === 'draft' && (
             <Button
               size="sm"
               variant="primary"
@@ -574,6 +732,44 @@ function ArticleDetail({
               排期
             </Button>
           )}
+          {article.publication.state === 'scheduled' && (
+            <>
+              <Button
+                size="sm"
+                variant="outline"
+                data-brand-media-return="schedule"
+                onClick={schedule}
+              >
+                排期
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                data-brand-media-return="unschedule"
+                onClick={unschedule}
+              >
+                取消排期
+              </Button>
+              <Button
+                size="sm"
+                variant="primary"
+                data-brand-media-return="publish"
+                onClick={publish}
+              >
+                标记已发布
+              </Button>
+            </>
+          )}
+          {article.publication.state === 'published' && (
+            <Button
+              size="sm"
+              variant="outline"
+              data-brand-media-return="unpublish"
+              onClick={unpublish}
+            >
+              撤回发布
+            </Button>
+          )}
         </span>
       </div>
       <div
@@ -581,7 +777,7 @@ function ArticleDetail({
         data-brand-media-article-body
         style={{ minBlockSize: bodyPending ? pendingBodyHeight : undefined }}
       >
-        <h2 ref={title} tabIndex={-1}>
+        <h2 ref={title} tabIndex={-1} data-brand-media-article-heading="">
           {article.title}
         </h2>
         {body?.kind === 'text' ? (
@@ -906,6 +1102,16 @@ function BrandMediaWorkspaceContent({
   const [operation, setOperation] = useState<Operation>();
   const [busy, setBusy] = useState(false);
   const [needsRevision, setNeedsRevision] = useState(false);
+  const [conflictProbe, setConflictProbe] = useState<ConflictProbe>();
+  const conflictTokenRef = useRef(0);
+  const conflictProbeAbortRef = useRef<AbortController | undefined>(undefined);
+  const resetConflictProbe = useCallback(() => {
+    conflictTokenRef.current += 1;
+    conflictProbeAbortRef.current?.abort();
+    conflictProbeAbortRef.current = undefined;
+    setConflictProbe(undefined);
+  }, []);
+  useEffect(() => () => conflictProbeAbortRef.current?.abort(), []);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [savedTopic, setSavedTopic] = useState<BrandMediaWorkspaceTopic>();
@@ -928,8 +1134,14 @@ function BrandMediaWorkspaceContent({
   const composition = useBrandMediaComposition();
   const focusArticle = useRef<HTMLElement | null>(null);
   const pendingTopicFocus = useRef<string | undefined>(undefined);
+  const pendingTransitionFocus = useRef<
+    'article' | 'calendar' | 'list' | undefined
+  >(undefined);
   const inFlight = useRef(false);
   const topicFormId = useId();
+  const publishFormId = useId();
+  const publishWechatErrorId = useId();
+  const publishXhsErrorId = useId();
 
   const rememberPosition = useCallback(() => {
     const scroller = scrollArea.current;
@@ -1067,6 +1279,9 @@ function BrandMediaWorkspaceContent({
       // Retire this resource key before any retry can join an older request.
       refresh(['article'], new Set([visibleArticle.id]));
       setDeniedArticle({ view: visibleArticle, message: message(cause) });
+      setError('');
+      setNeedsRevision(false);
+      resetConflictProbe();
       setRewriteDrafts((current) =>
         withoutRewriteDraft(current, visibleArticle.id),
       );
@@ -1078,7 +1293,7 @@ function BrandMediaWorkspaceContent({
           : current,
       );
     },
-    [articlePanel.signal, refresh, visibleArticle],
+    [articlePanel.signal, refresh, resetConflictProbe, visibleArticle],
   );
   const observedImage = ai.runs.find(
     ({ input }) => input.operation === 'image' && input.articleId === selected,
@@ -1176,6 +1391,24 @@ function BrandMediaWorkspaceContent({
       pendingTopicFocus.current = undefined;
       return created;
     }
+    if (pendingTransitionFocus.current === 'article') {
+      const heading = root?.querySelector<HTMLElement>(
+        '[data-brand-media-article-heading]',
+      );
+      if (heading?.isConnected) return heading;
+    }
+    if (pendingTransitionFocus.current === 'calendar') {
+      const activeTab = root?.querySelector<HTMLElement>(
+        '[role="tab"][aria-selected="true"]',
+      );
+      if (activeTab?.isConnected) return activeTab;
+    }
+    if (pendingTransitionFocus.current === 'list') {
+      const listControl =
+        root?.querySelector<HTMLElement>('[data-brand-media-filter]') ??
+        root?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]');
+      if (listControl?.isConnected) return listControl;
+    }
     if (trigger?.isConnected) return trigger;
     const control = trigger?.dataset.brandMediaReturn;
     return (
@@ -1188,6 +1421,40 @@ function BrandMediaWorkspaceContent({
       null
     );
   }, []);
+
+  useEffect(() => {
+    if (operation || !pendingTransitionFocus.current) return;
+    const targetKind = pendingTransitionFocus.current;
+    const frame = requestAnimationFrame(() => {
+      if (panel.signal.aborted) return;
+      const root = surface.current;
+      const target =
+        targetKind === 'article'
+          ? (root?.querySelector<HTMLElement>(
+              '[data-brand-media-article-heading]',
+            ) ??
+            root?.querySelector<HTMLElement>(
+              '[role="tab"][aria-selected="true"]',
+            ))
+          : targetKind === 'list'
+            ? (root?.querySelector<HTMLElement>('[data-brand-media-filter]') ??
+              root?.querySelector<HTMLElement>(
+                '[role="tab"][aria-selected="true"]',
+              ))
+            : root?.querySelector<HTMLElement>(
+                '[role="tab"][aria-selected="true"]',
+              );
+      const active = document.activeElement;
+      if (
+        target?.isConnected &&
+        (!active || active === document.body || !active.isConnected)
+      ) {
+        target.focus({ preventScroll: true });
+      }
+      pendingTransitionFocus.current = undefined;
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [operation, article?.revision, list, tab, panel.signal]);
 
   useEffect(() => {
     const button = surface.current?.querySelector<HTMLButtonElement>(
@@ -1246,17 +1513,143 @@ function BrandMediaWorkspaceContent({
     setCursor(next);
   }
 
+  function markDeletedConflict(
+    targetArticle: BrandMediaArticle,
+    reason?: string,
+  ) {
+    conflictProbeAbortRef.current?.abort();
+    conflictProbeAbortRef.current = undefined;
+    const token = ++conflictTokenRef.current;
+    setNeedsRevision(true);
+    setConflictProbe({
+      token,
+      articleId: targetArticle.id,
+      reason,
+      status: 'loaded',
+      article: null,
+    });
+    refresh(['articles', 'calendar'], new Set([targetArticle.id]));
+  }
+
+  function probeConflict(targetArticle: BrandMediaArticle, reason?: string) {
+    conflictProbeAbortRef.current?.abort();
+    const controller = new AbortController();
+    conflictProbeAbortRef.current = controller;
+    const activeSignal = AbortSignal.any([panel.signal, controller.signal]);
+    const token = ++conflictTokenRef.current;
+    setNeedsRevision(true);
+    setConflictProbe({
+      token,
+      articleId: targetArticle.id,
+      reason,
+      status: 'loading',
+    });
+    void (async () => {
+      try {
+        await reads.invalidate(
+          ['article', 'articles', 'calendar'],
+          new Set([targetArticle.id]),
+        );
+        if (activeSignal.aborted || conflictTokenRef.current !== token) return;
+        const result = await reads.read(
+          { view: 'article', articleId: targetArticle.id },
+          activeSignal,
+        );
+        if (activeSignal.aborted || conflictTokenRef.current !== token) return;
+        const fresh = result.view === 'article' ? result.article : null;
+        setConflictProbe({
+          token,
+          articleId: targetArticle.id,
+          reason,
+          status: 'loaded',
+          article: fresh,
+        });
+        rememberPosition();
+        setRevision((current) => ({
+          ...current,
+          articles: current.articles + 1,
+          calendar: current.calendar + 1,
+          ...(activeArticle.current?.id === targetArticle.id
+            ? { article: current.article + 1 }
+            : {}),
+        }));
+      } catch (cause) {
+        if (activeSignal.aborted || conflictTokenRef.current !== token) return;
+        if (cause instanceof EmployeePluginUnavailableError) {
+          panel.returnToChat();
+          return;
+        }
+        // Check 404 BEFORE brandMediaSourceDenied (which also includes 404) so
+        // concurrently deleted articles enter the explicit deleted terminal state
+        // and refresh the list/calendar instead of leaving stale rows behind.
+        if (
+          cause instanceof EmployeeBrandMediaRequestError &&
+          cause.status === 404
+        ) {
+          setConflictProbe({
+            token,
+            articleId: targetArticle.id,
+            reason,
+            status: 'loaded',
+            article: null,
+          });
+          rememberPosition();
+          setRevision((current) => ({
+            ...current,
+            articles: current.articles + 1,
+            calendar: current.calendar + 1,
+          }));
+          return;
+        }
+        if (brandMediaSourceDenied(cause)) {
+          if (activeArticle.current?.id === targetArticle.id) {
+            denyArticle(cause);
+          } else {
+            resetConflictProbe();
+            setNeedsRevision(false);
+            setOperation(undefined);
+            setError(message(cause));
+            refresh(['articles', 'calendar']);
+          }
+          return;
+        }
+        setConflictProbe({
+          token,
+          articleId: targetArticle.id,
+          reason,
+          status: 'failed',
+        });
+      }
+    })();
+  }
+
   function openOperation(next: Operation) {
-    if (!operation) pendingTopicFocus.current = undefined;
+    if (!operation) {
+      pendingTopicFocus.current = undefined;
+      pendingTransitionFocus.current = undefined;
+    }
     setError('');
     setNeedsRevision(false);
+    resetConflictProbe();
     setOperation(next);
   }
 
   function closeOperation() {
     if (inFlight.current) return;
+    const deletedSelectedId =
+      conflictProbe?.status === 'loaded' &&
+      conflictProbe.article === null &&
+      activeArticle.current?.id === conflictProbe.articleId
+        ? conflictProbe.articleId
+        : undefined;
+    if (deletedSelectedId) {
+      pendingTransitionFocus.current = 'list';
+      setSelected(undefined);
+      refresh(['article'], new Set([deletedSelectedId]));
+    }
     setError('');
     setNeedsRevision(false);
+    resetConflictProbe();
     setOperation(undefined);
   }
 
@@ -1432,6 +1825,68 @@ function BrandMediaWorkspaceContent({
       }
       return;
     }
+    if (operation.kind === 'export') {
+      try {
+        const exported = await panel.write((target) => {
+          const active = createEmployeeBrandMediaClient({
+            ...target,
+            loginSessionId,
+          });
+          return active.exportDeliverable({
+            articleId: operation.article.id,
+            expectedRevision: operation.article.revision,
+            requestId: operation.requestId,
+          });
+        });
+        panel.signal.throwIfAborted();
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(new Event('allrice:workbench-files-changed'));
+        }
+        if (!ownsView()) return;
+        const imageSuffix =
+          exported.images.length > 0
+            ? `及 ${exported.images.length} 张配图`
+            : '';
+        setNotice(
+          `已导出为交付成果：${exported.deliverable.fileName}${imageSuffix}，可在对话「交付成果」和个人文件台查看下载。`,
+        );
+        setOperation(undefined);
+      } catch (error) {
+        if (!panel.signal.aborted) {
+          if (ownsView()) setError(message(error));
+          if (
+            error instanceof EmployeeBrandMediaRequestError &&
+            error.status === 404
+          ) {
+            if (ownsView()) {
+              markDeletedConflict(operation.article, error.reason);
+            } else {
+              refresh(
+                ['articles', 'calendar'],
+                submittedView ? new Set([submittedView.id]) : undefined,
+              );
+            }
+          } else if (
+            error instanceof EmployeeBrandMediaRequestError &&
+            error.status === 409 &&
+            !error.retryable
+          ) {
+            if (ownsView()) {
+              probeConflict(operation.article, error.reason);
+            } else {
+              refresh(
+                ['article', 'articles', 'calendar'],
+                submittedView ? new Set([submittedView.id]) : undefined,
+              );
+            }
+          }
+        }
+      } finally {
+        inFlight.current = false;
+        if (!panel.signal.aborted) setBusy(false);
+      }
+      return;
+    }
     let submittedUpload: BrandMediaUploadRetry['pending'];
     try {
       const { result } = await panel.write(async (target) => {
@@ -1488,6 +1943,35 @@ function BrandMediaWorkspaceContent({
                   : localSchedule(operation.value, timezone),
             },
           });
+        if (kind === 'unschedule')
+          return active.command({
+            ...identity,
+            operation: 'article.publication',
+            change: { action: 'unschedule' },
+          });
+        if (kind === 'publish') {
+          const wechat = validatePublishedLink(operation.wechat);
+          const xiaohongshu = validatePublishedLink(operation.xiaohongshu);
+          if (wechat.error) throw Error(wechat.error);
+          if (xiaohongshu.error) throw Error(xiaohongshu.error);
+          return active.command({
+            ...identity,
+            operation: 'article.publication',
+            change: {
+              action: 'publish',
+              links: {
+                wechat: wechat.value,
+                xiaohongshu: xiaohongshu.value,
+              },
+            },
+          });
+        }
+        if (kind === 'unpublish')
+          return active.command({
+            ...identity,
+            operation: 'article.publication',
+            change: { action: 'unpublish' },
+          });
         if (
           operation.media === 'reference' &&
           operation.referenceSource !== 'upload'
@@ -1541,6 +2025,16 @@ function BrandMediaWorkspaceContent({
         delete uploadRetry.pending;
       panel.signal.throwIfAborted();
       if (result.kind === 'article') {
+        if (
+          operation.kind === 'unschedule' ||
+          operation.kind === 'publish' ||
+          operation.kind === 'unpublish'
+        ) {
+          pendingTransitionFocus.current =
+            operation.kind === 'unschedule' && operation.fromCalendar
+              ? 'calendar'
+              : 'article';
+        }
         refresh(
           operation.kind === 'topic'
             ? ['topics', 'articles', 'article', 'calendar']
@@ -1549,7 +2043,8 @@ function BrandMediaWorkspaceContent({
         );
         if (!ownsView()) return;
         setSavedTopic(undefined);
-        openArticle(result.article.id);
+        if (!(operation.kind === 'unschedule' && operation.fromCalendar))
+          openArticle(result.article.id);
       }
       if (result.kind === 'topic' && operation.kind === 'add-topic') {
         await reads.invalidate(['topics']);
@@ -1567,7 +2062,13 @@ function BrandMediaWorkspaceContent({
             ? '稿件草稿已建立。'
             : operation.kind === 'schedule'
               ? '排期已保存。'
-              : uploadLabels[operation.media] + '已添加。',
+              : operation.kind === 'unschedule'
+                ? '排期已取消，文章已退回草稿。'
+                : operation.kind === 'publish'
+                  ? '已标记为已发布。'
+                  : operation.kind === 'unpublish'
+                    ? '已撤回发布，文章回到已排期状态。'
+                    : uploadLabels[operation.media] + '已添加。',
       );
       setOperation(undefined);
     } catch (error) {
@@ -1575,16 +2076,43 @@ function BrandMediaWorkspaceContent({
         if (ownsView()) setError(message(error));
         if (
           error instanceof EmployeeBrandMediaRequestError &&
-          error.status === 409
+          error.status === 404
         ) {
-          if (operation.kind !== 'add-topic' && ownsView())
-            setNeedsRevision(true);
-          refresh(
-            operation.kind === 'topic'
-              ? ['topics']
-              : ['article', 'articles', 'calendar'],
-            submittedView ? new Set([submittedView.id]) : undefined,
-          );
+          if (
+            operation.kind !== 'add-topic' &&
+            operation.kind !== 'topic' &&
+            ownsView()
+          ) {
+            markDeletedConflict(operation.article, error.reason);
+          } else {
+            refresh(
+              operation.kind === 'topic'
+                ? ['topics']
+                : ['articles', 'calendar'],
+              submittedView ? new Set([submittedView.id]) : undefined,
+            );
+          }
+        } else if (
+          error instanceof EmployeeBrandMediaRequestError &&
+          error.status === 409 &&
+          !error.retryable
+        ) {
+          if (
+            operation.kind !== 'add-topic' &&
+            operation.kind !== 'topic' &&
+            ownsView()
+          ) {
+            probeConflict(operation.article, error.reason);
+          } else {
+            if (operation.kind !== 'add-topic' && ownsView())
+              setNeedsRevision(true);
+            refresh(
+              operation.kind === 'topic'
+                ? ['topics']
+                : ['article', 'articles', 'calendar'],
+              submittedView ? new Set([submittedView.id]) : undefined,
+            );
+          }
         }
       }
     } finally {
@@ -1594,6 +2122,13 @@ function BrandMediaWorkspaceContent({
   }
 
   const manualTopic = operation?.kind === 'add-topic' ? operation : undefined;
+  const publishOp = operation?.kind === 'publish' ? operation : undefined;
+  const publishWechatCheck = publishOp
+    ? validatePublishedLink(publishOp.wechat)
+    : undefined;
+  const publishXhsCheck = publishOp
+    ? validatePublishedLink(publishOp.xiaohongshu)
+    : undefined;
   const retryingImage =
     operation?.kind === 'ai' &&
     operation.input.operation === 'image' &&
@@ -1611,15 +2146,25 @@ function BrandMediaWorkspaceContent({
       ? '从选题创建稿件'
       : operation?.kind === 'schedule'
         ? '修改排期'
-        : operation?.kind === 'ai'
-          ? { topics: 'AI 生成选题', draft: 'AI 撰稿', image: '加配图' }[
-              operation.input.operation
-            ]
-          : operation?.kind === 'upload'
-            ? operation.media === 'image'
-              ? '加配图'
-              : '添加参考资料'
-            : '使用说明';
+        : operation?.kind === 'unschedule'
+          ? '取消排期'
+          : operation?.kind === 'publish'
+            ? '标记已发布'
+            : operation?.kind === 'unpublish'
+              ? '撤回发布'
+              : operation?.kind === 'export'
+                ? '导出为交付成果'
+                : operation?.kind === 'ai'
+                  ? {
+                      topics: 'AI 生成选题',
+                      draft: 'AI 撰稿',
+                      image: '加配图',
+                    }[operation.input.operation]
+                  : operation?.kind === 'upload'
+                    ? operation.media === 'image'
+                      ? '加配图'
+                      : '添加参考资料'
+                    : '使用说明';
   const action = manualTopic
     ? '保存选题'
     : operation?.kind === 'topic'
@@ -1630,11 +2175,23 @@ function BrandMediaWorkspaceContent({
           : '开始生成'
         : operation?.kind === 'schedule'
           ? '保存排期'
-          : '添加';
+          : operation?.kind === 'unschedule'
+            ? '确认取消排期'
+            : operation?.kind === 'publish'
+              ? '确认已发布'
+              : operation?.kind === 'unpublish'
+                ? '确认撤回发布'
+                : operation?.kind === 'export'
+                  ? '确认导出'
+                  : '添加';
+  const busyAction = operation?.kind === 'export' ? '正在导出…' : '正在保存…';
   const invalid =
     (manualTopic &&
       (!manualTopic.title.trim() || !manualTopic.summary.trim())) ||
     (operation?.kind === 'schedule' && !operation.value) ||
+    (publishOp &&
+      Boolean(publishWechatCheck?.error || publishXhsCheck?.error)) ||
+    (operation?.kind === 'export' && !operation.article.body) ||
     (operation?.kind === 'upload' &&
       (operation.media === 'reference' && operation.referenceSource !== 'upload'
         ? !operation.materials?.length
@@ -1649,16 +2206,141 @@ function BrandMediaWorkspaceContent({
               operation.input.articleId,
               operation.input.requestId,
             ))));
+  const hasActiveConflictProbe = Boolean(
+    operation &&
+    'article' in operation &&
+    operation.article &&
+    conflictProbe &&
+    conflictProbe.articleId === operation.article.id,
+  );
+  // Once a conflict probe is active for this dialog's article, treat it as the
+  // sole source of truth: return undefined while loading/failed so stale
+  // background article state never flashes an outdated「按最新版本继续」button
+  // or hides「重新读取最新版本」.
+  const refreshedArticle =
+    operation && 'article' in operation && operation.article
+      ? hasActiveConflictProbe
+        ? conflictProbe?.status === 'loaded'
+          ? (conflictProbe.article ?? undefined)
+          : undefined
+        : article?.id === operation.article.id
+          ? article
+          : operation.kind === 'unschedule' &&
+              operation.fromCalendar &&
+              list?.view === 'calendar'
+            ? list.items.find((item) => item.id === operation.article.id)
+            : undefined
+      : undefined;
   const latestArticle =
     operation &&
-    article &&
+    refreshedArticle &&
+    'article' in operation &&
+    operation.article &&
+    refreshedArticle.id === operation.article.id &&
+    refreshedArticle.revision !== operation.article.revision &&
     (operation.kind === 'schedule' ||
-      operation.kind === 'upload' ||
-      (operation.kind === 'ai' && operation.input.operation === 'image')) &&
-    article.id === operation.article?.id &&
-    article.publication.state !== 'published'
-      ? article
+    operation.kind === 'upload' ||
+    (operation.kind === 'ai' && operation.input.operation === 'image')
+      ? refreshedArticle.publication.state !== 'published'
+      : operation.kind === 'unschedule' || operation.kind === 'publish'
+        ? refreshedArticle.publication.state === 'scheduled'
+        : operation.kind === 'unpublish'
+          ? refreshedArticle.publication.state === 'published'
+          : operation.kind === 'export'
+            ? (refreshedArticle.publication.state === 'scheduled' ||
+                refreshedArticle.publication.state === 'published') &&
+              Boolean(refreshedArticle.body)
+            : false)
+      ? refreshedArticle
       : undefined;
+  const conflictRefreshFailed = Boolean(
+    operation &&
+    'article' in operation &&
+    operation.article &&
+    conflictProbe?.status === 'failed' &&
+    conflictProbe.articleId === operation.article.id,
+  );
+
+  useEffect(() => {
+    if (
+      !needsRevision ||
+      !operation ||
+      !('article' in operation) ||
+      !operation.article ||
+      conflictProbe?.status !== 'loaded' ||
+      conflictProbe.articleId !== operation.article.id
+    ) {
+      return;
+    }
+    const fresh = conflictProbe.article;
+    if (fresh && fresh.revision === operation.article.revision) {
+      // Same revision -> non-version 409; release lock. Only rotate requestId
+      // when the server explicitly signaled request_conflict so other retries
+      // (e.g. body_text_unavailable) preserve idempotency.
+      setNeedsRevision(false);
+      setConflictProbe(undefined);
+      if (
+        conflictProbe.reason === 'request_conflict' &&
+        (operation.kind === 'schedule' ||
+          operation.kind === 'unschedule' ||
+          operation.kind === 'publish' ||
+          operation.kind === 'unpublish' ||
+          operation.kind === 'export' ||
+          operation.kind === 'upload')
+      ) {
+        setOperation({ ...operation, requestId: crypto.randomUUID() });
+      }
+      return;
+    }
+    if (!latestArticle) {
+      setError(terminalConflictMessage(fresh));
+    }
+  }, [needsRevision, operation, conflictProbe, latestArticle]);
+
+  // Keep keyboard focus inside the open dialog and move focus directly to newly
+  // surfaced recovery buttons (adopt / retry refresh) instead of leaving it on
+  // the close button or document.body.
+  useEffect(() => {
+    if (!operation || busy) return;
+    const dialog = surface.current?.ownerDocument.querySelector<HTMLElement>(
+      '[data-brand-media-dialog]',
+    );
+    if (!dialog) return;
+    const active = surface.current?.ownerDocument.activeElement;
+    const inTextControl =
+      active instanceof HTMLInputElement ||
+      active instanceof HTMLTextAreaElement ||
+      active instanceof HTMLSelectElement;
+    const recoveryTarget =
+      dialog.querySelector<HTMLElement>(
+        '[data-brand-media-adopt-revision]:not([disabled])',
+      ) ??
+      dialog.querySelector<HTMLElement>(
+        '[data-brand-media-conflict-retry]:not([disabled])',
+      );
+    if (recoveryTarget && !inTextControl && active !== recoveryTarget) {
+      recoveryTarget.focus({ preventScroll: true });
+      return;
+    }
+    if (active instanceof Element && dialog.contains(active)) return;
+    const target =
+      dialog.querySelector<HTMLElement>(
+        '[data-modal-autofocus]:not([disabled])',
+      ) ?? dialog.querySelector<HTMLElement>('button:not([disabled])');
+    target?.focus({ preventScroll: true });
+  }, [
+    operation,
+    busy,
+    needsRevision,
+    conflictRefreshFailed,
+    latestArticle,
+    error,
+  ]);
+
+  function retryConflictRefresh() {
+    if (!operation || !('article' in operation) || !operation.article) return;
+    probeConflict(operation.article, conflictProbe?.reason);
+  }
 
   function adoptRevision() {
     if (!operation || !latestArticle) return;
@@ -1673,10 +2355,18 @@ function BrandMediaWorkspaceContent({
           requestId,
         },
       });
-    else if (operation.kind === 'schedule' || operation.kind === 'upload')
+    else if (
+      operation.kind === 'schedule' ||
+      operation.kind === 'unschedule' ||
+      operation.kind === 'publish' ||
+      operation.kind === 'unpublish' ||
+      operation.kind === 'export' ||
+      operation.kind === 'upload'
+    )
       setOperation({ ...operation, article: latestArticle, requestId });
     setError('');
     setNeedsRevision(false);
+    resetConflictProbe();
   }
 
   function editTopic(
@@ -1883,6 +2573,14 @@ function BrandMediaWorkspaceContent({
             setMonth(next);
           }}
           openArticle={openArticle}
+          unschedule={(targetArticle) =>
+            openOperation({
+              kind: 'unschedule',
+              article: targetArticle,
+              fromCalendar: true,
+              requestId: crypto.randomUUID(),
+            })
+          }
           rowsRef={collectionRows}
           pendingRows={position?.rows}
           pending={collectionPending}
@@ -2138,8 +2836,10 @@ function BrandMediaWorkspaceContent({
           {article && (
             <ArticleDetail
               key={article.id}
+              dialogOpen={Boolean(operation)}
               pendingBodyHeight={position?.bodyHeight}
               article={article}
+              timezone={timezone}
               client={articleClient}
               panel={articlePanel}
               fileAccess={fileAccess}
@@ -2208,6 +2908,36 @@ function BrandMediaWorkspaceContent({
                   requestId: crypto.randomUUID(),
                 })
               }
+              unschedule={() =>
+                openOperation({
+                  kind: 'unschedule',
+                  article,
+                  requestId: crypto.randomUUID(),
+                })
+              }
+              publish={() =>
+                openOperation({
+                  kind: 'publish',
+                  article,
+                  wechat: '',
+                  xiaohongshu: '',
+                  requestId: crypto.randomUUID(),
+                })
+              }
+              unpublish={() =>
+                openOperation({
+                  kind: 'unpublish',
+                  article,
+                  requestId: crypto.randomUUID(),
+                })
+              }
+              exportDeliverable={() =>
+                openOperation({
+                  kind: 'export',
+                  article,
+                  requestId: crypto.randomUUID(),
+                })
+              }
               upload={(media, manualOnly) =>
                 openOperation({
                   kind: 'upload',
@@ -2236,6 +2966,35 @@ function BrandMediaWorkspaceContent({
         } else if (event.key === 'Escape' && event.repeat) {
           event.stopPropagation();
           event.preventDefault();
+        }
+      }}
+      onKeyDown={(event) => {
+        if (event.key !== 'Escape') return;
+        const hasDialog = Boolean(
+          operation ||
+          event.currentTarget.ownerDocument.querySelector(
+            '[data-brand-media-dialog]',
+          ),
+        );
+        if (!hasDialog) return;
+        event.stopPropagation();
+        if (
+          operation &&
+          !busy &&
+          !event.defaultPrevented &&
+          !event.repeat &&
+          !event.shiftKey &&
+          !event.ctrlKey &&
+          !event.altKey &&
+          !event.metaKey &&
+          !composition.current?.guards(event.nativeEvent) &&
+          !(
+            event.target instanceof Element &&
+            event.target.closest('[role="dialog"]')
+          )
+        ) {
+          event.preventDefault();
+          closeOperation();
         }
       }}
       className={css.surface}
@@ -2301,14 +3060,27 @@ function BrandMediaWorkspaceContent({
                 <Button
                   variant="primary"
                   data-modal-autofocus={
-                    operation.kind === 'topic' ? true : undefined
+                    operation.kind === 'topic' ||
+                    operation.kind === 'unschedule' ||
+                    operation.kind === 'unpublish' ||
+                    operation.kind === 'export'
+                      ? true
+                      : undefined
                   }
                   disabled={busy || invalid || needsRevision}
-                  type={manualTopic ? 'submit' : 'button'}
-                  form={manualTopic ? topicFormId : undefined}
-                  onClick={manualTopic ? undefined : () => void submit()}
+                  type={manualTopic || publishOp ? 'submit' : 'button'}
+                  form={
+                    manualTopic
+                      ? topicFormId
+                      : publishOp
+                        ? publishFormId
+                        : undefined
+                  }
+                  onClick={
+                    manualTopic || publishOp ? undefined : () => void submit()
+                  }
                 >
-                  {busy ? '正在保存…' : action}
+                  {busy ? busyAction : action}
                 </Button>
               </>
             )
@@ -2574,7 +3346,7 @@ function BrandMediaWorkspaceContent({
                 type="datetime-local"
                 aria-label="发布时间"
                 value={operation.value}
-                disabled={busy}
+                disabled={busy || needsRevision}
                 onChange={(event) =>
                   setOperation({
                     ...operation,
@@ -2584,6 +3356,120 @@ function BrandMediaWorkspaceContent({
                 }
               />
             </label>
+          )}
+          {operation.kind === 'unschedule' && (
+            <>
+              <p className={css.wrap}>
+                <strong>{operation.article.title}</strong>
+              </p>
+              <p>
+                取消排期后，文章将退回草稿状态并从排期表移除；正文、配图和参考资料都会保留，可随时重新排期。
+              </p>
+            </>
+          )}
+          {publishOp && (
+            <form
+              id={publishFormId}
+              noValidate
+              className={css['topic-fields']}
+              onSubmit={(event) => {
+                event.preventDefault();
+                void submit();
+              }}
+            >
+              <p className={css.wrap}>
+                <strong>{publishOp.article.title}</strong>
+              </p>
+              <small>
+                两个平台的外部链接均可选填，留空也可直接登记已发布；填写时仅支持
+                http:// 或 https:// 链接。
+              </small>
+              <label className={css.field}>
+                微信公众号链接（选填）
+                <Input
+                  data-modal-autofocus
+                  type="url"
+                  maxLength={2048}
+                  placeholder="https://mp.weixin.qq.com/s/..."
+                  value={publishOp.wechat}
+                  disabled={busy || needsRevision}
+                  aria-invalid={Boolean(publishWechatCheck?.error)}
+                  aria-describedby={
+                    publishWechatCheck?.error ? publishWechatErrorId : undefined
+                  }
+                  onChange={(event) =>
+                    setOperation({
+                      ...publishOp,
+                      wechat: event.target.value,
+                      requestId: crypto.randomUUID(),
+                    })
+                  }
+                />
+                <span
+                  id={publishWechatErrorId}
+                  className={css['field-error']}
+                  aria-live="polite"
+                >
+                  {publishWechatCheck?.error ?? ''}
+                </span>
+              </label>
+              <label className={css.field}>
+                小红书链接（选填）
+                <Input
+                  type="url"
+                  maxLength={2048}
+                  placeholder="https://www.xiaohongshu.com/explore/..."
+                  value={publishOp.xiaohongshu}
+                  disabled={busy || needsRevision}
+                  aria-invalid={Boolean(publishXhsCheck?.error)}
+                  aria-describedby={
+                    publishXhsCheck?.error ? publishXhsErrorId : undefined
+                  }
+                  onChange={(event) =>
+                    setOperation({
+                      ...publishOp,
+                      xiaohongshu: event.target.value,
+                      requestId: crypto.randomUUID(),
+                    })
+                  }
+                />
+                <span
+                  id={publishXhsErrorId}
+                  className={css['field-error']}
+                  aria-live="polite"
+                >
+                  {publishXhsCheck?.error ?? ''}
+                </span>
+              </label>
+            </form>
+          )}
+          {operation.kind === 'unpublish' && (
+            <>
+              <p className={css.wrap}>
+                <strong>{operation.article.title}</strong>
+              </p>
+              <p>
+                撤回发布后，文章将退回已排期状态并清空已登记的外部平台链接，原排期时间、正文和配图都会保留。
+              </p>
+            </>
+          )}
+          {operation.kind === 'export' && (
+            <>
+              <p className={css.wrap}>
+                <strong>{operation.article.title}</strong>
+              </p>
+              {operation.article.body ? (
+                <p>
+                  将把当前文章正文导出为 Markdown 交付文档
+                  {operation.article.images.length > 0
+                    ? `，并同步导出 ${operation.article.images.length} 张配图`
+                    : ''}
+                  ，保存到当前对话的「交付成果」和个人文件台，方便查阅与下载。
+                </p>
+              ) : (
+                <BrandMediaReadError message="文章暂无正文，请先生成正文后再导出为交付成果。" />
+              )}
+            </>
           )}
           {operation.kind === 'upload' && (
             <>
@@ -2703,8 +3589,21 @@ function BrandMediaWorkspaceContent({
             <BrandMediaReadError message={error || ai.error} />
           )}
           {(needsRevision || imageNeedsRevision) && latestArticle && (
-            <Button variant="outline" onClick={adoptRevision}>
+            <Button
+              variant="outline"
+              data-brand-media-adopt-revision=""
+              onClick={adoptRevision}
+            >
               按最新版本继续
+            </Button>
+          )}
+          {needsRevision && conflictRefreshFailed && !latestArticle && (
+            <Button
+              variant="outline"
+              data-brand-media-conflict-retry=""
+              onClick={retryConflictRefresh}
+            >
+              重新读取最新版本
             </Button>
           )}
         </BrandMediaDialog>
