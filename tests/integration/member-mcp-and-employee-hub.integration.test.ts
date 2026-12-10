@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { McpConnectionSchema } from '@allrice/contracts';
@@ -22,16 +23,24 @@ import {
   employeeManifest,
   employeeManifestChecksum,
 } from '../../packages/database/src/employees/employee-config.ts';
-import { ensureGeneralEmployeeInstance } from '../../packages/database/src/employees/employee-instances.ts';
+import {
+  ensureGeneralEmployeeInstance,
+  ensureGeneralEmployeeInstances,
+} from '../../packages/database/src/employees/employee-instances.ts';
 import { authorizeFixturePlatformAdministrator } from '../../packages/database/src/platform-authority.fixture.ts';
 import { createRuntimeFixtureDatabase } from '../../packages/database/src/runtime.fixture.ts';
 
-const credentials = vi.hoisted(() => ({ token: '' }));
+const credentials = vi.hoisted(() => ({
+  token: '',
+  read: (): string => '',
+}));
+const requestToken = new AsyncLocalStorage<string>();
+credentials.read = () => requestToken.getStore() ?? credentials.token;
 vi.mock('../../apps/web/node_modules/next/headers.js', () => ({
   async cookies() {
     return {
       get(name: string) {
-        if (name === 'allrice_session') return { value: credentials.token };
+        if (name === 'allrice_session') return { value: credentials.read() };
       },
     };
   },
@@ -100,7 +109,17 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           ...(body && { method, body: JSON.stringify(body) }),
         });
       };
-      return { db, context, userId, organizationId, workspaceId, request };
+      return {
+        db,
+        context,
+        token,
+        userId,
+        organizationId,
+        workspaceId,
+        request,
+        withToken: <T>(operation: () => Promise<T>, overrideToken = token) =>
+          requestToken.run(overrideToken, operation),
+      };
     }
 
     async function duringDatabaseWait(
@@ -504,7 +523,10 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
     });
 
     async function seedAssignment(
-      member: Awaited<ReturnType<typeof account>>,
+      member: Pick<
+        Awaited<ReturnType<typeof account>>,
+        'db' | 'organizationId' | 'workspaceId' | 'userId'
+      >,
       index: number,
     ) {
       const { db, organizationId, workspaceId, userId } = member;
@@ -678,5 +700,453 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         })),
       );
     });
+
+    async function runAtWriteGate<T>(
+      table:
+        'allrice_employee_instances' | 'allrice_employee_instance_revisions',
+      expectedWaiters: number,
+      launch: () => Promise<T>,
+    ): Promise<T> {
+      const { db } = fixture;
+      let release!: () => void;
+      const wait = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let notifyPid!: (pid: number) => void;
+      const held = new Promise<number>((resolve) => {
+        notifyPid = resolve;
+      });
+      const locker = db.begin(async (tx) => {
+        if (table === 'allrice_employee_instances') {
+          await tx`lock table allrice_employee_instances in share mode`;
+        } else {
+          await tx`lock table allrice_employee_instance_revisions in share mode`;
+        }
+        const [row] = await tx<
+          { pid: number }[]
+        >`select pg_backend_pid() as pid`;
+        notifyPid(row!.pid);
+        await wait;
+      });
+      const pid = await Promise.race([
+        held,
+        locker.then(() => {
+          throw Error('Fixture share lock closed early');
+        }),
+      ]);
+      const running = launch();
+      try {
+        await expect
+          .poll(
+            async () => {
+              const [row] = await db<
+                { count: number }[]
+              >`select count(*)::int count
+                from pg_stat_activity where ${pid}=any(pg_blocking_pids(pid))`;
+              return row?.count ?? 0;
+            },
+            { timeout: 10_000 },
+          )
+          .toBeGreaterThanOrEqual(expectedWaiters);
+      } finally {
+        release();
+        await locker;
+      }
+      return running;
+    }
+
+    it('handles multi-way concurrent cold Hub reads and partial legacy materialization without unique-constraint 500s', async () => {
+      for (let round = 0; round < 10; round++) {
+        const member = await account();
+        const { db } = member;
+        const partialIds = [
+          await seedAssignment(member, 0),
+          await seedAssignment(member, 1),
+        ];
+        const absentIds = [
+          await seedAssignment(member, 2),
+          await seedAssignment(member, 3),
+          await seedAssignment(member, 4),
+        ];
+        const allIds = [...partialIds, ...absentIds].sort();
+        await db`insert into allrice_employee_instances
+          (id,organization_id,workspace_id,owner_id,assignment_id,kind,creation_version_id)
+          select id,organization_id,workspace_id,user_id,id,'general',employee_version_id
+          from allrice_employee_assignments where id=any(${db.array(partialIds)}::uuid[])`;
+        if (round % 2 === 1) {
+          await db`update allrice_memberships set role='viewer' where user_id=${member.userId}`;
+        }
+        const responses = await runAtWriteGate(
+          'allrice_employee_instances',
+          6,
+          () =>
+            member.withToken(() =>
+              Promise.all([
+                employees(member.request('/api/v1/employees')),
+                employeeInstances(member.request('/api/v1/employee-instances')),
+                employees(member.request('/api/v1/employees')),
+                employeeInstances(member.request('/api/v1/employee-instances')),
+                employees(member.request('/api/v1/employees')),
+                employeeInstances(member.request('/api/v1/employee-instances')),
+              ]),
+            ),
+        );
+        for (const [index, response] of responses.entries()) {
+          expect(
+            response.status,
+            `round=${round} req=${index} body=${await response.clone().text()}`,
+          ).toBe(200);
+          const body = await response.json();
+          if (index % 2 === 0) {
+            expect(body.employeeHub.assignments).toHaveLength(allIds.length);
+            expect(
+              body.employeeHub.assignments
+                .flatMap((entry: { instances: { id: string }[] }) =>
+                  entry.instances.map(({ id }) => id),
+                )
+                .sort(),
+            ).toEqual(allIds);
+          } else {
+            expect(
+              body.instances.map(({ id }: { id: string }) => id).sort(),
+            ).toEqual(allIds);
+          }
+        }
+        const storedInstances = await db<
+          { id: string; assignment_id: string; kind: string }[]
+        >`select id,assignment_id,kind from allrice_employee_instances
+          where organization_id=${member.organizationId} and workspace_id=${member.workspaceId}
+            and owner_id=${member.userId} order by id`;
+        expect(storedInstances).toEqual(
+          allIds.map((id) => ({ id, assignment_id: id, kind: 'general' })),
+        );
+        const storedRevisions = await db<
+          { instance_id: string; revision: number; operation: string }[]
+        >`select instance_id,revision,operation from allrice_employee_instance_revisions
+          where instance_id=any(${db.array(allIds)}::uuid[]) order by instance_id,revision`;
+        expect(storedRevisions).toEqual(
+          allIds.map((id) => ({
+            instance_id: id,
+            revision: 1,
+            operation: 'create',
+          })),
+        );
+      }
+
+      // Partial-only legacy backlog (all instances present, all revision 1 missing)
+      const partialOnly = await account();
+      const partialOnlyIds = (
+        await Promise.all([
+          seedAssignment(partialOnly, 0),
+          seedAssignment(partialOnly, 1),
+          seedAssignment(partialOnly, 2),
+        ])
+      ).sort();
+      await partialOnly.db`insert into allrice_employee_instances
+        (id,organization_id,workspace_id,owner_id,assignment_id,kind,creation_version_id)
+        select id,organization_id,workspace_id,user_id,id,'general',employee_version_id
+        from allrice_employee_assignments where id=any(${partialOnly.db.array(partialOnlyIds)}::uuid[])`;
+      const partialResponses = await runAtWriteGate(
+        'allrice_employee_instance_revisions',
+        6,
+        () =>
+          partialOnly.withToken(() =>
+            Promise.all([
+              employees(partialOnly.request('/api/v1/employees')),
+              employeeInstances(
+                partialOnly.request('/api/v1/employee-instances'),
+              ),
+              employees(partialOnly.request('/api/v1/employees')),
+              employeeInstances(
+                partialOnly.request('/api/v1/employee-instances'),
+              ),
+              employees(partialOnly.request('/api/v1/employees')),
+              employeeInstances(
+                partialOnly.request('/api/v1/employee-instances'),
+              ),
+            ]),
+          ),
+      );
+      for (const response of partialResponses) {
+        expect(response.status, await response.clone().text()).toBe(200);
+      }
+      const partialRevisions = await partialOnly.db<
+        { instance_id: string; revision: number; operation: string }[]
+      >`select instance_id,revision,operation from allrice_employee_instance_revisions
+        where instance_id=any(${partialOnly.db.array(partialOnlyIds)}::uuid[]) order by instance_id,revision`;
+      expect(partialRevisions).toEqual(
+        partialOnlyIds.map((id) => ({
+          instance_id: id,
+          revision: 1,
+          operation: 'create',
+        })),
+      );
+      const warm = await measure('hub.instances.after-concurrent-cold', () =>
+        partialOnly.withToken(() =>
+          employeeInstances(partialOnly.request('/api/v1/employee-instances')),
+        ),
+      );
+      expect(warm.counts.inserts).toBe(0);
+      expect(warm.counts.queries).toBeLessThanOrEqual(20);
+      expect(
+        warm.body.instances.map(({ id }: { id: string }) => id).sort(),
+      ).toEqual(partialOnlyIds);
+    }, 30_000);
+
+    it('enforces tenant, owner, and mid-flight revocation boundaries during concurrent cold materialization', async () => {
+      const memberA = await account();
+      const memberB = await account();
+      const { db, organizationId, workspaceId } = memberA;
+      // Same-tenant, same-workspace peer user C.
+      const userC = randomUUID();
+      await db`insert into allrice_users(id,email,display_name,password_hash)
+        values(${userC},${userC + '@example.test'},'W2 peer','not-a-password')`;
+      await db`insert into allrice_memberships(organization_id,workspace_id,user_id,role)
+        values(${organizationId},${workspaceId},${userC},'member')`;
+      const { token: tokenC } = await createSession(userC);
+      const contextC = await authenticateSession(tokenC, {
+        organizationId,
+        workspaceId,
+      });
+      if (!contextC) throw Error('Synthetic peer account could not sign in');
+      const peerC = {
+        db,
+        context: contextC,
+        token: tokenC,
+        userId: userC,
+        organizationId,
+        workspaceId,
+        request: (path: string, extra: Record<string, string> = {}) => {
+          const url = new URL(path, 'https://member.example.test');
+          url.searchParams.set('workspaceId', workspaceId);
+          return new Request(url, {
+            headers: {
+              'x-allrice-organization-id': organizationId,
+              'x-allrice-workspace-id': workspaceId,
+              ...extra,
+            },
+          });
+        },
+        withToken: <T>(operation: () => Promise<T>) =>
+          requestToken.run(tokenC, operation),
+      };
+
+      const aPartial = await seedAssignment(memberA, 0);
+      const aCold = await seedAssignment(memberA, 1);
+      const aInactive = await seedAssignment(memberA, 2);
+      const cCold = await seedAssignment(peerC, 3);
+      await db`update allrice_employee_assignments set active=false where id=${aInactive}`;
+      await db`insert into allrice_employee_instances
+        (id,organization_id,workspace_id,owner_id,assignment_id,kind,creation_version_id)
+        select id,organization_id,workspace_id,user_id,id,'general',employee_version_id
+        from allrice_employee_assignments where id=${aPartial}`;
+
+      // Cross-tenant and same-tenant other-user scoped calls must materialize 0 foreign rows.
+      await ensureGeneralEmployeeInstances(
+        db,
+        [aPartial, aCold, aInactive, cCold],
+        memberB.context,
+      );
+      await ensureGeneralEmployeeInstances(
+        db,
+        [aPartial, aCold, aInactive],
+        peerC.context,
+      );
+      const crossTenantUrl = new URL(
+        '/api/v1/employees',
+        'https://member.example.test',
+      );
+      crossTenantUrl.searchParams.set('workspaceId', workspaceId);
+      const crossTenantHttp = await memberB.withToken(() =>
+        employees(
+          new Request(crossTenantUrl, {
+            headers: {
+              'x-allrice-organization-id': memberB.organizationId,
+              'x-allrice-workspace-id': memberB.workspaceId,
+            },
+          }),
+        ),
+      );
+      expect(crossTenantHttp.status).toBe(403);
+      expect(await crossTenantHttp.text()).not.toContain('Fixture employee');
+      expect(
+        await db`select id from allrice_employee_instances
+          where id=any(${db.array([aCold, aInactive, cCold])}::uuid[])`,
+      ).toHaveLength(0);
+      expect(
+        await db`select instance_id from allrice_employee_instance_revisions
+          where instance_id=any(${db.array([aPartial, aCold, aInactive, cCold])}::uuid[])`,
+      ).toHaveLength(0);
+
+      // Concurrent multi-user cold reads in the same workspace stay isolated and ignore inactive assignments.
+      const [aHub, aList, cHub, cList] = await Promise.all([
+        memberA.withToken(() =>
+          employees(memberA.request('/api/v1/employees')),
+        ),
+        memberA.withToken(() =>
+          employeeInstances(memberA.request('/api/v1/employee-instances')),
+        ),
+        peerC.withToken(() => employees(peerC.request('/api/v1/employees'))),
+        peerC.withToken(() =>
+          employeeInstances(peerC.request('/api/v1/employee-instances')),
+        ),
+      ]);
+      expect(aHub.status).toBe(200);
+      expect(aList.status).toBe(200);
+      expect(cHub.status).toBe(200);
+      expect(cList.status).toBe(200);
+      expect(
+        (await aList.json()).instances
+          .map(({ id }: { id: string }) => id)
+          .sort(),
+      ).toEqual([aPartial, aCold].sort());
+      expect(
+        (await cList.json()).instances.map(({ id }: { id: string }) => id),
+      ).toEqual([cCold]);
+      expect(
+        (await aHub.json()).employeeHub.assignments
+          .map(({ id }: { id: string }) => id)
+          .sort(),
+      ).toEqual([aPartial, aCold].sort());
+      expect(
+        (await cHub.json()).employeeHub.assignments.map(
+          ({ id }: { id: string }) => id,
+        ),
+      ).toEqual([cCold]);
+      expect(
+        await db`select id from allrice_employee_instances where id=${aInactive}`,
+      ).toHaveLength(0);
+
+      // Mid-flight assignment deactivation rolls back cold materialization completely.
+      const revokedOnly = await account();
+      const revokedPartial = await seedAssignment(revokedOnly, 0);
+      const revokedAbsent = await seedAssignment(revokedOnly, 1);
+      await revokedOnly.db`insert into allrice_employee_instances
+        (id,organization_id,workspace_id,owner_id,assignment_id,kind,creation_version_id)
+        select id,organization_id,workspace_id,user_id,id,'general',employee_version_id
+        from allrice_employee_assignments where id=${revokedPartial}`;
+      const rolledBack = await duringDatabaseWait(
+        (tx) => tx`lock table allrice_dsh_skills in access exclusive mode`,
+        () =>
+          revokedOnly.withToken(() =>
+            employees(revokedOnly.request('/api/v1/employees')),
+          ),
+        () =>
+          revokedOnly.db`update allrice_employee_assignments set active=false where id=${revokedAbsent}`,
+      );
+      expect(rolledBack.status).toBe(403);
+      expect(await rolledBack.text()).not.toContain('Fixture employee');
+      expect(
+        await revokedOnly.db`select id from allrice_employee_instances where id=${revokedAbsent}`,
+      ).toHaveLength(0);
+      expect(
+        await revokedOnly.db`select instance_id from allrice_employee_instance_revisions
+          where instance_id=any(${revokedOnly.db.array([revokedPartial, revokedAbsent])}::uuid[])`,
+      ).toHaveLength(0);
+
+      // Revoked session rolling back after inserting must unblock a concurrent valid session to materialize cleanly.
+      const shared = await account();
+      const { token: validToken } = await createSession(shared.userId);
+      const sharedPartial = await seedAssignment(shared, 0);
+      const sharedAbsent = await seedAssignment(shared, 1);
+      await shared.db`insert into allrice_employee_instances
+        (id,organization_id,workspace_id,owner_id,assignment_id,kind,creation_version_id)
+        select id,organization_id,workspace_id,user_id,id,'general',employee_version_id
+        from allrice_employee_assignments where id=${sharedPartial}`;
+
+      let releaseLock!: () => void;
+      const lockWait = new Promise<void>((resolve) => {
+        releaseLock = resolve;
+      });
+      let notifyLockerPid!: (pid: number) => void;
+      const lockerHeld = new Promise<number>((resolve) => {
+        notifyLockerPid = resolve;
+      });
+      const locker = shared.db.begin(async (tx) => {
+        await tx`lock table allrice_dsh_skills in access exclusive mode`;
+        const [row] = await tx<
+          { pid: number }[]
+        >`select pg_backend_pid() as pid`;
+        notifyLockerPid(row!.pid);
+        await lockWait;
+      });
+      const lockerPid = await Promise.race([
+        lockerHeld,
+        locker.then(() => {
+          throw Error('Fixture dsh_skills lock closed early');
+        }),
+      ]);
+      const revokedRead = shared.withToken(() =>
+        employees(shared.request('/api/v1/employees')),
+      );
+      let validRead: Promise<Response> | undefined;
+      let lockedOk = false;
+      try {
+        let revokedPid = 0;
+        await expect
+          .poll(
+            async () => {
+              const [row] = await shared.db<{ pid: number }[]>`select pid
+                from pg_stat_activity where ${lockerPid}=any(pg_blocking_pids(pid)) limit 1`;
+              revokedPid = row?.pid ?? 0;
+              return revokedPid > 0;
+            },
+            { timeout: 10_000 },
+          )
+          .toBe(true);
+        validRead = shared.withToken(
+          () => employeeInstances(shared.request('/api/v1/employee-instances')),
+          validToken,
+        );
+        await expect
+          .poll(
+            async () => {
+              const [row] = await shared.db<
+                { blocked: boolean }[]
+              >`select exists(
+                select 1 from pg_stat_activity where ${revokedPid}=any(pg_blocking_pids(pid))
+              ) as blocked`;
+              return row?.blocked;
+            },
+            { timeout: 10_000 },
+          )
+          .toBe(true);
+        await shared.db`update allrice_sessions set revoked_at=clock_timestamp()
+          where id=${shared.context.sessionId}`;
+        lockedOk = true;
+      } finally {
+        releaseLock();
+        await locker;
+        if (!lockedOk) {
+          await Promise.allSettled([
+            revokedRead,
+            ...(validRead ? [validRead] : []),
+          ]);
+        }
+      }
+      const [revokedResp, validResp] = await Promise.all([
+        revokedRead,
+        validRead!,
+      ]);
+      expect(revokedResp.status).toBe(403);
+      expect(await revokedResp.text()).not.toContain('Fixture employee');
+      expect(validResp.status, await validResp.clone().text()).toBe(200);
+      expect(
+        (await validResp.json()).instances
+          .map(({ id }: { id: string }) => id)
+          .sort(),
+      ).toEqual([sharedPartial, sharedAbsent].sort());
+      const sharedRevisions = await shared.db<
+        { instance_id: string; revision: number; operation: string }[]
+      >`select instance_id,revision,operation from allrice_employee_instance_revisions
+        where instance_id=any(${shared.db.array([sharedPartial, sharedAbsent])}::uuid[]) order by instance_id`;
+      expect(sharedRevisions).toEqual(
+        [sharedPartial, sharedAbsent].sort().map((id) => ({
+          instance_id: id,
+          revision: 1,
+          operation: 'create',
+        })),
+      );
+    }, 30_000);
   },
 );
