@@ -72,6 +72,9 @@ export function brandMediaErrorResponse(error: unknown) {
         source_too_long: '稿件或参考资料超出单次生成的字数上限，请拆分后重试。',
         source_text_unavailable:
           '参考资料的正文暂不可读，请使用含可提取文字的文档或上传纯文本。',
+        body_required: '文章暂无正文，请先生成正文后再导出为交付成果。',
+        export_requires_scheduled_or_published:
+          '请先为文章排期或标记已发布，再导出为交付成果。',
         invalid_state: '当前状态不允许这项操作，已发布文章请先改回已排期。',
         source_unavailable:
           '固定资料、来源记录或交付文件已不可用，请重新核对。',

@@ -2,6 +2,7 @@ import {
   ApiErrorSchema,
   BrandMediaAiActionSchema,
   BrandMediaAiRunSchema,
+  BrandMediaExportResultSchema,
   BrandMediaReadInputSchema,
   BrandMediaWorkspaceMutationResultSchema,
   BrandMediaWorkspaceReadResultSchema,
@@ -10,6 +11,7 @@ import {
   UuidSchema,
   WorkbenchFileUploadSchema,
   brandMediaRelease,
+  type BrandMediaExportInput,
   type BrandMediaReadInput,
   type BrandMediaAiInput,
   type BrandMediaArticle,
@@ -289,6 +291,9 @@ export function createEmployeeBrandMediaClient(
     },
     async command(input: WithoutScope<BrandMediaWorkspaceCommand>) {
       return receipt.parse(await json('', input));
+    },
+    async exportDeliverable(input: WithoutScope<BrandMediaExportInput>) {
+      return BrandMediaExportResultSchema.parse(await json('/export', input));
     },
     async upload(input: z.input<typeof upload>) {
       return DeliverableUploadResultProjectionSchema.parse(

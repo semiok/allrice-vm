@@ -91,8 +91,11 @@
 .primary-button[data-variant='default']:enabled:hover {
   background: var(--dsw-static-neutral-900);
 }
-.help,
 .article-tools {
+  margin-inline-start: auto;
+  flex-wrap: wrap;
+}
+.help {
   margin-inline-start: auto;
 }
 .scroll-area {
@@ -499,6 +502,10 @@
   display: flex;
   flex-direction: column;
   gap: 6px;
+}
+.field-error {
+  color: var(--dsw-alias-state-error-primary);
+  font: var(--ar-font-caption);
 }
 .mobile-back {
   display: none;

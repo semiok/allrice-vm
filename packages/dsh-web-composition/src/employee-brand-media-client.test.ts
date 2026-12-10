@@ -179,3 +179,51 @@ it.each(['server', 'carrier'] as const)(
     expect(cancel).toHaveBeenCalledTimes(by === 'carrier' ? 1 : 0);
   },
 );
+
+it('posts explicit article export to /workspace/export and parses replay receipts', async () => {
+  const { client, fetcher, scope, grant, active } = setup();
+  const input = {
+    articleId: randomUUID(),
+    expectedRevision: 3,
+    requestId: randomUUID(),
+  };
+  const payload = {
+    articleId: input.articleId,
+    articleRevision: 3,
+    sessionId: scope.threadId,
+    deliverable: {
+      objectId: randomUUID(),
+      versionId: randomUUID(),
+      seriesId: randomUUID(),
+      fileName: '品牌故事.md',
+      format: 'markdown',
+      mediaType: 'text/markdown',
+      sizeBytes: 256,
+      checksum: 'sha256:' + 'a'.repeat(64),
+      role: 'article',
+    },
+    images: [],
+    replayed: true,
+  };
+  fetcher.mockResolvedValueOnce(Response.json(payload));
+  expect(await client.exportDeliverable(input)).toEqual(payload);
+  const [path, init] = fetcher.mock.calls[0]!;
+  const url = new URL(String(path), 'https://allrice.test');
+  expect(url.pathname).toBe(
+    `/api/v1/d-entry/panels/${scope.employeeInstanceId}/brand-media/workspace/export`,
+  );
+  expect(Object.fromEntries(url.searchParams)).toEqual({
+    workspaceId: scope.workspaceId,
+    threadId: scope.threadId,
+  });
+  expect(init).toMatchObject({
+    method: 'POST',
+    signal: active.signal,
+    body: JSON.stringify(input),
+    headers: {
+      'content-type': 'application/json',
+      'x-allrice-expected-viewer-id': scope.personId,
+      'x-allrice-module-binding-revision': String(grant.revision),
+    },
+  });
+});

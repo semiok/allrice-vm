@@ -4,7 +4,13 @@ import { join } from 'node:path';
 import { build } from 'esbuild';
 import { chromium, type Browser } from 'playwright-core';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import type { BrandMediaAiRun, BrandMediaArticle } from '@allrice/contracts';
+import {
+  transitionBrandMediaPublication,
+  type BrandMediaAiRun,
+  type BrandMediaArticle,
+  type BrandMediaExportResult,
+  type BrandMediaWorkspaceCommand,
+} from '@allrice/contracts';
 import { createBrowserArtifacts } from './browser-artifacts';
 import {
   brandMediaFixtureEmployee,
@@ -389,6 +395,404 @@ suite('BrandMedia workspace reading and rewrite continuity', () => {
         release();
         releaseMetadata();
         releaseBody();
+        await page.close();
+      }
+    },
+    30_000,
+  );
+
+  it.each([
+    [1440, 'light'],
+    [1440, 'dark'],
+    [390, 'light'],
+    [390, 'dark'],
+  ] as const)(
+    'closes unschedule, publish/unpublish with URL validation, and export-to-deliverable flows at %ipx %s',
+    async (width, theme) => {
+      const page = await browser.newPage({
+        viewport: { width, height: width === 390 ? 844 : 1000 },
+        reducedMotion: 'reduce',
+      });
+      const pageErrors: string[] = [];
+      page.on('pageerror', (error) => pageErrors.push(error.message));
+      const scope = brandMediaFixtureScope;
+      const nowMonth = new Date().toISOString().slice(0, 7);
+      const bodyPin = {
+        objectId: randomUUID(),
+        versionId: randomUUID(),
+        checksum: 'sha256:' + 'b'.repeat(64),
+      };
+      const imagePin = {
+        objectId: randomUUID(),
+        versionId: randomUUID(),
+        checksum: 'sha256:' + 'c'.repeat(64),
+      };
+      const withBody: BrandMediaArticle = {
+        id: randomUUID(),
+        instanceId: scope.employeeInstanceId,
+        workspaceId: scope.workspaceId,
+        revision: 2,
+        createdAt: '2026-12-01T00:00:00Z',
+        updatedAt: '2026-12-01T00:00:00Z',
+        topicId: randomUUID(),
+        title: '年末品牌故事收口稿',
+        requirements: '',
+        references: [],
+        images: [{ source: 'uploaded', file: imagePin }],
+        body: bodyPin,
+        publication: {
+          state: 'scheduled',
+          schedule: {
+            plannedAt: `${nowMonth}-15T12:00:00.000Z`,
+            timezone: 'UTC',
+          },
+          links: null,
+        },
+      };
+      const withoutBody: BrandMediaArticle = {
+        ...withBody,
+        id: randomUUID(),
+        topicId: randomUUID(),
+        title: '暂无正文的排期稿',
+        body: null,
+        images: [],
+      };
+      const articles = new Map<string, BrandMediaArticle>([
+        [withBody.id, withBody],
+        [withoutBody.id, withoutBody],
+      ]);
+      const exportRequests: string[] = [];
+      const commandActions: string[] = [];
+      await page.route('**/api/v1/**', async (route) => {
+        const url = new URL(route.request().url());
+        const method = route.request().method();
+        if (url.pathname.endsWith('/context'))
+          return route.fulfill({
+            json: {
+              brands: [{ id: randomUUID(), name: '纸间小岛' }],
+              truncated: false,
+              publicationPlatforms: ['wechat', 'xiaohongshu'],
+            },
+          });
+        if (url.pathname.endsWith('/ai')) return route.fulfill({ json: [] });
+        if (url.pathname === '/api/v1/workbench/files/' + bodyPin.objectId)
+          return route.fulfill({
+            json: {
+              fileName: '正文.md',
+              viewerId: scope.personId,
+              objectId: bodyPin.objectId,
+              checksum: bodyPin.checksum,
+            },
+          });
+        if (
+          url.pathname ===
+          '/api/v1/workbench/files/' + bodyPin.objectId + '/preview'
+        )
+          return route.fulfill({
+            json: {
+              kind: 'text',
+              text: '这是品牌自媒体测试正文。',
+              mediaType: 'text/markdown',
+            },
+          });
+        if (url.pathname === '/api/v1/workbench/files/' + imagePin.objectId)
+          return route.fulfill({
+            json: {
+              fileName: '封面.png',
+              viewerId: scope.personId,
+              objectId: imagePin.objectId,
+              checksum: imagePin.checksum,
+            },
+          });
+        if (
+          url.pathname ===
+          '/api/v1/workbench/files/' + imagePin.objectId + '/preview'
+        )
+          return route.fulfill({
+            json: {
+              kind: 'image',
+              mediaType: 'image/png',
+              base64:
+                'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==',
+            },
+          });
+        if (method === 'POST' && url.pathname.endsWith('/export')) {
+          const payload = route.request().postDataJSON() as {
+            articleId: string;
+            expectedRevision: number;
+            requestId: string;
+          };
+          exportRequests.push(payload.requestId);
+          const current = articles.get(payload.articleId);
+          if (!current || current.revision !== payload.expectedRevision)
+            return route.fulfill({
+              status: 409,
+              json: {
+                error: {
+                  code: 'CONFLICT',
+                  message: '记录已更新，请刷新后继续；本次没有覆盖。',
+                  requestId: randomUUID(),
+                  retryable: false,
+                },
+              },
+            });
+          const exported: BrandMediaExportResult = {
+            articleId: current.id,
+            articleRevision: current.revision,
+            sessionId: scope.threadId,
+            deliverable: {
+              objectId: randomUUID(),
+              versionId: randomUUID(),
+              seriesId: randomUUID(),
+              fileName: `${current.title}.md`,
+              format: 'markdown',
+              mediaType: 'text/markdown',
+              sizeBytes: 256,
+              checksum: 'sha256:' + 'd'.repeat(64),
+              role: 'article',
+            },
+            images: current.images.map((_, index) => ({
+              objectId: randomUUID(),
+              versionId: randomUUID(),
+              seriesId: randomUUID(),
+              fileName: `${current.title}-${index === 0 ? '封面图' : `配图${index}`}.png`,
+              format: 'png',
+              mediaType: 'image/png',
+              sizeBytes: 128,
+              checksum: 'sha256:' + 'e'.repeat(64),
+              role: index === 0 ? 'cover' : 'image',
+            })),
+            replayed: false,
+          };
+          return route.fulfill({ json: exported });
+        }
+        if (method === 'POST' && url.pathname.endsWith('/workspace')) {
+          const payload = route.request().postDataJSON() as Omit<
+            BrandMediaWorkspaceCommand,
+            'workspaceId' | 'instanceId'
+          >;
+          if (payload.operation === 'article.publication') {
+            commandActions.push(payload.change.action);
+            const current = articles.get(payload.articleId);
+            if (!current || current.revision !== payload.expectedRevision)
+              return route.fulfill({ status: 409, json: {} });
+            const next: BrandMediaArticle = {
+              ...current,
+              revision: current.revision + 1,
+              publication: transitionBrandMediaPublication(
+                current.publication,
+                payload.change,
+              ),
+            };
+            articles.set(next.id, next);
+            return route.fulfill({
+              json: {
+                result: { kind: 'article', article: next },
+                replayed: false,
+              },
+            });
+          }
+          return route.fulfill({ status: 422, json: {} });
+        }
+        const view = url.searchParams.get('view');
+        if (view === 'calendar')
+          return route.fulfill({
+            json: {
+              view,
+              items: [...articles.values()].filter(
+                (item) => item.publication.state !== 'draft',
+              ),
+            },
+          });
+        if (view === 'articles') {
+          const state = url.searchParams.get('state');
+          const all = [...articles.values()];
+          const counts = { draft: 0, scheduled: 0, published: 0 };
+          for (const item of all) counts[item.publication.state]++;
+          return route.fulfill({
+            json: {
+              view,
+              items: state
+                ? all.filter((item) => item.publication.state === state)
+                : all,
+              nextCursor: null,
+              ...(state ? {} : { counts }),
+            },
+          });
+        }
+        if (view === 'article') {
+          const item = articles.get(url.searchParams.get('articleId') ?? '');
+          return item
+            ? route.fulfill({ json: { view, article: item } })
+            : route.fulfill({ status: 404, json: {} });
+        }
+        return route.fulfill({ status: 404, json: {} });
+      });
+
+      try {
+        await page.goto(origin + (theme === 'dark' ? '?dark' : ''));
+        const workspace = page.getByRole('main', { name: '品牌自媒体工作区' });
+
+        // 1. Cancel schedule directly from Calendar card -> card removed
+        await workspace
+          .getByRole('button', { name: withoutBody.title, exact: true })
+          .waitFor();
+        const withoutBodyCard = workspace
+          .locator('div')
+          .filter({ hasText: withoutBody.title })
+          .filter({
+            has: page.getByRole('button', { name: '取消排期', exact: true }),
+          })
+          .last();
+        await withoutBodyCard
+          .getByRole('button', { name: '取消排期', exact: true })
+          .click();
+        const unscheduleDialog = page.getByRole('dialog', { name: '取消排期' });
+        await unscheduleDialog.waitFor();
+        await unscheduleDialog
+          .getByRole('button', { name: '确认取消排期', exact: true })
+          .click();
+        await workspace
+          .getByText('排期已取消，文章已退回草稿。', { exact: true })
+          .waitFor();
+        expect(
+          await workspace
+            .getByRole('button', { name: withoutBody.title, exact: true })
+            .count(),
+        ).toBe(0);
+
+        // 2. Open scheduled article with body in Articles tab
+        await workspace
+          .getByRole('tab', { name: '文章库', exact: true })
+          .click();
+        await workspace
+          .getByRole('button', { name: withBody.title, exact: true })
+          .click();
+        await workspace
+          .getByRole('button', { name: '标记已发布', exact: true })
+          .waitFor();
+        await page.screenshot({
+          path: join(artifacts, `brand-scheduled-${width}-${theme}.png`),
+        });
+        expect(
+          await page.evaluate(() => document.documentElement.scrollWidth),
+        ).toBeLessThanOrEqual(width);
+
+        // 3. Publish modal rejects invalid URL, then accepts valid https wechat link
+        await workspace
+          .getByRole('button', { name: '标记已发布', exact: true })
+          .click();
+        const publishDialog = page.getByRole('dialog', { name: '标记已发布' });
+        await publishDialog.waitFor();
+        const wechatInput = publishDialog.getByLabel('微信公众号链接（选填）');
+        const confirmPublish = publishDialog.getByRole('button', {
+          name: '确认已发布',
+          exact: true,
+        });
+        await wechatInput.fill('javascript:alert(1)');
+        await publishDialog
+          .getByRole('alert')
+          .filter({ hasText: '请输入以 http:// 或 https:// 开头的有效链接' })
+          .waitFor();
+        expect(await confirmPublish.isDisabled()).toBe(true);
+        await page.screenshot({
+          path: join(artifacts, `brand-publish-dialog-${width}-${theme}.png`),
+        });
+        await wechatInput.fill('https://mp.weixin.qq.com/s/demo-article');
+        expect(await confirmPublish.isDisabled()).toBe(false);
+        await confirmPublish.click();
+        await workspace
+          .getByText('已标记为已发布。', { exact: true })
+          .waitFor();
+        await workspace.getByRole('link', { name: /微信公众号/u }).waitFor();
+        await workspace
+          .getByRole('button', { name: '撤回发布', exact: true })
+          .waitFor();
+        await page.screenshot({
+          path: join(artifacts, `brand-published-${width}-${theme}.png`),
+        });
+
+        // 4. Export to deliverables from published article
+        await workspace
+          .getByRole('button', { name: '导出为交付成果', exact: true })
+          .click();
+        const exportDialog = page.getByRole('dialog', {
+          name: '导出为交付成果',
+        });
+        await exportDialog.waitFor();
+        await exportDialog
+          .getByRole('button', { name: '确认导出', exact: true })
+          .click();
+        await workspace
+          .getByText(
+            `已导出为交付成果：${withBody.title}.md及 1 张配图，可在对话「交付成果」和个人文件台查看下载。`,
+            { exact: true },
+          )
+          .waitFor();
+        expect(exportRequests).toHaveLength(1);
+
+        // 5. Unpublish returns to scheduled and clears platform links
+        await workspace
+          .getByRole('button', { name: '撤回发布', exact: true })
+          .click();
+        const unpublishDialog = page.getByRole('dialog', { name: '撤回发布' });
+        await unpublishDialog.waitFor();
+        await unpublishDialog
+          .getByRole('button', { name: '确认撤回发布', exact: true })
+          .click();
+        await workspace
+          .getByText('已撤回发布，文章回到已排期状态。', { exact: true })
+          .waitFor();
+        expect(
+          await workspace.getByRole('link', { name: /微信公众号/u }).count(),
+        ).toBe(0);
+        await workspace
+          .getByRole('button', { name: '取消排期', exact: true })
+          .waitFor();
+
+        // 6. Re-schedule draft article without body -> verify export dialog blocks empty body cleanly
+        await workspace
+          .getByRole('button', { name: withoutBody.title, exact: true })
+          .click();
+        await workspace
+          .getByRole('button', { name: '排期', exact: true })
+          .click();
+        const scheduleDialog = page.getByRole('dialog', { name: '修改排期' });
+        await scheduleDialog
+          .getByLabel('发布时间')
+          .fill(`${nowMonth}-20T10:00`);
+        await scheduleDialog
+          .getByRole('button', { name: '保存排期', exact: true })
+          .click();
+        await workspace.getByText('排期已保存。', { exact: true }).waitFor();
+        await workspace
+          .getByRole('button', { name: '导出为交付成果', exact: true })
+          .click();
+        const emptyExportDialog = page.getByRole('dialog', {
+          name: '导出为交付成果',
+        });
+        await emptyExportDialog
+          .getByText('文章暂无正文，请先生成正文后再导出为交付成果。', {
+            exact: true,
+          })
+          .waitFor();
+        expect(
+          await emptyExportDialog
+            .getByRole('button', { name: '确认导出', exact: true })
+            .isDisabled(),
+        ).toBe(true);
+        await emptyExportDialog
+          .getByRole('button', { name: '取消', exact: true })
+          .click();
+
+        expect(commandActions).toEqual([
+          'unschedule',
+          'publish',
+          'unpublish',
+          'schedule',
+        ]);
+        expect(pageErrors).toEqual([]);
+      } finally {
         await page.close();
       }
     },

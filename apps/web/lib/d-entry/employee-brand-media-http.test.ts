@@ -24,6 +24,7 @@ import {
 import { GET as workspaceContext } from '../../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/brand-media/workspace/context/route';
 import { GET as events } from '../../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/brand-media/workspace/events/route';
 import { POST as upload } from '../../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/brand-media/workspace/files/route';
+import { POST as exportDeliverable } from '../../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/brand-media/workspace/export/route';
 import { resolvePortal } from '../portal/config';
 import {
   createPortalSession,
@@ -38,6 +39,7 @@ const ports = vi.hoisted(() => ({
   read: vi.fn(),
   listBrands: vi.fn<typeof Database.listBrandContentBrands>(),
   command: vi.fn(),
+  exportArticle: vi.fn<typeof Database.exportBrandMediaArticle>(),
   upload: vi.fn<typeof Database.uploadWorkbenchFile>(),
   qualify: vi.fn(),
   qualifyRead: vi.fn<typeof Database.requireDEntryBrandMediaReadAccess>(),
@@ -52,6 +54,7 @@ vi.mock('@allrice/database', async (original) => ({
   readBrandMedia: ports.read,
   listBrandContentBrands: ports.listBrands,
   commandBrandMediaUser: ports.command,
+  exportBrandMediaArticle: ports.exportArticle,
   uploadWorkbenchFile: ports.upload,
   requireDEntryBrandMediaReadAccess: ports.qualifyRead,
   isPlatformAdmin: ports.platformAdmin,
@@ -656,4 +659,74 @@ it('rejects stream readiness for an account that has become a platform administr
     },
   );
   expect((await events(request('/events'), route)).status).toBe(403);
+});
+
+it('exports an article via /workspace/export with live binding rechecks and maps export errors cleanly', async () => {
+  const input = {
+    articleId: randomUUID(),
+    expectedRevision: 2,
+    requestId: randomUUID(),
+  };
+  const receipt = {
+    articleId: input.articleId,
+    articleRevision: 2,
+    sessionId: selection.threadId,
+    deliverable: {
+      objectId: randomUUID(),
+      versionId: randomUUID(),
+      seriesId: randomUUID(),
+      fileName: '测试稿件.md',
+      format: 'markdown' as const,
+      mediaType: 'text/markdown' as const,
+      sizeBytes: 120,
+      checksum: `sha256:${'a'.repeat(64)}` as const,
+      role: 'article' as const,
+    },
+    images: [],
+    replayed: false,
+  };
+  ports.exportArticle.mockResolvedValueOnce(receipt);
+  const req = request('/export', input);
+  const res = await exportDeliverable(req, route);
+  expect(res.status).toBe(200);
+  expect(await res.json()).toEqual(receipt);
+  expect(ports.exportArticle).toHaveBeenCalledWith(
+    context,
+    { ...input, ...target },
+    expect.anything(),
+    { identity, bindingRevision, signal: req.signal },
+  );
+
+  // Forged workspaceId in body is rejected
+  expect(
+    (
+      await exportDeliverable(
+        request('/export', { ...input, workspaceId: selection.workspaceId }),
+        route,
+      )
+    ).status,
+  ).toBe(403);
+
+  // Missing body maps to 409 with clear Chinese error
+  ports.exportArticle.mockRejectedValueOnce(
+    new BrandMediaError('body_required'),
+  );
+  const noBody = await exportDeliverable(request('/export', input), route);
+  expect(noBody.status).toBe(409);
+  expect((await noBody.json()).error.message).toContain('暂无正文');
+
+  // Draft article maps to 409 with clear Chinese error
+  ports.exportArticle.mockRejectedValueOnce(
+    new BrandMediaError('export_requires_scheduled_or_published'),
+  );
+  const draftErr = await exportDeliverable(request('/export', input), route);
+  expect(draftErr.status).toBe(409);
+  expect((await draftErr.json()).error.message).toContain('排期');
+
+  // Storage quota exceeded maps to 413
+  ports.exportArticle.mockRejectedValueOnce(
+    new DataAccessError('quota_exceeded'),
+  );
+  const quotaErr = await exportDeliverable(request('/export', input), route);
+  expect(quotaErr.status).toBe(413);
 });

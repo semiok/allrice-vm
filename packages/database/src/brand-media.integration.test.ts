@@ -1,16 +1,44 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { readFile, readdir } from 'node:fs/promises';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
   BrandMediaPublicationSchema,
   BrandMediaUserCommandSchema,
+  brandMediaRelease,
+  makeObjectKey,
   transitionBrandMediaPublication,
   type BrandMediaPublicationChange,
+  type DEntryIdentity,
 } from '@allrice/contracts';
+import * as dbClient from './core/client.ts';
 import {
   createRuntimeFixtureDatabase,
+  runtimeFixtureStorage,
   runtimeTaskFixture,
 } from './runtime.fixture.ts';
+import { authenticateSession, createSession } from './identity.ts';
+import { createChatSession } from './workspace/service.ts';
+import { requireDEntryNativeIdentity } from './d-entry.ts';
+import {
+  addEmployeeInstanceModule,
+  exportBrandMediaArticle,
+  renderBrandMediaExportMarkdown,
+  sanitizeBrandMediaExportStem,
+} from './brand-media/server-wiring.ts';
+import { brandMediaAiDeliveryPrefix } from './brand-media/account-root.ts';
+import {
+  readPersonalWorkbenchFile,
+  readWorkbenchDeliverables,
+} from './workbench-files.ts';
+import {
+  listWorkbenchArtifacts,
+  readArtifactBytes,
+} from './artifact-review.ts';
+import { publishReference } from './reference-library.ts';
+import {
+  claimReferenceProcessing,
+  finishReferenceProcessing,
+} from './reference-processing.ts';
 
 const suite =
   process.env.ALLRICE_RUN_DB_INTEGRATION === '1'
@@ -293,4 +321,712 @@ suite('MET-224 s1.3 business storage contract', () => {
       await previous.close();
     }
   }, 120000);
+
+  describe('explicit export to deliverables (AI isolation, ACL, idempotency, quota, O(1) SQL)', () => {
+    const pngBytes = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==',
+      'base64',
+    );
+    const sha = (bytes: Buffer | string) =>
+      `sha256:${createHash('sha256').update(bytes).digest('hex')}` as const;
+    let aiPosition = 0;
+
+    async function setupWorkspaceActor() {
+      const base = await owner(f.db);
+      const login = await createSession(base.context.actor.id);
+      const context = (await authenticateSession(login.token, {
+        organizationId: base.context.organizationId,
+        workspaceId: base.context.workspaceId!,
+      }))!;
+      const policy = {
+        revision: randomUUID(),
+        defaultGeneration: '3.x',
+        selections: [
+          {
+            organizationId: context.organizationId,
+            personId: context.actor.id,
+          },
+        ],
+      };
+      await f.db`insert into allrice_settings(scope_type,key,value)
+        values('system','d_entry_rollout_policy',${f.db.json(policy)})
+        on conflict(scope_type,scope_id,key) do update set value=excluded.value`;
+      const thread = await createChatSession(
+        context,
+        {
+          workspaceId: context.workspaceId!,
+          employeeInstanceId: base.instanceId,
+        },
+        { executionGeneration: '4.0' },
+      );
+      const identity: DEntryIdentity = await requireDEntryNativeIdentity(
+        context,
+        {
+          workspaceId: context.workspaceId!,
+          employeeInstanceId: base.instanceId,
+          threadId: thread.id,
+        },
+      );
+      const { binding } = await addEmployeeInstanceModule(
+        context,
+        {
+          workspaceId: context.workspaceId!,
+          instanceId: base.instanceId,
+          release: brandMediaRelease,
+          requestId: randomUUID(),
+        },
+        f.db,
+        { identity, signal: new AbortController().signal },
+      );
+      return {
+        base,
+        context,
+        threadId: thread.id,
+        identity,
+        bindingRevision: binding.revision,
+        access: {
+          identity,
+          bindingRevision: binding.revision,
+          signal: new AbortController().signal,
+        },
+        scope: {
+          workspaceId: context.workspaceId!,
+          instanceId: base.instanceId,
+        },
+      };
+    }
+
+    async function seedAiDelivery(
+      actor: Awaited<ReturnType<typeof setupWorkspaceActor>>,
+      kind: 'text' | 'png',
+      bytes: Buffer,
+      sources: {
+        body: { objectId: string; versionId: string; checksum: string } | null;
+        references: never[];
+      },
+      extra?: { operationId?: string; articleId?: string },
+    ) {
+      const storage = runtimeFixtureStorage(f.db)!;
+      const aiRunId = randomUUID();
+      const objectId = randomUUID();
+      const versionId = randomUUID();
+      const checksum = sha(bytes);
+      const mediaType = kind === 'png' ? 'image/png' : 'text/plain';
+      const key = makeObjectKey({
+        organizationId: actor.context.organizationId,
+        workspaceId: actor.scope.workspaceId,
+        ownerId: actor.context.actor.id,
+        category: 'exports',
+        objectId,
+      });
+      await storage.put(
+        {
+          id: objectId,
+          organizationId: actor.context.organizationId,
+          workspaceId: actor.scope.workspaceId,
+          ownerId: actor.context.actor.id,
+          key,
+          checksum,
+          mediaType,
+          sizeBytes: bytes.byteLength,
+          immutable: true,
+          deletedAt: null,
+          retentionUntil: null,
+        },
+        new Blob([new Uint8Array(bytes)]).stream(),
+      );
+      await f.db`insert into allrice_runs(id,organization_id,workspace_id,owner_id,state,visibility,execution_spec)
+        values(${aiRunId},${actor.context.organizationId},${actor.scope.workspaceId},${actor.context.actor.id},'succeeded','private','{}'::jsonb)`;
+      await f.db`insert into allrice_d_entry_task_quotas(person_id)
+        values(${actor.context.actor.id}) on conflict do nothing`;
+      const ticket = {
+        identity: actor.identity,
+        bindingRevision: actor.bindingRevision,
+        input:
+          kind === 'png'
+            ? {
+                operation: 'image',
+                articleId: extra?.articleId ?? randomUUID(),
+                expectedRevision: 1,
+                description: '暖光手账桌面',
+                requestId: randomUUID(),
+              }
+            : {
+                operation: 'draft',
+                topicId: randomUUID(),
+                expectedRevision: 1,
+                instructions: '',
+                requestId: randomUUID(),
+              },
+        sources,
+      };
+      const position = ++aiPosition;
+      await f.db`insert into allrice_d_entry_task_queue
+        (id,position,dispatch_position,person_id,organization_id,workspace_id,employee_instance_id,thread_id,vm_id,native_session_id,source,request_id,login_session_id,input,state)
+        values(${aiRunId},${position},${position},${actor.context.actor.id},${actor.context.organizationId},${actor.scope.workspaceId},${actor.scope.instanceId},${actor.threadId},${randomUUID()},'native-ai-session','prompt',${randomUUID()},${actor.context.sessionId!},${f.db.json({ brandMediaAi: ticket })},'succeeded')`;
+      await f.db`insert into allrice_storage_objects
+        (id,organization_id,workspace_id,owner_id,object_key,category,media_type,size_bytes,checksum,visibility,state,immutable)
+        values(${objectId},${actor.context.organizationId},${actor.scope.workspaceId},${actor.context.actor.id},${key},'exports',${mediaType},${bytes.byteLength},${checksum},'private','ready',true)`;
+      await f.db`insert into allrice_deliverable_versions
+        (id,organization_id,workspace_id,owner_id,object_id,series_id,version,session_id,file_name,format)
+        values(${versionId},${actor.context.organizationId},${actor.scope.workspaceId},${actor.context.actor.id},${objectId},${versionId},1,${actor.threadId},${kind === 'png' ? 'AI配图.png' : 'AI稿件.txt'},${kind})`;
+      const aiRequestId = `${brandMediaAiDeliveryPrefix}${aiRunId}:${kind}`;
+      await f.db`insert into allrice_workbench_artifacts
+        (version_id,organization_id,workspace_id,owner_id,run_id,kind,provenance,request_id,request_digest)
+        values(${versionId},${actor.context.organizationId},${actor.scope.workspaceId},${actor.context.actor.id},${aiRunId},'file',${f.db.json({ kind: 'tool_result', runId: aiRunId, operationId: null, stepId: aiRunId })},${aiRequestId},${checksum})`;
+      if (kind === 'png' && extra?.operationId) {
+        await f.db`insert into allrice_image_operations
+          (id,organization_id,workspace_id,owner_id,run_id,session_id,call_id,input_digest,operation,work_model,image_model,status,result)
+          values(${extra.operationId},${actor.context.organizationId},${actor.scope.workspaceId},${actor.context.actor.id},${aiRunId},${actor.threadId},'brand-media:ai-image',${checksum},'generate','gpt','gpt-image','succeeded',${f.db.json({ modelContent: JSON.stringify({ objectId, artifactId: versionId, checksum }) })})`;
+      }
+      return { objectId, versionId, checksum };
+    }
+
+    async function seedUploadedImage(
+      actor: Awaited<ReturnType<typeof setupWorkspaceActor>>,
+      bytes: Buffer = pngBytes,
+    ) {
+      const storage = runtimeFixtureStorage(f.db)!;
+      const objectId = randomUUID();
+      const checksum = sha(bytes);
+      const key = makeObjectKey({
+        organizationId: actor.context.organizationId,
+        workspaceId: actor.scope.workspaceId,
+        ownerId: actor.context.actor.id,
+        category: 'uploads',
+        objectId,
+      });
+      await storage.put(
+        {
+          id: objectId,
+          organizationId: actor.context.organizationId,
+          workspaceId: actor.scope.workspaceId,
+          ownerId: actor.context.actor.id,
+          key,
+          checksum,
+          mediaType: 'image/png',
+          sizeBytes: bytes.byteLength,
+          immutable: true,
+          deletedAt: null,
+          retentionUntil: null,
+        },
+        new Blob([new Uint8Array(bytes)]).stream(),
+      );
+      await f.db`insert into allrice_storage_objects
+        (id,organization_id,workspace_id,owner_id,object_key,category,media_type,size_bytes,checksum,visibility,state,immutable)
+        values(${objectId},${actor.context.organizationId},${actor.scope.workspaceId},${actor.context.actor.id},${key},'uploads','image/png',${bytes.byteLength},${checksum},'private','ready',true)`;
+      return { objectId, checksum };
+    }
+
+    it('sanitizes filenames cleanly and renders deterministic Markdown', () => {
+      expect(
+        sanitizeBrandMediaExportStem('  ../冬日:品牌/新品*?指南\\  '),
+      ).toBe('冬日 品牌 新品 指南');
+      expect(sanitizeBrandMediaExportStem('...///...')).toBe('品牌自媒体稿件');
+      const md = renderBrandMediaExportMarkdown(
+        {
+          id: randomUUID(),
+          workspaceId: randomUUID(),
+          instanceId: randomUUID(),
+          topicId: randomUUID(),
+          revision: 3,
+          title: '冬季新品',
+          requirements: '',
+          body: null,
+          references: [],
+          images: [],
+          publication: {
+            state: 'published',
+            schedule,
+            links: {
+              wechat: 'https://mp.weixin.qq.com/s/demo',
+              xiaohongshu: null,
+            },
+          },
+          createdAt: '2026-11-16T00:00:00Z',
+          updatedAt: '2026-11-16T00:00:00Z',
+        },
+        '# 冬季新品\n\n这是第一段正文。',
+        [
+          {
+            fileName: '冬季新品-封面图.png',
+            role: 'cover',
+            source: 'generated',
+          },
+        ],
+      );
+      expect(md).toContain('# 冬季新品');
+      expect(md).not.toContain('# 冬季新品\n\n# 冬季新品');
+      expect(md).toContain('微信公众号：https://mp.weixin.qq.com/s/demo');
+      expect(md).toContain('这是第一段正文。');
+      expect(md).toContain('冬季新品-封面图.png');
+    });
+
+    it('exports AI-isolated body and images to visible chat deliverables while keeping brand-media:ai-delivery drafts hidden', async () => {
+      const spy = vi.spyOn(dbClient, 'getDatabase').mockReturnValue(f.db);
+      try {
+        const actor = await setupWorkspaceActor();
+        const storage = runtimeFixtureStorage(f.db)!;
+        const { id: articleId } = await article(actor.base);
+        const bodyBytes = Buffer.from(
+          '今年冬天，纸间小岛准备了一批限量手账新品。\n\n欢迎到店体验。',
+          'utf8',
+        );
+        const aiBody = await seedAiDelivery(actor, 'text', bodyBytes, {
+          body: null,
+          references: [],
+        });
+        const imageOpId = randomUUID();
+        const aiImage = await seedAiDelivery(
+          actor,
+          'png',
+          pngBytes,
+          { body: aiBody, references: [] },
+          { operationId: imageOpId, articleId },
+        );
+        const uploadedImg = await seedUploadedImage(actor);
+
+        await f.db`update allrice_brand_media_articles
+          set title='冬日/新品:发布*指南',
+            body_file=${f.db.json(aiBody)},
+            images=${f.db.json([
+              { source: 'generated', operationId: imageOpId, file: aiImage },
+              { source: 'uploaded', origin: 'upload', file: uploadedImg },
+            ])},
+            revision=revision+1
+          where id=${articleId}`;
+        await publication(articleId, 2, { action: 'schedule', schedule });
+        await publication(articleId, 3, {
+          action: 'publish',
+          links: {
+            wechat: 'https://mp.weixin.qq.com/s/winter',
+            xiaohongshu: null,
+          },
+        });
+
+        // Before export: AI-isolated body & image MUST NOT appear in deliverables.
+        const beforeCatalog = await readWorkbenchDeliverables(actor.context, {
+          workspaceId: actor.scope.workspaceId,
+          employeeInstanceId: actor.scope.instanceId,
+          category: 'artifact',
+        });
+        expect(beforeCatalog.files).toHaveLength(0);
+        const beforeArtifacts = await listWorkbenchArtifacts(
+          actor.context,
+          actor.threadId,
+          undefined,
+          f.db,
+        );
+        expect(beforeArtifacts.artifacts).toHaveLength(0);
+
+        // Explicit export
+        const requestId = randomUUID();
+        const exported = await exportBrandMediaArticle(
+          actor.context,
+          {
+            ...actor.scope,
+            articleId,
+            expectedRevision: 4,
+            requestId,
+          },
+          storage,
+          actor.access,
+          f.db,
+        );
+        expect(exported.replayed).toBe(false);
+        expect(exported.sessionId).toBe(actor.threadId);
+        expect(exported.deliverable.fileName).toBe('冬日 新品 发布 指南.md');
+        expect(exported.deliverable.format).toBe('markdown');
+        expect(exported.images).toHaveLength(2);
+        expect(exported.images[0]!.role).toBe('cover');
+        expect(exported.images[0]!.fileName).toBe(
+          '冬日 新品 发布 指南-封面图.png',
+        );
+        expect(exported.images[1]!.role).toBe('image');
+        expect(exported.images[1]!.fileName).toBe(
+          '冬日 新品 发布 指南-配图1.png',
+        );
+
+        // After export: visible in chat deliverables & personal workbench, readable & downloadable!
+        const afterCatalog = await readWorkbenchDeliverables(actor.context, {
+          workspaceId: actor.scope.workspaceId,
+          employeeInstanceId: actor.scope.instanceId,
+          category: 'artifact',
+        });
+        const catalogIds = afterCatalog.files.map((item) => item.objectId);
+        expect(catalogIds).toContain(exported.deliverable.objectId);
+        expect(catalogIds).toContain(exported.images[0]!.objectId);
+        expect(catalogIds).toContain(exported.images[1]!.objectId);
+        // Original AI-delivery drafts STAY hidden!
+        expect(catalogIds).not.toContain(aiBody.objectId);
+        expect(catalogIds).not.toContain(aiImage.objectId);
+
+        const afterArtifacts = await listWorkbenchArtifacts(
+          actor.context,
+          actor.threadId,
+          undefined,
+          f.db,
+        );
+        expect(afterArtifacts.artifacts.map((item) => item.object.id)).toEqual(
+          expect.arrayContaining([
+            exported.deliverable.objectId,
+            exported.images[0]!.objectId,
+            exported.images[1]!.objectId,
+          ]),
+        );
+        expect(
+          afterArtifacts.artifacts.map((item) => item.object.id),
+        ).not.toContain(aiBody.objectId);
+
+        // Verify exported Markdown content & download access
+        const personalMd = await readPersonalWorkbenchFile(
+          actor.context,
+          exported.deliverable.objectId,
+        );
+        const downloadedMd = (
+          await readArtifactBytes(storage, personalMd.object)
+        ).toString('utf8');
+        expect(downloadedMd).toContain('# 冬日/新品:发布*指南');
+        expect(downloadedMd).toContain(
+          '今年冬天，纸间小岛准备了一批限量手账新品。',
+        );
+        expect(downloadedMd).toContain('https://mp.weixin.qq.com/s/winter');
+        expect(downloadedMd).toContain('冬日 新品 发布 指南-封面图.png');
+        expect(downloadedMd).toContain('冬日 新品 发布 指南-配图1.png');
+
+        // Idempotent replay produces zero duplicate rows
+        const [beforeVersionCount] = await f.db<{ count: number }[]>`
+          select count(*)::int as count from allrice_deliverable_versions
+          where session_id=${actor.threadId}`;
+        const replayed = await exportBrandMediaArticle(
+          actor.context,
+          {
+            ...actor.scope,
+            articleId,
+            expectedRevision: 4,
+            requestId,
+          },
+          storage,
+          actor.access,
+          f.db,
+        );
+        expect(replayed).toEqual({ ...exported, replayed: true });
+        const [afterVersionCount] = await f.db<{ count: number }[]>`
+          select count(*)::int as count from allrice_deliverable_versions
+          where session_id=${actor.threadId}`;
+        expect(afterVersionCount!.count).toBe(beforeVersionCount!.count);
+
+        // Reusing requestId with different revision rejects as request_conflict
+        await expect(
+          exportBrandMediaArticle(
+            actor.context,
+            {
+              ...actor.scope,
+              articleId,
+              expectedRevision: 5,
+              requestId,
+            },
+            storage,
+            actor.access,
+            f.db,
+          ),
+        ).rejects.toMatchObject({ code: 'request_conflict' });
+
+        // Second explicit export with new requestId allocates deduplicated filenames
+        const second = await exportBrandMediaArticle(
+          actor.context,
+          {
+            ...actor.scope,
+            articleId,
+            expectedRevision: 4,
+            requestId: randomUUID(),
+          },
+          storage,
+          actor.access,
+          f.db,
+        );
+        expect(second.replayed).toBe(false);
+        expect(second.deliverable.fileName).toBe('冬日 新品 发布 指南（2）.md');
+
+        // Audit recorded once per fresh export
+        const audits = await f.db<{ action: string }[]>`
+          select action from allrice_audit_events
+          where organization_id=${actor.context.organizationId}
+            and workspace_id=${actor.scope.workspaceId}
+            and action='brand.media.article.export'`;
+        expect(audits).toHaveLength(2);
+      } finally {
+        spy.mockRestore();
+      }
+    }, 120000);
+
+    it('fails closed for draft, missing body, read-only member, quota exceeded, and revoked source ACLs', async () => {
+      const spy = vi.spyOn(dbClient, 'getDatabase').mockReturnValue(f.db);
+      try {
+        const actor = await setupWorkspaceActor();
+        const storage = runtimeFixtureStorage(f.db)!;
+        const { id: articleId } = await article(actor.base);
+        const bodyBytes = Buffer.from('可导出的正文内容。', 'utf8');
+        const aiBody = await seedAiDelivery(actor, 'text', bodyBytes, {
+          body: null,
+          references: [],
+        });
+
+        // 1. Draft article rejected
+        await expect(
+          exportBrandMediaArticle(
+            actor.context,
+            {
+              ...actor.scope,
+              articleId,
+              expectedRevision: 1,
+              requestId: randomUUID(),
+            },
+            storage,
+            actor.access,
+            f.db,
+          ),
+        ).rejects.toMatchObject({
+          code: 'export_requires_scheduled_or_published',
+        });
+
+        // 2. Scheduled without body rejected
+        await publication(articleId, 1, { action: 'schedule', schedule });
+        await expect(
+          exportBrandMediaArticle(
+            actor.context,
+            {
+              ...actor.scope,
+              articleId,
+              expectedRevision: 2,
+              requestId: randomUUID(),
+            },
+            storage,
+            actor.access,
+            f.db,
+          ),
+        ).rejects.toMatchObject({ code: 'body_required' });
+
+        // Attach body & reference
+        const refSaved = await publishReference(
+          actor.context,
+          {
+            workspaceId: actor.scope.workspaceId,
+            requestId: randomUUID(),
+            origin: 'upload',
+            fileName: '品牌手册.txt',
+            mediaType: 'text/plain',
+            contentBase64: Buffer.from('参考资料内容').toString('base64'),
+            audience: { scope: 'personal', departmentIds: [] },
+          },
+          storage,
+        );
+        const claim = await claimReferenceProcessing();
+        await finishReferenceProcessing(
+          claim!,
+          [{ content: '参考资料内容', start: 0, end: 6 }],
+          {
+            text: '参考资料内容',
+            kind: 'text',
+            warnings: [],
+            units: [{ label: '正文', start: 0, end: 6 }],
+          },
+        );
+        await f.db`update allrice_brand_media_articles
+          set body_file=${f.db.json(aiBody)},
+            reference_pins=${f.db.json([{ origin: 'reference', sourceId: refSaved.sourceId, revisionId: refSaved.revisionId }])},
+            revision=revision+1
+          where id=${articleId}`;
+
+        // 3. Stale revision rejected
+        await expect(
+          exportBrandMediaArticle(
+            actor.context,
+            {
+              ...actor.scope,
+              articleId,
+              expectedRevision: 2,
+              requestId: randomUUID(),
+            },
+            storage,
+            actor.access,
+            f.db,
+          ),
+        ).rejects.toMatchObject({ code: 'version_conflict' });
+
+        // 4. Quota exceeded rejected with zero deliverables created
+        await f.db`insert into allrice_storage_quotas(organization_id,workspace_id,limit_bytes)
+          values(${actor.context.organizationId},${actor.scope.workspaceId},10)
+          on conflict(organization_id,workspace_id) do update set limit_bytes=10`;
+        await expect(
+          exportBrandMediaArticle(
+            actor.context,
+            {
+              ...actor.scope,
+              articleId,
+              expectedRevision: 3,
+              requestId: randomUUID(),
+            },
+            storage,
+            actor.access,
+            f.db,
+          ),
+        ).rejects.toMatchObject({ code: 'quota_exceeded' });
+        await f.db`delete from allrice_storage_quotas
+          where organization_id=${actor.context.organizationId} and workspace_id=${actor.scope.workspaceId}`;
+
+        // 5. Read-only workspace membership rejected
+        await f.db`update allrice_memberships set role='viewer'
+          where organization_id=${actor.context.organizationId} and user_id=${actor.context.actor.id}`;
+        await expect(
+          exportBrandMediaArticle(
+            actor.context,
+            {
+              ...actor.scope,
+              articleId,
+              expectedRevision: 3,
+              requestId: randomUUID(),
+            },
+            storage,
+            actor.access,
+            f.db,
+          ),
+        ).rejects.toMatchObject({ code: 'authority_denied' });
+        await f.db`update allrice_memberships set role='admin'
+          where organization_id=${actor.context.organizationId} and user_id=${actor.context.actor.id}`;
+
+        // 6. Revoked knowledge reference fails closed
+        await f.db`update allrice_knowledge_sources set status='archived'
+          where id=${refSaved.sourceId}`;
+        await expect(
+          exportBrandMediaArticle(
+            actor.context,
+            {
+              ...actor.scope,
+              articleId,
+              expectedRevision: 3,
+              requestId: randomUUID(),
+            },
+            storage,
+            actor.access,
+            f.db,
+          ),
+        ).rejects.toMatchObject({ code: 'source_unavailable' });
+
+        // Zero visible deliverables created across all rejected attempts
+        const visible = await readWorkbenchDeliverables(actor.context, {
+          workspaceId: actor.scope.workspaceId,
+          employeeInstanceId: actor.scope.instanceId,
+          category: 'artifact',
+        });
+        expect(visible.files).toHaveLength(0);
+      } finally {
+        spy.mockRestore();
+      }
+    }, 120000);
+
+    it('keeps export SQL count O(1) across 0, 1, and 8 attached images', async () => {
+      const spy = vi.spyOn(dbClient, 'getDatabase').mockReturnValue(f.db);
+      try {
+        const counts: number[] = [];
+        for (const imageCount of [0, 1, 8]) {
+          const actor = await setupWorkspaceActor();
+          const storage = runtimeFixtureStorage(f.db)!;
+          const { id: articleId } = await article(actor.base);
+          const aiBody = await seedAiDelivery(
+            actor,
+            'text',
+            Buffer.from(`O(1) 导出测试正文 (${imageCount} 图)`, 'utf8'),
+            { body: null, references: [] },
+          );
+          const images = [];
+          for (let i = 0; i < imageCount; i++) {
+            const uploaded = await seedUploadedImage(
+              actor,
+              Buffer.concat([pngBytes, Buffer.from([i])]),
+            );
+            images.push({
+              source: 'uploaded' as const,
+              origin: 'upload' as const,
+              file: uploaded,
+            });
+          }
+          await f.db`update allrice_brand_media_articles
+            set body_file=${f.db.json(aiBody)}, images=${f.db.json(images)}, revision=revision+1
+            where id=${articleId}`;
+          await publication(articleId, 2, { action: 'schedule', schedule });
+
+          let sqlCount = 0;
+          const wrapSql = <T extends object>(target: T): T =>
+            new Proxy(target, {
+              apply(fn, thisArg, args) {
+                const res = Reflect.apply(
+                  fn as (...a: unknown[]) => unknown,
+                  thisArg,
+                  args,
+                );
+                if (
+                  args[0]?.raw &&
+                  res &&
+                  typeof (res as { execute?: unknown }).execute === 'function'
+                ) {
+                  const query = res as {
+                    then: (...a: unknown[]) => unknown;
+                  };
+                  const originalThen = query.then.bind(query);
+                  let counted = false;
+                  query.then = (...thenArgs: unknown[]) => {
+                    if (!counted) {
+                      counted = true;
+                      sqlCount++;
+                    }
+                    return originalThen(...thenArgs);
+                  };
+                }
+                return res;
+              },
+              get(obj, prop, receiver) {
+                if (prop === 'begin') {
+                  return (...beginArgs: unknown[]) => {
+                    const cbIndex = beginArgs.length - 1;
+                    const cb = beginArgs[cbIndex] as (tx: object) => unknown;
+                    const nextArgs = [...beginArgs];
+                    nextArgs[cbIndex] = (tx: object) => cb(wrapSql(tx));
+                    return (
+                      obj as unknown as {
+                        begin: (...a: unknown[]) => unknown;
+                      }
+                    ).begin(...nextArgs);
+                  };
+                }
+                const value = Reflect.get(obj, prop, receiver);
+                return typeof value === 'function' ? value.bind(obj) : value;
+              },
+            });
+
+          const result = await exportBrandMediaArticle(
+            actor.context,
+            {
+              ...actor.scope,
+              articleId,
+              expectedRevision: 3,
+              requestId: randomUUID(),
+            },
+            storage,
+            actor.access,
+            wrapSql(f.db),
+          );
+          expect(result.images).toHaveLength(imageCount);
+          counts.push(sqlCount);
+        }
+        // 1 image vs 8 images execute the exact same constant O(1) number of SQL queries
+        // across the 3 short transactions (snapshot + reserve + promote, ~38 queries/tx).
+        expect(counts[1]).toBe(counts[2]);
+        expect(counts[0]).toBeLessThanOrEqual(counts[1]!);
+        expect(counts[2]!).toBeLessThanOrEqual(120);
+      } finally {
+        spy.mockRestore();
+      }
+    }, 120000);
+  });
 });

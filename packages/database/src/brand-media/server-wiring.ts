@@ -151,6 +151,11 @@ import {
 import type { StoragePort } from '@allrice/contracts';
 
 export { BrandMediaError } from './errors.ts';
+export {
+  exportBrandMediaArticle,
+  renderBrandMediaExportMarkdown,
+  sanitizeBrandMediaExportStem,
+} from './export-deliverable.ts';
 type Tx = postgres.TransactionSql;
 type Db = ReturnType<typeof getDatabase>;
 

@@ -194,6 +194,7 @@ export function BrandMediaDialog({
       <DialogContent
         size={size}
         aria-modal="true"
+        data-brand-media-dialog=""
         finalFocus={() => focusTarget() ?? false}
         initialFocus={() =>
           content.current

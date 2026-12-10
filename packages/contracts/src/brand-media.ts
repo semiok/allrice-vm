@@ -89,7 +89,22 @@ const timezone = text(64).refine((value) => {
 export const BrandMediaScheduleSchema = z
   .object({ plannedAt: TimestampSchema, timezone })
   .strict();
-const publishedUrl = z.url({ protocol: /^https?$/ });
+function hasWhitespaceOrControlChar(value: string) {
+  if (/\s/.test(value)) return true;
+  for (let index = 0; index < value.length; index++) {
+    const code = value.charCodeAt(index);
+    if (code < 0x20 || code === 0x7f) return true;
+  }
+  return false;
+}
+const publishedUrl = z
+  .string()
+  .max(2048)
+  .refine(
+    (value) => !hasWhitespaceOrControlChar(value),
+    'URL must not contain whitespace or control characters',
+  )
+  .pipe(z.url({ protocol: /^https?$/ }));
 export const BrandMediaPublishedLinksSchema = z
   .object({
     wechat: publishedUrl.nullable(),
@@ -415,6 +430,53 @@ export const BrandMediaWorkspaceMutationResultSchema = z.discriminatedUnion(
     ...articleMutationResults,
   ],
 );
+export const BrandMediaExportInputSchema = z
+  .object({
+    ...articleCommand,
+  })
+  .strict();
+export const BrandMediaExportedDeliverableSchema = z
+  .object({
+    objectId: id,
+    versionId: id,
+    seriesId: id,
+    fileName: z.string().trim().min(1).max(255),
+    format: z.enum(['markdown', 'png', 'jpeg', 'webp']),
+    mediaType: z.enum([
+      'text/markdown',
+      'image/png',
+      'image/jpeg',
+      'image/webp',
+    ]),
+    sizeBytes: z.number().int().positive(),
+    checksum: BrandContentFileRefSchema.shape.checksum,
+    role: z.enum(['article', 'cover', 'image']),
+  })
+  .strict();
+export const BrandMediaExportReceiptSchema = z
+  .object({
+    articleId: id,
+    articleRevision: revision,
+    sessionId: id,
+    deliverable: BrandMediaExportedDeliverableSchema,
+    images: z.array(BrandMediaExportedDeliverableSchema),
+  })
+  .strict();
+export const BrandMediaExportResultSchema =
+  BrandMediaExportReceiptSchema.extend({
+    replayed: z.boolean(),
+  }).strict();
+export type BrandMediaExportInput = z.infer<typeof BrandMediaExportInputSchema>;
+export type BrandMediaExportedDeliverable = z.infer<
+  typeof BrandMediaExportedDeliverableSchema
+>;
+export type BrandMediaExportReceipt = z.infer<
+  typeof BrandMediaExportReceiptSchema
+>;
+export type BrandMediaExportResult = z.infer<
+  typeof BrandMediaExportResultSchema
+>;
+
 export type BrandMediaPublication = z.infer<typeof BrandMediaPublicationSchema>;
 export type BrandMediaPublicationChange = z.infer<
   typeof BrandMediaPublicationChangeSchema

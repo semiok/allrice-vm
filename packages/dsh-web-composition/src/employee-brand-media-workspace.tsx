@@ -20,6 +20,7 @@ import {
   TextShimmer,
 } from '@deepseek-ai/dsh-client-ui-primitives';
 import {
+  BrandMediaPublishedLinksSchema,
   BrandMediaPublicationPlatformSchema,
   platformFileMaximumBytes,
   type BrandMediaAiInput,
@@ -165,6 +166,29 @@ type Operation =
       requestId: string;
     }
   | {
+      kind: 'unschedule';
+      article: BrandMediaArticle;
+      fromCalendar?: boolean;
+      requestId: string;
+    }
+  | {
+      kind: 'publish';
+      article: BrandMediaArticle;
+      wechat: string;
+      xiaohongshu: string;
+      requestId: string;
+    }
+  | {
+      kind: 'unpublish';
+      article: BrandMediaArticle;
+      requestId: string;
+    }
+  | {
+      kind: 'export';
+      article: BrandMediaArticle;
+      requestId: string;
+    }
+  | {
       kind: 'upload';
       article: BrandMediaArticle;
       media: UploadKind;
@@ -276,6 +300,37 @@ function scheduledTime(publication: BrandMediaPublication, timezone: string) {
   return localDate(date, timezone) + 'T' + time;
 }
 
+function validatePublishedLink(raw: string): {
+  value: string | null;
+  error: string;
+} {
+  const trimmed = raw.trim();
+  if (!trimmed) return { value: null, error: '' };
+  const parsed = BrandMediaPublishedLinksSchema.shape.wechat.safeParse(trimmed);
+  if (!parsed.success) {
+    return {
+      value: null,
+      error: '请输入以 http:// 或 https:// 开头的有效链接（不可包含空格）。',
+    };
+  }
+  return { value: parsed.data, error: '' };
+}
+
+function formatScheduledSummary(
+  publication: BrandMediaPublication,
+  timezone: string,
+) {
+  if (!publication.schedule) return '';
+  return new Intl.DateTimeFormat('zh-CN', {
+    timeZone: timezone,
+    month: 'numeric',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    hourCycle: 'h23',
+  }).format(new Date(publication.schedule.plannedAt));
+}
+
 function compactDay(day: string) {
   return day.slice(5).split('-').map(Number).join('/');
 }
@@ -318,6 +373,7 @@ function BrandCalendar({
   timezone,
   setMonth,
   openArticle,
+  unschedule,
   rowsRef,
   pendingRows,
   pending,
@@ -328,6 +384,7 @@ function BrandCalendar({
   timezone: string;
   setMonth: (month: string) => void;
   openArticle: (id: string) => void;
+  unschedule: (article: BrandMediaArticle) => void;
   rowsRef: React.Ref<HTMLDivElement>;
   pendingRows?: number[];
   pending: boolean;
@@ -404,6 +461,16 @@ function BrandCalendar({
                         <span className={css.actions}>
                           <PublicationTag state={article.publication.state} />
                           <PublicationLinks publication={article.publication} />
+                          {article.publication.state === 'scheduled' && (
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              data-brand-media-return={`calendar-unschedule-${article.id}`}
+                              onClick={() => unschedule(article)}
+                            >
+                              取消排期
+                            </Button>
+                          )}
                         </span>
                       </div>
                     ))
@@ -421,12 +488,17 @@ function BrandCalendar({
 
 function ArticleDetail({
   article,
+  timezone,
   panel,
   client,
   fileAccess: access,
   sourceDenied,
   onBack,
   schedule,
+  unschedule,
+  publish,
+  unpublish,
+  exportDeliverable,
   upload,
   addImage,
   instructions,
@@ -440,12 +512,17 @@ function ArticleDetail({
   pendingBodyHeight,
 }: {
   article: BrandMediaArticle;
+  timezone: string;
   panel: EmployeePluginPanel;
   client: ReturnType<typeof createEmployeeBrandMediaClient>;
   fileAccess: ReturnType<typeof useBrandMediaFileAccess>;
   sourceDenied: (cause: unknown) => void;
   onBack: () => void;
   schedule: () => void;
+  unschedule: () => void;
+  publish: () => void;
+  unpublish: () => void;
+  exportDeliverable: () => void;
   upload: (media: UploadKind, manualOnly?: boolean) => void;
   addImage: () => void;
   instructions: string;
@@ -557,6 +634,11 @@ function ArticleDetail({
         </Button>
         <PublicationTag state={article.publication.state} />
         <small>版本 {article.revision}</small>
+        {article.publication.schedule && (
+          <small>
+            排期 {formatScheduledSummary(article.publication, timezone)}
+          </small>
+        )}
         <PublicationLinks publication={article.publication} />
         <span className={css['article-tools']}>
           {article.body && (
@@ -564,7 +646,22 @@ function ArticleDetail({
               {copied ? '已复制' : '复制正文'}
             </Button>
           )}
-          {writable && (
+          {(article.publication.state === 'scheduled' ||
+            article.publication.state === 'published') && (
+            <Button
+              size="sm"
+              variant={
+                article.publication.state === 'published'
+                  ? 'primary'
+                  : 'outline'
+              }
+              data-brand-media-return="export"
+              onClick={exportDeliverable}
+            >
+              导出为交付成果
+            </Button>
+          )}
+          {article.publication.state === 'draft' && (
             <Button
               size="sm"
               variant="primary"
@@ -572,6 +669,44 @@ function ArticleDetail({
               onClick={schedule}
             >
               排期
+            </Button>
+          )}
+          {article.publication.state === 'scheduled' && (
+            <>
+              <Button
+                size="sm"
+                variant="outline"
+                data-brand-media-return="schedule"
+                onClick={schedule}
+              >
+                排期
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                data-brand-media-return="unschedule"
+                onClick={unschedule}
+              >
+                取消排期
+              </Button>
+              <Button
+                size="sm"
+                variant="primary"
+                data-brand-media-return="publish"
+                onClick={publish}
+              >
+                标记已发布
+              </Button>
+            </>
+          )}
+          {article.publication.state === 'published' && (
+            <Button
+              size="sm"
+              variant="outline"
+              data-brand-media-return="unpublish"
+              onClick={unpublish}
+            >
+              撤回发布
             </Button>
           )}
         </span>
@@ -930,6 +1065,7 @@ function BrandMediaWorkspaceContent({
   const pendingTopicFocus = useRef<string | undefined>(undefined);
   const inFlight = useRef(false);
   const topicFormId = useId();
+  const publishFormId = useId();
 
   const rememberPosition = useCallback(() => {
     const scroller = scrollArea.current;
@@ -1432,6 +1568,49 @@ function BrandMediaWorkspaceContent({
       }
       return;
     }
+    if (operation.kind === 'export') {
+      try {
+        const exported = await panel.write((target) => {
+          const active = createEmployeeBrandMediaClient({
+            ...target,
+            loginSessionId,
+          });
+          return active.exportDeliverable({
+            articleId: operation.article.id,
+            expectedRevision: operation.article.revision,
+            requestId: operation.requestId,
+          });
+        });
+        panel.signal.throwIfAborted();
+        if (!ownsView()) return;
+        const imageSuffix =
+          exported.images.length > 0
+            ? `及 ${exported.images.length} 张配图`
+            : '';
+        setNotice(
+          `已导出为交付成果：${exported.deliverable.fileName}${imageSuffix}，可在对话「交付成果」和个人文件台查看下载。`,
+        );
+        setOperation(undefined);
+      } catch (error) {
+        if (!panel.signal.aborted) {
+          if (ownsView()) setError(message(error));
+          if (
+            error instanceof EmployeeBrandMediaRequestError &&
+            error.status === 409
+          ) {
+            if (ownsView()) setNeedsRevision(true);
+            refresh(
+              ['article', 'articles', 'calendar'],
+              submittedView ? new Set([submittedView.id]) : undefined,
+            );
+          }
+        }
+      } finally {
+        inFlight.current = false;
+        if (!panel.signal.aborted) setBusy(false);
+      }
+      return;
+    }
     let submittedUpload: BrandMediaUploadRetry['pending'];
     try {
       const { result } = await panel.write(async (target) => {
@@ -1487,6 +1666,35 @@ function BrandMediaWorkspaceContent({
                   ? article.publication.schedule
                   : localSchedule(operation.value, timezone),
             },
+          });
+        if (kind === 'unschedule')
+          return active.command({
+            ...identity,
+            operation: 'article.publication',
+            change: { action: 'unschedule' },
+          });
+        if (kind === 'publish') {
+          const wechat = validatePublishedLink(operation.wechat);
+          const xiaohongshu = validatePublishedLink(operation.xiaohongshu);
+          if (wechat.error) throw Error(wechat.error);
+          if (xiaohongshu.error) throw Error(xiaohongshu.error);
+          return active.command({
+            ...identity,
+            operation: 'article.publication',
+            change: {
+              action: 'publish',
+              links: {
+                wechat: wechat.value,
+                xiaohongshu: xiaohongshu.value,
+              },
+            },
+          });
+        }
+        if (kind === 'unpublish')
+          return active.command({
+            ...identity,
+            operation: 'article.publication',
+            change: { action: 'unpublish' },
           });
         if (
           operation.media === 'reference' &&
@@ -1549,7 +1757,8 @@ function BrandMediaWorkspaceContent({
         );
         if (!ownsView()) return;
         setSavedTopic(undefined);
-        openArticle(result.article.id);
+        if (!(operation.kind === 'unschedule' && operation.fromCalendar))
+          openArticle(result.article.id);
       }
       if (result.kind === 'topic' && operation.kind === 'add-topic') {
         await reads.invalidate(['topics']);
@@ -1567,7 +1776,13 @@ function BrandMediaWorkspaceContent({
             ? '稿件草稿已建立。'
             : operation.kind === 'schedule'
               ? '排期已保存。'
-              : uploadLabels[operation.media] + '已添加。',
+              : operation.kind === 'unschedule'
+                ? '排期已取消，文章已退回草稿。'
+                : operation.kind === 'publish'
+                  ? '已标记为已发布。'
+                  : operation.kind === 'unpublish'
+                    ? '已撤回发布，文章回到已排期状态。'
+                    : uploadLabels[operation.media] + '已添加。',
       );
       setOperation(undefined);
     } catch (error) {
@@ -1594,6 +1809,13 @@ function BrandMediaWorkspaceContent({
   }
 
   const manualTopic = operation?.kind === 'add-topic' ? operation : undefined;
+  const publishOp = operation?.kind === 'publish' ? operation : undefined;
+  const publishWechatCheck = publishOp
+    ? validatePublishedLink(publishOp.wechat)
+    : undefined;
+  const publishXhsCheck = publishOp
+    ? validatePublishedLink(publishOp.xiaohongshu)
+    : undefined;
   const retryingImage =
     operation?.kind === 'ai' &&
     operation.input.operation === 'image' &&
@@ -1611,15 +1833,25 @@ function BrandMediaWorkspaceContent({
       ? '从选题创建稿件'
       : operation?.kind === 'schedule'
         ? '修改排期'
-        : operation?.kind === 'ai'
-          ? { topics: 'AI 生成选题', draft: 'AI 撰稿', image: '加配图' }[
-              operation.input.operation
-            ]
-          : operation?.kind === 'upload'
-            ? operation.media === 'image'
-              ? '加配图'
-              : '添加参考资料'
-            : '使用说明';
+        : operation?.kind === 'unschedule'
+          ? '取消排期'
+          : operation?.kind === 'publish'
+            ? '标记已发布'
+            : operation?.kind === 'unpublish'
+              ? '撤回发布'
+              : operation?.kind === 'export'
+                ? '导出为交付成果'
+                : operation?.kind === 'ai'
+                  ? {
+                      topics: 'AI 生成选题',
+                      draft: 'AI 撰稿',
+                      image: '加配图',
+                    }[operation.input.operation]
+                  : operation?.kind === 'upload'
+                    ? operation.media === 'image'
+                      ? '加配图'
+                      : '添加参考资料'
+                    : '使用说明';
   const action = manualTopic
     ? '保存选题'
     : operation?.kind === 'topic'
@@ -1630,11 +1862,23 @@ function BrandMediaWorkspaceContent({
           : '开始生成'
         : operation?.kind === 'schedule'
           ? '保存排期'
-          : '添加';
+          : operation?.kind === 'unschedule'
+            ? '确认取消排期'
+            : operation?.kind === 'publish'
+              ? '确认已发布'
+              : operation?.kind === 'unpublish'
+                ? '确认撤回发布'
+                : operation?.kind === 'export'
+                  ? '确认导出'
+                  : '添加';
+  const busyAction = operation?.kind === 'export' ? '正在导出…' : '正在保存…';
   const invalid =
     (manualTopic &&
       (!manualTopic.title.trim() || !manualTopic.summary.trim())) ||
     (operation?.kind === 'schedule' && !operation.value) ||
+    (publishOp &&
+      Boolean(publishWechatCheck?.error || publishXhsCheck?.error)) ||
+    (operation?.kind === 'export' && !operation.article.body) ||
     (operation?.kind === 'upload' &&
       (operation.media === 'reference' && operation.referenceSource !== 'upload'
         ? !operation.materials?.length
@@ -1652,11 +1896,22 @@ function BrandMediaWorkspaceContent({
   const latestArticle =
     operation &&
     article &&
+    'article' in operation &&
+    operation.article &&
+    article.id === operation.article.id &&
     (operation.kind === 'schedule' ||
-      operation.kind === 'upload' ||
-      (operation.kind === 'ai' && operation.input.operation === 'image')) &&
-    article.id === operation.article?.id &&
-    article.publication.state !== 'published'
+    operation.kind === 'upload' ||
+    (operation.kind === 'ai' && operation.input.operation === 'image')
+      ? article.publication.state !== 'published'
+      : operation.kind === 'unschedule' || operation.kind === 'publish'
+        ? article.publication.state === 'scheduled'
+        : operation.kind === 'unpublish'
+          ? article.publication.state === 'published'
+          : operation.kind === 'export'
+            ? (article.publication.state === 'scheduled' ||
+                article.publication.state === 'published') &&
+              Boolean(article.body)
+            : false)
       ? article
       : undefined;
 
@@ -1673,7 +1928,14 @@ function BrandMediaWorkspaceContent({
           requestId,
         },
       });
-    else if (operation.kind === 'schedule' || operation.kind === 'upload')
+    else if (
+      operation.kind === 'schedule' ||
+      operation.kind === 'unschedule' ||
+      operation.kind === 'publish' ||
+      operation.kind === 'unpublish' ||
+      operation.kind === 'export' ||
+      operation.kind === 'upload'
+    )
       setOperation({ ...operation, article: latestArticle, requestId });
     setError('');
     setNeedsRevision(false);
@@ -1883,6 +2145,14 @@ function BrandMediaWorkspaceContent({
             setMonth(next);
           }}
           openArticle={openArticle}
+          unschedule={(targetArticle) =>
+            openOperation({
+              kind: 'unschedule',
+              article: targetArticle,
+              fromCalendar: true,
+              requestId: crypto.randomUUID(),
+            })
+          }
           rowsRef={collectionRows}
           pendingRows={position?.rows}
           pending={collectionPending}
@@ -2140,6 +2410,7 @@ function BrandMediaWorkspaceContent({
               key={article.id}
               pendingBodyHeight={position?.bodyHeight}
               article={article}
+              timezone={timezone}
               client={articleClient}
               panel={articlePanel}
               fileAccess={fileAccess}
@@ -2208,6 +2479,36 @@ function BrandMediaWorkspaceContent({
                   requestId: crypto.randomUUID(),
                 })
               }
+              unschedule={() =>
+                openOperation({
+                  kind: 'unschedule',
+                  article,
+                  requestId: crypto.randomUUID(),
+                })
+              }
+              publish={() =>
+                openOperation({
+                  kind: 'publish',
+                  article,
+                  wechat: '',
+                  xiaohongshu: '',
+                  requestId: crypto.randomUUID(),
+                })
+              }
+              unpublish={() =>
+                openOperation({
+                  kind: 'unpublish',
+                  article,
+                  requestId: crypto.randomUUID(),
+                })
+              }
+              exportDeliverable={() =>
+                openOperation({
+                  kind: 'export',
+                  article,
+                  requestId: crypto.randomUUID(),
+                })
+              }
               upload={(media, manualOnly) =>
                 openOperation({
                   kind: 'upload',
@@ -2236,6 +2537,17 @@ function BrandMediaWorkspaceContent({
         } else if (event.key === 'Escape' && event.repeat) {
           event.stopPropagation();
           event.preventDefault();
+        }
+      }}
+      onKeyDown={(event) => {
+        if (
+          event.key === 'Escape' &&
+          (operation ||
+            event.currentTarget.ownerDocument.querySelector(
+              '[data-brand-media-dialog]',
+            ))
+        ) {
+          event.stopPropagation();
         }
       }}
       className={css.surface}
@@ -2301,14 +2613,27 @@ function BrandMediaWorkspaceContent({
                 <Button
                   variant="primary"
                   data-modal-autofocus={
-                    operation.kind === 'topic' ? true : undefined
+                    operation.kind === 'topic' ||
+                    operation.kind === 'unschedule' ||
+                    operation.kind === 'unpublish' ||
+                    operation.kind === 'export'
+                      ? true
+                      : undefined
                   }
                   disabled={busy || invalid || needsRevision}
-                  type={manualTopic ? 'submit' : 'button'}
-                  form={manualTopic ? topicFormId : undefined}
-                  onClick={manualTopic ? undefined : () => void submit()}
+                  type={manualTopic || publishOp ? 'submit' : 'button'}
+                  form={
+                    manualTopic
+                      ? topicFormId
+                      : publishOp
+                        ? publishFormId
+                        : undefined
+                  }
+                  onClick={
+                    manualTopic || publishOp ? undefined : () => void submit()
+                  }
                 >
-                  {busy ? '正在保存…' : action}
+                  {busy ? busyAction : action}
                 </Button>
               </>
             )
@@ -2584,6 +2909,109 @@ function BrandMediaWorkspaceContent({
                 }
               />
             </label>
+          )}
+          {operation.kind === 'unschedule' && (
+            <>
+              <p className={css.wrap}>
+                <strong>{operation.article.title}</strong>
+              </p>
+              <p>
+                取消排期后，文章将退回草稿状态并从排期表移除；正文、配图和参考资料都会保留，可随时重新排期。
+              </p>
+            </>
+          )}
+          {publishOp && (
+            <form
+              id={publishFormId}
+              className={css['topic-fields']}
+              onSubmit={(event) => {
+                event.preventDefault();
+                void submit();
+              }}
+            >
+              <p className={css.wrap}>
+                <strong>{publishOp.article.title}</strong>
+              </p>
+              <small>
+                两个平台的外部链接均可选填，留空也可直接登记已发布；填写时仅支持
+                http:// 或 https:// 链接。
+              </small>
+              <label className={css.field}>
+                微信公众号链接（选填）
+                <Input
+                  data-modal-autofocus
+                  type="url"
+                  maxLength={2048}
+                  placeholder="https://mp.weixin.qq.com/s/..."
+                  value={publishOp.wechat}
+                  disabled={busy}
+                  aria-invalid={Boolean(publishWechatCheck?.error)}
+                  onChange={(event) =>
+                    setOperation({
+                      ...publishOp,
+                      wechat: event.target.value,
+                      requestId: crypto.randomUUID(),
+                    })
+                  }
+                />
+                {publishWechatCheck?.error && (
+                  <span className={css['field-error']} role="alert">
+                    {publishWechatCheck.error}
+                  </span>
+                )}
+              </label>
+              <label className={css.field}>
+                小红书链接（选填）
+                <Input
+                  type="url"
+                  maxLength={2048}
+                  placeholder="https://www.xiaohongshu.com/explore/..."
+                  value={publishOp.xiaohongshu}
+                  disabled={busy}
+                  aria-invalid={Boolean(publishXhsCheck?.error)}
+                  onChange={(event) =>
+                    setOperation({
+                      ...publishOp,
+                      xiaohongshu: event.target.value,
+                      requestId: crypto.randomUUID(),
+                    })
+                  }
+                />
+                {publishXhsCheck?.error && (
+                  <span className={css['field-error']} role="alert">
+                    {publishXhsCheck.error}
+                  </span>
+                )}
+              </label>
+            </form>
+          )}
+          {operation.kind === 'unpublish' && (
+            <>
+              <p className={css.wrap}>
+                <strong>{operation.article.title}</strong>
+              </p>
+              <p>
+                撤回发布后，文章将退回已排期状态并清空已登记的外部平台链接，原排期时间、正文和配图都会保留。
+              </p>
+            </>
+          )}
+          {operation.kind === 'export' && (
+            <>
+              <p className={css.wrap}>
+                <strong>{operation.article.title}</strong>
+              </p>
+              {operation.article.body ? (
+                <p>
+                  将把当前文章正文导出为 Markdown 交付文档
+                  {operation.article.images.length > 0
+                    ? `，并同步导出 ${operation.article.images.length} 张配图`
+                    : ''}
+                  ，保存到当前对话的「交付成果」和个人文件台，方便查阅与下载。
+                </p>
+              ) : (
+                <BrandMediaReadError message="文章暂无正文，请先生成正文后再导出为交付成果。" />
+              )}
+            </>
           )}
           {operation.kind === 'upload' && (
             <>

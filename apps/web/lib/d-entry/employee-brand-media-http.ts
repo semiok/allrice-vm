@@ -5,6 +5,7 @@ import {
   BrandMediaAiActionSchema,
   BrandMediaAiRunSchema,
   BrandMediaAiTicketSchema,
+  BrandMediaExportInputSchema,
   BrandMediaReadInputSchema,
   BrandMediaWorkspaceBootstrapInputSchema,
   BrandMediaWorkspaceCommandSchema,
@@ -25,6 +26,7 @@ import {
   DataAccessError,
   EmployeeInstanceError,
   EmployeeModuleError,
+  exportBrandMediaArticle,
   hasDEntryAccountHttpPublication,
   IdentityError,
   isPlatformAdmin,
@@ -519,6 +521,35 @@ export async function commandEmployeeBrandMedia(
       context,
       input,
       undefined,
+      access,
+    );
+    await current();
+    await assertBinding(request.signal);
+    return Response.json(result, { headers: workbenchFileHeaders });
+  } catch (error) {
+    return errorResponse(error);
+  }
+}
+
+export async function exportEmployeeBrandMedia(
+  request: Request,
+  route: PanelRoute,
+) {
+  try {
+    const { target, current, assertBinding } = await brandMediaRequest(
+      request,
+      route,
+      true,
+    );
+    const fields = z
+      .record(z.string(), z.unknown())
+      .parse(await request.json());
+    const input = BrandMediaExportInputSchema.parse(withTarget(fields, target));
+    const { context, access } = await current();
+    const result = await exportBrandMediaArticle(
+      context,
+      input,
+      getStorageAdapter(),
       access,
     );
     await current();

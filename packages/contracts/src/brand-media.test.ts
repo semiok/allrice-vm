@@ -27,7 +27,10 @@ import { describe, expect, it } from 'vitest';
 import {
   BrandMediaArticleSchema,
   BrandMediaArticleSubmissionSchema,
+  BrandMediaExportInputSchema,
+  BrandMediaExportResultSchema,
   BrandMediaImagesSchema,
+  BrandMediaPublishedLinksSchema,
   BrandMediaPublicationSchema,
   BrandMediaReadInputSchema,
   BrandMediaReadResultSchema,
@@ -599,6 +602,92 @@ describe('P3 exact module contracts', () => {
         body: '正文',
         ownerId: id(7),
       }).success,
+    ).toBe(false);
+  });
+
+  it('rejects non-http(s), whitespace and control characters in published links and validates export schemas strictly', () => {
+    expect(
+      BrandMediaPublishedLinksSchema.parse({
+        wechat: 'https://mp.weixin.qq.com/s/valid-post?id=1',
+        xiaohongshu: 'http://www.xiaohongshu.com/explore/abc',
+      }),
+    ).toEqual({
+      wechat: 'https://mp.weixin.qq.com/s/valid-post?id=1',
+      xiaohongshu: 'http://www.xiaohongshu.com/explore/abc',
+    });
+    expect(
+      BrandMediaPublishedLinksSchema.parse({
+        wechat: null,
+        xiaohongshu: null,
+      }),
+    ).toEqual({ wechat: null, xiaohongshu: null });
+    for (const invalidUrl of [
+      '',
+      '   ',
+      ' https://mp.weixin.qq.com/s/space ',
+      'https://mp.weixin.qq.com/s/has space',
+      'https://mp.weixin.qq.com/s/line\nbreak',
+      'https://mp.weixin.qq.com/s/tab\tchar',
+      'javascript:alert(1)',
+      'ftp://example.com/file',
+      'data:text/html,<h1>x</h1>',
+      'https://example.com/' + 'a'.repeat(2050),
+    ]) {
+      expect(
+        BrandMediaPublishedLinksSchema.safeParse({
+          wechat: invalidUrl,
+          xiaohongshu: null,
+        }).success,
+      ).toBe(false);
+    }
+
+    const exportInput = {
+      ...command,
+    };
+    expect(BrandMediaExportInputSchema.parse(exportInput)).toEqual(exportInput);
+    for (const bad of [
+      { expectedRevision: 0 },
+      { ownerId: id(9) },
+      { extra: true },
+    ]) {
+      expect(
+        BrandMediaExportInputSchema.safeParse({ ...exportInput, ...bad })
+          .success,
+      ).toBe(false);
+    }
+    const exported = {
+      articleId: id(5),
+      articleRevision: 2,
+      sessionId: id(8),
+      deliverable: {
+        objectId: id(9),
+        versionId: id(10),
+        seriesId: id(10),
+        fileName: '冬季新品.md',
+        format: 'markdown',
+        mediaType: 'text/markdown',
+        sizeBytes: 128,
+        checksum: `sha256:${'b'.repeat(64)}`,
+        role: 'article',
+      },
+      images: [
+        {
+          objectId: id(11),
+          versionId: id(12),
+          seriesId: id(12),
+          fileName: '冬季新品-封面图.png',
+          format: 'png',
+          mediaType: 'image/png',
+          sizeBytes: 512,
+          checksum: `sha256:${'c'.repeat(64)}`,
+          role: 'cover',
+        },
+      ],
+      replayed: false,
+    };
+    expect(BrandMediaExportResultSchema.parse(exported)).toEqual(exported);
+    expect(
+      BrandMediaExportResultSchema.safeParse({ ...exported, extra: 1 }).success,
     ).toBe(false);
   });
 });
