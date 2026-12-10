@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import {
   ChecksumSchema,
   EmployeeAuthoredSkillPreviewSchema,
@@ -56,6 +57,139 @@ function increasedVersion(current: string, next: string) {
   return first !== -1 && updated[first]! > old[first]!;
 }
 
+let cachedOfficialSkillNames: Promise<ReadonlySet<string>> | null = null;
+
+function waitForAbort<T>(
+  promise: Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(signal.reason);
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason);
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (error) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
+/**
+ * Load the static official vocational skill names once per process so
+ * advisory-locked transactions never perform disk JSON reads while holding locks.
+ */
+export function loadOfficialAuthoredSkillNames(
+  signal?: AbortSignal,
+): Promise<ReadonlySet<string>> {
+  signal?.throwIfAborted();
+  if (!cachedOfficialSkillNames) {
+    const load = readOfficialSkillSources(
+      undefined,
+      vocationalManagedTools,
+    ).then(
+      ({ skills }) =>
+        new Set(skills.map((skill) => skill.name)) as ReadonlySet<string>,
+      (error) => {
+        if (cachedOfficialSkillNames === load) cachedOfficialSkillNames = null;
+        throw error;
+      },
+    );
+    cachedOfficialSkillNames = load;
+  }
+  return waitForAbort(cachedOfficialSkillNames, signal);
+}
+
+async function findAuthorizedExistingDraft(
+  tx: ContentTx,
+  params: {
+    organizationId: string;
+    workspaceId: string;
+    account: string;
+    employeeInstanceId: string;
+    employeeVersionId: string;
+    employeeRevision: number;
+    threadId: string;
+    loginSessionId: string;
+    nativeSessionId: string;
+    evidence: { runId: string; witnessId: string; callId: string };
+    digest: string;
+    preview: DraftPreview;
+  },
+): Promise<string | null> {
+  const [existing] = await tx<
+    {
+      id: string;
+      organization_id: string;
+      workspace_id: string;
+      owner_id: string;
+      employee_instance_id: string;
+      employee_version_id: string;
+      employee_revision: number;
+      thread_id: string;
+      login_session_id: string;
+      run_id: string;
+      native_call_id: string;
+      digest: string;
+      preview: unknown;
+    }[]
+  >`select d.id,d.organization_id,d.workspace_id,d.owner_id,
+      d.employee_instance_id,d.employee_version_id,d.employee_revision,
+      d.thread_id,d.login_session_id,d.run_id,d.native_call_id,d.digest,d.preview
+    from allrice_employee_authored_skill_drafts d
+    where exists (
+      select 1 from allrice_run_events witness
+      join allrice_runs run on run.id=witness.run_id
+        and run.organization_id=witness.organization_id
+        and run.workspace_id=witness.workspace_id
+      where witness.id=${params.evidence.witnessId}
+        and witness.run_id=${params.evidence.runId}
+        and witness.organization_id=${params.organizationId}
+        and witness.workspace_id=${params.workspaceId}
+        and witness.event_type='harness.native'
+        and run.owner_id=${params.account}
+        and run.state='running'
+        and witness.payload @> ${tx.json({
+          kind: 'witness',
+          source: 'dsh-native-tool-operation-v1',
+          tool: employeeSkillAuthorRef,
+          nativeSessionId: params.nativeSessionId,
+          callId: params.evidence.callId,
+        })}
+    )
+      and (
+        (d.run_id=${params.evidence.runId} and d.native_call_id=${params.evidence.callId})
+        or d.witness_id=${params.evidence.witnessId}
+      )
+    for share of d`;
+  if (!existing) return null;
+  const parsedPreview = descriptor.safeParse(existing.preview);
+  const normalizedExpectedPreview = JSON.parse(JSON.stringify(params.preview));
+  if (
+    existing.organization_id !== params.organizationId ||
+    existing.workspace_id !== params.workspaceId ||
+    existing.owner_id !== params.account ||
+    existing.employee_instance_id !== params.employeeInstanceId ||
+    existing.employee_version_id !== params.employeeVersionId ||
+    existing.employee_revision !== params.employeeRevision ||
+    existing.thread_id !== params.threadId ||
+    existing.login_session_id !== params.loginSessionId ||
+    existing.run_id !== params.evidence.runId ||
+    existing.native_call_id !== params.evidence.callId ||
+    existing.digest !== params.digest ||
+    !parsedPreview.success ||
+    !isDeepStrictEqual(parsedPreview.data, normalizedExpectedPreview)
+  )
+    throw new DataAccessError('authorization_denied');
+  return existing.id;
+}
+
 export async function stageEmployeeAuthoredSkill(
   tx: ContentTx,
   context: RequestContext,
@@ -75,6 +209,7 @@ export async function stageEmployeeAuthoredSkill(
     archive: Uint8Array;
   },
   signal: AbortSignal,
+  options?: { officialSkillNames?: ReadonlySet<string> },
 ) {
   if (
     !context.sessionId ||
@@ -87,6 +222,11 @@ export async function stageEmployeeAuthoredSkill(
     throw new DataAccessError('authorization_denied');
   const { organizationId, workspaceId, employeeInstanceId, threadId } = session;
   const account = owner(context);
+  // Resolve official skill names before taking the advisory lock so no disk
+  // JSON read ever executes while holding authored-skill-drafts.
+  const officialSkillNames =
+    options?.officialSkillNames ??
+    (await loadOfficialAuthoredSkillNames(signal));
   // Serialize draft quotas before pinning the live assignment and profile.
   await tx`select pg_advisory_xact_lock(hashtextextended(${'authored-skill-drafts:' + organizationId + ':' + account},0))`;
   const { assignmentId } = await getEmployeeInstance(
@@ -103,11 +243,7 @@ export async function stageEmployeeAuthoredSkill(
   );
   const [employeeVersion] = await tx<{ name: string }[]>`
     select manifest->>'name' name from allrice_employee_versions where id=${employee.source.employeeVersionId}`;
-  const { skills } = await readOfficialSkillSources(
-    signal,
-    vocationalManagedTools,
-  );
-  if (skills.some((skill) => skill.name === input.name))
+  if (officialSkillNames.has(input.name))
     throw new EmployeeSkillDraftError('name_conflict');
   const [row] = await tx<
     {
@@ -173,6 +309,26 @@ export async function stageEmployeeAuthoredSkill(
   });
   await tx`delete from allrice_employee_authored_skill_drafts where organization_id=${organizationId}
     and owner_id=${account} and archive is not null and expires_at<=clock_timestamp()`;
+  const digest = skillBytesChecksum(input.archive);
+  const draftIdentity = {
+    organizationId,
+    workspaceId,
+    account,
+    employeeInstanceId,
+    employeeVersionId: employee.source.employeeVersionId,
+    employeeRevision: employee.revision,
+    threadId,
+    loginSessionId: context.sessionId,
+    nativeSessionId: session.nativeSessionId,
+    evidence,
+    digest,
+    preview,
+  };
+  const existingId = await findAuthorizedExistingDraft(tx, draftIdentity);
+  if (existingId) {
+    signal.throwIfAborted();
+    return existingId;
+  }
   const [count] = await tx<{ total: number }[]>`select count(*)::int total
     from allrice_employee_authored_skill_drafts where organization_id=${organizationId}
     and owner_id=${account} and archive is not null`;
@@ -180,6 +336,8 @@ export async function stageEmployeeAuthoredSkill(
     throw new EmployeeSkillDraftError('limit');
   signal.throwIfAborted();
   const id = randomUUID();
+  // Targetless ON CONFLICT DO NOTHING arbitrates all three unique constraints
+  // (pkey, (run_id, native_call_id), witness_id) without surfacing 23505.
   const [saved] = await tx<
     { id: string }[]
   >`insert into allrice_employee_authored_skill_drafts
@@ -187,7 +345,7 @@ export async function stageEmployeeAuthoredSkill(
       thread_id,login_session_id,run_id,witness_id,native_call_id,archive,digest,preview)
     select ${id},${organizationId},${workspaceId},${account},${employeeInstanceId},${employee.source.employeeVersionId},
       ${employee.revision},${threadId},${context.sessionId},${evidence.runId},${evidence.witnessId},
-      ${evidence.callId},${Buffer.from(input.archive)},${skillBytesChecksum(input.archive)},${tx.json(preview)}
+      ${evidence.callId},${Buffer.from(input.archive)},${digest},${tx.json(preview)}
     from allrice_run_events witness
     join allrice_runs run on run.id=witness.run_id and run.organization_id=witness.organization_id
       and run.workspace_id=witness.workspace_id
@@ -201,10 +359,13 @@ export async function stageEmployeeAuthoredSkill(
         nativeSessionId: session.nativeSessionId,
         callId: evidence.callId,
       })}
+    on conflict do nothing
     returning id`;
   signal.throwIfAborted();
-  if (!saved) throw new DataAccessError('authorization_denied');
-  return saved.id;
+  if (saved) return saved.id;
+  const racedId = await findAuthorizedExistingDraft(tx, draftIdentity);
+  if (racedId) return racedId;
+  throw new DataAccessError('authorization_denied');
 }
 
 export type EmployeeSkillDraftScope = {

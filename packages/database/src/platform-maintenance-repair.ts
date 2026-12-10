@@ -124,7 +124,7 @@ export async function startMaintenanceRepairGrant(grantId: string) {
       [userMessageId, 'user', 'completed', { text, citations: [] }],
       [assistantMessageId, 'assistant', 'pending', { text: '', citations: [] }],
     ] as const) {
-      await tx`insert into allrice_messages(id,organization_id,workspace_id,session_id,owner_id,role,content,visibility,client_message_id,status) values(${id},${c.organization_id},${c.workspace_id},${sessionId},${source.owner},${role},${tx.json(content)},'private',${role === 'user' ? requestId : null},${status}) on conflict(id) do nothing`;
+      await tx`insert into allrice_messages(id,organization_id,workspace_id,session_id,owner_id,role,content,visibility,client_message_id,status) values(${id},${c.organization_id},${c.workspace_id},${sessionId},${source.owner},${role},${tx.json(content)},'private',${role === 'user' ? requestId : null},${status}) on conflict do nothing`;
       const [m] = await tx`select * from allrice_messages where id=${id}`;
       if (
         !m ||

@@ -344,4 +344,100 @@ describe('current account queue HTTP adapter', () => {
       ).status,
     ).toBe(403);
   });
+
+  it('retries transient PG 55P03 and 40P01 errors across queue operations', async () => {
+    const id = randomUUID();
+    const threadId = randomUUID();
+    const lockTimeout = Object.assign(
+      new Error('canceling statement due to lock timeout'),
+      {
+        code: '55P03',
+      },
+    );
+    const deadlock = Object.assign(new Error('deadlock detected'), {
+      code: '40P01',
+    });
+
+    ports.editQueued
+      .mockRejectedValueOnce(lockTimeout)
+      .mockResolvedValueOnce('edited');
+    const editRes = await PATCH(
+      request('?id=' + id, 'PATCH', {}, JSON.stringify({ text: '重试成功' })),
+    );
+    expect(editRes.status).toBe(200);
+    expect(await editRes.json()).toEqual({ outcome: 'edited' });
+    expect(ports.editQueued).toHaveBeenCalledTimes(2);
+
+    ports.cancel
+      .mockRejectedValueOnce(deadlock)
+      .mockResolvedValueOnce('cancelled');
+    const cancelRes = await DELETE(request('?id=' + id, 'DELETE'));
+    expect(cancelRes.status).toBe(200);
+    expect(await cancelRes.json()).toEqual({ outcome: 'cancelled' });
+    expect(ports.cancel).toHaveBeenCalledTimes(2);
+
+    ports.skip
+      .mockRejectedValueOnce(lockTimeout)
+      .mockResolvedValueOnce('requested');
+    const skipRes = await POST(
+      request('?' + new URLSearchParams({ id, threadId }), 'POST'),
+    );
+    expect(skipRes.status).toBe(202);
+    expect(await skipRes.json()).toEqual({ outcome: 'requested' });
+    expect(ports.skip).toHaveBeenCalledTimes(2);
+
+    ports.read.mockRejectedValueOnce(lockTimeout).mockResolvedValueOnce({
+      activeLimit: 4,
+      tasks: [],
+      nextCursor: null,
+    });
+    const readRes = await GET(request());
+    expect(readRes.status).toBe(200);
+    expect(ports.read).toHaveBeenCalledTimes(2);
+  });
+
+  it('maps exhausted PG concurrency errors to retryable HTTP 503 (never 409) without leaking DB details', async () => {
+    const id = randomUUID();
+    ports.editQueued.mockRejectedValue(
+      Object.assign(
+        new Error('ERROR: deadlock detected on allrice_d_entry_task_queue'),
+        { code: '40P01', table_name: 'allrice_d_entry_task_queue' },
+      ),
+    );
+    const busyRes = await PATCH(
+      request('?id=' + id, 'PATCH', {}, JSON.stringify({ text: '并发修改' })),
+    );
+    expect(busyRes.status).toBe(503);
+    expect(busyRes.headers.get('cache-control')).toBe('private, no-store');
+    expect(busyRes.headers.get('retry-after')).toBe('1');
+    const busyBody = await busyRes.json();
+    expect(busyBody).toEqual({
+      error: {
+        code: 'queue_busy',
+        message: '任务队列正在并发更新，请稍后重试。',
+        retryable: true,
+      },
+    });
+    expect(ports.editQueued).toHaveBeenCalledTimes(3);
+
+    ports.cancel.mockRejectedValueOnce(
+      Object.assign(
+        new Error('duplicate key value violates unique constraint "secret_uq"'),
+        { code: '23505', constraint_name: 'secret_uq' },
+      ),
+    );
+    const conflictRes = await DELETE(request('?id=' + id, 'DELETE'));
+    expect(conflictRes.status).toBe(503);
+    expect(conflictRes.headers.get('retry-after')).toBe('1');
+    const conflictBody = await conflictRes.json();
+    expect(conflictBody).toEqual({
+      error: {
+        code: 'queue_conflict',
+        message: '任务状态刚刚发生变化，请刷新后重试。',
+        retryable: true,
+      },
+    });
+    expect(JSON.stringify(conflictBody)).not.toContain('secret_uq');
+    expect(ports.cancel).toHaveBeenCalledTimes(1);
+  });
 });

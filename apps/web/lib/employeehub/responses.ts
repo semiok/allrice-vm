@@ -14,6 +14,7 @@ import {
   type ApiProblemCode,
   isRequestValidationError,
 } from '../api-error-response';
+import { pgConcurrencyErrorResponse } from '../execution/responses';
 
 export function employeeHubErrorResponse(error: unknown) {
   if (
@@ -142,14 +143,18 @@ export function employeeHubErrorResponse(error: unknown) {
       code = 'PROVIDER_INVALID';
       message = '当前员工的模型与认证配置不匹配，请检查已发布版本的模型设置。';
     }
-  } else if (error instanceof Error && !isRequestValidationError(error)) {
-    console.error('Unhandled EmployeeHub request error', {
-      name: error.name,
-      message: error.message,
-    });
-    status = 500;
-    code = 'INTERNAL_ERROR';
-    message = 'EmployeeHub request failed';
+  } else if (!isRequestValidationError(error)) {
+    const pgResponse = pgConcurrencyErrorResponse(error);
+    if (pgResponse) return pgResponse;
+    if (error instanceof Error) {
+      console.error('Unhandled EmployeeHub request error', {
+        name: error.name,
+        message: error.message,
+      });
+      status = 500;
+      code = 'INTERNAL_ERROR';
+      message = 'EmployeeHub request failed';
+    }
   }
   return apiProblem({ status, code, message });
 }

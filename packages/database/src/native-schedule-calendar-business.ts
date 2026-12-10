@@ -139,6 +139,6 @@ export async function prepareCalendarRetirementsInTransaction(
     await tx`insert into allrice_native_calendar_retirement_intents
     (retirement_id,arm_id,decision_id,native_task_id,record_digest)
     values(${randomUUID()},${r.arm_id},${r.business_decision_id},${r.native_task_id},${nativeOnceDigest(r.task_snapshot.record)})
-    on conflict(arm_id) do nothing`;
+    on conflict do nothing`;
   return rows.length > 0;
 }

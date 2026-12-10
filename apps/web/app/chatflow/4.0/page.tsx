@@ -20,6 +20,10 @@ import {
   readAccountSelection,
 } from '../../../lib/d-entry/account-selection';
 import { primeAccountEntry } from '../../../lib/d-entry/account-workbench-http';
+import {
+  extractPgConcurrencyError,
+  retryPgConcurrency,
+} from '../../../lib/execution/responses';
 import { getRequestContext } from '../../../lib/identity/session';
 import { EmployeeFirstStart } from './employee-first-start';
 import { EmployeeAccountUnavailable } from './employee-entry-status';
@@ -131,7 +135,10 @@ export default async function EmployeeNativeEntryPage({
       if (!selection && context.actor.type === 'user') {
         const workspaceId = await findDEntryCreationWorkspace(context);
         if (workspaceId) {
-          selection = await prepareDEntryEntryAssignments(context);
+          selection = await retryPgConcurrency(
+            () => prepareDEntryEntryAssignments(context),
+            { delaysMs: [80, 160, 240], retryOnUniqueConflict: true },
+          );
           if (!selection) {
             if (
               context.sessionId &&
@@ -171,7 +178,15 @@ export default async function EmployeeNativeEntryPage({
       query.delete('workspaceId');
       for (const [key, value] of Object.entries(selection))
         query.set(key, value);
-    } catch {
+    } catch (error) {
+      const pg = extractPgConcurrencyError(error);
+      if (pg) {
+        console.warn('4.0 entry discovery hit PostgreSQL concurrency error', {
+          sqlState: pg.code,
+          ...(pg.constraintName ? { constraintName: pg.constraintName } : {}),
+          ...(pg.tableName ? { tableName: pg.tableName } : {}),
+        });
+      }
       return <EmployeeAccountUnavailable status="failed" />;
     }
   }
@@ -181,10 +196,11 @@ export default async function EmployeeNativeEntryPage({
   if (!selection.success)
     return <EmployeeAccountUnavailable status="selection-unavailable" />;
   if (!selection.data.threadId) {
+    const authContext = auth.context;
     try {
-      const threadId = await findExistingDEntryAccountThread(
-        auth.context,
-        selection.data,
+      const threadId = await retryPgConcurrency(
+        () => findExistingDEntryAccountThread(authContext, selection.data),
+        { delaysMs: [60, 120] },
       );
       if (threadId) query.set('threadId', threadId);
       else
@@ -200,6 +216,17 @@ export default async function EmployeeNativeEntryPage({
           />
         );
     } catch (error) {
+      const pg = extractPgConcurrencyError(error);
+      if (pg) {
+        console.warn(
+          '4.0 entry thread lookup hit PostgreSQL concurrency error',
+          {
+            sqlState: pg.code,
+            ...(pg.constraintName ? { constraintName: pg.constraintName } : {}),
+            ...(pg.tableName ? { tableName: pg.tableName } : {}),
+          },
+        );
+      }
       const denied =
         (error instanceof DataAccessError || error instanceof IdentityError) &&
         ['authorization_denied', 'not_found'].some(

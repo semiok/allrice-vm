@@ -205,9 +205,21 @@ export async function createPlatformRepositoryReview(
     for (const [id, role, status, content] of [
       [userMessageId, 'user', 'completed', { text, citations: [] }],
       [assistantMessageId, 'assistant', 'pending', { text: '', citations: [] }],
-    ] as const)
+    ] as const) {
       await tx`insert into allrice_messages(id,organization_id,workspace_id,session_id,owner_id,role,content,visibility,client_message_id,status)
-      values(${id},${internal.organizationId},${internal.workspaceId!},${sessionId},${owner},${role},${tx.json(content)},'private',${role === 'user' ? request.requestId : null},${status}) on conflict(id) do nothing`;
+      values(${id},${internal.organizationId},${internal.workspaceId!},${sessionId},${owner},${role},${tx.json(content)},'private',${role === 'user' ? request.requestId : null},${status}) on conflict do nothing`;
+      const [m] =
+        await tx`select id,owner_id,session_id,organization_id,workspace_id,role from allrice_messages where id=${id}`;
+      if (
+        !m ||
+        m.owner_id !== owner ||
+        m.session_id !== sessionId ||
+        m.organization_id !== internal.organizationId ||
+        m.workspace_id !== internal.workspaceId ||
+        m.role !== role
+      )
+        throw new QueueError('conflict');
+    }
   });
   const binding = await prepareEmployeeRunBinding({
     employeeDocuments: 'persona_only',

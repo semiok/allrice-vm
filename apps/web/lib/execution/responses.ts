@@ -15,6 +15,147 @@ import {
   isRequestValidationError,
 } from '../api-error-response';
 
+export type PgConcurrencyErrorCode = '40P01' | '40001' | '55P03' | '23505';
+
+export type PgConcurrencyErrorInfo = {
+  code: PgConcurrencyErrorCode;
+  constraintName?: string;
+  tableName?: string;
+};
+
+const pgConcurrencyCodes = new Set<string>([
+  '40P01',
+  '40001',
+  '55P03',
+  '23505',
+]);
+const pgRetryableLockCodes = new Set<PgConcurrencyErrorCode>([
+  '40P01',
+  '40001',
+  '55P03',
+]);
+
+function nonEmptyString(value: unknown): string | undefined {
+  return typeof value === 'string' && value.length > 0 ? value : undefined;
+}
+
+export function extractPgConcurrencyError(
+  error: unknown,
+): PgConcurrencyErrorInfo | null {
+  const seen = new Set<unknown>();
+  let current: unknown = error;
+  for (
+    let depth = 0;
+    depth < 6 && current !== null && current !== undefined;
+    depth++
+  ) {
+    if (typeof current !== 'object' || seen.has(current)) break;
+    seen.add(current);
+    const candidate = current as {
+      code?: unknown;
+      constraint_name?: unknown;
+      constraint?: unknown;
+      table_name?: unknown;
+      table?: unknown;
+      cause?: unknown;
+    };
+    if (
+      typeof candidate.code === 'string' &&
+      pgConcurrencyCodes.has(candidate.code)
+    ) {
+      const constraintName =
+        nonEmptyString(candidate.constraint_name) ??
+        nonEmptyString(candidate.constraint);
+      const tableName =
+        nonEmptyString(candidate.table_name) ?? nonEmptyString(candidate.table);
+      return {
+        code: candidate.code as PgConcurrencyErrorCode,
+        ...(constraintName ? { constraintName } : {}),
+        ...(tableName ? { tableName } : {}),
+      };
+    }
+    current = candidate.cause;
+  }
+  return null;
+}
+
+export function pgConcurrencyErrorResponse(error: unknown): Response | null {
+  const pg = extractPgConcurrencyError(error);
+  if (!pg) return null;
+  console.warn('Mapped PostgreSQL concurrency error', {
+    sqlState: pg.code,
+    ...(pg.constraintName ? { constraintName: pg.constraintName } : {}),
+    ...(pg.tableName ? { tableName: pg.tableName } : {}),
+  });
+  let response: Response;
+  if (pg.code === '55P03')
+    response = apiProblem({
+      status: 503,
+      code: 'DEPENDENCY_UNAVAILABLE',
+      message: '当前资源正被其他操作占用，请稍后重试。',
+      retryable: true,
+    });
+  else if (pg.code === '23505')
+    response = apiProblem({
+      status: 409,
+      code: 'CONFLICT',
+      message: '数据刚刚被其他并发操作更新，请刷新后重试。',
+      retryable: true,
+    });
+  else
+    response = apiProblem({
+      status: 409,
+      code: 'CONFLICT',
+      message: '操作与其他并发修改发生冲突，请稍后重试。',
+      retryable: true,
+    });
+  response.headers.set('cache-control', 'private, no-store');
+  return response;
+}
+
+function waitWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  if (signal?.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+/** Bounded short-backoff retry for pure-SQL idempotent operations on transient PG lock/conflict errors. */
+export async function retryPgConcurrency<T>(
+  operation: () => Promise<T>,
+  options: {
+    delaysMs?: readonly number[];
+    retryOnUniqueConflict?: boolean;
+    signal?: AbortSignal;
+  } = {},
+): Promise<T> {
+  const delays = options.delaysMs ?? [60, 140];
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await operation();
+    } catch (error) {
+      const pg = extractPgConcurrencyError(error);
+      const canRetry =
+        pg !== null &&
+        (pgRetryableLockCodes.has(pg.code) ||
+          (options.retryOnUniqueConflict === true && pg.code === '23505'));
+      if (!canRetry || attempt >= delays.length || options.signal?.aborted)
+        throw error;
+      await waitWithSignal(delays[attempt]!, options.signal);
+      if (options.signal?.aborted) throw error;
+    }
+  }
+}
+
 const publicationConflicts: Readonly<Record<string, string>> = {
   platform_employee_materialized_key_immutable:
     '员工已配发，不能更改员工 Key。名称和简介仍可更新。',
@@ -136,6 +277,8 @@ export function executionErrorResponse(error: unknown) {
       message = 'Frozen execution policy denied this run';
     }
   } else if (!isRequestValidationError(error)) {
+    const pgResponse = pgConcurrencyErrorResponse(error);
+    if (pgResponse) return pgResponse;
     console.error('Unhandled execution request error', {
       name: error instanceof Error ? error.name : 'UnknownError',
       message: error instanceof Error ? error.message : 'Unknown failure',
