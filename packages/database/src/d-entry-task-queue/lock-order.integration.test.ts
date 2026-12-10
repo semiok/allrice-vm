@@ -213,15 +213,75 @@ async function backendPid(db: Sql) {
   return row!.pid;
 }
 
+function raceEnter(
+  entered: Promise<void>,
+  owner: Promise<unknown>,
+  label = 'pause point',
+) {
+  let done = false;
+  return new Promise<void>((resolve, reject) => {
+    void entered.then(
+      () => {
+        if (!done) {
+          done = true;
+          resolve();
+        }
+      },
+      (error) => {
+        if (!done) {
+          done = true;
+          reject(error);
+        }
+      },
+    );
+    void owner.then(
+      (value) => {
+        if (!done) {
+          done = true;
+          reject(
+            new Error(
+              `Operation finished before reaching ${label}: ${JSON.stringify(value)}`,
+            ),
+          );
+        }
+      },
+      (error) => {
+        if (!done) {
+          done = true;
+          reject(error);
+        }
+      },
+    );
+  });
+}
+
 async function waitUntilBlockedBy(
   observerDb: Sql,
   blockedPid: number,
   blockerPid: number,
   expectedQuerySubstr?: string,
+  watched: readonly Promise<unknown>[] = [],
 ) {
   let observedQuery = '';
-  await vi.waitFor(
+  let earlyFailure: unknown;
+  let hasEarlyFailure = false;
+  let triggerFailure!: (error: unknown) => void;
+  const failed = new Promise<never>((_, reject) => {
+    triggerFailure = reject;
+  });
+  void failed.catch(() => {});
+  for (const promise of watched) {
+    void promise.catch((error) => {
+      if (!hasEarlyFailure) {
+        hasEarlyFailure = true;
+        earlyFailure = error;
+        triggerFailure(error);
+      }
+    });
+  }
+  const wait = vi.waitFor(
     async () => {
+      if (hasEarlyFailure) throw earlyFailure;
       const [row] = await observerDb<
         { blockers: number[] | null; query: string | null }[]
       >`select pg_blocking_pids(${blockedPid}) as blockers,
@@ -232,8 +292,10 @@ async function waitUntilBlockedBy(
         expect(observedQuery).toContain(expectedQuerySubstr);
       }
     },
-    { timeout: 5_000, interval: 20 },
+    { timeout: 5_000, interval: 5 },
   );
+  void wait.catch(() => {});
+  await Promise.race([wait, failed]);
   return observedQuery;
 }
 
@@ -489,7 +551,11 @@ suite('A4 canonical quotas -> queue lock order (PG-C01)', () => {
           },
         );
         pendingDelegation = delegationPromise;
-        await enteredAuthorize.promise;
+        await raceEnter(
+          enteredAuthorize.promise,
+          delegationPromise,
+          'authorizeIssuer',
+        );
 
         const editPromise = editQueue.editQueued(
           a.context,
@@ -506,6 +572,7 @@ suite('A4 canonical quotas -> queue lock order (PG-C01)', () => {
           editPid,
           delegationPid,
           'allrice_d_entry_task_quotas',
+          [delegationPromise, editPromise],
         );
 
         releaseAuthorize.resolve();
@@ -581,7 +648,7 @@ suite('A4 canonical quotas -> queue lock order (PG-C01)', () => {
           '先锁配额再查任务',
         );
         pendingEdit = editPromise;
-        await editPause.entered;
+        await raceEnter(editPause.entered, editPromise, 'editQueued lockQuota');
 
         const delegationPromise = delegationQueue.enqueueDelegation(
           a.host,
@@ -611,6 +678,7 @@ suite('A4 canonical quotas -> queue lock order (PG-C01)', () => {
           delegationPid,
           editPid,
           'allrice_d_entry_task_quotas',
+          [delegationPromise, editPromise],
         );
 
         editPause.release();
@@ -695,7 +763,11 @@ suite('A4 canonical quotas -> queue lock order (PG-C01)', () => {
           },
         );
         pendingDelegation = delegationPromise;
-        await enteredAuthorize.promise;
+        await raceEnter(
+          enteredAuthorize.promise,
+          delegationPromise,
+          'authorizeIssuer',
+        );
 
         const cancelPromise = cancelQueue.cancel(a.context, issuer.id);
         pendingCancel = cancelPromise;
@@ -705,6 +777,7 @@ suite('A4 canonical quotas -> queue lock order (PG-C01)', () => {
           cancelPid,
           delegationPid,
           'allrice_d_entry_task_quotas',
+          [delegationPromise, cancelPromise],
         );
 
         releaseAuthorize.resolve();
@@ -728,22 +801,9 @@ suite('A4 canonical quotas -> queue lock order (PG-C01)', () => {
       }
     }
 
-    // Order B: cancel holds lockQuota on a queued task first, then enqueueDelegation arrives.
+    // Order B: cancel holds lockQuota on the exact same conflicting issuer.id row first,
+    // then enqueueDelegation arrives targeting the same issuer.id.
     {
-      const queuedReq = randomUUID();
-      const queuedTask = await a.queue.enqueuePrompt(
-        a.context,
-        lead,
-        {
-          requestId: queuedReq,
-          input: a.promptInput(
-            lead.nativeSessionId,
-            queuedReq,
-            '待取消的排队任务',
-          ),
-        },
-        AbortSignal.timeout(5_000),
-      );
       const delegationDb = createDedicatedDatabase(a.db);
       const cancelDb = createDedicatedDatabase(a.db);
       const cancelPause = wrapDbWithQueryPause(
@@ -774,9 +834,9 @@ suite('A4 canonical quotas -> queue lock order (PG-C01)', () => {
           instructions,
         );
 
-        const cancelPromise = cancelQueue.cancel(a.context, queuedTask.id);
+        const cancelPromise = cancelQueue.cancel(a.context, issuer.id);
         pendingCancel = cancelPromise;
-        await cancelPause.entered;
+        await raceEnter(cancelPause.entered, cancelPromise, 'cancel lockQuota');
 
         const delegationPromise = delegationQueue.enqueueDelegation(
           a.host,
@@ -806,6 +866,7 @@ suite('A4 canonical quotas -> queue lock order (PG-C01)', () => {
           delegationPid,
           cancelPid,
           'allrice_d_entry_task_quotas',
+          [delegationPromise, cancelPromise],
         );
 
         cancelPause.release();
@@ -813,13 +874,13 @@ suite('A4 canonical quotas -> queue lock order (PG-C01)', () => {
           cancelPromise,
           delegationPromise,
         ]);
-        expect(cancelOutcome).toBe('cancelled');
+        expect(cancelOutcome).toBe('already_started');
         expect(delegated.state).toBe('queued');
         const quotaAfter = await a.readQuota();
         expect(quotaAfter.nextPosition).toBe(quotaBefore.nextPosition + 1);
-        const [cancelledRow] = await a.db<{ state: string }[]>`
-          select state from allrice_d_entry_task_queue where id=${queuedTask.id}`;
-        expect(cancelledRow?.state).toBe('cancelled');
+        const [issuerRow] = await a.db<{ state: string }[]>`
+          select state from allrice_d_entry_task_queue where id=${issuer.id}`;
+        expect(issuerRow?.state).toBe('running');
       } finally {
         cancelPause.release();
         await Promise.allSettled(
@@ -899,7 +960,11 @@ suite('A4 canonical quotas -> queue lock order (PG-C01)', () => {
           'no-intake',
         );
         pendingRetry = retryPromise;
-        await workerPause.entered;
+        await raceEnter(
+          workerPause.entered,
+          retryPromise,
+          'retryUnsent lockTransitionRow',
+        );
 
         const editPromise = editQueue.editQueued(
           a.context,
@@ -913,6 +978,7 @@ suite('A4 canonical quotas -> queue lock order (PG-C01)', () => {
           editPid,
           workerPid,
           'allrice_d_entry_task_quotas',
+          [retryPromise, editPromise],
         );
 
         workerPause.release();
@@ -984,7 +1050,7 @@ suite('A4 canonical quotas -> queue lock order (PG-C01)', () => {
           '并发修改未生效',
         );
         pendingEdit = editPromise;
-        await editPause.entered;
+        await raceEnter(editPause.entered, editPromise, 'editQueued lockQuota');
 
         const retryPromise = workerQueue.unsent(
           a.host,
@@ -999,6 +1065,7 @@ suite('A4 canonical quotas -> queue lock order (PG-C01)', () => {
           workerPid,
           editPid,
           'allrice_d_entry_task_quotas',
+          [retryPromise, editPromise],
         );
 
         editPause.release();
@@ -1067,7 +1134,11 @@ suite('A4 canonical quotas -> queue lock order (PG-C01)', () => {
           'no-intake',
         );
         pendingRetry = retryPromise;
-        await workerPause.entered;
+        await raceEnter(
+          workerPause.entered,
+          retryPromise,
+          'retryUnsent lockTransitionRow',
+        );
 
         const skipPromise = skipQueue.skipUncertain(
           a.context,
@@ -1081,6 +1152,7 @@ suite('A4 canonical quotas -> queue lock order (PG-C01)', () => {
           skipPid,
           workerPid,
           'allrice_d_entry_task_quotas',
+          [retryPromise, skipPromise],
         );
 
         workerPause.release();
@@ -1145,7 +1217,11 @@ suite('A4 canonical quotas -> queue lock order (PG-C01)', () => {
           binding.threadId,
         );
         pendingSkip = skipPromise;
-        await skipPause.entered;
+        await raceEnter(
+          skipPause.entered,
+          skipPromise,
+          'skipUncertain lockQuota',
+        );
 
         const retryPromise = workerQueue.unsent(
           a.host,
@@ -1160,6 +1236,7 @@ suite('A4 canonical quotas -> queue lock order (PG-C01)', () => {
           workerPid,
           skipPid,
           'allrice_d_entry_task_quotas',
+          [retryPromise, skipPromise],
         );
 
         skipPause.release();
@@ -1189,36 +1266,49 @@ suite('A4 canonical quotas -> queue lock order (PG-C01)', () => {
       }
     }
 
-    // 4) retryUnsent(postpone: true) x configureAccount (both directions, verifying active_limit & next_position)
+    // 4) retryUnsent(postpone: true) x configureAccount on the exact same reserved row
+    // (one armed task + one reserved task; shrinking limit to 1 makes configureAccount target
+    // the exact same reserved row as retryUnsent with keep = max(0, 1 - 1) = 0).
     {
-      const { task } = await createRetryableTask('dispatching', '调额并发任务');
-      const extraBindingA = await a.createThread('lead');
-      const extraBindingB = await a.createThread('lead');
-      const reqA = randomUUID();
-      const reqB = randomUUID();
-      await a.queue.enqueuePrompt(
-        a.context,
-        extraBindingA,
+      const c = await setupAccount();
+      const armedBinding = await c.createThread('lead');
+      const reservedBinding = await c.createThread('lead');
+      const reqArmed = randomUUID();
+      const reqReserved = randomUUID();
+      await c.queue.enqueuePrompt(
+        c.context,
+        armedBinding,
         {
-          requestId: reqA,
-          input: a.promptInput(extraBindingA.nativeSessionId, reqA, '预占一'),
+          requestId: reqArmed,
+          input: c.promptInput(
+            armedBinding.nativeSessionId,
+            reqArmed,
+            '已发占用任务',
+          ),
         },
         AbortSignal.timeout(5_000),
       );
-      await a.queue.enqueuePrompt(
-        a.context,
-        extraBindingB,
+      await c.queue.enqueuePrompt(
+        c.context,
+        reservedBinding,
         {
-          requestId: reqB,
-          input: a.promptInput(extraBindingB.nativeSessionId, reqB, '预占二'),
+          requestId: reqReserved,
+          input: c.promptInput(
+            reservedBinding.nativeSessionId,
+            reqReserved,
+            '预占冲突行任务',
+          ),
         },
         AbortSignal.timeout(5_000),
       );
-      const reservedA = (await a.queue.reserve(a.host))!;
-      const reservedB = (await a.queue.reserve(a.host))!;
+      const firstReserved = (await c.queue.reserve(c.host))!;
+      const armedTask = (await c.queue.arm(c.host, firstReserved, 'dispatch'))!;
+      expect(armedTask.state).toBe('dispatching');
+      const reservedTarget = (await c.queue.reserve(c.host))!;
+      expect(reservedTarget.state).toBe('reserved');
 
-      const workerDb = createDedicatedDatabase(a.db);
-      const configDb = createDedicatedDatabase(a.db);
+      const workerDb = createDedicatedDatabase(c.db);
+      const configDb = createDedicatedDatabase(c.db);
       const workerPause = wrapDbWithQueryPause(
         workerDb,
         (sql) =>
@@ -1238,43 +1328,54 @@ suite('A4 canonical quotas -> queue lock order (PG-C01)', () => {
           configDb,
           createDEntryAccountHostStore(configDb),
         );
-        const quotaBefore = await a.readQuota();
+        const quotaBefore = await c.readQuota();
 
         const retryPromise = workerQueue.unsent(
-          a.host,
-          task,
+          c.host,
+          reservedTarget,
           true,
           'no-intake',
         );
         pendingRetry = retryPromise;
-        await workerPause.entered;
+        await raceEnter(
+          workerPause.entered,
+          retryPromise,
+          'retryUnsent lockTransitionRow',
+        );
 
-        const configPromise = configQueue.configureAccount(a.host.personId, 1);
+        const configPromise = configQueue.configureAccount(c.host.personId, 1);
         pendingConfig = configPromise;
 
         await waitUntilBlockedBy(
-          a.db,
+          c.db,
           configPid,
           workerPid,
           'allrice_d_entry_task_quotas',
+          [retryPromise, configPromise],
         );
 
         workerPause.release();
         const [retried] = await Promise.all([retryPromise, configPromise]);
         expect(retried).toBe(true);
 
-        const quotaAfter = await a.readQuota();
+        const quotaAfter = await c.readQuota();
         expect(quotaAfter).toEqual({
           activeLimit: 1,
           nextPosition: quotaBefore.nextPosition + 1,
         });
-        const states = await a.db<{ id: string; state: string }[]>`
-          select id, state from allrice_d_entry_task_queue
-          where id in ${a.db([task.id, reservedA.id, reservedB.id])}`;
-        const byId = new Map(states.map((row) => [row.id, row.state]));
-        expect(byId.get(task.id)).toBe('queued');
-        expect(byId.get(reservedA.id)).toBe('reserved');
-        expect(byId.get(reservedB.id)).toBe('queued');
+        const [row] = await c.db<
+          {
+            state: string;
+            claim_id: string | null;
+            dispatch_position: string;
+          }[]
+        >`select state, claim_id, dispatch_position
+          from allrice_d_entry_task_queue where id=${reservedTarget.id}`;
+        expect(row).toEqual({
+          state: 'queued',
+          claim_id: null,
+          dispatch_position: String(quotaAfter.nextPosition),
+        });
       } finally {
         workerPause.release();
         await Promise.allSettled([pendingRetry, pendingConfig].filter(Boolean));
@@ -1285,28 +1386,45 @@ suite('A4 canonical quotas -> queue lock order (PG-C01)', () => {
       }
     }
 
-    // 4b) retryUnsent(postpone: true) x configureAccount (reverse: configureAccount holds lockQuota first)
+    // 4b) retryUnsent(postpone: true) x configureAccount on the exact same reserved row
+    // (reverse: configureAccount holds lockQuota first and releases reservedTarget -> queued).
     {
       const b = await setupAccount();
-      const bindingB = await b.createThread('lead');
-      const reqB = randomUUID();
+      const armedBinding = await b.createThread('lead');
+      const reservedBinding = await b.createThread('lead');
+      const reqArmed = randomUUID();
+      const reqReserved = randomUUID();
       await b.queue.enqueuePrompt(
         b.context,
-        bindingB,
+        armedBinding,
         {
-          requestId: reqB,
-          input: b.promptInput(bindingB.nativeSessionId, reqB, '反向调额任务'),
+          requestId: reqArmed,
+          input: b.promptInput(
+            armedBinding.nativeSessionId,
+            reqArmed,
+            '反向已发占用任务',
+          ),
         },
         AbortSignal.timeout(5_000),
       );
-      const reservedB = (await b.queue.reserve(b.host))!;
-      const task = (await b.queue.arm(b.host, reservedB, 'dispatch'))!;
-      expect(
-        await b.queue.noteNoAcceptance(b.host, task, {
-          retryable: true,
-          receiptId: 'no-intake',
-        }),
-      ).toBe(true);
+      await b.queue.enqueuePrompt(
+        b.context,
+        reservedBinding,
+        {
+          requestId: reqReserved,
+          input: b.promptInput(
+            reservedBinding.nativeSessionId,
+            reqReserved,
+            '反向预占冲突行任务',
+          ),
+        },
+        AbortSignal.timeout(5_000),
+      );
+      const firstReserved = (await b.queue.reserve(b.host))!;
+      await b.queue.arm(b.host, firstReserved, 'dispatch');
+      const reservedTarget = (await b.queue.reserve(b.host))!;
+      expect(reservedTarget.state).toBe('reserved');
+
       const workerDb = createDedicatedDatabase(b.db);
       const configDb = createDedicatedDatabase(b.db);
       const configPause = wrapDbWithQueryPause(
@@ -1330,13 +1448,17 @@ suite('A4 canonical quotas -> queue lock order (PG-C01)', () => {
         );
         const quotaBefore = await b.readQuota();
 
-        const configPromise = configQueue.configureAccount(b.host.personId, 2);
+        const configPromise = configQueue.configureAccount(b.host.personId, 1);
         pendingConfig = configPromise;
-        await configPause.entered;
+        await raceEnter(
+          configPause.entered,
+          configPromise,
+          'configureAccount lockQuota',
+        );
 
         const retryPromise = workerQueue.unsent(
           b.host,
-          task,
+          reservedTarget,
           true,
           'no-intake',
         );
@@ -1347,23 +1469,23 @@ suite('A4 canonical quotas -> queue lock order (PG-C01)', () => {
           workerPid,
           configPid,
           'allrice_d_entry_task_quotas',
+          [retryPromise, configPromise],
         );
 
         configPause.release();
         const [, retried] = await Promise.all([configPromise, retryPromise]);
-        expect(retried).toBe(true);
+        // configureAccount released reservedTarget -> queued before retryUnsent ran,
+        // so retryUnsent observes state='queued' and returns false without bumping next_position.
+        expect(retried).toBe(false);
         const quotaAfter = await b.readQuota();
         expect(quotaAfter).toEqual({
-          activeLimit: 2,
-          nextPosition: quotaBefore.nextPosition + 1,
+          activeLimit: 1,
+          nextPosition: quotaBefore.nextPosition,
         });
         const [row] = await b.db<
-          { state: string; dispatch_position: string }[]
-        >`select state, dispatch_position from allrice_d_entry_task_queue where id=${task.id}`;
-        expect(row).toEqual({
-          state: 'queued',
-          dispatch_position: String(quotaAfter.nextPosition),
-        });
+          { state: string; claim_id: string | null }[]
+        >`select state, claim_id from allrice_d_entry_task_queue where id=${reservedTarget.id}`;
+        expect(row).toEqual({ state: 'queued', claim_id: null });
       } finally {
         configPause.release();
         await Promise.allSettled([pendingRetry, pendingConfig].filter(Boolean));
@@ -1378,7 +1500,6 @@ suite('A4 canonical quotas -> queue lock order (PG-C01)', () => {
   it('enforces FOR UPDATE on cancel, guards lockTransitionRow without quota lock, and preserves O(1) SQL counts', async () => {
     const a = await setupAccount();
     const lead = await a.createThread('lead');
-    const colleague = await a.createThread('colleague');
 
     // 1) lockTransitionRow rejects invalid/unlocked quotaLimit before issuing any SQL.
     const guardCounter = countQueries(a.db);
@@ -1415,133 +1536,344 @@ suite('A4 canonical quotas -> queue lock order (PG-C01)', () => {
     ).rejects.toThrow('D_ENTRY_TASK_QUOTA_LOCK_REQUIRED');
     expect(guardCounter.value()).toBe(0);
 
-    // 2) Concurrent cancel x reserve on a queued prompt linearizes cleanly without 404 or 40P01.
-    const reqId = randomUUID();
-    const queued = await a.queue.enqueuePrompt(
-      a.context,
-      lead,
-      {
-        requestId: reqId,
-        input: a.promptInput(lead.nativeSessionId, reqId, '取消与认领竞争'),
-      },
-      AbortSignal.timeout(5_000),
-    );
-    const cancelDb = createDedicatedDatabase(a.db);
-    const reserveDb = createDedicatedDatabase(a.db);
-    const releaseGate = deferred<void>();
-    const gateHeld = deferred<void>();
-    let gatePromise: Promise<void> | undefined;
-    let cancelPromise: Promise<unknown> | undefined;
-    let reservePromise: Promise<unknown> | undefined;
-    try {
-      const cancelPid = await backendPid(cancelDb);
-      const reservePid = await backendPid(reserveDb);
-      const cancelQueue = createDEntryTaskQueue(
-        cancelDb,
-        createDEntryAccountHostStore(cancelDb),
-      );
-      const reserveQueue = createDEntryTaskQueue(
-        reserveDb,
-        createDEntryAccountHostStore(reserveDb),
-      );
-
-      gatePromise = a.db.begin(async (tx) => {
-        await tx`select 1 from allrice_d_entry_task_quotas where person_id=${a.host.personId} for update`;
-        gateHeld.resolve();
-        await releaseGate.promise;
-      });
-      await gateHeld.promise;
-
-      const c = cancelQueue.cancel(a.context, queued.id);
-      const r = reserveQueue.reserve(a.host);
-      cancelPromise = c;
-      reservePromise = r;
-
-      await vi.waitFor(
-        async () => {
-          const [row] = await a.db<{ waiting: number }[]>`
-            select count(*)::int as waiting
-            from pg_stat_activity
-            where datname = current_database()
-              and pid in ${a.db([cancelPid, reservePid])}
-              and wait_event_type = 'Lock'
-              and query like '%allrice_d_entry_task_quotas%'`;
-          expect(row?.waiting).toBe(2);
+    // 2a) Deterministically prove cancel acquires FOR UPDATE OF q on allrice_d_entry_task_queue
+    // (fails immediately if `for update of q` is removed from cancel).
+    {
+      const reqId = randomUUID();
+      const queued = await a.queue.enqueuePrompt(
+        a.context,
+        lead,
+        {
+          requestId: reqId,
+          input: a.promptInput(lead.nativeSessionId, reqId, '验证cancel行锁'),
         },
-        { timeout: 5_000, interval: 20 },
+        AbortSignal.timeout(5_000),
       );
+      const cancelDb = createDedicatedDatabase(a.db);
+      const updaterDb = createDedicatedDatabase(a.db);
+      const cancelPause = wrapDbWithQueryPause(
+        cancelDb,
+        (sql) =>
+          sql.includes('from allrice_d_entry_task_queue q') &&
+          sql.includes('for update of q'),
+      );
+      let cancelPromise: Promise<unknown> | undefined;
+      let updatePromise: Promise<unknown> | undefined;
+      try {
+        const cancelPid = await backendPid(cancelDb);
+        const updaterPid = await backendPid(updaterDb);
+        const cancelQueue = createDEntryTaskQueue(
+          cancelPause.db,
+          createDEntryAccountHostStore(cancelPause.db),
+        );
 
-      releaseGate.resolve();
-      await gatePromise;
-      const [cancelOutcome, reserved] = await Promise.all([c, r]);
-      if (cancelOutcome === 'cancelled') {
-        expect(reserved).toBeNull();
-      } else {
-        expect(cancelOutcome).toBe('already_started');
-        expect(reserved?.id).toBe(queued.id);
+        const c = cancelQueue.cancel(a.context, queued.id);
+        cancelPromise = c;
+        await raceEnter(
+          cancelPause.entered,
+          c,
+          'cancel select ... for update of q',
+        );
+
+        // Non-quota direct UPDATE on the exact same row must block behind cancel's FOR UPDATE OF q.
+        const u = updaterDb`update allrice_d_entry_task_queue
+          set updated_at=clock_timestamp() where id=${queued.id}`;
+        updatePromise = u;
+
+        await waitUntilBlockedBy(
+          a.db,
+          updaterPid,
+          cancelPid,
+          'allrice_d_entry_task_queue',
+          [c, u],
+        );
+
+        cancelPause.release();
+        const [cancelOutcome] = await Promise.all([c, u]);
+        expect(cancelOutcome).toBe('cancelled');
+        const [row] = await a.db<{ state: string }[]>`
+          select state from allrice_d_entry_task_queue where id=${queued.id}`;
+        expect(row?.state).toBe('cancelled');
+      } finally {
+        cancelPause.release();
+        await Promise.allSettled(
+          [cancelPromise, updatePromise].filter(Boolean),
+        );
+        await Promise.all([
+          cancelDb.end({ timeout: 5 }),
+          updaterDb.end({ timeout: 5 }),
+        ]);
       }
-    } finally {
-      releaseGate.resolve();
-      await Promise.allSettled(
-        [gatePromise, cancelPromise, reservePromise].filter(Boolean),
-      );
-      await Promise.all([
-        cancelDb.end({ timeout: 5 }),
-        reserveDb.end({ timeout: 5 }),
-      ]);
     }
 
-    // 3) O(1) SQL count for enqueueDelegation across 1 vs 20 queued tasks.
-    const issuerThread = await a.createThread('lead');
-    const issuer = await a.startRunningIssuer(issuerThread);
-    const counter = countQueries(a.db);
+    // 2b) Deterministically verify cancel x reserve in both winning orders
+    // (no non-deterministic if/else fallback; explicitly covers both 'cancelled' and 'already_started').
+    {
+      // cancel wins first -> 'cancelled' and reserve returns null.
+      const reqWinCancel = randomUUID();
+      const queuedA = await a.queue.enqueuePrompt(
+        a.context,
+        lead,
+        {
+          requestId: reqWinCancel,
+          input: a.promptInput(
+            lead.nativeSessionId,
+            reqWinCancel,
+            '取消先赢认领',
+          ),
+        },
+        AbortSignal.timeout(5_000),
+      );
+      const cancelDb = createDedicatedDatabase(a.db);
+      const reserveDb = createDedicatedDatabase(a.db);
+      const cancelPause = wrapDbWithQueryPause(
+        cancelDb,
+        (sql) =>
+          sql.includes('allrice_d_entry_task_quotas') &&
+          sql.includes('for update'),
+      );
+      let cancelPromise: Promise<unknown> | undefined;
+      let reservePromise: Promise<unknown> | undefined;
+      try {
+        const cancelPid = await backendPid(cancelDb);
+        const reservePid = await backendPid(reserveDb);
+        const cancelQueue = createDEntryTaskQueue(
+          cancelPause.db,
+          createDEntryAccountHostStore(cancelPause.db),
+        );
+        const reserveQueue = createDEntryTaskQueue(
+          reserveDb,
+          createDEntryAccountHostStore(reserveDb),
+        );
+
+        const c = cancelQueue.cancel(a.context, queuedA.id);
+        cancelPromise = c;
+        await raceEnter(cancelPause.entered, c, 'cancel lockQuota');
+
+        const r = reserveQueue.reserve(a.host);
+        reservePromise = r;
+
+        await waitUntilBlockedBy(
+          a.db,
+          reservePid,
+          cancelPid,
+          'allrice_d_entry_task_quotas',
+          [c, r],
+        );
+
+        cancelPause.release();
+        const [cancelOutcome, reserved] = await Promise.all([c, r]);
+        expect(cancelOutcome).toBe('cancelled');
+        expect(reserved).toBeNull();
+      } finally {
+        cancelPause.release();
+        await Promise.allSettled(
+          [cancelPromise, reservePromise].filter(Boolean),
+        );
+        await Promise.all([
+          cancelDb.end({ timeout: 5 }),
+          reserveDb.end({ timeout: 5 }),
+        ]);
+      }
+
+      // reserve wins first -> reserve claims queuedB and cancel returns 'already_started' (not 404).
+      const reqWinReserve = randomUUID();
+      const queuedB = await a.queue.enqueuePrompt(
+        a.context,
+        lead,
+        {
+          requestId: reqWinReserve,
+          input: a.promptInput(
+            lead.nativeSessionId,
+            reqWinReserve,
+            '认领先赢取消',
+          ),
+        },
+        AbortSignal.timeout(5_000),
+      );
+      const cancelDb2 = createDedicatedDatabase(a.db);
+      const reserveDb2 = createDedicatedDatabase(a.db);
+      const reservePause = wrapDbWithQueryPause(
+        reserveDb2,
+        (sql) =>
+          sql.includes('allrice_d_entry_task_quotas') &&
+          sql.includes('for update'),
+      );
+      let cancelPromise2: Promise<unknown> | undefined;
+      let reservePromise2: Promise<unknown> | undefined;
+      try {
+        const cancelPid = await backendPid(cancelDb2);
+        const reservePid = await backendPid(reserveDb2);
+        const cancelQueue = createDEntryTaskQueue(
+          cancelDb2,
+          createDEntryAccountHostStore(cancelDb2),
+        );
+        const reserveQueue = createDEntryTaskQueue(
+          reservePause.db,
+          createDEntryAccountHostStore(reservePause.db),
+        );
+
+        const r = reserveQueue.reserve(a.host);
+        reservePromise2 = r;
+        await raceEnter(reservePause.entered, r, 'reserve lockQuota');
+
+        const c = cancelQueue.cancel(a.context, queuedB.id);
+        cancelPromise2 = c;
+
+        await waitUntilBlockedBy(
+          a.db,
+          cancelPid,
+          reservePid,
+          'allrice_d_entry_task_quotas',
+          [c, r],
+        );
+
+        reservePause.release();
+        const [reserved, cancelOutcome] = await Promise.all([r, c]);
+        expect(reserved?.id).toBe(queuedB.id);
+        expect(cancelOutcome).toBe('already_started');
+      } finally {
+        reservePause.release();
+        await Promise.allSettled(
+          [cancelPromise2, reservePromise2].filter(Boolean),
+        );
+        await Promise.all([
+          cancelDb2.end({ timeout: 5 }),
+          reserveDb2.end({ timeout: 5 }),
+        ]);
+      }
+    }
+
+    // 2c) Non-quota concurrent state transition while cancel waits on FOR UPDATE OF q:
+    // cancel must block on the row lock, re-evaluate the committed state, and return
+    // 'already_started' instead of throwing 404 not_found.
+    {
+      const c = await setupAccount();
+      const threadC = await c.createThread('lead');
+      const reqC = randomUUID();
+      const queuedC = await c.queue.enqueuePrompt(
+        c.context,
+        threadC,
+        {
+          requestId: reqC,
+          input: c.promptInput(
+            threadC.nativeSessionId,
+            reqC,
+            '非配额写并发取消',
+          ),
+        },
+        AbortSignal.timeout(5_000),
+      );
+      const writerDb = createDedicatedDatabase(c.db);
+      const cancelDb = createDedicatedDatabase(c.db);
+      const writerLocked = deferred<void>();
+      const releaseWriter = deferred<void>();
+      let writerPromise: Promise<unknown> | undefined;
+      let cancelPromise: Promise<unknown> | undefined;
+      try {
+        const writerPid = await backendPid(writerDb);
+        const cancelPid = await backendPid(cancelDb);
+        const cancelQueue = createDEntryTaskQueue(
+          cancelDb,
+          createDEntryAccountHostStore(cancelDb),
+        );
+
+        const w = writerDb.begin(async (tx) => {
+          await tx`update allrice_d_entry_task_queue
+            set state='failed', updated_at=clock_timestamp()
+            where id=${queuedC.id}`;
+          writerLocked.resolve();
+          await releaseWriter.promise;
+        });
+        writerPromise = w;
+        await raceEnter(writerLocked.promise, w, 'non-quota row update');
+
+        const cancelOp = cancelQueue.cancel(c.context, queuedC.id);
+        cancelPromise = cancelOp;
+
+        await waitUntilBlockedBy(
+          c.db,
+          cancelPid,
+          writerPid,
+          'allrice_d_entry_task_queue',
+          [w, cancelOp],
+        );
+
+        releaseWriter.resolve();
+        const [, cancelOutcome] = await Promise.all([w, cancelOp]);
+        expect(cancelOutcome).toBe('already_started');
+      } finally {
+        releaseWriter.resolve();
+        await Promise.allSettled(
+          [writerPromise, cancelPromise].filter(Boolean),
+        );
+        await Promise.all([
+          writerDb.end({ timeout: 5 }),
+          cancelDb.end({ timeout: 5 }),
+        ]);
+      }
+    }
+
+    // 3) O(1) SQL count and latency for enqueueDelegation & cancel across 0, 1, 8, and 50 backlog tasks.
+    const budgetAccount = await setupAccount();
+    const budgetLead = await budgetAccount.createThread('lead');
+    const budgetFillerThread = await budgetAccount.createThread('lead');
+    const budgetColleague = await budgetAccount.createThread('colleague');
+    const issuer = await budgetAccount.startRunningIssuer(budgetLead);
+    const counter = countQueries(budgetAccount.db);
     const countedQueue = createDEntryTaskQueue(
       counter.db,
       createDEntryAccountHostStore(counter.db),
     );
-    const counts: number[] = [];
-    for (const targetBacklog of [1, 20]) {
-      const [{ existing } = { existing: 0 }] = await a.db<
-        { existing: number }[]
-      >`select count(*)::int as existing from allrice_d_entry_task_queue where person_id=${a.host.personId}`;
-      for (let i = existing; i < targetBacklog; i += 1) {
+    const observations: {
+      backlog: number;
+      delegationSql: number;
+      delegationMs: number;
+      cancelSql: number;
+      cancelMs: number;
+    }[] = [];
+    let fillerCount = 0;
+    for (const targetBacklog of [0, 1, 8, 50]) {
+      while (fillerCount < targetBacklog) {
         const fillerReq = randomUUID();
-        await a.queue.enqueuePrompt(
-          a.context,
-          lead,
+        await budgetAccount.queue.enqueuePrompt(
+          budgetAccount.context,
+          budgetFillerThread,
           {
             requestId: fillerReq,
-            input: a.promptInput(
-              lead.nativeSessionId,
+            input: budgetAccount.promptInput(
+              budgetFillerThread.nativeSessionId,
               fillerReq,
-              `背景任务 ${i}`,
+              `背景任务 ${fillerCount}`,
             ),
           },
           AbortSignal.timeout(5_000),
         );
+        fillerCount += 1;
       }
       const instructions = `委派统计任务-${targetBacklog}`;
       const callId = randomUUID();
       const { requestId } = dEntryDelegationDeliveryIds(
         issuer.id,
-        colleague.employeeInstanceId,
+        budgetColleague.employeeInstanceId,
         instructions,
       );
       counter.reset();
+      const delegationStarted = performance.now();
       const delegated = await countedQueue.enqueueDelegation(
-        a.host,
-        colleague,
+        budgetAccount.host,
+        budgetColleague,
         {
           requestId,
           input: {
             delegation: {
               runId: issuer.id,
-              nativeSessionId: issuerThread.nativeSessionId,
+              nativeSessionId: budgetLead.nativeSessionId,
               callId,
             },
             request: {
               requestId,
-              sessionId: colleague.nativeSessionId,
+              sessionId: budgetColleague.nativeSessionId,
               mode: 'queue',
               content: [{ type: 'text', text: instructions }],
             },
@@ -1549,11 +1881,33 @@ suite('A4 canonical quotas -> queue lock order (PG-C01)', () => {
         },
         AbortSignal.timeout(5_000),
       );
+      const delegationMs = Number(
+        (performance.now() - delegationStarted).toFixed(2),
+      );
+      const delegationSql = counter.value();
       expect(delegated.state).toBe('queued');
-      counts.push(counter.value());
+
+      counter.reset();
+      const cancelStarted = performance.now();
+      await expect(
+        countedQueue.cancel(budgetAccount.context, delegated.id),
+      ).resolves.toBe('cancelled');
+      const cancelMs = Number((performance.now() - cancelStarted).toFixed(2));
+      const cancelSql = counter.value();
+
+      observations.push({
+        backlog: targetBacklog,
+        delegationSql,
+        delegationMs,
+        cancelSql,
+        cancelMs,
+      });
     }
-    expect(counts[0]).toBe(counts[1]);
-    expect(counts[0]).toBeLessThanOrEqual(34);
+    console.log('[lock-order O(1) SQL proof]', JSON.stringify(observations));
+    expect(new Set(observations.map((o) => o.delegationSql)).size).toBe(1);
+    expect(observations[0]!.delegationSql).toBeLessThanOrEqual(34);
+    expect(new Set(observations.map((o) => o.cancelSql)).size).toBe(1);
+    expect(observations[0]!.cancelSql).toBeLessThanOrEqual(12);
 
     // 4) enqueueDelegation denies cleanly when no quota row exists without inserting a stray quota row.
     const noQuota = await setupAccount();
