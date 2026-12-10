@@ -16,8 +16,10 @@ create index if not exists allrice_d_entry_task_queue_delegation_lead
   where source = 'delegation'
     and input->>'teamReturnToLead' is distinct from 'true';
 
--- 2. Team return member join, returned anti-join, and delegation dedup lookup
--- (returned anti-join and intake dedup filter without vm_id, so runId precedes vm_id).
+-- 2. Team return member join, returned anti-join, and delegation dedup lookup.
+-- Requiring (input->'delegation'->>'runId') is not null restricts eligibility to
+-- queries that actually constrain delegation runId, so non-runId batch status
+-- lookups (id = any($1::uuid[])) are never hijacked into scanning this index.
 create index if not exists allrice_d_entry_task_queue_delegation_run
   on allrice_d_entry_task_queue (
     person_id,
@@ -25,7 +27,8 @@ create index if not exists allrice_d_entry_task_queue_delegation_run
     (input->'delegation'->>'runId'),
     vm_id
   )
-  where source = 'delegation';
+  where source = 'delegation'
+    and (input->'delegation'->>'runId') is not null;
 
 -- 3. Team return lead join probe on lead.id::text = member.input->'delegation'->>'runId'
 -- so accounts with large completed prompt histories avoid scanning all prompt rows.

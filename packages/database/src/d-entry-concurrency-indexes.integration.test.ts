@@ -586,6 +586,21 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             )
           group by lead.id`;
 
+        const statusBatchIds = [
+          targetDelegationId,
+          ...Array.from({ length: 7 }, () => randomUUID()),
+        ];
+        const q3StatusBatch = await runner<{ 'QUERY PLAN': unknown }[]>`
+          explain (analyze, buffers, format json)
+          select id, state, workspace_id, employee_instance_id, thread_id,
+            native_session_id, request_id, native_message_id, input->'delegation' as delegation
+          from allrice_d_entry_task_queue
+          where id=any(${statusBatchIds}::uuid[])
+            and source='delegation'
+            and vm_id=${vmId}
+            and organization_id=${organizationId}
+            and person_id=${personId}`;
+
         const q4 = await runner<{ 'QUERY PLAN': unknown }[]>`
           explain (analyze, buffers, format json)
           select q.id from allrice_d_entry_task_queue q
@@ -666,6 +681,9 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           delegationLink: summarizeExplain(q1[0]!['QUERY PLAN']),
           delegationHistory: summarizeExplain(q2[0]!['QUERY PLAN']),
           teamReturns: summarizeExplain(q3[0]!['QUERY PLAN']),
+          delegationStatusBatch: summarizeExplain(
+            q3StatusBatch[0]!['QUERY PLAN'],
+          ),
           reserveClaim: summarizeExplain(q4[0]!['QUERY PLAN']),
           scheduleNativeMessage: summarizeExplain(q5[0]!['QUERY PLAN']),
           modelGatewayCalls: summarizeExplain(q6[0]!['QUERY PLAN']),
@@ -723,6 +741,18 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         'allrice_d_entry_task_queue_team_return_lead',
       );
       expect(after.teamReturns.seqScanTables).not.toContain(
+        'allrice_d_entry_task_queue',
+      );
+
+      // Batch status reads by id = any(...) must continue probing the primary key
+      // rather than being hijacked onto allrice_d_entry_task_queue_delegation_run.
+      expect(after.delegationStatusBatch.indexes).toContain(
+        'allrice_d_entry_task_queue_pkey',
+      );
+      expect(after.delegationStatusBatch.indexes).not.toContain(
+        'allrice_d_entry_task_queue_delegation_run',
+      );
+      expect(after.delegationStatusBatch.seqScanTables).not.toContain(
         'allrice_d_entry_task_queue',
       );
 
