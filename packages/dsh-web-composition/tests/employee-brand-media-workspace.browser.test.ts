@@ -814,10 +814,21 @@ suite('BrandMedia workspace reading and rewrite continuity', () => {
         });
         await exportDialog.waitFor();
         // Simulate Escape firing on <main> before async dialog autofocus settles
-        await workspace
-          .getByRole('button', { name: '导出为交付成果', exact: true })
-          .evaluate((node: HTMLButtonElement) => node.focus());
-        await page.keyboard.press('Escape');
+        // (Base-UI marks <main> aria-hidden while open, so dispatch directly on the trigger node)
+        const preFocusEscapeCancelled = await page.evaluate(() => {
+          const trigger = document.querySelector<HTMLButtonElement>(
+            'main button[data-brand-media-return="export"]',
+          );
+          if (!trigger) return false;
+          const event = new KeyboardEvent('keydown', {
+            key: 'Escape',
+            bubbles: true,
+            cancelable: true,
+          });
+          trigger.dispatchEvent(event);
+          return event.defaultPrevented;
+        });
+        expect(preFocusEscapeCancelled).toBe(true);
         await exportDialog.waitFor({ state: 'hidden' });
         expect(await workspace.isVisible()).toBe(true);
 
@@ -845,11 +856,28 @@ suite('BrandMedia workspace reading and rewrite continuity', () => {
         await expect.poll(() => confirmExport.isDisabled()).toBe(false);
         await confirmExport.click();
         await waitForSlowExportStart;
-        // Rapid duplicate click while busy is ignored & Escape while busy does not close
-        await exportDialog
-          .getByRole('button', { name: '正在导出…', exact: true })
-          .evaluate((node: HTMLButtonElement) => node.click());
+        // Rapid duplicate click while busy is ignored & Escape (inside or outside dialog) while busy does not close
+        const busyExportButton = exportDialog.getByRole('button', {
+          name: '正在导出…',
+          exact: true,
+        });
+        expect(await busyExportButton.isDisabled()).toBe(true);
+        await busyExportButton.evaluate((node: HTMLButtonElement) =>
+          node.click(),
+        );
         await page.keyboard.press('Escape');
+        await page.evaluate(() => {
+          const trigger = document.querySelector<HTMLButtonElement>(
+            'main button[data-brand-media-return="export"]',
+          );
+          trigger?.dispatchEvent(
+            new KeyboardEvent('keydown', {
+              key: 'Escape',
+              bubbles: true,
+              cancelable: true,
+            }),
+          );
+        });
         expect(await exportDialog.isVisible()).toBe(true);
         expect(exportRequests).toHaveLength(2);
         expect(exportRequests[1]).not.toBe(exportRequests[0]);
