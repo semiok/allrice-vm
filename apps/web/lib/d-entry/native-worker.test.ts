@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type * as Database from '@allrice/database';
 import { DataAccessError } from '@allrice/database';
 import type { DEntryIdentity, RequestContext } from '@allrice/contracts';
+import { DEntryDependencyUnavailable } from './release-policy';
 import { requestAccountWorkbench } from './native-worker';
 import { POST as owner } from '../../app/api/v1/d-entry/native-owner/route';
 import { POST as resource } from '../../app/api/v1/d-entry/native-resource/route';
@@ -108,6 +109,108 @@ describe('Web original-cookie to fixed Worker adapters', () => {
       observer.abort();
       await expect(seeing).rejects.toThrow();
       expect(transport?.aborted).toBe(false);
+      const cancel = vi.fn();
+      sendReply(new Response(new ReadableStream({ cancel }), { status: 200 }));
+      await vi.waitFor(() => expect(cancel).toHaveBeenCalledTimes(1));
+    },
+  );
+
+  it.each([
+    {
+      operation: 'first-entry',
+      fields: { phase: 'prepare', workspaceId: selection.workspaceId },
+    },
+    { operation: 'prepare', fields: { selection } },
+  ] as const)(
+    'allows $operation long polls past the old 4s cutoff up to the aligned 12s observer timeout',
+    { timeout: 10_000 },
+    async ({ operation, fields }) => {
+      const fetch = vi.fn<typeof globalThis.fetch>(
+        () =>
+          new Promise<Response>((resolve) => {
+            setTimeout(() => {
+              resolve(Response.json({ state: 'preparing' }));
+            }, 4_300);
+          }),
+      );
+      vi.stubGlobal('fetch', fetch);
+      const observer = new AbortController();
+      const startedAt = performance.now();
+      const response = await requestAccountWorkbench(
+        { token: ports.token, context, signal: observer.signal },
+        operation,
+        fields,
+      );
+      expect(performance.now() - startedAt).toBeGreaterThanOrEqual(4_200);
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual({ state: 'preparing' });
+    },
+  );
+
+  it.each([
+    {
+      operation: 'first-entry',
+      fields: { phase: 'prepare', workspaceId: selection.workspaceId },
+    },
+    { operation: 'prepare', fields: { selection } },
+  ] as const)(
+    'ends only SSR 800ms observation for $operation without aborting the Worker request',
+    async ({ operation, fields }) => {
+      let sendReply!: (response: Response) => void;
+      const pending = new Promise<Response>((resolve) => {
+        sendReply = resolve;
+      });
+      const fetch = vi.fn<typeof globalThis.fetch>().mockReturnValue(pending);
+      vi.stubGlobal('fetch', fetch);
+      const startedAt = performance.now();
+      const seeing = requestAccountWorkbench(
+        { token: ports.token, context, signal: AbortSignal.timeout(800) },
+        operation,
+        fields,
+      );
+      const rejection = await seeing.catch((error: unknown) => error);
+      expect(rejection).toBeInstanceOf(DEntryDependencyUnavailable);
+      expect((rejection as Error).cause).toMatchObject({
+        name: 'TimeoutError',
+      });
+      const elapsedMs = performance.now() - startedAt;
+      expect(elapsedMs).toBeGreaterThanOrEqual(750);
+      expect(elapsedMs).toBeLessThan(2_000);
+      // Opus P1-5 invariant: upstream fetch stays bound to prewarmHttpTimeoutMs
+      // so the Worker owns the cold start; late body is cancelled cleanly.
+      const transport = fetch.mock.calls[0]?.[1]?.signal;
+      expect(transport?.aborted).toBe(false);
+      const cancel = vi.fn();
+      sendReply(new Response(new ReadableStream({ cancel }), { status: 200 }));
+      await vi.waitFor(() => expect(cancel).toHaveBeenCalledTimes(1));
+    },
+  );
+
+  it(
+    'times out preparation observation at 12s while leaving the 15s upstream fetch alive',
+    { timeout: 16_000 },
+    async () => {
+      let sendReply!: (response: Response) => void;
+      const pending = new Promise<Response>((resolve) => {
+        sendReply = resolve;
+      });
+      const fetch = vi.fn<typeof globalThis.fetch>().mockReturnValue(pending);
+      vi.stubGlobal('fetch', fetch);
+      const startedAt = performance.now();
+      const seeing = requestAccountWorkbench(
+        { token: ports.token, context, signal: new AbortController().signal },
+        'first-entry',
+        { phase: 'prepare', workspaceId: selection.workspaceId },
+      );
+      const rejection = await seeing.catch((error: unknown) => error);
+      const elapsedMs = performance.now() - startedAt;
+      expect(rejection).toBeInstanceOf(DEntryDependencyUnavailable);
+      expect((rejection as Error).cause).toMatchObject({
+        name: 'TimeoutError',
+      });
+      expect(elapsedMs).toBeGreaterThanOrEqual(11_800);
+      expect(elapsedMs).toBeLessThan(14_000);
+      expect(fetch.mock.calls[0]?.[1]?.signal?.aborted).toBe(false);
       const cancel = vi.fn();
       sendReply(new Response(new ReadableStream({ cancel }), { status: 200 }));
       await vi.waitFor(() => expect(cancel).toHaveBeenCalledTimes(1));

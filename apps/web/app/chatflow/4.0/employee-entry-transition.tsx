@@ -25,6 +25,70 @@ const browserHasPortal = () =>
   typeof document !== 'undefined' && !!document.body;
 const serverHasPortal = () => false;
 
+// Browser prepare timeout (13s) sits 1s above Next.js proxy observation (12s,
+// covering Worker 8s long-poll + re-auth + RTT) so proxy timeouts surface first.
+export const accountPrepareRequestTimeoutMs = 13_000;
+// Adaptive retry threshold (Opus P1-5): only a 'preparing' reply that actually
+// held the connection >= 5s (genuine Worker 8s long poll) re-polls after 250ms.
+// Immediate replies (< 5s, e.g. newly created attempt, Worker version skew, or
+// transient errors) back off 1s -> 2s -> 3s to avoid 4 req/s polling storms.
+const accountLongPollObservedThresholdMs = 5_000;
+const accountLongPollNextDelayMs = 250;
+const accountShortReplyBackoffMs = [1_000, 2_000, 3_000] as const;
+
+type EntryClientTimingPhase =
+  | 'first-prepare-start'
+  | 'prepare-settled'
+  | 'create-start'
+  | 'navigate-to-account';
+
+function readNavigationTiming() {
+  try {
+    const entry = performance.getEntriesByType?.('navigation')?.[0] as
+      PerformanceNavigationTiming | undefined;
+    if (!entry) return {};
+    return {
+      ...(Number.isFinite(entry.responseStart) && {
+        ssrResponseStartMs: Math.round(entry.responseStart),
+      }),
+      ...(Number.isFinite(entry.responseEnd) && {
+        ssrResponseEndMs: Math.round(entry.responseEnd),
+      }),
+      ...(Number.isFinite(entry.domInteractive) && {
+        domInteractiveMs: Math.round(entry.domInteractive),
+      }),
+    };
+  } catch {
+    return {};
+  }
+}
+
+function recordEntryClientTiming(
+  flow: 'account-first-entry' | 'account-opening',
+  phase: EntryClientTimingPhase,
+  details: Record<string, number | string | boolean | undefined>,
+) {
+  try {
+    performance.mark?.(`allrice:${flow}:${phase}`);
+  } catch {
+    // Performance marks are best-effort diagnostics only.
+  }
+  try {
+    console.info(
+      '[d-entry.client-timing]',
+      JSON.stringify({
+        flow,
+        phase,
+        atNavMs: Math.round(performance.now()),
+        atEpochMs: Date.now(),
+        ...details,
+      }),
+    );
+  } catch {
+    // Logging must never interfere with entry transitions.
+  }
+}
+
 export function EmployeeEntryTransition({ children }: { children: ReactNode }) {
   const canPortal = useSyncExternalStore(
     subscribeToPortal,
@@ -72,25 +136,59 @@ function useAccountAssetWarmup(urls: readonly string[] | undefined) {
   return { warm, stop };
 }
 
-async function waitForAccountPreparation<T extends { state: string }>(
+export type AccountPreparationPollSample = {
+  pollCount: number;
+  elapsedMs: number;
+  state: string;
+  nextDelayMs?: number;
+};
+
+export async function waitForAccountPreparation<T extends { state: string }>(
   read: (retry: boolean) => Promise<T | undefined>,
   signal: AbortSignal,
   retry: boolean,
+  onPoll?: (sample: AccountPreparationPollSample) => void,
 ) {
   const connectionBudgetMs = 310_000;
   let deadline = performance.now() + connectionBudgetMs;
-  let next = await read(retry);
-  for (let delay = 1_000; !next || next.state === 'preparing'; delay = 3_000) {
+  let backoffIndex = 0;
+  let pollCount = 0;
+  let requestRetry = retry;
+  for (;;) {
+    pollCount += 1;
+    const startedAt = performance.now();
+    const next = await read(requestRetry);
+    signal.throwIfAborted();
+    const elapsedMs = Math.max(0, performance.now() - startedAt);
+    requestRetry = false;
+    if (next && next.state !== 'preparing') {
+      onPoll?.({ pollCount, elapsedMs, state: next.state });
+      return next;
+    }
     // A live Worker can keep an account queued for memory. The deadline
     // applies to loss of contact, so a confirmed queue state renews it.
     if (next) deadline = performance.now() + connectionBudgetMs;
     if (performance.now() >= deadline)
       throw Error('Account preparation connection unavailable');
-    await waitForPrewarmPoll(delay, signal);
-    next = await read(false);
+    let delayMs: number;
+    if (next && elapsedMs >= accountLongPollObservedThresholdMs) {
+      delayMs = accountLongPollNextDelayMs;
+      backoffIndex = 0;
+    } else {
+      delayMs =
+        accountShortReplyBackoffMs[
+          Math.min(backoffIndex, accountShortReplyBackoffMs.length - 1)
+        ]!;
+      backoffIndex += 1;
+    }
+    onPoll?.({
+      pollCount,
+      elapsedMs,
+      state: next ? next.state : 'unavailable',
+      nextDelayMs: delayMs,
+    });
+    await waitForPrewarmPoll(delayMs, signal);
   }
-  signal.throwIfAborted();
-  return next;
 }
 
 async function readAccountReply<T>(
@@ -128,8 +226,20 @@ export function EmployeeAccountOpening({
   useEffect(() => {
     const controller = new AbortController();
     const { signal } = controller;
+    const effectStartedAt = performance.now();
+    let firstPrepareStartedAt: number | undefined;
     async function prepare(retry = false) {
-      const timeout = AbortSignal.timeout(4_500);
+      if (firstPrepareStartedAt === undefined) {
+        firstPrepareStartedAt = performance.now();
+        recordEntryClientTiming('account-opening', 'first-prepare-start', {
+          attempt,
+          mountToFirstRequestMs: Math.round(
+            Math.max(0, firstPrepareStartedAt - effectStartedAt),
+          ),
+          ...readNavigationTiming(),
+        });
+      }
+      const timeout = AbortSignal.timeout(accountPrepareRequestTimeoutMs);
       const response = await fetch('/api/v1/d-entry/account/prepare', {
         method: 'POST',
         credentials: 'same-origin',
@@ -167,12 +277,44 @@ export function EmployeeAccountOpening({
     }
     async function open() {
       warm();
+      let pollCount = 0;
+      let longPollCount = 0;
       const { state } = await waitForAccountPreparation(
         prepare,
         signal,
         attempt > 0,
+        (sample) => {
+          pollCount = sample.pollCount;
+          if (
+            sample.state === 'preparing' &&
+            sample.elapsedMs >= accountLongPollObservedThresholdMs
+          )
+            longPollCount += 1;
+        },
       );
+      const prepareSettledAt = performance.now();
+      const preparePhaseMs =
+        firstPrepareStartedAt !== undefined
+          ? Math.round(Math.max(0, prepareSettledAt - firstPrepareStartedAt))
+          : 0;
+      recordEntryClientTiming('account-opening', 'prepare-settled', {
+        attempt,
+        state,
+        pollCount,
+        longPollCount,
+        preparePhaseMs,
+      });
       if (state !== 'ready') throw Error('Account preparation failed');
+      recordEntryClientTiming('account-opening', 'navigate-to-account', {
+        attempt,
+        state,
+        pollCount,
+        longPollCount,
+        preparePhaseMs,
+        readyToNavigateMs: Math.round(
+          Math.max(0, performance.now() - prepareSettledAt),
+        ),
+      });
       window.location.replace(href);
     }
     void open().catch(() => {
@@ -219,11 +361,25 @@ export function EmployeeAccountInitialSetup({
   useEffect(() => {
     const controller = new AbortController();
     const { signal } = controller;
+    const effectStartedAt = performance.now();
+    let firstPrepareStartedAt: number | undefined;
     async function request(
       phase: 'prepare' | 'create',
       fields: { retry?: true; proofId?: string } = {},
     ) {
-      const timeout = AbortSignal.timeout(phase === 'create' ? 16_000 : 4_500);
+      if (phase === 'prepare' && firstPrepareStartedAt === undefined) {
+        firstPrepareStartedAt = performance.now();
+        recordEntryClientTiming('account-first-entry', 'first-prepare-start', {
+          attempt,
+          mountToFirstRequestMs: Math.round(
+            Math.max(0, firstPrepareStartedAt - effectStartedAt),
+          ),
+          ...readNavigationTiming(),
+        });
+      }
+      const timeout = AbortSignal.timeout(
+        phase === 'create' ? 16_000 : accountPrepareRequestTimeoutMs,
+      );
       const response = await fetch('/api/v1/d-entry/account/first-entry', {
         method: 'POST',
         credentials: 'same-origin',
@@ -260,18 +416,55 @@ export function EmployeeAccountInitialSetup({
     }
     async function setup() {
       warm();
+      let pollCount = 0;
+      let longPollCount = 0;
+      const observePoll = (sample: AccountPreparationPollSample) => {
+        pollCount += 1;
+        if (
+          sample.state === 'preparing' &&
+          sample.elapsedMs >= accountLongPollObservedThresholdMs
+        )
+          longPollCount += 1;
+      };
       const readPreparation = (retry: boolean) =>
         request('prepare', retry ? { retry: true } : {});
       let next = await waitForAccountPreparation(
         readPreparation,
         signal,
         attempt > 0,
+        observePoll,
       );
+      const prepareSettledAt = performance.now();
+      const preparePhaseMs =
+        firstPrepareStartedAt !== undefined
+          ? Math.round(Math.max(0, prepareSettledAt - firstPrepareStartedAt))
+          : 0;
+      recordEntryClientTiming('account-first-entry', 'prepare-settled', {
+        attempt,
+        state: next.state,
+        pollCount,
+        longPollCount,
+        preparePhaseMs,
+      });
+      const readyAt = next.state === 'ready' ? prepareSettledAt : undefined;
+      let createStartedAt: number | undefined;
+      let createAttempts = 0;
       let settleUntil: number | undefined;
       for (let retryDelay = 1_000; next.state === 'ready'; retryDelay = 3_000) {
         if (settleUntil !== undefined && performance.now() >= settleUntil)
           throw Error('Account setup unavailable');
         setStatus('first-employee-creating');
+        createAttempts += 1;
+        if (createStartedAt === undefined) {
+          createStartedAt = performance.now();
+          recordEntryClientTiming('account-first-entry', 'create-start', {
+            attempt,
+            readyToCreateStartMs:
+              readyAt !== undefined
+                ? Math.round(Math.max(0, createStartedAt - readyAt))
+                : 0,
+          });
+        }
         const created = await request('create', { proofId: next.proofId });
         if (created) {
           next = created;
@@ -292,18 +485,55 @@ export function EmployeeAccountInitialSetup({
           },
           signal,
           true,
+          observePoll,
         );
       }
       signal.throwIfAborted();
-      if (next.state === 'existing')
+      if (next.state === 'existing') {
+        recordEntryClientTiming('account-first-entry', 'navigate-to-account', {
+          attempt,
+          state: next.state,
+          pollCount,
+          longPollCount,
+          createAttempts,
+          preparePhaseMs,
+          ...(readyAt !== undefined && {
+            readyToNavigateMs: Math.round(
+              Math.max(0, performance.now() - readyAt),
+            ),
+          }),
+          ...(createStartedAt !== undefined && {
+            createPhaseMs: Math.round(
+              Math.max(0, performance.now() - createStartedAt),
+            ),
+          }),
+        });
         window.location.replace(
           '/chatflow/4.0?' + new URLSearchParams({ workspaceId }),
         );
-      else if (next.state === 'created')
+      } else if (next.state === 'created') {
+        recordEntryClientTiming('account-first-entry', 'navigate-to-account', {
+          attempt,
+          state: next.state,
+          pollCount,
+          longPollCount,
+          createAttempts,
+          preparePhaseMs,
+          ...(readyAt !== undefined && {
+            readyToNavigateMs: Math.round(
+              Math.max(0, performance.now() - readyAt),
+            ),
+          }),
+          ...(createStartedAt !== undefined && {
+            createPhaseMs: Math.round(
+              Math.max(0, performance.now() - createStartedAt),
+            ),
+          }),
+        });
         window.location.replace(
           '/chatflow/4.0/account?' + new URLSearchParams(next.selection),
         );
-      else throw Error('Account setup incomplete');
+      } else throw Error('Account setup incomplete');
     }
     void setup().catch(() => {
       if (signal.aborted) return;
