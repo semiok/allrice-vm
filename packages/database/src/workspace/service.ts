@@ -429,6 +429,10 @@ export async function ensureDefaultEmployee(
       )
       on conflict (organization_id, workspace_id, user_id, employee_id)
       do update set active = true,
+        is_default = (
+          allrice_employee_assignments.active
+          and allrice_employee_assignments.is_default
+        ) or excluded.is_default,
         employee_version_id = case
           when exists (
             select 1 from allrice_employee_versions current_version

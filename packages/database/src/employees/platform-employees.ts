@@ -1155,6 +1155,10 @@ export async function completePlatformEmployeeTestRun(
   return testRunSnapshot(result.row);
 }
 
+function compareUuidAscii(a: string, b: string) {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
 export async function disablePlatformEmployee(
   employeeIdInput: string,
   input: unknown,
@@ -1163,60 +1167,163 @@ export async function disablePlatformEmployee(
   const employeeId = UuidSchema.parse(employeeIdInput);
   const { reason } = DisablePlatformEmployeeInputSchema.parse(input);
   const sql = getDatabase();
-  const result = await employeeAccessTransaction(sql, async (transaction) => {
-    const employees = await transaction<{ id: string }[]>`
-      select id from allrice_platform_employees
-      where id = ${employeeId} and status <> 'archived'
-      for update
-    `;
-    if (!employees[0]) throw new Error('platform_employee_not_found');
-    const assignments = await transaction<
-      {
-        organization_id: string;
-        workspace_id: string;
-        tenant_employee_id: string | null;
-      }[]
-    >`
-      update allrice_platform_employee_tenant_assignments
-      set active = false, is_default = false, updated_at = now()
-      where employee_id = ${employeeId} and active
-      returning organization_id, workspace_id, tenant_employee_id
-    `;
-    for (const assignment of assignments) {
-      if (!assignment.tenant_employee_id) continue;
-      await transaction`
-        update allrice_employee_assignments
-        set active = false, updated_at = now()
-        where organization_id = ${assignment.organization_id}
-          and workspace_id = ${assignment.workspace_id}
-          and employee_id = ${assignment.tenant_employee_id}
+  const result = await employeeAccessTransaction(
+    sql,
+    async (transaction) => {
+      const employees = await transaction<{ id: string }[]>`
+        select id from allrice_platform_employees
+        where id = ${employeeId} and status <> 'archived'
+        for update
       `;
-      await cancelEmployeeAccessRuns(
-        transaction,
+      if (!employees[0]) throw new Error('platform_employee_not_found');
+      const scopes = await transaction<
+        { organization_id: string; workspace_id: string }[]
+      >`
+        select distinct organization_id, workspace_id
+        from allrice_platform_employee_tenant_assignments
+        where employee_id = ${employeeId} and active
+        order by workspace_id
+      `;
+      if (scopes.length > 0) {
+        const lockKeys = scopes.map(
+          (scope) =>
+            `employee-deployments:${scope.organization_id}:${scope.workspace_id}`,
+        );
+        await transaction`
+          with ordered as materialized (
+            select key
+            from unnest(${transaction.array(lockKeys)}::text[]) with ordinality as t(key, ord)
+            order by ord
+          )
+          select pg_advisory_xact_lock(hashtextextended(key, 0))
+          from ordered
+        `;
+      }
+      // All workspace deployment locks are held, so active deployments for this
+      // platform employee cannot change concurrently. Read without locking D
+      // first, then lock and mutate in canonical E -> D -> A order.
+      const activeDeployments = await transaction<
         {
-          organizationId: assignment.organization_id,
-          workspaceId: assignment.workspace_id,
-          employeeId: assignment.tenant_employee_id,
-        },
-        reason,
-        { platformActorLabel: actorLabel },
-      );
-      await transaction`
-        update allrice_employees
-        set status = 'archived', updated_at = now()
-        where organization_id = ${assignment.organization_id}
-          and workspace_id = ${assignment.workspace_id}
-          and id = ${assignment.tenant_employee_id}
+          id: string;
+          organization_id: string;
+          workspace_id: string;
+          tenant_employee_id: string | null;
+        }[]
+      >`
+        select id, organization_id, workspace_id, tenant_employee_id
+        from allrice_platform_employee_tenant_assignments
+        where employee_id = ${employeeId} and active
+        order by id
       `;
-    }
-    await transaction`
-      update allrice_platform_employees
-      set status = 'disabled', updated_by_label = ${actorLabel},
-        updated_at = now()
-      where id = ${employeeId}
-    `;
-    return { disabledWorkspaceCount: assignments.length };
-  });
+      const tenantAssignments = activeDeployments
+        .filter(
+          (
+            assignment,
+          ): assignment is {
+            id: string;
+            organization_id: string;
+            workspace_id: string;
+            tenant_employee_id: string;
+          } => Boolean(assignment.tenant_employee_id),
+        )
+        .sort(
+          (a, b) =>
+            compareUuidAscii(a.workspace_id, b.workspace_id) ||
+            compareUuidAscii(a.tenant_employee_id, b.tenant_employee_id),
+        );
+      const orgIds = tenantAssignments.map((a) => a.organization_id);
+      const workspaceIds = tenantAssignments.map((a) => a.workspace_id);
+      const tenantEmployeeIds = tenantAssignments.map(
+        (a) => a.tenant_employee_id,
+      );
+      if (tenantAssignments.length > 0) {
+        // 1. Lock and archive allrice_employees (E) first in strict e.id order.
+        await transaction`
+          with targets as materialized (
+            select e.id
+            from allrice_employees e
+            join unnest(
+              ${transaction.array(orgIds)}::uuid[],
+              ${transaction.array(workspaceIds)}::uuid[],
+              ${transaction.array(tenantEmployeeIds)}::uuid[]
+            ) as t(organization_id, workspace_id, employee_id)
+              on e.organization_id = t.organization_id
+              and e.workspace_id = t.workspace_id
+              and e.id = t.employee_id
+            order by e.id
+            for no key update of e
+          )
+          update allrice_employees e
+          set status = 'archived', updated_at = now()
+          from targets
+          where e.id = targets.id
+        `;
+      }
+      if (activeDeployments.length > 0) {
+        // 2. Lock and deactivate deployments (D) in strict d.id order.
+        const deploymentIds = activeDeployments.map((d) => d.id);
+        await transaction`
+          with targets as materialized (
+            select id
+            from allrice_platform_employee_tenant_assignments
+            where id = any(${transaction.array(deploymentIds)}::uuid[])
+              and active
+            order by id
+            for update
+          )
+          update allrice_platform_employee_tenant_assignments d
+          set active = false, is_default = false, updated_at = now()
+          from targets
+          where d.id = targets.id
+        `;
+      }
+      if (tenantAssignments.length > 0) {
+        // 3. Lock and deactivate user assignments (A) in strict a.id order,
+        // clearing is_default = false so future reactivations never hit one_default 23505.
+        await transaction`
+          with targets as materialized (
+            select a.id
+            from allrice_employee_assignments a
+            join unnest(
+              ${transaction.array(orgIds)}::uuid[],
+              ${transaction.array(workspaceIds)}::uuid[],
+              ${transaction.array(tenantEmployeeIds)}::uuid[]
+            ) as t(organization_id, workspace_id, employee_id)
+              on a.organization_id = t.organization_id
+              and a.workspace_id = t.workspace_id
+              and a.employee_id = t.employee_id
+            where a.active or a.is_default
+            order by a.id
+            for no key update of a
+          )
+          update allrice_employee_assignments a
+          set active = false, is_default = false, updated_at = now()
+          from targets
+          where a.id = targets.id
+        `;
+        for (const assignment of tenantAssignments) {
+          await cancelEmployeeAccessRuns(
+            transaction,
+            {
+              organizationId: assignment.organization_id,
+              workspaceId: assignment.workspace_id,
+              employeeId: assignment.tenant_employee_id,
+            },
+            reason,
+            { platformActorLabel: actorLabel },
+          );
+        }
+      }
+      await transaction`
+        update allrice_platform_employees
+        set status = 'disabled', updated_by_label = ${actorLabel},
+          updated_at = now()
+        where id = ${employeeId}
+      `;
+      return { disabledWorkspaceCount: activeDeployments.length };
+    },
+    { retryDeadlock: true, retrySite: 'disable_platform_employee' },
+  );
   await recordPlatformEmployeeAudit({
     employeeId,
     action: 'employee.disabled',
@@ -2193,14 +2300,16 @@ export async function publishPlatformEmployee(
       where workspace.id=any(${transaction.array(uniqueWorkspaceIds)}::uuid[])
         and workspace.archived_at is null and organization.archived_at is null
         and organization.slug <> 'allrice-platform'
+      order by workspace.id
       for share of workspace, organization
     `;
       if (targets.length !== uniqueWorkspaceIds.length)
         throw new Error('platform_employee_publish_workspace_unavailable');
       // Match assignment/membership writers: deployment lock before policy lock.
-      for (const target of [...targets].sort((a, b) =>
-        a.id.localeCompare(b.id),
-      ))
+      const orderedTargets = [...targets].sort((a, b) =>
+        compareUuidAscii(a.id, b.id),
+      );
+      for (const target of orderedTargets)
         await transaction`select pg_advisory_xact_lock(hashtextextended(${`employee-deployments:${target.organization_id}:${target.id}`},0))`;
       if (
         assignedScope &&
@@ -2214,9 +2323,7 @@ export async function publishPlatformEmployee(
       if (parsed.policyVersions) {
         if (Object.keys(parsed.policyVersions).length !== targets.length)
           throw new Error('platform_employee_publish_policy_changed');
-        for (const target of [...targets].sort((a, b) =>
-          a.id.localeCompare(b.id),
-        )) {
+        for (const target of orderedTargets) {
           await transaction`select pg_advisory_xact_lock(hashtextextended(${`runtime-policy:${target.organization_id}:${target.id}`},0))`;
           const [policy] = await transaction<
             { version: number }[]
@@ -2262,9 +2369,7 @@ export async function publishPlatformEmployee(
         await assertFreshPublication();
       }
 
-      for (const target of [...targets].sort((a, b) =>
-        a.id.localeCompare(b.id),
-      )) {
+      for (const target of orderedTargets) {
         try {
           await materializePlatformEmployeeRevision(transaction, {
             employeeId,
@@ -2415,7 +2520,7 @@ export async function rollbackPlatformEmployee(
       { id: string }[]
     >`select w.id from allrice_workspaces w
       join allrice_organizations o on o.id=w.organization_id where w.id=any(${transaction.array(workspaceIds)}::uuid[])
-      and w.archived_at is null and o.archived_at is null and o.slug<>'allrice-platform' for share of w,o`;
+      and w.archived_at is null and o.archived_at is null and o.slug<>'allrice-platform' order by w.id for share of w,o`;
     if (available.length !== workspaceIds.length)
       throw new Error('platform_employee_publish_workspace_unavailable');
     for (const scope of targets)

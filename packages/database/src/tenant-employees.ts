@@ -143,9 +143,11 @@ export async function changeAdminTenantEmployee(
       await tx`select id,status,current_published_revision_id from allrice_platform_employees where id=${change.employeeId} for update`;
     if (!employee) throw new DataAccessError('not_found');
     await tx`select pg_advisory_xact_lock(hashtextextended(${`employee-deployments:${organizationId}:${change.workspaceId}`},0))`;
+    // Deployment advisory lock already serializes all writers for this workspace;
+    // avoid locking D before E so withdraw keeps canonical E -> D -> A order.
     const [existing] =
       await tx`select d.*,md5(to_jsonb(d)::text) version from allrice_platform_employee_tenant_assignments d
-      where d.employee_id=${change.employeeId} and d.organization_id=${organizationId} and d.workspace_id=${change.workspaceId} for update`;
+      where d.employee_id=${change.employeeId} and d.organization_id=${organizationId} and d.workspace_id=${change.workspaceId}`;
     if (
       change.action === 'assign' &&
       existing?.active &&
@@ -191,7 +193,47 @@ export async function changeAdminTenantEmployee(
           workspaceId: change.workspaceId,
           employeeId: existing.tenant_employee_id,
         });
+        const [replacement] =
+          existing.is_default || !previousDefault
+            ? await tx<{ id: string; tenant_employee_id: string }[]>`
+                select id, tenant_employee_id
+                from allrice_platform_employee_tenant_assignments
+                where organization_id=${organizationId}
+                  and workspace_id=${change.workspaceId}
+                  and active and id <> ${existing.id}
+                order by assigned_at, id limit 1`
+            : [];
+        // Canonical lock order: E -> D (order by id) -> A (order by id),
+        // pre-locking both withdrawn rows and any replacement default rows
+        // together so concurrent withContentLocks / readWakeRosterEntries
+        // never see an inverted row-lock order.
+        await tx`update allrice_employees set status='archived',updated_at=clock_timestamp()
+          where organization_id=${organizationId} and workspace_id=${change.workspaceId} and id=${existing.tenant_employee_id}`;
+        await tx`select id from allrice_platform_employee_tenant_assignments
+          where organization_id=${organizationId} and workspace_id=${change.workspaceId}
+            and (id=${existing.id} or is_default ${replacement ? tx`or id=${replacement.id}` : tx``})
+          order by id for update`;
         await tx`update allrice_platform_employee_tenant_assignments set active=false,is_default=false,updated_at=clock_timestamp() where id=${existing.id}`;
+        await tx`select a.id from allrice_employee_assignments a
+          where a.organization_id=${organizationId} and a.workspace_id=${change.workspaceId}
+            and (
+              a.employee_id=${existing.tenant_employee_id}
+              ${
+                replacement
+                  ? tx`or (a.employee_id=${replacement.tenant_employee_id} and a.active)
+                      or (
+                        a.is_default
+                        and exists(select 1 from allrice_employee_assignments target
+                          where target.organization_id=a.organization_id
+                            and target.workspace_id=a.workspace_id
+                            and target.user_id=a.user_id
+                            and target.employee_id=${replacement.tenant_employee_id}
+                            and target.active)
+                      )`
+                  : tx``
+              }
+            )
+          order by a.id for no key update of a`;
         await tx`update allrice_employee_assignments set active=false,is_default=false,updated_at=clock_timestamp()
           where organization_id=${organizationId} and workspace_id=${change.workspaceId} and employee_id=${existing.tenant_employee_id}`;
         await cancelEmployeeAccessRuns(
@@ -204,7 +246,6 @@ export async function changeAdminTenantEmployee(
           '管理员已撤销公司 AI 员工配发',
           context,
         );
-        await tx`update allrice_employees set status='archived',updated_at=clock_timestamp() where organization_id=${organizationId} and workspace_id=${change.workspaceId} and id=${existing.tenant_employee_id}`;
       }
     }
     // Keep a workspace default on the existing deployment record. The explicit
@@ -222,9 +263,24 @@ export async function changeAdminTenantEmployee(
           and (${change.action === 'default'}=false or employee_id=${change.employeeId})
         order by assigned_at,id limit 1`;
       if (next) {
+        await tx`select id from allrice_platform_employee_tenant_assignments
+          where organization_id=${organizationId} and workspace_id=${change.workspaceId}
+            and (id=${next.id} or is_default)
+          order by id for update`;
         await tx`update allrice_platform_employee_tenant_assignments set is_default=false,updated_at=clock_timestamp()
           where organization_id=${organizationId} and workspace_id=${change.workspaceId} and is_default`;
         await tx`update allrice_platform_employee_tenant_assignments set is_default=true,updated_at=clock_timestamp() where id=${next.id}`;
+        await tx`select a.id from allrice_employee_assignments a
+          where a.organization_id=${organizationId} and a.workspace_id=${change.workspaceId}
+            and (
+              (a.employee_id=${next.tenant_employee_id} and a.active)
+              or (
+                a.is_default
+                and exists(select 1 from allrice_employee_assignments target where target.organization_id=a.organization_id
+                  and target.workspace_id=a.workspace_id and target.user_id=a.user_id and target.employee_id=${next.tenant_employee_id} and target.active)
+              )
+            )
+          order by a.id for no key update of a`;
         // Only change current members with access to the target employee.
         await tx`update allrice_employee_assignments a set is_default=false,updated_at=clock_timestamp()
           where a.organization_id=${organizationId} and a.workspace_id=${change.workspaceId} and a.is_default
@@ -240,7 +296,11 @@ export async function changeAdminTenantEmployee(
     return { changed: true };
   };
   return withDEntryA2RevocationDrain(
-    (run) => employeeAccessTransaction(sql, run),
+    (run) =>
+      employeeAccessTransaction(sql, run, {
+        retryDeadlock: true,
+        retrySite: 'tenant_employee_change',
+      }),
     mutate,
   );
 }
