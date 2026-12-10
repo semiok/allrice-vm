@@ -2175,6 +2175,16 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       };
 
       try {
+        // Refresh planner stats for the freshly seeded isolated DB so
+        // readDEntryDelegationRoots' 10-table join stays deterministic under
+        // the 1500ms statement_timeout; run on `db` before `traced` to keep
+        // ANALYZE out of traced SQL counts.
+        await db`analyze allrice_d_entry_employee_sessions, allrice_chat_sessions,
+          allrice_employee_instances, allrice_employee_assignments, allrice_employees,
+          allrice_workspaces, allrice_employee_versions, allrice_memberships,
+          allrice_platform_employee_tenant_assignments,
+          allrice_d_entry_a2_revocation_freezes, allrice_d_entry_a2_write_operations,
+          allrice_d_entry_task_queue`;
         useDatabase.mockReturnValue(traced);
         const metrics: Record<string, unknown>[] = [];
         let firstReverseSql: number | undefined;
@@ -2267,7 +2277,9 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             );
             const afterCost = countCost();
             expect(batchResult.statuses).toHaveLength(n);
-            expect(batchResult.statuses[0]?.result).toBe('Reply 0');
+            expect(
+              batchResult.statuses.find((s) => s.id === taskIds[0])?.result,
+            ).toBe('Reply 0');
             expect(batchCallCount).toBe(1);
             expect(singleCallCount).toBe(0);
             expect(afterCost.locks).toBe(0);
