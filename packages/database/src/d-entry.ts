@@ -193,6 +193,9 @@ export async function prepareDEntryEntryAssignments(context: RequestContext) {
     await assertDEntryEntryLogin(sql, personId, sessionId);
     // Match the general-instance writer's ID and revision, and publish its
     // usual scoped insert hint once per affected workspace in this commit.
+    // Targetless ON CONFLICT DO NOTHING lets PostgreSQL arbitrate all overlapping
+    // unique constraints on allrice_employee_instances (pkey, tenant/owner keys,
+    // and partial general index) during concurrent speculative inserts.
     await sql`
       with inserted as (
         insert into allrice_employee_instances
@@ -200,17 +203,25 @@ export async function prepareDEntryEntryAssignments(context: RequestContext) {
         select a.id,a.organization_id,a.workspace_id,a.user_id,a.id,'general',a.employee_version_id
         ${entryAssignmentCandidates(sql, owner)}
           and a.id=any(${assigned}::uuid[])
-        order by a.workspace_id,a.id on conflict (id) do nothing
+        order by a.workspace_id,a.id on conflict do nothing
         returning organization_id,workspace_id,owner_id
       )
       select pg_notify('allrice_d_entry_authority',jsonb_build_object(
         'schema',current_schema(),'table','allrice_employee_instances','id',null,
         'organizationId',organization_id::text,'workspaceId',workspace_id::text,'personId',owner_id::text
       )::text) from (select distinct organization_id,workspace_id,owner_id from inserted) scopes`;
+    // Match ensureGeneralEmployeeInstances' deterministic ORDER BY id lock order
+    // while scoping rows to this tenant/workspace/owner general cohort.
     await sql`
       insert into allrice_employee_instance_revisions(instance_id,revision,profile,operation)
       select id,1,'{}'::jsonb,'create' from allrice_employee_instances
-      where id=any(${assigned}::uuid[]) on conflict (instance_id,revision) do nothing`;
+      where id=any(${assigned}::uuid[])
+        and organization_id=${organizationId}
+        and workspace_id=any(${writable}::uuid[])
+        and owner_id=${personId}
+        and assignment_id=id
+        and kind='general'
+      order by id on conflict do nothing`;
     const selection = await firstDEntryEmployee(sql, context, personId);
     // An empty scope is valid. Expiry during materialization must roll back
     // the new instances, initial revisions and transactional insert hints.

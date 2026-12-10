@@ -312,15 +312,21 @@ async function claimEmployeeSessionRoot(
     )
   )
     return deny();
+  // Targetless ON CONFLICT DO NOTHING lets PostgreSQL arbitrate both pkey(id)
+  // and the composite superkey unique(id, organization_id, workspace_id, person_id, employee_instance_id).
+  // The readback below verifies every immutable column before proceeding.
   await tx`insert into allrice_d_entry_employee_presets
     (id,organization_id,workspace_id,person_id,employee_instance_id,employee_revision,employee_version_id,instructions)
     values (${agentPreset},${target.organizationId},${target.workspaceId},${target.personId},${target.employeeInstanceId},
       ${employeeRevision},${employeeVersionId},${instructions})
-    on conflict (id) do nothing`;
+    on conflict do nothing`;
   const [material] = await tx`select id from allrice_d_entry_employee_presets
     where id=${agentPreset} and organization_id=${target.organizationId}
       and workspace_id=${target.workspaceId} and person_id=${target.personId}
-      and employee_instance_id=${target.employeeInstanceId} and instructions=${instructions}`;
+      and employee_instance_id=${target.employeeInstanceId}
+      and employee_revision=${employeeRevision}
+      and employee_version_id=${employeeVersionId}
+      and instructions=${instructions}`;
   if (!material) return deny();
   const operationId = delegatedOperationId ?? randomUUID();
   const [claim] = await tx`insert into allrice_d_entry_employee_root_claims
@@ -380,13 +386,16 @@ export async function pinDEntryEmployeeSession(
 ) {
   const pin = DEntryEmployeeSessionBindingSchema.parse(proposed);
   const { preset } = pin;
+  // Targetless ON CONFLICT DO NOTHING lets PostgreSQL arbitrate pkey(vm_id, native_session_id),
+  // the composite superkey, and the partial one_root(thread_id) unique index during concurrent pins.
+  // The full-column readback below denies any mismatched or competing-root conflict.
   await tx`insert into allrice_d_entry_employee_sessions
     (vm_id,native_session_id,organization_id,workspace_id,person_id,employee_instance_id,thread_id,
       native_workspace_id,cwd,preset_id,parent_native_session_id)
     values (${pin.vmId},${pin.nativeSessionId},${pin.organizationId},${pin.workspaceId},${pin.personId},
       ${pin.employeeInstanceId},${pin.threadId},${pin.nativeWorkspaceId},${pin.cwd},${preset.agentPreset},
       ${pin.parentNativeSessionId})
-    on conflict (vm_id,native_session_id) do nothing`;
+    on conflict do nothing`;
 
   const stored = await readDEntryEmployeeSessionOrigin(pin, tx);
   if (

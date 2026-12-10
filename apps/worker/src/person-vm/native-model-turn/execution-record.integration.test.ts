@@ -1082,5 +1082,206 @@ suite(
         }
       }
     }, 30_000);
+
+    async function runAtRunsWriteGate<T>(
+      db: Awaited<ReturnType<typeof account>>['db'],
+      expectedWaiters: number,
+      launch: () => Promise<T>,
+    ): Promise<T> {
+      let release!: () => void;
+      const wait = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let notifyPid!: (pid: number) => void;
+      const held = new Promise<number>((resolve) => {
+        notifyPid = resolve;
+      });
+      const locker = db.begin(async (tx) => {
+        await tx`lock table allrice_runs in share mode`;
+        const [row] = await tx<
+          { pid: number }[]
+        >`select pg_backend_pid() as pid`;
+        notifyPid(row!.pid);
+        await wait;
+      });
+      const pid = await Promise.race([
+        held,
+        locker.then(() => {
+          throw Error('Fixture allrice_runs share lock closed early');
+        }),
+      ]);
+      const running = launch();
+      void running.catch(() => {});
+      let released = false;
+      try {
+        await expect
+          .poll(
+            async () => {
+              const [row] = await db<
+                { count: number }[]
+              >`select count(*)::int count
+                from pg_stat_activity where ${pid}=any(pg_blocking_pids(pid))`;
+              return row?.count ?? 0;
+            },
+            { timeout: 10_000, interval: 10 },
+          )
+          .toBeGreaterThanOrEqual(expectedWaiters);
+        released = true;
+      } finally {
+        release();
+        await locker;
+        if (!released) await Promise.allSettled([running]);
+      }
+      return running;
+    }
+
+    it('handles concurrent persistExecution on the same runId without 23505 and enforces strict scope checks', async () => {
+      const f = await account();
+      const withGateTimeout = (
+        bound: Awaited<ReturnType<typeof f.bind>>,
+      ): Awaited<ReturnType<typeof f.bind>> => ({
+        ...bound,
+        persist: (active, work) =>
+          bound.persist(active, async (tx, inner) => {
+            // Lift the 500ms lock timeout inside the persist callback only for
+            // the test write-gate barrier so slow CI runners never flake.
+            await tx`set local lock_timeout = '10s'`;
+            await tx`set local statement_timeout = '10s'`;
+            return work(tx, inner);
+          }),
+      });
+
+      // 1. 4-way concurrent persistExecution for the same runId with distinct executionIds.
+      for (let round = 0; round < 5; round++) {
+        const sharedRunId = randomUUID();
+        const calls = Array.from({ length: 4 }, (_, index) => ({
+          ...f.proposed,
+          execution: { runId: sharedRunId, executionId: randomUUID() },
+          native: {
+            ...f.proposed.native,
+            callId: randomUUID(),
+            attemptId: randomUUID(),
+            attemptCursor: 3 + index,
+          },
+        }));
+        const bindings = await Promise.all(
+          calls.map(async (call) => withGateTimeout(await f.bind(call))),
+        );
+
+        await runAtRunsWriteGate(f.db, 4, () =>
+          Promise.all(bindings.map((bound) => f.persist(bound))),
+        );
+
+        const runs = await f.db<
+          { id: string; state: string }[]
+        >`select id,state from allrice_runs where id=${sharedRunId}`;
+        expect(runs).toEqual([{ id: sharedRunId, state: 'running' }]);
+
+        const allEvents = await f.db<
+          { id: string; sequence: number; event_type: string }[]
+        >`select id,sequence,event_type from allrice_run_events
+          where run_id=${sharedRunId} order by sequence`;
+        expect(allEvents.map(({ sequence }) => sequence)).toEqual(
+          allEvents.map((_, index) => index),
+        );
+        const stepEvents = allEvents.filter(
+          ({ event_type }) => event_type === 'step.started',
+        );
+        expect(stepEvents).toHaveLength(4);
+        expect(stepEvents.map(({ id }) => id).sort()).toEqual(
+          calls.map(({ execution }) => execution.executionId).sort(),
+        );
+        for (let i = 1; i < stepEvents.length; i++) {
+          expect(stepEvents[i]!.sequence).toBeGreaterThan(
+            stepEvents[i - 1]!.sequence,
+          );
+        }
+      }
+
+      // 2. Concurrent idempotent replay (identical runId and executionId) emits one step.started.
+      const replayRunId = randomUUID();
+      const replayExecutionId = randomUUID();
+      const replayCall = {
+        ...f.proposed,
+        execution: { runId: replayRunId, executionId: replayExecutionId },
+        native: {
+          ...f.proposed.native,
+          callId: randomUUID(),
+          attemptId: randomUUID(),
+          attemptCursor: 10,
+        },
+      };
+      const replayBoundA = withGateTimeout(await f.bind(replayCall));
+      const replayBoundB = withGateTimeout(await f.bind(replayCall));
+      await runAtRunsWriteGate(f.db, 2, () =>
+        Promise.all([f.persist(replayBoundA), f.persist(replayBoundB)]),
+      );
+      const replaySteps = await f.db<
+        { id: string; sequence: number }[]
+      >`select id,sequence from allrice_run_events
+        where run_id=${replayRunId} and event_type='step.started' order by sequence`;
+      expect(replaySteps).toEqual([{ id: replayExecutionId, sequence: 0 }]);
+
+      // 3. Same-owner mismatched execution_spec (different requestId) on an existing
+      // runId is denied with ZERO 23505.
+      const mismatchedSpecCall = {
+        ...f.proposed,
+        execution: { runId: replayRunId, executionId: randomUUID() },
+        native: {
+          ...f.proposed.native,
+          callId: randomUUID(),
+          attemptId: randomUUID(),
+          attemptCursor: 12,
+        },
+      };
+      const mismatchedBound = await f.bind(mismatchedSpecCall);
+      await expect(
+        persistExecution(
+          mismatchedBound.call,
+          {
+            identity: {
+              organizationId: mismatchedBound.call.vm.organizationId,
+              workspaceId: mismatchedBound.call.context.workspaceId!,
+              personId: mismatchedBound.call.vm.personId,
+              employeeInstanceId: mismatchedBound.call.employeeInstanceId,
+              employeeVersionId: mismatchedBound.call.employeeRelease,
+              employeeRevision: 1,
+              threadId: mismatchedBound.call.allriceThreadRef,
+            },
+            requestId: 'tampered-request-id',
+            adapterId: mismatchedBound.call.native.profile,
+          },
+          ['tampered-request-id'],
+          ['tampered-request-id'],
+          false,
+          { build: null, observation: null, prompts: [] },
+          signal,
+          mismatchedBound,
+        ),
+      ).rejects.toMatchObject({ code: 'AUTHORIZATION_DENIED' });
+
+      // 4. Cross-tenant collision on an existing runId is denied with ZERO 23505
+      // and leaves the owner's run and events untouched.
+      const other = await account();
+      const crossTenantCall = {
+        ...other.proposed,
+        execution: { runId: replayRunId, executionId: randomUUID() },
+        native: {
+          ...other.proposed.native,
+          callId: randomUUID(),
+          attemptId: randomUUID(),
+          attemptCursor: 11,
+        },
+      };
+      const crossTenantBound = await other.bind(crossTenantCall);
+      await expect(other.persist(crossTenantBound)).rejects.toMatchObject({
+        code: 'AUTHORIZATION_DENIED',
+      });
+
+      expect(
+        await f.db`select id from allrice_run_events
+          where run_id=${replayRunId} and event_type='step.started'`,
+      ).toEqual([{ id: replayExecutionId }]);
+    }, 30_000);
   },
 );
