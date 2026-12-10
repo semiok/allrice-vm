@@ -457,14 +457,31 @@ suite('BrandMedia workspace reading and rewrite continuity', () => {
         body: null,
         images: [],
       };
+      const deletedFromCalendar: BrandMediaArticle = {
+        ...withBody,
+        id: randomUUID(),
+        topicId: randomUUID(),
+        title: '并发删除的排期稿',
+        body: null,
+        images: [],
+      };
+      const deletedOnDetailExport: BrandMediaArticle = {
+        ...withBody,
+        id: randomUUID(),
+        topicId: randomUUID(),
+        title: '详情导出时被删的稿件',
+      };
       const articles = new Map<string, BrandMediaArticle>([
         [withBody.id, withBody],
         [withoutBody.id, withoutBody],
+        [deletedFromCalendar.id, deletedFromCalendar],
+        [deletedOnDetailExport.id, deletedOnDetailExport],
       ]);
       const exportRequests: string[] = [];
       const commandActions: string[] = [];
       let conflictFirstCalendarUnschedule = true;
       let conflictTerminalPublishOnWithoutBody = true;
+      let deleteWithoutBodyOnNextSchedule = false;
       let failFirstExportRetryable409 = true;
       let failSecondExportBodyUnavailable409 = true;
       let failThirdExportRequestConflict409 = true;
@@ -540,6 +557,23 @@ suite('BrandMedia workspace reading and rewrite continuity', () => {
           };
           exportRequests.push(payload.requestId);
           const current = articles.get(payload.articleId);
+          if (payload.articleId === deletedOnDetailExport.id) {
+            articles.delete(deletedOnDetailExport.id);
+            return route.fulfill({
+              status: 409,
+              headers: {
+                'x-allrice-brand-media-reason': 'version_conflict',
+              },
+              json: {
+                error: {
+                  code: 'CONFLICT',
+                  message: '记录已更新，请刷新后继续；本次没有覆盖。',
+                  requestId: randomUUID(),
+                  retryable: false,
+                },
+              },
+            });
+          }
           if (failFirstExportRetryable409) {
             failFirstExportRetryable409 = false;
             return route.fulfill({
@@ -672,8 +706,68 @@ suite('BrandMedia workspace reading and rewrite continuity', () => {
           if (payload.operation === 'article.publication') {
             commandActions.push(payload.change.action);
             const current = articles.get(payload.articleId);
+            if (payload.articleId === deletedOnDetailExport.id) {
+              articles.delete(deletedOnDetailExport.id);
+              return route.fulfill({
+                status: 409,
+                headers: {
+                  'x-allrice-brand-media-reason': 'version_conflict',
+                },
+                json: {
+                  error: {
+                    code: 'CONFLICT',
+                    message: '记录已更新，请刷新后继续；本次没有覆盖。',
+                    requestId: randomUUID(),
+                    retryable: false,
+                  },
+                },
+              });
+            }
             if (!current || current.revision !== payload.expectedRevision)
               return route.fulfill({ status: 409, json: {} });
+            if (
+              payload.change.action === 'unschedule' &&
+              payload.articleId === deletedFromCalendar.id
+            ) {
+              // Simulate concurrent edit then deletion -> 409 followed by probe 404 (P1-1)
+              articles.delete(deletedFromCalendar.id);
+              return route.fulfill({
+                status: 409,
+                headers: {
+                  'x-allrice-brand-media-reason': 'version_conflict',
+                },
+                json: {
+                  error: {
+                    code: 'CONFLICT',
+                    message: '记录已更新，请刷新后继续；本次没有覆盖。',
+                    requestId: randomUUID(),
+                    retryable: false,
+                  },
+                },
+              });
+            }
+            if (
+              payload.change.action === 'schedule' &&
+              payload.articleId === withoutBody.id &&
+              deleteWithoutBodyOnNextSchedule
+            ) {
+              deleteWithoutBodyOnNextSchedule = false;
+              articles.delete(withoutBody.id);
+              return route.fulfill({
+                status: 404,
+                headers: {
+                  'x-allrice-brand-media-reason': 'not_found',
+                },
+                json: {
+                  error: {
+                    code: 'RESOURCE_NOT_FOUND',
+                    message: '未找到当前员工的品牌自媒体记录。',
+                    requestId: randomUUID(),
+                    retryable: false,
+                  },
+                },
+              });
+            }
             if (
               payload.change.action === 'unschedule' &&
               payload.articleId === withoutBody.id &&
@@ -887,6 +981,47 @@ suite('BrandMedia workspace reading and rewrite continuity', () => {
             page.evaluate(() => document.activeElement !== document.body),
           )
           .toBe(true);
+
+        // 1b. Calendar 409 -> probe 404 (deleted concurrently, P1-1):
+        //     shows explicit deleted terminal message, disables confirm, and removes card from calendar
+        const deletedCalCard = workspace.getByRole('article', {
+          name: deletedFromCalendar.title,
+          exact: true,
+        });
+        await deletedCalCard
+          .getByRole('button', { name: '取消排期', exact: true })
+          .click();
+        const deletedCalDialog = page.getByRole('dialog', { name: '取消排期' });
+        await deletedCalDialog.waitFor();
+        await deletedCalDialog
+          .getByRole('button', { name: '确认取消排期', exact: true })
+          .click();
+        await deletedCalDialog
+          .getByText(
+            '文章已被删除，当前操作不再适用，请关闭弹窗查看最新列表。',
+            {
+              exact: true,
+            },
+          )
+          .waitFor();
+        expect(
+          await deletedCalDialog
+            .getByRole('button', { name: '确认取消排期', exact: true })
+            .isDisabled(),
+        ).toBe(true);
+        await deletedCalDialog
+          .getByRole('button', { name: '取消', exact: true })
+          .click();
+        await expect
+          .poll(() =>
+            workspace
+              .getByRole('button', {
+                name: deletedFromCalendar.title,
+                exact: true,
+              })
+              .count(),
+          )
+          .toBe(0);
 
         // 2. Open scheduled article with body in Articles tab
         await workspace
@@ -1284,6 +1419,91 @@ suite('BrandMedia workspace reading and rewrite continuity', () => {
           .getByRole('button', { name: '取消', exact: true })
           .click();
 
+        // 6b-2. Direct POST 404 on detail schedule (already deleted, P1-1):
+        //       locks dialog with deleted terminal message, disables input/confirm, and removes from list
+        await workspace
+          .getByRole('button', { name: '排期', exact: true })
+          .click();
+        const direct404Dialog = page.getByRole('dialog', { name: '修改排期' });
+        await direct404Dialog
+          .getByLabel('发布时间')
+          .fill(`${nowMonth}-22T11:00`);
+        deleteWithoutBodyOnNextSchedule = true;
+        await direct404Dialog
+          .getByRole('button', { name: '保存排期', exact: true })
+          .click();
+        await direct404Dialog
+          .getByText(
+            '文章已被删除，当前操作不再适用，请关闭弹窗查看最新列表。',
+            {
+              exact: true,
+            },
+          )
+          .waitFor();
+        expect(await direct404Dialog.getByLabel('发布时间').isDisabled()).toBe(
+          true,
+        );
+        expect(
+          await direct404Dialog
+            .getByRole('button', { name: '保存排期', exact: true })
+            .isDisabled(),
+        ).toBe(true);
+        await direct404Dialog
+          .getByRole('button', { name: '取消', exact: true })
+          .click();
+        await expect
+          .poll(() =>
+            workspace
+              .getByRole('button', { name: withoutBody.title, exact: true })
+              .count(),
+          )
+          .toBe(0);
+
+        // 6b-3. Detail export 409 -> probe 404 (deleted concurrently, P1-1):
+        //       stays in deleted terminal dialog state (not hijacked by denyArticle) and removes from list
+        await workspace
+          .getByRole('button', {
+            name: deletedOnDetailExport.title,
+            exact: true,
+          })
+          .click();
+        await workspace
+          .getByRole('button', { name: '导出为交付成果', exact: true })
+          .click();
+        const deletedExportDialog = page.getByRole('dialog', {
+          name: '导出为交付成果',
+        });
+        await deletedExportDialog.waitFor();
+        await deletedExportDialog
+          .getByRole('button', { name: '确认导出', exact: true })
+          .click();
+        await deletedExportDialog
+          .getByText(
+            '文章已被删除，当前操作不再适用，请关闭弹窗查看最新列表。',
+            {
+              exact: true,
+            },
+          )
+          .waitFor();
+        expect(
+          await deletedExportDialog
+            .getByRole('button', { name: '确认导出', exact: true })
+            .isDisabled(),
+        ).toBe(true);
+        await deletedExportDialog
+          .getByRole('button', { name: '取消', exact: true })
+          .click();
+        await expect
+          .poll(() =>
+            workspace
+              .getByRole('button', {
+                name: deletedOnDetailExport.title,
+                exact: true,
+              })
+              .count(),
+          )
+          .toBe(0);
+
         // 6c. Real source_unavailable 409 on export + article read closes dialog via denyArticle
         await workspace
           .getByRole('button', { name: withBody.title, exact: true })
@@ -1309,6 +1529,7 @@ suite('BrandMedia workspace reading and rewrite continuity', () => {
         expect(commandActions).toEqual([
           'unschedule',
           'unschedule',
+          'unschedule',
           'publish',
           'unpublish',
           'unschedule',
@@ -1316,6 +1537,7 @@ suite('BrandMedia workspace reading and rewrite continuity', () => {
           'publish',
           'schedule',
           'publish',
+          'schedule',
         ]);
         expect(pageErrors).toEqual([]);
       } finally {

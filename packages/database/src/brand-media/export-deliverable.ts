@@ -295,6 +295,7 @@ async function authorizeExportAccess(
   input: { workspaceId: string; instanceId: string },
   access: DEntryBrandMediaAccess,
   lock: boolean,
+  requestLock?: string,
 ) {
   assertRequestLive(access);
   if (
@@ -358,6 +359,11 @@ async function authorizeExportAccess(
     ) {
       throw new DataAccessError('authorization_denied');
     }
+  }
+  if (lock && requestLock) {
+    // Acquire requestLock before binding FOR SHARE to match
+    // addEmployeeInstanceModule / setEmployeeInstanceModuleEnabled lock order.
+    await tx`select pg_advisory_xact_lock(hashtextextended(${requestLock}, 0))`;
   }
   await requireEmployeeModuleBinding(
     tx,
@@ -1448,7 +1454,7 @@ export async function exportBrandMediaArticle(
 
   // Phase 3: Reserve THIS attempt's private storage objects & quota in one
   // short O(1) SQL transaction.
-  // Global lock order: quota mutex (seed 42) -> scope/thread/binding -> request lock (seed 0) -> sources -> article -> storage objects.
+  // Global lock order: quota mutex (seed 42) -> scope/thread -> request lock (seed 0) -> binding -> sources -> article -> storage objects.
   const reserved = await runExportTransaction(db, access, async (tx) => {
     await lockWorkspaceStorageQuota(
       tx,
@@ -1459,8 +1465,14 @@ export async function exportBrandMediaArticle(
       scope: liveScope,
       principal,
       assertLogin,
-    } = await authorizeExportAccess(tx, context, input, access, true);
-    await tx`select pg_advisory_xact_lock(hashtextextended(${requestLock}, 0))`;
+    } = await authorizeExportAccess(
+      tx,
+      context,
+      input,
+      access,
+      true,
+      requestLock,
+    );
 
     const [existingReceipt] = await tx<
       { input_digest: string; response: unknown }[]
@@ -1694,19 +1706,20 @@ export async function exportBrandMediaArticle(
 
   const deleteTombstonesFromStorage = async (tombstones: StorageObject[]) => {
     for (const tombstone of tombstones) {
-      await storage.delete(tombstone).catch(() => undefined);
+      try {
+        await storage.delete(tombstone);
+      } catch {
+        // Best-effort physical cleanup; sweeper retries any failed deletes.
+      }
     }
   };
 
-  if (reserved.staleTombstones.length > 0) {
-    await deleteTombstonesFromStorage(reserved.staleTombstones);
-  }
-
   // Transition any remaining pending attempt rows in deterministic ascending id
-  // order, AND also return any attempt rows already tombstoned by a winning
-  // sibling so late Phase-4 storage.put bytes are always deleted from storage.
+  // order, THEN read all deleted attempt rows in a separate READ COMMITTED
+  // statement so EPQ-rechecked rows committed by a concurrent sweeper/sibling
+  // are still observed and deleted from storage immediately.
   const tombstoneAttemptInTx = async (tx: Tx) => {
-    const rows = await tx<SourceStorageRow[]>`
+    await tx`
       with targets as (
         select id
         from allrice_storage_objects
@@ -1718,18 +1731,12 @@ export async function exportBrandMediaArticle(
           and state='pending'
         order by id
         for update
-      ),
-      updated as (
-        update allrice_storage_objects o
-        set state='deleted', deleted_at=clock_timestamp(), updated_at=clock_timestamp()
-        from targets t
-        where o.id=t.id
-        returning o.id, o.organization_id, o.workspace_id, o.owner_id, o.object_key,
-          o.category, o.media_type, o.size_bytes, o.checksum, o.immutable,
-          o.retention_until, o.deleted_at
       )
-      select * from updated
-      union all
+      update allrice_storage_objects o
+      set state='deleted', deleted_at=clock_timestamp(), updated_at=clock_timestamp()
+      from targets t
+      where o.id=t.id`;
+    const rows = await tx<SourceStorageRow[]>`
       select o.id, o.organization_id, o.workspace_id, o.owner_id, o.object_key,
         o.category, o.media_type, o.size_bytes, o.checksum, o.immutable,
         o.retention_until, o.deleted_at
@@ -1740,7 +1747,7 @@ export async function exportBrandMediaArticle(
         and o.owner_id=${scope.ownerId}
         and o.category='exports'
         and o.state='deleted'
-        and not exists (select 1 from updated u where u.id=o.id)`;
+      order by o.id`;
     return rows.map((row) => ({
       ...toStorageObject(row),
       immutable: false,
@@ -1763,6 +1770,9 @@ export async function exportBrandMediaArticle(
   };
 
   try {
+    if (reserved.staleTombstones.length > 0) {
+      await deleteTombstonesFromStorage(reserved.staleTombstones);
+    }
     // Phase 4: Write THIS attempt's export payloads to object storage outside
     // any DB transaction.
     for (const item of plannedAll) {
@@ -1800,8 +1810,14 @@ export async function exportBrandMediaArticle(
         scope: liveScope,
         principal,
         assertLogin,
-      } = await authorizeExportAccess(tx, context, input, access, true);
-      await tx`select pg_advisory_xact_lock(hashtextextended(${requestLock}, 0))`;
+      } = await authorizeExportAccess(
+        tx,
+        context,
+        input,
+        access,
+        true,
+        requestLock,
+      );
 
       const [existingReceipt] = await tx<
         { input_digest: string; response: unknown }[]

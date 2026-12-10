@@ -246,6 +246,9 @@ function terminalConflictMessage(fresh: BrandMediaArticle | null) {
   if (fresh.publication.state === 'draft') {
     return '文章已更新为草稿，当前操作不再适用，请关闭弹窗查看最新状态。';
   }
+  if (fresh.publication.state === 'scheduled') {
+    return '文章已更新为已排期，当前操作不再适用，请关闭弹窗查看最新状态。';
+  }
   if (fresh.publication.state === 'published') {
     return '文章已更新为已发布，当前操作不再适用，请关闭弹窗查看最新状态。';
   }
@@ -1101,6 +1104,12 @@ function BrandMediaWorkspaceContent({
   const [conflictProbe, setConflictProbe] = useState<ConflictProbe>();
   const conflictTokenRef = useRef(0);
   const conflictProbeAbortRef = useRef<AbortController | undefined>(undefined);
+  const resetConflictProbe = useCallback(() => {
+    conflictTokenRef.current += 1;
+    conflictProbeAbortRef.current?.abort();
+    conflictProbeAbortRef.current = undefined;
+    setConflictProbe(undefined);
+  }, []);
   useEffect(() => () => conflictProbeAbortRef.current?.abort(), []);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
@@ -1271,7 +1280,7 @@ function BrandMediaWorkspaceContent({
       setDeniedArticle({ view: visibleArticle, message: message(cause) });
       setError('');
       setNeedsRevision(false);
-      setConflictProbe(undefined);
+      resetConflictProbe();
       setRewriteDrafts((current) =>
         withoutRewriteDraft(current, visibleArticle.id),
       );
@@ -1283,7 +1292,7 @@ function BrandMediaWorkspaceContent({
           : current,
       );
     },
-    [articlePanel.signal, refresh, visibleArticle],
+    [articlePanel.signal, refresh, resetConflictProbe, visibleArticle],
   );
   const observedImage = ai.runs.find(
     ({ input }) => input.operation === 'image' && input.articleId === selected,
@@ -1492,11 +1501,22 @@ function BrandMediaWorkspaceContent({
     setCursor(next);
   }
 
-  function resetConflictProbe() {
-    conflictTokenRef.current += 1;
+  function markDeletedConflict(
+    targetArticle: BrandMediaArticle,
+    reason?: string,
+  ) {
     conflictProbeAbortRef.current?.abort();
     conflictProbeAbortRef.current = undefined;
-    setConflictProbe(undefined);
+    const token = ++conflictTokenRef.current;
+    setNeedsRevision(true);
+    setConflictProbe({
+      token,
+      articleId: targetArticle.id,
+      reason,
+      status: 'loaded',
+      article: null,
+    });
+    refresh(['articles', 'calendar'], new Set([targetArticle.id]));
   }
 
   function probeConflict(targetArticle: BrandMediaArticle, reason?: string) {
@@ -1547,17 +1567,9 @@ function BrandMediaWorkspaceContent({
           panel.returnToChat();
           return;
         }
-        if (brandMediaSourceDenied(cause)) {
-          if (activeArticle.current?.id === targetArticle.id) {
-            denyArticle(cause);
-          } else {
-            resetConflictProbe();
-            setNeedsRevision(false);
-            setOperation(undefined);
-            setError(message(cause));
-          }
-          return;
-        }
+        // Check 404 BEFORE brandMediaSourceDenied (which also includes 404) so
+        // concurrently deleted articles enter the explicit deleted terminal state
+        // and refresh the list/calendar instead of leaving stale rows behind.
         if (
           cause instanceof EmployeeBrandMediaRequestError &&
           cause.status === 404
@@ -1575,6 +1587,18 @@ function BrandMediaWorkspaceContent({
             articles: current.articles + 1,
             calendar: current.calendar + 1,
           }));
+          return;
+        }
+        if (brandMediaSourceDenied(cause)) {
+          if (activeArticle.current?.id === targetArticle.id) {
+            denyArticle(cause);
+          } else {
+            resetConflictProbe();
+            setNeedsRevision(false);
+            setOperation(undefined);
+            setError(message(cause));
+            refresh(['articles', 'calendar']);
+          }
           return;
         }
         setConflictProbe({
@@ -1809,6 +1833,18 @@ function BrandMediaWorkspaceContent({
           if (ownsView()) setError(message(error));
           if (
             error instanceof EmployeeBrandMediaRequestError &&
+            error.status === 404
+          ) {
+            if (ownsView()) {
+              markDeletedConflict(operation.article, error.reason);
+            } else {
+              refresh(
+                ['articles', 'calendar'],
+                submittedView ? new Set([submittedView.id]) : undefined,
+              );
+            }
+          } else if (
+            error instanceof EmployeeBrandMediaRequestError &&
             error.status === 409 &&
             !error.retryable
           ) {
@@ -2016,6 +2052,24 @@ function BrandMediaWorkspaceContent({
       if (!panel.signal.aborted) {
         if (ownsView()) setError(message(error));
         if (
+          error instanceof EmployeeBrandMediaRequestError &&
+          error.status === 404
+        ) {
+          if (
+            operation.kind !== 'add-topic' &&
+            operation.kind !== 'topic' &&
+            ownsView()
+          ) {
+            markDeletedConflict(operation.article, error.reason);
+          } else {
+            refresh(
+              operation.kind === 'topic'
+                ? ['topics']
+                : ['articles', 'calendar'],
+              submittedView ? new Set([submittedView.id]) : undefined,
+            );
+          }
+        } else if (
           error instanceof EmployeeBrandMediaRequestError &&
           error.status === 409 &&
           !error.retryable

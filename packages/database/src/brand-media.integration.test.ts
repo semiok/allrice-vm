@@ -2411,6 +2411,160 @@ suite('MET-224 s1.3 business storage contract', () => {
           select id from allrice_audit_events
           where resource_id=${sweepId} and action='artifact.native_delivery.swept'`;
         expect(sweptAudit).toHaveLength(1);
+
+        // 6. Department-scoped published enterprise reference audience tightening / department
+        //    archival & bound workbench reference origin file expiration fail closed on BOTH
+        //    fresh export AND idempotent replay (P2-4)
+        const deptId = randomUUID();
+        const deptReq = randomUUID();
+        await f.db`insert into allrice_departments(id,organization_id,name,create_request_id,create_name)
+          values(${deptId},${actor.context.organizationId},'品牌内容部',${deptReq},'品牌内容部')`;
+        await f.db`insert into allrice_organization_people(organization_id,user_id,display_name,department_id)
+          values(${actor.context.organizationId},${actor.context.actor.id},'Dept Member',${deptId})
+          on conflict(organization_id,user_id) do update set department_id=excluded.department_id`;
+        const deptRef = await publishReference(
+          actor.context,
+          {
+            workspaceId: actor.scope.workspaceId,
+            requestId: randomUUID(),
+            origin: 'upload',
+            fileName: '部门发布指南.txt',
+            mediaType: 'text/plain',
+            contentBase64: Buffer.from('部门机密规范').toString('base64'),
+            audience: { scope: 'departments', departmentIds: [deptId] },
+          },
+          storage,
+        );
+        const deptJob = await claimReferenceProcessing();
+        await finishReferenceProcessing(
+          deptJob!,
+          [{ content: '部门机密规范', start: 0, end: 6 }],
+          {
+            text: '部门机密规范',
+            kind: 'text',
+            warnings: [],
+            units: [{ label: '正文', start: 0, end: 6 }],
+          },
+        );
+        // Transfer policy ownership to a colleague in the same org so actor's access
+        // depends strictly on department audience (not personal ownership)
+        const colleagueId = randomUUID();
+        await f.db`insert into allrice_users(id,email,display_name,password_hash,status)
+          values(${colleagueId},${`dept-owner-${colleagueId}@test.local`},'Dept Publisher','hash','active')`;
+        await f.db`update allrice_workbench_file_policies
+          set owner_id=${colleagueId}
+          where reference_source_id=${deptRef.sourceId}`;
+        const deptArt = await article(actor.base);
+        await f.db`update allrice_brand_media_articles
+          set body_file=${f.db.json(aiBody)},
+            reference_pins=${f.db.json([{ origin: 'reference', sourceId: deptRef.sourceId, revisionId: deptRef.revisionId }])},
+            revision=revision+1
+          where id=${deptArt.id}`;
+        await publication(deptArt.id, 2, { action: 'schedule', schedule });
+        const deptExportReqId = randomUUID();
+        const deptExported = await exportBrandMediaArticle(
+          actor.context,
+          {
+            ...actor.scope,
+            articleId: deptArt.id,
+            expectedRevision: 3,
+            requestId: deptExportReqId,
+          },
+          storage,
+          actor.access,
+          f.db,
+        );
+        expect(deptExported.replayed).toBe(false);
+        // Archiving the department revokes read capability on BOTH fresh export and replay!
+        await f.db`update allrice_departments set archived_at=clock_timestamp() where id=${deptId}`;
+        for (const reqId of [deptExportReqId, randomUUID()]) {
+          await expect(
+            exportBrandMediaArticle(
+              actor.context,
+              {
+                ...actor.scope,
+                articleId: deptArt.id,
+                expectedRevision: 3,
+                requestId: reqId,
+              },
+              storage,
+              actor.access,
+              f.db,
+            ),
+          ).rejects.toMatchObject({ code: 'source_unavailable' });
+        }
+
+        // Bound workbench reference (allrice_workbench_reference_bindings): expiring origin
+        // storage object revokes BOTH fresh export and idempotent replay fail-closed!
+        const boundOrigin = await seedUploadedImage(actor);
+        const boundRef = await publishReference(
+          actor.context,
+          {
+            workspaceId: actor.scope.workspaceId,
+            requestId: randomUUID(),
+            origin: 'upload',
+            fileName: '绑定来源资料.txt',
+            mediaType: 'text/plain',
+            contentBase64: Buffer.from('绑定工作台来源').toString('base64'),
+            audience: { scope: 'personal', departmentIds: [] },
+          },
+          storage,
+        );
+        const boundJob = await claimReferenceProcessing();
+        await finishReferenceProcessing(
+          boundJob!,
+          [{ content: '绑定工作台来源', start: 0, end: 7 }],
+          {
+            text: '绑定工作台来源',
+            kind: 'text',
+            warnings: [],
+            units: [{ label: '正文', start: 0, end: 7 }],
+          },
+        );
+        await f.db`insert into allrice_workbench_reference_bindings(source_id,origin_object_id,organization_id)
+          values(${boundRef.sourceId},${boundOrigin.objectId},${actor.context.organizationId})`;
+        const boundArt = await article(actor.base);
+        await f.db`update allrice_brand_media_articles
+          set body_file=${f.db.json(aiBody)},
+            reference_pins=${f.db.json([{ origin: 'reference', sourceId: boundRef.sourceId, revisionId: boundRef.revisionId }])},
+            revision=revision+1
+          where id=${boundArt.id}`;
+        await publication(boundArt.id, 2, { action: 'schedule', schedule });
+        const boundExportReqId = randomUUID();
+        const boundExported = await exportBrandMediaArticle(
+          actor.context,
+          {
+            ...actor.scope,
+            articleId: boundArt.id,
+            expectedRevision: 3,
+            requestId: boundExportReqId,
+          },
+          storage,
+          actor.access,
+          f.db,
+        );
+        expect(boundExported.replayed).toBe(false);
+        // Expire the bound origin object -> BOTH fresh export and replay fail closed (403 authorization_denied)!
+        await f.db`update allrice_storage_objects
+          set created_at=clock_timestamp() - interval '10 seconds',
+            retention_until=clock_timestamp() - interval '1 second'
+          where id=${boundOrigin.objectId}`;
+        for (const reqId of [boundExportReqId, randomUUID()]) {
+          await expect(
+            exportBrandMediaArticle(
+              actor.context,
+              {
+                ...actor.scope,
+                articleId: boundArt.id,
+                expectedRevision: 3,
+                requestId: reqId,
+              },
+              storage,
+              actor.access,
+              f.db,
+            ),
+          ).rejects.toMatchObject({ code: 'authorization_denied' });
+        }
       } finally {
         spy.mockRestore();
       }
