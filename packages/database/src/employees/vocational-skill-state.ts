@@ -1,6 +1,7 @@
 import {
   OfficialSkillWriteSchema,
   OfficialSkillViewSchema,
+  vocationalManagedTools,
   type OfficialSkillSource,
   type RequestContext,
 } from '@allrice/contracts';
@@ -30,8 +31,10 @@ import {
 import {
   assertDEntryToolClaimWitness,
   dEntryToolOperationClaim,
+  requiredVocationalToolRefsDeclared,
 } from '../d-entry-tool-operation-claim.ts';
 import { cancelDEntryToolOperationsForSkill } from '../runtime-ledger/ledger.ts';
+import { prepareTenantCloudGrants } from './development-cloud-grants.ts';
 import { employeeAccessTransaction } from './employee-access-cancellation.ts';
 import {
   EmployeeInstanceError,
@@ -329,7 +332,7 @@ async function cancelRemovedOfficialOperations(
           return false;
         throw error;
       }
-      const key = JSON.stringify([workspaceId, instanceId, [...tools].sort()]);
+      const key = JSON.stringify([workspaceId, instanceId]);
       let candidates = active.get(key);
       if (!candidates) {
         try {
@@ -338,7 +341,7 @@ async function cancelRemovedOfficialOperations(
             instanceId,
             AbortSignal.timeout(3_000),
             tx,
-            tools,
+            vocationalManagedTools,
           ));
         } catch (error) {
           if (!(
@@ -357,6 +360,7 @@ async function cancelRemovedOfficialOperations(
       return candidates.some(
         ({ source, revision }) =>
           source.requiredToolRefs.some((name) => name === proof.data.tool) &&
+          requiredVocationalToolRefsDeclared(source.requiredToolRefs, tools) &&
           proof.data.skillPins.some(
             (pin) => pin.id === source.id && pin.revision === revision,
           ),
@@ -451,6 +455,18 @@ export async function manageOfficialVocationalSkill(
         set value=excluded.value,updated_by=excluded.updated_by,updated_at=clock_timestamp()`;
     if (args.operation === 'disable' || args.operation === 'uninstall')
       await cancelRemovedOfficialOperations(tx, context, args);
+    if (
+      args.operation === 'enable' &&
+      source.requiredToolRefs.some(
+        (ref) => ref === 'browser.workspace' || ref === 'browser.run',
+      )
+    )
+      await prepareTenantCloudGrants(tx, {
+        organizationId: context.organizationId,
+        workspaceId: args.workspaceId,
+        personIds: [personId],
+        kinds: ['browser'],
+      });
     const result = project(source, next, await employeeSkillNames(context, tx));
     await tx`
       insert into allrice_personal_skill_receipts(organization_id,owner_id,request_id,request_input,response)

@@ -534,6 +534,9 @@ export function createAccountHostCapabilityHandler(
                     origin.binding,
                     tx,
                     locked,
+                    body.command === 'read-subagent-grant'
+                      ? body.args.returnProjection
+                      : undefined,
                   );
             const payload = JSON.stringify(grant);
             if (entries.get(personId) !== entry || entry.job !== job)

@@ -29,7 +29,8 @@ type Grant = Readonly<{
   revocation?: AbortSignal;
   mounting?: () => boolean;
 }>;
-export type AccountToolLeaseQuery = AccountToolGrantKind | 'team-last-history';
+export type AccountToolLeaseQuery =
+  AccountToolGrantKind | 'team-last-history' | 'return-subagent';
 export type ReadAccountToolLease = (
   agent: Agent,
   grant: AccountToolLeaseQuery,
@@ -163,6 +164,7 @@ export function createAccountToolLeases(input: {
         history: AccountTeamHistoryExclusion | undefined;
       };
       subagentAuthority?: { epoch: string | null; stop: AbortController };
+      returnSubagent?: Snapshot;
       grants: Partial<Record<AccountToolGrantKind, Snapshot>>;
     }
   >();
@@ -186,8 +188,17 @@ export function createAccountToolLeases(input: {
     current.abort();
   }
 
+  function invalidateReturnSubagent(root: Root) {
+    const current = root.returnSubagent;
+    if (!current) return;
+    root.returnSubagent = undefined;
+    clearTimeout(current.timer);
+    current.stop.abort(lost());
+  }
+
   function invalidate(root: Root, kind: AccountToolGrantKind) {
     root.readyThrough[kind] = 0;
+    if (kind === 'subagent') invalidateReturnSubagent(root);
     const current = root.grants[kind];
     if (!current) return;
     delete root.grants[kind];
@@ -212,6 +223,19 @@ export function createAccountToolLeases(input: {
         retainedHistory: true,
         signal: root.stop.signal,
       };
+    }
+    if (kind === 'return-subagent') {
+      const current = root.returnSubagent;
+      if (!current) return;
+      if (
+        performance.now() >= current.expiresAt ||
+        !root.binding ||
+        !input.matches(agent, root.binding)
+      ) {
+        invalidateReturnSubagent(root);
+        return;
+      }
+      return current.grant;
     }
     const current = root.grants[kind];
     if (!current) return;
@@ -400,6 +424,34 @@ export function createAccountToolLeases(input: {
               };
               root.readyThrough[kind] = expiresAt;
             }
+            if (frame.delegationActive && frame.returnSubagent !== undefined) {
+              let current = root.returnSubagent;
+              if (
+                current &&
+                (current.grant.epoch !== frame.returnSubagent ||
+                  current.expiresAt <= performance.now())
+              ) {
+                invalidateReturnSubagent(root);
+                current = undefined;
+              }
+              const stop = current?.stop ?? new AbortController();
+              if (current) clearTimeout(current.timer);
+              root.returnSubagent = {
+                stop,
+                grant: current?.grant ?? {
+                  epoch: frame.returnSubagent,
+                  blocked: true,
+                  signal: stop.signal,
+                },
+                expiresAt,
+                timer: setTimeout(
+                  () => invalidateReturnSubagent(root),
+                  Math.ceil(Math.max(0, expiresAt - performance.now())),
+                ).unref(),
+              };
+            } else {
+              invalidateReturnSubagent(root);
+            }
             mountTeam(agent, root);
             root.transientFailures = 0;
             wake(root);
@@ -417,6 +469,7 @@ export function createAccountToolLeases(input: {
       root.returnNotices = undefined;
       root.readyThrough.team = 0;
       root.readyThrough.subagent = 0;
+      invalidateReturnSubagent(root);
       for (const kind of kinds) invalidate(root, kind);
       wake(root);
     }
@@ -429,6 +482,7 @@ export function createAccountToolLeases(input: {
     root.stop.abort();
     root.lastTeamHistory = undefined;
     root.subagentAuthority?.stop.abort(lost());
+    invalidateReturnSubagent(root);
     for (const kind of kinds) invalidate(root, kind);
   }
 

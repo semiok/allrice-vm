@@ -7,6 +7,10 @@ import {
   withTeamTaskEmployeeMutation,
   withTeamTaskEmployeeReadback,
 } from '@allrice/database/team-task-plugin';
+import {
+  changeSubagentPlugin,
+  readSubagentPlugin,
+} from '@allrice/database/subagent-plugin';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { channel } from 'node:diagnostics_channel';
@@ -16,11 +20,11 @@ import { tmpdir } from 'node:os';
 import {
   type ClientRequest,
   createServer,
+  IncomingMessage,
   ServerResponse,
-  type IncomingMessage,
 } from 'node:http';
 import { createRequire, syncBuiltinESMExports } from 'node:module';
-import type { AddressInfo } from 'node:net';
+import { Socket, type AddressInfo } from 'node:net';
 import { dirname, join } from 'node:path';
 import { performance as nodePerformance } from 'node:perf_hooks';
 import { addAbortSignal, Readable } from 'node:stream';
@@ -41,6 +45,7 @@ import {
   DEntryGoalMutationSchema,
   DEntryGoalScopeSchema,
   employeeSkillAuthorRef,
+  employeeSkillAuthorTool,
   encodeEmployeeFileMention,
   vocationalManagedTools,
 } from '@allrice/contracts';
@@ -247,6 +252,12 @@ import {
   PostgresPersonVmStore,
 } from '@allrice/person-vm';
 import { createAccountHostNative } from './account-host/native.js';
+import {
+  readAccountGuestSubagentGrant,
+  readAccountGuestVocational,
+  readActiveDelegationState,
+} from './account-host/sessions.js';
+import { streamAccountToolGrants } from './account-host/team-lease.js';
 import type { AccountHostInput, Entry } from './account-host/state.js';
 import { createAccountHostTaskRuntime } from './account-host/tasks.js';
 import { inboxFacts } from './account-host/wire.js';
@@ -13954,6 +13965,255 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       }
     }
   }
+
+  it('projects live Team, returnSubagent, and vocational tools only during teamReturnToLead while fencing execution and regular delegations', async (test) => {
+    const f = await setup();
+    await openModelGate(test);
+    const signal = AbortSignal.any([test.signal, AbortSignal.timeout(25_000)]);
+    const db = isolated.db;
+    const employeeA = await requireEmployeePanelsAccess(
+      f.context,
+      {
+        workspaceId: f.a.workspaceId,
+        employeeInstanceId: f.a.employeeInstanceId,
+      },
+      db,
+    );
+    const installedTeam = await changeTeamTaskPlugin(
+      f.context,
+      employeeA,
+      {
+        operation: 'install',
+        revision: 0,
+        employeeIds: [f.a.employeeInstanceId],
+      },
+      signal,
+      db,
+    );
+    const currentSubagent = await readSubagentPlugin(f.context, employeeA, db);
+    const installedSubagent = currentSubagent.installed
+      ? currentSubagent
+      : await changeSubagentPlugin(
+          f.context,
+          employeeA,
+          {
+            operation: 'install',
+            revision: currentSubagent.revision,
+            employeeIds: [f.a.employeeInstanceId],
+          },
+          signal,
+          db,
+        );
+    const teamEpoch = await db.begin((tx) => readTeamTaskPluginGrant(tx, f.a));
+    expect(teamEpoch).toEqual(expect.any(String));
+    const subagentBaseline = await readAccountGuestSubagentGrant(f.a);
+    expect(subagentBaseline.epoch).toEqual(expect.any(String));
+    expect(installedTeam.revision).toBeGreaterThan(0);
+
+    // Seed an active teamReturnToLead delegation row in PostgreSQL.
+    const returnTask = await f.prompt(f.a, randomUUID(), '团队回递汇总');
+    const claimId = randomUUID();
+    const attemptId = randomUUID();
+    await db`update allrice_d_entry_task_queue
+      set source='delegation',
+          state='running',
+          claim_id=${claimId},
+          claim_instance_id=${f.initial.instanceId},
+          claim_epoch=${f.initial.leaseEpoch},
+          claim_generation=${f.initial.generation},
+          native_attempt_id=${attemptId},
+          native_instance_id=${f.initial.instanceId},
+          native_operation='dispatch',
+          native_epoch=${f.initial.leaseEpoch},
+          native_generation=${f.initial.generation},
+          native_receipt_id=${randomUUID()},
+          native_message_id=${randomUUID()},
+          native_cursor=1,
+          input=${db.json({ teamReturnToLead: true })}
+      where id=${returnTask.id}`;
+
+    expect(await db.begin((tx) => readActiveDelegationState(tx, f.a))).toEqual({
+      taskId: returnTask.id,
+      teamReturnOnly: true,
+    });
+
+    // Execution subagent grant remains fenced (null), while returnProjection
+    // confirms the live subagent epoch.
+    expect(await readAccountGuestSubagentGrant(f.a)).toEqual({ epoch: null });
+    expect(
+      await readAccountGuestSubagentGrant(f.a, undefined, signal, true),
+    ).toEqual({ epoch: subagentBaseline.epoch });
+
+    // Vocational execution read remains fenced ([]), while projection mode
+    // returns enabled vocational tools during teamReturnToLead.
+    const vocationalFixture = {
+      session: f.a,
+      adapter: {
+        vocationalTools: [
+          { ref: employeeSkillAuthorRef, tool: employeeSkillAuthorTool },
+        ],
+      } as unknown as NativeWebModelAdapter,
+      requestId: randomUUID(),
+      signal,
+      readVocational: async () => ({
+        skills: [
+          {
+            source: {
+              name: 'skill-author',
+              requiredToolRefs: [employeeSkillAuthorRef],
+            },
+          },
+        ],
+      }),
+    } as unknown as Parameters<typeof readAccountGuestVocational>[0];
+    expect(
+      await db.begin((tx) =>
+        readAccountGuestVocational(
+          { ...vocationalFixture, projection: false },
+          tx,
+        ),
+      ),
+    ).toEqual([]);
+    expect(
+      await db.begin((tx) =>
+        readAccountGuestVocational(
+          { ...vocationalFixture, projection: true },
+          tx,
+        ),
+      ),
+    ).toEqual([employeeSkillAuthorRef]);
+
+    // Real Host watch-tool-grants snapshot carries delegationActive: true,
+    // team: teamEpoch, subagent: null, returnSubagent: subagentEpoch.
+    const [hostRow] = await db<
+      { job_id: string }[]
+    >`select job_id from allrice_d_entry_account_hosts where person_id=${f.initial.personId}`;
+    const hostJobId = hostRow!.job_id;
+    async function readFirstSnapshot(): Promise<Record<string, unknown>> {
+      const stop = new AbortController();
+      const chunks: string[] = [];
+      let resolveFrame!: (frame: Record<string, unknown>) => void;
+      let rejectFrame!: (error: unknown) => void;
+      const firstFrame = new Promise<Record<string, unknown>>(
+        (resolve, reject) => {
+          resolveFrame = resolve;
+          rejectFrame = reject;
+        },
+      );
+      const socket = new Socket();
+      const fakeRes = new ServerResponse(new IncomingMessage(socket));
+      vi.spyOn(fakeRes, 'write').mockImplementation((chunk) => {
+        chunks.push(String(chunk));
+        for (const line of chunks.join('').split('\n')) {
+          if (!line.trim()) continue;
+          const parsed = JSON.parse(line) as Record<string, unknown>;
+          if (parsed.type === 'snapshot') {
+            resolveFrame(parsed);
+            stop.abort();
+            break;
+          }
+        }
+        return true;
+      });
+      const entryStop = new AbortController();
+      const job = { jobId: hostJobId };
+      const entry = {
+        host: f.initial,
+        job,
+        stop: entryStop,
+        unpublished: false,
+      } as unknown as Entry;
+      const streaming = streamAccountToolGrants(
+        {
+          entry,
+          job,
+          origin: { binding: f.a },
+          id: f.a.nativeSessionId,
+          receivedAt: performance.now(),
+          verify: async () => {},
+        } as unknown as Parameters<typeof streamAccountToolGrants>[0],
+        fakeRes,
+        AbortSignal.any([signal, stop.signal]),
+      );
+      void streaming.catch((error) => {
+        if (!stop.signal.aborted) rejectFrame(error);
+      });
+      try {
+        return await firstFrame;
+      } finally {
+        stop.abort();
+        entryStop.abort();
+        await streaming.catch(() => {});
+        socket.destroy();
+      }
+    }
+
+    const returnFrame = await readFirstSnapshot();
+    expect(returnFrame).toMatchObject({
+      type: 'snapshot',
+      delegationActive: true,
+      team: teamEpoch,
+      subagent: null,
+      returnSubagent: subagentBaseline.epoch,
+    });
+
+    // Switching the active delegation to a regular colleague delegation
+    // forces teamReturnOnly = false and omits returnSubagent / vocational.
+    await db`update allrice_d_entry_task_queue
+      set input=${db.json({ request: { content: [] } })}
+      where id=${returnTask.id}`;
+
+    expect(await db.begin((tx) => readActiveDelegationState(tx, f.a))).toEqual({
+      taskId: returnTask.id,
+      teamReturnOnly: false,
+    });
+    expect(
+      await readAccountGuestSubagentGrant(f.a, undefined, signal, true),
+    ).toEqual({ epoch: null });
+    expect(
+      await db.begin((tx) =>
+        readAccountGuestVocational(
+          { ...vocationalFixture, projection: true },
+          tx,
+        ),
+      ),
+    ).toEqual([]);
+    const regularFrame = await readFirstSnapshot();
+    expect(regularFrame).toMatchObject({
+      type: 'snapshot',
+      delegationActive: true,
+      team: teamEpoch,
+      subagent: null,
+    });
+    expect(regularFrame.returnSubagent).toBeUndefined();
+
+    // Returning to teamReturnToLead and genuinely disabling Subagent must
+    // emit returnSubagent: null immediately.
+    await db`update allrice_d_entry_task_queue
+      set input=${db.json({ teamReturnToLead: true })}
+      where id=${returnTask.id}`;
+    await changeSubagentPlugin(
+      f.context,
+      employeeA,
+      {
+        operation: 'uninstall',
+        revision: installedSubagent.revision,
+      },
+      signal,
+      db,
+    );
+    expect(
+      await readAccountGuestSubagentGrant(f.a, undefined, signal, true),
+    ).toEqual({ epoch: null });
+    const revokedSubagentFrame = await readFirstSnapshot();
+    expect(revokedSubagentFrame).toMatchObject({
+      type: 'snapshot',
+      delegationActive: true,
+      team: teamEpoch,
+      subagent: null,
+      returnSubagent: null,
+    });
+  });
 
   it('keeps PG zero-lock during Guest RPCs across interactive Team, Team-Return, recovery, Team toggle, and delegation (PG-B01, PG-B04, PR-2)', async (test) => {
     const f = await setup({ thirdEmployee: 'Queue C' });

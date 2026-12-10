@@ -471,7 +471,7 @@ export async function updateEmployeeRelease(
     if (stage !== 'disabled') {
       const granted = await transaction<{ id: string; user_id: string }[]>`
         with prior as (
-          select id,active,user_id from allrice_employee_assignments
+          select id,active,is_default,user_id from allrice_employee_assignments
           where organization_id = ${context.organizationId}
             and workspace_id = ${workspaceId}
             and employee_id = ${update.employeeId}
@@ -484,6 +484,7 @@ export async function updateEmployeeRelease(
               then ${candidateVersionId}::uuid
             else ${stableVersionId}::uuid
           end,
+          is_default = (prior.active and prior.is_default),
           active = true, updated_at = now()
           from prior where a.id=prior.id
           returning a.id,prior.user_id,not prior.active as granted
@@ -496,29 +497,44 @@ export async function updateEmployeeRelease(
         assignmentIds: new Set(granted.map(({ id }) => id)),
       });
       await transaction`
+        with target_sessions as materialized (
+          select session.id, assignment.employee_version_id
+          from allrice_chat_sessions session
+          join allrice_employee_assignments assignment
+            on assignment.id = session.employee_assignment_id
+          join allrice_employee_versions version on version.id=assignment.employee_version_id
+            and version.employee_id=assignment.employee_id and version.organization_id=assignment.organization_id
+            and version.workspace_id=assignment.workspace_id
+          where assignment.organization_id = ${context.organizationId}
+            and assignment.workspace_id = ${workspaceId}
+            and assignment.employee_id = ${update.employeeId}
+            and assignment.active
+            and session.organization_id = assignment.organization_id
+            and session.workspace_id = assignment.workspace_id
+            and session.employee_version_id <> assignment.employee_version_id
+            and allrice_native_session_version_compatible(session.native_root_origin,version.manifest)
+          order by session.id
+          for no key update of session
+        )
         update allrice_chat_sessions session
-        set employee_version_id = assignment.employee_version_id
-        from allrice_employee_assignments assignment
-        join allrice_employee_versions version on version.id=assignment.employee_version_id
-          and version.employee_id=assignment.employee_id and version.organization_id=assignment.organization_id
-          and version.workspace_id=assignment.workspace_id
-        where assignment.id = session.employee_assignment_id
-          and assignment.organization_id = ${context.organizationId}
-          and assignment.workspace_id = ${workspaceId}
-          and assignment.employee_id = ${update.employeeId}
-          and assignment.active
-          and session.organization_id = assignment.organization_id
-          and session.workspace_id = assignment.workspace_id
-          and session.employee_version_id <> assignment.employee_version_id
-          and allrice_native_session_version_compatible(session.native_root_origin,version.manifest)
+        set employee_version_id = target_sessions.employee_version_id
+        from target_sessions
+        where session.id = target_sessions.id
       `;
     } else {
       await transaction`
-        update allrice_employee_assignments
+        with targets as materialized (
+          select id from allrice_employee_assignments
+          where organization_id = ${context.organizationId}
+            and workspace_id = ${workspaceId}
+            and employee_id = ${update.employeeId}
+          order by id
+          for no key update
+        )
+        update allrice_employee_assignments a
         set active = false, is_default = false, updated_at = now()
-        where organization_id = ${context.organizationId}
-          and workspace_id = ${workspaceId}
-          and employee_id = ${update.employeeId}
+        from targets
+        where a.id = targets.id
       `;
       await cancelEmployeeAccessRuns(
         transaction,

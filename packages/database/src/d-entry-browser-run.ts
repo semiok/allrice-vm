@@ -45,6 +45,7 @@ import {
   type DEntryDataAction,
 } from './d-entry-data-action.ts';
 import { assertDEntryOperationLease } from './d-entry-operation-lease.ts';
+import { prepareTenantCloudGrants } from './employees/development-cloud-grants.ts';
 import { ensureRuntimeOperationRoot } from './runtime-ledger/root-service.ts';
 import { readArtifact } from './artifact-review.ts';
 import { readDEntryOperationInputFile } from './d-entry-operation-files.ts';
@@ -667,7 +668,7 @@ export async function createDEntryBrowserRun(
 
 type Created = Awaited<ReturnType<typeof createDEntryBrowserRun>>;
 
-export function listDEntryBrowserProfiles(
+export async function listDEntryBrowserProfiles(
   input: DEntryDataAction,
   db: Database = getDatabase(),
 ) {
@@ -676,14 +677,33 @@ export function listDEntryBrowserProfiles(
     withDEntryDataAction(tx, input, 'browser.workspace', async () => {
       if (!browserControlEnabled()) throw denied();
       const { organizationId, workspaceId, personId } = input.claim.session;
-      const rows = await tx<{ id: string; profile: unknown }[]>`
-      select g.id,g.profile from allrice_browser_control_grants g
-      join allrice_execution_targets t on t.id=g.target_id and t.organization_id=g.organization_id
-        and t.workspace_id=g.workspace_id and t.kind='cloud_sandbox' and t.state='online'
-        and t.capabilities ? 'browser.navigate'
-      where g.organization_id=${organizationId} and g.workspace_id=${workspaceId}
-        and g.owner_id=${personId} and g.enabled and g.revoked_at is null and g.transport='cloud'
-      order by g.created_at desc,g.id limit 32`;
+      const readRows = () =>
+        tx<{ id: string; profile: unknown }[]>`
+        select g.id,g.profile from allrice_browser_control_grants g
+        join allrice_execution_targets t on t.id=g.target_id and t.organization_id=g.organization_id
+          and t.workspace_id=g.workspace_id and t.kind='cloud_sandbox' and t.state='online'
+          and t.capabilities ? 'browser.navigate'
+        where g.organization_id=${organizationId} and g.workspace_id=${workspaceId}
+          and g.owner_id=${personId} and g.enabled and g.revoked_at is null and g.transport='cloud'
+        order by g.created_at desc,g.id limit 32`;
+      let rows = await readRows();
+      if (!rows.length) {
+        // Skip workspace lock contention when the user already has any paused
+        // or revoked cloud browser grant history (which must never be restored).
+        const [anyCloudGrant] = await tx`
+          select 1 from allrice_browser_control_grants
+          where organization_id=${organizationId} and workspace_id=${workspaceId}
+            and owner_id=${personId} and transport='cloud' limit 1`;
+        if (!anyCloudGrant) {
+          await prepareTenantCloudGrants(tx, {
+            organizationId,
+            workspaceId,
+            personIds: [personId],
+            kinds: ['browser'],
+          });
+          rows = await readRows();
+        }
+      }
       return {
         profiles: rows.flatMap(({ id, profile }) => {
           const settings = BrowserProfileSchema.parse(profile);

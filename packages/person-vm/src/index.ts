@@ -39,9 +39,26 @@ export {
 } from './person-vm.ts';
 export {
   PersonVmDiskPool,
+  type DiskPoolEvent,
   type PersonVmDiskPoolOptions,
   type DiskPoolRefill,
 } from './disk-pool.ts';
+export {
+  PERSON_VM_DISJOINT_START_PHASES,
+  createPersonVmStartupTimingScope,
+  emitPersonVmStartupTiming,
+  hasActivePersonVmStartupTiming,
+  isPersonVmStartupTimingWrapped,
+  markPersonVmStartupTimingWrapped,
+  measurePersonVmStartupTiming,
+  measurePersonVmStartupTimingExcluded,
+  readActivePersonVmStartupTimingTotal,
+  withPersonVmStartupTiming,
+  withoutPersonVmStartupTiming,
+  type PersonVmStartupTimingEvent,
+  type PersonVmStartupTimingObserver,
+  type PersonVmStartupTimingPhase,
+} from './startup-timing.ts';
 export { MacosPersonVmDiskPool } from './disk-pool-macos.ts';
 export type {
   PlatformVmDeletionRequest,

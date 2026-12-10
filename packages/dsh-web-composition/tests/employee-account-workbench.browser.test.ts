@@ -2239,6 +2239,114 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
             await tool.click();
         }
         await preview.getByText('已升级', { exact: true }).waitFor();
+        // Verify 4.0 Account Workbench upgrades native DSH schedule_create
+        // card typography via pure CSS scope (immune to React className
+        // rewrites, works in light/dark themes, and cleans up on scope exit).
+        const scheduleCardTypography = await page.evaluate(() => {
+          const styleTag = document.querySelector(
+            'style[data-plugin-css="@deepseek-ai/dsh-client-ui-schedule/ScheduleCreateCard.module.css"]',
+          );
+          const cssText = styleTag?.textContent ?? '';
+          const titleClass =
+            /\.([A-Za-z0-9_-]+_title)\{/.exec(cssText)?.[1] ?? '';
+          const frequencyClass =
+            /\.([A-Za-z0-9_-]+_frequency)\{/.exec(cssText)?.[1] ?? '';
+          const statusClass =
+            /\.([A-Za-z0-9_-]+_status)\{/.exec(cssText)?.[1] ?? '';
+          const cardClass =
+            /\.([A-Za-z0-9_-]+_card)\{/.exec(cssText)?.[1] ?? '';
+          const rowClass = /\.([A-Za-z0-9_-]+_row)\{/.exec(cssText)?.[1] ?? '';
+          const leadingClass =
+            /\.([A-Za-z0-9_-]+_leading)\{/.exec(cssText)?.[1] ?? '';
+          const bodyClass =
+            /\.([A-Za-z0-9_-]+_body)\{/.exec(cssText)?.[1] ?? '';
+
+          const hostEl = document.createElement('div');
+          hostEl.dataset.tool = 'schedule_create';
+          hostEl.className = cardClass;
+          const row = document.createElement('div');
+          row.className = rowClass;
+          const leading = document.createElement('span');
+          leading.className = leadingClass;
+          const body = document.createElement('span');
+          body.className = bodyClass;
+          const title = document.createElement('span');
+          title.className = titleClass;
+          title.textContent = '每日播报';
+          const subtitle = document.createElement('span');
+          subtitle.className = frequencyClass;
+          subtitle.textContent = '已删除';
+          body.append(title, subtitle);
+          row.append(leading, body);
+          hostEl.append(row);
+          document.body.append(hostEl);
+
+          const probe = document.createElement('span');
+          probe.style.color = 'var(--dsw-alias-label-secondary)';
+          document.body.append(probe);
+
+          const measure = () => {
+            const ts = getComputedStyle(title);
+            const ss = getComputedStyle(subtitle);
+            return {
+              titleFontSize: ts.fontSize,
+              titleLineHeight: ts.lineHeight,
+              subtitleFontSize: ss.fontSize,
+              subtitleLineHeight: ss.lineHeight,
+              subtitleColorMatchesSecondary:
+                ss.color === getComputedStyle(probe).color,
+            };
+          };
+
+          const lightFrequency = measure();
+          // Simulate React rewriting className on card and subtitle (.status).
+          hostEl.className = cardClass;
+          subtitle.className = statusClass || frequencyClass;
+          const afterReactRewrite = measure();
+
+          // Switch to dark theme and verify typography + secondary color update.
+          const hadDark = document.body.hasAttribute('data-ds-dark-theme');
+          document.body.setAttribute('data-ds-dark-theme', '');
+          const darkTheme = measure();
+          if (!hadDark) document.body.removeAttribute('data-ds-dark-theme');
+
+          // Remove the scheduleCardScope class to confirm clean unmount revert.
+          subtitle.className = frequencyClass;
+          const scopeClasses = [...document.body.classList];
+          document.body.className = '';
+          const afterUnmount = measure();
+          document.body.classList.add(...scopeClasses);
+
+          hostEl.remove();
+          probe.remove();
+          return {
+            hasNativeStyleTag: Boolean(
+              styleTag && titleClass && frequencyClass,
+            ),
+            lightFrequency,
+            afterReactRewrite,
+            darkTheme,
+            afterUnmount,
+          };
+        });
+        expect(scheduleCardTypography.hasNativeStyleTag).toBe(true);
+        for (const sample of [
+          scheduleCardTypography.lightFrequency,
+          scheduleCardTypography.afterReactRewrite,
+          scheduleCardTypography.darkTheme,
+        ]) {
+          expect(sample).toEqual({
+            titleFontSize: '14px',
+            titleLineHeight: '20px',
+            subtitleFontSize: '12px',
+            subtitleLineHeight: '18px',
+            subtitleColorMatchesSecondary: true,
+          });
+        }
+        expect(scheduleCardTypography.afterUnmount.titleFontSize).toBe('13px');
+        expect(scheduleCardTypography.afterUnmount.subtitleFontSize).toBe(
+          '10px',
+        );
         expect(posts).toHaveLength(2);
         console.info('Authored Skill screenshots ' + artifacts);
         await writeFile(
@@ -4207,8 +4315,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               reply.data.rpcId === request.rpcId &&
               (endpoint === 'session/prompt' && requestPhase === 'switch'
                 ? !reply.data.result.ok &&
-                  reply.data.result.error?.code === 'gateway/unavailable' &&
-                  reply.data.result.error.message === 'ENTRY_ACTION_UNAVAILABLE'
+                  reply.data.result.error?.code === 'gateway/cancelled' &&
+                  reply.data.result.error.message === 'ENTRY_TASK_CANCELLED'
                 : reply.data.result.ok) &&
               (endpoint !== 'session/create' ||
                 z
@@ -6973,6 +7081,33 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             .click();
           await queue.waitFor({ state: 'hidden' });
           expect(await states(submitted!)).toEqual([{ state: 'cancelled' }]);
+          await vi.waitFor(async () => {
+            const promptCall = calls.find(
+              (call) =>
+                call.method === 'session/prompt' && call.phase === 'switch',
+            );
+            expect(promptCall?.wireOk).toBe(true);
+            expect(promptCall?.wireFailure).toBe('gateway/cancelled');
+          });
+          // Cancelling a queued prompt must converge silently: no error Toast,
+          // no ghost message in transcript, and no failed-draft restore.
+          await page.waitForTimeout(150);
+          await expect(
+            page
+              .getByText(
+                /ENTRY_ACTION_UNAVAILABLE|ENTRY_TASK_CANCELLED|gateway\/unavailable|gateway\/cancelled/,
+              )
+              .count(),
+          ).resolves.toBe(0);
+          await expect(
+            page
+              .locator(
+                `[data-conversation-session="${roots[1]!.nativeSessionId}"]`,
+              )
+              .getByText('请整理这周的数据。')
+              .count(),
+          ).resolves.toBe(0);
+          expect((await editor(roots[1]!).innerText()).trim()).toBe('');
           expect(unexpected).not.toHaveBeenCalled();
           expect(observed).toEqual(
             new Map([[armed.id, new Set([armed.attempt?.attemptId])]]),

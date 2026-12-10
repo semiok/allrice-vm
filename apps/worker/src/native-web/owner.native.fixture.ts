@@ -591,8 +591,8 @@ export async function setupNativeWebFixture(
              const { z } = await import(${JSON.stringify(pathToFileURL(createRequire(import.meta.url).resolve('zod')).href)});
              ({ joinContextSections } = await import(${JSON.stringify(pathToFileURL(createRequire(import.meta.url).resolve('@deepseek-ai/dsh-system-prompt')).href)}));
              if (${isolated.accountSubagentControl === true}) {
-               subagents = createAccountSubagentAuthority(ctx, (id, signal, forExecution) =>
-                 readAccountGuestSubagentGrant(config, id, signal, z, forExecution));
+               subagents = createAccountSubagentAuthority(ctx, (id, signal, forExecution, returnProjection) =>
+                 readAccountGuestSubagentGrant(config, id, signal, z, forExecution, returnProjection));
                const native = (binding) => {
                  if (!binding) return null;
                  const workspace = enrolled.get(binding.employeeInstanceId);

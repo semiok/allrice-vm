@@ -12,6 +12,7 @@ import {
 } from '@allrice/contracts';
 import { readResolvedProject } from '@allrice/project-runtime';
 import { LocalStorageAdapter } from '@allrice/storage';
+import { qualifyArtifactDownloadUrls } from '../../config.js';
 import { HandlerError, confirmToolFailure } from '../../errors.js';
 import { runCloudCommandOperation } from '../../cloud-runner/executor.js';
 import { requireSuccessfulCloudCommand } from '../../cloud-runner/tool-result.js';
@@ -43,13 +44,15 @@ export const runProjectResolution: RiceToolHandler = async ({
     );
   }
   if (result.status === 'failed' && result.stopped && result.cleanupConfirmed) {
-    const diagnostic = await publishProjectResolutionDiagnostics(
-      {
-        context: input.context,
-        sessionId: input.sessionId!,
-        operationId: result.operationId,
-      },
-      storage,
+    const diagnostic = qualifyArtifactDownloadUrls(
+      await publishProjectResolutionDiagnostics(
+        {
+          context: input.context,
+          sessionId: input.sessionId!,
+          operationId: result.operationId,
+        },
+        storage,
+      ),
     );
     const code =
       result.errorCode ??
@@ -78,18 +81,20 @@ export const runProjectResolution: RiceToolHandler = async ({
       '没有收到完整的依赖解析回执，未安装。',
       false,
     );
-  const project = await executeProjectWorkspace(
-    {
-      context: input.context,
-      sessionId: input.sessionId!,
-      callId: cloudStableId(`resolved-project:${input.call.id}`),
-      worker: {
-        attempt: input.managedBrowserJobAttempt!,
-        leaseToken: input.managedBrowserJobLeaseToken!,
+  const project = qualifyArtifactDownloadUrls(
+    await executeProjectWorkspace(
+      {
+        context: input.context,
+        sessionId: input.sessionId!,
+        callId: cloudStableId(`resolved-project:${input.call.id}`),
+        worker: {
+          attempt: input.managedBrowserJobAttempt!,
+          leaseToken: input.managedBrowserJobLeaseToken!,
+        },
+        arguments: { action: 'open', files: resolved.files },
       },
-      arguments: { action: 'open', files: resolved.files },
-    },
-    storage,
+      storage,
+    ),
   );
   if (
     !('project' in project) ||

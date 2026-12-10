@@ -994,7 +994,7 @@ it('withholds ask_user_question and exit_plan_mode in the staged production Gues
     );
     expect(proveResponse.status).toBe(200);
     await expect(proveResponse.json()).resolves.toMatchObject({
-      value: { toolPrompt: 'account-employee-tool-prompt-v16' },
+      value: { toolPrompt: 'account-employee-tool-prompt-v17' },
     });
   } finally {
     await ctx.fiber.dispose();

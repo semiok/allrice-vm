@@ -1,4 +1,5 @@
 import {
+  vocationalManagedTools,
   type RequestContext,
   type RuntimeActionBinding,
   type RuntimeTaskRef,
@@ -7,6 +8,8 @@ import type { TransactionSql } from 'postgres';
 import {
   assertDEntryToolClaimWitness,
   dEntryToolOperationClaim,
+  requiredVocationalToolRefsDeclared,
+  vocationalToolFeatureEnabled,
   type DEntryToolOperationClaim,
 } from './d-entry-tool-operation-claim.ts';
 import { assertDEntryAccountHostWriter } from './d-entry-account-host.ts';
@@ -237,16 +240,21 @@ export async function withDEntryNativeToolCallAuthority<
         for share of queue,fence,step`;
       if (!exact) throw denied();
       await transaction`select pg_advisory_xact_lock_shared(hashtextextended(${'employee-content:' + session.organizationId}, 0))`;
+      if (!vocationalToolFeatureEnabled(proof.tool)) throw denied();
       const { skills, read } = await readActiveOfficialSkills(
         context,
         session.employeeInstanceId,
         active,
         transaction,
-        declaredTools,
+        vocationalManagedTools,
       );
       const pinned = skills.filter(
         ({ source: skill, revision }) =>
           skill.requiredToolRefs.some((tool) => tool === proof.tool) &&
+          requiredVocationalToolRefsDeclared(
+            skill.requiredToolRefs,
+            declaredTools,
+          ) &&
           proof.skillPins.some(
             (pin) => pin.id === skill.id && pin.revision === revision,
           ),

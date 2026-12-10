@@ -721,6 +721,14 @@ export async function createBridgeFolderGrant(token: string, input: unknown) {
   const parsed = CreateBridgeFolderGrantInputSchema.parse(input);
   const sql = getDatabase();
   const grant = await sql.begin(async (transaction) => {
+    const lockedDevices = await transaction<{ id: string }[]>`
+      select id from allrice_bridge_devices
+      where id = ${device.id} and revoked_at is null
+      for no key update
+    `;
+    if (!lockedDevices[0]) {
+      throw new BridgeDataError('device_unauthorized');
+    }
     await transaction`
       update allrice_bridge_folder_grants set revoked_at = now()
       where device_id = ${device.id} and revoked_at is null

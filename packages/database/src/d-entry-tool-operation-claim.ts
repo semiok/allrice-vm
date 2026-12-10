@@ -1,6 +1,7 @@
 import {
   ChecksumSchema,
   DEntryEmployeeSessionBindingSchema,
+  runtimeFeatureEnabled,
   TimestampSchema,
   UuidSchema,
   type RuntimeActionBinding,
@@ -45,6 +46,42 @@ export const dEntryToolOperationClaim = z.strictObject({
 });
 
 export type DEntryToolOperationClaim = z.infer<typeof dEntryToolOperationClaim>;
+
+const cloudExecutionOnlyVocationalTools = new Set([
+  'python.execute',
+  'cloud.process.execute',
+  'workspace.reconciliation.export',
+]);
+const browserControlOnlyVocationalTools = new Set([
+  'browser.workspace',
+  'browser.run',
+]);
+
+/** Align 4.2 vocational tool advertisement and admission with 3.x feature gates. */
+export function vocationalToolFeatureEnabled(ref: string): boolean {
+  if (cloudExecutionOnlyVocationalTools.has(ref))
+    return (
+      runtimeFeatureEnabled('ALLRICE_CLOUD_RUNNER_ENABLED') &&
+      runtimeFeatureEnabled('ALLRICE_RUNTIME_POLICY_ENABLED')
+    );
+  if (browserControlOnlyVocationalTools.has(ref))
+    return (
+      runtimeFeatureEnabled('ALLRICE_BROWSER_CONTROL_ENABLED') &&
+      runtimeFeatureEnabled('ALLRICE_RUNTIME_POLICY_ENABLED')
+    );
+  return true;
+}
+
+/** A skill's enabled managed tools must all be declared; disabled cloud/browser
+ * tools are excluded so sibling local/document/export tools stay usable. */
+export function requiredVocationalToolRefsDeclared(
+  requiredToolRefs: readonly string[],
+  declaredTools: ReadonlySet<string | undefined>,
+): boolean {
+  return requiredToolRefs.every(
+    (ref) => declaredTools.has(ref) || !vocationalToolFeatureEnabled(ref),
+  );
+}
 
 export const managedToolDeclarations = z.record(
   z.string().min(1).max(160),

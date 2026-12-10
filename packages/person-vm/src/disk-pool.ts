@@ -18,6 +18,11 @@ import {
   type DiskPoolOwner,
   type DiskPoolPlatform,
 } from './disk-pool-platform.ts';
+import {
+  emitPersonVmStartupTiming,
+  hasActivePersonVmStartupTiming,
+  type PersonVmStartupTimingObserver,
+} from './startup-timing.ts';
 
 export type PersonVmDiskPoolOptions = Readonly<{
   platform: DiskPoolPlatform;
@@ -26,6 +31,7 @@ export type PersonVmDiskPoolOptions = Readonly<{
   minimumFreeBytes: bigint;
   reserveBytes: bigint;
   cleanupTimeoutMs: number;
+  onStartupTiming?: PersonVmStartupTimingObserver;
 }>;
 export type DiskPoolRefill = 'settled' | 'retry' | 'continue';
 type Claiming = DiskPoolClaim & { state: 'claiming' };
@@ -38,7 +44,7 @@ type ClaimGuard = Readonly<{
   /** Only for a first admin allocation whose person lease has no SQL VM row. */
   commitOwner?(signal: AbortSignal): Promise<void>;
 }>;
-type PoolEvent = Readonly<{
+export type DiskPoolEvent = Readonly<{
   event:
     | 'pool-empty'
     | 'capacity-deferred'
@@ -54,7 +60,9 @@ type PoolEvent = Readonly<{
   lane?: 'foreground' | 'admin';
   availableBytes?: string;
   allocatedBytes?: string;
+  at: string;
 }>;
+type PoolEvent = DiskPoolEvent;
 
 function incomplete(cause?: unknown): never {
   throw new PersonVmError('CLEANUP_INCOMPLETE', { cause });
@@ -115,6 +123,10 @@ export class PersonVmDiskPool {
 
   get enabled() {
     return this.options !== undefined;
+  }
+
+  private emit(event: Omit<PoolEvent, 'at'>) {
+    this.observe({ ...event, at: new Date().toISOString() });
   }
 
   async inForeground<T>(work: () => Promise<T>) {
@@ -217,7 +229,7 @@ export class PersonVmDiskPool {
         ({ entry }) =>
           entry?.state === 'ready' && entry.source === this.options?.source,
       );
-    if (!available) this.observe({ event: 'pool-empty', lane: 'admin' });
+    if (!available) this.emit({ event: 'pool-empty', lane: 'admin' });
     return available;
   }
 
@@ -254,112 +266,150 @@ export class PersonVmDiskPool {
     lane: 'foreground' | 'admin',
     guard: ClaimGuard,
   ): Promise<boolean> {
-    const options = this.options;
-    if (!options) {
-      if ((await this.status(owner, guard.signal)) === 'pending') incomplete();
-      return false;
-    }
-    if (guard.commitOwner) {
-      guard.signal.throwIfAborted();
-      await guard.assertCurrent();
-    } else {
-      await this.checkClaim(guard);
-    }
-    const binding = await this.inventory<Bind | null>(
-      guard.signal,
-      async (lock) => {
-        const { slots, bound } = await this.ledger.read(lock.signal);
-        const pending = pendingFor(slots, owner.personId, owner.vmId);
-        if (pending) {
-          const entry = pending.entry!;
-          if (
-            guard.commitOwner ||
-            entry.state !== 'claiming' ||
-            !sameDiskPoolOwner(entry.intent.owner, owner)
-          )
-            incomplete();
-          return { slot: pending, entry: { ...entry, state: 'claiming' } };
-        }
-        // A completed claim without its normal disk cannot become a fresh one.
-        if (bound.has(owner.vmId)) incomplete();
-        if (lane === 'admin' && this.foreground) return null;
-        const slot = slots.find(
-          ({ entry }) =>
-            entry?.state === 'ready' && entry.source === options.source,
-        );
-        if (!slot || slot.entry?.state !== 'ready') return null;
-        if (guard.commitOwner) {
-          await guard.assertCurrent();
-          await lock.assertOwned();
-          lock.signal.throwIfAborted();
-          if (this.foreground) return null;
-          await guard.commitOwner(lock.signal);
-        }
-        const entry: Claiming = {
-          ...slot.entry,
-          state: 'claiming',
-          intent: {
-            id: randomUUID(),
-            requestId,
-            owner: {
-              personId: owner.personId,
-              organizationId: owner.organizationId,
-              vmId: owner.vmId,
-            },
-          },
-        };
-        try {
-          await this.ledger.append(slot, entry, lock.signal, () =>
-            this.checkClaim(guard, lock),
+    const timing = this.options?.onStartupTiming;
+    const trackTiming = hasActivePersonVmStartupTiming(timing);
+    const claimStartedAt = trackTiming ? performance.now() : 0;
+    let bindDurationMs = 0;
+    let poolHit = false;
+    try {
+      const options = this.options;
+      if (!options) {
+        if ((await this.status(owner, guard.signal)) === 'pending')
+          incomplete();
+        return false;
+      }
+      if (guard.commitOwner) {
+        guard.signal.throwIfAborted();
+        await guard.assertCurrent();
+      } else {
+        await this.checkClaim(guard);
+      }
+      const binding = await this.inventory<Bind | null>(
+        guard.signal,
+        async (lock) => {
+          const { slots, bound } = await this.ledger.read(lock.signal);
+          const pending = pendingFor(slots, owner.personId, owner.vmId);
+          if (pending) {
+            const entry = pending.entry!;
+            if (
+              guard.commitOwner ||
+              entry.state !== 'claiming' ||
+              !sameDiskPoolOwner(entry.intent.owner, owner)
+            )
+              incomplete();
+            return { slot: pending, entry: { ...entry, state: 'claiming' } };
+          }
+          // A completed claim without its normal disk cannot become a fresh one.
+          if (bound.has(owner.vmId)) incomplete();
+          if (lane === 'admin' && this.foreground) return null;
+          const slot = slots.find(
+            ({ entry }) =>
+              entry?.state === 'ready' && entry.source === options.source,
           );
-        } finally {
-          // Inventory may have changed even when durable readback fails.
-          this.observe({ event: 'claim-started', lane });
-        }
-        return { slot: { ...slot, entry, revision: slot.revision + 1 }, entry };
-      },
-    );
-    if (!binding) {
-      this.observe({ event: 'pool-empty', lane });
-      return false;
-    }
-    const { entry, slot } = binding;
-    const finish = (state: 'bound' | 'claim-quarantined') =>
-      this.inventory<boolean>(guard.signal, async (lock) => {
-        await this.ledger.append(
-          slot,
-          { ...entry, state },
-          lock.signal,
-          async () => {
-            if (state === 'bound') {
-              await this.checkClaim(guard, lock);
-            } else {
-              await guard.assertOwner();
-              await lock.assertOwned();
-            }
-          },
-        );
-        return true;
-      });
-    await this.checkClaim(guard);
-    // A new seal changes stock eligibility, never an existing physical claim.
-    let state = await options.platform.inspectBinding(entry, guard.signal);
-    if (state === 'pending') {
-      await this.checkClaim(guard);
-      await options.platform.bindDisk(entry, guard.signal, () =>
-        this.checkClaim(guard),
+          if (!slot || slot.entry?.state !== 'ready') return null;
+          if (guard.commitOwner) {
+            await guard.assertCurrent();
+            await lock.assertOwned();
+            lock.signal.throwIfAborted();
+            if (this.foreground) return null;
+            await guard.commitOwner(lock.signal);
+          }
+          const entry: Claiming = {
+            ...slot.entry,
+            state: 'claiming',
+            intent: {
+              id: randomUUID(),
+              requestId,
+              owner: {
+                personId: owner.personId,
+                organizationId: owner.organizationId,
+                vmId: owner.vmId,
+              },
+            },
+          };
+          try {
+            await this.ledger.append(slot, entry, lock.signal, () =>
+              this.checkClaim(guard, lock),
+            );
+          } finally {
+            // Inventory may have changed even when durable readback fails.
+            this.emit({ event: 'claim-started', lane });
+          }
+          return {
+            slot: { ...slot, entry, revision: slot.revision + 1 },
+            entry,
+          };
+        },
       );
-      state = await options.platform.inspectBinding(entry, guard.signal);
+      if (!binding) {
+        this.emit({ event: 'pool-empty', lane });
+        return false;
+      }
+      const { entry, slot } = binding;
+      const finish = (state: 'bound' | 'claim-quarantined') =>
+        this.inventory<boolean>(guard.signal, async (lock) => {
+          await this.ledger.append(
+            slot,
+            { ...entry, state },
+            lock.signal,
+            async () => {
+              if (state === 'bound') {
+                await this.checkClaim(guard, lock);
+              } else {
+                await guard.assertOwner();
+                await lock.assertOwned();
+              }
+            },
+          );
+          return true;
+        });
+      await this.checkClaim(guard);
+      let state: Awaited<ReturnType<DiskPoolPlatform['inspectBinding']>>;
+      const bindStartedAt = trackTiming ? performance.now() : 0;
+      try {
+        // A new seal changes stock eligibility, never an existing physical claim.
+        state = await options.platform.inspectBinding(entry, guard.signal);
+        if (state === 'pending') {
+          await this.checkClaim(guard);
+          await options.platform.bindDisk(entry, guard.signal, () =>
+            this.checkClaim(guard),
+          );
+          state = await options.platform.inspectBinding(entry, guard.signal);
+        }
+      } finally {
+        if (trackTiming) {
+          bindDurationMs = Math.max(0, performance.now() - bindStartedAt);
+          emitPersonVmStartupTiming(
+            { phase: 'bind', durationMs: bindDurationMs },
+            timing,
+          );
+        }
+      }
+      if (state === 'unknown') {
+        await finish('claim-quarantined');
+        this.emit({ event: 'claim-quarantined', lane });
+      }
+      if (state !== 'bound') incomplete();
+      await this.checkClaim(guard);
+      await finish('bound');
+      this.emit({ event: 'claim-bound', lane });
+      poolHit = true;
+      return true;
+    } finally {
+      if (trackTiming) {
+        emitPersonVmStartupTiming(
+          {
+            phase: 'claim',
+            durationMs: Math.max(
+              0,
+              performance.now() - claimStartedAt - bindDurationMs,
+            ),
+            poolHit,
+          },
+          timing,
+        );
+      }
     }
-    if (state === 'unknown') {
-      await finish('claim-quarantined');
-      this.observe({ event: 'claim-quarantined', lane });
-    }
-    if (state !== 'bound') incomplete();
-    await this.checkClaim(guard);
-    await finish('bound');
-    this.observe({ event: 'claim-bound', lane });
-    return true;
   }
 
   private async capacity(
@@ -428,7 +478,7 @@ export class PersonVmDiskPool {
   private capacityDeferred(
     capacity?: Pick<DiskPoolCapacity, 'availableBytes' | 'allocatedBytes'>,
   ) {
-    this.observe({
+    this.emit({
       event: 'capacity-deferred',
       ...(capacity && {
         availableBytes: String(capacity.availableBytes),
@@ -495,7 +545,7 @@ export class PersonVmDiskPool {
     } catch (error) {
       incomplete(error);
     }
-    this.observe({ event: 'stock-retired' });
+    this.emit({ event: 'stock-retired' });
   }
 
   private async prepareStock(
@@ -680,7 +730,7 @@ export class PersonVmDiskPool {
               fill,
               fill.ownerSignal,
             );
-            if (mayHaveStorage) this.observe({ event: 'stock-quarantined' });
+            if (mayHaveStorage) this.emit({ event: 'stock-quarantined' });
           }
         } catch (cleanupFailure) {
           incomplete(new AggregateError([first, cleanupFailure]));
@@ -693,7 +743,7 @@ export class PersonVmDiskPool {
       )
         incomplete(first);
       if (active.aborted) throw cancelledAndRetired ? active.reason : first;
-      this.observe({
+      this.emit({
         event: yielding ? 'foreground-deferred' : 'fill-deferred',
       });
       return retired && error instanceof DiskPoolBudgetExceeded && error.fixed
@@ -709,7 +759,7 @@ export class PersonVmDiskPool {
       fill,
       fill.ownerSignal,
     );
-    this.observe({ event: 'stock-ready' });
+    this.emit({ event: 'stock-ready' });
     return 'continue' as const;
   }
 
@@ -762,7 +812,7 @@ export class PersonVmDiskPool {
     const unsettledStock =
       lane === 'account' ? unsettledAccountStock : unsettledFill;
     const delayed = () => {
-      this.observe({ event: 'foreground-deferred' });
+      this.emit({ event: 'foreground-deferred' });
       return 'retry' as const;
     };
     if (this.foreground) return delayed();
@@ -781,7 +831,7 @@ export class PersonVmDiskPool {
           retryPreflightErrors,
         );
         if (snapshot.slots.some(({ entry }) => unsettledStock(entry))) {
-          this.observe({ event: 'interrupted-fill' });
+          this.emit({ event: 'interrupted-fill' });
           return 'retry';
         }
         const ready = snapshot.slots.filter(
@@ -867,7 +917,7 @@ export class PersonVmDiskPool {
             );
             if (this.foreground) return null;
             if (slots.some(({ entry }) => unsettledStock(entry))) {
-              this.observe({ event: 'interrupted-fill' });
+              this.emit({ event: 'interrupted-fill' });
               return null;
             }
             const slot = slots.find(({ entry }) => vacant(entry));

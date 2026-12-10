@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { officeMediaTypes } from '@allrice/contracts';
 import type * as Database from '@allrice/database';
 import { ArtifactPublicationParentError } from '@allrice/database';
@@ -170,8 +170,17 @@ function setup() {
   return { input, args, officePdf, output };
 }
 
+beforeEach(() => {
+  vi.stubEnv('ALLRICE_PUBLIC_URL', '');
+});
+afterEach(() => {
+  vi.unstubAllEnvs();
+});
+
 describe('server-owned business publication composition', () => {
-  beforeEach(() => vi.resetAllMocks());
+  beforeEach(() => {
+    vi.resetAllMocks();
+  });
   async function setupText() {
     const fixture = setup();
     const generator = await vi.importActual<typeof Deliverable>(

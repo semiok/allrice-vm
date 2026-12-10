@@ -21,6 +21,7 @@ import {
   CodexImageOutcomeUnknownError,
 } from '../../codex-image-broker.js';
 import { loadHarnessImages } from '../../harness/prompt-images.js';
+import { managedFileDownloadUrl } from '../../config.js';
 import { confirmToolFailure, HandlerError } from '../../errors.js';
 import type { RiceToolHandler, RiceToolResult } from '../types.js';
 
@@ -249,7 +250,9 @@ export const generateImage: RiceToolHandler = async ({
         checksum: `sha256:${createHash('sha256').update(bytes).digest('hex')}`,
         version: artifact.version.version,
         source: args.source ?? null,
-        downloadUrl: `/api/v1/files/${artifact.object.id}/download?name=${encodeURIComponent(artifact.version.fileName)}`,
+        downloadUrl: managedFileDownloadUrl(artifact.object.id, {
+          fileName: artifact.version.fileName,
+        }),
         imageModel: receipt.imageModel,
       }),
       summary: `已${args.source ? '修改' : '生成'}图片 ${artifact.version.fileName} · v${artifact.version.version}`,

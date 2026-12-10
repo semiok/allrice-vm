@@ -32,6 +32,7 @@ import {
   officeDeliveryResultFields,
 } from '../../office/delivery-receipt.js';
 import { generateDeliverable } from '../../deliverable-generator.js';
+import { managedFileDownloadUrl } from '../../config.js';
 import { confirmToolFailure, HandlerError } from '../../errors.js';
 import { stringValue, textValue } from '../input-values.js';
 import type { RiceToolHandler, RiceToolHandlerContext } from '../types.js';
@@ -490,7 +491,9 @@ export async function createControlledWorkspaceExport(
         version: artifact.version.version,
         parentObjectId: artifact.version.parentObjectId,
         changeSummary: artifact.version.changeSummary,
-        downloadUrl: `/api/v1/files/${artifact.object.id}/download?name=${encodeURIComponent(artifact.version.fileName)}`,
+        downloadUrl: managedFileDownloadUrl(artifact.object.id, {
+          fileName: artifact.version.fileName,
+        }),
         versionsUrl: `/api/v1/files/${artifact.object.id}/versions?workspaceId=${encodeURIComponent(input.context.workspaceId!)}`,
       }),
       summary:
@@ -550,7 +553,9 @@ export async function createControlledWorkspaceExport(
         version: registered.version,
         parentObjectId: registered.parentObjectId,
         changeSummary: typeof changeSummary === 'string' ? changeSummary : null,
-        downloadUrl: `/api/v1/files/${object.id}/download?name=${encodeURIComponent(registered.fileName)}`,
+        downloadUrl: managedFileDownloadUrl(object.id, {
+          fileName: registered.fileName,
+        }),
         versionsUrl: `/api/v1/files/${object.id}/versions?workspaceId=${encodeURIComponent(input.context.workspaceId!)}`,
       }),
       summary:

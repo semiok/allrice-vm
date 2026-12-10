@@ -835,7 +835,10 @@ suite('disk-preprovision scanner with actual PostgreSQL sockets', () => {
       try {
         await vi.waitFor(
           () =>
-            expect(observe).toHaveBeenCalledWith({ event: 'fill-deferred' }),
+            expect(observe).toHaveBeenCalledWith({
+              event: 'fill-deferred',
+              at: expect.any(String),
+            }),
           poll,
         );
         await expect(owner.pause(signal)).resolves.toBeUndefined();

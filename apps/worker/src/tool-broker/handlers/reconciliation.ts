@@ -10,6 +10,7 @@ import { LocalStorageAdapter } from '@allrice/storage';
 import { UuidSchema } from '@allrice/contracts';
 import { z } from 'zod';
 import { reconciliationWorkbook } from '../../reconciliation-workbook.js';
+import { managedFileDownloadUrl } from '../../config.js';
 import { HandlerError } from '../../errors.js';
 import type { RiceToolHandler } from '../types.js';
 
@@ -37,7 +38,9 @@ export async function exportDEntryReconciliation(
     sourceChecksum: published.sourceChecksum,
     fileName: published.version.fileName,
     version: published.version.version,
-    downloadUrl: `/api/v1/files/${published.object.id}/download?name=${encodeURIComponent(published.version.fileName)}`,
+    downloadUrl: managedFileDownloadUrl(published.object.id, {
+      fileName: published.version.fileName,
+    }),
   };
 }
 
@@ -109,7 +112,9 @@ export const exportReconciliation: RiceToolHandler = async ({
       fileName: artifact.version.fileName,
       version: artifact.version.version,
       totals: generated.report.totals,
-      downloadUrl: `/api/v1/files/${artifact.object.id}/download?name=${encodeURIComponent(artifact.version.fileName)}`,
+      downloadUrl: managedFileDownloadUrl(artifact.object.id, {
+        fileName: artifact.version.fileName,
+      }),
     }),
     summary: `已按云端确定性结果导出对账表 · v${artifact.version.version}`,
     itemCount: generated.report.rows.length,

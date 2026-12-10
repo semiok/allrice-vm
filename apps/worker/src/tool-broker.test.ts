@@ -9,7 +9,7 @@ import ExcelJS from 'exceljs';
 import { officeMediaTypes } from '@allrice/contracts';
 import { generateDeliverable } from './deliverable-generator.js';
 
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const {
   completeManagedBrowserTask,
@@ -134,6 +134,7 @@ function executionContext(): ExecutionContext {
 
 describe('Codex hosted search Tool Broker integration', () => {
   beforeEach(() => {
+    vi.stubEnv('ALLRICE_PUBLIC_URL', '');
     dispatchBridgeCommand.mockReset();
     createLocalFileOperation.mockReset();
     waitLocalCommandOperation.mockReset();
@@ -152,6 +153,10 @@ describe('Codex hosted search Tool Broker integration', () => {
     workbenchEnabled.mockReturnValue(false);
     registerManagedBrowserEvidenceArtifact.mockReset();
     startManagedBrowserTask.mockReset();
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
   });
 
   it('exposes search only through the outbound-network capability', () => {
@@ -1445,6 +1450,55 @@ describe('Codex hosted search Tool Broker integration', () => {
       expect(registerToolBrokerExport).not.toHaveBeenCalled();
     },
   );
+  it('qualifies workspace.export.create downloadUrl with ALLRICE_PUBLIC_URL when configured', async () => {
+    vi.stubEnv('ALLRICE_PUBLIC_URL', 'https://allrice.bplabs.xyz/');
+    try {
+      workbenchEnabled.mockReturnValue(true);
+      const context = executionContext(),
+        sessionId = randomUUID(),
+        callId = randomUUID(),
+        id = randomUUID(),
+        objectId = randomUUID();
+      publishWorkbenchArtifact.mockResolvedValue({
+        id,
+        object: {
+          id: objectId,
+          mediaType: 'text/html',
+          sizeBytes: 18,
+          checksum: 'sha256:' + 'a'.repeat(64),
+        },
+        version: {
+          fileName: '发票审核原型.html',
+          seriesId: randomUUID(),
+          version: 1,
+          parentObjectId: null,
+          changeSummary: null,
+        },
+      });
+      const result = await executeRiceTool({
+        context,
+        capabilities: ['storage:write'],
+        sessionId,
+        storageRoot: 'unused-origin-mocked-port',
+        call: {
+          id: callId,
+          name: 'workspace.export.create',
+          arguments: {
+            fileName: '发票审核原型.html',
+            format: 'html',
+            content: '<html><body>ok</body></html>',
+          },
+        },
+      });
+      expect(JSON.parse(result.modelContent)).toMatchObject({
+        objectId,
+        fileName: '发票审核原型.html',
+        downloadUrl: `https://allrice.bplabs.xyz/api/v1/files/${objectId}/download?name=${encodeURIComponent('发票审核原型.html')}`,
+      });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
   it('does not claim a published report or silently use a legacy fallback when persistence fails', async () => {
     workbenchEnabled.mockReturnValue(true);
     publishWorkbenchArtifact.mockRejectedValue(

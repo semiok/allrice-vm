@@ -7,6 +7,7 @@ import {
 } from '@allrice/contracts';
 
 import { HandlerError, isConfirmedToolFailure } from '../../errors.js';
+import { projectFinalDeliveryManagedLinks } from '../../final-delivery/projection.js';
 import type { HarnessExecutionInput, HarnessToolCall } from '../adapter.js';
 import { record, shortText } from './event-projector.js';
 
@@ -38,13 +39,14 @@ export const dshNativeWireNames: Readonly<Record<string, string>> =
   );
 
 /**
- * DSH may prefix browser-local attachment links with `sandbox:`. AllRice
- * managed exports are authenticated HTTP routes, so keep their canonical
- * tenant URL when returning the answer to ChatFlow. Do not rewrite any other
- * DSH sandbox link.
+ * DSH may prefix browser-local attachment links with `sandbox:`, and DSH
+ * `MarkdownText` `sanitizeUrl` requires an explicit `http:`/`https:` scheme to
+ * render clickable anchors. Strip `sandbox:` on AllRice managed routes and
+ * upgrade canonical relative `/api/v1/files/<uuid>` links to the trusted public
+ * origin when `ALLRICE_PUBLIC_URL` is configured.
  */
 export function normalizeAllRiceManagedFileLinks(answer: string) {
-  return answer.replaceAll('sandbox:/api/v1/files/', '/api/v1/files/');
+  return projectFinalDeliveryManagedLinks(answer);
 }
 
 export const privateDshNativeToolNames: ReadonlySet<string> = new Set([
