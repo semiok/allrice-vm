@@ -325,4 +325,68 @@ describe('ChatFlow server local command capability', () => {
     expect(denied.props).toEqual({ status: 'denied' });
     expect(entry.find).not.toHaveBeenCalled();
   });
+
+  it('retries prepareDEntryEntryAssignments automatically across transient PG 55P03 lock contention', async () => {
+    const selected = {
+      workspaceId: '11111111-1111-4111-8111-111111111111',
+      employeeInstanceId: '22222222-2222-4222-8222-222222222222',
+    };
+    const owner = {
+      actor: { type: 'user', id: 'owner' },
+      organizationId: 'organization',
+      sessionId: 'login',
+      workspaceId: selected.workspaceId,
+    };
+    const nowaitLockError = Object.assign(
+      new Error(
+        'could not obtain lock on row in relation "allrice_employee_assignments"',
+      ),
+      { code: '55P03', table_name: 'allrice_employee_assignments' },
+    );
+    const deadlockError = Object.assign(new Error('deadlock detected'), {
+      code: '40P01',
+    });
+    entry.context.mockResolvedValue(owner);
+    entry.find.mockResolvedValue(null);
+    entry.createWorkspace.mockResolvedValue(selected.workspaceId);
+    entry.prepareAssignments
+      .mockRejectedValueOnce(nowaitLockError)
+      .mockRejectedValueOnce(deadlockError)
+      .mockResolvedValueOnce(selected);
+    const threadId = '33333333-3333-4333-8333-333333333333';
+    entry.findThread
+      .mockRejectedValueOnce(nowaitLockError)
+      .mockResolvedValueOnce(threadId);
+    entry.startup.mockResolvedValue(['/sealed-account-entry']);
+
+    const page = await EmployeeNativeEntryPage({
+      searchParams: Promise.resolve({}),
+    });
+    expect(entry.prepareAssignments).toHaveBeenCalledTimes(3);
+    expect(entry.findThread).toHaveBeenCalledTimes(2);
+    expect(page.type).toBe(EmployeeAccountOpening);
+    expect(page.props.href).toBe(
+      '/chatflow/4.0/account?' + new URLSearchParams({ ...selected, threadId }),
+    );
+  });
+
+  it('falls back safely to failed entry status when PG 55P03 persists beyond bounded retries', async () => {
+    const workspaceId = '11111111-1111-4111-8111-111111111111';
+    entry.context.mockResolvedValue({
+      actor: { type: 'user', id: 'owner' },
+      organizationId: 'organization',
+      sessionId: 'login',
+      workspaceId,
+    });
+    entry.find.mockResolvedValue(null);
+    entry.createWorkspace.mockResolvedValue(workspaceId);
+    entry.prepareAssignments.mockRejectedValue(
+      Object.assign(new Error('lock_not_available'), { code: '55P03' }),
+    );
+    const page = await EmployeeNativeEntryPage({
+      searchParams: Promise.resolve({}),
+    });
+    expect(entry.prepareAssignments).toHaveBeenCalledTimes(4);
+    expect(page.props).toEqual({ status: 'failed' });
+  });
 });

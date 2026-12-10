@@ -11,6 +11,10 @@ import {
 } from '@allrice/database';
 import { sameOriginBrowserWrite } from '../../../../../lib/identity/request-origin';
 import {
+  extractPgConcurrencyError,
+  retryPgConcurrency,
+} from '../../../../../lib/execution/responses';
+import {
   bindRequestContext,
   getRequestContext,
 } from '../../../../../lib/identity/session';
@@ -85,6 +89,10 @@ async function handle(
     )
       return errorResponse(409, 'identity_changed');
 
+    const retryOptions = {
+      delaysMs: [40, 100] as const,
+      signal: request.signal,
+    };
     const params = new URL(request.url).searchParams;
     if (action !== 'read') {
       const id = UuidSchema.safeParse(params.get('id'));
@@ -92,10 +100,14 @@ async function handle(
       if (action === 'skip') {
         const thread = UuidSchema.safeParse(params.get('threadId'));
         if (!thread.success) return errorResponse(400, 'invalid_thread');
-        const outcome = await createDEntryTaskQueue().skipUncertain(
-          context,
-          id.data,
-          thread.data,
+        const outcome = await retryPgConcurrency(
+          () =>
+            createDEntryTaskQueue().skipUncertain(
+              context,
+              id.data,
+              thread.data,
+            ),
+          retryOptions,
         );
         return Response.json(
           { outcome },
@@ -110,14 +122,21 @@ async function handle(
             field: 'text',
             maxBytes: D_ENTRY_TASK_EDIT_MAX_BYTES,
           });
-        const outcome = await createDEntryTaskQueue().editQueued(
-          context,
-          id.data,
-          parsed.data.text,
+        const outcome = await retryPgConcurrency(
+          () =>
+            createDEntryTaskQueue().editQueued(
+              context,
+              id.data,
+              parsed.data.text,
+            ),
+          retryOptions,
         );
         return Response.json({ outcome }, { headers });
       }
-      const outcome = await createDEntryTaskQueue().cancel(context, id.data);
+      const outcome = await retryPgConcurrency(
+        () => createDEntryTaskQueue().cancel(context, id.data),
+        retryOptions,
+      );
       return Response.json({ outcome }, { headers });
     }
     const after = DEntryTaskQueueCursorSchema.nullable().safeParse(
@@ -135,9 +154,13 @@ async function handle(
       after.data ?? undefined,
       thread.data ?? undefined,
     ] as const;
-    const view = await (skip.data
-      ? queue.read(...readArgs, skip.data)
-      : queue.read(...readArgs));
+    const view = await retryPgConcurrency(
+      () =>
+        skip.data
+          ? queue.read(...readArgs, skip.data)
+          : queue.read(...readArgs),
+      retryOptions,
+    );
     return Response.json(view, { headers });
   } catch (error) {
     if (error instanceof IdentityError) return errorResponse(403, 'forbidden');
@@ -145,7 +168,34 @@ async function handle(
       if (error.code === 'not_found') return errorResponse(404, 'not_found');
       return errorResponse(403, 'forbidden');
     }
-    return errorResponse(503, 'queue_unavailable');
+    const pg = extractPgConcurrencyError(error);
+    if (pg) {
+      console.warn('Native task queue hit PostgreSQL concurrency error', {
+        action,
+        sqlState: pg.code,
+        ...(pg.constraintName ? { constraintName: pg.constraintName } : {}),
+        ...(pg.tableName ? { tableName: pg.tableName } : {}),
+      });
+      // Keep HTTP 503 (never 409) because useNativeTaskQueue treats 409 as
+      // identity_changed / permanent permission withdrawal.
+      return Response.json(
+        {
+          error: {
+            code: pg.code === '23505' ? 'queue_conflict' : 'queue_busy',
+            message:
+              pg.code === '23505'
+                ? '任务状态刚刚发生变化，请刷新后重试。'
+                : '任务队列正在并发更新，请稍后重试。',
+            retryable: true,
+          },
+        },
+        { status: 503, headers: { ...headers, 'Retry-After': '1' } },
+      );
+    }
+    return errorResponse(503, 'queue_unavailable', {
+      message: '任务队列暂时不可用，请稍后重试。',
+      retryable: true,
+    });
   }
 }
 

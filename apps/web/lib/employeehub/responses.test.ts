@@ -71,3 +71,70 @@ describe('employee instance content error distinctions', () => {
     }
   });
 });
+
+describe('EmployeeHub PostgreSQL concurrency error mapping', () => {
+  it.each([
+    ['40P01', 409, 'CONFLICT'],
+    ['40001', 409, 'CONFLICT'],
+    ['55P03', 503, 'DEPENDENCY_UNAVAILABLE'],
+    ['23505', 409, 'CONFLICT'],
+  ] as const)(
+    'maps PG %s to retryable HTTP %d without leaking DB internals',
+    async (sqlState, expectedStatus, expectedCode) => {
+      const pgError = Object.assign(
+        new Error(
+          'duplicate key value violates unique constraint "secret_idx"',
+        ),
+        {
+          code: sqlState,
+          constraint_name: 'allrice_employee_assignments_one_default',
+          table_name: 'allrice_employee_assignments',
+          detail: 'Key (organization_id, user_id)=(secret) already exists.',
+        },
+      );
+      const response = employeeHubErrorResponse(pgError);
+      expect(response.status).toBe(expectedStatus);
+      const body = ApiErrorSchema.parse(await response.json());
+      expect(body.error).toMatchObject({
+        code: expectedCode,
+        retryable: true,
+      });
+      expect(body.error.message).not.toContain('secret');
+      expect(body.error.message).not.toContain('allrice_employee_assignments');
+      expect(body.error.message).not.toContain(sqlState);
+    },
+  );
+
+  it('unwraps PG concurrency errors from error.cause and plain error objects', async () => {
+    const wrapped = new Error('transaction failed', {
+      cause: Object.assign(new Error('deadlock detected'), { code: '40P01' }),
+    });
+    const wrappedResponse = employeeHubErrorResponse(wrapped);
+    expect(wrappedResponse.status).toBe(409);
+    expect(
+      ApiErrorSchema.parse(await wrappedResponse.json()).error,
+    ).toMatchObject({
+      code: 'CONFLICT',
+      retryable: true,
+    });
+
+    const plainResponse = employeeHubErrorResponse({ code: '55P03' });
+    expect(plainResponse.status).toBe(503);
+    expect(
+      ApiErrorSchema.parse(await plainResponse.json()).error,
+    ).toMatchObject({
+      code: 'DEPENDENCY_UNAVAILABLE',
+      retryable: true,
+    });
+  });
+
+  it('keeps non-PG unknown errors as HTTP 500 without leaking raw message', async () => {
+    const response = employeeHubErrorResponse(new Error('raw internal error'));
+    expect(response.status).toBe(500);
+    const body = ApiErrorSchema.parse(await response.json());
+    expect(body.error).toMatchObject({
+      code: 'INTERNAL_ERROR',
+      message: 'EmployeeHub request failed',
+    });
+  });
+});
