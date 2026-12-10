@@ -9,6 +9,27 @@
  */
 
 const MANAGED_FILE_PATH_PREFIX = '/api/v1/files/';
+const MANAGED_LINK_SENTINEL_ORIGIN = 'https://managed-link.invalid';
+const MANAGED_DOWNLOAD_PATH_RE =
+  /^\/api\/v1\/files\/([a-fA-F0-9]{8}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{12})\/download$/;
+
+function encodeManagedFileNameQueryValue(fileName: string): string {
+  // ECMA-262 encodeURIComponent leaves ASCII `(` and `)` unencoded, which
+  // truncates CommonMark inline links `[label](url)` on unbalanced parentheses
+  // (e.g. `1) 发票审核.html`). Percent-encoding them preserves exact server decoding.
+  return encodeURIComponent(fileName).replace(
+    /[()]/g,
+    (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`,
+  );
+}
+
+function hasControlOrSpace(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x20 || code === 0x7f) return true;
+  }
+  return false;
+}
 
 /**
  * Validates and normalizes an explicit public site origin (`http:` or `https:`
@@ -20,7 +41,13 @@ export function parseTrustedPublicOrigin(
 ): string | null {
   if (typeof raw !== 'string') return null;
   const trimmed = raw.trim();
-  if (!trimmed) return null;
+  if (
+    !trimmed ||
+    /[?#@\\]/.test(trimmed) ||
+    hasControlOrSpace(trimmed) ||
+    !/^https?:\/\/[^/]+\/?$/i.test(trimmed)
+  )
+    return null;
   let url: URL;
   try {
     url = new URL(trimmed);
@@ -71,7 +98,7 @@ export function managedFileDownloadUrl(
 ): string {
   const query =
     options.fileName !== undefined
-      ? `?name=${encodeURIComponent(options.fileName)}`
+      ? `?name=${encodeManagedFileNameQueryValue(options.fileName)}`
       : '';
   const path = `${MANAGED_FILE_PATH_PREFIX}${objectId}/download${query}`;
   const origin =
@@ -82,28 +109,51 @@ export function managedFileDownloadUrl(
 }
 
 /**
- * Qualifies an already-constructed relative `/api/v1/files/...` URL returned by
- * lower-layer storage/database helpers with the trusted public origin when
- * configured. Leaves non-relative or non-managed URLs untouched.
+ * Qualifies an already-constructed canonical relative `/api/v1/files/<uuid>/download`
+ * URL returned by lower-layer storage/database helpers with the trusted public
+ * origin when configured. Normalizes legacy `?workspaceId=...` query parameters
+ * down to the `final-delivery`-accepted `?name=...` shape (the download route
+ * authorizes exclusively from session cookies and only reads `name`), encodes
+ * parentheses in `name`, and fails closed (returning `url` untouched) on foreign,
+ * traversal (`..`), fragment (`#`), or unknown-query inputs.
  */
 export function qualifyManagedFileDownloadUrl(
   url: string,
   publicOrigin?: string | null,
 ): string {
-  if (!url.startsWith(MANAGED_FILE_PATH_PREFIX)) return url;
+  if (
+    !url.startsWith(MANAGED_FILE_PATH_PREFIX) ||
+    /[#\\]/.test(url) ||
+    hasControlOrSpace(url)
+  )
+    return url;
   const origin =
     publicOrigin !== undefined
       ? parseTrustedPublicOrigin(publicOrigin)
       : configuredPublicOrigin();
   if (!origin) return url;
+  const rawPathname = url.split('?', 1)[0]!;
   try {
-    const resolved = new URL(url, origin);
+    const resolved = new URL(url, MANAGED_LINK_SENTINEL_ORIGIN);
     if (
-      resolved.origin !== origin ||
-      !resolved.pathname.startsWith(MANAGED_FILE_PATH_PREFIX)
+      resolved.origin !== MANAGED_LINK_SENTINEL_ORIGIN ||
+      resolved.pathname !== rawPathname ||
+      resolved.hash
     )
       return url;
-    return `${origin}${url}`;
+    const match = MANAGED_DOWNLOAD_PATH_RE.exec(resolved.pathname);
+    if (!match) return url;
+    if (
+      [...resolved.searchParams.keys()].some(
+        (key) => key !== 'name' && key !== 'workspaceId',
+      )
+    )
+      return url;
+    const fileName = resolved.searchParams.get('name') ?? undefined;
+    return managedFileDownloadUrl(match[1]!, {
+      ...(fileName !== undefined ? { fileName } : {}),
+      publicOrigin: origin,
+    });
   } catch {
     return url;
   }

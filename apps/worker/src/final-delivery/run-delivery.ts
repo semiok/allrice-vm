@@ -27,7 +27,15 @@ function finalDeliveryUnavailable(): never {
   );
 }
 
-/** Worker-owned composition for the admitted root Run. */
+/**
+ * Worker-owned composition for the admitted root Run.
+ *
+ * Production callers should omit `options.publicOrigin` so `run-delivery.ts`
+ * and `normalizeAllRiceManagedFileLinks` share the single `ALLRICE_PUBLIC_URL`
+ * environment source. Test or custom callers supplying `options.publicOrigin`
+ * should project candidate text via `port.projectText(nativeText)` so the
+ * projected candidate matches the same origin.
+ */
 export function createRunDeliveryPort(
   authority: RunDeliveryAuthority,
   options: { publicOrigin?: string | null } = {},
@@ -46,6 +54,10 @@ export function createRunDeliveryPort(
       : configuredPublicOrigin();
   const managedOriginsFor = (publicOrigin: string | null) =>
     publicOrigin ? [publicOrigin] : [];
+  const projectText = (nativeText: string) =>
+    projectFinalDeliveryManagedLinks(nativeText, {
+      publicOrigin: resolvedPublicOrigin(),
+    });
   const citationIds = (
     text = '',
     managedOrigins = managedOriginsFor(resolvedPublicOrigin()),
@@ -62,6 +74,7 @@ export function createRunDeliveryPort(
   const readOrigin = () => readRunDeliveryReplyOrigin(captured);
   return {
     rootRunId: captured.rootRunId,
+    projectText,
     readSnapshot,
     readOrigin,
     createCommitGuard: (

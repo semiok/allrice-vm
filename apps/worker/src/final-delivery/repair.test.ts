@@ -1,7 +1,11 @@
 import { createHash } from 'node:crypto';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createBoundedDeliveryRepair } from './repair.js';
 import type { DeliverySnapshot } from './policy.js';
+
+beforeEach(() => {
+  vi.stubEnv('ALLRICE_PUBLIC_URL', '');
+});
 
 afterEach(() => {
   vi.unstubAllEnvs();

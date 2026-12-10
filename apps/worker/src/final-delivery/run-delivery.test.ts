@@ -115,6 +115,7 @@ function makeCandidate(nativeText: string, projectedText?: string) {
 
 beforeEach(() => {
   vi.resetAllMocks();
+  vi.stubEnv('ALLRICE_PUBLIC_URL', '');
   dbPorts.readRunDeliveryReplyOrigin.mockResolvedValue(replyOrigin);
   dbPorts.readDeliverySnapshot.mockImplementation(
     async (_auth: unknown, citationIds: readonly string[]) =>
@@ -222,5 +223,29 @@ describe('createRunDeliveryPort with configured ALLRICE_PUBLIC_URL', () => {
         },
       ],
     });
+  });
+
+  it('exposes projectText aligned with custom publicOrigin override and accepts exact 256KB replies', async () => {
+    const customOrigin = 'https://custom.allrice.test';
+    const port = createRunDeliveryPort(authority, {
+      publicOrigin: customOrigin,
+    });
+    const native = `[原型](/api/v1/files/${artifact.objectId}/download)`;
+    const projected = port.projectText(native);
+    expect(projected).toBe(
+      `[原型](${customOrigin}/api/v1/files/${artifact.objectId}/download)`,
+    );
+    expect((await port.check(makeCandidate(native, projected))).status).toBe(
+      'valid',
+    );
+
+    const suffix = `\n[ok](/api/v1/files/${artifact.objectId}/download)`;
+    const exact256k =
+      'x'.repeat(256_000 - Buffer.byteLength(suffix, 'utf8')) + suffix;
+    const exact256kProjected = port.projectText(exact256k);
+    expect(exact256kProjected).toBe(exact256k);
+    expect(
+      (await port.check(makeCandidate(exact256k, exact256kProjected))).status,
+    ).toBe('valid');
   });
 });

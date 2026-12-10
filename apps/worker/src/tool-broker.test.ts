@@ -9,7 +9,7 @@ import ExcelJS from 'exceljs';
 import { officeMediaTypes } from '@allrice/contracts';
 import { generateDeliverable } from './deliverable-generator.js';
 
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const {
   completeManagedBrowserTask,
@@ -134,6 +134,7 @@ function executionContext(): ExecutionContext {
 
 describe('Codex hosted search Tool Broker integration', () => {
   beforeEach(() => {
+    vi.stubEnv('ALLRICE_PUBLIC_URL', '');
     dispatchBridgeCommand.mockReset();
     createLocalFileOperation.mockReset();
     waitLocalCommandOperation.mockReset();
@@ -152,6 +153,10 @@ describe('Codex hosted search Tool Broker integration', () => {
     workbenchEnabled.mockReturnValue(false);
     registerManagedBrowserEvidenceArtifact.mockReset();
     startManagedBrowserTask.mockReset();
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
   });
 
   it('exposes search only through the outbound-network capability', () => {

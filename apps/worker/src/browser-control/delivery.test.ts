@@ -1,6 +1,10 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { BrowserObservationSchema } from '@allrice/contracts';
 import { browserScreenshotDelivery } from './delivery.js';
+
+beforeEach(() => {
+  vi.stubEnv('ALLRICE_PUBLIC_URL', '');
+});
 
 afterEach(() => {
   vi.unstubAllEnvs();

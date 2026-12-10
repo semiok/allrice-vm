@@ -41,9 +41,16 @@ describe('worker public origin configuration and managed download URLs', () => {
       'file:///etc/passwd',
       'ftp://allrice.bplabs.xyz',
       'https://user:pass@allrice.bplabs.xyz',
+      'https://@allrice.bplabs.xyz',
       'https://allrice.bplabs.xyz/subpath',
+      'https://allrice.bplabs.xyz/a/..',
+      'https://allrice.bplabs.xyz?',
       'https://allrice.bplabs.xyz?next=evil',
+      'https://allrice.bplabs.xyz#',
       'https://allrice.bplabs.xyz#frag',
+      'https:allrice.bplabs.xyz',
+      'https://allrice.bplabs.xyz\\foo',
+      'https://allrice\t.bplabs.xyz',
     ]) {
       expect(parseTrustedPublicOrigin(invalid)).toBeNull();
     }
@@ -63,7 +70,7 @@ describe('worker public origin configuration and managed download URLs', () => {
     expect(configuredManagedOrigins()).toEqual([]);
   });
 
-  it('constructs absolute managed download URLs when configured and relative URLs when unset', () => {
+  it('constructs absolute managed download URLs when configured, percent-encodes ASCII parentheses, and uses relative URLs when unset', () => {
     vi.stubEnv('ALLRICE_PUBLIC_URL', '');
     expect(
       managedFileDownloadUrl(objectId, { fileName: '发票审核原型.html' }),
@@ -83,20 +90,38 @@ describe('worker public origin configuration and managed download URLs', () => {
     expect(managedFileDownloadUrl(objectId)).toBe(
       `https://allrice.bplabs.xyz/api/v1/files/${objectId}/download`,
     );
+
+    const parenthesized = managedFileDownloadUrl(objectId, {
+      fileName: '1) 发票审核(终版.html',
+    });
+    expect(parenthesized).toContain('%29');
+    expect(parenthesized).toContain('%28');
+    expect(parenthesized).not.toMatch(/[()]/);
+    expect(new URL(parenthesized).searchParams.get('name')).toBe(
+      '1) 发票审核(终版.html',
+    );
   });
 
-  it('qualifies only safe relative /api/v1/files/ URLs and preserves foreign/unsafe URLs untouched', () => {
+  it('qualifies only canonical relative /api/v1/files/<uuid>/download URLs, normalizes legacy workspaceId query, and preserves unsafe/foreign URLs untouched', () => {
     vi.stubEnv('ALLRICE_PUBLIC_URL', 'https://allrice.bplabs.xyz');
-    const relative = `/api/v1/files/${objectId}/download?workspaceId=ws-1&name=demo.html`;
-    expect(qualifyManagedFileDownloadUrl(relative)).toBe(
-      `https://allrice.bplabs.xyz${relative}`,
-    );
+    const otherId = '00000000-0000-4000-8000-000000000099';
+    const relative = `/api/v1/files/${objectId}/download?workspaceId=ws-1&name=${encodeURIComponent('1) demo(2).html')}`;
+    const expectedAbsolute = `https://allrice.bplabs.xyz/api/v1/files/${objectId}/download?name=1%29%20demo%282%29.html`;
+    expect(qualifyManagedFileDownloadUrl(relative)).toBe(expectedAbsolute);
+    expect(
+      qualifyManagedFileDownloadUrl(`/api/v1/files/${objectId}/download`),
+    ).toBe(`https://allrice.bplabs.xyz/api/v1/files/${objectId}/download`);
 
     for (const untouched of [
       `https://evil.example/api/v1/files/${objectId}/download`,
       `//evil.example/api/v1/files/${objectId}/download`,
       'javascript:alert(1)',
       '/api/v1/files/../../etc/passwd',
+      `/api/v1/files/${objectId}/../${otherId}/download`,
+      `/api/v1/files/${objectId}/download#frag`,
+      `/api/v1/files/${objectId}/download?version=old`,
+      `/api/v1/files/not-a-uuid/download`,
+      ` /api/v1/files/${objectId}/download`,
       '/api/v1/other',
     ]) {
       expect(qualifyManagedFileDownloadUrl(untouched)).toBe(untouched);
@@ -113,9 +138,7 @@ describe('worker public origin configuration and managed download URLs', () => {
       ],
     };
     const qualified = qualifyArtifactDownloadUrls(payload);
-    expect(qualified.artifacts[0]!.downloadUrl).toBe(
-      `https://allrice.bplabs.xyz${relative}`,
-    );
+    expect(qualified.artifacts[0]!.downloadUrl).toBe(expectedAbsolute);
     expect(qualified.artifacts[1]!.downloadUrl).toBe(
       `https://evil.example/api/v1/files/${objectId}/download`,
     );

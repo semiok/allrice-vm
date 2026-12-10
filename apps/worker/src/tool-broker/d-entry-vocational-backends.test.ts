@@ -36,6 +36,7 @@ const origin = 'https://allrice.bplabs.xyz';
 
 beforeEach(() => {
   vi.resetAllMocks();
+  vi.stubEnv('ALLRICE_PUBLIC_URL', '');
 });
 
 afterEach(() => {
@@ -43,10 +44,10 @@ afterEach(() => {
 });
 
 describe('4.2 vocational backend downloadUrl origin qualification', () => {
-  it('emits full same-origin downloadUrl for workspace.export.create when ALLRICE_PUBLIC_URL is set and relative when unset', async () => {
+  it('emits full same-origin downloadUrl with Markdown-safe parentheses for workspace.export.create when ALLRICE_PUBLIC_URL is set and relative when unset', async () => {
     const objectId = id(10);
     const versionId = id(11);
-    const fileName = '发票审核原型.html';
+    const fileName = '1) 发票审核(终版.html';
     mocks.exportDEntryWorkspaceData.mockResolvedValue({
       version: { id: versionId, fileName, version: 1 },
       object: { id: objectId, checksum: 'sha256:' + 'a'.repeat(64) },
@@ -67,25 +68,32 @@ describe('4.2 vocational backend downloadUrl origin qualification', () => {
       claim: { tool: 'workspace.export.create' },
     } as unknown as Parameters<typeof prepareDEntryVocationalBackend>[0];
 
+    const expectedEncodedName = encodeURIComponent(fileName).replace(
+      /[()]/g,
+      (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`,
+    );
+
     vi.stubEnv('ALLRICE_PUBLIC_URL', origin);
     const dispatchAbsolute = await prepareDEntryVocationalBackend(input);
     expect(await dispatchAbsolute()).toMatchObject({
       objectId,
       versionId,
       fileName,
-      downloadUrl: `${origin}/api/v1/files/${objectId}/download?name=${encodeURIComponent(fileName)}`,
+      downloadUrl: `${origin}/api/v1/files/${objectId}/download?name=${expectedEncodedName}`,
     });
 
     vi.stubEnv('ALLRICE_PUBLIC_URL', '');
     const dispatchRelative = await prepareDEntryVocationalBackend(input);
     expect(await dispatchRelative()).toMatchObject({
-      downloadUrl: `/api/v1/files/${objectId}/download?name=${encodeURIComponent(fileName)}`,
+      downloadUrl: `/api/v1/files/${objectId}/download?name=${expectedEncodedName}`,
     });
   });
 
-  it('qualifies workspace.project artifact downloadUrls without mutating foreign links', async () => {
+  it('qualifies workspace.project artifact downloadUrls (normalizing legacy workspaceId) without mutating foreign links', async () => {
     const objectId = id(20);
-    const relativeUrl = `/api/v1/files/${objectId}/download?workspaceId=${id(2)}&name=bundle.zip`;
+    const foreignObjectId = id(22);
+    const relativeUrl = `/api/v1/files/${objectId}/download?workspaceId=${id(2)}&name=bundle(1).zip`;
+    const foreignUrl = `https://evil.example/api/v1/files/${foreignObjectId}/download`;
     mocks.executeDEntryProjectWorkspace.mockResolvedValue({
       project: { projectId: id(3) },
       sourceDigest: 'sha256:' + 'b'.repeat(64),
@@ -94,9 +102,17 @@ describe('4.2 vocational backend downloadUrl origin qualification', () => {
           artifactId: id(21),
           versionId: id(21),
           objectId,
-          fileName: 'bundle.zip',
+          fileName: 'bundle(1).zip',
           checksum: 'sha256:' + 'c'.repeat(64),
           downloadUrl: relativeUrl,
+        },
+        {
+          artifactId: id(23),
+          versionId: id(23),
+          objectId: foreignObjectId,
+          fileName: 'external.zip',
+          checksum: 'sha256:' + 'e'.repeat(64),
+          downloadUrl: foreignUrl,
         },
       ],
       executed: false,
@@ -127,7 +143,16 @@ describe('4.2 vocational backend downloadUrl origin qualification', () => {
     vi.stubEnv('ALLRICE_PUBLIC_URL', origin);
     const dispatch = await prepareDEntryVocationalBackend(input);
     expect(await dispatch()).toMatchObject({
-      artifacts: [{ objectId, downloadUrl: `${origin}${relativeUrl}` }],
+      artifacts: [
+        {
+          objectId,
+          downloadUrl: `${origin}/api/v1/files/${objectId}/download?name=bundle%281%29.zip`,
+        },
+        {
+          objectId: foreignObjectId,
+          downloadUrl: foreignUrl,
+        },
+      ],
     });
   });
 

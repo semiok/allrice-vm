@@ -1,11 +1,13 @@
 import { createRequire } from 'node:module';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { BrowserObservationSchema } from '@allrice/contracts';
 import { browserScreenshotDelivery } from '../browser-control/delivery.js';
+import { managedFileDownloadUrl } from '../config.js';
 import { normalizeAllRiceManagedFileLinks } from '../harness/dsh/tool-bridge.js';
 import { createDeliveryMarkup } from './markup.js';
 import {
   checkFinalDelivery,
+  ordinaryFileCitationCandidates,
   type DeliveryArtifact,
   type DeliverySnapshot,
 } from './policy.js';
@@ -134,6 +136,10 @@ function policyMeaning(
   };
 }
 
+beforeEach(() => {
+  vi.stubEnv('ALLRICE_PUBLIC_URL', '');
+});
+
 afterEach(() => {
   vi.unstubAllEnvs();
 });
@@ -240,7 +246,7 @@ describe('final-delivery managed link projection and real DSH MarkdownText rende
       `2. [转义斜杠](${origin}/api/v1/files/${doc.objectId}/download)`,
     );
     expect(projected).toContain(
-      `3. [带括号文件名](<${origin}/api/v1/files/${doc.objectId}/download?name=report(1).html> "最终版")`,
+      `3. [带括号文件名](${origin}/api/v1/files/${doc.objectId}/download?name=report%281%29.html "最终版")`,
     );
     expect(projected).toContain(
       `5. [![缩略图](${origin}/api/v1/files/${img.objectId}/download?name=preview.png)](${origin}/api/v1/files/${doc.objectId}/download)`,
@@ -266,7 +272,7 @@ describe('final-delivery managed link projection and real DSH MarkdownText rende
       `<a href="${origin}/api/v1/files/${doc.objectId}/download"`,
     );
     expect(html).toContain(
-      `<a href="${origin}/api/v1/files/${doc.objectId}/download?name=report(1).html"`,
+      `<a href="${origin}/api/v1/files/${doc.objectId}/download?name=report%281%29.html"`,
     );
 
     const facts = snapshot([doc, img]);
@@ -290,6 +296,14 @@ describe('final-delivery managed link projection and real DSH MarkdownText rende
       `[无协议双斜杠](//allrice.bplabs.xyz/api/v1/files/${file.objectId}/download)`,
       `[非法查询](/api/v1/files/${file.objectId}/download?version=old)`,
       `[锚点片段](/api/v1/files/${file.objectId}/download#x)`,
+      `[空白绕过](< https://evil.example/api/v1/files/${file.objectId}/download>)`,
+      `[反斜杠外域](/\\evil.example/api/v1/files/${file.objectId}/download)`,
+      `[双反斜杠外域](<\\\\\\\\evil.example/api/v1/files/${file.objectId}/download>)`,
+      `[反斜杠同源](</\\\\allrice.bplabs.xyz/api/v1/files/${file.objectId}/download>)`,
+      `[空白双斜杠](< //allrice.bplabs.xyz/api/v1/files/${file.objectId}/download>)`,
+      `[空白降级HTTP](< http://allrice.bplabs.xyz/api/v1/files/${file.objectId}/download>)`,
+      `[空白非标端口](< https://allrice.bplabs.xyz:8443/api/v1/files/${file.objectId}/download>)`,
+      `[制表符绕过](<ht\ttps://evil.example/api/v1/files/${file.objectId}/download>)`,
     ];
 
     for (const attack of attacks) {
@@ -298,22 +312,200 @@ describe('final-delivery managed link projection and real DSH MarkdownText rende
         publicOrigin: origin,
       });
       // None of the unsafe/foreign/invalid URLs are silently rewritten to trusted URLs.
-      expect(projected).toBe(candidate);
+      expect(projected, attack).toBe(candidate);
 
       const nativeResult = policyMeaning(candidate, facts, [origin]);
       const projectedResult = policyMeaning(projected, facts, [origin]);
-      expect(nativeResult.decision.status).toBe('invalid_response');
-      expect(projectedResult.decision.status).toBe('invalid_response');
+      expect(nativeResult.decision.status, attack).toBe('invalid_response');
+      expect(projectedResult.decision.status, attack).toBe('invalid_response');
       expect(
         projectedResult.decision.issues.map((issue) => issue.code),
+        attack,
       ).toContain('invalid_delivery_link');
-      expect(projectedResult.meaning).toBe(nativeResult.meaning);
+      expect(projectedResult.meaning, attack).toBe(nativeResult.meaning);
     }
 
     // DSH MarkdownText also renders javascript: links as inert text, never an anchor.
     const scriptHtml = await renderDshMarkdown('[脚本](javascript:alert(1))');
     expect(scriptHtml).not.toContain('<a ');
     expect(scriptHtml).not.toContain('javascript:');
+  });
+
+  it('preserves meaning(native) === meaning(projected) and intact DSH rendering for trailing backslashes, GFM table pipes, sandbox autolinks, and code/blockquote examples', async () => {
+    const file = artifact(60, 'invoice.html');
+    const facts = snapshot([file]);
+
+    // 1. Trailing backslash in unused definition & inline link.
+    const unusedDef = `[valid](/api/v1/files/${file.objectId}/download)\n\n[unused]: </api/v1/files/${id(998)}/download?name=a\\\\>`;
+    const projectedUnused = projectFinalDeliveryManagedLinks(unusedDef, {
+      publicOrigin: origin,
+    });
+    expect(projectedUnused).toContain(
+      `[unused]: <${origin}/api/v1/files/${id(998)}/download?name=a%5C>`,
+    );
+    expect(policyMeaning(projectedUnused, facts, [origin]).meaning).toBe(
+      policyMeaning(unusedDef, facts, [origin]).meaning,
+    );
+    expect(
+      policyMeaning(projectedUnused, facts, [origin]).decision.status,
+    ).toBe('valid');
+
+    const trailingBackslash = `[file](/api/v1/files/${file.objectId}/download?name=a\\\\)`;
+    const projectedBackslash = projectFinalDeliveryManagedLinks(
+      trailingBackslash,
+      { publicOrigin: origin },
+    );
+    expect(projectedBackslash).toBe(
+      `[file](${origin}/api/v1/files/${file.objectId}/download?name=a%5C)`,
+    );
+    const backslashHtml = await renderDshMarkdown(projectedBackslash);
+    expect(backslashHtml).toContain(
+      `<a href="${origin}/api/v1/files/${file.objectId}/download?name=a%5C"`,
+    );
+
+    // 2. GFM table cell with escaped pipe `\|` must stay inside the cell and keep image intact.
+    const tableMd = `| col1 |\n| --- |\n| ![ok](/api/v1/files/${file.objectId}/download?name=a\\|b) |`;
+    const projectedTable = projectFinalDeliveryManagedLinks(tableMd, {
+      publicOrigin: origin,
+    });
+    expect(projectedTable).toBe(
+      `| col1 |\n| --- |\n| ![ok](${origin}/api/v1/files/${file.objectId}/download?name=a%7Cb) |`,
+    );
+    expect(policyMeaning(projectedTable, facts, [origin]).meaning).toBe(
+      policyMeaning(tableMd, facts, [origin]).meaning,
+    );
+    const tableHtml = await renderDshMarkdown(projectedTable);
+    expect(tableHtml).toContain('<td><img ');
+    expect(tableHtml).toContain(
+      `src="${origin}/api/v1/files/${file.objectId}/download?name=a%7Cb" alt="ok"`,
+    );
+
+    // 3. CommonMark `<sandbox:/api/v1/files/...>` autolink + untouched code/blockquote examples.
+    const autolink = `<sandbox:/api/v1/files/${file.objectId}/download>`;
+    const projectedAutolinkWithOrigin = projectFinalDeliveryManagedLinks(
+      autolink,
+      { publicOrigin: origin },
+    );
+    expect(projectedAutolinkWithOrigin).toBe(
+      `<${origin}/api/v1/files/${file.objectId}/download>`,
+    );
+    expect(
+      policyMeaning(projectedAutolinkWithOrigin, facts, [origin]).meaning,
+    ).toBe(policyMeaning(autolink, facts, [origin]).meaning);
+    expect(await renderDshMarkdown(projectedAutolinkWithOrigin)).toContain(
+      `<a href="${origin}/api/v1/files/${file.objectId}/download"`,
+    );
+
+    const projectedAutolinkNoOrigin = projectFinalDeliveryManagedLinks(
+      autolink,
+      { publicOrigin: null },
+    );
+    expect(projectedAutolinkNoOrigin).toBe(autolink);
+    expect(policyMeaning(projectedAutolinkNoOrigin, facts, []).meaning).toBe(
+      policyMeaning(autolink, facts, []).meaning,
+    );
+
+    const codeAndQuote = [
+      `[真实链接](sandbox:/api/v1/files/${file.objectId}/download)`,
+      `\`sandbox:/api/v1/files/${file.objectId}/download\``,
+      '```txt',
+      `sandbox:/api/v1/files/${file.objectId}/download`,
+      '```',
+      `> [引用](sandbox:/api/v1/files/${file.objectId}/download)`,
+    ].join('\n');
+    const projectedCodeAndQuote = projectFinalDeliveryManagedLinks(
+      codeAndQuote,
+      { publicOrigin: origin },
+    );
+    expect(projectedCodeAndQuote).toContain(
+      `[真实链接](${origin}/api/v1/files/${file.objectId}/download)`,
+    );
+    expect(projectedCodeAndQuote).toContain(
+      `\`sandbox:/api/v1/files/${file.objectId}/download\``,
+    );
+    expect(projectedCodeAndQuote).toContain(
+      `\`\`\`txt\nsandbox:/api/v1/files/${file.objectId}/download\n\`\`\``,
+    );
+    expect(projectedCodeAndQuote).toContain(
+      `> [引用](sandbox:/api/v1/files/${file.objectId}/download)`,
+    );
+  });
+
+  it('never expands a valid near-256KB reply past MAX_TEXT_BYTES', () => {
+    const file = artifact(62, 'big.html');
+    const facts = snapshot([file]);
+    const suffix = `\n[ok](/api/v1/files/${file.objectId}/download)`;
+    const exact256k =
+      'a'.repeat(256_000 - Buffer.byteLength(suffix, 'utf8')) + suffix;
+    expect(Buffer.byteLength(exact256k, 'utf8')).toBe(256_000);
+
+    const projected = projectFinalDeliveryManagedLinks(exact256k, {
+      publicOrigin: origin,
+    });
+    expect(Buffer.byteLength(projected, 'utf8')).toBeLessThanOrEqual(256_000);
+    expect(projected).toBe(exact256k);
+    expect(ordinaryFileCitationCandidates(projected, markup, [origin])).toEqual(
+      [file.objectId],
+    );
+    const nativeResult = policyMeaning(exact256k, facts, [origin]);
+    const projectedResult = policyMeaning(projected, facts, [origin]);
+    expect(nativeResult.decision.status).toBe('valid');
+    expect(projectedResult.decision.status).toBe('valid');
+    expect(projectedResult.meaning).toBe(nativeResult.meaning);
+  });
+
+  it('keeps unbalanced ASCII parentheses in managedFileDownloadUrl clickable in real DSH MarkdownText without truncation', async () => {
+    const file = artifact(64, '1) 发票审核(终版.html');
+    const facts = snapshot([file]);
+    const url = managedFileDownloadUrl(file.objectId, {
+      fileName: file.fileName,
+      publicOrigin: origin,
+    });
+    const markdown = `[${file.fileName}](${url})`;
+    expect(
+      projectFinalDeliveryManagedLinks(markdown, { publicOrigin: origin }),
+    ).toBe(markdown);
+    expect(policyMeaning(markdown, facts, [origin]).decision.status).toBe(
+      'valid',
+    );
+    const html = await renderDshMarkdown(markdown);
+    expect(html).toContain(`<a href="${url}"`);
+    expect(html).toContain(`>${file.fileName}</a>`);
+    expect(html).not.toContain('.html)');
+  });
+
+  it('upgrades image URLs accurately without corrupting alt text containing nested links, autolinks, HTML attributes, or titles with ](', () => {
+    const img = artifact(66, 'chart.png');
+    const facts = snapshot([img]);
+    const cases = [
+      {
+        input: `![a [b](http://x/](bar))](/api/v1/files/${img.objectId}/download)`,
+        expected: `![a [b](http://x/](bar))](${origin}/api/v1/files/${img.objectId}/download)`,
+      },
+      {
+        input: `![<http://x/](bar)>](/api/v1/files/${img.objectId}/download)`,
+        expected: `![<http://x/](bar)>](${origin}/api/v1/files/${img.objectId}/download)`,
+      },
+      {
+        input: `![<span title="](bar)">](/api/v1/files/${img.objectId}/download)`,
+        expected: `![<span title="](bar)">](${origin}/api/v1/files/${img.objectId}/download)`,
+      },
+      {
+        input: `![alt](/api/v1/files/${img.objectId}/download "foo ](bar)")`,
+        expected: `![alt](${origin}/api/v1/files/${img.objectId}/download "foo ](bar)")`,
+      },
+    ];
+    for (const { input, expected } of cases) {
+      const projected = projectFinalDeliveryManagedLinks(input, {
+        publicOrigin: origin,
+      });
+      expect(projected, input).toBe(expected);
+      const nativeResult = policyMeaning(input, facts, [origin]);
+      const projectedResult = policyMeaning(projected, facts, [origin]);
+      expect(nativeResult.decision.status, input).toBe('valid');
+      expect(projectedResult.decision.status, input).toBe('valid');
+      expect(projectedResult.meaning, input).toBe(nativeResult.meaning);
+    }
   });
 
   it('preserves relative links when ALLRICE_PUBLIC_URL is unset for backward compatibility', () => {
