@@ -1803,6 +1803,25 @@ async function verifyNativeDelegationGrants(leased: boolean) {
             ...(kind === 'team' && { teamHistory: excludedTeamHistory }),
           };
         },
+        readReturnToolLease(agent, kind) {
+          if (
+            !leaseAvailable ||
+            (kind === 'team' && !teamLeaseAvailable) ||
+            (agent.id !== id &&
+              !(kind === 'subagent' && agent.id === subagentOnlyRoot)) ||
+            !delegationFence.returnHistory(agent)
+          )
+            return;
+          return {
+            epoch: kind === 'team' ? grant : subagentGrant,
+            blocked: receivingDelegation && kind === 'team',
+            signal: lifetime.signal,
+            ...(kind === 'subagent' && {
+              revocation: subagentRevocation?.signal,
+            }),
+            ...(kind === 'team' && { teamHistory: excludedTeamHistory }),
+          };
+        },
       }),
       subagents: {
         authority: subagentAuthority,
@@ -5999,6 +6018,533 @@ it('P1-13 Round 8 P2-1 & P2-3: SSE-fallback Team dispatch honors mid-flight SSE 
       await owner.dispose();
     }
   } finally {
+    lifetime.abort();
+    await ctx.fiber.dispose();
+    await rm(path, { recursive: true, force: true });
+  }
+}, 20_000);
+
+it('keeps Team and Subagent tool inventory stable across human -> teamReturn -> human without tool-registry churn while enforcing execution guards and revocation', async () => {
+  const path = await mkdtemp(join(tmpdir(), 'allrice-ant-return-stable-'));
+  const ctx = new Context();
+  const lifetime = new AbortController();
+  const id = SessionId(randomUUID());
+  const teamEpoch = randomUUID();
+  const subagentEpoch = randomUUID();
+  const teamExecute = vi.fn(async () => ({ colleagues: [] }));
+  const subagentExecute = vi.fn(async () => 'subagent-ran');
+  const humanExecute = vi.fn(async () => 'human-ran');
+  try {
+    await ctx.plugin(AgentRegistry);
+    await ctx.plugin(jsonl, { root: path, compression: 'none' });
+    await ctx.plugin(SessionStore);
+    await ctx.plugin(SessionProjectionRegistry);
+    await ctx.plugin(SystemPrompt, {});
+    await ctx.plugin(ToolRuntime, {});
+    await ctx.plugin(LlmRuntime);
+    await ctx.plugin(AgentLoop, {});
+    ctx.provide('sessionController', {
+      async inspect(
+        targetId: SessionId,
+      ): ReturnType<Context['sessionController']['inspect']> {
+        const session = ctx.sessions.get(targetId);
+        if (!session) throw Error('Missing test session');
+        return {
+          meta: session.header,
+          inheritedEventCount: session.inheritedEventCount,
+          events: session.snapshotEvents(),
+        };
+      },
+    } as Context['sessionController']);
+
+    const delegationFence = createAccountDelegationToolFence();
+    ctx.on(
+      'agent/inbox/claimed',
+      ({ agent, message, turn }) =>
+        delegationFence.claimed(agent, message, turn),
+      { global: true },
+    );
+    ctx.on(
+      'session/event',
+      (session, event) => {
+        if (event.type !== 'turn/end') return;
+        const agent = ctx.agents.get(session.id);
+        if (agent?.session === session)
+          delegationFence.finished(agent, event.data.turn);
+      },
+      { global: true },
+    );
+
+    let activeTeamEpoch: string | null = teamEpoch;
+    const activeSubagentEpoch: string | null = subagentEpoch;
+    const records = new Map<string, ReturnType<AntCollabStore['get']>>();
+    let toolContext: Context | undefined;
+    await ctx.inject(['tools', 'agents'], (scope) => {
+      toolContext = scope;
+    });
+    if (!toolContext) throw Error('Missing tool context');
+    const ant = createAccountAntCollab(
+      toolContext,
+      {
+        createScope,
+        delegationTool: () => ({
+          name: DEntryDelegationToolName,
+          description: 'Delegate work to team members.',
+          parameters: { type: 'object', additionalProperties: true },
+          output: {
+            schema: { type: 'object' },
+            render: (_args, value) => [
+              { type: 'text', text: JSON.stringify(value) },
+            ],
+          },
+          execute: teamExecute,
+        }),
+      },
+      {
+        get: (epochId) => records.get(epochId),
+        hasEnabled: (_root, except) =>
+          [...records].some(([k, v]) => k !== except && v?.enabled),
+        available: () => true,
+        async ensureAvailable() {},
+        isUnconfirmed: () => false,
+        async reconcile() {},
+        async compareAndSet(_root, epochId, expected, value) {
+          expect(records.get(epochId)?.revision ?? 0).toBe(expected);
+          records.set(epochId, value);
+        },
+      },
+      {
+        signal: lifetime.signal,
+        readGrant: async (rootId) => (rootId === id ? activeTeamEpoch : null),
+      },
+    );
+
+    const subagentTool = defineTool({
+      name: 'subagent',
+      description: 'Spawn an ordinary native subagent.',
+      parameters: {},
+      output: {
+        schema: { type: 'string' },
+        render: (_args, value) => [{ type: 'text', text: value }],
+      },
+      execute: subagentExecute,
+    });
+    const memoryTool = defineTool({
+      name: 'mcp__allrice__memory_read',
+      description: 'Read employee memory.',
+      parameters: {},
+      output: {
+        schema: { type: 'string' },
+        render: (_args, value) => [{ type: 'text', text: value }],
+      },
+      execute: humanExecute,
+    });
+    ctx.tools.register(subagentTool);
+    ctx.tools.register(memoryTool);
+
+    const subagentAuthority = createAccountSubagentAuthority(
+      ctx,
+      async (sessionId) => (sessionId === id ? activeSubagentEpoch : null),
+    );
+    const binding = {
+      organizationId: randomUUID(),
+      workspaceId: randomUUID(),
+      personId: randomUUID(),
+      vmId: randomUUID(),
+      employeeInstanceId: randomUUID(),
+      threadId: randomUUID(),
+      nativeWorkspaceId: randomUUID(),
+      nativeSessionId: id,
+      parentNativeSessionId: null,
+      cwd: path,
+      preset: {
+        employeeRevision: 1,
+        employeeVersionId: randomUUID(),
+        agentPreset: 'fixture-preset',
+      },
+    };
+    const leaseGeneration = randomUUID();
+    const leaseBinding = {
+      nativeSessionId: id,
+      parentNativeSessionId: null,
+      cwd: path,
+      preset: binding.preset,
+    };
+    let leaseController:
+      ReadableStreamDefaultController<Uint8Array> | undefined;
+    const leaseEncoder = new TextEncoder();
+    const leaseOpened = deferred<void>();
+    const toolLeases = createAccountToolLeases({
+      generation: leaseGeneration,
+      z,
+      lifetime: lifetime.signal,
+      matches: (agent, frameBinding) =>
+        agent.id === frameBinding.nativeSessionId,
+      teamChanged(agent) {
+        const grant = toolLeases.read(agent, 'team');
+        if (!grant) return;
+        const mounted = ant.mountGrant(agent);
+        if ((mounted?.epoch ?? null) === grant.epoch) return;
+        return ant.restoreFromLease(agent, () =>
+          toolLeases.read(agent, 'team') === grant ? grant.epoch : undefined,
+        );
+      },
+      async open(_id, signal) {
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            leaseController = controller;
+            signal.addEventListener(
+              'abort',
+              () => {
+                try {
+                  controller.close();
+                } catch {
+                  // Stream already closed.
+                }
+              },
+              { once: true },
+            );
+            leaseOpened.resolve();
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: {
+            'content-type': accountToolLeaseContent,
+            [accountToolLeaseClock]: '10000',
+          },
+        });
+      },
+    });
+    const pushLease = async (frame: {
+      team: string | null;
+      subagent: string | null;
+      delegationActive: boolean;
+      returnSubagent?: string | null;
+    }) => {
+      await leaseOpened.promise;
+      leaseController!.enqueue(
+        leaseEncoder.encode(
+          JSON.stringify({
+            type: 'snapshot',
+            generation: leaseGeneration,
+            binding: leaseBinding,
+            expiresAt: 10_000 + accountToolLeaseMs,
+            ...frame,
+          }) + '\n',
+        ),
+      );
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    };
+
+    const prepareTeamModelRequest = installAccountEmployeeToolGuard(ctx, {
+      admitted: () => new Map([[memoryTool.name, memoryTool]]),
+      delegationDepthOf: (agent) => agent.session.header.delegationDepth ?? 0,
+      antCollab: ant,
+      joinContextSections,
+      readToolTurn(sessionId) {
+        const agent = ctx.agents.get(sessionId as SessionId);
+        return agent && delegationFence.blocks(agent) ? 'other' : 'human';
+      },
+      appendAccountHistory(session, record) {
+        appendPluginRecord(session, accountHistoryRecord, record);
+      },
+      teamReturnHistory: delegationFence.returnHistory,
+      readToolLease(agent, kind) {
+        return delegationFence.blocks(agent)
+          ? undefined
+          : toolLeases.read(agent, kind);
+      },
+      waitForToolLease: async (agent, signal) => {
+        if (!delegationFence.blocks(agent))
+          await toolLeases.ready(agent, signal);
+      },
+      readReturnToolLease(agent, kind) {
+        if (!delegationFence.returnHistory(agent)) return;
+        if (kind === 'subagent') {
+          const projected = toolLeases.read(agent, 'return-subagent');
+          if (projected) return projected;
+          const live = toolLeases.read(agent, 'subagent');
+          return live && !live.blocked ? live : undefined;
+        }
+        return toolLeases.read(agent, kind);
+      },
+      waitForReturnToolLease: async (agent, signal) => {
+        if (delegationFence.returnHistory(agent))
+          await toolLeases.ready(agent, signal);
+      },
+      subagents: {
+        authority: subagentAuthority,
+        definitions: new Map([[subagentTool.name, subagentTool]]),
+      },
+      readCurrent: async () => ({
+        binding,
+        revoked: lifetime.signal,
+      }),
+      current: new AsyncLocalStorage(),
+      lifetime: lifetime.signal,
+    });
+
+    type ToolCallSpec = { id: ToolCallId; name: string; arguments: string };
+    let nextCalls: ToolCallSpec[] | undefined;
+    const outboundRequests: GatewayModelInput[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url: unknown, init?: RequestInit) => {
+        outboundRequests.push(
+          JSON.parse(String(init?.body)) as GatewayModelInput,
+        );
+        if (nextCalls) {
+          const callsToEmit = nextCalls;
+          nextCalls = undefined;
+          return new Response(
+            [
+              ...callsToEmit.flatMap((call, index) => [
+                { type: 'block-start', index, blockType: 'tool-call' },
+                {
+                  type: 'tool-call-delta',
+                  index,
+                  id: call.id,
+                  name: call.name,
+                  argumentsDelta: call.arguments,
+                },
+                {
+                  type: 'block-end',
+                  index,
+                  block: { type: 'tool-call', ...call },
+                },
+              ]),
+              { type: 'finish', reason: { kind: 'tool-calls' } },
+            ]
+              .map((item) => JSON.stringify(item))
+              .join('\n') + '\n',
+          );
+        }
+        return new Response(
+          [
+            { type: 'block-start', index: 0, blockType: 'text' },
+            { type: 'text-delta', index: 0, text: 'ok' },
+            {
+              type: 'block-end',
+              index: 0,
+              block: { type: 'text', text: 'ok' },
+            },
+            { type: 'finish', reason: { kind: 'stop' } },
+          ]
+            .map((item) => JSON.stringify(item))
+            .join('\n') + '\n',
+        );
+      }),
+    );
+    ctx.llm.registerAdapter(
+      ['fixture'],
+      new GatewayLlmAdapter('http://fixture.invalid/v1/stream', 'test', {
+        provider: 'fixture',
+        model: 'model',
+        modelInfo: {
+          provider: 'fixture',
+          id: 'model',
+          name: 'Fixture',
+          toolUpdate: 'in-history',
+        },
+        async prepareTeamModelRequest(request) {
+          const prepared = await prepareTeamModelRequest?.(request, undefined, {
+            tools: true,
+          });
+          return prepared ?? { request };
+        },
+        resolveCallReference: async () => 'a'.repeat(43),
+      }),
+    );
+
+    const owner = await ctx.agents.create({
+      sessionId: id,
+      agentOptions: { provider: 'fixture', model: 'model' },
+    });
+    try {
+      toolLeases.watch(owner.agent);
+      await pushLease({
+        team: activeTeamEpoch,
+        subagent: activeSubagentEpoch,
+        delegationActive: false,
+      });
+      await ant.set(id, { enabled: true, revision: 0 }, teamEpoch);
+
+      // Turn 1: human turn establishing Team + Subagent + Memory tools.
+      owner.agent.send(
+        createUserMessage({
+          content: [{ type: 'text', text: '请委派团队处理任务。' }],
+          source: { kind: 'user' },
+        }),
+        'next-turn',
+        true,
+      );
+      await owner.agent.whenIdle();
+      const afterTurn1Seq = owner.agent.session.seq;
+      const turn1HeaderNames = (
+        owner.agent.session.requestHeader()?.tools ?? []
+      )
+        .map(({ name }) => name)
+        .sort();
+      expect(turn1HeaderNames).toEqual(
+        [DEntryDelegationToolName, subagentTool.name, memoryTool.name].sort(),
+      );
+
+      // Turn 2: teamReturn turn with real production watch-tool-grants frame
+      // (delegationActive: true, subagent: null, returnSubagent: epoch).
+      await pushLease({
+        team: activeTeamEpoch,
+        subagent: null,
+        returnSubagent: activeSubagentEpoch,
+        delegationActive: true,
+      });
+      const returnScope = randomUUID();
+      const returnReqId = randomUUID() as SessionRequestId;
+      delegationFence.prepare(id, returnScope, returnReqId, {
+        teamEpoch,
+        runId: randomUUID(),
+        preferenceRevision: ant.read(id).revision,
+        memberIds: [randomUUID()],
+      });
+      const teamCallId = ToolCallId(randomUUID());
+      const subagentCallId = ToolCallId(randomUUID());
+      const memoryCallId = ToolCallId(randomUUID());
+      nextCalls = [
+        { id: teamCallId, name: DEntryDelegationToolName, arguments: '{}' },
+        { id: subagentCallId, name: subagentTool.name, arguments: '{}' },
+        { id: memoryCallId, name: memoryTool.name, arguments: '{}' },
+      ];
+      owner.agent.send(
+        createUserMessage({
+          content: [{ type: 'text', text: teamReturnInstruction }],
+          source: {
+            kind: 'user',
+            rpcId: returnReqId,
+            principal: { kind: 'allrice-d-entry', scopeId: returnScope },
+          } as never,
+        }),
+        'next-turn',
+        true,
+      );
+      await owner.agent.whenIdle();
+
+      // Outbound LLM request during teamReturn must strip Team & Subagent tools.
+      const returnOutboundNames = (outboundRequests.at(-1)?.tools ?? []).map(
+        ({ name }) => name,
+      );
+      expect(returnOutboundNames).not.toContain(DEntryDelegationToolName);
+      expect(returnOutboundNames).not.toContain(subagentTool.name);
+
+      // Every forbidden tool call during teamReturn must fail at execution guard.
+      expect(
+        owner.agent.session
+          .snapshotEvents()
+          .findLast(({ type }) => type === 'turn/end')?.data,
+      ).toMatchObject({ reason: { kind: 'completed' } });
+      for (const callId of [teamCallId, subagentCallId, memoryCallId]) {
+        const resultEvent = owner.agent.session
+          .snapshotEvents()
+          .find(
+            (event) =>
+              event.type === 'tool/result' &&
+              event.data.message.toolCallId === callId,
+          );
+        expect(
+          resultEvent?.type === 'tool/result' &&
+            resultEvent.data.message.isError,
+        ).toBe(true);
+      }
+      expect(teamExecute).not.toHaveBeenCalled();
+      expect(subagentExecute).not.toHaveBeenCalled();
+      expect(humanExecute).not.toHaveBeenCalled();
+
+      // Turn 3: next human turn (lease returns to delegationActive: false).
+      await pushLease({
+        team: activeTeamEpoch,
+        subagent: activeSubagentEpoch,
+        delegationActive: false,
+      });
+      owner.agent.send(
+        createUserMessage({
+          content: [{ type: 'text', text: '收到，继续下一步。' }],
+          source: { kind: 'user' },
+        }),
+        'next-turn',
+        true,
+      );
+      await owner.agent.whenIdle();
+
+      // Zero tool-registry churn events across Turn 1 -> Turn 2 -> Turn 3!
+      const churnEvents = owner.agent.session
+        .snapshotEvents()
+        .filter(
+          (event) =>
+            event.seq > afterTurn1Seq &&
+            event.type === 'developer/message' &&
+            event.data.message.source.kind === 'tool-registry',
+        );
+      expect(churnEvents).toEqual([]);
+      const turn3OutboundNames = (outboundRequests.at(-1)?.tools ?? []).map(
+        ({ name }) => name,
+      );
+      expect(turn3OutboundNames).toContain(DEntryDelegationToolName);
+      expect(turn3OutboundNames).toContain(subagentTool.name);
+      expect(turn3OutboundNames).toContain(memoryTool.name);
+
+      // Turn 4: real Team revocation before a teamReturn crops Team immediately.
+      const beforeRevokeSeq = owner.agent.session.seq;
+      activeTeamEpoch = null;
+      await pushLease({
+        team: null,
+        subagent: null,
+        returnSubagent: activeSubagentEpoch,
+        delegationActive: true,
+      });
+      const revokeScope = randomUUID();
+      const revokeReqId = randomUUID() as SessionRequestId;
+      delegationFence.prepare(id, revokeScope, revokeReqId, {
+        teamEpoch,
+        runId: randomUUID(),
+        preferenceRevision: ant.read(id).revision,
+        memberIds: [randomUUID()],
+      });
+      owner.agent.send(
+        createUserMessage({
+          content: [{ type: 'text', text: teamReturnInstruction }],
+          source: {
+            kind: 'user',
+            rpcId: revokeReqId,
+            principal: { kind: 'allrice-d-entry', scopeId: revokeScope },
+          } as never,
+        }),
+        'next-turn',
+        true,
+      );
+      await owner.agent.whenIdle();
+      const revokeRemovals = owner.agent.session
+        .snapshotEvents()
+        .filter(
+          (event) =>
+            event.seq > beforeRevokeSeq &&
+            event.type === 'developer/message' &&
+            event.data.message.source.kind === 'tool-registry',
+        )
+        .flatMap((event) =>
+          event.type === 'developer/message'
+            ? event.data.message.content.filter(
+                (block) => block.type === 'tool-removal',
+              )
+            : [],
+        )
+        .map((block) => block.toolName);
+      expect(revokeRemovals).toContain(DEntryDelegationToolName);
+      expect(revokeRemovals).not.toContain(subagentTool.name);
+    } finally {
+      await owner.dispose();
+      await toolLeases.close();
+    }
+  } finally {
+    vi.unstubAllGlobals();
     lifetime.abort();
     await ctx.fiber.dispose();
     await rm(path, { recursive: true, force: true });

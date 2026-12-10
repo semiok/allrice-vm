@@ -706,13 +706,14 @@ export async function apply(ctx: Context, config: Configuration) {
   )) as typeof NativeSession;
   const subagentAuthority = createAccountSubagentAuthority(
     ctx,
-    (id, signal, forExecution) =>
+    (id, signal, forExecution, returnProjection) =>
       readAccountGuestSubagentGrant(
         config,
         id,
         AbortSignal.any([signal, closing.signal]),
         z,
         forExecution,
+        returnProjection,
       ),
   );
   const guest = await createStageAAccountGuest(ctx, {
@@ -1026,6 +1027,20 @@ export async function apply(ctx: Context, config: Configuration) {
           : toolLeases.read(agent, kind),
       waitForToolLease: async (agent, signal) => {
         if (!delegationFence.blocks(agent))
+          await toolLeases.ready(agent, signal);
+      },
+      readReturnToolLease: (agent, kind) => {
+        if (!delegationFence.returnHistory(agent)) return;
+        if (kind === 'subagent') {
+          const projected = toolLeases.read(agent, 'return-subagent');
+          if (projected) return projected;
+          const live = toolLeases.read(agent, 'subagent');
+          return live && !live.blocked ? live : undefined;
+        }
+        return toolLeases.read(agent, kind);
+      },
+      waitForReturnToolLease: async (agent, signal) => {
+        if (delegationFence.returnHistory(agent))
           await toolLeases.ready(agent, signal);
       },
       appendAccountHistory: (session, record) =>

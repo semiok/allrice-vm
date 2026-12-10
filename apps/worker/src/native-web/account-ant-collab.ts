@@ -1008,6 +1008,26 @@ export function createAccountAntCollab(
     await draining.get(root.id)?.removed;
   }
 
+  async function returnGrant(agent: Agent, caller: AbortSignal) {
+    if (!mounted.size && !draining.size) return;
+    const root = rootOf(agent);
+    if (!root) return;
+    const owner = mounted.get(root.id);
+    if (owner) {
+      const signal = AbortSignal.any([caller, active.signal]);
+      const grant = await presentGrant(root.id, signal);
+      signal.throwIfAborted();
+      if (grant === undefined) return;
+      if (grant !== owner.epoch) retire(root.id, owner);
+      else if (mounted.get(root.id) === owner) {
+        const definitions = owner.scope.definitions(agent);
+        if (definitions?.size)
+          return { epoch: grant, definitions, signal: owner.scope.signal };
+      }
+    }
+    await draining.get(root.id)?.removed;
+  }
+
   return {
     read,
     readReturnPreference,
@@ -1034,6 +1054,7 @@ export function createAccountAntCollab(
       if (root) return restore(root.id, signal, undefined, leasedEpoch);
     },
     liveGrant,
+    returnGrant,
     async restoreAfterReadFailure(agent: Agent, signal: AbortSignal) {
       if (!store) return false;
       const root = rootOf(agent);

@@ -41,17 +41,29 @@ import ToolRuntime, {
   type ToolExecutionInput,
 } from '@deepseek-ai/dsh-tools';
 import { expect, it, vi } from 'vitest';
+import { z } from 'zod';
 import { deferred } from '../../../../packages/model-gateway/src/gateway.fixture.js';
+import {
+  AccountToolLeaseUnconfirmedError,
+  createAccountToolLeases,
+} from './account-capabilities/team-lease.js';
+import {
+  accountToolLeaseClock,
+  accountToolLeaseContent,
+  accountToolLeaseMs,
+} from './account-capabilities/team-lease-wire.js';
 import {
   accountEmployeePresetTools,
   accountEmployeeToolPromptProof,
   accountWebSearchProof,
   createAccountScheduleMutationQueue,
+  createAccountSubagentAuthority,
   installAccountEmployeeToolGuard,
   installAccountEmployeeTools,
   loadAccountEmployeeToolModules,
   type AccountToolTurn,
 } from './account-employee-tool-guard.js';
+import { DEntryDelegationToolName } from './account-delegation-wire.js';
 import { accountGuestProviderProof } from './account-terminal-provider.js';
 import { requireAccountGuestProviders } from './production-account-control.js';
 import { createAccountBrandMedia } from './account-brand-media.js';
@@ -357,10 +369,16 @@ it('keeps the 16 published schemas through a Team return and fences their execut
     session: {
       header: {},
       requestHeader: () => ({ tools: last }),
+      snapshotEvents: () => [],
     },
   } as unknown as Agent;
   Object.defineProperty(agent, 'ctx', { value: createScope(ctx, agent).ctx });
   ctx.provide('agents', { get: () => agent } as unknown as Context['agents']);
+  ctx.provide('sessionController', {
+    async inspect() {
+      return { meta: {}, inheritedEventCount: 0, events: [] };
+    },
+  } as unknown as Context['sessionController']);
   let turn: AccountToolTurn = 'human';
   const notice = createUserMessage({
     source: { kind: 'user' },
@@ -427,6 +445,459 @@ it('keeps the 16 published schemas through a Team return and fences their execut
       last.filter(({ name }) => !name.includes('__vocational_')),
     );
   } finally {
+    await ctx.fiber.dispose();
+  }
+});
+
+it('retains Team, Subagent, BrandMedia, and human schemas through a Team return while blocking execution and cropping revocations', async () => {
+  const { ctx } = await createToolRuntime();
+  await ctx.plugin(SkillRegistry);
+  const lifetime = new AbortController();
+  const execute = vi.fn(async () => 'dispatched');
+  const makeTool = (name: string) => {
+    const definition = defineTool({
+      name,
+      description: name,
+      parameters: {},
+      output: {
+        schema: { type: 'string' },
+        render: (_args, text) => [{ type: 'text', text }],
+      },
+      execute,
+    });
+    ctx.tools.register(definition);
+    return definition;
+  };
+  const teamDefs = new Map(
+    [
+      DEntryDelegationToolName,
+      'spawn_teammate',
+      'team_task_create',
+      'team_task_list',
+    ].map((name) => [name, makeTool(name)]),
+  );
+  const subagentDefs = new Map(
+    ['subagent', 'list_agents'].map((name) => [name, makeTool(name)]),
+  );
+  const memoryTool = makeTool('mcp__allrice__memory_read');
+  const vocationalTool = makeTool(
+    'mcp__allrice__vocational_author_personal_skill',
+  );
+  const brandReadName = accountBrandMediaDescriptor.readTool.name;
+
+  let last: GenerateOptions['tools'];
+  const agent = {
+    id: SessionId(randomUUID()),
+    session: {
+      header: {},
+      requestHeader: () => ({ tools: last }),
+      snapshotEvents: () => [],
+    },
+  } as unknown as Agent;
+  Object.defineProperty(agent, 'ctx', { value: createScope(ctx, agent).ctx });
+  ctx.provide('agents', { get: () => agent } as unknown as Context['agents']);
+  ctx.provide('sessionController', {
+    async inspect() {
+      return { meta: {}, inheritedEventCount: 0, events: [] };
+    },
+  } as unknown as Context['sessionController']);
+
+  const turn: AccountToolTurn = 'human';
+  let delegationBlocked = false;
+  let teamReturnActive = false;
+  let teamEpoch: string | null = randomUUID();
+  let subagentEpoch: string | null = randomUUID();
+  let brandGrant: string | null = 'brand-grant-1';
+  let simulateLeaseDrop = false;
+  const notice = createUserMessage({
+    source: { kind: 'user' },
+    content: [{ type: 'text', text: '团队任务已经完成，请汇总。' }],
+  });
+
+  const generation = randomUUID();
+  const leaseBinding = {
+    nativeSessionId: agent.id,
+    parentNativeSessionId: null,
+    cwd: '/work/employees/return-stable',
+    preset: {
+      employeeRevision: 1,
+      employeeVersionId: randomUUID(),
+      agentPreset: 'fixture-preset',
+    },
+  };
+  let leaseController: ReadableStreamDefaultController<Uint8Array> | undefined;
+  const encoder = new TextEncoder();
+  const leaseOpened = deferred<void>();
+  const toolLeases = createAccountToolLeases({
+    generation,
+    z,
+    lifetime: lifetime.signal,
+    matches: (target, frameBinding) =>
+      target.id === frameBinding.nativeSessionId,
+    teamChanged() {},
+    async open(_id, signal) {
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          leaseController = controller;
+          signal.addEventListener(
+            'abort',
+            () => {
+              try {
+                controller.close();
+              } catch {
+                // Stream already closed.
+              }
+            },
+            { once: true },
+          );
+          leaseOpened.resolve();
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: {
+          'content-type': accountToolLeaseContent,
+          [accountToolLeaseClock]: '10000',
+        },
+      });
+    },
+  });
+  const pushLease = async (frame: {
+    team: string | null;
+    subagent: string | null;
+    delegationActive: boolean;
+    returnSubagent?: string | null;
+  }) => {
+    await leaseOpened.promise;
+    leaseController!.enqueue(
+      encoder.encode(
+        JSON.stringify({
+          type: 'snapshot',
+          generation,
+          binding: leaseBinding,
+          expiresAt: 10_000 + accountToolLeaseMs,
+          ...frame,
+        }) + '\n',
+      ),
+    );
+    await delay(10);
+  };
+  toolLeases.watch(agent);
+
+  const brandMedia = createAccountBrandMedia(
+    ctx,
+    {
+      rootKind: () => 'ordinary',
+      input: () => notice.id,
+      grant: async () =>
+        turn === 'human' && !delegationBlocked ? brandGrant : null,
+      read: async () => {
+        execute();
+        return { ok: true };
+      },
+    },
+    lifetime.signal,
+    accountBrandMediaDescriptor,
+  );
+  const subagentAuthority = createAccountSubagentAuthority(
+    ctx,
+    async (_id, _signal, _forExecution, returnProjection) =>
+      delegationBlocked
+        ? returnProjection && teamReturnActive
+          ? subagentEpoch
+          : null
+        : subagentEpoch,
+  );
+  const waitForToolLease = vi.fn(async (target: Agent, signal: AbortSignal) => {
+    if (!delegationBlocked) await toolLeases.ready(target, signal);
+  });
+
+  try {
+    const prepare = installAccountEmployeeToolGuard(ctx, {
+      admitted: () => new Map([[memoryTool.name, memoryTool]]),
+      brandMedia,
+      vocational: {
+        definition: (_agent, name) =>
+          name === vocationalTool.name ? vocationalTool : undefined,
+        definitions: () => [vocationalTool],
+        refresh: async () => true,
+      },
+      antCollab: {
+        definition: (_agent, name) =>
+          teamEpoch ? teamDefs.get(name) : undefined,
+        definitions: () => (teamEpoch ? teamDefs : undefined),
+        liveDefinitions: async () => (teamEpoch ? teamDefs : undefined),
+        liveGrant: async () =>
+          teamEpoch
+            ? {
+                epoch: teamEpoch,
+                signal: lifetime.signal,
+                definitions: teamDefs,
+              }
+            : undefined,
+        returnGrant: async () =>
+          teamEpoch
+            ? {
+                epoch: teamEpoch,
+                signal: lifetime.signal,
+                definitions: teamDefs,
+              }
+            : undefined,
+        mountGrant: () =>
+          teamEpoch
+            ? {
+                epoch: teamEpoch,
+                signal: lifetime.signal,
+                definitions: teamDefs,
+              }
+            : undefined,
+        allowsReturnHistory: () => true,
+        isRelay: () => false,
+        restoreAfterReadFailure: async () => false,
+        executeTool: async (_a, _n, signal, dispatch) => dispatch(signal),
+      },
+      subagents: {
+        authority: subagentAuthority,
+        definitions: subagentDefs,
+      },
+      joinContextSections,
+      readToolTurn: () => (delegationBlocked ? 'other' : turn),
+      readToolLease: (target, kind) =>
+        delegationBlocked ? undefined : toolLeases.read(target, kind),
+      waitForToolLease,
+      readReturnToolLease: (target, kind) => {
+        if (!teamReturnActive || simulateLeaseDrop) return undefined;
+        if (kind === 'subagent') {
+          const projected = toolLeases.read(target, 'return-subagent');
+          if (projected) return projected;
+          const live = toolLeases.read(target, 'subagent');
+          return live && !live.blocked ? live : undefined;
+        }
+        return toolLeases.read(target, kind);
+      },
+      waitForReturnToolLease: async (target, signal) => {
+        if (!teamReturnActive) return;
+        if (simulateLeaseDrop) throw new AccountToolLeaseUnconfirmedError();
+        await toolLeases.ready(target, signal);
+      },
+      teamReturnHistory: () =>
+        teamReturnActive ? { notice, claims: {} } : undefined,
+      delegationDepthOf: () => 0,
+      readCurrent: vi.fn(),
+      current: new AsyncLocalStorage(),
+      lifetime: lifetime.signal,
+    });
+
+    const assemble = (signal = lifetime.signal) =>
+      ctx.systemPrompt.assemble({ scope: agent, agent, signal });
+
+    // Turn 1: human turn establishes full tool inventory via real lease snapshot.
+    await pushLease({
+      team: teamEpoch,
+      subagent: subagentEpoch,
+      delegationActive: false,
+    });
+    last = (await assemble()).tools;
+    const expectedAll = [
+      ...teamDefs.keys(),
+      ...subagentDefs.keys(),
+      brandReadName,
+      memoryTool.name,
+      vocationalTool.name,
+    ].sort();
+    expect(last.map(({ name }) => name).sort()).toEqual(expectedAll);
+
+    // Turn 2: real production teamReturnToLead watch-tool-grants snapshot:
+    // delegationActive: true (team blocked: true), subagent: null,
+    // returnSubagent: subagentEpoch.
+    delegationBlocked = true;
+    teamReturnActive = true;
+    await pushLease({
+      team: teamEpoch,
+      subagent: null,
+      returnSubagent: subagentEpoch,
+      delegationActive: true,
+    });
+    expect(toolLeases.read(agent, 'team')).toMatchObject({
+      epoch: teamEpoch,
+      blocked: true,
+    });
+    expect(toolLeases.read(agent, 'subagent')).toMatchObject({
+      epoch: null,
+      blocked: true,
+    });
+    expect(toolLeases.read(agent, 'return-subagent')).toMatchObject({
+      epoch: subagentEpoch,
+      blocked: true,
+    });
+    waitForToolLease.mockClear();
+    const returnSignal = new AbortController().signal;
+    const returnAssembled = (await assemble(returnSignal)).tools;
+    expect(returnAssembled).toEqual(last);
+    // teamReturn must not invoke the prompt-turn waitForToolLease path.
+    expect(waitForToolLease).not.toHaveBeenCalled();
+
+    const teamPrepared = await prepare?.({
+      provider: 'openai-codex',
+      model: 'gpt-6.2-sol',
+      sessionId: agent.id,
+      signal: returnSignal,
+      messages: [notice],
+      tools: returnAssembled,
+    });
+    const outboundAfterTeam = teamPrepared!.request;
+    const outboundBrand = await brandMedia.prepare(
+      outboundAfterTeam,
+      joinContextSections,
+    );
+    const outboundNames = (outboundBrand.request.tools ?? []).map(
+      ({ name }) => name,
+    );
+    for (const forbidden of [
+      ...teamDefs.keys(),
+      ...subagentDefs.keys(),
+      brandReadName,
+    ]) {
+      expect(outboundNames).not.toContain(forbidden);
+    }
+
+    for (const name of expectedAll) {
+      expect(
+        await ctx.tools.execute({
+          name,
+          agent,
+          arguments: {},
+          callId: ToolCallId(randomUUID()),
+          signal: returnSignal,
+        }),
+      ).toMatchObject({ isError: true });
+    }
+    expect(execute).not.toHaveBeenCalled();
+
+    // Turn 2b: transient SSE lease gap during teamReturn still preserves
+    // schemas via bounded read-only fallback (returnGrant + returnProjection).
+    simulateLeaseDrop = true;
+    expect((await assemble()).tools).toEqual(last);
+    simulateLeaseDrop = false;
+
+    // Turn 3: next human turn matches Turn 1 & Turn 2 with zero diff.
+    delegationBlocked = false;
+    teamReturnActive = false;
+    await pushLease({
+      team: teamEpoch,
+      subagent: subagentEpoch,
+      delegationActive: false,
+    });
+    const nextHuman = (await assemble()).tools;
+    expect(nextHuman).toEqual(last);
+
+    // Turn 4: BrandMedia revocation before teamReturn still strips outbound
+    // and rejects execution on teamReturn, and crops on the next human turn.
+    brandGrant = null;
+    delegationBlocked = true;
+    teamReturnActive = true;
+    await pushLease({
+      team: teamEpoch,
+      subagent: null,
+      returnSubagent: subagentEpoch,
+      delegationActive: true,
+    });
+    const revokedBrandReturnSignal = new AbortController().signal;
+    const revokedBrandReturnTools = (await assemble(revokedBrandReturnSignal))
+      .tools;
+    const revokedBrandOutbound = await brandMedia.prepare(
+      (await prepare?.({
+        provider: 'openai-codex',
+        model: 'gpt-6.2-sol',
+        sessionId: agent.id,
+        signal: revokedBrandReturnSignal,
+        messages: [notice],
+        tools: revokedBrandReturnTools,
+      }))!.request,
+      joinContextSections,
+    );
+    expect(
+      (revokedBrandOutbound.request.tools ?? []).map(({ name }) => name),
+    ).not.toContain(brandReadName);
+    expect(
+      await ctx.tools.execute({
+        name: brandReadName,
+        agent,
+        arguments: {},
+        callId: ToolCallId(randomUUID()),
+        signal: revokedBrandReturnSignal,
+      }),
+    ).toMatchObject({ isError: true });
+    delegationBlocked = false;
+    teamReturnActive = false;
+    await pushLease({
+      team: teamEpoch,
+      subagent: subagentEpoch,
+      delegationActive: false,
+    });
+    expect((await assemble()).tools.map(({ name }) => name)).not.toContain(
+      brandReadName,
+    );
+    brandGrant = 'brand-grant-1';
+    last = (await assemble()).tools;
+
+    // Turn 5: real Team revocation during teamReturn crops Team immediately.
+    delegationBlocked = true;
+    teamReturnActive = true;
+    const savedTeamEpoch = teamEpoch;
+    teamEpoch = null;
+    await pushLease({
+      team: null,
+      subagent: null,
+      returnSubagent: subagentEpoch,
+      delegationActive: true,
+    });
+    const afterTeamRevoke = (await assemble()).tools.map(({ name }) => name);
+    for (const name of teamDefs.keys()) {
+      expect(afterTeamRevoke).not.toContain(name);
+    }
+    expect(afterTeamRevoke).toContain('subagent');
+    expect(afterTeamRevoke).toContain(brandReadName);
+
+    // Turn 6: real Subagent revocation during teamReturn crops Subagent immediately.
+    const savedSubagentEpoch = subagentEpoch;
+    subagentEpoch = null;
+    await pushLease({
+      team: null,
+      subagent: null,
+      returnSubagent: null,
+      delegationActive: true,
+    });
+    const afterSubagentRevoke = (await assemble()).tools.map(
+      ({ name }) => name,
+    );
+    for (const name of subagentDefs.keys()) {
+      expect(afterSubagentRevoke).not.toContain(name);
+    }
+
+    // Turn 7: non-return colleague delegation (no returnSubagent) still strips
+    // Team, Subagent, and human tools.
+    teamEpoch = savedTeamEpoch;
+    subagentEpoch = savedSubagentEpoch;
+    teamReturnActive = false;
+    await pushLease({
+      team: teamEpoch,
+      subagent: null,
+      delegationActive: true,
+    });
+    expect(toolLeases.read(agent, 'return-subagent')).toBeUndefined();
+    const plainDelegation = (await assemble()).tools.map(({ name }) => name);
+    for (const name of [
+      ...teamDefs.keys(),
+      ...subagentDefs.keys(),
+      memoryTool.name,
+      vocationalTool.name,
+    ]) {
+      expect(plainDelegation).not.toContain(name);
+    }
+  } finally {
+    lifetime.abort();
+    await toolLeases.close();
     await ctx.fiber.dispose();
   }
 });
@@ -1596,6 +2067,7 @@ it.each([
   'account-employee-tool-prompt-v13',
   'account-employee-tool-prompt-v14',
   'account-employee-tool-prompt-v15',
+  'account-employee-tool-prompt-v16',
 ])(
   'joins a retained Guest that has current follow providers but old model tool prompts (%s)',
   async (oldToolPrompt) => {

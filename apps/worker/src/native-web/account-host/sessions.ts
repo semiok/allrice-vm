@@ -76,18 +76,30 @@ export async function readCurrentAccountGuestSessionOrigin(
     : read();
 }
 
-export async function readActiveDelegationTask(
+export async function readActiveDelegationState(
   tx: Parameters<typeof assertDEntryA2WriteOpen>[0],
   session: DEntryEmployeeSessionBinding,
 ) {
   const [delegated] = await tx<
-    { id: string }[]
-  >`select id from allrice_d_entry_task_queue
+    { id: string; teamReturn: boolean }[]
+  >`select id, coalesce(input->>'teamReturnToLead' = 'true', false) as "teamReturn"
+      from allrice_d_entry_task_queue
       where person_id=${session.personId} and organization_id=${session.organizationId}
         and vm_id=${session.vmId} and native_session_id=${session.nativeSessionId}
         and source='delegation' and state in ('dispatching','running','recovering','uncertain')
+      order by coalesce(input->>'teamReturnToLead' = 'true', false) asc, position asc
       limit 1`;
-  return delegated?.id;
+  return {
+    taskId: delegated?.id,
+    teamReturnOnly: Boolean(delegated?.teamReturn),
+  };
+}
+
+export async function readActiveDelegationTask(
+  tx: Parameters<typeof assertDEntryA2WriteOpen>[0],
+  session: DEntryEmployeeSessionBinding,
+) {
+  return (await readActiveDelegationState(tx, session)).taskId;
 }
 
 export async function hasActiveDelegation(
@@ -126,6 +138,7 @@ export function readAccountGuestSubagentGrant(
   session: DEntryEmployeeSessionBinding,
   transaction?: Parameters<typeof assertDEntryA2WriteOpen>[0],
   signal?: AbortSignal,
+  returnProjection?: true,
 ) {
   const read = async (tx: Parameters<typeof assertDEntryA2WriteOpen>[0]) => {
     await assertDEntryA2WriteOpen(
@@ -134,8 +147,12 @@ export function readAccountGuestSubagentGrant(
       transaction && { pinRoot: true, signal },
     );
     // An A4 Team delivery or return reserves a delegation Run. A native
-    // subagent can wake the root after that Run's turn has ended.
-    if (await hasActiveDelegation(tx, session)) return { epoch: null };
+    // subagent can wake the root after that Run's turn has ended. Only a
+    // read-only teamReturn transcript projection may confirm whether the
+    // root's subagent grant is still enabled; execution stays fenced.
+    const delegation = await readActiveDelegationState(tx, session);
+    if (delegation.taskId && !(returnProjection && delegation.teamReturnOnly))
+      return { epoch: null };
     return {
       epoch: await readSubagentPluginGrant(
         tx,
@@ -182,7 +199,11 @@ export async function readAccountGuestSession(
       binding,
       peerEmployeeIds,
       vocational: await readAccountGuestVocational(
-        { ...input, readVocational },
+        {
+          ...input,
+          readVocational,
+          projection: request.vocational === 'projection',
+        },
         tx,
       ),
     };
@@ -211,7 +232,7 @@ export async function readAccountGuestSession(
 }
 
 export async function readAccountGuestVocational(
-  input: Omit<SessionRead, 'request'>,
+  input: Omit<SessionRead, 'request'> & { projection?: boolean },
   tx: Transaction,
 ) {
   const { session, adapter, signal, requestId } = input;
@@ -222,7 +243,12 @@ export async function readAccountGuestVocational(
     return [];
   // These managed tools require a directly adopted human prompt. A queued
   // colleague turn uses its own narrower authority and must not advertise them.
-  if (await hasActiveDelegation(tx, session)) return [];
+  // During a teamReturnToLead transcript projection (never execution), keep
+  // reflecting the employee's live enabled vocational tools so the session
+  // tool registry stays stable and real revocations still crop immediately.
+  const delegation = await readActiveDelegationState(tx, session);
+  if (delegation.taskId && !(input.projection && delegation.teamReturnOnly))
+    return [];
   const readVocational = input.readVocational ?? readActiveOfficialSkills;
   const { skills } = await readVocational(
     // The authenticated Host already proved the native session. Project

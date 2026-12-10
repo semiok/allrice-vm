@@ -383,10 +383,25 @@ function wrapSchedule(
   };
 }
 
+/** Scope native schedule_create card title (14/20) and subtitle/deleted status
+ * (12/18) through pure CSS without mutating React-managed nodes or patching
+ * DSH bundles. */
+export function bindScheduleCreateCardScope(root: HTMLElement) {
+  const scopeClass = styles.scheduleCardScope;
+  if (!scopeClass) return () => {};
+  root.classList.add(scopeClass);
+  return () => {
+    root.classList.remove(scopeClass);
+  };
+}
+
 /** Keep native slot, catalog state, and action callbacks. Replace only the
  * navigation callback and add the read-only owner presentation. */
 export function bindEmployeeAutomations(ctx: Context, navigation: Navigation) {
   ctx.inject(['slots', 'layout'], (scope) => {
+    if (typeof document !== 'undefined' && document.body) {
+      scope.effect(() => bindScheduleCreateCardScope(document.body));
+    }
     function decorate(name: 'main' | 'sidebar.right.pane.tab', key: string) {
       return scope.slots.inject(name, () => {
         let active = true;

@@ -206,7 +206,7 @@ function withoutHumanAccountTools(
 }
 
 export const accountEmployeeToolPromptProof =
-  'account-employee-tool-prompt-v16';
+  'account-employee-tool-prompt-v17';
 export const accountWebSearchProof = 'account-managed-web-search-v1';
 
 /** An ordinary activation carries its original grant only for the lifetime
@@ -217,6 +217,7 @@ export function createAccountSubagentAuthority(
     id: string,
     signal: AbortSignal,
     forExecution?: true,
+    returnProjection?: true,
   ) => Promise<string | null>,
 ) {
   const parentCall = new AsyncLocalStorage<{
@@ -1282,11 +1283,15 @@ export function installAccountEmployeeToolGuard(
       | 'restoreAfterReadFailure'
       | 'executeTool'
     > &
-      Partial<Pick<ReturnType<typeof createAccountAntCollab>, 'read'>>;
+      Partial<
+        Pick<ReturnType<typeof createAccountAntCollab>, 'read' | 'returnGrant'>
+      >;
     joinContextSections?: typeof joinContextSections;
     vocational?: VocationalRegistration;
     readToolLease?: ReadAccountToolLease;
     waitForToolLease?(agent: Agent, signal: AbortSignal): Promise<void>;
+    readReturnToolLease?: ReadAccountToolLease;
+    waitForReturnToolLease?(agent: Agent, signal: AbortSignal): Promise<void>;
     appendAccountHistory?: AppendAccountHistory;
     readTeamReturnNotices?: ReadTeamReturnNotices;
     teamReturnHistory?(agent: Agent): ActiveAccountTeamReturn | undefined;
@@ -1372,6 +1377,7 @@ export function installAccountEmployeeToolGuard(
       options.brandMedia?.definition(agent, name) === definition
     )
       return { agent, definition, ant: false, subagent: false };
+    if (options.teamReturnHistory?.(agent)) return null;
     if (ordinarySubagentDefinition(agent, name) === definition)
       return { agent, definition, ant: false, subagent: true };
     if (
@@ -1714,6 +1720,10 @@ export function installAccountEmployeeToolGuard(
       vocationalDone: boolean;
     }
   >();
+  const retainedTeamReturnSignals = new WeakMap<
+    AbortSignal,
+    { agent: Agent; tools: readonly ToolSchema[] }
+  >();
   type TeamDispatch = {
     epoch: string;
     agent: Agent;
@@ -1829,7 +1839,20 @@ export function installAccountEmployeeToolGuard(
       const turn = agent && options.readToolTurn?.(agent.id);
       const automated =
         isAutomatedToolTurn(turn) || (agent && goalRound(agent));
-      const retainBrandReader = automated || turn === 'mixed';
+      const aiRoot = agent && options.brandMedia?.isAiRoot(agent);
+      const special = automated || aiRoot;
+      const teamReturn =
+        agent &&
+        !special &&
+        turn === 'other' &&
+        options.teamReturnHistory?.(agent);
+      // Keep previously published BrandMedia reader schemas for transcript
+      // stability on automated/mixed/teamReturn turns (matching scheduled
+      // turns): listening/assembled stay empty so outbound requests strip the
+      // tool and approved()/execute() deny execution; the next human turn
+      // re-reads the live grant and crops any revocation immediately.
+      const retainBrandReader =
+        automated || turn === 'mixed' || Boolean(teamReturn);
       const before = agent && options.antCollab?.definitions(agent);
       if (
         agent &&
@@ -1844,15 +1867,8 @@ export function installAccountEmployeeToolGuard(
       )
         return ctx.systemPrompt.assemble(context);
       const active = signal ?? options.lifetime;
-      const aiRoot = agent && options.brandMedia?.isAiRoot(agent);
-      const special = automated || aiRoot;
       const humanTools =
         !special && (!options.readToolTurn || turn === 'human');
-      const teamReturn =
-        agent &&
-        !special &&
-        turn === 'other' &&
-        options.teamReturnHistory?.(agent);
       const returningVocational =
         agent &&
         teamReturn &&
@@ -1872,9 +1888,9 @@ export function installAccountEmployeeToolGuard(
         options.delegationDepthOf(agent) === 0
       ) {
         const caller = readSignal ?? active;
-        const prepared =
-          options.preparedVocational?.(context) ??
-          (returningVocational ? 'projection' : undefined);
+        const prepared = returningVocational
+          ? 'projection'
+          : options.preparedVocational?.(context);
         // A negotiated projection fallback uses the cancellable short reader.
         // Standalone assembly and live disclosure keep their original budget.
         const reading =
@@ -1969,7 +1985,43 @@ export function installAccountEmployeeToolGuard(
           }
         }
       }
-      if (agent && !special && usesToolLease(agent) && !carriedPrompt) {
+      const canRetainReturnProtected = Boolean(
+        agent &&
+        teamReturn &&
+        scope === agent &&
+        agent.session?.header?.parentSession === undefined &&
+        options.delegationDepthOf(agent) === 0 &&
+        options.joinContextSections !== undefined,
+      );
+      if (
+        canRetainReturnProtected &&
+        agent &&
+        options.waitForReturnToolLease &&
+        !carriedPrompt
+      ) {
+        try {
+          await options.waitForReturnToolLease(agent, active);
+        } catch (error) {
+          if (!(error instanceof AccountToolLeaseUnconfirmedError)) throw error;
+        }
+        const mounted = options.antCollab?.definitions(agent);
+        if (mounted && mounted !== before) {
+          reassembledPrompts.set(context, {
+            leaseUnconfirmed,
+            fallbackTeam,
+            fallbackSubagentEpoch,
+            vocationalDone: true,
+          });
+          return ctx.systemPrompt.assemble(context);
+        }
+      }
+      if (
+        agent &&
+        !special &&
+        !teamReturn &&
+        usesToolLease(agent) &&
+        !carriedPrompt
+      ) {
         await confirmPromptLease(agent);
         const mounted = options.antCollab?.definitions(agent);
         if (mounted && mounted !== before) {
@@ -1999,7 +2051,7 @@ export function installAccountEmployeeToolGuard(
       const delegated = options.delegationDepthOf(agent) > 0;
       const subagents = options.subagents?.authority;
       const childEpoch = subagents?.childEpoch(agent.id);
-      const useLease = !special && usesToolLease(agent);
+      const useLease = !special && !teamReturn && usesToolLease(agent);
       if (
         useLease &&
         !leaseUnconfirmed &&
@@ -2018,6 +2070,7 @@ export function installAccountEmployeeToolGuard(
         signal &&
         scope === agent &&
         !special &&
+        !teamReturn &&
         (!delegated || childEpoch)
           ? useLease
             ? subagentLease && !subagentLease.signal.aborted
@@ -2062,19 +2115,20 @@ export function installAccountEmployeeToolGuard(
         } else subagentAssemblies.delete(signal);
       }
       const liveTeamState = useLease ? observeTeamLease(agent) : undefined;
-      const live = special
-        ? undefined
-        : useLease
-          ? liveTeamState?.confirmed
-            ? leasedTeam(agent)
-            : leaseUnconfirmed
-              ? !liveTeamState?.raw ||
-                (!liveTeamState.raw.blocked &&
-                  liveTeamState.raw.epoch === fallbackTeam?.epoch)
-                ? fallbackTeam
-                : undefined
-              : leasedTeam(agent)
-          : await teamDisclosure(agent, active);
+      const live =
+        special || teamReturn
+          ? undefined
+          : useLease
+            ? liveTeamState?.confirmed
+              ? leasedTeam(agent)
+              : leaseUnconfirmed
+                ? !liveTeamState?.raw ||
+                  (!liveTeamState.raw.blocked &&
+                    liveTeamState.raw.epoch === fallbackTeam?.epoch)
+                  ? fallbackTeam
+                  : undefined
+                : leasedTeam(agent)
+            : await teamDisclosure(agent, active);
       const grant = useLease || before === live?.definitions ? live : undefined;
       const team = grant?.definitions;
       const baseTools =
@@ -2118,10 +2172,107 @@ export function installAccountEmployeeToolGuard(
         teamReturn && !delegated && scope === agent
           ? publishedHumanSchemas(agent)
           : [];
-      const retained = retainedHuman.filter(({ name }) => !known.has(name));
+      let retainedReturnTeam: readonly ToolSchema[] = [];
+      let retainedReturnSubagent: readonly ToolSchema[] = [];
+      if (canRetainReturnProtected) {
+        const headerTools = agent.session?.requestHeader?.()?.tools ?? [];
+        const returnTeamMount = options.antCollab?.mountGrant(agent);
+        const returnTeamLease = options.readReturnToolLease?.(agent, 'team');
+        let returnTeamGranted = false;
+        if (returnTeamMount && !returnTeamMount.signal.aborted) {
+          if (
+            returnTeamLease &&
+            !returnTeamLease.signal.aborted &&
+            !returnTeamLease.mounting?.()
+          ) {
+            // During teamReturnToLead, watch-tool-grants sends delegationActive:
+            // true (blocked: true) alongside the live team epoch (null on real
+            // revocation). Execution stays blocked by approved() and outbound
+            // stripping; transcript retention checks only live epoch ownership.
+            returnTeamGranted =
+              returnTeamLease.epoch !== null &&
+              returnTeamLease.epoch === returnTeamMount.epoch;
+          } else if (options.antCollab?.returnGrant) {
+            const bounded = AbortSignal.any([
+              active,
+              AbortSignal.timeout(1_500),
+            ]);
+            const liveReturnTeam = await options.antCollab
+              .returnGrant(agent, bounded)
+              .catch(() => {
+                active.throwIfAborted();
+                return undefined;
+              });
+            returnTeamGranted = Boolean(
+              liveReturnTeam &&
+              !liveReturnTeam.signal.aborted &&
+              liveReturnTeam.epoch === returnTeamMount.epoch,
+            );
+          } else if (!options.readReturnToolLease && !readToolLease) {
+            returnTeamGranted = true;
+          }
+        }
+        if (returnTeamGranted && returnTeamMount) {
+          retainedReturnTeam = headerTools.filter((schema) => {
+            if (!isAccountAntCollabTool(schema.name)) return false;
+            const definition = returnTeamMount.definitions.get(schema.name);
+            return Boolean(
+              definition &&
+              ctx.tools.get(schema.name, agent) === definition &&
+              matchesSchema(schema, definition),
+            );
+          });
+        }
+        if (subagents) {
+          let returnSubagentGranted = false;
+          const returnSubagentLease = options.readReturnToolLease?.(
+            agent,
+            'subagent',
+          );
+          if (returnSubagentLease && !returnSubagentLease.signal.aborted) {
+            returnSubagentGranted = returnSubagentLease.epoch !== null;
+          } else if (signal) {
+            const bounded = AbortSignal.any([
+              signal,
+              AbortSignal.timeout(1_500),
+            ]);
+            const grantEpoch = await subagents
+              .readGrant(agent.id, bounded, undefined, true)
+              .catch(() => {
+                signal.throwIfAborted();
+                return null;
+              });
+            returnSubagentGranted = Boolean(grantEpoch);
+          }
+          if (returnSubagentGranted) {
+            retainedReturnSubagent = headerTools.filter((schema) => {
+              if (!isSubagentTool(schema.name)) return false;
+              const definition = ordinarySubagentDefinition(agent, schema.name);
+              return Boolean(
+                definition &&
+                ctx.tools.get(schema.name, agent) === definition &&
+                matchesSchema(schema, definition),
+              );
+            });
+          }
+        }
+      }
+      const retainedReturnProtected = [
+        ...retainedReturnTeam,
+        ...retainedReturnSubagent,
+      ];
+      const retained = [...retainedHuman, ...retainedReturnProtected].filter(
+        ({ name }) => !known.has(name),
+      );
       if (signal) {
         if (grant) assemblies.set(signal, { agent, ...grant });
         else assemblies.delete(signal);
+        if (retainedReturnProtected.length)
+          retainedTeamReturnSignals.set(signal, {
+            agent,
+            tools: retainedReturnProtected,
+          });
+        else retainedTeamReturnSignals.delete(signal);
       }
       return {
         ...prompt,
@@ -2154,6 +2305,10 @@ export function installAccountEmployeeToolGuard(
           )
             return false;
           if (retainedHumanTool) return true;
+          const retainedReturnTool = retainedReturnProtected.some((prior) =>
+            matchesSchema(schema, prior),
+          );
+          if (retainedReturnTool) return true;
           const managed = managedDefinition(agent, schema.name);
           const vocational =
             scope === agent && humanTools && !delegated
@@ -2226,6 +2381,23 @@ export function installAccountEmployeeToolGuard(
         ) {
           yield* next();
           return;
+        }
+        if (request.signal && !request.purpose && options.joinContextSections) {
+          const retainedReturn = retainedTeamReturnSignals.get(request.signal);
+          if (
+            retainedReturn &&
+            retainedReturn.agent.id === request.sessionId &&
+            !dispatches.has(request.signal) &&
+            options.teamReturnHistory?.(retainedReturn.agent) &&
+            candidates.every((schema) =>
+              retainedReturn.tools.some((prior) =>
+                matchesSchema(schema, prior),
+              ),
+            )
+          ) {
+            yield* next();
+            return;
+          }
         }
         if (!request.signal || request.purpose) throw Error(unavailable);
         const proof = assemblies.get(request.signal);
@@ -3597,6 +3769,8 @@ export async function installAccountEmployeeTools(
     vocational?: VocationalRegistration;
     readToolLease?: ReadAccountToolLease;
     waitForToolLease?(agent: Agent, signal: AbortSignal): Promise<void>;
+    readReturnToolLease?: ReadAccountToolLease;
+    waitForReturnToolLease?(agent: Agent, signal: AbortSignal): Promise<void>;
     appendAccountHistory?: AppendAccountHistory;
     readTeamReturnNotices?: ReadTeamReturnNotices;
     teamReturnHistory?(agent: Agent): ActiveAccountTeamReturn | undefined;
@@ -3620,7 +3794,9 @@ export async function installAccountEmployeeTools(
       | 'restoreAfterReadFailure'
       | 'executeTool'
     > &
-      Partial<Pick<ReturnType<typeof createAccountAntCollab>, 'read'>>;
+      Partial<
+        Pick<ReturnType<typeof createAccountAntCollab>, 'read' | 'returnGrant'>
+      >;
   } & AssemblyReads,
 ) {
   const current = new AsyncLocalStorage<ShellAuthority>();
@@ -3637,6 +3813,8 @@ export async function installAccountEmployeeTools(
     vocational: input.vocational,
     readToolLease: input.readToolLease,
     waitForToolLease: input.waitForToolLease,
+    readReturnToolLease: input.readReturnToolLease,
+    waitForReturnToolLease: input.waitForReturnToolLease,
     appendAccountHistory: input.appendAccountHistory,
     readTeamReturnNotices: input.readTeamReturnNotices,
     teamReturnHistory: input.teamReturnHistory,

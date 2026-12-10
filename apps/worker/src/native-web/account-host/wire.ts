@@ -171,7 +171,10 @@ export const reverseRequest = z.discriminatedUnion('command', [
   z.strictObject({
     command: z.literal('read-subagent-grant'),
     generation: z.uuid(),
-    args: z.strictObject({ id: nativeId }),
+    args: z.strictObject({
+      id: nativeId,
+      returnProjection: z.literal(true).optional(),
+    }),
   }),
   z.strictObject({
     command: z.literal('brand-media'),

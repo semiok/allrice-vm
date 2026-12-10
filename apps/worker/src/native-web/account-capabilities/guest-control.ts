@@ -346,11 +346,12 @@ export async function readAccountGuestSubagentGrant(
   caller: AbortSignal,
   z: typeof Zod,
   forExecution?: true,
+  returnProjection?: true,
 ) {
   const response = await readAccountGuestToolGrant(
     config,
     'read-subagent-grant',
-    { id },
+    { id, ...(returnProjection && !forExecution && { returnProjection }) },
     caller,
     // A live tool keeps its existing, shorter authority lease. Let a healthy
     // read finish within that lease, even if little time remains for retry.

@@ -27,7 +27,7 @@ import {
   type TeamReturnNotice,
 } from '../account-capabilities/team-lease-wire.js';
 import type { AccountHostReverseCall } from './reverse-envelope.js';
-import { readActiveDelegationTask } from './sessions.js';
+import { readActiveDelegationState } from './sessions.js';
 import { denied, type Entry } from './state.js';
 
 const activeWindowMs = 30_000;
@@ -318,7 +318,8 @@ export async function streamAccountToolGrants(
             pinRoot: true,
             signal: locked,
           });
-          const delegated = await readActiveDelegationTask(tx, binding);
+          const delegation = await readActiveDelegationState(tx, binding);
+          const delegated = delegation.taskId;
           check();
           const delegationActive = delegated !== undefined;
           const project = <T>(read: (source: typeof tx) => Promise<T>) =>
@@ -337,6 +338,12 @@ export async function streamAccountToolGrants(
             : await project((read) =>
                 readSubagentPluginGrant(read, binding, 'bounded', locked),
               );
+          check();
+          const returnSubagent = delegation.teamReturnOnly
+            ? await project((read) =>
+                readSubagentPluginGrant(read, binding, 'bounded', locked),
+              )
+            : undefined;
           check();
           // Cold clients recover legacy report origins in this opening
           // snapshot under the same Host pin used for their grants.
@@ -374,6 +381,7 @@ export async function streamAccountToolGrants(
             expiresAt,
             team,
             subagent,
+            ...(returnSubagent !== undefined && { returnSubagent }),
             ...(team &&
               history?.epoch === team && { teamHistory: history.excluded }),
             delegationActive,

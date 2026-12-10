@@ -702,6 +702,49 @@ suite(
     );
 
     it.each([1440, 390])(
+      'renders ScheduleCreateCard title at 14px/20px and subtitle at 12px/18px at %ipx',
+      async (width) => {
+        const f = await fixture(width);
+        try {
+          await f.page
+            .getByRole('button', { name: '创建回执', exact: true })
+            .click();
+          const card = f.page.locator('[data-tool="schedule_create"]');
+          await card.waitFor();
+          const typography = await card.evaluate((element) => {
+            const body = element.querySelector(
+              ':scope > div > span:nth-child(2)',
+            );
+            const title = body?.children.item(0);
+            const subtitle = body?.children.item(1);
+            if (
+              !(title instanceof HTMLElement) ||
+              !(subtitle instanceof HTMLElement)
+            )
+              return null;
+            const titleStyle = getComputedStyle(title);
+            const subtitleStyle = getComputedStyle(subtitle);
+            return {
+              titleFontSize: titleStyle.fontSize,
+              titleLineHeight: titleStyle.lineHeight,
+              subtitleFontSize: subtitleStyle.fontSize,
+              subtitleLineHeight: subtitleStyle.lineHeight,
+            };
+          });
+          expect(typography).toEqual({
+            titleFontSize: '14px',
+            titleLineHeight: '20px',
+            subtitleFontSize: '12px',
+            subtitleLineHeight: '18px',
+          });
+          expect(f.errors).toEqual([]);
+        } finally {
+          await f.close();
+        }
+      },
+    );
+
+    it.each([1440, 390])(
       'shows legacy history read-only, allows pause/delete, and never resumes or starts work at %ipx',
       async (width) => {
         const f = await fixture(width);

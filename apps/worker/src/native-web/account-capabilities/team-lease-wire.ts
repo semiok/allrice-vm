@@ -61,6 +61,7 @@ export type AccountToolLeaseFrame =
       expiresAt: number;
       team?: string | null;
       subagent?: string | null;
+      returnSubagent?: string | null;
       teamHistory?: AccountTeamHistoryExclusion;
       delegationActive: boolean;
       returnNotices?: TeamReturnNotice[];
@@ -89,6 +90,7 @@ export function accountToolLeaseFrameSchema(z: typeof Zod) {
       expiresAt: z.number().nonnegative(),
       team: z.uuid().nullable().optional(),
       subagent: z.uuid().nullable().optional(),
+      returnSubagent: z.uuid().nullable().optional(),
       teamHistory: z
         .strictObject({
           subjects: z.array(z.uuid()).max(accountTeamHistoryExclusionLimit),

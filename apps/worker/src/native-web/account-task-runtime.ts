@@ -128,6 +128,33 @@ function retryableAccountObservation(error: unknown): boolean {
   );
 }
 
+export function promptAcceptanceRpcResult(receipt: {
+  nativeAccepted: boolean;
+  state: string;
+}) {
+  if (receipt.nativeAccepted)
+    return { ok: true as const, value: { accepted: true as const } };
+  if (receipt.state === 'cancelled')
+    return {
+      ok: false as const,
+      error: {
+        code: 'gateway/cancelled',
+        message: 'ENTRY_TASK_CANCELLED',
+        details: {},
+      },
+    };
+  if (['uncertain', 'failed'].includes(receipt.state))
+    return {
+      ok: false as const,
+      error: {
+        code: 'gateway/unavailable',
+        message: 'ENTRY_ACTION_UNAVAILABLE',
+        details: {},
+      },
+    };
+  return undefined;
+}
+
 /** One dispatcher per authenticated A3 generation. The Guest supplies native
  * evidence and inbox operations. A5 uses the same writer for Run attribution. */
 export function createAccountTaskRuntime(input: {
@@ -729,24 +756,12 @@ export function createAccountTaskRuntime(input: {
             submitted.requestId,
           );
           active.throwIfAborted();
-          if (receipt.nativeAccepted)
+          const result = promptAcceptanceRpcResult(receipt);
+          if (result)
             return Response.json({
               type: 'server-response',
               rpcId: message.rpcId,
-              result: { ok: true, value: { accepted: true } },
-            });
-          if (['uncertain', 'failed', 'cancelled'].includes(receipt.state))
-            return Response.json({
-              type: 'server-response',
-              rpcId: message.rpcId,
-              result: {
-                ok: false,
-                error: {
-                  code: 'gateway/unavailable',
-                  message: 'ENTRY_ACTION_UNAVAILABLE',
-                  details: {},
-                },
-              },
+              result,
             });
           await wake.wait(revision, undefined, active);
         }
