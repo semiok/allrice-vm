@@ -1,5 +1,10 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
+import {
+  configuredPublicOrigin,
+  managedFileDownloadUrl,
+  parseTrustedPublicOrigin,
+} from '../config.js';
 import { parseDshToolCall } from '../harness/dsh/tool-bridge.js';
 import { createDeliveryMarkup } from './markup.js';
 import {
@@ -43,6 +48,8 @@ export interface RepairInspection {
 export function createDeliveryRepairInspection(input: {
   nativeSessionId: string;
   scope: DeliveryScope;
+  managedOrigins?: readonly string[];
+  publicOrigin?: string | null;
   read(candidate?: string): Promise<DeliverySnapshot>;
   assertAuthority(): Promise<void>;
 }) {
@@ -54,6 +61,18 @@ export function createDeliveryRepairInspection(input: {
       Buffer.byteLength(candidate.text, 'utf8') > 256_000
     )
       throw Error('FINAL_DELIVERY_REPAIR_IDENTITY_MISMATCH');
+    const resolvedPublicOrigin =
+      input.publicOrigin !== undefined
+        ? parseTrustedPublicOrigin(input.publicOrigin)
+        : input.managedOrigins !== undefined
+          ? parseTrustedPublicOrigin(input.managedOrigins[0])
+          : configuredPublicOrigin();
+    const managedOrigins =
+      input.managedOrigins !== undefined
+        ? input.managedOrigins
+        : resolvedPublicOrigin
+          ? [resolvedPublicOrigin]
+          : [];
     await input.assertAuthority();
     const snapshot = await input.read(candidate.text);
     const decision = checkFinalDelivery({
@@ -61,7 +80,7 @@ export function createDeliveryRepairInspection(input: {
       expectedScope: input.scope,
       snapshot,
       markup: createDeliveryMarkup(),
-      managedOrigins: [],
+      managedOrigins,
     });
     if (parseDshToolCall(candidate.text)) {
       await input.assertAuthority();
@@ -105,7 +124,9 @@ export function createDeliveryRepairInspection(input: {
           ? artifact.checksum
           : `sha256:${artifact.checksum}`,
         displayName: artifact.fileName,
-        downloadUrl: `/api/v1/files/${artifact.objectId}/download`,
+        downloadUrl: managedFileDownloadUrl(artifact.objectId, {
+          publicOrigin: resolvedPublicOrigin,
+        }),
       }));
     const repairFacts =
       references.length <= 32 &&
@@ -116,7 +137,7 @@ export function createDeliveryRepairInspection(input: {
         expectedScope: input.scope,
         snapshot,
         markup: createDeliveryMarkup(),
-        managedOrigins: [],
+        managedOrigins,
       }).status === 'valid';
     await input.assertAuthority();
     return {
@@ -170,6 +191,8 @@ export function createBoundedDeliveryRepair(input: {
   deadlineAt: number;
   provider: string;
   model: string;
+  managedOrigins?: readonly string[];
+  publicOrigin?: string | null;
   assertAuthority(): Promise<void>;
   read(): Promise<DeliverySnapshot>;
   budgets(): Promise<

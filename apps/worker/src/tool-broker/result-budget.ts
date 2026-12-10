@@ -1,4 +1,5 @@
 import { memoryIndexPolicy } from '@allrice/contracts';
+import { managedFileDownloadUrl } from '../config.js';
 import { HandlerError } from '../errors.js';
 import { createHash } from 'node:crypto';
 import {
@@ -138,7 +139,7 @@ export async function boundToolResult(
         objectId: object.id,
         fileName,
         checksum,
-        downloadUrl: `/api/v1/files/${object.id}/download?name=${encodeURIComponent(fileName)}`,
+        downloadUrl: managedFileDownloadUrl(object.id, { fileName }),
         ...(input.capabilities.includes('storage:read')
           ? {
               readTool: 'workspace.file.read',

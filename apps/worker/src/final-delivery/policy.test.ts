@@ -2,6 +2,9 @@ import { describe, expect, it } from 'vitest';
 import { createDeliveryMarkup } from './markup.js';
 import {
   checkFinalDelivery,
+  ordinaryFileCitationCandidates,
+  parseManagedOrigins,
+  resolveRelativeManagedFileLink,
   type ArtifactIdentity,
   type DeliveryArtifact,
   type DeliveryMarkup,
@@ -493,6 +496,119 @@ describe('deterministic final delivery policy', () => {
       check('[file](' + origin + '/api/v1/files/' + artifact().objectId + ')')
         .status,
     ).toBe('valid');
+  });
+
+  it('rejects javascript/vbscript/data links, protocol-relative managed links, leading whitespace/control-char bypasses, backslash authority tricks, and tampered objectIds', () => {
+    const objectId = artifact().objectId;
+    const validLink = `[file](${origin}/api/v1/files/${objectId}/download)`;
+    for (const unsafe of [
+      '[click](javascript:alert(1))',
+      '[click](JAVASCRIPT:alert(1))',
+      `[click](javascript:/api/v1/files/${objectId}/download)`,
+      '[click](vbscript:msgbox(1))',
+      '[click](data:text/html,<script>alert(1)</script>)',
+      `[click](//allrice.example.test/api/v1/files/${objectId}/download)`,
+      `[click](https://allrice.example.test:8443/api/v1/files/${objectId}/download)`,
+      `[click](http://allrice.example.test/api/v1/files/${objectId}/download)`,
+      // P0-1 regression vectors: leading space/control char, embedded tab, backslash protocol-relative, missing //
+      `[evil](< https://evil.example/api/v1/files/${objectId}/download>)`,
+      `<a href=" https://evil.example/api/v1/files/${objectId}/download">evil</a>`,
+      `[evil](/\\evil.example/api/v1/files/${objectId}/download)`,
+      `<a href="/\\evil.example/api/v1/files/${objectId}/download">evil</a>`,
+      `<a href="\\/evil.example/api/v1/files/${objectId}/download">evil</a>`,
+      `<a href="\\\\evil.example/api/v1/files/${objectId}/download">evil</a>`,
+      `<a href="\\/api/v1/files/${objectId}/download">api-host</a>`,
+      `<a href="\\\\/api/v1/files/${objectId}/download">api-host-2</a>`,
+      `[api-host](\\\\/api/v1/files/${objectId}/download)`,
+      `[api-host-2](//api/v1/files/${objectId}/download)`,
+      `[evil](<\\\\\\\\evil.example/api/v1/files/${objectId}/download>)`,
+      `[http](< http://allrice.example.test/api/v1/files/${objectId}/download>)`,
+      `[port](< https://allrice.example.test:8443/api/v1/files/${objectId}/download>)`,
+      `[rel](< //allrice.example.test/api/v1/files/${objectId}/download>)`,
+      `[own](</\\\\allrice.example.test/api/v1/files/${objectId}/download>)`,
+      `[tab](<ht\ttps://evil.example/api/v1/files/${objectId}/download>)`,
+      `[schemeless-evil](https:evil.example/api/v1/files/${objectId}/download)`,
+      `[schemeless-own](https:allrice.example.test/api/v1/files/${objectId}/download)`,
+      `[leading-space-rel](< /api/v1/files/${objectId}/download>)`,
+    ]) {
+      const decision = check(`${validLink}\n\n${unsafe}`);
+      expect(decision.status, unsafe).toBe('invalid_response');
+      expect(codes(decision), unsafe).toContain('invalid_delivery_link');
+      // None of the unsafe payloads may satisfy requireLink on their own.
+      const standalone = check(unsafe);
+      expect(standalone.status, standalone.status + ' ' + unsafe).toBe(
+        'invalid_response',
+      );
+      expect(
+        ordinaryFileCitationCandidates(unsafe, markup, [origin]),
+        unsafe,
+      ).toEqual([]);
+    }
+
+    // Tampered objectId on the trusted origin is still rejected against the authorized snapshot.
+    const tampered = `[click](${origin}/api/v1/files/${id(999)}/download)`;
+    const tamperedDecision = check(`${validLink}\n\n${tampered}`);
+    expect(tamperedDecision.status).toBe('invalid_response');
+    expect(codes(tamperedDecision)).toContain('invalid_delivery_link');
+
+    for (const badHref of [
+      ` https://evil.example/api/v1/files/${objectId}/download`,
+      `/\\evil.example/api/v1/files/${objectId}/download`,
+      `\\/evil.example/api/v1/files/${objectId}/download`,
+      `\\\\evil.example/api/v1/files/${objectId}/download`,
+      ` //allrice.example.test/api/v1/files/${objectId}/download`,
+      `/\\allrice.example.test/api/v1/files/${objectId}/download`,
+      ` /api/v1/files/${objectId}/download`,
+      `ht\ttps://evil.example/api/v1/files/${objectId}/download`,
+    ]) {
+      expect(
+        resolveRelativeManagedFileLink(badHref, origin),
+        badHref,
+      ).toBeNull();
+    }
+  });
+
+  it('normalizes canonical origin inputs in resolveRelativeManagedFileLink and rejects non-canonical managedOrigins', () => {
+    const objectId = artifact().objectId;
+    expect(
+      resolveRelativeManagedFileLink(
+        `/api/v1/files/${objectId}/download`,
+        'HTTPS://ALLRICE.EXAMPLE.TEST/',
+      ),
+    ).toBe(`${origin}/api/v1/files/${objectId}/download`);
+
+    for (const invalidOrigin of [
+      'https://allrice.example.test?',
+      'https://allrice.example.test#',
+      'https://@allrice.example.test',
+      'https://allrice.example.test/a/..',
+      'https:allrice.example.test',
+    ]) {
+      expect(
+        resolveRelativeManagedFileLink(
+          `/api/v1/files/${objectId}/download`,
+          invalidOrigin,
+        ),
+        invalidOrigin,
+      ).toBeNull();
+      expect(() => parseManagedOrigins([invalidOrigin]), invalidOrigin).toThrow(
+        'managed_origin_invalid',
+      );
+    }
+  });
+
+  it('extracts ordinary file citation candidates from same-origin absolute URLs while ignoring foreign or unsafe links', () => {
+    const ownId = id(77);
+    const foreignId = id(78);
+    const text = [
+      `[同源资料](${origin}/api/v1/files/${ownId}/download?name=ref.txt)`,
+      `[外域伪造](https://evil.example/api/v1/files/${foreignId}/download)`,
+      '[脚本](javascript:alert(1))',
+    ].join('\n');
+    expect(ordinaryFileCitationCandidates(text, markup, [origin])).toEqual([
+      ownId,
+    ]);
+    expect(ordinaryFileCitationCandidates(text, markup, [])).toEqual([]);
   });
 
   it('accepts identity-preserving separator escapes and the existing sandbox prefix only', () => {

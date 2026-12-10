@@ -46,6 +46,10 @@ import {
 } from '../cloud-runner/executor.js';
 import type { CloudRunnerBackend } from '../cloud-runner/backend.js';
 import { HandlerError } from '../errors.js';
+import {
+  managedFileDownloadUrl,
+  qualifyArtifactDownloadUrls,
+} from '../config.js';
 import { exportDEntryWorkspaceData } from './handlers/delivery.js';
 import { exportDEntryReconciliation } from './handlers/reconciliation.js';
 import { managedBrowserUntrustedContent } from './managed-browser-input.js';
@@ -354,7 +358,9 @@ export async function prepareDEntryVocationalBackend(
         checksum: object.checksum,
         fileName: version.fileName,
         version: version.version,
-        downloadUrl: `/api/v1/files/${object.id}/download?name=${encodeURIComponent(version.fileName)}`,
+        downloadUrl: managedFileDownloadUrl(object.id, {
+          fileName: version.fileName,
+        }),
       };
     };
   if (claim.tool === 'workspace.reconciliation.export') {
@@ -490,7 +496,10 @@ export async function prepareDEntryVocationalBackend(
     claim.tool === 'workspace.project' &&
     ProjectWorkspaceCommandSchema.safeParse(input.arguments).success
   )
-    return () => executeDEntryProjectWorkspace(input, storage, db);
+    return async () =>
+      qualifyArtifactDownloadUrls(
+        await executeDEntryProjectWorkspace(input, storage, db),
+      );
   if (
     claim.tool === 'workspace.project' &&
     ProjectServiceControlInputSchema.safeParse(input.arguments).success
