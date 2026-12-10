@@ -77,6 +77,16 @@ import {
   type NativeWebSetupFailure,
 } from './web-endpoints.ts';
 import {
+  PERSON_VM_DISJOINT_START_PHASES,
+  emitPersonVmStartupTiming,
+  hasActivePersonVmStartupTiming,
+  markPersonVmStartupTimingWrapped,
+  measurePersonVmStartupTiming,
+  measurePersonVmStartupTimingExcluded,
+  withPersonVmStartupTiming,
+  type PersonVmStartupTimingObserver,
+} from './startup-timing.ts';
+import {
   bindingOf,
   PostgresPersonVmStore,
   type PersonVmStore,
@@ -317,6 +327,7 @@ export class PersonVmService
       activityMaxAgeMs: number;
       cleanupTimeoutMs: number;
       now?: () => Date;
+      onStartupTiming?: PersonVmStartupTimingObserver;
     },
   ) {
     this.now = options.now ?? (() => new Date());
@@ -660,87 +671,106 @@ export class PersonVmService
     observer: PersonVmPrewarmObserver | undefined = target,
     observeFirstDisk?: (proof: FirstPrewarmDisk) => void,
   ) {
-    return this.leased(
-      context,
-      'create',
-      signal,
-      async (lease, identity, signal) => {
-        this.assertPrewarmTarget(lease.row, target, true);
-        if (target) {
-          await target.assertAuthority(signal);
-          signal.throwIfAborted();
-        }
-        const retry = isUnfinishedPersonVmCreate(lease.row);
-        if (lease.row && lease.row.phase !== 'deleted' && !retry) {
-          const catalog = await this.creationCatalog(lease.row, lease, signal);
-          if (
-            catalog === 'pending' ||
-            (catalog === 'bound' && !lease.row.diskRetained)
-          )
-            throw new PersonVmError('CLEANUP_INCOMPLETE');
-          if (target && this.options.diskPool) {
-            await target.assertAuthority(signal);
-            signal.throwIfAborted();
-          }
-          observer?.observeVmReservation?.(lease.row.vmId);
-          return view(lease.row);
-        }
-        if (lease.row?.diskRetained && !retry) {
-          if (
-            (await this.creationCatalog(lease.row, lease, signal)) === 'pending'
-          )
-            throw new PersonVmError('CLEANUP_INCOMPLETE');
-          if (target && this.options.diskPool) {
-            await target.assertAuthority(signal);
-            signal.throwIfAborted();
-          }
-          lease.row.phase = lease.row.diskTier === 'cold' ? 'cold' : 'stopped';
-          await lease.save(lease.row);
-          await lease.audit(lease.row, {
-            requestId: context.requestId,
-            action: 'create-retained',
-            result: 'succeeded',
-          });
-          return view(lease.row);
-        }
-        const row = retry
-          ? lease.row!
-          : this.newVmRecord(identity, lease.row?.leaseEpoch);
-        const assertTicket =
-          target &&
-          ((active: AbortSignal) => assertPrewarmAuthority(target, active));
-        await this.createDiskOwned(row, lease, signal, {
-          action: 'create',
-          requestId: context.requestId,
-          lane: 'foreground',
-          assertCurrent: async () => {
-            const current = await this.identity(context, 'create', signal);
-            if (
-              current.personId !== row.personId ||
-              current.organizationId !== row.organizationId
-            )
-              throw new PersonVmError('AUTHORIZATION_DENIED');
-          },
-          assertPrewarmAuthority: assertTicket,
-          observeVmReservation: observer?.observeVmReservation,
-          observeFirstDisk:
-            !lease.row && !lease.joinedOfflinePreparation
-              ? observeFirstDisk
-              : undefined,
-        });
-        return view(row);
-      },
-      {
-        joinOfflinePreparation: true,
-        ...(target && {
-          beforeClaim: (row, _owner, active) => {
-            active.throwIfAborted();
-            signal.throwIfAborted();
-            if (row) this.checkOrganization(row, context.organizationId);
-            this.assertPrewarmTarget(row, target, true);
-          },
-        }),
-      },
+    return withPersonVmStartupTiming(this.options.onStartupTiming, () =>
+      measurePersonVmStartupTimingExcluded(
+        () =>
+          this.leased(
+            context,
+            'create',
+            signal,
+            async (lease, identity, signal) => {
+              this.assertPrewarmTarget(lease.row, target, true);
+              if (target) {
+                await target.assertAuthority(signal);
+                signal.throwIfAborted();
+              }
+              const retry = isUnfinishedPersonVmCreate(lease.row);
+              if (lease.row && lease.row.phase !== 'deleted' && !retry) {
+                const catalog = await this.creationCatalog(
+                  lease.row,
+                  lease,
+                  signal,
+                );
+                if (
+                  catalog === 'pending' ||
+                  (catalog === 'bound' && !lease.row.diskRetained)
+                )
+                  throw new PersonVmError('CLEANUP_INCOMPLETE');
+                if (target && this.options.diskPool) {
+                  await target.assertAuthority(signal);
+                  signal.throwIfAborted();
+                }
+                observer?.observeVmReservation?.(lease.row.vmId);
+                return view(lease.row);
+              }
+              if (lease.row?.diskRetained && !retry) {
+                if (
+                  (await this.creationCatalog(lease.row, lease, signal)) ===
+                  'pending'
+                )
+                  throw new PersonVmError('CLEANUP_INCOMPLETE');
+                if (target && this.options.diskPool) {
+                  await target.assertAuthority(signal);
+                  signal.throwIfAborted();
+                }
+                lease.row.phase =
+                  lease.row.diskTier === 'cold' ? 'cold' : 'stopped';
+                await lease.save(lease.row);
+                await lease.audit(lease.row, {
+                  requestId: context.requestId,
+                  action: 'create-retained',
+                  result: 'succeeded',
+                });
+                return view(lease.row);
+              }
+              const row = retry
+                ? lease.row!
+                : this.newVmRecord(identity, lease.row?.leaseEpoch);
+              const assertTicket =
+                target &&
+                ((active: AbortSignal) =>
+                  assertPrewarmAuthority(target, active));
+              await this.createDiskOwned(row, lease, signal, {
+                action: 'create',
+                requestId: context.requestId,
+                lane: 'foreground',
+                assertCurrent: async () => {
+                  const current = await this.identity(
+                    context,
+                    'create',
+                    signal,
+                  );
+                  if (
+                    current.personId !== row.personId ||
+                    current.organizationId !== row.organizationId
+                  )
+                    throw new PersonVmError('AUTHORIZATION_DENIED');
+                },
+                assertPrewarmAuthority: assertTicket,
+                observeVmReservation: observer?.observeVmReservation,
+                observeFirstDisk:
+                  !lease.row && !lease.joinedOfflinePreparation
+                    ? observeFirstDisk
+                    : undefined,
+              });
+              return view(row);
+            },
+            {
+              joinOfflinePreparation: true,
+              ...(target && {
+                beforeClaim: (row, _owner, active) => {
+                  active.throwIfAborted();
+                  signal.throwIfAborted();
+                  if (row) this.checkOrganization(row, context.organizationId);
+                  this.assertPrewarmTarget(row, target, true);
+                },
+              }),
+            },
+          ),
+        ['claim', 'bind', 'diskCreate', 'diskReconcile'],
+        (durationMs) => ({ phase: 'leaseWait', durationMs }),
+        this.options.onStartupTiming,
+      ),
     );
   }
 
@@ -854,131 +884,143 @@ export class PersonVmService
       observeFirstDisk?: (proof: FirstPrewarmDisk) => void;
     },
   ) {
-    const pool = this.options.diskPool;
-    const assertTicket = input.assertPrewarmAuthority;
-    const needsCandidate = input.lane === 'admin' && !lease.row;
-    const catalog = await this.creationCatalog(
-      row,
-      lease,
-      signal,
-      true,
-      needsCandidate,
-    )?.catch((error: unknown) => {
-      if (needsCandidate && error instanceof DiskPoolPredecessorUnverified)
-        return 'predecessor-unverified' as const;
-      throw error;
-    });
-    // Report this inside the lease so the store can still surface a failure
-    // to release the lease or its connection as its own error.
-    if (catalog === 'predecessor-unverified') return catalog;
-    const audit = { requestId: input.requestId, action: input.action };
-    const newIdentity = lease.row?.vmId !== row.vmId;
-    if (catalog === 'pending' && !pool?.enabled)
-      throw new PersonVmError('CLEANUP_INCOMPLETE');
-    if (newIdentity) await this.assertAccountedFormalDisks(lease, signal);
-    if (pool?.enabled) {
-      await input.assertCurrent();
-      await lease.assertAdmissionOpen();
-      signal.throwIfAborted();
-    }
-    if (assertTicket) await assertTicket(signal);
-    let committed = false;
-    const commitOwner = async (current: AbortSignal) => {
-      current.throwIfAborted();
-      row.phase = 'starting';
-      await lease.save(row);
-      committed = true;
-      input.observeVmReservation?.(row.vmId);
-      await lease.audit(row, { ...audit, result: 'started' });
-    };
-    if (!needsCandidate) await commitOwner(signal);
-    const ownerGuard = {
-      signal,
-      assertCurrent: input.assertCurrent,
-      assertOwner: () => lease.guard(row),
-      assertTicket,
-    };
-    const claim = () =>
-      pool?.claim(row, input.requestId, input.lane, {
-        ...ownerGuard,
-        ...(needsCandidate && { commitOwner }),
-      });
-    let createdImage: PersonVmDiskIdentity | void = undefined;
-    try {
-      signal.throwIfAborted();
-      if (committed) await lease.guard();
-      if (catalog === 'pending' && !(await claim()))
-        throw new PersonVmError('CLEANUP_INCOMPLETE');
-      let inspected = await this.options.disk.inspect(row.vmId, signal);
-      if (inspected.state === 'unknown')
-        throw new PersonVmError('PROVIDER_FAILED');
-      if (inspected.state === 'absent') {
-        if (catalog === 'bound' || catalog === 'pending')
+    return measurePersonVmStartupTimingExcluded(
+      async () => {
+        const pool = this.options.diskPool;
+        const assertTicket = input.assertPrewarmAuthority;
+        const needsCandidate = input.lane === 'admin' && !lease.row;
+        const catalog = await this.creationCatalog(
+          row,
+          lease,
+          signal,
+          true,
+          needsCandidate,
+        )?.catch((error: unknown) => {
+          if (needsCandidate && error instanceof DiskPoolPredecessorUnverified)
+            return 'predecessor-unverified' as const;
+          throw error;
+        });
+        // Report this inside the lease so the store can still surface a failure
+        // to release the lease or its connection as its own error.
+        if (catalog === 'predecessor-unverified') return catalog;
+        const audit = { requestId: input.requestId, action: input.action };
+        const newIdentity = lease.row?.vmId !== row.vmId;
+        if (catalog === 'pending' && !pool?.enabled)
           throw new PersonVmError('CLEANUP_INCOMPLETE');
-        if (!newIdentity && catalog !== 'ordinary')
-          await this.assertAccountedFormalDisks(lease, signal);
-        if (!(pool?.enabled && catalog !== 'ordinary' && (await claim()))) {
-          if (input.lane === 'admin') {
-            if (!committed) return 'deferred' as const;
-            row.phase = 'failed';
+        if (newIdentity) await this.assertAccountedFormalDisks(lease, signal);
+        if (pool?.enabled) {
+          await input.assertCurrent();
+          await lease.assertAdmissionOpen();
+          signal.throwIfAborted();
+        }
+        if (assertTicket) await assertTicket(signal);
+        let committed = false;
+        const commitOwner = async (current: AbortSignal) => {
+          current.throwIfAborted();
+          row.phase = 'starting';
+          await lease.save(row);
+          committed = true;
+          input.observeVmReservation?.(row.vmId);
+          await lease.audit(row, { ...audit, result: 'started' });
+        };
+        if (!needsCandidate) await commitOwner(signal);
+        const ownerGuard = {
+          signal,
+          assertCurrent: input.assertCurrent,
+          assertOwner: () => lease.guard(row),
+          assertTicket,
+        };
+        const claim = () =>
+          pool?.claim(row, input.requestId, input.lane, {
+            ...ownerGuard,
+            ...(needsCandidate && { commitOwner }),
+          });
+        let createdImage: PersonVmDiskIdentity | void = undefined;
+        try {
+          signal.throwIfAborted();
+          if (committed) await lease.guard();
+          if (catalog === 'pending' && !(await claim()))
+            throw new PersonVmError('CLEANUP_INCOMPLETE');
+          let inspected = await this.options.disk.inspect(row.vmId, signal);
+          if (inspected.state === 'unknown')
+            throw new PersonVmError('PROVIDER_FAILED');
+          if (inspected.state === 'absent') {
+            if (catalog === 'bound' || catalog === 'pending')
+              throw new PersonVmError('CLEANUP_INCOMPLETE');
+            if (!newIdentity && catalog !== 'ordinary')
+              await this.assertAccountedFormalDisks(lease, signal);
+            if (!(pool?.enabled && catalog !== 'ordinary' && (await claim()))) {
+              if (input.lane === 'admin') {
+                if (!committed) return 'deferred' as const;
+                row.phase = 'failed';
+                await lease.save(row);
+                await lease.audit(row, {
+                  ...audit,
+                  result: 'failed',
+                  errorCode: 'DISK_POOL_EMPTY',
+                });
+                return 'deferred' as const;
+              }
+              if (pool) {
+                if (catalog !== 'ordinary')
+                  await pool.recordOrdinaryOwner(row, ownerGuard);
+                await input.assertCurrent();
+                await ownerGuard.assertOwner();
+                signal.throwIfAborted();
+              }
+              if (assertTicket) await assertTicket(signal);
+              createdImage = await measurePersonVmStartupTiming(
+                () =>
+                  this.options.disk.create(
+                    { vmId: row.vmId, tier: row.diskTier },
+                    signal,
+                  ),
+                (durationMs) => ({ phase: 'diskCreate', durationMs }),
+                this.options.onStartupTiming,
+              );
+            }
+            inspected = await this.options.disk.inspect(row.vmId, signal);
+          }
+          if (inspected.state !== 'ready')
+            throw new PersonVmError('PROVIDER_FAILED');
+          if (!committed) throw new PersonVmError('CLEANUP_INCOMPLETE');
+          if (pool?.enabled) {
+            await input.assertCurrent();
+            await lease.guard(row);
+            signal.throwIfAborted();
+          }
+          if (pool && assertTicket) await assertTicket(signal);
+          row.diskTier = inspected.disk.tier;
+          row.phase = row.diskTier === 'cold' ? 'cold' : 'stopped';
+          row.stoppedAt = this.now().toISOString();
+          await lease.save(row);
+          await lease.audit(row, { ...audit, result: 'succeeded' });
+          if (createdImage && !signal.aborted)
+            input.observeFirstDisk?.({ vmId: row.vmId, image: createdImage });
+          return 'prepared' as const;
+        } catch (error) {
+          const failure = safeError(error);
+          if (!committed) throw failure;
+          row.phase = 'failed';
+          try {
             await lease.save(row);
             await lease.audit(row, {
               ...audit,
               result: 'failed',
-              errorCode: 'DISK_POOL_EMPTY',
+              errorCode: failure.code,
             });
-            return 'deferred' as const;
+          } catch (cleanup) {
+            throw new PersonVmError(failure.code, {
+              cause: new AggregateError([failure, cleanup]),
+            });
           }
-          if (pool) {
-            if (catalog !== 'ordinary')
-              await pool.recordOrdinaryOwner(row, ownerGuard);
-            await input.assertCurrent();
-            await ownerGuard.assertOwner();
-            signal.throwIfAborted();
-          }
-          if (assertTicket) await assertTicket(signal);
-          createdImage = await this.options.disk.create(
-            { vmId: row.vmId, tier: row.diskTier },
-            signal,
-          );
+          throw failure;
         }
-        inspected = await this.options.disk.inspect(row.vmId, signal);
-      }
-      if (inspected.state !== 'ready')
-        throw new PersonVmError('PROVIDER_FAILED');
-      if (!committed) throw new PersonVmError('CLEANUP_INCOMPLETE');
-      if (pool?.enabled) {
-        await input.assertCurrent();
-        await lease.guard(row);
-        signal.throwIfAborted();
-      }
-      if (pool && assertTicket) await assertTicket(signal);
-      row.diskTier = inspected.disk.tier;
-      row.phase = row.diskTier === 'cold' ? 'cold' : 'stopped';
-      row.stoppedAt = this.now().toISOString();
-      await lease.save(row);
-      await lease.audit(row, { ...audit, result: 'succeeded' });
-      if (createdImage && !signal.aborted)
-        input.observeFirstDisk?.({ vmId: row.vmId, image: createdImage });
-      return 'prepared' as const;
-    } catch (error) {
-      const failure = safeError(error);
-      if (!committed) throw failure;
-      row.phase = 'failed';
-      try {
-        await lease.save(row);
-        await lease.audit(row, {
-          ...audit,
-          result: 'failed',
-          errorCode: failure.code,
-        });
-      } catch (cleanup) {
-        throw new PersonVmError(failure.code, {
-          cause: new AggregateError([failure, cleanup]),
-        });
-      }
-      throw failure;
-    }
+      },
+      ['claim', 'bind', 'diskCreate'],
+      (durationMs) => ({ phase: 'diskReconcile', durationMs }),
+      this.options.onStartupTiming,
+    );
   }
 
   /** Host composition for the committed roster scanner. This port can only
@@ -1103,17 +1145,23 @@ export class PersonVmService
     lease: VmLease,
     beforeAttach?: () => void,
   ) {
-    if ((await this.reconcileDisk(row, signal, lease)).state !== 'ready')
-      throw new PersonVmError('PROVIDER_FAILED');
-    const binding = bindingOf(row);
-    this.options.observeOwnedMount?.(binding);
-    const mount = await this.options.disk.attach(
-      { vmId: row.vmId, tier: row.diskTier },
-      signal,
-      beforeAttach,
+    return measurePersonVmStartupTiming(
+      async () => {
+        if ((await this.reconcileDisk(row, signal, lease)).state !== 'ready')
+          throw new PersonVmError('PROVIDER_FAILED');
+        const binding = bindingOf(row);
+        this.options.observeOwnedMount?.(binding);
+        const mount = await this.options.disk.attach(
+          { vmId: row.vmId, tier: row.diskTier },
+          signal,
+          beforeAttach,
+        );
+        await this.options.native.prepare(binding, mount, signal);
+        return mount;
+      },
+      (durationMs) => ({ phase: 'attach', durationMs }),
+      this.options.onStartupTiming,
     );
-    await this.options.native.prepare(binding, mount, signal);
-    return mount;
   }
   private async pingRunning(row: VmRecord, signal: AbortSignal) {
     if (!this.options.egress || !row.egressReceipt)
@@ -1173,104 +1221,112 @@ export class PersonVmService
     selectedStartup?: SelectedStartup,
     foregroundOpen = false,
   ) {
-    const startup = target?.orphanedStart;
-    let started: PersonVmBinding | undefined;
-    const view = await this.leased(
-      context,
-      'start',
-      signal,
-      async (lease, _identity, current) => {
-        this.assertPrewarmTarget(lease.row, target);
-        if (target) await target.assertAuthority(current);
-        try {
-          const result = await this.startOwned(
+    return withPersonVmStartupTiming(this.options.onStartupTiming, async () => {
+      const startup = target?.orphanedStart;
+      let started: PersonVmBinding | undefined;
+      const view = await measurePersonVmStartupTimingExcluded(
+        () =>
+          this.leased(
             context,
-            lease,
-            current,
-            target,
-            observer,
-            selectedStartup,
-            foregroundOpen ? target?.dispatchUpgradeStop : undefined,
-          );
-          if (this.options.runtime?.afterAccountPhysicalStart)
-            started = bindingOf(this.required(lease.row));
-          return result;
-        } catch (error) {
-          const row = lease.row;
-          if (
-            startup &&
-            lease.ownerToken &&
-            !current.aborted &&
-            row?.instanceId &&
-            (row.phase === 'starting' ||
-              row.phase === 'stopped' ||
-              row.phase === 'failed') &&
-            sameVmBinding(bindingOf(row), startup.predecessor) &&
-            error instanceof PersonVmError &&
-            [
-              'ACTIVITY_UNKNOWN',
-              'CLEANUP_INCOMPLETE',
-              'PROVIDER_FAILED',
-              'RUNTIME_NOT_READY',
-              'VM_ACTIVE',
-              'EGRESS_UNAVAILABLE',
-              'WEB_ENDPOINTS_PREPARING',
-            ].includes(error.code)
-          )
-            startup.observeFailure?.(lease.ownerToken, row.phase);
-          throw error;
-        }
-      },
-      {
-        joinOfflinePreparation: true,
-        ...(target && {
-          beforeClaim: (row, ownerToken, active) => {
-            signal.throwIfAborted();
-            active.throwIfAborted();
-            if (row) this.checkOrganization(row, context.organizationId);
-            this.assertPrewarmTarget(row, target);
-            if (!startup) return;
-            if (
-              row?.phase !== 'starting' ||
-              !row.instanceId ||
-              !row.diskRetained ||
-              target?.vmId !== row.vmId ||
-              target.instanceId !== null ||
-              target.leaseEpoch !== row.leaseEpoch + 1 ||
-              !sameVmBinding(bindingOf(row), startup.predecessor)
-            )
-              throw new PersonVmError('LEASE_LOST');
-            startup.observeLease(ownerToken, active);
-          },
-        }),
-        ...(startup && {
-          observeRelease(ownerToken, rowVersion, stage) {
-            startup.observeRelease?.(ownerToken, rowVersion, stage);
-          },
-        }),
-      },
-    );
-    if (started) {
-      const binding = started;
-      await this.ensurePostStartAccount(
-        binding,
-        async (active) => {
-          await target?.assertAuthority(active);
-          await this.assertCurrentBinding(context, binding, active);
-        },
-        signal,
-        context,
+            'start',
+            signal,
+            async (lease, _identity, current) => {
+              this.assertPrewarmTarget(lease.row, target);
+              if (target) await target.assertAuthority(current);
+              try {
+                const result = await this.startOwned(
+                  context,
+                  lease,
+                  current,
+                  target,
+                  observer,
+                  selectedStartup,
+                  foregroundOpen ? target?.dispatchUpgradeStop : undefined,
+                );
+                if (this.options.runtime?.afterAccountPhysicalStart)
+                  started = bindingOf(this.required(lease.row));
+                return result;
+              } catch (error) {
+                const row = lease.row;
+                if (
+                  startup &&
+                  lease.ownerToken &&
+                  !current.aborted &&
+                  row?.instanceId &&
+                  (row.phase === 'starting' ||
+                    row.phase === 'stopped' ||
+                    row.phase === 'failed') &&
+                  sameVmBinding(bindingOf(row), startup.predecessor) &&
+                  error instanceof PersonVmError &&
+                  [
+                    'ACTIVITY_UNKNOWN',
+                    'CLEANUP_INCOMPLETE',
+                    'PROVIDER_FAILED',
+                    'RUNTIME_NOT_READY',
+                    'VM_ACTIVE',
+                    'EGRESS_UNAVAILABLE',
+                    'WEB_ENDPOINTS_PREPARING',
+                  ].includes(error.code)
+                )
+                  startup.observeFailure?.(lease.ownerToken, row.phase);
+                throw error;
+              }
+            },
+            {
+              joinOfflinePreparation: true,
+              ...(target && {
+                beforeClaim: (row, ownerToken, active) => {
+                  signal.throwIfAborted();
+                  active.throwIfAborted();
+                  if (row) this.checkOrganization(row, context.organizationId);
+                  this.assertPrewarmTarget(row, target);
+                  if (!startup) return;
+                  if (
+                    row?.phase !== 'starting' ||
+                    !row.instanceId ||
+                    !row.diskRetained ||
+                    target?.vmId !== row.vmId ||
+                    target.instanceId !== null ||
+                    target.leaseEpoch !== row.leaseEpoch + 1 ||
+                    !sameVmBinding(bindingOf(row), startup.predecessor)
+                  )
+                    throw new PersonVmError('LEASE_LOST');
+                  startup.observeLease(ownerToken, active);
+                },
+              }),
+              ...(startup && {
+                observeRelease(ownerToken, rowVersion, stage) {
+                  startup.observeRelease?.(ownerToken, rowVersion, stage);
+                },
+              }),
+            },
+          ),
+        PERSON_VM_DISJOINT_START_PHASES,
+        (durationMs) => ({ phase: 'leaseWait', durationMs }),
+        this.options.onStartupTiming,
       );
-      if (selectedStartup?.editor) {
-        const row = this.required(
-          await this.options.store.read(binding.personId, signal),
+      if (started) {
+        const binding = started;
+        await this.ensurePostStartAccount(
+          binding,
+          async (active) => {
+            await target?.assertAuthority(active);
+            await this.assertCurrentBinding(context, binding, active);
+          },
+          signal,
+          context,
         );
-        if (!sameVmBinding(bindingOf(row), binding))
-          throw new PersonVmError('LEASE_LOST');
-        await this.ready(row, signal, context, false, selectedStartup.editor);
+        if (selectedStartup?.editor) {
+          const row = this.required(
+            await this.options.store.read(binding.personId, signal),
+          );
+          if (!sameVmBinding(bindingOf(row), binding))
+            throw new PersonVmError('LEASE_LOST');
+          await this.ready(row, signal, context, false, selectedStartup.editor);
+        }
       }
-    }
-    return view;
+      return view;
+    });
   }
 
   private async ensurePostStartAccount(
@@ -1281,20 +1337,26 @@ export class PersonVmService
   ) {
     const afterStart = this.options.runtime?.afterAccountPhysicalStart;
     if (!afterStart) return;
-    const check = async (active: AbortSignal) => {
-      await assertAccess(active);
-      const current = this.required(
-        await this.options.store.read(binding.personId, active),
-      );
-      if (
-        current.phase !== 'running' ||
-        current.leaseOwner ||
-        !current.instanceId ||
-        !sameVmBinding(bindingOf(current), binding)
-      )
-        throw new PersonVmError('LEASE_LOST');
-      await this.pingRunning(current, active);
-    };
+    const check = markPersonVmStartupTimingWrapped((active: AbortSignal) =>
+      measurePersonVmStartupTiming(
+        async () => {
+          await assertAccess(active);
+          const current = this.required(
+            await this.options.store.read(binding.personId, active),
+          );
+          if (
+            current.phase !== 'running' ||
+            current.leaseOwner ||
+            !current.instanceId ||
+            !sameVmBinding(bindingOf(current), binding)
+          )
+            throw new PersonVmError('LEASE_LOST');
+          await this.pingRunning(current, active);
+        },
+        (durationMs) => ({ phase: 'check', durationMs }),
+        this.options.onStartupTiming,
+      ),
+    );
     try {
       await check(signal);
       await afterStart(binding, check, signal, context);
@@ -1398,6 +1460,9 @@ export class PersonVmService
     selectedStartup?: SelectedStartup,
     dispatchUpgradeStop?: PersonVmPrewarmFence['dispatchUpgradeStop'],
   ) {
+    const timing = this.options.onStartupTiming;
+    const trackTiming = hasActivePersonVmStartupTiming(timing);
+    const preMountStartedAt = trackTiming ? performance.now() : 0;
     const scheduled = 'purpose' in intent ? intent : undefined;
     const context = 'actor' in intent ? intent : undefined;
     const action = scheduled ? 'scheduled-wake.start' : 'start';
@@ -1664,6 +1729,15 @@ export class PersonVmService
         row.diskTier = 'warm';
         await lease.save(row);
       }
+      if (trackTiming) {
+        emitPersonVmStartupTiming(
+          {
+            phase: 'diskReconcile',
+            durationMs: Math.max(0, performance.now() - preMountStartedAt),
+          },
+          timing,
+        );
+      }
       let attachedHere = false;
       const mount = await this.mounted(
         row,
@@ -1675,102 +1749,120 @@ export class PersonVmService
             }
           : undefined,
       );
-      await lease.guard();
-      if (
-        row.nativeCreated &&
-        roster &&
-        !this.options.native.assertRetainedStartup &&
-        (await this.options.native.status(binding, signal)) !== 'stopped'
-      )
-        throw new PersonVmError('PROVIDER_FAILED');
-      const receipt = this.receipt(
-        binding,
-        await this.options.egress.prepare(
-          binding,
-          { gatewayPorts: Object.freeze([...row.gatewayPorts]), mount },
-          signal,
-        ),
-      );
-      row.egressReceipt = receipt;
-      await lease.save(row);
-      signal.throwIfAborted();
-      if (
-        row.nativeCreated &&
-        JSON.stringify([...receipt.gatewayPorts].sort((a, b) => a - b)) !==
-          JSON.stringify([...row.gatewayPorts].sort((a, b) => a - b))
-      )
-        throw new PersonVmError('EGRESS_BINDING_INVALID');
-      if (!row.nativeCreated) row.gatewayPorts = [...receipt.gatewayPorts];
-      await lease.save(row);
-      await lease.guard();
-      await this.options.egress.assertActive(receipt, signal);
+      const egressStartedAt = trackTiming ? performance.now() : 0;
+      let receipt!: PersonVmEgressReceipt;
       let web: PersonVmWebStartup | undefined;
-      if (roster) {
-        const endpoints = await this.options.native.prepareWebEndpoints!(
-          binding,
-          roster,
-          signal,
-          row.nativeCreated ? { retained: true } : undefined,
-        );
-        if (
-          !sameVmBinding(endpoints.binding, binding) ||
-          endpoints.rosterDigest !== roster.digest
-        )
-          throw new PersonVmError('LEASE_LOST');
-        checkedWebRoster({
-          ...roster,
-          entries: endpoints.endpoints,
-          digest: endpoints.rosterDigest,
-        });
-        for (const key of ['hostPort', 'guestPort'] as const) {
-          if (
-            new Set(endpoints.endpoints.map((entry) => entry[key])).size !==
-              endpoints.endpoints.length ||
-            endpoints.endpoints.some(
-              (entry) =>
-                !Number.isInteger(entry[key]) ||
-                entry[key] < 1 ||
-                entry[key] > 65535,
-            )
-          )
-            throw new PersonVmError('PROVIDER_FAILED');
-        }
-        if (wake && (!endpoints.slots || launchCount > endpoints.slots.length))
-          throw new PersonVmError('RUNTIME_NOT_READY');
-        web = Object.freeze({
-          ...(wake && { dispatchScheduledLaunch: withWakeAuthority }),
-          ...(scheduledStartup
-            ? {
-                purpose: 'scheduled-wake' as const,
-                scheduledEmployeeIds: scheduledStartup.employeeInstanceIds,
-              }
-            : {
-                context: context!,
-                scheduledEmployeeIds: retainedStartup?.employeeInstanceIds,
-              }),
-          receipt: endpoints,
-          recordNativeFailure: (
-            failure: NativeWebSetupFailure,
-            signal: AbortSignal,
-          ) => {
-            const event = {
-              requestId: intent.requestId,
-              action: 'start.native-web.' + failure.step,
-              result: 'failed' as const,
-              errorCode: JSON.stringify(failure),
-            };
-            const store = this.options.store;
-            return store.auditStartupFailure
-              ? store.auditStartupFailure(row, event, signal)
-              : lease.audit(row, event);
-          },
-        });
-        await lease.guard();
-      }
       const native = this.options.native;
-      const state = await native.status(binding, signal);
-      if (assertAuthority) await assertAuthority(signal);
-      if (this.workerDrain) throw new PersonVmError('RUNTIME_NOT_READY');
+      let state!: Awaited<ReturnType<PersonVmNativePort['status']>>;
+      try {
+        await lease.guard();
+        if (
+          row.nativeCreated &&
+          roster &&
+          !this.options.native.assertRetainedStartup &&
+          (await this.options.native.status(binding, signal)) !== 'stopped'
+        )
+          throw new PersonVmError('PROVIDER_FAILED');
+        receipt = this.receipt(
+          binding,
+          await this.options.egress.prepare(
+            binding,
+            { gatewayPorts: Object.freeze([...row.gatewayPorts]), mount },
+            signal,
+          ),
+        );
+        row.egressReceipt = receipt;
+        await lease.save(row);
+        signal.throwIfAborted();
+        if (
+          row.nativeCreated &&
+          JSON.stringify([...receipt.gatewayPorts].sort((a, b) => a - b)) !==
+            JSON.stringify([...row.gatewayPorts].sort((a, b) => a - b))
+        )
+          throw new PersonVmError('EGRESS_BINDING_INVALID');
+        if (!row.nativeCreated) row.gatewayPorts = [...receipt.gatewayPorts];
+        await lease.save(row);
+        await lease.guard();
+        await this.options.egress.assertActive(receipt, signal);
+        if (roster) {
+          const endpoints = await this.options.native.prepareWebEndpoints!(
+            binding,
+            roster,
+            signal,
+            row.nativeCreated ? { retained: true } : undefined,
+          );
+          if (
+            !sameVmBinding(endpoints.binding, binding) ||
+            endpoints.rosterDigest !== roster.digest
+          )
+            throw new PersonVmError('LEASE_LOST');
+          checkedWebRoster({
+            ...roster,
+            entries: endpoints.endpoints,
+            digest: endpoints.rosterDigest,
+          });
+          for (const key of ['hostPort', 'guestPort'] as const) {
+            if (
+              new Set(endpoints.endpoints.map((entry) => entry[key])).size !==
+                endpoints.endpoints.length ||
+              endpoints.endpoints.some(
+                (entry) =>
+                  !Number.isInteger(entry[key]) ||
+                  entry[key] < 1 ||
+                  entry[key] > 65535,
+              )
+            )
+              throw new PersonVmError('PROVIDER_FAILED');
+          }
+          if (
+            wake &&
+            (!endpoints.slots || launchCount > endpoints.slots.length)
+          )
+            throw new PersonVmError('RUNTIME_NOT_READY');
+          web = Object.freeze({
+            ...(wake && { dispatchScheduledLaunch: withWakeAuthority }),
+            ...(scheduledStartup
+              ? {
+                  purpose: 'scheduled-wake' as const,
+                  scheduledEmployeeIds: scheduledStartup.employeeInstanceIds,
+                }
+              : {
+                  context: context!,
+                  scheduledEmployeeIds: retainedStartup?.employeeInstanceIds,
+                }),
+            receipt: endpoints,
+            recordNativeFailure: (
+              failure: NativeWebSetupFailure,
+              signal: AbortSignal,
+            ) => {
+              const event = {
+                requestId: intent.requestId,
+                action: 'start.native-web.' + failure.step,
+                result: 'failed' as const,
+                errorCode: JSON.stringify(failure),
+              };
+              const store = this.options.store;
+              return store.auditStartupFailure
+                ? store.auditStartupFailure(row, event, signal)
+                : lease.audit(row, event);
+            },
+          });
+          await lease.guard();
+        }
+        state = await native.status(binding, signal);
+        if (assertAuthority) await assertAuthority(signal);
+        if (this.workerDrain) throw new PersonVmError('RUNTIME_NOT_READY');
+      } finally {
+        if (trackTiming) {
+          emitPersonVmStartupTiming(
+            {
+              phase: 'egressAndWeb',
+              durationMs: Math.max(0, performance.now() - egressStartedAt),
+            },
+            timing,
+          );
+        }
+      }
       let checkedWebAfterStart = false;
       let capacity: Awaited<ReturnType<PersonVmNativePort['start']>>;
       let createdNative = false;
@@ -1807,13 +1899,10 @@ export class PersonVmService
         };
         capacity = await withWakeAuthority(signal, start);
       } else throw new PersonVmError('PROVIDER_FAILED');
+      const postCreateStartedAt = trackTiming ? performance.now() : 0;
       const startingSignal = capacity
         ? AbortSignal.any([signal, capacity.signal])
         : signal;
-      startingSignal.throwIfAborted();
-      if (web && !checkedWebAfterStart)
-        await native.assertWebEndpoints!(web.receipt, startingSignal);
-      await lease.guard();
       const frame = this.currentLease.getStore();
       const assertStartupAuthority = async (active: AbortSignal) => {
         if (!frame?.active || frame.lease !== lease)
@@ -1858,41 +1947,59 @@ export class PersonVmService
         await capacity?.assertCurrent();
         startingSignal.throwIfAborted();
       };
-      if (web && selectedEmployee) {
-        const read = this.options.readUnusedEmployeeHomes;
-        let unusedEmployeeHomes = false;
-        if (firstDisk && attachedHere && createdNative && read) {
-          const hasExactMount = async () => {
-            await assertStarting();
-            const attached = await this.options.disk.inspectMount?.(
-              { vmId: row.vmId, tier: 'warm' },
-              startingSignal,
-              { image: firstDisk.image },
-            );
-            startingSignal.throwIfAborted();
-            return attached?.state === 'attached' && attached.mount === mount;
-          };
-          if (await hasExactMount()) {
-            await assertStarting();
-            unusedEmployeeHomes =
-              (await read(
-                {
-                  binding,
-                  signal: startingSignal,
-                  assertCurrent: assertStarting,
-                },
-                mount,
-              )) && (await hasExactMount());
+      try {
+        startingSignal.throwIfAborted();
+        if (web && !checkedWebAfterStart)
+          await native.assertWebEndpoints!(web.receipt, startingSignal);
+        await lease.guard();
+        if (web && selectedEmployee) {
+          const read = this.options.readUnusedEmployeeHomes;
+          let unusedEmployeeHomes = false;
+          if (firstDisk && attachedHere && createdNative && read) {
+            const hasExactMount = async () => {
+              await assertStarting();
+              const attached = await this.options.disk.inspectMount?.(
+                { vmId: row.vmId, tier: 'warm' },
+                startingSignal,
+                { image: firstDisk.image },
+              );
+              startingSignal.throwIfAborted();
+              return attached?.state === 'attached' && attached.mount === mount;
+            };
+            if (await hasExactMount()) {
+              await assertStarting();
+              unusedEmployeeHomes =
+                (await read(
+                  {
+                    binding,
+                    signal: startingSignal,
+                    assertCurrent: assertStarting,
+                  },
+                  mount,
+                )) && (await hasExactMount());
+            }
           }
+          web = Object.freeze({
+            ...web,
+            selectedEmployee,
+            ...(selectedStartup?.editor && {
+              editorThreadId: selectedStartup.editor.threadId,
+            }),
+            ...(unusedEmployeeHomes && {
+              unusedEmployeeHomes: true as const,
+            }),
+          });
         }
-        web = Object.freeze({
-          ...web,
-          selectedEmployee,
-          ...(selectedStartup?.editor && {
-            editorThreadId: selectedStartup.editor.threadId,
-          }),
-          ...(unusedEmployeeHomes && { unusedEmployeeHomes: true as const }),
-        });
+      } finally {
+        if (trackTiming) {
+          emitPersonVmStartupTiming(
+            {
+              phase: 'postCreateVerify',
+              durationMs: Math.max(0, performance.now() - postCreateStartedAt),
+            },
+            timing,
+          );
+        }
       }
       await bootstrapPersonVm({
         binding,
@@ -1902,53 +2009,59 @@ export class PersonVmService
         assertCurrent: assertStarting,
         web,
       });
-      await assertStarting();
-      if (this.options.runtime.afterAccountPhysicalStart)
-        await this.pingRunning(row, startingSignal);
-      else
-        await this.ready(
-          row,
-          startingSignal,
-          context,
-          !!scheduled,
-          selectedStartup?.editor,
-        );
-      await assertStarting();
-      const publish = async (active: AbortSignal) => {
-        await assertStartupAuthority(active);
-        if (capacity) {
-          // Transfer the native pre-reservation before publishing running.
-          // It is now charged until physical stop even if a signal expires.
-          await capacity.commitRunning();
-          await assertStartupAuthority(active);
-        }
-        const saveRunning = async (current: AbortSignal) => {
-          current.throwIfAborted();
-          row.phase = 'running';
-          row.verifiedWebSlotCapacity =
-            web?.receipt.slots?.length ?? row.verifiedWebSlotCapacity;
-          await lease.save(row, {
-            audit: {
-              requestId: intent.requestId,
-              action,
-              result: 'succeeded',
-            },
-          });
-        };
-        // Foreground roster reads take authority row locks. Join them before
-        // locking the prior plan, whose invalidation may come from those rows.
-        if (retainedStartup) await withWakeAuthority(active, saveRunning);
-        else await saveRunning(active);
-        // The row remains owned by this lease until the accepted prewarm
-        // authority is confirmed after saving it.
-        if (assertAuthority) await assertAuthority(active);
-        active.throwIfAborted();
-      };
-      if (scheduled) {
-        await withWakeAuthority(signal, publish);
-        this.options.observeScheduledStart?.(binding, roster!);
-      } else await publish(signal);
-      await retainedClaim?.finish('ready');
+      await measurePersonVmStartupTiming(
+        async () => {
+          await assertStarting();
+          if (this.options.runtime!.afterAccountPhysicalStart)
+            await this.pingRunning(row, startingSignal);
+          else
+            await this.ready(
+              row,
+              startingSignal,
+              context,
+              !!scheduled,
+              selectedStartup?.editor,
+            );
+          await assertStarting();
+          const publish = async (active: AbortSignal) => {
+            await assertStartupAuthority(active);
+            if (capacity) {
+              // Transfer the native pre-reservation before publishing running.
+              // It is now charged until physical stop even if a signal expires.
+              await capacity.commitRunning();
+              await assertStartupAuthority(active);
+            }
+            const saveRunning = async (current: AbortSignal) => {
+              current.throwIfAborted();
+              row.phase = 'running';
+              row.verifiedWebSlotCapacity =
+                web?.receipt.slots?.length ?? row.verifiedWebSlotCapacity;
+              await lease.save(row, {
+                audit: {
+                  requestId: intent.requestId,
+                  action,
+                  result: 'succeeded',
+                },
+              });
+            };
+            // Foreground roster reads take authority row locks. Join them before
+            // locking the prior plan, whose invalidation may come from those rows.
+            if (retainedStartup) await withWakeAuthority(active, saveRunning);
+            else await saveRunning(active);
+            // The row remains owned by this lease until the accepted prewarm
+            // authority is confirmed after saving it.
+            if (assertAuthority) await assertAuthority(active);
+            active.throwIfAborted();
+          };
+          if (scheduled) {
+            await withWakeAuthority(signal, publish);
+            this.options.observeScheduledStart?.(binding, roster!);
+          } else await publish(signal);
+          await retainedClaim?.finish('ready');
+        },
+        (durationMs) => ({ phase: 'startPing', durationMs }),
+        timing,
+      );
       return view(row, !scheduled);
     } catch (error) {
       const settleFailure = async (

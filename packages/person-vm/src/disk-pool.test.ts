@@ -564,8 +564,8 @@ it('leaves the admin row absent for a proven empty pool and immediately follows 
   ).toMatchObject({ phase: 'running', ready: true });
   expect(f.h.log.filter((entry) => entry === 'disk:create')).toHaveLength(1);
   expect(f.events.mock.calls.map(([value]) => value)).toEqual([
-    { event: 'pool-empty', lane: 'admin' },
-    { event: 'pool-empty', lane: 'foreground' },
+    { event: 'pool-empty', lane: 'admin', at: expect.any(String) },
+    { event: 'pool-empty', lane: 'foreground', at: expect.any(String) },
   ]);
 });
 
@@ -1023,6 +1023,7 @@ it('checks capacity again before creating a disk and yields to foreground before
     event: 'capacity-deferred',
     availableBytes: '499',
     allocatedBytes: '0',
+    at: expect.any(String),
   });
   expect(f.platform.disks.size).toBe(0);
   f.platform.available = 1000n;
@@ -1038,7 +1039,10 @@ it('checks capacity again before creating a disk and yields to foreground before
   f.platform.onCapacity = undefined;
   f.platform.available = 1000n;
   await f.pool.inForeground(() => f.pool.refill(signal()));
-  expect(f.events).toHaveBeenCalledWith({ event: 'foreground-deferred' });
+  expect(f.events).toHaveBeenCalledWith({
+    event: 'foreground-deferred',
+    at: expect.any(String),
+  });
   expect(f.platform.disks.size).toBe(0);
   f.locks.foreground = true;
   await f.newPool().refill(signal());
@@ -1060,7 +1064,9 @@ it('records repeated static source reserve deferrals without reserving a slot', 
   ).toEqual([0, 0, 0]);
   expect(await readdir(f.root)).toEqual([]);
   expect(f.events.mock.calls).toEqual(
-    Array.from({ length: 3 }, () => [{ event: 'capacity-deferred' }]),
+    Array.from({ length: 3 }, () => [
+      { event: 'capacity-deferred', at: expect.any(String) },
+    ]),
   );
 });
 
@@ -1108,7 +1114,10 @@ it('preserves a reservation through a lost fill SQL connection and does not star
     f.locks.dropFillSession();
     await f.newPool().refill(signal());
     expect(f.platform.disks.size).toBe(1);
-    expect(f.events).toHaveBeenCalledWith({ event: 'interrupted-fill' });
+    expect(f.events).toHaveBeenCalledWith({
+      event: 'interrupted-fill',
+      at: expect.any(String),
+    });
   } finally {
     finish.release();
   }
@@ -1175,7 +1184,10 @@ it('joins an aborted fill to real detach and reports an unconfirmed detach as a 
   });
   await f.newPool().refill(signal());
   expect(f.platform.disks.size).toBe(1);
-  expect(f.events).toHaveBeenCalledWith({ event: 'interrupted-fill' });
+  expect(f.events).toHaveBeenCalledWith({
+    event: 'interrupted-fill',
+    at: expect.any(String),
+  });
 });
 
 it.each<CrashAt>(['intent', 'image', 'key', 'revocation', 'receipt'])(
@@ -1371,7 +1383,10 @@ it.each(['ENOSPC', 'EDQUOT'] as const)(
     expect((await f.ledger.read(signal())).slots[0]?.entry?.state).toBe(
       'retired',
     );
-    expect(f.events).toHaveBeenCalledWith({ event: 'capacity-deferred' });
+    expect(f.events).toHaveBeenCalledWith({
+      event: 'capacity-deferred',
+      at: expect.any(String),
+    });
   },
 );
 
@@ -1597,7 +1612,11 @@ it('defers only the admin replacement with a historical owner and no exact delet
   await f.pool.refill(signal());
   await expect(prepare(first)).resolves.toBe('prepared');
   await expect(prepare(historical)).resolves.toBe('deferred');
-  expect(f.events).toHaveBeenCalledWith({ event: 'pool-empty', lane: 'admin' });
+  expect(f.events).toHaveBeenCalledWith({
+    event: 'pool-empty',
+    lane: 'admin',
+    at: expect.any(String),
+  });
 
   await f.pool.refill(signal());
   const replacement = (await f.ledger.read(signal())).slots[0];
@@ -1797,7 +1816,10 @@ it('rechecks foreground after the creation budget preflight without opening a di
   await f.pool.refill(signal());
   expect(f.platform.disks.size).toBe(0);
   expect((await f.ledger.read(signal())).slots[0]?.entry).toBeNull();
-  expect(f.events).toHaveBeenCalledWith({ event: 'foreground-deferred' });
+  expect(f.events).toHaveBeenCalledWith({
+    event: 'foreground-deferred',
+    at: expect.any(String),
+  });
 });
 
 it('yields active copying at the next bounded checkpoint without querying PG for each write', async () => {
@@ -1834,8 +1856,13 @@ it('yields active copying at the next bounded checkpoint without querying PG for
       'retired',
     );
     expect(f.platform.disks.size).toBe(0);
-    expect(f.events).toHaveBeenCalledWith({ event: 'foreground-deferred' });
-    expect(f.events).not.toHaveBeenCalledWith({ event: 'fill-deferred' });
+    expect(f.events).toHaveBeenCalledWith({
+      event: 'foreground-deferred',
+      at: expect.any(String),
+    });
+    expect(f.events).not.toHaveBeenCalledWith(
+      expect.objectContaining({ event: 'fill-deferred' }),
+    );
   } finally {
     finish.release();
     await foreground;
@@ -1939,7 +1966,10 @@ it('does not publish ready when the actual fill connection is lost during offlin
   expect([...f.platform.disks.values()][0]?.mounted).toBe(false);
   expect(f.platform.destroyed).toHaveLength(0);
   await f.newPool().refill(signal());
-  expect(f.events).toHaveBeenCalledWith({ event: 'interrupted-fill' });
+  expect(f.events).toHaveBeenCalledWith({
+    event: 'interrupted-fill',
+    at: expect.any(String),
+  });
 });
 
 it.each(['shutdown', 'owner-loss'] as const)(
@@ -1972,7 +2002,11 @@ it.each(['shutdown', 'owner-loss'] as const)(
       expect((await f.ledger.read(signal())).slots[0]?.entry?.state).toBe(
         'ready',
       );
-    else expect(f.events).toHaveBeenCalledWith({ event: 'interrupted-fill' });
+    else
+      expect(f.events).toHaveBeenCalledWith({
+        event: 'interrupted-fill',
+        at: expect.any(String),
+      });
   },
 );
 
@@ -1988,7 +2022,10 @@ it('releases a known empty election when the foreground starts during platform p
   expect((await f.ledger.read(signal())).slots[0]?.entry?.state).toBe(
     'released-before-write',
   );
-  expect(f.events).toHaveBeenCalledWith({ event: 'foreground-deferred' });
+  expect(f.events).toHaveBeenCalledWith({
+    event: 'foreground-deferred',
+    at: expect.any(String),
+  });
 });
 
 it.each([false, true])(
@@ -2052,4 +2089,85 @@ it('cancels a refill waiting for the occupied inventory lock before creating any
     await holder;
     await refill.catch(() => {});
   }
+});
+
+it('attaches valid ISO timestamps to all disk-pool events without altering existing fields', async () => {
+  const f = await fixture();
+  await f.pool.inForeground(() => f.pool.refill(signal()));
+  await f.pool.refill(signal());
+  const hit = context();
+  await expect(f.service.create(hit, signal())).resolves.toMatchObject({
+    phase: 'stopped',
+  });
+  const miss = context();
+  await expect(f.service.create(miss, signal())).resolves.toMatchObject({
+    phase: 'stopped',
+  });
+  const logged = f.events.mock.calls.map(([event]) => event);
+  const names = logged.map((entry) => entry.event);
+  expect(names).toEqual(
+    expect.arrayContaining([
+      'foreground-deferred',
+      'stock-ready',
+      'claim-started',
+      'claim-bound',
+      'pool-empty',
+    ]),
+  );
+  for (const entry of logged) {
+    expect(typeof entry.at).toBe('string');
+    expect(Number.isNaN(Date.parse(entry.at))).toBe(false);
+    expect(new Date(entry.at).toISOString()).toBe(entry.at);
+  }
+});
+
+it('reports claim and bind timing via optional callback and ignores callback errors', async () => {
+  const f = await fixture();
+  const recorded: unknown[] = [];
+  const timedPool = new PersonVmDiskPool(f.root, f.locks, f.events, {
+    platform: f.platform,
+    source: 'synthetic@digest/manifest',
+    minimumFreeBytes: 500n,
+    reserveBytes: 250n,
+    cleanupTimeoutMs: 5_000,
+    onStartupTiming: (event) => {
+      recorded.push(event);
+    },
+  });
+  await timedPool.refill(signal());
+  await expect(
+    f.serviceFor(timedPool).create(context(), signal()),
+  ).resolves.toMatchObject({ phase: 'stopped' });
+  expect(recorded).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({
+        phase: 'bind',
+        durationMs: expect.any(Number),
+      }),
+      expect.objectContaining({
+        phase: 'claim',
+        poolHit: true,
+        durationMs: expect.any(Number),
+      }),
+    ]),
+  );
+
+  // Pool miss still reports poolHit: false, and throwing callbacks never break claims.
+  const throwingPool = new PersonVmDiskPool(f.root, f.locks, f.events, {
+    platform: f.platform,
+    source: 'synthetic@digest/manifest',
+    minimumFreeBytes: 500n,
+    reserveBytes: 250n,
+    cleanupTimeoutMs: 5_000,
+    onStartupTiming: () => {
+      throw new Error('timing callback failed');
+    },
+  });
+  await expect(
+    f.serviceFor(throwingPool).create(context(), signal()),
+  ).resolves.toMatchObject({ phase: 'stopped' });
+  await throwingPool.refill(signal());
+  await expect(
+    f.serviceFor(throwingPool).create(context(), signal()),
+  ).resolves.toMatchObject({ phase: 'stopped' });
 });

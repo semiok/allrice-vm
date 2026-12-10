@@ -31,6 +31,10 @@ import {
   type PersonVmNativeWebAuthRequest,
 } from './native-web-auth.ts';
 import { COMMAND_MEMORY_STATE_ROOT } from './readonly-artifact.ts';
+import {
+  measurePersonVmStartupTiming,
+  type PersonVmStartupTimingObserver,
+} from './startup-timing.ts';
 
 const BASE_IMAGE_PATH =
   '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin';
@@ -470,210 +474,232 @@ export async function bootstrapMicrosandbox(input: {
   }>;
   command: NativeCommand;
   employee?: Parameters<PersonVmGuestBootstrapPort['bootstrap']>[2];
+  onStartupTiming?: PersonVmStartupTimingObserver;
 }): Promise<
   Pick<
     PersonVmBootstrapScope,
     'launch' | 'readNativeWebGuestAddress' | 'readNativeWebAuth'
   >
 > {
-  const { scope, name, command } = input;
-  const plan = structuredClone(input.plan); // Trusted configuration snapshot, not guest authority.
-  const paths = new Set<string>();
-  for (const file of plan.files) {
-    guestPath(file.path);
-    if (
-      paths.has(file.path) ||
-      ![0o600, 0o700].includes(file.mode) ||
-      typeof file.contents !== 'string'
-    )
-      throw new PersonVmError('PROVIDER_FAILED');
-    paths.add(file.path);
-  }
-  guestPath(plan.launcher);
-  const employee = input.employee;
-  const files = employee ? structuredClone(employee.files) : plan.files;
-  if (employee) {
-    const prefix = '/work/.allrice/employees/' + employee.employeeInstanceId;
-    const staged = new Set<string>();
-    for (const file of files) {
-      guestPath(file.path);
+  return measurePersonVmStartupTiming(
+    async () => {
+      const { scope, name, command } = input;
+      const plan = structuredClone(input.plan); // Trusted configuration snapshot, not guest authority.
+      const paths = new Set<string>();
+      for (const file of plan.files) {
+        guestPath(file.path);
+        if (
+          paths.has(file.path) ||
+          ![0o600, 0o700].includes(file.mode) ||
+          typeof file.contents !== 'string'
+        )
+          throw new PersonVmError('PROVIDER_FAILED');
+        paths.add(file.path);
+      }
+      guestPath(plan.launcher);
+      const employee = input.employee;
+      const files = employee ? structuredClone(employee.files) : plan.files;
+      if (employee) {
+        const prefix =
+          '/work/.allrice/employees/' + employee.employeeInstanceId;
+        const staged = new Set<string>();
+        for (const file of files) {
+          guestPath(file.path);
+          if (
+            !file.path.startsWith(prefix + '/dsh/') ||
+            paths.has(file.path) ||
+            staged.has(file.path) ||
+            file.mode !== 0o600 ||
+            typeof file.contents !== 'string'
+          )
+            throw new PersonVmError('PROVIDER_FAILED');
+          staged.add(file.path);
+        }
+      }
+      commandInput(plan.initialize);
+      commandInput({ executable: plan.launcher, args: [], env: plan.env });
+      const controls = input.readonlyCommandMemoryDirectory;
+      const sandbox = input.dshSandbox;
       if (
-        !file.path.startsWith(prefix + '/dsh/') ||
-        paths.has(file.path) ||
-        staged.has(file.path) ||
-        file.mode !== 0o600 ||
-        typeof file.contents !== 'string'
+        sandbox &&
+        (!/^\/opt\/allrice\/dsh\/[a-f0-9]{64}$/.test(sandbox.guestDirectory) ||
+          !/^[a-f0-9]{64}$/.test(sandbox.sha256) ||
+          (sandbox.cliSha256 !== undefined &&
+            (!controls ||
+              !/^[a-f0-9]{64}$/.test(sandbox.cliSha256) ||
+              plan.files.some(
+                ({ path }) =>
+                  path === sandbox.guestDirectory ||
+                  path.startsWith(sandbox.guestDirectory + '/') ||
+                  sandbox.guestDirectory.startsWith(path + '/'),
+              ))))
       )
         throw new PersonVmError('PROVIDER_FAILED');
-      staged.add(file.path);
-    }
-  }
-  commandInput(plan.initialize);
-  commandInput({ executable: plan.launcher, args: [], env: plan.env });
-  const controls = input.readonlyCommandMemoryDirectory;
-  const sandbox = input.dshSandbox;
-  if (
-    sandbox &&
-    (!/^\/opt\/allrice\/dsh\/[a-f0-9]{64}$/.test(sandbox.guestDirectory) ||
-      !/^[a-f0-9]{64}$/.test(sandbox.sha256) ||
-      (sandbox.cliSha256 !== undefined &&
-        (!controls ||
-          !/^[a-f0-9]{64}$/.test(sandbox.cliSha256) ||
-          plan.files.some(
-            ({ path }) =>
-              path === sandbox.guestDirectory ||
-              path.startsWith(sandbox.guestDirectory + '/') ||
-              sandbox.guestDirectory.startsWith(path + '/'),
-          ))))
-  )
-    throw new PersonVmError('PROVIDER_FAILED');
-  if (
-    plan.initialize.executable !== 'node' ||
-    (controls
-      ? plan.initialize.args.length !== 2 ||
-        plan.initialize.args[0] !== posix.join(controls, 'initialize.cjs') ||
-        plan.initialize.args[1] !==
-          posix.join(COMMAND_MEMORY_STATE_ROOT, 'config.json') ||
-        plan.launcher !== posix.join(controls, 'launch-dsh.sh') ||
-        plan.env.BASH_ENV !== posix.join(controls, 'bash-env.sh') ||
-        plan.env.ALLRICE_MEMORY_RECEIPT_WRITER !==
-          posix.join(controls, 'command-observer.cjs') ||
-        plan.env.ALLRICE_MEMORY_RECEIPT_DIRECTORY !==
-          posix.join(COMMAND_MEMORY_STATE_ROOT, 'receipts') ||
-        plan.env.ALLRICE_MEMORY_RECEIPT_NODE !== '/usr/local/bin/node' ||
-        !plan.files.some(
-          (file) =>
-            file.path === plan.initialize.args[1] && file.mode === 0o600,
-        ) ||
-        plan.files.some(
-          (file) =>
-            file.path === controls || file.path.startsWith(controls + '/'),
-        ) ||
-        plan.files.some(
-          (file) =>
-            file.path === COMMAND_MEMORY_STATE_ROOT ||
-            (file.path.startsWith(COMMAND_MEMORY_STATE_ROOT + '/') &&
-              file.path !== plan.initialize.args[1]),
-        )
-      : !paths.has(plan.initialize.args[0]!) ||
-        !plan.files.some(
-          (file) => file.path === plan.launcher && file.mode === 0o700,
-        ))
-  )
-    throw new PersonVmError('PROVIDER_FAILED');
+      if (
+        plan.initialize.executable !== 'node' ||
+        (controls
+          ? plan.initialize.args.length !== 2 ||
+            plan.initialize.args[0] !==
+              posix.join(controls, 'initialize.cjs') ||
+            plan.initialize.args[1] !==
+              posix.join(COMMAND_MEMORY_STATE_ROOT, 'config.json') ||
+            plan.launcher !== posix.join(controls, 'launch-dsh.sh') ||
+            plan.env.BASH_ENV !== posix.join(controls, 'bash-env.sh') ||
+            plan.env.ALLRICE_MEMORY_RECEIPT_WRITER !==
+              posix.join(controls, 'command-observer.cjs') ||
+            plan.env.ALLRICE_MEMORY_RECEIPT_DIRECTORY !==
+              posix.join(COMMAND_MEMORY_STATE_ROOT, 'receipts') ||
+            plan.env.ALLRICE_MEMORY_RECEIPT_NODE !== '/usr/local/bin/node' ||
+            !plan.files.some(
+              (file) =>
+                file.path === plan.initialize.args[1] && file.mode === 0o600,
+            ) ||
+            plan.files.some(
+              (file) =>
+                file.path === controls || file.path.startsWith(controls + '/'),
+            ) ||
+            plan.files.some(
+              (file) =>
+                file.path === COMMAND_MEMORY_STATE_ROOT ||
+                (file.path.startsWith(COMMAND_MEMORY_STATE_ROOT + '/') &&
+                  file.path !== plan.initialize.args[1]),
+            )
+          : !paths.has(plan.initialize.args[0]!) ||
+            !plan.files.some(
+              (file) => file.path === plan.launcher && file.mode === 0o700,
+            ))
+      )
+        throw new PersonVmError('PROVIDER_FAILED');
 
-  async function spawn(
-    commandSpec: PersonVmGuestCommand,
-    dispatch?: PersonVmGuestLaunchDispatch,
-  ): Promise<PersonVmManagedJob> {
-    const job = await spawnMicrosandboxJob(
-      input,
-      commandSpec,
-      employee ? 'hot-retained' : 'bootstrap-retained',
-      dispatch,
-    );
-    return retainedJob(job);
-  }
-  async function run(commandSpec: PersonVmGuestCommand) {
-    const job = await spawn(commandSpec);
-    let result: PersonVmJobExit;
-    try {
-      result = await job.wait(scope.signal);
-    } catch (error) {
-      try {
-        await job.cancelAndWait(AbortSignal.timeout(input.cleanupTimeoutMs));
-      } catch (cleanup) {
-        if (!employee) throw cleanup;
-        throw new PersonVmError('CLEANUP_INCOMPLETE', {
-          cause: new AggregateError([error, cleanup]),
-        });
+      async function spawn(
+        commandSpec: PersonVmGuestCommand,
+        dispatch?: PersonVmGuestLaunchDispatch,
+      ): Promise<PersonVmManagedJob> {
+        const job = await spawnMicrosandboxJob(
+          input,
+          commandSpec,
+          employee ? 'hot-retained' : 'bootstrap-retained',
+          dispatch,
+        );
+        return retainedJob(job);
       }
-      throw error;
-    }
-    if (result.exitCode !== 0 || result.timedOut)
-      throw new PersonVmError('PROVIDER_FAILED');
-  }
-  await scope.assertCurrent();
-  const stage = await mkdtemp(join(input.stagingRoot, 'bootstrap-'));
-  const removeStage = () => rm(stage, { recursive: true, force: true });
-  try {
-    // Each step has a live fence before its side effects. That fence also
-    // closes the preceding joined step. The final step has its own closing
-    // fence before it can hand the launcher back to the runtime.
-    const diskProof =
-      !employee && sandbox?.cliSha256 !== undefined
-        ? [sandbox.guestDirectory, sandbox.sha256, sandbox.cliSha256]
-        : undefined;
-    if (controls && !employee)
-      await run({
-        executable: '/usr/local/bin/node',
-        args: ['-e', prepareCommandMemoryState, COMMAND_MEMORY_STATE_ROOT],
-      });
-    // cp preserves Unix permissions but doesn't create missing file parents.
-    const parents = new Set(files.map((file) => dirname(file.path)));
-    // The state job has already created and verified its own directory.
-    // Other parents still require a separate current check before mkdir.
-    if (diskProof) parents.delete(COMMAND_MEMORY_STATE_ROOT);
-    if (!diskProof || parents.size)
-      await run({
-        executable: '/bin/mkdir',
-        args: ['-p', '--', ...parents],
-      });
-    for (const [index, file] of files.entries()) {
+      async function run(commandSpec: PersonVmGuestCommand) {
+        const job = await spawn(commandSpec);
+        let result: PersonVmJobExit;
+        try {
+          result = await job.wait(scope.signal);
+        } catch (error) {
+          try {
+            await job.cancelAndWait(
+              AbortSignal.timeout(input.cleanupTimeoutMs),
+            );
+          } catch (cleanup) {
+            if (!employee) throw cleanup;
+            throw new PersonVmError('CLEANUP_INCOMPLETE', {
+              cause: new AggregateError([error, cleanup]),
+            });
+          }
+          throw error;
+        }
+        if (result.exitCode !== 0 || result.timedOut)
+          throw new PersonVmError('PROVIDER_FAILED');
+      }
       await scope.assertCurrent();
-      const hostFile = join(stage, String(index));
-      await writeFile(hostFile, file.contents, { mode: file.mode, flag: 'wx' });
-      await command(
-        ['cp', hostFile, `${name}:${file.path}`, '--quiet'],
-        scope.signal,
-      );
-    }
-    if (diskProof)
-      await run({
-        executable: '/bin/sh',
-        args: [
-          '-c',
-          initializeAndVerifyDisk,
-          'allrice-initialize-dsh-disk',
-          '/usr/local/bin/node',
-          ...plan.initialize.args,
-          verifyDshRuntimeDisk,
-          ...diskProof,
-        ],
-      });
-    else if (!employee)
-      await run(
-        controls
-          ? { ...plan.initialize, executable: '/usr/local/bin/node' }
-          : plan.initialize,
-      );
-    if (sandbox && !employee && !diskProof)
-      await run({
-        executable: '/usr/local/bin/node',
-        args: ['-e', prepareDshSandbox, sandbox.guestDirectory, sandbox.sha256],
-      });
-    await scope.assertCurrent();
-  } catch (error) {
-    try {
+      const stage = await mkdtemp(join(input.stagingRoot, 'bootstrap-'));
+      const removeStage = () => rm(stage, { recursive: true, force: true });
+      try {
+        // Each step has a live fence before its side effects. That fence also
+        // closes the preceding joined step. The final step has its own closing
+        // fence before it can hand the launcher back to the runtime.
+        const diskProof =
+          !employee && sandbox?.cliSha256 !== undefined
+            ? [sandbox.guestDirectory, sandbox.sha256, sandbox.cliSha256]
+            : undefined;
+        if (controls && !employee)
+          await run({
+            executable: '/usr/local/bin/node',
+            args: ['-e', prepareCommandMemoryState, COMMAND_MEMORY_STATE_ROOT],
+          });
+        // cp preserves Unix permissions but doesn't create missing file parents.
+        const parents = new Set(files.map((file) => dirname(file.path)));
+        // The state job has already created and verified its own directory.
+        // Other parents still require a separate current check before mkdir.
+        if (diskProof) parents.delete(COMMAND_MEMORY_STATE_ROOT);
+        if (!diskProof || parents.size)
+          await run({
+            executable: '/bin/mkdir',
+            args: ['-p', '--', ...parents],
+          });
+        for (const [index, file] of files.entries()) {
+          await scope.assertCurrent();
+          const hostFile = join(stage, String(index));
+          await writeFile(hostFile, file.contents, {
+            mode: file.mode,
+            flag: 'wx',
+          });
+          await command(
+            ['cp', hostFile, `${name}:${file.path}`, '--quiet'],
+            scope.signal,
+          );
+        }
+        if (diskProof)
+          await run({
+            executable: '/bin/sh',
+            args: [
+              '-c',
+              initializeAndVerifyDisk,
+              'allrice-initialize-dsh-disk',
+              '/usr/local/bin/node',
+              ...plan.initialize.args,
+              verifyDshRuntimeDisk,
+              ...diskProof,
+            ],
+          });
+        else if (!employee)
+          await run(
+            controls
+              ? { ...plan.initialize, executable: '/usr/local/bin/node' }
+              : plan.initialize,
+          );
+        if (sandbox && !employee && !diskProof)
+          await run({
+            executable: '/usr/local/bin/node',
+            args: [
+              '-e',
+              prepareDshSandbox,
+              sandbox.guestDirectory,
+              sandbox.sha256,
+            ],
+          });
+        await scope.assertCurrent();
+      } catch (error) {
+        try {
+          await removeStage();
+        } catch (cleanup) {
+          if (
+            error instanceof PersonVmError &&
+            error.code === 'CLEANUP_INCOMPLETE'
+          )
+            throw new PersonVmError('CLEANUP_INCOMPLETE', {
+              cause: new AggregateError([error, cleanup]),
+            });
+          throw cleanup;
+        }
+        throw error;
+      }
       await removeStage();
-    } catch (cleanup) {
-      if (error instanceof PersonVmError && error.code === 'CLEANUP_INCOMPLETE')
-        throw new PersonVmError('CLEANUP_INCOMPLETE', {
-          cause: new AggregateError([error, cleanup]),
-        });
-      throw cleanup;
-    }
-    throw error;
-  }
-  await removeStage();
-  return Object.freeze({
-    ...microsandboxWebProbes(input),
-    launch: microsandboxPreparedLauncher({
-      ...input,
-      plan,
-      retained: employee ? 'hot-retained' : 'bootstrap-retained',
-    }),
-  });
+      return Object.freeze({
+        ...microsandboxWebProbes(input),
+        launch: microsandboxPreparedLauncher({
+          ...input,
+          plan,
+          retained: employee ? 'hot-retained' : 'bootstrap-retained',
+        }),
+      });
+    },
+    (durationMs) => ({ phase: 'bootstrap', durationMs }),
+    input.onStartupTiming,
+  );
 }
 
 /** Shared native proof operations. This can reopen a verified Account VM
@@ -683,6 +709,7 @@ export function microsandboxWebProbes(input: {
   name: string;
   command: NativeCommand;
   cleanupTimeoutMs: number;
+  onStartupTiming?: PersonVmStartupTimingObserver;
 }) {
   const { scope, name, command, cleanupTimeoutMs } = input;
   return Object.freeze({
@@ -731,50 +758,55 @@ export function microsandboxWebProbes(input: {
         throw cause;
       }
     },
-    readNativeWebAuth: async (
+    readNativeWebAuth: (
       request: PersonVmNativeWebAuthRequest,
       signal = scope.signal,
-    ) => {
-      const { path, maxBytes } = nativeWebAuthArtifact(request);
-      // exec accepts whole seconds; keep the host's exact millisecond budget.
-      using link = createLinkedAbortSignal([scope.signal, signal], {
-        timeoutMs: request.timeoutMs,
-      });
-      const active = link.signal;
-      active.throwIfAborted();
-      await scope.assertCurrent();
-      active.throwIfAborted();
-      const text = await command(
-        [
-          'exec',
-          name,
-          '--no-stdin',
-          '--no-tty',
-          '--timeout',
-          `${Math.ceil(request.timeoutMs / 1000)}s`,
-          '--',
-          'node',
-          '-e',
-          NATIVE_WEB_AUTH_READER,
-          path,
-          String(maxBytes),
-        ],
-        active,
-      ).catch((error: unknown) => {
-        if (
-          !active.aborted &&
-          error instanceof PersonVmError &&
-          error.code === 'PROVIDER_FAILED'
-        )
-          throw new PersonVmError('PROVIDER_FAILED', {
-            cause: 'AUTH_ARTIFACT_READ_FAILED',
+    ) =>
+      measurePersonVmStartupTiming(
+        async () => {
+          const { path, maxBytes } = nativeWebAuthArtifact(request);
+          // exec accepts whole seconds; keep the host's exact millisecond budget.
+          using link = createLinkedAbortSignal([scope.signal, signal], {
+            timeoutMs: request.timeoutMs,
           });
-        throw error;
-      });
-      await scope.assertCurrent();
-      active.throwIfAborted();
-      return parseNativeWebAuth(text, request);
-    },
+          const active = link.signal;
+          active.throwIfAborted();
+          await scope.assertCurrent();
+          active.throwIfAborted();
+          const text = await command(
+            [
+              'exec',
+              name,
+              '--no-stdin',
+              '--no-tty',
+              '--timeout',
+              `${Math.ceil(request.timeoutMs / 1000)}s`,
+              '--',
+              'node',
+              '-e',
+              NATIVE_WEB_AUTH_READER,
+              path,
+              String(maxBytes),
+            ],
+            active,
+          ).catch((error: unknown) => {
+            if (
+              !active.aborted &&
+              error instanceof PersonVmError &&
+              error.code === 'PROVIDER_FAILED'
+            )
+              throw new PersonVmError('PROVIDER_FAILED', {
+                cause: 'AUTH_ARTIFACT_READ_FAILED',
+              });
+            throw error;
+          });
+          await scope.assertCurrent();
+          active.throwIfAborted();
+          return parseNativeWebAuth(text, request);
+        },
+        (durationMs) => ({ phase: 'guestAuth', durationMs }),
+        input.onStartupTiming,
+      ),
   });
 }
 
@@ -787,30 +819,33 @@ export async function stageAccountWebFiles(input: {
   cleanupTimeoutMs: number;
   stagingRoot: string;
   files: PersonVmMemoryGuestPlan['files'];
+  onStartupTiming?: PersonVmStartupTimingObserver;
 }) {
-  const root = '/var/lib/allrice/host-private/dsh';
-  const files = structuredClone(input.files);
-  const parents = new Set<string>();
-  const seen = new Set<string>();
-  for (const file of files) {
-    guestPath(file.path);
-    if (
-      !file.path.startsWith(root + '/') ||
-      typeof file.contents !== 'string' ||
-      file.mode !== 0o600 ||
-      seen.has(file.path)
-    )
-      throw new PersonVmError('PROVIDER_FAILED');
-    parents.add(dirname(file.path));
-    seen.add(file.path);
-  }
-  const { scope, name, command, cleanupTimeoutMs } = input;
-  await scope.assertCurrent();
-  const job = await spawnMicrosandboxManagedProbe(input, {
-    executable: '/usr/local/bin/node',
-    args: [
-      '-e',
-      String.raw`
+  return measurePersonVmStartupTiming(
+    async () => {
+      const root = '/var/lib/allrice/host-private/dsh';
+      const files = structuredClone(input.files);
+      const parents = new Set<string>();
+      const seen = new Set<string>();
+      for (const file of files) {
+        guestPath(file.path);
+        if (
+          !file.path.startsWith(root + '/') ||
+          typeof file.contents !== 'string' ||
+          file.mode !== 0o600 ||
+          seen.has(file.path)
+        )
+          throw new PersonVmError('PROVIDER_FAILED');
+        parents.add(dirname(file.path));
+        seen.add(file.path);
+      }
+      const { scope, name, command, cleanupTimeoutMs } = input;
+      await scope.assertCurrent();
+      const job = await spawnMicrosandboxManagedProbe(input, {
+        executable: '/usr/local/bin/node',
+        args: [
+          '-e',
+          String.raw`
 const fs = require('node:fs');
 const dirs = JSON.parse(process.argv[1]);
 for (const dir of dirs) {
@@ -827,36 +862,46 @@ for (const dir of dirs) {
         (stat.mode & 0o022) !== 0) throw Error('invalid-account-profile-path');
   }
 }`,
-      JSON.stringify([...parents]),
-    ],
-  });
-  const exit = await job.wait(scope.signal).catch(async (cause: unknown) => {
-    await job
-      .cancelAndWait(AbortSignal.timeout(cleanupTimeoutMs))
-      .catch((cleanup: unknown) => {
-        throw new PersonVmError('CLEANUP_INCOMPLETE', {
-          cause: new AggregateError([cause, cleanup]),
-        });
+          JSON.stringify([...parents]),
+        ],
       });
-    throw cause;
-  });
-  if (exit.exitCode !== 0 || exit.timedOut)
-    throw new PersonVmError('PROVIDER_FAILED');
-  const stage = await mkdtemp(join(input.stagingRoot, 'account-web-'));
-  try {
-    for (const [index, file] of files.entries()) {
-      await scope.assertCurrent();
-      const local = join(stage, String(index));
-      await writeFile(local, file.contents, { mode: 0o600, flag: 'wx' });
-      await command(
-        ['cp', local, `${name}:${file.path}`, '--quiet'],
-        scope.signal,
-      );
-    }
-    await scope.assertCurrent();
-  } finally {
-    await rm(stage, { recursive: true, force: true });
-  }
+      const exit = await job
+        .wait(scope.signal)
+        .catch(async (cause: unknown) => {
+          await job
+            .cancelAndWait(AbortSignal.timeout(cleanupTimeoutMs))
+            .catch((cleanup: unknown) => {
+              throw new PersonVmError('CLEANUP_INCOMPLETE', {
+                cause: new AggregateError([cause, cleanup]),
+              });
+            });
+          throw cause;
+        });
+      if (exit.exitCode !== 0 || exit.timedOut)
+        throw new PersonVmError('PROVIDER_FAILED');
+      const stage = await mkdtemp(join(input.stagingRoot, 'account-web-'));
+      try {
+        for (const [index, file] of files.entries()) {
+          await scope.assertCurrent();
+          const local = join(stage, String(index));
+          await writeFile(local, file.contents, { mode: 0o600, flag: 'wx' });
+          await command(
+            ['cp', local, `${name}:${file.path}`, '--quiet'],
+            scope.signal,
+          );
+        }
+        await scope.assertCurrent();
+      } finally {
+        await rm(stage, { recursive: true, force: true });
+      }
+    },
+    (durationMs) => ({
+      phase: 'stage',
+      durationMs,
+      fileCount: Array.isArray(input.files) ? input.files.length : 0,
+    }),
+    input.onStartupTiming,
+  );
 }
 
 /** Reopen only the command launcher. Account Host recovery must never

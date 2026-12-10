@@ -35,11 +35,15 @@ import {
 } from '@allrice/database';
 import { EgressError } from '@allrice/egress-gateway';
 import {
+  PERSON_VM_DISJOINT_START_PHASES,
   createLinkedAbortSignal,
   PersonVmError,
   PersonVmHostCapacityUnavailable,
   PostgresPersonVmStore,
+  readActivePersonVmStartupTimingTotal,
   withLinkedAbortSignal,
+  withPersonVmStartupTiming,
+  type PersonVmStartupTimingObserver,
 } from '@allrice/person-vm';
 import { TYPERT_REMOTE as Workspace } from '@deepseek-ai/dsh-api-workspace-controller/remote';
 import { clientRequestSchema } from '@deepseek-ai/dsh-client-connection';
@@ -65,6 +69,10 @@ import {
 } from './native-owner.js';
 import { nativeSessionActiveFailure } from './session-change.js';
 import { startAccountBrandMedia } from './account-brand-media-start.js';
+import {
+  dEntryStartupTiming,
+  type DEntryStartupTimingReport,
+} from './startup-timing.js';
 
 type NativeCarrier = Pick<
   DEntryAccountDocument,
@@ -157,6 +165,7 @@ export function createStageAAccountWorkbenchOwner(input: {
     checking: AbortSignal,
     proof: Promise<unknown>,
   ): Promise<void>;
+  onStartupTiming?: (report: DEntryStartupTimingReport) => void;
 }) {
   const closing = new AbortController();
   const shutdown = () => closing.abort(new DEntryNativeUnavailable());
@@ -227,6 +236,8 @@ export function createStageAAccountWorkbenchOwner(input: {
   async function startWhenAdmitted<T>(
     current: (signal: AbortSignal) => Promise<T>,
     start: (signal: AbortSignal) => Promise<T>,
+    timing?: ReturnType<typeof dEntryStartupTiming>,
+    recordStartOverhead = false,
   ) {
     const observation: { confirmed?: { ready: T } } = {};
     async function alreadyReady() {
@@ -242,8 +253,25 @@ export function createStageAAccountWorkbenchOwner(input: {
 
     let leaseWaitMs = 0;
     for (;;) {
-      if (!(await alreadyReady()))
-        await input.waitForStartupMemory?.(lifetime, alreadyReady);
+      const preflightStartedAt = timing ? performance.now() : 0;
+      const disjointBeforePreflight = timing
+        ? readActivePersonVmStartupTimingTotal(PERSON_VM_DISJOINT_START_PHASES)
+        : 0;
+      try {
+        if (!(await alreadyReady()))
+          await input.waitForStartupMemory?.(lifetime, alreadyReady);
+      } finally {
+        if (timing) {
+          const disjointDelta =
+            readActivePersonVmStartupTimingTotal(
+              PERSON_VM_DISJOINT_START_PHASES,
+            ) - disjointBeforePreflight;
+          timing.addPhase(
+            'preflight',
+            Math.max(0, performance.now() - preflightStartedAt - disjointDelta),
+          );
+        }
+      }
       lifetime.throwIfAborted();
       if (observation.confirmed) return observation.confirmed.ready;
       using budget = createLinkedAbortSignal([lifetime], {
@@ -251,14 +279,39 @@ export function createStageAAccountWorkbenchOwner(input: {
       });
       const boot = budget.signal;
       const startedAt = performance.now();
+      const disjointBeforeStart =
+        timing && recordStartOverhead
+          ? readActivePersonVmStartupTimingTotal(
+              PERSON_VM_DISJOINT_START_PHASES,
+            )
+          : 0;
+      const recordOverhead = () => {
+        if (!timing || !recordStartOverhead) return;
+        const disjointDelta =
+          readActivePersonVmStartupTimingTotal(
+            PERSON_VM_DISJOINT_START_PHASES,
+          ) - disjointBeforeStart;
+        timing.addPhase(
+          'startOverhead',
+          Math.max(0, performance.now() - startedAt - disjointDelta),
+        );
+      };
       try {
-        return await start(boot);
+        const result = await start(boot);
+        recordOverhead();
+        return result;
       } catch (error) {
+        recordOverhead();
         boot.throwIfAborted();
         if (error instanceof PersonVmHostCapacityUnavailable) {
           // The store rejected before reservation and released its lease.
           leaseWaitMs = 0;
-          await delay(2_000, undefined, { signal: lifetime, ref: false });
+          const retryStartedAt = performance.now();
+          try {
+            await delay(2_000, undefined, { signal: lifetime, ref: false });
+          } finally {
+            timing?.addPhase('retryWait', performance.now() - retryStartedAt);
+          }
           continue;
         }
         if (
@@ -269,7 +322,12 @@ export function createStageAAccountWorkbenchOwner(input: {
         // A wake can be admitted while an idle stop still owns the VM lease.
         leaseWaitMs += performance.now() - startedAt + 1_000;
         if (leaseWaitMs >= 300_000) throw error;
-        await delay(1_000, undefined, { signal: lifetime, ref: false });
+        const retryStartedAt = performance.now();
+        try {
+          await delay(1_000, undefined, { signal: lifetime, ref: false });
+        } finally {
+          timing?.addPhase('retryWait', performance.now() - retryStartedAt);
+        }
       }
     }
   }
@@ -362,20 +420,69 @@ export function createStageAAccountWorkbenchOwner(input: {
       };
       setups.set(key, attempt);
       const task = (async () => {
+        const timing = dEntryStartupTiming(
+          'account-first-entry',
+          input.onStartupTiming,
+        );
+        let activeObserver: PersonVmStartupTimingObserver | undefined =
+          timing.observePersonVm;
+        const scopedObserver: PersonVmStartupTimingObserver = (event) => {
+          activeObserver?.(event);
+        };
+        let failedPhase = 'preflight';
         try {
-          const { host, jobId } = await startWhenAdmitted(
-            (active) =>
-              readyOrResume(context, active, () => firstHost(context, active)),
-            async (boot) => {
-              await start(context, boot);
-              return firstHost(context, boot);
-            },
+          const { host, jobId } = await withPersonVmStartupTiming(
+            scopedObserver,
+            () =>
+              startWhenAdmitted(
+                (active) =>
+                  readyOrResume(context, active, () =>
+                    firstHost(context, active),
+                  ),
+                async (boot) => {
+                  failedPhase = 'start';
+                  const startStartedAt = performance.now();
+                  const disjointBeforeStart =
+                    readActivePersonVmStartupTimingTotal(
+                      PERSON_VM_DISJOINT_START_PHASES,
+                    );
+                  try {
+                    await start(context, boot);
+                  } finally {
+                    const disjointDelta =
+                      readActivePersonVmStartupTimingTotal(
+                        PERSON_VM_DISJOINT_START_PHASES,
+                      ) - disjointBeforeStart;
+                    timing.addPhase(
+                      'startOverhead',
+                      Math.max(
+                        0,
+                        performance.now() - startStartedAt - disjointDelta,
+                      ),
+                    );
+                  }
+                  failedPhase = 'firstHost';
+                  const firstHostStartedAt = performance.now();
+                  try {
+                    return await firstHost(context, boot);
+                  } finally {
+                    timing.addPhase(
+                      'firstHost',
+                      performance.now() - firstHostStartedAt,
+                    );
+                  }
+                },
+                timing,
+              ),
           );
           attempt.ready = { host, jobId };
           attempt.state = 'ready';
+          timing.ready();
         } catch {
           attempt.state = 'failed';
+          timing.fail(failedPhase);
         } finally {
+          activeObserver = undefined;
           attempt.expires = Date.now() + 60_000;
           setTimeout(() => {
             if (setups.get(key) === attempt) setups.delete(key);
@@ -433,23 +540,41 @@ export function createStageAAccountWorkbenchOwner(input: {
       // The admitted tenant and login travel to the Worker owner. The HTTP
       // connection owns only its observation, including on a cold document GET.
       const task = (async () => {
+        const timing = dEntryStartupTiming(
+          'account-prepare',
+          input.onStartupTiming,
+        );
+        let activeObserver: PersonVmStartupTimingObserver | undefined =
+          timing.observePersonVm;
+        const scopedObserver: PersonVmStartupTimingObserver = (event) => {
+          activeObserver?.(event);
+        };
+        let failedPhase = 'preflight';
         try {
-          await startWhenAdmitted(
-            async (active) => {
-              await readyOrResume(
-                context,
-                active,
-                () => readyHost(context, active),
-                identity,
-              );
-            },
-            (boot) =>
-              start
-                ? start(context, identity, boot)
-                : runtime.service.start(context, boot),
+          await withPersonVmStartupTiming(scopedObserver, () =>
+            startWhenAdmitted(
+              async (active) => {
+                await readyOrResume(
+                  context,
+                  active,
+                  () => readyHost(context, active),
+                  identity,
+                );
+              },
+              (boot) => {
+                failedPhase = 'start';
+                return start
+                  ? start(context, identity, boot)
+                  : runtime.service.start(context, boot);
+              },
+              timing,
+              true,
+            ),
           );
           preparations.delete(key);
+          timing.ready();
         } catch (error) {
+          timing.fail(failedPhase);
           if (lifetime.aborted) {
             preparations.delete(key);
             return;
@@ -461,6 +586,8 @@ export function createStageAAccountWorkbenchOwner(input: {
           setTimeout(() => {
             if (preparations.get(key) === attempt) preparations.delete(key);
           }, 60_000).unref();
+        } finally {
+          activeObserver = undefined;
         }
       })();
       joined.add(task);

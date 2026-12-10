@@ -22,10 +22,15 @@ import type { DEntryEmployeeSessionNativePort } from '@allrice/d-entry-principal
 import type { BusinessTransaction } from '../person-vm/production-dentry-business.js';
 import { DEntryNativeHostReplaced } from '../d-entry/native-owner.js';
 import {
+  MicrosandboxPersonVm,
   PersonVmError,
   PersonVmService,
   PostgresPersonVmStore,
-  type MicrosandboxPersonVm,
+  emitPersonVmStartupTiming,
+  isPersonVmStartupTimingWrapped,
+  measurePersonVmStartupTiming,
+  measurePersonVmStartupTimingExcluded,
+  withoutPersonVmStartupTiming,
   type PersonVmActivity,
   type PersonVmBinding,
   type PersonVmDiskPort,
@@ -35,6 +40,7 @@ import {
   type PersonVmManagedJob,
   type PersonVmRuntimePort,
   type PersonVmStartingScope,
+  type PersonVmStartupTimingObserver,
   type PersonVmStore,
 } from '@allrice/person-vm';
 import {
@@ -236,7 +242,14 @@ export function createStageAAccountRuntime(input: {
   restoreEgress?(binding: PersonVmBinding, signal: AbortSignal): Promise<void>;
   stopUnlaunchedFirstHost?(binding: PersonVmBinding): Promise<void>;
   withIdleFence?: DEntryAccountHostProcessPort['withIdleFence'];
+  onStartupTiming?: PersonVmStartupTimingObserver;
 }) {
+  const nativeTracksAttest =
+    input.native instanceof MicrosandboxPersonVm ||
+    isPersonVmStartupTimingWrapped(input.native.attestAccountGuest);
+  const nativeTracksDispatch =
+    input.native instanceof MicrosandboxPersonVm ||
+    isPersonVmStartupTimingWrapped(input.native.launchPreparedAccountGuest);
   const requireCutover = input.requireCutover ?? !input.accountStore;
   const store: AccountHostInput['store'] =
     input.accountStore ??
@@ -422,58 +435,89 @@ export function createStageAAccountRuntime(input: {
         signal.throwIfAborted();
       };
       try {
-        await input.restoreEgress?.(host, signal);
-        const mount = await attachedMount(scope);
-        const profile = input.resolveLaunchProfile(host.organizationId);
-        const seal = await input.native.attestAccountGuest(scope, profile, {
-          attachedMount: mount,
-          stage: 'host-start',
-        });
-        const plan = await input.memoryGuestPlan(host, signal);
-        const command = await input.control.command(host, signal, {
-          scope: { ...scope, assertCurrent: checkLaunch },
-          attachedMount: mount,
-          seal,
-          authorizeEmptyAccount,
-        });
-        if (
-          command.executable !== 'node' ||
-          command.args[0] !==
-            '/opt/allrice/dsh/' +
-              seal.runtimeDigest +
-              '/node_modules/@deepseek-ai/dsh/lib/bin.js' ||
-          command.env?.DSH_HOME !== accountHome ||
-          command.workdir !== accountHome
-        )
-          return unavailable();
-        await checkLaunch();
-        const job = await input.native.launchPreparedAccountGuest(
-          { ...scope, assertCurrent: checkLaunch },
-          plan,
-          command,
-          profile,
-          mount,
-          async (active, dispatch) => {
-            const id = await store.dispatchManagedJob(
-              host,
-              active,
-              (current) => {
-                dispatched = true;
-                return dispatch(current);
-              },
-              emptyAccount
-                ? (tx, current) => authorizeEmptyAccount(current, tx)
-                : undefined,
-            );
-            acknowledged = id;
-            return id;
+        const job = await measurePersonVmStartupTimingExcluded(
+          async () => {
+            await input.restoreEgress?.(host, signal);
+            const mount = await attachedMount(scope);
+            const profile = input.resolveLaunchProfile(host.organizationId);
+            const seal = nativeTracksAttest
+              ? await input.native.attestAccountGuest(scope, profile, {
+                  attachedMount: mount,
+                  stage: 'host-start',
+                })
+              : await measurePersonVmStartupTiming(
+                  () =>
+                    input.native.attestAccountGuest(scope, profile, {
+                      attachedMount: mount,
+                      stage: 'host-start',
+                    }),
+                  (durationMs) => ({
+                    phase: 'attest',
+                    durationMs,
+                    stage: 'host-start',
+                  }),
+                  input.onStartupTiming,
+                );
+            const plan = await input.memoryGuestPlan(host, signal);
+            const command = await input.control.command(host, signal, {
+              scope: { ...scope, assertCurrent: checkLaunch },
+              attachedMount: mount,
+              seal,
+              authorizeEmptyAccount,
+            });
+            if (
+              command.executable !== 'node' ||
+              command.args[0] !==
+                '/opt/allrice/dsh/' +
+                  seal.runtimeDigest +
+                  '/node_modules/@deepseek-ai/dsh/lib/bin.js' ||
+              command.env?.DSH_HOME !== accountHome ||
+              command.workdir !== accountHome
+            )
+              return unavailable();
+            await checkLaunch();
+            const launchGuest = () =>
+              input.native.launchPreparedAccountGuest(
+                { ...scope, assertCurrent: checkLaunch },
+                plan,
+                command,
+                profile,
+                mount,
+                async (active, dispatch) => {
+                  const id = await store.dispatchManagedJob(
+                    host,
+                    active,
+                    (current) => {
+                      dispatched = true;
+                      return dispatch(current);
+                    },
+                    emptyAccount
+                      ? (tx, current) => authorizeEmptyAccount(current, tx)
+                      : undefined,
+                  );
+                  acknowledged = id;
+                  return id;
+                },
+              );
+            const launched = nativeTracksDispatch
+              ? await launchGuest()
+              : await measurePersonVmStartupTimingExcluded(
+                  launchGuest,
+                  ['attest'],
+                  (durationMs) => ({ phase: 'dispatch', durationMs }),
+                  input.onStartupTiming,
+                );
+            if (
+              !sameDEntryAccountVm(host, launched.binding) ||
+              launched.jobId !== acknowledged
+            )
+              return unavailable();
+            return launched;
           },
+          ['attest', 'stage', 'dispatch'],
+          (durationMs) => ({ phase: 'launchPrep', durationMs }),
+          input.onStartupTiming,
         );
-        if (
-          !sameDEntryAccountVm(host, job.binding) ||
-          job.jobId !== acknowledged
-        )
-          return unavailable();
         input.control.adopt?.(host, job, signal);
         return (await exactControl(host, job.jobId, signal))
           ? { kind: 'ready', host, jobId: job.jobId }
@@ -697,8 +741,8 @@ export function createStageAAccountRuntime(input: {
       return existing.joined;
     }
     const revision = { value: 0 };
-    const joined = supervisor
-      .supervise({
+    const joined = withoutPersonVmStartupTiming(() =>
+      supervisor.supervise({
         async currentVm() {
           const requested = revision.value;
           const row = await input.vmStore.read(personId, lifetime);
@@ -797,11 +841,11 @@ export function createStageAAccountRuntime(input: {
         },
         intervalMs: 1_000,
         onError,
-      })
-      .finally(() => {
-        if (watches.get(personId)?.revision === revision)
-          watches.delete(personId);
-      });
+      }),
+    ).finally(() => {
+      if (watches.get(personId)?.revision === revision)
+        watches.delete(personId);
+    });
     watches.set(personId, { revision, joined });
     void joined.catch(onError);
     return joined;
@@ -1071,57 +1115,96 @@ export function createStageAAccountRuntime(input: {
       };
     },
     async start(binding, signal, scope, web) {
-      if (!web || !sameDEntryAccountVm(binding, web.receipt.binding))
-        return unavailable();
-      const profile = input.resolveLaunchProfile(binding.organizationId);
-      await input.native.attestAccountGuest(scope, profile, {
-        attachedMount: await attachedMount(scope),
-        stage: 'before-layout',
-      });
-      const employeeIds = web.receipt.endpoints.map(
-        ({ employeeInstanceId }) => employeeInstanceId,
-      );
-      const job = await scope.launch({
-        executable: '/usr/local/bin/node',
-        args: [
-          '--input-type=module',
-          '-e',
-          provisionStageAAccountGuest,
-          JSON.stringify(employeeIds),
-        ],
-        workdir: '/work',
-      });
-      const exit = await job.wait(signal).catch(async (cause: unknown) => {
-        try {
-          await job.cancelAndWait(AbortSignal.timeout(10_000));
-        } catch (cleanup) {
-          throw new PersonVmError('CLEANUP_INCOMPLETE', {
-            cause: new AggregateError([cause, cleanup]),
+      return measurePersonVmStartupTimingExcluded(
+        async () => {
+          if (!web || !sameDEntryAccountVm(binding, web.receipt.binding))
+            return unavailable();
+          const profile = input.resolveLaunchProfile(binding.organizationId);
+          const mount = await attachedMount(scope);
+          if (nativeTracksAttest) {
+            await input.native.attestAccountGuest(scope, profile, {
+              attachedMount: mount,
+              stage: 'before-layout',
+            });
+          } else {
+            await measurePersonVmStartupTiming(
+              () =>
+                input.native.attestAccountGuest(scope, profile, {
+                  attachedMount: mount,
+                  stage: 'before-layout',
+                }),
+              (durationMs) => ({
+                phase: 'attest',
+                durationMs,
+                stage: 'before-layout',
+              }),
+              input.onStartupTiming,
+            );
+          }
+          const employeeIds = web.receipt.endpoints.map(
+            ({ employeeInstanceId }) => employeeInstanceId,
+          );
+          const job = await scope.launch({
+            executable: '/usr/local/bin/node',
+            args: [
+              '--input-type=module',
+              '-e',
+              provisionStageAAccountGuest,
+              JSON.stringify(employeeIds),
+            ],
+            workdir: '/work',
           });
-        }
-        throw cause;
-      });
-      if (exit.exitCode !== 0 || exit.timedOut) return unavailable();
-      await scope.assertCurrent();
-      if (!employeeIds.length) emptyPhysical.set(binding.personId, binding);
+          const exit = await job.wait(signal).catch(async (cause: unknown) => {
+            try {
+              await job.cancelAndWait(AbortSignal.timeout(10_000));
+            } catch (cleanup) {
+              throw new PersonVmError('CLEANUP_INCOMPLETE', {
+                cause: new AggregateError([cause, cleanup]),
+              });
+            }
+            throw cause;
+          });
+          if (exit.exitCode !== 0 || exit.timedOut) return unavailable();
+          await scope.assertCurrent();
+          if (!employeeIds.length) emptyPhysical.set(binding.personId, binding);
+        },
+        ['attest'],
+        (durationMs) => ({ phase: 'stageA', durationMs }),
+        input.onStartupTiming,
+      );
     },
     async afterAccountPhysicalStart(binding, check, signal, context) {
-      await check(signal);
+      if (isPersonVmStartupTimingWrapped(check)) await check(signal);
+      else
+        await measurePersonVmStartupTiming(
+          () => check(signal),
+          (durationMs) => ({ phase: 'check', durationMs }),
+          input.onStartupTiming,
+        );
       lifetime.throwIfAborted();
       const active = AbortSignal.any([
         signal,
         lifetime,
         AbortSignal.timeout(60_000),
       ]);
-      const operation = (async () => {
-        for (;;) {
-          const result = await supervisor.acquire(binding, active, context);
-          active.throwIfAborted();
-          if (result.kind === 'ready') return;
-          if (result.kind !== 'waiting') return unavailable();
-          await delay(200, undefined, { signal: active, ref: false });
-        }
-      })();
+      const operation = measurePersonVmStartupTimingExcluded(
+        async () => {
+          for (;;) {
+            emitPersonVmStartupTiming(
+              { phase: 'acquire' },
+              input.onStartupTiming,
+            );
+            const result = await supervisor.acquire(binding, active, context);
+            active.throwIfAborted();
+            if (result.kind === 'ready') return;
+            if (result.kind !== 'waiting') return unavailable();
+            await delay(200, undefined, { signal: active, ref: false });
+          }
+        },
+        ['launchPrep', 'attest', 'stage', 'dispatch'],
+        (durationMs) => ({ phase: 'guestReadyWait', durationMs }),
+        input.onStartupTiming,
+      );
       starting.add(operation);
       try {
         await operation;

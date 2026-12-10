@@ -268,6 +268,7 @@ describe('production account workbench physical startup', () => {
       expect(withLock).not.toHaveBeenCalled();
       expect(observation).toHaveBeenCalledWith({
         event: 'foreground-deferred',
+        at: expect.any(String),
       });
       expect(fixture.start).not.toHaveBeenCalled();
     } finally {
