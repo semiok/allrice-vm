@@ -9,6 +9,7 @@ import {
 const MAX_TEXT_BYTES = 256_000;
 const MAX_NODES = 20_000;
 const MAX_DESTINATION_PROBES = 8;
+const DESTINATION_PROBE_URL = 'https://destination-probe.invalid/p';
 
 type DestinationSpan = {
   kind: 'destination' | 'autolink';
@@ -116,7 +117,6 @@ function skipOptionalTitle(text: string, start: number, end: number): number {
       i = lineEnd;
       continue;
     }
-    if (open === '(' && ch === '(') return start;
     if (ch === close) return i + 1;
     i++;
   }
@@ -139,6 +139,51 @@ function matchesParsedDestination(
       paragraph.children?.length === 1 &&
       link?.type === 'link' &&
       link.url === expectedUrl
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Verify that replacing `[span.start, span.end]` inside the node's own slice
+ * changes the parsed node's `url` to the sentinel probe URL (preserving node
+ * type). This mathematically guarantees we never rewrite alt text or titles.
+ */
+function verifiesNodeDestinationSlice(
+  text: string,
+  nodeStart: number,
+  nodeEnd: number,
+  nodeType: 'link' | 'image' | 'definition',
+  span: { start: number; end: number; angleBracketed: boolean },
+  markup: DeliveryMarkup,
+): boolean {
+  const relStart = span.start - nodeStart;
+  const relEnd = span.end - nodeStart;
+  const nodeSlice = text.slice(nodeStart, nodeEnd);
+  const probeReplacement = span.angleBracketed
+    ? `<${DESTINATION_PROBE_URL}>`
+    : DESTINATION_PROBE_URL;
+  const probed =
+    nodeSlice.slice(0, relStart) + probeReplacement + nodeSlice.slice(relEnd);
+  try {
+    const parsed = markup.markdown(probed);
+    if (nodeType === 'definition') {
+      const def = parsed.children?.[0];
+      return (
+        parsed.children?.length === 1 &&
+        def?.type === 'definition' &&
+        def.url === DESTINATION_PROBE_URL
+      );
+    }
+    const paragraph = parsed.children?.[0];
+    const child = paragraph?.children?.[0];
+    return (
+      parsed.children?.length === 1 &&
+      paragraph?.type === 'paragraph' &&
+      paragraph.children?.length === 1 &&
+      child?.type === nodeType &&
+      child.url === DESTINATION_PROBE_URL
     );
   } catch {
     return false;
@@ -169,8 +214,10 @@ function matchesAutolink(
 
 function matchInlineDestinationAtClose(
   text: string,
+  nodeStart: number,
   close: number,
   end: number,
+  nodeType: 'link' | 'image',
   expectedUrl: string,
   markup: DeliveryMarkup,
 ): DestinationSpan | null {
@@ -185,7 +232,8 @@ function matchInlineDestinationAtClose(
       text.slice(span.start, span.end),
       expectedUrl,
       markup,
-    )
+    ) ||
+    !verifiesNodeDestinationSlice(text, nodeStart, end, nodeType, span, markup)
   )
     return null;
   return { kind: 'destination', ...span };
@@ -193,8 +241,10 @@ function matchInlineDestinationAtClose(
 
 function findInlineDestinationRightToLeft(
   text: string,
+  nodeStart: number,
   openBracket: number,
   end: number,
+  nodeType: 'link' | 'image',
   expectedUrl: string,
   markup: DeliveryMarkup,
 ): DestinationSpan | null {
@@ -211,7 +261,8 @@ function findInlineDestinationRightToLeft(
         text.slice(span.start, span.end),
         expectedUrl,
         markup,
-      )
+      ) &&
+      verifiesNodeDestinationSlice(text, nodeStart, end, nodeType, span, markup)
     )
       return { kind: 'destination', ...span };
   }
@@ -253,15 +304,25 @@ function findNodeDestinationSpan(
       if (candidate < end - 1 && text[candidate] === ']') {
         const span = matchInlineDestinationAtClose(
           text,
+          start,
           candidate,
           end,
+          'link',
           node.url,
           markup,
         );
         if (span) return span;
       }
     }
-    return findInlineDestinationRightToLeft(text, start, end, node.url, markup);
+    return findInlineDestinationRightToLeft(
+      text,
+      start,
+      start,
+      end,
+      'link',
+      node.url,
+      markup,
+    );
   }
 
   if (node.type === 'image') {
@@ -269,8 +330,10 @@ function findNodeDestinationSpan(
       return null;
     return findInlineDestinationRightToLeft(
       text,
+      start,
       start + 1,
       end,
+      'image',
       node.url,
       markup,
     );
@@ -288,6 +351,14 @@ function findNodeDestinationSpan(
       !matchesParsedDestination(
         text.slice(span.start, span.end),
         node.url,
+        markup,
+      ) ||
+      !verifiesNodeDestinationSlice(
+        text,
+        start,
+        end,
+        'definition',
+        span,
         markup,
       )
     )

@@ -494,6 +494,22 @@ describe('final-delivery managed link projection and real DSH MarkdownText rende
         input: `![alt](/api/v1/files/${img.objectId}/download "foo ](bar)")`,
         expected: `![alt](${origin}/api/v1/files/${img.objectId}/download "foo ](bar)")`,
       },
+      {
+        input: `[a](/api/v1/files/${img.objectId}/download (hello (world)))`,
+        expected: `[a](${origin}/api/v1/files/${img.objectId}/download (hello (world)))`,
+      },
+      {
+        input: `![a](/api/v1/files/${img.objectId}/download (hello (world)))`,
+        expected: `![a](${origin}/api/v1/files/${img.objectId}/download (hello (world)))`,
+      },
+      {
+        input: `[alt](/api/v1/files/${img.objectId}/download (foo ](/api/v1/files/${img.objectId}/download (bar)))`,
+        expected: `[alt](${origin}/api/v1/files/${img.objectId}/download (foo ](/api/v1/files/${img.objectId}/download (bar)))`,
+      },
+      {
+        input: `![alt](/api/v1/files/${img.objectId}/download (foo ](/api/v1/files/${img.objectId}/download (bar)))`,
+        expected: `![alt](${origin}/api/v1/files/${img.objectId}/download (foo ](/api/v1/files/${img.objectId}/download (bar)))`,
+      },
     ];
     for (const { input, expected } of cases) {
       const projected = projectFinalDeliveryManagedLinks(input, {

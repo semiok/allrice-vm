@@ -362,17 +362,25 @@ const UNSAFE_LINK_SCHEMES = new Set(['javascript:', 'vbscript:', 'data:']);
 
 function managedTarget(href: string, origins: ReadonlySet<string>): LinkTarget {
   // Reject leading protocol-relative slash/backslash sequences (e.g. `//`, `/\`, `\/`, `\\`)
-  // BEFORE unescaping `\/`, because browsers resolve them against the host after the slashes.
+  // BEFORE unescaping `\/`, because browsers resolve them against the authority host after
+  // the slashes (`\/api/v1/files/...` resolves to host `api`, pathname `/v1/files/...`).
   const rawTrimmedLeading = stripLeadingC0AndSpace(href);
   if (/^[/\\]{2}/.test(rawTrimmedLeading)) {
     let rawUrl: URL | null = null;
     try {
       rawUrl = new URL(href, MANAGED_LINK_SENTINEL);
     } catch {
-      rawUrl = null;
+      return /^[/\\／＼]*api(?:[/\\／＼?#]|$)/i.test(rawTrimmedLeading)
+        ? { type: 'invalid', reason: 'malformed_managed_url' }
+        : { type: 'external' };
     }
-    if (rawUrl && /^\/api\/v1\/files(?:\/|$)/i.test(rawUrl.pathname))
-      return { type: 'invalid', reason: 'unsupported_managed_url' };
+    const targetsManagedFiles =
+      /^\/api\/v1\/files(?:\/|$)/i.test(rawUrl.pathname) ||
+      (rawUrl.hostname.toLowerCase() === 'api' &&
+        /^\/v1\/files(?:\/|$)/i.test(rawUrl.pathname));
+    return targetsManagedFiles
+      ? { type: 'invalid', reason: 'unsupported_managed_url' }
+      : { type: 'external' };
   }
   // Match the already-supported separator escaping, but never repair IDs or fullwidth placeholders.
   const escaped = href.replace(/\\+\//g, '/');
