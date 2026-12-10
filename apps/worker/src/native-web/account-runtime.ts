@@ -303,7 +303,11 @@ export function createStageAAccountRuntime(input: {
   const emptyPhysical = new Map<string, PersonVmBinding>();
   const firstStops = new Map<
     string,
-    { host: DEntryAccountHostKey; task?: Promise<void> }
+    {
+      host: DEntryAccountHostKey;
+      orphanJobId?: string | null;
+      task?: Promise<void>;
+    }
   >();
   const firstCleanupPending = new Map<string, PersonVmBinding>();
   function ownsEmptyPhysical(binding: PersonVmBinding) {
@@ -317,23 +321,37 @@ export function createStageAAccountRuntime(input: {
       firstCleanupPending.delete(binding.personId);
   }
 
-  async function stopReservedFirstHost(host: DEntryAccountHostKey) {
+  async function stopReservedFirstHost(
+    host: DEntryAccountHostKey,
+    orphanJobId?: string | null,
+  ) {
     if (!input.stopUnlaunchedFirstHost) return unavailable();
     const previous = firstStops.get(host.personId);
     const existing =
       previous && sameDEntryAccountHost(previous.host, host)
         ? previous
         : { host };
+    if (orphanJobId) existing.orphanJobId = orphanJobId;
     firstStops.set(host.personId, existing);
     const stop = input.stopUnlaunchedFirstHost;
     existing.task ??= (async () => {
       await stop(host);
+      const stopJobId = existing.orphanJobId ?? null;
       if (
-        !(await store.confirmStopped({
-          kind: 'launch-fenced',
-          host,
-          receiptId: host.generation,
-        }))
+        !(await store.confirmStopped(
+          stopJobId
+            ? {
+                kind: 'job-joined',
+                host,
+                jobId: stopJobId,
+                receiptId: host.generation,
+              }
+            : {
+                kind: 'launch-fenced',
+                host,
+                receiptId: host.generation,
+              },
+        ))
       )
         return unavailable();
       if (firstStops.get(host.personId) === existing)
@@ -421,6 +439,7 @@ export function createStageAAccountRuntime(input: {
       }
       let acknowledged: string | null = null;
       let dispatched = false;
+      let orphanJobId: string | null = null;
       const checkLaunch = async () => {
         await scope.assertCurrent();
         const row = await store.read(host.personId);
@@ -494,6 +513,9 @@ export function createStageAAccountRuntime(input: {
                     emptyAccount
                       ? (tx, current) => authorizeEmptyAccount(current, tx)
                       : undefined,
+                    async (jobId) => {
+                      orphanJobId = jobId;
+                    },
                   );
                   acknowledged = id;
                   return id;
@@ -523,15 +545,29 @@ export function createStageAAccountRuntime(input: {
           ? { kind: 'ready', host, jobId: job.jobId }
           : { kind: 'waiting' };
       } catch (cause) {
-        // Only a generation whose managed exec was never dispatched can
-        // be abandoned without a native job or physical stop receipt.
-        if (!dispatched) {
+        // Only a generation whose managed exec was never dispatched — or whose
+        // unregistered orphan job was confirmed cancelled before returning —
+        // can be abandoned without a native job or physical stop receipt.
+        const orphanCleaned =
+          orphanJobId !== null &&
+          acknowledged === null &&
+          !(
+            cause instanceof PersonVmError &&
+            cause.code === 'CLEANUP_INCOMPLETE'
+          );
+        if (!dispatched || orphanCleaned) {
           input.control.abandonUnlaunched?.(host);
           if (ownsEmptyPhysical(host)) {
             // Keep the original no-job Host reservation until physical stop
             // joins. A competing acquire can only observe this generation.
+            // When orphanCleaned is true, pass orphanJobId so confirmStopped
+            // uses 'job-joined' and handles a lost Phase-3 COMMIT where PG
+            // already persisted job_id.
             try {
-              await stopReservedFirstHost(host);
+              await stopReservedFirstHost(
+                host,
+                orphanCleaned ? orphanJobId : null,
+              );
             } catch (cleanup) {
               throw new PersonVmError('CLEANUP_INCOMPLETE', {
                 cause: new AggregateError([cause, cleanup]),
@@ -539,11 +575,23 @@ export function createStageAAccountRuntime(input: {
             }
             throw cause;
           }
-          await store.confirmStopped({
-            kind: 'launch-fenced',
-            host,
-            receiptId: host.generation,
-          });
+          // When orphanCleaned is true, spawnMicrosandboxJob already confirmed
+          // cancelAndWait(orphanJobId). Use 'job-joined' so confirmStopped also
+          // handles a lost Phase-3 COMMIT where PG already persisted job_id.
+          await store.confirmStopped(
+            orphanCleaned
+              ? {
+                  kind: 'job-joined',
+                  host,
+                  jobId: orphanJobId!,
+                  receiptId: host.generation,
+                }
+              : {
+                  kind: 'launch-fenced',
+                  host,
+                  receiptId: host.generation,
+                },
+          );
         }
         throw cause;
       }
@@ -563,15 +611,28 @@ export function createStageAAccountRuntime(input: {
     async observe(record, signal) {
       const { key, jobId } = record;
       const firstStop = firstStops.get(key.personId);
-      if (!jobId && firstStop && sameDEntryAccountHost(firstStop.host, key)) {
-        await stopReservedFirstHost(key);
+      if (
+        firstStop &&
+        sameDEntryAccountHost(firstStop.host, key) &&
+        (!jobId ||
+          (firstStop.orphanJobId != null && jobId === firstStop.orphanJobId))
+      ) {
+        const stopJobId = firstStop.orphanJobId ?? null;
+        await stopReservedFirstHost(key, stopJobId);
         return {
           kind: 'stopped',
-          proof: {
-            kind: 'launch-fenced',
-            host: key,
-            receiptId: key.generation,
-          },
+          proof: stopJobId
+            ? {
+                kind: 'job-joined',
+                host: key,
+                jobId: stopJobId,
+                receiptId: key.generation,
+              }
+            : {
+                kind: 'launch-fenced',
+                host: key,
+                receiptId: key.generation,
+              },
         };
       }
       const stopped = await input.readPhysicalStop?.(key, signal);
@@ -793,13 +854,16 @@ export function createStageAAccountRuntime(input: {
             }
             if (
               binding &&
-              host?.jobId === null &&
+              host &&
+              (host.jobId === null ||
+                (firstStop?.orphanJobId != null &&
+                  host.jobId === firstStop.orphanJobId)) &&
               sameDEntryAccountVm(host.key, binding) &&
               firstStop &&
               firstStops.get(personId) === firstStop &&
               sameDEntryAccountHost(firstStop.host, host.key)
             ) {
-              await stopReservedFirstHost(host.key);
+              await stopReservedFirstHost(host.key, firstStop.orphanJobId);
               return null;
             }
             const pending = firstCleanupPending.get(personId);

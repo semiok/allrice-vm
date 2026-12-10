@@ -269,22 +269,24 @@ export function createAccountHostDocument(
               selection: AbortSignal,
             ) {
               const binding = await goalBinding(context, id, signal);
-              const result = await withAccountSessionAuthority(
-                entry,
-                context,
-                id,
+              const result = await goalRuntime(entry, owner).clear(
+                binding,
+                expected,
+                line,
                 signal,
-                async ({ origin }, tx, active) => {
-                  await assertDEntryA2WriteOpen(tx, origin.session);
-                  return goalRuntime(entry, owner).clear(
-                    binding,
-                    expected,
-                    line,
+                (active, verify) =>
+                  withAccountSessionAuthority(
+                    entry,
+                    context,
+                    id,
                     active,
-                    tx,
-                    selection,
-                  );
-                },
+                    async ({ origin }, tx, locked) => {
+                      await assertDEntryA2WriteOpen(tx, origin.session);
+                      await verify(tx);
+                      locked.throwIfAborted();
+                    },
+                  ),
+                selection,
               );
               await goalBinding(context, id, signal);
               return result;

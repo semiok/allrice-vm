@@ -1,3 +1,6 @@
+import { setTimeout as delay } from 'node:timers/promises';
+import type { Sql, TransactionSql } from 'postgres';
+
 /**
  * MET-210 #4 observation counters. The 40P01/40001 retries stay for now, but
  * every rolled-back attempt is counted and logged under one tag, so the Dev
@@ -32,4 +35,69 @@ export function recordTransactionRetry(event: {
 /** Per-process totals keyed by `site:sqlState:outcome`. */
 export function transactionRetryCounts(): Record<string, number> {
   return Object.fromEntries(counts);
+}
+
+const retryableTransactionSqlStates = new Set(['40001', '40P01', '55P03']);
+
+function retryableSqlState(error: unknown): string | null {
+  if (!error || typeof error !== 'object' || !('code' in error)) return null;
+  const code = String((error as { code?: unknown }).code);
+  return retryableTransactionSqlStates.has(code) ? code : null;
+}
+
+/** Retry a pure, SQL-only write transaction on transient PG serialization,
+ * deadlock, or lock-timeout rollbacks (40001 / 40P01 / 55P03). Callers must
+ * never perform external RPC or non-idempotent side effects inside `operation`. */
+export async function withRetryableTransaction<T>(
+  sql: Pick<Sql, 'begin'>,
+  operation: (tx: TransactionSql) => Promise<T>,
+  options: {
+    site: string;
+    maxAttempts?: number;
+    baseDelayMs?: number;
+    signal?: AbortSignal;
+    retryLockTimeout?: boolean;
+    beforeAttempt?: () => Promise<void>;
+  },
+): Promise<T> {
+  const maxAttempts = options.maxAttempts ?? 3;
+  const baseDelayMs = options.baseDelayMs ?? 25;
+  const retryLockTimeout = options.retryLockTimeout ?? true;
+  for (let attempt = 1; ; attempt++) {
+    options.signal?.throwIfAborted();
+    if (options.beforeAttempt) {
+      await options.beforeAttempt();
+      options.signal?.throwIfAborted();
+    }
+    try {
+      return (await sql.begin(operation)) as T;
+    } catch (error) {
+      const sqlState = retryableSqlState(error);
+      if (
+        !sqlState ||
+        (sqlState === '55P03' && !retryLockTimeout) ||
+        options.signal?.aborted
+      )
+        throw error;
+      if (attempt >= maxAttempts) {
+        recordTransactionRetry({
+          site: options.site,
+          sqlState,
+          attempt,
+          outcome: 'exhausted',
+        });
+        throw error;
+      }
+      recordTransactionRetry({
+        site: options.site,
+        sqlState,
+        attempt,
+        outcome: 'retrying',
+      });
+      await delay(baseDelayMs * attempt, undefined, {
+        signal: options.signal,
+        ref: false,
+      });
+    }
+  }
 }

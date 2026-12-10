@@ -10,6 +10,7 @@ import {
   type StoragePort,
 } from '@allrice/contracts';
 import { getDatabase } from './core/client.ts';
+import { withRetryableTransaction } from './core/transaction-retries.ts';
 import { DataAccessError } from './data.ts';
 import { lockWorkspaceStorageQuota } from './core/storage-quota.ts';
 import type { DEntryNativeRunCandidate } from './d-entry-native-execution.ts';
@@ -109,8 +110,9 @@ function objectIdFor(requestKey: string) {
   return `${h.slice(0, 8)}-${h.slice(8, 12)}-8${h.slice(13, 16)}-8${h.slice(17, 20)}-${h.slice(20, 32)}`;
 }
 
-/** Keep the storage write outside SQL transactions. A lost response to either
- * COMMIT can only retry the same reservation; it never deletes an object. */
+/** Keep storage and remote Guest liveness checks outside SQL transactions. A
+ * lost response to either COMMIT can only retry the same reservation; it never
+ * deletes an object. */
 export async function publishCapturedDEntryDelivery(
   candidate: DEntryNativeRunCandidate,
   input: DEntryNativeDeliveryCapture,
@@ -118,6 +120,7 @@ export async function publishCapturedDEntryDelivery(
   current: (transaction: TransactionSql) => Promise<void>,
   signal: AbortSignal,
   db = getDatabase(),
+  beforePublish?: (signal: AbortSignal) => Promise<void>,
 ) {
   const capture = DEntryNativeDeliveryCaptureSchema.parse(input);
   const { organizationId, workspaceId, ownerId, runId, prompt, attempt } =
@@ -225,90 +228,107 @@ export async function publishCapturedDEntryDelivery(
         and d.workspace_id=${workspaceId} and d.owner_id=${ownerId} and a.request_id=${file.requestId}`;
     if (!row) throw new DataAccessError('not_found');
   }
-  const pending = await db.begin(async (tx) => {
-    await authorize(tx);
-    const writes: typeof files = [];
-    const [quota] = await tx<{ remainder: string | null }[]>`
-      select q.limit_bytes - coalesce(sum(o.size_bytes) filter (where o.state <> 'deleted'), 0) as remainder
-      from allrice_workspaces w
-      left join allrice_storage_quotas q on q.organization_id=w.organization_id and q.workspace_id=w.id
-      left join allrice_storage_objects o on o.organization_id=w.organization_id and o.workspace_id=w.id
-      where w.organization_id=${organizationId} and w.id=${workspaceId} and w.archived_at is null
-      group by q.limit_bytes
-    `;
-    if (!quota) throw new DataAccessError('not_found');
-    let remainder =
-      quota.remainder === null ? Infinity : Number(quota.remainder);
-    for (const file of files) {
-      const { object } = file;
-      const previous = await readReservation(tx, object);
-      if (previous?.state === 'ready') {
-        await ready(tx, file);
-        continue;
+  const pending = await withRetryableTransaction(
+    db,
+    async (tx) => {
+      await authorize(tx);
+      const writes: typeof files = [];
+      const [quota] = await tx<{ remainder: string | null }[]>`
+        select q.limit_bytes - coalesce(sum(o.size_bytes) filter (where o.state <> 'deleted'), 0) as remainder
+        from allrice_workspaces w
+        left join allrice_storage_quotas q on q.organization_id=w.organization_id and q.workspace_id=w.id
+        left join allrice_storage_objects o on o.organization_id=w.organization_id and o.workspace_id=w.id
+        where w.organization_id=${organizationId} and w.id=${workspaceId} and w.archived_at is null
+        group by q.limit_bytes
+      `;
+      if (!quota) throw new DataAccessError('not_found');
+      let remainder =
+        quota.remainder === null ? Infinity : Number(quota.remainder);
+      for (const file of files) {
+        const { object } = file;
+        const previous = await readReservation(tx, object);
+        if (previous?.state === 'ready') {
+          await ready(tx, file);
+          continue;
+        }
+        if (!previous) {
+          remainder -= object.sizeBytes;
+          if (remainder < 0) throw new DataAccessError('quota_exceeded');
+          await tx`insert into allrice_storage_objects
+            (id, organization_id, workspace_id, owner_id, object_key, category, media_type, size_bytes, checksum, visibility, immutable)
+            values (${object.id}, ${organizationId}, ${workspaceId}, ${ownerId}, ${object.key}, 'exports', ${object.mediaType}, ${object.sizeBytes}, ${object.checksum}, 'private', true)`;
+          await tx`insert into allrice_audit_events
+            (organization_id, workspace_id, actor_id, action, resource_type, resource_id, decision, reason)
+            values (${organizationId}, ${workspaceId}, ${ownerId}, 'artifact.native_delivery.reserve', 'storage_object', ${object.id}, 'allowed', 'native_present')`;
+        } else {
+          await tx`update allrice_storage_objects set updated_at=clock_timestamp() where id=${object.id} and state='pending'`;
+        }
+        writes.push(file);
       }
-      if (!previous) {
-        remainder -= object.sizeBytes;
-        if (remainder < 0) throw new DataAccessError('quota_exceeded');
-        await tx`insert into allrice_storage_objects
-          (id, organization_id, workspace_id, owner_id, object_key, category, media_type, size_bytes, checksum, visibility, immutable)
-          values (${object.id}, ${organizationId}, ${workspaceId}, ${ownerId}, ${object.key}, 'exports', ${object.mediaType}, ${object.sizeBytes}, ${object.checksum}, 'private', true)`;
-        await tx`insert into allrice_audit_events
-          (organization_id, workspace_id, actor_id, action, resource_type, resource_id, decision, reason)
-          values (${organizationId}, ${workspaceId}, ${ownerId}, 'artifact.native_delivery.reserve', 'storage_object', ${object.id}, 'allowed', 'native_present')`;
-      } else {
-        await tx`update allrice_storage_objects set updated_at=clock_timestamp() where id=${object.id} and state='pending'`;
-      }
-      writes.push(file);
-    }
-    return writes;
-  });
+      return writes;
+    },
+    { site: 'd-entry-native-delivery.reserve', signal },
+  );
   for (const { object, bytes } of pending) {
     signal.throwIfAborted();
     await storage.put(object, new Blob([new Uint8Array(bytes)]).stream());
   }
-  await db.begin(async (tx) => {
-    await authorize(tx);
-    for (const file of files) {
-      const { object, prefix, requestId, path, format } = file;
-      const reservation = await readReservation(tx, object);
-      if (!reservation) throw new DataAccessError('not_found');
-      if (reservation.state === 'ready') {
-        await ready(tx, file);
-        continue;
+  await withRetryableTransaction(
+    db,
+    async (tx) => {
+      await authorize(tx);
+      for (const file of files) {
+        const { object, prefix, requestId, path, format } = file;
+        const reservation = await readReservation(tx, object);
+        if (!reservation) throw new DataAccessError('not_found');
+        if (reservation.state === 'ready') {
+          await ready(tx, file);
+          continue;
+        }
+        if (reservation.state !== 'pending')
+          throw new DataAccessError('not_found');
+        const [previous] = await tx<
+          {
+            id: string;
+            series_id: string;
+            version: number;
+            file_name: string;
+          }[]
+        >`
+          select d.id, d.series_id, d.version, d.file_name from allrice_deliverable_versions d
+          join allrice_workbench_artifacts a on a.version_id=d.id
+          where d.organization_id=${organizationId} and d.workspace_id=${workspaceId}
+            and d.owner_id=${ownerId} and d.session_id=${prompt.threadId}
+            and left(a.request_id, ${prefix.length})=${prefix}
+          order by d.version desc limit 1`;
+        const fileName =
+          previous?.file_name ??
+          (await allocateWorkbenchFileName(
+            tx,
+            candidate,
+            object.id,
+            posix.basename(path),
+          ));
+        const versionId = randomUUID();
+        await tx`insert into allrice_deliverable_versions
+          (id, organization_id, workspace_id, owner_id, object_id, series_id, version, parent_version_id, session_id, file_name, format)
+          values (${versionId}, ${organizationId}, ${workspaceId}, ${ownerId}, ${object.id}, ${previous?.series_id ?? randomUUID()}, ${(previous?.version ?? 0) + 1}, ${previous?.id ?? null}, ${prompt.threadId}, ${fileName}, ${format})`;
+        await tx`insert into allrice_workbench_artifacts
+          (version_id, organization_id, workspace_id, owner_id, run_id, kind, provenance, request_id, request_digest)
+          values (${versionId}, ${organizationId}, ${workspaceId}, ${ownerId}, ${runId}, 'file', ${tx.json({ kind: 'tool_result', runId, operationId: null, stepId: candidate.executionId })}, ${requestId}, ${'sha256:' + sha256(JSON.stringify([requestId, object.checksum]))})`;
+        await tx`update allrice_storage_objects set state='ready',updated_at=clock_timestamp() where id=${object.id} and state='pending'`;
       }
-      if (reservation.state !== 'pending')
-        throw new DataAccessError('not_found');
-      const [previous] = await tx<
-        { id: string; series_id: string; version: number; file_name: string }[]
-      >`
-        select d.id, d.series_id, d.version, d.file_name from allrice_deliverable_versions d
-        join allrice_workbench_artifacts a on a.version_id=d.id
-        where d.organization_id=${organizationId} and d.workspace_id=${workspaceId}
-          and d.owner_id=${ownerId} and d.session_id=${prompt.threadId}
-          and left(a.request_id, ${prefix.length})=${prefix}
-        order by d.version desc limit 1`;
-      const fileName =
-        previous?.file_name ??
-        (await allocateWorkbenchFileName(
-          tx,
-          candidate,
-          object.id,
-          posix.basename(path),
-        ));
-      const versionId = randomUUID();
-      await tx`insert into allrice_deliverable_versions
-        (id, organization_id, workspace_id, owner_id, object_id, series_id, version, parent_version_id, session_id, file_name, format)
-        values (${versionId}, ${organizationId}, ${workspaceId}, ${ownerId}, ${object.id}, ${previous?.series_id ?? randomUUID()}, ${(previous?.version ?? 0) + 1}, ${previous?.id ?? null}, ${prompt.threadId}, ${fileName}, ${format})`;
-      await tx`insert into allrice_workbench_artifacts
-        (version_id, organization_id, workspace_id, owner_id, run_id, kind, provenance, request_id, request_digest)
-        values (${versionId}, ${organizationId}, ${workspaceId}, ${ownerId}, ${runId}, 'file', ${tx.json({ kind: 'tool_result', runId, operationId: null, stepId: candidate.executionId })}, ${requestId}, ${'sha256:' + sha256(JSON.stringify([requestId, object.checksum]))})`;
-      await tx`update allrice_storage_objects set state='ready',updated_at=clock_timestamp() where id=${object.id} and state='pending'`;
-    }
-    // This check is deliberately after the writes and still before COMMIT.
-    // A native call that canceled during publication cannot acquire a receipt.
-    await current(tx);
-    signal.throwIfAborted();
-  });
+      // This check is deliberately after the writes and still before COMMIT.
+      // A native call that canceled during publication cannot acquire a receipt.
+      await current(tx);
+      signal.throwIfAborted();
+    },
+    {
+      site: 'd-entry-native-delivery.publish',
+      signal,
+      beforeAttempt: beforePublish ? () => beforePublish(signal) : undefined,
+    },
+  );
 }
 
 /** The panel caller first qualifies the current employee and owned thread. */

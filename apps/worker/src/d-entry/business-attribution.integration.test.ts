@@ -79,7 +79,10 @@ import {
   createProductionAccountModel,
   type AccountNativeModelGuest,
 } from '../person-vm/production-account-model.js';
-import { reconcileNativeRunTerminals } from '../person-vm/production-native-run-reconciliation.js';
+import {
+  reconcileNativeDeliveries,
+  reconcileNativeRunTerminals,
+} from '../person-vm/production-native-run-reconciliation.js';
 import { createDEntryAccountWorkbenchHandlers } from './account-workbench-http.js';
 import { createStageAAccountWorkbenchOwner } from './account-workbench-owner.js';
 import { createProductionFileMentionContext } from '../person-vm/production-file-mentions.js';
@@ -3109,4 +3112,405 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
     }
     expect(organizationId).toBe(f.host.organizationId);
   }, 30_000);
+
+  it(
+    'releases PG locks across delivery-read, delivery-live, and schedule native.delete RPCs while preserving fail-closed boundaries (PG-B06)',
+    { timeout: 30_000 },
+    async () => {
+      const f = await setup();
+      const { db } = f;
+      const reqA = f.request(f.a.address);
+      const callA = f.call(f.a);
+      await f.issue(reqA, callA);
+      const nativeRequestId = randomUUID();
+      await db`update allrice_runs set execution_spec=execution_spec || ${db.json(
+        {
+          source: 'dsh-native-prompt',
+          personId: f.host.personId,
+          employeeRelease: callA.employeeRelease,
+          loginSessionId: callA.context.sessionId,
+          adapterId: callA.native.profile,
+          nativeRequestId,
+        },
+      )} where id=${callA.execution.runId}`;
+      await db`insert into allrice_run_events
+        (id,organization_id,workspace_id,run_id,sequence,event_type,payload)
+        values(${callA.execution.executionId},${f.host.organizationId},${f.a.address.workspaceId},
+          ${callA.execution.runId},0,'step.started',${db.json({
+            source: 'dsh-native-attempt',
+            sessionId: f.a.address.nativeSessionId,
+            parentSessionId: null,
+            profile: callA.native.profile,
+            nativeInstanceId: callA.native.instanceId,
+            vmInstanceId: f.host.instanceId,
+            leaseEpoch: f.host.leaseEpoch,
+            attemptId: 'accepted-pg-b06',
+            kind: 'assistant',
+            cursor: 1,
+            turn: 1,
+            contributingRequestIds: [nativeRequestId],
+          })})`;
+
+      // 1) Delivery reconciliation: delivery-read and delivery-live run outside PG locks
+      const journalOwner = {
+        organizationId: f.host.organizationId,
+        workspaceId: f.a.address.workspaceId,
+        personId: f.host.personId,
+        vmId: f.host.vmId,
+        vmInstanceId: f.host.instanceId,
+        leaseEpoch: f.host.leaseEpoch,
+        employeeInstanceId: f.a.employee.id,
+        employeeRelease: callA.employeeRelease,
+      };
+      const journal = await listDEntryNativeRunCandidates(journalOwner);
+      const run = journal.candidates.find(
+        ({ runId }) => runId === callA.execution.runId,
+      );
+      if (!run) throw Error('expected delivery candidate');
+      const offer = {
+        ticket: randomUUID(),
+        sessionId: f.a.address.nativeSessionId,
+        turn: 1,
+        callId: 'pg-b06-delivery',
+        callSequence: run.attempt.cursor + 2,
+        attemptId: run.attempt.attemptId,
+        cursor: run.attempt.cursor,
+      };
+      const path = '/work/pg-b06-report.txt';
+      const payload = Buffer.from('PG-B06 decoupled delivery').toString(
+        'base64',
+      );
+      const storage = runtimeFixtureStorage(db);
+
+      let readEntered!: () => void;
+      const inDeliveryRead = new Promise<void>((r) => {
+        readEntered = r;
+      });
+      let liveEntered!: () => void;
+      const inDeliveryLive = new Promise<void>((r) => {
+        liveEntered = r;
+      });
+      let acked!: () => void;
+      const deliveryAcked = new Promise<void>((r) => {
+        acked = r;
+      });
+      let pendingDelivered = true;
+      const stopReconcile = new AbortController();
+      const reconcileTask = reconcileNativeDeliveries(
+        {
+          runJournalOwners: () => [
+            {
+              owner: {
+                modelAdapterId: callA.native.profile,
+                nativeInstanceId: callA.native.instanceId,
+                async readPersistedRunTerminalFor() {
+                  return null;
+                },
+                async exchangeNativeDeliveryFor(request) {
+                  if (request.action === 'delivery-pending')
+                    return pendingDelivered ? [offer] : [];
+                  if (request.action === 'delivery-read') {
+                    readEntered();
+                    await delay(850);
+                    return { ...offer, files: [{ path, base64: payload }] };
+                  }
+                  if (request.action === 'delivery-live') {
+                    liveEntered();
+                    await delay(850);
+                    return true;
+                  }
+                  if (request.action === 'delivery-ack') {
+                    pendingDelivered = false;
+                    acked();
+                    return true;
+                  }
+                  throw Error(`Unexpected action ${request.action}`);
+                },
+              },
+              receipt: { binding: f.host },
+              endpoint: {
+                workspaceId: f.a.address.workspaceId,
+                employeeInstanceId: f.a.employee.id,
+                employeeVersionId: callA.employeeRelease,
+              },
+              revoked: stopReconcile.signal,
+            },
+          ],
+        },
+        storage,
+        stopReconcile.signal,
+      );
+
+      try {
+        // During delivery-read (850ms): employee instance, run, and workspace storage must be unlocked.
+        await inDeliveryRead;
+        await db.begin(async (tx) => {
+          await tx`set local lock_timeout = '50ms'`;
+          const [emp] =
+            await tx`select id from allrice_employee_instances where id=${f.a.employee.id} for update nowait`;
+          const [r] =
+            await tx`select id from allrice_runs where id=${callA.execution.runId} for update nowait`;
+          expect(emp?.id).toBe(f.a.employee.id);
+          expect(r?.id).toBe(callA.execution.runId);
+        });
+
+        // During delivery-live (850ms): storage object reservation + employee instance + run must be unlocked.
+        await inDeliveryLive;
+        await db.begin(async (tx) => {
+          await tx`set local lock_timeout = '50ms'`;
+          const [emp] =
+            await tx`select id from allrice_employee_instances where id=${f.a.employee.id} for update nowait`;
+          const objects = await tx<{ id: string }[]>`
+            select id from allrice_storage_objects
+            where organization_id=${f.host.organizationId}
+              and workspace_id=${f.a.address.workspaceId}
+              and owner_id=${f.host.personId}
+              and state='pending'
+            order by id for update nowait`;
+          const [r] =
+            await tx`select id from allrice_runs where id=${callA.execution.runId} for update nowait`;
+          expect(emp?.id).toBe(f.a.employee.id);
+          expect(objects.length).toBeGreaterThanOrEqual(1);
+          expect(r?.id).toBe(callA.execution.runId);
+        });
+
+        await deliveryAcked;
+      } finally {
+        stopReconcile.abort();
+        await reconcileTask;
+      }
+
+      const coordinate = createHash('sha256')
+        .update(JSON.stringify([f.a.address.nativeSessionId, path]))
+        .digest('hex');
+      await expect(
+        findDEntryNativeDelivery(f.context!, f.a.address, coordinate),
+      ).resolves.toBeTruthy();
+
+      // 2) Fail-closed: delivery-live returning false prevents publishing deliverable_versions
+      const canceledPath = '/work/pg-b06-canceled.txt';
+      const canceledOffer = {
+        ...offer,
+        ticket: randomUUID(),
+        callId: 'pg-b06-canceled',
+        callSequence: run.attempt.cursor + 3,
+      };
+      let canceledLiveDone!: () => void;
+      const canceledLiveChecked = new Promise<void>((r) => {
+        canceledLiveDone = r;
+      });
+      const ackCanceled = vi.fn(async () => true);
+      const stopCanceled = new AbortController();
+      let sentCanceled = true;
+      const canceledTask = reconcileNativeDeliveries(
+        {
+          runJournalOwners: () => [
+            {
+              owner: {
+                modelAdapterId: callA.native.profile,
+                nativeInstanceId: callA.native.instanceId,
+                async readPersistedRunTerminalFor() {
+                  return null;
+                },
+                async exchangeNativeDeliveryFor(request) {
+                  if (request.action === 'delivery-pending') {
+                    if (!sentCanceled) return [];
+                    sentCanceled = false;
+                    return [canceledOffer];
+                  }
+                  if (request.action === 'delivery-read')
+                    return {
+                      ...canceledOffer,
+                      files: [{ path: canceledPath, base64: payload }],
+                    };
+                  if (request.action === 'delivery-live') {
+                    canceledLiveDone();
+                    return false;
+                  }
+                  if (request.action === 'delivery-ack') return ackCanceled();
+                  throw Error(`Unexpected action ${request.action}`);
+                },
+              },
+              receipt: { binding: f.host },
+              endpoint: {
+                workspaceId: f.a.address.workspaceId,
+                employeeInstanceId: f.a.employee.id,
+                employeeVersionId: callA.employeeRelease,
+              },
+              revoked: stopCanceled.signal,
+            },
+          ],
+        },
+        storage,
+        stopCanceled.signal,
+      );
+      try {
+        await canceledLiveChecked;
+        await delay(150);
+      } finally {
+        stopCanceled.abort();
+        await canceledTask;
+      }
+      expect(ackCanceled).not.toHaveBeenCalled();
+      const canceledCoordinate = createHash('sha256')
+        .update(JSON.stringify([f.a.address.nativeSessionId, canceledPath]))
+        .digest('hex');
+      await expect(
+        findDEntryNativeDelivery(f.context!, f.a.address, canceledCoordinate),
+      ).rejects.toMatchObject({ code: 'not_found' });
+
+      // 2b) Fail-closed across retry (P1-4): beforePublish is re-checked before each publish retry attempt
+      const retryPath = '/work/pg-b06-retry-canceled.txt';
+      const retryCapture = {
+        ...offer,
+        ticket: randomUUID(),
+        callId: 'pg-b06-retry-canceled',
+        callSequence: run.attempt.cursor + 4,
+        files: [{ path: retryPath, base64: payload }],
+      };
+      let holdQuota!: () => void;
+      const quotaHeld = new Promise<void>((r) => {
+        holdQuota = r;
+      });
+      let releaseQuota!: () => void;
+      const quotaRelease = new Promise<void>((r) => {
+        releaseQuota = r;
+      });
+      let beforePublishChecks = 0;
+      const bounded = database.createDedicatedDatabase(db, {
+        max: 1,
+        lockTimeoutMs: 120,
+        statementTimeoutMs: 800,
+      });
+      let quotaHolder: Promise<void> | undefined;
+      try {
+        await expect(
+          publishCapturedDEntryDelivery(
+            run,
+            retryCapture,
+            storage,
+            (tx) =>
+              assertDEntryNativeDeliveryRun(tx, run, journalOwner, signal),
+            signal,
+            bounded,
+            async () => {
+              beforePublishChecks += 1;
+              if (beforePublishChecks === 1) {
+                // Hold the workspace storage quota lock so publish attempt #1 hits 55P03.
+                quotaHolder = db.begin(async (tx) => {
+                  await tx`select id from allrice_workspaces
+                    where organization_id=${f.host.organizationId} and id=${f.a.address.workspaceId}
+                    for update`;
+                  holdQuota();
+                  await quotaRelease;
+                });
+                await quotaHeld;
+                return;
+              }
+              // Release lock and report delivery-live=false before attempt #2.
+              releaseQuota();
+              throw new PersonVmError('LEASE_LOST');
+            },
+          ),
+        ).rejects.toMatchObject({ code: 'LEASE_LOST' });
+        expect(beforePublishChecks).toBe(2);
+      } finally {
+        releaseQuota?.();
+        await quotaHolder?.catch(() => {});
+        await bounded.end({ timeout: 1 });
+      }
+      const retryCoordinate = createHash('sha256')
+        .update(JSON.stringify([f.a.address.nativeSessionId, retryPath]))
+        .digest('hex');
+      await expect(
+        findDEntryNativeDelivery(f.context!, f.a.address, retryCoordinate),
+      ).rejects.toMatchObject({ code: 'not_found' });
+
+      // 3) Schedule retirement: native.delete blocked 850ms must NOT hold PG locks on employee/assignment/thread/VM
+      await db`update allrice_employee_instances set archived_at=now() where id=${f.a.employee.id}`;
+      const schedA = {
+        id: 'pg-b06-occ-A',
+        sessionId: f.a.address.nativeSessionId,
+      };
+      let catalog = [schedA];
+      let deleteEntered!: () => void;
+      const inDelete = new Promise<void>((r) => {
+        deleteEntered = r;
+      });
+      const sweep = createDEntryBusinessScheduleRetirement({
+        host: f.host,
+        async assertHostCurrent() {},
+        native: {
+          async active() {
+            return catalog;
+          },
+          async delete(target) {
+            deleteEntered();
+            await delay(850);
+            catalog = catalog.filter(({ id }) => id !== target.id);
+          },
+        },
+      });
+      const sweeping = sweep(signal);
+      await inDelete;
+      const appName = String(db.options.connection.application_name);
+      const [idle] = await db<{ n: number }[]>`
+        select count(*)::int as n from pg_stat_activity
+        where datname = current_database()
+          and application_name = ${appName}
+          and state = 'idle in transaction'
+          and pid <> pg_backend_pid()`;
+      expect(idle?.n).toBe(0);
+      await db.begin(async (tx) => {
+        await tx`set local lock_timeout = '50ms'`;
+        const [emp] =
+          await tx`select id from allrice_employee_instances where id=${f.a.employee.id} for update nowait`;
+        const [asgn] =
+          await tx`select id from allrice_employee_assignments where id=${f.a.employee.assignmentId} for update nowait`;
+        const [sess] =
+          await tx`select id from allrice_chat_sessions where id=${f.a.address.threadId} for update nowait`;
+        const [vm] =
+          await tx`select vm_id from person_virtual_machines where vm_id=${f.host.vmId} for update nowait`;
+        expect(emp?.id).toBe(f.a.employee.id);
+        expect(asgn?.id).toBe(f.a.employee.assignmentId);
+        expect(sess?.id).toBe(f.a.address.threadId);
+        expect(vm?.vm_id).toBe(f.host.vmId);
+      });
+      await expect(sweeping).resolves.toContainEqual({
+        nativeSessionId: schedA.sessionId,
+        kind: 'retired',
+        value: 1,
+      });
+      expect(catalog).toEqual([]);
+
+      // 4) Fail-closed: concurrent employee un-archive between initial evaluation and beforeDelete aborts deletion
+      await db`update allrice_employee_instances set archived_at=now() where id=${f.b.employee.id}`;
+      const schedB = {
+        id: 'pg-b06-occ-B',
+        sessionId: f.b.address.nativeSessionId,
+      };
+      let activeCalls = 0;
+      const deleteB = vi.fn(async () => {});
+      const sweepB = createDEntryBusinessScheduleRetirement({
+        host: f.host,
+        async assertHostCurrent() {},
+        native: {
+          async active() {
+            activeCalls += 1;
+            if (activeCalls === 2) {
+              // Second active() call runs inside retire() after initial evaluateRetirement released locks.
+              await db`update allrice_employee_instances set archived_at=null where id=${f.b.employee.id}`;
+            }
+            return [schedB];
+          },
+          delete: deleteB,
+        },
+      });
+      await expect(sweepB(signal)).resolves.toContainEqual({
+        nativeSessionId: schedB.sessionId,
+        kind: 'current',
+      });
+      expect(deleteB).not.toHaveBeenCalled();
+    },
+  );
 });

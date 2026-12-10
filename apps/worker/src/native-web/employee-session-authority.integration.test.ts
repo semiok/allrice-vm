@@ -1,7 +1,10 @@
 import { randomUUID } from 'node:crypto';
+import { setTimeout as sleep } from 'node:timers/promises';
 import {
+  assertDEntryAccountHostWriter,
   authenticateSession,
   createChatSession,
+  createDEntryAccountHostStore,
   createEmployeeInstance,
   createSession,
   dEntryReleasePolicyKey,
@@ -617,6 +620,219 @@ suite('MET-299 account Host employee origin on real PostgreSQL', () => {
         ),
       ).rejects.toMatchObject({ code: 'authorization_denied' });
       expect(send).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it(
+    'releases PG authority locks before delayed sessions.inspect in open and inherit while failing closed on revocation (PG-B03)',
+    { timeout: 30_000 },
+    async () => {
+      const { db } = fixture;
+      const f = await createRunAuthorityFixture(db, { configure: false });
+      const login = await createSession(f.user);
+      const context = await authenticateSession(login.token, {
+        organizationId: f.org,
+        workspaceId: f.workspace,
+      });
+      if (!context) throw Error('fixture_login');
+      await db`insert into allrice_settings(scope_type,key,value)
+        values ('system',${dEntryReleasePolicyKey},${db.json({
+          revision: randomUUID(),
+          defaultGeneration: '3.x',
+          selections: [{ organizationId: f.org, personId: f.user }],
+        })})
+        on conflict (scope_type,scope_id,key) do update set value=excluded.value`;
+      const host = {
+        organizationId: f.org,
+        personId: f.user,
+        vmId: randomUUID(),
+        instanceId: randomUUID(),
+        leaseEpoch: 1,
+        generation: randomUUID(),
+      };
+      const emp = await createEmployeeInstance(context, {
+        expectedOwnerId: f.user,
+        workspaceId: f.workspace,
+        requestId: randomUUID(),
+        profile: { name: 'PG-B03 session inspect' },
+      });
+      await db`insert into person_virtual_machines
+        (person_id,vm_id,organization_id,phase,disk_tier,native_created,instance_id,lease_epoch,egress_receipt)
+        values (${host.personId},${host.vmId},${host.organizationId},'running','warm',true,${host.instanceId},1,'{}')`;
+      await db`insert into allrice_d_entry_account_hosts
+        (person_id,organization_id,vm_id,instance_id,lease_epoch,generation,phase,job_id,last_activity_at)
+        values (${host.personId},${host.organizationId},${host.vmId},${host.instanceId},${host.leaseEpoch},
+          ${host.generation},'running',${'job-' + randomUUID()},clock_timestamp())`;
+      const store = createDEntryAccountHostStore(db);
+      const makeTarget = async () => {
+        const root = await createChatSession(
+          context,
+          {
+            workspaceId: f.workspace,
+            employeeInstanceId: emp.id,
+            title: 'PG-B03 thread',
+          },
+          { executionGeneration: '4.0' },
+        );
+        const nativeWorkspaceId = randomUUID();
+        return {
+          organizationId: f.org,
+          personId: f.user,
+          vmId: host.vmId,
+          workspaceId: f.workspace,
+          employeeInstanceId: emp.id,
+          threadId: root.id,
+          nativeWorkspaceId,
+          cwd: '/work/employees/' + emp.id,
+        };
+      };
+
+      const n = nativeFixture();
+      let inspectDelayMs = 0;
+      let onInspectEntered: (() => void) | undefined;
+      const delayedPort: DEntryEmployeeSessionNativePort = {
+        ...n.port,
+        async inspect(id, workspaceId, sig) {
+          onInspectEntered?.();
+          if (inspectDelayMs > 0) await sleep(inspectDelayMs);
+          return n.port.inspect(id, workspaceId, sig);
+        },
+      };
+      const authority = createEmployeeSessionAuthority(
+        delayedPort,
+        host,
+        false,
+      );
+      const signal = new AbortController().signal;
+
+      const runConcurrentWriters = async (threadId: string) => {
+        await store.withWriter(host, async ({ tx }) => {
+          await tx`set local lock_timeout = '500ms'`;
+          const [locked] =
+            await tx`select id from allrice_chat_sessions where id=${threadId} for update`;
+          expect(locked?.id).toBe(threadId);
+        });
+        await db.begin(async (tx) => {
+          await tx`set local lock_timeout = '500ms'`;
+          await assertDEntryAccountHostWriter(tx, host, false);
+        });
+      };
+
+      // 1) open (create) with 850ms delayed sessions.inspect
+      const target1 = await makeTarget();
+      n.paths.set(target1.nativeWorkspaceId, target1.cwd);
+      inspectDelayMs = 850;
+      const createEntered = gate();
+      onInspectEntered = () => createEntered.resolve();
+      const opening = authority.open(context, host, target1, signal);
+      await createEntered.promise;
+      await runConcurrentWriters(target1.threadId);
+      const rootBinding = await opening;
+      expect(rootBinding.threadId).toBe(target1.threadId);
+
+      // 2) open (existing) with 850ms delayed sessions.inspect
+      const existingEntered = gate();
+      onInspectEntered = () => existingEntered.resolve();
+      const reopening = authority.open(context, host, target1, signal);
+      await existingEntered.promise;
+      await runConcurrentWriters(target1.threadId);
+      await expect(reopening).resolves.toEqual(rootBinding);
+
+      // 3) inherit (subagent child) with 850ms delayed sessions.inspect
+      const childId = randomUUID();
+      n.sessions.set(childId, {
+        nativeSessionId: childId,
+        parentNativeSessionId: rootBinding.nativeSessionId,
+        nativeWorkspaceId: rootBinding.nativeWorkspaceId,
+        cwd: rootBinding.cwd,
+        agentPreset: rootBinding.preset.agentPreset,
+        liveAgentPreset: rootBinding.preset.agentPreset,
+        started: false,
+        subagent: true,
+      });
+      const inheritEntered = gate();
+      onInspectEntered = () => inheritEntered.resolve();
+      const inheriting = authority.inherit(
+        context,
+        host,
+        target1,
+        rootBinding.nativeSessionId,
+        childId,
+        signal,
+      );
+      await inheritEntered.promise;
+      await runConcurrentWriters(target1.threadId);
+      const childBinding = await inheriting;
+      expect(childBinding.parentNativeSessionId).toBe(
+        rootBinding.nativeSessionId,
+      );
+
+      // 3b) dispatch with 850ms delayed sessions.inspect releases PG locks and completes
+      const dispatchEntered = gate();
+      onInspectEntered = () => dispatchEntered.resolve();
+      const dispatched = authority.dispatch(
+        context,
+        host,
+        target1,
+        rootBinding.nativeSessionId,
+        signal,
+        async (id) => ({ dispatched: id }),
+      );
+      await dispatchEntered.promise;
+      await runConcurrentWriters(target1.threadId);
+      await expect(dispatched).resolves.toEqual({
+        dispatched: rootBinding.nativeSessionId,
+      });
+
+      // 4) Fail-closed on employee archive during delayed inherit
+      const child2Id = randomUUID();
+      n.sessions.set(child2Id, {
+        nativeSessionId: child2Id,
+        parentNativeSessionId: rootBinding.nativeSessionId,
+        nativeWorkspaceId: rootBinding.nativeWorkspaceId,
+        cwd: rootBinding.cwd,
+        agentPreset: rootBinding.preset.agentPreset,
+        liveAgentPreset: rootBinding.preset.agentPreset,
+        started: false,
+        subagent: true,
+      });
+      const archiveEntered = gate();
+      onInspectEntered = () => archiveEntered.resolve();
+      const archivedInherit = authority.inherit(
+        context,
+        host,
+        target1,
+        rootBinding.nativeSessionId,
+        child2Id,
+        signal,
+      );
+      await archiveEntered.promise;
+      await db`update allrice_employee_instances set archived_at=now() where id=${emp.id}`;
+      await expect(archivedInherit).rejects.toMatchObject({
+        code: 'instance_archived',
+      });
+      expect(
+        await readDEntryEmployeeSessionOrigin({
+          ...host,
+          nativeSessionId: child2Id,
+        }),
+      ).toBeNull();
+
+      // 5) Fail-closed on login revocation during delayed open (create)
+      await db`update allrice_employee_instances set archived_at=null where id=${emp.id}`;
+      const target2 = await makeTarget();
+      n.paths.set(target2.nativeWorkspaceId, target2.cwd);
+      const revokeEntered = gate();
+      onInspectEntered = () => revokeEntered.resolve();
+      const revokedOpen = authority.open(context, host, target2, signal);
+      await revokeEntered.promise;
+      await revokeSession(login.token);
+      await expect(revokedOpen).rejects.toMatchObject({
+        code: 'authorization_denied',
+      });
+      const pinned =
+        await db`select native_session_id from allrice_d_entry_employee_sessions where thread_id=${target2.threadId}`;
+      expect(pinned).toEqual([]);
     },
   );
 });

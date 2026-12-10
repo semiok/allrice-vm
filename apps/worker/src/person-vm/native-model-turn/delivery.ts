@@ -117,14 +117,21 @@ export function createTurnDelivery(dependencies: {
         active: AbortSignal,
         guard: (paired?: true) => void,
         write: (guard: () => void, authority?: AbortSignal) => Promise<void>,
+        allowSucceededTerminal = false,
       ) =>
         account.withTeamReturnDelivery
-          ? account.withTeamReturnDelivery(active, (authority) =>
-              // The freshly locked disclosures pair with the current
-              // Host proof. Fixed-time renewal alone may advance it.
-              write(() => guard(true), authority),
+          ? account.withTeamReturnDelivery(
+              active,
+              (authority) =>
+                // The freshly locked disclosures pair with the current
+                // Host proof. Fixed-time renewal alone may advance it.
+                write(() => guard(true), authority),
+              allowSucceededTerminal,
             )
           : write(guard);
+      const allowSessionTitleTerminal = () =>
+        call.native.attemptKind === 'session-title' &&
+        Boolean(entry.dispatched);
       return {
         signal: entry.delivery,
         canDispatch() {
@@ -138,7 +145,11 @@ export function createTurnDelivery(dependencies: {
         },
         async deliver(active, write) {
           const proof = await readAccountObservation(call, entry, active);
-          await proof.deliver((guard) => deliver(active, guard, write), active);
+          await proof.deliver(
+            (guard) =>
+              deliver(active, guard, write, allowSessionTitleTerminal()),
+            active,
+          );
         },
         async deliverTerminal(active, write) {
           const proof = await openAccountStreamAuthority(
@@ -151,13 +162,17 @@ export function createTurnDelivery(dependencies: {
           );
           try {
             await proof.deliver((guard) =>
-              deliver(proof.signal, guard, (guard, authority) =>
-                authority
-                  ? withLinkedAbortSignal(
-                      [proof.signal, authority],
-                      (current) => write(guard, current),
-                    )
-                  : write(guard, proof.signal),
+              deliver(
+                proof.signal,
+                guard,
+                (guard, authority) =>
+                  authority
+                    ? withLinkedAbortSignal(
+                        [proof.signal, authority],
+                        (current) => write(guard, current),
+                      )
+                    : write(guard, proof.signal),
+                allowSessionTitleTerminal(),
               ),
             );
           } finally {

@@ -61,6 +61,69 @@ export async function readLockedDEntryTaskModelAdmission(
   return row ?? null;
 }
 
+/** Terminal delivery revalidation for an already-dispatched session-title call
+ * whose sibling assistant turn may have already completed the parent task.
+ * Strictly requires exact task/attempt/host/binding identity and only permits
+ * either an active running claim or a cleanly succeeded task with finished fence. */
+export async function readLockedDEntryTaskSucceededTerminal(
+  tx: Sql | TransactionSql,
+  host: DEntryTaskHost,
+  binding: DEntryEmployeeSessionBinding,
+  expected: {
+    taskId: string;
+    claimId: string;
+    attemptId: string;
+    source: 'prompt' | 'delegation';
+    messageId: string;
+    cursor: number;
+  },
+) {
+  const [row] = await tx<Row[]>`select q.* from allrice_d_entry_task_queue q
+    join allrice_d_entry_account_execution_fences f
+      on f.person_id=q.person_id and f.organization_id=q.organization_id
+      and f.execution_id=q.id and f.generation=q.native_generation
+      and f.vm_id=q.vm_id and f.native_session_id=q.native_session_id
+      and f.message_id=q.native_message_id and f.cursor=q.native_cursor
+    where q.id=${expected.taskId}
+      and q.person_id=${host.personId} and q.organization_id=${host.organizationId}
+      and q.vm_id=${host.vmId} and q.workspace_id=${binding.workspaceId}
+      and q.employee_instance_id=${binding.employeeInstanceId}
+      and q.thread_id=${binding.threadId} and q.native_session_id=${binding.nativeSessionId}
+      and q.native_attempt_id=${expected.attemptId}
+      and q.native_generation=${host.generation}
+      and q.native_epoch=${host.leaseEpoch} and q.native_instance_id=${host.instanceId}
+      and q.source=${expected.source} and q.native_receipt_id is not null
+      and q.native_message_id=${expected.messageId} and q.native_cursor<=${expected.cursor}
+      and f.superseded_by is null
+      and (
+        (
+          q.state='running'
+          and q.claim_id=${expected.claimId}
+          and q.claim_generation=${host.generation}
+          and q.claim_epoch=${host.leaseEpoch}
+          and q.claim_instance_id=${host.instanceId}
+          and f.stage in ('accepted','streaming')
+        )
+        or (
+          q.state='succeeded'
+          and q.claim_id is null
+          and f.stage='finished'
+        )
+      )
+      for share of q,f`;
+  if (!row) return null;
+  if (row.input.teamReturnToLead === true) {
+    const proof = DEntryTeamReturnAuthorizationSchema.safeParse(
+      row.input.teamReturnAuthorization,
+    );
+    if (!proof.success) return null;
+    const { readTeamTaskPluginGrant } = await import('../team-task-plugin.ts');
+    if ((await readTeamTaskPluginGrant(tx, binding)) !== proof.data.grantEpoch)
+      return null;
+  }
+  return row;
+}
+
 export function createModelAdmissionMethods(
   db: Sql,
   authority: DEntryTaskHostAuthority | undefined,
@@ -113,6 +176,43 @@ export function createModelAdmissionMethods(
             );
             return read(tx);
           });
+    },
+
+    async assertSessionTitleTerminalDelivery(
+      host: DEntryTaskHost,
+      binding: DEntryEmployeeSessionBinding,
+      expected: {
+        taskId: string;
+        claimId: string;
+        attemptId: string;
+        source: 'prompt' | 'delegation';
+        messageId: string;
+        cursor: number;
+      },
+      transaction?: TransactionSql,
+    ) {
+      if (!authority) throw Error('D_ENTRY_TASK_HOST_FENCE_REQUIRED');
+      async function verify(tx: TransactionSql) {
+        const row = await readLockedDEntryTaskSucceededTerminal(
+          tx,
+          host,
+          binding,
+          expected,
+        );
+        if (!row) return deny();
+      }
+      if (transaction) {
+        await verify(transaction);
+        return;
+      }
+      await db.begin(async (tx) => {
+        await tx`select set_config('lock_timeout', '500ms', true),
+          set_config('statement_timeout', '1500ms', true)`;
+        const { assertDEntryAccountHostWriter } =
+          await import('../d-entry-account-host.ts');
+        await assertDEntryAccountHostWriter(tx, host, options.requireCutover);
+        await verify(tx);
+      });
     },
 
     /** Stock rc.2 has already adopted this delivery. Atomically reserve its

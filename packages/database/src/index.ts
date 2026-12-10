@@ -10,6 +10,7 @@ export * from './project-workspace.ts';
 export * from './project-delivery.ts';
 export * from './core/client.ts';
 export { lockWorkspaceStorageQuota } from './core/storage-quota.ts';
+export { withRetryableTransaction } from './core/transaction-retries.ts';
 export * from './codex-token-policy.ts';
 export * from './identity.ts';
 export * from './d-entry.ts';

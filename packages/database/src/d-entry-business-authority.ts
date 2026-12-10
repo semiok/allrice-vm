@@ -26,6 +26,7 @@ import {
   type ContentIdentity,
 } from './content-maintenance.ts';
 import { getDatabase } from './core/client.ts';
+import { withRetryableTransaction } from './core/transaction-retries.ts';
 import {
   readDEntryEmployeeSessionOrigin,
   readDEntryEmployeeSessionRoot,
@@ -154,24 +155,94 @@ type RunOrigin = {
     | { kind: 'goal'; round: DEntryGoalRoundReceipt };
 };
 
+async function hasDeliverableSessionTitleAttempt(
+  tx: TransactionSql,
+  session: DEntryEmployeeSessionBinding,
+  runId: string,
+  liveAttempt:
+    | (DEntryLiveModelAttempt &
+        Pick<PersonVmBinding, 'instanceId' | 'leaseEpoch'>)
+    | undefined,
+) {
+  if (!liveAttempt) return false;
+  const [latest] = await tx<
+    {
+      closed_at: Date | null;
+      receipt: {
+        outcome?: unknown;
+        httpStatus?: unknown;
+        terminal?: unknown;
+        terminalReason?: unknown;
+      } | null;
+    }[]
+  >`
+    select a.closed_at, a.receipt
+    from allrice_model_gateway_calls c
+    join allrice_model_gateway_attempts a on a.call_id=c.id
+    where c.organization_id=${session.organizationId}
+      and c.person_id=${session.personId}
+      and c.binding->'execution'->>'runId'=${runId}
+      and c.binding->'execution'->>'executionId'=${liveAttempt.executionId}
+      and c.binding->'native'->>'callId'=${liveAttempt.callId}
+      and c.binding->'native'->>'instanceId'=${liveAttempt.nativeInstanceId}
+      and c.binding->'vm'->>'instanceId'=${liveAttempt.instanceId}
+      and c.binding->'vm'->>'leaseEpoch'=${String(liveAttempt.leaseEpoch)}
+      and c.binding->'native'->>'attemptKind'='session-title'
+      and a.kind='model'
+    order by a.intent_at desc, a.id desc
+    limit 1`;
+  if (!latest) return false;
+  // An open attempt is still streaming its upstream response.
+  if (latest.closed_at === null) return true;
+  // A closed attempt may only finish delivering if it completed with a valid
+  // 2xx terminal reply — never after a failed/429/5xx attempt, blocking any
+  // subsequent SDK retry at attempt-authorization before tryStartAttempt.
+  const receipt = latest.receipt;
+  if (
+    !receipt ||
+    receipt.outcome !== 'closed' ||
+    typeof receipt.httpStatus !== 'number' ||
+    receipt.httpStatus < 200 ||
+    receipt.httpStatus >= 300
+  )
+    return false;
+  return (
+    receipt.terminal === 'completed' ||
+    (receipt.terminal === 'incomplete' &&
+      receipt.terminalReason === 'max_output_tokens')
+  );
+}
+
 async function readRunOrigin(
   tx: TransactionSql,
   runId: string,
   session: DEntryEmployeeSessionBinding,
-  requirement: 'running' | 'recorded' | 'parent',
+  requirement: 'running' | 'succeeded-or-running' | 'recorded' | 'parent',
+  liveAttempt?: DEntryLiveModelAttempt &
+    Pick<PersonVmBinding, 'instanceId' | 'leaseEpoch'>,
 ) {
-  const [row] = await tx<{ origin: RunOrigin }[]>`
-    select b.origin from allrice_d_entry_business_run_origins b
+  const [row] = await tx<{ origin: RunOrigin; state: string }[]>`
+    select b.origin, r.state from allrice_d_entry_business_run_origins b
     join allrice_runs r on r.id=b.run_id
     where r.id=${UuidSchema.parse(runId)} and r.organization_id=${session.organizationId}
       and r.workspace_id=${session.workspaceId} and r.owner_id=${session.personId}
-      and (${requirement !== 'running'} or r.state='running')
+      and (
+        ${requirement === 'recorded' || requirement === 'parent'}
+        or (${requirement === 'running'} and r.state='running')
+        or (${requirement === 'succeeded-or-running'} and r.state in ('running', 'succeeded'))
+      )
       ${
         requirement === 'parent'
           ? tx`for key share of r for share of b`
           : tx`for share of r,b`
       }`;
   if (!row) return deny();
+  if (
+    requirement === 'succeeded-or-running' &&
+    row.state === 'succeeded' &&
+    !(await hasDeliverableSessionTitleAttempt(tx, session, runId, liveAttempt))
+  )
+    return deny();
   return row.origin;
 }
 
@@ -389,6 +460,7 @@ export async function withDEntryBusinessAuthority<T>(
   ) => Promise<T>,
   withTransaction?: DEntryBusinessTransaction,
   liveAttempt?: DEntryLiveModelAttempt,
+  allowSucceededResume = false,
 ): Promise<T> {
   const { address, host, source } = request;
   if (
@@ -559,7 +631,18 @@ export async function withDEntryBusinessAuthority<T>(
         return deny();
     }
     if (source.kind === 'resume') {
-      const old = await readRunOrigin(tx, source.runId, session, 'running');
+      const boundAttempt = liveAttempt && {
+        ...liveAttempt,
+        instanceId: host.instanceId,
+        leaseEpoch: host.leaseEpoch,
+      };
+      const old = await readRunOrigin(
+        tx,
+        source.runId,
+        session,
+        allowSucceededResume ? 'succeeded-or-running' : 'running',
+        boundAttempt,
+      );
       if (old.source.kind === 'goal' || !sameOrigin(origin, old.employee))
         return deny();
       await assertDelegatedLogin(old);
@@ -567,11 +650,7 @@ export async function withDEntryBusinessAuthority<T>(
         select ${unsettledDEntryModelAttempts(
           tx,
           { ...host, runId: source.runId },
-          liveAttempt && {
-            ...liveAttempt,
-            instanceId: host.instanceId,
-            leaseEpoch: host.leaseEpoch,
-          },
+          boundAttempt,
         )} as unsettled`;
       if (ledger?.unsettled !== false) return deny();
     } else if (source.kind === 'child') {
@@ -854,8 +933,15 @@ export async function readDEntryBusinessFileMention(
   }
 }
 
+class ScheduleRetirementSuperseded extends Error {
+  constructor(readonly kind: 'current' | 'unknown') {
+    super('D_ENTRY_SCHEDULE_RETIREMENT_SUPERSEDED');
+  }
+}
+
 /** A missing address is not a retirement grant. Tombstones only come from a
- * cascaded, previously bound A1 Session. Lookup remains scoped to this Host. */
+ * cascaded, previously bound A1 Session. Lookup remains scoped to this Host.
+ * All PostgreSQL authority locks are released before calling Guest RPCs. */
 export async function withDEntryScheduleRetirement<T>(
   address: DEntryEmployeeSessionAddress,
   host: PersonVmBinding | DEntryAccountHostKey,
@@ -873,12 +959,13 @@ export async function withDEntryScheduleRetirement<T>(
   )
     return deny();
   signal.throwIfAborted();
-  const ended = new AbortController();
-  async function run(tx: TransactionSql) {
-    using activeLink = createLinkedAbortSignal([signal, ended.signal], {
-      timeoutMs: 5_000,
-    });
-    const active = activeLink.signal;
+  using activeLink = createLinkedAbortSignal([signal], {
+    timeoutMs: 5_000,
+  });
+  const active = activeLink.signal;
+
+  async function evaluateRetirement(tx: TransactionSql) {
+    active.throwIfAborted();
     await tx`set local lock_timeout = '500ms'`;
     await tx`set local statement_timeout = '1500ms'`;
     if ('generation' in host)
@@ -969,22 +1056,61 @@ export async function withDEntryScheduleRetirement<T>(
         return { kind: 'current' } as const;
     }
     active.throwIfAborted();
+    return { kind: 'retire', irreversible: !stored } as const;
+  }
+
+  async function assertHostAndVmCurrent(tx: TransactionSql) {
+    active.throwIfAborted();
+    await tx`set local lock_timeout = '500ms'`;
+    await tx`set local statement_timeout = '1500ms'`;
+    if ('generation' in host)
+      await assertDEntryAccountHostWriter(tx, host, true);
+    const [vm] = await tx`select vm_id from person_virtual_machines
+      where vm_id=${host.vmId} and organization_id=${host.organizationId}
+        and person_id=${host.personId} and instance_id=${host.instanceId}
+        and lease_epoch=${host.leaseEpoch} and phase='running' and disk_retained
+        and lease_owner is null for share`;
+    if (!vm) return deny();
+    active.throwIfAborted();
+  }
+
+  const initial = await withRetryableTransaction(sql, evaluateRetirement, {
+    site: 'd-entry-schedule-retirement.evaluate',
+    signal: active,
+  });
+  if (initial.kind !== 'retire') return initial;
+
+  let irreversible = initial.irreversible;
+  try {
     const result = await retire(active, async () => {
       active.throwIfAborted();
-      await tx`select 1`;
+      if (irreversible) {
+        await withRetryableTransaction(sql, assertHostAndVmCurrent, {
+          site: 'd-entry-schedule-retirement.host-check',
+          signal: active,
+        });
+      } else {
+        const rechecked = await withRetryableTransaction(
+          sql,
+          evaluateRetirement,
+          {
+            site: 'd-entry-schedule-retirement.recheck',
+            signal: active,
+          },
+        );
+        if (rechecked.kind !== 'retire')
+          throw new ScheduleRetirementSuperseded(rechecked.kind);
+        irreversible = rechecked.irreversible;
+      }
       active.throwIfAborted();
     });
     active.throwIfAborted();
     return { kind: 'retired', value: result } as const;
+  } catch (error) {
+    if (error instanceof ScheduleRetirementSuperseded)
+      return { kind: error.kind } as const;
+    throw error;
   }
-  let joined: ReturnType<typeof run> | undefined;
-  const pending = sql
-    .begin((tx) => (joined = run(tx)))
-    .catch((error: unknown) => {
-      ended.abort(error);
-      throw error;
-    });
-  return joinCallerSave(pending, () => joined);
 }
 
 export async function assertDEntryBusinessRunOrigin(
@@ -992,13 +1118,20 @@ export async function assertDEntryBusinessRunOrigin(
   scope: DEntryBusinessScope,
   runId: string,
   source: DEntryBusinessSource,
-  allowCompletedProjectService = false,
+  allowCompletedProjectService: boolean | 'succeeded' = false,
+  liveAttempt?: DEntryLiveModelAttempt &
+    Pick<PersonVmBinding, 'instanceId' | 'leaseEpoch'>,
 ) {
   const stored = await readRunOrigin(
     tx,
     runId,
     scope.origin.session,
-    allowCompletedProjectService ? 'recorded' : 'running',
+    allowCompletedProjectService === true
+      ? 'recorded'
+      : allowCompletedProjectService === 'succeeded'
+        ? 'succeeded-or-running'
+        : 'running',
+    liveAttempt,
   );
   if (
     !sameOrigin(scope.origin, stored.employee) ||

@@ -1560,6 +1560,11 @@ export function createProductionNativeModelExecution(
             return reject();
           const pinned = owned.business;
           const projection = owned.executionProjection;
+          const allowSucceededTerminal =
+            !transaction &&
+            checkpoint !== 'before-wire' &&
+            call.native.attemptKind === 'session-title' &&
+            Boolean(owned.dispatched);
           const evidence =
             !transaction && owned.account?.ordinaryAttemptEvidence;
           const readAttempt =
@@ -1588,6 +1593,7 @@ export function createProductionNativeModelExecution(
                 projection,
                 pinned,
                 active,
+                allowSucceededTerminal,
               );
             else if (owned.persisted)
               await assertPersistedExecution(
@@ -1598,6 +1604,7 @@ export function createProductionNativeModelExecution(
                 owned.account?.scheduleTurn,
                 owned.account?.goal,
                 transaction,
+                allowSucceededTerminal,
               );
           }
           const { resource, profile, attempt } = owned.account
@@ -1800,6 +1807,13 @@ export function createProductionNativeModelExecution(
               }
               return;
             }
+            const dispatch = async () => {
+              if (call.native.attemptKind === 'session-title')
+                owned.dispatched = false;
+              await send();
+              if (call.native.attemptKind === 'session-title')
+                owned.dispatched = true;
+            };
             const needsPreparedFirstWrite = Boolean(
               !owned.scheduled &&
               owned.business &&
@@ -1813,7 +1827,7 @@ export function createProductionNativeModelExecution(
               !account.withTeamFirstWrite &&
               !needsPreparedFirstWrite
             )
-              return send();
+              return dispatch();
             if (
               !owned.delivery ||
               !owned.persisted ||
@@ -1833,7 +1847,9 @@ export function createProductionNativeModelExecution(
             const write = () => {
               current.throwIfAborted();
               if (calls.get(call.native.callId) !== owned) return reject();
-              return account.withTeamFirstWrite?.(current, send) ?? send();
+              return (
+                account.withTeamFirstWrite?.(current, dispatch) ?? dispatch()
+              );
             };
             if (owned.scheduled) {
               if (!account.withPreparedScheduleWrite) return reject();

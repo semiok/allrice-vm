@@ -131,6 +131,7 @@ export type NativeTurnCall = {
   observationStop?: AbortController;
   deliveryAuthority?: ReturnType<typeof openAccountStreamAuthority>;
   canDispatchDelivery?: () => boolean;
+  dispatched?: boolean;
   persisted?: boolean;
   executionProjection?: NativeExecutionProjection;
   business?: NativeModelBusinessAdmission;

@@ -1,3 +1,4 @@
+import type { DEntryIdentity, RequestContext } from '@allrice/contracts';
 import {
   readContentPrincipal,
   readPersonVmWakeRoster,
@@ -6,12 +7,12 @@ import {
 import type { DEntryEmployeeSessionNativePort } from '@allrice/d-entry-principal/policy';
 import {
   createLinkedAbortSignal,
-  PostgresPersonVmStore,
   type PersonVmManagedJob,
 } from '@allrice/person-vm';
 import { z } from 'zod';
 import type { StageAAccountGuestControl } from '../account-runtime.js';
 import type { NativeWebOwner } from '../owner.js';
+import { waitForPromptFact } from '../prompt-observation.js';
 import type { AccountHostNative } from './native.js';
 import {
   denied,
@@ -83,6 +84,106 @@ export function createAccountHostInbox(
     };
     const current = (active: AbortSignal) =>
       assertCarrier(entry, owner, active);
+    const enrollInFlight = new Map<
+      string,
+      {
+        promise: Promise<string>;
+        stop: AbortController;
+        waiters: number;
+        settled: boolean;
+      }
+    >();
+    const authorizeEnrollment = (
+      context: RequestContext,
+      identity: DEntryIdentity,
+      active: AbortSignal,
+    ) =>
+      input.store.withWriter(entry.host, async ({ tx }) => {
+        await tx`set local lock_timeout='500ms'`;
+        await tx`set local statement_timeout='1500ms'`;
+        const principal = await readContentPrincipal(
+          { ...context, workspaceId: identity.workspaceId },
+          tx,
+          true,
+        );
+        const roster =
+          principal?.writable &&
+          (await readPersonVmWakeRoster(
+            tx,
+            entry.host,
+            [identity],
+            'dispatch',
+          ));
+        const profile = roster ? roster.entries[0] : undefined;
+        if (!profile) throw denied();
+        active.throwIfAborted();
+        return profile;
+      });
+    const invokeEnroll = async (
+      workspaceId: string,
+      employeeInstanceId: string,
+      active: AbortSignal,
+    ) => {
+      active.throwIfAborted();
+      const flightKey = `${workspaceId}:${employeeInstanceId}`;
+      let flight = enrollInFlight.get(flightKey);
+      if (!flight || flight.settled || flight.stop.signal.aborted) {
+        const stop = new AbortController();
+        const shared = createLinkedAbortSignal([owner.revoked, stop.signal]);
+        const owned: {
+          promise: Promise<string>;
+          stop: AbortController;
+          waiters: number;
+          settled: boolean;
+        } = {
+          promise: Promise.resolve(''),
+          stop,
+          waiters: 0,
+          settled: false,
+        };
+        owned.promise = (async () => {
+          try {
+            return nativeId.parse(
+              await invoke(
+                'workspace-enroll',
+                { employeeInstanceId, workspaceId },
+                shared.signal,
+              ),
+            );
+          } finally {
+            owned.settled = true;
+            if (enrollInFlight.get(flightKey) === owned)
+              enrollInFlight.delete(flightKey);
+            shared.dispose();
+          }
+        })();
+        // Prevent unhandled rejection if every waiter detaches before rejection settles.
+        void owned.promise.catch(() => {});
+        enrollInFlight.set(flightKey, owned);
+        flight = owned;
+      }
+      const owned = flight;
+      owned.waiters += 1;
+      let waiting = true;
+      const detach = () => {
+        if (!waiting) return;
+        waiting = false;
+        active.removeEventListener('abort', detach);
+        if (--owned.waiters === 0 && !owned.settled) {
+          if (enrollInFlight.get(flightKey) === owned)
+            enrollInFlight.delete(flightKey);
+          owned.stop.abort(active.reason);
+        }
+      };
+      active.addEventListener('abort', detach, { once: true });
+      try {
+        const workspace = await waitForPromptFact(owned.promise, active);
+        active.throwIfAborted();
+        return workspace;
+      } finally {
+        detach();
+      }
+    };
     const enrollEmployee: NonNullable<
       StageAAccountGuestControl['enrollEmployee']
     > = async (context, identity, signal) => {
@@ -102,43 +203,20 @@ export function createAccountHostInbox(
       });
       const active = enrollment.signal;
       const { employeeInstanceId, workspaceId } = identity;
-      const enrolled = await input.store.withWriter(
-        entry.host,
-        async ({ tx }) => {
-          await tx`set local lock_timeout='500ms'`;
-          await tx`set local statement_timeout='1500ms'`;
-          const principal = await readContentPrincipal(
-            { ...context, workspaceId },
-            tx,
-            true,
-          );
-          const roster =
-            principal?.writable &&
-            (await readPersonVmWakeRoster(
-              tx,
-              entry.host,
-              [identity],
-              'dispatch',
-            ));
-          const profile = roster ? roster.entries[0] : undefined;
-          if (!profile) throw denied();
-          active.throwIfAborted();
-          const workspace = nativeId.parse(
-            await PostgresPersonVmStore.withDedicatedReads(() =>
-              invoke(
-                'workspace-enroll',
-                { employeeInstanceId, workspaceId },
-                active,
-              ),
-            ),
-          );
-          active.throwIfAborted();
-          return { workspace, profile };
-        },
+      // Short authority tx commits and releases the Host writer lock before
+      // awaiting the remote Guest workspace-enroll RPC.
+      await authorizeEnrollment(context, identity, active);
+      const workspace = await invokeEnroll(
+        workspaceId,
+        employeeInstanceId,
+        active,
       );
+      const profile = await authorizeEnrollment(context, identity, active);
       await current(active);
-      entry.profiles.set(employeeInstanceId, enrolled.profile);
-      return enrolled.workspace;
+      const cached = entry.profiles.get(employeeInstanceId);
+      if (!cached || profile.employeeRevision >= cached.employeeRevision)
+        entry.profiles.set(employeeInstanceId, profile);
+      return workspace;
     };
     const guest: StageAAccountGuestControl = {
       host: entry.host,

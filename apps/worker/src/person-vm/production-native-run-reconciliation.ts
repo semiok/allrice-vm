@@ -16,6 +16,7 @@ import {
   listDEntryNativeRunCandidates,
   listDEntryRetiredGoalRunCandidates,
   publishDEntryNativeRunTerminal,
+  withRetryableTransaction,
 } from '@allrice/database';
 import {
   createLinkedAbortSignal,
@@ -105,15 +106,18 @@ async function reconcileDeliveries(
             attempt.vmInstanceId === scope.vmInstanceId,
         );
       if (!candidate) continue;
-      const capture = await sql.begin(async (tx) => {
-        await assertDEntryNativeDeliveryRun(tx, candidate, scope, active);
-        const result = await owner.exchangeNativeDeliveryFor(
-          { ...offer, action: 'delivery-read' },
-          active,
-        );
-        active.throwIfAborted();
-        return DEntryNativeDeliveryCaptureSchema.parse(result);
-      });
+      await withRetryableTransaction(
+        sql,
+        (tx) => assertDEntryNativeDeliveryRun(tx, candidate, scope, active),
+        { site: 'native-delivery.pre-read', signal: active },
+      );
+      active.throwIfAborted();
+      const result = await owner.exchangeNativeDeliveryFor(
+        { ...offer, action: 'delivery-read' },
+        active,
+      );
+      active.throwIfAborted();
+      const capture = DEntryNativeDeliveryCaptureSchema.parse(result);
       if (
         capture.ticket !== offer.ticket ||
         capture.sessionId !== offer.sessionId ||
@@ -128,18 +132,18 @@ async function reconcileDeliveries(
         candidate,
         capture,
         storage,
-        async (tx) => {
-          await assertDEntryNativeDeliveryRun(tx, candidate, scope, active);
+        (tx) => assertDEntryNativeDeliveryRun(tx, candidate, scope, active),
+        active,
+        sql,
+        async (checking) => {
           if (
             (await owner.exchangeNativeDeliveryFor(
               { ...offer, action: 'delivery-live' },
-              active,
+              checking,
             )) !== true
           )
             throw new PersonVmError('LEASE_LOST');
         },
-        active,
-        sql,
       );
       await owner.exchangeNativeDeliveryFor(
         { ...offer, action: 'delivery-ack' },
