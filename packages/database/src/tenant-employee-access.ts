@@ -2,6 +2,7 @@ import {
   captureNativeWebRosterChange,
   isNativeWebRosterAdmissionError,
 } from './employees/native-web-capacity.ts';
+import { readDEntryCutoverState } from './d-entry-account-cutover.ts';
 import { readDEntryReleasePolicy } from './d-entry-release-policy.ts';
 import { notifyNativeRosterInserts } from './employees/native-roster-notification.ts';
 import {
@@ -25,6 +26,7 @@ type SyncSelection = {
   // existing active assignment but only create or restore for these recipients.
   newAssignmentPeople?: readonly string[];
   refreshTargets?: boolean;
+  skipCloudGrants?: boolean;
 };
 
 function selectedAssignments(tx: Tx, selection: SyncSelection) {
@@ -67,7 +69,22 @@ export async function synchronizeTenantEmployeeAccess(
     (d) =>
       !selection.employeeId || d.tenant_employee_id === selection.employeeId,
   );
-  if (!selected.length) return;
+  if (!selected.length) {
+    if (
+      !selection.skipCloudGrants &&
+      !selection.employeeId &&
+      (await readDEntryCutoverState(tx)) === 'new-open'
+    ) {
+      if (selection.refreshTargets !== false)
+        await prepareManagedCloudTargets(tx, scope);
+      await prepareTenantCloudGrants(tx, {
+        ...scope,
+        personIds: selection.personIds,
+        kinds: ['browser'],
+      });
+    }
+    return;
+  }
   const checkRoster = await captureNativeWebRosterChange(tx, {
     ...scope,
     personIds: selection.personIds,
@@ -180,11 +197,12 @@ export async function synchronizeTenantEmployeeAccess(
       and allrice_native_session_version_compatible(s.native_root_origin,v.manifest)
       and exists(select 1 from allrice_platform_employee_tenant_assignments d where d.tenant_employee_id=a.employee_id
         and d.organization_id=a.organization_id and d.workspace_id=a.workspace_id and d.active)`;
-  await prepareTenantCloudGrants(tx, {
-    ...scope,
-    employeeId: selection.employeeId,
-    personIds: selection.personIds,
-  });
+  if (!selection.skipCloudGrants)
+    await prepareTenantCloudGrants(tx, {
+      ...scope,
+      employeeId: selection.employeeId,
+      personIds: selection.personIds,
+    });
 }
 
 export type ManagedCloudEnvironmentReport = {
@@ -207,11 +225,17 @@ export async function recordManagedCloudEnvironment(
   await db`insert into allrice_runtime_metadata(key,value,updated_at)
     values(${`managed-cloud-environments:${input.workerId}`},${db.json(JSON.parse(JSON.stringify(input)))},clock_timestamp())
     on conflict(key) do update set value=excluded.value,updated_at=excluded.updated_at`;
-  const workspaces =
-    await db`select distinct d.organization_id,d.workspace_id from allrice_platform_employee_tenant_assignments d
-    join allrice_workspaces w on w.id=d.workspace_id and w.archived_at is null
-    join allrice_organizations o on o.id=d.organization_id and o.archived_at is null
-    order by d.organization_id,d.workspace_id`;
+  const cutover = await readDEntryCutoverState(db);
+  const workspaces = await db`
+    select distinct s.organization_id,s.workspace_id from (
+      select d.organization_id,d.workspace_id from allrice_platform_employee_tenant_assignments d
+      union
+      select i.organization_id,i.workspace_id from allrice_employee_instances i
+      where ${cutover === 'new-open'} and i.archived_at is null
+    ) s
+    join allrice_workspaces w on w.id=s.workspace_id and w.archived_at is null
+    join allrice_organizations o on o.id=s.organization_id and o.archived_at is null
+    order by s.organization_id,s.workspace_id`;
   for (const workspace of workspaces) {
     const scope = {
       organizationId: workspace.organization_id,
@@ -221,43 +245,49 @@ export async function recordManagedCloudEnvironment(
       await tx`select pg_advisory_xact_lock(hashtextextended(${`employee-deployments:${scope.organizationId}:${scope.workspaceId}`},0))`;
       await prepareTenantExecutionDefaults(tx, scope);
       await prepareManagedCloudTargets(tx, scope);
+      const deferred: Error[] = [];
+      let syncedAll = false;
       try {
         await tx.savepoint((savepoint) =>
           synchronizeTenantEmployeeAccess(savepoint, scope, {
             refreshTargets: false,
+            skipCloudGrants: true,
           }),
         );
-        return [];
+        syncedAll = true;
       } catch (error) {
         if (!isNativeWebRosterAdmissionError(error)) throw error;
       }
-      // The failed batch rolled back. Reconcile each current member or
-      // existing recipient separately so one refusal cannot strand others.
-      const people = await tx<{ user_id: string }[]>`
-        select m.user_id from allrice_memberships m
-        join allrice_users u on u.id=m.user_id and u.status='active'
-        where m.organization_id=${scope.organizationId} and m.active and m.role in ('admin','member')
-          and (m.workspace_id is null or m.workspace_id=${scope.workspaceId})
-        union
-        select a.user_id from allrice_employee_assignments a
-        join allrice_platform_employee_tenant_assignments d on d.organization_id=a.organization_id
-          and d.workspace_id=a.workspace_id and d.tenant_employee_id=a.employee_id
-        where a.organization_id=${scope.organizationId} and a.workspace_id=${scope.workspaceId}
-        order by user_id`;
-      const deferred: Error[] = [];
-      for (const { user_id } of people) {
-        try {
-          await tx.savepoint((savepoint) =>
-            synchronizeTenantEmployeeAccess(savepoint, scope, {
-              personIds: [user_id],
-              refreshTargets: false,
-            }),
-          );
-        } catch (error) {
-          if (!isNativeWebRosterAdmissionError(error)) throw error;
-          deferred.push(error);
+      if (!syncedAll) {
+        // The failed batch rolled back. Reconcile each current member or
+        // existing recipient separately so one refusal cannot strand others.
+        const people = await tx<{ user_id: string }[]>`
+          select m.user_id from allrice_memberships m
+          join allrice_users u on u.id=m.user_id and u.status='active'
+          where m.organization_id=${scope.organizationId} and m.active and m.role in ('admin','member')
+            and (m.workspace_id is null or m.workspace_id=${scope.workspaceId})
+          union
+          select a.user_id from allrice_employee_assignments a
+          join allrice_platform_employee_tenant_assignments d on d.organization_id=a.organization_id
+            and d.workspace_id=a.workspace_id and d.tenant_employee_id=a.employee_id
+          where a.organization_id=${scope.organizationId} and a.workspace_id=${scope.workspaceId}
+          order by user_id`;
+        for (const { user_id } of people) {
+          try {
+            await tx.savepoint((savepoint) =>
+              synchronizeTenantEmployeeAccess(savepoint, scope, {
+                personIds: [user_id],
+                refreshTargets: false,
+                skipCloudGrants: true,
+              }),
+            );
+          } catch (error) {
+            if (!isNativeWebRosterAdmissionError(error)) throw error;
+            deferred.push(error);
+          }
         }
       }
+      await prepareTenantCloudGrants(tx, scope);
       return deferred;
     });
     for (const error of refused)
@@ -379,6 +409,22 @@ export async function prepareTenantExecutionDefaults(tx: Tx, scope: Scope) {
   const tools = rows.flatMap((r) =>
     Array.isArray(r.tools) ? (r.tools as string[]) : [],
   );
+  if (
+    !tools.includes('browser.workspace') &&
+    (await readDEntryCutoverState(tx)) === 'new-open'
+  ) {
+    const [activeInstance] = await tx`
+      select 1 from allrice_employee_instances i
+      join allrice_employee_assignments a on a.id=i.assignment_id
+        and a.organization_id=i.organization_id and a.workspace_id=i.workspace_id
+        and a.user_id=i.owner_id and a.active
+      join allrice_employees e on e.id=a.employee_id
+        and e.organization_id=a.organization_id and e.workspace_id=a.workspace_id
+        and e.status='active'
+      where i.organization_id=${organizationId} and i.workspace_id=${workspaceId}
+        and i.archived_at is null limit 1`;
+    if (activeInstance) tools.push('browser.workspace');
+  }
   if (!tools.length) return;
   await tx`select pg_advisory_xact_lock(hashtextextended(${`runtime-policy:${organizationId}:${workspaceId}`},0))`;
   const [row] =
@@ -406,4 +452,87 @@ export async function prepareTenantExecutionDefaults(tx: Tx, scope: Scope) {
   await tx`insert into allrice_runtime_policy_controls(organization_id,workspace_id,version,controls)
     values(${organizationId},${workspaceId},${controls.version},${tx.json(controls)})
     on conflict(organization_id,workspace_id) do update set version=excluded.version,controls=excluded.controls,updated_at=clock_timestamp()`;
+}
+
+/** Bootstrap managed cloud browser target, runtime policy defaults, and grants
+ * for a brand-new 4.2-only workspace immediately after its first employee
+ * instance is created, avoiding a cold-start wait for the periodic Worker
+ * heartbeat. Runs in a standalone outer-lock-free transaction using the
+ * standard deployment lock order:
+ * employee-deployments -> runtime-policy -> targets -> cloud-grant-prepare. */
+export async function ensureWorkspaceManagedBrowserReady(
+  scope: Scope,
+  personId: string,
+  db = getDatabase(),
+) {
+  const { organizationId, workspaceId } = scope;
+  const [status] = await db<
+    {
+      has_browser_target: boolean;
+      has_browser_policy: boolean;
+      has_recent_report: boolean;
+    }[]
+  >`
+    select
+      exists(
+        select 1 from allrice_execution_targets
+        where organization_id=${organizationId} and workspace_id=${workspaceId}
+          and kind='cloud_sandbox' and metadata->>'managedBy'='allrice'
+          and (target_key='allrice.cloud.browser' or capabilities ? 'browser.navigate')
+      ) as has_browser_target,
+      exists(
+        select 1 from allrice_runtime_policy_controls
+        where organization_id=${organizationId} and workspace_id=${workspaceId}
+          and exists(
+            select 1 from jsonb_array_elements(
+              case when jsonb_typeof(controls->'rules')='array' then controls->'rules' else '[]'::jsonb end
+            ) rule where rule->>'action'='cloud.browser.act'
+          )
+      ) as has_browser_policy,
+      exists(
+        select 1 from allrice_runtime_metadata
+        where starts_with(key,'managed-cloud-environments:')
+          and updated_at between clock_timestamp()-interval '120 seconds' and clock_timestamp()
+      ) as has_recent_report`;
+  if (!status) return;
+  const browserAvailable =
+    status.has_browser_target || status.has_recent_report;
+  if (!browserAvailable) return;
+  if (status.has_browser_target && status.has_browser_policy) return;
+  try {
+    await db.begin(async (tx) => {
+      await tx`set local lock_timeout = '1500ms'`;
+      await tx`set local statement_timeout = '5000ms'`;
+      if ((await readDEntryCutoverState(tx)) !== 'new-open') return;
+      const [activeWorkspace] = await tx`
+        select w.id from allrice_workspaces w
+        join allrice_organizations o on o.id=w.organization_id
+        where w.id=${workspaceId} and w.organization_id=${organizationId}
+          and w.archived_at is null and o.archived_at is null`;
+      if (!activeWorkspace) return;
+      await tx`select pg_advisory_xact_lock(hashtextextended(${`employee-deployments:${organizationId}:${workspaceId}`},0))`;
+      await prepareTenantExecutionDefaults(tx, scope);
+      if (!status.has_browser_target)
+        await prepareManagedCloudTargets(tx, scope);
+      await prepareTenantCloudGrants(tx, {
+        ...scope,
+        personIds: [personId],
+        kinds: ['browser'],
+      });
+    });
+  } catch (error) {
+    const code =
+      error && typeof error === 'object' && 'code' in error
+        ? String((error as { code?: unknown }).code)
+        : null;
+    if (code === '55P03' || code === '57014') {
+      console.warn('[4.2] managed browser readiness deferred', {
+        organizationId,
+        workspaceId,
+        code,
+      });
+      return;
+    }
+    throw error;
+  }
 }

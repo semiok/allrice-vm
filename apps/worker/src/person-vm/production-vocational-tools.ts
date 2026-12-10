@@ -9,13 +9,23 @@ import {
   vocationalManagedTools,
 } from '@allrice/contracts';
 import {
+  ArtifactReviewError,
+  browserControlEnabled,
+  DataAccessError,
   getDatabase,
   EmployeeSkillDraftError,
   dEntryFrozenCloudCommandArguments,
+  prepareActiveOfficialSkillRead,
+  prepareTenantCloudGrants,
+  ProjectWorkspaceError,
   readActiveOfficialSkills,
+  readContentPrincipal,
+  requiredVocationalToolRefsDeclared,
   resolveAccountAuthoredSkillResource,
+  RuntimePolicyError,
   runtimePolicyDigest,
   stageEmployeeAuthoredSkill,
+  vocationalToolFeatureEnabled,
 } from '@allrice/database';
 import {
   AuthoredSkillValidationError,
@@ -42,6 +52,7 @@ import {
   vocationalOperationStatus,
 } from '../tool-broker/d-entry-vocational-backends.js';
 import { riceToolDefinitions } from '../tool-broker/definitions.js';
+import { HandlerError } from '../errors.js';
 import { readResolvedSkillResource } from '../personal-skill-storage.js';
 import type { createProductionAccountModel } from './production-account-model.js';
 import {
@@ -177,17 +188,127 @@ const diagnosticCodes = new Set([
   vocationalToolUnavailable,
   'authorization_denied',
   'd_entry_tool_authority_unavailable',
+  'runtime_policy_disabled',
+  'cloud_grant_unavailable',
+  'browser_authority_unavailable',
+  'browser_control_disabled',
+  'static_browser_grant_denied',
+  'cloud_input_not_authorized',
+  'cloud_input_changed',
+  'cloud_project_identity_changed',
+  'run_or_frozen_configuration_changed',
+  'cloud_worker_lease_changed',
+  'reconciliation_source_unavailable',
+  'runtime_policy_missing_or_invalid',
+  'artifact_not_found',
+  'source_unavailable',
+  'source_changed',
+  'project_mismatch',
+  'not_found',
   'MARKET_DATA_TIMEOUT',
   'MARKET_DATA_NETWORK_ERROR',
   'MARKET_DATA_UNAVAILABLE',
   'MARKET_DATA_INVALID',
   'MARKET_SYMBOL_NOT_FOUND',
   'TOOL_INPUT_INVALID',
+  'TOOL_NOT_AVAILABLE',
+  'TOOL_SOURCE_CHANGED',
   'TOOL_RESPONSE_TOO_LARGE',
   '55P03',
   '57014',
   'CONNECTION_CLOSED',
 ]);
+
+const opaqueResourceUnavailableMessage =
+  '请求引用的文件或成果在当前对话中不可用。请仅使用本轮已选择的文件或本轮已生成的成果标识，不要猜测其他对象 ID。';
+
+/** Maps deterministic, zero-side-effect admission failures (after transaction
+ * rollback) to sanitized model-facing rejections without revealing foreign
+ * tenant or resource existence. */
+function mapZeroSideEffectAdmissionRejection(
+  error: unknown,
+): DEntryVocationalInputError | null {
+  if (error instanceof RuntimePolicyError) {
+    switch (error.code) {
+      case 'runtime_policy_disabled':
+        return new DEntryVocationalInputError(
+          '当前环境未启用云端执行能力，请勿重试当前云执行工具，改用其他已开放工具或基于现有信息完成任务。',
+          'CLOUD_EXECUTION_DISABLED',
+        );
+      case 'cloud_grant_unavailable':
+        return new DEntryVocationalInputError(
+          '当前账号暂无可用的在线云端执行授权，请勿重试当前云执行工具，改用其他已开放工具或向用户说明限制。',
+          'CLOUD_GRANT_UNAVAILABLE',
+        );
+      case 'browser_authority_unavailable':
+        return !browserControlEnabled()
+          ? new DEntryVocationalInputError(
+              '当前环境未启用云端浏览器能力，请勿重试浏览器工具，改用其他已开放工具或向用户说明限制。',
+              'BROWSER_CONTROL_DISABLED',
+            )
+          : new DEntryVocationalInputError(
+              '当前云端浏览器操作未获授权或会话状态已失效，请勿盲目重试；请确认访问地址在允许范围内或先检查当前浏览器会话与最新观察状态，若无在线授权请改用其他方式完成任务。',
+              'BROWSER_AUTHORITY_UNAVAILABLE',
+            );
+      case 'cloud_input_not_authorized':
+        return new DEntryVocationalInputError(
+          opaqueResourceUnavailableMessage,
+          'TOOL_RESOURCE_UNAVAILABLE',
+        );
+      case 'cloud_input_changed':
+        return new DEntryVocationalInputError(
+          '请求引用的输入内容或版本已发生变化，请先重新读取最新文件或成果版本后再提交。',
+          'TOOL_SOURCE_CHANGED',
+        );
+      case 'cloud_project_identity_changed':
+        return new DEntryVocationalInputError(
+          '请求引用的项目快照或准备参数与当前会话状态不一致，请先重新读取最新项目快照后再提交。',
+          'TOOL_SOURCE_CHANGED',
+        );
+      case 'reconciliation_source_unavailable':
+        return new DEntryVocationalInputError(
+          '请求引用的对账源成果在当前运行中不可用，请先完成本轮对账计算并使用生成的成果标识。',
+          'TOOL_RESOURCE_UNAVAILABLE',
+        );
+      case 'runtime_policy_missing_or_invalid':
+        return new DEntryVocationalInputError(
+          '当前工作区的运行策略暂未就绪，请勿重试该受管执行工具，改用其他方式或向用户说明限制。',
+          'RUNTIME_POLICY_UNAVAILABLE',
+        );
+      default:
+        return null;
+    }
+  }
+  if (
+    error instanceof ArtifactReviewError &&
+    error.code === 'artifact_not_found'
+  )
+    return new DEntryVocationalInputError(
+      opaqueResourceUnavailableMessage,
+      'TOOL_RESOURCE_UNAVAILABLE',
+    );
+  if (error instanceof ProjectWorkspaceError) {
+    if (
+      error.code === 'source_unavailable' ||
+      error.code === 'project_mismatch'
+    )
+      return new DEntryVocationalInputError(
+        opaqueResourceUnavailableMessage,
+        'TOOL_RESOURCE_UNAVAILABLE',
+      );
+    if (error.code === 'source_changed')
+      return new DEntryVocationalInputError(
+        '请求引用的项目快照版本已发生变化，请先重新读取最新项目快照后再提交。',
+        'TOOL_SOURCE_CHANGED',
+      );
+  }
+  if (error instanceof HandlerError && error.code === 'TOOL_NOT_AVAILABLE')
+    return new DEntryVocationalInputError(
+      '当前技能的该受管工具暂不可用，请改用其他已开放工具或向用户说明限制。',
+      'TOOL_NOT_AVAILABLE',
+    );
+  return null;
+}
 
 export function logVocationalToolFailure(
   name: string,
@@ -273,12 +394,13 @@ export async function prepareVocationalAdmission(
     if (
       !definition ||
       definition.version !== version ||
-      declarations.has(definition.ref)
+      declarations.has(definition.ref) ||
+      !vocationalToolFeatureEnabled(definition.ref)
     )
       throw unavailable();
     const selected = skills.flatMap(({ source, revision }) =>
       accountVocationalToolRefs(source).some((ref) => ref === definition.ref) &&
-      source.requiredToolRefs.every((ref) => declared.has(ref))
+      requiredVocationalToolRefsDeclared(source.requiredToolRefs, declared)
         ? [{ id: source.id, revision }]
         : [],
     );
@@ -411,6 +533,75 @@ export async function executeVocationalCall(input: {
     }
   }
   const requestId = randomUUID();
+  const contextMatchesSession =
+    account.context.actor.id === session.personId &&
+    account.context.organizationId === session.organizationId &&
+    (!account.context.workspaceId ||
+      account.context.workspaceId === session.workspaceId) &&
+    (!account.context.sessionId ||
+      account.context.sessionId === admission.source.loginSessionId);
+  const deliveryContext = {
+    ...account.context,
+    workspaceId: session.workspaceId,
+    sessionId: admission.source.loginSessionId,
+  };
+  const browserCommand =
+    tool.ref === 'browser.workspace' &&
+    args &&
+    typeof args === 'object' &&
+    'command' in args &&
+    typeof (args as { command?: unknown }).command === 'string'
+      ? (args as { command: string }).command
+      : null;
+  const explicitBrowserGrantId =
+    args &&
+    typeof args === 'object' &&
+    'grantId' in args &&
+    (args as { grantId?: unknown }).grantId != null;
+  if (
+    browserControlEnabled() &&
+    !explicitBrowserGrantId &&
+    (tool.ref === 'browser.run' ||
+      browserCommand === 'open' ||
+      browserCommand === 'verify' ||
+      browserCommand === 'profiles') &&
+    contextMatchesSession
+  ) {
+    signal.throwIfAborted();
+    // Prepare missing default cloud browser grants in an outer-lock-free short
+    // transaction before entering `prepared`, keeping global lock order acyclic
+    // (employee-content -> cloud-grant-prepare). The unlocked existence check
+    // avoids lock contention whenever any active, paused, or revoked grant
+    // already exists for this owner.
+    try {
+      const { organizationId, workspaceId, personId } = session;
+      const [existingGrant] = await db`
+        select 1 from allrice_browser_control_grants
+        where organization_id=${organizationId} and workspace_id=${workspaceId}
+          and owner_id=${personId} and transport='cloud' limit 1`;
+      if (!existingGrant) {
+        await db.begin(async (tx) => {
+          await tx`set local lock_timeout = '1500ms'`;
+          await tx`set local statement_timeout = '5000ms'`;
+          const principal = await readContentPrincipal(
+            deliveryContext,
+            tx,
+            false,
+          );
+          if (!principal?.writable) return;
+          await prepareTenantCloudGrants(tx, {
+            organizationId,
+            workspaceId,
+            personIds: [personId],
+            kinds: ['browser'],
+          });
+        });
+      }
+    } catch (error) {
+      return report('admission')(error);
+    }
+    signal.throwIfAborted();
+  }
   const native = {
     source: 'dsh-native-tool-operation-v1' as const,
     executionId: request.executionId,
@@ -425,6 +616,7 @@ export async function executeVocationalCall(input: {
     toolSchemaDigest: declaration.schemaDigest,
     argumentsDigest: runtimePolicyDigest(args),
   };
+  let backendAdmissionStarted = false;
   const prepared = db.begin(async (transaction) => {
     await transaction`set local lock_timeout = '1500ms'`;
     await transaction`set local statement_timeout = '10000ms'`;
@@ -594,6 +786,7 @@ export async function executeVocationalCall(input: {
       );
       return async () => ({ kind: 'allrice-employee-skill-draft-v1', draftId });
     }
+    backendAdmissionStarted = true;
     const execute = await prepareDEntryVocationalBackend({
       runId: run.runId,
       workerId,
@@ -644,18 +837,50 @@ export async function executeVocationalCall(input: {
     if (error instanceof DEntryVocationalInputError) return async () => error;
     if (error instanceof EmployeeSkillDraftError)
       return async () => ({ kind: 'skill-validation-error', code: error.code });
+    if (backendAdmissionStarted && !signal.aborted) {
+      const rejection = mapZeroSideEffectAdmissionRejection(error);
+      if (rejection) {
+        logVocationalToolFailure(fact.name, 'admission', signal, error);
+        return async () => rejection;
+      }
+    }
     return report('admission')(error);
   });
   signal.throwIfAborted();
   const result = await dispatch().catch(report('dispatch'));
   await account.assertAdmission(signal).catch(report('delivery'));
-  const { skills } = await readActiveOfficialSkills(
-    account.context,
-    session.employeeInstanceId,
+  if (!contextMatchesSession) {
+    logVocationalToolFailure(
+      fact.name,
+      'delivery',
+      signal,
+      'authorization_denied',
+    );
+    throw unavailable();
+  }
+  const readDeliverySkills = await prepareActiveOfficialSkillRead(
     signal,
-    undefined,
     vocationalManagedTools,
   ).catch(report('delivery'));
+  const { skills } = await db
+    .begin('isolation level repeatable read read only', async (tx) => {
+      const principal = await readContentPrincipal(deliveryContext, tx, false);
+      if (!principal?.writable)
+        throw new DataAccessError('authorization_denied');
+      const [running] = await tx`
+        select id from allrice_runs where id=${run.runId}
+          and organization_id=${run.organizationId} and workspace_id=${run.workspaceId}
+          and owner_id=${run.ownerId} and state='running' and visibility='private'
+          and execution_spec->>'generation'='4.0'`;
+      if (!running) throw unavailable();
+      return readDeliverySkills(
+        deliveryContext,
+        session.employeeInstanceId,
+        signal,
+        tx,
+      );
+    })
+    .catch(report('delivery'));
   const resourceSource =
     tool.ref === 'workspace.skill.read' &&
     result &&

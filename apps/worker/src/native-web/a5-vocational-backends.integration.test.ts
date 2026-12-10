@@ -85,6 +85,7 @@ import type { runManagedBrowserTask } from '../managed-browser.js';
 import { reconciliationWorkbook } from '../reconciliation-workbook.js';
 import { prepareDEntryVocationalBackend } from '../tool-broker/d-entry-vocational-backends.js';
 import { exportDEntryWorkspaceData } from '../tool-broker/handlers/delivery.js';
+import { readAccountGuestSession } from './account-host/sessions.js';
 import { createEmployeeSessionAuthority } from './employee-session-authority.js';
 
 const suite =
@@ -2451,4 +2452,673 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
     },
     15_000, // The preview deliberately crosses the original six-second A5 claim.
   );
+
+  it('hides disabled cloud/browser tools from Guest advertisement without breaking sibling local tools', async () => {
+    const { db } = isolated;
+    const savedEnv = new Map(
+      [
+        'ALLRICE_ENV',
+        'ALLRICE_CLOUD_RUNNER_ENABLED',
+        'ALLRICE_BROWSER_CONTROL_ENABLED',
+        'ALLRICE_RUNTIME_POLICY_ENABLED',
+      ].map((key) => [key, process.env[key]]),
+    );
+    try {
+      vi.stubEnv('ALLRICE_ENV', 'development');
+      vi.stubEnv('ALLRICE_CLOUD_RUNNER_ENABLED', '0');
+      vi.stubEnv('ALLRICE_BROWSER_CONTROL_ENABLED', '1');
+      vi.stubEnv('ALLRICE_RUNTIME_POLICY_ENABLED', '1');
+      const f = await setup();
+      await openModelGate();
+
+      const advertised = await readAccountGuestSession({
+        session: f.a,
+        request: { id: f.a.nativeSessionId, vocational: true },
+        adapter: { vocationalTools },
+        requestId: randomUUID(),
+        signal,
+      });
+      expect(advertised.vocational).not.toContain('python.execute');
+      expect(advertised.vocational).not.toContain('cloud.process.execute');
+      expect(advertised.vocational).not.toContain(
+        'workspace.reconciliation.export',
+      );
+      expect(advertised.vocational).toEqual(
+        expect.arrayContaining([
+          'workspace.document.read',
+          'workspace.skill.read',
+          'workspace.export.create',
+          'browser.workspace',
+          'browser.run',
+        ]),
+      );
+
+      // Prepare an active 4.0 Run and verify sibling tools (export + read) work
+      // end-to-end when python.execute is omitted from declared tools.
+      const { organizationId, workspaceId, personId, nativeSessionId } = f.a;
+      const queue = createDEntryTaskQueue(db, f.hostStore);
+      const requestId = randomUUID();
+      const queued = await queue.enqueuePrompt(
+        f.context,
+        f.a,
+        {
+          requestId,
+          input: {
+            request: {
+              sessionId: nativeSessionId,
+              requestId,
+              mode: 'queue',
+              content: [{ type: 'text', text: '做一个发票审核原型' }],
+            },
+          },
+        },
+        signal,
+      );
+      const claim = await queue.reserve(f.initial);
+      const armed = await queue.arm(f.initial, claim!, 'dispatch');
+      const accepted = acceptance(armed!);
+      await queue.accepted(f.initial, armed!, accepted);
+      const runId = queued.id;
+      const executionId = randomUUID();
+      const attemptId = armed!.attempt!.attemptId;
+      const digest = runtimePolicyDigest({ test: 'cloud-disabled-siblings' });
+      const human = {
+        kind: 'ordinary-human-message' as const,
+        sequence: accepted.cursor,
+        digest,
+        occurrence: {
+          requestId,
+          messageId: accepted.messageId,
+          sessionId: nativeSessionId,
+          turn: 1,
+          scopeId: randomUUID(),
+        },
+      };
+      const account = {
+        context: f.context,
+        session: f.a,
+        memoryPrompt: { revoked: signal, register() {} },
+        vocationalSource: {
+          ...f.initial,
+          taskId: runId,
+          taskClaimId: armed!.claimId,
+          loginSessionId: f.context.sessionId!,
+        },
+        goal: undefined,
+        messages: undefined,
+        attempt: { delegated: false },
+        execution: { runId, executionId },
+        async lockVocationalAdmission(
+          active: AbortSignal,
+          tx: Parameters<typeof assertDEntryAccountHostWriter>[0],
+        ) {
+          await assertDEntryAccountHostWriter(tx, f.initial, true);
+          active.throwIfAborted();
+        },
+        async assertAdmission(active: AbortSignal) {
+          active.throwIfAborted();
+        },
+      };
+      const advertisedSet = new Set(advertised.vocational);
+      const advertisedVersions = vocationalTools
+        .filter(({ ref }) => advertisedSet.has(ref))
+        .map(({ name, version }) => ({ name, version }));
+      const pythonNative = vocationalTools.find(
+        ({ ref }) => ref === 'python.execute',
+      )!;
+
+      // Smuggling python.execute when cloud execution is disabled must be rejected.
+      await expect(
+        prepareVocationalAdmission(
+          account,
+          {
+            request: null,
+            human,
+            proofState: 'adopted',
+            vocationalToolVersions: [
+              ...advertisedVersions,
+              { name: pythonNative.name, version: pythonNative.version },
+            ],
+          },
+          signal,
+        ),
+      ).rejects.toThrow('D_ENTRY_VOCATIONAL_TOOL_UNAVAILABLE');
+
+      const admission = await prepareVocationalAdmission(
+        account,
+        {
+          request: null,
+          human,
+          proofState: 'adopted',
+          vocationalToolVersions: advertisedVersions,
+        },
+        signal,
+      );
+      expect(admission).toBeDefined();
+      expect(Object.keys(admission!.declarations)).not.toContain(
+        'python.execute',
+      );
+      expect(admission!.declarations).toHaveProperty('workspace.export.create');
+      expect(admission!.declarations).toHaveProperty('workspace.document.read');
+
+      const spec = {
+        generation: '4.0',
+        source: 'dsh-native-prompt',
+        threadId: f.a.threadId,
+        vmId: f.initial.vmId,
+        personId,
+        employeeInstanceId: f.a.employeeInstanceId,
+        employeeRelease: f.a.preset.employeeVersionId,
+        rootSessionId: nativeSessionId,
+      };
+      const source = { kind: 'human' as const, context: f.context };
+      await withDEntryBusinessAuthority(
+        { address: f.a, host: f.initial, source },
+        signal,
+        async (scope, tx) => {
+          await tx`insert into allrice_runs(id,organization_id,workspace_id,owner_id,state,execution_spec)
+            values(${runId},${organizationId},${workspaceId},${personId},'running',${tx.json(spec)})`;
+          await recordDEntryBusinessRunOrigin(tx, scope, runId, source);
+          await tx`insert into allrice_run_events(id,organization_id,workspace_id,run_id,sequence,event_type,payload)
+            values(${executionId},${organizationId},${workspaceId},${runId},0,'step.started',${tx.json(
+              {
+                source: 'dsh-native-attempt',
+                sessionId: nativeSessionId,
+                attemptId,
+                kind: 'assistant',
+                turn: 1,
+                cursor: accepted.cursor,
+                vmInstanceId: f.initial.instanceId,
+                leaseEpoch: f.initial.leaseEpoch,
+                contributingRequestIds: [requestId],
+              },
+            )}),
+            (${randomUUID()},${organizationId},${workspaceId},${runId},1,'harness.native',${tx.json(
+              {
+                source: 'dsh-native-execution-evidence-v1',
+                kind: 'request',
+                b: runId,
+                executionId,
+                nativeAttemptId: attemptId,
+                nativeCursor: accepted.cursor,
+                turn: 1,
+                managedTools: admission!.declarations,
+              },
+            )})`;
+        },
+      );
+
+      const exportTool = vocationalTools.find(
+        ({ ref }) => ref === 'workspace.export.create',
+      )!;
+      const readTool = vocationalTools.find(
+        ({ ref }) => ref === 'workspace.document.read',
+      )!;
+      const receipt = {
+        run: { runId, organizationId, workspaceId, ownerId: personId },
+        request: {
+          source: 'dsh-native-execution-evidence-v1' as const,
+          kind: 'request' as const,
+          b: runId,
+          executionId,
+          gatewayCallId: randomUUID(),
+          nativeAttemptId: attemptId,
+          nativeCursor: accepted.cursor,
+          turn: 1,
+          adoptedModelConfiguration: null,
+          contributingRequestIds: [requestId],
+          human,
+        },
+      };
+      const exported = await executeVocationalCall({
+        admission: admission!,
+        receipt,
+        fact: {
+          attemptId,
+          human,
+          assistantSequence: accepted.cursor + 2,
+          callId: randomUUID(),
+          name: exportTool.name,
+          sequence: accepted.cursor + 3,
+          executionSessionRef: nativeSessionId,
+          executionParentRef: null,
+          dispatch: { kind: 'sealed-handler', version: exportTool.version },
+        },
+        args: {
+          format: 'html',
+          fileName: '发票审核原型.html',
+          content: '<html><body>空态原型</body></html>',
+        },
+        workerId: randomUUID(),
+        storageRoot: isolated.storageRoot,
+        signal,
+      });
+      expect(exported.outcome).toBe('result');
+      const saved = JSON.parse(exported.text) as { objectId: string };
+      expect(saved.objectId).toBeTruthy();
+
+      const readBack = await executeVocationalCall({
+        admission: admission!,
+        receipt,
+        fact: {
+          attemptId,
+          human,
+          assistantSequence: accepted.cursor + 4,
+          callId: randomUUID(),
+          name: readTool.name,
+          sequence: accepted.cursor + 5,
+          executionSessionRef: nativeSessionId,
+          executionParentRef: null,
+          dispatch: { kind: 'sealed-handler', version: readTool.version },
+        },
+        args: { objectId: saved.objectId },
+        workerId: randomUUID(),
+        storageRoot: isolated.storageRoot,
+        signal,
+      });
+      expect(readBack.outcome).toBe('result');
+      expect(readBack.text).toContain('空态原型');
+
+      // When browser control is disabled, browser tools are hidden too.
+      vi.stubEnv('ALLRICE_BROWSER_CONTROL_ENABLED', '0');
+      const noBrowser = await readAccountGuestSession({
+        session: f.a,
+        request: { id: f.a.nativeSessionId, vocational: true },
+        adapter: { vocationalTools },
+        requestId: randomUUID(),
+        signal,
+      });
+      expect(noBrowser.vocational).not.toContain('browser.workspace');
+      expect(noBrowser.vocational).not.toContain('browser.run');
+      expect(noBrowser.vocational).toContain('workspace.export.create');
+    } finally {
+      await closeDEntryAuthorityFeeds();
+      for (const [key, value] of savedEnv) vi.stubEnv(key, value);
+    }
+  });
+
+  it('emits vetted admission error codes and sanitized model rejections with zero side effects and zero cross-tenant oracle', async () => {
+    const { db } = isolated;
+    const savedEnv = new Map(
+      [
+        'ALLRICE_ENV',
+        'ALLRICE_CLOUD_RUNNER_ENABLED',
+        'ALLRICE_BROWSER_CONTROL_ENABLED',
+        'ALLRICE_RUNTIME_POLICY_ENABLED',
+      ].map((key) => [key, process.env[key]]),
+    );
+    const warnings = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      vi.stubEnv('ALLRICE_ENV', 'development');
+      vi.stubEnv('ALLRICE_CLOUD_RUNNER_ENABLED', '1');
+      vi.stubEnv('ALLRICE_BROWSER_CONTROL_ENABLED', '1');
+      vi.stubEnv('ALLRICE_RUNTIME_POLICY_ENABLED', '1');
+      const f = await setup();
+      const foreign = await setup();
+      await openModelGate();
+
+      const { organizationId, workspaceId, personId, nativeSessionId } = f.a;
+      const queue = createDEntryTaskQueue(db, f.hostStore);
+      const requestId = randomUUID();
+      const queued = await queue.enqueuePrompt(
+        f.context,
+        f.a,
+        {
+          requestId,
+          input: {
+            request: {
+              sessionId: nativeSessionId,
+              requestId,
+              mode: 'queue',
+              content: [{ type: 'text', text: '验证浏览器与脚本工具诊断' }],
+            },
+          },
+        },
+        signal,
+      );
+      const claim = await queue.reserve(f.initial);
+      const armed = await queue.arm(f.initial, claim!, 'dispatch');
+      const accepted = acceptance(armed!);
+      await queue.accepted(f.initial, armed!, accepted);
+      const runId = queued.id;
+      const executionId = randomUUID();
+      const attemptId = armed!.attempt!.attemptId;
+      const digest = runtimePolicyDigest({ test: 'admission-diagnostics' });
+      const human = {
+        kind: 'ordinary-human-message' as const,
+        sequence: accepted.cursor,
+        digest,
+        occurrence: {
+          requestId,
+          messageId: accepted.messageId,
+          sessionId: nativeSessionId,
+          turn: 1,
+          scopeId: randomUUID(),
+        },
+      };
+      const account = {
+        context: f.context,
+        session: f.a,
+        memoryPrompt: { revoked: signal, register() {} },
+        vocationalSource: {
+          ...f.initial,
+          taskId: runId,
+          taskClaimId: armed!.claimId,
+          loginSessionId: f.context.sessionId!,
+        },
+        goal: undefined,
+        messages: undefined,
+        attempt: { delegated: false },
+        execution: { runId, executionId },
+        async lockVocationalAdmission(
+          active: AbortSignal,
+          tx: Parameters<typeof assertDEntryAccountHostWriter>[0],
+        ) {
+          await assertDEntryAccountHostWriter(tx, f.initial, true);
+          active.throwIfAborted();
+        },
+        async assertAdmission(active: AbortSignal) {
+          active.throwIfAborted();
+        },
+      };
+      const enabledRefs = new Set([
+        'workspace.document.read',
+        'workspace.skill.read',
+        'python.execute',
+        'workspace.export.create',
+        'browser.workspace',
+        'browser.run',
+      ]);
+      const admission = await prepareVocationalAdmission(
+        account,
+        {
+          request: null,
+          human,
+          proofState: 'adopted',
+          vocationalToolVersions: vocationalTools
+            .filter(({ ref }) => enabledRefs.has(ref))
+            .map(({ name, version }) => ({ name, version })),
+        },
+        signal,
+      );
+      expect(admission).toBeDefined();
+      const spec = {
+        generation: '4.0',
+        source: 'dsh-native-prompt',
+        threadId: f.a.threadId,
+        vmId: f.initial.vmId,
+        personId,
+        employeeInstanceId: f.a.employeeInstanceId,
+        employeeRelease: f.a.preset.employeeVersionId,
+        rootSessionId: nativeSessionId,
+      };
+      const source = { kind: 'human' as const, context: f.context };
+      await withDEntryBusinessAuthority(
+        { address: f.a, host: f.initial, source },
+        signal,
+        async (scope, tx) => {
+          await tx`insert into allrice_runs(id,organization_id,workspace_id,owner_id,state,execution_spec)
+            values(${runId},${organizationId},${workspaceId},${personId},'running',${tx.json(spec)})`;
+          await recordDEntryBusinessRunOrigin(tx, scope, runId, source);
+          await tx`insert into allrice_run_events(id,organization_id,workspace_id,run_id,sequence,event_type,payload)
+            values(${executionId},${organizationId},${workspaceId},${runId},0,'step.started',${tx.json(
+              {
+                source: 'dsh-native-attempt',
+                sessionId: nativeSessionId,
+                attemptId,
+                kind: 'assistant',
+                turn: 1,
+                cursor: accepted.cursor,
+                vmInstanceId: f.initial.instanceId,
+                leaseEpoch: f.initial.leaseEpoch,
+                contributingRequestIds: [requestId],
+              },
+            )}),
+            (${randomUUID()},${organizationId},${workspaceId},${runId},1,'harness.native',${tx.json(
+              {
+                source: 'dsh-native-execution-evidence-v1',
+                kind: 'request',
+                b: runId,
+                executionId,
+                nativeAttemptId: attemptId,
+                nativeCursor: accepted.cursor,
+                turn: 1,
+                managedTools: admission!.declarations,
+              },
+            )})`;
+        },
+      );
+
+      // Create an artifact belonging to a foreign tenant to prove zero existence oracle.
+      const foreignObjectId = randomUUID();
+      const foreignVersionId = randomUUID();
+      const foreignChecksum = 'sha256:' + 'f'.repeat(64);
+      await db`
+        insert into allrice_storage_objects
+          (id,organization_id,workspace_id,owner_id,object_key,media_type,size_bytes,checksum,category,state,immutable)
+        values(
+          ${foreignObjectId},${foreign.a.organizationId},${foreign.a.workspaceId},${foreign.a.personId},
+          ${`foreign/${foreignObjectId}.html`},'text/html',16,${foreignChecksum},'exports','ready',true
+        )`;
+      await db`
+        insert into allrice_deliverable_versions
+          (id,organization_id,workspace_id,owner_id,session_id,object_id,series_id,version,file_name,format)
+        values(
+          ${foreignVersionId},${foreign.a.organizationId},${foreign.a.workspaceId},${foreign.a.personId},
+          ${foreign.a.threadId},${foreignObjectId},${randomUUID()},1,'secret.html','html'
+        )`;
+
+      const receipt = {
+        run: { runId, organizationId, workspaceId, ownerId: personId },
+        request: {
+          source: 'dsh-native-execution-evidence-v1' as const,
+          kind: 'request' as const,
+          b: runId,
+          executionId,
+          gatewayCallId: randomUUID(),
+          nativeAttemptId: attemptId,
+          nativeCursor: accepted.cursor,
+          turn: 1,
+          adoptedModelConfiguration: null,
+          contributingRequestIds: [requestId],
+          human,
+        },
+      };
+      let seq = accepted.cursor + 2;
+      const invoke = (ref: string, args: unknown) => {
+        const tool = vocationalTools.find((t) => t.ref === ref)!;
+        const assistantSequence = seq++;
+        const callSequence = seq++;
+        return executeVocationalCall({
+          admission: admission!,
+          receipt,
+          fact: {
+            attemptId,
+            human,
+            assistantSequence,
+            callId: randomUUID(),
+            name: tool.name,
+            sequence: callSequence,
+            executionSessionRef: nativeSessionId,
+            executionParentRef: null,
+            dispatch: { kind: 'sealed-handler', version: tool.version },
+          },
+          args,
+          workerId: randomUUID(),
+          storageRoot: isolated.storageRoot,
+          signal,
+        });
+      };
+
+      // 1) python.execute without any cloud grant -> cloud_grant_unavailable (NOT UNKNOWN).
+      warnings.mockClear();
+      const missingCloudGrant = await invoke('python.execute', {
+        script: 'print(1)',
+        inputs: [],
+        outputs: [],
+      });
+      expect(missingCloudGrant).toMatchObject({
+        outcome: 'rejected',
+        code: 'CLOUD_GRANT_UNAVAILABLE',
+      });
+      expect(missingCloudGrant.text).toContain('云端执行授权');
+      expect(warnings).toHaveBeenCalledWith('[person-vm.vocational] failed', {
+        tool: 'python.execute',
+        stage: 'admission',
+        errorCode: 'cloud_grant_unavailable',
+        aborted: false,
+      });
+
+      // 2) python.execute after feature flag turned off -> runtime_policy_disabled (NOT UNKNOWN).
+      vi.stubEnv('ALLRICE_CLOUD_RUNNER_ENABLED', '0');
+      warnings.mockClear();
+      const disabledCloud = await invoke('python.execute', {
+        script: 'print(1)',
+        inputs: [],
+        outputs: [],
+      });
+      expect(disabledCloud).toMatchObject({
+        outcome: 'rejected',
+        code: 'CLOUD_EXECUTION_DISABLED',
+      });
+      expect(warnings).toHaveBeenCalledWith('[person-vm.vocational] failed', {
+        tool: 'python.execute',
+        stage: 'admission',
+        errorCode: 'runtime_policy_disabled',
+        aborted: false,
+      });
+
+      // 3) browser.workspace without managed target -> browser_authority_unavailable (NOT UNKNOWN).
+      warnings.mockClear();
+      const missingBrowser = await invoke('browser.workspace', {
+        command: 'open',
+        url: 'https://example.com/',
+      });
+      expect(missingBrowser).toMatchObject({
+        outcome: 'rejected',
+        code: 'BROWSER_AUTHORITY_UNAVAILABLE',
+      });
+      expect(warnings).toHaveBeenCalledWith('[person-vm.vocational] failed', {
+        tool: 'browser.workspace',
+        stage: 'admission',
+        errorCode: 'browser_authority_unavailable',
+        aborted: false,
+      });
+
+      // 4) browser.workspace verify on nonexistent vs foreign-tenant artifact -> identical opaque rejection.
+      const verifyPlan = {
+        version: 1,
+        steps: [{ type: 'text_contains', expected: 'ok' }],
+      };
+      warnings.mockClear();
+      const missingArtifact = await invoke('browser.workspace', {
+        command: 'verify',
+        artifact: { versionId: randomUUID(), checksum: foreignChecksum },
+        plan: verifyPlan,
+      });
+      const foreignArtifact = await invoke('browser.workspace', {
+        command: 'verify',
+        artifact: { versionId: foreignVersionId, checksum: foreignChecksum },
+        plan: verifyPlan,
+      });
+      expect(missingArtifact).toEqual(foreignArtifact);
+      expect(missingArtifact).toMatchObject({
+        outcome: 'rejected',
+        code: 'TOOL_RESOURCE_UNAVAILABLE',
+      });
+      expect(warnings).toHaveBeenCalledWith('[person-vm.vocational] failed', {
+        tool: 'browser.workspace',
+        stage: 'admission',
+        errorCode: 'artifact_not_found',
+        aborted: false,
+      });
+
+      // Verify zero side effects were left in PG by all rejected admission calls.
+      expect(
+        await db`select id from allrice_runtime_operations where run_id=${runId}`,
+      ).toHaveLength(0);
+      expect(
+        await db`select id from allrice_run_events where run_id=${runId} and payload->>'kind'='witness'`,
+      ).toHaveLength(0);
+
+      // 5) Bring a managed online browser target online -> 4.2 custom employee auto-receives grant on profiles!
+      const managedBrowserProfile = BrowserProfileSchema.parse({
+        version: 1,
+        network: 'public_https',
+        origins: [],
+        allowUploads: true,
+        allowDownloads: true,
+        allowHumanCredentials: true,
+      });
+      await db`
+        insert into allrice_execution_targets
+          (id,organization_id,workspace_id,target_key,kind,label,state,capabilities,concurrency_limit,timeout_seconds,last_heartbeat_at,metadata)
+        values (
+          ${randomUUID()},${organizationId},${workspaceId},'allrice.cloud.browser','cloud_sandbox','云端浏览器','online',
+          ${db.json(['browser.navigate', 'artifacts.write'])},2,300,clock_timestamp(),
+          ${db.json({ managedBy: 'allrice', browserProfile: managedBrowserProfile })}
+        )`;
+      const profilesResult = await invoke('browser.workspace', {
+        command: 'profiles',
+      });
+      expect(profilesResult.outcome).toBe('result');
+      const parsedProfiles = JSON.parse(profilesResult.text) as {
+        profiles: { grantId: string; network: string }[];
+      };
+      expect(parsedProfiles.profiles).toHaveLength(1);
+      expect(parsedProfiles.profiles[0]!.network).toBe('public_https');
+
+      // Revoke the auto-issued grant -> subsequent open fails with BROWSER_AUTHORITY_UNAVAILABLE and never restores grant.
+      await db`
+        update allrice_browser_control_grants
+        set enabled=false,revoked_at=clock_timestamp()
+        where id=${parsedProfiles.profiles[0]!.grantId}`;
+      warnings.mockClear();
+      const afterRevoke = await invoke('browser.workspace', {
+        command: 'open',
+        url: 'https://example.com/',
+      });
+      expect(afterRevoke).toMatchObject({
+        outcome: 'rejected',
+        code: 'BROWSER_AUTHORITY_UNAVAILABLE',
+      });
+      expect(
+        await db`select id,enabled,revoked_at from allrice_browser_control_grants where owner_id=${personId}`,
+      ).toEqual([
+        expect.objectContaining({
+          id: parsedProfiles.profiles[0]!.grantId,
+          enabled: false,
+        }),
+      ]);
+
+      // 6a) Member downgraded to viewer MUST fail closed in the real delivery
+      // gate (zero structured rejection bytes returned).
+      await db`
+        update allrice_memberships set role='viewer'
+        where organization_id=${organizationId} and user_id=${personId}`;
+      await expect(
+        invoke('browser.workspace', {
+          command: 'open',
+          url: 'https://example.com/',
+        }),
+      ).rejects.toThrow('authorization_denied');
+
+      // 6b) Restore member role, then revoke login session -> real delivery
+      // gate MUST fail closed without any test-stub session check.
+      await db`
+        update allrice_memberships set role='member'
+        where organization_id=${organizationId} and user_id=${personId}`;
+      await revokeSession(f.login.token);
+      await expect(
+        invoke('browser.workspace', {
+          command: 'open',
+          url: 'https://example.com/',
+        }),
+      ).rejects.toThrow('authorization_denied');
+    } finally {
+      warnings.mockRestore();
+      await closeDEntryAuthorityFeeds();
+      for (const [key, value] of savedEnv) vi.stubEnv(key, value);
+    }
+  });
 });

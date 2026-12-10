@@ -28,14 +28,21 @@ export type Selection = z.infer<typeof selection>;
 export const userKey = (context: ContentIdentity) =>
   'vocational-skill-v1:' + context.organizationId;
 
+export function parseSelections(value: unknown): Stored {
+  return value == null ? {} : stored.parse(value);
+}
+
 export async function readSelections(tx: ContentSql, context: ContentIdentity) {
   const [row] = await tx<{ value: unknown }[]>`
     select value from allrice_settings where scope_type='user'
       and scope_id=${owner(context)} and key=${userKey(context)}`;
-  return row ? stored.parse(row.value) : {};
+  return parseSelections(row?.value);
 }
 
-export function current(source: OfficialSkillSource, states: Stored) {
+export function current(
+  source: Pick<OfficialSkillSource, 'id' | 'tier'>,
+  states: Stored,
+) {
   return (
     states[source.id] ?? {
       revision: 0,
@@ -48,7 +55,7 @@ export function current(source: OfficialSkillSource, states: Stored) {
 }
 
 export function active(
-  source: OfficialSkillSource,
+  source: Pick<OfficialSkillSource, 'tier'>,
   state: Selection,
   instanceId: string,
 ) {
