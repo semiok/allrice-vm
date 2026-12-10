@@ -471,11 +471,18 @@ suite('BrandMedia workspace reading and rewrite continuity', () => {
         topicId: randomUUID(),
         title: '详情导出时被删的稿件',
       };
+      const staleProbeArticle: BrandMediaArticle = {
+        ...withBody,
+        id: randomUUID(),
+        topicId: randomUUID(),
+        title: '背景升版后探针失败的稿件',
+      };
       const articles = new Map<string, BrandMediaArticle>([
         [withBody.id, withBody],
         [withoutBody.id, withoutBody],
         [deletedFromCalendar.id, deletedFromCalendar],
         [deletedOnDetailExport.id, deletedOnDetailExport],
+        [staleProbeArticle.id, staleProbeArticle],
       ]);
       const exportRequests: string[] = [];
       const commandActions: string[] = [];
@@ -488,6 +495,13 @@ suite('BrandMedia workspace reading and rewrite continuity', () => {
       let failArticleRefreshOnce = false;
       let failFourthExportQuota413 = true;
       let failSourceDeniedExport = false;
+      let releaseStaleBgAiReceipt: (() => void) | undefined;
+      const waitStaleBgAiReceipt = new Promise<void>(
+        (resolve) => (releaseStaleBgAiReceipt = resolve),
+      );
+      const staleBgRunId = randomUUID();
+      const staleBgReqId = randomUUID();
+      const staleProbeArticleExports: number[] = [];
       let releaseSlowExport: (() => void) | undefined;
       let slowExportStarted: (() => void) | undefined;
       const waitForSlowExportStart = new Promise<void>(
@@ -507,7 +521,33 @@ suite('BrandMedia workspace reading and rewrite continuity', () => {
               publicationPlatforms: ['wechat', 'xiaohongshu'],
             },
           });
-        if (url.pathname.endsWith('/ai')) return route.fulfill({ json: [] });
+        if (url.pathname.endsWith('/ai')) {
+          if (url.searchParams.get('articleId') === staleProbeArticle.id) {
+            await waitStaleBgAiReceipt;
+            const latest = articles.get(staleProbeArticle.id);
+            if (latest && latest.revision === 2) {
+              articles.set(staleProbeArticle.id, {
+                ...latest,
+                title: `${staleProbeArticle.title}（背景v3）`,
+                revision: 3,
+              });
+            }
+            const completedRun: BrandMediaAiRun = {
+              id: staleBgRunId,
+              input: {
+                operation: 'rewrite',
+                articleId: staleProbeArticle.id,
+                expectedRevision: 2,
+                instructions: '背景改稿',
+                requestId: staleBgReqId,
+              },
+              state: 'succeeded',
+              articleId: staleProbeArticle.id,
+            };
+            return route.fulfill({ json: [completedRun] });
+          }
+          return route.fulfill({ json: [] });
+        }
         if (url.pathname === '/api/v1/workbench/files/' + bodyPin.objectId)
           return route.fulfill({
             json: {
@@ -573,6 +613,44 @@ suite('BrandMedia workspace reading and rewrite continuity', () => {
                 },
               },
             });
+          }
+          if (payload.articleId === staleProbeArticle.id) {
+            staleProbeArticleExports.push(payload.expectedRevision);
+            if (!current || current.revision !== payload.expectedRevision) {
+              return route.fulfill({
+                status: 409,
+                headers: {
+                  'x-allrice-brand-media-reason': 'version_conflict',
+                },
+                json: {
+                  error: {
+                    code: 'CONFLICT',
+                    message: '记录已更新，请刷新后继续；本次没有覆盖。',
+                    requestId: randomUUID(),
+                    retryable: false,
+                  },
+                },
+              });
+            }
+            const exported: BrandMediaExportResult = {
+              articleId: current.id,
+              articleRevision: current.revision,
+              sessionId: scope.threadId,
+              deliverable: {
+                objectId: randomUUID(),
+                versionId: randomUUID(),
+                seriesId: randomUUID(),
+                fileName: `${current.title}.md`,
+                format: 'markdown',
+                mediaType: 'text/markdown',
+                sizeBytes: 256,
+                checksum: 'sha256:' + 'd'.repeat(64),
+                role: 'article',
+              },
+              images: [],
+              replayed: false,
+            };
+            return route.fulfill({ json: exported });
           }
           if (failFirstExportRetryable409) {
             failFirstExportRetryable409 = false;
@@ -1420,7 +1498,8 @@ suite('BrandMedia workspace reading and rewrite continuity', () => {
           .click();
 
         // 6b-2. Direct POST 404 on detail schedule (already deleted, P1-1):
-        //       locks dialog with deleted terminal message, disables input/confirm, and removes from list
+        //       locks dialog with deleted terminal message, disables input/confirm,
+        //       and closing dialog unmounts zombie ArticleDetail + restores list focus
         await workspace
           .getByRole('button', { name: '排期', exact: true })
           .click();
@@ -1458,9 +1537,25 @@ suite('BrandMedia workspace reading and rewrite continuity', () => {
               .count(),
           )
           .toBe(0);
+        // Zombie ArticleDetail MUST unmount & focus must return to valid list control!
+        expect(
+          await workspace.locator('[data-brand-media-article-heading]').count(),
+        ).toBe(0);
+        await expect
+          .poll(() =>
+            page.evaluate(
+              () =>
+                document.activeElement instanceof Element &&
+                document.activeElement.isConnected &&
+                document.activeElement !== document.body &&
+                Boolean(document.activeElement.closest('main')),
+            ),
+          )
+          .toBe(true);
 
         // 6b-3. Detail export 409 -> probe 404 (deleted concurrently, P1-1):
-        //       stays in deleted terminal dialog state (not hijacked by denyArticle) and removes from list
+        //       stays in deleted terminal dialog state (not hijacked by denyArticle),
+        //       and closing dialog unmounts zombie ArticleDetail + removes from list
         await workspace
           .getByRole('button', {
             name: deletedOnDetailExport.title,
@@ -1503,6 +1598,80 @@ suite('BrandMedia workspace reading and rewrite continuity', () => {
               .count(),
           )
           .toBe(0);
+        expect(
+          await workspace.locator('[data-brand-media-article-heading]').count(),
+        ).toBe(0);
+        await expect
+          .poll(() =>
+            page.evaluate(
+              () =>
+                document.activeElement instanceof Element &&
+                document.activeElement.isConnected &&
+                document.activeElement !== document.body &&
+                Boolean(document.activeElement.closest('main')),
+            ),
+          )
+          .toBe(true);
+
+        // 6b-4. Stale background rev-3 while probe fails 500 (P1-2):
+        //       background AI receipt bumps detail to rev 3 while dialog holds rev 2;
+        //       server advances to rev 4; submit rev 2 hits 409 and probe returns 500 ->
+        //       MUST show「重新读取最新版本」and ZERO stale rev-3「按最新版本继续」!
+        await workspace
+          .getByRole('button', {
+            name: staleProbeArticle.title,
+            exact: true,
+          })
+          .click();
+        await workspace
+          .getByRole('button', { name: '导出为交付成果', exact: true })
+          .click();
+        const staleDialog = page.getByRole('dialog', {
+          name: '导出为交付成果',
+        });
+        await staleDialog.waitFor();
+        // Release background AI receipt so detail refreshes in background to rev 3
+        releaseStaleBgAiReceipt?.();
+        await expect
+          .poll(() =>
+            page.evaluate(
+              () =>
+                document
+                  .querySelector('[data-brand-media-article-heading]')
+                  ?.textContent?.includes('背景v3') ?? false,
+            ),
+          )
+          .toBe(true);
+        // Server advances further to rev 4 and next probe read fails with 500
+        const currentStale = articles.get(staleProbeArticle.id)!;
+        articles.set(staleProbeArticle.id, { ...currentStale, revision: 4 });
+        failArticleRefreshOnce = true;
+        await staleDialog
+          .getByRole('button', { name: '确认导出', exact: true })
+          .click();
+        const staleRetryBtn = staleDialog.getByRole('button', {
+          name: '重新读取最新版本',
+          exact: true,
+        });
+        await staleRetryBtn.waitFor();
+        expect(
+          await staleDialog
+            .getByRole('button', { name: '按最新版本继续', exact: true })
+            .count(),
+        ).toBe(0);
+        // Retry probe succeeds with rev 4 -> adopts rev 4 and exports cleanly
+        await staleRetryBtn.click();
+        const staleAdoptBtn = staleDialog.getByRole('button', {
+          name: '按最新版本继续',
+          exact: true,
+        });
+        await staleAdoptBtn.waitFor();
+        await staleAdoptBtn.click();
+        await staleDialog
+          .getByRole('button', { name: '确认导出', exact: true })
+          .click();
+        await staleDialog.waitFor({ state: 'hidden' });
+        expect(staleProbeArticleExports).toEqual([2, 4]);
 
         // 6c. Real source_unavailable 409 on export + article read closes dialog via denyArticle
         await workspace
@@ -1541,6 +1710,7 @@ suite('BrandMedia workspace reading and rewrite continuity', () => {
         ]);
         expect(pageErrors).toEqual([]);
       } finally {
+        releaseStaleBgAiReceipt?.();
         releaseSlowExport?.();
         await page.close();
       }

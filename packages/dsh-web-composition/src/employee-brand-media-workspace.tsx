@@ -1133,9 +1133,9 @@ function BrandMediaWorkspaceContent({
   const composition = useBrandMediaComposition();
   const focusArticle = useRef<HTMLElement | null>(null);
   const pendingTopicFocus = useRef<string | undefined>(undefined);
-  const pendingTransitionFocus = useRef<'article' | 'calendar' | undefined>(
-    undefined,
-  );
+  const pendingTransitionFocus = useRef<
+    'article' | 'calendar' | 'list' | undefined
+  >(undefined);
   const inFlight = useRef(false);
   const topicFormId = useId();
   const publishFormId = useId();
@@ -1402,6 +1402,12 @@ function BrandMediaWorkspaceContent({
       );
       if (activeTab?.isConnected) return activeTab;
     }
+    if (pendingTransitionFocus.current === 'list') {
+      const listControl =
+        root?.querySelector<HTMLElement>('[data-brand-media-filter]') ??
+        root?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]');
+      if (listControl?.isConnected) return listControl;
+    }
     if (trigger?.isConnected) return trigger;
     const control = trigger?.dataset.brandMediaReturn;
     return (
@@ -1429,9 +1435,14 @@ function BrandMediaWorkspaceContent({
             root?.querySelector<HTMLElement>(
               '[role="tab"][aria-selected="true"]',
             ))
-          : root?.querySelector<HTMLElement>(
-              '[role="tab"][aria-selected="true"]',
-            );
+          : targetKind === 'list'
+            ? (root?.querySelector<HTMLElement>('[data-brand-media-filter]') ??
+              root?.querySelector<HTMLElement>(
+                '[role="tab"][aria-selected="true"]',
+              ))
+            : root?.querySelector<HTMLElement>(
+                '[role="tab"][aria-selected="true"]',
+              );
       const active = document.activeElement;
       if (
         target?.isConnected &&
@@ -1624,6 +1635,17 @@ function BrandMediaWorkspaceContent({
 
   function closeOperation() {
     if (inFlight.current) return;
+    const deletedSelectedId =
+      conflictProbe?.status === 'loaded' &&
+      conflictProbe.article === null &&
+      activeArticle.current?.id === conflictProbe.articleId
+        ? conflictProbe.articleId
+        : undefined;
+    if (deletedSelectedId) {
+      pendingTransitionFocus.current = 'list';
+      setSelected(undefined);
+      refresh(['article'], new Set([deletedSelectedId]));
+    }
     setError('');
     setNeedsRevision(false);
     resetConflictProbe();
@@ -2183,18 +2205,23 @@ function BrandMediaWorkspaceContent({
               operation.input.articleId,
               operation.input.requestId,
             ))));
-  const probedArticle =
+  const hasActiveConflictProbe = Boolean(
     operation &&
     'article' in operation &&
     operation.article &&
-    conflictProbe?.status === 'loaded' &&
-    conflictProbe.articleId === operation.article.id
-      ? conflictProbe.article
-      : undefined;
+    conflictProbe &&
+    conflictProbe.articleId === operation.article.id,
+  );
+  // Once a conflict probe is active for this dialog's article, treat it as the
+  // sole source of truth: return undefined while loading/failed so stale
+  // background article state never flashes an outdated「按最新版本继续」button
+  // or hides「重新读取最新版本」.
   const refreshedArticle =
     operation && 'article' in operation && operation.article
-      ? probedArticle !== undefined
-        ? (probedArticle ?? undefined)
+      ? hasActiveConflictProbe
+        ? conflictProbe?.status === 'loaded'
+          ? (conflictProbe.article ?? undefined)
+          : undefined
         : article?.id === operation.article.id
           ? article
           : operation.kind === 'unschedule' &&
@@ -3377,15 +3404,13 @@ function BrandMediaWorkspaceContent({
                     })
                   }
                 />
-                {publishWechatCheck?.error && (
-                  <span
-                    id={publishWechatErrorId}
-                    className={css['field-error']}
-                    aria-live="polite"
-                  >
-                    {publishWechatCheck.error}
-                  </span>
-                )}
+                <span
+                  id={publishWechatErrorId}
+                  className={css['field-error']}
+                  aria-live="polite"
+                >
+                  {publishWechatCheck?.error ?? ''}
+                </span>
               </label>
               <label className={css.field}>
                 小红书链接（选填）
@@ -3407,15 +3432,13 @@ function BrandMediaWorkspaceContent({
                     })
                   }
                 />
-                {publishXhsCheck?.error && (
-                  <span
-                    id={publishXhsErrorId}
-                    className={css['field-error']}
-                    aria-live="polite"
-                  >
-                    {publishXhsCheck.error}
-                  </span>
-                )}
+                <span
+                  id={publishXhsErrorId}
+                  className={css['field-error']}
+                  aria-live="polite"
+                >
+                  {publishXhsCheck?.error ?? ''}
+                </span>
               </label>
             </form>
           )}

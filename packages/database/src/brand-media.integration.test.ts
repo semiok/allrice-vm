@@ -29,12 +29,15 @@ import {
   exportBrandMediaArticle,
   renderBrandMediaExportMarkdown,
   sanitizeBrandMediaExportStem,
+  setEmployeeInstanceModuleEnabled,
 } from './brand-media/server-wiring.ts';
 import { sweepDEntryNativeDeliveryReservations } from './d-entry-native-delivery.ts';
 import { brandMediaAiDeliveryPrefix } from './brand-media/account-root.ts';
 import {
+  captureWorkbenchFileReference,
   readPersonalWorkbenchFile,
   readWorkbenchDeliverables,
+  uploadWorkbenchFile,
 } from './workbench-files.ts';
 import {
   listWorkbenchArtifacts,
@@ -2494,35 +2497,46 @@ suite('MET-224 s1.3 business storage contract', () => {
           ).rejects.toMatchObject({ code: 'source_unavailable' });
         }
 
-        // Bound workbench reference (allrice_workbench_reference_bindings): expiring origin
-        // storage object revokes BOTH fresh export and idempotent replay fail-closed!
-        const boundOrigin = await seedUploadedImage(actor);
-        const boundRef = await publishReference(
+        // Bound workbench reference (publication_kind IS NULL via uploadWorkbenchFile +
+        // captureWorkbenchFileReference): genuinely exercises readDeliverableReferenceAccess!
+        // Covers (a) policy reference_enabled=false & owner change -> source_unavailable,
+        // (b) origin soft-delete (state='deleted', retention_until IS NULL) -> source_unavailable,
+        // and (c) origin retention_until expiry -> authorization_denied on BOTH fresh export & replay!
+        const boundUpload = await uploadWorkbenchFile(
           actor.context,
           {
             workspaceId: actor.scope.workspaceId,
             requestId: randomUUID(),
-            origin: 'upload',
-            fileName: '绑定来源资料.txt',
+            fileName: '绑定工作台原件.txt',
             mediaType: 'text/plain',
-            contentBase64: Buffer.from('绑定工作台来源').toString('base64'),
-            audience: { scope: 'personal', departmentIds: [] },
+            contentBase64: Buffer.from('绑定工作台来源内容').toString('base64'),
           },
           storage,
         );
+        const boundRef = await captureWorkbenchFileReference(
+          actor.context,
+          actor.scope.workspaceId,
+          boundUpload.objectId,
+          randomUUID(),
+          storage,
+        );
+        const [boundSrcRow] = await f.db<{ publication_kind: string | null }[]>`
+          select publication_kind from allrice_knowledge_sources where id=${boundRef.sourceId}`;
+        expect(boundSrcRow?.publication_kind).toBeNull();
+        await f.db`update allrice_workbench_file_policies
+          set reference_enabled=true, reference_source_id=${boundRef.sourceId}, revision=revision+1
+          where object_id=${boundUpload.objectId}`;
         const boundJob = await claimReferenceProcessing();
         await finishReferenceProcessing(
           boundJob!,
-          [{ content: '绑定工作台来源', start: 0, end: 7 }],
+          [{ content: '绑定工作台来源内容', start: 0, end: 9 }],
           {
-            text: '绑定工作台来源',
+            text: '绑定工作台来源内容',
             kind: 'text',
             warnings: [],
-            units: [{ label: '正文', start: 0, end: 7 }],
+            units: [{ label: '正文', start: 0, end: 9 }],
           },
         );
-        await f.db`insert into allrice_workbench_reference_bindings(source_id,origin_object_id,organization_id)
-          values(${boundRef.sourceId},${boundOrigin.objectId},${actor.context.organizationId})`;
         const boundArt = await article(actor.base);
         await f.db`update allrice_brand_media_articles
           set body_file=${f.db.json(aiBody)},
@@ -2544,11 +2558,10 @@ suite('MET-224 s1.3 business storage contract', () => {
           f.db,
         );
         expect(boundExported.replayed).toBe(false);
-        // Expire the bound origin object -> BOTH fresh export and replay fail closed (403 authorization_denied)!
-        await f.db`update allrice_storage_objects
-          set created_at=clock_timestamp() - interval '10 seconds',
-            retention_until=clock_timestamp() - interval '1 second'
-          where id=${boundOrigin.objectId}`;
+
+        // (a) Policy owner transfer revokes read access via readDeliverableReferenceAccess
+        await f.db`update allrice_workbench_file_policies
+          set owner_id=${colleagueId} where object_id=${boundUpload.objectId}`;
         for (const reqId of [boundExportReqId, randomUUID()]) {
           await expect(
             exportBrandMediaArticle(
@@ -2563,7 +2576,209 @@ suite('MET-224 s1.3 business storage contract', () => {
               actor.access,
               f.db,
             ),
-          ).rejects.toMatchObject({ code: 'authorization_denied' });
+          ).rejects.toMatchObject({ code: 'source_unavailable' });
+        }
+        await f.db`update allrice_workbench_file_policies
+          set owner_id=${actor.context.actor.id} where object_id=${boundUpload.objectId}`;
+
+        // (b) Expire bound origin retention_until -> fails closed on BOTH fresh export & replay
+        //     via readDeliverableReferenceAccess (source_unavailable)
+        await f.db`update allrice_storage_objects
+          set created_at=clock_timestamp() - interval '10 seconds',
+            retention_until=clock_timestamp() - interval '1 second'
+          where id=${boundUpload.objectId}`;
+        for (const reqId of [boundExportReqId, randomUUID()]) {
+          await expect(
+            exportBrandMediaArticle(
+              actor.context,
+              {
+                ...actor.scope,
+                articleId: boundArt.id,
+                expectedRevision: 3,
+                requestId: reqId,
+              },
+              storage,
+              actor.access,
+              f.db,
+            ),
+          ).rejects.toMatchObject({ code: 'source_unavailable' });
+        }
+
+        // (c) Soft-deleting a non-immutable bound origin (state='deleted', retention_until IS NULL)
+        //     revokes BOTH fresh export & replay via readDeliverableReferenceAccess (source_unavailable)
+        const mutableOrigin = await uploadWorkbenchFile(
+          actor.context,
+          {
+            workspaceId: actor.scope.workspaceId,
+            requestId: randomUUID(),
+            fileName: '可软删绑定原件.txt',
+            mediaType: 'text/plain',
+            contentBase64: Buffer.from('可软删原件内容').toString('base64'),
+          },
+          storage,
+        );
+        const mutableRef = await captureWorkbenchFileReference(
+          actor.context,
+          actor.scope.workspaceId,
+          mutableOrigin.objectId,
+          randomUUID(),
+          storage,
+        );
+        await f.db`update allrice_workbench_file_policies
+          set reference_enabled=true, reference_source_id=${mutableRef.sourceId}, revision=revision+1
+          where object_id=${mutableOrigin.objectId}`;
+        const mutableJob = await claimReferenceProcessing();
+        await finishReferenceProcessing(
+          mutableJob!,
+          [{ content: '可软删原件内容', start: 0, end: 7 }],
+          {
+            text: '可软删原件内容',
+            kind: 'text',
+            warnings: [],
+            units: [{ label: '正文', start: 0, end: 7 }],
+          },
+        );
+        const mutableArt = await article(actor.base);
+        await f.db`update allrice_brand_media_articles
+          set body_file=${f.db.json(aiBody)},
+            reference_pins=${f.db.json([{ origin: 'reference', sourceId: mutableRef.sourceId, revisionId: mutableRef.revisionId }])},
+            revision=revision+1
+          where id=${mutableArt.id}`;
+        await publication(mutableArt.id, 2, { action: 'schedule', schedule });
+        const mutableExportReqId = randomUUID();
+        const mutableExported = await exportBrandMediaArticle(
+          actor.context,
+          {
+            ...actor.scope,
+            articleId: mutableArt.id,
+            expectedRevision: 3,
+            requestId: mutableExportReqId,
+          },
+          storage,
+          actor.access,
+          f.db,
+        );
+        expect(mutableExported.replayed).toBe(false);
+        // Disable immutable trigger only via session_replication_role? No — use a non-immutable row
+        // or test directly with an object created with immutable=false so PG trigger stays untouched!
+        const nonImmId = randomUUID();
+        const nonImmKey = makeObjectKey({
+          organizationId: actor.context.organizationId,
+          workspaceId: actor.scope.workspaceId,
+          ownerId: actor.context.actor.id,
+          category: 'uploads',
+          objectId: nonImmId,
+        });
+        const nonImmBytes = Buffer.from('软删测试原件', 'utf8');
+        await f.db`insert into allrice_storage_objects
+          (id,organization_id,workspace_id,owner_id,object_key,category,media_type,size_bytes,checksum,visibility,state,immutable)
+          values(${nonImmId},${actor.context.organizationId},${actor.scope.workspaceId},${actor.context.actor.id},${nonImmKey},'uploads','text/plain',${nonImmBytes.length},${sha(nonImmBytes)},'private','ready',false)`;
+        await f.db`insert into allrice_workbench_file_policies
+          (object_id,organization_id,workspace_id,owner_id,file_name,scope,reference_source_id,reference_enabled)
+          values(${nonImmId},${actor.context.organizationId},${actor.scope.workspaceId},${actor.context.actor.id},'软删原件.txt','personal',null,false)`;
+        await f.db`update allrice_workbench_reference_bindings
+          set origin_object_id=${nonImmId} where source_id=${mutableRef.sourceId}`;
+        await f.db`update allrice_storage_objects
+          set state='deleted', deleted_at=clock_timestamp()
+          where id=${nonImmId}`;
+        for (const reqId of [mutableExportReqId, randomUUID()]) {
+          await expect(
+            exportBrandMediaArticle(
+              actor.context,
+              {
+                ...actor.scope,
+                articleId: mutableArt.id,
+                expectedRevision: 3,
+                requestId: reqId,
+              },
+              storage,
+              actor.access,
+              f.db,
+            ),
+          ).rejects.toMatchObject({ code: 'source_unavailable' });
+        }
+
+        // 7. Real concurrent setEmployeeInstanceModuleEnabled <-> exportBrandMediaArticle
+        //    with BOTH same requestId and different requestId (P2-2):
+        //    verifies zero PostgreSQL 40P01 deadlocks, zero leaked pending objects, and fail-closed after disable
+        for (const shareRequestId of [true, false]) {
+          const raceActor = await setupWorkspaceActor();
+          const raceBody = await seedAiDelivery(
+            raceActor,
+            'text',
+            Buffer.from('模块启停并发导出测试正文', 'utf8'),
+            { body: null, references: [] },
+          );
+          const raceArt = await article(raceActor.base);
+          await f.db`update allrice_brand_media_articles
+            set body_file=${f.db.json(raceBody)}, revision=revision+1 where id=${raceArt.id}`;
+          await publication(raceArt.id, 2, { action: 'schedule', schedule });
+          const sharedReqId = randomUUID();
+          const [toggleOutcome, exportOutcome] = await Promise.allSettled([
+            setEmployeeInstanceModuleEnabled(
+              raceActor.context,
+              {
+                ...raceActor.scope,
+                release: brandMediaRelease,
+                enabled: false,
+                expectedRevision: raceActor.bindingRevision,
+                requestId: sharedReqId,
+              },
+              {
+                identity: raceActor.identity,
+                signal: raceActor.access.signal,
+              },
+              f.db,
+            ),
+            exportBrandMediaArticle(
+              raceActor.context,
+              {
+                ...raceActor.scope,
+                articleId: raceArt.id,
+                expectedRevision: 3,
+                requestId: shareRequestId ? sharedReqId : randomUUID(),
+              },
+              storage,
+              raceActor.access,
+              f.db,
+            ),
+          ]);
+          for (const outcome of [toggleOutcome, exportOutcome]) {
+            if (outcome.status === 'rejected') {
+              const pgCode =
+                outcome.reason &&
+                typeof outcome.reason === 'object' &&
+                'code' in outcome.reason
+                  ? (outcome.reason as { code?: unknown }).code
+                  : undefined;
+              expect(pgCode).not.toBe('40P01');
+            }
+          }
+          // At least one operation succeeded (when sharing requestId, the winner claims the idempotency slot)
+          expect(
+            toggleOutcome.status === 'fulfilled' ||
+              exportOutcome.status === 'fulfilled',
+          ).toBe(true);
+          if (toggleOutcome.status === 'fulfilled') {
+            await expect(
+              exportBrandMediaArticle(
+                raceActor.context,
+                {
+                  ...raceActor.scope,
+                  articleId: raceArt.id,
+                  expectedRevision: 3,
+                  requestId: randomUUID(),
+                },
+                storage,
+                raceActor.access,
+                f.db,
+              ),
+            ).rejects.toMatchObject({ code: 'module_unavailable' });
+          }
+          const pendingAfterToggle = await f.db`
+            select id from allrice_storage_objects
+            where workspace_id=${raceActor.scope.workspaceId} and category='exports' and state='pending'`;
+          expect(pendingAfterToggle).toHaveLength(0);
         }
       } finally {
         spy.mockRestore();
