@@ -2005,16 +2005,47 @@ suite('MET-224 s1.3 business storage contract', () => {
         );
 
         // 1. Real concurrent commandBrandMediaUser racing with exportBrandMediaArticle:
-        //    zero deadlocks, clean commit or clean conflict, zero leaked pending rows
-        for (const action of [
-          { action: 'unschedule' as const },
-          {
-            action: 'publish' as const,
-            links: {
-              wechat: 'https://mp.weixin.qq.com/s/concurrent-post',
-              xiaohongshu: null,
+        //    covers unschedule, publish, article.references, and article.delete (which locks
+        //    articles FOR UPDATE -> topics FOR UPDATE and removes both) with zero deadlocks
+        const extraRefImg = await seedUploadedImage(actor);
+        for (const makeCmd of [
+          (artId: string) => ({
+            ...actor.scope,
+            operation: 'article.publication' as const,
+            articleId: artId,
+            expectedRevision: 3,
+            change: { action: 'unschedule' as const },
+            requestId: randomUUID(),
+          }),
+          (artId: string) => ({
+            ...actor.scope,
+            operation: 'article.publication' as const,
+            articleId: artId,
+            expectedRevision: 3,
+            change: {
+              action: 'publish' as const,
+              links: {
+                wechat: 'https://mp.weixin.qq.com/s/concurrent-post',
+                xiaohongshu: null,
+              },
             },
-          },
+            requestId: randomUUID(),
+          }),
+          (artId: string) => ({
+            ...actor.scope,
+            operation: 'article.references' as const,
+            articleId: artId,
+            expectedRevision: 3,
+            references: [{ origin: 'upload' as const, file: extraRefImg }],
+            requestId: randomUUID(),
+          }),
+          (artId: string) => ({
+            ...actor.scope,
+            operation: 'article.delete' as const,
+            articleId: artId,
+            expectedRevision: 3,
+            requestId: randomUUID(),
+          }),
         ]) {
           const raceArt = await article(actor.base);
           await f.db`update allrice_brand_media_articles
@@ -2023,14 +2054,7 @@ suite('MET-224 s1.3 business storage contract', () => {
           const [cmdOutcome, expOutcome] = await Promise.allSettled([
             commandBrandMediaUser(
               actor.context,
-              {
-                ...actor.scope,
-                operation: 'article.publication',
-                articleId: raceArt.id,
-                expectedRevision: 3,
-                change: action,
-                requestId: randomUUID(),
-              },
+              makeCmd(raceArt.id),
               f.db,
               actor.access,
             ),
@@ -2051,7 +2075,7 @@ suite('MET-224 s1.3 business storage contract', () => {
           if (expOutcome.status === 'rejected') {
             expect(expOutcome.reason).toMatchObject({
               code: expect.stringMatching(
-                /^(version_conflict|source_changed|export_requires_scheduled_or_published)$/,
+                /^(version_conflict|source_changed|export_requires_scheduled_or_published|not_found)$/,
               ),
             });
           } else {
@@ -2062,6 +2086,90 @@ suite('MET-224 s1.3 business storage contract', () => {
           select id from allrice_storage_objects
           where workspace_id=${actor.scope.workspaceId} and category='exports' and state='pending'`;
         expect(pendingAfterCmdRace).toHaveLength(0);
+
+        // 1b. Phase 5 reclaimed-reservation behavior (P2-1):
+        //     Attempt 1 pauses in Phase 4, its pending rows are aged >2 min, Attempt 2
+        //     reclaims them in Phase 3 then fails uncommitted in Phase 4; when Attempt 1
+        //     resumes into Phase 5 it throws retryable EmployeeAccessBusyError (NOT
+        //     request_conflict) AND still deletes its physical bytes!
+        const reclaimArt = await article(actor.base);
+        await f.db`update allrice_brand_media_articles
+          set body_file=${f.db.json(aiBody)}, revision=revision+1 where id=${reclaimArt.id}`;
+        await publication(reclaimArt.id, 2, { action: 'schedule', schedule });
+        const reclaimReqId = randomUUID();
+        let slowObj!: Parameters<typeof storage.put>[0];
+        let slowEnteredPut!: () => void;
+        let releaseSlowPut!: () => void;
+        const waitSlowPut = new Promise<void>(
+          (resolve) => (slowEnteredPut = resolve),
+        );
+        const waitSlowRelease = new Promise<void>(
+          (resolve) => (releaseSlowPut = resolve),
+        );
+        const slowStorage = {
+          get: storage.get.bind(storage),
+          delete: storage.delete.bind(storage),
+          exists: storage.exists.bind(storage),
+          put: async (
+            object: Parameters<typeof storage.put>[0],
+            content: Parameters<typeof storage.put>[1],
+          ) => {
+            slowObj = object;
+            slowEnteredPut();
+            await waitSlowRelease;
+            return storage.put(object, content);
+          },
+        };
+        const slowAttempt = exportBrandMediaArticle(
+          actor.context,
+          {
+            ...actor.scope,
+            articleId: reclaimArt.id,
+            expectedRevision: 3,
+            requestId: reclaimReqId,
+          },
+          slowStorage,
+          actor.access,
+          f.db,
+        );
+        await Promise.race([waitSlowPut, slowAttempt]);
+        // Age Attempt 1's pending row & reserve audit past the 2-minute threshold
+        await f.db`update allrice_storage_objects
+          set created_at=clock_timestamp() - interval '3 minutes',
+            updated_at=clock_timestamp() - interval '3 minutes'
+          where id=${slowObj.id}`;
+        await f.db`update allrice_audit_events
+          set occurred_at=clock_timestamp() - interval '3 minutes'
+          where resource_id=${slowObj.id} and action='artifact.native_delivery.reserve'`;
+        // Attempt 2 enters Phase 3 (reclaims Attempt 1's row) then fails in Phase 4 without committing
+        const failingReclaimStorage = {
+          get: storage.get.bind(storage),
+          delete: storage.delete.bind(storage),
+          exists: storage.exists.bind(storage),
+          put: async () => {
+            throw new Error('attempt2-phase4-failed');
+          },
+        };
+        await expect(
+          exportBrandMediaArticle(
+            actor.context,
+            {
+              ...actor.scope,
+              articleId: reclaimArt.id,
+              expectedRevision: 3,
+              requestId: reclaimReqId,
+            },
+            failingReclaimStorage,
+            actor.access,
+            f.db,
+          ),
+        ).rejects.toThrow('attempt2-phase4-failed');
+        // Now release Attempt 1 -> enters Phase 5, sees its row tombstoned -> throws EmployeeAccessBusyError & deletes physical bytes
+        releaseSlowPut();
+        await expect(slowAttempt).rejects.toBeInstanceOf(
+          EmployeeAccessBusyError,
+        );
+        expect(await storage.exists(slowObj)).toBe(false);
 
         // 2. body_text_unavailable: invalid UTF-8 bytes, NUL byte (\u0000), and non-text/* mediaType
         const invalidUtf8Body = await seedAiDelivery(

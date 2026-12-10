@@ -227,7 +227,7 @@ it('posts explicit article export to /workspace/export and parses replay receipt
     },
   });
 
-  // Preserves status, code, and retryable flag on structured ApiError responses
+  // Preserves status, code, retryable, and structured BrandMedia reason header
   fetcher.mockResolvedValueOnce(
     Response.json(
       {
@@ -245,6 +245,29 @@ it('posts explicit article export to /workspace/export and parses replay receipt
     status: 409,
     code: 'CONFLICT',
     retryable: true,
+    reason: undefined,
     message: '当前记录正在处理中，本次操作未生效，请稍后重试。',
+  });
+  fetcher.mockResolvedValueOnce(
+    Response.json(
+      {
+        error: {
+          code: 'CONFLICT',
+          message: '这个请求标识已用于另一项操作，请核对原结果。',
+          requestId: randomUUID(),
+          retryable: false,
+        },
+      },
+      {
+        status: 409,
+        headers: { 'x-allrice-brand-media-reason': 'request_conflict' },
+      },
+    ),
+  );
+  await expect(client.exportDeliverable(input)).rejects.toMatchObject({
+    status: 409,
+    code: 'CONFLICT',
+    retryable: false,
+    reason: 'request_conflict',
   });
 });

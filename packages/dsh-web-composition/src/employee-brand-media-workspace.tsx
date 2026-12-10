@@ -218,6 +218,40 @@ export type BrandMediaUploadRetry = {
   pending?: { fingerprint: string; requestId: string };
 };
 
+type ConflictProbe =
+  | {
+      token: number;
+      articleId: string;
+      reason?: string;
+      status: 'loading';
+    }
+  | {
+      token: number;
+      articleId: string;
+      reason?: string;
+      status: 'loaded';
+      article: BrandMediaArticle | null;
+    }
+  | {
+      token: number;
+      articleId: string;
+      reason?: string;
+      status: 'failed';
+    };
+
+function terminalConflictMessage(fresh: BrandMediaArticle | null) {
+  if (!fresh) {
+    return '文章已被删除，当前操作不再适用，请关闭弹窗查看最新列表。';
+  }
+  if (fresh.publication.state === 'draft') {
+    return '文章已更新为草稿，当前操作不再适用，请关闭弹窗查看最新状态。';
+  }
+  if (fresh.publication.state === 'published') {
+    return '文章已更新为已发布，当前操作不再适用，请关闭弹窗查看最新状态。';
+  }
+  return '文章状态或正文已更新，当前操作不再适用，请关闭弹窗查看最新状态。';
+}
+
 function message(error: unknown) {
   return error instanceof Error
     ? error.message
@@ -1064,11 +1098,10 @@ function BrandMediaWorkspaceContent({
   const [operation, setOperation] = useState<Operation>();
   const [busy, setBusy] = useState(false);
   const [needsRevision, setNeedsRevision] = useState(false);
-  const [conflictRefreshAt, setConflictRefreshAt] = useState<{
-    article: number;
-    calendar: number;
-  }>();
-  const [conflictRefreshFailed, setConflictRefreshFailed] = useState(false);
+  const [conflictProbe, setConflictProbe] = useState<ConflictProbe>();
+  const conflictTokenRef = useRef(0);
+  const conflictProbeAbortRef = useRef<AbortController | undefined>(undefined);
+  useEffect(() => () => conflictProbeAbortRef.current?.abort(), []);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [savedTopic, setSavedTopic] = useState<BrandMediaWorkspaceTopic>();
@@ -1236,6 +1269,9 @@ function BrandMediaWorkspaceContent({
       // Retire this resource key before any retry can join an older request.
       refresh(['article'], new Set([visibleArticle.id]));
       setDeniedArticle({ view: visibleArticle, message: message(cause) });
+      setError('');
+      setNeedsRevision(false);
+      setConflictProbe(undefined);
       setRewriteDrafts((current) =>
         withoutRewriteDraft(current, visibleArticle.id),
       );
@@ -1456,6 +1492,101 @@ function BrandMediaWorkspaceContent({
     setCursor(next);
   }
 
+  function resetConflictProbe() {
+    conflictTokenRef.current += 1;
+    conflictProbeAbortRef.current?.abort();
+    conflictProbeAbortRef.current = undefined;
+    setConflictProbe(undefined);
+  }
+
+  function probeConflict(targetArticle: BrandMediaArticle, reason?: string) {
+    conflictProbeAbortRef.current?.abort();
+    const controller = new AbortController();
+    conflictProbeAbortRef.current = controller;
+    const activeSignal = AbortSignal.any([panel.signal, controller.signal]);
+    const token = ++conflictTokenRef.current;
+    setNeedsRevision(true);
+    setConflictProbe({
+      token,
+      articleId: targetArticle.id,
+      reason,
+      status: 'loading',
+    });
+    void (async () => {
+      try {
+        await reads.invalidate(
+          ['article', 'articles', 'calendar'],
+          new Set([targetArticle.id]),
+        );
+        if (activeSignal.aborted || conflictTokenRef.current !== token) return;
+        const result = await reads.read(
+          { view: 'article', articleId: targetArticle.id },
+          activeSignal,
+        );
+        if (activeSignal.aborted || conflictTokenRef.current !== token) return;
+        const fresh = result.view === 'article' ? result.article : null;
+        setConflictProbe({
+          token,
+          articleId: targetArticle.id,
+          reason,
+          status: 'loaded',
+          article: fresh,
+        });
+        rememberPosition();
+        setRevision((current) => ({
+          ...current,
+          articles: current.articles + 1,
+          calendar: current.calendar + 1,
+          ...(activeArticle.current?.id === targetArticle.id
+            ? { article: current.article + 1 }
+            : {}),
+        }));
+      } catch (cause) {
+        if (activeSignal.aborted || conflictTokenRef.current !== token) return;
+        if (cause instanceof EmployeePluginUnavailableError) {
+          panel.returnToChat();
+          return;
+        }
+        if (brandMediaSourceDenied(cause)) {
+          if (activeArticle.current?.id === targetArticle.id) {
+            denyArticle(cause);
+          } else {
+            resetConflictProbe();
+            setNeedsRevision(false);
+            setOperation(undefined);
+            setError(message(cause));
+          }
+          return;
+        }
+        if (
+          cause instanceof EmployeeBrandMediaRequestError &&
+          cause.status === 404
+        ) {
+          setConflictProbe({
+            token,
+            articleId: targetArticle.id,
+            reason,
+            status: 'loaded',
+            article: null,
+          });
+          rememberPosition();
+          setRevision((current) => ({
+            ...current,
+            articles: current.articles + 1,
+            calendar: current.calendar + 1,
+          }));
+          return;
+        }
+        setConflictProbe({
+          token,
+          articleId: targetArticle.id,
+          reason,
+          status: 'failed',
+        });
+      }
+    })();
+  }
+
   function openOperation(next: Operation) {
     if (!operation) {
       pendingTopicFocus.current = undefined;
@@ -1463,8 +1594,7 @@ function BrandMediaWorkspaceContent({
     }
     setError('');
     setNeedsRevision(false);
-    setConflictRefreshAt(undefined);
-    setConflictRefreshFailed(false);
+    resetConflictProbe();
     setOperation(next);
   }
 
@@ -1472,8 +1602,7 @@ function BrandMediaWorkspaceContent({
     if (inFlight.current) return;
     setError('');
     setNeedsRevision(false);
-    setConflictRefreshAt(undefined);
-    setConflictRefreshFailed(false);
+    resetConflictProbe();
     setOperation(undefined);
   }
 
@@ -1684,17 +1813,13 @@ function BrandMediaWorkspaceContent({
             !error.retryable
           ) {
             if (ownsView()) {
-              setNeedsRevision(true);
-              setConflictRefreshFailed(false);
-              setConflictRefreshAt({
-                article: revision.article,
-                calendar: revision.calendar,
-              });
+              probeConflict(operation.article, error.reason);
+            } else {
+              refresh(
+                ['article', 'articles', 'calendar'],
+                submittedView ? new Set([submittedView.id]) : undefined,
+              );
             }
-            refresh(
-              ['article', 'articles', 'calendar'],
-              submittedView ? new Set([submittedView.id]) : undefined,
-            );
           }
         }
       } finally {
@@ -1895,20 +2020,22 @@ function BrandMediaWorkspaceContent({
           error.status === 409 &&
           !error.retryable
         ) {
-          if (operation.kind !== 'add-topic' && ownsView()) {
-            setNeedsRevision(true);
-            setConflictRefreshFailed(false);
-            setConflictRefreshAt({
-              article: revision.article,
-              calendar: revision.calendar,
-            });
+          if (
+            operation.kind !== 'add-topic' &&
+            operation.kind !== 'topic' &&
+            ownsView()
+          ) {
+            probeConflict(operation.article, error.reason);
+          } else {
+            if (operation.kind !== 'add-topic' && ownsView())
+              setNeedsRevision(true);
+            refresh(
+              operation.kind === 'topic'
+                ? ['topics']
+                : ['article', 'articles', 'calendar'],
+              submittedView ? new Set([submittedView.id]) : undefined,
+            );
           }
-          refresh(
-            operation.kind === 'topic'
-              ? ['topics']
-              : ['article', 'articles', 'calendar'],
-            submittedView ? new Set([submittedView.id]) : undefined,
-          );
         }
       }
     } finally {
@@ -2002,15 +2129,25 @@ function BrandMediaWorkspaceContent({
               operation.input.articleId,
               operation.input.requestId,
             ))));
+  const probedArticle =
+    operation &&
+    'article' in operation &&
+    operation.article &&
+    conflictProbe?.status === 'loaded' &&
+    conflictProbe.articleId === operation.article.id
+      ? conflictProbe.article
+      : undefined;
   const refreshedArticle =
     operation && 'article' in operation && operation.article
-      ? article?.id === operation.article.id
-        ? article
-        : operation.kind === 'unschedule' &&
-            operation.fromCalendar &&
-            list?.view === 'calendar'
-          ? list.items.find((item) => item.id === operation.article.id)
-          : undefined
+      ? probedArticle !== undefined
+        ? (probedArticle ?? undefined)
+        : article?.id === operation.article.id
+          ? article
+          : operation.kind === 'unschedule' &&
+              operation.fromCalendar &&
+              list?.view === 'calendar'
+            ? list.items.find((item) => item.id === operation.article.id)
+            : undefined
       : undefined;
   const latestArticle =
     operation &&
@@ -2034,56 +2171,53 @@ function BrandMediaWorkspaceContent({
             : false)
       ? refreshedArticle
       : undefined;
+  const conflictRefreshFailed = Boolean(
+    operation &&
+    'article' in operation &&
+    operation.article &&
+    conflictProbe?.status === 'failed' &&
+    conflictProbe.articleId === operation.article.id,
+  );
 
   useEffect(() => {
     if (
       !needsRevision ||
-      !conflictRefreshAt ||
       !operation ||
       !('article' in operation) ||
-      !operation.article
+      !operation.article ||
+      conflictProbe?.status !== 'loaded' ||
+      conflictProbe.articleId !== operation.article.id
     ) {
       return;
     }
-    const fromCalendar =
-      operation.kind === 'unschedule' && Boolean(operation.fromCalendar);
-    const settled = fromCalendar
-      ? revision.calendar > conflictRefreshAt.calendar && Boolean(collection)
-      : revision.article > conflictRefreshAt.article && Boolean(detail);
-    if (!settled) return;
-    setConflictRefreshAt(undefined);
-    const readFailed = fromCalendar
-      ? Boolean(collection?.error) || list?.view !== 'calendar'
-      : Boolean(detail?.error);
-    if (readFailed) {
-      setConflictRefreshFailed(true);
-      return;
-    }
-    setConflictRefreshFailed(false);
-    // If the refreshed article has the exact same revision, the 409 was a
-    // non-version conflict (e.g. source_unavailable); release the stale-revision
-    // lock while keeping the error message visible and preserving requestId so
-    // retries remain idempotent without creating duplicate deliverables.
-    if (
-      refreshedArticle &&
-      refreshedArticle.revision === operation.article.revision
-    ) {
+    const fresh = conflictProbe.article;
+    if (fresh && fresh.revision === operation.article.revision) {
+      // Same revision -> non-version 409; release lock. Only rotate requestId
+      // when the server explicitly signaled request_conflict so other retries
+      // (e.g. body_text_unavailable) preserve idempotency.
       setNeedsRevision(false);
+      setConflictProbe(undefined);
+      if (
+        conflictProbe.reason === 'request_conflict' &&
+        (operation.kind === 'schedule' ||
+          operation.kind === 'unschedule' ||
+          operation.kind === 'publish' ||
+          operation.kind === 'unpublish' ||
+          operation.kind === 'export' ||
+          operation.kind === 'upload')
+      ) {
+        setOperation({ ...operation, requestId: crypto.randomUUID() });
+      }
+      return;
     }
-  }, [
-    needsRevision,
-    conflictRefreshAt,
-    operation,
-    revision.article,
-    revision.calendar,
-    collection,
-    list,
-    detail,
-    refreshedArticle,
-  ]);
+    if (!latestArticle) {
+      setError(terminalConflictMessage(fresh));
+    }
+  }, [needsRevision, operation, conflictProbe, latestArticle]);
 
-  // Keep keyboard focus inside the open dialog whenever 409 conflict states
-  // disable/enable buttons or surface recovery controls (adopt / retry refresh).
+  // Keep keyboard focus inside the open dialog and move focus directly to newly
+  // surfaced recovery buttons (adopt / retry refresh) instead of leaving it on
+  // the close button or document.body.
   useEffect(() => {
     if (!operation || busy) return;
     const dialog = surface.current?.ownerDocument.querySelector<HTMLElement>(
@@ -2091,18 +2225,26 @@ function BrandMediaWorkspaceContent({
     );
     if (!dialog) return;
     const active = surface.current?.ownerDocument.activeElement;
-    if (active instanceof Element && dialog.contains(active)) return;
-    const target =
+    const inTextControl =
+      active instanceof HTMLInputElement ||
+      active instanceof HTMLTextAreaElement ||
+      active instanceof HTMLSelectElement;
+    const recoveryTarget =
       dialog.querySelector<HTMLElement>(
         '[data-brand-media-adopt-revision]:not([disabled])',
       ) ??
       dialog.querySelector<HTMLElement>(
         '[data-brand-media-conflict-retry]:not([disabled])',
-      ) ??
+      );
+    if (recoveryTarget && !inTextControl && active !== recoveryTarget) {
+      recoveryTarget.focus({ preventScroll: true });
+      return;
+    }
+    if (active instanceof Element && dialog.contains(active)) return;
+    const target =
       dialog.querySelector<HTMLElement>(
         '[data-modal-autofocus]:not([disabled])',
-      ) ??
-      dialog.querySelector<HTMLElement>('button:not([disabled])');
+      ) ?? dialog.querySelector<HTMLElement>('button:not([disabled])');
     target?.focus({ preventScroll: true });
   }, [
     operation,
@@ -2115,15 +2257,7 @@ function BrandMediaWorkspaceContent({
 
   function retryConflictRefresh() {
     if (!operation || !('article' in operation) || !operation.article) return;
-    setConflictRefreshFailed(false);
-    setConflictRefreshAt({
-      article: revision.article,
-      calendar: revision.calendar,
-    });
-    refresh(
-      ['article', 'articles', 'calendar'],
-      new Set([operation.article.id]),
-    );
+    probeConflict(operation.article, conflictProbe?.reason);
   }
 
   function adoptRevision() {
@@ -2150,8 +2284,7 @@ function BrandMediaWorkspaceContent({
       setOperation({ ...operation, article: latestArticle, requestId });
     setError('');
     setNeedsRevision(false);
-    setConflictRefreshAt(undefined);
-    setConflictRefreshFailed(false);
+    resetConflictProbe();
   }
 
   function editTopic(
@@ -3131,7 +3264,7 @@ function BrandMediaWorkspaceContent({
                 type="datetime-local"
                 aria-label="发布时间"
                 value={operation.value}
-                disabled={busy}
+                disabled={busy || needsRevision}
                 onChange={(event) =>
                   setOperation({
                     ...operation,
@@ -3177,7 +3310,7 @@ function BrandMediaWorkspaceContent({
                   maxLength={2048}
                   placeholder="https://mp.weixin.qq.com/s/..."
                   value={publishOp.wechat}
-                  disabled={busy}
+                  disabled={busy || needsRevision}
                   aria-invalid={Boolean(publishWechatCheck?.error)}
                   aria-describedby={
                     publishWechatCheck?.error ? publishWechatErrorId : undefined
@@ -3207,7 +3340,7 @@ function BrandMediaWorkspaceContent({
                   maxLength={2048}
                   placeholder="https://www.xiaohongshu.com/explore/..."
                   value={publishOp.xiaohongshu}
-                  disabled={busy}
+                  disabled={busy || needsRevision}
                   aria-invalid={Boolean(publishXhsCheck?.error)}
                   aria-describedby={
                     publishXhsCheck?.error ? publishXhsErrorId : undefined

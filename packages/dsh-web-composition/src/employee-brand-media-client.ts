@@ -56,6 +56,7 @@ export class EmployeeBrandMediaRequestError extends Error {
     message: string,
     readonly code?: string,
     readonly retryable?: boolean,
+    readonly reason?: string,
   ) {
     super(message);
   }
@@ -131,6 +132,7 @@ export function createEmployeeBrandMediaClient(
       error?.message ?? '品牌自媒体请求失败，请重试。',
       error?.code,
       error?.retryable,
+      response.headers.get('x-allrice-brand-media-reason') ?? undefined,
     );
   }
 

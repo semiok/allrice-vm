@@ -74,8 +74,8 @@ export function brandMediaErrorResponse(error: unknown) {
       message: '当前工作区存储空间配额不足，请清理空间后重试。',
       retryable: false,
     });
-  if (error instanceof BrandMediaError)
-    return apiProblem({
+  if (error instanceof BrandMediaError) {
+    const response = apiProblem({
       status:
         error.code === 'not_found'
           ? 404
@@ -113,5 +113,8 @@ export function brandMediaErrorResponse(error: unknown) {
       }[error.code],
       retryable: false,
     });
+    response.headers.set('x-allrice-brand-media-reason', error.code);
+    return response;
+  }
   return brandContentErrorResponse(error);
 }

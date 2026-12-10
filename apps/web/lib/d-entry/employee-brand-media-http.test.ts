@@ -756,13 +756,29 @@ it('exports an article via /workspace/export with live binding rechecks and maps
   expect(tooLargeErr.status).toBe(413);
   expect((await tooLargeErr.json()).error.message).toContain('文件大小上限');
 
-  // Unreadable article body maps to 409 with body-specific Chinese message
+  // Unreadable article body maps to 409 with body-specific Chinese message & reason header
   ports.exportArticle.mockRejectedValueOnce(
     new BrandMediaError('body_text_unavailable'),
   );
   const badBodyErr = await exportDeliverable(request('/export', input), route);
   expect(badBodyErr.status).toBe(409);
+  expect(badBodyErr.headers.get('x-allrice-brand-media-reason')).toBe(
+    'body_text_unavailable',
+  );
   expect((await badBodyErr.json()).error.message).toContain('文章正文暂不可读');
+
+  // Request conflict exposes structured reason header so UI rotates requestId only when needed
+  ports.exportArticle.mockRejectedValueOnce(
+    new BrandMediaError('request_conflict'),
+  );
+  const reqConflictErr = await exportDeliverable(
+    request('/export', input),
+    route,
+  );
+  expect(reqConflictErr.status).toBe(409);
+  expect(reqConflictErr.headers.get('x-allrice-brand-media-reason')).toBe(
+    'request_conflict',
+  );
 
   // Concurrency busy / lock contention maps to retryable 409 CONFLICT (never 413)
   ports.exportArticle.mockRejectedValueOnce(new EmployeeAccessBusyError());

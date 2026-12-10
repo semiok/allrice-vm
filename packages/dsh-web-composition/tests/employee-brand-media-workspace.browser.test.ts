@@ -464,10 +464,13 @@ suite('BrandMedia workspace reading and rewrite continuity', () => {
       const exportRequests: string[] = [];
       const commandActions: string[] = [];
       let conflictFirstCalendarUnschedule = true;
+      let conflictTerminalPublishOnWithoutBody = true;
       let failFirstExportRetryable409 = true;
-      let failSecondExportNonVersion409 = true;
+      let failSecondExportBodyUnavailable409 = true;
+      let failThirdExportRequestConflict409 = true;
       let failArticleRefreshOnce = false;
-      let failThirdExportQuota413 = true;
+      let failFourthExportQuota413 = true;
+      let failSourceDeniedExport = false;
       let releaseSlowExport: (() => void) | undefined;
       let slowExportStarted: (() => void) | undefined;
       const waitForSlowExportStart = new Promise<void>(
@@ -551,29 +554,66 @@ suite('BrandMedia workspace reading and rewrite continuity', () => {
               },
             });
           }
-          if (failSecondExportNonVersion409) {
-            failSecondExportNonVersion409 = false;
+          if (failSecondExportBodyUnavailable409) {
+            failSecondExportBodyUnavailable409 = false;
             failArticleRefreshOnce = true;
             return route.fulfill({
               status: 409,
+              headers: {
+                'x-allrice-brand-media-reason': 'body_text_unavailable',
+              },
               json: {
                 error: {
                   code: 'CONFLICT',
-                  message: '固定资料、来源记录或交付文件已不可用，请重新核对。',
+                  message:
+                    '文章正文暂不可读或编码格式无效，请重新生成正文后再导出。',
                   requestId: randomUUID(),
                   retryable: false,
                 },
               },
             });
           }
-          if (failThirdExportQuota413) {
-            failThirdExportQuota413 = false;
+          if (failThirdExportRequestConflict409) {
+            failThirdExportRequestConflict409 = false;
+            return route.fulfill({
+              status: 409,
+              headers: {
+                'x-allrice-brand-media-reason': 'request_conflict',
+              },
+              json: {
+                error: {
+                  code: 'CONFLICT',
+                  message: '这个请求标识已用于另一项操作，请核对原结果。',
+                  requestId: randomUUID(),
+                  retryable: false,
+                },
+              },
+            });
+          }
+          if (failFourthExportQuota413) {
+            failFourthExportQuota413 = false;
             return route.fulfill({
               status: 413,
               json: {
                 error: {
                   code: 'QUOTA_EXCEEDED',
                   message: '当前工作区存储空间配额不足，请清理空间后重试。',
+                  requestId: randomUUID(),
+                  retryable: false,
+                },
+              },
+            });
+          }
+          if (failSourceDeniedExport) {
+            return route.fulfill({
+              status: 409,
+              headers: {
+                'x-allrice-brand-media-reason': 'source_unavailable',
+              },
+              json: {
+                error: {
+                  code: 'CONFLICT',
+                  message: '固定资料、来源记录或交付文件已不可用，请重新核对。',
                   requestId: randomUUID(),
                   retryable: false,
                 },
@@ -640,13 +680,54 @@ suite('BrandMedia workspace reading and rewrite continuity', () => {
               conflictFirstCalendarUnschedule
             ) {
               conflictFirstCalendarUnschedule = false;
-              // Simulate another edit bumping revision while still scheduled
+              // Simulate another edit bumping revision AND moving the article to NEXT month
+              // so it disappears from current month's calendar list while still scheduled!
+              const nextMonthDate = new Date();
+              nextMonthDate.setUTCMonth(nextMonthDate.getUTCMonth() + 1, 15);
               articles.set(current.id, {
                 ...current,
                 revision: current.revision + 1,
+                publication: {
+                  state: 'scheduled',
+                  schedule: {
+                    plannedAt: `${nextMonthDate.toISOString().slice(0, 7)}-15T12:00:00.000Z`,
+                    timezone: 'UTC',
+                  },
+                  links: null,
+                },
               });
               return route.fulfill({
                 status: 409,
+                headers: {
+                  'x-allrice-brand-media-reason': 'version_conflict',
+                },
+                json: {
+                  error: {
+                    code: 'CONFLICT',
+                    message: '记录已更新，请刷新后继续；本次没有覆盖。',
+                    requestId: randomUUID(),
+                    retryable: false,
+                  },
+                },
+              });
+            }
+            if (
+              payload.change.action === 'publish' &&
+              payload.articleId === withoutBody.id &&
+              conflictTerminalPublishOnWithoutBody
+            ) {
+              conflictTerminalPublishOnWithoutBody = false;
+              // Simulate concurrent unschedule moving article back to draft (terminal for publish!)
+              articles.set(current.id, {
+                ...current,
+                revision: current.revision + 1,
+                publication: { state: 'draft', schedule: null, links: null },
+              });
+              return route.fulfill({
+                status: 409,
+                headers: {
+                  'x-allrice-brand-media-reason': 'version_conflict',
+                },
                 json: {
                   error: {
                     code: 'CONFLICT',
@@ -676,15 +757,21 @@ suite('BrandMedia workspace reading and rewrite continuity', () => {
           return route.fulfill({ status: 422, json: {} });
         }
         const view = url.searchParams.get('view');
-        if (view === 'calendar')
+        if (view === 'calendar') {
+          const requestedMonth = url.searchParams.get('month') ?? nowMonth;
           return route.fulfill({
             json: {
               view,
               items: [...articles.values()].filter(
-                (item) => item.publication.state !== 'draft',
+                (item) =>
+                  item.publication.state !== 'draft' &&
+                  item.publication.schedule?.plannedAt.startsWith(
+                    requestedMonth,
+                  ),
               ),
             },
           });
+        }
         if (view === 'articles') {
           const state = url.searchParams.get('state');
           const all = [...articles.values()];
@@ -702,6 +789,22 @@ suite('BrandMedia workspace reading and rewrite continuity', () => {
           });
         }
         if (view === 'article') {
+          if (failSourceDeniedExport) {
+            return route.fulfill({
+              status: 409,
+              headers: {
+                'x-allrice-brand-media-reason': 'source_unavailable',
+              },
+              json: {
+                error: {
+                  code: 'CONFLICT',
+                  message: '固定资料、来源记录或交付文件已不可用，请重新核对。',
+                  requestId: randomUUID(),
+                  retryable: false,
+                },
+              },
+            });
+          }
           if (failArticleRefreshOnce) {
             failArticleRefreshOnce = false;
             return route.fulfill({
@@ -750,12 +853,23 @@ suite('BrandMedia workspace reading and rewrite continuity', () => {
         await unscheduleDialog
           .getByRole('button', { name: '确认取消排期', exact: true })
           .click();
-        // Calendar 409 recovery button appears and lets user adopt latest revision
+        // Cross-month calendar 409 recovery fetches view='article', surfaces
+        // 「按最新版本继续」, and moves keyboard focus directly onto it (P1-1 + P2-2)
         const adoptButton = unscheduleDialog.getByRole('button', {
           name: '按最新版本继续',
           exact: true,
         });
         await adoptButton.waitFor();
+        await expect
+          .poll(() =>
+            page.evaluate(
+              () =>
+                document.activeElement?.getAttribute(
+                  'data-brand-media-adopt-revision',
+                ) !== null,
+            ),
+          )
+          .toBe(true);
         await adoptButton.click();
         await unscheduleDialog
           .getByRole('button', { name: '确认取消排期', exact: true })
@@ -916,16 +1030,17 @@ suite('BrandMedia workspace reading and rewrite continuity', () => {
           )
           .toBe(true);
 
-        // (2) Second submit hits non-retryable 409 (source_unavailable) whose
+        // (2) Second submit hits non-retryable same-revision 409 (body_text_unavailable) whose
         //     first background article refresh fails with 500 -> surfaces「重新读取最新版本」
-        //     while keeping focus inside [role="dialog"]; clicking it recovers with same
+        //     and moves focus directly onto it (P2-2); clicking it recovers with same
         //     revision, unlocks confirmExport WITHOUT stealing focus to background <h2>,
         //     and preserves SAME requestId!
         await confirmExport.click();
         await exportDialog
-          .getByText('固定资料、来源记录或交付文件已不可用，请重新核对。', {
-            exact: true,
-          })
+          .getByText(
+            '文章正文暂不可读或编码格式无效，请重新生成正文后再导出。',
+            { exact: true },
+          )
           .waitFor();
         const retryRefreshButton = exportDialog.getByRole('button', {
           name: '重新读取最新版本',
@@ -934,8 +1049,11 @@ suite('BrandMedia workspace reading and rewrite continuity', () => {
         await retryRefreshButton.waitFor();
         await expect
           .poll(() =>
-            page.evaluate(() =>
-              Boolean(document.activeElement?.closest('[role="dialog"]')),
+            page.evaluate(
+              () =>
+                document.activeElement?.getAttribute(
+                  'data-brand-media-conflict-retry',
+                ) !== null,
             ),
           )
           .toBe(true);
@@ -955,7 +1073,16 @@ suite('BrandMedia workspace reading and rewrite continuity', () => {
           )
           .toBe(true);
 
-        // (3) Third submit hits HTTP 413 QUOTA_EXCEEDED -> displays clear message & allows retry with SAME requestId
+        // (3) Third submit hits same-revision request_conflict 409 -> unlocks AND rotates requestId (P1-2)
+        await confirmExport.click();
+        await exportDialog
+          .getByText('这个请求标识已用于另一项操作，请核对原结果。', {
+            exact: true,
+          })
+          .waitFor();
+        await expect.poll(() => confirmExport.isDisabled()).toBe(false);
+
+        // (4) Fourth submit hits HTTP 413 QUOTA_EXCEEDED -> displays clear message & allows retry with SAME requestId
         await confirmExport.click();
         await exportDialog
           .getByText('当前工作区存储空间配额不足，请清理空间后重试。', {
@@ -990,11 +1117,13 @@ suite('BrandMedia workspace reading and rewrite continuity', () => {
           );
         });
         expect(await exportDialog.isVisible()).toBe(true);
-        expect(exportRequests).toHaveLength(4);
-        // Retryable 409, same-revision non-version 409, and 413 ALL preserve the EXACT SAME requestId!
+        expect(exportRequests).toHaveLength(5);
+        // Retryable 409 & body_text_unavailable preserve requestId (req[1]===req[0], req[2]===req[0]);
+        // request_conflict rotates requestId (req[3]!==req[0]); 413 preserves rotated requestId (req[4]===req[3])!
         expect(exportRequests[1]).toBe(exportRequests[0]);
         expect(exportRequests[2]).toBe(exportRequests[0]);
-        expect(exportRequests[3]).toBe(exportRequests[0]);
+        expect(exportRequests[3]).not.toBe(exportRequests[0]);
+        expect(exportRequests[4]).toBe(exportRequests[3]);
         releaseSlowExport?.();
         await workspace
           .getByText(
@@ -1002,7 +1131,7 @@ suite('BrandMedia workspace reading and rewrite continuity', () => {
             { exact: true },
           )
           .waitFor();
-        expect(exportRequests).toHaveLength(4);
+        expect(exportRequests).toHaveLength(5);
         expect(
           await page.evaluate(
             () =>
@@ -1111,6 +1240,72 @@ suite('BrandMedia workspace reading and rewrite continuity', () => {
           .getByRole('button', { name: '取消', exact: true })
           .click();
 
+        // 6b. Terminal-state 409 (P1-1): open「标记已发布」on scheduled article, server
+        //     concurrently moves it back to draft -> clear terminal message, inputs & confirm disabled
+        await workspace
+          .getByRole('button', { name: '标记已发布', exact: true })
+          .click();
+        const terminalPublishDialog = page.getByRole('dialog', {
+          name: '标记已发布',
+        });
+        await terminalPublishDialog.waitFor();
+        await terminalPublishDialog
+          .getByRole('button', { name: '确认已发布', exact: true })
+          .click();
+        await terminalPublishDialog
+          .getByText(
+            '文章已更新为草稿，当前操作不再适用，请关闭弹窗查看最新状态。',
+            {
+              exact: true,
+            },
+          )
+          .waitFor();
+        expect(
+          await terminalPublishDialog
+            .getByLabel('微信公众号链接（选填）')
+            .isDisabled(),
+        ).toBe(true);
+        expect(
+          await terminalPublishDialog
+            .getByLabel('小红书链接（选填）')
+            .isDisabled(),
+        ).toBe(true);
+        expect(
+          await terminalPublishDialog
+            .getByRole('button', { name: '确认已发布', exact: true })
+            .isDisabled(),
+        ).toBe(true);
+        expect(
+          await terminalPublishDialog
+            .getByRole('button', { name: '按最新版本继续', exact: true })
+            .count(),
+        ).toBe(0);
+        await terminalPublishDialog
+          .getByRole('button', { name: '取消', exact: true })
+          .click();
+
+        // 6c. Real source_unavailable 409 on export + article read closes dialog via denyArticle
+        await workspace
+          .getByRole('button', { name: withBody.title, exact: true })
+          .click();
+        await workspace
+          .getByRole('button', { name: '导出为交付成果', exact: true })
+          .click();
+        const deniedExportDialog = page.getByRole('dialog', {
+          name: '导出为交付成果',
+        });
+        await deniedExportDialog.waitFor();
+        failSourceDeniedExport = true;
+        await deniedExportDialog
+          .getByRole('button', { name: '确认导出', exact: true })
+          .click();
+        await deniedExportDialog.waitFor({ state: 'hidden' });
+        await workspace
+          .getByText('固定资料、来源记录或交付文件已不可用，请重新核对。', {
+            exact: true,
+          })
+          .waitFor();
+
         expect(commandActions).toEqual([
           'unschedule',
           'unschedule',
@@ -1120,6 +1315,7 @@ suite('BrandMedia workspace reading and rewrite continuity', () => {
           'schedule',
           'publish',
           'schedule',
+          'publish',
         ]);
         expect(pageErrors).toEqual([]);
       } finally {

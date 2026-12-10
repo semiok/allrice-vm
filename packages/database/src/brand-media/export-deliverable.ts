@@ -1665,18 +1665,21 @@ export async function exportBrandMediaArticle(
       brandMediaExportInputDigest: inputDigest,
       brandMediaExportInstanceId: liveScope.instanceId,
     };
-    await tx`
+    const inserted = await tx<{ created_at: Date }[]>`
       insert into allrice_storage_objects
-        (id, organization_id, workspace_id, owner_id, object_key, category, media_type, size_bytes, checksum, visibility, immutable)
+        (id, organization_id, workspace_id, owner_id, object_key, category, media_type, size_bytes, checksum, visibility, immutable, created_at, updated_at)
       select row.id, ${liveScope.organizationId}, ${liveScope.workspaceId}, ${liveScope.ownerId},
-        row.object_key, 'exports', row.media_type, row.size_bytes, row.checksum, 'private', true
-      from jsonb_to_recordset(${tx.json(insertRows)}::jsonb)
-        as row(id uuid, object_key text, media_type text, size_bytes bigint, checksum text)`;
+        row.object_key, 'exports', row.media_type, row.size_bytes, row.checksum, 'private', true, ts.now, ts.now
+      from (select clock_timestamp() as now) ts,
+        jsonb_to_recordset(${tx.json(insertRows)}::jsonb)
+          as row(id uuid, object_key text, media_type text, size_bytes bigint, checksum text)
+      returning created_at`;
+    const reservedAt = inserted[0]!.created_at;
     await tx`
       insert into allrice_audit_events
-        (organization_id, workspace_id, actor_id, action, resource_type, resource_id, decision, reason, metadata)
+        (organization_id, workspace_id, actor_id, action, resource_type, resource_id, decision, reason, metadata, occurred_at)
       select ${liveScope.organizationId}, ${liveScope.workspaceId}, ${liveScope.ownerId},
-        'artifact.native_delivery.reserve', 'storage_object', row.id, 'allowed', 'brand_media_article_export', ${tx.json(reserveMeta)}
+        'artifact.native_delivery.reserve', 'storage_object', row.id, 'allowed', 'brand_media_article_export', ${tx.json(reserveMeta)}, ${reservedAt}
       from jsonb_to_recordset(${tx.json(insertRows)}::jsonb) as row(id uuid)`;
 
     assertRequestLive(access, assertLogin, sources.assertSourcesDeadline);
@@ -1912,14 +1915,15 @@ export async function exportBrandMediaArticle(
         const row = lockedById.get(item.object.id);
         if (
           !row ||
-          row.deleted_at !== null ||
-          row.state !== 'pending' ||
           row.checksum !== item.object.checksum ||
           Number(row.size_bytes) !== item.object.sizeBytes ||
           row.media_type !== item.object.mediaType ||
           row.object_key !== item.object.key
         ) {
           fail('request_conflict');
+        }
+        if (row.deleted_at !== null || row.state !== 'pending') {
+          throw new EmployeeAccessBusyError();
         }
       }
 
@@ -1992,7 +1996,8 @@ export async function exportBrandMediaArticle(
           and category='exports' and state='pending'
           and visibility='private' and immutable and deleted_at is null
         returning id`;
-      if (promoted.length !== attemptObjectIds.length) fail('request_conflict');
+      if (promoted.length !== attemptObjectIds.length)
+        throw new EmployeeAccessBusyError();
 
       // Reclaim any sibling or crash-orphaned pending reservations for this
       // exact (scope, requestKey, inputDigest) inside the committing tx using
