@@ -706,12 +706,14 @@ suite('BrandMedia workspace reading and rewrite continuity', () => {
           name: withoutBody.title,
           exact: true,
         });
-        await withoutBodyCard
-          .getByRole('button', {
-            name: `取消排期：${withoutBody.title}`,
-            exact: true,
-          })
-          .click();
+        const calendarUnscheduleButton = withoutBodyCard.getByRole('button', {
+          name: '取消排期',
+          exact: true,
+        });
+        expect(
+          await calendarUnscheduleButton.getAttribute('aria-describedby'),
+        ).toBe(`brand-calendar-article-${withoutBody.id}`);
+        await calendarUnscheduleButton.click();
         const unscheduleDialog = page.getByRole('dialog', { name: '取消排期' });
         await unscheduleDialog.waitFor();
         await unscheduleDialog

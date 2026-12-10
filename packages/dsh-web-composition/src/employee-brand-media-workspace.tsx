@@ -447,38 +447,44 @@ function BrandCalendar({
                 </div>
                 <div>
                   {scheduled.length ? (
-                    scheduled.map(({ article, time }) => (
-                      <article
-                        className={css['calendar-card']}
-                        aria-label={article.title}
-                        key={article.id}
-                      >
-                        <small>
-                          {Number(time.slice(8, 10))} 日 {time.slice(11)}
-                        </small>
-                        <Button
-                          className={css['record-button']}
-                          onClick={() => openArticle(article.id)}
+                    scheduled.map(({ article, time }) => {
+                      const titleId = `brand-calendar-article-${article.id}`;
+                      return (
+                        <article
+                          className={css['calendar-card']}
+                          aria-label={article.title}
+                          key={article.id}
                         >
-                          {article.title}
-                        </Button>
-                        <span className={css.actions}>
-                          <PublicationTag state={article.publication.state} />
-                          <PublicationLinks publication={article.publication} />
-                          {article.publication.state === 'scheduled' && (
-                            <Button
-                              size="sm"
-                              variant="outline"
-                              aria-label={`取消排期：${article.title}`}
-                              data-brand-media-return={`calendar-unschedule-${article.id}`}
-                              onClick={() => unschedule(article)}
-                            >
-                              取消排期
-                            </Button>
-                          )}
-                        </span>
-                      </article>
-                    ))
+                          <small>
+                            {Number(time.slice(8, 10))} 日 {time.slice(11)}
+                          </small>
+                          <Button
+                            id={titleId}
+                            className={css['record-button']}
+                            onClick={() => openArticle(article.id)}
+                          >
+                            {article.title}
+                          </Button>
+                          <span className={css.actions}>
+                            <PublicationTag state={article.publication.state} />
+                            <PublicationLinks
+                              publication={article.publication}
+                            />
+                            {article.publication.state === 'scheduled' && (
+                              <Button
+                                size="sm"
+                                variant="outline"
+                                aria-describedby={titleId}
+                                data-brand-media-return={`calendar-unschedule-${article.id}`}
+                                onClick={() => unschedule(article)}
+                              >
+                                取消排期
+                              </Button>
+                            )}
+                          </span>
+                        </article>
+                      );
+                    })
                   ) : (
                     <p className={css.empty}>这周没有排期</p>
                   )}
