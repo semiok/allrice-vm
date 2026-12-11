@@ -56,6 +56,13 @@ import {
   type FilePolicyDatabase,
 } from './workbench-file-access.ts';
 
+export {
+  isQuotableReferenceSource,
+  isWorkbenchFileQuotable,
+  quotableWorkbenchFileIds,
+  type QuotableWorkbenchFileInput,
+} from './workbench-file-quotable.ts';
+
 export class WorkbenchFileError extends Error {
   constructor(
     readonly code:

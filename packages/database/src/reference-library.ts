@@ -37,6 +37,7 @@ import {
 } from './artifact-review.ts';
 import { businessDeliverablePredicate } from './organization-dashboard.ts';
 import { brandMediaAiObject } from './brand-media/account-root.ts';
+import { isCommittedBrandMediaExportDeliverable } from './brand-media/export-record.ts';
 import {
   accountRunRootScope,
   isDEntryNativeDeliveryAttempt,
@@ -243,7 +244,14 @@ export async function referenceSourceAccess(
         };
     if (!access.canRead || (maintain && !access.canMaintain))
       throw new DataAccessError('not_found');
-    return { source: s, ownership, access, legacy, publication };
+    return {
+      source: s,
+      ownership,
+      access,
+      legacy,
+      publication,
+      bound: false,
+    };
   }
   const baseAccess = sharedReader
     ? sharedReader.access(ownership)
@@ -260,6 +268,7 @@ export async function referenceSourceAccess(
         : access,
     legacy,
     publication: null,
+    bound: !!boundAccess,
   };
 }
 
@@ -357,9 +366,11 @@ export function projectReferenceReadCapabilities(
   available: boolean,
   publication: boolean,
   r: postgres.Row,
+  bound = false,
 ) {
   return referenceReadCapabilities({
     publication,
+    bound,
     available,
     textReady: r.state === 'ready',
     definition: r.definition,
@@ -394,6 +405,7 @@ export function projectReferenceRevision(
     s.status === 'active' && r.file_available,
     !!publication,
     r,
+    bound,
   );
   return ReferenceRevisionSchema.parse({
     sourceId: s.id,
@@ -830,6 +842,11 @@ export async function prepareReferenceUpload(
     throw new ReferenceLibraryError('invalid_content');
   const checksum =
     `sha256:${createHash('sha256').update(bytes).digest('hex')}` as StorageObject['checksum'];
+  // Inspect bound workbench captures outside PostgreSQL locks so valid static
+  // PNG/JPEG images and ZIP archives record immutable container facts.
+  const boundImageFacts = binding ? inspectReferenceImage(bytes) : null;
+  const boundArchiveFacts =
+    binding && !boundImageFacts ? await inspectReferenceArchive(bytes) : null;
   const ownership = referenceOwnership(context, v);
   const requestInput = {
     ...metadata,
@@ -897,6 +914,14 @@ export async function prepareReferenceUpload(
       checksum,
       bytes.length,
       requestInput,
+      undefined,
+      undefined,
+      binding
+        ? {
+            imageFacts: boundImageFacts,
+            archiveFacts: boundArchiveFacts,
+          }
+        : undefined,
     );
     if (binding)
       await tx`insert into allrice_workbench_reference_bindings(source_id,origin_object_id,organization_id)
@@ -982,6 +1007,10 @@ async function reserveReferenceFile(
     imageFacts?: ReturnType<typeof inspectReferenceImage>;
     archiveFacts?: Awaited<ReturnType<typeof inspectReferenceArchive>>;
   },
+  facts?: {
+    imageFacts?: ReturnType<typeof inspectReferenceImage>;
+    archiveFacts?: Awaited<ReturnType<typeof inspectReferenceArchive>>;
+  },
 ) {
   const description = publication?.description ?? (v.purpose || '企业资料');
   let source: SourceRow,
@@ -1050,6 +1079,8 @@ async function reserveReferenceFile(
     },
     tx,
   );
+  const archiveFacts = publication?.archiveFacts ?? facts?.archiveFacts ?? null;
+  const imageFacts = publication?.imageFacts ?? facts?.imageFacts ?? null;
   const definition = {
     schemaVersion: 1,
     sourceKind: 'managed',
@@ -1059,12 +1090,8 @@ async function reserveReferenceFile(
     updatePolicy: 'manual',
     citationRequired: true,
     allowedScopes: [v.scope === 'personal' ? 'user' : 'organization'],
-    ...(publication?.archiveFacts
-      ? { referenceArchiveFacts: publication.archiveFacts }
-      : {}),
-    ...(publication?.imageFacts
-      ? { referenceImageFacts: publication.imageFacts }
-      : {}),
+    ...(archiveFacts ? { referenceArchiveFacts: archiveFacts } : {}),
+    ...(imageFacts ? { referenceImageFacts: imageFacts } : {}),
   };
   const digest = `sha256:${createHash('sha256')
     .update(
@@ -1207,12 +1234,13 @@ export async function completeReferenceUpload(
   qualification?: ReferenceWriteQualification,
 ) {
   const c = scoped(context, workspaceId);
+  const parsedRevisionId = UuidSchema.parse(revisionId);
   await getDatabase().begin(async (tx) => {
     qualification?.signal?.throwIfAborted();
     await readContentPrincipal(c, tx, true);
     await qualification?.requireCurrentAccess(tx);
     const [r] =
-      await tx`select knowledge_source_id,file_object_id,created_by,source_artifact_version_id from allrice_knowledge_revisions where id=${UuidSchema.parse(revisionId)}`;
+      await tx`select knowledge_source_id,file_object_id,created_by,source_artifact_version_id,definition from allrice_knowledge_revisions where id=${parsedRevisionId}`;
     if (!r || r.created_by !== c.actor.id)
       throw new DataAccessError('not_found');
     const [file] =
@@ -1225,7 +1253,7 @@ export async function completeReferenceUpload(
       tx,
       true,
     );
-    const { source } = await pendingReferenceUploadAccess(
+    const { source, bound: isBound } = await pendingReferenceUploadAccess(
       c,
       { knowledge_source_id: r.knowledge_source_id, created_by: r.created_by },
       tx,
@@ -1233,7 +1261,28 @@ export async function completeReferenceUpload(
     );
     if (source.status !== 'active') throw new DataAccessError('not_found');
     qualification?.signal?.throwIfAborted();
-    await tx`update allrice_storage_objects set state='ready',updated_at=clock_timestamp() where id=${r.file_object_id} and state='pending'`;
+    const [promoted] = await tx<
+      { checksum: string; size_bytes: number | string }[]
+    >`update allrice_storage_objects set state='ready',updated_at=clock_timestamp() where id=${r.file_object_id} and state='pending' returning checksum,size_bytes`;
+    if (promoted) {
+      const capabilities = referenceReadCapabilities({
+        publication: !!source.publication_kind,
+        bound: isBound,
+        available: true,
+        textReady: false,
+        definition: r.definition,
+        checksum: promoted.checksum,
+        sizeBytes: Number(promoted.size_bytes),
+      });
+      if (capabilities.image || capabilities.archive) {
+        // Verified static PNG/JPEG images and ZIP archives need no background
+        // text extraction; transition them atomically with object readiness so
+        // the text processor does not mark them unsupported.
+        await tx`update allrice_knowledge_processing
+          set state='ready',failure=null,lease_token=null,lease_until=null,updated_at=clock_timestamp()
+          where revision_id=${parsedRevisionId} and state='saved'`;
+      }
+    }
   });
 }
 
@@ -1248,7 +1297,8 @@ async function requireReferenceArtifact(
   const [candidate] =
     await tx`select session_id from allrice_deliverable_versions
     where id=${versionId} and organization_id=${context.organizationId} and workspace_id=${context.workspaceId} and owner_id=${context.actor.id} and platform_test_run_id is null`;
-  if (!candidate) throw new ReferenceLibraryError('source_unavailable');
+  if (!candidate?.session_id)
+    throw new ReferenceLibraryError('source_unavailable');
   await assertWorkbenchSession(
     tx,
     context,
@@ -1256,9 +1306,9 @@ async function requireReferenceArtifact(
     false,
     lock ? 'share' : false,
   );
-  // A 4.0 delivery is backed by the original native Run and capture step.
-  // The root's birth release and the Run's release can differ after an
-  // employee upgrade. Match the persistent root and employee instance.
+  // A 4.0 delivery is backed by either the original native Run + capture step
+  // or a committed BrandMedia export receipt. The root's birth release and the
+  // Run's release can differ after an employee upgrade.
   const [valid] = await readPublicationArtifactEvidence(
     tx,
     context,
@@ -1279,12 +1329,25 @@ function readPublicationArtifactEvidence(
   return tx<
     {
       id: string;
+      object_id: string;
+      series_id: string;
+      session_id: string;
+      file_name: string;
+      format: string;
+      media_type: string;
+      size_bytes: number | string;
+      checksum: string;
       generation: string;
       account_attributed: boolean;
       native_prompt: unknown;
       native_attempt: unknown;
+      brand_media_export_record: unknown;
     }[]
-  >`select dv.id, t.execution_generation as generation,b.run_id is not null as account_attributed,r.execution_spec as native_prompt,e.payload as native_attempt
+  >`select dv.id,dv.object_id,dv.series_id,dv.session_id,dv.file_name,dv.format,
+      o.media_type,o.size_bytes,o.checksum,
+      t.execution_generation as generation,b.run_id is not null as account_attributed,
+      r.execution_spec as native_prompt,e.payload as native_attempt,
+      bcr.response as brand_media_export_record
     from allrice_deliverable_versions dv
     join allrice_storage_objects o on o.id=dv.object_id and o.organization_id=dv.organization_id and o.workspace_id=dv.workspace_id and o.owner_id=dv.owner_id
     join allrice_chat_sessions t on t.id=dv.session_id and t.organization_id=dv.organization_id and t.workspace_id=dv.workspace_id and t.owner_id=dv.owner_id
@@ -1295,6 +1358,45 @@ function readPublicationArtifactEvidence(
     left join allrice_run_events e on e.run_id=r.id and e.organization_id=r.organization_id
       and e.workspace_id=r.workspace_id and e.id::text=a.provenance->>'stepId' and e.event_type='step.started'
     left join allrice_d_entry_business_run_origins b on b.run_id=r.id
+    left join lateral (
+      select bme.metadata->>'brandMediaExportRequestKey' as request_key,
+        bme.metadata->>'brandMediaExportInputDigest' as input_digest
+      from allrice_audit_events bme
+      where t.execution_generation='4.0'
+        and a.version_id is null
+        and dv.version=1
+        and o.category='exports'
+        and o.immutable
+        and bme.organization_id=dv.organization_id
+        and bme.workspace_id=dv.workspace_id
+        and bme.actor_id=dv.owner_id
+        and bme.resource_type='storage_object'
+        and bme.resource_id=o.id
+        and bme.action='artifact.native_delivery.reserve'
+        and bme.decision='allowed'
+        and bme.reason='brand_media_article_export'
+        and bme.occurred_at>=o.created_at - interval '1 minute'
+        and bme.occurred_at<=o.created_at + interval '1 minute'
+        and bme.metadata->>'brandMediaExportInstanceId'=coalesce(t.employee_instance_id,t.employee_assignment_id)::text
+        and bme.metadata->>'brandMediaExportRequestKey' like 'brand-media:%'
+      order by bme.occurred_at desc,bme.id desc
+      limit 1
+    ) bme on true
+    left join lateral (
+      select bcr.response
+      from allrice_brand_content_requests bcr
+      where bme.request_key is not null
+        and bcr.organization_id=dv.organization_id
+        and bcr.workspace_id=dv.workspace_id
+        and bcr.owner_id=dv.owner_id
+        and bcr.instance_id=coalesce(t.employee_instance_id,t.employee_assignment_id)
+        and bcr.request_id=bme.request_key
+        and bcr.input_digest=bme.input_digest
+        and bcr.authority='user'
+        and bcr.response ? 'receipt'
+        and bcr.response ? 'frozenSources'
+      limit 1
+    ) bcr on true
     where dv.id=any(${[...versionIds]}::uuid[]) and dv.organization_id=${context.organizationId} and dv.workspace_id=${context.workspaceId} and dv.owner_id=${context.actor.id}
       and dv.platform_test_run_id is null and o.state='ready' and o.deleted_at is null and (o.retention_until is null or o.retention_until>clock_timestamp())
       and ${businessDeliverablePredicate(tx)}
@@ -1317,20 +1419,33 @@ function readPublicationArtifactEvidence(
             or ${accountRunRootScope(tx, true)}
           )
         )
+        or (t.execution_generation='4.0'
+          and a.version_id is null
+          and dv.version=1
+          and o.category='exports'
+          and o.immutable
+          and not ${brandMediaAiObject(tx, 'o')}
+          and bcr.response is not null
+        )
       )
+    order by dv.id
     ${lock ? tx`for share of dv,o` : tx``}`;
 }
 
 function validPublicationArtifact(
   row: Awaited<ReturnType<typeof readPublicationArtifactEvidence>>[number],
 ) {
-  return (
-    row.generation !== '4.0' ||
-    isDEntryNativeDeliveryAttempt(
-      row.native_prompt,
-      row.native_attempt,
-      row.account_attributed,
-    )
+  if (row.generation !== '4.0') return true;
+  if (row.brand_media_export_record !== null) {
+    return isCommittedBrandMediaExportDeliverable(
+      row.brand_media_export_record,
+      row,
+    );
+  }
+  return isDEntryNativeDeliveryAttempt(
+    row.native_prompt,
+    row.native_attempt,
+    row.account_attributed,
   );
 }
 
