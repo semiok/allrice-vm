@@ -70,6 +70,13 @@
   color: var(--dsw-static-neutral-00);
 }
 
+.button[data-size='sm'] {
+  --ar-workbench-height: 32px;
+  font: var(--ar-font-caption);
+  font-weight: var(--ar-font-weight-medium);
+  white-space: nowrap;
+}
+
 :global([data-ds-dark-theme]) .button[data-variant='default'] {
   --ar-workbench-edge: var(--dsw-static-neutral-bluish-600);
 }
@@ -647,12 +654,13 @@
     min-block-size: 44px;
   }
 
-  .dialogBody span:has(> input:not([type='checkbox']):not([type='radio'])) {
-    height: auto;
+  :where(
+    .dialogBody span:has(> input:not([type='checkbox']):not([type='radio']))
+  ) {
     min-block-size: 40px;
   }
 
-  .dialogBody input:not([type='checkbox']):not([type='radio']) {
+  :where(.dialogBody input:not([type='checkbox']):not([type='radio'])) {
     align-self: stretch;
     min-block-size: 40px;
   }

@@ -30,8 +30,26 @@
 }
 
 .add {
+  flex: none;
   font: var(--ar-font-caption);
   font-weight: var(--ar-font-weight-medium);
+  white-space: nowrap;
+}
+
+/* MET-224: compact plugin Open matches Add geometry with solid primary contrast. */
+.pluginOpen {
+  flex: none;
+  background: var(--dsw-static-neutral-bluish-1000);
+  color: var(--dsw-static-neutral-00);
+}
+
+.pluginOpen::before {
+  content: none;
+}
+
+.pluginOpen:hover:not(:disabled),
+.pluginOpen:active:not(:disabled) {
+  background: var(--dsw-static-neutral-800);
 }
 
 .description {

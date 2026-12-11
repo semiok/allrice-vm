@@ -35,8 +35,8 @@
   width: 28px;
   height: 28px;
   border-radius: var(--ar-radius-sm);
-  font-size: var(--dsw-font-xs-13-font-size);
-  font-weight: 600;
+  font: var(--ar-font-caption);
+  font-weight: var(--ar-font-weight-strong);
   line-height: inherit;
 }
 
@@ -63,9 +63,22 @@
   white-space: nowrap;
 }
 
-.add {
+.panel .add {
   flex: none;
+  border: 1px solid var(--dsw-alias-border-l3);
+  background: var(--dsw-alias-bg-layer-1);
   white-space: nowrap;
+}
+
+.panel .add:hover:not(:disabled),
+.panel .confirm:hover:not(:disabled),
+.panel .remove:hover:not(:disabled) {
+  background: var(--dsw-alias-interactive-bg-hover-solid);
+}
+
+.panel :is(.open, .add, .confirm, .remove, .inlineAction)::before,
+.panel .pagination button::before {
+  content: none;
 }
 
 .body {
@@ -126,10 +139,6 @@
   font: inherit;
 }
 
-.panel .open::before {
-  display: none;
-}
-
 .dot {
   display: inline-block;
   flex: none;
@@ -163,6 +172,8 @@
 
 .panel .confirm {
   flex: none;
+  border: 1px solid var(--dsw-alias-border-l3);
+  background: var(--dsw-alias-bg-layer-1);
   padding-inline: var(--ar-space-2);
   font: var(--ar-font-caption);
   white-space: nowrap;

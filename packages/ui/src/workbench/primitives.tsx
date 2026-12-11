@@ -2,13 +2,13 @@
 
 import { Button as BaseButton } from '@base-ui/react/button';
 import { Switch as BaseSwitch } from '@base-ui/react/switch';
-import { Tabs as BaseTabs } from '@base-ui/react/tabs';
 import { forwardRef, type ComponentPropsWithRef, type ReactNode } from 'react';
 import { classes } from './class-name';
 import styles from './workbench.module.css';
 
 export interface ButtonProps extends ComponentPropsWithRef<typeof BaseButton> {
   variant?: 'outline' | 'ghost' | 'installed' | 'default';
+  size?: 'md' | 'sm';
   tone?: 'neutral' | 'danger';
   loading?: boolean;
   startIcon?: ReactNode;
@@ -19,6 +19,7 @@ export const Button = forwardRef<HTMLElement, Omit<ButtonProps, 'ref'>>(
   function Button(
     {
       variant = 'default',
+      size,
       tone = 'neutral',
       loading = false,
       disabled,
@@ -41,6 +42,7 @@ export const Button = forwardRef<HTMLElement, Omit<ButtonProps, 'ref'>>(
         aria-busy={loading || props['aria-busy']}
         data-slot="workbench-button"
         data-variant={variant}
+        data-size={size}
         data-tone={tone}
         className={classes(styles.button, className)}
       >
@@ -100,38 +102,6 @@ export function Switch({
     </BaseSwitch.Root>
   );
 }
-
-export const Tabs = BaseTabs.Root;
-
-export function TabsList({
-  className,
-  activateOnFocus = false,
-  ...props
-}: ComponentPropsWithRef<typeof BaseTabs.List>) {
-  return (
-    <BaseTabs.List
-      {...props}
-      activateOnFocus={activateOnFocus}
-      data-slot="workbench-tabs-list"
-      className={classes(styles.tabsList, className)}
-    />
-  );
-}
-
-export function TabsTrigger({
-  className,
-  ...props
-}: ComponentPropsWithRef<typeof BaseTabs.Tab>) {
-  return (
-    <BaseTabs.Tab
-      {...props}
-      data-slot="workbench-tabs-trigger"
-      className={classes(styles.tab, className)}
-    />
-  );
-}
-
-export const TabsContent = BaseTabs.Panel;
 
 type Tone = 'neutral' | 'danger';
 

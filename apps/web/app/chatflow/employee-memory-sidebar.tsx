@@ -22,7 +22,6 @@ import {
 } from '@allrice/ui/workbench';
 import {
   IconCloseOutlineRegular,
-  IconPlusOutlineRegular,
   Input,
 } from '@deepseek-ai/dsh-client-ui-primitives';
 import {
@@ -443,7 +442,17 @@ function Sidebar(props: Props) {
                   disabled={busy || !available}
                   onClick={() => askDelete(row)}
                 >
-                  <IconCloseOutlineRegular size={14} />
+                  <svg
+                    width="14"
+                    height="14"
+                    viewBox="0 0 16 16"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1"
+                    aria-hidden="true"
+                  >
+                    <path d="M2.5 2.5L13.5 13.5M13.5 2.5L2.5 13.5" />
+                  </svg>
                 </IconButton>
               </>
             )}
@@ -467,8 +476,21 @@ function Sidebar(props: Props) {
         <Button
           type="button"
           variant="outline"
+          size="sm"
           className={css.add}
-          startIcon={<IconPlusOutlineRegular size={14} />}
+          startIcon={
+            <svg
+              width="14"
+              height="14"
+              viewBox="0 0 16 16"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1"
+              aria-hidden="true"
+            >
+              <path d="M8 2V14M2 8H14" />
+            </svg>
+          }
           disabled={busy || full || !available}
           onClick={() => edit(null)}
         >

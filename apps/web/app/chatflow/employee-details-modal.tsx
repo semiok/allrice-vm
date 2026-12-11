@@ -199,14 +199,16 @@ export function EmployeeDetailsModal({
             <DialogTitle className={css.dialogTitle}>
               {subview?.title ?? title}
             </DialogTitle>
-            <IconButton
-              ref={onBack ? undefined : dismiss}
-              aria-label="关闭"
-              disabled={closeDisabled}
-              onClick={onClose}
-            >
-              <IconCloseOutlineRegular size={16} />
-            </IconButton>
+            {!onBack && (
+              <IconButton
+                ref={dismiss}
+                aria-label="关闭"
+                disabled={closeDisabled}
+                onClick={onClose}
+              >
+                <IconCloseOutlineRegular size={16} />
+              </IconButton>
+            )}
           </DialogHeader>
           {form ? (
             children

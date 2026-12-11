@@ -254,7 +254,15 @@ function EmployeePublicationPanel({
   );
 }
 
-const deniedAbortSignal = AbortSignal.abort();
+let cachedDeniedAbortSignal: AbortSignal | undefined;
+function getDeniedAbortSignal(): AbortSignal {
+  if (!cachedDeniedAbortSignal) {
+    const controller = new AbortController();
+    controller.abort();
+    cachedDeniedAbortSignal = controller.signal;
+  }
+  return cachedDeniedAbortSignal;
+}
 
 function employeePanelView(
   {
@@ -423,7 +431,7 @@ function employeePanelView(
                   ...headers,
                   'x-allrice-expected-viewer-id': viewerId,
                 }}
-                signal={workflowQuery.denied ? deniedAbortSignal : signal}
+                signal={workflowQuery.denied ? getDeniedAbortSignal() : signal}
                 ownerSignal={binding.signal}
                 queryScope={workflowQuery.queryScope}
                 onStart={async (scene, requireCurrent) => {

@@ -85,6 +85,7 @@ function Manager(props: Props & { writes: MemoryWriteStore }) {
   const ownedDrafts = props.drafts ?? localDrafts;
   const alive = useRef(true);
   const active = useRef(props.active !== false);
+  const unconfirmedRollbacks = useRef<Set<() => Promise<void>>>(new Set());
   const source = useRef({});
   const client = useMemo(
     () =>
@@ -150,10 +151,18 @@ function Manager(props: Props & { writes: MemoryWriteStore }) {
     moreFailed,
     accessRevision,
   } = useSyncExternalStore(list.subscribe, list.getSnapshot, list.getSnapshot);
-  useEffect(() => {
+  useLayoutEffect(() => {
     alive.current = true;
+    const rollbacks = unconfirmedRollbacks.current;
     return () => {
       alive.current = false;
+      // Never leave an unconfirmed optimistic mutation as committed state after
+      // the originating tab unmounts; the in-flight HTTP receipt will still
+      // notify the new tab once the server acknowledges the write.
+      for (const rollback of [...rollbacks].reverse()) {
+        void rollback();
+      }
+      rollbacks.clear();
     };
   }, []);
   useLayoutEffect(() => {
@@ -317,6 +326,7 @@ function Manager(props: Props & { writes: MemoryWriteStore }) {
     } else if (!props.pageWrites && intent.action === 'remove') {
       rollback = list.optimisticRemove(intent.row);
     }
+    if (rollback) unconfirmedRollbacks.current.add(rollback);
     try {
       if (props.pageWrites)
         await props.pageWrites.mutate(intent, assertTab, source.current);
@@ -330,6 +340,7 @@ function Manager(props: Props & { writes: MemoryWriteStore }) {
         else await writer[intent.action](intent.row);
       }
     } catch (cause) {
+      if (rollback) unconfirmedRollbacks.current.delete(rollback);
       // Only a verified 201/200/204 receipt resolves.
       if (cause instanceof MemoryAccessLost) {
         // A denied mutation can leave the record readable. Recheck current
@@ -354,6 +365,7 @@ function Manager(props: Props & { writes: MemoryWriteStore }) {
       }
       throw cause;
     }
+    if (rollback) unconfirmedRollbacks.current.delete(rollback);
     // The document owns write receipts across tab visits. A newer tab in the
     // same document must refresh even after the tab that sent the write closed.
     if (

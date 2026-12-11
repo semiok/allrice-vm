@@ -23,6 +23,7 @@ export function EmployeeCapabilityAddButton({
     <Button
       type="button"
       variant="outline"
+      size="sm"
       className={css.add}
       disabled={disabled}
       startIcon={
@@ -238,9 +239,13 @@ export function EmployeePluginOpenLink({
   const icon = !compact ? (
     <IconRightUpOutlineRegular size={14} aria-hidden="true" />
   ) : undefined;
+  const compactSize = compact ? 'sm' : undefined;
+  const compactClass = compact ? css.pluginOpen : undefined;
   return disabled ? (
     <Button
       ref={buttonRef}
+      size={compactSize}
+      className={compactClass}
       aria-label={`${children} ${pluginName}`}
       endIcon={icon}
       disabled
@@ -250,6 +255,8 @@ export function EmployeePluginOpenLink({
   ) : onOpen ? (
     <Button
       ref={buttonRef}
+      size={compactSize}
+      className={compactClass}
       onClick={onOpen}
       aria-label={`${children} ${pluginName}`}
       endIcon={icon}
@@ -259,9 +266,12 @@ export function EmployeePluginOpenLink({
   ) : (
     <Button
       variant="default"
+      size={compactSize}
       nativeButton={false}
       endIcon={icon}
-      className={css.primaryLink}
+      className={
+        compact ? `${css.primaryLink} ${css.pluginOpen}` : css.primaryLink
+      }
       render={(props) => (
         <a
           {...props}

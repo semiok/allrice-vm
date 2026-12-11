@@ -448,7 +448,7 @@ suite('U1 employee persona card', () => {
             await editor
               .getByRole('button', { name: '关闭', exact: true })
               .count(),
-          ).toBe(1);
+          ).toBe(0);
           const name = editor.getByRole('textbox', {
             name: '名字',
             exact: true,
@@ -595,8 +595,8 @@ suite('U1 employee persona card', () => {
       await expect.poll(() => state.writes.length).toBe(1);
       expect(
         await editor.getByRole('button', { name: '关闭', exact: true }).count(),
-      ).toBe(1);
-      for (const label of ['返回员工详情', '关闭', '取消'])
+      ).toBe(0);
+      for (const label of ['返回员工详情', '取消'])
         expect(
           await editor
             .getByRole('button', { name: label, exact: true })
@@ -667,7 +667,7 @@ suite('U1 employee persona card', () => {
       await editor.waitFor();
       expect(
         await editor.getByRole('button', { name: '关闭', exact: true }).count(),
-      ).toBe(1);
+      ).toBe(0);
       await editor
         .getByRole('button', { name: '返回员工详情', exact: true })
         .focus();
@@ -719,7 +719,7 @@ suite('U1 employee persona card', () => {
       await editor.getByRole('alert').waitFor();
       expect(
         await editor.getByRole('button', { name: '关闭', exact: true }).count(),
-      ).toBe(1);
+      ).toBe(0);
       expect(await editor.getByRole('textbox').count()).toBe(0);
       await editor
         .getByRole('button', { name: '返回员工详情', exact: true })

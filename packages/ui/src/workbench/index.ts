@@ -6,12 +6,9 @@ export {
   IconButton,
   StatusNotice,
   Switch,
-  Tabs,
-  TabsContent,
-  TabsList,
-  TabsTrigger,
   type ButtonProps,
 } from './primitives';
+export { Tabs, TabsContent, TabsList, TabsTrigger } from './tabs';
 export {
   Dialog,
   DialogBody,

@@ -8,7 +8,7 @@ import { chromium, type Browser, type Page } from 'playwright-core';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { startInstalledProfile } from './installed-profile';
 import { writeEmployeePanelsFixture } from './employee-panels-fixture';
-import { writeEmployeePanelsBaseline } from './employee-panels-baseline';
+import { writeCurrentEmployeePanelsReference } from './employee-panels-baseline';
 import { panelsClock } from './fixtures/employee-panels/data';
 import type {} from './fixtures/employee-panels/client';
 import {
@@ -31,7 +31,6 @@ import {
   captureApprovedMemoryToolbarReference,
   comparePanelsOriginContent,
   cropPanelsOriginFrame,
-  rev2LightMemoryAvatarDifferences,
   type CapturedPanelPngs,
 } from './employee-panels-reference-origin';
 import {
@@ -633,12 +632,12 @@ suite(
       }
       try {
         const fixture = await writeEmployeePanelsFixture(out),
-          baselinePath = await writeEmployeePanelsBaseline(out),
+          baselinePath = await writeCurrentEmployeePanelsReference(out),
           html = await readFile(baselinePath, 'utf8');
         await save('baseline-transport.json', {
           htmlSha256: sha(html),
           source:
-            'unmodified writeEmployeePanelsBaseline output; original bytes fulfilled',
+            'unmodified writeCurrentEmployeePanelsReference output; original bytes fulfilled',
         });
         const dom = await build({
           entryPoints: [
@@ -904,7 +903,7 @@ suite(
             differences.filter(
               (row) => !row.field.endsWith('.--dsw-corner-shape'),
             ),
-          ).toEqual(rev2LightMemoryAvatarDifferences);
+          ).toEqual([]);
           phaseRecords.push({
             phase: label,
             mode,
