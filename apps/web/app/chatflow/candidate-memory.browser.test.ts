@@ -2482,10 +2482,9 @@ suite('candidate memory: real auth/API/PG + both product hosts', () => {
         await rowDelete.click();
         await shot('delete-row');
         expect(httpWrites.length).toBe(before);
-        await dialog()
-          .filter({ hasText: '确认删除这条记忆？' })
-          .locator('..')
-          .locator(':scope > [aria-hidden="true"]')
+        await ui.page
+          .locator('[data-slot="workbench-dialog-backdrop"]')
+          .last()
           .click({ position: { x: 4, y: 4 } });
         expect(
           await rowDelete.evaluate((node) => node === document.activeElement),

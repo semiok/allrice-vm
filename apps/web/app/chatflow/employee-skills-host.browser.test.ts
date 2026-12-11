@@ -1210,7 +1210,7 @@ suite('U1 scoped employee Skill HTTP host candidate', () => {
             .waitFor();
           const actual = await paint(dialog(f.page));
           expect(actual.box.width).toBe(
-            width === 390 ? actual.root.width - 40 : 408,
+            width === 390 ? actual.root.width - 32 : 432,
           );
           expect(actual.box.x + actual.box.width / 2).toBe(
             actual.root.x + actual.root.width / 2,

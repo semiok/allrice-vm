@@ -145,6 +145,13 @@ function Sidebar(props: Props) {
   const deleteCancel = useRef<HTMLButtonElement>(null);
   const detailDelete = useRef<HTMLButtonElement>(null);
   const dialogPopup = useRef<HTMLDivElement | null>(null);
+  const openerRef = useRef<HTMLElement | null>(null);
+  const captureOpener = () => {
+    if (!selected && !editing && typeof document !== 'undefined') {
+      const current = document.activeElement;
+      if (current instanceof HTMLElement) openerRef.current = current;
+    }
+  };
   const deleteTitle = useId();
   const deleteTarget = useId();
   const deleteDescription = `${deleteTitle} ${deleteTarget}`;
@@ -269,6 +276,7 @@ function Sidebar(props: Props) {
       ?.focus({ preventScroll: true });
   }, [dialogOpen, editing]);
   async function read(row: MemorySidebarRow) {
+    captureOpener();
     readController.current?.abort();
     const controller = new AbortController();
     readController.current = controller;
@@ -296,6 +304,7 @@ function Sidebar(props: Props) {
   }
   function edit(value: MemorySidebarDetail | null) {
     if (drafts.isSaving?.(value)) return;
+    captureOpener();
     const draft = draftFor(value);
     editDraft.current = draft ?? null;
     readController.current?.abort();
@@ -347,6 +356,7 @@ function Sidebar(props: Props) {
     }
   }
   function askDelete(row: MemorySidebarRow) {
+    captureOpener();
     setError('');
     setDeleting({ row, fromDetail: selected !== null });
     if (!selected) setSelected(row);
@@ -535,6 +545,7 @@ function Sidebar(props: Props) {
       </div>
       <Dialog
         open={dialogOpen}
+        modal="trap-focus"
         disablePointerDismissal={dialogBlocked}
         onOpenChange={(open, event) => {
           if (open) return;
@@ -556,7 +567,7 @@ function Sidebar(props: Props) {
               : (shown?.summary ?? '记忆')
           }
           aria-labelledby={undefined}
-          size={deleting ? 'confirm' : 'default'}
+          size={deleting ? 'compact' : 'default'}
           initialFocus={() =>
             (deleting
               ? deleteCancel.current
@@ -565,6 +576,9 @@ function Sidebar(props: Props) {
                     '[data-modal-autofocus]',
                   )
                 : null) ?? true
+          }
+          finalFocus={() =>
+            openerRef.current?.isConnected ? openerRef.current : true
           }
         >
           <DialogHeader
@@ -763,7 +777,7 @@ function Sidebar(props: Props) {
                   <p role="status" className={css.reading}>
                     正在读取记忆…
                   </p>
-                ) : error ? (
+                ) : selected && error ? (
                   <p role="alert" className={css.message}>
                     {error}{' '}
                     <Button

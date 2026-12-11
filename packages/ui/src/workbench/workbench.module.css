@@ -1,6 +1,6 @@
-.button,
-.selectTrigger,
-.tab {
+.button[data-slot='workbench-button'],
+.selectTrigger[data-slot='workbench-select-trigger'],
+.tab[data-slot='workbench-tab'] {
   --ar-workbench-height: 32px;
   --ar-workbench-fill: var(--dsw-alias-bg-layer-1);
   --ar-workbench-hover: var(--dsw-alias-interactive-bg-hover-solid);
@@ -18,7 +18,7 @@
   border-radius: var(--dsw-radius-md);
   background: transparent;
   color: var(--dsw-alias-label-primary);
-  font: var(--dsw-font-s-14);
+  font: var(--ar-font-body, var(--dsw-font-s-14));
   cursor: pointer;
 }
 
@@ -280,7 +280,7 @@
   background: var(--dsw-alias-bg-layer-2);
   box-shadow: var(--dsw-elevation-prominent);
   color: var(--dsw-alias-label-primary);
-  font: var(--dsw-font-s-14);
+  font: var(--ar-font-body, var(--dsw-font-s-14));
   transition: opacity 140ms ease-out;
 }
 
@@ -366,7 +366,7 @@
   background: var(--dsw-alias-bg-layer-2);
   box-shadow: var(--dsw-elevation-prominent);
   color: var(--dsw-alias-label-primary);
-  font: var(--dsw-font-s-14);
+  font: var(--ar-font-body, var(--dsw-font-s-14));
   transition: opacity 100ms ease-out;
 }
 

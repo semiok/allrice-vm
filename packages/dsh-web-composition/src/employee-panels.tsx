@@ -397,10 +397,10 @@ function employeePanelView(
                 signal={signal}
                 ownerSignal={binding.signal}
                 queryScope={(() => {
-                  if (!ctx.allriceWorkbenchQueries || signal.aborted)
-                    return undefined;
+                  const queries = ctx.get?.('allriceWorkbenchQueries');
+                  if (!queries || signal.aborted) return undefined;
                   try {
-                    return ctx.allriceWorkbenchQueries.openEmployeeScope(
+                    return queries.openEmployeeScope(
                       workspaceId,
                       selection.employeeInstanceId,
                       'employee',

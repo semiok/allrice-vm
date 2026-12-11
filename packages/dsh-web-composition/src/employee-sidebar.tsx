@@ -158,6 +158,7 @@ export function EmployeeSidebar({
     : undefined;
   const EmployeePlugins = port.EmployeePlugins;
   const workspace = snapshot?.tree.workspace;
+  const workbenchQueries = ctx.get?.('allriceWorkbenchQueries');
   const management = useEmployeeSidebarManagement(
     workspace ?? null,
     port.management,
@@ -177,10 +178,10 @@ export function EmployeeSidebar({
           />
         )
       : undefined,
-    workspace && ctx.allriceWorkbenchQueries
+    workspace && workbenchQueries
       ? (employeeInstanceId) => {
           try {
-            return ctx.allriceWorkbenchQueries?.openEmployeeScope(
+            return workbenchQueries.openEmployeeScope(
               workspace.workspaceId,
               employeeInstanceId,
               'employee',

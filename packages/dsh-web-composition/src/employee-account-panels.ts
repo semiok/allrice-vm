@@ -303,9 +303,10 @@ export function bindEmployeeAccountPanels(
     if (!employee) {
       const lifetime = new AbortController();
       let queryScope: WorkbenchQueryScope | undefined;
-      if (!signal.aborted && ctx.allriceWorkbenchQueries) {
+      const workbenchQueries = ctx.get?.('allriceWorkbenchQueries');
+      if (!signal.aborted && workbenchQueries) {
         try {
-          queryScope = ctx.allriceWorkbenchQueries.openEmployeeScope(
+          queryScope = workbenchQueries.openEmployeeScope(
             workspaceId,
             employeeInstanceId,
             'employee',

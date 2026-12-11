@@ -291,9 +291,9 @@ suite('U1 S1 standalone employee Skill display candidate', () => {
                 };
               }),
             ).toEqual({
-              minHeight: width < 700 ? '36px' : '32px',
-              padding: width < 700 ? '8px 10px' : '6px 10px',
-              borderRadius: '8px',
+              minHeight: width === 390 ? '44px' : '32px',
+              padding: '0px 12px',
+              borderRadius: '12px',
               fontSize: '12px',
               lineHeight: '18px',
               fontWeight: '500',

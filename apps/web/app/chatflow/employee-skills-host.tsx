@@ -213,7 +213,7 @@ export function EmployeeSkillLayerDialog({
         aria-modal="true"
         aria-label={layer.title}
         aria-labelledby={undefined}
-        size={layer.small ? 'confirm' : layer.detail ? 'wide' : 'default'}
+        size={layer.small ? 'compact' : layer.detail ? 'wide' : 'default'}
       >
         {layer.content}
       </DialogContent>

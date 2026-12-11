@@ -39,7 +39,11 @@ export const DialogContent = forwardRef<
   const target = container ?? inherited;
   return (
     <BaseDialog.Portal container={target}>
-      <BaseDialog.Backdrop className={styles.backdrop} data-tone={backdrop} />
+      <BaseDialog.Backdrop
+        data-slot="workbench-dialog-backdrop"
+        className={styles.backdrop}
+        data-tone={backdrop}
+      />
       <BaseDialog.Popup
         {...props}
         ref={ref}

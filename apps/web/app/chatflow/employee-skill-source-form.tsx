@@ -238,7 +238,7 @@ export function EmployeeSkillPage({
           </IconButton>
         }
       >
-        <DialogTitle>{title}</DialogTitle>
+        <h2 className={css.pageTitle}>{title}</h2>
       </DialogHeader>
       <DialogBody className={css.body}>{children}</DialogBody>
       {footer && <DialogFooter className={css.footer}>{footer}</DialogFooter>}

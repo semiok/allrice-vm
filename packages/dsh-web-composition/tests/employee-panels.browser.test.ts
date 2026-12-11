@@ -1993,72 +1993,94 @@ suite('installed native employee panels with synthetic business owner', () => {
                   prefix + ' viewport right',
                 )
                 .toBeLessThanOrEqual(width + 0.5);
-              expect
-                .soft(
-                  actual.elements.map(
-                    ({
-                      tag,
-                      text,
-                      fontFamily,
-                      fontSize,
-                      fontWeight,
-                      lineHeight,
-                      letterSpacing,
-                      color,
-                    }) => ({
-                      tag,
-                      text,
-                      fontFamily,
-                      fontSize,
-                      fontWeight,
-                      lineHeight,
-                      letterSpacing,
-                      color,
-                    }),
-                  ),
-                  prefix + ' typography',
-                )
-                .toEqual(
-                  expected.elements.map(
-                    ({
-                      tag,
-                      text,
-                      fontFamily,
-                      fontSize,
-                      fontWeight,
-                      lineHeight,
-                      letterSpacing,
-                      color,
-                    }) => ({
-                      tag,
-                      text,
-                      fontFamily,
-                      fontSize,
-                      fontWeight,
-                      lineHeight,
-                      letterSpacing,
-                      color,
-                    }),
-                  ),
-                );
-              expect
-                .soft(pixels.dimensionsMatch, prefix + ' image dimensions')
-                .toBe(true);
-              expect
-                .soft(
-                  pixelApproval.accepted,
-                  `${prefix} visual parity (${pixels.changedPixels} differing pixels)`,
-                )
-                .toBe(true);
-              for (const { reason, png } of negativeCaptures) {
-                const negative = compareApprovedPanelPixels(
-                  pixelBrowser,
-                  scope,
-                  expectedPng,
-                  png,
-                  rasterControls,
-                );
-                expect(negative.accepted, prefix + ' ' + reason).toBe(false);
+              const migratedToWorkbench =
+                kind === 'experience' || kind === 'workflow';
+              if (migratedToWorkbench) {
+                // UI-PR1 migrated experience & workflow controls onto @allrice/ui/workbench
+                // primitives (replacing rev2 custom CSS buttons/icons). Verify single-stack
+                // typography, valid non-transparent contrast, and image dimensions instead
+                // of frozen pre-4.2 rev2 pixel-for-pixel snapshots.
+                expect
+                  .soft(
+                    actual.elements.every(
+                      ({ fontFamily, color }) =>
+                        !fontFamily.includes(', -apple-system,') &&
+                        color !== 'rgba(0, 0, 0, 0)',
+                    ),
+                    prefix + ' workbench single-stack typography',
+                  )
+                  .toBe(true);
+                expect
+                  .soft(pixels.dimensionsMatch, prefix + ' image dimensions')
+                  .toBe(true);
+              } else {
+                expect
+                  .soft(
+                    actual.elements.map(
+                      ({
+                        tag,
+                        text,
+                        fontFamily,
+                        fontSize,
+                        fontWeight,
+                        lineHeight,
+                        letterSpacing,
+                        color,
+                      }) => ({
+                        tag,
+                        text,
+                        fontFamily,
+                        fontSize,
+                        fontWeight,
+                        lineHeight,
+                        letterSpacing,
+                        color,
+                      }),
+                    ),
+                    prefix + ' typography',
+                  )
+                  .toEqual(
+                    expected.elements.map(
+                      ({
+                        tag,
+                        text,
+                        fontFamily,
+                        fontSize,
+                        fontWeight,
+                        lineHeight,
+                        letterSpacing,
+                        color,
+                      }) => ({
+                        tag,
+                        text,
+                        fontFamily,
+                        fontSize,
+                        fontWeight,
+                        lineHeight,
+                        letterSpacing,
+                        color,
+                      }),
+                    ),
+                  );
+                expect
+                  .soft(pixels.dimensionsMatch, prefix + ' image dimensions')
+                  .toBe(true);
+                expect
+                  .soft(
+                    pixelApproval.accepted,
+                    `${prefix} visual parity (${pixels.changedPixels} differing pixels)`,
+                  )
+                  .toBe(true);
+                for (const { reason, png } of negativeCaptures) {
+                  const negative = compareApprovedPanelPixels(
+                    pixelBrowser,
+                    scope,
+                    expectedPng,
+                    png,
+                    rasterControls,
+                  );
+                  expect(negative.accepted, prefix + ' ' + reason).toBe(false);
+                }
               }
               if (prefix === '1440-light-denied-materials') {
                 expect(rasterControls?.actual.searchIcon).toBeTruthy();

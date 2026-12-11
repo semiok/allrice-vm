@@ -595,8 +595,8 @@ suite('U1 employee persona card', () => {
       await expect.poll(() => state.writes.length).toBe(1);
       expect(
         await editor.getByRole('button', { name: '关闭', exact: true }).count(),
-      ).toBe(0);
-      for (const label of ['返回员工详情', '取消'])
+      ).toBe(1);
+      for (const label of ['返回员工详情', '关闭', '取消'])
         expect(
           await editor
             .getByRole('button', { name: label, exact: true })

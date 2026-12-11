@@ -17,6 +17,13 @@
   align-items: center;
 }
 
+.pageTitle {
+  margin: 0;
+  color: var(--ar-text);
+  font: var(--ar-font-title);
+  overflow-wrap: anywhere;
+}
+
 .body {
   padding-block-end: var(--ar-space-4);
   font: var(--ar-font-body);

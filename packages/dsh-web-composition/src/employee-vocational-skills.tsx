@@ -147,9 +147,9 @@ export function bindEmployeeVocationalSkills(
   selection: EmployeeAccountSelection,
 ) {
   const cache = new VocationalPanelCache({
-    queryHub: ctx.allriceWorkbenchQueries,
+    queryHub: ctx.get?.('allriceWorkbenchQueries'),
     freshMs: 5 * 60_000,
-    lifetimeMs: 5 * 60_000,
+    lifetimeMs: 10 * 60_000,
   });
   const writes: EmployeeSkillWriteStore = new Map();
   const pendingPluginChanges = new Map<

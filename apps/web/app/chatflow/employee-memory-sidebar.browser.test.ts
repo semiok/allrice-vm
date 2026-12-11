@@ -604,9 +604,9 @@ suite('MET251 v10 memory sidebar presentation', () => {
               .click();
           else if (cancel === 'escape') await f.page.keyboard.press('Escape');
           else
-            await confirmation
-              .locator('..')
-              .locator(':scope > [aria-hidden="true"]')
+            await f.page
+              .locator('[data-slot="workbench-dialog-backdrop"]')
+              .last()
               .click({ position: { x: 4, y: 4 } });
           await confirmation.waitFor({ state: 'detached' });
           if (detail)

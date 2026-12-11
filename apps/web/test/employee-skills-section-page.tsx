@@ -312,6 +312,7 @@ function App() {
             skill={selected}
             canInstall={catalog.canInstall}
             onBack={() => setSelected(null)}
+            onClose={() => setSelected(null)}
             onUpdate={
               callbacks ? (skill) => record('update', skill) : undefined
             }
