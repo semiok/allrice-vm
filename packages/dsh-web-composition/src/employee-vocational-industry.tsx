@@ -561,7 +561,7 @@ export function EmployeeVocationalIndustry({
                 </div>
                 <p>{current.description}</p>
                 {current.packId && (
-                  <p className={css.meta}>
+                  <p className={css.muted}>
                     整包一体随公司开通自动安装并默认对全部员工启用；单员工可整包停用或恢复，不拆单条技能或环境。
                   </p>
                 )}
