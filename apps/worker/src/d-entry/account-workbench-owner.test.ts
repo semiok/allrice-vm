@@ -47,6 +47,10 @@ async function fixture(
   resumeRunningVm?: Parameters<
     typeof createStageAAccountWorkbenchOwner
   >[0]['resumeRunningVm'],
+  options?: {
+    reconnectGraceMs?: number;
+    nextCarrierRevoked?: () => AbortSignal;
+  },
 ) {
   const root: DEntryAccountWorkbenchRoot = {
     threadId: randomUUID(),
@@ -139,6 +143,9 @@ async function fixture(
   const owner = createStageAAccountWorkbenchOwner({
     runtime,
     lifetime,
+    ...(options?.reconnectGraceMs !== undefined && {
+      reconnectGraceMs: options.reconnectGraceMs,
+    }),
     startFirstVm: start,
     waitForStartupMemory,
     ...(resumeRunningVm && { resumeRunningVm }),
@@ -155,7 +162,7 @@ async function fixture(
         },
         injections: [],
       },
-      revoked: lifetime,
+      revoked: options?.nextCarrierRevoked?.() ?? lifetime,
       assertCurrent: async () => {},
       setSelection,
       didPublishDirectory,
@@ -1706,6 +1713,194 @@ it('rejects prepare with not_found if the employee is archived while waiting on 
   } finally {
     boot.resolve();
     vi.mocked(database.requireDEntryNativeIdentity).mockReset();
+    await f.owner.close();
+  }
+});
+
+it.each([
+  0,
+  -1,
+  -60_000,
+  1.5,
+  Number.NaN,
+  Number.POSITIVE_INFINITY,
+  Number.NEGATIVE_INFINITY,
+  2_147_483_648,
+])('rejects invalid reconnectGraceMs (%s)', (invalidGraceMs) => {
+  const lifetime = new AbortController().signal;
+  expect(() =>
+    createStageAAccountWorkbenchOwner({
+      runtime: {} as Parameters<
+        typeof createStageAAccountWorkbenchOwner
+      >[0]['runtime'],
+      openCarrier: async () => {
+        throw Error('unexpected openCarrier');
+      },
+      lifetime,
+      reconnectGraceMs: invalidGraceMs,
+    }),
+  ).toThrow(RangeError);
+});
+
+it('falls back to 60_000 ms reconnect grace when reconnectGraceMs is omitted', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+  const f = await fixture();
+  try {
+    f.document.setConnected!(true);
+    f.document.setConnected!(false);
+    await vi.advanceTimersByTimeAsync(59_999);
+    expect(await f.owner.lookup(f.accountId)).toBe(f.document);
+    expect(f.document.revoked.aborted).toBe(false);
+    expect(f.close).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(1);
+    expect(await f.owner.lookup(f.accountId)).toBeUndefined();
+    expect(f.document.revoked.aborted).toBe(true);
+    expect(f.close).toHaveBeenCalledOnce();
+  } finally {
+    vi.useRealTimers();
+    await f.owner.close();
+  }
+});
+
+it.each([5 * 60_000, 20 * 60_000, 45 * 60_000])(
+  'keeps a disconnected document resumable past 60s and retires cleanly at configured reconnectGraceMs (%d ms)',
+  async (configuredGraceMs) => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    const f = await fixture(undefined, undefined, {
+      reconnectGraceMs: configuredGraceMs,
+    });
+    try {
+      // Connected socket cancels the post-bootstrap detach timer.
+      f.document.setConnected!(true);
+      await vi.advanceTimersByTimeAsync(configuredGraceMs + 60_000);
+      expect(await f.owner.lookup(f.accountId)).toBe(f.document);
+      expect(f.document.revoked.aborted).toBe(false);
+
+      // Silent disconnect keeps the document alive well past the legacy 60s limit.
+      f.document.setConnected!(false);
+      await vi.advanceTimersByTimeAsync(60_001);
+      expect(await f.owner.lookup(f.accountId)).toBe(f.document);
+      expect(f.document.revoked.aborted).toBe(false);
+      expect(f.close).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(configuredGraceMs - 60_002);
+      expect(await f.owner.lookup(f.accountId)).toBe(f.document);
+      expect(f.document.revoked.aborted).toBe(false);
+      expect(f.owner.expired?.(f.accountId)).toBeUndefined();
+
+      // Re-attaching before configuredGraceMs cancels retirement cleanly.
+      f.document.setConnected!(true);
+      await vi.advanceTimersByTimeAsync(configuredGraceMs + 60_000);
+      expect(await f.owner.lookup(f.accountId)).toBe(f.document);
+      expect(f.document.revoked.aborted).toBe(false);
+      expect(f.close).not.toHaveBeenCalled();
+
+      // A subsequent disconnect retires right at configuredGraceMs.
+      f.document.setConnected!(false);
+      await vi.advanceTimersByTimeAsync(configuredGraceMs - 1);
+      expect(await f.owner.lookup(f.accountId)).toBe(f.document);
+      expect(f.document.revoked.aborted).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(1);
+      expect(await f.owner.lookup(f.accountId)).toBeUndefined();
+      expect(f.document.revoked.aborted).toBe(true);
+      expect(f.close).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+      await f.owner.close();
+    }
+  },
+);
+
+it('uses configured reconnectGraceMs for the expired map TTL after carrier loss', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+  const configuredGraceMs = 15 * 60_000;
+  const carrierRevoked = new AbortController();
+  const f = await fixture(undefined, undefined, {
+    reconnectGraceMs: configuredGraceMs,
+    nextCarrierRevoked: () => carrierRevoked.signal,
+  });
+  try {
+    carrierRevoked.abort(new PersonVmError('LEASE_LOST'));
+    expect(await f.owner.lookup(f.accountId)).toBeUndefined();
+    expect(f.owner.expired?.(f.accountId)).toMatchObject({
+      scope: f.document.scope,
+      personId: f.context.actor.id,
+      loginSessionId: f.context.sessionId,
+    });
+
+    await vi.advanceTimersByTimeAsync(60_001);
+    expect(f.owner.expired?.(f.accountId)).toBeDefined();
+
+    await vi.advanceTimersByTimeAsync(configuredGraceMs - 60_002);
+    expect(f.owner.expired?.(f.accountId)).toBeDefined();
+
+    await vi.advanceTimersByTimeAsync(1);
+    expect(f.owner.expired?.(f.accountId)).toBeUndefined();
+    expect(f.close).toHaveBeenCalledOnce();
+  } finally {
+    vi.useRealTimers();
+    await f.owner.close();
+  }
+});
+
+it('still retires immediately on explicit retire() regardless of configured reconnectGraceMs', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+  const f = await fixture(undefined, undefined, {
+    reconnectGraceMs: 20 * 60_000,
+  });
+  try {
+    f.document.setConnected!(false);
+    expect(vi.getTimerCount()).toBe(1);
+
+    await f.document.retire!();
+    expect(await f.owner.lookup(f.accountId)).toBeUndefined();
+    expect(f.document.revoked.aborted).toBe(true);
+    expect(f.close).toHaveBeenCalledOnce();
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    vi.useRealTimers();
+    await f.owner.close();
+  }
+});
+
+it('clears armed detach and expired timers cleanly on owner shutdown', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+  const carrierRevoked1 = new AbortController();
+  const carrierRevoked2 = new AbortController();
+  let index = 0;
+  const f = await fixture(undefined, undefined, {
+    reconnectGraceMs: 30 * 60_000,
+    nextCarrierRevoked: () =>
+      index++ === 0 ? carrierRevoked1.signal : carrierRevoked2.signal,
+  });
+  try {
+    // Bootstrap a second document on the same owner.
+    vi.mocked(database.openDEntryAccountThread).mockResolvedValueOnce(f.root);
+    vi.mocked(database.requireDEntryNativeIdentity).mockResolvedValueOnce(
+      f.identity,
+    );
+    vi.mocked(database.readDEntryAccountDirectory).mockResolvedValueOnce(
+      f.directory,
+    );
+    const second = await f.owner.bootstrap(f.context, f.root, f.lifetime);
+
+    // Doc 1 holds an armed detachTimer; Doc 2 suffers carrier loss and holds an armed expired timer.
+    f.document.setConnected!(false);
+    carrierRevoked2.abort(new PersonVmError('LEASE_LOST'));
+    expect(f.owner.expired?.(second.accountId)).toBeDefined();
+    expect(vi.getTimerCount()).toBe(2);
+
+    f.ownerLifetime.abort();
+    await f.owner.close();
+
+    expect(vi.getTimerCount()).toBe(0);
+    expect(f.owner.expired?.(second.accountId)).toBeUndefined();
+    expect(f.document.revoked.aborted).toBe(true);
+    expect(f.close).toHaveBeenCalledTimes(2);
+  } finally {
+    vi.useRealTimers();
     await f.owner.close();
   }
 });
