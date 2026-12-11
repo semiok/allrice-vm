@@ -2803,17 +2803,23 @@ it('rejects malformed runtime role, non-string artifactId, and invalid store cap
       ],
     }),
   ).toThrow(expect.objectContaining(failure));
-  expect(
-    () =>
-      new PostgresPersonVmStore(
-        () => {
-          throw Error('unused');
-        },
-        undefined,
-        { budgetMiB: 8704 } as unknown as {
-          budgetMiB: number;
-          memoryMiB(orgId: string): number;
-        },
-      ),
-  ).toThrow(expect.objectContaining(failure));
+  for (const invalidCapacity of [
+    null,
+    { budgetMiB: 8704 },
+    { memoryMiB: () => 2048 },
+  ]) {
+    expect(
+      () =>
+        new PostgresPersonVmStore(
+          () => {
+            throw Error('unused');
+          },
+          undefined,
+          invalidCapacity as unknown as {
+            budgetMiB: number;
+            memoryMiB(orgId: string): number;
+          },
+        ),
+    ).toThrow(expect.objectContaining(failure));
+  }
 });

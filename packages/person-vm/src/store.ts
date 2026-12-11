@@ -684,11 +684,13 @@ export class PostgresPersonVmStore implements PersonVmStore {
     const available =
       typeof capacity === 'number' ? capacity : capacity?.budgetMiB;
     if (
-      (available !== undefined &&
-        (!Number.isSafeInteger(available) || available < 1)) ||
-      (capacity !== undefined &&
-        typeof capacity !== 'number' &&
-        typeof capacity.memoryMiB !== 'function')
+      capacity !== undefined &&
+      (capacity === null ||
+        typeof available !== 'number' ||
+        !Number.isSafeInteger(available) ||
+        available < 1 ||
+        (typeof capacity !== 'number' &&
+          typeof capacity.memoryMiB !== 'function'))
     )
       throw new PersonVmError('PROVIDER_FAILED');
   }
