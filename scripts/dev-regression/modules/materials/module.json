@@ -1,0 +1,246 @@
+{
+  "schemaVersion": 1,
+  "id": "materials",
+  "name": "行业技能包（材料科研 · 预留生物/化学/金融 packId 插槽）",
+  "description": "后台整包开通与撤权、前台能力信息卡与单员停用、@材料科研平级秒搜零发送、M1 本机 science-packs 与 8/16 GiB 卷验封、一期 10 项材料技能及 PR-2 科研评审板/L1 引用核验",
+  "order": 40,
+  "owner": "industry-materials",
+  "packId": "allrice.materials-science",
+  "submodules": [
+    {
+      "id": "materials.admin-install",
+      "name": "管理后台「行业解决方案」整包开通与撤权",
+      "aliases": ["science-admin"],
+      "riskLevel": "high",
+      "tier": "both",
+      "tags": ["materials", "industry-pack", "admin", "pr-392"],
+      "dependsOn": ["core.auth-entry"],
+      "cleanupPolicy": "api-revert-toggle",
+      "prRefs": ["#392"],
+      "estimatedSeconds": { "fast": 10, "full": 14 },
+      "entry": "./submodules/admin-install.mjs",
+      "cases": [
+        {
+          "id": "materials-admin-enable-and-member-403",
+          "title": "管理员按回归组织开通 allrice.materials-science@1.0.0 (8192 MiB)，普通成员越权 403，allrice-platform 拒绝，收尾撤权生效",
+          "tier": "fast",
+          "sourceRefs": [
+            "apps/web/app/runtime-console/organization-administration.tsx",
+            "skills/industry/materials-phase1/pack-manifest.json"
+          ]
+        },
+        {
+          "id": "materials-admin-optimistic-lock-and-audit",
+          "title": "旧 expectedRevision 并发更新返回 409 并核对审计事件落账",
+          "tier": "full",
+          "sourceRefs": [
+            "apps/web/app/runtime-console/organization-administration.tsx"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "materials.capability-toggle",
+      "name": "前台「能力」行业包信息卡与单员工停用/恢复",
+      "aliases": ["science-capability"],
+      "riskLevel": "high",
+      "tier": "both",
+      "tags": ["materials", "industry-pack", "capability", "pr-392"],
+      "dependsOn": ["core.auth-entry", "materials.admin-install"],
+      "cleanupPolicy": "api-revert-toggle",
+      "prRefs": ["#392"],
+      "estimatedSeconds": { "fast": 10, "full": 14 },
+      "entry": "./submodules/capability-toggle.mjs",
+      "cases": [
+        {
+          "id": "materials-default-opt-out-and-six-readonly-cards",
+          "title": "公司开通全员默认启用 (opt-out)，6 组只读信息卡 0 单项开关，单员停用/恢复即时生效且不伤同事",
+          "tier": "fast",
+          "sourceRefs": [
+            "packages/dsh-web-composition/src/employee-vocational-industry.tsx",
+            "skills/industry/materials-phase1/pack-manifest.json"
+          ]
+        },
+        {
+          "id": "materials-bindings-bidirectional-sync",
+          "title": "员工启停 V3 面板「行业解决方案」小节与「行业能力」页签双向实时联动",
+          "tier": "full",
+          "sourceRefs": [
+            "packages/dsh-web-composition/src/employee-vocational-industry.tsx",
+            "packages/dsh-web-composition/src/employee-vocational-skills.tsx"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "materials.mention",
+      "name": "@材料科研 平级露出 + 秒搜 + 示例回填零发送",
+      "aliases": ["science-mention"],
+      "riskLevel": "high",
+      "tier": "both",
+      "tags": ["materials", "industry-pack", "mention", "pr-392"],
+      "dependsOn": ["core.auth-entry", "materials.capability-toggle"],
+      "cleanupPolicy": "readonly",
+      "prRefs": ["#392"],
+      "estimatedSeconds": { "fast": 10, "full": 14 },
+      "entry": "./submodules/mention.mjs",
+      "cases": [
+        {
+          "id": "materials-mention-top-level-search-and-zero-submit",
+          "title": "@ 与企业资料平级露出材料科研、@LAMMPS/@pymatgen/@MACE <100ms 秒搜、示例回填 submitCount===0 且零宿主机路径泄露",
+          "tier": "fast",
+          "sourceRefs": [
+            "packages/dsh-web-composition/src/employee-panel-references.tsx",
+            "packages/dsh-web-composition/src/employee-vocational-industry.tsx"
+          ]
+        },
+        {
+          "id": "materials-mention-missing-volume-fail-closed",
+          "title": "缺失行业环境盘时强依赖条目提示「环境盘未就绪」并 fail-closed 拦截",
+          "tier": "full",
+          "sourceRefs": [
+            "packages/dsh-web-composition/src/employee-vocational-industry.tsx"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "materials.vm-volumes",
+      "name": "本机 science-packs 清单与 8/16 GiB VM /opt/science + /opt/refdata 卷验封",
+      "aliases": ["science-vm", "vm-volumes"],
+      "riskLevel": "critical",
+      "tier": "both",
+      "tags": [
+        "materials",
+        "high-risk",
+        "vm-volumes",
+        "science-packs",
+        "pr-186"
+      ],
+      "dependsOn": [],
+      "cleanupPolicy": "readonly",
+      "prRefs": ["#186"],
+      "estimatedSeconds": { "fast": 6, "full": 60 },
+      "entry": "./submodules/vm-volumes.mjs",
+      "cases": [
+        {
+          "id": "science-packs-local-manifest-and-role-policy",
+          "title": "校验 M1 本机 ~/allrice40-dev/science-packs (26 块 .ext4 / ~90 GiB / 1180 manifests / M5-COPY-MANIFEST.json) 及 /opt/science (env 可执行) vs /opt/refdata (data noexec) 策略",
+          "tier": "fast",
+          "sourceRefs": [
+            "packages/contracts/src/platform-person-vm-configuration.ts",
+            "packages/person-vm/src/readonly-artifact.ts",
+            "apps/worker/src/person-vm/production-launch-profile.ts",
+            "skills/industry/materials-phase1/pack-manifest.json"
+          ]
+        },
+        {
+          "id": "science-vm-guest-mountinfo-and-noexec-probe",
+          "title": "8/16 GiB VM Guest /proc/self/mountinfo 实测 /opt/science 无 noexec 与 /opt/refdata 强 noexec 拒绝执行",
+          "tier": "full",
+          "sourceRefs": [
+            "packages/contracts/src/platform-person-vm-configuration.ts",
+            "apps/worker/src/person-vm/production-launch-profile.ts"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "materials.skills-smoke",
+      "name": "一期 10 项材料科研技能校验",
+      "aliases": ["science-skills"],
+      "riskLevel": "high",
+      "tier": "both",
+      "tags": ["materials", "skills", "arm64", "pr-385"],
+      "dependsOn": ["materials.vm-volumes"],
+      "cleanupPolicy": "api-ephemeral-session",
+      "prRefs": ["#385"],
+      "estimatedSeconds": { "fast": 8, "full": 95 },
+      "entry": "./submodules/skills-smoke.mjs",
+      "cases": [
+        {
+          "id": "materials-phase1-ten-skills-manifest-parity",
+          "title": "核对一期 10 项材料科研技能 UUID/名称/环境卷/交付物契约 100% 对齐 pack-manifest.json",
+          "tier": "fast",
+          "sourceRefs": [
+            "skills/industry/materials-phase1/pack-manifest.json",
+            "scripts/run-materials-phase1-arm64-benchmarks.sh"
+          ]
+        },
+        {
+          "id": "materials-phase1-arm64-guest-benchmark",
+          "title": "ARM64 Guest 内运行代表材料科研技能基准与出图交付校验",
+          "tier": "full",
+          "sourceRefs": [
+            "skills/industry/materials-phase1/pack-manifest.json",
+            "scripts/run-materials-phase1-arm64-benchmarks.sh"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "materials.review-board",
+      "name": "【PR-2 门控】右侧「科研评审板」3 对象 / 批注 / v1->v2 对比",
+      "aliases": ["science-review"],
+      "riskLevel": "high",
+      "tier": "both",
+      "tags": ["materials", "review-board", "pr-2"],
+      "dependsOn": ["core.auth-entry", "materials.admin-install"],
+      "cleanupPolicy": "api-ephemeral-session",
+      "featureGate": "science-review-board",
+      "prRefs": ["4.2.5 PR-2"],
+      "estimatedSeconds": { "fast": 12, "full": 50 },
+      "entry": "./submodules/review-board.mjs",
+      "cases": [
+        {
+          "id": "review-board-three-objects-and-annotations",
+          "title": "右侧评审板切换 3 对象（图表/计算/表征）、v1 框选批注落库、回填坐标零自动发送与 v1 vs v2 对比",
+          "tier": "fast",
+          "sourceRefs": [
+            "packages/dsh-web-composition/src/employee-science-review-board.tsx",
+            "apps/web/app/api/v1/d-entry/employees/[id]/science/bundles/route.ts"
+          ]
+        },
+        {
+          "id": "review-board-v1-to-v2-revision-loop",
+          "title": "端到端 v1 批注 → Agent 修订生成 v2 → v1 不可变且 parent_version_id 链完整",
+          "tier": "full",
+          "sourceRefs": [
+            "packages/dsh-web-composition/src/employee-science-review-board.tsx"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "materials.citation-l1",
+      "name": "【PR-2 门控】后端 L1 引用核验拦截 / 警告人工放行",
+      "aliases": ["science-citation"],
+      "riskLevel": "critical",
+      "tier": "both",
+      "tags": ["materials", "citation-l1", "high-risk", "pr-2"],
+      "dependsOn": ["core.auth-entry", "materials.admin-install"],
+      "cleanupPolicy": "api-ephemeral-session",
+      "featureGate": "science-citation-l1",
+      "prRefs": ["4.2.5 PR-2"],
+      "estimatedSeconds": { "fast": 10, "full": 35 },
+      "entry": "./submodules/citation-l1.mjs",
+      "cases": [
+        {
+          "id": "citation-l1-pass-blocked-warn-gates",
+          "title": "合法 DOI 绿标放行、伪造/撤稿 DOI 阻断草稿且强行 override 返 403/409、warn 填 >=5 字理由人工放行留审计",
+          "tier": "fast",
+          "sourceRefs": [
+            "apps/worker/src/science/citation-l1-verifier.ts",
+            "apps/worker/src/science/delivery-science-gate.ts"
+          ]
+        },
+        {
+          "id": "citation-l1-offline-retraction-watch-closure",
+          "title": "结合离线 Retraction Watch 与宿主代理实测 pass / blocked / warn->override 闭环与密钥 0 泄露",
+          "tier": "full",
+          "sourceRefs": ["apps/worker/src/science/citation-l1-verifier.ts"]
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,217 @@
+{
+  "schemaVersion": 1,
+  "id": "base",
+  "name": "基础能力模块",
+  "description": "团队任务多员工协作（高危重点）、自动化定时任务 CRUD、员工记忆 V2 隔离、交付成果多格式预览下载与新建员工/3 列折叠启停面板",
+  "order": 20,
+  "owner": "platform-workbench",
+  "submodules": [
+    {
+      "id": "base.team",
+      "name": "团队任务（多员工协作 · 高危重点）",
+      "aliases": ["team", "base.delegation"],
+      "riskLevel": "critical",
+      "tier": "both",
+      "tags": [
+        "base",
+        "team",
+        "high-risk",
+        "delegation",
+        "pr-375",
+        "pr-370",
+        "pr-368"
+      ],
+      "dependsOn": ["core.auth-entry", "base.employees"],
+      "cleanupPolicy": "api-ephemeral-session",
+      "prRefs": ["#375", "#370", "#368"],
+      "estimatedSeconds": { "fast": 16, "full": 95 },
+      "entry": "./submodules/team.mjs",
+      "cases": [
+        {
+          "id": "team-toggle-sync",
+          "title": "开启/关闭「团队任务」开关并与后端 team-task-plugin 持久化同步",
+          "tier": "fast",
+          "sourceRefs": [
+            "packages/dsh-web-composition/src/employee-ant-collab.tsx",
+            "apps/web/app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/team-task-plugin/route.ts"
+          ]
+        },
+        {
+          "id": "team-member-directory-and-readonly-sidebar",
+          "title": "协作员工目录、右侧协作会话只读回看与异常取消不误关共享 Mux",
+          "tier": "fast",
+          "sourceRefs": [
+            "packages/dsh-web-composition/src/employee-delegation-sidebar.tsx",
+            "packages/dsh-web-composition/src/employee-delegation-team.tsx"
+          ]
+        },
+        {
+          "id": "team-dispatch-and-return-authority",
+          "title": "跨员工派发子任务 → teamReturnToLead 回传主员工（0 工具集抖动、保留默认职业技能授权、重登 L1->L2 历史可回看）",
+          "tier": "full",
+          "sourceRefs": [
+            "apps/worker/src/native-web/account-team-return-authority.ts",
+            "packages/database/src/d-entry-team-returns.ts",
+            "packages/dsh-web-composition/src/employee-delegation-team.tsx"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "base.automation",
+      "name": "自动化定时任务 CRUD 与触发历史",
+      "aliases": ["automation", "schedule"],
+      "riskLevel": "high",
+      "tier": "both",
+      "tags": ["base", "automation", "schedule", "pr-382"],
+      "dependsOn": ["core.auth-entry"],
+      "cleanupPolicy": "api-ephemeral-session",
+      "prRefs": ["#382"],
+      "estimatedSeconds": { "fast": 14, "full": 110 },
+      "entry": "./submodules/automation.mjs",
+      "cases": [
+        {
+          "id": "automation-panel-and-crud",
+          "title": "自动化面板员工归属徽章、定时任务 CRUD 重载持久化与 schedule/catalog 版本不回退",
+          "tier": "fast",
+          "sourceRefs": [
+            "packages/dsh-web-composition/src/employee-automations.tsx",
+            "apps/web/app/api/v1/scheduled-tasks/route.ts",
+            "apps/web/app/api/v1/scheduled-tasks/[taskId]/route.ts"
+          ]
+        },
+        {
+          "id": "automation-once-trigger-delivery",
+          "title": "创建 1 分钟一次性定时提醒 → 真实触发落地历史与对话后走 API 删除清理",
+          "tier": "full",
+          "sourceRefs": [
+            "apps/web/app/api/v1/scheduled-tasks/route.ts",
+            "packages/dsh-web-composition/src/employee-automations.tsx"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "base.memory",
+      "name": "员工记忆（读写 / 候选确认 / 隔离）",
+      "aliases": ["memory"],
+      "riskLevel": "high",
+      "tier": "both",
+      "tags": ["base", "memory", "isolation"],
+      "dependsOn": ["core.auth-entry"],
+      "cleanupPolicy": "api-ephemeral-session",
+      "prRefs": ["V2"],
+      "estimatedSeconds": { "fast": 12, "full": 20 },
+      "entry": "./submodules/memory.mjs",
+      "cases": [
+        {
+          "id": "memory-v2-crud-and-promote",
+          "title": "创建 V2 记忆 (schemaVersion=2)、重载持久化、更新、候选晋升 promote 与删除",
+          "tier": "fast",
+          "sourceRefs": [
+            "apps/web/app/api/v1/memories/route.ts",
+            "apps/web/app/api/v1/memories/[id]/promote/route.ts",
+            "apps/web/app/chatflow/employee-memory-sidebar.tsx",
+            "apps/web/app/chatflow/employee-memory-manager.tsx"
+          ]
+        },
+        {
+          "id": "memory-forged-source-and-cross-user-isolation",
+          "title": "伪造 sourceType='message' 返回 400 VALIDATION_FAILED，用户 B 访问用户 A 记忆严格隔离",
+          "tier": "fast",
+          "sourceRefs": [
+            "apps/web/app/api/v1/memories/route.ts",
+            "scripts/identity-http-smoke.mjs"
+          ]
+        },
+        {
+          "id": "memory-conversation-recall",
+          "title": "对话内记住结构化偏好并在下一新会话中仅对本用户准确召回",
+          "tier": "full",
+          "sourceRefs": [
+            "apps/web/app/chatflow/employee-memory-sidebar.tsx",
+            "apps/web/app/api/v1/memories/route.ts"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "base.deliverables",
+      "name": "交付成果列表与多格式预览下载",
+      "aliases": ["deliverables", "files"],
+      "riskLevel": "high",
+      "tier": "both",
+      "tags": ["base", "deliverables", "files", "pr-369", "pr-356", "pr-338"],
+      "dependsOn": ["core.auth-entry"],
+      "cleanupPolicy": "api-ephemeral-session",
+      "prRefs": ["#369", "#356", "#338"],
+      "estimatedSeconds": { "fast": 16, "full": 35 },
+      "entry": "./submodules/deliverables.mjs",
+      "cases": [
+        {
+          "id": "deliverables-multi-format-preview-download",
+          "title": "PDF(含括号文件名)/DOCX/CSV/PNG 多格式交付预览与下载均 200 且字节合法",
+          "tier": "fast",
+          "sourceRefs": [
+            "packages/dsh-web-composition/src/employee-panels.tsx",
+            "apps/web/app/chatflow/workbench-files-panel.tsx",
+            "apps/web/app/chatflow/workspace-file-preview.tsx"
+          ]
+        },
+        {
+          "id": "deliverables-no-transform-and-zero-shift",
+          "title": "/preview 与 /download 携带 Cache-Control: private, no-store, no-transform 且收藏操作 0px 列表不抖动",
+          "tier": "fast",
+          "sourceRefs": [
+            "apps/web/app/api/v1/workbench/files/[id]/preview/route.ts",
+            "apps/web/app/api/v1/workbench/files/[id]/download/route.ts",
+            "apps/web/app/api/v1/workbench/files/[id]/favorite/route.ts"
+          ]
+        },
+        {
+          "id": "deliverables-model-output-public-url",
+          "title": "真实模型产出交付在聊天卡片与右侧交付列表同步展示且同源链接可下载",
+          "tier": "full",
+          "sourceRefs": [
+            "packages/dsh-web-composition/src/employee-panels.tsx",
+            "apps/web/app/chatflow/workbench-files-panel.tsx"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "base.employees",
+      "name": "新建员工与员工启停（3 列折叠面板）",
+      "aliases": ["employees"],
+      "riskLevel": "normal",
+      "tier": "both",
+      "tags": ["base", "employees", "pr-387"],
+      "dependsOn": ["core.auth-entry"],
+      "cleanupPolicy": "api-fixed-slot-reset",
+      "prRefs": ["#387"],
+      "estimatedSeconds": { "fast": 14, "full": 45 },
+      "entry": "./submodules/employees.mjs",
+      "cases": [
+        {
+          "id": "employee-create-and-v3-three-col-panel",
+          "title": "创建第 2 位员工等待层切换 Brand Hero 与能力中心 V3 双栏 3 列折叠员工启停面板交互",
+          "tier": "fast",
+          "sourceRefs": [
+            "apps/web/app/chatflow/employee-create-dialog.tsx",
+            "packages/dsh-web-composition/src/employee-vocational-skills.tsx",
+            "apps/web/app/api/v1/employee-instances/route.ts"
+          ]
+        },
+        {
+          "id": "employee-cold-hot-switch-draft-preserve",
+          "title": "跨员工首次冷切等待层覆盖旧工作台、热切换保持会话草稿不丢",
+          "tier": "full",
+          "sourceRefs": [
+            "packages/dsh-web-composition/src/employee-vocational-skills.tsx",
+            "apps/web/app/chatflow/employee-create-dialog.tsx"
+          ]
+        }
+      ]
+    }
+  ]
+}
