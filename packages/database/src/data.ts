@@ -21,6 +21,7 @@ import { lockWorkspaceStorageQuota } from './core/storage-quota.ts';
 import { readContentPrincipal } from './content-maintenance.ts';
 import {
   readOrdinaryReadyStorageObject,
+  scienceReceiptSchemaReady,
   workbenchOriginFileAccess,
   type StorageObjectRow,
 } from './workbench-file-access.ts';
@@ -306,6 +307,7 @@ export async function prepareStorageDelete(
   objectId: string,
 ) {
   const sql = getDatabase();
+  const scienceReceipts = await scienceReceiptSchemaReady(sql);
   const rows = await sql<StorageObjectRow[]>`
     select * from allrice_storage_objects
     where id = ${UuidSchema.parse(objectId)}
@@ -314,6 +316,7 @@ export async function prepareStorageDelete(
       and state = 'ready'
       and not exists(select 1 from allrice_deliverable_versions d where d.object_id=allrice_storage_objects.id)
       and not exists(select 1 from allrice_knowledge_revisions retained where retained.file_object_id=allrice_storage_objects.id)
+      ${scienceReceipts ? sql`and not exists(select 1 from allrice_science_delivery_receipts s where s.organization_id=allrice_storage_objects.organization_id and s.workspace_id=allrice_storage_objects.workspace_id and s.draft_object_id=allrice_storage_objects.id)` : sql``}
   `;
   const row = rows[0];
   if (!row) throw new DataAccessError('not_found');
@@ -326,6 +329,7 @@ export async function completeStorageDelete(
   objectId: string,
 ) {
   const sql = getDatabase();
+  const scienceReceipts = await scienceReceiptSchemaReady(sql);
   const rows = await sql<StorageObjectRow[]>`
     update allrice_storage_objects
     set state = 'deleted', deleted_at = now(), updated_at = now()
@@ -334,6 +338,7 @@ export async function completeStorageDelete(
       and state = 'ready'
       and not exists(select 1 from allrice_deliverable_versions d where d.object_id=allrice_storage_objects.id)
       and not exists(select 1 from allrice_knowledge_revisions retained where retained.file_object_id=allrice_storage_objects.id)
+      ${scienceReceipts ? sql`and not exists(select 1 from allrice_science_delivery_receipts s where s.organization_id=allrice_storage_objects.organization_id and s.workspace_id=allrice_storage_objects.workspace_id and s.draft_object_id=allrice_storage_objects.id)` : sql``}
     returning *
   `;
   const row = rows[0];
@@ -399,6 +404,7 @@ export async function resolveStorageGrant(
   ) => Promise<RequestContext | null>,
 ) {
   const sql = getDatabase();
+  const scienceReceipts = await scienceReceiptSchemaReady(sql);
   const rows = await sql<StorageObjectRow[]>`
     select o.*
     from allrice_storage_access_grants g
@@ -414,6 +420,7 @@ export async function resolveStorageGrant(
       and not exists(select 1 from allrice_knowledge_revisions retained where retained.file_object_id=o.id)
       and not exists(select 1 from allrice_company_asset_materials m where m.object_id=o.id)
       and not exists(select 1 from allrice_company_run_assets r where r.material_object_id=o.id)
+      ${scienceReceipts ? sql`and not exists(select 1 from allrice_science_delivery_receipts s where s.organization_id=o.organization_id and s.workspace_id=o.workspace_id and s.draft_object_id=o.id and s.deliverable_version_id is null)` : sql``}
   `;
   const row = rows[0];
   if (!row) throw new DataAccessError('grant_invalid');

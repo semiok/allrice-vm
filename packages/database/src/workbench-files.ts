@@ -52,6 +52,7 @@ import {
   readWorkbenchFilePolicy,
   readWorkbenchFilePolicies,
   workbenchFileAccess,
+  scienceReceiptSchemaReady,
   workbenchOriginFileAccess,
   type FilePolicyDatabase,
 } from './workbench-file-access.ts';
@@ -920,6 +921,7 @@ export async function readWorkbenchFileCatalog(
     );
   const options = await referenceLibraryOptions(context, input.workspaceId);
   const pattern = '%' + (input.query ?? '').slice(0, 200) + '%';
+  const scienceReceipts = await scienceReceiptSchemaReady(db);
   const rows = await db<{ id: string }[]>`
     select o.id from allrice_storage_objects o
     left join lateral (select series_id,file_name,version from allrice_deliverable_versions where object_id=o.id order by version desc limit 1) d on true
@@ -938,6 +940,7 @@ export async function readWorkbenchFileCatalog(
       and not exists(select 1 from allrice_company_asset_revisions r where r.snapshot_object_id=o.id)
       and not exists(select 1 from allrice_company_asset_materials m where m.object_id=o.id)
       and not exists(select 1 from allrice_company_run_assets r where r.material_object_id=o.id)
+      ${scienceReceipts ? db`and not exists(select 1 from allrice_science_delivery_receipts s where s.organization_id=o.organization_id and s.workspace_id=o.workspace_id and s.draft_object_id=o.id and s.deliverable_version_id is null)` : db``}
       and (d.series_id is null or not exists(select 1 from allrice_deliverable_versions newer
         join allrice_storage_objects ready on ready.id=newer.object_id and ready.state='ready' and ready.deleted_at is null
         where newer.series_id=d.series_id and newer.version>d.version))

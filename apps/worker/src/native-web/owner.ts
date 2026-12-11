@@ -2567,6 +2567,94 @@ export async function openNativeWebOwner(input: {
           throw error;
         }
       },
+      async observeNativeScienceProxyCallFor(
+        context: RequestContext,
+        wanted: {
+          readonly adapterId: string;
+          readonly sessionId: string;
+          readonly ticket: string;
+          readonly endpoint: string;
+        },
+        caller: AbortSignal,
+      ) {
+        const stop = new AbortController();
+        const ended = new AbortController();
+        const observed = deferredPromptFact<z.infer<typeof searchCallProof>>();
+        const failure = () => new PersonVmError('AUTHORIZATION_DENIED');
+        let settled: Promise<unknown> | undefined;
+        let proofSeen = false;
+        let tail = Buffer.alloc(0);
+        const observation = createLinkedAbortSignal([
+          signal,
+          caller,
+          stop.signal,
+        ]);
+        const current = observation.signal;
+        using setupLink = createLinkedAbortSignal([current], {
+          timeoutMs: input.launch.auth.timeoutMs,
+        });
+        const setup = setupLink.signal;
+        const close = async () => {
+          stop.abort();
+          await settled?.catch(() => {});
+          observation.dispose();
+        };
+        try {
+          const proof = await readCurrent(
+            setup,
+            (active) => input.vm.assertCurrentBinding(context, binding, active),
+            async (active) => {
+              if (installedModelAdapter !== wanted.adapterId) throw failure();
+              settled = own(
+                transport.readManagedModelProof(
+                  JSON.stringify({
+                    ...wanted,
+                    action: 'observe-science-proxy-call',
+                  }),
+                  current,
+                  false,
+                  (chunk) => {
+                    tail = Buffer.concat([tail, chunk]);
+                    for (
+                      let split = tail.indexOf(10);
+                      split >= 0;
+                      split = tail.indexOf(10)
+                    ) {
+                      const line = tail.subarray(0, split).toString('utf8');
+                      tail = tail.subarray(split + 1);
+                      if (ended.signal.aborted) throw failure();
+                      if (!proofSeen) {
+                        const parsed = searchCallProof.parse(JSON.parse(line));
+                        if (parsed.sessionId !== wanted.sessionId)
+                          throw failure();
+                        proofSeen = true;
+                        observed.resolve(parsed);
+                      } else if (line === 'ended') ended.abort(failure());
+                      else throw failure();
+                    }
+                  },
+                ),
+              );
+              void settled.then(
+                () => {
+                  ended.abort(failure());
+                  observed.reject(failure());
+                },
+                () => {
+                  ended.abort(failure());
+                  observed.reject(failure());
+                },
+              );
+              return waitForPromptFact(observed.promise, active);
+            },
+          );
+          ended.signal.throwIfAborted();
+          return { proof, signal: ended.signal, close };
+        } catch (error) {
+          await close();
+          throw error;
+        }
+      },
       async readNativeAttemptFor(
         context: RequestContext,
         address: SessionAddress,
@@ -2845,6 +2933,10 @@ export async function openNativeWebOwner(input: {
           | { action: 'delivery-pending' }
           | (DEntryNativeDeliveryClaim & {
               action: 'delivery-read' | 'delivery-live' | 'delivery-ack';
+            })
+          | (DEntryNativeDeliveryClaim & {
+              action: 'delivery-reject';
+              message: string;
             }),
         caller: AbortSignal,
       ) {

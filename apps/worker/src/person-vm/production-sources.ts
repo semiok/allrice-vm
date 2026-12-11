@@ -9,6 +9,7 @@ import type { ContentPrincipal } from '@allrice/contracts';
 import type { ManagedHostService } from '@allrice/egress-gateway';
 import type { ModelCallBinding } from '@allrice/model-gateway';
 import {
+  isOrganizationMaterialsSciencePackEnabled,
   withDEntryAccountFirstModelDispatch,
   withDEntryAccountModelPoolDispatch,
 } from '@allrice/database';
@@ -210,6 +211,15 @@ export interface ProductionNativeModelExecution {
           typeof createProductionEgressAuthority
         >['bindWebSearch'];
       };
+      materialsProjectProxy?: {
+        bind: ReturnType<
+          typeof createProductionEgressAuthority
+        >['bindMaterialsProjectProxy'];
+        readMaterialsScienceEnabled?: (
+          organizationId: string,
+          signal: AbortSignal,
+        ) => Promise<boolean>;
+      };
     },
   ): Promise<{
     resolveSendRoute: ResolveProductionDEntrySendRoute;
@@ -362,6 +372,22 @@ export function createProductionPersonVmSources(
           issueCall: calls.issue,
           ...(provider
             ? { webSearch: { provider, bind: egress.bindWebSearch } }
+            : {}),
+          ...(egress.bindMaterialsProjectProxy
+            ? {
+                materialsProjectProxy: {
+                  bind: egress.bindMaterialsProjectProxy,
+                  readMaterialsScienceEnabled: async (
+                    organizationId,
+                    signal,
+                  ) => {
+                    signal.throwIfAborted();
+                    return await isOrganizationMaterialsSciencePackEnabled(
+                      organizationId,
+                    );
+                  },
+                },
+              }
             : {}),
         });
         const owned = native;

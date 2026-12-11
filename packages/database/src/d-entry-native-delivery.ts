@@ -15,6 +15,14 @@ import { DataAccessError } from './data.ts';
 import { lockWorkspaceStorageQuota } from './core/storage-quota.ts';
 import type { DEntryNativeRunCandidate } from './d-entry-native-execution.ts';
 import { allocateWorkbenchFileName } from './workbench-file-name.ts';
+import {
+  ScienceGateEvaluationSchema,
+  readCommittedScienceDeliveryReceipts,
+  recordScienceDeliveryReceipt,
+  type ScienceDeliveryReceiptDetail,
+  type ScienceGateBlockedError,
+  type ScienceGateEvaluation,
+} from './science-citation-gate.ts';
 
 const formats = {
   md: ['markdown', 'text/markdown'],
@@ -110,6 +118,51 @@ function objectIdFor(requestKey: string) {
   return `${h.slice(0, 8)}-${h.slice(8, 12)}-8${h.slice(13, 16)}-8${h.slice(17, 20)}-${h.slice(20, 32)}`;
 }
 
+export interface CapturedDEntryDeliveryFile {
+  readonly path: string;
+  readonly bytes: Buffer;
+  readonly prefix: string;
+  readonly requestId: string;
+  readonly object: StorageObject;
+  readonly format: DeliveryFormat;
+}
+
+export interface PublishCapturedDEntryDeliveryOptions {
+  /**
+   * Out-of-transaction pre-publication science gate evaluator (strict D3).
+   * Called strictly BEFORE any PG transaction opens. Returning null/undefined
+   * preserves the exact default non-science path with zero DB overhead.
+   */
+  evaluateScienceGate?: (input: {
+    candidate: DEntryNativeRunCandidate;
+    capture: DEntryNativeDeliveryCapture;
+    files: readonly CapturedDEntryDeliveryFile[];
+    signal: AbortSignal;
+  }) => Promise<ScienceGateEvaluation | null | undefined>;
+}
+
+export type PublishCapturedDEntryDeliveryResult =
+  | {
+      readonly outcome: 'published';
+      readonly verdict: 'not_applicable' | 'pass' | 'warn' | null;
+      readonly versionIds: readonly string[];
+      readonly receipts: readonly ScienceDeliveryReceiptDetail[];
+    }
+  | {
+      readonly outcome: 'warn_draft';
+      readonly verdict: 'warn';
+      readonly versionIds: readonly [];
+      readonly receipts: readonly ScienceDeliveryReceiptDetail[];
+      readonly warningIds: readonly string[];
+    }
+  | {
+      readonly outcome: 'blocked';
+      readonly verdict: 'blocked';
+      readonly versionIds: readonly [];
+      readonly receipts: readonly ScienceDeliveryReceiptDetail[];
+      readonly blockedError: ScienceGateBlockedError;
+    };
+
 /** Keep storage and remote Guest liveness checks outside SQL transactions. A
  * lost response to either COMMIT can only retry the same reservation; it never
  * deletes an object. */
@@ -121,7 +174,8 @@ export async function publishCapturedDEntryDelivery(
   signal: AbortSignal,
   db = getDatabase(),
   beforePublish?: (signal: AbortSignal) => Promise<void>,
-) {
+  options?: PublishCapturedDEntryDeliveryOptions,
+): Promise<PublishCapturedDEntryDeliveryResult> {
   const capture = DEntryNativeDeliveryCaptureSchema.parse(input);
   const { organizationId, workspaceId, ownerId, runId, prompt, attempt } =
     candidate;
@@ -185,6 +239,49 @@ export async function publishCapturedDEntryDelivery(
     };
     return { path, bytes, prefix, requestId, object, format };
   });
+  signal.throwIfAborted();
+  // Before calling external citation upstreams, check whether every file in
+  // this (runId, requestId) offer already has a committed science receipt.
+  // If so, skip external evaluation completely so retries after transient
+  // delivery-ack/reject failures or worker restarts never suffer cross-attempt
+  // verdict drift or duplicate upstream requests (D4.5 / S3).
+  const preExistingReceipts = options?.evaluateScienceGate
+    ? await readCommittedScienceDeliveryReceipts(
+        {
+          organizationId,
+          workspaceId,
+          ownerId,
+          runId,
+          requestIds: files.map((file) => file.requestId),
+        },
+        db,
+      )
+    : undefined;
+  const allReceiptsCommitted =
+    preExistingReceipts !== undefined &&
+    files.length > 0 &&
+    files.every((file) => {
+      const committed = preExistingReceipts.get(file.requestId);
+      return committed && committed.candidateDigest === file.object.checksum;
+    });
+
+  const rawScienceEvaluation =
+    options?.evaluateScienceGate && !allReceiptsCommitted
+      ? await options.evaluateScienceGate({
+          candidate,
+          capture,
+          files,
+          signal,
+        })
+      : undefined;
+  const scienceEvaluation =
+    rawScienceEvaluation !== null && rawScienceEvaluation !== undefined
+      ? ScienceGateEvaluationSchema.parse(rawScienceEvaluation)
+      : null;
+  const isScienceDraftOnly =
+    scienceEvaluation !== null &&
+    (scienceEvaluation.verdict === 'warn' ||
+      scienceEvaluation.verdict === 'blocked');
   async function authorize(tx: TransactionSql) {
     signal.throwIfAborted();
     await lockWorkspaceStorageQuota(tx, organizationId, workspaceId);
@@ -221,12 +318,55 @@ export async function publishCapturedDEntryDelivery(
       throw new DataAccessError('not_found');
     return row;
   }
-  async function ready(tx: TransactionSql, file: (typeof files)[number]) {
-    const [row] = await tx`select d.id from allrice_deliverable_versions d
+  async function readCommittedFileOutcome(
+    tx: TransactionSql,
+    file: (typeof files)[number],
+  ): Promise<{
+    versionId: string | null;
+    receipt: ScienceDeliveryReceiptDetail | null;
+  }> {
+    const [versionRow] = await tx<{ id: string }[]>`
+      select d.id
+      from allrice_deliverable_versions d
       join allrice_workbench_artifacts a on a.version_id=d.id
-      where d.object_id=${file.object.id} and d.session_id=${prompt.threadId} and d.organization_id=${organizationId}
-        and d.workspace_id=${workspaceId} and d.owner_id=${ownerId} and a.request_id=${file.requestId}`;
-    if (!row) throw new DataAccessError('not_found');
+      where d.object_id=${file.object.id} and d.session_id=${prompt.threadId}
+        and d.organization_id=${organizationId}
+        and d.workspace_id=${workspaceId} and d.owner_id=${ownerId}
+        and a.request_id=${file.requestId}`;
+    const existingReceiptMap = await readCommittedScienceDeliveryReceipts(
+      {
+        organizationId,
+        workspaceId,
+        ownerId,
+        runId,
+        requestIds: [file.requestId],
+      },
+      tx,
+    );
+    const existingReceipt = existingReceiptMap.get(file.requestId) ?? null;
+    if (existingReceipt) {
+      if (existingReceipt.candidateDigest !== file.object.checksum) {
+        throw new DataAccessError('not_found');
+      }
+      if (
+        existingReceipt.citationVerdict === 'blocked' &&
+        (existingReceipt.deliverableVersionId !== null || versionRow)
+      ) {
+        throw new DataAccessError('not_found');
+      }
+      if (
+        existingReceipt.deliverableVersionId === null &&
+        existingReceipt.draftObjectId !== file.object.id
+      ) {
+        throw new DataAccessError('not_found');
+      }
+      return {
+        versionId: versionRow?.id ?? existingReceipt.deliverableVersionId,
+        receipt: existingReceipt,
+      };
+    }
+    if (!versionRow) throw new DataAccessError('not_found');
+    return { versionId: versionRow.id, receipt: null };
   }
   const pending = await withRetryableTransaction(
     db,
@@ -248,7 +388,7 @@ export async function publishCapturedDEntryDelivery(
         const { object } = file;
         const previous = await readReservation(tx, object);
         if (previous?.state === 'ready') {
-          await ready(tx, file);
+          await readCommittedFileOutcome(tx, file);
           continue;
         }
         if (!previous) {
@@ -273,16 +413,111 @@ export async function publishCapturedDEntryDelivery(
     signal.throwIfAborted();
     await storage.put(object, new Blob([new Uint8Array(bytes)]).stream());
   }
-  await withRetryableTransaction(
+  const finalized = await withRetryableTransaction(
     db,
     async (tx) => {
       await authorize(tx);
+      const versionIds: string[] = [];
+      const receipts: ScienceDeliveryReceiptDetail[] = [];
       for (const file of files) {
         const { object, prefix, requestId, path, format } = file;
         const reservation = await readReservation(tx, object);
         if (!reservation) throw new DataAccessError('not_found');
         if (reservation.state === 'ready') {
-          await ready(tx, file);
+          // Trust committed PG state deterministically even if upstream
+          // citation verdict drifted between attempts (e.g. 429 -> 200 or
+          // 200 -> 429 after a lost delivery-ack).
+          const committed = await readCommittedFileOutcome(tx, file);
+          if (committed.versionId) versionIds.push(committed.versionId);
+          if (committed.receipt) {
+            receipts.push(committed.receipt);
+          } else if (
+            scienceEvaluation &&
+            committed.versionId &&
+            (scienceEvaluation.verdict === 'pass' ||
+              scienceEvaluation.verdict === 'not_applicable')
+          ) {
+            const receipt = await recordScienceDeliveryReceipt(tx, {
+              organizationId,
+              workspaceId,
+              ownerId,
+              threadId: prompt.threadId,
+              runId,
+              requestId,
+              packId: scienceEvaluation.packId,
+              packVersion: scienceEvaluation.packVersion,
+              manifestType: scienceEvaluation.manifestType,
+              candidateDigest: object.checksum,
+              inputTreeDigest: scienceEvaluation.inputTreeDigest,
+              outputTreeDigest: scienceEvaluation.outputTreeDigest,
+              deliverableVersionId: committed.versionId,
+              draftObjectId: null,
+              citationVerdict: scienceEvaluation.verdict,
+              citationSummary: scienceEvaluation.citationSummary,
+              envLock: scienceEvaluation.envLock,
+            });
+            receipts.push(receipt);
+          }
+          continue;
+        }
+        if (isScienceDraftOnly) {
+          const draftVerdict = scienceEvaluation.verdict as 'warn' | 'blocked';
+          const draftSummary = {
+            ...scienceEvaluation.citationSummary,
+            draftDelivery: {
+              path,
+              fileName: posix.basename(path),
+              format,
+              mediaType: object.mediaType,
+              requestPrefix: prefix,
+              executionId: candidate.executionId,
+              sizeBytes: object.sizeBytes,
+            },
+          };
+          if (reservation.state !== 'pending')
+            throw new DataAccessError('not_found');
+          await tx`update allrice_storage_objects set state='ready',updated_at=clock_timestamp() where id=${object.id} and state='pending'`;
+          const receipt = await recordScienceDeliveryReceipt(tx, {
+            organizationId,
+            workspaceId,
+            ownerId,
+            threadId: prompt.threadId,
+            runId,
+            requestId,
+            packId: scienceEvaluation.packId,
+            packVersion: scienceEvaluation.packVersion,
+            manifestType: scienceEvaluation.manifestType,
+            candidateDigest: object.checksum,
+            inputTreeDigest: scienceEvaluation.inputTreeDigest,
+            outputTreeDigest: scienceEvaluation.outputTreeDigest,
+            deliverableVersionId: null,
+            draftObjectId: object.id,
+            citationVerdict: draftVerdict,
+            citationSummary: draftSummary,
+            envLock: scienceEvaluation.envLock,
+          });
+          await tx`insert into allrice_audit_events
+            (organization_id, workspace_id, actor_id, action, resource_type, resource_id, decision, reason, metadata)
+            values (
+              ${organizationId},
+              ${workspaceId},
+              ${ownerId},
+              ${draftVerdict === 'blocked' ? 'science.citation_gate.blocked' : 'science.citation_gate.warned'},
+              'science_delivery_receipt',
+              ${receipt.id},
+              ${draftVerdict === 'blocked' ? 'denied' : 'allowed'},
+              ${draftVerdict === 'blocked' ? 'citation_l1_blocked' : 'citation_l1_warn'},
+              ${tx.json({
+                runId,
+                threadId: prompt.threadId,
+                draftObjectId: object.id,
+                candidateDigest: object.checksum,
+                verdict: draftVerdict,
+                blockedCount: scienceEvaluation.citationSummary.blockedCount,
+                warnCount: scienceEvaluation.citationSummary.warnCount,
+              })}
+            )`;
+          receipts.push(receipt);
           continue;
         }
         if (reservation.state !== 'pending')
@@ -313,15 +548,58 @@ export async function publishCapturedDEntryDelivery(
         await tx`insert into allrice_deliverable_versions
           (id, organization_id, workspace_id, owner_id, object_id, series_id, version, parent_version_id, session_id, file_name, format)
           values (${versionId}, ${organizationId}, ${workspaceId}, ${ownerId}, ${object.id}, ${previous?.series_id ?? randomUUID()}, ${(previous?.version ?? 0) + 1}, ${previous?.id ?? null}, ${prompt.threadId}, ${fileName}, ${format})`;
+        const provenance = scienceEvaluation
+          ? {
+              kind: 'tool_result',
+              runId,
+              operationId: null,
+              stepId: candidate.executionId,
+              scienceBundle: {
+                packId: scienceEvaluation.packId,
+                packVersion: scienceEvaluation.packVersion,
+                manifestType: scienceEvaluation.manifestType,
+                citationVerdict: scienceEvaluation.verdict,
+              },
+            }
+          : {
+              kind: 'tool_result',
+              runId,
+              operationId: null,
+              stepId: candidate.executionId,
+            };
         await tx`insert into allrice_workbench_artifacts
           (version_id, organization_id, workspace_id, owner_id, run_id, kind, provenance, request_id, request_digest)
-          values (${versionId}, ${organizationId}, ${workspaceId}, ${ownerId}, ${runId}, 'file', ${tx.json({ kind: 'tool_result', runId, operationId: null, stepId: candidate.executionId })}, ${requestId}, ${'sha256:' + sha256(JSON.stringify([requestId, object.checksum]))})`;
+          values (${versionId}, ${organizationId}, ${workspaceId}, ${ownerId}, ${runId}, 'file', ${tx.json(provenance)}, ${requestId}, ${'sha256:' + sha256(JSON.stringify([requestId, object.checksum]))})`;
         await tx`update allrice_storage_objects set state='ready',updated_at=clock_timestamp() where id=${object.id} and state='pending'`;
+        versionIds.push(versionId);
+        if (scienceEvaluation) {
+          const receipt = await recordScienceDeliveryReceipt(tx, {
+            organizationId,
+            workspaceId,
+            ownerId,
+            threadId: prompt.threadId,
+            runId,
+            requestId,
+            packId: scienceEvaluation.packId,
+            packVersion: scienceEvaluation.packVersion,
+            manifestType: scienceEvaluation.manifestType,
+            candidateDigest: object.checksum,
+            inputTreeDigest: scienceEvaluation.inputTreeDigest,
+            outputTreeDigest: scienceEvaluation.outputTreeDigest,
+            deliverableVersionId: versionId,
+            draftObjectId: null,
+            citationVerdict: scienceEvaluation.verdict,
+            citationSummary: scienceEvaluation.citationSummary,
+            envLock: scienceEvaluation.envLock,
+          });
+          receipts.push(receipt);
+        }
       }
       // This check is deliberately after the writes and still before COMMIT.
       // A native call that canceled during publication cannot acquire a receipt.
       await current(tx);
       signal.throwIfAborted();
+      return { versionIds, receipts };
     },
     {
       site: 'd-entry-native-delivery.publish',
@@ -329,6 +607,66 @@ export async function publishCapturedDEntryDelivery(
       beforeAttempt: beforePublish ? () => beforePublish(signal) : undefined,
     },
   );
+  const blockedReceipt = finalized.receipts.find(
+    (receipt) => receipt.citationVerdict === 'blocked',
+  );
+  if (blockedReceipt) {
+    const blockedError: ScienceGateBlockedError = blockedReceipt.citationSummary
+      .blockedError ?? {
+      code: 'SCIENCE_CITATION_BLOCKED',
+      message: 'Blocked retracted or fabricated citation in delivery.',
+      blockedCitations: blockedReceipt.citationSummary.entries
+        .filter(
+          (entry) =>
+            entry.status === 'blocked_retracted' ||
+            entry.status === 'blocked_fabricated',
+        )
+        .map((entry) => ({
+          id: entry.id,
+          doi: entry.doi,
+          status: entry.status as 'blocked_retracted' | 'blocked_fabricated',
+          reasons: entry.reasons,
+          ...(entry.retractionNoticeDoi
+            ? { retractionNoticeDoi: entry.retractionNoticeDoi }
+            : {}),
+          ...(entry.retractionReason
+            ? { retractionReason: entry.retractionReason }
+            : {}),
+        })),
+    };
+    return {
+      outcome: 'blocked',
+      verdict: 'blocked',
+      versionIds: [],
+      receipts: finalized.receipts,
+      blockedError,
+    };
+  }
+  const unpromotedWarnReceipt = finalized.receipts.find(
+    (receipt) =>
+      receipt.citationVerdict === 'warn' &&
+      receipt.deliverableVersionId === null,
+  );
+  if (unpromotedWarnReceipt) {
+    return {
+      outcome: 'warn_draft',
+      verdict: 'warn',
+      versionIds: [],
+      receipts: finalized.receipts,
+      warningIds: unpromotedWarnReceipt.citationSummary.warningIds,
+    };
+  }
+  const rawVerdict =
+    finalized.receipts[0]?.citationVerdict ??
+    (scienceEvaluation ? scienceEvaluation.verdict : null);
+  const committedVerdict: 'not_applicable' | 'pass' | 'warn' | null =
+    rawVerdict === 'blocked' ? null : rawVerdict;
+  return {
+    outcome: 'published',
+    verdict: committedVerdict,
+    versionIds: finalized.versionIds,
+    receipts: finalized.receipts,
+  };
 }
 
 /** The panel caller first qualifies the current employee and owned thread. */

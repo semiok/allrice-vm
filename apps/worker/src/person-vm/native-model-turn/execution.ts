@@ -114,6 +114,10 @@ import {
 } from './reference-request.js';
 import { createTurnSearchServices } from './search.js';
 import {
+  createProductionAccountMaterialsProjectAuthority,
+  createTurnMaterialsProjectProxyServices,
+} from '../../science/materials-project-proxy.js';
+import {
   createManagedStream,
   proveManagedAttempt,
   type ManagedStreamSelection,
@@ -292,6 +296,9 @@ export function createProductionNativeModelExecution(
         input.webSearch &&
         host.account &&
         createProductionAccountSearchAuthority(host.account);
+      const authorizeAccountScienceProxy =
+        host.account &&
+        createProductionAccountMaterialsProjectAuthority(host.account);
       const stopped = new AbortController();
       const live = createLinkedAbortSignal([
         host.lifetime,
@@ -420,6 +427,16 @@ export function createProductionNativeModelExecution(
           active,
         );
         active.throwIfAborted();
+        const materialsScienceEnabled = input.materialsProjectProxy
+          ?.readMaterialsScienceEnabled
+          ? await input.materialsProjectProxy
+              .readMaterialsScienceEnabled(binding.organizationId, active)
+              .catch((error: unknown) => {
+                if (active.aborted) throw error;
+                return false;
+              })
+          : false;
+        active.throwIfAborted();
         const routing = input.scoped;
         return {
           ...access,
@@ -448,6 +465,7 @@ export function createProductionNativeModelExecution(
           webSearchEnabled:
             input.webSearch !== undefined &&
             (authorizeAccount !== undefined || !scoped),
+          ...(materialsScienceEnabled ? { materialsScienceEnabled: true } : {}),
           ...(authorizeAccount && vocational && { vocationalTools }),
         };
       };
@@ -3186,6 +3204,20 @@ export function createProductionNativeModelExecution(
             resolveLiveSession,
             findPromptContributors,
           }),
+          ...(input.materialsProjectProxy
+            ? createTurnMaterialsProjectProxyServices({
+                bind: input.materialsProjectProxy.bind,
+                vm: host.vm,
+                admission: host.admission,
+                scopedApplies: input.scoped?.applies,
+                authorizeAccountScienceProxy,
+                run,
+                selected,
+                live,
+                resolveLiveSession,
+                findPromptContributors,
+              })
+            : []),
         ],
         accountWebSearchEnabled: authorizeAccountSearch !== undefined,
         readMemoryIndex,

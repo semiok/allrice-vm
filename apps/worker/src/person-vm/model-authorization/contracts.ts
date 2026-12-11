@@ -28,6 +28,7 @@ export type AccountNativeModelGuest = Pick<
   scheduleWriteGuard?: NativeWebOwner['scheduleWriteGuard'];
   readVocationalFilesFor?: NativeWebOwner['readVocationalFilesFor'];
   observeNativeSearchCallFor?: NativeWebOwner['observeNativeSearchCallFor'];
+  observeNativeScienceProxyCallFor?: NativeWebOwner['observeNativeScienceProxyCallFor'];
   readPersistedRunTerminalFor?: NativeWebOwner['readPersistedRunTerminalFor'];
 };
 

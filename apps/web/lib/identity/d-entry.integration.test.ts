@@ -4514,6 +4514,7 @@ suite(
                   readNativeAttemptFor: unexpectedOwnerOperation,
                   withNativeModelFirstWrite: unexpectedOwnerOperation,
                   observeNativeSearchCallFor: unexpectedOwnerOperation,
+                  observeNativeScienceProxyCallFor: unexpectedOwnerOperation,
                   readVocationalFilesFor: unexpectedOwnerOperation,
 
                   waitNativeTurnEnd: unexpectedOwnerOperation,

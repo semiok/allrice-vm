@@ -117,6 +117,7 @@ export type NativeWebModelAdapter = Readonly<{
   }>;
   historicalModels?: readonly LlmResolvedModelInfo[];
   webSearchEnabled?: boolean;
+  materialsScienceEnabled?: boolean;
   vocationalTools?: readonly Readonly<{
     ref: string;
     name: string;

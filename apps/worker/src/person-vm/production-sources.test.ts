@@ -161,6 +161,7 @@ function fixture(useOpenAi = false) {
     authority: { context: vi.fn(), allow: vi.fn() },
     bindModelCall,
     bindWebSearch: vi.fn(),
+    bindMaterialsProjectProxy: vi.fn(),
     bindAccountControl: vi.fn(),
   });
   const nativeClose = vi.fn(async () => {});
@@ -317,6 +318,7 @@ it('installs the account model and only lets the private Guest route use its ori
     authority: { context: vi.fn(), allow: vi.fn() },
     bindModelCall: f.bindModelCall,
     bindWebSearch: vi.fn(),
+    bindMaterialsProjectProxy: vi.fn(),
     bindAccountControl,
   });
   const sources = createProductionPersonVmSources({

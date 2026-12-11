@@ -139,7 +139,10 @@ import type { TransactionSql } from 'postgres';
 
 import { DataAccessError, getStoredFile } from '../data.ts';
 import { getDatabase } from '../core/client.ts';
-import { workbenchFileSchemaReady } from '../workbench-file-access.ts';
+import {
+  scienceReceiptSchemaReady,
+  workbenchFileSchemaReady,
+} from '../workbench-file-access.ts';
 import {
   employeeManifestChecksum,
   riceEmployeeKey,
@@ -1815,6 +1818,7 @@ async function persistChatMessageInTransaction(
       ).text;
     }
     if (message.attachmentIds.length > 0) {
+      const scienceReceipts = await scienceReceiptSchemaReady(transaction);
       const files = await transaction<
         { id: string; owner_id: string; file_name: string }[]
       >`
@@ -1829,6 +1833,7 @@ async function persistChatMessageInTransaction(
     and not exists(select 1 from allrice_knowledge_revisions retained where retained.file_object_id=o.id)
     and not exists(select 1 from allrice_company_asset_materials reserved where reserved.object_id=o.id)
     and not exists(select 1 from allrice_company_run_assets reserved where reserved.material_object_id=o.id)
+    ${scienceReceipts ? transaction`and not exists(select 1 from allrice_science_delivery_receipts reserved where reserved.organization_id=o.organization_id and reserved.workspace_id=o.workspace_id and reserved.draft_object_id=o.id and reserved.deliverable_version_id is null)` : transaction``}
           and o.state = 'ready'
           and f.session_id = ${session.id}
       `;
@@ -2594,6 +2599,7 @@ export async function linkFileToSession(input: {
     },
     '3.x',
   );
+  const excludeScienceDrafts = await scienceReceiptSchemaReady(sql);
   const rows = await sql<{ id: string }[]>`
     insert into allrice_file_references (
       organization_id, workspace_id, object_id, session_id, owner_id, file_name
@@ -2615,6 +2621,11 @@ export async function linkFileToSession(input: {
       and not exists(select 1 from allrice_knowledge_revisions retained where retained.file_object_id=o.id)
       and not exists(select 1 from allrice_company_asset_materials reserved where reserved.object_id=o.id)
       and not exists(select 1 from allrice_company_run_assets reserved where reserved.material_object_id=o.id)
+      ${
+        excludeScienceDrafts
+          ? sql`and not exists(select 1 from allrice_science_delivery_receipts science where science.organization_id=o.organization_id and science.workspace_id=o.workspace_id and science.draft_object_id=o.id and science.deliverable_version_id is null)`
+          : sql``
+      }
     on conflict (object_id, session_id) do nothing
     returning object_id as id
   `;
@@ -2635,6 +2646,7 @@ export async function listWorkspaceFiles(
   const workspaceId = await resolveWorkspaceId(context, workspaceIdInput);
   const sql = getDatabase();
   const policyNames = await workbenchFileSchemaReady(sql);
+  const scienceReceipts = await scienceReceiptSchemaReady(sql);
   const rows = await sql<
     {
       id: string;
@@ -2671,6 +2683,7 @@ export async function listWorkspaceFiles(
       and not exists(select 1 from allrice_knowledge_revisions retained where retained.file_object_id=o.id)
       and not exists(select 1 from allrice_company_asset_materials reserved where reserved.object_id=o.id)
       and not exists(select 1 from allrice_company_run_assets reserved where reserved.material_object_id=o.id)
+      ${scienceReceipts ? sql`and not exists(select 1 from allrice_science_delivery_receipts reserved where reserved.organization_id=o.organization_id and reserved.workspace_id=o.workspace_id and reserved.draft_object_id=o.id and reserved.deliverable_version_id is null)` : sql``}
     group by o.id, deliverable.file_name, deliverable.version
     order by o.created_at desc
     limit 100
@@ -2714,6 +2727,7 @@ export async function linkWorkspaceFileToSession(input: {
     '3.x',
   );
   const policyNames = await workbenchFileSchemaReady(sql);
+  const scienceReceipts = await scienceReceiptSchemaReady(sql);
   const rows = await sql<{ id: string; file_name: string }[]>`
     select o.id, coalesce(max(f.file_name), ${policyNames ? sql`max(p.file_name)` : sql`null::text`}, '未命名文件') as file_name
     from allrice_storage_objects o
@@ -2729,6 +2743,7 @@ export async function linkWorkspaceFileToSession(input: {
       and not exists(select 1 from allrice_knowledge_revisions retained where retained.file_object_id=o.id)
       and not exists(select 1 from allrice_company_asset_materials reserved where reserved.object_id=o.id)
       and not exists(select 1 from allrice_company_run_assets reserved where reserved.material_object_id=o.id)
+      ${scienceReceipts ? sql`and not exists(select 1 from allrice_science_delivery_receipts reserved where reserved.organization_id=o.organization_id and reserved.workspace_id=o.workspace_id and reserved.draft_object_id=o.id and reserved.deliverable_version_id is null)` : sql``}
     group by o.id
   `;
   const file = rows[0];

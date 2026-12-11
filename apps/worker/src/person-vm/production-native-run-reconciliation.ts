@@ -28,6 +28,10 @@ import {
 import type { NativeWebOwner } from '../native-web/owner.js';
 import type { ProductionAccountModelOwner } from './production-account-model.js';
 import { dEntryNativeRunJournalSelection } from './retained-native-run-reader.js';
+import {
+  createDeliveryScienceGateEvaluator,
+  type DeliveryScienceGateEvaluator,
+} from '../science/delivery-science-gate.js';
 
 type JournalOwner = Pick<
   NativeWebOwner,
@@ -66,12 +70,28 @@ function ownerScope(
 }
 
 const pendingDeliveries = z.array(DEntryNativeDeliveryClaimSchema).max(4);
+const SETTLED_BLOCKED_TICKET_TTL_MS = 120_000;
+const SETTLED_BLOCKED_TICKET_MAX = 256;
+
+function pruneBlockedTickets(tickets: Map<string, number>, nowMs: number) {
+  for (const [ticket, expiresAt] of tickets) {
+    if (expiresAt <= nowMs) tickets.delete(ticket);
+  }
+  while (tickets.size > SETTLED_BLOCKED_TICKET_MAX) {
+    const oldest = tickets.keys().next().value;
+    if (oldest === undefined) break;
+    tickets.delete(oldest);
+  }
+}
+
 async function reconcileDeliveries(
   owner: JournalOwner,
   scope: DEntryNativeRunJournalOwner,
   storage: StoragePort,
   signal: AbortSignal,
   sql: ReturnType<typeof getDatabase>,
+  scienceGate: DeliveryScienceGateEvaluator,
+  settledBlockedTickets: Map<string, number>,
 ) {
   const offers = pendingDeliveries.parse(
     await owner.exchangeNativeDeliveryFor(
@@ -79,8 +99,10 @@ async function reconcileDeliveries(
       signal,
     ),
   );
+  pruneBlockedTickets(settledBlockedTickets, Date.now());
   for (const offer of offers) {
     signal.throwIfAborted();
+    if (settledBlockedTickets.has(offer.ticket)) continue;
     using budget = createLinkedAbortSignal([signal], { timeoutMs: 45_000 });
     const active = budget.signal;
     try {
@@ -128,7 +150,7 @@ async function reconcileDeliveries(
         capture.attemptId !== offer.attemptId
       )
         continue;
-      await publishCapturedDEntryDelivery(
+      const published = await publishCapturedDEntryDelivery(
         candidate,
         capture,
         storage,
@@ -144,7 +166,60 @@ async function reconcileDeliveries(
           )
             throw new PersonVmError('LEASE_LOST');
         },
+        {
+          evaluateScienceGate: ({
+            candidate: currentCandidate,
+            files,
+            signal: evalSignal,
+          }) =>
+            scienceGate({
+              candidate: currentCandidate,
+              scope,
+              files,
+              sql,
+              signal: evalSignal,
+            }),
+        },
       );
+      if (published.outcome === 'blocked') {
+        // Hard-blocked citations are persisted as private drafts + immutable
+        // blocked receipts (deliverable_version_id IS NULL) and NEVER acked as
+        // official deliverables. Immediately return a structured negative-ack
+        // (delivery-reject) so Guest `present` fails fast with actionable
+        // SCIENCE_CITATION_BLOCKED feedback instead of stalling for 60s.
+        const blockedItems = published.blockedError.blockedCitations
+          .slice(0, 10)
+          .map((item) => {
+            const detail = [
+              item.status,
+              ...item.reasons.slice(0, 3),
+              ...(item.retractionNoticeDoi
+                ? [`notice:${item.retractionNoticeDoi}`]
+                : []),
+            ].join(', ');
+            return `${item.doi} (${detail})`;
+          });
+        const rejectMessage =
+          `[SCIENCE_CITATION_BLOCKED] ${published.blockedError.message}` +
+          (blockedItems.length > 0
+            ? ` Blocked citations: ${blockedItems.join('; ')}.`
+            : '') +
+          ' Remove or replace the retracted/fabricated citation(s) before presenting again.';
+        await owner.exchangeNativeDeliveryFor(
+          {
+            ...offer,
+            action: 'delivery-reject',
+            message: rejectMessage.slice(0, 1_800),
+          },
+          active,
+        );
+        settledBlockedTickets.set(
+          offer.ticket,
+          Date.now() + SETTLED_BLOCKED_TICKET_TTL_MS,
+        );
+        pruneBlockedTickets(settledBlockedTickets, Date.now());
+        continue;
+      }
       await owner.exchangeNativeDeliveryFor(
         { ...offer, action: 'delivery-ack' },
         active,
@@ -162,8 +237,14 @@ export async function reconcileNativeDeliveries(
   startup: NativeRunJournalOwners,
   storage: StoragePort,
   signal: AbortSignal,
+  options?: {
+    readonly scienceGate?: DeliveryScienceGateEvaluator;
+  },
 ) {
   if (signal.aborted) return;
+  const scienceGate =
+    options?.scienceGate ?? createDeliveryScienceGateEvaluator();
+  const settledBlockedTickets = new Map<string, number>();
   const sql = createDedicatedDatabase(getDatabase(), {
     max: 4,
     lockTimeoutMs: 2_000,
@@ -191,7 +272,15 @@ export async function reconcileNativeDeliveries(
         activeScopes.set(
           scope.employeeInstanceId,
           withLinkedAbortSignal([signal, revoked], (current) =>
-            reconcileDeliveries(owner, scope, storage, current, sql),
+            reconcileDeliveries(
+              owner,
+              scope,
+              storage,
+              current,
+              sql,
+              scienceGate,
+              settledBlockedTickets,
+            ),
           )
             .catch(() => {})
             .finally(() => {

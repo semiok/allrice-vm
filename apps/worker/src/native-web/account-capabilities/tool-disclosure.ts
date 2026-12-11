@@ -40,6 +40,7 @@ export function requiresHumanAccountInput(name: string) {
   return (
     name === 'mcp__allrice__memory_read' ||
     name === 'mcp__allrice__memory_remember' ||
+    name === 'materials_project_query' ||
     name.startsWith('mcp__allrice__vocational_')
   );
 }

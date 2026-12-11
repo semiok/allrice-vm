@@ -55,6 +55,7 @@ import {
 import {
   accountEmployeePresetTools,
   accountEmployeeToolPromptProof,
+  accountScienceProxyProof,
   accountWebSearchProof,
   createAccountScheduleMutationQueue,
   createAccountSubagentAuthority,
@@ -2157,6 +2158,66 @@ it('joins retained account Hosts whose installed search capability differs from 
       stop,
       signal,
       accountEmployeeToolPromptProof,
+      false,
+    ),
+  ).rejects.toMatchObject({ code: 'RUNTIME_NOT_READY' });
+  expect(stop).toHaveBeenCalledTimes(2);
+});
+
+it('joins retained account Hosts whose installed scienceProxy capability differs from the deployment', async () => {
+  const base = {
+    providers: accountGuestProviderProof,
+    toolPrompt: accountEmployeeToolPromptProof,
+  };
+  const present = { ...base, scienceProxy: accountScienceProxyProof };
+  const stop = vi.fn(async () => {});
+  const signal = new AbortController().signal;
+  await expect(
+    requireAccountGuestProviders(
+      base,
+      stop,
+      signal,
+      accountEmployeeToolPromptProof,
+      false,
+      undefined,
+      true,
+      false,
+    ),
+  ).resolves.toBeUndefined();
+  await expect(
+    requireAccountGuestProviders(
+      present,
+      stop,
+      signal,
+      accountEmployeeToolPromptProof,
+      false,
+      undefined,
+      true,
+      true,
+    ),
+  ).resolves.toBeUndefined();
+  expect(stop).not.toHaveBeenCalled();
+  await expect(
+    requireAccountGuestProviders(
+      base,
+      stop,
+      signal,
+      accountEmployeeToolPromptProof,
+      false,
+      undefined,
+      true,
+      true,
+    ),
+  ).rejects.toMatchObject({ code: 'RUNTIME_NOT_READY' });
+  await expect(
+    requireAccountGuestProviders(
+      present,
+      stop,
+      signal,
+      accountEmployeeToolPromptProof,
+      false,
+      undefined,
+      true,
       false,
     ),
   ).rejects.toMatchObject({ code: 'RUNTIME_NOT_READY' });

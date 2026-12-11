@@ -25,6 +25,7 @@ import {
 } from '../brand-media/account-root.ts';
 import { parseOfficeDeliveryReceiptForObject } from '../office-delivery-receipt.ts';
 import { getDatabase } from '../core/client.ts';
+import { scienceReceiptSchemaReady } from '../workbench-file-access.ts';
 import { lockWorkspaceStorageQuota } from '../core/storage-quota.ts';
 import {
   assertDEntryOperationLease,
@@ -107,6 +108,7 @@ export async function listToolBrokerFiles(
 ) {
   if (!context.workspaceId) throw new DataAccessError('authorization_denied');
   const sql = getDatabase();
+  const scienceReceipts = await scienceReceiptSchemaReady(sql);
   const rows = await sql<
     (ResourceRow & {
       file_name: string;
@@ -139,6 +141,7 @@ export async function listToolBrokerFiles(
       and not exists(select 1 from allrice_knowledge_revisions retained where retained.file_object_id=o.id)
       and not exists(select 1 from allrice_company_asset_materials m where m.object_id=o.id)
       and not exists(select 1 from allrice_company_run_assets r where r.material_object_id=o.id)
+      ${scienceReceipts ? sql`and not exists(select 1 from allrice_science_delivery_receipts s where s.organization_id=o.organization_id and s.workspace_id=o.workspace_id and s.draft_object_id=o.id and s.deliverable_version_id is null)` : sql``}
       and (o.owner_id = ${context.policySnapshot.subjectId}
         or o.visibility <> 'private')
     group by o.id, deliverable.file_name, deliverable.version
@@ -211,6 +214,7 @@ export async function getToolBrokerFile(
     sql,
   );
   if (company) return company;
+  const scienceReceipts = await scienceReceiptSchemaReady(sql);
   const rows = await sql<
     (ResourceRow & {
       file_name: string;
@@ -246,6 +250,7 @@ export async function getToolBrokerFile(
       and not exists(select 1 from allrice_knowledge_revisions retained where retained.file_object_id=o.id)
       and not exists(select 1 from allrice_company_asset_materials m where m.object_id=o.id)
       and not exists(select 1 from allrice_company_run_assets r where r.material_object_id=o.id)
+      ${scienceReceipts ? sql`and not exists(select 1 from allrice_science_delivery_receipts s where s.organization_id=o.organization_id and s.workspace_id=o.workspace_id and s.draft_object_id=o.id and s.deliverable_version_id is null)` : sql``}
     group by o.id, deliverable.id, deliverable.version, deliverable.file_name
   `;
   const row = rows[0];
@@ -284,6 +289,7 @@ export async function assertToolBrokerSourceFile(
   outputFormat?: DeliveryFormat,
 ) {
   const source = ArtifactSourceFileSchema.parse(sourceInput);
+  const scienceReceipts = await scienceReceiptSchemaReady(tx);
   const [row] = await tx<
     (ResourceRow & { checksum: string; media_type: string })[]
   >`
@@ -294,6 +300,7 @@ export async function assertToolBrokerSourceFile(
       and not ${brandMediaAiObject(tx, 'o')}
       and not exists(select 1 from allrice_company_asset_revisions r where r.snapshot_object_id=o.id)
       and not exists(select 1 from allrice_knowledge_revisions retained where retained.file_object_id=o.id)
+      ${scienceReceipts ? tx`and not exists(select 1 from allrice_science_delivery_receipts s where s.organization_id=o.organization_id and s.workspace_id=o.workspace_id and s.draft_object_id=o.id and s.deliverable_version_id is null)` : tx``}
     for share of o
   `;
   if (!row) throw new DataAccessError('not_found');

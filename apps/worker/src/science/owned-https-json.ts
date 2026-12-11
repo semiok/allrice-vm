@@ -1,0 +1,352 @@
+import { lookup } from 'node:dns/promises';
+import { request as httpsRequest } from 'node:https';
+import { isIP } from 'node:net';
+import { networkInterfaces } from 'node:os';
+import { EgressError } from '@allrice/egress-gateway';
+import { createLinkedAbortSignal } from '@allrice/person-vm';
+import { sandboxPublicAddress } from '@allrice/project-runtime';
+
+export const SCIENCE_UPSTREAM_TIMEOUT_MS = 6_000;
+export const SCIENCE_UPSTREAM_MAX_BODY_BYTES = 256 * 1024;
+const MAX_RETRY_AFTER_MS = 60_000;
+
+export type OwnedHttpsJsonResult =
+  | {
+      readonly kind: 'ok';
+      readonly status: 200;
+      readonly data: unknown;
+      readonly byteLength: number;
+    }
+  | { readonly kind: 'not_found'; readonly status: 404 }
+  | {
+      readonly kind: 'rate_limited';
+      readonly status: 429;
+      readonly retryAfterMs?: number;
+    }
+  | { readonly kind: 'upstream_error'; readonly status: number }
+  | { readonly kind: 'timeout' }
+  | { readonly kind: 'body_too_large' }
+  | { readonly kind: 'network_error' };
+
+export type OwnedHttpsJsonFetcher = (
+  url: URL,
+  options: {
+    headers: Record<string, string>;
+    signal: AbortSignal;
+    maxBytes: number;
+    timeoutMs: number;
+  },
+) => Promise<OwnedHttpsJsonResult>;
+
+function sanitizedAbortError(): DOMException {
+  return new DOMException('Science upstream request aborted', 'AbortError');
+}
+
+export function parseRetryAfterMs(
+  headerValue: string | null | undefined,
+  nowMs = Date.now(),
+): number | undefined {
+  if (!headerValue) return undefined;
+  const trimmed = headerValue.trim();
+  if (/^\d{1,6}$/.test(trimmed)) {
+    const seconds = Number(trimmed);
+    if (Number.isSafeInteger(seconds) && seconds >= 0) {
+      return Math.min(seconds * 1_000, MAX_RETRY_AFTER_MS);
+    }
+  }
+  const timestamp = Date.parse(trimmed);
+  if (Number.isFinite(timestamp)) {
+    return Math.max(0, Math.min(timestamp - nowMs, MAX_RETRY_AFTER_MS));
+  }
+  return undefined;
+}
+
+export function assertAllowedScienceHttpsUrl(
+  url: URL,
+  allowedOrigins: readonly string[],
+): void {
+  if (
+    url.protocol !== 'https:' ||
+    url.username ||
+    url.password ||
+    url.hash ||
+    (url.port && url.port !== '443') ||
+    isIP(url.hostname.replace(/^\[|\]$/g, '')) ||
+    !allowedOrigins.includes(url.origin)
+  ) {
+    throw new EgressError('DENIED');
+  }
+}
+
+interface PinnedDnsAddress {
+  readonly address: string;
+  readonly family: 4 | 6;
+}
+
+async function resolvePinnedPublicDnsHost(
+  hostname: string,
+  signal: AbortSignal,
+): Promise<PinnedDnsAddress> {
+  if (signal.aborted) throw sanitizedAbortError();
+  const answers = await lookup(hostname, { all: true, verbatim: true });
+  if (signal.aborted) throw sanitizedAbortError();
+  const ownAddresses = new Set(
+    Object.values(networkInterfaces()).flatMap(
+      (items) => items?.map((item) => item.address) ?? [],
+    ),
+  );
+  if (
+    !answers.length ||
+    answers.some(
+      (answer) =>
+        !sandboxPublicAddress(answer.address) ||
+        ownAddresses.has(answer.address),
+    )
+  ) {
+    throw new EgressError('DENIED');
+  }
+  const chosen = answers[0]!;
+  return {
+    address: chosen.address,
+    family: chosen.family === 6 ? 6 : 4,
+  };
+}
+
+function executePinnedHttpsJsonRequest(
+  url: URL,
+  pinned: PinnedDnsAddress,
+  headers: Record<string, string>,
+  maxBytes: number,
+  active: AbortSignal,
+): Promise<OwnedHttpsJsonResult> {
+  return new Promise<OwnedHttpsJsonResult>((resolve, reject) => {
+    if (active.aborted) {
+      reject(sanitizedAbortError());
+      return;
+    }
+
+    let settled = false;
+    let requestClosed = false;
+    let responseClosed = true;
+    let outcome: OwnedHttpsJsonResult | undefined;
+    let failure: unknown;
+
+    const trySettle = () => {
+      if (settled || !requestClosed || !responseClosed) return;
+      settled = true;
+      if (failure !== undefined) {
+        reject(failure);
+      } else if (outcome !== undefined) {
+        resolve(outcome);
+      } else if (active.aborted) {
+        reject(sanitizedAbortError());
+      } else {
+        resolve({ kind: 'network_error' });
+      }
+    };
+
+    const fail = (err: unknown) => {
+      if (failure === undefined) failure = err;
+    };
+
+    const req = httpsRequest(
+      {
+        hostname: url.hostname,
+        servername: url.hostname,
+        port: 443,
+        path: url.pathname + url.search,
+        method: 'GET',
+        agent: false,
+        family: pinned.family,
+        signal: active,
+        headers: {
+          ...headers,
+          'accept-encoding': 'identity',
+        },
+        // Pin the exact validated IP address to eliminate DNS rebinding TOCTOU.
+        lookup: (_hostname, _options, callback) => {
+          callback(null, pinned.address, pinned.family);
+        },
+      },
+      (res) => {
+        responseClosed = false;
+        const finishResponse = () => {
+          responseClosed = true;
+          trySettle();
+        };
+        res.once('close', finishResponse);
+        res.once('error', () => {
+          if (outcome === undefined) {
+            fail(
+              active.aborted
+                ? sanitizedAbortError()
+                : new Error('upstream_response_error'),
+            );
+          }
+        });
+
+        const status = res.statusCode ?? 0;
+        const encoding = res.headers['content-encoding'];
+        if (encoding && encoding.trim().toLowerCase() !== 'identity') {
+          outcome = { kind: 'upstream_error', status };
+          res.destroy();
+          return;
+        }
+        if (status === 404) {
+          outcome = { kind: 'not_found', status: 404 };
+          res.destroy();
+          return;
+        }
+        if (status === 429) {
+          const rawRetry = res.headers['retry-after'];
+          const retryHeader = Array.isArray(rawRetry) ? rawRetry[0] : rawRetry;
+          const retryAfterMs = parseRetryAfterMs(retryHeader);
+          outcome = {
+            kind: 'rate_limited',
+            status: 429,
+            ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+          };
+          res.destroy();
+          return;
+        }
+        // Reject redirects (3xx) and all non-200 status codes without following.
+        if (status !== 200) {
+          outcome = { kind: 'upstream_error', status };
+          res.destroy();
+          return;
+        }
+
+        const declaredLength = Number(res.headers['content-length']);
+        if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
+          outcome = { kind: 'body_too_large' };
+          res.destroy();
+          return;
+        }
+
+        const chunks: Buffer[] = [];
+        let bytes = 0;
+        res.on('data', (chunk: Buffer | string) => {
+          if (outcome !== undefined || failure !== undefined) return;
+          const buf = Buffer.isBuffer(chunk)
+            ? chunk
+            : Buffer.from(chunk, 'utf8');
+          bytes += buf.byteLength;
+          if (bytes > maxBytes) {
+            outcome = { kind: 'body_too_large' };
+            res.destroy();
+            return;
+          }
+          chunks.push(buf);
+        });
+        res.once('end', () => {
+          if (outcome !== undefined || failure !== undefined) return;
+          if (!res.complete) {
+            outcome = { kind: 'network_error' };
+            return;
+          }
+          try {
+            const data = JSON.parse(
+              Buffer.concat(chunks, bytes).toString('utf8'),
+            ) as unknown;
+            outcome = {
+              kind: 'ok',
+              status: 200,
+              data,
+              byteLength: bytes,
+            };
+          } catch {
+            outcome = { kind: 'upstream_error', status: 200 };
+          }
+        });
+      },
+    );
+
+    req.once('close', () => {
+      requestClosed = true;
+      trySettle();
+    });
+    req.once('error', () => {
+      if (outcome === undefined) {
+        fail(
+          active.aborted
+            ? sanitizedAbortError()
+            : new Error('upstream_request_error'),
+        );
+      }
+    });
+    req.end();
+  });
+}
+
+/**
+ * Bounded, owned HTTPS JSON GET helper for host-side science integrations
+ * (Crossref, OpenAlex, Semantic Scholar, Materials Project).
+ *
+ * Security guarantees:
+ *  - Fixed HTTPS origin allowlist; rejects IP literals, credentials, and redirects.
+ *  - Public DNS verification via sandboxPublicAddress with pinned-IP socket
+ *    connection (lookup callback + TLS servername) eliminating DNS rebinding TOCTOU.
+ *  - Dedicated unpooled HTTPS socket (`agent: false`) joined/closed on settle/abort.
+ *  - Strict timeout (default 6s), identity encoding, and streaming cap (default 256 KiB).
+ *  - Zero secrets or query-string credentials ever leaked in errors or diagnostics.
+ */
+export async function fetchOwnedScienceJson(
+  url: URL,
+  options: {
+    allowedOrigins: readonly string[];
+    headers?: Record<string, string>;
+    signal: AbortSignal;
+    timeoutMs?: number;
+    maxBytes?: number;
+    fetcher?: OwnedHttpsJsonFetcher;
+  },
+): Promise<OwnedHttpsJsonResult> {
+  assertAllowedScienceHttpsUrl(url, options.allowedOrigins);
+  const timeoutMs = options.timeoutMs ?? SCIENCE_UPSTREAM_TIMEOUT_MS;
+  const maxBytes = options.maxBytes ?? SCIENCE_UPSTREAM_MAX_BODY_BYTES;
+  const headers: Record<string, string> = {
+    accept: 'application/json',
+    ...options.headers,
+  };
+
+  if (options.fetcher) {
+    if (options.signal.aborted) throw sanitizedAbortError();
+    using budget = createLinkedAbortSignal([options.signal], { timeoutMs });
+    try {
+      return await options.fetcher(url, {
+        headers,
+        signal: budget.signal,
+        maxBytes,
+        timeoutMs,
+      });
+    } catch (error) {
+      if (options.signal.aborted) throw sanitizedAbortError();
+      if (budget.signal.aborted) return { kind: 'timeout' };
+      if (error instanceof EgressError && error.code === 'LIMIT_EXCEEDED')
+        return { kind: 'body_too_large' };
+      if (error instanceof EgressError && error.code === 'DENIED') throw error;
+      return { kind: 'network_error' };
+    }
+  }
+
+  if (options.signal.aborted) throw sanitizedAbortError();
+  using budget = createLinkedAbortSignal([options.signal], { timeoutMs });
+  const active = budget.signal;
+  try {
+    const pinned = await resolvePinnedPublicDnsHost(url.hostname, active);
+    return await executePinnedHttpsJsonRequest(
+      url,
+      pinned,
+      headers,
+      maxBytes,
+      active,
+    );
+  } catch (error) {
+    if (options.signal.aborted) throw sanitizedAbortError();
+    if (error instanceof EgressError && error.code === 'DENIED') throw error;
+    if (error instanceof EgressError && error.code === 'LIMIT_EXCEEDED')
+      return { kind: 'body_too_large' };
+    if (active.aborted) return { kind: 'timeout' };
+    return { kind: 'network_error' };
+  }
+}

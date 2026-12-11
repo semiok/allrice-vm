@@ -33,6 +33,7 @@ import {
   type Visibility,
 } from '@allrice/contracts';
 import { getDatabase } from './core/client.ts';
+import { scienceReceiptSchemaReady } from './workbench-file-access.ts';
 import {
   RuntimePolicyError,
   runtimePolicyDigest as digest,
@@ -169,6 +170,7 @@ async function assertPdfSource(
       throw new RuntimePolicyError('bridge_authority_changed');
     return company.fileName;
   }
+  const scienceReceipts = await scienceReceiptSchemaReady(tx);
   const [object] = await tx<
     {
       checksum: string;
@@ -192,7 +194,9 @@ async function assertPdfSource(
     ) v on true
     where o.id=${source.objectId} and o.organization_id=${scope.organizationId} and o.workspace_id=${scope.workspaceId}
       and o.state='ready' and o.deleted_at is null and (o.retention_until is null or o.retention_until>clock_timestamp())
-      and (o.owner_id=${scope.ownerId} or o.visibility<>'private') ${lock ? tx`for share of o` : tx``}`;
+      and (o.owner_id=${scope.ownerId} or o.visibility<>'private')
+      ${scienceReceipts ? tx`and not exists(select 1 from allrice_science_delivery_receipts s where s.organization_id=o.organization_id and s.workspace_id=o.workspace_id and s.draft_object_id=o.id and s.deliverable_version_id is null)` : tx``}
+      ${lock ? tx`for share of o` : tx``}`;
   if (
     !object ||
     (object.media_type !== 'application/pdf' &&
