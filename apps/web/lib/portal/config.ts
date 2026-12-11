@@ -59,7 +59,7 @@ const definitions: readonly PortalDefinition[] = [
     hosts: legacyEmployeeHosts.snow,
     username: process.env.ALLRICE_SNOW_USER ?? 'snow',
     passwordEnvironmentVariable: 'ALLRICE_SNOW_PASSWORD',
-    homePath: '/chatflow',
+    homePath: '/chatflow/4.0',
     principal: {
       organizationSlug: 'snow',
       organizationName: 'Snow',
@@ -80,7 +80,7 @@ const definitions: readonly PortalDefinition[] = [
     hosts: legacyEmployeeHosts.drink,
     username: process.env.ALLRICE_DRINK_USER ?? 'drink',
     passwordEnvironmentVariable: 'ALLRICE_DRINK_PASSWORD',
-    homePath: '/chatflow',
+    homePath: '/chatflow/4.0',
     principal: {
       organizationSlug: 'drink',
       organizationName: 'Drink',
@@ -201,8 +201,8 @@ export function portalPublicView(portal: PortalDefinition) {
 export function tenantTrialPortal(_organizationSlug: string, origin: string) {
   const source = new URL(origin);
   if (['localhost', '127.0.0.1', '[::1]'].includes(source.hostname))
-    return `${source.origin}/chatflow`;
-  return `https://${employeePortalAuthority()}/chatflow`;
+    return `${source.origin}/chatflow/4.0`;
+  return `https://${employeePortalAuthority()}/chatflow/4.0`;
 }
 
 /** Deployment bootstrap only. Never expose these values through publicPortal. */

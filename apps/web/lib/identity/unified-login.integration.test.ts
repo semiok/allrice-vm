@@ -100,7 +100,7 @@ integration('shared portal HTTP identity with real PostgreSQL', () => {
     );
     expect(response.status).toBe(200);
     expect(await response.json()).toMatchObject({
-      homePath: '/chatflow',
+      homePath: '/chatflow/4.0',
       user: { id: a.user.id },
     });
     expect(jar.has('allrice_portal_session')).toBe(false);

@@ -3,7 +3,6 @@ import {
   DEntryIdentitySchema,
   DEntrySelectionInputSchema,
   RequestContextSchema,
-  selectDEntryGeneration,
   type RequestContext,
 } from '@allrice/contracts';
 import { DataAccessError } from './data.ts';
@@ -12,7 +11,7 @@ import {
   getEmployeeInstance,
   resolveEmployeeSessionInstance,
 } from './employees/employee-instances.ts';
-import { readDEntryReleasePolicy } from './d-entry-release-policy.ts';
+import { readDEntryOrganizationRelease } from './d-entry-release-policy.ts';
 import { isPlatformAdmin } from './platform-authority.ts';
 import {
   authorizeSessionHistoryOwner,
@@ -56,11 +55,7 @@ export async function readLiveEmployeePanelIdentity(
     employeeVersionId: employee.source.employeeVersionId,
     threadId: selection.threadId,
   });
-  if (
-    !thread ||
-    selectDEntryGeneration(await readDEntryReleasePolicy(tx), identity) !==
-      '4.0'
-  )
+  if (!thread || !(await readDEntryOrganizationRelease(identity, tx)).released)
     throw new DataAccessError('authorization_denied');
   return identity;
 }
@@ -141,10 +136,13 @@ export async function requireEmployeePanelsAccess(
     threadId: selection.threadId ?? null,
   });
   if (
-    selectDEntryGeneration(
-      await readDEntryReleasePolicy(transaction, transaction !== undefined),
-      identity,
-    ) !== '4.0'
+    !(
+      await readDEntryOrganizationRelease(
+        identity,
+        transaction,
+        transaction !== undefined,
+      )
+    ).released
   )
     throw new DataAccessError('authorization_denied');
   return identity;

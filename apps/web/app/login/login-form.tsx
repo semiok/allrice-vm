@@ -44,7 +44,7 @@ export function LoginForm(props: {
         window.location.assign(
           loginDestination(
             new URLSearchParams(window.location.search).get('next'),
-            result.homePath ?? props.bootstrap?.homePath ?? '/chatflow',
+            result.homePath ?? props.bootstrap?.homePath ?? '/chatflow/4.0',
             window.location.origin,
             entry.employee,
           ),

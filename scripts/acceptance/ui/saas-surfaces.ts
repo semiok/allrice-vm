@@ -38,18 +38,18 @@ async function request(path: string, expected: number, authenticated = false) {
 }
 
 try {
-  await request('/chatflow', 200);
-  for (const path of ['/chatflow/employees', '/chatflow/governance']) {
+  for (const path of [
+    '/chatflow',
+    '/chatflow/employees',
+    '/chatflow/governance',
+    '/workspace',
+  ]) {
     const response = await request(path, 307);
-    if (response.headers.get('location') !== '/chatflow') {
-      throw new Error(`${path} did not redirect to ChatFlow`);
+    if (response.headers.get('location') !== '/chatflow/4.0') {
+      throw new Error(`${path} did not redirect to 4.2 workbench`);
     }
   }
   await request('/chatflow/admin', 404);
-  const legacy = await request('/workspace', 307);
-  if (legacy.headers.get('location') !== '/chatflow') {
-    throw new Error('legacy workspace did not redirect to ChatFlow');
-  }
   await request('/api/v1/admin/model-governance', 401);
 
   const capabilities = (await (

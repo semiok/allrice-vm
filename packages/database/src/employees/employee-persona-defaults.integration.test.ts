@@ -11,6 +11,7 @@ import {
 } from '@allrice/contracts';
 import * as client from '../core/client.ts';
 import { createRuntimeFixtureDatabase } from '../runtime.fixture.ts';
+import { seedLegacy3xRolloutPolicy } from '../d-entry-release-policy.fixture.ts';
 import { createEmployeeAdministrationFixture } from '../employee-administration.fixture.ts';
 import { createRunAuthorityFixture } from '../run-authority.fixture.ts';
 import {
@@ -59,6 +60,7 @@ suite(
         }),
       }));
       fixture = await createRuntimeFixtureDatabase();
+      await seedLegacy3xRolloutPolicy(fixture.db);
       vi.spyOn(client, 'getDatabase').mockReturnValue(fixture.db);
     }, 120000);
     afterAll(async () => {

@@ -5,7 +5,6 @@ import type postgres from 'postgres';
 import {
   CreateEmployeeInstanceInputSchema,
   CreatePersonalEmployeeInstanceInputSchema,
-  hasDEntryPersonRelease,
   UpdateEmployeeInstanceInputSchema,
   EmployeeInstanceSchema,
   EmployeeInstanceSnapshotSchema,
@@ -39,7 +38,7 @@ import {
   employeeManifest,
   employeeManifestChecksum,
 } from './employee-config.ts';
-import { readDEntryReleasePolicy } from '../d-entry-release-policy.ts';
+import { readDEntryOrganizationRelease } from '../d-entry-release-policy.ts';
 import {
   requireDEntryA2RevocationDrain,
   withDEntryA2RevocationDrain,
@@ -1054,7 +1053,7 @@ async function readRestorableEmployeeInstances(scope: Identity, tx: Tx) {
     order by i.id desc`;
   if (!rows.length) return [];
   if (
-    hasDEntryPersonRelease(await readDEntryReleasePolicy(tx), owner) &&
+    (await readDEntryOrganizationRelease(owner, tx)).released &&
     !(await hasNativeWebEmployeeRestoreCapacity(owner, tx))
   )
     return [];
@@ -1085,9 +1084,10 @@ export async function createEmployeeInstance(
     const ownerId = actorId(scope);
     if (!assigned && value.expectedOwnerId !== ownerId)
       throw new DataAccessError('authorization_denied');
-    const released = hasDEntryPersonRelease(
-      await readDEntryReleasePolicy(tx, true),
+    const { released } = await readDEntryOrganizationRelease(
       { organizationId: scope.organizationId, personId: ownerId },
+      tx,
+      true,
     );
     if (!assigned && !released)
       throw new DataAccessError('authorization_denied');
@@ -1432,10 +1432,16 @@ export async function changeEmployeeInstanceLifecycle(
     const restoresNativeEmployee =
       value.operation === 'restore' &&
       before.archivedAt !== null &&
-      hasDEntryPersonRelease(await readDEntryReleasePolicy(tx, true), {
-        organizationId: context.organizationId,
-        personId: actorId(context),
-      });
+      (
+        await readDEntryOrganizationRelease(
+          {
+            organizationId: context.organizationId,
+            personId: actorId(context),
+          },
+          tx,
+          true,
+        )
+      ).released;
     await assignment(context, before.assignmentId, tx, true);
     const [row] = await tx<
       InstanceRow[]

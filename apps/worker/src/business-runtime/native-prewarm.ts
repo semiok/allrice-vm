@@ -101,7 +101,7 @@ async function readCoordinationInTransaction(
     join allrice_employee_assignments a on a.id=i.assignment_id
     join allrice_employees e on e.id=a.employee_id and e.status='active'
     join allrice_workspaces w on w.id=i.workspace_id and w.organization_id=i.organization_id and w.archived_at is null
-    join allrice_organizations o on o.id=i.organization_id and o.archived_at is null
+    join allrice_organizations o on o.id=i.organization_id and o.archived_at is null and o.slug<>'allrice-platform'
     join allrice_users u on u.id=i.owner_id and u.status='active'
     where i.id=${identity.employeeInstanceId} and i.owner_id=${identity.personId}
       and i.organization_id=${identity.organizationId} and i.workspace_id=${identity.workspaceId}

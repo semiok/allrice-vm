@@ -6,7 +6,6 @@ import {
   UuidSchema,
   hasDEntryPersonRelease,
   sameDEntryIdentity,
-  selectDEntryGeneration,
   type DEntryIdentity,
   type RequestContext,
 } from '@allrice/contracts';
@@ -23,7 +22,10 @@ import {
 } from './employees/employee-instances.ts';
 import type { SessionAuthorityRead } from './workspace/service.ts';
 import { requireCurrentWorkspaceWriteAuthority } from './identity.ts';
-import { readDEntryReleasePolicy } from './d-entry-release-policy.ts';
+import {
+  readDEntryOrganizationRelease,
+  readDEntryReleasePolicy,
+} from './d-entry-release-policy.ts';
 import { getDatabase } from './core/client.ts';
 import { readContentPrincipal } from './content-maintenance.ts';
 import { readDEntryCutoverState } from './d-entry-account-cutover.ts';
@@ -117,7 +119,7 @@ async function firstDEntryEmployee(
   const [row] = await sql<{ id: string; workspace_id: string }[]>`
         select i.id,i.workspace_id
         from allrice_employee_instances i
-        join allrice_organizations o on o.id=i.organization_id and o.archived_at is null
+        join allrice_organizations o on o.id=i.organization_id and o.archived_at is null and o.slug<>'allrice-platform'
         join allrice_workspaces w on w.id=i.workspace_id
           and w.organization_id=o.id and w.archived_at is null
         join allrice_users u on u.id=i.owner_id and u.status='active'
@@ -150,7 +152,7 @@ export async function prepareDEntryEntryAssignments(context: RequestContext) {
     const workspaces = await sql<{ id: string }[]>`
       select w.id from allrice_organizations o
       join allrice_workspaces w on w.organization_id=o.id and w.archived_at is null
-      where o.id=${organizationId} and o.archived_at is null
+      where o.id=${organizationId} and o.archived_at is null and o.slug<>'allrice-platform'
         and exists(select 1 from allrice_memberships m
           where m.organization_id=o.id and m.user_id=${personId} and m.active
             and m.role in ('admin','member') and (m.workspace_id is null or m.workspace_id=w.id))
@@ -328,15 +330,13 @@ export async function requireDEntryNativeIdentity(
     'execute',
     ...proofArgs,
   );
-  const policy = proof
-    ? await readDEntryReleasePolicy(proof.tx)
-    : await readDEntryReleasePolicy();
+  const sql = proof?.tx ?? getDatabase();
   if (
-    selectDEntryGeneration(policy, identity) !== '4.0' ||
+    !(await readDEntryOrganizationRelease(identity, sql)).released ||
     (identity.threadId &&
       // resolveDEntryIdentity has already authorized this exact owner and
       // thread. The birth generation is immutable for that business row.
-      (await readChatExecutionGeneration(proof?.tx ?? getDatabase(), {
+      (await readChatExecutionGeneration(sql, {
         organizationId: identity.organizationId,
         workspaceId: identity.workspaceId,
         ownerId: identity.personId,
@@ -373,10 +373,15 @@ export function readDEntrySessionArchivePage(
     async (sql) => {
       if (
         !(await readContentPrincipal(scope, sql)) ||
-        !hasDEntryPersonRelease(await readDEntryReleasePolicy(sql), {
-          organizationId: scope.organizationId,
-          personId,
-        })
+        !(
+          await readDEntryOrganizationRelease(
+            {
+              organizationId: scope.organizationId,
+              personId,
+            },
+            sql,
+          )
+        ).released
       )
         throw new DataAccessError('authorization_denied');
       const lane = await readDEntryCutoverState(sql);
@@ -646,9 +651,11 @@ export async function readDEntryEmployeeDirectoryProjection(
   signal.throwIfAborted();
   const scope = { ...context, workspaceId: identity.workspaceId };
   const read = async (sql: TransactionSql) => {
-    const policy = await readDEntryReleasePolicy(sql);
-    if (!hasDEntryPersonRelease(policy, identity))
-      throw new DataAccessError('authorization_denied');
+    const { policy, released } = await readDEntryOrganizationRelease(
+      identity,
+      sql,
+    );
+    if (!released) throw new DataAccessError('authorization_denied');
     const principal = await readContentPrincipal(scope, sql);
     if (!principal) {
       if (employee) throw new DataAccessError('authorization_denied');

@@ -84,7 +84,8 @@ export async function createRuntimeFixtureDatabase(
       | '0228_repository_review_jobs.sql'
       | '0232_employee_memory_operations.sql'
       | '0235_persona_runtime_package_compatibility.sql'
-      | '0239_workbench_file_favorites.sql';
+      | '0239_workbench_file_favorites.sql'
+      | '0279_d_entry_concurrency_indexes.sql';
   } = {},
 ) {
   if (options.ownSchemaOnly !== undefined && options.ownSchemaOnly !== true)
@@ -103,6 +104,7 @@ export async function createRuntimeFixtureDatabase(
       '0232_employee_memory_operations.sql',
       '0235_persona_runtime_package_compatibility.sql',
       '0239_workbench_file_favorites.sql',
+      '0279_d_entry_concurrency_indexes.sql',
     ].includes(options.throughMigration)
   )
     throw Error('Unsupported isolated migration checkpoint');

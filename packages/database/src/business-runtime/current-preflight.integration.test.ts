@@ -44,6 +44,7 @@ import {
   updateDEntryReleasePolicy,
   dEntryReleasePolicyKey,
 } from '../d-entry-release-policy.ts';
+import { seedLegacy3xRolloutPolicy } from '../d-entry-release-policy.fixture.ts';
 import { authorizeFixturePlatformAdministrator } from '../platform-authority.fixture.ts';
 import { createBusinessRuntimeCaller } from './caller-transaction.ts';
 import { EmployeeBusinessCurrentUnavailable } from './current-preflight.ts';
@@ -82,6 +83,7 @@ suite(
     beforeEach(async () => {
       vi.spyOn(client, 'getDatabase').mockReturnValue(db.db);
       await db.db`delete from allrice_settings where scope_type='system' and key=${dEntryReleasePolicyKey}`;
+      await seedLegacy3xRolloutPolicy(db.db);
     });
     afterEach(async () => {
       for (const release of releases.splice(0)) release();

@@ -28,12 +28,13 @@ import {
   requireCurrentPlatformAdmin,
 } from './platform-authority.ts';
 
-// The existing platform release store is shared by Web and Worker. No process
-// env, browser input or cached allowlist may enable an employee's 4.0 entry.
+// The existing platform release store is shared by Web and Worker.
+// Default policy admits all authorized organization members directly to 4.0/4.2
+// without per-person allowlist registration.
 export const dEntryReleasePolicyKey = 'd_entry_rollout_policy';
-const disabledPolicy = {
+const defaultReleasePolicy = {
   revision: 'unpublished',
-  defaultGeneration: '3.x' as const,
+  defaultGeneration: '4.0' as const,
   selections: [],
 };
 
@@ -52,22 +53,79 @@ async function readStoredReleasePolicy(
   >`select value::text as value from allrice_settings
     where scope_type='system' and scope_id is null and key=${dEntryReleasePolicyKey}
     ${lock ? sql`for share` : sql``}`;
-  return row?.value ?? JSON.stringify(disabledPolicy);
+  return row?.value ?? JSON.stringify(defaultReleasePolicy);
 }
 
 function parsePublishedPolicy(value: string) {
-  const parsed = DEntryRolloutPolicySchema.safeParse(JSON.parse(value));
-  if (parsed.success && parsed.data.defaultGeneration === '3.x')
-    return parsed.data;
+  try {
+    const parsed = DEntryRolloutPolicySchema.safeParse(JSON.parse(value));
+    if (parsed.success) return parsed.data;
+  } catch {
+    return undefined;
+  }
 }
 
 function recoveryRevision(value: string) {
   return `repair:${createHash('sha256').update(value).digest('hex')}`;
 }
 
+export async function isDEntryEligibleOrganization(
+  organizationId: string,
+  sql: ReturnType<typeof getDatabase> | postgres.TransactionSql = getDatabase(),
+): Promise<boolean> {
+  const [row] = await sql<{ eligible: boolean }[]>`
+    select exists (
+      select 1 from allrice_organizations
+      where id=${organizationId} and archived_at is null and slug<>'allrice-platform'
+    ) as eligible`;
+  return row?.eligible === true;
+}
+
+export async function hasDEntryEligibleRelease(
+  policy: DEntryRolloutPolicy,
+  target: { organizationId: string; personId: string },
+  sql: ReturnType<typeof getDatabase> | postgres.TransactionSql = getDatabase(),
+): Promise<boolean> {
+  if (!hasDEntryPersonRelease(policy, target)) return false;
+  return isDEntryEligibleOrganization(target.organizationId, sql);
+}
+
+export async function readDEntryOrganizationRelease(
+  target: { organizationId: string; personId: string },
+  sql: ReturnType<typeof getDatabase> | postgres.TransactionSql = getDatabase(),
+  lock = false,
+  signal?: AbortSignal,
+): Promise<{ policy: DEntryRolloutPolicy; released: boolean }> {
+  signal?.throwIfAborted();
+  // A missing settings row cannot serialize with the first publication.
+  if (lock)
+    await sql`select pg_advisory_xact_lock_shared(hashtextextended(${dEntryReleasePolicyKey},0))`;
+  signal?.throwIfAborted();
+  const [row] = await sql<{ value: string | null; eligible: boolean }[]>`
+    with policy as materialized (
+      select value::text as value from allrice_settings
+      where scope_type='system' and scope_id is null and key=${dEntryReleasePolicyKey}
+      ${lock ? sql`for share` : sql``}
+    )
+    select
+      (select value from policy limit 1) as value,
+      exists (
+        select 1 from allrice_organizations
+        where id=${target.organizationId} and archived_at is null and slug<>'allrice-platform'
+      ) as eligible`;
+  const policy = parsePublishedPolicy(
+    row?.value ?? JSON.stringify(defaultReleasePolicy),
+  );
+  if (!policy) throw new Error('D entry published policy is unavailable');
+  return {
+    policy,
+    released: row?.eligible === true && hasDEntryPersonRelease(policy, target),
+  };
+}
+
 /** Internal host read; callers establish current session/employee authority.
- * Missing configuration is the explicitly approved default-off policy. Invalid
- * stored configuration fails closed rather than silently changing a thread. */
+ * Missing configuration uses the default 4.0/4.2 policy. Invalid stored
+ * configuration fails closed rather than silently changing a thread. */
 export async function readDEntryReleasePolicy(
   sql: ReturnType<typeof getDatabase> | postgres.TransactionSql = getDatabase(),
   lock = false,
@@ -114,19 +172,19 @@ export async function getDEntryReleasePolicy(context: RequestContext) {
   const policy = parsePublishedPolicy(stored);
   await requireCurrentPlatformAdmin(context, db, false);
   // The repair revision is only accepted by the full platform replacement.
-  return policy ?? { ...disabledPolicy, revision: recoveryRevision(stored) };
+  return (
+    policy ?? { ...defaultReleasePolicy, revision: recoveryRevision(stored) }
+  );
 }
 
 /** Published by the same platform-admin authority as native_question_mode.
- * Each selection opts one person into 4.0 within their organization. */
+ * Default generation is 4.0/4.2; explicit 3.x policies still use per-person selections. */
 export async function updateDEntryReleasePolicy(
   context: RequestContext,
   input: unknown,
   options: { compareRevision?: true } = {},
 ) {
   const parsed = DEntryRolloutPolicySchema.parse(input);
-  if (parsed.defaultGeneration !== '3.x')
-    throw new DataAccessError('authorization_denied');
   const policy = { ...parsed, revision: randomUUID() };
   await getDatabase().begin(async (tx) => {
     const actor = await requireCurrentPlatformAdmin(context, tx);
@@ -138,11 +196,15 @@ export async function updateDEntryReleasePolicy(
       if ((current?.revision ?? recoveryRevision(stored)) !== parsed.revision)
         throw new DEntryPersonRolloutConflict();
     }
-    // An unreadable policy has no trusted selections to carry forward.
+    // An unreadable policy has no trusted previous release set to carry forward.
     const settingId = await writeReleasePolicy(
       tx,
       actor,
-      current ?? disabledPolicy,
+      current ?? {
+        revision: 'unreadable',
+        defaultGeneration: '3.x',
+        selections: [],
+      },
       policy,
     );
     await tx`insert into allrice_audit_events
@@ -242,10 +304,14 @@ export async function updateDEntryPersonRollout(
     if (current.revision !== expectedRevision)
       throw new DEntryPersonRolloutConflict();
     const wasEnabled = hasDEntryPersonRelease(current, target);
+    // When defaultGeneration is 4.0, everyone is admitted by default; removing
+    // an individual allowlist entry cannot disable a person without account/membership revocation.
+    if (current.defaultGeneration === '4.0' && !enabled)
+      throw new DataAccessError('authorization_denied');
     // A platform administrator may withdraw a stale selection after offboarding.
     if (!enabled && !wasEnabled) await requireRolloutMember(tx, target);
     let revision = current.revision;
-    if (enabled !== wasEnabled) {
+    if (current.defaultGeneration !== '4.0' && enabled !== wasEnabled) {
       revision = randomUUID();
       await writeReleasePolicy(tx, actor, current, {
         ...current,
@@ -388,10 +454,15 @@ export async function assertDEntryAccountBrowserRelease(
     async (sql) => {
       await assertDEntryCutoverAdmission(sql, 'account');
       if (
-        !hasDEntryPersonRelease(await readDEntryReleasePolicy(sql), {
-          organizationId: context.organizationId,
-          personId: actor,
-        })
+        !(
+          await readDEntryOrganizationRelease(
+            {
+              organizationId: context.organizationId,
+              personId: actor,
+            },
+            sql,
+          )
+        ).released
       )
         throw new DataAccessError('authorization_denied');
       const principal = await readContentPrincipal(context, sql);
@@ -416,12 +487,53 @@ export async function assertDEntryAccountBrowserRelease(
 
 /** One committed roster per sweep. Pages are scheduling hints only. */
 export async function readPersonVmDiskPreparationRoster(signal: AbortSignal) {
-  const policy = await readDedicatedEntryFacts('read only', signal, (sql) =>
-    readDEntryReleasePolicy(sql),
+  const people = await readDedicatedEntryFacts(
+    'read only',
+    signal,
+    async (sql) => {
+      const policy = await readDEntryReleasePolicy(sql);
+      if (policy.defaultGeneration === '4.0') {
+        const rows = await sql<{ person_id: string }[]>`
+          select distinct i.owner_id as person_id
+          from allrice_employee_instances i
+          join allrice_employee_assignments a
+            on a.id=i.assignment_id
+            and a.organization_id=i.organization_id
+            and a.workspace_id=i.workspace_id
+            and a.user_id=i.owner_id
+            and a.active
+          join allrice_organizations o
+            on o.id=i.organization_id and o.archived_at is null and o.slug<>'allrice-platform'
+          join allrice_workspaces w
+            on w.id=i.workspace_id and w.organization_id=o.id and w.archived_at is null
+          join allrice_users u
+            on u.id=i.owner_id and u.status='active'
+          where i.archived_at is null
+            and exists (
+              select 1 from allrice_memberships m
+              where m.organization_id=o.id and m.user_id=u.id
+                and m.active and m.role in ('admin','member')
+                and (m.workspace_id is null or m.workspace_id=w.id)
+            )
+            and not exists (
+              select 1 from person_virtual_machines vm
+              where vm.person_id=i.owner_id
+                and (
+                  not vm.disk_retained
+                  or vm.native_created
+                  or vm.instance_id is not null
+                  or vm.phase in ('deleted','running')
+                )
+            )
+          order by i.owner_id
+          limit 1000`;
+        return rows.map(({ person_id }) => person_id.toLowerCase());
+      }
+      return [
+        ...new Set(policy.selections.map(({ personId }) => personId)),
+      ].sort();
+    },
   );
-  const people = [
-    ...new Set(policy.selections.map(({ personId }) => personId)),
-  ].sort();
   return Object.freeze({
     page(offset: number, limit: number) {
       if (
@@ -530,13 +642,34 @@ export async function readPersonVmDiskPreparationTarget(
       )
         return null;
 
-      const organizations = policy.selections
-        .filter(
-          (entry) =>
-            entry.personId === ownerId &&
-            (!vm || entry.organizationId === vm.organization_id),
-        )
-        .map(({ organizationId }) => organizationId);
+      let organizations: string[];
+      if (policy.defaultGeneration === '4.0') {
+        const rows = await sql<{ organization_id: string }[]>`
+          select distinct m.organization_id
+          from allrice_memberships m
+          join allrice_organizations o
+            on o.id=m.organization_id and o.archived_at is null and o.slug<>'allrice-platform'
+          join allrice_users u
+            on u.id=m.user_id and u.status='active'
+          where m.user_id=${ownerId} and m.active and m.role in ('admin','member')
+            ${vm ? sql`and m.organization_id=${vm.organization_id}` : sql``}
+            and (m.workspace_id is null or exists (
+              select 1 from allrice_workspaces w
+              where w.id=m.workspace_id and w.organization_id=m.organization_id and w.archived_at is null
+            ))
+          order by m.organization_id`;
+        organizations = rows.map(({ organization_id }) =>
+          organization_id.toLowerCase(),
+        );
+      } else {
+        organizations = policy.selections
+          .filter(
+            (entry) =>
+              entry.personId === ownerId &&
+              (!vm || entry.organizationId === vm.organization_id),
+          )
+          .map(({ organizationId }) => organizationId);
+      }
       if (!organizations.length) return null;
 
       // The rollout grants a person in an organization. Resolve their current

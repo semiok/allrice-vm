@@ -16,6 +16,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import * as database from '../../../../packages/database/src/core/client.ts';
 import { createRunAuthorityFixture } from '../../../../packages/database/src/run-authority.fixture.ts';
 import { createRuntimeFixtureDatabase } from '../../../../packages/database/src/runtime.fixture.ts';
+import { withLegacy3xRolloutPolicy } from '../../../../packages/database/src/d-entry-release-policy.fixture.ts';
 import { openAccountStreamAuthority } from './account-stream-authority.js';
 
 const suite =
@@ -51,12 +52,14 @@ suite('account stream authority on committed PostgreSQL changes', () => {
       if (!context?.sessionId) throw Error('missing fixture login');
       await db`update allrice_sessions set last_seen_at='2000-01-01T00:00:00Z'
         where id=${context.sessionId}`;
-      const employee = await createEmployeeInstance(context, {
-        assignmentId: f.assignment,
-        workspaceId: f.workspace,
-        requestId: randomUUID(),
-        profile: { name: 'Stream authority fixture' },
-      });
+      const employee = await withLegacy3xRolloutPolicy(db, () =>
+        createEmployeeInstance(context, {
+          assignmentId: f.assignment,
+          workspaceId: f.workspace,
+          requestId: randomUUID(),
+          profile: { name: 'Stream authority fixture' },
+        }),
+      );
       const caller = new AbortController();
       const withdrawn = Error(action);
       const authority = await openAccountStreamAuthority(
@@ -146,12 +149,14 @@ suite('account stream authority on committed PostgreSQL changes', () => {
         workspaceId: f.workspace,
       });
       if (!context?.sessionId) throw Error('missing fixture login');
-      const employee = await createEmployeeInstance(context, {
-        assignmentId: f.assignment,
-        workspaceId: f.workspace,
-        requestId: randomUUID(),
-        profile: { name: 'Team authority fixture' },
-      });
+      const employee = await withLegacy3xRolloutPolicy(db, () =>
+        createEmployeeInstance(context, {
+          assignmentId: f.assignment,
+          workspaceId: f.workspace,
+          requestId: randomUUID(),
+          profile: { name: 'Team authority fixture' },
+        }),
+      );
       await db`insert into allrice_settings (scope_type,key,value)
         values ('system',${dEntryReleasePolicyKey},${db.json({
           revision: randomUUID(),

@@ -371,13 +371,17 @@ export async function createP27CodexWorkerFixture(
     let attempted = false;
     const personalInstance = options.personalProfile
       ? await (
-          await import('../../../packages/database/src/employees/employee-instances.ts')
-        ).createEmployeeInstance(context, {
-          workspaceId,
-          assignmentId,
-          requestId: randomUUID(),
-          profile: { name: '小白', expressionStyle: 'structured' },
-        })
+          await import('../../../packages/database/src/d-entry-release-policy.fixture.ts')
+        ).withLegacy3xRolloutPolicy(db, async () =>
+          (
+            await import('../../../packages/database/src/employees/employee-instances.ts')
+          ).createEmployeeInstance(context, {
+            workspaceId,
+            assignmentId,
+            requestId: randomUUID(),
+            profile: { name: '小白', expressionStyle: 'structured' },
+          }),
+        )
       : null;
     async function prepare(prompt: string, images?: PromptImageAttachment[]) {
       requireFixture(

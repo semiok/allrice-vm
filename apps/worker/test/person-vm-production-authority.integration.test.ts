@@ -30,6 +30,7 @@ import {
   dEntryReleasePolicyKey,
   updateDEntryReleasePolicy,
 } from '../../../packages/database/src/d-entry-release-policy.ts';
+import { seedLegacy3xRolloutPolicy } from '../../../packages/database/src/d-entry-release-policy.fixture.ts';
 import { authorizeFixturePlatformAdministrator } from '../../../packages/database/src/platform-authority.fixture.ts';
 import { createProductionPersonVmAuthority } from '../src/person-vm/production-authority.ts';
 
@@ -55,6 +56,7 @@ suite(
     beforeEach(async () => {
       vi.spyOn(client, 'getDatabase').mockReturnValue(db.db);
       await db.db`delete from allrice_settings where scope_type='system' and key=${dEntryReleasePolicyKey}`;
+      await seedLegacy3xRolloutPolicy(db.db);
     });
     afterEach(async () => {
       await Promise.all(owners.splice(0).map((value) => value.close()));
@@ -237,7 +239,13 @@ suite(
         vm = owner();
       await enable(f);
       const work = vi.fn(async () => {
-        await db.db`delete from allrice_settings where scope_type='system' and key=${dEntryReleasePolicyKey}`;
+        await db.db`insert into allrice_settings(scope_type,key,value)
+          values('system',${dEntryReleasePolicyKey},${db.db.json({
+            revision: randomUUID(),
+            defaultGeneration: '3.x',
+            selections: [],
+          })})
+          on conflict (scope_type,scope_id,key) do update set value=excluded.value`;
         return 'private native-operation result';
       });
       await expect(

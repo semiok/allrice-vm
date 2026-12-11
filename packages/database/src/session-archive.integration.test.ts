@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createRuntimeFixtureDatabase } from './runtime.fixture.ts';
+import { seedLegacy3xRolloutPolicy } from './d-entry-release-policy.fixture.ts';
 import { createCompletedRunFixture } from './completed-run.fixture.ts';
 import { approveSyntheticCurrentEmployeeExecution } from './current-execution.fixture.ts';
 import { createLocalCommandFixture } from './local-command.fixture.ts';
@@ -29,6 +30,7 @@ suite('session archive: actual isolated PostgreSQL, no model', () => {
   let fixture: Awaited<ReturnType<typeof createRuntimeFixtureDatabase>>;
   beforeAll(async () => {
     fixture = await createRuntimeFixtureDatabase();
+    await seedLegacy3xRolloutPolicy(fixture.db);
     approveSyntheticCurrentEmployeeExecution();
     vi.spyOn(client, 'getDatabase').mockReturnValue(fixture.db);
     for (const flag of [

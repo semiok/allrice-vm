@@ -12,6 +12,7 @@ import {
 import { normalizeHarnessRunEvent } from '../../../../apps/worker/src/harness/runtime-contract.ts';
 import * as client from '../core/client.ts';
 import { createRuntimeFixtureDatabase } from '../runtime.fixture.ts';
+import { seedLegacy3xRolloutPolicy } from '../d-entry-release-policy.fixture.ts';
 import { skillBundleChecksum, skillBytesChecksum } from '../skill-bundles.ts';
 import { createEmployeeAdministrationFixture } from '../employee-administration.fixture.ts';
 import {
@@ -87,6 +88,7 @@ suite(
       vi.stubEnv('ALLRICE_DSH_NATIVE_ARTIFACT_ID', `sha256:${'c'.repeat(64)}`);
       vi.stubEnv('ALLRICE_MEMORY_SOURCE_CAPTURE_ENABLED', '1');
       f = await createRuntimeFixtureDatabase();
+      await seedLegacy3xRolloutPolicy(f.db);
       vi.spyOn(client, 'getDatabase').mockReturnValue(f.db);
       const principal = await ensureBootstrapPortalPrincipal({
         organizationSlug: 'allrice-platform',

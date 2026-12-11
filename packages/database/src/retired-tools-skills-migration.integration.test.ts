@@ -7,6 +7,7 @@ import {
   PlatformEmployeeDefinitionSchema,
 } from '@allrice/contracts';
 import { createRuntimeFixtureDatabase } from './runtime.fixture.ts';
+import { seedLegacy3xRolloutPolicy } from './d-entry-release-policy.fixture.ts';
 import { createEmployeeAdministrationFixture } from './employee-administration.fixture.ts';
 import * as client from './core/client.ts';
 import { skillBytesChecksum } from './skill-bundles.ts';
@@ -68,6 +69,8 @@ async function historical() {
     throughMigration: '0239_workbench_file_favorites.sql',
   });
   const db = fixture.db;
+  // Historical migration 0239 predates person_virtual_machines (0242+); seed legacy 3.x policy.
+  await seedLegacy3xRolloutPolicy(db);
   vi.spyOn(client, 'getDatabase').mockReturnValue(db);
   vi.spyOn(globalThis, 'fetch').mockRejectedValue(
     Error('No provider/network in retirement migration fixture'),

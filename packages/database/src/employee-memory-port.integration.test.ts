@@ -34,6 +34,7 @@ import {
   ensureGeneralEmployeeInstance,
 } from './employees/employee-instances.ts';
 import { createRuntimeFixtureDatabase } from './runtime.fixture.ts';
+import { seedLegacy3xRolloutPolicy } from './d-entry-release-policy.fixture.ts';
 import { seedPersonalMemoryPair } from './workspace/employee-memory-pair.fixture.ts';
 import {
   createManagedEmployeeMemory,
@@ -57,6 +58,7 @@ suite('memory public management port: real transactions without a Run', () => {
   ) => Response;
   beforeAll(async () => {
     fixture = await createRuntimeFixtureDatabase();
+    await seedLegacy3xRolloutPolicy(fixture.db);
     vi.spyOn(client, 'getDatabase').mockReturnValue(fixture.db);
     const principal = await ensureBootstrapPortalPrincipal({
       organizationSlug: 'allrice-platform',

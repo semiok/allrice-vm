@@ -25,6 +25,7 @@ import {
   createEmployeeInstance,
   listEmployeeInstances,
 } from './employees/employee-instances.ts';
+import { withLegacy3xRolloutPolicy } from './d-entry-release-policy.fixture.ts';
 import { mutateEmployeeContent } from './employees/employee-content.ts';
 import { seedHistoricalEmployeeContent } from './employees/employee-method-history.fixture.ts';
 import { completeReferenceUpload } from './reference-library.ts';
@@ -100,17 +101,19 @@ export async function createOrganizationAiDirectoryFixture(
   const [assignment] =
     await db`select employee_id from allrice_employee_assignments where id=${general.assignmentId}`;
   const employeeId = String(assignment!.employee_id);
-  const custom = await createEmployeeInstance(owner, {
-    workspaceId,
-    assignmentId: general.assignmentId,
-    requestId: randomUUID(),
-    profile: {
-      name: 'PRIVATE_NAME_SENTINEL',
-      description: 'PRIVATE_DESCRIPTION_SENTINEL',
-      role: 'PRIVATE_ROLE_SENTINEL',
-      expressionStyle: 'concise',
-    },
-  });
+  const custom = await withLegacy3xRolloutPolicy(db, () =>
+    createEmployeeInstance(owner, {
+      workspaceId,
+      assignmentId: general.assignmentId,
+      requestId: randomUUID(),
+      profile: {
+        name: 'PRIVATE_NAME_SENTINEL',
+        description: 'PRIVATE_DESCRIPTION_SENTINEL',
+        role: 'PRIVATE_ROLE_SENTINEL',
+        expressionStyle: 'concise',
+      },
+    }),
+  );
   const upload = async (
     scope: 'company' | 'personal',
     fileName: string,

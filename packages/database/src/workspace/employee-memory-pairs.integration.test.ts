@@ -3,6 +3,7 @@ import { ApiErrorSchema } from '@allrice/contracts';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import * as client from '../core/client.ts';
 import { createRuntimeFixtureDatabase } from '../runtime.fixture.ts';
+import { seedLegacy3xRolloutPolicy } from '../d-entry-release-policy.fixture.ts';
 import { createRunAuthorityFixture } from '../run-authority.fixture.ts';
 import { authenticateSession, createSession } from '../identity.ts';
 import {
@@ -35,6 +36,7 @@ suite(
     ) => Promise<Response>;
     beforeAll(async () => {
       fixture = await createRuntimeFixtureDatabase();
+      await seedLegacy3xRolloutPolicy(fixture.db);
       vi.spyOn(client, 'getDatabase').mockReturnValue(fixture.db);
       // Web uses bundler resolution; its own typecheck still checks this real
       // route, without pulling it into the database's NodeNext compilation.

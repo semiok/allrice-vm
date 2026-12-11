@@ -31,6 +31,7 @@ import * as hub from './employeehub.ts';
 import * as moduleBindings from './employee-module-bindings.ts';
 import * as personaDigest from '../runtime-policy-digest.ts';
 import { createRuntimeFixtureDatabase } from '../runtime.fixture.ts';
+import { seedLegacy3xRolloutPolicy } from '../d-entry-release-policy.fixture.ts';
 import { createEmployeeAdministrationFixture } from '../employee-administration.fixture.ts';
 import { createRunAuthorityFixture } from '../run-authority.fixture.ts';
 import { approveSyntheticCurrentEmployeeExecution } from '../current-execution.fixture.ts';
@@ -85,6 +86,7 @@ suite('normal PERSONA source freeze and original unmigrated producers', () => {
     ])
       vi.stubEnv(name, '1');
     fixture = await createRuntimeFixtureDatabase();
+    await seedLegacy3xRolloutPolicy(fixture.db);
     vi.spyOn(client, 'getDatabase').mockReturnValue(fixture.db);
     vi.spyOn(globalThis, 'fetch').mockRejectedValue(
       Error('No external requests in PERSONA SQL fixture'),

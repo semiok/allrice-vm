@@ -10,6 +10,6 @@ export default async function BrowserSettingsPage() {
   );
   if (!context) redirect('/login');
   // Cloud configuration is platform-managed. Tenant users inspect actual
-  // availability in the same settings panel as their other capabilities.
-  redirect('/chatflow?settings=capabilities');
+  // availability in the 4.2 native workspace.
+  redirect('/chatflow/4.0');
 }

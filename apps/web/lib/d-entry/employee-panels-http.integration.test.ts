@@ -5218,9 +5218,13 @@ suite(
         }
       },
     );
-    it('enforces server default-off without creating a thread or generation pin', async () => {
+    it('admits 4.0 panels under default policy and denies explicit 3.x non-selected callers without creating a thread', async () => {
       const p = await person();
       await f.db`delete from allrice_settings where scope_type='system' and key='d_entry_rollout_policy'`;
+      const admitted = await raw(p, '/deliverables');
+      expect(admitted.status).toBe(200);
+      await admitted.text();
+      await release();
       const response = await raw(p, '/deliverables');
       expect(response.status).toBe(403);
       await response.text();

@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises';
 import type { TransactionSql } from 'postgres';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createRuntimeFixtureDatabase } from './runtime.fixture.ts';
+import { withLegacy3xRolloutPolicy } from './d-entry-release-policy.fixture.ts';
 import { createLocalCommandFixture } from './local-command.fixture.ts';
 import * as client from './core/client.ts';
 import { bindNativeQuestionFixture } from './native-question-binding.fixture.ts';
@@ -1199,10 +1200,12 @@ suite('MET-210 PR4a chat boundaries and populated-schema upgrade', () => {
       workspaceId: f.workspace,
       title: '同属主的其他会话',
     });
-    const neighborSession = await createChatSession(f.neighbor, {
-      workspaceId: f.workspace,
-      title: '同工作区的其他属主',
-    });
+    const neighborSession = await withLegacy3xRolloutPolicy(isolated.db, () =>
+      createChatSession(f.neighbor, {
+        workspaceId: f.workspace,
+        title: '同工作区的其他属主',
+      }),
+    );
     const sources = [
       await startTurn(f, '另一个会话的计划', ownOtherSession.id),
       await startTurn(

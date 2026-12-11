@@ -9,7 +9,6 @@ import {
   DEntryGoalRoundReceiptSchema,
   RunStatusSchema,
   UuidSchema,
-  hasDEntryPersonRelease,
   type DEntryAccountHostKey,
   type RequestContext,
 } from '@allrice/contracts';
@@ -28,7 +27,7 @@ import {
   type DEntryHistoryRootPin,
 } from './d-entry-native-root.ts';
 import { requireDEntryNativeIdentity } from './d-entry.ts';
-import { readDEntryReleasePolicy } from './d-entry-release-policy.ts';
+import { readDEntryOrganizationRelease } from './d-entry-release-policy.ts';
 import { mapEvent, type EventRow, type RunRow } from './queue/row-mappers.ts';
 
 const ids = z.object({ runId: UuidSchema, executionId: UuidSchema }).strict();
@@ -1079,10 +1078,16 @@ export async function assertDEntryNativeDeliveryRun(
       )?.writable;
   if (
     !authorized ||
-    !hasDEntryPersonRelease(await readDEntryReleasePolicy(tx, true), {
-      organizationId,
-      personId: ownerId,
-    }) ||
+    !(
+      await readDEntryOrganizationRelease(
+        {
+          organizationId,
+          personId: ownerId,
+        },
+        tx,
+        true,
+      )
+    ).released ||
     !(await checkCurrentRunJournal(
       tx,
       candidate,

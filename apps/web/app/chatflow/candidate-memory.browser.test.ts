@@ -20,6 +20,7 @@ import type {
 } from '../../../worker/node_modules/playwright-core/index.js';
 import * as client from '../../../../packages/database/src/core/client.ts';
 import { createRuntimeFixtureDatabase } from '../../../../packages/database/src/runtime.fixture.ts';
+import { seedLegacy3xRolloutPolicy } from '../../../../packages/database/src/d-entry-release-policy.fixture.ts';
 import { createRunAuthorityFixture } from '../../../../packages/database/src/run-authority.fixture.ts';
 import { getPersonalEmployeeMemory } from '../../../../packages/database/src/employee-memory-management.ts';
 import {
@@ -84,6 +85,7 @@ suite('candidate memory: real auth/API/PG + both product hosts', () => {
 
   beforeAll(async () => {
     f = await createRuntimeFixtureDatabase();
+    await seedLegacy3xRolloutPolicy(f.db);
     vi.spyOn(client, 'getDatabase').mockReturnValue(f.db);
     identity = await createRunAuthorityFixture(f.db);
     foreign = await createRunAuthorityFixture(f.db);

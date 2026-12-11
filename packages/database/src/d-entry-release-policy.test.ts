@@ -64,6 +64,8 @@ function fixture(
   platformVersion = false,
   tenantVersionVerified = true,
   instances = [instance()],
+  memberships: { organization_id: string; user_id: string }[] = [],
+  rawPolicyValue?: string,
 ) {
   const seen: { query: string; params: unknown[] }[] = [];
   const query = async (strings: TemplateStringsArray, ...params: unknown[]) => {
@@ -78,13 +80,43 @@ function fixture(
     if (query.includes('from allrice_settings')) {
       return [
         {
-          value: JSON.stringify({
-            revision: 'revision-1',
-            defaultGeneration,
-            selections,
-          }),
+          value:
+            rawPolicyValue ??
+            JSON.stringify({
+              revision: 'revision-1',
+              defaultGeneration,
+              selections,
+            }),
         },
       ];
+    }
+    if (
+      query.includes('from allrice_employee_instances') &&
+      query.includes('as person_id')
+    ) {
+      return [...new Set(instances.map((row) => row.owner_id))]
+        .sort()
+        .map((person_id) => ({ person_id }));
+    }
+    if (query.includes('from allrice_memberships')) {
+      const ownerId = String(params[0]).toLowerCase();
+      const vmOrg =
+        params.length > 1 && typeof params[1] === 'string'
+          ? params[1].toLowerCase()
+          : undefined;
+      return [
+        ...new Set(
+          memberships
+            .filter(
+              (row) =>
+                row.user_id.toLowerCase() === ownerId &&
+                (!vmOrg || row.organization_id.toLowerCase() === vmOrg),
+            )
+            .map((row) => row.organization_id),
+        ),
+      ]
+        .sort()
+        .map((organization_id) => ({ organization_id }));
     }
     if (query.includes('from person_virtual_machines')) return vm;
     if (query.includes('join allrice_audit_events audit'))
@@ -169,8 +201,39 @@ it('does not prepare without a current employee of the released person and organ
   expect(data.employee).not.toHaveBeenCalled();
 });
 
-it('fails closed on a published policy that defaults everyone to 4.0', async () => {
-  fixture([selection()], [], '4.0');
+it('admits active tenant members without allowlist selections when defaultGeneration is 4.0 and fails closed on corrupt policy', async () => {
+  const { seen } = fixture(
+    [],
+    [],
+    '4.0',
+    false,
+    true,
+    [instance(first, org, person), instance(second, secondOrg, other)],
+    [
+      { organization_id: org, user_id: person },
+      { organization_id: secondOrg, user_id: other },
+    ],
+  );
+  const roster = await readPersonVmDiskPreparationRoster(signal());
+  expect(roster.page(0, 10)).toEqual({
+    personIds: [person, other],
+    nextOffset: null,
+  });
+  const rosterQuery = seen.find(({ query }) =>
+    query.includes('as person_id'),
+  )?.query;
+  expect(rosterQuery).toContain('from allrice_employee_instances i');
+  expect(rosterQuery).toContain('not exists (');
+  expect(rosterQuery).toContain('from person_virtual_machines vm');
+  expect(rosterQuery).toContain('limit 1000');
+  expect(
+    await readPersonVmDiskPreparationTarget(person, signal()),
+  ).toMatchObject({
+    personId: person,
+    organizationId: org,
+    employeeInstanceId: first,
+  });
+  fixture([], [], '4.0', false, true, [instance()], [], '{"invalid":true}');
   await expect(readPersonVmDiskPreparationRoster(signal())).rejects.toThrow(
     'D entry published policy is unavailable',
   );

@@ -4,6 +4,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { DefaultPartnerProfile, type RequestContext } from '@allrice/contracts';
 import * as client from '../core/client.ts';
 import { createRuntimeFixtureDatabase } from '../runtime.fixture.ts';
+import { seedLegacy3xRolloutPolicy } from '../d-entry-release-policy.fixture.ts';
 import { createEmployeeAdministrationFixture } from '../employee-administration.fixture.ts';
 import {
   authenticateSession,
@@ -51,6 +52,7 @@ integration('employee assignment and default concurrency guarantees', () => {
 
   beforeAll(async () => {
     fixture = await createRuntimeFixtureDatabase();
+    await seedLegacy3xRolloutPolicy(fixture.db);
     vi.spyOn(client, 'getDatabase').mockReturnValue(fixture.db);
     const bootstrap = await ensureBootstrapPortalPrincipal({
       organizationSlug: 'allrice-platform',

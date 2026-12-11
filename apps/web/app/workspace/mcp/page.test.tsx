@@ -67,25 +67,23 @@ describe('workspace MCP page access', () => {
       await expect(WorkspaceMcpPage()).rejects.toThrow('test redirect');
       expect(resolveWorkspaceId).toHaveBeenCalledExactlyOnceWith(actor);
       expect(redirect).toHaveBeenCalledExactlyOnceWith(
-        '/chatflow?settings=apps',
+        `/chatflow/4.0?workspaceId=${workspaceId}`,
       );
       expect(actor.workspaceId).toBeNull();
     },
   );
   it.each([
-    [BrowserSettingsPage, 'capabilities'],
-    [WorkspaceLocalBrowserPage, 'computer'],
+    [BrowserSettingsPage, '/chatflow/4.0'],
+    [WorkspaceLocalBrowserPage, `/chatflow/4.0?workspaceId=${workspaceId}`],
   ] as const)(
-    'redirects the legacy browser entry into %s settings',
-    async (page, section) => {
+    'redirects the legacy browser entry directly to 4.2 (%s)',
+    async (page, expected) => {
       vi.mocked(getRequestContext).mockResolvedValue(context());
       await expect(page()).rejects.toThrow('test redirect');
-      expect(redirect).toHaveBeenCalledExactlyOnceWith(
-        `/chatflow?settings=${section}`,
-      );
+      expect(redirect).toHaveBeenCalledExactlyOnceWith(expected);
     },
   );
-  it('still authorizes an explicit workspace before returning to settings', async () => {
+  it('still authorizes an explicit workspace before returning to 4.2 workbench', async () => {
     vi.mocked(getRequestContext).mockResolvedValue(context());
     await expect(
       WorkspaceMcpPage({ searchParams: Promise.resolve({ workspaceId }) }),
@@ -94,7 +92,9 @@ describe('workspace MCP page access', () => {
       expect.anything(),
       workspaceId,
     );
-    expect(redirect).toHaveBeenCalledExactlyOnceWith('/chatflow?settings=apps');
+    expect(redirect).toHaveBeenCalledExactlyOnceWith(
+      `/chatflow/4.0?workspaceId=${workspaceId}`,
+    );
   });
 
   it.each([

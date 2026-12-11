@@ -14,6 +14,7 @@ import {
 } from '@allrice/contracts';
 import * as client from '../core/client.ts';
 import { createRuntimeFixtureDatabase } from '../runtime.fixture.ts';
+import { seedLegacy3xRolloutPolicy } from '../d-entry-release-policy.fixture.ts';
 import { createEmployeeAdministrationFixture } from '../employee-administration.fixture.ts';
 import { authenticateSession, createSession } from '../identity.ts';
 import {
@@ -49,6 +50,7 @@ suite('foundation Skills: catalog → ordinary Run → frozen execution', () => 
   let catalog: Awaited<ReturnType<typeof loadPlatformContentCatalog>>;
   beforeAll(async () => {
     f = await createRuntimeFixtureDatabase();
+    await seedLegacy3xRolloutPolicy(f.db);
     vi.spyOn(client, 'getDatabase').mockReturnValue(f.db);
     catalog = await loadPlatformContentCatalog();
   }, 120000);

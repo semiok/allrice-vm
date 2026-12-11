@@ -560,6 +560,36 @@ it('keeps the admin login on its own host and removes the console from the emplo
       }),
     );
     expect(console.headers.get('location')).toBe(`https://${adminHost}/login`);
+    // Platform admin host never preserves /chatflow* next or serves employee pages.
+    expect(
+      proxy(
+        new NextRequest(`https://${adminHost}/chatflow/4.0`, {
+          headers: { host: adminHost },
+        }),
+      ).headers.get('location'),
+    ).toBe(`https://${adminHost}/login`);
+    vi.stubEnv(
+      'ALLRICE_PORTAL_SESSION_SECRET',
+      'synthetic-portal-secret-with-more-than-32-characters',
+    );
+    const adminSession = createPortalSession({
+      portal: resolvePortal(adminHost)!,
+      subject: 'platform-admin',
+      organizationId: 'platform-org',
+      workspaceId: 'platform-ws',
+    });
+    for (const employeePath of ['/chatflow', '/chatflow/4.0']) {
+      expect(
+        proxy(
+          new NextRequest(`https://${adminHost}${employeePath}`, {
+            headers: {
+              host: adminHost,
+              cookie: `allrice_portal_session=${adminSession.value}`,
+            },
+          }),
+        ).headers.get('location'),
+      ).toBe(`https://${adminHost}/runtime-console`);
+    }
     const tenant = proxy(
       new NextRequest(
         'https://allrice.bplabs.xyz/runtime-console?view=activity',
@@ -572,7 +602,7 @@ it('keeps the admin login on its own host and removes the console from the emplo
       ),
     );
     expect(tenant.headers.get('location')).toBe(
-      'https://allrice.bplabs.xyz/chatflow',
+      'https://allrice.bplabs.xyz/chatflow/4.0',
     );
     // A deployment's own employee entry removes the console the same way.
     vi.stubEnv('ALLRICE_EMPLOYEE_PORTAL_HOSTS', 'a.bplabs.xyz');
@@ -582,7 +612,7 @@ it('keeps the admin login on its own host and removes the console from the emplo
           headers: { host: 'a.bplabs.xyz' },
         }),
       ).headers.get('location'),
-    ).toBe('https://a.bplabs.xyz/chatflow');
+    ).toBe('https://a.bplabs.xyz/chatflow/4.0');
   } finally {
     vi.unstubAllEnvs();
   }

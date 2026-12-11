@@ -3,7 +3,6 @@ import {
   DEntryDelegationOriginSchema,
   DEntryDelegationTeamSchema,
   EmployeeAccentColorSchema,
-  hasDEntryPersonRelease,
   selectDEntryGeneration,
   type DEntryAccountDirectory,
   type DEntryAccountHostKey,
@@ -24,7 +23,10 @@ import {
   type DEntryAccountReadBudget,
 } from './d-entry-account-host.ts';
 import { readDEntryEmployeeSessionOrigin } from './d-entry-employee-session.ts';
-import { readDEntryReleasePolicy } from './d-entry-release-policy.ts';
+import {
+  readDEntryOrganizationRelease,
+  readDEntryReleasePolicy,
+} from './d-entry-release-policy.ts';
 import { getEmployeeInstance } from './employees/employee-instances.ts';
 
 /** Retries of one delivery can have different native call IDs. Both the
@@ -476,7 +478,7 @@ export async function readDEntryActiveDelegationSessions(
     join allrice_employees e on e.id=a.employee_id and e.status='active'
       and e.organization_id=i.organization_id and e.workspace_id=i.workspace_id
     join allrice_users u on u.id=i.owner_id and u.status='active'
-    join allrice_organizations o on o.id=i.organization_id and o.archived_at is null
+    join allrice_organizations o on o.id=i.organization_id and o.archived_at is null and o.slug<>'allrice-platform'
     join allrice_workspaces w on w.id=n.workspace_id and w.organization_id=o.id and w.archived_at is null
     where ${currentParticipant(tx, host)}
       and n.native_session_id=any(${unique}::text[])`;
@@ -687,7 +689,7 @@ export async function publishDEntryAccountHistoryCatalog(
       await assertDEntryAccountHostWriter(tx, host, true);
       if (
         !(await readContentPrincipal(context, tx, true))?.writable ||
-        !hasDEntryPersonRelease(await readDEntryReleasePolicy(tx, true), host)
+        !(await readDEntryOrganizationRelease(host, tx, true)).released
       )
         throw new DataAccessError('authorization_denied');
       const inScope = directory.filter(
@@ -816,9 +818,7 @@ export async function readDEntryDelegationTeam(
       });
       const write = read?.write;
       if (write) {
-        if (
-          !hasDEntryPersonRelease(await readDEntryReleasePolicy(tx, true), host)
-        )
+        if (!(await readDEntryOrganizationRelease(host, tx, true)).released)
           throw new DataAccessError('authorization_denied');
 
         // Both team roots and ordinary roots must still exist at write time.

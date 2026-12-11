@@ -235,6 +235,50 @@ ALLRICE_SMOKE_BASE_URL="http://127.0.0.1:${proxy_port}" \
 ALLRICE_SMOKE_STATE="${smoke_state}" \
   node scripts/storage-restart-smoke.mjs
 
+# Restore the default 4.0/4.2 rollout policy before the real Next first-paint
+# smoke on /chatflow/4.0.
+ALLRICE_SMOKE_BASE_URL="http://127.0.0.1:${proxy_port}" \
+  node --input-type=module -e '
+    const baseUrl = process.env.ALLRICE_SMOKE_BASE_URL;
+    const origin = new URL(baseUrl).origin;
+    const loginRes = await fetch(`${baseUrl}/api/v1/auth/login`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        email: "phase0-smoke@example.com",
+        password: "allrice-smoke-password",
+      }),
+    });
+    if (loginRes.status !== 200) {
+      throw new Error(`restore 4.0 login failed: ${loginRes.status}`);
+    }
+    const cookie = loginRes.headers.get("set-cookie")?.split(";")[0];
+    if (!cookie) throw new Error("restore 4.0 login did not set a session");
+    const currentRes = await fetch(`${baseUrl}/api/v1/admin/d-entry-release-policy`, {
+      headers: { cookie, origin },
+    });
+    if (currentRes.status !== 200) {
+      throw new Error(`read rollout policy failed: ${currentRes.status}`);
+    }
+    const current = await currentRes.json();
+    const putRes = await fetch(`${baseUrl}/api/v1/admin/d-entry-release-policy`, {
+      method: "PUT",
+      headers: { cookie, origin, "content-type": "application/json" },
+      body: JSON.stringify({
+        revision: current.revision,
+        defaultGeneration: "4.0",
+        selections: [],
+      }),
+    });
+    if (putRes.status !== 200) {
+      throw new Error(`restore 4.0 policy failed: ${putRes.status}: ${await putRes.text()}`);
+    }
+    const restored = await putRes.json();
+    if (restored.defaultGeneration !== "4.0") {
+      throw new Error(`unexpected restored rollout policy: ${JSON.stringify(restored)}`);
+    }
+  '
+
 # MET-214: the real Next page paints a signed-in employee's saved appearance
 # before any content.
 ALLRICE_SMOKE_BASE_URL="http://127.0.0.1:${proxy_port}" \

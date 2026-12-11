@@ -1,44 +1,35 @@
-import { headers } from 'next/headers';
 import { redirect } from 'next/navigation';
-import { runtimeFeatureEnabled } from '@allrice/contracts';
-import { ChatFlowClient } from './chatflow-client';
-import {
-  localOperationsFeatureEnabled,
-  localMcpEnabled,
-} from '@allrice/database';
-import { isDEntryPersonReleased } from '../../lib/d-entry/entry-threads';
-import { getRequestContext } from '../../lib/identity/session';
-import { normalizeHost } from '../../lib/portal/config';
+import { UuidSchema, encodeReferenceShortId } from '@allrice/contracts';
 
 export const dynamic = 'force-dynamic';
+
+function singleUuid(value: string | string[] | undefined) {
+  if (typeof value !== 'string') return undefined;
+  const parsed = UuidSchema.safeParse(value);
+  return parsed.success ? parsed.data : undefined;
+}
 
 export default async function ChatFlowPage({
   searchParams,
 }: {
   searchParams: Promise<Record<string, string | string[] | undefined>>;
 }) {
-  const requestHeaders = await headers();
-  // The trial host's unqualified login destination is /chatflow. Existing
-  // conversation links and other employee portals keep their original writer.
-  if (normalizeHost(requestHeaders.get('host')) === 'allricevm.bplabs.xyz') {
-    const query = await searchParams;
-    const keys = Object.keys(query);
-    if (!keys.length || (keys.length === 1 && query.employee === '')) {
-      const enterTrial = await getRequestContext(
-        new Request('https://allricevm.bplabs.xyz/chatflow', {
-          headers: requestHeaders,
-        }),
-      )
-        .then((context) => context && isDEntryPersonReleased(context))
-        .then(Boolean, () => true);
-      if (enterTrial) redirect('/chatflow/4.0');
-    }
+  const query = await searchParams;
+  const organizationId = singleUuid(query.organizationId);
+  const workspaceId = singleUuid(query.workspaceId);
+  const referenceSource = singleUuid(query.referenceSource);
+  const referenceRevision = singleUuid(query.referenceRevision);
+  if (
+    referenceSource &&
+    referenceRevision &&
+    workspaceId &&
+    (query.organizationId === undefined || organizationId !== undefined)
+  ) {
+    redirect(`/r/${encodeReferenceShortId(referenceRevision)}?download=1`);
   }
-  return (
-    <ChatFlowClient
-      workbenchEnabled={runtimeFeatureEnabled('ALLRICE_WORKBENCH_ENABLED')}
-      localCommandsEnabled={localOperationsFeatureEnabled()}
-      localMcpEnabled={localMcpEnabled()}
-    />
+  redirect(
+    workspaceId && query.organizationId === undefined
+      ? '/chatflow/4.0?' + new URLSearchParams({ workspaceId })
+      : '/chatflow/4.0',
   );
 }

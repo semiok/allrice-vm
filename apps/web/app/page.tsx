@@ -10,5 +10,5 @@ export default async function HomePage() {
     const portal = resolvePortal((await headers()).get('host'));
     if (portal) redirect(portal.homePath);
   }
-  redirect('/chatflow');
+  redirect('/chatflow/4.0');
 }

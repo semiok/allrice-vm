@@ -51,6 +51,7 @@ import { closeDEntryAuthorityFeeds } from '../../../packages/database/src/d-entr
 import { sweepDEntryNativeDeliveryReservations } from '../../../packages/database/src/d-entry-native-delivery.ts';
 import { mutateBrandContent } from '../../../packages/database/src/brand-content/service.ts';
 import { readDEntryReleasePolicy } from '../../../packages/database/src/d-entry-release-policy.ts';
+import { seedLegacy3xRolloutPolicy } from '../../../packages/database/src/d-entry-release-policy.fixture.ts';
 import {
   createStorageMetadata,
   markStorageReady,
@@ -484,7 +485,11 @@ suite(
       vi.spyOn(runtimeStorage, 'getStorageAdapter').mockReturnValue(
         runtimeFixtureStorage(f.db),
       );
+      await seedLegacy3xRolloutPolicy(f.db);
     }, 120000);
+    beforeEach(async () => {
+      await seedLegacy3xRolloutPolicy(f.db);
+    });
     afterAll(async () => {
       vi.restoreAllMocks();
       vi.unstubAllEnvs();

@@ -42,6 +42,7 @@ const ports = vi.hoisted(() => ({
   generation: vi.fn(),
   policy: vi.fn(),
   writable: vi.fn(),
+  eligibleOrg: vi.fn(),
 }));
 vi.mock('./session', () => ({ requireRequestContext: ports.context }));
 vi.mock('@allrice/database', async (original) => ({
@@ -60,6 +61,7 @@ vi.mock('@allrice/database', async (original) => ({
   authorizeSessionOwner: ports.owner,
   authorizeSessionHistoryOwner: ports.historyOwner,
   getSessionExecutionGeneration: ports.generation,
+  isDEntryEligibleOrganization: ports.eligibleOrg,
   requireCurrentWorkspaceWriteAuthority: ports.writable,
 }));
 vi.mock('../d-entry/release-policy', async (original) => ({
@@ -131,6 +133,7 @@ beforeEach(() => {
   ports.owner.mockResolvedValue(thread);
   ports.historyOwner.mockResolvedValue(thread);
   ports.generation.mockResolvedValue('4.0');
+  ports.eligibleOrg.mockResolvedValue(true);
   ports.writable.mockResolvedValue(undefined);
   ports.policy.mockRejectedValue(
     new DEntryDependencyUnavailable('release-policy'),
@@ -228,6 +231,12 @@ describe('trusted cookie D entry and explicit release selection', () => {
       selectDEntryGeneration(policy, { ...identity, personId: randomUUID() }),
     ).toBe('3.x');
     expect(
+      selectDEntryGeneration(
+        { revision: 'default-4.0', defaultGeneration: '4.0', selections: [] },
+        { ...identity, personId: randomUUID(), organizationId: randomUUID() },
+      ),
+    ).toBe('4.0');
+    expect(
       selectDEntryGeneration(policy, {
         ...identity,
         employeeInstanceId: randomUUID(),
@@ -275,6 +284,15 @@ describe('trusted cookie D entry and explicit release selection', () => {
     ports.generation.mockResolvedValue('4.0');
     await expect(
       resolveDEntryAdmission(context, selection, { ...policy, selections: [] }),
+    ).rejects.toMatchObject({ code: 'authorization_denied' });
+    // Platform control-plane organization is never admitted to 4.0 even under defaultGeneration='4.0'.
+    ports.eligibleOrg.mockResolvedValueOnce(false);
+    await expect(
+      resolveDEntryAdmission(context, selection, {
+        revision: 'default-4-0',
+        defaultGeneration: '4.0',
+        selections: [],
+      }),
     ).rejects.toMatchObject({ code: 'authorization_denied' });
   });
   it('binds the real POST origin and reports missing configuration or route as unavailable', async () => {

@@ -405,7 +405,7 @@ export function GovernanceConsole() {
         <h1>平台管理员专用</h1>
         <p>员工配置与平台 Provider 由平台管理员统一管理。</p>
         {/* A full load paints the employee's saved appearance first. */}
-        <a href="/chatflow">返回 ChatFlow</a>
+        <a href="/chatflow/4.0">进入工作台</a>
       </div>
     );
   }

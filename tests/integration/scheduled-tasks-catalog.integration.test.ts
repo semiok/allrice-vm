@@ -19,6 +19,7 @@ import * as database from '../../packages/database/src/core/client.ts';
 import { approveSyntheticCurrentEmployeeExecution } from '../../packages/database/src/current-execution.fixture.ts';
 import { createRunAuthorityFixture } from '../../packages/database/src/run-authority.fixture.ts';
 import { createRuntimeFixtureDatabase } from '../../packages/database/src/runtime.fixture.ts';
+import { withLegacy3xRolloutPolicy } from '../../packages/database/src/d-entry-release-policy.fixture.ts';
 import { GET as detail } from '../../apps/web/app/api/v1/scheduled-tasks/[taskId]/route';
 import { GET as list } from '../../apps/web/app/api/v1/scheduled-tasks/route';
 
@@ -67,12 +68,14 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         workspaceId: workspace,
       });
       if (!context) throw Error('Unable to authenticate the fixture account');
-      const employee = await createEmployeeInstance(context, {
-        assignmentId: assignment,
-        workspaceId: workspace,
-        requestId: randomUUID(),
-        profile: { name: '定时任务夹具员工' },
-      });
+      const employee = await withLegacy3xRolloutPolicy(db, () =>
+        createEmployeeInstance(context, {
+          assignmentId: assignment,
+          workspaceId: workspace,
+          requestId: randomUUID(),
+          profile: { name: '定时任务夹具员工' },
+        }),
+      );
       credentials.token = token;
       return {
         db,

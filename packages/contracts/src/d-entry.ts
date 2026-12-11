@@ -93,6 +93,7 @@ export function hasDEntryPersonRelease(
   policy: DEntryRolloutPolicy,
   identity: Pick<DEntryIdentity, 'organizationId' | 'personId'>,
 ) {
+  if (policy.defaultGeneration === '4.0') return true;
   const organizationId = identity.organizationId.toLowerCase();
   const personId = identity.personId.toLowerCase();
   return policy.selections.some(

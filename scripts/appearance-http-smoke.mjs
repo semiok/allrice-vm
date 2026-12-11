@@ -94,10 +94,10 @@ const original = (
 try {
   for (const appearance of ['dark', 'system', 'light']) {
     await save(appearance);
-    const page = await firstPaint('/chatflow', headers);
+    const page = await firstPaint('/chatflow/4.0', headers);
     if (!page.defaultFirst || page.workspace?.choice !== appearance)
       throw new Error(
-        `/chatflow first paint for ${appearance}: ${JSON.stringify(page)}`,
+        `/chatflow/4.0 first paint for ${appearance}: ${JSON.stringify(page)}`,
       );
   }
   const signedOut = await firstPaint('/login', {});

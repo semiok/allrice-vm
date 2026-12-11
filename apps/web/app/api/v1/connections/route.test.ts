@@ -235,7 +235,9 @@ it('uses server-side owner-bound redirects and consumes OAuth callback without r
     state: 'opaque',
     code: 'private-code',
   });
-  expect(resumed.headers.get('location')).toBe('/chatflow?settings=apps');
+  expect(resumed.headers.get('location')).toBe(
+    `/chatflow/4.0?workspaceId=${workspaceId}`,
+  );
   mocks.completeOAuthCallback.mockResolvedValue({
     workspaceId,
     connectionId,
@@ -247,7 +249,7 @@ it('uses server-side owner-bound redirects and consumes OAuth callback without r
     ),
   );
   expect(preserved.headers.get('location')).toBe(
-    `/chatflow?settings=apps&session=${returnSessionId}`,
+    `/chatflow/4.0?workspaceId=${workspaceId}`,
   );
   mocks.completeOAuthCallback.mockRejectedValue(new Error('private-code'));
   const failed = await callback(

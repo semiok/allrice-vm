@@ -4,6 +4,7 @@ import { assignPublishedPlatformEmployeeToWorkspace } from './employees/platform
 import { authorizeFixturePlatformAdministrator } from './platform-authority.fixture.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import { ensureGeneralEmployeeInstance } from './employees/employee-instances.ts';
+import { withLegacy3xRolloutPolicy } from './d-entry-release-policy.fixture.ts';
 import type postgres from 'postgres';
 import type { RequestContext, Role } from '@allrice/contracts';
 import {
@@ -54,7 +55,9 @@ export async function createCompletedRunFixture(
     reviewer = await member('member'),
     neighbor = await member('member');
   await authorizeFixturePlatformAdministrator(db, reviewer.actor.id);
-  const defaultAssignment = await ensureDefaultEmployee(owner, workspace);
+  const defaultAssignment = await withLegacy3xRolloutPolicy(db, () =>
+    ensureDefaultEmployee(owner, workspace),
+  );
   if (defaultAssignment)
     await ensureGeneralEmployeeInstance(db, defaultAssignment.id);
   let publishedVersion: string | null = null;

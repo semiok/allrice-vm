@@ -46,6 +46,7 @@ import {
   getEmployeeWorkspace,
 } from '../../../packages/database/src/workspace/service.ts';
 import { createEmployeeInstance } from '../../../packages/database/src/employees/employee-instances.ts';
+import { withLegacy3xRolloutPolicy } from '../../../packages/database/src/d-entry-release-policy.fixture.ts';
 import {
   registerNativeCapabilitySkillProvider,
   type NativeCapabilitySkillConfiguration,
@@ -112,12 +113,14 @@ suite(
       ).employees.find(
         (item) => item.employeeKey === publication.definition.key,
       )!;
-      const instance = await createEmployeeInstance(context, {
-        workspaceId: publication.workspaceId,
-        assignmentId: assignment.id,
-        requestId: randomUUID(),
-        profile: { name: 'Native Skill fixture' },
-      });
+      const instance = await withLegacy3xRolloutPolicy(f.db, () =>
+        createEmployeeInstance(context, {
+          workspaceId: publication.workspaceId,
+          assignmentId: assignment.id,
+          requestId: randomUUID(),
+          profile: { name: 'Native Skill fixture' },
+        }),
+      );
       return {
         context,
         scope: {

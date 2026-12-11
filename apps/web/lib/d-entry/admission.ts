@@ -12,6 +12,7 @@ import {
 import {
   DataAccessError,
   getSessionExecutionGeneration,
+  isDEntryEligibleOrganization,
 } from '@allrice/database';
 import { resolveDEntryIdentity } from './identity';
 
@@ -24,7 +25,11 @@ export async function resolveDEntryAdmission(
 ) {
   const identity = await resolveDEntryIdentity(context, input, 'execute');
   const policy = DEntryRolloutPolicySchema.parse(policyInput);
-  const selected = selectDEntryGeneration(policy, identity);
+  const selected =
+    selectDEntryGeneration(policy, identity) === '4.0' &&
+    (await isDEntryEligibleOrganization(identity.organizationId))
+      ? '4.0'
+      : '3.x';
   const executionGeneration = identity.threadId
     ? await getSessionExecutionGeneration(
         context,

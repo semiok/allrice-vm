@@ -91,7 +91,7 @@ auditSources:
   apps/rice-bridge/src/local-service-supervisor.ts: a0dd703b01a1eafd702ec7464f6a76df19d2b3699c3068161cd77caef9c23e2f
   apps/rice-bridge/src/runtime-preparation.ts: 590092dfca0723dbc83e105ad697ba861082b5603d5a77c780f4cc2f7f0890f9
   apps/web/lib/bridge/client-releases.ts: bb2ccbc8179d7878a02a9915188899eb1e1602c19a8bb99ef9d3dc8e4cef00bb
-  apps/web/lib/portal/config.ts: bdcc7e664551d0152f06041f28bc433858e4f613e24488be399cd9b765697964
+  apps/web/lib/portal/config.ts: 0429e2ef8a7df04ff38ed56337efe8b55b66699cf2321db20524759508089c75
   apps/web/lib/portal/session.ts: bd502d92d9b6659b68c37a0cabd1da8933be57450578475f04cd8fc71a78f66e
   apps/web/server/portal-hosts.mjs: 968f35fbeda9e72108d0a1b55d77b6259f6d2ee952cb3d70c933ba4eaf311491
   apps/worker/src/harness/dsh-egress-environment.ts: 315fc969e7e880f139ea06e3be3c8208e0f411fb6fa760e583bbccb6aefa5594

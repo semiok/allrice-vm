@@ -2,8 +2,6 @@ import {
   DEntryIdentitySchema,
   DEntrySelectionInputSchema,
   UuidSchema,
-  hasDEntryPersonRelease,
-  selectDEntryGeneration,
   type RequestContext,
 } from '@allrice/contracts';
 import {
@@ -13,7 +11,7 @@ import {
   getDatabase,
   getEmployeeInstance,
   readContentPrincipal,
-  readDEntryReleasePolicy,
+  readDEntryOrganizationRelease,
   resolveEmployeeSessionInstance,
 } from '@allrice/database';
 import { z } from 'zod';
@@ -28,10 +26,12 @@ export const dEntryThreadRequest = z
 export async function isDEntryPersonReleased(context: RequestContext) {
   return (
     context.actor.type === 'user' &&
-    hasDEntryPersonRelease(await readDEntryReleasePolicy(), {
-      organizationId: context.organizationId,
-      personId: context.actor.id,
-    })
+    (
+      await readDEntryOrganizationRelease({
+        organizationId: context.organizationId,
+        personId: context.actor.id,
+      })
+    ).released
   );
 }
 
@@ -42,6 +42,8 @@ export async function findDEntryCreationWorkspace(context: RequestContext) {
   const sql = getDatabase();
   const [workspace] = await sql<{ id: string }[]>`
     select w.id from allrice_workspaces w
+    join allrice_organizations o
+      on o.id=w.organization_id and o.archived_at is null and o.slug<>'allrice-platform'
     where w.organization_id=${context.organizationId} and w.archived_at is null
       and (${context.workspaceId}::uuid is null or w.id=${context.workspaceId})
       and exists (select 1 from allrice_memberships m
@@ -97,8 +99,7 @@ export async function openDEntryThread(
       employeeVersionId: instance.source.employeeVersionId,
       threadId: null,
     });
-    const policy = await readDEntryReleasePolicy(tx, true);
-    if (selectDEntryGeneration(policy, identity) !== '4.0')
+    if (!(await readDEntryOrganizationRelease(identity, tx, true)).released)
       throw new DataAccessError('authorization_denied');
     signal.throwIfAborted();
     const [existing] = await tx<{ id: string }[]>`

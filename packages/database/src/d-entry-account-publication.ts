@@ -262,7 +262,7 @@ async function lockBrowser(
     { remaining: number | null; all_workspaces: boolean }[]
   >`
     with organization as materialized (
-      select id from allrice_organizations where id=${organizationId} and archived_at is null for share
+      select id from allrice_organizations where id=${organizationId} and archived_at is null and slug<>'allrice-platform' for share
     ), workspace as materialized (
       select w.id from organization o join allrice_workspaces w on w.organization_id=o.id
       where w.id=any(${workspaceIds}::uuid[]) and w.archived_at is null
@@ -505,7 +505,7 @@ export async function authorizeDEntryAccountPreviewTransaction(
 
   const [principal] = await tx<{ ok: boolean }[]>`
     with organization as materialized (
-      select id from allrice_organizations where id=${organizationId} and archived_at is null for share
+      select id from allrice_organizations where id=${organizationId} and archived_at is null and slug<>'allrice-platform' for share
     ), workspace as materialized (
       select w.id from organization o join allrice_workspaces w on w.organization_id=o.id
       where w.id=${workspaceId} and w.archived_at is null for share of w

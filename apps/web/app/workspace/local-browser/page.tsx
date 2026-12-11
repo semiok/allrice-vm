@@ -28,7 +28,7 @@ export default async function WorkspaceLocalBrowserPage({
       throw error;
     return (
       <main>
-        <Link href="/chatflow">返回工作台</Link>
+        <Link href="/chatflow/4.0">返回工作台</Link>
         <p role="alert">当前租户没有你可访问的工作区。</p>
       </main>
     );
@@ -45,9 +45,9 @@ export default async function WorkspaceLocalBrowserPage({
   )
     return (
       <main>
-        <Link href="/chatflow">返回工作台</Link>
+        <Link href="/chatflow/4.0">返回工作台</Link>
         <p>当前账号没有此工作区的本地浏览器使用权限。</p>
       </main>
     );
-  redirect('/chatflow?settings=computer');
+  redirect('/chatflow/4.0?' + new URLSearchParams({ workspaceId }));
 }

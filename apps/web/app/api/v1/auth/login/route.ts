@@ -119,7 +119,7 @@ export async function POST(request: Request) {
     );
     return Response.json({
       user: result.user,
-      homePath: admin ? '/runtime-console' : '/chatflow',
+      homePath: admin ? '/runtime-console' : '/chatflow/4.0',
     });
   } catch (error) {
     return identityErrorResponse(error);

@@ -20,6 +20,7 @@ import {
 } from '@allrice/contracts';
 import * as client from '../core/client.ts';
 import { createRuntimeFixtureDatabase } from '../runtime.fixture.ts';
+import { seedLegacy3xRolloutPolicy } from '../d-entry-release-policy.fixture.ts';
 import {
   createRunAuthorityFixture,
   insertLegacyEmployeePublicationFixture,
@@ -139,6 +140,7 @@ integration(
           Error('This isolated SQL test must not make external requests'),
         );
       fixture = await createRuntimeFixtureDatabase();
+      await seedLegacy3xRolloutPolicy(fixture.db);
       vi.spyOn(client, 'getDatabase').mockReturnValue(fixture.db);
       const [scope] =
         await fixture.db`select current_schema() name,current_database() database`;

@@ -11,7 +11,6 @@ import {
   makeObjectKey,
   platformFileMaximumBytes,
   sameDEntryIdentity,
-  selectDEntryGeneration,
   type BrandMediaArticle,
   type BrandMediaExportReceipt,
   type BrandMediaExportResult,
@@ -27,7 +26,7 @@ import { readContentPrincipal } from '../content-maintenance.ts';
 import { isPlatformAdmin } from '../platform-authority.ts';
 import { requireEmployeePanelsAccess } from '../employee-panels-access.ts';
 import { getEmployeeInstance } from '../employees/employee-instances.ts';
-import { readDEntryReleasePolicy } from '../d-entry-release-policy.ts';
+import { readDEntryOrganizationRelease } from '../d-entry-release-policy.ts';
 import { requireEmployeeModuleBinding } from '../employees/employee-module-bindings.ts';
 import {
   EmployeeAccessBusyError,
@@ -335,7 +334,7 @@ async function authorizeExportAccess(
     if (
       !active ||
       !sameDEntryIdentity(live, access.identity) ||
-      selectDEntryGeneration(await readDEntryReleasePolicy(tx), live) !== '4.0'
+      !(await readDEntryOrganizationRelease(live, tx)).released
     ) {
       throw new DataAccessError('authorization_denied');
     }
