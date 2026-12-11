@@ -100,11 +100,16 @@ export async function synchronizeTenantEmployeeAccess(
       where a.organization_id=${organizationId} and a.workspace_id=${workspaceId} and a.active and a.is_default
         ${selectedAssignments(tx, selection)}`
     : [];
-  const releasedPeople = (await readDEntryReleasePolicy(tx, true)).selections
-    .filter(
-      (selection) => selection.organizationId === organizationId.toLowerCase(),
-    )
-    .map(({ personId }) => personId);
+  const rolloutPolicy = await readDEntryReleasePolicy(tx, true);
+  const allPeopleReleased = rolloutPolicy.defaultGeneration === '4.0';
+  const releasedPeople = allPeopleReleased
+    ? []
+    : rolloutPolicy.selections
+        .filter(
+          (selection) =>
+            selection.organizationId === organizationId.toLowerCase(),
+        )
+        .map(({ personId }) => personId);
   // An account pause closes the actual identity, but keeps an already-granted
   // 4.0 assignment as history. Real membership/choice/employee withdrawals
   // below still revoke it; an inactive intent is never promoted this way.
@@ -117,7 +122,7 @@ export async function synchronizeTenantEmployeeAccess(
           and (not d.active or e.status<>'active' or a.selection_mode='exclude'
             or (a.selection_mode='inherit' and not d.inherit_by_default) or not exists(
             select 1 from allrice_memberships m join allrice_users u on u.id=m.user_id
-              and (u.status='active' or (u.status='disabled' and u.id=any(${tx.array(releasedPeople)}::uuid[])))
+              and (u.status='active' or (u.status='disabled' and (${allPeopleReleased} or u.id=any(${tx.array(releasedPeople)}::uuid[]))))
             where m.organization_id=a.organization_id and m.user_id=a.user_id and m.active and m.role in ('admin','member')
               and (m.workspace_id is null or m.workspace_id=a.workspace_id))))`;
   const affectedPeople = new Set<string>();

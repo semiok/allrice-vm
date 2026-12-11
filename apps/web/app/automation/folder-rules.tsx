@@ -439,7 +439,7 @@ function WorkspaceFolderRules({
             把文件放进指定文件夹，AI 员工会自动处理，并在新的工作中交付成果。
           </p>
         </div>
-        <Link href="/chatflow">返回工作台</Link>
+        <Link href="/chatflow/4.0">返回工作台</Link>
       </header>
       {!workspaceId ? (
         <p>请从工作台设置中的「员工工作方式」打开此页面。</p>

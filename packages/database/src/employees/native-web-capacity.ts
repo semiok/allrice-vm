@@ -172,26 +172,67 @@ export async function captureNativeWebRosterChange(
       : undefined;
   const workspaceId =
     'workspaceId' in scope ? scope.workspaceId?.toLowerCase() : undefined;
-  let targets = policy.selections.filter((selection) =>
-    'personId' in scope
-      ? selection.personId === scope.personId.toLowerCase()
-      : selection.organizationId === scope.organizationId.toLowerCase() &&
-        (!personIds || personIds.has(selection.personId)),
-  );
-  if (
-    targets.length &&
-    workspaceId &&
-    !personIds &&
-    'organizationId' in scope
-  ) {
-    const members = await tx<{ user_id: string }[]>`
-      select distinct m.user_id from allrice_memberships m
-      where m.organization_id=${scope.organizationId}
-        and m.user_id=any(${tx.array(targets.map(({ personId }) => personId))}::uuid[])
-        and m.active and m.role in ('admin','member')
-        and (m.workspace_id is null or m.workspace_id=${workspaceId})`;
-    const eligible = new Set(members.map(({ user_id }) => user_id));
-    targets = targets.filter(({ personId }) => eligible.has(personId));
+  let targets: Owner[];
+  if (policy.defaultGeneration === '4.0') {
+    if ('personId' in scope) {
+      const personId = scope.personId.toLowerCase();
+      const orgs = await tx<{ organization_id: string }[]>`
+        select distinct m.organization_id
+        from allrice_memberships m
+        join allrice_organizations o
+          on o.id=m.organization_id and o.archived_at is null and o.slug<>'allrice-platform'
+        where m.user_id=${personId} and m.active and m.role in ('admin','member')
+        order by m.organization_id`;
+      targets = orgs.map(({ organization_id }) => ({
+        organizationId: organization_id.toLowerCase(),
+        personId,
+      }));
+    } else {
+      const organizationId = scope.organizationId.toLowerCase();
+      const [tenantOrg] = await tx<{ id: string }[]>`
+        select id from allrice_organizations
+        where id=${organizationId} and archived_at is null and slug<>'allrice-platform'`;
+      if (!tenantOrg) {
+        targets = [];
+      } else if (personIds) {
+        targets = [...personIds]
+          .sort()
+          .map((personId) => ({ organizationId, personId }));
+      } else {
+        const members = await tx<{ user_id: string }[]>`
+          select distinct m.user_id from allrice_memberships m
+          where m.organization_id=${organizationId}
+            and m.active and m.role in ('admin','member')
+            ${workspaceId ? tx`and (m.workspace_id is null or m.workspace_id=${workspaceId})` : tx``}
+          order by m.user_id`;
+        targets = members.map(({ user_id }) => ({
+          organizationId,
+          personId: user_id.toLowerCase(),
+        }));
+      }
+    }
+  } else {
+    targets = policy.selections.filter((selection) =>
+      'personId' in scope
+        ? selection.personId === scope.personId.toLowerCase()
+        : selection.organizationId === scope.organizationId.toLowerCase() &&
+          (!personIds || personIds.has(selection.personId)),
+    );
+    if (
+      targets.length &&
+      workspaceId &&
+      !personIds &&
+      'organizationId' in scope
+    ) {
+      const members = await tx<{ user_id: string }[]>`
+        select distinct m.user_id from allrice_memberships m
+        where m.organization_id=${scope.organizationId}
+          and m.user_id=any(${tx.array(targets.map(({ personId }) => personId))}::uuid[])
+          and m.active and m.role in ('admin','member')
+          and (m.workspace_id is null or m.workspace_id=${workspaceId})`;
+      const eligible = new Set(members.map(({ user_id }) => user_id));
+      targets = targets.filter(({ personId }) => eligible.has(personId));
+    }
   }
   // A membership becoming writable must share the account row fence even
   // when the account is currently disabled and the visible roster is empty.
@@ -255,15 +296,36 @@ export async function assertNativeWebRolloutCapacity(
   previous: DEntryRolloutPolicy,
   next: DEntryRolloutPolicy,
 ) {
+  if (previous.defaultGeneration === '4.0') return;
   const selections = new Set(
     previous.selections.map(
       ({ organizationId, personId }) => `${organizationId}:${personId}`,
     ),
   );
-  const targets = next.selections.filter(
-    ({ organizationId, personId }) =>
-      !selections.has(`${organizationId}:${personId}`),
-  );
+  let targets: Owner[];
+  if (next.defaultGeneration === '4.0') {
+    const rows = await tx<{ organization_id: string; user_id: string }[]>`
+      select distinct a.organization_id, a.user_id
+      from allrice_employee_assignments a
+      join allrice_organizations o
+        on o.id=a.organization_id and o.archived_at is null and o.slug<>'allrice-platform'
+      where a.active
+      order by a.organization_id, a.user_id`;
+    targets = rows
+      .map(({ organization_id, user_id }) => ({
+        organizationId: organization_id.toLowerCase(),
+        personId: user_id.toLowerCase(),
+      }))
+      .filter(
+        ({ organizationId, personId }) =>
+          !selections.has(`${organizationId}:${personId}`),
+      );
+  } else {
+    targets = next.selections.filter(
+      ({ organizationId, personId }) =>
+        !selections.has(`${organizationId}:${personId}`),
+    );
+  }
   await lockPeople(tx, targets);
   for (const owner of targets) {
     const count = (await readNativeWebEmployeeIds(tx, owner, true)).size;

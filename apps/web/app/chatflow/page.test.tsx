@@ -2,6 +2,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { IdentityError } from '@allrice/database';
 import type * as Database from '@allrice/database';
 import ChatFlowPage from './page';
+import ChatFlowEmployeesPage from './employees/page';
+import ChatFlowGovernancePage from './governance/page';
+import HomePage from '../page';
 import EmployeeNativeEntryPage from './4.0/page';
 import { EmployeeFirstStart } from './4.0/employee-first-start';
 import {
@@ -31,7 +34,6 @@ vi.mock('@allrice/database', async (importOriginal) => ({
   isDEntryFirstEmployee: entry.first,
   requireDEntryNativeIdentity: entry.assertSelection,
 }));
-vi.mock('./chatflow-client', () => ({ ChatFlowClient: () => null }));
 vi.mock('next/headers', () => ({
   cookies: async () => ({ get: entry.savedSelection }),
   headers: async () => new Headers({ host: entry.host }),
@@ -56,89 +58,61 @@ vi.mock('../../lib/d-entry/entry-threads', () => ({
   isDEntryPersonReleased: entry.released,
 }));
 
-describe('ChatFlow server local command capability', () => {
+describe('ChatFlow 4.2 default entry routing', () => {
   afterEach(() => {
     vi.unstubAllEnvs();
     vi.resetAllMocks();
     entry.host = 'localhost';
   });
 
-  it.each([
-    ['0', '0', '0', false],
-    ['1', '0', '1', false],
-    ['1', '1', '0', false],
-    ['0', '1', '1', true],
-    ['1', '1', '1', true],
-  ])(
-    'keeps file confirmation available without the command runner (%s/%s/%s)',
-    async (command, policy, ledger, enabled) => {
-      vi.stubEnv('ALLRICE_LOCAL_COMMAND_ENABLED', command);
-      vi.stubEnv('ALLRICE_RUNTIME_POLICY_ENABLED', policy);
-      vi.stubEnv('ALLRICE_BRIDGE_OPERATION_LEDGER_ENABLED', ledger);
-      const page = await ChatFlowPage({ searchParams: Promise.resolve({}) });
-      expect(page.props.localCommandsEnabled).toBe(enabled);
-      expect(entry.context).not.toHaveBeenCalled();
-    },
-  );
-  it('opens 4.0 from the trial login destination for a released person with an empty roster', async () => {
-    entry.host = 'allricevm.bplabs.xyz';
-    entry.context.mockResolvedValue({ actor: { id: 'owner' } });
-    entry.released.mockResolvedValue(true).mockResolvedValueOnce(false);
-    await expect(
-      ChatFlowPage({ searchParams: Promise.resolve({}) }),
-    ).resolves.toHaveProperty('props');
-    await expect(
-      ChatFlowPage({ searchParams: Promise.resolve({}) }),
-    ).rejects.toThrow('/chatflow/4.0');
-    await expect(
-      ChatFlowPage({
-        searchParams: Promise.resolve({ session: 'legacy-bookmark' }),
-      }),
-    ).resolves.toHaveProperty('props');
-    await expect(
-      ChatFlowPage({ searchParams: Promise.resolve({ employee: '' }) }),
-    ).rejects.toThrow('/chatflow/4.0');
-    await expect(
-      ChatFlowPage({ searchParams: Promise.resolve({ employee: 'selected' }) }),
-    ).resolves.toHaveProperty('props');
+  it('redirects /, /chatflow, /chatflow/employees, and /chatflow/governance directly to /chatflow/4.0 across all hosts without 3.x fallback', async () => {
+    for (const host of [
+      'localhost',
+      'allrice.bplabs.xyz',
+      'allricevm.bplabs.xyz',
+    ]) {
+      entry.host = host;
+      await expect(HomePage()).rejects.toThrow('/chatflow/4.0');
+      await expect(
+        ChatFlowPage({ searchParams: Promise.resolve({}) }),
+      ).rejects.toThrow('/chatflow/4.0');
+      await expect(
+        ChatFlowPage({
+          searchParams: Promise.resolve({
+            employee: '',
+            session: 'legacy-bookmark',
+          }),
+        }),
+      ).rejects.toThrow('/chatflow/4.0');
+      expect(() => ChatFlowEmployeesPage()).toThrow('/chatflow/4.0');
+      expect(() => ChatFlowGovernancePage()).toThrow('/chatflow/4.0');
+    }
+    expect(entry.released).not.toHaveBeenCalled();
+    expect(entry.find).not.toHaveBeenCalled();
+  });
+
+  it('forwards only a valid workspaceId when redirecting /chatflow to /chatflow/4.0', async () => {
+    const workspaceId = '10000000-0000-4000-8000-000000000001';
     await expect(
       ChatFlowPage({
         searchParams: Promise.resolve({
-          employee: '',
-          session: 'legacy-bookmark',
+          workspaceId,
+          referenceSource: '10000000-0000-4000-8000-000000000002',
+          referenceRevision: '10000000-0000-4000-8000-000000000003',
         }),
       }),
-    ).resolves.toHaveProperty('props');
-    entry.released.mockResolvedValueOnce(false);
+    ).rejects.toThrow(`/chatflow/4.0?workspaceId=${workspaceId}`);
     await expect(
-      ChatFlowPage({ searchParams: Promise.resolve({ employee: '' }) }),
-    ).resolves.toHaveProperty('props');
-    entry.host = 'allrice.bplabs.xyz';
-    await expect(
-      ChatFlowPage({ searchParams: Promise.resolve({ employee: '' }) }),
-    ).resolves.toHaveProperty('props');
-    expect(entry.released).toHaveBeenCalledTimes(4);
-    expect(entry.find).not.toHaveBeenCalled();
-  });
-  it('keeps the explicit publication deep link on its compatible material reader on the 4.0 host', async () => {
-    entry.host = 'allricevm.bplabs.xyz';
-    const result = await ChatFlowPage({
-      searchParams: Promise.resolve({
-        workspaceId: '10000000-0000-4000-8000-000000000001',
-        referenceSource: '10000000-0000-4000-8000-000000000002',
-        referenceRevision: '10000000-0000-4000-8000-000000000003',
+      ChatFlowPage({
+        searchParams: Promise.resolve({ workspaceId: 'not-a-uuid' }),
       }),
-    });
-    expect(result.props).toHaveProperty('workbenchEnabled');
-    expect(entry.find).not.toHaveBeenCalled();
-    expect(entry.released).not.toHaveBeenCalled();
-  });
-  it('shows the trial failure instead of defaulting to the legacy writer when policy is unavailable', async () => {
-    entry.host = 'allricevm.bplabs.xyz';
-    entry.context.mockResolvedValue({ actor: { id: 'owner' } });
-    entry.released.mockRejectedValue(Error('policy unavailable'));
+    ).rejects.toThrow('/chatflow/4.0');
     await expect(
-      ChatFlowPage({ searchParams: Promise.resolve({}) }),
+      ChatFlowPage({
+        searchParams: Promise.resolve({
+          workspaceId: [workspaceId, workspaceId],
+        }),
+      }),
     ).rejects.toThrow('/chatflow/4.0');
   });
   it('offers the first employee form only with an authorized creation workspace', async () => {

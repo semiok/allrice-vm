@@ -20,7 +20,7 @@ async function assertHttp(baseUrl) {
   const checks = [
     ['/api/health/live', 200],
     ['/api/health/ready', 200],
-    ['/chatflow', 200],
+    ['/chatflow', 307],
     ['/chatflow/employees', 307],
     ['/chatflow/governance', 307],
     ['/chatflow/admin', 404],

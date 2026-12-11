@@ -34,7 +34,7 @@ export default async function WorkspaceMcpPage({
       throw error;
     return (
       <main className={styles.page}>
-        <Link href="/chatflow">返回工作台</Link>
+        <Link href="/chatflow/4.0">返回工作台</Link>
         <p role="alert">当前租户没有你可访问的工作区，无法管理应用连接。</p>
       </main>
     );
@@ -51,7 +51,7 @@ export default async function WorkspaceMcpPage({
   )
     return (
       <main className={styles.page}>
-        <Link href="/chatflow">返回工作台</Link>
+        <Link href="/chatflow/4.0">返回工作台</Link>
         <p role="alert">当前账号没有此工作区的应用连接权限。</p>
       </main>
     );

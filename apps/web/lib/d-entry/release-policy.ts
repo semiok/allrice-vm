@@ -11,7 +11,7 @@ export class DEntryDependencyUnavailable extends Error {
 }
 
 /** Caller already resolved the real login and current employee. The platform
- * settings owner supplies exact selections; an absent release stays disabled. */
+ * settings owner supplies the rollout policy; an absent release defaults to 4.0. */
 export async function readDEntryReleasePolicy(
   _context: RequestContext,
   signal: AbortSignal,

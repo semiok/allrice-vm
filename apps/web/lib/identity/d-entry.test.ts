@@ -228,6 +228,12 @@ describe('trusted cookie D entry and explicit release selection', () => {
       selectDEntryGeneration(policy, { ...identity, personId: randomUUID() }),
     ).toBe('3.x');
     expect(
+      selectDEntryGeneration(
+        { revision: 'default-4.0', defaultGeneration: '4.0', selections: [] },
+        { ...identity, personId: randomUUID(), organizationId: randomUUID() },
+      ),
+    ).toBe('4.0');
+    expect(
       selectDEntryGeneration(policy, {
         ...identity,
         employeeInstanceId: randomUUID(),

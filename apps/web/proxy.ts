@@ -90,7 +90,7 @@ export function portalGate(request: NextRequest) {
     isEmployeePortalHost(request.headers.get('host')) &&
     /^\/runtime-console(\/|$)/.test(request.nextUrl.pathname)
   )
-    return NextResponse.redirect(new URL('/chatflow', request.url));
+    return NextResponse.redirect(new URL('/chatflow/4.0', request.url));
   if (!portalAuthEnabled() && !unified) return undefined;
 
   const portal = resolvePortal(request.headers.get('host'));
@@ -169,8 +169,10 @@ export function portalGate(request: NextRequest) {
   }
   const login = new URL('/login', request.url);
   if (
-    request.nextUrl.pathname === '/chatflow' &&
-    request.nextUrl.searchParams.has('employee')
+    request.nextUrl.pathname === '/chatflow/4.0' ||
+    request.nextUrl.pathname.startsWith('/chatflow/4.0/') ||
+    (request.nextUrl.pathname === '/chatflow' &&
+      request.nextUrl.searchParams.has('employee'))
   ) {
     login.searchParams.set(
       'next',

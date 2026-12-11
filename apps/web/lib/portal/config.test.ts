@@ -22,7 +22,7 @@ describe('portal hosts', () => {
     expect(resolvePortal('a.bplabs.xyz')).toBeNull();
     expect(isUnifiedPortalHost('a.bplabs.xyz')).toBe(false);
     expect(tenantTrialPortal('acme', 'https://allrice-admin.bplabs.xyz')).toBe(
-      'https://allrice.bplabs.xyz/chatflow',
+      'https://allrice.bplabs.xyz/chatflow/4.0',
     );
   });
   it('serves a deployment from its own employee and admin domains', () => {
@@ -38,7 +38,7 @@ describe('portal hosts', () => {
     expect(portalAccountKind('a-admin.bplabs.xyz')).toBe('platform_admin');
     expect(resolvePortal('b.bplabs.xyz')).toBeNull();
     expect(tenantTrialPortal('acme', 'https://a-admin.bplabs.xyz')).toBe(
-      'https://a.bplabs.xyz/chatflow',
+      'https://a.bplabs.xyz/chatflow/4.0',
     );
   });
   it('matches IPv6 and ported entries and links to them as configured', () => {
@@ -49,12 +49,12 @@ describe('portal hosts', () => {
     for (const host of ['[2001:db8::1]', '[2001:db8::1]:443', '[2001:db8::2]'])
       expect(portalAccountKind(host)).toBe('employee');
     expect(tenantTrialPortal('acme', 'https://example.test')).toBe(
-      'https://[2001:db8::1]/chatflow',
+      'https://[2001:db8::1]/chatflow/4.0',
     );
     vi.stubEnv('ALLRICE_EMPLOYEE_PORTAL_HOSTS', 'rice.example.com:8443');
     expect(portalAccountKind('rice.example.com')).toBe('employee');
     expect(tenantTrialPortal('acme', 'https://example.test')).toBe(
-      'https://rice.example.com:8443/chatflow',
+      'https://rice.example.com:8443/chatflow/4.0',
     );
     // Equivalent spellings of one address are one host.
     vi.stubEnv(
