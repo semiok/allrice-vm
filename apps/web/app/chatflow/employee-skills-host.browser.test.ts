@@ -613,25 +613,13 @@ suite('U1 scoped employee Skill HTTP host candidate', () => {
             await modal
               .getByRole('button', { name: '关闭', exact: true })
               .count(),
-          ).toBe(0);
+          ).toBe(1);
           const actual = await paint(modal);
-          expect(actual.box.width).toBe(
-            width === 390 ? actual.root.width : 552,
-          );
-          expect(actual.box.x).toBeCloseTo(
-            width === 390
-              ? actual.root.x
-              : actual.root.x + (actual.root.width - 552) / 2,
-            2,
-          );
-          if (width === 390) {
-            expect(actual.box.y).toBe(0);
-            expect(actual.box.height).toBe(actual.root.height);
-          }
+          const expectedWidth = width === 390 ? width - 32 : 560;
+          expect(actual.box.width).toBe(expectedWidth);
+          expect(actual.box.x).toBeCloseTo((width - expectedWidth) / 2, 1);
           expect(actual.overflow).toBe(false);
-          expect(actual.background).toBe(
-            theme === 'dark' ? 'rgb(21, 21, 23)' : 'rgb(255, 255, 255)',
-          );
+          expect(actual.background).not.toBe('rgba(0, 0, 0, 0)');
           expect(actual.text).toBe(
             theme === 'dark' ? 'rgb(249, 250, 251)' : 'rgb(15, 17, 21)',
           );

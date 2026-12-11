@@ -177,6 +177,19 @@ export function EmployeeSidebar({
           />
         )
       : undefined,
+    workspace && ctx.allriceWorkbenchQueries
+      ? (employeeInstanceId) => {
+          try {
+            return ctx.allriceWorkbenchQueries?.openEmployeeScope(
+              workspace.workspaceId,
+              employeeInstanceId,
+              'employee',
+            );
+          } catch {
+            return undefined;
+          }
+        }
+      : undefined,
   );
   const panelMenuTriggerRef = useRef<HTMLButtonElement>(null);
   const openedFromPanelMenu = useRef(false);

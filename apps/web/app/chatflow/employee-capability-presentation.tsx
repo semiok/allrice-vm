@@ -1,7 +1,13 @@
 'use client';
 
 import type { ReactNode, Ref } from 'react';
-import { Button } from '@deepseek-ai/dsh-client-ui-primitives';
+import { Badge, Button, IconButton } from '@allrice/ui/workbench';
+import {
+  IconChevronLeftOutlineRegular,
+  IconChevronRightOutlineRegular,
+  IconCloseOutlineRegular,
+  IconRightUpOutlineRegular,
+} from '@deepseek-ai/dsh-client-ui-primitives';
 import css from './employee-capability-presentation.module.css';
 
 export function EmployeeCapabilityAddButton({
@@ -17,10 +23,9 @@ export function EmployeeCapabilityAddButton({
     <Button
       type="button"
       variant="outline"
-      size="sm"
       className={css.add}
       disabled={disabled}
-      icon={
+      startIcon={
         <svg
           width="14"
           height="14"
@@ -55,8 +60,9 @@ export function EmployeeCapabilityRow({
   onOpen: () => void;
 }) {
   return (
-    <button
+    <Button
       type="button"
+      variant="ghost"
       className={css.row}
       aria-label={name}
       aria-description={description}
@@ -68,16 +74,12 @@ export function EmployeeCapabilityRow({
         <span className={css.caption}>{description}</span>
       </span>
       <span className={css.version}>{version}</span>
-      <svg
-        viewBox="0 0 24 24"
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="1.75"
+      <IconChevronRightOutlineRegular
+        size={14}
+        className={css.rowChevron}
         aria-hidden="true"
-      >
-        <path d="m9 5 7 7-7 7" />
-      </svg>
-    </button>
+      />
+    </Button>
   );
 }
 
@@ -113,6 +115,7 @@ export function EmployeeCapabilityDetailsHeader({
   titleRef,
   backLabel,
   onBack,
+  onClose,
   disabled,
   updateDisabled,
   startDisabled,
@@ -126,6 +129,7 @@ export function EmployeeCapabilityDetailsHeader({
   titleRef?: Ref<HTMLHeadingElement>;
   backLabel: string;
   onBack: () => void;
+  onClose?: () => void;
   disabled?: boolean;
   updateDisabled?: boolean;
   startDisabled?: boolean;
@@ -136,7 +140,7 @@ export function EmployeeCapabilityDetailsHeader({
 }) {
   return (
     <header className={css.detailHeader}>
-      <Button
+      <IconButton
         type="button"
         variant="ghost"
         className={css.back}
@@ -144,29 +148,16 @@ export function EmployeeCapabilityDetailsHeader({
         disabled={disabled}
         onClick={onBack}
         data-modal-autofocus
-        icon={
-          <svg
-            width="20"
-            height="20"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="1.75"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-            aria-hidden="true"
-          >
-            <path d="m10 5-7 7 7 7M3 12h18" />
-          </svg>
-        }
-      />
+      >
+        <IconChevronLeftOutlineRegular size={16} />
+      </IconButton>
       <div className={css.title}>
         <h2 ref={titleRef} tabIndex={-1}>
           {title}
         </h2>
-        {version && <span className={css.pill}>{version}</span>}
+        {version && <Badge>{version}</Badge>}
       </div>
-      {(action || onUpdate || onStart) && (
+      {(action || onUpdate || onStart || onClose) && (
         <div className={css.actions}>
           {action}
           {onUpdate && (
@@ -182,14 +173,17 @@ export function EmployeeCapabilityDetailsHeader({
           {onStart && (
             <Button
               type="button"
-              variant="primary"
-              className={css.primaryAction}
               disabled={disabled || startDisabled}
-              aria-busy={starting}
+              loading={starting}
               onClick={onStart}
             >
               开始工作
             </Button>
+          )}
+          {onClose && (
+            <IconButton aria-label="关闭" disabled={disabled} onClick={onClose}>
+              <IconCloseOutlineRegular size={16} />
+            </IconButton>
           )}
         </div>
       )}
@@ -230,38 +224,37 @@ export function EmployeePluginOpenLink({
   buttonRef?: Ref<HTMLButtonElement>;
   compact?: boolean;
 }) {
-  const className = `${css.primaryAction} ${compact ? css.pluginOpen : ''}`;
+  const icon = !compact ? (
+    <IconRightUpOutlineRegular size={14} aria-hidden="true" />
+  ) : undefined;
   return disabled ? (
     <Button
-      variant="primary"
-      size={compact ? 'sm' : 'md'}
-      className={className}
       ref={buttonRef}
       aria-label={`${children} ${pluginName}`}
+      endIcon={icon}
       disabled
     >
-      {children} {!compact && <span aria-hidden="true">↗</span>}
+      {children}
     </Button>
   ) : onOpen ? (
     <Button
-      variant="primary"
-      size={compact ? 'sm' : 'md'}
-      className={className}
       ref={buttonRef}
       onClick={onOpen}
       aria-label={`${children} ${pluginName}`}
+      endIcon={icon}
     >
-      {children} {!compact && <span aria-hidden="true">↗</span>}
+      {children}
     </Button>
   ) : (
     <a
-      className={className}
+      className={css.primaryLink}
       href={href}
       target="_blank"
       rel="noopener noreferrer"
       aria-label={`${children} ${pluginName}，在新标签页打开`}
     >
-      {children} {!compact && <span aria-hidden="true">↗</span>}
+      {children}
+      {icon}
     </a>
   );
 }
@@ -280,14 +273,16 @@ export function EmployeeCapabilityDanger({
   return (
     <div className={css.dangerZone}>
       {description && <p className={css.caption}>{description}</p>}
-      <button
+      <Button
         type="button"
+        variant="ghost"
+        tone="danger"
         className={css.dangerAction}
         disabled={disabled}
         onClick={onRemove}
       >
         {children}
-      </button>
+      </Button>
     </div>
   );
 }
@@ -355,18 +350,20 @@ export function EmployeePluginSection({
                   打开
                 </EmployeePluginOpenLink>
                 {onDetails && (
-                  <button type="button" onClick={() => onDetails(plugin.id)}>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    className={css.pluginDetailsButton}
+                    endIcon={
+                      <IconChevronRightOutlineRegular
+                        size={14}
+                        aria-hidden="true"
+                      />
+                    }
+                    onClick={() => onDetails(plugin.id)}
+                  >
                     详情
-                    <svg
-                      viewBox="0 0 24 24"
-                      fill="none"
-                      stroke="currentColor"
-                      strokeWidth="1.75"
-                      aria-hidden="true"
-                    >
-                      <path d="m9 5 7 7-7 7" />
-                    </svg>
-                  </button>
+                  </Button>
                 )}
               </div>
             </div>

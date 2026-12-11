@@ -18,13 +18,27 @@ import {
 } from '@allrice/contracts';
 import {
   Button,
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+  IconButton,
+} from '@allrice/ui/workbench';
+import {
   Checkbox,
   FileTypeIcon,
+  IconCloseOutlineRegular,
   IconDownloadOutlineRegular,
+  Input,
   classifyFileType,
 } from '@deepseek-ai/dsh-client-ui-primitives';
 import { DshTextarea } from '../../components/dsh-textarea';
-import { DshDialog } from './dsh-upstream/Dialog';
+import {
+  useEmployeeDialogKeyboard,
+  useEmployeeDialogLayer,
+} from './employee-dialog-keyboard';
 import { WorkbenchFileIcon } from './workbench-file-icon';
 import {
   EmployeePanelDataUnavailableError,
@@ -674,238 +688,274 @@ function PublicationForm({
   }
 
   const shownError = error || download.error || available.error;
+  const { ignoreEscape } = useEmployeeDialogKeyboard(true);
+  const closeDialog = useCallback(() => {
+    if (!pending.current) onClose();
+  }, [onClose]);
+  const popup = useEmployeeDialogLayer(closeDialog, true);
   return (
-    <DshDialog
-      title={title}
-      ariaLabel={title}
-      onClose={() => {
-        if (!pending.current) onClose();
+    <Dialog
+      open
+      disablePointerDismissal={busy}
+      onOpenChange={(open, event) => {
+        if (open) return;
+        if (busy || pending.current || ignoreEscape(event.reason, event.event))
+          event.cancel();
+        else closeDialog();
       }}
-      closeDisabled={busy}
-      className={css.dialog}
-      bodyClassName={css.body}
     >
-      {destructive && reference ? (
-        <>
-          <p className={css.description}>
-            {reference.fileName} · {audienceLabel}
-          </p>
-          <ul className={css.destructiveCopy}>
-            {target.kind === 'revoke' ? (
-              <>
-                <li>
-                  {scope === 'personal'
-                    ? '你'
-                    : scope === 'company'
-                      ? '公司里所有人'
-                      : audienceLabel + '的人'}
-                  和 AI 员工都看不到、搜不到它了。
-                </li>
-                <li>你的交付成果里原文件还在，以后可以再添加。</li>
-              </>
-            ) : (
-              <li>
-                这份是直接上传的，交付成果里没有它，删除后谁都看不到了，需要的话先下载。
-              </li>
-            )}
-          </ul>
-        </>
-      ) : (
-        <>
-          {target.kind === 'file' && (
+      <DialogContent
+        ref={popup}
+        aria-modal="true"
+        aria-label={title}
+        aria-labelledby={undefined}
+        size={destructive ? 'confirm' : 'wide'}
+      >
+        <DialogHeader
+          close={
+            <IconButton aria-label="关闭" disabled={busy} onClick={closeDialog}>
+              <IconCloseOutlineRegular size={16} />
+            </IconButton>
+          }
+        >
+          <DialogTitle>{title}</DialogTitle>
+        </DialogHeader>
+        <DialogBody className={css.body}>
+          {destructive && reference ? (
             <>
               <p className={css.description}>
-                把这个文件复制一份放进企业资料。之后原文件怎么改都不影响它。
+                {reference.fileName} · {audienceLabel}
               </p>
-              <div className={css.file}>
-                <FileTypeIcon
-                  kind={classifyFileType(target.file.fileName)}
-                  size={32}
-                />
-                <div>
-                  <strong>{target.file.fileName}</strong>
-                  <span>
-                    {new Date(target.file.createdAt).toLocaleString('zh-CN', {
-                      month: 'numeric',
-                      day: 'numeric',
-                      hour: '2-digit',
-                      minute: '2-digit',
-                    })}
-                  </span>
+              <ul className={css.destructiveCopy}>
+                {target.kind === 'revoke' ? (
+                  <>
+                    <li>
+                      {scope === 'personal'
+                        ? '你'
+                        : scope === 'company'
+                          ? '公司里所有人'
+                          : audienceLabel + '的人'}
+                      和 AI 员工都看不到、搜不到它了。
+                    </li>
+                    <li>你的交付成果里原文件还在，以后可以再添加。</li>
+                  </>
+                ) : (
+                  <li>
+                    这份是直接上传的，交付成果里没有它，删除后谁都看不到了，需要的话先下载。
+                  </li>
+                )}
+              </ul>
+            </>
+          ) : (
+            <>
+              {target.kind === 'file' && (
+                <>
+                  <p className={css.description}>
+                    把这个文件复制一份放进企业资料。之后原文件怎么改都不影响它。
+                  </p>
+                  <div className={css.file}>
+                    <FileTypeIcon
+                      kind={classifyFileType(target.file.fileName)}
+                      size={32}
+                    />
+                    <div>
+                      <strong>{target.file.fileName}</strong>
+                      <span>
+                        {new Date(target.file.createdAt).toLocaleString(
+                          'zh-CN',
+                          {
+                            month: 'numeric',
+                            day: 'numeric',
+                            hour: '2-digit',
+                            minute: '2-digit',
+                          },
+                        )}
+                      </span>
+                    </div>
+                  </div>
+                </>
+              )}
+              {target.kind === 'upload' && (
+                <div
+                  className={css.dropzone}
+                  onDragOver={(event) => event.preventDefault()}
+                  onDrop={(event) => {
+                    event.preventDefault();
+                    const file = event.dataTransfer.files[0];
+                    if (!pending.current && file) chooseUpload(file);
+                  }}
+                >
+                  <WorkbenchFileIcon kind="upload" />
+                  <p>
+                    拖文件到这里，或{' '}
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      disabled={busy}
+                      className={css.textLink}
+                      aria-describedby={uploadLimitId}
+                      onClick={() => fileInput.current?.click()}
+                    >
+                      选择文件
+                    </Button>
+                  </p>
+                  <p id={uploadLimitId} className={css.caption}>
+                    单个文件不超过 {uploadSizeLimit}
+                  </p>
+                  {upload && <p className={css.caption}>已选：{upload.name}</p>}
+                  <input
+                    ref={fileInput}
+                    type="file"
+                    aria-label="选择文件"
+                    hidden
+                    disabled={busy}
+                    onChange={(event) =>
+                      chooseUpload(event.target.files?.[0] ?? null)
+                    }
+                  />
                 </div>
-              </div>
+              )}
+              <fieldset className={css.field} disabled={busy || !permitted}>
+                <legend>谁能看到</legend>
+                <div className={css.choices}>
+                  {(['personal', 'departments', 'company'] as const).map(
+                    (value, index) => (
+                      <label key={value} className={css.choice}>
+                        <Input
+                          className={css.choiceInput}
+                          type="radio"
+                          name="publication-audience"
+                          value={value}
+                          checked={scope === value}
+                          onChange={() => {
+                            edits.current++;
+                            setScope(value);
+                          }}
+                        />
+                        <span className={css.choiceDot} aria-hidden="true" />
+                        {['仅自己', '指定部门', '全公司'][index]}
+                      </label>
+                    ),
+                  )}
+                </div>
+              </fieldset>
+              {scope === 'departments' && (
+                <fieldset className={css.field} disabled={busy || !permitted}>
+                  <legend>部门（可多选）</legend>
+                  <div className={css.departments}>
+                    {(options?.departments ?? []).map((department) => (
+                      <Checkbox
+                        key={department.id}
+                        label={department.name}
+                        disabled={busy || !permitted}
+                        checked={departmentIds.includes(department.id)}
+                        onChange={(checked) => {
+                          edits.current++;
+                          setDepartmentIds((ids) =>
+                            checked
+                              ? [...ids, department.id]
+                              : ids.filter((id) => id !== department.id),
+                          );
+                        }}
+                      />
+                    ))}
+                  </div>
+                </fieldset>
+              )}
+              <label className={css.field}>
+                <span id={purposeLabelId}>用途</span>
+                <DshTextarea
+                  aria-labelledby={purposeLabelId}
+                  value={purpose}
+                  rows={3}
+                  maxLength={1000}
+                  disabled={busy || !permitted}
+                  onChange={(event) => {
+                    edits.current++;
+                    setPurpose(event.target.value);
+                  }}
+                  placeholder="例如：每月经营报告的格式参考"
+                />
+              </label>
+              <p className={css.hint}>
+                {scope === 'personal'
+                  ? '只有你能看到和下载，AI 员工为你工作时也会查到它。'
+                  : scope === 'company'
+                    ? '公司里所有人都能看到和下载，AI 员工为他们工作时也会查到它。'
+                    : names.length
+                      ? names.join('、') +
+                        '的人都能看到和下载，AI 员工为他们工作时也会查到它。'
+                      : '请选择至少一个部门。'}
+              </p>
             </>
           )}
-          {target.kind === 'upload' && (
-            <div
-              className={css.dropzone}
-              onDragOver={(event) => event.preventDefault()}
-              onDrop={(event) => {
-                event.preventDefault();
-                const file = event.dataTransfer.files[0];
-                if (!pending.current && file) chooseUpload(file);
-              }}
-            >
-              <WorkbenchFileIcon kind="upload" />
-              <p>
-                拖文件到这里，或{' '}
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="ghost"
-                  disabled={busy}
-                  className={css.textLink}
-                  aria-describedby={uploadLimitId}
-                  onClick={() => fileInput.current?.click()}
-                >
-                  选择文件
-                </Button>
-              </p>
-              <p id={uploadLimitId} className={css.caption}>
-                单个文件不超过 {uploadSizeLimit}
-              </p>
-              {upload && <p className={css.caption}>已选：{upload.name}</p>}
-              <input
-                ref={fileInput}
-                type="file"
-                aria-label="选择文件"
-                hidden
-                disabled={busy}
-                onChange={(event) =>
-                  chooseUpload(event.target.files?.[0] ?? null)
+          {shownError && (
+            <p role="alert" className={css.error}>
+              {shownError}
+            </p>
+          )}
+        </DialogBody>
+        <DialogFooter className={css.actions}>
+          <Button
+            type="button"
+            variant="outline"
+            disabled={busy}
+            onClick={closeDialog}
+          >
+            取消
+          </Button>
+          {target.kind === 'delete' &&
+            (dataClient ? (
+              <Button
+                type="button"
+                variant="outline"
+                startIcon={<IconDownloadOutlineRegular size={16} />}
+                onClick={() =>
+                  void download.download(
+                    (signal) =>
+                      data.downloadMaterial(
+                        {
+                          workspaceId,
+                          revisionId: target.reference.revisionId,
+                        },
+                        signal,
+                      ),
+                    target.reference.fileName,
+                  )
                 }
-              />
-            </div>
-          )}
-          <fieldset className={css.field} disabled={busy || !permitted}>
-            <legend>谁能看到</legend>
-            <div className={css.choices}>
-              {(['personal', 'departments', 'company'] as const).map(
-                (value, index) => (
-                  <label key={value}>
-                    <input
-                      type="radio"
-                      name="publication-audience"
-                      value={value}
-                      checked={scope === value}
-                      onChange={() => {
-                        edits.current++;
-                        setScope(value);
-                      }}
-                    />
-                    {['仅自己', '指定部门', '全公司'][index]}
-                  </label>
-                ),
-              )}
-            </div>
-          </fieldset>
-          {scope === 'departments' && (
-            <fieldset className={css.field} disabled={busy || !permitted}>
-              <legend>部门（可多选）</legend>
-              <div className={css.departments}>
-                {(options?.departments ?? []).map((department) => (
-                  <Checkbox
-                    key={department.id}
-                    label={department.name}
-                    disabled={busy || !permitted}
-                    checked={departmentIds.includes(department.id)}
-                    onChange={(checked) => {
-                      edits.current++;
-                      setDepartmentIds((ids) =>
-                        checked
-                          ? [...ids, department.id]
-                          : ids.filter((id) => id !== department.id),
-                      );
-                    }}
-                  />
-                ))}
-              </div>
-            </fieldset>
-          )}
-          <label className={css.field}>
-            <span id={purposeLabelId}>用途</span>
-            <DshTextarea
-              aria-labelledby={purposeLabelId}
-              value={purpose}
-              maxLength={1000}
-              disabled={busy || !permitted}
-              onChange={(event) => {
-                edits.current++;
-                setPurpose(event.target.value);
-              }}
-              placeholder="例如：每月经营报告的格式参考"
-            />
-          </label>
-          <p className={css.hint}>
-            {scope === 'personal'
-              ? '只有你能看到和下载，AI 员工为你工作时也会查到它。'
-              : scope === 'company'
-                ? '公司里所有人都能看到和下载，AI 员工为他们工作时也会查到它。'
-                : names.length
-                  ? names.join('、') +
-                    '的人都能看到和下载，AI 员工为他们工作时也会查到它。'
-                  : '请选择至少一个部门。'}
-          </p>
-        </>
-      )}
-      {shownError && (
-        <p role="alert" className={css.error}>
-          {shownError}
-        </p>
-      )}
-      <footer className={css.actions}>
-        <Button type="button" variant="ghost" disabled={busy} onClick={onClose}>
-          取消
-        </Button>
-        {target.kind === 'delete' &&
-          (dataClient ? (
-            <Button
-              type="button"
-              variant="outline"
-              size="md"
-              onClick={() =>
-                void download.download(
-                  (signal) =>
-                    data.downloadMaterial(
-                      { workspaceId, revisionId: target.reference.revisionId },
-                      signal,
-                    ),
-                  target.reference.fileName,
-                )
-              }
-            >
-              <IconDownloadOutlineRegular size={18} />
-              先下载
-            </Button>
-          ) : (
-            <a
-              className={css.download}
-              href={`/api/v1/references/revisions/${encodeURIComponent(target.reference.revisionId)}/download?workspaceId=${encodeURIComponent(workspaceId)}`}
-              download
-            >
-              <IconDownloadOutlineRegular size={18} />
-              先下载
-            </a>
-          ))}
-        <Button
-          type="button"
-          variant="primary"
-          aria-busy={busy || undefined}
-          className={destructive ? css.danger : undefined}
-          disabled={
-            busy ||
-            !permitted ||
-            (!destructive &&
-              scope === 'departments' &&
-              !departmentIds.length) ||
-            (target.kind === 'upload' && !upload)
-          }
-          onClick={() => void save()}
-        >
-          {busy && target.kind === 'upload' ? '发布中...' : confirmation}
-        </Button>
-      </footer>
-    </DshDialog>
+              >
+                先下载
+              </Button>
+            ) : (
+              <a
+                className={css.download}
+                href={`/api/v1/references/revisions/${encodeURIComponent(target.reference.revisionId)}/download?workspaceId=${encodeURIComponent(workspaceId)}`}
+                download
+              >
+                <IconDownloadOutlineRegular size={16} />
+                先下载
+              </a>
+            ))}
+          <Button
+            type="button"
+            variant={destructive ? 'outline' : 'default'}
+            tone={destructive ? 'danger' : 'neutral'}
+            aria-busy={busy || undefined}
+            disabled={
+              busy ||
+              !permitted ||
+              (!destructive &&
+                scope === 'departments' &&
+                !departmentIds.length) ||
+              (target.kind === 'upload' && !upload)
+            }
+            onClick={() => void save()}
+          >
+            {busy && target.kind === 'upload' ? '发布中...' : confirmation}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   );
 }
 

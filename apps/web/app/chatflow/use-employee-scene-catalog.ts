@@ -1,6 +1,10 @@
 'use client';
 
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  useOptionalWorkbenchQueryScope,
+  type WorkbenchQueryScope,
+} from '@allrice/ui/workbench';
 import {
   ApiErrorSchema,
   EmployeeDetailsSchema,
@@ -58,6 +62,7 @@ type Scope = {
   nativeThreadId?: string;
   signal?: AbortSignal;
   ownerSignal?: AbortSignal;
+  queryScope?: WorkbenchQueryScope;
   onAuthenticationRequired?: () => void;
 };
 
@@ -247,9 +252,19 @@ export function sceneSelectionId(scene: SceneSelection) {
   return scene.personal ? scene.value.sceneId : scene.value.pin.sceneId;
 }
 
+type CachedSceneBundle = {
+  instance: EmployeeInstance;
+  details: EmployeeDetails;
+  catalog: SceneCatalog;
+};
+
 /** One current employee directory, shared by the real host and future details
  * entry. This is a browser projection, never execution/installation authority. */
 export function useEmployeeSceneCatalog(input: Scope) {
+  const inheritedScope = useOptionalWorkbenchQueryScope();
+  const queryScope = input.queryScope ?? inheritedScope ?? undefined;
+  const catalogCacheKey = `scene-catalog:${input.nativeThreadId ?? 'legacy'}`;
+  const detailLru = useMemo(() => queryScope?.createLru(16), [queryScope]);
   const key = JSON.stringify([
     input.scopeId,
     input.workspaceId,
@@ -265,7 +280,29 @@ export function useEmployeeSceneCatalog(input: Scope) {
     };
   const generation = lifetime.current.generation;
   const mounted = useRef(true);
-  const [view, setView] = useState<ReadView>({ key, loading: false });
+  const [view, setView] = useState<ReadView>(() => {
+    if (queryScope && !queryScope.signal.aborted && input.instanceId) {
+      const cached = queryScope.getData<CachedSceneBundle>(catalogCacheKey);
+      if (
+        cached &&
+        cached.instance.id === input.instanceId &&
+        cached.instance.organizationId === input.organizationId &&
+        cached.instance.workspaceId === input.workspaceId &&
+        cached.instance.ownerId === input.viewerId &&
+        !cached.instance.archivedAt
+      ) {
+        return {
+          key,
+          loading: false,
+          instance: cached.instance,
+          details: cached.details,
+          profile: cached.details.profile,
+          catalog: cached.catalog,
+        };
+      }
+    }
+    return { key, loading: false };
+  });
   const [selection, setSelection] = useState<{
     key: string;
     loading: boolean;
@@ -375,6 +412,10 @@ export function useEmployeeSceneCatalog(input: Scope) {
       directoryRead.current?.abort();
       detailRead.current?.abort();
       sourceRead.current?.abort();
+      if (queryScope && !queryScope.signal.aborted) {
+        void queryScope.evict(catalogCacheKey).catch(() => {});
+        detailLru?.clear();
+      }
       setSelection({ key, loading: false });
       setView({ key, loading: false, error: cause.message });
       const operation = pending.get(key);
@@ -399,6 +440,32 @@ export function useEmployeeSceneCatalog(input: Scope) {
   }
   async function load(fresh = false) {
     if (!available) return;
+    if (
+      !fresh &&
+      queryScope &&
+      !queryScope.signal.aborted &&
+      !unresolved.has(key)
+    ) {
+      const cached = queryScope.getData<CachedSceneBundle>(catalogCacheKey);
+      if (
+        cached &&
+        cached.instance.id === input.instanceId &&
+        cached.instance.organizationId === input.organizationId &&
+        cached.instance.workspaceId === input.workspaceId &&
+        cached.instance.ownerId === input.viewerId &&
+        !cached.instance.archivedAt
+      ) {
+        setView({
+          key,
+          loading: false,
+          instance: cached.instance,
+          details: cached.details,
+          profile: cached.details.profile,
+          catalog: cached.catalog,
+        });
+        return;
+      }
+    }
     directoryRead.current?.abort();
     const controller = new AbortController();
     directoryRead.current = controller;
@@ -482,6 +549,15 @@ export function useEmployeeSceneCatalog(input: Scope) {
         // verified directory refresh allows a new action using today's CAS.
         // It does not report a result for the old request or replay it.
         if (input.nativeThreadId && fresh) unresolved.delete(key);
+        if (queryScope && !queryScope.signal.aborted) {
+          void queryScope
+            .setData<CachedSceneBundle>(catalogCacheKey, {
+              instance,
+              details,
+              catalog,
+            })
+            .catch(() => {});
+        }
         setView({
           key,
           loading: false,
@@ -502,12 +578,23 @@ export function useEmployeeSceneCatalog(input: Scope) {
   }
   async function inspect(entry: SceneCatalog['value']['skills'][number]) {
     if (!visible.profile || !visible.instance) return;
+    const personal = 'sceneId' in entry;
+    const detailCacheKey = personal
+      ? `scene-detail:personal:${entry.sceneId}:${entry.contentRef ?? entry.revision}`
+      : `scene-detail:published:${JSON.stringify(entry.pin)}`;
+    if (queryScope && !queryScope.signal.aborted) {
+      const cachedDetail = queryScope.getData<SceneSelection>(detailCacheKey);
+      if (cachedDetail) {
+        detailLru?.touch(detailCacheKey);
+        setSelection({ key, loading: false, value: cachedDetail });
+        return;
+      }
+    }
     detailRead.current?.abort();
     const controller = new AbortController();
     detailRead.current = controller;
     setSelection({ key, loading: true });
     try {
-      const personal = 'sceneId' in entry;
       const detailParams = params();
       if (personal) detailParams.set('sceneId', entry.sceneId);
       else
@@ -536,8 +623,13 @@ export function useEmployeeSceneCatalog(input: Scope) {
           JSON.stringify(value.value.pin) !== JSON.stringify(entry.pin))
       )
         throw Error('target_changed');
-      if (current() && !controller.signal.aborted)
+      if (current() && !controller.signal.aborted) {
+        if (queryScope && !queryScope.signal.aborted) {
+          void queryScope.setData(detailCacheKey, value).catch(() => {});
+          detailLru?.touch(detailCacheKey);
+        }
         setSelection({ key, loading: false, value });
+      }
     } catch (cause) {
       if (current() && !controller.signal.aborted && !revoked(cause))
         setSelection({
@@ -737,9 +829,13 @@ export function useEmployeeSceneCatalog(input: Scope) {
       )
         throw Error('receipt_mismatch');
       employeeWorkflowChanged(input);
+      if (queryScope && !queryScope.signal.aborted) {
+        void queryScope.evict(catalogCacheKey).catch(() => {});
+        detailLru?.clear();
+      }
       if (current() && !controller.signal.aborted) {
         store({ ...operation, busy: false, uncertain: false, receipt });
-        void load();
+        void load(true);
         return receipt;
       }
     } catch (cause) {
@@ -838,10 +934,14 @@ export function useEmployeeSceneCatalog(input: Scope) {
       )
         throw Error('receipt_mismatch');
       employeeWorkflowChanged(input);
+      if (queryScope && !queryScope.signal.aborted) {
+        void queryScope.evict(catalogCacheKey).catch(() => {});
+        detailLru?.clear();
+      }
       if (current() && !controller.signal.aborted) {
         store({ ...operation, busy: false, uncertain: false, receipt });
         clearSelection();
-        void load();
+        void load(true);
         return receipt;
       }
     } catch (cause) {
@@ -919,6 +1019,10 @@ export function useEmployeeSceneCatalog(input: Scope) {
       )
         throw Error('回执暂无法确认，请重试同一次操作。');
       employeeWorkflowChanged(input);
+      if (queryScope && !queryScope.signal.aborted) {
+        void queryScope.evict(catalogCacheKey).catch(() => {});
+        detailLru?.clear();
+      }
       activation.delete(key);
       if (current() && !controller.signal.aborted) {
         clearSelection();

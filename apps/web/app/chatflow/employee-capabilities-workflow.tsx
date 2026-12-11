@@ -1,6 +1,6 @@
 'use client';
 
-import { Button } from '@deepseek-ai/dsh-client-ui-primitives';
+import { Button, type WorkbenchQueryScope } from '@allrice/ui/workbench';
 import { useEffect, useRef, useState } from 'react';
 import {
   EmployeeSceneDialog,
@@ -17,6 +17,7 @@ type Initial = NonNullable<
 >;
 
 export function EmployeeCapabilitiesWorkflow(props: {
+  active?: boolean;
   organizationId: string;
   scopeId: string;
   workspaceId: string;
@@ -27,6 +28,7 @@ export function EmployeeCapabilitiesWorkflow(props: {
   headers: Record<string, string>;
   signal: AbortSignal;
   ownerSignal: AbortSignal;
+  queryScope?: WorkbenchQueryScope;
   onStart: (
     scene: SceneSelection,
     requireCurrent: () => Promise<void>,
@@ -51,7 +53,6 @@ export function EmployeeCapabilitiesWorkflow(props: {
       />
       {catalog.needsAuthorityRead && !initial && !catalog.error && (
         <Button
-          size="sm"
           variant="outline"
           disabled={catalog.loading}
           onClick={() => void catalog.load(true)}
@@ -60,11 +61,11 @@ export function EmployeeCapabilitiesWorkflow(props: {
         </Button>
       )}
       {catalog.mutation?.uncertain && !initial && (
-        <Button size="sm" variant="outline" onClick={() => setInitial(true)}>
+        <Button variant="outline" onClick={() => setInitial(true)}>
           核对上次操作
         </Button>
       )}
-      {initial && (
+      {initial && props.active !== false && (
         <EmployeeSceneDialog
           open
           controller={catalog}

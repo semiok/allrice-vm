@@ -267,3 +267,52 @@ it('clears the current employee after a retired conversation confirms sign-in is
     f.close();
   }
 });
+
+it('increments filesUnread on allrice:workbench-files-changed after prior read and clears only when onRead is called (CARBON-REVIEW Mandatory Tests #4 & #5)', async () => {
+  const storage = new Map<string, string>();
+  vi.stubGlobal('localStorage', {
+    getItem: (k: string) => storage.get(k) ?? null,
+    setItem: (k: string, v: string) => void storage.set(k, v),
+    removeItem: (k: string) => void storage.delete(k),
+  });
+  const win = new EventTarget();
+  const f = fixture();
+  vi.stubGlobal('window', win);
+  let deliverableIds = [id(101)];
+  vi.stubGlobal('fetch', async (input: string) => {
+    if (String(input).includes('/deliverables')) {
+      return Response.json({
+        viewerId: personId,
+        objectIds: deliverableIds,
+      });
+    }
+    return new Response(null, { status: 500 });
+  });
+  try {
+    const [, port] = vi.mocked(bindEmployeePanelsHttp).mock.lastCall!;
+    f.open(firstEmployee, id(11));
+    const snapshot = port.getSnapshot(
+      id(11) as Parameters<typeof port.getSnapshot>[0],
+    )!;
+    // Initial catalog load records baseline ids as seen (unread = 0).
+    await vi.waitFor(() =>
+      expect(snapshot.filesUnreadSource?.getSnapshot()).toBe(0),
+    );
+    // User views files tab once -> marks file-1 as read.
+    snapshot.files.onRead?.();
+    expect(snapshot.filesUnreadSource?.getSnapshot()).toBe(0);
+
+    // User switches away (files tab hidden -> onRead NOT called) and a new deliverable arrives.
+    deliverableIds = [id(101), id(102)];
+    win.dispatchEvent(new Event('allrice:workbench-files-changed'));
+    await vi.waitFor(() =>
+      expect(snapshot.filesUnreadSource?.getSnapshot()).toBe(1),
+    );
+
+    // Only when user switches back to files tab and calls onRead() does unread clear to 0.
+    snapshot.files.onRead?.();
+    expect(snapshot.filesUnreadSource?.getSnapshot()).toBe(0);
+  } finally {
+    f.close();
+  }
+});

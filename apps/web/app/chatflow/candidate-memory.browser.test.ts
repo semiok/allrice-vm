@@ -1836,9 +1836,7 @@ suite('candidate memory: real auth/API/PG + both product hosts', () => {
     const instanceId = await isolatedInstance();
     const ui = await open('management', 'dark', 390, instanceId);
     try {
-      await ui.page
-        .getByRole('button', { name: '＋ 新增', exact: true })
-        .click();
+      await ui.page.getByRole('button', { name: '新增', exact: true }).click();
       const form = ui.page.getByRole('form', {
         name: 'Rice · 新增记忆',
         exact: true,
@@ -2051,7 +2049,7 @@ suite('candidate memory: real auth/API/PG + both product hosts', () => {
         .toBe(raw);
       expect(
         await ui.page
-          .getByRole('button', { name: /^(修改|确认|删除|保存|＋ 新增)$/ })
+          .getByRole('button', { name: /^(修改|确认|删除|保存|新增)$/ })
           .count(),
       ).toBe(0);
       expect(await ui.page.locator('a[href]').count()).toBe(0);
@@ -2493,7 +2491,7 @@ suite('candidate memory: real auth/API/PG + both product hosts', () => {
           await rowDelete.evaluate((node) => node === document.activeElement),
         ).toBe(true);
         await manager
-          .getByRole('button', { name: '＋ 新增', exact: true })
+          .getByRole('button', { name: '新增', exact: true })
           .click();
         let form = ui.page.getByRole('form', {
           name: 'Rice · 新增记忆',
@@ -2541,7 +2539,7 @@ suite('candidate memory: real auth/API/PG + both product hosts', () => {
           )
           .toBe(99);
         await manager
-          .getByRole('button', { name: '＋ 新增', exact: true })
+          .getByRole('button', { name: '新增', exact: true })
           .click();
         form = ui.page.getByRole('form', {
           name: 'Rice · 新增记忆',
@@ -2573,7 +2571,7 @@ suite('candidate memory: real auth/API/PG + both product hosts', () => {
         ).toBe(100);
         expect(
           await manager
-            .getByRole('button', { name: '＋ 新增', exact: true })
+            .getByRole('button', { name: '新增', exact: true })
             .isDisabled(),
         ).toBe(true);
         expect(
@@ -2632,7 +2630,7 @@ suite('candidate memory: real auth/API/PG + both product hosts', () => {
         expect((await collection(instanceId)).counts.active).toBe(99);
         expect(
           await manager
-            .getByRole('button', { name: '＋ 新增', exact: true })
+            .getByRole('button', { name: '新增', exact: true })
             .isEnabled(),
         ).toBe(true);
         await card(ui.page, pending[1]!.id)

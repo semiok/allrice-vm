@@ -152,6 +152,13 @@ export function VocationalBindingSwitch({
   );
   const statusId = useId();
   const change = batchChange ?? changes.get(label);
+  const optimisticChecked =
+    !unconfirmed &&
+    change !== undefined &&
+    (change.confirmed === undefined ||
+      (change.confirmed === true && (batchPending || reading)))
+      ? change.enabled
+      : checked;
   const update = (enabled: boolean) => {
     void save([label], enabled, () => onChange(enabled));
   };
@@ -185,7 +192,7 @@ export function VocationalBindingSwitch({
       ) : (
         <Switch
           label={label}
-          checked={checked}
+          checked={optimisticChecked}
           disabled={disabled || saving}
           aria-busy={
             saving ||
@@ -308,41 +315,51 @@ export function VocationalEmployeePicker({
             reading: rowReading,
             readFailed,
             unconfirmed: rowUnconfirmed,
-          }) => (
-            <li key={id}>
-              {media}
-              <span className={css.pickerName}>{label}</span>
-              {commit && (
-                <ChangeStatus
-                  change={changes.get(id)}
-                  id={`${statusIds}-${id}`}
+          }) => {
+            const rowChange = changes.get(id);
+            const rowIsUnconfirmed =
+              rowUnconfirmed ?? (unconfirmed || (changes.has(id) && locked));
+            const optimisticRowChecked =
+              !rowIsUnconfirmed &&
+              rowChange !== undefined &&
+              (rowChange.confirmed === undefined ||
+                (rowChange.confirmed === true &&
+                  ((rowReading ?? reading) || writingIds.includes(id))))
+                ? rowChange.enabled
+                : checked;
+            return (
+              <li key={id}>
+                {media}
+                <span className={css.pickerName}>{label}</span>
+                {commit && (
+                  <ChangeStatus
+                    change={rowChange}
+                    id={`${statusIds}-${id}`}
+                    label={label}
+                    checked={checked}
+                    reading={rowReading ?? reading}
+                    readFailed={readFailed}
+                    batchPending={writingIds.includes(id)}
+                    unconfirmed={rowIsUnconfirmed}
+                  />
+                )}
+                <Switch
+                  className={css.pickerSwitch}
                   label={label}
-                  checked={checked}
-                  reading={rowReading ?? reading}
-                  readFailed={readFailed}
-                  batchPending={writingIds.includes(id)}
-                  unconfirmed={
-                    rowUnconfirmed ??
-                    (unconfirmed || (changes.has(id) && locked))
+                  checked={optimisticRowChecked}
+                  disabled={!available || disabled || locked}
+                  {...((busy || saving) && { 'aria-disabled': true })}
+                  aria-describedby={commit ? `${statusIds}-${id}` : undefined}
+                  aria-busy={
+                    (rowChange !== undefined &&
+                      rowChange.confirmed === undefined) ||
+                    undefined
                   }
+                  onCheckedChange={(enabled) => update([id], enabled)}
                 />
-              )}
-              <Switch
-                className={css.pickerSwitch}
-                label={label}
-                checked={checked}
-                disabled={!available || disabled || locked}
-                {...((busy || saving) && { 'aria-disabled': true })}
-                aria-describedby={commit ? `${statusIds}-${id}` : undefined}
-                aria-busy={
-                  (changes.has(id) &&
-                    changes.get(id)?.confirmed === undefined) ||
-                  undefined
-                }
-                onCheckedChange={(enabled) => update([id], enabled)}
-              />
-            </li>
-          ),
+              </li>
+            );
+          },
         )}
       </ul>
     </section>

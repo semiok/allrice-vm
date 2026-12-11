@@ -10,8 +10,10 @@ import {
   useContext,
   type ComponentPropsWithRef,
   type ComponentPropsWithoutRef,
+  type ReactNode,
 } from 'react';
 import { classes } from './class-name';
+import { IconButton } from './primitives';
 import styles from './workbench.module.css';
 
 type PortalContainer = ComponentPropsWithRef<
@@ -53,14 +55,69 @@ export const DialogContent = forwardRef<
   );
 });
 
+const closeGlyph = (
+  <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+    <path
+      d="m4 4 8 8m0-8-8 8"
+      stroke="currentColor"
+      strokeWidth="1.5"
+      strokeLinecap="round"
+    />
+  </svg>
+);
+
 export function DialogHeader({
   className,
+  leading,
+  close,
+  children,
   ...props
-}: ComponentPropsWithRef<'header'>) {
+}: ComponentPropsWithRef<'header'> & {
+  leading?: ReactNode;
+  close?: ReactNode;
+}) {
+  if (leading !== undefined || close !== undefined) {
+    return (
+      <header
+        {...props}
+        className={classes(
+          `${styles.dialogHeader} ${styles.dialogHeaderRow}`,
+          className,
+        )}
+      >
+        {leading && <span className={styles.dialogHeaderSlot}>{leading}</span>}
+        <div className={styles.dialogHeaderHeading}>{children}</div>
+        {close && <span className={styles.dialogHeaderSlot}>{close}</span>}
+      </header>
+    );
+  }
   return (
-    <header {...props} className={classes(styles.dialogHeader, className)} />
+    <header {...props} className={classes(styles.dialogHeader, className)}>
+      {children}
+    </header>
   );
 }
+
+/** Standard 32x32 bordered dialog close IconButton used across all 4.2 dialogs. */
+export const DialogCloseButton = forwardRef<
+  HTMLElement,
+  Omit<
+    ComponentPropsWithoutRef<typeof IconButton>,
+    'variant' | 'aria-label'
+  > & {
+    'aria-label'?: string;
+    icon?: ReactNode;
+  }
+>(function DialogCloseButton(
+  { 'aria-label': ariaLabel = '关闭', icon, children, ...props },
+  ref,
+) {
+  return (
+    <IconButton {...props} ref={ref} variant="outline" aria-label={ariaLabel}>
+      {children ?? icon ?? closeGlyph}
+    </IconButton>
+  );
+});
 
 export function DialogTitle({
   className,

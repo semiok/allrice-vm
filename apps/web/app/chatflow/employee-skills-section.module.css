@@ -136,19 +136,9 @@
 }
 
 .chip {
-  height: auto;
-  min-height: 28px;
-  padding: var(--ar-space-1) 9px;
-  border: 1px solid var(--ar-border);
-  background: var(--ar-surface);
   text-align: left;
   white-space: normal;
   overflow-wrap: anywhere;
-}
-
-.chip:hover:not(:disabled) {
-  border-color: var(--ar-border-strong);
-  background: var(--ar-surface-subtle);
 }
 
 .feedback {
@@ -248,7 +238,6 @@
 .metadata dt {
   color: var(--ar-text-secondary);
   font: var(--ar-font-caption);
-  line-height: 22px;
 }
 
 .metadata dd {
@@ -302,11 +291,6 @@
     gap: var(--ar-space-2);
   }
 
-  .chip {
-    min-height: 36px;
-    padding: 6px 10px;
-  }
-
   .detailHeader {
     gap: var(--ar-space-2);
     min-height: 64px;
@@ -325,9 +309,5 @@
   .detailFooter {
     padding: var(--ar-space-4) var(--ar-space-5)
       max(var(--ar-space-4), env(safe-area-inset-bottom));
-  }
-
-  .detailFooter button {
-    min-height: 44px;
   }
 }

@@ -24,6 +24,8 @@ import {
 } from '@allrice/contracts';
 import {
   employeeChoice,
+  employeeChoiceId,
+  employeeChoices,
   sessionEmployeeKey,
 } from '../../../apps/web/app/chatflow/employee-instances';
 import {
@@ -59,6 +61,7 @@ import {
   vocationalSkillsPanel,
 } from './employee-vocational-skills';
 import { bindEmployeeScienceMention } from './employee-science-mention';
+import { bindSciencePackQueryHub } from './employee-science-pack-http';
 import { bindEmployeeScienceReviewBoard } from './employee-science-review-board';
 
 export interface EmployeeAccountActiveRoot {
@@ -84,6 +87,32 @@ interface EmployeeAccountQueries {
 export interface EmployeeAccountQueryBinding {
   readonly scope: WorkbenchQueryScope;
   render(children: ReactNode): ReactNode;
+}
+
+export interface EmployeeWorkbenchQueryHub {
+  readonly document: WorkbenchQueryDocument;
+  openDocumentScope(
+    moduleId: string,
+    moduleRevision?: number,
+  ): WorkbenchQueryScope;
+  openOrgScope(moduleId: string, moduleRevision?: number): WorkbenchQueryScope;
+  openWorkspaceScope(
+    workspaceId: string,
+    moduleId: string,
+    moduleRevision?: number,
+  ): WorkbenchQueryScope;
+  openEmployeeScope(
+    workspaceId: string,
+    employeeInstanceId: string,
+    moduleId: string,
+    moduleRevision?: number,
+  ): WorkbenchQueryScope;
+  /** Retrieve an already-open employee scope without opening a new one. */
+  peekEmployeeScope(
+    workspaceId: string,
+    employeeInstanceId: string,
+    moduleId: string,
+  ): WorkbenchQueryScope | undefined;
 }
 
 export interface EmployeeAccountWorkbenchPort {
@@ -187,6 +216,7 @@ declare global {
 declare module '@deepseek-ai/cordis' {
   interface Context {
     allriceEmployeeAccountSelection: EmployeeAccountSelection;
+    allriceWorkbenchQueries?: EmployeeWorkbenchQueryHub;
   }
 }
 
@@ -294,55 +324,285 @@ export function bindEmployeeAccountWorkbench(
           : null;
       };
       const directoryReadAuthority = port.queryReadAuthority?.bind(port);
-      const queryDocument = directoryReadAuthority
-        ? documentQueriesFor(port)
-        : undefined;
+      const queryDocument = documentQueriesFor(port);
+      const effectiveReadAuthority = () => directoryReadAuthority?.() ?? active;
+      const workspaceControllers = new Map<string, AbortController>();
+      const employeeControllers = new Map<string, AbortController>();
+      const activeEmployeeScopes = new Map<string, WorkbenchQueryScope>();
+      const activeWorkspaceScopes = new Map<string, WorkbenchQueryScope>();
+      const employeeControllerKey = (
+        workspaceId: string,
+        employeeInstanceId: string,
+      ) => JSON.stringify([workspaceId, employeeInstanceId]);
+      const employeeScopeKey = (
+        workspaceId: string,
+        employeeInstanceId: string,
+        moduleId: string,
+      ) => JSON.stringify([workspaceId, employeeInstanceId, moduleId]);
+      const workspaceScopeKey = (workspaceId: string, moduleId: string) =>
+        JSON.stringify([workspaceId, moduleId]);
+
+      function workspaceLifetimeSignal(workspaceId: string) {
+        let controller = workspaceControllers.get(workspaceId);
+        if (!controller || controller.signal.aborted) {
+          controller = new AbortController();
+          workspaceControllers.set(workspaceId, controller);
+        }
+        return controller.signal;
+      }
+
+      function employeeLifetimeSignal(
+        workspaceId: string,
+        employeeInstanceId: string,
+      ) {
+        const key = employeeControllerKey(workspaceId, employeeInstanceId);
+        let controller = employeeControllers.get(key);
+        if (!controller || controller.signal.aborted) {
+          controller = new AbortController();
+          employeeControllers.set(key, controller);
+        }
+        return AbortSignal.any([
+          workspaceLifetimeSignal(workspaceId),
+          controller.signal,
+        ]);
+      }
+
+      function reconcileDirectoryQueryScopes() {
+        const workspace = active.aborted
+          ? undefined
+          : port.getDirectory()?.workspace;
+        const validWorkspace =
+          workspace &&
+          workspace.organizationId === port.principal.organizationId &&
+          workspace.viewerId === port.principal.personId
+            ? workspace
+            : undefined;
+        for (const [wsId, controller] of [...workspaceControllers]) {
+          if (!validWorkspace || validWorkspace.workspaceId !== wsId) {
+            workspaceControllers.delete(wsId);
+            controller.abort();
+          }
+        }
+        const liveEmployees = new Set(
+          validWorkspace
+            ? employeeChoices(validWorkspace).map(employeeChoiceId)
+            : [],
+        );
+        for (const [key, controller] of [...employeeControllers]) {
+          const [wsId, empId] = JSON.parse(key) as [string, string];
+          if (
+            !validWorkspace ||
+            validWorkspace.workspaceId !== wsId ||
+            !liveEmployees.has(empId)
+          ) {
+            employeeControllers.delete(key);
+            controller.abort();
+          }
+        }
+      }
+
+      const queryHub: EmployeeWorkbenchQueryHub =
+        Object.freeze<EmployeeWorkbenchQueryHub>({
+          document: queryDocument,
+          openDocumentScope(moduleId, moduleRevision = 0) {
+            const admitted = effectiveReadAuthority();
+            admitted.throwIfAborted();
+            return queryDocument.openDocumentScope(
+              { moduleId, moduleRevision },
+              AbortSignal.any([active, admitted]),
+            );
+          },
+          openOrgScope(moduleId, moduleRevision = 0) {
+            const admitted = effectiveReadAuthority();
+            admitted.throwIfAborted();
+            return queryDocument.openDocumentScope(
+              { moduleId: `org:${moduleId}`, moduleRevision },
+              AbortSignal.any([active, admitted]),
+            );
+          },
+          openWorkspaceScope(workspaceId, moduleId, moduleRevision = 0) {
+            const admitted = effectiveReadAuthority();
+            admitted.throwIfAborted();
+            const scope = queryDocument.openWorkspaceScope(
+              { workspaceId, moduleId, moduleRevision },
+              AbortSignal.any([
+                active,
+                workspaceLifetimeSignal(workspaceId),
+                admitted,
+              ]),
+            );
+            const key = workspaceScopeKey(workspaceId, moduleId);
+            activeWorkspaceScopes.set(key, scope);
+            scope.signal.addEventListener(
+              'abort',
+              () => {
+                if (activeWorkspaceScopes.get(key) === scope)
+                  activeWorkspaceScopes.delete(key);
+              },
+              { once: true },
+            );
+            return scope;
+          },
+          openEmployeeScope(
+            workspaceId,
+            employeeInstanceId,
+            moduleId,
+            moduleRevision = 0,
+          ) {
+            const admitted = effectiveReadAuthority();
+            admitted.throwIfAborted();
+            const scope = queryDocument.openEmployeeScope(
+              { workspaceId, employeeInstanceId, moduleId, moduleRevision },
+              AbortSignal.any([
+                active,
+                employeeLifetimeSignal(workspaceId, employeeInstanceId),
+                admitted,
+              ]),
+            );
+            const key = employeeScopeKey(
+              workspaceId,
+              employeeInstanceId,
+              moduleId,
+            );
+            activeEmployeeScopes.set(key, scope);
+            scope.signal.addEventListener(
+              'abort',
+              () => {
+                if (activeEmployeeScopes.get(key) === scope)
+                  activeEmployeeScopes.delete(key);
+              },
+              { once: true },
+            );
+            return scope;
+          },
+          peekEmployeeScope(workspaceId, employeeInstanceId, moduleId) {
+            const scope = activeEmployeeScopes.get(
+              employeeScopeKey(workspaceId, employeeInstanceId, moduleId),
+            );
+            return scope && !scope.signal.aborted ? scope : undefined;
+          },
+        });
+
+      const unbindSciencePackQueryHub = bindSciencePackQueryHub(queryHub);
+      active.addEventListener('abort', unbindSciencePackQueryHub, {
+        once: true,
+      });
+
+      // Bridge cross-panel custom events into the Workbench Query Hub so
+      // long-lived SWR caches stay fresh without full-page invalidation.
+      if (typeof window !== 'undefined') {
+        window.addEventListener(
+          'allrice:memory-changed',
+          (event) => {
+            if (active.aborted) return;
+            const detail = (event as CustomEvent).detail as
+              { workspaceId?: string; instanceId?: string } | undefined;
+            if (detail?.workspaceId && detail.instanceId) {
+              const scope = queryHub.peekEmployeeScope(
+                detail.workspaceId,
+                detail.instanceId,
+                'employee',
+              );
+              if (scope) void scope.revalidate('memory-list').catch(() => {});
+            } else {
+              for (const [key, scope] of activeEmployeeScopes) {
+                const [, , moduleId] = JSON.parse(key) as [
+                  string,
+                  string,
+                  string,
+                ];
+                if (moduleId === 'employee' && !scope.signal.aborted)
+                  void scope.revalidate('memory-list').catch(() => {});
+              }
+            }
+          },
+          { signal: active },
+        );
+        window.addEventListener(
+          'allrice:workbench-files-changed',
+          () => {
+            if (active.aborted) return;
+            for (const [key, scope] of activeWorkspaceScopes) {
+              const [, moduleId] = JSON.parse(key) as [string, string];
+              if (
+                (moduleId === 'workbench-files' ||
+                  moduleId === 'enterprise-materials') &&
+                !scope.signal.aborted
+              ) {
+                void scope.revalidate(moduleId).catch(() => {});
+              }
+            }
+          },
+          { signal: active },
+        );
+        window.addEventListener(
+          'allrice:industry-pack-changed',
+          () => {
+            if (active.aborted) return;
+            for (const [key, scope] of activeWorkspaceScopes) {
+              const [, moduleId] = JSON.parse(key) as [string, string];
+              if (
+                (moduleId === 'industry-packs' || moduleId === 'vocational') &&
+                !scope.signal.aborted
+              ) {
+                void scope.revalidate('industry-packs').catch(() => {});
+              }
+            }
+          },
+          { signal: active },
+        );
+      }
+
       const scopedReads = new WeakMap<
         AbortSignal,
         WeakMap<AbortSignal, { admitted: AbortSignal; lifetime: AbortSignal }>
       >();
-      const queries: EmployeeAccountQueries | undefined =
-        queryDocument && directoryReadAuthority
-          ? {
-              openScope(view, module, authority) {
-                if (getSelected() !== view)
-                  throw new DOMException('Session unavailable', 'AbortError');
-                const admitted = directoryReadAuthority();
-                admitted.throwIfAborted();
-                let byGrant = scopedReads.get(view.signal);
-                if (!byGrant) {
-                  byGrant = new WeakMap();
-                  scopedReads.set(view.signal, byGrant);
-                }
-                let grant = byGrant.get(authority);
-                if (grant?.admitted !== admitted) {
-                  grant = {
+      const queries: EmployeeAccountQueries | undefined = directoryReadAuthority
+        ? {
+            openScope(view, module, authority) {
+              if (getSelected() !== view)
+                throw new DOMException('Session unavailable', 'AbortError');
+              const admitted = directoryReadAuthority();
+              admitted.throwIfAborted();
+              // Bind to root/document lifetime rather than focus lifetime
+              // (`view.signal`) so switching Employee A -> B -> A retains
+              // cached reads while preserving grant/authority revocation.
+              const rootAnchor = view.root.signal;
+              let byGrant = scopedReads.get(rootAnchor);
+              if (!byGrant) {
+                byGrant = new WeakMap();
+                scopedReads.set(rootAnchor, byGrant);
+              }
+              let grant = byGrant.get(authority);
+              if (grant?.admitted !== admitted) {
+                grant = {
+                  admitted,
+                  lifetime: AbortSignal.any([
+                    active,
+                    rootAnchor,
+                    authority,
                     admitted,
-                    lifetime: AbortSignal.any([
-                      view.signal,
-                      authority,
-                      admitted,
-                    ]),
-                  };
-                  byGrant.set(authority, grant);
-                }
-                const target = view.root.target;
-                return queryDocument.openScope(
-                  {
-                    ...module,
-                    workspaceId: target.workspaceId,
-                    employeeInstanceId: target.employeeInstanceId,
-                    rootId: JSON.stringify([
-                      target.threadId,
-                      target.nativeWorkspaceId,
-                      target.nativeSessionId,
-                    ]),
-                  },
-                  grant.lifetime,
-                );
-              },
-            }
-          : undefined;
+                  ]),
+                };
+                byGrant.set(authority, grant);
+              }
+              const target = view.root.target;
+              return queryDocument.openScope(
+                {
+                  ...module,
+                  workspaceId: target.workspaceId,
+                  employeeInstanceId: target.employeeInstanceId,
+                  rootId: JSON.stringify([
+                    target.threadId,
+                    target.nativeWorkspaceId,
+                    target.nativeSessionId,
+                  ]),
+                },
+                grant.lifetime,
+              );
+            },
+          }
+        : undefined;
       const subscribe = (listener: () => void) => {
         listeners.add(listener);
         return () => listeners.delete(listener);
@@ -1250,6 +1510,7 @@ export function bindEmployeeAccountWorkbench(
         active,
       );
       const offDirectory = port.subscribeDirectory(() => {
+        reconcileDirectoryQueryScopes();
         refreshSidebarCatalog(
           request?.signal.aborted ? undefined : request?.creationReceipt,
         );
@@ -1323,6 +1584,7 @@ export function bindEmployeeAccountWorkbench(
       bindEmployeeBrandMedia(native);
       const selection = { getSnapshot: getSelected, subscribe };
       native.provide('allriceEmployeeAccountSelection', selection);
+      native.provide('allriceWorkbenchQueries', queryHub);
       function openDelegation({
         workspaceId,
         employeeInstanceId,
@@ -1525,6 +1787,14 @@ export function bindEmployeeAccountWorkbench(
         offMounted();
         offFailedFocus?.();
         offPanel();
+        for (const controller of workspaceControllers.values())
+          controller.abort();
+        workspaceControllers.clear();
+        for (const controller of employeeControllers.values())
+          controller.abort();
+        employeeControllers.clear();
+        activeEmployeeScopes.clear();
+        activeWorkspaceScopes.clear();
         clearSelected?.();
         selected = null;
         publish();

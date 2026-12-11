@@ -343,4 +343,239 @@ describe('workbench query authority', () => {
       vi.useRealTimers();
     }
   });
+
+  it('blocks a slow in-flight read from overwriting a newer optimistic setData via writeEpoch', async () => {
+    const document = createWorkbenchQueryDocument(
+      identity,
+      new AbortController().signal,
+    );
+    try {
+      const scope = document.openScope(address, document.signal);
+      await scope.fetch({
+        resource: 'favorite-list',
+        staleTime: 60_000,
+        read: async () => ({ starred: false, label: 'initial' }),
+      });
+
+      // Deterministic interleaving: hold slow read R1, apply optimistic write W1,
+      // then release R1 with pre-write data even though R1 ignores AbortSignal.
+      const slowRead = deferredRead();
+      let readSignal: AbortSignal | undefined;
+      const inFlight = scope.fetch({
+        resource: 'favorite-list',
+        staleTime: 0,
+        read(signal) {
+          readSignal = signal;
+          return slowRead.promise.then(() => ({
+            starred: false,
+            label: 'stale-r1',
+          }));
+        },
+      });
+      const rejected = expect(inFlight).rejects.toBeInstanceOf(Error);
+
+      const write = await scope.setData(
+        'favorite-list',
+        (previous?: { starred: boolean; label: string }) => ({
+          starred: true,
+          label: previous?.label ?? 'optimistic',
+        }),
+      );
+      expect(readSignal?.aborted).toBe(true);
+      expect(scope.getData('favorite-list')).toEqual({
+        starred: true,
+        label: 'initial',
+      });
+
+      // Release slow read R1 after W1 committed: writeEpoch must reject stale overwrite.
+      slowRead.resolve('done');
+      await rejected;
+      expect(scope.getData('favorite-list')).toEqual({
+        starred: true,
+        label: 'initial',
+      });
+
+      // Simulating 500/409 failure rollback restores previous state cleanly.
+      await write.rollback();
+      expect(scope.getData('favorite-list')).toEqual({
+        starred: false,
+        label: 'initial',
+      });
+    } finally {
+      document.dispose();
+    }
+  });
+
+  it('keeps cached data visible during SWR revalidate while superseding older slow reads', async () => {
+    const document = createWorkbenchQueryDocument(
+      identity,
+      new AbortController().signal,
+    );
+    try {
+      const scope = document.openScope(address, document.signal);
+      await scope.fetch({
+        resource: 'memory-list',
+        staleTime: 60_000,
+        read: async () => 'v1',
+      });
+      expect(scope.getData('memory-list')).toBe('v1');
+
+      const slow = deferredRead();
+      const staleRead = scope.fetch({
+        resource: 'memory-list',
+        staleTime: 0,
+        read: () => slow.promise,
+      });
+      const rejected = expect(staleRead).rejects.toBeInstanceOf(Error);
+
+      await scope.revalidate('memory-list');
+      // Soft SWR keeps v1 visible instead of wiping to undefined.
+      expect(scope.getData('memory-list')).toBe('v1');
+
+      slow.resolve('stale-v0');
+      await rejected;
+      expect(scope.getData('memory-list')).toBe('v1');
+
+      // Hard evict removes cached value immediately and rotates the key.
+      await scope.evict('memory-list');
+      expect(scope.getData('memory-list')).toBeUndefined();
+    } finally {
+      document.dispose();
+    }
+  });
+
+  it('enforces sticky deniedScopes and 404 withdrawn tombstones across scopes', async () => {
+    const authority = new AbortController();
+    const document = createWorkbenchQueryDocument(identity, authority.signal);
+    try {
+      const empA = document.openEmployeeScope(
+        {
+          workspaceId: 'workspace-1',
+          employeeInstanceId: 'employee-a',
+          moduleId: 'vocational',
+        },
+        authority.signal,
+      );
+      const empB = document.openEmployeeScope(
+        {
+          workspaceId: 'workspace-1',
+          employeeInstanceId: 'employee-b',
+          moduleId: 'vocational',
+        },
+        authority.signal,
+      );
+      await empA.fetch(readFor('a-data'));
+      await empB.fetch(readFor('b-data'));
+
+      // 404 withdrawn tombstone tracking
+      expect(document.isWithdrawn('workflows', 'wf-1')).toBe(false);
+      document.markWithdrawn('workflows', 'wf-1');
+      expect(document.isWithdrawn('workflows', 'wf-1')).toBe(true);
+      document.clearWithdrawn('workflows');
+      expect(document.isWithdrawn('workflows', 'wf-1')).toBe(false);
+
+      // Employee-level denial only revokes empA, preserving empB
+      document.denyScope('employee', {
+        workspaceId: 'workspace-1',
+        employeeInstanceId: 'employee-a',
+      });
+      expect(empA.signal.aborted).toBe(true);
+      expect(empA.getData('draft-list')).toBeUndefined();
+      expect(
+        document.isDenied({
+          workspaceId: 'workspace-1',
+          employeeInstanceId: 'employee-a',
+        }),
+      ).toBe(true);
+      expect(() =>
+        document.openEmployeeScope(
+          {
+            workspaceId: 'workspace-1',
+            employeeInstanceId: 'employee-a',
+            moduleId: 'vocational',
+          },
+          authority.signal,
+        ),
+      ).toThrow();
+      expect(empB.getData('draft-list')).toBe('b-data');
+
+      // Workspace-level denial revokes remaining employee scopes in that workspace
+      document.denyScope('workspace', { workspaceId: 'workspace-1' });
+      expect(empB.signal.aborted).toBe(true);
+      expect(document.isDenied({ workspaceId: 'workspace-1' })).toBe(true);
+
+      // Authoritative recovery clears workspace denial
+      document.clearDenied({ workspaceId: 'workspace-1' });
+      expect(document.isDenied({ workspaceId: 'workspace-1' })).toBe(false);
+      const reopened = document.openWorkspaceScope(
+        { workspaceId: 'workspace-1', moduleId: 'vocational' },
+        authority.signal,
+      );
+      await expect(reopened.fetch(readFor('recovered'))).resolves.toBe(
+        'recovered',
+      );
+
+      // Login denial is terminal and aborts the entire document
+      document.denyScope('login');
+      expect(document.signal.aborted).toBe(true);
+      expect(reopened.signal.aborted).toBe(true);
+      expect(document.isDenied()).toBe(true);
+    } finally {
+      document.dispose();
+    }
+  });
+
+  it('evicts oldest immutable preview entries beyond the bounded 16-entry LRU limit', async () => {
+    const mounted = vi.spyOn(QueryClient.prototype, 'mount');
+    const document = createWorkbenchQueryDocument(
+      identity,
+      new AbortController().signal,
+    );
+    try {
+      const client = mounted.mock.contexts[0] as QueryClient;
+      const scope = document.openWorkspaceScope(
+        { workspaceId: 'workspace-1', moduleId: 'preview' },
+        document.signal,
+      );
+      const lru = scope.createLru(16);
+
+      for (let i = 1; i <= 20; i += 1) {
+        await lru.fetch({
+          resource: 'document-preview',
+          params: [`rev-${i}`],
+          staleTime: 5 * 60_000,
+          read: async () => `content-${i}`,
+        });
+      }
+
+      expect(lru.size()).toBe(16);
+      expect(client.getQueryCache().getAll().length).toBeLessThanOrEqual(16);
+      // Oldest 4 entries must be physically evicted from QueryClient.
+      for (let i = 1; i <= 4; i += 1) {
+        expect(scope.getData('document-preview', `rev-${i}`)).toBeUndefined();
+      }
+      // Newest 16 entries remain cached.
+      for (let i = 5; i <= 20; i += 1) {
+        expect(scope.getData('document-preview', `rev-${i}`)).toBe(
+          `content-${i}`,
+        );
+      }
+
+      // Touching rev-5 promotes it to MRU so rev-6 is evicted next.
+      lru.touch('document-preview', 'rev-5');
+      await lru.fetch({
+        resource: 'document-preview',
+        params: ['rev-21'],
+        staleTime: 5 * 60_000,
+        read: async () => 'content-21',
+      });
+      expect(lru.size()).toBe(16);
+      expect(scope.getData('document-preview', 'rev-5')).toBe('content-5');
+      expect(scope.getData('document-preview', 'rev-6')).toBeUndefined();
+      expect(scope.getData('document-preview', 'rev-21')).toBe('content-21');
+    } finally {
+      document.dispose();
+      mounted.mockRestore();
+    }
+  });
 });

@@ -448,7 +448,7 @@ suite('U1 employee persona card', () => {
             await editor
               .getByRole('button', { name: '关闭', exact: true })
               .count(),
-          ).toBe(0);
+          ).toBe(1);
           const name = editor.getByRole('textbox', {
             name: '名字',
             exact: true,

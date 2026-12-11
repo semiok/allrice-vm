@@ -2,12 +2,29 @@
 
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import {
+  Badge,
   Button,
-  IconCloseOutlineRegular,
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+  IconButton,
+  StatusNotice,
+  Tabs,
+  TabsContent,
+  TabsList,
+  TabsTrigger,
+} from '@allrice/ui/workbench';
+import {
+  IconArchiveOutlineRegular,
+  IconCheckOutlineRegular,
+  IconChevronLeftOutlineRegular,
   IconChevronRightOutlineRegular,
+  IconCloseOutlineRegular,
+  IconLinkOutlineRegular,
   Input,
-  Modal,
-  SegmentedControl,
 } from '@deepseek-ai/dsh-client-ui-primitives';
 import {
   isNativeWorkflowMetadataSupported,
@@ -33,43 +50,73 @@ import {
   EmployeeCapabilityRow,
 } from './employee-capability-presentation';
 import capabilityCss from './employee-capability-presentation.module.css';
+import {
+  useEmployeeDialogKeyboard,
+  useEmployeeDialogLayer,
+} from './employee-dialog-keyboard';
 import { useCapabilityEscape } from './use-capability-escape';
 
 function SceneLayer(props: {
   inline?: boolean;
   open: boolean;
   title: string;
+  size: 'default' | 'wide';
+  blocked?: boolean;
   onClose: () => void;
-  className: string;
+  className?: string;
   children: ReactNode;
 }) {
   const inline = useRef<HTMLElement>(null);
+  const { ignoreEscape } = useEmployeeDialogKeyboard(
+    Boolean(!props.inline && props.open),
+  );
+  const popup = useEmployeeDialogLayer(
+    () => {
+      if (!props.blocked) props.onClose();
+    },
+    Boolean(!props.inline && props.open),
+  );
   useCapabilityEscape(
     inline,
     Boolean(props.inline && props.open),
     props.onClose,
   );
-  return props.inline ? (
-    props.open ? (
+  if (props.inline) {
+    return props.open ? (
       <section
         ref={inline}
         role="region"
-        className={`${props.className} ${css.inlinePanel}`}
+        className={`${props.className ?? ''} ${css.inlinePanel}`}
         aria-label={props.title}
       >
         {props.children}
       </section>
-    ) : null
-  ) : (
-    <Modal
+    ) : null;
+  }
+  return (
+    <Dialog
       open={props.open}
-      headless
-      title={props.title}
-      onClose={props.onClose}
-      className={props.className}
+      disablePointerDismissal={props.blocked}
+      onOpenChange={(open, event) => {
+        if (open) return;
+        if (props.blocked || ignoreEscape(event.reason, event.event)) {
+          event.cancel();
+        } else {
+          props.onClose();
+        }
+      }}
     >
-      {props.children}
-    </Modal>
+      <DialogContent
+        ref={popup}
+        aria-modal="true"
+        aria-label={props.title}
+        aria-labelledby={undefined}
+        size={props.size}
+        className={props.className}
+      >
+        {props.children}
+      </DialogContent>
+    </Dialog>
   );
 }
 
@@ -77,47 +124,14 @@ type Entry = SceneCatalogEntry;
 type Page = 'list' | 'detail' | 'source' | 'confirm' | 'success';
 const version = (value?: string) => value || '未提供';
 
-function SceneIcon({
-  kind,
-}: {
-  kind: 'back' | 'chevron' | 'link' | 'box' | 'check';
-}) {
-  return (
-    <svg
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.75"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
-      {kind === 'back' ? (
-        <path d="m10 5-7 7 7 7M3 12h18" />
-      ) : kind === 'chevron' ? (
-        <path d="m9 5 7 7-7 7" />
-      ) : kind === 'check' ? (
-        <path d="m5 12 4 4L19 6" />
-      ) : kind === 'link' ? (
-        <>
-          <path d="m10 13 4-4M8 15l-2 2a4 4 0 0 1-6-6l5-5a4 4 0 0 1 6 0M13 9l2-2a4 4 0 0 1 6 6l-5 5a4 4 0 0 1-6 0" />
-        </>
-      ) : (
-        <>
-          <path d="m3 7 9-4 9 4v10l-9 4-9-4V7Z" />
-          <path d="m3 7 9 4 9-4M12 11v10" />
-        </>
-      )}
-    </svg>
-  );
-}
-
 function Reading() {
   return (
-    <div className={css.loading} role="status" aria-busy="true">
-      <span className={css.spinner} aria-hidden="true" />
-      正在读取…
-    </div>
+    <StatusNotice className={css.loading} aria-busy="true">
+      <span className={css.loadingRow}>
+        <span className={css.spinner} aria-hidden="true" />
+        <span>正在读取…</span>
+      </span>
+    </StatusNotice>
   );
 }
 
@@ -173,7 +187,7 @@ function SceneDetails({
       <div className={css.intro}>
         <p className={css.reading}>{description || '未提供'}</p>
         <p className={css.sourceLine}>
-          <SceneIcon kind="link" />
+          <IconLinkOutlineRegular size={14} aria-hidden="true" />
           <span>来自 {sceneSourceLabel(source)}</span>
         </p>
       </div>
@@ -223,12 +237,14 @@ function SceneDetails({
         </div>
         <Button
           variant="ghost"
-          size="sm"
           type="button"
-          className={`${css.link} ${css.deliveryLink}`}
+          className={css.deliveryLink}
+          endIcon={
+            <IconChevronRightOutlineRegular size={14} aria-hidden="true" />
+          }
           onClick={onDeliveries}
         >
-          查看交付结果 →
+          查看交付结果
         </Button>
       </section>
     </>
@@ -305,12 +321,11 @@ export function EmployeeSceneList(props: {
         <Reading />
       ) : catalog.error ? (
         <>
-          <p className={css.error} role="alert">
+          <StatusNotice className={css.error} tone="danger">
             {catalog.error}
-          </p>
+          </StatusNotice>
           <div className={css.requestActions}>
             <Button
-              variant="primary"
               aria-label={catalog.setEnabled ? '重试读取工作场景' : undefined}
               onClick={() => void catalog.load(true)}
             >
@@ -347,7 +362,7 @@ export function EmployeeSceneList(props: {
       ) : (
         <EmployeeCapabilityEmpty
           title="还没有场景"
-          icon={<SceneIcon kind="box" />}
+          icon={<IconArchiveOutlineRegular size={24} aria-hidden="true" />}
         />
       )}
       {!props.embedded && writable && (
@@ -422,8 +437,17 @@ export function EmployeeSceneDialog(props: {
   const [changingActivation, setChangingActivation] = useState(false);
   const [mounted, setMounted] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
-  const sourceTabs = useId();
   const title = useRef<HTMLHeadingElement>(null);
+  const deleteCancel = useRef<HTMLButtonElement>(null);
+  const { ignoreEscape: ignoreConfirmEscape } = useEmployeeDialogKeyboard(
+    Boolean(removing && !catalog.accessUnavailable && props.open && mounted),
+  );
+  const confirmPopup = useEmployeeDialogLayer(
+    () => {
+      if (!busy) setRemoving(undefined);
+    },
+    Boolean(removing && !catalog.accessUnavailable && props.open && mounted),
+  );
   const sourceGeneration = useRef(0);
   const open = useRef(props.open);
   open.current = props.open;
@@ -730,6 +754,8 @@ export function EmployeeSceneDialog(props: {
         inline={props.inline}
         open={props.open && mounted}
         title={page === 'list' ? '工作场景 Workflow' : pageTitle}
+        size={page === 'detail' ? 'wide' : 'default'}
+        blocked={busy || Boolean(removing)}
         onClose={
           removing
             ? () => {}
@@ -739,7 +765,7 @@ export function EmployeeSceneDialog(props: {
                 ? close
                 : back
         }
-        className={`${css.panel} ${capabilityCss.detailContainer} ${page === 'detail' ? css.detailPanel : css.formPanel}`}
+        className={capabilityCss.detailContainer}
       >
         {page === 'detail' ? (
           <EmployeeCapabilityDetailsHeader
@@ -748,6 +774,7 @@ export function EmployeeSceneDialog(props: {
             titleRef={title}
             backLabel={props.onBackToEmployee ? '返回员工详情' : '返回能力列表'}
             onBack={back}
+            onClose={props.inline ? undefined : close}
             disabled={busy}
             updateDisabled={catalog.uncertain}
             startDisabled={!!catalog.error}
@@ -785,43 +812,42 @@ export function EmployeeSceneDialog(props: {
             }
           />
         ) : (
-          <header className={css.header}>
-            {page !== 'list' && (
-              <Button
-                variant="ghost"
-                size="sm"
-                type="button"
-                className={css.iconButton}
-                aria-label="返回上一层"
-                disabled={busy}
-                onClick={page === 'success' ? finish : back}
-              >
-                <SceneIcon kind="back" />
-              </Button>
-            )}
+          <DialogHeader
+            className={css.header}
+            leading={
+              page !== 'list' ? (
+                <IconButton
+                  variant="ghost"
+                  aria-label="返回上一层"
+                  disabled={busy}
+                  onClick={page === 'success' ? finish : back}
+                >
+                  <IconChevronLeftOutlineRegular size={16} />
+                </IconButton>
+              ) : undefined
+            }
+            close={
+              !props.inline ? (
+                <IconButton
+                  aria-label={page === 'list' ? '关闭工作场景' : '关闭'}
+                  onClick={close}
+                  disabled={busy}
+                >
+                  <IconCloseOutlineRegular size={16} />
+                </IconButton>
+              ) : undefined
+            }
+          >
             <div className={css.titleGroup}>
-              <h2 tabIndex={-1} ref={title}>
+              <h2 tabIndex={-1} ref={title} className={css.headerTitle}>
                 {pageTitle}
                 {page === 'list' && <span className={css.kind}>Workflow</span>}
               </h2>
               {page === 'list' && <p className={css.caption}>{employeeName}</p>}
             </div>
-            {page === 'list' && (
-              <Button
-                variant="ghost"
-                size="sm"
-                type="button"
-                className={css.iconButton}
-                aria-label="关闭工作场景"
-                onClick={close}
-                disabled={busy}
-              >
-                <IconCloseOutlineRegular size={18} />
-              </Button>
-            )}
-          </header>
+          </DialogHeader>
         )}
-        <div className={css.body}>
+        <DialogBody className={css.body}>
           {page === 'list' ? (
             <>
               <EmployeeSceneList
@@ -837,9 +863,9 @@ export function EmployeeSceneDialog(props: {
                 <Reading />
               ) : catalog.detail.error ? (
                 <>
-                  <p className={css.error} role="alert">
+                  <StatusNotice className={css.error} tone="danger">
                     {catalog.detail.error}
-                  </p>
+                  </StatusNotice>
                   {entry && (
                     <Button
                       variant="outline"
@@ -872,72 +898,25 @@ export function EmployeeSceneDialog(props: {
             </>
           ) : page === 'source' ? (
             <>
-              <SegmentedControl
-                className={css.tabs}
-                label="安装来源"
-                id={sourceTabs}
+              <Tabs
                 value={tab}
-                options={[
-                  { value: 'github', label: 'GitHub 链接' },
-                  { value: 'zip', label: '压缩包' },
-                ]}
-                onChange={switchTab}
-              />
-              <div
-                role="tabpanel"
-                id={`${sourceTabs}-${zip ? 'github' : 'zip'}-panel`}
-                hidden
-              />
-              <div
-                role="tabpanel"
-                id={`${sourceTabs}-${tab}-panel`}
-                aria-labelledby={`${sourceTabs}-${tab}`}
+                onValueChange={(next) => {
+                  if (next === 'github' || next === 'zip') switchTab(next);
+                }}
               >
-                {zip ? (
-                  <>
-                    {file ? (
-                      <div className={css.fileRow}>
-                        <span>{file.name}</span>
-                        {reading && (
-                          <span className={css.spinner} aria-hidden="true" />
-                        )}
-                      </div>
-                    ) : (
-                      <div
-                        className={css.fileDrop}
-                        onDragOver={(event) => event.preventDefault()}
-                        onDrop={(event) => {
-                          event.preventDefault();
-                          upload(event.dataTransfer.files[0]);
-                        }}
-                      >
-                        <SceneIcon kind="box" />
-                        <p>把 .zip 文件拖到这里</p>
-                        <Button
-                          variant="outline"
-                          disabled={reading || busy || catalog.uncertain}
-                          onClick={chooseFile}
-                        >
-                          选择文件
-                        </Button>
-                      </div>
-                    )}
-                    <input
-                      hidden
-                      type="file"
-                      ref={fileInput}
-                      aria-label="选择 Workflow 压缩包"
-                      accept=".zip,application/zip"
-                      disabled={reading || busy || catalog.uncertain}
-                      onChange={(event) =>
-                        upload(event.currentTarget.files?.[0])
-                      }
-                    />
-                    <p className={css.caption}>
-                      根目录要有 SKILL.md，压缩包不超过 8 MB。
-                    </p>
-                  </>
-                ) : (
+                <TabsList
+                  aria-label="安装来源"
+                  className={css.tabs}
+                  activateOnFocus
+                >
+                  <TabsTrigger value="github" disabled={busy}>
+                    GitHub 链接
+                  </TabsTrigger>
+                  <TabsTrigger value="zip" disabled={busy}>
+                    压缩包
+                  </TabsTrigger>
+                </TabsList>
+                <TabsContent value="github">
                   <div className={css.field}>
                     <label htmlFor="scene-github-url">仓库链接</label>
                     <Input
@@ -959,9 +938,50 @@ export function EmployeeSceneDialog(props: {
                       目前只支持公开仓库，根目录要有 SKILL.md。
                     </p>
                   </div>
-                )}
-                {reading && <Reading />}
-              </div>
+                </TabsContent>
+                <TabsContent value="zip">
+                  {file ? (
+                    <div className={css.fileRow}>
+                      <span>{file.name}</span>
+                      {reading && (
+                        <span className={css.spinner} aria-hidden="true" />
+                      )}
+                    </div>
+                  ) : (
+                    <div
+                      className={css.fileDrop}
+                      onDragOver={(event) => event.preventDefault()}
+                      onDrop={(event) => {
+                        event.preventDefault();
+                        upload(event.dataTransfer.files[0]);
+                      }}
+                    >
+                      <IconArchiveOutlineRegular size={28} aria-hidden="true" />
+                      <p>把 .zip 文件拖到这里</p>
+                      <Button
+                        variant="outline"
+                        disabled={reading || busy || catalog.uncertain}
+                        onClick={chooseFile}
+                      >
+                        选择文件
+                      </Button>
+                    </div>
+                  )}
+                  <input
+                    hidden
+                    type="file"
+                    ref={fileInput}
+                    aria-label="选择 Workflow 压缩包"
+                    accept=".zip,application/zip"
+                    disabled={reading || busy || catalog.uncertain}
+                    onChange={(event) => upload(event.currentTarget.files?.[0])}
+                  />
+                  <p className={css.caption}>
+                    根目录要有 SKILL.md，压缩包不超过 8 MB。
+                  </p>
+                </TabsContent>
+              </Tabs>
+              {reading && <Reading />}
               <section className={css.limits}>
                 <h3>文件要求</h3>
                 <p>
@@ -985,13 +1005,14 @@ export function EmployeeSceneDialog(props: {
                   <dd>
                     {preview.operation === 'update' ? (
                       <span className={css.versionChange}>
-                        <span className={css.pill}>
-                          {version(preview.current?.version)}
-                        </span>{' '}
-                        →{' '}
-                        <span className={css.pill}>
+                        <Badge>{version(preview.current?.version)}</Badge>
+                        <IconChevronRightOutlineRegular
+                          size={14}
+                          aria-hidden="true"
+                        />
+                        <Badge>
                           {version(preview.item.frontmatter.metadata.version)}
-                        </span>
+                        </Badge>
                       </span>
                     ) : (
                       version(preview.item.frontmatter.metadata.version)
@@ -1028,15 +1049,15 @@ export function EmployeeSceneDialog(props: {
                 </p>
               )}
               {mutationError && (
-                <p className={css.error} role="alert">
+                <StatusNotice className={css.error} tone="danger">
                   {mutationError}
-                </p>
+                </StatusNotice>
               )}
             </>
           ) : page === 'success' && preview ? (
             <div className={css.success}>
-              <span className={css.successMark}>
-                <SceneIcon kind="check" />
+              <span className={css.successMark} aria-hidden="true">
+                <IconCheckOutlineRegular size={24} />
               </span>
               <h3>
                 {preview.operation === 'update' ? '已更新' : '已安装'}“
@@ -1050,17 +1071,15 @@ export function EmployeeSceneDialog(props: {
             </div>
           ) : null}
           {error && (
-            <p className={css.error} role="alert">
+            <StatusNotice className={css.error} tone="danger">
               {error}
-            </p>
+            </StatusNotice>
           )}
-        </div>
+        </DialogBody>
         {(page === 'source' || page === 'confirm' || page === 'success') && (
-          <footer className={css.footer}>
+          <DialogFooter className={css.footer}>
             {page === 'success' ? (
-              <Button variant="primary" onClick={finish}>
-                完成
-              </Button>
+              <Button onClick={finish}>完成</Button>
             ) : (
               <>
                 <Button variant="outline" disabled={busy} onClick={back}>
@@ -1068,9 +1087,8 @@ export function EmployeeSceneDialog(props: {
                 </Button>
                 {page === 'confirm' ? (
                   <Button
-                    variant="primary"
                     disabled={busy || !writable}
-                    aria-busy={catalog.busy}
+                    loading={catalog.busy}
                     onClick={() => void confirm()}
                   >
                     {confirmMutation?.error || confirmMutation?.uncertain
@@ -1092,10 +1110,10 @@ export function EmployeeSceneDialog(props: {
                         </Button>
                       )}
                       <Button
-                        variant="primary"
                         disabled={
                           reading || busy || !writable || catalog.uncertain
                         }
+                        loading={reading}
                         onClick={() => void read()}
                       >
                         {reading ? '正在读取…' : error ? '重试' : '读取'}
@@ -1105,56 +1123,79 @@ export function EmployeeSceneDialog(props: {
                 )}
               </>
             )}
-          </footer>
+          </DialogFooter>
         )}
       </SceneLayer>
       {removing && !catalog.accessUnavailable && (
-        <Modal
+        <Dialog
           open={props.open && mounted}
-          headless
-          title={`删除“${removing.name}”？`}
-          onClose={() => {
-            if (!busy) setRemoving(undefined);
+          disablePointerDismissal={busy}
+          onOpenChange={(open, event) => {
+            if (open) return;
+            if (busy || ignoreConfirmEscape(event.reason, event.event)) {
+              event.cancel();
+            } else {
+              setRemoving(undefined);
+            }
           }}
-          className={`${css.panel} ${css.confirmation}`}
         >
-          <header className={css.header}>
-            <h2>删除“{removing.name}”？</h2>
-          </header>
-          <div className={css.body}>
-            <p className={css.description}>
-              {employeeName}以后不会再用这个
-              Workflow。用过它的对话还能看，但不能继续，要开新对话。
-            </p>
-            {pending?.kind === 'remove' && pending.error && (
-              <p className={css.error} role="alert">
-                {pending.error}
+          <DialogContent
+            ref={confirmPopup}
+            aria-modal="true"
+            aria-label={`删除“${removing.name}”？`}
+            aria-labelledby={undefined}
+            size="confirm"
+            initialFocus={deleteCancel}
+          >
+            <DialogHeader
+              close={
+                <IconButton
+                  aria-label="关闭"
+                  disabled={busy}
+                  onClick={() => setRemoving(undefined)}
+                >
+                  <IconCloseOutlineRegular size={16} />
+                </IconButton>
+              }
+            >
+              <DialogTitle>删除“{removing.name}”？</DialogTitle>
+            </DialogHeader>
+            <DialogBody>
+              <p className={css.description}>
+                {employeeName}以后不会再用这个
+                Workflow。用过它的对话还能看，但不能继续，要开新对话。
               </p>
-            )}
-          </div>
-          <footer className={css.footer}>
-            <Button
-              variant="outline"
-              data-modal-autofocus
-              disabled={busy}
-              onClick={() => setRemoving(undefined)}
-            >
-              取消
-            </Button>
-            <Button
-              variant="primary"
-              className={css.dangerButton}
-              disabled={busy || !writable}
-              aria-busy={catalog.busy}
-              onClick={() => void remove()}
-            >
-              {pending?.kind === 'remove' &&
-              (pending.error || pending.uncertain)
-                ? '重试'
-                : '删除'}
-            </Button>
-          </footer>
-        </Modal>
+              {pending?.kind === 'remove' && pending.error && (
+                <StatusNotice className={css.error} tone="danger">
+                  {pending.error}
+                </StatusNotice>
+              )}
+            </DialogBody>
+            <DialogFooter>
+              <Button
+                ref={deleteCancel}
+                variant="outline"
+                data-modal-autofocus
+                disabled={busy}
+                onClick={() => setRemoving(undefined)}
+              >
+                取消
+              </Button>
+              <Button
+                variant="outline"
+                tone="danger"
+                disabled={busy || !writable}
+                loading={catalog.busy}
+                onClick={() => void remove()}
+              >
+                {pending?.kind === 'remove' &&
+                (pending.error || pending.uncertain)
+                  ? '重试'
+                  : '删除'}
+              </Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
       )}
     </>
   );

@@ -8,6 +8,7 @@ import {
   useState,
   type ReactNode,
 } from 'react';
+import { useOptionalWorkbenchQueryScope } from '@allrice/ui/workbench';
 import {
   EmployeeDetailsSchema,
   EmployeeInstanceSchema,
@@ -107,15 +108,36 @@ function EmployeeDetailsReader(
     fileWrites: PersonalSceneFileWriteStore;
   },
 ) {
+  const queryScope = useOptionalWorkbenchQueryScope();
   const skills = useEmployeeSkillsHostView();
   const [attempt, setAttempt] = useState(0);
-  const [result, setResult] = useState<{
-    attempt: number;
-    data?: EmployeeDetails;
-    historicalCustom?: { name: string };
-    sceneReadDone?: boolean;
-    error?: string;
-  }>();
+  const [result, setResult] = useState<
+    | {
+        attempt: number;
+        data?: EmployeeDetails;
+        historicalCustom?: { name: string };
+        sceneReadDone?: boolean;
+        error?: string;
+      }
+    | undefined
+  >(() => {
+    if (
+      props.organizationView ||
+      !props.instanceId ||
+      (!props.personaOnly && props.sceneCatalog) ||
+      !queryScope ||
+      queryScope.signal.aborted
+    )
+      return undefined;
+    const cached = queryScope.getData<EmployeeDetails>('employee-details');
+    if (
+      cached &&
+      cached.profile.instanceId === props.instanceId &&
+      (!props.employeeId || cached.content.employeeId === props.employeeId)
+    )
+      return { attempt: 0, data: cached };
+    return undefined;
+  });
   const [reference, setReference] = useState<ReferenceSelection | null>(null);
   const [editor, setEditor] = useState<{
     instance?: EmployeeInstance;
@@ -184,28 +206,48 @@ function EmployeeDetailsReader(
       setResult({ attempt, error: '这位 AI 员工暂不可用，请关闭后重新选择。' });
       return () => controller.abort();
     }
-    void readDetails(
-      props.organizationView
-        ? `${organizationInstanceBase(props.organizationView, props.instanceId)}/content`
-        : `/api/v1/employee-instances/${encodeURIComponent(props.instanceId)}/content?workspaceId=${encodeURIComponent(props.workspaceId)}`,
-      controller.signal,
-    )
-      .then((value) => {
-        const shared = props.organizationView
-          ? OrganizationAiSharedDetailsSchema.parse(value)
-          : undefined;
-        if (
-          shared &&
-          (shared.organizationId !== props.organizationView?.organizationId ||
-            shared.userId !== props.organizationView?.userId)
-        )
-          throw new Error('Organization detail target changed');
-        const next = shared?.details ?? EmployeeDetailsSchema.parse(value);
-        if (
-          next.profile.instanceId !== props.instanceId ||
-          (props.employeeId && next.content.employeeId !== props.employeeId)
-        )
-          throw new Error('Employee detail target changed');
+    const readCurrent = async (signal: AbortSignal) => {
+      const value = await readDetails(
+        props.organizationView
+          ? `${organizationInstanceBase(props.organizationView, props.instanceId!)}/content`
+          : `/api/v1/employee-instances/${encodeURIComponent(props.instanceId!)}/content?workspaceId=${encodeURIComponent(props.workspaceId)}`,
+        signal,
+      );
+      const shared = props.organizationView
+        ? OrganizationAiSharedDetailsSchema.parse(value)
+        : undefined;
+      if (
+        shared &&
+        (shared.organizationId !== props.organizationView?.organizationId ||
+          shared.userId !== props.organizationView?.userId)
+      )
+        throw new Error('Organization detail target changed');
+      const next = shared?.details ?? EmployeeDetailsSchema.parse(value);
+      if (
+        next.profile.instanceId !== props.instanceId ||
+        (props.employeeId && next.content.employeeId !== props.employeeId)
+      )
+        throw new Error('Employee detail target changed');
+      return next;
+    };
+    const scopedRead: Promise<EmployeeDetails> =
+      !props.organizationView && queryScope && !queryScope.signal.aborted
+        ? (() => {
+            const read = {
+              resource: 'employee-details',
+              read: (scopeSignal: AbortSignal) =>
+                readCurrent(AbortSignal.any([scopeSignal, controller.signal])),
+              staleTime: 60_000,
+            };
+            return attempt > 0
+              ? queryScope
+                  .revalidate('employee-details')
+                  .then(() => queryScope.fetch(read))
+              : queryScope.fetch(read);
+          })()
+        : readCurrent(controller.signal);
+    void scopedRead
+      .then((next) => {
         if (!controller.signal.aborted)
           setResult({
             attempt,
@@ -214,6 +256,16 @@ function EmployeeDetailsReader(
       })
       .catch(async (cause: unknown) => {
         if (controller.signal.aborted) return;
+        if (
+          !props.organizationView &&
+          queryScope &&
+          !queryScope.signal.aborted &&
+          cause instanceof Error &&
+          'status' in cause &&
+          [401, 403, 404].includes(Number(cause.status))
+        ) {
+          void queryScope.evict('employee-details').catch(() => {});
+        }
         const error =
           '无法读取这位 AI 员工的当前详情，请重新打开或联系管理员核对配发。';
         setResult({ attempt, error });
@@ -252,6 +304,7 @@ function EmployeeDetailsReader(
     sceneCatalog?.key,
     props.reuseSceneSnapshot,
     attempt,
+    queryScope,
   ]);
   // Preserve the existing owner/history reader when current content is gone.
   // This is not a fallback catalog and never restores maintenance authority.
@@ -358,6 +411,8 @@ function EmployeeDetailsReader(
           error: message,
         });
         if ([401, 403, 404].includes(responseStatus)) {
+          if (queryScope && !queryScope.signal.aborted)
+            void queryScope.evict('employee-details').catch(() => {});
           latestSceneCatalog.current?.denyAccess(responseStatus);
           setResult({
             attempt,
@@ -446,6 +501,8 @@ function EmployeeDetailsReader(
       )
         throw Error('员工设置回执不匹配，请重新读取详情。');
       confirmed = 'recorded';
+      if (queryScope && !queryScope.signal.aborted)
+        void queryScope.evict('employee-details').catch(() => {});
       if (!controller.signal.aborted) {
         props.onProfileUpdated?.(instance);
         refresh();
@@ -456,6 +513,8 @@ function EmployeeDetailsReader(
           cause instanceof Error ? cause.message : '保存未完成，请重试。';
         if ([401, 403, 404].includes(responseStatus)) {
           // A denied/revoked read must not keep the old private profile on screen.
+          if (queryScope && !queryScope.signal.aborted)
+            void queryScope.evict('employee-details').catch(() => {});
           setEditor({ loading: false, error: message });
           latestSceneCatalog.current?.denyAccess(responseStatus);
           setResult({

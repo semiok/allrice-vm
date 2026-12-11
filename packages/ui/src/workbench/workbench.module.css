@@ -89,6 +89,11 @@
   color: var(--dsw-static-red-100);
 }
 
+.button[data-variant='ghost'][data-tone='danger'] {
+  --ar-workbench-fill: transparent;
+  --ar-workbench-edge: transparent;
+}
+
 :is(.button, .selectTrigger, .tab, .switchControl, .popupItem)[data-disabled] {
   opacity: 0.55;
   cursor: not-allowed;
@@ -301,9 +306,27 @@
   padding: var(--ar-space-5) var(--ar-space-6);
 }
 
+.dialogHeaderRow {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--ar-space-3);
+}
+
+.dialogHeaderHeading {
+  flex: 1;
+  min-inline-size: 0;
+}
+
+.dialogHeaderSlot {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+}
+
 .dialogTitle {
   margin: 0;
-  font: var(--dsw-font-l-20);
+  font: var(--ar-font-title);
   overflow-wrap: anywhere;
 }
 
@@ -608,6 +631,10 @@
 
   :is(.dialogHeader, .dialogBody, .dialogFooter) {
     padding-inline: var(--ar-space-4);
+  }
+
+  .dialogFooter .button {
+    min-block-size: 40px;
   }
 }
 

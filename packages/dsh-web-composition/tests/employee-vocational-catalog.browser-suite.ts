@@ -981,7 +981,7 @@ export function registerVocationalCatalogTests() {
             tabs.getByRole('tab', { name }).click();
           const stale = async () =>
             page.clock.setFixedTime(
-              (await page.evaluate(() => Date.now())) + 2_500,
+              (await page.evaluate(() => Date.now())) + 300_500,
             );
           const renewPanelAuthority = () =>
             page.evaluate(() => {
@@ -1494,7 +1494,9 @@ export function registerVocationalCatalogTests() {
               .getByRole('status')
               .filter({ hasText: '正在更新' })
               .waitFor();
-            expect(await brandToggle.getAttribute('aria-checked')).toBe('true');
+            expect(await brandToggle.getAttribute('aria-checked')).toBe(
+              'false',
+            );
             expect((await brandToggle.boundingBox())!.y).toBeCloseTo(
               switchTop,
               0,

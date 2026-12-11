@@ -11,6 +11,10 @@ import {
 } from 'react';
 import type { EmployeeAccentColor } from '@allrice/contracts';
 import {
+  useOptionalWorkbenchQueryScope,
+  type WorkbenchQueryScope,
+} from '@allrice/ui/workbench';
+import {
   employeeMemoryClient,
   MemoryAccessLost,
   MemoryClientError,
@@ -52,6 +56,7 @@ type Props = {
   drafts?: ReturnType<typeof createEmployeeMemoryDrafts>;
   readSource?: EmployeeMemorySourceReader;
   listSource?: EmployeeMemoryListSource;
+  queryScope?: WorkbenchQueryScope;
 };
 
 /** The production owner host consumes only the complete schemaVersion2 API. */
@@ -72,6 +77,9 @@ export function EmployeeMemoryManager(props: Props) {
   );
 }
 function Manager(props: Props & { writes: MemoryWriteStore }) {
+  const inheritedScope = useOptionalWorkbenchQueryScope();
+  const queryScope = props.queryScope ?? inheritedScope ?? undefined;
+  const detailLru = useMemo(() => queryScope?.createLru(32), [queryScope]);
   const [localDrafts] = useState(createEmployeeMemoryDrafts);
   const ownedDrafts = props.drafts ?? localDrafts;
   const alive = useRef(true);
@@ -107,23 +115,28 @@ function Manager(props: Props & { writes: MemoryWriteStore }) {
   const list = useMemo(
     () =>
       props.listSource ??
-      createEmployeeMemoryList(async (signal, cursor) => {
-        try {
-          return await client.list(signal, cursor);
-        } catch (cause) {
-          if (!signal?.aborted && cause instanceof MemoryAccessLost) {
-            if (cause.status === 401) props.onSignInRequired?.();
-            clearDrafts();
+      createEmployeeMemoryList(
+        async (signal, cursor) => {
+          try {
+            return await client.list(signal, cursor);
+          } catch (cause) {
+            if (!signal?.aborted && cause instanceof MemoryAccessLost) {
+              if (cause.status === 401) props.onSignInRequired?.();
+              clearDrafts();
+            }
+            throw cause;
           }
-          throw cause;
-        }
-      }, props.lifetimeSignal),
+        },
+        props.lifetimeSignal,
+        { queryScope },
+      ),
     [
       client,
       props.listSource,
       props.lifetimeSignal,
       props.onSignInRequired,
       clearDrafts,
+      queryScope,
     ],
   );
   const {
@@ -275,6 +288,12 @@ function Manager(props: Props & { writes: MemoryWriteStore }) {
   async function changed(
     intent: Parameters<EmployeeMemoryPageWrites['mutate']>[0],
   ) {
+    let rollback: (() => Promise<void>) | undefined;
+    if (!props.pageWrites && intent.action === 'confirm') {
+      rollback = list.optimisticConfirm(intent.row);
+    } else if (!props.pageWrites && intent.action === 'remove') {
+      rollback = list.optimisticRemove(intent.row);
+    }
     try {
       if (props.pageWrites)
         await props.pageWrites.mutate(intent, assertTab, source.current);
@@ -293,20 +312,23 @@ function Manager(props: Props & { writes: MemoryWriteStore }) {
         // A denied mutation can leave the record readable. Recheck current
         // access before dropping a draft the user can still edit.
         recheckItemAccess(cause, Boolean(intent.row));
-      } else if (
-        cause instanceof MemoryClientError &&
-        cause.reason === 'cas_conflict'
-      ) {
-        ownedDrafts.refresh(intent.row ?? undefined);
-        if (props.pageWrites) await load(undefined, { silent: false });
-      } else if (
-        available() &&
-        cause instanceof MemoryClientError &&
-        ['memory_limit_reached', 'contract_changed'].includes(
-          cause.reason ?? '',
+      } else {
+        await rollback?.();
+        if (
+          cause instanceof MemoryClientError &&
+          cause.reason === 'cas_conflict'
+        ) {
+          ownedDrafts.refresh(intent.row ?? undefined);
+          if (props.pageWrites) await load(undefined, { silent: false });
+        } else if (
+          available() &&
+          cause instanceof MemoryClientError &&
+          ['memory_limit_reached', 'contract_changed'].includes(
+            cause.reason ?? '',
+          )
         )
-      )
-        await load(undefined, { silent: false });
+          await load(undefined, { silent: false });
+      }
       throw cause;
     }
     // The document owns write receipts across tab visits. A newer tab in the
@@ -365,7 +387,17 @@ function Manager(props: Props & { writes: MemoryWriteStore }) {
         }
         onReadSource={readSource}
         onReadDetail={async (row, signal) => {
+          const detailKey = `memory-detail:${row.id}:${row.revision}:${row.pairDigest}`;
           try {
+            if (queryScope && detailLru && !queryScope.signal.aborted) {
+              return await detailLru.fetch({
+                resource: detailKey,
+                read: (scopeSignal) =>
+                  client.detail(row, AbortSignal.any([scopeSignal, signal])),
+                staleTime: 60_000,
+                gcTime: 120_000,
+              });
+            }
             return await client.detail(row, signal);
           } catch (cause) {
             if (
@@ -373,6 +405,9 @@ function Manager(props: Props & { writes: MemoryWriteStore }) {
               !signal.aborted &&
               cause instanceof MemoryAccessLost
             ) {
+              if (queryScope && !queryScope.signal.aborted) {
+                void queryScope.evict(detailKey).catch(() => {});
+              }
               if (cause.status === 403 || cause.status === 404)
                 clearItemDraft(row);
               recheckItemAccess(cause);

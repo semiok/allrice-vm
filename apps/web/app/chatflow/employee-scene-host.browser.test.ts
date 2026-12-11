@@ -2966,7 +2966,7 @@ suite('U1 mounted employee Workflow host', () => {
             }
           }
           const deliveryAppearance = await detail
-            .getByRole('button', { name: '查看交付结果 →', exact: true })
+            .getByRole('button', { name: '查看交付结果', exact: true })
             .evaluate((node) => {
               const style = getComputedStyle(node);
               return {
@@ -3389,7 +3389,7 @@ suite('U1 mounted employee Workflow host', () => {
       .getByRole('button', { name: '查看', exact: true })
       .click();
     const memory = f.page.getByRole('region', { name: '个人记忆' });
-    const add = memory.getByRole('button', { name: '＋ 新增' });
+    const add = memory.getByRole('button', { name: '新增' });
     await add.click();
     const editor = f.page.getByRole('form', { name: 'Rice · 新增记忆' });
     await editor.getByLabel(/一句话/).fill('受当前登录会话约束的草稿');

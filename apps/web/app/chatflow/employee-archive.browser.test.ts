@@ -1382,15 +1382,21 @@ suite('U1 employee archive lifecycle', () => {
           exact: true,
         });
         await composer.fill('仍需保留的草稿');
-        for (const exit of ['Escape', '取消', '遮罩']) {
+        for (const exit of ['Escape', '取消', '关闭', '遮罩']) {
           const confirm = await f.begin();
           expect(
-            await confirm.getByRole('button', { name: /关闭/ }).count(),
-          ).toBe(0);
+            await confirm
+              .getByRole('button', { name: '关闭', exact: true })
+              .count(),
+          ).toBe(1);
           if (exit === 'Escape') await f.page.keyboard.press('Escape');
           else if (exit === '取消')
             await confirm
               .getByRole('button', { name: '取消', exact: true })
+              .click();
+          else if (exit === '关闭')
+            await confirm
+              .getByRole('button', { name: '关闭', exact: true })
               .click();
           else await f.page.mouse.click(2, 2);
           const returned = f.page.getByRole('dialog', {

@@ -24,6 +24,7 @@ import {
   useState,
   type ReactNode,
 } from 'react';
+import { useEmployeeDialogLayer } from '../../../apps/web/app/chatflow/employee-dialog-keyboard';
 import css from './employee-brand-media.module.css';
 
 export function BrandMediaButton({
@@ -143,6 +144,10 @@ export function BrandMediaDialog({
 }) {
   const content = useRef<HTMLDivElement>(null);
   const composition = useBrandMediaComposition();
+  const dismissLayer = useCallback(() => {
+    if (!busy) onClose();
+  }, [busy, onClose]);
+  const popup = useEmployeeDialogLayer(dismissLayer, true);
   const [trigger] = useState(
     () =>
       returnFocus ??
@@ -168,6 +173,7 @@ export function BrandMediaDialog({
   return (
     <Dialog
       open
+      disablePointerDismissal={busy}
       onOpenChange={(next, detail) => {
         if (next) return;
         if (busy) {
@@ -192,6 +198,7 @@ export function BrandMediaDialog({
       }}
     >
       <DialogContent
+        ref={popup}
         size={size}
         aria-modal="true"
         data-brand-media-dialog=""

@@ -3,10 +3,29 @@
 import { useId, useRef, useState, type ReactNode } from 'react';
 import {
   Button,
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+  IconButton,
+  StatusNotice,
+  Tabs,
+  TabsContent,
+  TabsList,
+  TabsTrigger,
+} from '@allrice/ui/workbench';
+import {
+  IconChevronLeftOutlineRegular,
+  IconCloseOutlineRegular,
   Input,
-  Modal,
-  SegmentedTabs,
 } from '@deepseek-ai/dsh-client-ui-primitives';
+import {
+  useEmployeeDialogKeyboard,
+  useEmployeeDialogLayer,
+} from './employee-dialog-keyboard';
 import css from './employee-skills-host.module.css';
 
 export interface EmployeeSkillSourceDraft {
@@ -40,71 +59,68 @@ export function VocationalSkillSourceDialog({
   onBack,
 }: VocationalSkillSourceProps & { onBack: () => void }) {
   const id = useId();
+  const repositoryInput = useRef<HTMLInputElement>(null);
   const zipInput = useRef<HTMLInputElement>(null);
   const [creating, setCreating] = useState(false);
   const selected = creating ? 'employee' : draft.tab;
-  const [firstSource, ...otherSources] = vocationalSkillSources;
-  const tab = (source: (typeof vocationalSkillSources)[number]) => ({
-    ...source,
-    id: `${id}-${source.value}`,
-    panelId: `${id}-panel`,
-  });
+  const { ignoreEscape } = useEmployeeDialogKeyboard(true);
+  const popup = useEmployeeDialogLayer(onBack, true);
   return (
-    <Modal
+    <Dialog
       open
-      title="添加技能"
-      description="技能安装在账号下，再选择给哪些员工启用。"
-      closeLabel="关闭"
-      onClose={onBack}
-      className={css.vocationalSourceDialog}
-      footer={
-        <>
-          <Button type="button" variant="outline" onClick={onBack}>
-            取消
-          </Button>
-          <Button
-            type="button"
-            variant="primary"
-            disabled={reading}
-            onClick={(event) => {
-              if (creating) {
-                onBack();
-                onCreateSkillDraft();
-              } else if (selected === 'zip') {
-                zipInput.current?.click();
-              } else {
-                focusEmployeeSkillDialog(event.currentTarget);
-                onRead();
-              }
+      onOpenChange={(open, event) => {
+        if (open) return;
+        if (ignoreEscape(event.reason, event.event)) event.cancel();
+        else onBack();
+      }}
+    >
+      <DialogContent
+        ref={popup}
+        aria-modal="true"
+        size="confirm"
+        initialFocus={() => repositoryInput.current}
+      >
+        <DialogHeader
+          close={
+            <IconButton aria-label="关闭" onClick={onBack}>
+              <IconCloseOutlineRegular size={16} />
+            </IconButton>
+          }
+        >
+          <DialogTitle>添加技能</DialogTitle>
+          <DialogDescription>
+            技能安装在账号下，再选择给哪些员工启用。
+          </DialogDescription>
+        </DialogHeader>
+        <DialogBody>
+          <Tabs
+            value={selected}
+            onValueChange={(next) => {
+              if (reading) return;
+              setCreating(next === 'employee');
+              if (next === 'github' || next === 'zip')
+                onChange({ ...draft, tab: next });
             }}
           >
-            {creating ? '去创建' : selected === 'zip' ? '选择文件' : '读取仓库'}
-          </Button>
-        </>
-      }
-    >
-      <div className={css.vocationalSources}>
-        <fieldset className={css.vocationalSourceTabs} disabled={reading}>
-          <SegmentedTabs
-            label="技能来源"
-            value={selected}
-            onChange={(tab) => {
-              setCreating(tab === 'employee');
-              if (tab !== 'employee') onChange({ ...draft, tab });
-            }}
-            items={[tab(firstSource), ...otherSources.map(tab)]}
-          />
-        </fieldset>
-        <div
-          id={`${id}-panel`}
-          role="tabpanel"
-          aria-labelledby={`${id}-${selected}`}
-          className={css.vocationalSourcePanel}
-        >
-          {selected === 'github' ? (
-            <>
+            <TabsList
+              aria-label="技能来源"
+              className={css.vocationalSourceTabs}
+              activateOnFocus
+            >
+              {vocationalSkillSources.map((source) => (
+                <TabsTrigger
+                  key={source.value}
+                  value={source.value}
+                  disabled={reading}
+                >
+                  {source.label}
+                </TabsTrigger>
+              ))}
+            </TabsList>
+            <TabsContent value="github" className={css.vocationalSourcePanel}>
               <label htmlFor={`${id}-url`}>GitHub 仓库地址</label>
               <Input
+                ref={repositoryInput}
                 id={`${id}-url`}
                 inputMode="url"
                 autoComplete="off"
@@ -118,9 +134,8 @@ export function VocationalSkillSourceDialog({
                 }
               />
               <p>读取仓库后，选择要安装的技能。</p>
-            </>
-          ) : selected === 'zip' ? (
-            <>
+            </TabsContent>
+            <TabsContent value="zip" className={css.vocationalSourcePanel}>
               <strong>技能包</strong>
               <p>选择一个 .zip 文件，查看其中的技能后确认安装。</p>
               <input
@@ -139,22 +154,43 @@ export function VocationalSkillSourceDialog({
                   }
                 }}
               />
-            </>
-          ) : (
-            <>
+            </TabsContent>
+            <TabsContent value="employee" className={css.vocationalSourcePanel}>
               <strong>告诉员工你需要什么技能</strong>
               <p>先把需求填到对话草稿里，由你补充后发送给员工。</p>
-            </>
-          )}
+            </TabsContent>
+          </Tabs>
           {!creating && reading && (
             <EmployeeSkillFeedback busy>正在读取…</EmployeeSkillFeedback>
           )}
           {!creating && error && (
             <EmployeeSkillFeedback>{error}</EmployeeSkillFeedback>
           )}
-        </div>
-      </div>
-    </Modal>
+        </DialogBody>
+        <DialogFooter>
+          <Button type="button" variant="outline" onClick={onBack}>
+            取消
+          </Button>
+          <Button
+            type="button"
+            loading={reading}
+            onClick={(event) => {
+              if (creating) {
+                onBack();
+                onCreateSkillDraft();
+              } else if (selected === 'zip') {
+                zipInput.current?.click();
+              } else {
+                focusEmployeeSkillDialog(event.currentTarget);
+                onRead();
+              }
+            }}
+          >
+            {creating ? '去创建' : selected === 'zip' ? '选择文件' : '读取仓库'}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   );
 }
 
@@ -163,6 +199,7 @@ export function EmployeeSkillPage({
   backLabel,
   blocked = false,
   onBack,
+  onClose,
   children,
   footer,
 }: {
@@ -170,44 +207,42 @@ export function EmployeeSkillPage({
   backLabel?: string;
   blocked?: boolean;
   onBack: () => void;
+  onClose?: () => void;
   children: ReactNode;
   footer?: ReactNode;
 }) {
   return (
-    <div className={css.page}>
-      <header className={css.header}>
-        {backLabel && (
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            className={css.back}
-            aria-label={backLabel}
+    <>
+      <DialogHeader
+        className={css.header}
+        leading={
+          backLabel ? (
+            <IconButton
+              variant="ghost"
+              aria-label={backLabel}
+              disabled={blocked}
+              onClick={onBack}
+              data-modal-autofocus
+            >
+              <IconChevronLeftOutlineRegular size={16} />
+            </IconButton>
+          ) : undefined
+        }
+        close={
+          <IconButton
+            aria-label="关闭"
             disabled={blocked}
-            onClick={onBack}
-            data-modal-autofocus
-            icon={
-              <svg
-                width="20"
-                height="20"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="1.75"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                aria-hidden="true"
-              >
-                <path d="m10 5-7 7 7 7M3 12h18" />
-              </svg>
-            }
-          />
-        )}
-        <h2>{title}</h2>
-      </header>
-      <div className={css.body}>{children}</div>
-      {footer && <footer className={css.footer}>{footer}</footer>}
-    </div>
+            onClick={onClose ?? onBack}
+          >
+            <IconCloseOutlineRegular size={16} />
+          </IconButton>
+        }
+      >
+        <DialogTitle>{title}</DialogTitle>
+      </DialogHeader>
+      <DialogBody className={css.body}>{children}</DialogBody>
+      {footer && <DialogFooter className={css.footer}>{footer}</DialogFooter>}
+    </>
   );
 }
 
@@ -227,14 +262,16 @@ export function EmployeeSkillFeedback({
   children: ReactNode;
 }) {
   return (
-    <div
-      className={busy ? css.loading : css.error}
-      role={busy ? 'status' : 'alert'}
+    <StatusNotice
+      className={css.feedback}
+      tone={busy ? 'neutral' : 'danger'}
       aria-busy={busy || undefined}
     >
-      {busy && <span className={css.spinner} aria-hidden="true" />}
-      <p>{children}</p>
-    </div>
+      <span className={css.feedbackRow}>
+        {busy && <span className={css.spinner} aria-hidden="true" />}
+        <span>{children}</span>
+      </span>
+    </StatusNotice>
   );
 }
 
@@ -289,8 +326,8 @@ export function EmployeeSkillSourceForm({
           )}
           <Button
             type="button"
-            variant="primary"
             disabled={reading || (zip && !draft.file)}
+            loading={reading}
             onClick={(event) => {
               focusEmployeeSkillDialog(event.currentTarget);
               onRead();
@@ -304,37 +341,26 @@ export function EmployeeSkillSourceForm({
       {standalone && (
         <p className={css.caption}>当前工作台支持只含一个 SKILL.md 的技能。</p>
       )}
-      <fieldset className={css.tabsField} disabled={reading}>
-        <SegmentedTabs
-          label="安装来源"
-          value={draft.tab}
-          onChange={(tab) => onChange({ ...draft, tab })}
-          className={css.tabs}
-          items={[
-            {
-              value: 'github',
-              label: 'GitHub 链接',
-              id: `${id}-github`,
-              panelId: `${id}-panel`,
-            },
-            {
-              value: 'zip',
-              label: '压缩包',
-              id: `${id}-zip`,
-              panelId: `${id}-panel`,
-            },
-          ]}
-        />
-      </fieldset>
-      <div
-        id={`${id}-panel`}
-        role="tabpanel"
-        aria-labelledby={`${id}-${draft.tab}`}
+      <Tabs
+        value={draft.tab}
+        onValueChange={(next) => {
+          if (!reading && (next === 'github' || next === 'zip'))
+            onChange({ ...draft, tab: next });
+        }}
       >
+        <TabsList aria-label="安装来源" className={css.tabs} activateOnFocus>
+          <TabsTrigger value="github" disabled={reading}>
+            GitHub 链接
+          </TabsTrigger>
+          <TabsTrigger value="zip" disabled={reading}>
+            压缩包
+          </TabsTrigger>
+        </TabsList>
         <input
           ref={fileInput}
           className={css.fileInput}
           type="file"
+          hidden
           accept=".zip"
           tabIndex={-1}
           aria-label="选择 ZIP 文件"
@@ -345,67 +371,58 @@ export function EmployeeSkillSourceForm({
             event.currentTarget.value = '';
           }}
         />
-        {zip ? (
-          <>
-            {draft.file ? (
-              <div className={css.fileRow}>
-                <span>{draft.file.name}</span>
-                {reading && <span className={css.caption}>正在读取…</span>}
-              </div>
-            ) : (
-              <div
-                className={css.drop}
-                onDragOver={(event) => event.preventDefault()}
-                onDrop={(event) => {
-                  event.preventDefault();
-                  const file = event.dataTransfer.files.item(0);
-                  if (file && !reading) onChange({ ...draft, file });
-                }}
-              >
-                <p>把 .zip 文件拖到这里</p>
-                <Button type="button" variant="outline" onClick={choose}>
-                  选择文件
-                </Button>
-              </div>
-            )}
-            <p className={css.help}>根目录要有 SKILL.md，压缩包不超过 8 MB。</p>
-          </>
-        ) : (
-          <>
-            <div className={css.field}>
-              <label htmlFor={`${id}-url`}>仓库链接</label>
-              <input
-                id={`${id}-url`}
-                className={css.input}
-                type="text"
-                inputMode="url"
-                value={draft.github}
-                autoComplete="off"
-                spellCheck={false}
-                placeholder="https://github.com/账号/仓库"
-                readOnly={reading}
-                onChange={(event) =>
-                  onChange({ ...draft, github: event.target.value })
-                }
-              />
+        <TabsContent value="github" className={css.tabPanel}>
+          <div className={css.field}>
+            <label htmlFor={`${id}-url`}>仓库链接</label>
+            <Input
+              id={`${id}-url`}
+              inputMode="url"
+              value={draft.github}
+              autoComplete="off"
+              spellCheck={false}
+              placeholder="https://github.com/账号/仓库"
+              readOnly={reading}
+              onChange={(event) =>
+                onChange({ ...draft, github: event.target.value })
+              }
+            />
+          </div>
+          <p className={css.help}>目前只支持公开仓库，根目录要有 SKILL.md。</p>
+        </TabsContent>
+        <TabsContent value="zip" className={css.tabPanel}>
+          {draft.file ? (
+            <div className={css.fileRow}>
+              <span>{draft.file.name}</span>
+              {reading && <span className={css.caption}>正在读取…</span>}
             </div>
-            <p className={css.help}>
-              目前只支持公开仓库，根目录要有 SKILL.md。
-            </p>
-          </>
-        )}
-        {reading && (
-          <EmployeeSkillFeedback busy>正在读取…</EmployeeSkillFeedback>
-        )}
-        {error && <EmployeeSkillFeedback>{error}</EmployeeSkillFeedback>}
-        <section className={css.limits} aria-label="文件要求">
-          <h3>文件要求</h3>
-          <p>
-            正文不超过 256 KB；资源最多 32 个，每个不超过 128 KB，合计不超过 512
-            KB。压缩包不超过 8 MB。
-          </p>
-        </section>
-      </div>
+          ) : (
+            <div
+              className={css.drop}
+              onDragOver={(event) => event.preventDefault()}
+              onDrop={(event) => {
+                event.preventDefault();
+                const file = event.dataTransfer.files.item(0);
+                if (file && !reading) onChange({ ...draft, file });
+              }}
+            >
+              <p>把 .zip 文件拖到这里</p>
+              <Button type="button" variant="outline" onClick={choose}>
+                选择文件
+              </Button>
+            </div>
+          )}
+          <p className={css.help}>根目录要有 SKILL.md，压缩包不超过 8 MB。</p>
+        </TabsContent>
+      </Tabs>
+      {reading && <EmployeeSkillFeedback busy>正在读取…</EmployeeSkillFeedback>}
+      {error && <EmployeeSkillFeedback>{error}</EmployeeSkillFeedback>}
+      <section className={css.limits} aria-label="文件要求">
+        <h3>文件要求</h3>
+        <p>
+          正文不超过 256 KB；资源最多 32 个，每个不超过 128 KB，合计不超过 512
+          KB。压缩包不超过 8 MB。
+        </p>
+      </section>
     </EmployeeSkillPage>
   );
 }

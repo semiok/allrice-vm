@@ -58,6 +58,11 @@ import statusCss from './account-workbench-status.module.css';
 import { createAccountWaitOverlay } from './account-workbench-loading';
 import { saveAccountSelection } from './account-selection';
 import { createAccountWorkbenchTiming } from './account-workbench-timing';
+import {
+  broadcastAuthEpoch,
+  createAuthAuthoritySourceId,
+  subscribeAuthEpoch,
+} from './auth-authority-broadcast';
 
 const controls = '/api/v1/d-entry/account/';
 
@@ -315,6 +320,8 @@ export function createAccountWorkbenchBrowser(
   let initialRestoration = true;
   let restoreVisibility: (() => void) | undefined;
   let reconnectCheck: AbortController | undefined;
+  let focusCheck: AbortController | undefined;
+  const authSourceId = createAuthAuthoritySourceId();
   let businessReads = new AbortController();
   let navigationPeer = createNavigationPeer();
   let currentNavigation = new AbortController();
@@ -815,11 +822,66 @@ export function createAccountWorkbenchBrowser(
 
   function cancel(reason?: 'sign-in' | 'denied' | 'renew') {
     if (signal.aborted) return;
+    focusCheck?.abort();
+    focusCheck = undefined;
     invalidateStartupReadRpcs();
     owner.abort(reason);
     businessReads.abort();
     publishScheduleDirectory(null);
     socket?.close();
+  }
+
+  // Zero-secret cross-window auth fence (CARBON-REVIEW P0-1):
+  // Any login/logout broadcast from a sibling window immediately cancels this
+  // document and clears all in-memory QueryClient caches in <50ms, even when
+  // document.visibilityState stays 'visible'.
+  subscribeAuthEpoch({
+    sourceId: authSourceId,
+    signal,
+    onAuthEpochChanged() {
+      cancel('sign-in');
+    },
+  });
+
+  // 0ms visibilitychange + window.focus external cookie-swap check (ZERO >3s
+  // blind window): catches out-of-band cookie changes without BroadcastChannel.
+  function checkSessionOnFocus() {
+    if (signal.aborted || restoreVisibility) return;
+    if (
+      typeof document !== 'undefined' &&
+      document.visibilityState === 'hidden'
+    )
+      return;
+    if (focusCheck && !focusCheck.signal.aborted) return;
+    const check = new AbortController();
+    focusCheck = check;
+    void readDirectory(check.signal)
+      .catch(() => {
+        // Network blips do not discard the active session; 401/403/404/410
+        // are already enforced inside readDirectory / acceptAccountReply.
+      })
+      .finally(() => {
+        if (focusCheck === check) focusCheck = undefined;
+      });
+  }
+
+  if (
+    typeof document !== 'undefined' &&
+    typeof document.addEventListener === 'function'
+  ) {
+    document.addEventListener(
+      'visibilitychange',
+      () => {
+        if (document.visibilityState === 'visible') checkSessionOnFocus();
+      },
+      { signal },
+    );
+  }
+  if (
+    typeof window !== 'undefined' &&
+    typeof window.addEventListener === 'function'
+  ) {
+    window.addEventListener('focus', checkSessionOnFocus, { signal });
   }
 
   async function request(
@@ -873,6 +935,11 @@ export function createAccountWorkbenchBrowser(
     const current = accountDirectorySchema.parse(await reply.json());
     signal.throwIfAborted();
     caller?.throwIfAborted();
+    if (
+      current.workspace.viewerId !== viewerId ||
+      current.workspace.organizationId !== organizationId
+    )
+      return cancel('sign-in');
     return publishDirectory(current);
   }
 
@@ -1837,6 +1904,7 @@ export function createAccountWorkbenchBrowser(
     accountId,
     confirmLogout(expectedSessionId) {
       if (signal.aborted || expectedSessionId !== loginSessionId) return false;
+      broadcastAuthEpoch('logout', authSourceId);
       cancel('sign-in');
       return true;
     },

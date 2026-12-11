@@ -113,7 +113,6 @@ import {
   panelReadDenied,
   panelReadRetryable,
   panelReadStatus,
-  vocationalPanelFreshMs,
   VocationalPanelCache,
 } from './employee-vocational-panel-cache';
 import css from './employee-vocational-catalog.module.css';
@@ -147,7 +146,11 @@ export function bindEmployeeVocationalSkills(
   workbench: EmployeeAccountWorkbenchPort,
   selection: EmployeeAccountSelection,
 ) {
-  const cache = new VocationalPanelCache();
+  const cache = new VocationalPanelCache({
+    queryHub: ctx.allriceWorkbenchQueries,
+    freshMs: 5 * 60_000,
+    lifetimeMs: 5 * 60_000,
+  });
   const writes: EmployeeSkillWriteStore = new Map();
   const pendingPluginChanges = new Map<
     string,
@@ -2230,7 +2233,7 @@ function VocationalView({
             if (
               next === 'workflows' &&
               (publishedWorkflows || workflowFailure) &&
-              Date.now() - workflowsReceivedAt.current >= vocationalPanelFreshMs
+              Date.now() - workflowsReceivedAt.current >= cache.freshMs
             )
               setWorkflowRead((read) => read + 1);
             if (next === 'plugins' || next === 'employees') {

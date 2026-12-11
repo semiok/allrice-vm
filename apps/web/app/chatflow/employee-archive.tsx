@@ -112,15 +112,19 @@ export function EmployeeArchiveConfirmation({
         size="confirm"
         initialFocus={cancel}
       >
-        <DialogHeader>
-          <DialogTitle className={css.title}>
-            归档“{currentTarget.name}”？
-          </DialogTitle>
-        </DialogHeader>
-        <DialogBody>
+        <DialogHeader
+          close={
+            <IconButton aria-label="关闭" disabled={busy} onClick={close}>
+              <IconCloseOutlineRegular size={16} />
+            </IconButton>
+          }
+        >
+          <DialogTitle>归档“{currentTarget.name}”？</DialogTitle>
           <DialogDescription className={css.description}>
             它的对话还能看，但不能继续。随时可以恢复。
           </DialogDescription>
+        </DialogHeader>
+        <DialogBody>
           <MutationFeedback archive={archive} instanceId={target.instanceId} />
         </DialogBody>
         <DialogFooter>
@@ -277,7 +281,7 @@ export function EmployeeArchiveDialog({
           }}
         >
           <DialogHeader className={css.header}>
-            <DialogTitle className={css.title}>已归档</DialogTitle>
+            <DialogTitle>已归档</DialogTitle>
             <IconButton aria-label="关闭归档" disabled={busy} onClick={close}>
               <IconCloseOutlineRegular size={16} />
             </IconButton>

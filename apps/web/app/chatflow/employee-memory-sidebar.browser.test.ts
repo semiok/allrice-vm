@@ -172,12 +172,22 @@ suite('MET251 v10 memory sidebar presentation', () => {
           .getByText('金额超过 5 万先发给我看，再发客户。', { exact: true })
           .waitFor();
         expect(await dialog.getByText(/^生效于 \d{2}-\d{2}$/).count()).toBe(1);
-        expect(await dialog.getByRole('button').allTextContents()).toEqual([
-          '×',
-          '来源',
-          '删除',
-          '修改',
-        ]);
+        expect(
+          await dialog
+            .getByRole('button')
+            .evaluateAll((buttons) =>
+              buttons.map(
+                (button) =>
+                  button.getAttribute('aria-label') ||
+                  button.textContent?.trim(),
+              ),
+            ),
+        ).toEqual(['关闭', '来源', '删除', '修改']);
+        const closeBox = await dialog
+          .getByRole('button', { name: '关闭', exact: true })
+          .boundingBox();
+        expect(closeBox!.width).toBeGreaterThanOrEqual(32);
+        expect(closeBox!.height).toBeGreaterThanOrEqual(32);
         const geometry = await dialog.boundingBox();
         expect(geometry!.x).toBeGreaterThanOrEqual(0);
         expect(geometry!.x + geometry!.width).toBeLessThanOrEqual(width);
@@ -273,9 +283,7 @@ suite('MET251 v10 memory sidebar presentation', () => {
   it('counts Unicode characters and preserves the draft after an unconfirmed save', async () => {
     const f = await fixture('reject=save', 390);
     try {
-      await f.page
-        .getByRole('button', { name: '＋ 新增', exact: true })
-        .click();
+      await f.page.getByRole('button', { name: '新增', exact: true }).click();
       const dialog = f.page.getByRole('dialog'),
         summary = dialog.getByLabel(/一句话/),
         details = dialog.getByLabel(/详细说明/),
@@ -443,7 +451,7 @@ suite('MET251 v10 memory sidebar presentation', () => {
       ).toBe(1);
       expect(
         await f.page
-          .getByRole('button', { name: '＋ 新增', exact: true })
+          .getByRole('button', { name: '新增', exact: true })
           .isDisabled(),
       ).toBe(true);
       expect(
@@ -477,7 +485,7 @@ suite('MET251 v10 memory sidebar presentation', () => {
       await expect.poll(() => f.page.getByRole('dialog').count()).toBe(0);
       expect(
         await f.page
-          .getByRole('button', { name: '＋ 新增', exact: true })
+          .getByRole('button', { name: '新增', exact: true })
           .isEnabled(),
       ).toBe(true);
       expect(await f.page.locator('[data-memory-id="active-0"]').count()).toBe(
@@ -654,9 +662,7 @@ suite('MET251 v10 memory sidebar presentation', () => {
         .waitFor();
     };
     try {
-      await f.page
-        .getByRole('button', { name: '＋ 新增', exact: true })
-        .click();
+      await f.page.getByRole('button', { name: '新增', exact: true }).click();
       await assertFooter();
       await f.page
         .getByRole('button', { name: '放弃编辑', exact: true })
@@ -1055,7 +1061,7 @@ suite('MET251 v10 memory sidebar presentation', () => {
         .page()
         .getByRole('form', { name: 'Rice · 新增记忆' });
       try {
-        await manager.getByRole('button', { name: '＋ 新增' }).click();
+        await manager.getByRole('button', { name: '新增' }).click();
         await form.getByLabel(/一句话/).fill('只应写一次的记忆');
         await form.getByLabel(/详细说明/).fill('受保护的未提交正文');
         await form.getByRole('button', { name: '保存' }).click();
@@ -1098,7 +1104,7 @@ suite('MET251 v10 memory sidebar presentation', () => {
           expect(await f.page.getByText('受保护的未提交正文').count()).toBe(0);
         } else {
           await manager.getByText('只应写一次的记忆').waitFor();
-          await manager.getByRole('button', { name: '＋ 新增' }).click();
+          await manager.getByRole('button', { name: '新增' }).click();
           expect(await form.getByLabel(/一句话/).inputValue()).toBe('');
         }
         expect(await f.page.getByLabel('写请求次数').textContent()).toBe('1');

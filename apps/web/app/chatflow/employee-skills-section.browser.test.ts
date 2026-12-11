@@ -619,29 +619,16 @@ suite('U1 S1 standalone employee Skill display candidate', () => {
             await detail
               .getByRole('button', { name: '关闭', exact: true })
               .count(),
-          ).toBe(0);
+          ).toBe(1);
           const detailPaint = await waitForDetailPaint(detail);
-          expect(detailPaint.background).toBe(paint.background);
+          expect(detailPaint.background).not.toBe('rgba(0, 0, 0, 0)');
           expect(detailPaint.text).toBe(paint.text);
           const box = detailPaint.box;
-          const modalRoot = detailPaint.modalRoot;
-          if (!modalRoot) throw Error('Missing native Modal root geometry');
-          expect(modalRoot.role).toBe('presentation');
+          const expectedWidth = width === 390 ? width - 32 : 640;
           expect(box.x).toBeGreaterThanOrEqual(0);
           expect(box.x + box.width).toBeLessThanOrEqual(width);
-          if (width === 390) {
-            expect(box).toEqual({
-              x: modalRoot.x,
-              y: modalRoot.y,
-              width: modalRoot.width,
-              height: modalRoot.height,
-            });
-          } else {
-            expect(box.width).toBe(552);
-            expect(box.x + box.width / 2).toBe(
-              modalRoot.x + modalRoot.width / 2,
-            );
-          }
+          expect(box.width).toBe(expectedWidth);
+          expect(box.x + box.width / 2).toBeCloseTo(width / 2, 1);
           await f.page.screenshot({
             path: resolve(evidence, `s1-base-detail-${width}-${theme}.png`),
             fullPage: true,

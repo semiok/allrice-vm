@@ -1,9 +1,7 @@
 import {
   Button,
   Dialog,
-  DialogBody,
   DialogContent,
-  DialogTitle,
   StatusNotice,
   Tabs,
   TabsContent,
@@ -12,6 +10,7 @@ import {
 } from '@allrice/ui/workbench';
 import { Input } from '@deepseek-ai/dsh-client-ui-primitives';
 import { useEffect, useId, useRef, useState } from 'react';
+import { useEmployeeDialogLayer } from '../../../apps/web/app/chatflow/employee-dialog-keyboard';
 import type { EmployeeSkillLayer } from '../../../apps/web/app/chatflow/employee-skills-host';
 import { focusEmployeeSkillDialog } from '../../../apps/web/app/chatflow/employee-skill-source-form';
 import {
@@ -149,6 +148,9 @@ export function EmployeeVocationalSkillLayer({
   returnFocus(): HTMLElement | null;
 }) {
   const ignoreEscape = useVocationalEscapeGuard();
+  const popup = useEmployeeDialogLayer(() => {
+    if (!layer.blocked) layer.onBack();
+  }, !layer.vocationalSource);
   useEffect(
     () => () => {
       // A Host read can dismiss the layer and disable its opener in one update.
@@ -174,6 +176,7 @@ export function EmployeeVocationalSkillLayer({
   return (
     <Dialog
       open
+      disablePointerDismissal={layer.blocked}
       onOpenChange={(open, event) => {
         if (open) return;
         if (
@@ -185,12 +188,14 @@ export function EmployeeVocationalSkillLayer({
       }}
     >
       <DialogContent
+        ref={popup}
         aria-modal="true"
-        size={layer.detail ? 'default' : 'confirm'}
+        aria-label={layer.title}
+        aria-labelledby={undefined}
+        size={layer.small ? 'confirm' : layer.detail ? 'wide' : 'default'}
         finalFocus={returnFocus}
       >
-        <DialogTitle className={css.hostTitle}>{layer.title}</DialogTitle>
-        <DialogBody className={css.hostBody}>{layer.content}</DialogBody>
+        {layer.content}
       </DialogContent>
     </Dialog>
   );

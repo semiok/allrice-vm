@@ -891,15 +891,11 @@ suite('U1 employee details personal-memory entry', () => {
           const style = buttons.map((button) => {
             const computed = getComputedStyle(button);
             return {
+              slot: button.getAttribute('data-slot'),
+              variant: button.getAttribute('data-variant'),
               border: computed.borderTopWidth,
-              padding: [
-                computed.paddingTop,
-                computed.paddingRight,
-                computed.paddingBottom,
-                computed.paddingLeft,
-              ],
               background: computed.backgroundColor,
-              fontSize: computed.fontSize,
+              hasSvg: Boolean(button.querySelector('svg')),
             };
           });
           return {
@@ -911,18 +907,20 @@ suite('U1 employee details personal-memory entry', () => {
         });
         expect(rowStyles.actualWorkbench).toBe(true);
         expect(rowStyles.open).toMatchObject({
+          slot: 'workbench-button',
+          variant: 'ghost',
           border: '0px',
-          padding: ['6px', '0px', '6px', '0px'],
           background: 'rgba(0, 0, 0, 0)',
         });
         expect(rowStyles.confirm).toMatchObject({
-          padding: ['2px', '8px', '2px', '8px'],
-          fontSize: '12px',
+          slot: 'workbench-button',
+          variant: 'outline',
         });
         expect(rowStyles.remove).toMatchObject({
+          slot: 'workbench-button',
+          variant: 'ghost',
           border: '0px',
-          padding: ['0px', '0px', '0px', '0px'],
-          fontSize: '19px',
+          hasSvg: true,
         });
         const summary = await pendingRow
           .locator('button')
@@ -1221,9 +1219,7 @@ suite('U1 employee details personal-memory entry', () => {
         exact: true,
       });
       await contains(manager, '生效中');
-      await manager
-        .getByRole('button', { name: '＋ 新增', exact: true })
-        .click();
+      await manager.getByRole('button', { name: '新增', exact: true }).click();
       const form = f.page.getByRole('form', {
         name: '流程哥 · 新增记忆',
         exact: true,
@@ -1279,9 +1275,7 @@ suite('U1 employee details personal-memory entry', () => {
         exact: true,
       });
       await contains(manager, '生效中');
-      await manager
-        .getByRole('button', { name: '＋ 新增', exact: true })
-        .click();
+      await manager.getByRole('button', { name: '新增', exact: true }).click();
       let form = f.page.getByRole('form', {
         name: '流程哥 · 新增记忆',
         exact: true,
@@ -1335,7 +1329,7 @@ suite('U1 employee details personal-memory entry', () => {
         });
         await contains(manager, '生效中');
         await manager
-          .getByRole('button', { name: '＋ 新增', exact: true })
+          .getByRole('button', { name: '新增', exact: true })
           .click();
         await f.page
           .getByRole('form', { name: 'Rice · 新增记忆', exact: true })
@@ -1356,7 +1350,7 @@ suite('U1 employee details personal-memory entry', () => {
         manager = f.page.getByRole('region', { name: '个人记忆', exact: true });
         await contains(manager, '生效中');
         await manager
-          .getByRole('button', { name: '＋ 新增', exact: true })
+          .getByRole('button', { name: '新增', exact: true })
           .click();
         await f.page
           .getByRole('form', { name: '流程哥 · 新增记忆', exact: true })
@@ -1514,9 +1508,7 @@ suite('U1 employee details personal-memory entry', () => {
         exact: true,
       });
       await contains(manager, '生效中');
-      await manager
-        .getByRole('button', { name: '＋ 新增', exact: true })
-        .click();
+      await manager.getByRole('button', { name: '新增', exact: true }).click();
       let form = f.page.getByRole('form', {
         name: '流程哥 · 新增记忆',
         exact: true,

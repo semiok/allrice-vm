@@ -1,7 +1,12 @@
 'use client';
 
 import { useState, type ReactNode, type Ref } from 'react';
-import { Button, IconButton } from '@allrice/ui/workbench';
+import {
+  Button,
+  IconButton,
+  WorkbenchQueryProvider,
+  type WorkbenchQueryScope,
+} from '@allrice/ui/workbench';
 import {
   IconArchiveOutlineRegular,
   Tooltip,
@@ -98,6 +103,9 @@ export function useEmployeeSidebarManagement(
   workspace: Workspace | null,
   management?: EmployeeSidebarManagement,
   renderPlugins?: (employeeInstanceId: string, close: () => void) => ReactNode,
+  resolveEmployeeScope?: (
+    employeeInstanceId: string,
+  ) => WorkbenchQueryScope | undefined,
 ) {
   const [showArchive, setShowArchive] = useState(false);
   const [details, setDetails] = useState<{
@@ -143,6 +151,28 @@ export function useEmployeeSidebarManagement(
     onAuthenticationRequired: management?.onAuthenticationRequired,
   });
   if (!workspace || !management) return;
+  const detailsScope =
+    details && !confirmation
+      ? resolveEmployeeScope?.(details.instanceId)
+      : undefined;
+  const detailsDialog =
+    details && !confirmation ? (
+      <EmployeeDetailsDialog
+        open
+        personaOnly
+        scopeId={management.scopeId}
+        workspaceId={workspace.workspaceId}
+        instanceId={details.instanceId}
+        headers={headers}
+        onAuthenticationRequired={management.onAuthenticationRequired}
+        onProfileUpdated={management.onEmployeeChanged}
+        onArchive={setConfirmation}
+        renderPlugins={
+          renderPlugins && ((id) => renderPlugins(id, dismissDetails))
+        }
+        onClose={closeDetails}
+      />
+    ) : null;
   return {
     archive,
     showArchive,
@@ -161,23 +191,14 @@ export function useEmployeeSidebarManagement(
             onClose={() => setShowArchive(false)}
           />
         )}
-        {details && !confirmation && (
-          <EmployeeDetailsDialog
-            open
-            personaOnly
-            scopeId={management.scopeId}
-            workspaceId={workspace.workspaceId}
-            instanceId={details.instanceId}
-            headers={headers}
-            onAuthenticationRequired={management.onAuthenticationRequired}
-            onProfileUpdated={management.onEmployeeChanged}
-            onArchive={setConfirmation}
-            renderPlugins={
-              renderPlugins && ((id) => renderPlugins(id, dismissDetails))
-            }
-            onClose={closeDetails}
-          />
-        )}
+        {detailsDialog &&
+          (detailsScope ? (
+            <WorkbenchQueryProvider scope={detailsScope}>
+              {detailsDialog}
+            </WorkbenchQueryProvider>
+          ) : (
+            detailsDialog
+          ))}
         {confirmation && (
           <EmployeeArchiveConfirmation
             archive={employeeArchive}

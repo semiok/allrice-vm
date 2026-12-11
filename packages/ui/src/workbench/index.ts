@@ -16,6 +16,7 @@ export {
   Dialog,
   DialogBody,
   DialogClose,
+  DialogCloseButton,
   DialogContent,
   DialogDescription,
   DialogFooter,
@@ -46,12 +47,18 @@ export {
 } from './capability-card';
 export {
   createWorkbenchQueryDocument,
+  useOptionalWorkbenchQueryScope,
   useWorkbenchQuery,
   workbenchQueryKey,
   WorkbenchQueryProvider,
   type WorkbenchDocumentIdentity,
+  type WorkbenchKeyPart,
+  type WorkbenchOptimisticWrite,
   type WorkbenchQueryAddress,
   type WorkbenchQueryDocument,
+  type WorkbenchQueryLru,
   type WorkbenchQueryScope,
   type WorkbenchRead,
+  type WorkbenchScopeDenialLevel,
+  type WorkbenchScopeDenialTarget,
 } from './query';

@@ -4,7 +4,11 @@ import type {
   PersonalSkillConfirmResponse,
   PersonalSkillPreviewResponse,
 } from '@allrice/contracts';
-import { Button } from '@deepseek-ai/dsh-client-ui-primitives';
+import { Button } from '@allrice/ui/workbench';
+import {
+  IconCheckOutlineRegular,
+  IconChevronRightOutlineRegular,
+} from '@deepseek-ai/dsh-client-ui-primitives';
 import {
   employeeSkillVersion,
   type EmployeePersonalSkill,
@@ -72,9 +76,7 @@ export function EmployeeSkillConfirmation({
           </Button>
           <Button
             type="button"
-            variant="primary"
-            disabled={pending}
-            aria-busy={pending}
+            loading={pending}
             onClick={(event) => {
               focusEmployeeSkillDialog(event.currentTarget);
               onConfirm();
@@ -103,7 +105,7 @@ export function EmployeeSkillConfirmation({
             {update ? (
               <span className={css.versions}>
                 <span>{employeeSkillVersion(current?.version ?? null)}</span>
-                <span aria-hidden="true">→</span>
+                <IconChevronRightOutlineRegular size={14} aria-hidden="true" />
                 <span>{employeeSkillPreviewVersion(preview)}</span>
               </span>
             ) : (
@@ -189,7 +191,7 @@ export function EmployeeSkillSuccess({
       backLabel={update ? '返回技能详情' : parentBackLabel}
       onBack={onDone}
       footer={
-        <Button type="button" variant="primary" onClick={onDone}>
+        <Button type="button" onClick={onDone}>
           {update ? '返回技能详情' : '完成'}
         </Button>
       }
@@ -197,7 +199,7 @@ export function EmployeeSkillSuccess({
       <div className={css.success}>
         {!result.receipt.unchanged && (
           <span className={css.successMark} aria-hidden="true">
-            ✓
+            <IconCheckOutlineRegular size={24} />
           </span>
         )}
         <h3>
@@ -253,10 +255,9 @@ export function EmployeeSkillRemoval({
           </Button>
           <Button
             type="button"
-            variant="primary"
-            className={css.dangerButton}
-            disabled={pending}
-            aria-busy={pending}
+            variant="outline"
+            tone="danger"
+            loading={pending}
             onClick={(event) => {
               focusEmployeeSkillDialog(event.currentTarget);
               onConfirm();

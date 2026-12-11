@@ -242,7 +242,7 @@ suite('fields retain one native focus owner without a fill jump', () => {
     const page = await browser.newPage({ forcedColors: 'active' });
     try {
       await page.goto(`${origin}/?case=memory&mode=add&theme=light`);
-      await page.getByRole('button', { name: '＋ 新增', exact: true }).click();
+      await page.getByRole('button', { name: '新增', exact: true }).click();
       const field = page.getByRole('dialog').locator('textarea');
       await field.focus();
       await page.keyboard.press('Shift+Tab');

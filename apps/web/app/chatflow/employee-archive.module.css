@@ -11,10 +11,6 @@
   gap: var(--ar-space-3);
 }
 
-.title {
-  font: var(--ar-font-title);
-}
-
 .body {
   padding-block-end: var(--ar-space-6);
 }
