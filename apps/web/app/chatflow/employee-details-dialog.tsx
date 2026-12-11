@@ -84,6 +84,7 @@ interface EmployeeDetailsDialogProps {
   capabilitiesLayer?: EmployeeSkillLayer | null;
   capabilitiesOwner?: boolean;
   personaOnly?: boolean;
+  scopeDenied?: boolean;
   renderPlugins?: (employeeInstanceId: string) => ReactNode;
 }
 
@@ -123,6 +124,7 @@ function EmployeeDetailsReader(
   >(() => {
     if (
       props.organizationView ||
+      props.scopeDenied ||
       !props.instanceId ||
       (!props.personaOnly && props.sceneCatalog) ||
       !queryScope ||
@@ -192,6 +194,29 @@ function EmployeeDetailsReader(
     [],
   );
   useEffect(() => {
+    if (props.organizationView || latestSceneCatalog.current || !queryScope)
+      return;
+    const clearDenied = () => {
+      editRead.current?.abort();
+      editWrite.current?.abort();
+      setEditor(null);
+      setReference(null);
+      setResult({
+        attempt,
+        error:
+          '无法读取这位 AI 员工的当前详情，请重新打开或联系管理员核对配发。',
+      });
+    };
+    if (queryScope.signal.aborted) {
+      clearDenied();
+      return;
+    }
+    queryScope.signal.addEventListener('abort', clearDenied, { once: true });
+    return () => {
+      queryScope.signal.removeEventListener('abort', clearDenied);
+    };
+  }, [attempt, props.organizationView, queryScope]);
+  useEffect(() => {
     const controller = new AbortController();
     if (latestSceneCatalog.current) {
       if (props.reuseSceneSnapshot) latestSceneCatalog.current.ensureLoaded();
@@ -204,6 +229,17 @@ function EmployeeDetailsReader(
     }
     if (!props.instanceId) {
       setResult({ attempt, error: '这位 AI 员工暂不可用，请关闭后重新选择。' });
+      return () => controller.abort();
+    }
+    if (
+      !props.organizationView &&
+      (props.scopeDenied || queryScope?.signal.aborted)
+    ) {
+      setResult({
+        attempt,
+        error:
+          '无法读取这位 AI 员工的当前详情，请重新打开或联系管理员核对配发。',
+      });
       return () => controller.abort();
     }
     const readCurrent = async (signal: AbortSignal) => {

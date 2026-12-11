@@ -75,6 +75,7 @@ function SceneLayer(props: {
       if (!props.blocked) props.onClose();
     },
     Boolean(!props.inline && props.open),
+    { lockScroll: true },
   );
   useCapabilityEscape(
     inline,

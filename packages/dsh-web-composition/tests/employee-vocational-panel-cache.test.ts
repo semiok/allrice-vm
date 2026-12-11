@@ -570,10 +570,15 @@ it('propagates scope-level denial to QueryDocument, notifies empty caches on ext
     employeeInstanceId: empId,
     loginSessionId: '00000000-0000-4000-8000-000000000305',
   };
-  const { queryHub, document, controller } = createTestQueryHub(
-    orgId,
+  const {
+    hub: queryHub,
+    document,
+    controller,
+  } = createTestQueryHub({
+    organizationId: orgId,
     personId,
-  );
+    loginSessionId: s.loginSessionId,
+  });
   const emptyCache = new VocationalPanelCache({ queryHub });
   const listener = vi.fn();
   emptyCache.subscribe(listener);

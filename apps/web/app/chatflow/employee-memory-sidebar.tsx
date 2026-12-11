@@ -262,7 +262,9 @@ function Sidebar(props: Props) {
   const dialogOpen = props.active !== false && Boolean(selected || editing);
   const dialogBlocked = busy || (editing && saving);
   const { ignoreEscape } = useEmployeeDialogKeyboard(dialogOpen);
-  const setLayer = useEmployeeDialogLayer(close, dialogOpen);
+  const setLayer = useEmployeeDialogLayer(close, dialogOpen, {
+    lockScroll: true,
+  });
   const setPopup = useCallback(
     (node: HTMLDivElement | null) => {
       dialogPopup.current = node;

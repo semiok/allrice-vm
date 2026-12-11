@@ -265,6 +265,7 @@ export function createEmployeeMemoryList(
     return done;
   }
   return {
+    signal: owner ?? queryScope?.signal,
     getSnapshot: () => snapshot,
     subscribe(listener: () => void) {
       listeners.add(listener);

@@ -105,7 +105,10 @@ export function useEmployeeSidebarManagement(
   renderPlugins?: (employeeInstanceId: string, close: () => void) => ReactNode,
   resolveEmployeeScope?: (
     employeeInstanceId: string,
-  ) => WorkbenchQueryScope | undefined,
+  ) =>
+    | WorkbenchQueryScope
+    | { scope?: WorkbenchQueryScope; denied?: boolean }
+    | undefined,
 ) {
   const [showArchive, setShowArchive] = useState(false);
   const [details, setDetails] = useState<{
@@ -151,15 +154,23 @@ export function useEmployeeSidebarManagement(
     onAuthenticationRequired: management?.onAuthenticationRequired,
   });
   if (!workspace || !management) return;
-  const detailsScope =
+  const resolvedScope =
     details && !confirmation
       ? resolveEmployeeScope?.(details.instanceId)
       : undefined;
+  const detailsScope: WorkbenchQueryScope | undefined =
+    resolvedScope && 'fetch' in resolvedScope
+      ? resolvedScope
+      : resolvedScope?.scope;
+  const detailsScopeDenied = Boolean(
+    resolvedScope && !('fetch' in resolvedScope) && resolvedScope.denied,
+  );
   const detailsDialog =
     details && !confirmation ? (
       <EmployeeDetailsDialog
         open
         personaOnly
+        scopeDenied={detailsScopeDenied}
         scopeId={management.scopeId}
         workspaceId={workspace.workspaceId}
         instanceId={details.instanceId}

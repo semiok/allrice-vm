@@ -180,23 +180,26 @@ function Manager(props: Props & { writes: MemoryWriteStore }) {
   }, [list, clearDrafts]);
   useLayoutEffect(() => {
     const scopeSignal = queryScope?.signal;
-    const lifeSignal = props.lifetimeSignal;
-    if (scopeSignal?.aborted || lifeSignal?.aborted) {
+    const ownerSignal = props.ownerSignal;
+    const listSignal = props.listSource?.signal;
+    if (scopeSignal?.aborted || ownerSignal?.aborted || listSignal?.aborted) {
       clearPrivate();
       return;
     }
     const onRevoked = () => clearPrivate();
-    scopeSignal?.addEventListener('abort', onRevoked, { once: true });
-    if (lifeSignal && lifeSignal !== scopeSignal) {
-      lifeSignal.addEventListener('abort', onRevoked, { once: true });
+    const signals = new Set<AbortSignal>();
+    if (scopeSignal) signals.add(scopeSignal);
+    if (ownerSignal) signals.add(ownerSignal);
+    if (listSignal) signals.add(listSignal);
+    for (const sig of signals) {
+      sig.addEventListener('abort', onRevoked, { once: true });
     }
     return () => {
-      scopeSignal?.removeEventListener('abort', onRevoked);
-      if (lifeSignal && lifeSignal !== scopeSignal) {
-        lifeSignal.removeEventListener('abort', onRevoked);
+      for (const sig of signals) {
+        sig.removeEventListener('abort', onRevoked);
       }
     };
-  }, [clearPrivate, props.lifetimeSignal, queryScope]);
+  }, [clearPrivate, props.ownerSignal, props.listSource?.signal, queryScope]);
   useLayoutEffect(
     () =>
       ownedDrafts.subscribeDrafts((change) => {
@@ -376,8 +379,8 @@ function Manager(props: Props & { writes: MemoryWriteStore }) {
   const signedOut = props.ownerSignal?.aborted === true;
   const scopeRevoked =
     signedOut ||
-    props.lifetimeSignal?.aborted === true ||
-    queryScope?.signal.aborted === true;
+    queryScope?.signal.aborted === true ||
+    props.listSource?.signal?.aborted === true;
   return (
     <div
       role="region"

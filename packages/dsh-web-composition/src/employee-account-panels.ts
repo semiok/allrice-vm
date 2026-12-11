@@ -299,20 +299,41 @@ export function bindEmployeeAccountPanels(
         }),
       },
     };
+    const workbenchQueries = ctx.get?.('allriceWorkbenchQueries');
+    const employeeScopeTarget = {
+      workspaceId,
+      employeeInstanceId,
+      moduleId: 'employee',
+    };
     let employee = memoryState.get(ownerKey);
+    if (
+      employee &&
+      employee.lifetime.signal.aborted &&
+      workbenchQueries &&
+      !workbenchQueries.document.isDenied(employeeScopeTarget)
+    ) {
+      memoryState.delete(ownerKey);
+      employee = undefined;
+    }
     if (!employee) {
       const lifetime = new AbortController();
       let queryScope: WorkbenchQueryScope | undefined;
-      const workbenchQueries = ctx.get?.('allriceWorkbenchQueries');
       if (!signal.aborted && workbenchQueries) {
-        try {
-          queryScope = workbenchQueries.openEmployeeScope(
-            workspaceId,
-            employeeInstanceId,
-            'employee',
-          );
-        } catch {
-          queryScope = undefined;
+        if (workbenchQueries.document.isDenied(employeeScopeTarget)) {
+          lifetime.abort();
+        } else {
+          try {
+            queryScope = workbenchQueries.openEmployeeScope(
+              workspaceId,
+              employeeInstanceId,
+              'employee',
+            );
+          } catch {
+            queryScope = undefined;
+            if (workbenchQueries.document.isDenied(employeeScopeTarget)) {
+              lifetime.abort();
+            }
+          }
         }
       }
       const memorySignal = AbortSignal.any([
@@ -357,9 +378,7 @@ export function bindEmployeeAccountPanels(
           stopMemoryAccess();
           drafts.clear();
           list.clear();
-          if (memoryState.get(ownerKey) === employee) {
-            memoryState.delete(ownerKey);
-          }
+          lifetime.abort();
         },
         { once: true },
       );

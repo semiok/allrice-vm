@@ -180,14 +180,27 @@ export function EmployeeSidebar({
       : undefined,
     workspace && workbenchQueries
       ? (employeeInstanceId) => {
+          const target = {
+            workspaceId: workspace.workspaceId,
+            employeeInstanceId,
+            moduleId: 'employee',
+          };
+          if (workbenchQueries.document.isDenied(target))
+            return { scope: undefined, denied: true };
           try {
-            return workbenchQueries.openEmployeeScope(
-              workspace.workspaceId,
-              employeeInstanceId,
-              'employee',
-            );
+            return {
+              scope: workbenchQueries.openEmployeeScope(
+                workspace.workspaceId,
+                employeeInstanceId,
+                'employee',
+              ),
+              denied: false,
+            };
           } catch {
-            return undefined;
+            return {
+              scope: undefined,
+              denied: workbenchQueries.document.isDenied(target),
+            };
           }
         }
       : undefined,

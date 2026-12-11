@@ -85,6 +85,7 @@ function employeeWorkflowChanged(scope: Scope) {
 }
 type ReadView = {
   key: string;
+  fetchedAt?: number;
   details?: EmployeeDetails;
   profile?: EmployeeDetailsProfile;
   instance?: EmployeeInstance;
@@ -299,6 +300,7 @@ export function useEmployeeSceneCatalog(input: Scope) {
       ) {
         return {
           key,
+          fetchedAt: cached.fetchedAt,
           loading: false,
           instance: cached.instance,
           details: cached.details,
@@ -487,6 +489,7 @@ export function useEmployeeSceneCatalog(input: Scope) {
       ) {
         setView({
           key,
+          fetchedAt: cached.fetchedAt,
           loading: false,
           instance: cached.instance,
           details: cached.details,
@@ -582,11 +585,12 @@ export function useEmployeeSceneCatalog(input: Scope) {
         // verified directory refresh allows a new action using today's CAS.
         // It does not report a result for the old request or replay it.
         if (input.nativeThreadId && fresh) unresolved.delete(key);
+        const fetchedAt = Date.now();
         if (queryScope && !queryScope.signal.aborted) {
           void queryScope
             .setData<CachedSceneBundle>(catalogCacheKey, {
               nativeThreadId: input.nativeThreadId,
-              fetchedAt: Date.now(),
+              fetchedAt,
               instance,
               details,
               catalog,
@@ -595,6 +599,7 @@ export function useEmployeeSceneCatalog(input: Scope) {
         }
         setView({
           key,
+          fetchedAt,
           loading: false,
           instance,
           details,
@@ -1102,9 +1107,13 @@ export function useEmployeeSceneCatalog(input: Scope) {
     }
   }
   function ensureLoaded() {
+    if (visible.loading) return;
     if (
-      visible.loading ||
-      (visible.catalog && visible.details && !visible.error)
+      visible.catalog &&
+      visible.details &&
+      !visible.error &&
+      visible.fetchedAt !== undefined &&
+      Date.now() - visible.fetchedAt < SCENE_CATALOG_STALE_MS
     )
       return;
     void load();

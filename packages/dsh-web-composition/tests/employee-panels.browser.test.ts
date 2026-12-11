@@ -2204,63 +2204,84 @@ suite('installed native employee panels with synthetic business owner', () => {
       .getByRole('button', { name: '交付成果，5 项新增', exact: true })
       .waitFor({ state: 'visible' });
 
-    // Visit files tab and tag its live DOM section.
+    // Visit files and workflow tabs and tag their kept-alive host DOM nodes.
     await open('files');
     const filesSection = body(page, 'files');
     await filesSection.waitFor({ state: 'visible' });
-    await filesSection.evaluate((node) => {
+    await filesSection.locator('xpath=..').evaluate((node) => {
       node.setAttribute('data-keep-alive-probe', 'files-s0');
+    });
+    await open('workflow');
+    const workflowSection = body(page, 'workflow');
+    await workflowSection.waitFor({ state: 'visible' });
+    await workflowSection.evaluate((node) => {
+      node.setAttribute('data-keep-alive-probe', 'workflow-s0');
     });
     const deliverableReadsBefore = requests.filter((entry) =>
       entry.url.includes('view=deliverables'),
     ).length;
 
-    // Switch to materials tab: files section stays mounted inside a [hidden] wrapper
-    // and triggers ZERO extra deliverable fetches while hidden.
+    // Switch to materials tab: visited wrappers & workflow section stay mounted
+    // inside [hidden] with ZERO extra deliverable fetches while hidden.
     await open('materials');
     const materialsSection = body(page, 'materials');
     await materialsSection.waitFor({ state: 'visible' });
-    await materialsSection.evaluate((node) => {
+    await materialsSection.locator('xpath=..').evaluate((node) => {
       node.setAttribute('data-keep-alive-probe', 'materials-s0');
     });
-    const hiddenFiles = page.locator(
-      'section[aria-label="交付成果"][data-keep-alive-probe="files-s0"]',
-    );
+    const hiddenFiles = page.locator('[data-keep-alive-probe="files-s0"]');
     expect(await hiddenFiles.count()).toBe(1);
     expect(
-      await hiddenFiles.evaluate((node) => Boolean(node.closest('[hidden]'))),
+      await hiddenFiles.evaluate((node) => node.hasAttribute('hidden')),
+    ).toBe(true);
+    const hiddenWorkflow = page.locator(
+      'section[aria-label="能力"][data-keep-alive-probe="workflow-s0"]',
+    );
+    expect(await hiddenWorkflow.count()).toBe(1);
+    expect(
+      await hiddenWorkflow.evaluate((node) =>
+        Boolean(node.closest('[hidden]')),
+      ),
     ).toBe(true);
     expect(
       requests.filter((entry) => entry.url.includes('view=deliverables'))
         .length,
     ).toBe(deliverableReadsBefore);
 
-    // Switch back to files tab: the exact same DOM node becomes visible without remount.
+    // Switch back to files tab: the exact same kept-alive wrapper becomes visible without remount.
     await open('files');
     await filesSection.waitFor({ state: 'visible' });
     expect(await hiddenFiles.count()).toBe(1);
     expect(
-      await hiddenFiles.evaluate((node) => Boolean(node.closest('[hidden]'))),
+      await hiddenFiles.evaluate((node) => node.hasAttribute('hidden')),
     ).toBe(false);
     const hiddenMaterials = page.locator(
-      'section[aria-label="企业资料"][data-keep-alive-probe="materials-s0"]',
+      '[data-keep-alive-probe="materials-s0"]',
     );
     expect(await hiddenMaterials.count()).toBe(1);
     expect(
-      await hiddenMaterials.evaluate((node) =>
-        Boolean(node.closest('[hidden]')),
-      ),
+      await hiddenMaterials.evaluate((node) => node.hasAttribute('hidden')),
     ).toBe(true);
 
-    // Switching to another session disposes kept-alive DOM subtrees immediately.
+    // Closing the files tab disposes its kept-alive DOM wrapper immediately.
+    await page
+      .getByRole('tab', { name: /交付成果/ })
+      .getByRole('button', { name: '关闭', exact: true })
+      .click();
+    await expect
+      .poll(async () =>
+        page.locator('[data-keep-alive-probe="files-s0"]').count(),
+      )
+      .toBe(0);
+
+    // Switching to another session hides retained background views (zero visible s0 probes).
     await command('openSession', sessions[1]!);
     await expect
-      .poll(
-        async () =>
-          (await page.locator('[data-keep-alive-probe="files-s0"]').count()) +
-          (await page
-            .locator('[data-keep-alive-probe="materials-s0"]')
-            .count()),
+      .poll(async () =>
+        page
+          .locator('[data-keep-alive-probe$="-s0"]')
+          .filter({ visible: true })
+          .count(),
       )
       .toBe(0);
   });

@@ -108,13 +108,11 @@ export function observeBrandMediaGrant(
       return;
     }
     opening.addEventListener('abort', aborted, { once: true });
+    let ready = false;
     function unavailable(error: unknown) {
       cleanup();
-      if (typeof window !== 'undefined') {
+      if (ready && typeof window !== 'undefined') {
         window.dispatchEvent(new Event(employeePluginDirectoryChanged));
-        window.dispatchEvent(
-          new Event(employeePluginGrantChanged(target.scope)),
-        );
       }
       revoke();
       reject(error);
@@ -122,6 +120,7 @@ export function observeBrandMediaGrant(
     void createEmployeeBrandMediaClient(target)
       .observe(
         () => {
+          ready = true;
           cleanup();
           resolve();
         },

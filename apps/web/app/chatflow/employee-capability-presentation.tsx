@@ -6,7 +6,6 @@ import {
   IconChevronLeftOutlineRegular,
   IconChevronRightOutlineRegular,
   IconCloseOutlineRegular,
-  IconPlusOutlineRegular,
   IconRightUpOutlineRegular,
 } from '@deepseek-ai/dsh-client-ui-primitives';
 import css from './employee-capability-presentation.module.css';
@@ -26,7 +25,20 @@ export function EmployeeCapabilityAddButton({
       variant="outline"
       className={css.add}
       disabled={disabled}
-      startIcon={<IconPlusOutlineRegular size={14} aria-hidden="true" />}
+      startIcon={
+        <svg
+          width="14"
+          height="14"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.75"
+          strokeLinecap="round"
+          aria-hidden="true"
+        >
+          <path d="M12 5v14M5 12h14" />
+        </svg>
+      }
       onClick={onClick}
     >
       {children}

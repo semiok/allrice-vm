@@ -254,6 +254,8 @@ function EmployeePublicationPanel({
   );
 }
 
+const deniedAbortSignal = AbortSignal.abort();
+
 function employeePanelView(
   {
     binding,
@@ -374,6 +376,33 @@ function employeePanelView(
       );
       const selection = snapshot.publicationManagement;
       const { viewerId, workspaceId, headers } = snapshot.files;
+      const workflowQuery = (() => {
+        const queries = ctx.get?.('allriceWorkbenchQueries');
+        if (!selection?.threadId || !queries || signal.aborted)
+          return { queryScope: undefined, denied: false };
+        const scopeTarget = {
+          workspaceId,
+          employeeInstanceId: selection.employeeInstanceId,
+          moduleId: 'employee',
+        };
+        if (queries.document.isDenied(scopeTarget))
+          return { queryScope: undefined, denied: true };
+        try {
+          return {
+            queryScope: queries.openEmployeeScope(
+              workspaceId,
+              selection.employeeInstanceId,
+              'employee',
+            ),
+            denied: false,
+          };
+        } catch {
+          return {
+            queryScope: undefined,
+            denied: queries.document.isDenied(scopeTarget),
+          };
+        }
+      })();
       return (
         <EmployeeCapabilitiesPanel
           {...props}
@@ -394,21 +423,9 @@ function employeePanelView(
                   ...headers,
                   'x-allrice-expected-viewer-id': viewerId,
                 }}
-                signal={signal}
+                signal={workflowQuery.denied ? deniedAbortSignal : signal}
                 ownerSignal={binding.signal}
-                queryScope={(() => {
-                  const queries = ctx.get?.('allriceWorkbenchQueries');
-                  if (!queries || signal.aborted) return undefined;
-                  try {
-                    return queries.openEmployeeScope(
-                      workspaceId,
-                      selection.employeeInstanceId,
-                      'employee',
-                    );
-                  } catch {
-                    return undefined;
-                  }
-                })()}
+                queryScope={workflowQuery.queryScope}
                 onStart={async (scene, requireCurrent) => {
                   current();
                   const native = ctx.sessions.binding(sessionId);
