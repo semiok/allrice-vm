@@ -2599,6 +2599,7 @@ export async function linkFileToSession(input: {
     },
     '3.x',
   );
+  const excludeScienceDrafts = await scienceReceiptSchemaReady(sql);
   const rows = await sql<{ id: string }[]>`
     insert into allrice_file_references (
       organization_id, workspace_id, object_id, session_id, owner_id, file_name
@@ -2620,6 +2621,11 @@ export async function linkFileToSession(input: {
       and not exists(select 1 from allrice_knowledge_revisions retained where retained.file_object_id=o.id)
       and not exists(select 1 from allrice_company_asset_materials reserved where reserved.object_id=o.id)
       and not exists(select 1 from allrice_company_run_assets reserved where reserved.material_object_id=o.id)
+      ${
+        excludeScienceDrafts
+          ? sql`and not exists(select 1 from allrice_science_delivery_receipts science where science.organization_id=o.organization_id and science.workspace_id=o.workspace_id and science.draft_object_id=o.id and science.deliverable_version_id is null)`
+          : sql``
+      }
     on conflict (object_id, session_id) do nothing
     returning object_id as id
   `;

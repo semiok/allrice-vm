@@ -829,14 +829,19 @@ export async function readCommittedScienceDeliveryReceipts(
   return result;
 }
 
+function requireUserActorId(context: RequestContext): string {
+  if (context.actor.type !== 'user' || !context.sessionId)
+    throw new DataAccessError('authentication_required');
+  return UuidSchema.parse(context.actor.id).toLowerCase();
+}
+
 async function requireLiveMemberPrincipal(
   context: RequestContext,
   workspaceId: string,
   sql: Sql,
   lockForWrite: boolean,
 ) {
-  if (context.actor.type !== 'user' || !context.sessionId)
-    throw new DataAccessError('authentication_required');
+  requireUserActorId(context);
   if (
     context.workspaceId !== null &&
     context.workspaceId.toLowerCase() !== workspaceId.toLowerCase()
@@ -874,8 +879,8 @@ export async function listScienceDeliveryReceiptsForThread(
   },
   database: Db = getDatabase(),
 ): Promise<ScienceDeliveryReceiptDetail[]> {
+  const ownerId = requireUserActorId(context);
   const organizationId = UuidSchema.parse(context.organizationId).toLowerCase();
-  const ownerId = UuidSchema.parse(context.actor.id).toLowerCase();
   const workspaceId = UuidSchema.parse(input.workspaceId).toLowerCase();
   const employeeInstanceId = UuidSchema.parse(
     input.employeeInstanceId,
@@ -957,8 +962,8 @@ export async function getScienceDeliveryReceipt(
   },
   database: Db = getDatabase(),
 ): Promise<ScienceDeliveryReceiptDetail> {
+  const ownerId = requireUserActorId(context);
   const organizationId = UuidSchema.parse(context.organizationId).toLowerCase();
-  const ownerId = UuidSchema.parse(context.actor.id).toLowerCase();
   const workspaceId = UuidSchema.parse(input.workspaceId).toLowerCase();
   const employeeInstanceId = UuidSchema.parse(
     input.employeeInstanceId,
@@ -1038,8 +1043,8 @@ export async function applyScienceGateOverride(
   rawInput: unknown,
   database: Db = getDatabase(),
 ): Promise<ScienceGateOverrideResult> {
+  const ownerId = requireUserActorId(context);
   const organizationId = UuidSchema.parse(context.organizationId).toLowerCase();
-  const ownerId = UuidSchema.parse(context.actor.id).toLowerCase();
   const employeeInstanceId = UuidSchema.parse(
     panelEmployeeInstanceIdInput,
   ).toLowerCase();

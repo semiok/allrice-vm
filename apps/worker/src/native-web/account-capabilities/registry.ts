@@ -261,6 +261,13 @@ export function createAccountEmployeeToolRegistry(ctx: Context) {
         definition !== undefined && ctx.tools.get('web_search') === definition
       );
     },
+    hasScienceProxy() {
+      const definition = admitted.get('materials_project_query');
+      return (
+        definition !== undefined &&
+        ctx.tools.get('materials_project_query') === definition
+      );
+    },
   };
 }
 

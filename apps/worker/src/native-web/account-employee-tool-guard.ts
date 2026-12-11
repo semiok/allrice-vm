@@ -206,8 +206,9 @@ function withoutHumanAccountTools(
 }
 
 export const accountEmployeeToolPromptProof =
-  'account-employee-tool-prompt-v17';
+  'account-employee-tool-prompt-v18';
 export const accountWebSearchProof = 'account-managed-web-search-v1';
+export const accountScienceProxyProof = 'account-managed-science-proxy-v1';
 
 /** An ordinary activation carries its original grant only for the lifetime
  * of the exact live native child. Team mounts have their own authority. */
@@ -3850,5 +3851,6 @@ export async function installAccountEmployeeTools(
     admitScienceProxyTool: registry.admitScienceProxyTool,
     prepareTeamModelRequest,
     hasManagedWebSearch: registry.hasManagedWebSearch,
+    hasScienceProxy: registry.hasScienceProxy,
   };
 }

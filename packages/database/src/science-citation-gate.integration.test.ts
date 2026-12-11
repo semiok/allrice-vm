@@ -8,6 +8,7 @@ import {
 import * as database from './core/client.ts';
 import { lockWorkspaceStorageQuota } from './core/storage-quota.ts';
 import {
+  DataAccessError,
   completeStorageDelete,
   getStoredFile,
   prepareStorageDelete,
@@ -784,6 +785,27 @@ suite('4.2.5 L1 science citation gate PostgreSQL integration (0281)', () => {
       expect(replayEvalSpy).not.toHaveBeenCalled();
       expect(replayedWarn.outcome).toBe('warn_draft');
       expect(replayedWarn.receipts[0]?.id).toBe(receipt.id);
+
+      // Non-user service actor with non-UUID actor.id fails with DataAccessError('authentication_required'), not ZodError (P2-2).
+      const serviceActorError = await applyScienceGateOverride(
+        {
+          ...env.context,
+          actor: { type: 'worker', id: 'worker-daemon' },
+        },
+        env.owner.employeeInstanceId,
+        receipt.id,
+        {
+          workspaceId: env.owner.workspaceId,
+          candidateDigest: receipt.candidateDigest,
+          warningIds: warnIds,
+          reason: 'Service actor should be rejected with auth error',
+        },
+        db,
+      ).catch((error: unknown) => error);
+      expect(serviceActorError).toBeInstanceOf(DataAccessError);
+      expect(serviceActorError).toMatchObject({
+        code: 'authentication_required',
+      });
 
       // Cross-tenant override attempt fails closed with receipt_not_found (no existence leak).
       await expect(

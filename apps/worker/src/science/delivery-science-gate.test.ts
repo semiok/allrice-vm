@@ -546,6 +546,31 @@ describe('delivery-science-gate', () => {
     for (const wid of directBudget.summary.warningIds) {
       expect(wid.length).toBeLessThanOrEqual(120);
     }
+    // Regression [P1-2]: Report DOIs with ?query/#fragment, Markdown bold/italic,
+    // and adjacent CJK punctuation MUST strip delimiters and never false-block!
+    const cjkAndQueryExtracted = await extractScienceDeliveryArtifacts(
+      [
+        makeFile(
+          '/work/cjk-report.md',
+          Buffer.from(
+            [
+              '参考文献：见 **https://doi.org/10.1038/s41586-020-2649-2?utm_source=allrice#fig2**。',
+              '另见（doi:10.1103/PhysRevB.100.014101），以及 _https://doi.org/10.1002/adma_202000001_；',
+              '还有 [SICI](https://doi.org/10.1002/(SICI)1521-3773(1999)38:1#top)。',
+            ].join('\n'),
+          ),
+          'markdown',
+        ),
+      ],
+      new AbortController().signal,
+    );
+    expect(cjkAndQueryExtracted.citations.map((c) => c.doi)).toEqual([
+      '10.1038/s41586-020-2649-2',
+      '10.1002/adma_202000001',
+      '10.1002/(sici)1521-3773(1999)38:1',
+      '10.1103/physrevb.100.014101',
+    ]);
+
     expect(() =>
       ScienceGateEvaluationSchema.parse({
         packId: MATERIALS_SCIENCE_PACK_ID,

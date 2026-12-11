@@ -50,6 +50,7 @@ import {
 import { accountGuestProviderProof } from '../account-terminal-provider.js';
 import {
   accountEmployeeToolPromptProof,
+  accountScienceProxyProof,
   accountWebSearchProof,
 } from '../account-employee-tool-guard.js';
 import { waitForPromptFact } from '../prompt-observation.js';
@@ -93,8 +94,11 @@ export async function requireAccountGuestProviders(
   webSearchEnabled?: boolean,
   requiredModelSync?: typeof accountModelSyncCapability,
   rootRoutingMatches = true,
+  scienceProxyEnabled?: boolean,
 ) {
   const webSearch = 'webSearch' in evidence ? evidence.webSearch : undefined;
+  const scienceProxy =
+    'scienceProxy' in evidence ? evidence.scienceProxy : undefined;
   if (
     'providers' in evidence &&
     evidence.providers === accountGuestProviderProof &&
@@ -105,7 +109,10 @@ export async function requireAccountGuestProviders(
     (webSearchEnabled === undefined ||
       webSearch === (webSearchEnabled ? accountWebSearchProof : undefined)) &&
     (requiredModelSync === undefined ||
-      ('modelSync' in evidence && evidence.modelSync === requiredModelSync))
+      ('modelSync' in evidence && evidence.modelSync === requiredModelSync)) &&
+    (scienceProxyEnabled === undefined ||
+      scienceProxy ===
+        (scienceProxyEnabled ? accountScienceProxyProof : undefined))
   )
     return;
   // A retained Host may precede this Worker. Join only the authenticated
@@ -282,6 +289,7 @@ export function createAccountHostLifecycle(
           ? accountModelSyncCapability
           : undefined,
         rootRoutingMatches,
+        entry.adapter?.materialsScienceEnabled === true,
       );
       if (pickerEnabled && !modelSyncFence) throw unavailable();
       const goalAvailable = z

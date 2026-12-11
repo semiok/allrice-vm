@@ -111,7 +111,7 @@ export type NormalizedDoiResult =
  */
 export function normalizeDoi(rawInput: string): NormalizedDoiResult {
   const raw = rawInput.trim();
-  if (!raw || raw.length > 256) return { valid: false, raw };
+  if (!raw || raw.length > 2048) return { valid: false, raw };
   const hadUrlPrefix = /^https?:\/\/(?:dx\.)?doi\.org\//i.test(raw);
   let cleaned = raw
     .replace(/^https?:\/\/(?:dx\.)?doi\.org\//i, '')
@@ -121,6 +121,7 @@ export function normalizeDoi(rawInput: string): NormalizedDoiResult {
   if (hadUrlPrefix) {
     cleaned = cleaned.replace(/[?#].*$/, '').trim();
   }
+  if (!cleaned || cleaned.length > 256) return { valid: false, raw };
   // Decode percent-encoded slashes/punctuation once so %2F is never double-encoded to %252f.
   if (cleaned.includes('%')) {
     try {
@@ -129,10 +130,11 @@ export function normalizeDoi(rawInput: string): NormalizedDoiResult {
       return { valid: false, raw };
     }
   }
-  // Strip trailing sentence punctuation and unmatched closing parentheses while
-  // preserving balanced chemistry/SICI parentheses like 10.1002/(SICI)...(1999)...
+  // Strip trailing sentence, Markdown emphasis, and CJK punctuation plus
+  // unmatched closing parentheses while preserving balanced chemistry/SICI
+  // parentheses like 10.1002/(SICI)...(1999)...
   for (;;) {
-    if (/[.,;]$/.test(cleaned)) {
+    if (/[.,;:*_~。，；：、！？）】》」』”’]$/.test(cleaned)) {
       cleaned = cleaned.slice(0, -1);
       continue;
     }
@@ -163,10 +165,14 @@ export function normalizeDoi(rawInput: string): NormalizedDoiResult {
     .split('/')
     .map((segment) => encodeURIComponent(segment))
     .join('/');
+  const url = `https://doi.org/${canonicalPath}`;
+  if (url.length > 512) {
+    return { valid: false, raw };
+  }
   return {
     valid: true,
     doi: normalized,
-    url: `https://doi.org/${canonicalPath}`,
+    url,
   };
 }
 

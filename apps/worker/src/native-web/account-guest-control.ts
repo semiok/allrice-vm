@@ -24,6 +24,7 @@ import { isDeepStrictEqual } from 'node:util';
 import {
   accountEmployeePresetTools,
   accountEmployeeToolPromptProof,
+  accountScienceProxyProof,
   accountWebSearchProof,
   createAccountSubagentAuthority,
   installAccountEmployeeTools,
@@ -1001,6 +1002,7 @@ export async function apply(ctx: Context, config: Configuration) {
     admitScienceProxyTool,
     prepareTeamModelRequest,
     hasManagedWebSearch,
+    hasScienceProxy,
   } = await installAccountEmployeeTools(ctx, {
     antCollab: ant,
     brandMedia,
@@ -1244,6 +1246,9 @@ export async function apply(ctx: Context, config: Configuration) {
       toolPrompt: accountEmployeeToolPromptProof,
       ...(hasManagedWebSearch() && {
         webSearch: accountWebSearchProof,
+      }),
+      ...(hasScienceProxy() && {
+        scienceProxy: accountScienceProxyProof,
       }),
       providers:
         readAntBusy &&

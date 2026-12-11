@@ -31,8 +31,9 @@ const SECRET_KEY_PATTERN =
 // Allow balanced parentheses inside DOIs (e.g. Wiley SICI DOIs); normalizeDoi trims
 // unmatched trailing ')' from Markdown links `[text](https://doi.org/...)`.
 const REPORT_DOI_URL_PATTERN =
-  /https?:\/\/(?:dx\.)?doi\.org\/(10\.\d{4,9}\/[^\s\]}>,"'`]+)/gi;
-const REPORT_DOI_PREFIX_PATTERN = /\bdoi:\s*(10\.\d{4,9}\/[^\s\]}>,"'`]+)/gi;
+  /https?:\/\/(?:dx\.)?doi\.org\/(10\.\d{4,9}\/[^\s\]}>,"'`*~\u3000-\u303f\uff00-\uffef]+)/gi;
+const REPORT_DOI_PREFIX_PATTERN =
+  /\bdoi:\s*(10\.\d{4,9}\/[^\s\]}>,"'`*~\u3000-\u303f\uff00-\uffef]+)/gi;
 const STRUCTURAL_DOI_STRING =
   /^(?:https?:\/\/(?:dx\.)?doi\.org\/|doi:\s*)?10\.\d{4,9}\//i;
 const DEDICATED_CITATION_JSON_FILES = new Set([
@@ -359,7 +360,7 @@ function extractReportTextDois(
     pattern.lastIndex = 0;
     let match: RegExpExecArray | null;
     while ((match = pattern.exec(text)) !== null) {
-      const candidate = match[1];
+      const candidate = match[0];
       if (!candidate) continue;
       const parsed = normalizeDoi(candidate);
       if (!parsed.valid || seen.has(parsed.doi)) continue;
