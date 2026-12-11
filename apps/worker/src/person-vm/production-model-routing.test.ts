@@ -9,6 +9,7 @@ import {
 import { createServer } from 'node:http';
 import { randomUUID } from 'node:crypto';
 import { afterEach, expect, it, vi } from 'vitest';
+import { ACCOUNT_OPENAI_SOL_HIGH } from '@allrice/contracts';
 import type * as Database from '@allrice/database';
 import {
   classifyDeepSeek,
@@ -861,3 +862,260 @@ it('uses native Chat and Responses adapters with one metering owner and joins on
     ),
   ).resolves.toMatch(/^model-pools-stopped:[0-9a-f]{64}$/);
 }, 15_000);
+
+it('offers official Sol High to every account without openAiSolHigh, ignores deprecated allowlists, and preserves pin/revocation/provider guards', async () => {
+  const api = ACCOUNT_OPENAI_SOL_HIGH;
+  const base = modelBinding();
+  const foreign = {
+    ...base.vm,
+    organizationId: randomUUID(),
+    personId: randomUUID(),
+  };
+  const signal = new AbortController().signal;
+  const images = async () => {
+    throw new Error('fixture does not read images');
+  };
+  const officialRoute = {
+    id: 'official-sol',
+    provider: api.provider,
+    model: api.model,
+    protocol: 'responses' as const,
+    search: true,
+  };
+  const officialCall = (vm: typeof base.vm): ModelCallBinding => ({
+    ...base,
+    vm,
+    provider: api.provider,
+    model: api.model,
+    native: { ...base.native, attemptKind: 'assistant' },
+    accountModelSelection: {
+      connectionId: api.connectionId,
+      reasoningEffort: api.reasoningEffort,
+    },
+  });
+
+  vi.stubEnv('ALLRICE_OPENAI_API_KEY', openAiKey);
+  vi.stubEnv('ALLRICE_DEEPSEEK_API_KEY', deepSeekKey);
+  vi.stubEnv('ALLRICE_DSH_MODEL_PROVIDER', 'openai-codex');
+  vi.stubEnv('ALLRICE_DSH_MODEL_REVOCATIONS_FILE', undefined);
+
+  // Rolling-upgrade: deprecated openAiSolHigh (populated or empty) is accepted
+  // without failing boot and never excludes unlisted accounts.
+  for (const deprecated of [
+    [{ organizationId: base.vm.organizationId, personId: base.vm.personId }],
+    [],
+    undefined,
+  ]) {
+    vi.stubEnv(
+      'ALLRICE_DSH_MODEL_ROUTES',
+      JSON.stringify({
+        routes: [
+          officialRoute,
+          { id: 'chat', ...modelRoutes.chat, protocol: 'chat' },
+        ],
+        rules: [
+          {
+            organizationId: base.vm.organizationId,
+            personId: base.vm.personId,
+            route: 'chat',
+            scope: 'root',
+          },
+        ],
+        ...(deprecated === undefined ? {} : { openAiSolHigh: deprecated }),
+      }),
+    );
+    const routing = await createProductionModelRouting(
+      signal,
+      'official-rolling-fixture',
+      images,
+      { accountHost: true },
+    );
+    cleanups.push(routing.close);
+    expect(routing.offersOpenAiSolHigh(base.vm)).toBe(true);
+    expect(routing.offersOpenAiSolHigh(foreign)).toBe(true);
+    const foreignCatalog = await routing.guestCatalog(foreign, signal);
+    expect(foreignCatalog?.models).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ provider: api.provider, model: api.model }),
+      ]),
+    );
+    expect(routing.matches(officialCall(foreign))).toBe(true);
+    // Scoped root pin still overrides account selection for the pinned user.
+    expect(routing.matches(officialCall(base.vm))).toBe(false);
+    // Non-accountHost never exposes official Sol High even with officialRouteId
+    // and even when another scoped rule makes guestCatalog non-empty.
+    const nonAccount = await createProductionModelRouting(
+      signal,
+      'official-non-account-fixture',
+      images,
+      { accountHost: false },
+    );
+    cleanups.push(nonAccount.close);
+    expect(nonAccount.offersOpenAiSolHigh(foreign)).toBe(false);
+    expect(nonAccount.offersOpenAiSolHigh(base.vm)).toBe(false);
+    expect(await nonAccount.guestCatalog(foreign, signal)).toBeUndefined();
+    const nonAccountBaseCatalog = await nonAccount.guestCatalog(
+      base.vm,
+      signal,
+    );
+    expect(
+      nonAccountBaseCatalog?.models.some(
+        ({ provider }) => provider === api.provider,
+      ),
+    ).toBe(false);
+  }
+
+  // Stale deprecated openAiSolHigh without an official route boots cleanly and
+  // does not enable official Sol High.
+  vi.stubEnv(
+    'ALLRICE_DSH_MODEL_ROUTES',
+    JSON.stringify({
+      routes: [{ id: 'chat', ...modelRoutes.chat, protocol: 'chat' }],
+      rules: [],
+      openAiSolHigh: [
+        { organizationId: base.vm.organizationId, personId: base.vm.personId },
+      ],
+    }),
+  );
+  const withoutOfficial = await createProductionModelRouting(
+    signal,
+    'stale-deprecated-field',
+    images,
+    { accountHost: true },
+  );
+  cleanups.push(withoutOfficial.close);
+  expect(withoutOfficial.offersOpenAiSolHigh(base.vm)).toBe(false);
+  expect(withoutOfficial.matches(officialCall(base.vm))).toBe(false);
+
+  // Official route without search: true does not activate officialRouteId.
+  vi.stubEnv(
+    'ALLRICE_DSH_MODEL_ROUTES',
+    JSON.stringify({
+      routes: [
+        {
+          id: 'non-search-sol',
+          provider: api.provider,
+          model: api.model,
+          protocol: 'responses',
+        },
+      ],
+      rules: [],
+    }),
+  );
+  const withoutSearch = await createProductionModelRouting(
+    signal,
+    'non-search-sol-fixture',
+    images,
+    { accountHost: true },
+  );
+  cleanups.push(withoutSearch.close);
+  expect(withoutSearch.offersOpenAiSolHigh(foreign)).toBe(false);
+  expect(withoutSearch.matches(officialCall(foreign))).toBe(false);
+
+  // Missing API key keeps Worker bootable on Codex while hiding official Sol High.
+  vi.stubEnv('ALLRICE_OPENAI_API_KEY', undefined);
+  vi.stubEnv(
+    'ALLRICE_DSH_MODEL_ROUTES',
+    JSON.stringify({ routes: [officialRoute], rules: [] }),
+  );
+  const missingKey = await createProductionModelRouting(
+    signal,
+    'missing-key-official-fixture',
+    images,
+    { accountHost: true },
+  );
+  cleanups.push(missingKey.close);
+  expect(missingKey.offersOpenAiSolHigh(foreign)).toBe(false);
+  expect(missingKey.matches(officialCall(foreign))).toBe(false);
+  expect(
+    (await missingKey.guestCatalog(foreign, signal))?.models.some(
+      ({ provider }) => provider === api.provider,
+    ),
+  ).toBe(false);
+
+  // Provider mutual exclusion still rejects official route when default is openai,
+  // both with and without deprecated openAiSolHigh.
+  vi.stubEnv('ALLRICE_OPENAI_API_KEY', openAiKey);
+  vi.stubEnv('ALLRICE_DSH_MODEL_PROVIDER', 'openai');
+  vi.stubEnv('ALLRICE_DSH_OPENAI_MODEL', 'gpt-4.1-mini');
+  for (const candidate of [
+    { routes: [officialRoute], rules: [] },
+    {
+      routes: [officialRoute],
+      rules: [],
+      openAiSolHigh: [
+        { organizationId: base.vm.organizationId, personId: base.vm.personId },
+      ],
+    },
+  ]) {
+    vi.stubEnv('ALLRICE_DSH_MODEL_ROUTES', JSON.stringify(candidate));
+    await expect(
+      createProductionModelRouting(signal, 'provider-mismatch', images, {
+        accountHost: true,
+      }),
+    ).rejects.toMatchObject({ code: 'BINDING_INVALID' });
+  }
+
+  // Malformed or extra-field deprecated openAiSolHigh still fails closed.
+  vi.stubEnv('ALLRICE_DSH_MODEL_PROVIDER', 'openai-codex');
+  vi.stubEnv('ALLRICE_DSH_OPENAI_MODEL', undefined);
+  for (const invalidOpenAiSolHigh of [
+    [openAiKey],
+    [{ organizationId: openAiKey, personId: base.vm.personId }],
+    [
+      {
+        organizationId: base.vm.organizationId,
+        personId: base.vm.personId,
+        extra: true,
+      },
+    ],
+  ]) {
+    vi.stubEnv(
+      'ALLRICE_DSH_MODEL_ROUTES',
+      JSON.stringify({
+        routes: [officialRoute],
+        rules: [],
+        openAiSolHigh: invalidOpenAiSolHigh,
+      }),
+    );
+    await expect(
+      createProductionModelRouting(signal, 'invalid-deprecated-field', images, {
+        accountHost: true,
+      }),
+    ).rejects.toMatchObject({ code: 'BINDING_INVALID' });
+  }
+
+  // Revoking the official route ID via revocations file immediately withdraws it
+  // for every account.
+  const directory = await mkdtemp(join(tmpdir(), 'allrice-official-revoke-'));
+  cleanups.push(() => rm(directory, { recursive: true, force: true }));
+  const revocationPath = join(directory, 'revocations.json');
+  await writeFile(revocationPath, JSON.stringify([]), { mode: 0o600 });
+  vi.stubEnv('ALLRICE_DSH_MODEL_REVOCATIONS_FILE', revocationPath);
+  vi.stubEnv(
+    'ALLRICE_DSH_MODEL_ROUTES',
+    JSON.stringify({ routes: [officialRoute], rules: [] }),
+  );
+  const revocable = await createProductionModelRouting(
+    signal,
+    'revocable-official-fixture',
+    images,
+    { accountHost: true },
+  );
+  cleanups.push(revocable.close);
+  expect(revocable.offersOpenAiSolHigh(foreign)).toBe(true);
+  const staged = revocationPath + '.next';
+  await writeFile(staged, JSON.stringify(['official-sol']), {
+    mode: 0o600,
+    flag: 'wx',
+  });
+  await rename(staged, revocationPath);
+  await expect
+    .poll(() => revocable.offersOpenAiSolHigh(foreign), { timeout: 5_000 })
+    .toBe(false);
+  expect(revocable.offersOpenAiSolHigh(base.vm)).toBe(false);
+  expect(revocable.matches(officialCall(foreign))).toBe(false);
+  await expect(
+    revocable.assertCurrent(officialCall(foreign), signal),
+  ).rejects.toMatchObject({ code: 'BINDING_INVALID' });
+});

@@ -59,6 +59,9 @@ const routesSchema = z
           .strict(),
       )
       .max(512),
+    // Deprecated rolling-upgrade field: accepted (bounded UUID pairs, including
+    // an empty array) so existing Worker plists still boot before cleanup, then
+    // discarded and never used to filter organizations or people.
     openAiSolHigh: z
       .array(
         z.strictObject({
@@ -66,7 +69,6 @@ const routesSchema = z
           personId: z.string().uuid(),
         }),
       )
-      .min(1)
       .max(512)
       .optional(),
   })
@@ -112,7 +114,6 @@ export function readConfig() {
         new Set(config.routes.map(({ id }) => id)).size !==
           config.routes.length ||
         config.routes.some(({ id }) => id === 'default') ||
-        Boolean(config.openAiSolHigh) !== Boolean(official) ||
         config.rules.some(
           (rule) =>
             rule.route === official?.id ||
@@ -132,7 +133,8 @@ export function readConfig() {
         )
       )
         throw new Error();
-      return { ...config, officialRouteId: official?.id };
+      const { routes, rules } = config;
+      return { routes, rules, officialRouteId: official?.id };
     } catch {
       // The original input might contain mistakenly pasted secrets.
     }

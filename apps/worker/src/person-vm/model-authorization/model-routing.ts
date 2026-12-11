@@ -295,20 +295,18 @@ export async function createProductionModelRouting(
       );
     }
     const api = ACCOUNT_OPENAI_SOL_HIGH;
-    const official = config?.openAiSolHigh && runtimeFor(api);
+    const official = config?.officialRouteId ? runtimeFor(api) : undefined;
     function offersOpenAiSolHigh(binding: VmOwner) {
+      // Every authenticated account receives the official OpenAI route whenever
+      // it is configured and credential-current; no per-person allowlist applies.
+      void binding;
       return Boolean(
         accountModelSelection &&
         official &&
         !retired.has(official) &&
         !official.revoked.aborted &&
         'credentialCurrent' in official &&
-        official.credentialCurrent() &&
-        config?.openAiSolHigh?.some(
-          ({ organizationId, personId }) =>
-            organizationId === binding.organizationId &&
-            personId === binding.personId,
-        ),
+        official.credentialCurrent(),
       );
     }
     function matches(call: ModelCallBinding) {
