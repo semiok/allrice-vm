@@ -36,7 +36,7 @@ async function smoke({
         saved = JSON.parse(init.body as string).appearance;
       return Response.json({ preferences: { appearance: saved } });
     }
-    if (path === '/chatflow') return new Response(chatflow(saved));
+    if (path === '/chatflow/4.0') return new Response(chatflow(saved));
     if (path === '/login') return new Response(login);
     throw new Error(`Unexpected request: ${path}`);
   };
@@ -87,7 +87,7 @@ describe('appearance HTTP smoke', () => {
             `<div ${attributes}>Visible</div>${defaults}${workspace(choice)}`,
           ),
       }),
-    ).rejects.toThrow('/chatflow first paint');
+    ).rejects.toThrow('/chatflow/4.0 first paint');
   });
 
   it('rejects an employee script after the first visible content', async () => {
@@ -96,7 +96,7 @@ describe('appearance HTTP smoke', () => {
         chatflow: (choice) =>
           page(`${defaults}<main>Chat</main>${workspace(choice)}`),
       }),
-    ).rejects.toThrow('/chatflow first paint');
+    ).rejects.toThrow('/chatflow/4.0 first paint');
   });
 
   it('rejects an employee script after the login form', async () => {

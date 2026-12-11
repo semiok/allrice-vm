@@ -34,7 +34,7 @@ function tenantHeaders(cookie, selectedWorkspaceId = workspaceId) {
   };
 }
 
-async function login(loginEmail, loginPassword) {
+async function login(loginEmail, loginPassword, expectedHomePath) {
   const response = await jsonRequest('/api/v1/auth/login', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
@@ -42,11 +42,17 @@ async function login(loginEmail, loginPassword) {
   });
   const cookie = response.headers.get('set-cookie')?.split(';')[0];
   if (!cookie) throw new Error(`login for ${loginEmail} did not set a session`);
+  const body = await response.json();
+  if (expectedHomePath && body.homePath !== expectedHomePath) {
+    throw new Error(
+      `login for ${loginEmail}: expected homePath ${expectedHomePath}, got ${body.homePath}`,
+    );
+  }
   return cookie;
 }
 
 // The first account comes from the trusted identity:bootstrap command.
-const acceptedCookie = await login(email, password);
+const acceptedCookie = await login(email, password, '/runtime-console');
 
 await jsonRequest('/api/v1/auth/session', {
   headers: { cookie: acceptedCookie },
@@ -72,7 +78,7 @@ await jsonRequest(
   401,
 );
 
-const loginCookie = await login(email, password);
+const loginCookie = await login(email, password, '/runtime-console');
 
 // The platform administrator adds the second (ordinary member) account the
 // same way the admin console does.
@@ -97,7 +103,11 @@ await jsonRequest(
   },
   201,
 );
-const inviteeCookie = await login(inviteeEmail, inviteePassword);
+const inviteeCookie = await login(
+  inviteeEmail,
+  inviteePassword,
+  '/chatflow/4.0',
+);
 
 // Company members reach every workspace of their company and nothing else.
 await jsonRequest('/api/v1/auth/session', {
@@ -109,7 +119,11 @@ await jsonRequest(
   403,
 );
 // A historical workspace-scoped member stays inside its own workspace.
-const scopedCookie = await login('phase0-scoped@example.com', password);
+const scopedCookie = await login(
+  'phase0-scoped@example.com',
+  password,
+  '/chatflow/4.0',
+);
 await jsonRequest('/api/v1/auth/session', {
   headers: tenantHeaders(scopedCookie),
 });
@@ -118,6 +132,91 @@ await jsonRequest(
   { headers: tenantHeaders(scopedCookie, secondWorkspaceId) },
   403,
 );
+
+// Fresh deployments default directly to 4.0/4.2: zero allowlist entries,
+// no legacy 3.x Rice auto-provisioning, legacy browser writes fail closed,
+// and retired /chatflow redirects straight to /chatflow/4.0.
+const defaultPolicyResponse = await jsonRequest(
+  '/api/v1/admin/d-entry-release-policy',
+  { headers: tenantHeaders(loginCookie) },
+);
+const defaultPolicy = await defaultPolicyResponse.json();
+if (
+  defaultPolicy.defaultGeneration !== '4.0' ||
+  !Array.isArray(defaultPolicy.selections) ||
+  defaultPolicy.selections.length !== 0
+) {
+  throw new Error(
+    `unexpected default rollout policy: ${JSON.stringify(defaultPolicy)}`,
+  );
+}
+const defaultWorkspaceResponse = await jsonRequest('/api/v1/workspace', {
+  headers: tenantHeaders(inviteeCookie),
+});
+const defaultWorkspace = (await defaultWorkspaceResponse.json()).workspace;
+if (
+  defaultWorkspace.workspaceId !== workspaceId ||
+  defaultWorkspace.employee !== null ||
+  (defaultWorkspace.employees?.length ?? 0) !== 0
+) {
+  throw new Error(
+    'default 4.0 workspace must not auto-provision legacy 3.x Rice',
+  );
+}
+await jsonRequest(
+  '/api/v1/sessions',
+  {
+    method: 'POST',
+    headers: {
+      ...tenantHeaders(inviteeCookie),
+      'content-type': 'application/json',
+    },
+    body: JSON.stringify({
+      workspaceId,
+      title: 'Blocked legacy 3.x write under default 4.0',
+    }),
+  },
+  403,
+);
+const retiredEntry = await fetch(`${baseUrl}/chatflow`, {
+  headers: { cookie: inviteeCookie },
+  redirect: 'manual',
+});
+const retiredLocation = retiredEntry.headers.get('location');
+if (
+  retiredEntry.status !== 307 ||
+  !retiredLocation ||
+  new URL(retiredLocation, baseUrl).pathname !== '/chatflow/4.0'
+) {
+  throw new Error(
+    `retired /chatflow did not redirect to /chatflow/4.0: ${retiredEntry.status} ${retiredLocation}`,
+  );
+}
+const nativeEntry = await fetch(`${baseUrl}/chatflow/4.0`, {
+  headers: { cookie: inviteeCookie },
+  redirect: 'manual',
+});
+if (nativeEntry.status !== 200) {
+  throw new Error(`GET /chatflow/4.0: expected 200, got ${nativeEntry.status}`);
+}
+
+// Compose smoke runs without a Person VM / microsandbox
+// (ALLRICE_CLOUD_RUNNER_ENABLED=0). Opt this disposable fixture into legacy
+// 3.x through the platform-admin API so the subsequent Web/DB storage,
+// attachment, memory, capability-snapshot, and restart checks keep full
+// coverage; compose-smoke.sh restores 4.0 before the first-paint check.
+await jsonRequest('/api/v1/admin/d-entry-release-policy', {
+  method: 'PUT',
+  headers: {
+    ...tenantHeaders(loginCookie),
+    'content-type': 'application/json',
+  },
+  body: JSON.stringify({
+    revision: defaultPolicy.revision,
+    defaultGeneration: '3.x',
+    selections: [],
+  }),
+});
 
 const workspaceResponse = await jsonRequest('/api/v1/workspace', {
   headers: tenantHeaders(inviteeCookie),
