@@ -14,7 +14,10 @@ import { dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { seedPublicImageCache } from './image-cache.ts';
-import { MicrosandboxPersonVm } from './microsandbox.ts';
+import {
+  MicrosandboxPersonVm,
+  type PublicImageCacheVerifyLogEvent,
+} from './microsandbox.ts';
 import {
   bootstrapMicrosandbox,
   microsandboxWebProbes,
@@ -1008,5 +1011,325 @@ describe('person-vm bootstrap, staging, and service timing integration', () => {
         expect.objectContaining({ phase: 'dispatch' }),
       ]),
     );
+  });
+
+  it('logs [person-vm.startup] cacheReceipt hit/fallback-full with counts and runs fast fstat verification inside the lease fence', async () => {
+    const root = await tempDir('msb-cache-receipt-obs-');
+    const mountHit = join(root, 'mount-hit');
+    const mountFallback = join(root, 'mount-fallback');
+    const socketRoot = await mkdtemp('/tmp/a-');
+    dirs.push(socketRoot);
+    const fw = join(root, 'fw');
+    const agentd = join(root, 'agentd');
+    const bin = join(root, 'msb');
+    await Promise.all([
+      mkdir(join(mountHit, 'microsandbox'), { recursive: true, mode: 0o700 }),
+      mkdir(join(mountFallback, 'microsandbox'), {
+        recursive: true,
+        mode: 0o700,
+      }),
+      writeFile(fw, ''),
+      writeFile(agentd, ''),
+      writeFile(bin, ''),
+    ]);
+
+    const sha = (value: Buffer | string) =>
+      createHash('sha256').update(value).digest('hex');
+    const digestOf = (value: Buffer | string) => `sha256:${sha(value)}`;
+    const blob = 'synthetic flat rootfs for receipt observability';
+    const blobPath = `flat/blobs/${digestOf(blob).replace(':', '_')}.raw`;
+    const layer = 'synthetic layer for receipt observability';
+    const diffId = digestOf('original tar obs');
+    const layerPath = `layers/${diffId.replace(':', '_')}.erofs`;
+    const rawConfig = JSON.stringify({
+      os: 'linux',
+      architecture: 'arm64',
+      rootfs: { type: 'layers', diff_ids: [diffId] },
+      config: { Env: ['NODE_VERSION=22.23.2'], Cmd: ['node'] },
+    });
+    const configDesc = {
+      digest: digestOf(rawConfig),
+      size: Buffer.byteLength(rawConfig),
+      mediaType: 'application/vnd.oci.image.config.v1+json',
+    };
+    const layerDesc = {
+      digest: digestOf('tar.gz obs'),
+      size: 64,
+      mediaType: 'application/vnd.oci.image.layer.v1.tar+gzip',
+    };
+    const oci = {
+      schemaVersion: 2,
+      mediaType: 'application/vnd.oci.image.manifest.v1+json',
+      config: configDesc,
+      layers: [layerDesc],
+    };
+    const ociManifest = JSON.stringify(oci, null, 2);
+    const imageDigest = digestOf(ociManifest);
+    const image = `docker.io/library/node@${imageDigest}`;
+    const metadataPath = `manifests/${sha(image)}.json`;
+    const entries: Record<string, string> = {
+      [metadataPath]: JSON.stringify({
+        manifest_digest: imageDigest,
+        config_digest: configDesc.digest,
+        raw_manifest_json: JSON.stringify(oci),
+        raw_config_json: rawConfig,
+        config: {
+          env: ['NODE_VERSION=22.23.2'],
+          cmd: ['node'],
+          entrypoint: null,
+          working_dir: null,
+          user: null,
+          exposed_ports: [],
+          volumes: [],
+          labels: {},
+          stop_signal: null,
+        },
+        layers: [
+          {
+            digest: layerDesc.digest,
+            media_type: layerDesc.mediaType,
+            size_bytes: layerDesc.size,
+            diff_id: diffId,
+          },
+        ],
+      }),
+      [`flat/refs/${imageDigest.replace(':', '_')}.json`]: JSON.stringify({
+        schema: 1,
+        manifest_digest: imageDigest,
+        derivation_digest: digestOf(
+          Buffer.concat([
+            Buffer.from('microsandbox.flat-rootfs\0'),
+            Buffer.from([2, 0, 0, 0]),
+            Buffer.from(`\0linux/arm64\0${imageDigest}\0${diffId}`),
+          ]),
+        ),
+        materializer_abi: 2,
+        artifact_digest: digestOf(blob),
+        virtual_size_bytes: Buffer.byteLength(blob),
+      }),
+      [layerPath]: layer,
+      [blobPath]: blob,
+    };
+    const manifestJson = JSON.stringify({
+      version: 1,
+      microsandbox: '0.7.16',
+      image,
+      platform: 'linux/arm64',
+      materialization: 'flat',
+      ociManifest,
+      files: Object.entries(entries).map(([path, contents]) => ({
+        path,
+        bytes: Buffer.byteLength(contents),
+        sha256: sha(contents),
+      })),
+    });
+    const manifestSha256 = sha(manifestJson);
+    const sourceDir = join(root, 'published', manifestSha256);
+    await mkdir(sourceDir, { recursive: true });
+    const sourceDirs = new Set([sourceDir]);
+    for (const [rel, contents] of Object.entries({
+      ...entries,
+      'manifest.json': manifestJson,
+    })) {
+      const target = join(sourceDir, rel);
+      await mkdir(dirname(target), { recursive: true });
+      for (
+        let parent = dirname(target);
+        parent !== sourceDir;
+        parent = dirname(parent)
+      ) {
+        sourceDirs.add(parent);
+      }
+      await writeFile(target, contents, { mode: 0o444 });
+    }
+    for (const dir of sourceDirs) await chmod(dir, 0o555);
+    const publicImageCache = { directory: sourceDir, manifestSha256 };
+
+    const hitSeed = await seedPublicImageCache(
+      publicImageCache,
+      image,
+      join(mountHit, 'microsandbox'),
+      signal(),
+    );
+    const fallbackSeed = await seedPublicImageCache(
+      publicImageCache,
+      image,
+      join(mountFallback, 'microsandbox'),
+      signal(),
+    );
+    // Add an extra stray file to trigger fail-closed entry-set-mismatch fallback.
+    await writeFile(
+      join(mountFallback, 'microsandbox', 'cache', 'layers', 'extra.erofs'),
+      'extra',
+      { mode: 0o600 },
+    );
+
+    const events: PublicImageCacheVerifyLogEvent[] = [];
+    const leaseAssertions: string[] = [];
+    const infoSpy = vi.spyOn(console, 'info').mockImplementation(() => {});
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const runner = vi.fn(async ({ args }: { args: readonly string[] }) => {
+        if (args[0] === '--version') return 'microsandbox 0.7.16';
+        if (args[0] === 'list') return '[]';
+        if (args[0] === 'create') return '';
+        return '';
+      });
+      const native = new MicrosandboxPersonVm({
+        binary: bin,
+        libkrunfw: fw,
+        agentd,
+        image,
+        rootDiskGiB: 20,
+        socketRoot,
+        memoryMiB: 2048,
+        publicImageCache,
+        seededPublicCache: async () => true,
+        readPreparedPublicImageCache: async (
+          binding,
+          mount,
+          active,
+          verify,
+        ) => {
+          const receipt = mount === mountHit ? hitSeed : fallbackSeed;
+          await verify(receipt, active, async () => {
+            leaseAssertions.push(binding.vmId);
+          });
+        },
+        onCacheVerify: (event) => events.push(event),
+        runner,
+      });
+
+      const hitBinding = {
+        vmId: randomUUID(),
+        instanceId: randomUUID(),
+        personId: randomUUID(),
+        organizationId: randomUUID(),
+        leaseEpoch: 1,
+      };
+      await native.prepare(hitBinding, mountHit, signal());
+      await native.create(
+        hitBinding,
+        { binding: hitBinding, bindingId: randomUUID(), gatewayPorts: [38990] },
+        signal(),
+      );
+
+      // assertCurrent() ran inside the lease fence on hit!
+      expect(leaseAssertions).toEqual([hitBinding.vmId]);
+      expect(events[0]).toMatchObject({
+        event: 'cache-verify',
+        cacheReceipt: 'hit',
+        outcome: 'ok',
+        verifiedFiles: 4,
+        receiptHitCount: 1,
+        receiptFallbackCount: 0,
+      });
+      expect(infoSpy).toHaveBeenCalledWith(
+        '[person-vm.startup]',
+        expect.objectContaining({
+          event: 'cache-verify',
+          cacheReceipt: 'hit',
+          receiptHitCount: 1,
+        }),
+      );
+
+      const fallbackBinding = {
+        vmId: randomUUID(),
+        instanceId: randomUUID(),
+        personId: randomUUID(),
+        organizationId: randomUUID(),
+        leaseEpoch: 1,
+      };
+      await native.prepare(fallbackBinding, mountFallback, signal());
+      await native.create(
+        fallbackBinding,
+        {
+          binding: fallbackBinding,
+          bindingId: randomUUID(),
+          gatewayPorts: [38991],
+        },
+        signal(),
+      );
+
+      // On fallback, assertCurrent() was NOT called inside the lease fence;
+      // slow full SHA-256 ran outside the lease fence and succeeded, reporting verifiedFiles.
+      expect(leaseAssertions).toEqual([hitBinding.vmId]);
+      expect(events[1]).toMatchObject({
+        event: 'cache-verify',
+        cacheReceipt: 'fallback-full',
+        reason: 'entry-set-mismatch',
+        outcome: 'ok',
+        verifiedFiles: 4,
+        receiptHitCount: 1,
+        receiptFallbackCount: 1,
+        receiptFallbackByReason: { 'entry-set-mismatch': 1 },
+      });
+      expect(warnSpy).toHaveBeenCalledWith(
+        '[person-vm.startup]',
+        expect.objectContaining({
+          event: 'cache-verify',
+          cacheReceipt: 'fallback-full',
+          reason: 'entry-set-mismatch',
+          verifiedFiles: 4,
+          receiptFallbackCount: 1,
+        }),
+      );
+      expect(native.publicImageCacheReceiptStats()).toEqual({
+        hitCount: 1,
+        fallbackCount: 1,
+        fallbackByReason: { 'entry-set-mismatch': 1 },
+      });
+
+      // P1-1: a provider that omits invoking `verify` inside the lease fence
+      // MUST NOT get a receipt hit — it must fail closed to full SHA-256.
+      const unFencedEvents: PublicImageCacheVerifyLogEvent[] = [];
+      const unFencedNative = new MicrosandboxPersonVm({
+        binary: bin,
+        libkrunfw: fw,
+        agentd,
+        image,
+        rootDiskGiB: 20,
+        socketRoot,
+        memoryMiB: 2048,
+        publicImageCache,
+        seededPublicCache: async () => true,
+        readPreparedPublicImageCache: async () => {
+          // Deliberately does not call verify(...)
+        },
+        onCacheVerify: (event) => unFencedEvents.push(event),
+        runner,
+      });
+      const unFencedBinding = {
+        vmId: randomUUID(),
+        instanceId: randomUUID(),
+        personId: randomUUID(),
+        organizationId: randomUUID(),
+        leaseEpoch: 1,
+      };
+      await unFencedNative.prepare(unFencedBinding, mountHit, signal());
+      await unFencedNative.create(
+        unFencedBinding,
+        {
+          binding: unFencedBinding,
+          bindingId: randomUUID(),
+          gatewayPorts: [38992],
+        },
+        signal(),
+      );
+      expect(unFencedEvents).toEqual([
+        expect.objectContaining({
+          event: 'cache-verify',
+          cacheReceipt: 'fallback-full',
+          reason: 'missing-receipt',
+          outcome: 'ok',
+          verifiedFiles: 4,
+          receiptHitCount: 0,
+          receiptFallbackCount: 1,
+        }),
+      ]);
+    } finally {
+      infoSpy.mockRestore();
+      warnSpy.mockRestore();
+    }
   });
 });

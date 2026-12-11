@@ -157,6 +157,32 @@ export async function createProductionPersonVmProviders(
     }),
     employeePortSlots: loaded.platform.employeePortSlots,
     seededPublicCache: poolPlatform?.hasSeededPublicCache.bind(poolPlatform),
+    readPreparedPublicImageCache: poolPlatform
+      ? account
+        ? (binding, mount, active, verify) =>
+            withDEntryAccountWorkDisk(
+              account.database,
+              binding,
+              true,
+              active,
+              async (scoped, assertCurrent) => {
+                const receipt = await poolPlatform.readPreparedPublicImageCache(
+                  binding,
+                  mount,
+                  scoped,
+                );
+                await verify(receipt, scoped, assertCurrent);
+              },
+            )
+        : async (binding, mount, active, verify) => {
+            const receipt = await poolPlatform.readPreparedPublicImageCache(
+              binding,
+              mount,
+              active,
+            );
+            await verify(receipt, active, async () => active.throwIfAborted());
+          }
+      : undefined,
     refreshBoundPublicCache:
       poolPlatform?.refreshBoundPublicCache.bind(poolPlatform),
   });

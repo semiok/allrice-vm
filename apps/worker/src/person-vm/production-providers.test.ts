@@ -1,6 +1,7 @@
 /** Actual provider construction/config serialization; synthetic command runner only. */
 import { createHash, randomUUID } from 'node:crypto';
 import {
+  chmod,
   mkdir,
   readFile,
   realpath,
@@ -9,13 +10,34 @@ import {
   writeFile,
 } from 'node:fs/promises';
 import type * as Process from '../../../../packages/person-vm/src/process.ts';
-import { join } from 'node:path';
+import type * as ReadonlyArtifact from '../../../../packages/person-vm/src/readonly-artifact.ts';
+import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { ApfsPersonVmDisk, MicrosandboxPersonVm } from '@allrice/person-vm';
+import {
+  ApfsPersonVmDisk,
+  MacosPersonVmDiskPool,
+  MicrosandboxPersonVm,
+} from '@allrice/person-vm';
+import { seedPublicImageCache } from '../../../../packages/person-vm/src/image-cache.ts';
+import type * as Database from '@allrice/database';
 import type { getDatabase } from '@allrice/database';
 import { productionInputsFixture } from './production-inputs.fixture.js';
 import type * as ProductionConfig from './production-config.js';
-const source = vi.hoisted(() => ({ read: vi.fn(), run: vi.fn() }));
+const source = vi.hoisted(() => ({
+  read: vi.fn(),
+  run: vi.fn(),
+  withWorkDisk: vi.fn(),
+  verifyDsh: undefined as
+    (() => Promise<{ descriptorSha256: string }>) | undefined,
+}));
+vi.mock('@allrice/database', async (original) => {
+  const actual = await original<typeof Database>();
+  return {
+    ...actual,
+    withDEntryAccountWorkDisk: (...args: unknown[]) =>
+      source.withWorkDisk(...args),
+  };
+});
 vi.mock('./production-config.js', async (original) => ({
   ...(await original<typeof ProductionConfig>()),
   readProductionHostConfiguration: source.read,
@@ -24,6 +46,21 @@ vi.mock('../../../../packages/person-vm/src/process.ts', async (original) => ({
   ...(await original<typeof Process>()),
   runCommand: source.run,
 }));
+vi.mock(
+  '../../../../packages/person-vm/src/readonly-artifact.ts',
+  async (original) => {
+    const actual = await original<typeof ReadonlyArtifact>();
+    return {
+      ...actual,
+      verifyReadonlyDshDirectory: (
+        ...args: Parameters<typeof actual.verifyReadonlyDshDirectory>
+      ) =>
+        source.verifyDsh
+          ? source.verifyDsh()
+          : actual.verifyReadonlyDshDirectory(...args),
+    };
+  },
+);
 import { createProductionPersonVmProviders } from './production-providers.js';
 let f: Awaited<ReturnType<typeof productionInputsFixture>>;
 const signal = () => new AbortController().signal;
@@ -33,6 +70,7 @@ beforeEach(async () => {
   source.run.mockResolvedValue('microsandbox 0.7.16');
 });
 afterEach(async () => {
+  source.verifyDsh = undefined;
   vi.restoreAllMocks();
   vi.resetAllMocks();
   await rm(f.root, { recursive: true, force: true });
@@ -266,4 +304,349 @@ it('requires and verifies the sealed account artifacts before publishing the nat
   await expect(stat(f.loaded.configuration.disk.root)).rejects.toMatchObject({
     code: 'ENOENT',
   });
+});
+
+it('preserves targetReadyDisks default (1 on account lane) and exercises readPreparedPublicImageCache wiring on both lanes', async () => {
+  if (process.platform !== 'darwin') return;
+  const root = await realpath(f.root);
+  const hash = (data: Uint8Array | string) =>
+    createHash('sha256').update(data).digest('hex');
+  const digestOf = (data: Uint8Array | string) => `sha256:${hash(data)}`;
+  const blob = 'synthetic flat rootfs for provider wiring';
+  const layer = 'synthetic layer for provider wiring';
+  const diffId = digestOf('provider-wiring-tar');
+  const rawConfig = JSON.stringify({
+    os: 'linux',
+    architecture: 'arm64',
+    rootfs: { type: 'layers', diff_ids: [diffId] },
+    config: { Env: ['NODE_VERSION=22.23.2'], Cmd: ['node'] },
+  });
+  const configDesc = {
+    digest: digestOf(rawConfig),
+    size: Buffer.byteLength(rawConfig),
+    mediaType: 'application/vnd.oci.image.config.v1+json',
+  };
+  const layerDesc = {
+    digest: digestOf('provider-wiring-tar-gz'),
+    size: 64,
+    mediaType: 'application/vnd.oci.image.layer.v1.tar+gzip',
+  };
+  const oci = {
+    schemaVersion: 2,
+    mediaType: 'application/vnd.oci.image.manifest.v1+json',
+    config: configDesc,
+    layers: [layerDesc],
+  };
+  const ociManifest = JSON.stringify(oci, null, 2);
+  const imageDigest = digestOf(ociManifest);
+  const image = `docker.io/library/node@${imageDigest}`;
+  const entries: Record<string, string> = {
+    [`manifests/${hash(image)}.json`]: JSON.stringify({
+      manifest_digest: imageDigest,
+      config_digest: configDesc.digest,
+      raw_manifest_json: JSON.stringify(oci),
+      raw_config_json: rawConfig,
+      config: {
+        env: ['NODE_VERSION=22.23.2'],
+        cmd: ['node'],
+        entrypoint: null,
+        working_dir: null,
+        user: null,
+        exposed_ports: [],
+        volumes: [],
+        labels: {},
+        stop_signal: null,
+      },
+      layers: [
+        {
+          digest: layerDesc.digest,
+          media_type: layerDesc.mediaType,
+          size_bytes: layerDesc.size,
+          diff_id: diffId,
+        },
+      ],
+    }),
+    [`flat/refs/${imageDigest.replace(':', '_')}.json`]: JSON.stringify({
+      schema: 1,
+      manifest_digest: imageDigest,
+      derivation_digest: digestOf(
+        Buffer.concat([
+          Buffer.from('microsandbox.flat-rootfs\0'),
+          Buffer.from([2, 0, 0, 0]),
+          Buffer.from(`\0linux/arm64\0${imageDigest}\0${diffId}`),
+        ]),
+      ),
+      materializer_abi: 2,
+      artifact_digest: digestOf(blob),
+      virtual_size_bytes: Buffer.byteLength(blob),
+    }),
+    [`layers/${diffId.replace(':', '_')}.erofs`]: layer,
+    [`flat/blobs/${digestOf(blob).replace(':', '_')}.raw`]: blob,
+  };
+  const manifestJson = JSON.stringify({
+    version: 1,
+    microsandbox: '0.7.16',
+    image,
+    platform: 'linux/arm64',
+    materialization: 'flat',
+    ociManifest,
+    files: Object.entries(entries).map(([path, contents]) => ({
+      path,
+      bytes: Buffer.byteLength(contents),
+      sha256: hash(contents),
+    })),
+  });
+  const manifestSha256 = hash(manifestJson);
+  const cacheDir = join(root, 'published-provider-cache', manifestSha256);
+  const cacheDirs = new Set([cacheDir]);
+  await mkdir(cacheDir, { recursive: true });
+  for (const [rel, contents] of Object.entries({
+    ...entries,
+    'manifest.json': manifestJson,
+  })) {
+    const target = join(cacheDir, rel);
+    await mkdir(dirname(target), { recursive: true });
+    for (
+      let parent = dirname(target);
+      parent !== cacheDir;
+      parent = dirname(parent)
+    )
+      cacheDirs.add(parent);
+    await writeFile(target, contents, { mode: 0o444 });
+  }
+  for (const dir of cacheDirs) await chmod(dir, 0o555);
+
+  const cfg = f.loaded.configuration;
+  cfg.native.image = image;
+  cfg.native.publicImageCache = { directory: cacheDir, manifestSha256 };
+  source.verifyDsh = async () => ({ descriptorSha256: '1'.repeat(64) });
+  cfg.disk.preprovision = {
+    enabled: true,
+    platform: 'macos',
+    minimumFreeBytes: 80,
+    reserveBytes: 60,
+  };
+
+  try {
+    // 1. Non-account lane: exercises MacosPersonVmDiskPool.readPreparedPublicImageCache directly.
+    const nonAccountMount = join(root, 'non-account-mount');
+    await mkdir(join(nonAccountMount, 'microsandbox'), {
+      recursive: true,
+      mode: 0o700,
+    });
+    const nonAccountSeed = await seedPublicImageCache(
+      cfg.native.publicImageCache,
+      image,
+      join(nonAccountMount, 'microsandbox'),
+      signal(),
+    );
+    const nonAccountBinding = {
+      vmId: randomUUID(),
+      personId: randomUUID(),
+      organizationId: randomUUID(),
+      instanceId: randomUUID(),
+      leaseEpoch: 1,
+    };
+    const hasSeedSpy = vi
+      .spyOn(MacosPersonVmDiskPool.prototype, 'hasSeededPublicCache')
+      .mockResolvedValue(true);
+    const readCacheSpy = vi
+      .spyOn(MacosPersonVmDiskPool.prototype, 'readPreparedPublicImageCache')
+      .mockResolvedValueOnce(nonAccountSeed);
+    const nonAccount = await createProductionPersonVmProviders(signal());
+    expect(nonAccount.diskPool?.targetReadyDisks).toBeUndefined();
+    const nonAccountStop = new Error('stop-non-account-after-cache-verify');
+    source.run.mockImplementation(async ({ args }: { args: string[] }) => {
+      if (args[0] === '--version') return 'microsandbox 0.7.16';
+      if (args[0] === 'list') return '[]';
+      if (args[0] === 'create') throw nonAccountStop;
+      return '';
+    });
+    const infoSpy = vi.spyOn(console, 'info').mockImplementation(() => {});
+    try {
+      await nonAccount.native.prepare(
+        nonAccountBinding,
+        nonAccountMount,
+        signal(),
+      );
+      await expect(
+        nonAccount.native.create(
+          nonAccountBinding,
+          {
+            binding: nonAccountBinding,
+            bindingId: randomUUID(),
+            gatewayPorts: [],
+          },
+          signal(),
+        ),
+      ).rejects.toBe(nonAccountStop);
+    } finally {
+      infoSpy.mockRestore();
+    }
+    expect(hasSeedSpy).toHaveBeenCalledWith(
+      nonAccountBinding.vmId,
+      expect.any(AbortSignal),
+    );
+    expect(readCacheSpy).toHaveBeenCalledWith(
+      nonAccountBinding,
+      nonAccountMount,
+      expect.any(AbortSignal),
+    );
+    expect(nonAccount.native.publicImageCacheReceiptStats()).toEqual({
+      hitCount: 1,
+      fallbackCount: 0,
+      fallbackByReason: {},
+    });
+
+    // 2. Account lane: preserves targetReadyDisks=1 default and wraps
+    // readPreparedPublicImageCache + verify inside withDEntryAccountWorkDisk(db, binding, true, ...).
+    const artifactRoot = join(root, 'account-volume-artifacts-pr6');
+    const probe = Buffer.from('synthetic probe image pr6');
+    const probeSha256 = hash(probe);
+    const probePath = join(artifactRoot, '.mount-probe', probeSha256);
+    await mkdir(probePath, { recursive: true, mode: 0o700 });
+    await writeFile(join(probePath, 'volume.ext4'), probe, { mode: 0o444 });
+    const contents = Buffer.alloc(1024 ** 2);
+    contents.writeUInt16LE(0xef53, 1024 + 56);
+    const template = join(artifactRoot, 'empty-work.ext4');
+    await writeFile(template, contents, { mode: 0o444 });
+    cfg.native.accountLaunch = {
+      artifactRoot,
+      probeSha256,
+      workTemplate: { path: template, sha256: hash(contents) },
+    };
+    const database = vi.fn() as unknown as ReturnType<typeof getDatabase>;
+    const accountProvider = await createProductionPersonVmProviders(
+      signal(),
+      undefined,
+      { lane: 'account', database },
+    );
+    expect(accountProvider.diskPool?.targetReadyDisks).toBe(1);
+
+    const accountMount = join(root, 'account-mount');
+    await mkdir(join(accountMount, 'microsandbox'), {
+      recursive: true,
+      mode: 0o700,
+    });
+    const accountSeed = await seedPublicImageCache(
+      cfg.native.publicImageCache,
+      image,
+      join(accountMount, 'microsandbox'),
+      signal(),
+    );
+    const accountBinding = {
+      vmId: randomUUID(),
+      personId: randomUUID(),
+      organizationId: randomUUID(),
+      instanceId: randomUUID(),
+      leaseEpoch: 1,
+    };
+    const workDiskCalls: {
+      provision: boolean;
+      insideVerifyHit: boolean;
+      readCacheCalled: boolean;
+    }[] = [];
+    let currentWorkDiskEntry:
+      | {
+          provision: boolean;
+          insideVerifyHit: boolean;
+          readCacheCalled: boolean;
+        }
+      | undefined;
+    source.withWorkDisk.mockImplementation(
+      async (
+        db: unknown,
+        binding: unknown,
+        provision: boolean,
+        active: AbortSignal,
+        operation: (
+          scoped: AbortSignal,
+          assertCurrent: () => Promise<void>,
+        ) => Promise<unknown>,
+      ) => {
+        expect(db).toBe(database);
+        expect(binding).toEqual(accountBinding);
+        const record = {
+          provision,
+          insideVerifyHit: false,
+          readCacheCalled: false,
+        };
+        workDiskCalls.push(record);
+        currentWorkDiskEntry = record;
+        try {
+          return await operation(active, async () => {
+            record.insideVerifyHit = true;
+          });
+        } finally {
+          currentWorkDiskEntry = undefined;
+        }
+      },
+    );
+    vi.spyOn(
+      ApfsPersonVmDisk.prototype,
+      'inspectAttachedMount',
+    ).mockResolvedValue({
+      state: 'attached',
+      mount: accountMount,
+      disk: { vmId: accountBinding.vmId, tier: 'warm' },
+      image: { device: '1', inode: '2' },
+    });
+    vi.spyOn(
+      MacosPersonVmDiskPool.prototype,
+      'readPreparedAccountWork',
+    ).mockResolvedValue(undefined);
+    readCacheSpy.mockImplementationOnce(async (binding, mount) => {
+      expect(currentWorkDiskEntry?.provision).toBe(true);
+      currentWorkDiskEntry!.readCacheCalled = true;
+      expect(binding).toEqual(accountBinding);
+      expect(mount).toBe(accountMount);
+      return accountSeed;
+    });
+    const sentinel = new Error('stop-after-cache-verify');
+    source.run.mockImplementation(async ({ args }: { args: string[] }) => {
+      if (args[0] === '--version') return 'microsandbox 0.7.16';
+      if (args[0] === 'list') return '[]';
+      if (args[0] === 'create') throw sentinel;
+      return '';
+    });
+    const infoSpy2 = vi.spyOn(console, 'info').mockImplementation(() => {});
+    try {
+      await accountProvider.native.prepare(
+        accountBinding,
+        accountMount,
+        signal(),
+      );
+      await expect(
+        accountProvider.native.create(
+          accountBinding,
+          {
+            binding: accountBinding,
+            bindingId: randomUUID(),
+            gatewayPorts: [],
+          },
+          signal(),
+        ),
+      ).rejects.toBe(sentinel);
+    } finally {
+      infoSpy2.mockRestore();
+    }
+    const cacheReceiptFenceCalls = workDiskCalls.filter(
+      (c) => c.readCacheCalled,
+    );
+    expect(cacheReceiptFenceCalls).toEqual([
+      {
+        provision: true,
+        insideVerifyHit: true,
+        readCacheCalled: true,
+      },
+    ]);
+    expect(accountProvider.native.publicImageCacheReceiptStats()).toEqual({
+      hitCount: 1,
+      fallbackCount: 0,
+      fallbackByReason: {},
+    });
+  } finally {
+    for (const dir of [...cacheDirs].sort((a, b) => a.length - b.length))
+      await chmod(dir, 0o700);
+  }
 });

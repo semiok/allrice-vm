@@ -1,14 +1,20 @@
 import { createHash, randomUUID } from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { deflateRawSync } from 'node:zlib';
 import { afterEach, expect, it, vi } from 'vitest';
 import { ApfsPersonVmDisk, FilePersonVmKeyStore } from './encrypted-disk.ts';
+import { DiskPoolLedger } from './disk-pool-ledger.ts';
 import { MacosPersonVmDiskPool } from './disk-pool-macos.ts';
 import {
   DiskPoolForegroundDeferred,
   type DiskPoolClaim,
 } from './disk-pool-platform.ts';
+import {
+  isValidPublicImageCacheSeed,
+  verifySeededPublicImageCacheWithReceipt,
+} from './image-cache.ts';
 import type { CommandRunner } from './process.ts';
 import { signal } from './test-support.ts';
 
@@ -548,3 +554,503 @@ it.each(['destination', 'key-material', 'mounted-alias'] as const)(
       expect(await fs.readFile(s.newImage, 'utf8')).toBe('unrelated file');
   },
 );
+
+async function createMultiLayerPublicCache(root: string, layerCount: number) {
+  const hash = (value: Buffer | string) =>
+    createHash('sha256').update(value).digest('hex');
+  const digest = (value: Buffer | string) => 'sha256:' + hash(value);
+  const diffIds = Array.from({ length: layerCount }, (_, idx) =>
+    digest(`synthetic-tar-layer-${idx}`),
+  );
+  const rawConfig = JSON.stringify({
+    os: 'linux',
+    architecture: 'arm64',
+    rootfs: { type: 'layers', diff_ids: diffIds },
+    config: { Env: ['NODE_VERSION=22.23.2'], Cmd: ['node'] },
+  });
+  const config = {
+    digest: digest(rawConfig),
+    size: Buffer.byteLength(rawConfig),
+    mediaType: 'application/vnd.oci.image.config.v1+json',
+  };
+  const layerDescriptors = diffIds.map((_, idx) => ({
+    digest: digest(`synthetic-tar-gz-${idx}`),
+    size: 512 + idx,
+    mediaType: 'application/vnd.oci.image.layer.v1.tar+gzip',
+  }));
+  const oci = {
+    schemaVersion: 2,
+    mediaType: 'application/vnd.oci.image.manifest.v1+json',
+    config,
+    layers: layerDescriptors,
+  };
+  const ociManifest = JSON.stringify(oci, null, 2);
+  const imageDigest = digest(ociManifest);
+  const image = `docker.io/library/node@${imageDigest}`;
+  const blob = 'synthetic flat rootfs payload for multi-layer stock proof';
+  const entries: Record<string, string> = {
+    [`manifests/${hash(image)}.json`]: JSON.stringify({
+      manifest_digest: imageDigest,
+      config_digest: config.digest,
+      raw_manifest_json: JSON.stringify(oci),
+      raw_config_json: rawConfig,
+      config: {
+        env: ['NODE_VERSION=22.23.2'],
+        cmd: ['node'],
+        entrypoint: null,
+        working_dir: null,
+        user: null,
+        exposed_ports: [],
+        volumes: [],
+        labels: {},
+        stop_signal: null,
+      },
+      layers: layerDescriptors.map((descriptor, idx) => ({
+        digest: descriptor.digest,
+        media_type: descriptor.mediaType,
+        size_bytes: descriptor.size,
+        diff_id: diffIds[idx]!,
+      })),
+    }),
+    [`flat/refs/${imageDigest.replace(':', '_')}.json`]: JSON.stringify({
+      schema: 1,
+      manifest_digest: imageDigest,
+      derivation_digest: digest(
+        Buffer.concat([
+          Buffer.from('microsandbox.flat-rootfs\0'),
+          Buffer.from([2, 0, 0, 0]),
+          Buffer.from(`\0linux/arm64\0${imageDigest}\0${diffIds.join('\0')}`),
+        ]),
+      ),
+      materializer_abi: 2,
+      artifact_digest: digest(blob),
+      virtual_size_bytes: Buffer.byteLength(blob),
+    }),
+    [`flat/blobs/${digest(blob).replace(':', '_')}.raw`]: blob,
+  };
+  for (const [idx, diffId] of diffIds.entries()) {
+    entries[`layers/${diffId.replace(':', '_')}.erofs`] =
+      `synthetic-erofs-layer-${idx}`;
+  }
+  const manifestJson = JSON.stringify({
+    version: 1,
+    microsandbox: '0.7.16',
+    image,
+    platform: 'linux/arm64',
+    materialization: 'flat',
+    ociManifest,
+    files: Object.entries(entries).map(([path, contents]) => ({
+      path,
+      bytes: Buffer.byteLength(contents),
+      sha256: hash(contents),
+    })),
+  });
+  const manifestSha256 = hash(manifestJson);
+  const directory = join(root, 'sealed-cache', manifestSha256);
+  await fs.mkdir(directory, { recursive: true });
+  const directories = new Set([directory]);
+  for (const [rel, contents] of Object.entries({
+    ...entries,
+    'manifest.json': manifestJson,
+  })) {
+    const target = join(directory, rel);
+    await fs.mkdir(dirname(target), { recursive: true });
+    for (
+      let parent = dirname(target);
+      parent !== directory;
+      parent = dirname(parent)
+    )
+      directories.add(parent);
+    await fs.writeFile(target, contents, { mode: 0o444 });
+  }
+  for (const dir of directories) await fs.chmod(dir, 0o555);
+  return {
+    image,
+    source: { directory, manifestSha256 },
+    fileCount: Object.keys(entries).length,
+    cleanup: async () => {
+      for (const dir of [...directories].sort((a, b) => a.length - b.length))
+        await fs.chmod(dir, 0o700);
+    },
+  };
+}
+
+it('binds PublicImageCacheSeed into StockProof within the 4096-char ledger limit and enforces strict readPreparedPublicImageCache checks', async () => {
+  const f = await fixture();
+  // Match real Dev OCI cache scale (8 layers + 3 metadata/ref/blob = 11 files).
+  const cacheFixture = await createMultiLayerPublicCache(f.root, 8);
+  expect(cacheFixture.fileCount).toBe(11);
+  try {
+    const platform = new MacosPersonVmDiskPool({
+      root: f.diskRoot,
+      keyRoot: f.keyRoot,
+      disk: f.disk,
+      keys: f.keys,
+      capacityGiB: 8,
+      runner: f.runner,
+      image: cacheFixture.image,
+      imageCache: cacheFixture.source,
+    });
+    const ref = randomUUID();
+    const binding = {
+      vmId: randomUUID(),
+      personId: randomUUID(),
+      organizationId: randomUUID(),
+      instanceId: randomUUID(),
+      leaseEpoch: 1,
+    };
+    await platform.createEncryptedDisk(ref, signal());
+    const stockMount = await platform.mountDisk(ref, signal());
+    const seed = await platform.seedPublicCache(
+      ref,
+      stockMount,
+      platform.source,
+      {
+        reserveBytes: 512n * 1024n ** 2n,
+        minimumFreeBytes: 0n,
+      },
+      signal(),
+    );
+    expect(seed?.cache).toBeDefined();
+    expect(isValidPublicImageCacheSeed(seed?.cache)).toBe(true);
+    expect(seed?.cache?.files).toHaveLength(11);
+    await platform.unmountDisk(ref, signal());
+
+    const stockEntry = { ref, source: platform.source };
+    const proof = await platform.inspectStock(stockEntry, signal(), seed);
+    // Must stay comfortably inside DiskPoolLedger's validText(entry.proof, 4096).
+    expect(proof.length).toBeLessThanOrEqual(4096);
+
+    const claim: DiskPoolClaim = {
+      ...stockEntry,
+      proof,
+      intent: {
+        id: randomUUID(),
+        requestId: randomUUID(),
+        owner: {
+          vmId: binding.vmId,
+          personId: binding.personId,
+          organizationId: binding.organizationId,
+        },
+      },
+    };
+    const ledger = new DiskPoolLedger(f.diskRoot);
+    const append = async (entry: Parameters<DiskPoolLedger['append']>[1]) => {
+      await ledger.append(
+        (await ledger.read(signal())).slots[0]!,
+        entry,
+        signal(),
+      );
+    };
+    await append({ ...stockEntry, state: 'filling' });
+    await append({ ...stockEntry, proof, state: 'ready' });
+    await append({ ...claim, state: 'claiming' });
+    await platform.bindDisk(claim, signal());
+    await append({ ...claim, state: 'bound' });
+
+    const formalMount = await f.disk.attach(
+      { vmId: binding.vmId, tier: 'warm' },
+      signal(),
+    );
+    // Simulate the same encrypted sparseimage mounted at the formal mountpoint
+    // by moving the seeded microsandbox tree from stockMount to formalMount.
+    await fs.rename(
+      join(stockMount, 'microsandbox'),
+      join(formalMount, 'microsandbox'),
+    );
+
+    const readBack = await platform.readPreparedPublicImageCache(
+      binding,
+      formalMount,
+      signal(),
+    );
+    expect(readBack).toEqual(seed?.cache);
+
+    // Fast-path receipt verification succeeds directly against the read-back seed.
+    const verifyResult = await verifySeededPublicImageCacheWithReceipt(
+      cacheFixture.source,
+      cacheFixture.image,
+      join(formalMount, 'microsandbox'),
+      signal(),
+      { receipt: readBack },
+    );
+    expect(verifyResult).toEqual({
+      cacheReceipt: 'hit',
+      verifiedFiles: 11,
+      verifiedDirectories: 6,
+    });
+
+    // Cross-account / cross-organization binding MUST be rejected (no cross-lease trust).
+    await expect(
+      platform.readPreparedPublicImageCache(
+        { ...binding, personId: randomUUID() },
+        formalMount,
+        signal(),
+      ),
+    ).rejects.toMatchObject({ code: 'CLEANUP_INCOMPLETE' });
+    await expect(
+      platform.readPreparedPublicImageCache(
+        { ...binding, organizationId: randomUUID() },
+        formalMount,
+        signal(),
+      ),
+    ).rejects.toMatchObject({ code: 'CLEANUP_INCOMPLETE' });
+
+    // Wrong mount path MUST be rejected.
+    await expect(
+      platform.readPreparedPublicImageCache(
+        binding,
+        join(f.root, 'wrong-mount'),
+        signal(),
+      ),
+    ).rejects.toMatchObject({ code: 'CLEANUP_INCOMPLETE' });
+
+    // Hardlinked formal image (links !== 1n) MUST be rejected.
+    const formalImage = f.disk.poolFiles({
+      vmId: binding.vmId,
+      tier: 'warm',
+    }).image;
+    const hardlinkImage = join(f.root, 'image-hardlink');
+    await fs.link(formalImage, hardlinkImage);
+    try {
+      await expect(
+        platform.readPreparedPublicImageCache(binding, formalMount, signal()),
+      ).rejects.toMatchObject({ code: 'CLEANUP_INCOMPLETE' });
+    } finally {
+      await fs.unlink(hardlinkImage);
+    }
+
+    // Hardlinked formal key (links !== 1n) MUST be rejected.
+    const formalKey = f.keys.filePath(binding.vmId);
+    const hardlinkKey = join(f.root, 'key-hardlink');
+    await fs.link(formalKey, hardlinkKey);
+    try {
+      await expect(
+        platform.readPreparedPublicImageCache(binding, formalMount, signal()),
+      ).rejects.toMatchObject({ code: 'CLEANUP_INCOMPLETE' });
+    } finally {
+      await fs.unlink(hardlinkKey);
+    }
+
+    // Seal rotation returns undefined so caller never reuses an old-seal receipt.
+    const rotated = f.adapter('9'.repeat(64));
+    await expect(
+      rotated.readPreparedPublicImageCache(binding, formalMount, signal()),
+    ).resolves.toBeUndefined();
+
+    // Legacy pre-PR6 StockProof without `cache` field returns undefined (triggers fallback).
+    const legacyBinding = {
+      vmId: randomUUID(),
+      personId: randomUUID(),
+      organizationId: randomUUID(),
+      instanceId: randomUUID(),
+      leaseEpoch: 1,
+    };
+    const legacyRef = randomUUID();
+    await platform.createEncryptedDisk(legacyRef, signal());
+    const legacyStock = { ref: legacyRef, source: platform.source };
+    const legacyProof = await platform.inspectStock(legacyStock, signal());
+    const legacyClaim: DiskPoolClaim = {
+      ...legacyStock,
+      proof: legacyProof,
+      intent: {
+        id: randomUUID(),
+        requestId: randomUUID(),
+        owner: {
+          vmId: legacyBinding.vmId,
+          personId: legacyBinding.personId,
+          organizationId: legacyBinding.organizationId,
+        },
+      },
+    };
+    const appendSlot1 = async (
+      entry: Parameters<DiskPoolLedger['append']>[1],
+    ) => {
+      await ledger.append(
+        (await ledger.read(signal())).slots[1]!,
+        entry,
+        signal(),
+      );
+    };
+    await appendSlot1({ ...legacyStock, state: 'filling' });
+    await appendSlot1({ ...legacyStock, proof: legacyProof, state: 'ready' });
+    await appendSlot1({ ...legacyClaim, state: 'claiming' });
+    await platform.bindDisk(legacyClaim, signal());
+    await appendSlot1({ ...legacyClaim, state: 'bound' });
+    const legacyMount = await f.disk.attach(
+      { vmId: legacyBinding.vmId, tier: 'warm' },
+      signal(),
+    );
+    await expect(
+      platform.readPreparedPublicImageCache(
+        legacyBinding,
+        legacyMount,
+        signal(),
+      ),
+    ).resolves.toBeUndefined();
+
+    // Corrupted `cache` string inside StockProof returns null (triggers invalid-receipt fallback).
+    const corruptBinding = {
+      vmId: randomUUID(),
+      personId: randomUUID(),
+      organizationId: randomUUID(),
+      instanceId: randomUUID(),
+      leaseEpoch: 1,
+    };
+    const corruptRef = randomUUID();
+    await platform.createEncryptedDisk(corruptRef, signal());
+    const corruptStock = { ref: corruptRef, source: platform.source };
+    const baseProofObj = JSON.parse(
+      await platform.inspectStock(corruptStock, signal()),
+    );
+    const corruptProof = JSON.stringify({
+      ...baseProofObj,
+      cache: 'not_valid_deflate_payload',
+    });
+    const corruptClaim: DiskPoolClaim = {
+      ...corruptStock,
+      proof: corruptProof,
+      intent: {
+        id: randomUUID(),
+        requestId: randomUUID(),
+        owner: {
+          vmId: corruptBinding.vmId,
+          personId: corruptBinding.personId,
+          organizationId: corruptBinding.organizationId,
+        },
+      },
+    };
+    const appendSlot2 = async (
+      entry: Parameters<DiskPoolLedger['append']>[1],
+    ) => {
+      await ledger.append(
+        (await ledger.read(signal())).slots[2]!,
+        entry,
+        signal(),
+      );
+    };
+    await appendSlot2({ ...corruptStock, state: 'filling' });
+    await appendSlot2({ ...corruptStock, proof: corruptProof, state: 'ready' });
+    await appendSlot2({ ...corruptClaim, state: 'claiming' });
+    await platform.bindDisk(corruptClaim, signal());
+    await appendSlot2({ ...corruptClaim, state: 'bound' });
+    const corruptMount = await f.disk.attach(
+      { vmId: corruptBinding.vmId, tier: 'warm' },
+      signal(),
+    );
+    await expect(
+      platform.readPreparedPublicImageCache(
+        corruptBinding,
+        corruptMount,
+        signal(),
+      ),
+    ).resolves.toBeNull();
+  } finally {
+    await cacheFixture.cleanup();
+  }
+});
+
+it('enforces StockProof boundary guards: rejects zip-bomb deflate, rejects non-string proof.cache, and omits cache cleanly when >4096 chars', async () => {
+  const f = await fixture();
+  // 28 layers -> 31 files pushes compressed StockProof over 4,096 chars.
+  const largeCache = await createMultiLayerPublicCache(f.root, 28);
+  try {
+    const platform = new MacosPersonVmDiskPool({
+      root: f.diskRoot,
+      keyRoot: f.keyRoot,
+      disk: f.disk,
+      keys: f.keys,
+      capacityGiB: 8,
+      runner: f.runner,
+      image: largeCache.image,
+      imageCache: largeCache.source,
+    });
+    const ref = randomUUID();
+    await platform.createEncryptedDisk(ref, signal());
+    const stockMount = await platform.mountDisk(ref, signal());
+    const seed = await platform.seedPublicCache(
+      ref,
+      stockMount,
+      platform.source,
+      { reserveBytes: 512n * 1024n ** 2n, minimumFreeBytes: 0n },
+      signal(),
+    );
+    expect(seed?.cache?.files).toHaveLength(31);
+    await platform.unmountDisk(ref, signal());
+    const stockEntry = { ref, source: platform.source };
+    const overflowProof = await platform.inspectStock(
+      stockEntry,
+      signal(),
+      seed,
+    );
+    // Must never exceed DiskPoolLedger's 4096-char limit; omits cache cleanly instead.
+    expect(overflowProof.length).toBeLessThanOrEqual(4096);
+    expect(JSON.parse(overflowProof).cache).toBeUndefined();
+
+    // Zip-bomb (>64 KiB inflated) inside proof.cache must safely return null (fail-closed fallback).
+    const bombDeflate = deflateRawSync(Buffer.alloc(128 * 1024, 0x41)).toString(
+      'base64url',
+    );
+    expect(bombDeflate.length).toBeLessThan(512);
+    const bombBinding = {
+      vmId: randomUUID(),
+      personId: randomUUID(),
+      organizationId: randomUUID(),
+      instanceId: randomUUID(),
+      leaseEpoch: 1,
+    };
+    const bombProof = JSON.stringify({
+      ...JSON.parse(overflowProof),
+      cache: bombDeflate,
+    });
+    const bombClaim: DiskPoolClaim = {
+      ...stockEntry,
+      proof: bombProof,
+      intent: {
+        id: randomUUID(),
+        requestId: randomUUID(),
+        owner: {
+          vmId: bombBinding.vmId,
+          personId: bombBinding.personId,
+          organizationId: bombBinding.organizationId,
+        },
+      },
+    };
+    const ledger = new DiskPoolLedger(f.diskRoot);
+    const appendSlot0 = async (
+      entry: Parameters<DiskPoolLedger['append']>[1],
+    ) => {
+      await ledger.append(
+        (await ledger.read(signal())).slots[0]!,
+        entry,
+        signal(),
+      );
+    };
+    await appendSlot0({ ...stockEntry, state: 'filling' });
+    await appendSlot0({ ...stockEntry, proof: bombProof, state: 'ready' });
+    await appendSlot0({ ...bombClaim, state: 'claiming' });
+    await platform.bindDisk(bombClaim, signal());
+    await appendSlot0({ ...bombClaim, state: 'bound' });
+    const bombMount = await f.disk.attach(
+      { vmId: bombBinding.vmId, tier: 'warm' },
+      signal(),
+    );
+    await expect(
+      platform.readPreparedPublicImageCache(bombBinding, bombMount, signal()),
+    ).resolves.toBeNull();
+
+    // Non-string proof.cache in StockProof must be rejected by checkedStockProof.
+    const badTypeRef = randomUUID();
+    await platform.createEncryptedDisk(badTypeRef, signal());
+    const badTypeStock = { ref: badTypeRef, source: platform.source };
+    const badTypeProof = JSON.stringify({
+      ...JSON.parse(await platform.inspectStock(badTypeStock, signal())),
+      cache: 12345,
+    });
+    await expect(
+      platform.destroyStock({ ...badTypeStock, proof: badTypeProof }, signal()),
+    ).rejects.toMatchObject({ code: 'CLEANUP_INCOMPLETE' });
+  } finally {
+    await largeCache.cleanup();
+  }
+});

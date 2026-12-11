@@ -5,11 +5,15 @@ import {
   lstat,
   mkdir,
   mkdtemp,
+  open,
   readFile,
   readdir,
   realpath,
+  rename,
   rm,
   symlink,
+  truncate,
+  utimes,
   writeFile,
 } from 'node:fs/promises';
 import type * as Filesystem from 'node:fs/promises';
@@ -17,9 +21,14 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  isValidPublicImageCacheSeed,
   PublicImageCacheBudgetExceeded,
+  readPublicImageCacheReceiptStats,
   seedPublicImageCache,
   verifySeededPublicImageCache,
+  verifySeededPublicImageCacheWithReceipt,
+  type PublicImageCacheSeed,
+  type PublicImageCacheVerifyFallbackReason,
 } from './image-cache.ts';
 import { MicrosandboxPersonVm } from './microsandbox.ts';
 import { DiskPoolLedger } from './disk-pool-ledger.ts';
@@ -39,6 +48,12 @@ const faults = vi.hoisted(() => ({
   removeCopyStage: undefined as (() => void) | undefined,
   afterRename: undefined as ((from: string, to: string) => void) | undefined,
   onStagedOpen: undefined as
+    | ((
+        path: string,
+        file: Awaited<ReturnType<typeof Filesystem.open>>,
+      ) => void)
+    | undefined,
+  onCacheReadOpen: undefined as
     | ((
         path: string,
         file: Awaited<ReturnType<typeof Filesystem.open>>,
@@ -76,6 +91,12 @@ vi.mock('node:fs/promises', async (original) => {
           vi.spyOn(file, 'writeFile').mockRejectedValueOnce(faults.cacheWrite);
         faults.onStagedOpen?.(String(args[0]), file);
       }
+      if (
+        faults.onCacheReadOpen &&
+        String(args[0]).includes('/microsandbox/cache/')
+      ) {
+        faults.onCacheReadOpen(String(args[0]), file);
+      }
       return file;
     },
     async rename(from: string, to: string) {
@@ -108,6 +129,7 @@ afterEach(async () => {
   faults.removeCopyStage = undefined;
   faults.afterRename = undefined;
   faults.onStagedOpen = undefined;
+  faults.onCacheReadOpen = undefined;
   for (const path of roots.splice(0)) {
     await removeFixture(path);
     await rm(path, { recursive: true, force: true });
@@ -1090,7 +1112,12 @@ it.skipIf(
       ]);
       for (const { entry } of initial) {
         if (entry?.state !== 'ready') throw Error('Stock proof missing');
-        expect(await platform.inspectStock(entry, signal)).toBe(entry.proof);
+        const offlineProof = JSON.parse(
+          await platform.inspectStock(entry, signal),
+        );
+        const storedProof = JSON.parse(entry.proof);
+        expect(storedProof).toMatchObject(offlineProof);
+        expect(typeof storedProof.cache).toBe('string');
       }
       expect(
         await pool.claim(owner, randomUUID(), 'admin', {
@@ -1122,3 +1149,871 @@ it.skipIf(
     }
   },
 );
+
+describe('PR6 OCI cache seed receipt and 7-class adversarial fallback suite', () => {
+  it('captures complete fstat metadata after fsync and verifies cache hit without reading file bytes', async () => {
+    const f = await fixture();
+    const person = await f.person('receipt-hit');
+    const seed = await seedPublicImageCache(
+      f.source,
+      f.image,
+      person.native,
+      active(),
+    );
+    expect(isValidPublicImageCacheSeed(seed)).toBe(true);
+    expect(seed.version).toBe(1);
+    expect(seed.image).toBe(f.image);
+    expect(seed.manifestSha256).toBe(f.source.manifestSha256);
+    expect(seed.root.relPath).toBe('.');
+    expect(seed.directories.map((d) => d.relPath)).toEqual([
+      '.',
+      'flat',
+      'flat/blobs',
+      'flat/refs',
+      'layers',
+      'manifests',
+    ]);
+    expect(seed.directories.every((d) => d.dev === seed.root.dev)).toBe(true);
+    expect(seed.files).toHaveLength(4);
+    expect(seed.files.every((entry) => entry.dev === seed.root.dev)).toBe(true);
+
+    let fileByteReads = 0;
+    faults.onCacheReadOpen = (_path, file) => {
+      const origRead = file.read.bind(file);
+      vi.spyOn(file, 'read').mockImplementation(((...args: unknown[]) => {
+        fileByteReads += 1;
+        return (origRead as (...a: unknown[]) => unknown)(...args);
+      }) as typeof file.read);
+    };
+    const beforeStats = readPublicImageCacheReceiptStats();
+    const result = await verifySeededPublicImageCacheWithReceipt(
+      f.source,
+      f.image,
+      person.native,
+      active(),
+      { receipt: seed },
+    );
+    expect(result).toEqual({
+      cacheReceipt: 'hit',
+      verifiedFiles: 4,
+      verifiedDirectories: 6,
+    });
+    expect(fileByteReads).toBe(0);
+    expect(readPublicImageCacheReceiptStats().hitCount).toBe(
+      beforeStats.hitCount + 1,
+    );
+
+    // Simulating APFS detach/remount assigning a new mount st_dev: all live
+    // dirs/files share the live rootDev while receipt internal dev consistency holds.
+    const remountedSeed: PublicImageCacheSeed = {
+      ...seed,
+      root: { ...seed.root, dev: '99999999' },
+      directories: seed.directories.map((d) => ({ ...d, dev: '99999999' })),
+      files: seed.files.map((entry) => ({ ...entry, dev: '99999999' })),
+    };
+    const remountResult = await verifySeededPublicImageCacheWithReceipt(
+      f.source,
+      f.image,
+      person.native,
+      active(),
+      { receipt: remountedSeed },
+    );
+    expect(remountResult).toEqual({
+      cacheReceipt: 'hit',
+      verifiedFiles: 4,
+      verifiedDirectories: 6,
+    });
+    expect(fileByteReads).toBe(0);
+  });
+
+  it('falls back fail-closed on missing receipt, invalid receipt, seal mismatch, or file sha256 mismatch', async () => {
+    const f = await fixture();
+    const person = await f.person('receipt-meta-fallback');
+    const seed = await seedPublicImageCache(
+      f.source,
+      f.image,
+      person.native,
+      active(),
+    );
+    const cases: readonly {
+      label: string;
+      receipt: PublicImageCacheSeed | null | undefined;
+      expectedReason: PublicImageCacheVerifyFallbackReason;
+    }[] = [
+      {
+        label: 'missing',
+        receipt: undefined,
+        expectedReason: 'missing-receipt',
+      },
+      {
+        label: 'null-invalid',
+        receipt: null,
+        expectedReason: 'invalid-receipt',
+      },
+      {
+        label: 'bad-version',
+        receipt: { ...seed, version: 2 } as unknown as PublicImageCacheSeed,
+        expectedReason: 'invalid-receipt',
+      },
+      {
+        label: 'inconsistent-dev',
+        receipt: {
+          ...seed,
+          files: seed.files.map((entry, idx) =>
+            idx === 0 ? { ...entry, dev: '1234567890' } : entry,
+          ),
+        },
+        expectedReason: 'invalid-receipt',
+      },
+      {
+        label: 'seal-mismatch',
+        receipt: { ...seed, manifestSha256: '0'.repeat(64) },
+        expectedReason: 'seal-mismatch',
+      },
+      {
+        label: 'file-sha256-mismatch',
+        receipt: {
+          ...seed,
+          files: seed.files.map((entry, idx) =>
+            idx === 0 ? { ...entry, sha256: 'f'.repeat(64) } : entry,
+          ),
+        },
+        expectedReason: 'file-sha256-mismatch',
+      },
+    ];
+    for (const c of cases) {
+      const before = readPublicImageCacheReceiptStats();
+      const fallbacks: PublicImageCacheVerifyFallbackReason[] = [];
+      const result = await verifySeededPublicImageCacheWithReceipt(
+        f.source,
+        f.image,
+        person.native,
+        active(),
+        {
+          receipt: c.receipt,
+          onFallback: (reason) => fallbacks.push(reason),
+        },
+      );
+      expect(result, c.label).toEqual({
+        cacheReceipt: 'fallback-full',
+        reason: c.expectedReason,
+        verifiedFiles: 4,
+      });
+      expect(fallbacks, c.label).toEqual([c.expectedReason]);
+      const after = readPublicImageCacheReceiptStats();
+      expect(after.fallbackCount, c.label).toBe(before.fallbackCount + 1);
+      expect(after.fallbackByReason[c.expectedReason], c.label).toBe(
+        (before.fallbackByReason[c.expectedReason] ?? 0) + 1,
+      );
+    }
+  });
+
+  it('Adversarial #1: utimes/futimes restoring exact bit-for-bit mtimeNs is caught via ctimeNs and falls back', async () => {
+    const f = await fixture();
+    const person = await f.person('adv-1-utimes');
+    await seedPublicImageCache(f.source, f.image, person.native, active());
+    const diskBlob = join(person.cache, f.blobPath);
+    // Align mtime to an exact integer second before capturing receipt so
+    // restoring mtime via utimes/futimes reproduces the exact mtimeNs bit-for-bit.
+    const wholeSec = Math.floor(Date.now() / 1000) - 60;
+    await utimes(diskBlob, wholeSec, wholeSec);
+    const seed = await seedPublicImageCache(
+      f.source,
+      f.image,
+      person.native,
+      active(),
+    );
+    const seededBlob = seed.files.find(
+      (entry) => entry.relPath === f.blobPath,
+    )!;
+    expect(seededBlob.mtimeNs).toBe(String(BigInt(wholeSec) * 1_000_000_000n));
+
+    // Subcase 1a: futimes touches metadata and restores exact mtimeNs without
+    // changing file bytes -> ctimeNs changes -> must NOT hit, must fallback & pass.
+    await new Promise((r) => setTimeout(r, 15));
+    const handle = await open(diskBlob, 'r+');
+    try {
+      await handle.utimes(wholeSec, wholeSec);
+    } finally {
+      await handle.close();
+    }
+    const statAfterFutimes = await lstat(diskBlob, { bigint: true });
+    expect(String(statAfterFutimes.mtimeNs)).toBe(seededBlob.mtimeNs);
+    expect(String(statAfterFutimes.ctimeNs)).not.toBe(seededBlob.ctimeNs);
+
+    const fallbacksA: PublicImageCacheVerifyFallbackReason[] = [];
+    const resultA = await verifySeededPublicImageCacheWithReceipt(
+      f.source,
+      f.image,
+      person.native,
+      active(),
+      { receipt: seed, onFallback: (r) => fallbacksA.push(r) },
+    );
+    expect(resultA).toEqual({
+      cacheReceipt: 'fallback-full',
+      reason: 'file-stat-mismatch',
+      verifiedFiles: 4,
+    });
+    expect(fallbacksA).toEqual(['file-stat-mismatch']);
+
+    // Subcase 1b: modify content with exact same size AND restore exact mtimeNs
+    // via utimes -> ctimeNs catches tamper -> fallback full SHA-256 rejects!
+    const forged = Buffer.from(blob);
+    forged[0] = forged[0]! ^ 0xff;
+    expect(forged.length).toBe(Buffer.byteLength(blob));
+    await writeFile(diskBlob, forged, { mode: 0o600 });
+    await utimes(diskBlob, wholeSec, wholeSec);
+    const statAfterForge = await lstat(diskBlob, { bigint: true });
+    expect(String(statAfterForge.size)).toBe(seededBlob.size);
+    expect(String(statAfterForge.mtimeNs)).toBe(seededBlob.mtimeNs);
+    expect(String(statAfterForge.ctimeNs)).not.toBe(seededBlob.ctimeNs);
+
+    const fallbacksB: PublicImageCacheVerifyFallbackReason[] = [];
+    await expect(
+      verifySeededPublicImageCacheWithReceipt(
+        f.source,
+        f.image,
+        person.native,
+        active(),
+        { receipt: seed, onFallback: (r) => fallbacksB.push(r) },
+      ),
+    ).rejects.toMatchObject({ code: 'PROVIDER_FAILED' });
+    expect(fallbacksB).toEqual(['file-stat-mismatch']);
+  });
+
+  it('Adversarial #2: same-size content rewrite triggers fallback and full SHA-256 rejects tamper', async () => {
+    const f = await fixture();
+    const person = await f.person('adv-2-same-size');
+    const seed = await seedPublicImageCache(
+      f.source,
+      f.image,
+      person.native,
+      active(),
+    );
+    const diskLayer = join(person.cache, layerPath);
+    const seededLayer = seed.files.find(
+      (entry) => entry.relPath === layerPath,
+    )!;
+    const tampered = Buffer.from(layer);
+    tampered[tampered.length - 1] = tampered[tampered.length - 1]! ^ 0x01;
+    expect(tampered.length).toBe(Number(seededLayer.size));
+    await new Promise((r) => setTimeout(r, 15));
+    await writeFile(diskLayer, tampered, { mode: 0o600 });
+    expect((await lstat(diskLayer, { bigint: true })).size).toBe(
+      BigInt(seededLayer.size),
+    );
+
+    const fallbacks: PublicImageCacheVerifyFallbackReason[] = [];
+    await expect(
+      verifySeededPublicImageCacheWithReceipt(
+        f.source,
+        f.image,
+        person.native,
+        active(),
+        { receipt: seed, onFallback: (r) => fallbacks.push(r) },
+      ),
+    ).rejects.toMatchObject({ code: 'PROVIDER_FAILED' });
+    expect(fallbacks).toEqual(['file-stat-mismatch']);
+  });
+
+  it('Adversarial #3: rename swap of single file or entire directory is caught and falls back', async () => {
+    const f = await fixture();
+    const person = await f.person('adv-3-rename');
+    const seed = await seedPublicImageCache(
+      f.source,
+      f.image,
+      person.native,
+      active(),
+    );
+
+    // 3a. Single file rename swap with identical content (different inode + ctimeNs)
+    const diskBlob = join(person.cache, f.blobPath);
+    const oldIno = (await lstat(diskBlob, { bigint: true })).ino;
+    const swapTmp = join(person.mount, 'swap-blob');
+    await writeFile(swapTmp, blob, { mode: 0o600 });
+    await rename(swapTmp, diskBlob);
+    expect((await lstat(diskBlob, { bigint: true })).ino).not.toBe(oldIno);
+
+    const fileSwapFallbacks: PublicImageCacheVerifyFallbackReason[] = [];
+    const fileSwapResult = await verifySeededPublicImageCacheWithReceipt(
+      f.source,
+      f.image,
+      person.native,
+      active(),
+      { receipt: seed, onFallback: (r) => fileSwapFallbacks.push(r) },
+    );
+    expect(fileSwapResult.cacheReceipt).toBe('fallback-full');
+    expect(fileSwapFallbacks).toHaveLength(1);
+
+    // 3a-isolated. Refresh parent dir ctimeNs to prove file-level ino mismatch
+    // itself catches single-file rename swap even if parent dir ctime matched.
+    const blobsDirStat = await lstat(join(person.cache, 'flat/blobs'), {
+      bigint: true,
+    });
+    const receiptWithCurrentParentDir: PublicImageCacheSeed = {
+      ...seed,
+      directories: seed.directories.map((d) =>
+        d.relPath === 'flat/blobs'
+          ? { ...d, ctimeNs: String(blobsDirStat.ctimeNs) }
+          : d,
+      ),
+    };
+    const isolatedInoFallbacks: PublicImageCacheVerifyFallbackReason[] = [];
+    const isolatedInoResult = await verifySeededPublicImageCacheWithReceipt(
+      f.source,
+      f.image,
+      person.native,
+      active(),
+      {
+        receipt: receiptWithCurrentParentDir,
+        onFallback: (r) => isolatedInoFallbacks.push(r),
+      },
+    );
+    expect(isolatedInoResult).toEqual({
+      cacheReceipt: 'fallback-full',
+      reason: 'file-stat-mismatch',
+      verifiedFiles: 4,
+    });
+    expect(isolatedInoFallbacks).toEqual(['file-stat-mismatch']);
+
+    // 3b. Single-file rename swap with forged bytes must trigger fallback and reject.
+    const forgedSwapTmp = join(person.mount, 'swap-forged-blob');
+    await writeFile(forgedSwapTmp, 'forged single-file swap bytes', {
+      mode: 0o600,
+    });
+    await rename(forgedSwapTmp, diskBlob);
+    const forgedSingleFallbacks: PublicImageCacheVerifyFallbackReason[] = [];
+    await expect(
+      verifySeededPublicImageCacheWithReceipt(
+        f.source,
+        f.image,
+        person.native,
+        active(),
+        { receipt: seed, onFallback: (r) => forgedSingleFallbacks.push(r) },
+      ),
+    ).rejects.toMatchObject({ code: 'PROVIDER_FAILED' });
+    expect(forgedSingleFallbacks).toHaveLength(1);
+
+    // Restore valid blob before whole-directory rename tests.
+    await writeFile(diskBlob, blob, { mode: 0o600 });
+
+    // Re-capture clean receipt, then swap an entire directory via rename!
+    const cleanSeed = await seedPublicImageCache(
+      f.source,
+      f.image,
+      person.native,
+      active(),
+    );
+    const layersDir = join(person.cache, 'layers');
+    const oldLayersIno = (await lstat(layersDir, { bigint: true })).ino;
+    const cloneDir = join(person.mount, 'layers-clone');
+    await mkdir(cloneDir, { mode: 0o700 });
+    await writeFile(join(cloneDir, layerPath.split('/')[1]!), layer, {
+      mode: 0o600,
+    });
+    const oldBackup = join(person.mount, 'layers-old');
+    await rename(layersDir, oldBackup);
+    await rename(cloneDir, layersDir);
+    await rm(oldBackup, { recursive: true, force: true });
+    expect((await lstat(layersDir, { bigint: true })).ino).not.toBe(
+      oldLayersIno,
+    );
+
+    const dirSwapFallbacks: PublicImageCacheVerifyFallbackReason[] = [];
+    const dirSwapResult = await verifySeededPublicImageCacheWithReceipt(
+      f.source,
+      f.image,
+      person.native,
+      active(),
+      { receipt: cleanSeed, onFallback: (r) => dirSwapFallbacks.push(r) },
+    );
+    expect(dirSwapResult).toEqual({
+      cacheReceipt: 'fallback-full',
+      reason: 'directory-mismatch',
+      verifiedFiles: 4,
+    });
+    expect(dirSwapFallbacks).toEqual(['directory-mismatch']);
+
+    // Whole directory rename swap containing tampered bytes must fail closed!
+    const forgedDir = join(person.mount, 'layers-forged');
+    await mkdir(forgedDir, { mode: 0o700 });
+    await writeFile(
+      join(forgedDir, layerPath.split('/')[1]!),
+      'forged layer content',
+      { mode: 0o600 },
+    );
+    const oldBackup2 = join(person.mount, 'layers-old-2');
+    await rename(layersDir, oldBackup2);
+    await rename(forgedDir, layersDir);
+    await rm(oldBackup2, { recursive: true, force: true });
+
+    const dirForgeFallbacks: PublicImageCacheVerifyFallbackReason[] = [];
+    await expect(
+      verifySeededPublicImageCacheWithReceipt(
+        f.source,
+        f.image,
+        person.native,
+        active(),
+        { receipt: cleanSeed, onFallback: (r) => dirForgeFallbacks.push(r) },
+      ),
+    ).rejects.toMatchObject({ code: 'PROVIDER_FAILED' });
+    expect(dirForgeFallbacks).toEqual(['directory-mismatch']);
+
+    // 3d. Root `cache/` directory rename swap with identical cloned tree must be caught.
+    const personRootSwap = await f.person('adv-3d-root-cache-rename');
+    const rootSwapSeed = await seedPublicImageCache(
+      f.source,
+      f.image,
+      personRootSwap.native,
+      active(),
+    );
+    const cloneParent = join(personRootSwap.mount, 'cloned-native');
+    await mkdir(cloneParent, { mode: 0o700 });
+    await seedPublicImageCache(f.source, f.image, cloneParent, active());
+    const oldRootCache = join(personRootSwap.mount, 'old-root-cache');
+    await rename(personRootSwap.cache, oldRootCache);
+    await rename(join(cloneParent, 'cache'), personRootSwap.cache);
+    await rm(oldRootCache, { recursive: true, force: true });
+    const rootSwapFallbacks: PublicImageCacheVerifyFallbackReason[] = [];
+    const rootSwapResult = await verifySeededPublicImageCacheWithReceipt(
+      f.source,
+      f.image,
+      personRootSwap.native,
+      active(),
+      { receipt: rootSwapSeed, onFallback: (r) => rootSwapFallbacks.push(r) },
+    );
+    expect(rootSwapResult).toEqual({
+      cacheReceipt: 'fallback-full',
+      reason: 'directory-mismatch',
+      verifiedFiles: 4,
+    });
+    expect(rootSwapFallbacks).toEqual(['directory-mismatch']);
+  });
+
+  it('Adversarial #4: hard link (nlink > 1) is rejected as file-nlink-invalid and full verification fails', async () => {
+    const f = await fixture();
+    const person = await f.person('adv-4-hardlink');
+    const seed = await seedPublicImageCache(
+      f.source,
+      f.image,
+      person.native,
+      active(),
+    );
+    const diskBlob = join(person.cache, f.blobPath);
+    // Linking outside cache/ leaves all cache directory ctimeNs untouched so
+    // the file-level nlink === 1n check directly intercepts the hard link.
+    const externalLink = join(person.mount, 'external-hardlink');
+    await link(diskBlob, externalLink);
+    expect((await lstat(diskBlob, { bigint: true })).nlink).toBe(2n);
+
+    const fallbacks: PublicImageCacheVerifyFallbackReason[] = [];
+    await expect(
+      verifySeededPublicImageCacheWithReceipt(
+        f.source,
+        f.image,
+        person.native,
+        active(),
+        { receipt: seed, onFallback: (r) => fallbacks.push(r) },
+      ),
+    ).rejects.toMatchObject({ code: 'PROVIDER_FAILED' });
+    expect(fallbacks).toEqual(['file-nlink-invalid']);
+  });
+
+  it('Adversarial #5: file symlink and directory symlink are blocked by O_NOFOLLOW and full verification fails', async () => {
+    const f = await fixture();
+
+    // 5a. File replaced with symlink to valid bytes
+    const personFile = await f.person('adv-5a-file-symlink');
+    const fileSeed = await seedPublicImageCache(
+      f.source,
+      f.image,
+      personFile.native,
+      active(),
+    );
+    const diskBlob = join(personFile.cache, f.blobPath);
+    const outsideBlob = join(personFile.mount, 'real-blob');
+    await rename(diskBlob, outsideBlob);
+    await symlink(outsideBlob, diskBlob);
+    // Refresh parent dir ctimeNs in a copy of the receipt to prove file-level
+    // O_NOFOLLOW itself catches ELOOP even if directory ctime matched.
+    const blobsDirStat = await lstat(join(personFile.cache, 'flat/blobs'), {
+      bigint: true,
+    });
+    const receiptWithCurrentDirCtime: PublicImageCacheSeed = {
+      ...fileSeed,
+      directories: fileSeed.directories.map((d) =>
+        d.relPath === 'flat/blobs'
+          ? { ...d, ctimeNs: String(blobsDirStat.ctimeNs) }
+          : d,
+      ),
+    };
+    const fileSymlinkFallbacks: PublicImageCacheVerifyFallbackReason[] = [];
+    await expect(
+      verifySeededPublicImageCacheWithReceipt(
+        f.source,
+        f.image,
+        personFile.native,
+        active(),
+        {
+          receipt: receiptWithCurrentDirCtime,
+          onFallback: (r) => fileSymlinkFallbacks.push(r),
+        },
+      ),
+    ).rejects.toMatchObject({ code: 'PROVIDER_FAILED' });
+    expect(fileSymlinkFallbacks).toEqual(['file-open-failed']);
+
+    // 5b. Directory replaced with symlink to valid directory
+    const personDir = await f.person('adv-5b-dir-symlink');
+    const dirSeed = await seedPublicImageCache(
+      f.source,
+      f.image,
+      personDir.native,
+      active(),
+    );
+    const layersDir = join(personDir.cache, 'layers');
+    const outsideLayers = join(personDir.mount, 'real-layers');
+    await rename(layersDir, outsideLayers);
+    await symlink(outsideLayers, layersDir);
+    const cacheRootStat = await lstat(personDir.cache, { bigint: true });
+    const receiptWithCurrentRootCtime: PublicImageCacheSeed = {
+      ...dirSeed,
+      root: { ...dirSeed.root, ctimeNs: String(cacheRootStat.ctimeNs) },
+      directories: dirSeed.directories.map((d) =>
+        d.relPath === '.'
+          ? { ...d, ctimeNs: String(cacheRootStat.ctimeNs) }
+          : d,
+      ),
+    };
+    const dirSymlinkFallbacks: PublicImageCacheVerifyFallbackReason[] = [];
+    await expect(
+      verifySeededPublicImageCacheWithReceipt(
+        f.source,
+        f.image,
+        personDir.native,
+        active(),
+        {
+          receipt: receiptWithCurrentRootCtime,
+          onFallback: (r) => dirSymlinkFallbacks.push(r),
+        },
+      ),
+    ).rejects.toMatchObject({ code: 'PROVIDER_FAILED' });
+    expect(dirSymlinkFallbacks).toEqual(['directory-mismatch']);
+  });
+
+  it('Adversarial #6: extra files, missing files, and missing directories trigger entry-set-mismatch fallback', async () => {
+    const f = await fixture();
+
+    // 6a. Extra file in subdirectory -> triggers entry-set-mismatch fallback
+    const personExtra = await f.person('adv-6a-extra');
+    const extraSeed = await seedPublicImageCache(
+      f.source,
+      f.image,
+      personExtra.native,
+      active(),
+    );
+    await writeFile(
+      join(personExtra.cache, 'layers', 'unexpected.erofs'),
+      'stray file',
+      { mode: 0o600 },
+    );
+    const extraFallbacks: PublicImageCacheVerifyFallbackReason[] = [];
+    const extraResult = await verifySeededPublicImageCacheWithReceipt(
+      f.source,
+      f.image,
+      personExtra.native,
+      active(),
+      { receipt: extraSeed, onFallback: (r) => extraFallbacks.push(r) },
+    );
+    expect(extraResult).toEqual({
+      cacheReceipt: 'fallback-full',
+      reason: 'entry-set-mismatch',
+      verifiedFiles: 4,
+    });
+    expect(extraFallbacks).toEqual(['entry-set-mismatch']);
+
+    // 6b. Missing file -> triggers entry-set-mismatch fallback & full SHA-256 fails
+    const personMissingFile = await f.person('adv-6b-missing-file');
+    const missingFileSeed = await seedPublicImageCache(
+      f.source,
+      f.image,
+      personMissingFile.native,
+      active(),
+    );
+    await rm(join(personMissingFile.cache, layerPath));
+    const missingFileFallbacks: PublicImageCacheVerifyFallbackReason[] = [];
+    await expect(
+      verifySeededPublicImageCacheWithReceipt(
+        f.source,
+        f.image,
+        personMissingFile.native,
+        active(),
+        {
+          receipt: missingFileSeed,
+          onFallback: (r) => missingFileFallbacks.push(r),
+        },
+      ),
+    ).rejects.toMatchObject({ code: 'PROVIDER_FAILED' });
+    expect(missingFileFallbacks).toEqual(['entry-set-mismatch']);
+
+    // 6c. Missing directory -> triggers entry-set-mismatch fallback & full SHA-256 fails
+    const personMissingDir = await f.person('adv-6c-missing-dir');
+    const missingDirSeed = await seedPublicImageCache(
+      f.source,
+      f.image,
+      personMissingDir.native,
+      active(),
+    );
+    await rm(join(personMissingDir.cache, 'layers'), {
+      recursive: true,
+      force: true,
+    });
+    const missingDirFallbacks: PublicImageCacheVerifyFallbackReason[] = [];
+    await expect(
+      verifySeededPublicImageCacheWithReceipt(
+        f.source,
+        f.image,
+        personMissingDir.native,
+        active(),
+        {
+          receipt: missingDirSeed,
+          onFallback: (r) => missingDirFallbacks.push(r),
+        },
+      ),
+    ).rejects.toMatchObject({ code: 'PROVIDER_FAILED' });
+    expect(missingDirFallbacks).toEqual(['entry-set-mismatch']);
+  });
+
+  it('Adversarial #7: truncate then extend back to original size is caught and rejected by full SHA-256 fallback', async () => {
+    const f = await fixture();
+    const person = await f.person('adv-7-truncate-extend');
+    await seedPublicImageCache(f.source, f.image, person.native, active());
+    const diskBlob = join(person.cache, f.blobPath);
+    const wholeSec = Math.floor(Date.now() / 1000) - 30;
+    await utimes(diskBlob, wholeSec, wholeSec);
+    const seed = await seedPublicImageCache(
+      f.source,
+      f.image,
+      person.native,
+      active(),
+    );
+    const seededBlob = seed.files.find(
+      (entry) => entry.relPath === f.blobPath,
+    )!;
+    const origSize = Number(seededBlob.size);
+
+    await new Promise((r) => setTimeout(r, 15));
+    await truncate(diskBlob, origSize - 1);
+    await truncate(diskBlob, origSize);
+    await utimes(diskBlob, wholeSec, wholeSec);
+    const afterStat = await lstat(diskBlob, { bigint: true });
+    expect(String(afterStat.size)).toBe(seededBlob.size);
+    expect(String(afterStat.mtimeNs)).toBe(seededBlob.mtimeNs);
+    expect(String(afterStat.ctimeNs)).not.toBe(seededBlob.ctimeNs);
+
+    const fallbacks: PublicImageCacheVerifyFallbackReason[] = [];
+    await expect(
+      verifySeededPublicImageCacheWithReceipt(
+        f.source,
+        f.image,
+        person.native,
+        active(),
+        { receipt: seed, onFallback: (r) => fallbacks.push(r) },
+      ),
+    ).rejects.toMatchObject({ code: 'PROVIDER_FAILED' });
+    expect(fallbacks).toEqual(['file-stat-mismatch']);
+  });
+
+  it('isolates throwing onFallback telemetry callbacks and handles chmod drift, extra dirs, dangling symlinks, and file-as-dir', async () => {
+    const f = await fixture();
+
+    // P1-3: throwing onFallback callback must NEVER abort fail-closed fallback.
+    const personCallback = await f.person('adv-callback-isolation');
+    await seedPublicImageCache(
+      f.source,
+      f.image,
+      personCallback.native,
+      active(),
+    );
+    const callbackResult = await verifySeededPublicImageCacheWithReceipt(
+      f.source,
+      f.image,
+      personCallback.native,
+      active(),
+      {
+        receipt: undefined,
+        onFallback() {
+          throw new Error('synthetic telemetry observer crash');
+        },
+      },
+    );
+    expect(callbackResult).toEqual({
+      cacheReceipt: 'fallback-full',
+      reason: 'missing-receipt',
+      verifiedFiles: 4,
+    });
+
+    // File chmod drift: 0o600 -> 0o400 (still private, fallback full SHA-256 passes)
+    // and 0o600 -> 0o644 (group/world writable/readable drift -> full check mode check).
+    const personChmod = await f.person('adv-chmod');
+    const chmodSeed = await seedPublicImageCache(
+      f.source,
+      f.image,
+      personChmod.native,
+      active(),
+    );
+    const chmodBlob = join(personChmod.cache, f.blobPath);
+    await chmod(chmodBlob, 0o400);
+    const chmodFileFallbacks: PublicImageCacheVerifyFallbackReason[] = [];
+    const chmodFileResult = await verifySeededPublicImageCacheWithReceipt(
+      f.source,
+      f.image,
+      personChmod.native,
+      active(),
+      {
+        receipt: chmodSeed,
+        onFallback: (r) => chmodFileFallbacks.push(r),
+      },
+    );
+    expect(chmodFileResult).toEqual({
+      cacheReceipt: 'fallback-full',
+      reason: 'file-stat-mismatch',
+      verifiedFiles: 4,
+    });
+    expect(chmodFileFallbacks).toEqual(['file-stat-mismatch']);
+
+    // File chmod to group-writable 0o620 -> receipt rejects AND full SHA-256 rejects.
+    await chmod(chmodBlob, 0o620);
+    await expect(
+      verifySeededPublicImageCacheWithReceipt(
+        f.source,
+        f.image,
+        personChmod.native,
+        active(),
+        { receipt: chmodSeed },
+      ),
+    ).rejects.toMatchObject({ code: 'PROVIDER_FAILED' });
+
+    // Directory chmod to group-writable 0o720 -> receipt rejects AND full SHA-256 rejects.
+    await chmod(chmodBlob, 0o600);
+    const layersDir = join(personChmod.cache, 'layers');
+    await chmod(layersDir, 0o720);
+    try {
+      const dirModeFallbacks: PublicImageCacheVerifyFallbackReason[] = [];
+      await expect(
+        verifySeededPublicImageCacheWithReceipt(
+          f.source,
+          f.image,
+          personChmod.native,
+          active(),
+          {
+            receipt: chmodSeed,
+            onFallback: (r) => dirModeFallbacks.push(r),
+          },
+        ),
+      ).rejects.toMatchObject({ code: 'PROVIDER_FAILED' });
+      expect(dirModeFallbacks).toEqual(['directory-mismatch']);
+    } finally {
+      await chmod(layersDir, 0o700);
+    }
+
+    // Extra subdirectory inside cache/ -> entry-set-mismatch fallback.
+    const personExtraDir = await f.person('adv-extra-dir');
+    const extraDirSeed = await seedPublicImageCache(
+      f.source,
+      f.image,
+      personExtraDir.native,
+      active(),
+    );
+    await mkdir(join(personExtraDir.cache, 'rogue-subdir'), { mode: 0o700 });
+    const extraDirFallbacks: PublicImageCacheVerifyFallbackReason[] = [];
+    const extraDirResult = await verifySeededPublicImageCacheWithReceipt(
+      f.source,
+      f.image,
+      personExtraDir.native,
+      active(),
+      {
+        receipt: extraDirSeed,
+        onFallback: (r) => extraDirFallbacks.push(r),
+      },
+    );
+    expect(extraDirResult).toEqual({
+      cacheReceipt: 'fallback-full',
+      reason: 'entry-set-mismatch',
+      verifiedFiles: 4,
+    });
+    expect(extraDirFallbacks).toEqual(['entry-set-mismatch']);
+
+    // Dangling symlink replacing a cached file -> fallback & PROVIDER_FAILED.
+    const personDangling = await f.person('adv-dangling-symlink');
+    const danglingSeed = await seedPublicImageCache(
+      f.source,
+      f.image,
+      personDangling.native,
+      active(),
+    );
+    const danglingTarget = join(personDangling.cache, f.blobPath);
+    await rm(danglingTarget);
+    await symlink(join(personDangling.mount, 'nonexistent'), danglingTarget);
+    const danglingDirStat = await lstat(
+      join(personDangling.cache, 'flat/blobs'),
+      { bigint: true },
+    );
+    const danglingFallbacks: PublicImageCacheVerifyFallbackReason[] = [];
+    await expect(
+      verifySeededPublicImageCacheWithReceipt(
+        f.source,
+        f.image,
+        personDangling.native,
+        active(),
+        {
+          receipt: {
+            ...danglingSeed,
+            directories: danglingSeed.directories.map((d) =>
+              d.relPath === 'flat/blobs'
+                ? { ...d, ctimeNs: String(danglingDirStat.ctimeNs) }
+                : d,
+            ),
+          },
+          onFallback: (r) => danglingFallbacks.push(r),
+        },
+      ),
+    ).rejects.toMatchObject({ code: 'PROVIDER_FAILED' });
+    expect(danglingFallbacks).toEqual(['file-open-failed']);
+
+    // Cached file replaced by a directory of the same name -> fallback & PROVIDER_FAILED.
+    const personFileAsDir = await f.person('adv-file-as-dir');
+    const fileAsDirSeed = await seedPublicImageCache(
+      f.source,
+      f.image,
+      personFileAsDir.native,
+      active(),
+    );
+    const fileAsDirPath = join(personFileAsDir.cache, layerPath);
+    await rm(fileAsDirPath);
+    await mkdir(fileAsDirPath, { mode: 0o700 });
+    const layersDirStat = await lstat(join(personFileAsDir.cache, 'layers'), {
+      bigint: true,
+    });
+    const fileAsDirFallbacks: PublicImageCacheVerifyFallbackReason[] = [];
+    await expect(
+      verifySeededPublicImageCacheWithReceipt(
+        f.source,
+        f.image,
+        personFileAsDir.native,
+        active(),
+        {
+          receipt: {
+            ...fileAsDirSeed,
+            directories: fileAsDirSeed.directories.map((d) =>
+              d.relPath === 'layers'
+                ? { ...d, ctimeNs: String(layersDirStat.ctimeNs) }
+                : d,
+            ),
+          },
+          onFallback: (r) => fileAsDirFallbacks.push(r),
+        },
+      ),
+    ).rejects.toMatchObject({ code: 'PROVIDER_FAILED' });
+    expect(fileAsDirFallbacks).toEqual(['file-stat-mismatch']);
+  });
+});

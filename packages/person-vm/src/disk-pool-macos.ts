@@ -15,6 +15,11 @@ import {
   unlink,
 } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
+import {
+  constants as zlibConstants,
+  deflateRawSync,
+  inflateRawSync,
+} from 'node:zlib';
 import { PersonVmError, type PersonVmBinding } from './contract.ts';
 import {
   DiskPoolLedger,
@@ -30,6 +35,7 @@ import {
   sameDiskPoolOwner,
   type DiskPoolClaim,
   type DiskPoolPlatform,
+  type DiskPoolSeed,
   type DiskPoolStock,
   type PreparedDiskPoolStock,
 } from './disk-pool-platform.ts';
@@ -43,21 +49,42 @@ import {
   checkedPublicImageCache,
   hasPendingPublicCacheRefresh,
   isCapacityWriteError,
+  isValidPublicImageCacheSeed,
   publicImageCacheBytes,
   refreshSeededPublicImageCache,
   PublicImageCacheBudgetExceeded,
   seedPublicImageCache,
   type PublicImageCache,
+  type PublicImageCacheSeed,
+  type PublicImageCacheSeedDirectory,
+  type PublicImageCacheSeedFile,
 } from './image-cache.ts';
 import type { CommandRunner } from './process.ts';
 
 type Inode = Readonly<{ device: string; inode: string }>;
+/** Offline stock proof sealed in DiskPoolLedger (Cold-Start Wave 2 PR6).
+ *
+ * Approval basis: User explicit approval on 2026-12-10 ("A / 干都干了，那就干到底")
+ * after Wave 1 (61b8b4a9) Dev real-machine benchmark measured cacheVerify mean
+ * 5,864 ms (> 2 s threshold).
+ *
+ * `cache` stores a lossless compact deflate-raw+base64url encoding of
+ * PublicImageCacheSeed so StockProof stays well within DiskPoolLedger's
+ * 4,096-char proof budget (real 11-file Dev OCI cache encodes to ~2,075 chars).
+ * Residual risk: silent bit rot or offline raw-block tampering that preserves
+ * all filesystem metadata cannot be detected by fstat receipts; any receipt
+ * absence, decode failure, or attribute mismatch fails closed to full SHA-256. */
 type StockProof = Readonly<{
   work?: AccountWorkDiskSeed;
+  cache?: string;
   image: Inode;
   key: Inode;
 }>;
 type FileIdentity = Inode & Readonly<{ links: bigint; bytes: bigint }>;
+
+// Must match DiskPoolLedger's proof string limit (validText(entry.proof, 4096)).
+const MAX_STOCK_PROOF_CHARS = 4096;
+const MAX_INFLATED_CACHE_SEED_BYTES = 64 * 1024;
 
 // hdiutil(1) documents 1 MiB allocation increments for default single-file UDSP.
 const sparseImageBandBytes = 1024n * 1024n;
@@ -98,6 +125,128 @@ function checkedInode(value: Inode) {
     /^\d+$/.test(value.inode)
   );
 }
+function encodePublicImageCacheSeed(seed: PublicImageCacheSeed): string {
+  const payload = {
+    v: seed.version,
+    i: seed.image,
+    m: seed.manifestSha256,
+    r: [
+      seed.root.dev,
+      seed.root.ino,
+      seed.root.ctimeNs,
+      seed.root.uid,
+      seed.root.mode,
+    ],
+    d: seed.directories.map((dir) => [
+      dir.relPath,
+      dir.dev,
+      dir.ino,
+      dir.ctimeNs,
+      dir.uid,
+      dir.mode,
+    ]),
+    f: seed.files.map((file) => [
+      file.relPath,
+      file.dev,
+      file.ino,
+      file.size,
+      file.mtimeNs,
+      file.ctimeNs,
+      file.uid,
+      file.mode,
+      file.sha256,
+    ]),
+  };
+  return deflateRawSync(Buffer.from(JSON.stringify(payload), 'utf8'), {
+    level: zlibConstants.Z_BEST_COMPRESSION,
+  }).toString('base64url');
+}
+
+function decodePublicImageCacheSeed(
+  encoded: string,
+): PublicImageCacheSeed | null {
+  if (
+    typeof encoded !== 'string' ||
+    encoded.length === 0 ||
+    encoded.length > MAX_STOCK_PROOF_CHARS ||
+    !/^[A-Za-z0-9_-]+$/.test(encoded)
+  )
+    return null;
+  try {
+    const raw = inflateRawSync(Buffer.from(encoded, 'base64url'), {
+      maxOutputLength: MAX_INFLATED_CACHE_SEED_BYTES,
+    });
+    const parsed = JSON.parse(raw.toString('utf8')) as {
+      v?: unknown;
+      i?: unknown;
+      m?: unknown;
+      r?: unknown;
+      d?: unknown;
+      f?: unknown;
+    } | null;
+    if (
+      !parsed ||
+      typeof parsed !== 'object' ||
+      Array.isArray(parsed) ||
+      !Array.isArray(parsed.r) ||
+      parsed.r.length !== 5 ||
+      !Array.isArray(parsed.d) ||
+      !Array.isArray(parsed.f)
+    )
+      return null;
+    const root: PublicImageCacheSeedDirectory = Object.freeze({
+      relPath: '.',
+      dev: parsed.r[0] as string,
+      ino: parsed.r[1] as string,
+      ctimeNs: parsed.r[2] as string,
+      uid: parsed.r[3] as number,
+      mode: parsed.r[4] as number,
+    });
+    const directories: PublicImageCacheSeedDirectory[] = [];
+    for (const row of parsed.d) {
+      if (!Array.isArray(row) || row.length !== 6) return null;
+      directories.push(
+        Object.freeze({
+          relPath: row[0] as string,
+          dev: row[1] as string,
+          ino: row[2] as string,
+          ctimeNs: row[3] as string,
+          uid: row[4] as number,
+          mode: row[5] as number,
+        }),
+      );
+    }
+    const files: PublicImageCacheSeedFile[] = [];
+    for (const row of parsed.f) {
+      if (!Array.isArray(row) || row.length !== 9) return null;
+      files.push(
+        Object.freeze({
+          relPath: row[0] as string,
+          dev: row[1] as string,
+          ino: row[2] as string,
+          size: row[3] as string,
+          mtimeNs: row[4] as string,
+          ctimeNs: row[5] as string,
+          uid: row[6] as number,
+          mode: row[7] as number,
+          sha256: row[8] as string,
+        }),
+      );
+    }
+    const candidate: PublicImageCacheSeed = Object.freeze({
+      version: parsed.v as 1,
+      image: parsed.i as string,
+      manifestSha256: parsed.m as string,
+      root,
+      directories: Object.freeze(directories),
+      files: Object.freeze(files),
+    });
+    return isValidPublicImageCacheSeed(candidate) ? candidate : null;
+  } catch {
+    return null;
+  }
+}
+
 function checkedStockProof(value: string) {
   let proof: StockProof;
   try {
@@ -105,7 +254,12 @@ function checkedStockProof(value: string) {
   } catch {
     return invalid();
   }
-  if (!proof || !checkedInode(proof.image) || !checkedInode(proof.key))
+  if (
+    !proof ||
+    !checkedInode(proof.image) ||
+    !checkedInode(proof.key) ||
+    (proof.cache !== undefined && typeof proof.cache !== 'string')
+  )
     invalid();
   return proof;
 }
@@ -522,7 +676,7 @@ export class MacosPersonVmDiskPool implements DiskPoolPlatform {
     try {
       const bytes = await sample(0n);
       await privateDirectory(nativeRoot);
-      await seedPublicImageCache(
+      const cache = await seedPublicImageCache(
         this.imageCache,
         this.options.image,
         nativeRoot,
@@ -541,7 +695,7 @@ export class MacosPersonVmDiskPool implements DiskPoolPlatform {
           },
         },
       );
-      return await this.accountWork?.seedAnonymous(ref, mount, signal, {
+      const work = await this.accountWork?.seedAnonymous(ref, mount, signal, {
         async checkpoint() {
           signal.throwIfAborted();
           if (checkpoint) await checkpoint();
@@ -550,6 +704,11 @@ export class MacosPersonVmDiskPool implements DiskPoolPlatform {
           await sample(chunk);
         },
       });
+      await backing.sync();
+      return Object.freeze({
+        cache,
+        ...(work && { work }),
+      }) satisfies DiskPoolSeed;
     } catch (error) {
       if (error instanceof PublicImageCacheBudgetExceeded)
         throw new DiskPoolBudgetExceeded(error.capacity, {
@@ -573,11 +732,27 @@ export class MacosPersonVmDiskPool implements DiskPoolPlatform {
   async inspectStock(
     stock: DiskPoolStock,
     signal: AbortSignal,
-    seed?: AccountWorkDiskSeed,
+    seed?: DiskPoolSeed,
   ) {
     if (stock.source !== this.source) invalid();
     const proof = await this.identifyStock(stock.ref, signal);
-    return JSON.stringify(seed ? { ...proof, work: seed } : proof);
+    const base: StockProof = {
+      ...proof,
+      ...(seed?.work ? { work: seed.work } : {}),
+    };
+    if (
+      seed?.cache &&
+      isValidPublicImageCacheSeed(seed.cache) &&
+      seed.cache.image === this.options.image &&
+      seed.cache.manifestSha256 === this.imageCache.manifestSha256
+    ) {
+      const withCache = JSON.stringify({
+        ...base,
+        cache: encodePublicImageCacheSeed(seed.cache),
+      });
+      if (withCache.length <= MAX_STOCK_PROOF_CHARS) return withCache;
+    }
+    return JSON.stringify(base);
   }
 
   private async identifyStock(ref: string, signal: AbortSignal) {
@@ -633,17 +808,14 @@ export class MacosPersonVmDiskPool implements DiskPoolPlatform {
     );
   }
 
-  /** The caller holds the Work disk's current startup fence. Anonymous
-   * contents can skip the copy/hash only with the original bound proof. */
-  async readPreparedAccountWork(
+  private async readBoundStockProof(
     binding: PersonVmBinding,
     signal: AbortSignal,
-  ): Promise<AccountWorkDiskSeed | undefined> {
-    if (!this.accountWork) return;
+  ) {
     const disk = warm(binding.vmId);
     const { image, manifest: receiptPath } = this.options.disk.poolFiles(disk);
     const receipt = await manifest(receiptPath);
-    if (!receipt?.poolClaimId) return;
+    if (!receipt?.poolClaimId) return null;
     const claim = (await this.ledger.read(signal)).bound.get(binding.vmId);
     if (
       !claim ||
@@ -670,7 +842,42 @@ export class MacosPersonVmDiskPool implements DiskPoolPlatform {
     )
       invalid();
     signal.throwIfAborted();
-    return proof.work;
+    return { disk, receipt, claim, proof };
+  }
+
+  /** The caller holds the Work disk's current startup fence. Anonymous
+   * contents can skip the copy/hash only with the original bound proof. */
+  async readPreparedAccountWork(
+    binding: PersonVmBinding,
+    signal: AbortSignal,
+  ): Promise<AccountWorkDiskSeed | undefined> {
+    if (!this.accountWork) return;
+    const bound = await this.readBoundStockProof(binding, signal);
+    return bound?.proof.work;
+  }
+
+  /** Read the bound PublicImageCacheSeed receipt using the exact same ledger,
+   * owner, claimId, image/key inode (links === 1n), and attached mount checks
+   * as readPreparedAccountWork/refreshBoundPublicCache. Returns `undefined`
+   * when no receipt was recorded (e.g. pre-PR6 stock) and `null` if the
+   * encoded receipt field cannot be decoded, so callers fail closed to full
+   * SHA-256 verification. */
+  async readPreparedPublicImageCache(
+    binding: PersonVmBinding,
+    mount: string,
+    signal: AbortSignal,
+  ): Promise<PublicImageCacheSeed | null | undefined> {
+    const bound = await this.readBoundStockProof(binding, signal);
+    if (!bound || bound.receipt.poolSource !== this.source) return undefined;
+    const attached = await this.options.disk.inspectAttachedMount(
+      binding.vmId,
+      signal,
+      { tier: 'warm', image: bound.proof.image },
+    );
+    if (attached.state !== 'attached' || attached.mount !== mount) invalid();
+    signal.throwIfAborted();
+    if (bound.proof.cache === undefined) return undefined;
+    return decodePublicImageCacheSeed(bound.proof.cache);
   }
 
   /** The native create caller owns the boot lease and selected attached disk. */
@@ -682,7 +889,7 @@ export class MacosPersonVmDiskPool implements DiskPoolPlatform {
   ) {
     signal.throwIfAborted();
     const disk = warm(binding.vmId);
-    const { image, manifest: receiptPath } = this.options.disk.poolFiles(disk);
+    const { manifest: receiptPath } = this.options.disk.poolFiles(disk);
     const receipt = await manifest(receiptPath);
     if (!receipt?.poolClaimId || receipt.poolSource === this.source)
       return false;
@@ -697,37 +904,18 @@ export class MacosPersonVmDiskPool implements DiskPoolPlatform {
       ))
     )
       return false;
-    const claim = (await this.ledger.read(signal)).bound.get(binding.vmId);
+    const bound = await this.readBoundStockProof(binding, signal);
     if (
-      !claim ||
-      !sameDiskPoolOwner(claim.intent.owner, binding) ||
-      claim.intent.id !== receipt.poolClaimId ||
-      claim.source !== receipt.poolSource ||
-      receipt.version !== 1 ||
-      receipt.vmId !== binding.vmId
-    )
-      invalid();
-    const proof = checkedStockProof(claim.proof);
-    const diskIdentity = await identity(image);
-    const keyIdentity = await identity(
-      this.options.keys.filePath(binding.vmId),
-    );
-    if (
-      !diskIdentity ||
-      !keyIdentity ||
-      diskIdentity.links !== 1n ||
-      keyIdentity.links !== 1n ||
-      !sameInode(receipt, proof.image) ||
-      !sameInode(diskIdentity, proof.image) ||
-      !sameInode(keyIdentity, proof.key) ||
-      (await this.options.disk.verifyAttachedMount(disk, signal)) !== mount
+      !bound ||
+      (await this.options.disk.verifyAttachedMount(bound.disk, signal)) !==
+        mount
     )
       invalid();
     await refreshSeededPublicImageCache(
       this.imageCache,
       this.options.image,
       nativeRoot,
-      claim.intent.id,
+      bound.claim.intent.id,
       signal,
     );
     return true;

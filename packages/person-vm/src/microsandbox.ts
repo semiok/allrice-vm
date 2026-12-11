@@ -20,9 +20,17 @@ import type { PersonVmIdleStopDispatch } from './admission-contract.ts';
 import { privateDirectory } from './encrypted-disk.ts';
 import {
   checkedPublicImageCache,
+  recordPublicImageCacheReceiptFallback,
+  recordPublicImageCacheReceiptHit,
   seedPublicImageCache,
-  verifySeededPublicImageCache,
+  tryVerifyPublicImageCacheReceipt,
+  verifySeededPublicImageCacheFull,
+  verifySeededPublicImageCacheWithReceipt,
   type PublicImageCache,
+  type PublicImageCacheReceiptAttempt,
+  type PublicImageCacheReceiptStats,
+  type PublicImageCacheSeed,
+  type PublicImageCacheVerifyFallbackReason,
 } from './image-cache.ts';
 import { hostEnvironment, runCommand, type CommandRunner } from './process.ts';
 import {
@@ -341,6 +349,20 @@ export interface PersonVmNativePort extends PersonVmGuestBootstrapPort {
   ping(binding: PersonVmBinding, signal: AbortSignal): Promise<void>;
 }
 
+export type PublicImageCacheVerifyLogEvent = Readonly<{
+  event: 'cache-verify';
+  cacheReceipt: 'hit' | 'fallback-full';
+  reason?: PublicImageCacheVerifyFallbackReason;
+  outcome: 'ok' | 'failed';
+  durationMs: number;
+  verifiedFiles?: number;
+  receiptHitCount: number;
+  receiptFallbackCount: number;
+  receiptFallbackByReason?: Readonly<
+    Partial<Record<PublicImageCacheVerifyFallbackReason, number>>
+  >;
+}>;
+
 /** Uses only the pinned public CLI. Does not edit Microsandbox's private DB. */
 export class MicrosandboxPersonVm implements PersonVmNativePort {
   readonly observesStartDispatch = true;
@@ -352,6 +374,17 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
   private readonly resolveVolumes?: ReturnType<
     typeof createReadonlyVolumeResolver
   >;
+  private readonly cacheReceiptStats: {
+    hitCount: number;
+    fallbackCount: number;
+    fallbackByReason: Partial<
+      Record<PublicImageCacheVerifyFallbackReason, number>
+    >;
+  } = {
+    hitCount: 0,
+    fallbackCount: 0,
+    fallbackByReason: {},
+  };
   constructor(
     private readonly options: {
       binary: string;
@@ -374,12 +407,27 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
       readonlyCommandMemoryDirectory?: ReadonlyCommandMemoryDirectory;
       publicImageCache?: PublicImageCache;
       seededPublicCache?(vmId: string, signal: AbortSignal): Promise<boolean>;
+      /** Read the StockProof-bound PublicImageCacheSeed under the active VM
+       * startup lease and invoke `verify` inside that short lease fence before
+       * returning. Fast fstat verification never runs outside the lease fence,
+       * and slow full-SHA-256 fallback always runs after this hook exits. */
+      readPreparedPublicImageCache?(
+        binding: PersonVmBinding,
+        mount: string,
+        signal: AbortSignal,
+        verify: (
+          receipt: PublicImageCacheSeed | null | undefined,
+          active: AbortSignal,
+          assertCurrent: () => Promise<void>,
+        ) => Promise<void>,
+      ): Promise<void>;
       refreshBoundPublicCache?(
         binding: PersonVmBinding,
         mount: string,
         signal: AbortSignal,
         resumeOnly?: boolean,
       ): Promise<boolean>;
+      onCacheVerify?(event: PublicImageCacheVerifyLogEvent): void;
       rootDiskGiB: number;
       socketRoot: string;
       /** Host-only platform configuration snapshot, never guest/request input. */
@@ -484,6 +532,15 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     assertSocketHome(
       join(this.options.socketRoot, '0'.repeat(VM_ID_PATH_BYTES)),
     );
+  }
+  publicImageCacheReceiptStats(): PublicImageCacheReceiptStats {
+    return Object.freeze({
+      hitCount: this.cacheReceiptStats.hitCount,
+      fallbackCount: this.cacheReceiptStats.fallbackCount,
+      fallbackByReason: Object.freeze({
+        ...this.cacheReceiptStats.fallbackByReason,
+      }),
+    });
   }
   private legacyName(binding: PersonVmBinding) {
     return `allrice-${binding.vmId}`;
@@ -1428,8 +1485,20 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
       timing,
     );
     const trackCache = hasActivePersonVmStartupTiming(timing);
-    const cacheStartedAt = trackCache ? performance.now() : 0;
+    const cacheStartedAt = performance.now();
     let cachePhase: 'cacheVerify' | 'cacheSeed' = 'cacheSeed';
+    let cacheReceiptOutcome: 'hit' | 'fallback-full' | undefined;
+    let cacheReceiptFallbackReason:
+      PublicImageCacheVerifyFallbackReason | undefined;
+    let cacheVerifiedFiles = 0;
+    let cacheVerifySettled: 'ok' | 'failed' = 'ok';
+    const recordFallback = (reason: PublicImageCacheVerifyFallbackReason) => {
+      cacheReceiptOutcome = 'fallback-full';
+      cacheReceiptFallbackReason = reason;
+      this.cacheReceiptStats.fallbackCount += 1;
+      this.cacheReceiptStats.fallbackByReason[reason] =
+        (this.cacheReceiptStats.fallbackByReason[reason] ?? 0) + 1;
+    };
     try {
       if (this.options.publicImageCache) {
         const hasSeed = await this.options.seededPublicCache?.(
@@ -1440,12 +1509,62 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
         const nativeRoot = join(mount, 'microsandbox');
         if (hasSeed) {
           cachePhase = 'cacheVerify';
-          await verifySeededPublicImageCache(
-            this.options.publicImageCache,
-            this.options.image,
-            nativeRoot,
-            signal,
-          );
+          // Cold-Start Wave 2 PR6 (user-approved 2026-12-10 after Wave 1
+          // 61b8b4a9 measured cacheVerify = 5,864 ms > 2 s): verify StockProof
+          // fstat receipt under the active startup lease and fail closed to
+          // full SHA-256 recomputation on any mismatch. Residual risk: silent
+          // bit rot or offline raw-block tampering preserving metadata requires
+          // full SHA-256 to detect.
+          const publicImageCache = this.options.publicImageCache;
+          let inLeaseAttempt: PublicImageCacheReceiptAttempt | undefined;
+          if (this.options.readPreparedPublicImageCache) {
+            await this.options.readPreparedPublicImageCache(
+              binding,
+              mount,
+              signal,
+              async (boundReceipt, active, assertCurrent) => {
+                inLeaseAttempt = await tryVerifyPublicImageCacheReceipt(
+                  publicImageCache,
+                  this.options.image,
+                  nativeRoot,
+                  active,
+                  boundReceipt,
+                );
+                if (inLeaseAttempt.ok) await assertCurrent();
+              },
+            );
+          }
+          if (inLeaseAttempt?.ok) {
+            recordPublicImageCacheReceiptHit();
+            this.cacheReceiptStats.hitCount += 1;
+            cacheReceiptOutcome = 'hit';
+            cacheVerifiedFiles = inLeaseAttempt.verifiedFiles;
+          } else if (inLeaseAttempt) {
+            recordPublicImageCacheReceiptFallback(inLeaseAttempt.reason);
+            recordFallback(inLeaseAttempt.reason);
+            // Run slow full SHA-256 recomputation outside any lease DB tx.
+            cacheVerifiedFiles = await verifySeededPublicImageCacheFull(
+              publicImageCache,
+              this.options.image,
+              nativeRoot,
+              signal,
+            );
+          } else {
+            // Either readPreparedPublicImageCache is absent or a provider did
+            // not invoke the in-lease verify callback; never accept an
+            // un-fenced receipt hit—fail closed to full SHA-256.
+            const verified = await verifySeededPublicImageCacheWithReceipt(
+              publicImageCache,
+              this.options.image,
+              nativeRoot,
+              signal,
+              {
+                receipt: undefined,
+                onFallback: recordFallback,
+              },
+            );
+            cacheVerifiedFiles = verified.verifiedFiles;
+          }
         } else if (
           !(await this.options.refreshBoundPublicCache?.(
             binding,
@@ -1465,12 +1584,49 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
           ['pull', this.options.image, '--materialize', 'flat', '--quiet'],
           signal,
         );
+    } catch (error) {
+      cacheVerifySettled = 'failed';
+      throw error;
     } finally {
+      const cacheDurationMs = Math.max(0, performance.now() - cacheStartedAt);
+      if (cachePhase === 'cacheVerify' && cacheReceiptOutcome) {
+        const event: PublicImageCacheVerifyLogEvent = Object.freeze({
+          event: 'cache-verify' as const,
+          cacheReceipt: cacheReceiptOutcome,
+          ...(cacheReceiptFallbackReason && {
+            reason: cacheReceiptFallbackReason,
+          }),
+          outcome: cacheVerifySettled,
+          durationMs: Math.round(cacheDurationMs),
+          ...(cacheVerifiedFiles > 0 && { verifiedFiles: cacheVerifiedFiles }),
+          receiptHitCount: this.cacheReceiptStats.hitCount,
+          receiptFallbackCount: this.cacheReceiptStats.fallbackCount,
+          ...(this.cacheReceiptStats.fallbackCount > 0 && {
+            receiptFallbackByReason: Object.freeze({
+              ...this.cacheReceiptStats.fallbackByReason,
+            }),
+          }),
+        });
+        try {
+          if (cacheReceiptOutcome === 'fallback-full') {
+            console.warn('[person-vm.startup]', event);
+          } else {
+            console.info('[person-vm.startup]', event);
+          }
+        } catch {
+          // Telemetry logging must never affect VM creation.
+        }
+        try {
+          this.options.onCacheVerify?.(event);
+        } catch {
+          // Telemetry callbacks must never affect VM creation.
+        }
+      }
       if (trackCache) {
         emitPersonVmStartupTiming(
           {
             phase: cachePhase,
-            durationMs: Math.max(0, performance.now() - cacheStartedAt),
+            durationMs: cacheDurationMs,
           },
           timing,
         );
