@@ -2123,6 +2123,10 @@ export function registerVocationalCatalogTests() {
           await expect
             .poll(() => pluginA.getAttribute('aria-checked'))
             .toBe('false');
+          await plugin
+            .getByRole('status')
+            .filter({ hasText: '已更新' })
+            .waitFor();
           expect(await pluginB.getAttribute('aria-checked')).toBe('false');
           const revisionBeforeSelection = grants.get(peer)?.revision;
           loseBrandReplyFor = target.employeeInstanceId;

@@ -150,6 +150,15 @@
   border-bottom: 1px solid var(--ar-border);
 }
 
+.detailHeaderClosable {
+  grid-template-columns: 32px minmax(0, 1fr) auto auto;
+}
+
+.close {
+  grid-column: 4;
+  grid-row: 1;
+}
+
 .back {
   grid-column: 1;
   grid-row: 1;
@@ -281,8 +290,17 @@
     gap: 6px var(--ar-space-2);
   }
 
+  .detailHeaderClosable {
+    grid-template-columns: 32px minmax(0, 1fr) auto;
+  }
+
+  .close {
+    grid-column: 3;
+    grid-row: 1;
+  }
+
   .actions {
-    grid-column: 2;
+    grid-column: 2 / -1;
     grid-row: 2;
     width: 100%;
     margin-top: var(--ar-space-1);

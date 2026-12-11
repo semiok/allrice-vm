@@ -139,7 +139,13 @@ export function EmployeeCapabilityDetailsHeader({
   action?: ReactNode;
 }) {
   return (
-    <header className={css.detailHeader}>
+    <header
+      className={
+        onClose
+          ? `${css.detailHeader} ${css.detailHeaderClosable}`
+          : css.detailHeader
+      }
+    >
       <IconButton
         type="button"
         variant="ghost"
@@ -157,7 +163,7 @@ export function EmployeeCapabilityDetailsHeader({
         </h2>
         {version && <Badge>{version}</Badge>}
       </div>
-      {(action || onUpdate || onStart || onClose) && (
+      {(action || onUpdate || onStart) && (
         <div className={css.actions}>
           {action}
           {onUpdate && (
@@ -180,12 +186,17 @@ export function EmployeeCapabilityDetailsHeader({
               开始工作
             </Button>
           )}
-          {onClose && (
-            <IconButton aria-label="关闭" disabled={disabled} onClick={onClose}>
-              <IconCloseOutlineRegular size={16} />
-            </IconButton>
-          )}
         </div>
+      )}
+      {onClose && (
+        <IconButton
+          className={css.close}
+          aria-label="关闭"
+          disabled={disabled}
+          onClick={onClose}
+        >
+          <IconCloseOutlineRegular size={16} />
+        </IconButton>
       )}
     </header>
   );
@@ -251,14 +262,16 @@ export function EmployeePluginOpenLink({
       nativeButton={false}
       endIcon={icon}
       className={css.primaryLink}
-      render={
+      render={(props) => (
         <a
+          {...props}
+          role={undefined}
           href={href}
           target="_blank"
           rel="noopener noreferrer"
           aria-label={`${children} ${pluginName}，在新标签页打开`}
         />
-      }
+      )}
     >
       {children}
     </Button>
