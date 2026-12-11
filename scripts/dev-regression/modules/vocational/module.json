@@ -1,0 +1,117 @@
+{
+  "schemaVersion": 1,
+  "id": "vocational",
+  "name": "职业技能插件",
+  "description": "职业技能左栏分类吸顶不遮挡、单个职业技能开关三层同源挂载与 BrandMedia / 公文官方技能端到端触发",
+  "order": 30,
+  "owner": "platform-skills",
+  "submodules": [
+    {
+      "id": "vocational.catalog",
+      "name": "左栏分类吸顶与滚动不遮挡",
+      "aliases": ["catalog", "sticky-sidebar"],
+      "riskLevel": "high",
+      "tier": "both",
+      "tags": ["vocational", "catalog", "sticky", "pr-387"],
+      "dependsOn": ["core.auth-entry"],
+      "cleanupPolicy": "readonly",
+      "parallelSafe": true,
+      "prRefs": ["#387"],
+      "estimatedSeconds": { "fast": 10, "full": 14 },
+      "entry": "./submodules/catalog.mjs",
+      "cases": [
+        {
+          "id": "vocational-sticky-sidebar-scroll",
+          "title": "滚动 600px 校验左栏 [role=\"tablist\"] position=sticky 且不被顶栏遮挡、点击分类自动回滚首行",
+          "tier": "fast",
+          "sourceRefs": [
+            "packages/dsh-web-composition/src/employee-vocational-category-sidebar.tsx",
+            "packages/dsh-web-composition/src/employee-vocational-catalog.module.css"
+          ]
+        },
+        {
+          "id": "vocational-narrow-viewport-horizontal-tabs",
+          "title": "1440×900 纵向与 390×844 横向 tablist 双视口渲染无溢出",
+          "tier": "full",
+          "sourceRefs": [
+            "packages/dsh-web-composition/src/employee-vocational-category-sidebar.tsx"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "vocational.toggles",
+      "name": "单个职业技能开关与挂载三层同源",
+      "aliases": ["toggles"],
+      "riskLevel": "high",
+      "tier": "both",
+      "tags": ["vocational", "toggles", "pr-365"],
+      "dependsOn": ["core.auth-entry"],
+      "cleanupPolicy": "api-revert-toggle",
+      "prRefs": ["#365"],
+      "estimatedSeconds": { "fast": 12, "full": 20 },
+      "entry": "./submodules/toggles.mjs",
+      "cases": [
+        {
+          "id": "vocational-single-skill-three-layer-sync",
+          "title": "official-document 开关关闭→重载→恢复，核验目录/员工页签/API 三层状态同源（防 #365 错位）",
+          "tier": "fast",
+          "sourceRefs": [
+            "apps/web/app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/vocational-skills/route.ts",
+            "apps/web/app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/skills/route.ts",
+            "packages/dsh-web-composition/src/employee-detail-plugins.tsx"
+          ]
+        },
+        {
+          "id": "vocational-disabled-skill-hidden-in-guest",
+          "title": "停用官方技能后轻量校验回合不再暴露该技能，恢复后重新挂载可见",
+          "tier": "full",
+          "sourceRefs": [
+            "apps/web/app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/vocational-skills/route.ts"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "vocational.brandmedia-plugin",
+      "name": "BrandMedia / 公文 / 官方技能端到端触发",
+      "aliases": ["brandmedia", "official-skills"],
+      "riskLevel": "high",
+      "tier": "both",
+      "tags": [
+        "vocational",
+        "brandmedia",
+        "official-skills",
+        "pr-374",
+        "pr-384"
+      ],
+      "dependsOn": ["core.auth-entry"],
+      "cleanupPolicy": "api-ephemeral-session",
+      "prRefs": ["#374", "#384"],
+      "estimatedSeconds": { "fast": 14, "full": 120 },
+      "entry": "./submodules/brandmedia-plugin.mjs",
+      "cases": [
+        {
+          "id": "brandmedia-workspace-and-official-catalog",
+          "title": "BrandMedia 工作区上下文与草稿/发布/撤回可点击，官方核心技能目录完整无 404 图标",
+          "tier": "fast",
+          "sourceRefs": [
+            "packages/dsh-web-composition/src/employee-brand-media-workspace.tsx",
+            "skills/vocational/official-document/SKILL.md",
+            "skills/vocational/typeset-pdf/SKILL.md",
+            "skills/vocational/spreadsheet-delivery-check/SKILL.md"
+          ]
+        },
+        {
+          "id": "official-skill-end-to-end-deliverable",
+          "title": "真实模型触发官方技能产出交付文件（.docx 或 PNG 图表）并校验字节合法与交付面板预览",
+          "tier": "full",
+          "sourceRefs": [
+            "packages/dsh-web-composition/src/employee-brand-media-workspace.tsx",
+            "skills/vocational/official-document/SKILL.md"
+          ]
+        }
+      ]
+    }
+  ]
+}
