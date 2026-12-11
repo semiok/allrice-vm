@@ -2235,7 +2235,7 @@ suite('installed native employee panels with synthetic business owner', () => {
       await hiddenFiles.evaluate((node) => node.hasAttribute('hidden')),
     ).toBe(true);
     const hiddenWorkflow = page.locator(
-      'section[aria-label="能力"][data-keep-alive-probe="workflow-s0"]',
+      'section[data-keep-alive-probe="workflow-s0"]',
     );
     expect(await hiddenWorkflow.count()).toBe(1);
     expect(
