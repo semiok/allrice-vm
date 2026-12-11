@@ -1979,6 +1979,13 @@ export function createProductionAccountCarrier(
           else await authorize(context, request.sessionId, signal);
           return native.task.prompt(context, envelope, signal);
         },
+        steerQueued(context, taskId, threadId, signal) {
+          return own(
+            withLinkedAbortSignal([signal, revoked], (active) =>
+              native.task.steerQueued(context, taskId, threadId, active),
+            ),
+          );
+        },
       },
       async assertCurrent(context, signal) {
         await native.assertCurrent(context, signal);

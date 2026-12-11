@@ -90,6 +90,7 @@ export interface EmployeeAccountWorkbenchPort {
   readonly initial: DEntrySelectionInput;
   readonly sessionKeepaliveCapacity?: number;
   readonly loginSessionId?: string;
+  readonly accountId?: string;
   /** Retire this document on a successful logout of its exact login session. */
   confirmLogout?(expectedSessionId: string): boolean;
   /** Fences protected reads while the authenticated document is revalidating. */
@@ -1456,7 +1457,12 @@ export function bindEmployeeAccountWorkbench(
           ),
         );
         bindEmployeeAccountPanels(native, port, selection);
-        bindEmployeeAccountTaskQueue(native, port.loginSessionId, selection);
+        bindEmployeeAccountTaskQueue(
+          native,
+          port.loginSessionId,
+          selection,
+          port.accountId,
+        );
         bindEmployeeAutomations(native, {
           create: (employee) =>
             select(

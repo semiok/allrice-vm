@@ -7,6 +7,7 @@ import {
   DEntryDelegationTeamRequestSchema,
   DEntryDelegationTeamSchema,
   DEntrySelectionInputSchema,
+  DEntryTaskSteerSchema,
   UuidSchema,
   accountAttachmentBinary,
   accountAttachmentMaxBytes,
@@ -18,6 +19,7 @@ import {
   accountPreparationRequest,
   accountPreparationResult,
   accountPreviewMaxBytes,
+  accountSteerQueuedSchema,
   type RequestContext,
 } from '@allrice/contracts';
 import {
@@ -637,6 +639,128 @@ export async function controlAccountWorkbench(
           // publishDEntryAccountOutput transaction in server.mjs).
           { noTransform: true },
         );
+      }
+      case 'steer-queued': {
+        if (
+          request.headers.get('x-allrice-expected-viewer-id') !==
+            input.context.actor.id ||
+          request.headers.get('x-allrice-expected-session-id') !==
+            input.context.sessionId ||
+          request.headers.get('x-allrice-expected-organization-id') !==
+            input.context.organizationId ||
+          request.headers.get('x-allrice-expected-workspace-id') !==
+            (input.context.workspaceId ?? '')
+        ) {
+          return reply(
+            Response.json(
+              { error: { code: 'identity_changed' } },
+              { status: 409 },
+            ),
+          );
+        }
+        const fields = accountSteerQueuedSchema.parse(await request.json());
+        let upstream: Response;
+        try {
+          upstream = await requestAccountWorkbench(
+            input,
+            'steer-queued',
+            fields,
+          );
+        } catch (error) {
+          if (
+            error instanceof DEntryWorkerTransportUnavailable ||
+            error instanceof DEntryDependencyUnavailable
+          ) {
+            return reply(
+              Response.json(
+                { error: { code: 'steer_unconfirmed', retryable: true } },
+                { status: 503, headers: { 'retry-after': '1' } },
+              ),
+            );
+          }
+          throw error;
+        }
+        if (upstream.status === 404) {
+          const problem = await readDEntryWorkerJson(
+            upstream,
+            (value) => value,
+          ).catch(() => null);
+          const rawCode =
+            problem &&
+            typeof problem === 'object' &&
+            'error' in problem &&
+            problem.error &&
+            typeof problem.error === 'object' &&
+            'code' in problem.error
+              ? (problem.error as { code?: unknown }).code
+              : null;
+          if (rawCode === 'not_found') {
+            return reply(
+              Response.json({ error: { code: 'not_found' } }, { status: 404 }),
+            );
+          }
+          // Pre-handler Worker 404s (e.g. RESOURCE_NOT_FOUND from enter() auth
+          // or retired account document denial) indicate withdrawn access, never
+          // a missing queue row (S1, D3).
+          return reply(
+            Response.json(
+              { error: { code: 'authorization_denied' } },
+              { status: 403 },
+            ),
+          );
+        }
+        if (upstream.status === 410) {
+          await upstream.body?.cancel().catch(() => {});
+          return reply(
+            Response.json(
+              { error: { code: 'authorization_denied' } },
+              { status: 410 },
+            ),
+          );
+        }
+        if (upstream.status === 403) {
+          await upstream.body?.cancel().catch(() => {});
+          return reply(
+            Response.json(
+              { error: { code: 'authorization_denied' } },
+              { status: 403 },
+            ),
+          );
+        }
+        if (upstream.status === 503) {
+          const problem = await readDEntryWorkerJson(
+            upstream,
+            (value) => value,
+          ).catch(() => null);
+          const rawCode =
+            problem &&
+            typeof problem === 'object' &&
+            'error' in problem &&
+            problem.error &&
+            typeof problem.error === 'object' &&
+            'code' in problem.error
+              ? (problem.error as { code?: unknown }).code
+              : null;
+          const code =
+            rawCode === 'steer_unconfirmed'
+              ? 'steer_unconfirmed'
+              : 'queue_busy';
+          return reply(
+            Response.json(
+              { error: { code, retryable: true } },
+              { status: 503, headers: { 'retry-after': '1' } },
+            ),
+          );
+        }
+        const result = await readDEntryWorkerJson(
+          upstream,
+          DEntryTaskSteerSchema.parse,
+        );
+        if (upstream.headers.has(accountPublicationHeader))
+          bindBrowserReply(request, upstream, input, {
+            accountId: fields.accountId,
+          });
+        return reply(Response.json(result));
       }
       default:
         return reply(new Response(null, { status: 404 }));

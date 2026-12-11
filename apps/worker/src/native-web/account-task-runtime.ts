@@ -4,6 +4,7 @@ import type {
   DEntryAccountHostKey,
   DEntryEmployeeSessionBinding,
   DEntryTaskEnqueue,
+  DEntryTaskSteer,
   RequestContext,
 } from '@allrice/contracts';
 import {
@@ -165,6 +166,13 @@ export function createAccountTaskRuntime(input: {
   businessProof: AccountBusinessProof;
   onTaskWake?(taskId?: string): void;
   observeGoalWork?(signal: AbortSignal): Promise<void>;
+  reconcilePendingSteers?(signal: AbortSignal): Promise<boolean>;
+  steerQueued?(
+    context: RequestContext,
+    taskId: string,
+    threadId: string,
+    signal: AbortSignal,
+  ): Promise<DEntryTaskSteer>;
   resolveTeamReturn?(
     delivery: DEntryTeamReturn,
     signal: AbortSignal,
@@ -302,7 +310,11 @@ export function createAccountTaskRuntime(input: {
         observeTicket(taskId);
       }
       dispatchWake.pulse();
-      if (kind === 'settled') teamWake.pulse();
+      if (kind === 'settled') {
+        teamWake.pulse();
+        fullObservationAt = 0;
+        observationWake.pulse();
+      }
       if (kind === 'receipt' || kind === 'settled') pulseReceipts(taskId);
     },
     rescan() {
@@ -444,7 +456,7 @@ export function createAccountTaskRuntime(input: {
           if (full) fullObservationAt = Infinity;
           try {
             const wanted = full ? undefined : tickets;
-            const observing = (await queue.hasActiveAttemptHint(
+            let observing = (await queue.hasActiveAttemptHint(
               input.host,
               lifetime,
               wanted,
@@ -461,6 +473,11 @@ export function createAccountTaskRuntime(input: {
                   },
                 )
               : dispatcher.hasUnoffered();
+            if (full && input.reconcilePendingSteers) {
+              const pendingSteers =
+                await input.reconcilePendingSteers(lifetime);
+              observing = observing || pendingSteers;
+            }
             if (full || observing)
               fullObservationAt = Math.min(
                 fullObservationAt,
@@ -694,6 +711,16 @@ export function createAccountTaskRuntime(input: {
           ),
         active,
       );
+    },
+    async steerQueued(
+      context: RequestContext,
+      taskId: string,
+      threadId: string,
+      signal: AbortSignal,
+    ): Promise<DEntryTaskSteer> {
+      if (!input.steerQueued) throw denied();
+      using activeLink = createLinkedAbortSignal([signal, lifetime]);
+      return input.steerQueued(context, taskId, threadId, activeLink.signal);
     },
     async prompt(
       context: RequestContext,

@@ -38,6 +38,7 @@ import type {
   Row,
 } from './types.ts';
 
+import { steerAttemptKey } from './steer.ts';
 import { stageDEntryTaskWake } from './wakeups.ts';
 
 function predecessorTasks(sql: ISql, host: DEntryTaskHost) {
@@ -60,6 +61,7 @@ function nextRetry(sql: ISql, host: DEntryTaskHost) {
     from allrice_d_entry_task_queue q
     where q.person_id=${host.personId} and q.organization_id=${host.organizationId}
       and q.vm_id=${host.vmId} and q.source<>'goal' and q.state='queued'
+      and not (q.input ? ${steerAttemptKey})
       and q.eligible_at>statement_timestamp()`;
 }
 
@@ -310,7 +312,7 @@ export function createExecutionMethods(
                 where q.person_id=${host.personId} and q.organization_id=${host.organizationId}
                   and q.source<>'goal' and q.state in ('queued','reserved')
                   and (q.vm_id<>${host.vmId}
-                    or (q.state='queued' and q.eligible_at<=statement_timestamp())
+                    or (q.state='queued' and not (q.input ? ${steerAttemptKey}) and q.eligible_at<=statement_timestamp())
                     or (q.state='reserved' and q.claim_generation=${host.generation})))
             ) as dispatch, (${nextRetry(sql, host)}) as "retryAfterMs"`,
       );

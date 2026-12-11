@@ -165,7 +165,8 @@ export function requestAccountWorkbench(
     | 'brand-media-ai'
     | 'brand-media-bootstrap'
     | 'retire'
-    | 'session-change',
+    | 'session-change'
+    | 'steer-queued',
   fields: Record<string, unknown>,
   options?: { allowAuthorityRejection: true },
 ) {
@@ -248,6 +249,7 @@ export function requestAccountWorkbench(
           : undefined,
     allowExpired: operation === 'rpc',
     allowAuthorityRejection: options?.allowAuthorityRejection === true,
+    allowSteerErrors: operation === 'steer-queued',
     allowAccountRenewal:
       operation === 'rpc' ||
       operation === 'status' ||
@@ -325,6 +327,7 @@ async function requestWorker(
     allowExpired?: boolean;
     allowAccountRenewal?: boolean;
     allowAuthorityRejection?: boolean;
+    allowSteerErrors?: boolean;
   } = {},
 ) {
   const timeoutMs =
@@ -346,6 +349,9 @@ async function requestWorker(
     !(
       options.allowAuthorityRejection &&
       [401, 403, 404].includes(response.status)
+    ) &&
+    !(
+      options.allowSteerErrors && [403, 404, 410, 503].includes(response.status)
     ) &&
     !(options.allowAccountRenewal && accountRenewal(response))
   ) {

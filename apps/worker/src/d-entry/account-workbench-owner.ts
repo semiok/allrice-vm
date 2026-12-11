@@ -93,7 +93,8 @@ type NativeCarrier = Pick<
       directoryRevision?: number,
     ): void;
     didPublishDirectory?(directory: DEntryAccountDirectory): void;
-    task: Pick<ReturnType<typeof createAccountTaskRuntime>, 'prompt'>;
+    task: Pick<ReturnType<typeof createAccountTaskRuntime>, 'prompt'> &
+      Partial<Pick<ReturnType<typeof createAccountTaskRuntime>, 'steerQueued'>>;
     close(): Promise<void>;
   }>;
 
@@ -1449,6 +1450,21 @@ export function createStageAAccountWorkbenchOwner(input: {
             if (retiring) throw denied();
             return trackWrite(rpc(next, request, signal));
           },
+          ...(carrier.task.steerQueued && {
+            steerQueued(next, input, signal) {
+              if (retiring) throw denied();
+              const operation = (async () => {
+                await assertCurrent(next, signal);
+                return carrier.task.steerQueued!(
+                  next,
+                  input.taskId,
+                  input.threadId,
+                  signal,
+                );
+              })();
+              return trackWrite(operation);
+            },
+          }),
           ...(carrier.delegationStatus && {
             delegationStatus: carrier.delegationStatus,
           }),

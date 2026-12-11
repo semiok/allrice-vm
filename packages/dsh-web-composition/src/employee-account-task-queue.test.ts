@@ -87,6 +87,7 @@ function createHarness(
   const retired: string[] = [];
   const pending = new Set<string>();
   const session = {
+    sessionId: 'sess-queue-1',
     beginSubmission() {
       const requestId = `req-${++nextId}`;
       pending.add(requestId);
@@ -410,6 +411,74 @@ describe('bindCancelledQueuedPromptConvergence', () => {
     expect(
       Object.getOwnPropertyDescriptor(harness.remoteSession, 'prompt')?.get,
     ).toBe(originalPromptGetter);
+  });
+
+  it('triggers bounded enqueue burst on queued placement and skips burst on idle transcript placement', async () => {
+    const events: string[] = [];
+    const refreshers = new Map([
+      [
+        'sess-queue-1',
+        {
+          scheduleEnqueueBurst: (requestId: string) =>
+            events.push(`burst:${requestId}`),
+          cancelEnqueueBurst: (requestId: string) =>
+            events.push(`cancelBurst:${requestId}`),
+          refreshNow: () => events.push('refreshNow'),
+        },
+      ],
+    ]);
+    const harness = createHarness(async () => {
+      events.push('rpc');
+      return { ok: true, value: { accepted: true } };
+    });
+    let running = true;
+    const sessionWithSnapshot = {
+      ...harness.session,
+      getSnapshot() {
+        return {
+          running,
+          pendingSubmissions: harness.session.getPending().map((requestId) => ({
+            requestId,
+            placement: (running ? 'queued' : 'transcript') as
+              'queued' | 'transcript',
+          })),
+        };
+      },
+    };
+    await harness.root.plugin((ctx) => {
+      bindCancelledQueuedPromptConvergence(ctx, refreshers);
+    });
+
+    const conversation = harness.root.get(
+      'conversation',
+    ) as unknown as FakeConversationLike;
+
+    // Running session -> DSH sets placement: 'queued' -> burst MUST fire BEFORE RPC settles.
+    const queuedOutcome = await conversation.sendSession(
+      sessionWithSnapshot,
+      '0ms 乐观入队测试',
+      [],
+      'queue',
+    );
+    expect(queuedOutcome).toEqual({ kind: 'success' });
+    expect(events).toEqual([
+      'burst:req-1',
+      'rpc',
+      'cancelBurst:req-1',
+      'refreshNow',
+    ]);
+
+    // Idle session -> DSH sets placement: 'transcript' -> burst is skipped; refreshNow still runs in finally.
+    events.length = 0;
+    running = false;
+    const idleOutcome = await conversation.sendSession(
+      sessionWithSnapshot,
+      '空闲首轮发送测试',
+      [],
+      'queue',
+    );
+    expect(idleOutcome).toEqual({ kind: 'success' });
+    expect(events).toEqual(['rpc', 'refreshNow']);
   });
 });
 

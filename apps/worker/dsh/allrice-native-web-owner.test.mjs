@@ -446,6 +446,8 @@ function fixture(claimed = () => true) {
     pendingCompactionPrompt: delegations.pendingCompactionPrompt,
     pendingTeamPrompts: delegations.pendingTeamPrompts,
     antBusy: delegations.antBusy,
+    antOrigin: delegations.antOrigin,
+    brandMediaOrigin: delegations.brandMediaOrigin,
     drainAntChildren: delegations.drainAntChildren,
     agent,
     append,
@@ -2991,3 +2993,36 @@ it('defers pre-step compaction for pure Schedule, mixed Human+Schedule, and Goal
     }
   }
 }, 25_000);
+
+it('anchors antOrigin to prompts[0] across steered root prompts while keeping brandMediaOrigin single-claim', () => {
+  const f = fixture();
+  const root = f.agent('root');
+  root.status = 'running';
+  f.openRoot(root, 1, 'root-first');
+
+  expect(f.antOrigin('root')).toMatchObject({
+    rootSessionId: 'root',
+    requestId: 'root-first',
+    messageId: 'message-root-first',
+  });
+  expect(f.brandMediaOrigin('root', 'dispatch')).toMatchObject({
+    rootSessionId: 'root',
+    requestId: 'root-first',
+  });
+
+  // Inject a second direct user prompt (steered into the same running turn).
+  const steered = userPrompt('steered-second');
+  steered.source.principal = {
+    kind: 'allrice-d-entry',
+    scopeId: 'scope-steered-second',
+  };
+  f.input(root, steered, 1);
+
+  expect(f.antOrigin('root')).toMatchObject({
+    rootSessionId: 'root',
+    requestId: 'root-first',
+    messageId: 'message-root-first',
+  });
+  // brandMediaOrigin strictly forbids >1 direct claim.
+  expect(f.brandMediaOrigin('root', 'dispatch')).toBeNull();
+});

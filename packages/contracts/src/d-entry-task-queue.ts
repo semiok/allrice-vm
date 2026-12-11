@@ -195,6 +195,48 @@ export const DEntryTaskEditSchema = z.strictObject({
   outcome: DEntryTaskEditOutcomeSchema,
 });
 
+export const DEntryTaskSteerRequestSchema = z.strictObject({
+  accountId: UuidSchema,
+  taskId: UuidSchema,
+  threadId: UuidSchema,
+});
+export type DEntryTaskSteerRequest = z.infer<
+  typeof DEntryTaskSteerRequestSchema
+>;
+
+export const DEntryTaskSteerOutcomeSchema = z.enum([
+  'steered',
+  'already_started',
+  'steer_unavailable',
+  'attachment_invalid',
+]);
+export type DEntryTaskSteerOutcome = z.infer<
+  typeof DEntryTaskSteerOutcomeSchema
+>;
+
+export const DEntryTaskSteerSchema = z.strictObject({
+  outcome: DEntryTaskSteerOutcomeSchema,
+});
+export type DEntryTaskSteer = z.infer<typeof DEntryTaskSteerSchema>;
+
+export const DEntryTaskQueueAttachmentSummarySchema = z.discriminatedUnion(
+  'kind',
+  [
+    z.strictObject({
+      kind: z.literal('image'),
+      name: z.string().min(1).max(255).optional(),
+    }),
+    z.strictObject({
+      kind: z.literal('file'),
+      name: z.string().min(1).max(255).optional(),
+      bytes: z.number().int().nonnegative().optional(),
+    }),
+  ],
+);
+export type DEntryTaskQueueAttachmentSummary = z.infer<
+  typeof DEntryTaskQueueAttachmentSummarySchema
+>;
+
 export const DEntryTaskQueueViewSchema = z.strictObject({
   activeLimit: DEntryTaskActiveLimitSchema,
   tasks: z.array(
@@ -206,7 +248,11 @@ export const DEntryTaskQueueViewSchema = z.strictObject({
       source: DEntryTaskSourceSchema.exclude(['goal']),
       state: DEntryTaskQueueStateSchema,
       enqueuedAt: TimestampSchema,
+      requestId: z.string().min(1).max(256).optional(),
       editableText: z.string().min(1).optional(),
+      previewText: z.string().min(1).optional(),
+      attachments: z.array(DEntryTaskQueueAttachmentSummarySchema).optional(),
+      steering: z.boolean().optional(),
     }),
   ),
   nextCursor: DEntryTaskQueueCursorSchema.nullable(),

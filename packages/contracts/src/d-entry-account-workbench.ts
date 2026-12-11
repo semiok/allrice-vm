@@ -9,6 +9,7 @@ import {
 import { EmployeeAccentColorSchema } from './employee-colors.ts';
 import { UuidSchema } from './common.ts';
 import { DEntryAccountWorkbenchRootSchema } from './d-entry-employee-session.ts';
+import { DEntryTaskSteerRequestSchema } from './d-entry-task-queue.ts';
 import { z } from 'zod';
 
 /** Shared by the account Host launch and released profile capture. General
@@ -243,6 +244,8 @@ export const accountSessionChangeSchema =
   DEntrySessionChangeRequestSchema.extend({
     accountId: UuidSchema,
   });
+
+export const accountSteerQueuedSchema = DEntryTaskSteerRequestSchema;
 
 export const accountBundleSchema = z.strictObject({
   accountId: UuidSchema,

@@ -4,6 +4,7 @@ import {
   DEntryTaskCancellationSchema,
   DEntryTaskEditSchema,
   DEntryTaskQueueViewSchema,
+  DEntryTaskSteerSchema,
   type DEntryTaskQueueView,
 } from '@allrice/contracts';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -25,10 +26,26 @@ export type NativeTaskQueueEditResult =
   | 'failed'
   | 'ignored';
 
+export type NativeTaskQueueSteerResult =
+  | 'steered'
+  | 'already_started'
+  | 'steer_unavailable'
+  | 'attachment_invalid'
+  | 'not_found'
+  | 'permission'
+  | 'unconfirmed'
+  | 'failed'
+  | 'ignored';
+
+export type UseNativeTaskQueueOptions = Readonly<{
+  accountId?: string;
+  onNotify?: (level: 'info' | 'error', text: string) => void;
+}>;
+
 type Result = {
   view: DEntryTaskQueueView | null;
   error: {
-    kind: 'cancel' | 'edit' | 'skip' | 'permission';
+    kind: 'cancel' | 'edit' | 'skip' | 'steer' | 'permission';
     message: string;
     taskId?: string;
     dismissible?: boolean;
@@ -39,6 +56,7 @@ type Result = {
   cancelling: string | null;
   editing: string | null;
   skipping: string | null;
+  steering: string | null;
   loadingMore: boolean;
 };
 
@@ -51,23 +69,32 @@ const empty: Result = {
   cancelling: null,
   editing: null,
   skipping: null,
+  steering: null,
   loadingMore: false,
 };
 const endpoint = '/api/v1/me/native-task-queue';
+const steerEndpoint = '/api/v1/d-entry/account/steer-queued';
+const enqueueBurstDelaysMs = [120, 350, 900] as const;
 
 export function useNativeTaskQueue(
   scope: NativeTaskQueueScope | null,
   threadId?: string,
   lifetime?: AbortSignal,
+  options?: UseNativeTaskQueueOptions,
 ) {
   const organization = scope?.organizationId;
   const workspace = scope?.workspaceId;
   const viewer = scope?.viewerId;
   const session = scope?.loginSessionId;
+  const accountId = options?.accountId;
+  const onNotifyRef = useRef(options?.onNotify);
+  onNotifyRef.current = options?.onNotify;
+
   const selection = useMemo(() => {
     if (!organization || !viewer || !session || lifetime?.aborted) return null;
     return {
       threadId,
+      accountId: accountId ?? null,
       headers: {
         'x-allrice-organization-id': organization,
         ...(workspace ? { 'x-allrice-workspace-id': workspace } : {}),
@@ -77,14 +104,19 @@ export function useNativeTaskQueue(
         'x-allrice-expected-workspace-id': workspace ?? '',
       },
     };
-  }, [organization, workspace, viewer, session, threadId, lifetime]);
+  }, [organization, workspace, viewer, session, threadId, accountId, lifetime]);
+
   const owner = useRef<{
     selection: typeof selection;
     mutate(id: string, action: 'cancel' | 'skip'): Promise<void>;
     edit(id: string, text: string): Promise<NativeTaskQueueEditResult>;
+    steer(id: string): Promise<NativeTaskQueueSteerResult>;
     clearEditValidationError(): void;
     loadMore(): Promise<void>;
     retryRead(): Promise<void>;
+    refreshNow(): Promise<void>;
+    scheduleEnqueueBurst(requestId: string): void;
+    cancelEnqueueBurst(requestId: string): void;
   } | null>(null);
   const [snapshot, setSnapshot] = useState<{
     selection: typeof selection;
@@ -94,29 +126,68 @@ export function useNativeTaskQueue(
 
   useEffect(() => {
     if (!selection || lifetime?.aborted) return;
-    const { headers: requestHeaders, threadId } = selection;
+    const {
+      headers: requestHeaders,
+      threadId: activeThreadId,
+      accountId: activeAccountId,
+    } = selection;
     const controller = new AbortController();
     const signal = lifetime
       ? AbortSignal.any([controller.signal, lifetime])
       : controller.signal;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let pending: Promise<void> | undefined;
+    let dirty = false;
     let mutating = false;
     let awaitingSkip: string | null = null;
     let version = 0;
     let pageCount = 1;
     let current = empty;
     let permitted = true;
+    const burstTimers = new Map<string, ReturnType<typeof setTimeout>[]>();
+
+    function clearBurst(requestId?: string) {
+      if (requestId !== undefined) {
+        const timers = burstTimers.get(requestId);
+        if (!timers) return;
+        for (const handle of timers) clearTimeout(handle);
+        burstTimers.delete(requestId);
+        return;
+      }
+      for (const timers of burstTimers.values()) {
+        for (const handle of timers) clearTimeout(handle);
+      }
+      burstTimers.clear();
+    }
 
     function show(next: Partial<Result>) {
       if (signal.aborted) return;
       current = { ...current, ...next };
       setSnapshot({ selection, result: current });
     }
+
+    function emitError(
+      kind: 'cancel' | 'edit' | 'skip' | 'steer',
+      message: string,
+      extra?: { taskId?: string; dismissible?: boolean },
+    ) {
+      show({
+        error: {
+          kind,
+          message,
+          ...extra,
+        },
+      });
+      if (!extra?.dismissible) onNotifyRef.current?.('error', message);
+    }
+
     function loseAccess() {
       permitted = false;
       version++;
       awaitingSkip = null;
+      dirty = false;
+      clearTimeout(timer);
+      clearBurst();
       show({
         view: null,
         notice: null,
@@ -127,16 +198,18 @@ export function useNativeTaskQueue(
         },
       });
     }
+
     function withdrawn(response: Response, missingIsWithdrawal: boolean) {
       const lost =
-        [401, 403, 409].includes(response.status) ||
+        [401, 403, 409, 410].includes(response.status) ||
         (missingIsWithdrawal && response.status === 404);
       if (lost) loseAccess();
       return lost;
     }
+
     async function readPage(after: string | null = null) {
       const query = new URLSearchParams();
-      if (threadId) query.set('threadId', threadId);
+      if (activeThreadId) query.set('threadId', activeThreadId);
       if (after) query.set('after', after);
       const skipTaskId = after === null ? awaitingSkip : null;
       if (skipTaskId) query.set('skipTaskId', skipTaskId);
@@ -157,14 +230,15 @@ export function useNativeTaskQueue(
         skipSettled: skipTaskId !== null && skipOutcome === 'settled',
       };
     }
-    function refresh(afterMutation = false) {
-      if (
-        !permitted ||
-        pending ||
-        (!afterMutation && mutating) ||
-        signal.aborted
-      )
+
+    function refresh(afterMutation = false): Promise<void> | undefined {
+      if (!permitted || signal.aborted) return pending;
+      if (pending) {
+        if (!afterMutation && !mutating) dirty = true;
         return pending;
+      }
+      if (!afterMutation && mutating) return undefined;
+      dirty = false;
       const requestVersion = version;
       pending = (async () => {
         try {
@@ -180,6 +254,12 @@ export function useNativeTaskQueue(
             nextCursor = next.view.nextCursor;
           }
           if (permitted && requestVersion === version) {
+            if (burstTimers.size > 0) {
+              for (const reqId of [...burstTimers.keys()]) {
+                if (tasks.some((task) => task.requestId === reqId))
+                  clearBurst(reqId);
+              }
+            }
             if (first.skipSettled) awaitingSkip = null;
             const clearStaleValidation =
               current.error?.kind === 'edit' &&
@@ -206,9 +286,53 @@ export function useNativeTaskQueue(
         } finally {
           pending = undefined;
         }
+        if (dirty && permitted && !mutating && !signal.aborted) {
+          dirty = false;
+          await refresh();
+        }
       })();
       return pending;
     }
+
+    async function refreshNow() {
+      if (!permitted || signal.aborted) return;
+      if (pending) {
+        if (!mutating) dirty = true;
+        await pending;
+        return;
+      }
+      if (mutating) return;
+      clearTimeout(timer);
+      await refresh();
+      clearTimeout(timer);
+      if (
+        !signal.aborted &&
+        permitted &&
+        document.visibilityState === 'visible'
+      ) {
+        timer = setTimeout(() => void poll(), 4000);
+      }
+    }
+
+    function scheduleEnqueueBurst(requestId: string) {
+      if (!permitted || signal.aborted || !requestId) return;
+      clearBurst(requestId);
+      const handles: ReturnType<typeof setTimeout>[] = [];
+      enqueueBurstDelaysMs.forEach((delayMs, index) => {
+        const handle = setTimeout(() => {
+          if (index === enqueueBurstDelaysMs.length - 1)
+            burstTimers.delete(requestId);
+          void refreshNow();
+        }, delayMs);
+        handles.push(handle);
+      });
+      burstTimers.set(requestId, handles);
+    }
+
+    function cancelEnqueueBurst(requestId: string) {
+      clearBurst(requestId);
+    }
+
     async function retryRead() {
       if (
         !permitted ||
@@ -225,6 +349,7 @@ export function useNativeTaskQueue(
         show({ retrying: false });
       }
     }
+
     async function loadMore() {
       if (
         !permitted ||
@@ -249,6 +374,7 @@ export function useNativeTaskQueue(
         show({ loadingMore: false });
       }
     }
+
     function removeTask(id: string) {
       if (current.view)
         show({
@@ -258,17 +384,21 @@ export function useNativeTaskQueue(
           },
         });
     }
+
     function updateTaskText(id: string, text: string) {
       if (current.view)
         show({
           view: {
             ...current.view,
             tasks: current.view.tasks.map((task) =>
-              task.id === id ? { ...task, editableText: text } : task,
+              task.id === id
+                ? { ...task, editableText: text, previewText: text }
+                : task,
             ),
           },
         });
     }
+
     function clearTaskEditable(id: string) {
       if (current.view)
         show({
@@ -309,25 +439,16 @@ export function useNativeTaskQueue(
           signal,
           cache: 'no-store',
         });
-        if (withdrawn(response, Boolean(threadId))) return 'permission';
+        if (withdrawn(response, Boolean(activeThreadId))) return 'permission';
         if (response.status === 404) {
           removeTask(id);
-          show({
-            error: {
-              kind: 'edit',
-              message: '这条排队消息已不存在或当前无法编辑。',
-            },
-          });
+          emitError('edit', '这条排队消息已不存在或当前无法编辑。');
           return 'not_found';
         }
         if (response.status === 400) {
-          show({
-            error: {
-              kind: 'edit',
-              taskId: id,
-              message: '请输入非空且符合长度限制的排队消息内容。',
-              dismissible: true,
-            },
+          emitError('edit', '请输入非空且符合长度限制的排队消息内容。', {
+            taskId: id,
+            dismissible: true,
           });
           return 'invalid';
         }
@@ -341,24 +462,15 @@ export function useNativeTaskQueue(
         }
         if (outcome === 'already_started') {
           removeTask(id);
-          show({
-            error: { kind: 'edit', message: '任务已开始，无法编辑。' },
-          });
+          emitError('edit', '任务已开始，无法编辑。');
           return 'already_started';
         }
         clearTaskEditable(id);
-        show({
-          error: { kind: 'edit', message: '这条排队消息不支持编辑。' },
-        });
+        emitError('edit', '这条排队消息不支持编辑。');
         return 'not_editable';
       } catch {
-        if (permitted)
-          show({
-            error: {
-              kind: 'edit',
-              message: '暂时无法确认修改是否保存，请重试。',
-            },
-          });
+        if (permitted && !signal.aborted)
+          emitError('edit', '暂时无法确认修改是否保存，请重试。');
         return 'failed';
       } finally {
         try {
@@ -372,10 +484,106 @@ export function useNativeTaskQueue(
       }
     }
 
+    async function steer(id: string): Promise<NativeTaskQueueSteerResult> {
+      if (
+        !permitted ||
+        signal.aborted ||
+        mutating ||
+        !activeAccountId ||
+        !activeThreadId
+      )
+        return 'ignored';
+      mutating = true;
+      version++;
+      show({
+        steering: id,
+        error: null,
+        notice: null,
+      });
+      try {
+        const response = await fetch(steerEndpoint, {
+          method: 'POST',
+          headers: {
+            ...requestHeaders,
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify({
+            accountId: activeAccountId,
+            taskId: id,
+            threadId: activeThreadId,
+          }),
+          signal,
+          cache: 'no-store',
+        });
+        if (withdrawn(response, false)) return 'permission';
+        if (response.status === 404) {
+          removeTask(id);
+          emitError('steer', '这条排队消息已不存在。');
+          return 'not_found';
+        }
+        if (response.status === 503) {
+          const problem: unknown = await response.json().catch(() => null);
+          const code =
+            problem &&
+            typeof problem === 'object' &&
+            'error' in problem &&
+            problem.error &&
+            typeof problem.error === 'object' &&
+            'code' in problem.error
+              ? (problem.error as { code?: unknown }).code
+              : null;
+          if (code === 'steer_unconfirmed') {
+            emitError(
+              'steer',
+              '暂时无法确认插话是否已送达，请稍候查看队列状态。',
+            );
+            return 'unconfirmed';
+          }
+          emitError('steer', '插话发送失败，请重试。');
+          return 'failed';
+        }
+        if (!response.ok) throw Error('queue_steer_failed');
+        const payload: unknown = await response.json();
+        if (!permitted || signal.aborted) return 'ignored';
+        const { outcome } = DEntryTaskSteerSchema.parse(payload);
+        if (outcome === 'steered') {
+          removeTask(id);
+          return 'steered';
+        }
+        if (outcome === 'already_started') {
+          removeTask(id);
+          emitError('steer', '这条消息已开始执行，无法插话发送。');
+          return 'already_started';
+        }
+        if (outcome === 'attachment_invalid') {
+          emitError('steer', '附件状态已变化，暂时无法插话发送。');
+          return 'attachment_invalid';
+        }
+        emitError(
+          'steer',
+          '当前回合已结束或暂不支持插话，消息仍保留在排队中。',
+        );
+        return 'steer_unavailable';
+      } catch {
+        if (permitted && !signal.aborted)
+          emitError('steer', '插话发送失败，请重试。');
+        return 'failed';
+      } finally {
+        try {
+          version++;
+          await pending;
+          await refresh(true);
+        } finally {
+          mutating = false;
+          show({ steering: null });
+        }
+      }
+    }
+
     async function mutate(id: string, action: 'cancel' | 'skip') {
       if (!permitted || signal.aborted || mutating) return;
       const skipping = action === 'skip';
-      if (skipping && !threadId) return;
+      if (skipping && !activeThreadId) return;
       mutating = true;
       version++;
       show({
@@ -386,7 +594,7 @@ export function useNativeTaskQueue(
       });
       try {
         const params = new URLSearchParams({ id });
-        if (skipping && threadId) params.set('threadId', threadId);
+        if (skipping && activeThreadId) params.set('threadId', activeThreadId);
         const response = await fetch(endpoint + '?' + params, {
           method: skipping ? 'POST' : 'DELETE',
           headers: requestHeaders,
@@ -407,12 +615,7 @@ export function useNativeTaskQueue(
               ? payload.outcome
               : null;
           if (outcome === 'not_ready') {
-            show({
-              error: {
-                kind: 'skip',
-                message: '这条任务可能还在执行，暂时无法跳过。',
-              },
-            });
+            emitError('skip', '这条任务可能还在执行，暂时无法跳过。');
             return;
           }
           if (outcome === 'requested') {
@@ -430,21 +633,17 @@ export function useNativeTaskQueue(
         const { outcome } = DEntryTaskCancellationSchema.parse(payload);
         if (outcome === 'already_started') {
           removeTask(id);
-          show({
-            error: { kind: 'cancel', message: '任务已开始，无法从队列取消。' },
-          });
+          emitError('cancel', '任务已开始，无法从队列取消。');
         }
         if (outcome === 'cancelled') removeTask(id);
       } catch {
-        if (permitted)
-          show({
-            error: {
-              kind: action,
-              message: skipping
-                ? '暂时无法确认是否已跳过，请重试。'
-                : '暂时无法确认任务是否取消。',
-            },
-          });
+        if (permitted && !signal.aborted)
+          emitError(
+            action,
+            skipping
+              ? '暂时无法确认是否已跳过，请重试。'
+              : '暂时无法确认任务是否取消。',
+          );
       } finally {
         try {
           version++;
@@ -456,6 +655,7 @@ export function useNativeTaskQueue(
         }
       }
     }
+
     async function poll() {
       clearTimeout(timer);
       if (document.visibilityState !== 'visible') return;
@@ -468,27 +668,42 @@ export function useNativeTaskQueue(
       )
         timer = setTimeout(() => void poll(), 4000);
     }
+
     const visible = () => {
       if (document.visibilityState === 'visible') void poll();
     };
+
     function clearEditValidationError() {
       if (current.error?.kind === 'edit' && current.error.dismissible)
         show({ error: null });
     }
+
     owner.current = {
       selection,
       mutate,
       edit,
+      steer,
       clearEditValidationError,
       loadMore,
       retryRead,
+      refreshNow,
+      scheduleEnqueueBurst,
+      cancelEnqueueBurst,
     };
     document.addEventListener('visibilitychange', visible, { signal });
-    signal.addEventListener('abort', () => clearTimeout(timer), { once: true });
+    signal.addEventListener(
+      'abort',
+      () => {
+        clearTimeout(timer);
+        clearBurst();
+      },
+      { once: true },
+    );
     void poll();
     return () => {
       controller.abort();
       clearTimeout(timer);
+      clearBurst();
       document.removeEventListener('visibilitychange', visible);
       owner.current = null;
     };
@@ -522,6 +737,15 @@ export function useNativeTaskQueue(
     [selection],
   );
 
+  const steer = useCallback(
+    async (id: string): Promise<NativeTaskQueueSteerResult> => {
+      const active = owner.current;
+      if (active && active.selection === selection) return active.steer(id);
+      return 'ignored';
+    },
+    [selection],
+  );
+
   const clearEditValidationError = useCallback(() => {
     const active = owner.current;
     if (active && active.selection === selection)
@@ -538,13 +762,40 @@ export function useNativeTaskQueue(
     if (active && active.selection === selection) await active.retryRead();
   }, [selection]);
 
+  const refreshNow = useCallback(async () => {
+    const active = owner.current;
+    if (active && active.selection === selection) await active.refreshNow();
+  }, [selection]);
+
+  const scheduleEnqueueBurst = useCallback(
+    (requestId: string) => {
+      const active = owner.current;
+      if (active && active.selection === selection)
+        active.scheduleEnqueueBurst(requestId);
+    },
+    [selection],
+  );
+
+  const cancelEnqueueBurst = useCallback(
+    (requestId: string) => {
+      const active = owner.current;
+      if (active && active.selection === selection)
+        active.cancelEnqueueBurst(requestId);
+    },
+    [selection],
+  );
+
   return {
     ...result,
     cancel,
     edit,
+    steer,
     clearEditValidationError,
     skip,
     loadMore,
     retryRead,
+    refreshNow,
+    scheduleEnqueueBurst,
+    cancelEnqueueBurst,
   };
 }

@@ -18,6 +18,7 @@ import type * as NativeScope from '@deepseek-ai/dsh-scope';
 import type * as NativeSession from '@deepseek-ai/dsh-session';
 import type { SessionId } from '@deepseek-ai/dsh-session/types';
 import type * as NativeSystemPrompt from '@deepseek-ai/dsh-system-prompt';
+import type * as NativeLlm from '@deepseek-ai/dsh-llm';
 import type { GenerateOptions } from '@deepseek-ai/dsh-llm';
 import { isDeepStrictEqual } from 'node:util';
 import {
@@ -842,6 +843,9 @@ export async function apply(ctx: Context, config: Configuration) {
   const sdk = createRequire(
     nativeRequire.resolve('@deepseek-ai/dsh-sdk-minimal/package.json'),
   );
+  const { createUserMessage } = (await import(
+    pathToFileURL(sdk.resolve('@deepseek-ai/dsh-llm')).href
+  )) as Pick<typeof NativeLlm, 'createUserMessage'>;
   const { createScope } = (await import(
     pathToFileURL(sdk.resolve('@deepseek-ai/dsh-scope')).href
   )) as Pick<typeof NativeScope, 'createScope'>;
@@ -1671,6 +1675,350 @@ export async function apply(ctx: Context, config: Configuration) {
       args: NativeInboxLookup & { id: string },
       signal: AbortSignal,
     ) => readAccountNativeInbox(ctx, args, signal),
+    'steer-running-turn': async (
+      args: {
+        binding: DEntryEmployeeSessionBinding;
+        sessionId: string;
+        requestId: string;
+        scopeId: string;
+        allriceOccurrence: string;
+        content: unknown;
+      },
+      signal: AbortSignal,
+    ) => {
+      const {
+        binding,
+        sessionId: rawSessionId,
+        requestId,
+        scopeId,
+        allriceOccurrence,
+        content,
+      } = args;
+      if (
+        !binding ||
+        typeof rawSessionId !== 'string' ||
+        !rawSessionId ||
+        rawSessionId.length > 256 ||
+        binding.nativeSessionId !== rawSessionId ||
+        binding.organizationId !== host.organizationId ||
+        binding.personId !== host.personId ||
+        binding.vmId !== host.vmId ||
+        binding.parentNativeSessionId !== null ||
+        typeof requestId !== 'string' ||
+        !requestId ||
+        requestId.length > 256 ||
+        typeof scopeId !== 'string' ||
+        !/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(scopeId) ||
+        typeof allriceOccurrence !== 'string' ||
+        !allriceOccurrence ||
+        allriceOccurrence.length > 256 ||
+        !Array.isArray(content) ||
+        content.length === 0
+      )
+        throw Error('D_ENTRY_ACCOUNT_STEER_DENIED');
+      signal.throwIfAborted();
+      const sessionId = rawSessionId as SessionId;
+      const agent = ctx.agents.get(sessionId);
+      if (!agent || ctx.sessions.get(sessionId) !== agent.session)
+        return {
+          kind: 'not-steered' as const,
+          reason: 'steer_unavailable' as const,
+        };
+      assertNativeEmployeeAgent(ctx, agent, binding);
+
+      const matchesSteerSource = (source: unknown) => {
+        if (!source || typeof source !== 'object') return false;
+        const s = source as {
+          kind?: unknown;
+          rpcId?: unknown;
+          principal?: { kind?: unknown; scopeId?: unknown };
+        };
+        return (
+          s.kind === 'user' &&
+          s.rpcId === requestId &&
+          s.principal?.kind === 'allrice-d-entry' &&
+          s.principal.scopeId === scopeId
+        );
+      };
+      const findExistingSteer = (live: Agent) => {
+        const events = live.session
+          .snapshotEvents()
+          .slice(live.session.inheritedEventCount);
+        for (const event of events) {
+          if (
+            event.type === 'agent/inbox/spliced' &&
+            event.data.target === 'next-step'
+          ) {
+            const hit = event.data.inserted.find((entry) =>
+              matchesSteerSource(entry.source),
+            );
+            if (hit) return { messageId: hit.id, cursor: event.seq };
+          }
+        }
+        for (const event of events) {
+          if (
+            event.type === 'user/message' &&
+            matchesSteerSource(event.data.source)
+          ) {
+            return { messageId: event.data.id, cursor: event.seq };
+          }
+        }
+        return null;
+      };
+      const hasLiveRunningTurn = (live: Agent) => {
+        if (
+          ctx.agents.get(sessionId) !== live ||
+          ctx.sessions.get(sessionId) !== live.session ||
+          live.status !== 'running' ||
+          ctx.workspaceRegistry.archivedSessionIds.includes(sessionId)
+        )
+          return false;
+        assertNativeEmployeeAgent(ctx, live, binding);
+        const events = live.session.snapshotEvents();
+        if (live.session.seq !== events.length) return false;
+        const boundary = events.findLast(
+          (event) => event.type === 'turn/start' || event.type === 'turn/end',
+        );
+        return (
+          boundary?.type === 'turn/start' &&
+          boundary.seq >= live.session.inheritedEventCount &&
+          events
+            .slice(boundary.seq + 1)
+            .some(
+              (event) =>
+                event.type === 'user/message' &&
+                event.data.id === allriceOccurrence,
+            )
+        );
+      };
+
+      const existingBefore = findExistingSteer(agent);
+      if (existingBefore) {
+        if (!(await ctx.sessions.flush(agent.session)))
+          throw Error('D_ENTRY_ACCOUNT_STEER_UNCONFIRMED');
+        return { kind: 'steered' as const, ...existingBefore };
+      }
+      if (!hasLiveRunningTurn(agent))
+        return {
+          kind: 'not-steered' as const,
+          reason: 'steer_unavailable' as const,
+        };
+
+      // Phase A (async, zero inbox writes): validate content parts, model image
+      // modality, staged file receipts, and admit attachments into store.
+      const allowedImageTypes = new Set([
+        'image/png',
+        'image/jpeg',
+        'image/webp',
+        'image/gif',
+      ]);
+      const receiptIds = new Set<string>();
+      let hasImage = false;
+      const resolvedParts: Record<string, unknown>[] = [];
+      for (const part of content) {
+        if (!part || typeof part !== 'object' || Array.isArray(part))
+          return {
+            kind: 'not-steered' as const,
+            reason: 'attachment_invalid' as const,
+          };
+        const record = part as Record<string, unknown>;
+        if (record.type === 'text' && typeof record.text === 'string') {
+          resolvedParts.push({ type: 'text', text: record.text });
+        } else if (
+          record.type === 'image' &&
+          typeof record.mediaType === 'string' &&
+          allowedImageTypes.has(record.mediaType) &&
+          typeof record.data === 'string'
+        ) {
+          hasImage = true;
+          resolvedParts.push({
+            type: 'image',
+            mediaType: record.mediaType,
+            data: record.data,
+            ...(typeof record.name === 'string' && { name: record.name }),
+          });
+        } else if (
+          record.type === 'file' &&
+          typeof record.receiptId === 'string' &&
+          record.receiptId.length > 0 &&
+          record.receiptId.length <= 256
+        ) {
+          const attachment = ctx.fileUploads.resolve(
+            agent,
+            record.receiptId as Parameters<
+              Context['fileUploads']['resolve']
+            >[1],
+          );
+          if (attachment === undefined)
+            return {
+              kind: 'not-steered' as const,
+              reason: 'attachment_invalid' as const,
+            };
+          receiptIds.add(record.receiptId);
+          resolvedParts.push({ type: 'file', attachment });
+        } else {
+          return {
+            kind: 'not-steered' as const,
+            reason: 'attachment_invalid' as const,
+          };
+        }
+      }
+
+      if (hasImage) {
+        const llm = ctx.get('llm') as
+          | {
+              resolveModelInfo(
+                provider: string,
+                model: string,
+              ): Promise<{ inputModalities?: readonly string[] }>;
+            }
+          | undefined;
+        const selection = ctx.sessionProjections.snapshot(agent.session, [
+          'modelSelection',
+        ]).values.modelSelection;
+        const installed = (
+          ctx.agents as unknown as {
+            selectionFor?: (a: Agent) => {
+              current?: { provider?: string; model?: string } | null;
+            };
+          }
+        ).selectionFor?.(agent)?.current;
+        const activeModel = installed ?? selection?.next ?? selection?.lastUsed;
+        if (llm && activeModel?.provider && activeModel?.model) {
+          const model = await llm.resolveModelInfo(
+            activeModel.provider,
+            activeModel.model,
+          );
+          signal.throwIfAborted();
+          if (
+            model.inputModalities !== undefined &&
+            !model.inputModalities.includes('image')
+          )
+            return {
+              kind: 'not-steered' as const,
+              reason: 'attachment_invalid' as const,
+            };
+        }
+      }
+
+      let admittedContent: Parameters<typeof createUserMessage>[0]['content'];
+      try {
+        admittedContent = await ctx.attachments.admitPromptContent(
+          resolvedParts as unknown as Parameters<
+            Context['attachments']['admitPromptContent']
+          >[0],
+        );
+      } catch (error) {
+        signal.throwIfAborted();
+        if (
+          ctx.attachments.isAttachmentError?.(error) ||
+          (error instanceof Error && error.name === 'AttachmentError')
+        )
+          return {
+            kind: 'not-steered' as const,
+            reason: 'attachment_invalid' as const,
+          };
+        throw error;
+      }
+      signal.throwIfAborted();
+
+      const principal = Object.freeze({
+        kind: 'allrice-d-entry' as const,
+        scopeId,
+        identity: Object.freeze({
+          organizationId: binding.organizationId,
+          workspaceId: binding.workspaceId,
+          personId: binding.personId,
+          employeeInstanceId: binding.employeeInstanceId,
+          employeeRevision: binding.preset.employeeRevision,
+          employeeVersionId: binding.preset.employeeVersionId,
+          threadId: binding.threadId,
+        }),
+      });
+      const message = createUserMessage({
+        content: admittedContent,
+        source: {
+          kind: 'user',
+          rpcId: requestId,
+          principal,
+        } as Parameters<typeof createUserMessage>[0]['source'],
+      });
+
+      // Phase B (CRITICAL SINGLE SYNCHRONOUS TICK — ZERO awaits):
+      // Re-verify live open turn + receipts, steer into nextStep, and if
+      // AgentLoop aborted concurrently and routed to nextTurn, synchronously
+      // remove it so no unauthorized new turn can ever start.
+      const existingAfterPrep = findExistingSteer(agent);
+      if (existingAfterPrep) {
+        if (!(await ctx.sessions.flush(agent.session)))
+          throw Error('D_ENTRY_ACCOUNT_STEER_UNCONFIRMED');
+        return { kind: 'steered' as const, ...existingAfterPrep };
+      }
+      if (!hasLiveRunningTurn(agent))
+        return {
+          kind: 'not-steered' as const,
+          reason: 'steer_unavailable' as const,
+        };
+      for (const receipt of receiptIds) {
+        if (
+          ctx.fileUploads.resolve(
+            agent,
+            receipt as Parameters<Context['fileUploads']['resolve']>[1],
+          ) === undefined
+        )
+          return {
+            kind: 'not-steered' as const,
+            reason: 'attachment_invalid' as const,
+          };
+      }
+
+      const uploadBinding =
+        receiptIds.size > 0
+          ? ctx.fileUploads.bindPrompt(
+              agent,
+              [...receiptIds] as unknown as Parameters<
+                Context['fileUploads']['bindPrompt']
+              >[1],
+              requestId,
+            )
+          : undefined;
+      let cursor: number;
+      try {
+        agent.steer(message);
+        const landedInNextStep = agent.inbox.nextStep.some(
+          (item) => item.id === message.id,
+        );
+        if (!landedInNextStep) {
+          if (agent.inbox.nextTurn.some((item) => item.id === message.id)) {
+            agent.inbox.remove(message.id);
+          }
+          return {
+            kind: 'not-steered' as const,
+            reason: 'steer_unavailable' as const,
+          };
+        }
+        uploadBinding?.commit();
+        const afterEvents = agent.session.snapshotEvents();
+        const splice = afterEvents.findLast(
+          (event) =>
+            event.type === 'agent/inbox/spliced' &&
+            event.data.target === 'next-step' &&
+            event.data.inserted.some((entry) => entry.id === message.id),
+        );
+        if (!splice) throw Error('D_ENTRY_ACCOUNT_STEER_UNCONFIRMED');
+        cursor = splice.seq;
+      } finally {
+        uploadBinding?.[Symbol.dispose]();
+      }
+
+      if (!(await ctx.sessions.flush(agent.session)))
+        throw Error('D_ENTRY_ACCOUNT_STEER_UNCONFIRMED');
+      return {
+        kind: 'steered' as const,
+        messageId: message.id,
+        cursor,
+      };
+    },
     'prepare-model-sync-v5': async (
       {
         binding,

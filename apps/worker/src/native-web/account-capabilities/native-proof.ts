@@ -47,7 +47,7 @@ export type NativeInboxLookup = (
       scopeId?: string;
     }>
 ) &
-  Readonly<{ teamReturn?: true }>;
+  Readonly<{ teamReturn?: true; steered?: true }>;
 
 export type NativeDelegationInboxLookup = Readonly<
   | { requestId: string; scopeId: string; messageId?: never; legacy?: never }
@@ -194,6 +194,8 @@ export function nativeInboxFacts(
     if (wanted.source === 'recovery' && kind === 'schedule') return true;
     return matchesNativeRequest(source, wanted);
   }
+  const matchesSpliceTarget = (target: 'next-turn' | 'next-step') =>
+    wanted.steered !== true || target === 'next-step';
   if (messageId === undefined) {
     if (
       (wanted.source !== 'prompt' && wanted.source !== 'delegation') ||
@@ -203,9 +205,18 @@ export function nativeInboxFacts(
       return null;
     const matches = new Set<string>();
     for (const event of events) {
-      if (event.type === 'agent/inbox/spliced') {
+      if (
+        event.type === 'agent/inbox/spliced' &&
+        matchesSpliceTarget(event.data.target)
+      ) {
         for (const inserted of event.data.inserted)
           if (matchesInput(inserted)) matches.add(inserted.id);
+      } else if (
+        wanted.steered === true &&
+        event.type === 'user/message' &&
+        matchesInput(event.data)
+      ) {
+        matches.add(event.data.id);
       }
       if (matches.size > 1) return null;
     }
@@ -226,6 +237,7 @@ export function nativeInboxFacts(
   const insertion = events.find(
     (event) =>
       event.type === 'agent/inbox/spliced' &&
+      matchesSpliceTarget(event.data.target) &&
       event.data.inserted.some(matchesInput),
   );
   const input = events.find(
@@ -418,13 +430,17 @@ export function nativeDelegationIssuer(
       )
   )
     return null;
+  let firstUserMessageId: string | null = null;
   for (let index = call - 1; index >= 0; index--) {
     const event = events[index]!;
-    if (event.type === 'turn/start' || event.type === 'turn/end') return null;
+    if (event.type === 'turn/end') return null;
+    if (event.type === 'turn/start') return firstUserMessageId;
     if (event.type === 'user/message') {
       const { source, id } = event.data;
       // These rc.2 projections can follow the actual inbox message in the
-      // same step. A direct message or a subagent input still ends this scan.
+      // same step. Steered direct user prompts share the running root turn,
+      // so keep scanning back to turn/start and anchor to the first user
+      // message (R) while still rejecting any non-user/subagent input.
       if (
         (source.kind === 'model-selection' && source.form === 'notice') ||
         isNativeCompactionRecord(event) ||
@@ -439,11 +455,15 @@ export function nativeDelegationIssuer(
         ].includes(source.kind)
       )
         continue;
-      return source?.kind === 'user' &&
+      if (
+        source?.kind === 'user' &&
         'rpcId' in source &&
         typeof source.rpcId === 'string'
-        ? id
-        : null;
+      ) {
+        firstUserMessageId = id;
+        continue;
+      }
+      return null;
     }
   }
   return null;

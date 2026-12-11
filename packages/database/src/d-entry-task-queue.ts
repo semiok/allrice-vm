@@ -3,6 +3,7 @@ import { createExecutionMethods } from './d-entry-task-queue/execution.ts';
 import { createGoalMethods } from './d-entry-task-queue/goal.ts';
 import { createIntakeMethods } from './d-entry-task-queue/intake.ts';
 import { createModelAdmissionMethods } from './d-entry-task-queue/model-admission.ts';
+import { createSteerMethods } from './d-entry-task-queue/steer.ts';
 import { createQueueTransactions } from './d-entry-task-queue/transactions.ts';
 import type { DEntryTaskHostAuthority } from './d-entry-task-queue/types.ts';
 
@@ -18,6 +19,17 @@ export {
   assertDEntryTaskNativeAcceptance,
   isCurrentDEntryInboxDispatch,
 } from './d-entry-task-queue/receipts.ts';
+export {
+  MAX_ADMITTED_STEERS_PER_TURN,
+  readAdmittedSteers,
+  readSteerAttempt,
+  readSteeredInto,
+  type BeginSteerQueuedResult,
+  type DEntryAdmittedSteer,
+  type DEntrySteerAttempt,
+  type DEntrySteeredInto,
+  type PendingSteerAttempt,
+} from './d-entry-task-queue/steer.ts';
 export type {
   DEntryGoalActivation,
   DEntryGoalSettlement,
@@ -51,6 +63,7 @@ export function createDEntryTaskQueue(
     ...createGoalMethods(transactions, authority, options),
     ...createModelAdmissionMethods(db, authority, options),
     ...createIntakeMethods(transactions.transaction, options),
+    ...createSteerMethods(transactions, authority),
     ...createExecutionMethods(transactions, authority),
   };
 }

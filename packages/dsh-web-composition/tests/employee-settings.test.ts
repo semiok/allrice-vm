@@ -852,7 +852,7 @@ describe('public native settings assembly', () => {
         {
           name: 'conversation.input.dock',
           id: 'allrice-account-task-queue',
-          order: 1,
+          order: 20,
         },
         allriceQueue,
       );

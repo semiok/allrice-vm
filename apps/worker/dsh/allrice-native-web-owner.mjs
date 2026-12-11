@@ -2258,10 +2258,14 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
     if (
       !state ||
       !origin ||
-      origin.prompts.length !== 1 ||
+      origin.prompts.length < 1 ||
+      origin.prompts.length > 16 ||
       !prompt ||
-      prompt.sessionId !== origin.root.id ||
-      prompt.parentSessionId !== undefined ||
+      origin.prompts.some(
+        (member) =>
+          member.sessionId !== origin.root.id ||
+          member.parentSessionId !== undefined,
+      ) ||
       !Number.isSafeInteger(cursor) ||
       cursor < 0
     )

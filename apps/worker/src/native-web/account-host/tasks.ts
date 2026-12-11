@@ -11,6 +11,7 @@ import {
   BrandMediaAiTicketSchema,
   sameDEntryAccountVm,
   type DEntryEmployeeSessionBinding,
+  type DEntryTaskSteer,
   type RequestContext,
 } from '@allrice/contracts';
 import {
@@ -29,9 +30,15 @@ import {
   readCurrentWorkspaceWriteContext,
   readDEntryEmployeeSessionOrigin,
   readDEntryLoginDispatchDeadline,
+  withRetryableTransaction,
+  type DEntrySteerAttempt,
   type DEntryTaskClaim,
 } from '@allrice/database';
-import { PersonVmError, PostgresPersonVmStore } from '@allrice/person-vm';
+import {
+  createLinkedAbortSignal,
+  PersonVmError,
+  PostgresPersonVmStore,
+} from '@allrice/person-vm';
 import { TYPERT_REMOTE } from '@deepseek-ai/dsh-api-session-controller/remote';
 import { RemoteError } from '@deepseek-ai/dsh-typert-protocol';
 import { z } from 'zod';
@@ -96,6 +103,28 @@ import {
 } from './team-lease.js';
 
 const ownerSkipDispatchMs = 3_000;
+const steerReconcileTimeoutMs = 3_000;
+
+export class AccountSteerUnconfirmedError extends Error {
+  readonly code = 'steer_unconfirmed' as const;
+  constructor(options?: ErrorOptions) {
+    super('Queued steer outcome is unconfirmed', options);
+    this.name = 'AccountSteerUnconfirmedError';
+  }
+}
+
+const nativeSteerResult = z.discriminatedUnion('kind', [
+  z.strictObject({
+    kind: z.literal('steered'),
+    messageId: nativeId,
+    cursor: z.int().nonnegative(),
+  }),
+  z.strictObject({
+    kind: z.literal('not-steered'),
+    reason: z.enum(['steer_unavailable', 'attachment_invalid']),
+  }),
+]);
+
 const nativeSkipResult = z
   .discriminatedUnion('kind', [
     z.strictObject({
@@ -1499,12 +1528,369 @@ export function createAccountHostTaskRuntime(
     const goalQueue = createDEntryTaskQueue(undefined, input.store, {
       requireCutover: true,
     });
+    const steerQueue = createDEntryTaskQueue(undefined, input.store, {
+      requireCutover: true,
+    });
+    const inFlightSteers = new Set<string>();
+    const terminalStates = new Set(['succeeded', 'failed', 'cancelled']);
+    const retrySteerTx = <T>(
+      site: string,
+      operation: () => Promise<T>,
+      retrySignal?: AbortSignal,
+    ) =>
+      withRetryableTransaction(
+        {
+          begin: (fn: (tx: never) => Promise<T>) => fn(undefined as never),
+        } as unknown as Pick<ReturnType<typeof getDatabase>, 'begin'>,
+        () => operation(),
+        { site, signal: retrySignal },
+      );
+
+    async function reconcilePendingSteer(
+      pending: {
+        taskId: string;
+        requestId: string;
+        nativeSessionId: string;
+        attempt: DEntrySteerAttempt;
+        targetState: string | null;
+      },
+      signal: AbortSignal,
+      source: 'request' | 'orphan-sweep',
+    ): Promise<'steered' | 'steer_unavailable' | 'unconfirmed'> {
+      const facts = await readCurrentInbox(
+        pending.nativeSessionId,
+        {
+          source: 'prompt',
+          requestId: pending.requestId,
+          scopeId: pending.attempt.attemptId,
+          steered: true,
+        },
+        signal,
+      );
+      if (facts) {
+        const committed = await retrySteerTx(
+          'account_steer_reconcile_commit',
+          () =>
+            steerQueue.commitSteerQueued(
+              entry.host,
+              pending.taskId,
+              pending.attempt.attemptId,
+              {
+                receiptId: facts.messageId,
+                messageId: facts.messageId,
+                cursor: facts.cursor,
+              },
+            ),
+          signal,
+        );
+        if (!committed) return 'unconfirmed';
+        if (source === 'orphan-sweep') {
+          console.info('[person-vm] account queued steer orphan reconciled', {
+            executionId: pending.taskId,
+            outcome: 'committed',
+          });
+        }
+        return 'steered';
+      }
+      const targetEnded =
+        pending.targetState === null ||
+        terminalStates.has(pending.targetState) ||
+        pending.attempt.targetGeneration !== entry.host.generation;
+      if (targetEnded) {
+        await retrySteerTx(
+          'account_steer_reconcile_rollback',
+          () =>
+            steerQueue.rollbackSteerQueued(
+              entry.host,
+              pending.taskId,
+              pending.attempt.attemptId,
+            ),
+          signal,
+        );
+        if (source === 'orphan-sweep') {
+          console.info('[person-vm] account queued steer orphan reconciled', {
+            executionId: pending.taskId,
+            outcome: 'rolled_back',
+          });
+        }
+        return 'steer_unavailable';
+      }
+      return 'unconfirmed';
+    }
+    async function reconcilePendingSteers(signal: AbortSignal) {
+      const pending = await steerQueue.readPendingSteerAttempts(
+        entry.host,
+        signal,
+      );
+      if (!pending.length) return false;
+      let anyUnconfirmed = false;
+      for (const item of pending) {
+        signal.throwIfAborted();
+        if (inFlightSteers.has(item.attempt.attemptId)) {
+          anyUnconfirmed = true;
+          continue;
+        }
+        try {
+          using budget = createLinkedAbortSignal([signal], {
+            timeoutMs: steerReconcileTimeoutMs,
+          });
+          const outcome = await reconcilePendingSteer(
+            item,
+            budget.signal,
+            'orphan-sweep',
+          );
+          if (outcome === 'unconfirmed') anyUnconfirmed = true;
+        } catch (error) {
+          signal.throwIfAborted();
+          anyUnconfirmed = true;
+          console.warn('[person-vm] account queued steer orphan sweep failed', {
+            executionId: item.taskId,
+            ...accountControlDiagnostic(error, signal),
+          });
+        }
+      }
+      return anyUnconfirmed;
+    }
+    async function steerQueued(
+      context: RequestContext,
+      taskId: string,
+      threadId: string,
+      signal: AbortSignal,
+    ): Promise<DEntryTaskSteer> {
+      await assertAttached(signal);
+      // Phase 1: short PG transaction — verify authorization & fence Q/R.
+      const begin = await retrySteerTx(
+        'account_steer_begin',
+        () =>
+          steerQueue.beginSteerQueued(entry.host, context, taskId, threadId),
+        signal,
+      );
+      if (begin.kind === 'already_steered') return { outcome: 'steered' };
+      if (begin.kind === 'already_started')
+        return { outcome: 'already_started' };
+      if (begin.kind === 'steer_unavailable') {
+        console.info('[person-vm] account queued steer unavailable', {
+          executionId: taskId,
+          phase: 'begin',
+        });
+        return { outcome: 'steer_unavailable' };
+      }
+      if (begin.kind === 'in_flight') {
+        // S3: never replay agent.steer when a steerAttempt fence is already
+        // in flight; only run read-only reconciliation.
+        try {
+          using reconcileLink = createLinkedAbortSignal([signal], {
+            timeoutMs: steerReconcileTimeoutMs,
+          });
+          const outcome = await reconcilePendingSteer(
+            {
+              taskId: begin.task.id,
+              requestId: begin.task.requestId,
+              nativeSessionId: begin.binding.nativeSessionId,
+              attempt: begin.attempt,
+              targetState: begin.targetState,
+            },
+            reconcileLink.signal,
+            'request',
+          );
+          if (outcome === 'steered') return { outcome: 'steered' };
+          if (outcome === 'steer_unavailable')
+            return { outcome: 'steer_unavailable' };
+        } catch (error) {
+          console.warn('[person-vm] account queued steer unconfirmed', {
+            executionId: begin.task.id,
+            phase: 'in_flight_reconcile',
+            ...accountControlDiagnostic(error, signal),
+          });
+          throw new AccountSteerUnconfirmedError({ cause: error });
+        }
+        console.warn('[person-vm] account queued steer unconfirmed', {
+          executionId: begin.task.id,
+          phase: 'in_flight',
+        });
+        throw new AccountSteerUnconfirmedError();
+      }
+
+      const { attempt, task, target, binding } = begin;
+      inFlightSteers.add(attempt.attemptId);
+      const rollbackAttempt = () =>
+        retrySteerTx('account_steer_rollback', () =>
+          steerQueue.rollbackSteerQueued(
+            entry.host,
+            task.id,
+            attempt.attemptId,
+          ),
+        );
+      let guestSent = false;
+      try {
+        // Phase 2: strictly outside PG TX — validate prompt content & receipts,
+        // then invoke synchronous Guest steer-running-turn.
+        let parsedPrompt: ReturnType<
+          ReturnType<
+            (typeof TYPERT_REMOTE)['methods']['session/prompt']['input']
+          >['create']
+        > extends { parse(v: unknown): infer T }
+          ? T
+          : never;
+        try {
+          parsedPrompt = TYPERT_REMOTE.methods['session/prompt']
+            .input({ strict: true })
+            .create()
+            .parse({ request: task.input.request });
+        } catch {
+          await rollbackAttempt();
+          return { outcome: 'attachment_invalid' };
+        }
+        const receipts = [
+          ...new Set(
+            parsedPrompt.request.content
+              .filter((part) => part.type === 'file')
+              .map(({ receiptId }) => receiptId),
+          ),
+        ];
+        if (receipts.length) {
+          for (let offset = 0; offset < receipts.length; offset += 32) {
+            const staged = z
+              .boolean()
+              .parse(
+                await call(
+                  entry,
+                  'has-attachment-receipts',
+                  { binding, receipts: receipts.slice(offset, offset + 32) },
+                  signal,
+                  owner,
+                  assertAttached,
+                ),
+              );
+            if (!staged) {
+              await rollbackAttempt();
+              console.info('[person-vm] account queued steer unavailable', {
+                executionId: task.id,
+                phase: 'receipts',
+                reason: 'attachment_invalid',
+              });
+              return { outcome: 'attachment_invalid' };
+            }
+          }
+        }
+
+        guestSent = true;
+        const steered = nativeSteerResult.parse(
+          await call(
+            entry,
+            'steer-running-turn',
+            {
+              binding,
+              sessionId: binding.nativeSessionId,
+              requestId: task.requestId,
+              scopeId: attempt.attemptId,
+              allriceOccurrence: target.messageId,
+              content: parsedPrompt.request.content,
+            },
+            signal,
+            owner,
+            assertAttached,
+          ),
+        );
+
+        // Phase 3a: Guest confirmed steered -> converge Q to succeeded.
+        if (steered.kind === 'steered') {
+          const committed = await retrySteerTx('account_steer_commit', () =>
+            steerQueue.commitSteerQueued(
+              entry.host,
+              task.id,
+              attempt.attemptId,
+              {
+                receiptId: steered.messageId,
+                messageId: steered.messageId,
+                cursor: steered.cursor,
+              },
+            ),
+          );
+          if (!committed) throw new AccountSteerUnconfirmedError();
+          return { outcome: 'steered' };
+        }
+
+        // Phase 3b: Guest confirmed NOT steered -> roll back fence cleanly.
+        await rollbackAttempt();
+        console.info('[person-vm] account queued steer unavailable', {
+          executionId: task.id,
+          phase: 'guest',
+          reason: steered.reason,
+        });
+        return { outcome: steered.reason };
+      } catch (error) {
+        if (!guestSent) {
+          // Failed before calling steer-running-turn: safe to roll back.
+          try {
+            await rollbackAttempt();
+          } catch (rollbackError) {
+            console.warn(
+              '[person-vm] account queued steer pre-send rollback failed',
+              {
+                executionId: task.id,
+                ...accountControlDiagnostic(rollbackError, signal),
+              },
+            );
+          }
+          throw error;
+        }
+        // S3: Guest call outcome unknown -> NEVER replay. Run one bounded
+        // read-only read-inbox check; if confirmed, converge via Phase 3a.
+        try {
+          using recovery = createLinkedAbortSignal(
+            [owner.revoked, entry.stop.signal],
+            { timeoutMs: steerReconcileTimeoutMs },
+          );
+          const facts = await readCurrentInbox(
+            binding.nativeSessionId,
+            {
+              source: 'prompt',
+              requestId: task.requestId,
+              scopeId: attempt.attemptId,
+              steered: true,
+            },
+            recovery.signal,
+          );
+          if (facts) {
+            const committed = await retrySteerTx(
+              'account_steer_recovery_commit',
+              () =>
+                steerQueue.commitSteerQueued(
+                  entry.host,
+                  task.id,
+                  attempt.attemptId,
+                  {
+                    receiptId: facts.messageId,
+                    messageId: facts.messageId,
+                    cursor: facts.cursor,
+                  },
+                ),
+            );
+            if (!committed) throw new AccountSteerUnconfirmedError();
+            return { outcome: 'steered' };
+          }
+        } catch {
+          // Leave steerAttempt fence intact for background orphan reconciliation.
+        }
+        console.warn('[person-vm] account queued steer unconfirmed', {
+          executionId: task.id,
+          phase: 'guest',
+          ...accountControlDiagnostic(error, signal),
+        });
+        throw new AccountSteerUnconfirmedError({ cause: error });
+      } finally {
+        inFlightSteers.delete(attempt.attemptId);
+      }
+    }
     let inspectPriorGoals = true;
     entry.tasks = createAccountTaskRuntime({
       host: entry.host,
       store: input.store,
       lifetime: owner.revoked,
       onTaskWake: (taskId) => notifyAccountToolGrantTaskWake(entry, taskId),
+      reconcilePendingSteers,
+      steerQueued,
       resolveTeamReturn: (delivery, signal) =>
         resolveAccountTeamReturn(
           entry.host,

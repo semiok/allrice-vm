@@ -34,6 +34,7 @@ export const queueTransitions = {
   retireReplacedVm: { from: ['queued', 'reserved'], to: 'failed' },
   cancel: { from: ['queued'], to: 'cancelled' },
   edit: { from: ['queued'], to: 'queued' },
+  steerCommit: { from: ['queued'], to: 'succeeded' },
   skipUncertain: { from: ['uncertain'], to: 'failed' },
   adoptPredecessor: { from: armed, to: 'recovering' },
   // Same-generation join or positive no-intake evidence.
