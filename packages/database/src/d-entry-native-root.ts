@@ -840,7 +840,7 @@ export async function registerDEntryPageNativeRoot(
       ).length
     )
       return deny();
-    const { released } = await readDEntryOrganizationRelease(
+    const { policy, released } = await readDEntryOrganizationRelease(
       identity,
       tx,
       true,
