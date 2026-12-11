@@ -1,15 +1,8 @@
 .dock {
   box-sizing: border-box;
-  width: calc(
-    100% - var(--dsh-composer-side-clearance, 16px) * 2 -
-      var(--dsh-composer-dock-inset, 8px) * 2
-  );
-  max-width: calc(
-    var(--dsh-composer-card-max-width, 100%) -
-      var(--dsh-composer-dock-inset, 8px) * 2
-  );
+  width: calc(100% - var(--dsh-composer-side-clearance, 16px) * 2);
+  max-width: var(--dsh-composer-card-max-width, 100%);
   margin: 0 auto calc(0px - var(--dsh-composer-stack-gap, 6px) - 3px);
-  padding: 0 var(--dsh-composer-dock-inset, 8px);
   flex: none;
   position: relative;
   color: var(--dsw-alias-label-primary);
@@ -23,6 +16,10 @@
   display: grid;
   gap: var(--ar-space-1);
   margin-bottom: var(--ar-space-1);
+}
+
+.dockNoticesOnly .notices {
+  margin-bottom: 0;
 }
 
 .dock .notice {
@@ -39,10 +36,12 @@
 
 .panel {
   isolation: isolate;
+  box-sizing: border-box;
   border-radius: var(--dsw-radius-lg) var(--dsw-radius-lg) 0 0;
   --dsh-scrollbar-thumb: var(--dsw-alias-scrollbar-bg-l2);
   --dsh-scrollbar-thumb-hover: var(--dsw-alias-scrollbar-hover-l2);
-  width: 100%;
+  width: calc(100% - var(--dsh-composer-dock-inset, 8px) * 4);
+  margin: 0 auto;
   padding: 2px 0;
   position: relative;
   overflow: hidden;

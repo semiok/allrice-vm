@@ -7049,9 +7049,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             .waitFor({ state: 'hidden' });
           await page.keyboard.press('Escape');
           const queue = page.getByLabel('任务队列', { exact: true });
-          await queue.getByText('排队中', { exact: true }).waitFor();
+          await queue.getByRole('listitem').waitFor();
           await queue
-            .getByRole('button', { name: '取消', exact: true })
+            .getByRole('button', { name: '删除排队消息', exact: true })
             .click();
           await queue.waitFor({ state: 'hidden' });
           const states = (id: string) =>
@@ -7070,15 +7070,20 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           await page
             .getByRole('button', { name: '发送消息', exact: true })
             .click();
-          await queue.getByText('排队中', { exact: true }).waitFor();
+          await queue
+            .getByText('请整理这周的数据。', { exact: true })
+            .waitFor();
+          const removeSubmitted = queue.getByRole('button', {
+            name: '删除排队消息',
+            exact: true,
+          });
+          await expect.poll(() => removeSubmitted.isDisabled()).toBe(false);
           const submitted = (
             await taskQueue.read(context, undefined, pendingB.threadId)
           ).tasks[0]?.id;
           expect(submitted).toBeDefined();
           expect(await states(submitted!)).toEqual([{ state: 'queued' }]);
-          await queue
-            .getByRole('button', { name: '取消', exact: true })
-            .click();
+          await removeSubmitted.click();
           await queue.waitFor({ state: 'hidden' });
           expect(await states(submitted!)).toEqual([{ state: 'cancelled' }]);
           await vi.waitFor(async () => {

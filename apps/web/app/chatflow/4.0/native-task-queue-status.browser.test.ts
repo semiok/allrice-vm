@@ -1073,6 +1073,100 @@ suite(
       }
     });
 
+    for (const width of [1440, 390])
+      for (const theme of ['light', 'dark']) {
+        it(`aligns read-failed notice flush with composer card while keeping QueueDock panel 16px inset at ${width}px in ${theme}`, async () => {
+          const page = await browser.newPage({
+            viewport: { width, height: 640 },
+          });
+          const ids = {
+            thread: randomUUID(),
+            login: randomUUID(),
+            viewer: randomUUID(),
+            organization: randomUUID(),
+            account: randomUUID(),
+            running: '1',
+            shell: '1',
+            theme,
+          };
+          let mode: 'fail' | 'queued' = 'fail';
+          try {
+            await page.route(
+              '**/api/v1/me/native-task-queue*',
+              async (route) => {
+                if (mode === 'fail') {
+                  await route.fulfill({ status: 503 });
+                  return;
+                }
+                await route.fulfill({
+                  json: {
+                    activeLimit: 4,
+                    nextCursor: null,
+                    tasks: [
+                      {
+                        id: randomUUID(),
+                        workspaceId: randomUUID(),
+                        employeeInstanceId: randomUUID(),
+                        threadId: ids.thread,
+                        source: 'prompt',
+                        state: 'queued',
+                        enqueuedAt: '2026-12-10T00:00:00.000Z',
+                        requestId: 'req-align-check',
+                        previewText: '对齐几何校验消息',
+                        editableText: '对齐几何校验消息',
+                      },
+                    ],
+                  },
+                });
+              },
+            );
+
+            await page.goto(origin + '/?' + new URLSearchParams(ids));
+            const card = page.locator('[data-composer-card]');
+            const queue = page.getByRole('group', { name: '任务队列' });
+            const notice = queue.getByRole('status');
+            await notice
+              .getByText('任务队列读取失败', { exact: true })
+              .waitFor();
+
+            const composerBox = (await card.boundingBox())!;
+            const noticeBox = (await notice.boundingBox())!;
+            expect(Math.abs(noticeBox.x - composerBox.x)).toBeLessThanOrEqual(
+              1,
+            );
+            expect(
+              Math.abs(noticeBox.width - composerBox.width),
+            ).toBeLessThanOrEqual(1);
+            const gap = composerBox.y - noticeBox.y - noticeBox.height;
+            expect(gap).toBeGreaterThan(0);
+            expect(gap).toBeLessThanOrEqual(16);
+
+            mode = 'queued';
+            await queue
+              .getByRole('button', { name: '重试', exact: true })
+              .click();
+            await queue
+              .getByText('对齐几何校验消息', { exact: true })
+              .waitFor();
+            const panelBox = await page.evaluate(() => {
+              const panel = document.querySelector('[data-queue-dock] ul')
+                ?.parentElement as HTMLElement;
+              const rect = panel.getBoundingClientRect();
+              return { x: rect.x, width: rect.width };
+            });
+            const composerAfter = (await card.boundingBox())!;
+            expect(
+              Math.abs(panelBox.x - (composerAfter.x + 16)),
+            ).toBeLessThanOrEqual(1);
+            expect(
+              Math.abs(panelBox.width - (composerAfter.width - 32)),
+            ).toBeLessThanOrEqual(1);
+          } finally {
+            await page.close();
+          }
+        });
+      }
+
     if (process.env.ALLRICE_QUEUE_SCREENSHOT_DIR) {
       for (const width of [1440, 390])
         for (const theme of ['light', 'dark']) {

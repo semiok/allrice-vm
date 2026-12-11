@@ -127,6 +127,7 @@ function QueueFixture() {
             }}
           >
             <div
+              data-composer-card=""
               style={{
                 boxSizing: 'border-box',
                 width: '100%',
