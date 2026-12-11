@@ -5,6 +5,7 @@ import { createElement } from 'react';
 import { renderToString } from 'react-dom/server';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { Browser } from '../../../worker/node_modules/playwright-core/index.js';
+import { buildLoginFallbackScript } from './login-fallback-script';
 import { LoginForm } from './login-form';
 
 const suite =
@@ -33,27 +34,58 @@ suite('auth submission before and after hydration', () => {
       jsx: 'automatic',
       define: { 'process.env.NODE_ENV': '"development"' },
     });
+    const cssBuilt = await build({
+      absWorkingDir: process.cwd(),
+      stdin: {
+        contents: `import './app/dsh-upstream/design-platform.css'; import './app/dsh-upstream/base.css'; import '@allrice/ui/tokens.css'; import './app/styles/base.css'; import './app/styles/auth.css';`,
+        resolveDir: resolve('apps/web'),
+        loader: 'ts',
+      },
+      bundle: true,
+      write: false,
+      outdir: '/auth-css',
+      loader: { '.woff2': 'dataurl', '.woff': 'dataurl', '.ttf': 'dataurl' },
+    });
+    const cssFile = cssBuilt.outputFiles.find((file: { path: string }) =>
+      file.path.endsWith('.css'),
+    );
     server = createServer(async (request, response) => {
-      const url = request.url!;
+      const parsed = new URL(request.url!, 'http://127.0.0.1');
+      const path = parsed.pathname;
       if (request.method === 'POST') {
         let body = '';
         for await (const chunk of request) body += chunk;
-        submitted.push({ method: request.method, url, body });
+        submitted.push({ method: request.method, url: request.url!, body });
         response.writeHead(200, { 'content-type': 'application/json' });
-        response.end(JSON.stringify({ homePath: '/chatflow' }));
+        response.end(JSON.stringify({ homePath: '/chatflow/4.0' }));
         return;
       }
-      if (url === '/app.js') {
+      if (path === '/app.js') {
         response.writeHead(200, { 'content-type': 'application/javascript' });
         response.end(built.outputFiles[0].contents);
         return;
       }
+      if (path === '/app.css') {
+        response.writeHead(200, { 'content-type': 'text/css' });
+        response.end(cssFile?.contents ?? '');
+        return;
+      }
+      if (path === '/chatflow' || path === '/chatflow/4.0') {
+        response.writeHead(200, { 'content-type': 'text/html' });
+        response.end('<p>Logged in</p>');
+        return;
+      }
+      const scriptSrc = parsed.searchParams.get('script') ?? '/app.js';
+      const themeAttr =
+        parsed.searchParams.get('theme') === 'dark'
+          ? ' data-ds-dark-theme=""'
+          : '';
+      const extraScript = parsed.searchParams.get('extraScript');
       const form = createElement(LoginForm);
+      const fallbackScript = buildLoginFallbackScript();
       response.writeHead(200, { 'content-type': 'text/html' });
       response.end(
-        url === '/chatflow'
-          ? '<p>Logged in</p>'
-          : `<html><body><div id="root">${renderToString(form)}</div><script src="/app.js" defer></script></body></html>`,
+        `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="stylesheet" href="/app.css"></head><body${themeAttr}><main class="auth-shell auth-workspace"><section class="auth-form-panel"><div class="auth-panel"><div id="root">${renderToString(form)}</div><script>${fallbackScript}</script></div></section></main>${extraScript ? `<script src="${extraScript}" defer></script>` : ''}<script src="${scriptSrc}" defer></script></body></html>`,
       );
     });
     await new Promise<void>((done) => server.listen(0, '127.0.0.1', done));
@@ -110,7 +142,7 @@ suite('auth submission before and after hydration', () => {
   );
 
   it.each([['/login', '/api/v1/auth/login']])(
-    'submits hydrated %s through the JSON API',
+    'submits hydrated %s through the JSON API without showing fallback',
     async (path, endpoint) => {
       const context = await browser.newContext();
       try {
@@ -120,10 +152,16 @@ suite('auth submission before and after hydration', () => {
         await expect
           .poll(() => form.locator('[type="submit"]').isEnabled())
           .toBe(true);
+        expect(
+          await form.getAttribute('data-allrice-login-fallback'),
+        ).toBeNull();
+        expect(await form.locator('[data-lf="status"]').isVisible()).toBe(
+          false,
+        );
         await form.locator('input').first().fill('synthetic-user');
         await form.locator('[name="password"]').fill(password);
         await form.locator('[type="submit"]').click();
-        await page.waitForURL(origin + '/chatflow');
+        await page.waitForURL(origin + '/chatflow/4.0');
         const request = submitted.at(-1)!;
         expect(request.method).toBe('POST');
         expect(request.url).toBe(endpoint);
@@ -134,6 +172,506 @@ suite('auth submission before and after hydration', () => {
       }
     },
   );
+
+  it('unlocks slow-hydration login after 2.5s, toggles password, and submits JSON safely', async () => {
+    const context = await browser.newContext();
+    let releaseScript!: () => void;
+    const scriptHeld = new Promise<void>((resolve) => {
+      releaseScript = resolve;
+    });
+    try {
+      const page = await context.newPage();
+      await page.route('**/app.js', async (route) => {
+        await scriptHeld;
+        await route.abort();
+      });
+      await page.goto(
+        `${origin}/login?next=${encodeURIComponent('https://evil.test/steal')}`,
+        { waitUntil: 'commit' },
+      );
+      const form = page.locator('form');
+      await form.waitFor();
+      const submit = form.locator('[type="submit"]');
+      const status = form.locator('[data-lf="status"]');
+
+      // Still safely locked before the 2.5s timeout elapses.
+      await page.waitForTimeout(300);
+      expect(await submit.isDisabled()).toBe(true);
+      expect(await submit.innerText()).toBe('准备登录…');
+      expect(await status.isVisible()).toBe(false);
+
+      // After 2.5s, fallback unlocks submit, password toggle, and neutral banner.
+      await expect.poll(() => submit.isEnabled(), { timeout: 6000 }).toBe(true);
+      expect(await submit.innerText()).toBe('登录');
+      expect(await form.getAttribute('data-allrice-login-fallback')).toBe(
+        'slow',
+      );
+      expect(await status.isVisible()).toBe(true);
+      expect(await status.getAttribute('data-state')).toBe('slow');
+      expect(await status.innerText()).toContain(
+        '页面脚本加载较慢，已启用快速登录。',
+      );
+      expect(
+        await status.getByRole('button', { name: '刷新页面' }).isVisible(),
+      ).toBe(true);
+
+      // Native password toggle works without React hydration.
+      const pwd = form.locator('[name="password"]');
+      const toggle = form.locator('.auth-password-toggle');
+      await form.locator('[name="username"]').fill('alice@example.com');
+      await pwd.fill(password);
+      expect(await pwd.getAttribute('type')).toBe('password');
+      await toggle.click();
+      expect(await pwd.getAttribute('type')).toBe('text');
+      expect(await toggle.getAttribute('aria-pressed')).toBe('true');
+      expect(await toggle.getAttribute('aria-label')).toBe('隐藏密码');
+      await toggle.click();
+      expect(await pwd.getAttribute('type')).toBe('password');
+      expect(await toggle.getAttribute('aria-pressed')).toBe('false');
+
+      // Submits JSON to /api/v1/auth/login and rejects external `next` redirect.
+      const before = submitted.length;
+      await submit.click();
+      await page.waitForURL(origin + '/chatflow/4.0');
+      expect(submitted.length).toBe(before + 1);
+      const request = submitted.at(-1)!;
+      expect(request.method).toBe('POST');
+      expect(request.url).toBe('/api/v1/auth/login');
+      expect(JSON.parse(request.body)).toEqual({
+        email: 'alice@example.com',
+        password,
+      });
+      expect(page.url()).not.toContain(password);
+    } finally {
+      releaseScript();
+      await context.close();
+    }
+  });
+
+  it.each([
+    [500, '/app.js'],
+    [404, '/app.js'],
+    [404, '/_next/static/chunks/main-app.js'],
+  ])(
+    'shows degraded banner immediately on %s for %s, prevents double submit, and recovers from failure',
+    async (statusCode, scriptPath) => {
+      const context = await browser.newContext();
+      try {
+        const page = await context.newPage();
+        await page.route(`**${scriptPath}`, (route) =>
+          route.fulfill({ status: statusCode, body: 'script load error' }),
+        );
+
+        let apiHits = 0;
+        let releaseFirst!: () => void;
+        const firstHeld = new Promise<void>((resolve) => {
+          releaseFirst = resolve;
+        });
+        await page.route('**/api/v1/auth/login', async (route) => {
+          apiHits += 1;
+          if (apiHits === 1) {
+            await firstHeld;
+            await route.fulfill({
+              status: 401,
+              json: {
+                error: {
+                  code: 'AUTHENTICATION_REQUIRED',
+                  message: 'Authentication failed',
+                },
+              },
+            });
+            return;
+          }
+          await route.fulfill({
+            status: 200,
+            json: { homePath: '/chatflow/4.0' },
+          });
+        });
+
+        await page.goto(
+          `${origin}/login?script=${encodeURIComponent(scriptPath)}`,
+        );
+        const form = page.locator('form');
+        const submit = form.locator('[type="submit"]');
+        const status = form.locator('[data-lf="status"]');
+
+        await expect
+          .poll(() => status.getAttribute('data-state'), { timeout: 5000 })
+          .toBe('degraded');
+        expect(await submit.isEnabled()).toBe(true);
+        expect(await status.isVisible()).toBe(true);
+        expect(await status.innerText()).toContain(
+          '部分页面资源加载失败，你仍可直接登录，或刷新页面重试。',
+        );
+
+        await form.locator('[name="username"]').fill('synthetic-user');
+        await form.locator('[name="password"]').fill(password);
+
+        // Rapid double submit only sends one request while locked.
+        await submit.click();
+        await expect.poll(() => apiHits).toBe(1);
+        expect(await submit.isDisabled()).toBe(true);
+        expect(await submit.innerText()).toBe('登录中…');
+        await form.evaluate((node) => {
+          node.dispatchEvent(
+            new Event('submit', { bubbles: true, cancelable: true }),
+          );
+        });
+        await page.waitForTimeout(100);
+        expect(apiHits).toBe(1);
+
+        // Failure shows plain-Chinese error and unlocks retry.
+        releaseFirst();
+        const alert = form.getByRole('alert');
+        await expect
+          .poll(() => alert.textContent().catch(() => ''))
+          .toBe('账号或密码不对，请检查后重新输入。');
+        await expect.poll(() => submit.isEnabled()).toBe(true);
+        expect(await submit.innerText()).toBe('登录');
+
+        // Retry succeeds and navigates cleanly.
+        await submit.click();
+        await page.waitForURL(origin + '/chatflow/4.0');
+        expect(apiHits).toBe(2);
+      } finally {
+        await context.close();
+      }
+    },
+  );
+
+  it('reloads when clicking the fallback reload button and preserves safe same-origin next links without credential params', async () => {
+    const context = await browser.newContext();
+    try {
+      const page = await context.newPage();
+      await page.route('**/app.js', (route) =>
+        route.fulfill({ status: 500, body: 'boom' }),
+      );
+      await page.goto(
+        `${origin}/login?next=${encodeURIComponent('/chatflow/4.0?employee=selected&password=secret')}`,
+      );
+      const form = page.locator('form');
+      const status = form.locator('[data-lf="status"]');
+      await expect.poll(() => status.isVisible()).toBe(true);
+
+      // Clicking "刷新页面" reloads the document.
+      const reloadNav = page.waitForEvent('load');
+      await status.getByRole('button', { name: '刷新页面' }).click();
+      await reloadNav;
+      await expect.poll(() => status.isVisible()).toBe(true);
+
+      // Safe same-origin `next` keeps benign query params while stripping credential params.
+      await form.locator('[name="username"]').fill('synthetic-user');
+      await form.locator('[name="password"]').fill(password);
+      await form.locator('[type="submit"]').click();
+      await page.waitForURL(`${origin}/chatflow/4.0?employee=selected`);
+      expect(page.url()).not.toContain('secret');
+      expect(page.url()).not.toContain(password);
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('hands off cleanly to late React hydration without mismatch or double submit', async () => {
+    const context = await browser.newContext();
+    let releaseScript!: () => void;
+    const scriptHeld = new Promise<void>((resolve) => {
+      releaseScript = resolve;
+    });
+    const consoleErrors: string[] = [];
+    const pageErrors: string[] = [];
+    try {
+      const page = await context.newPage();
+      page.on('console', (msg) => {
+        if (msg.type() === 'error') consoleErrors.push(msg.text());
+      });
+      page.on('pageerror', (err) => pageErrors.push(err.message));
+      await page.route('**/app.js', async (route) => {
+        await scriptHeld;
+        await route.continue();
+      });
+
+      let apiHits = 0;
+      await page.route('**/api/v1/auth/login', async (route) => {
+        apiHits += 1;
+        await route.fulfill({
+          status: 200,
+          json: { homePath: '/chatflow/4.0' },
+        });
+      });
+
+      await page.goto(origin + '/login', { waitUntil: 'commit' });
+      const form = page.locator('form');
+      await form.waitFor();
+      const submit = form.locator('[type="submit"]');
+      const status = form.locator('[data-lf="status"]');
+
+      await expect.poll(() => status.isVisible(), { timeout: 6000 }).toBe(true);
+      await form.locator('[name="username"]').fill('late-hydration-user');
+      await form.locator('[name="password"]').fill(password);
+      await form.locator('.auth-password-toggle').click();
+      expect(await form.locator('[name="password"]').getAttribute('type')).toBe(
+        'text',
+      );
+
+      // Now allow React bundle to load and hydrate over the unlocked form.
+      releaseScript();
+      await expect.poll(() => status.isVisible()).toBe(false);
+      expect(await form.getAttribute('data-allrice-login-fallback')).toBeNull();
+      // Stale hidden fallback copy is cleared after hydration handoff.
+      expect(await form.textContent()).not.toContain('页面脚本加载较慢');
+      // User's password toggle state and typed values survive handoff.
+      expect(await form.locator('[name="password"]').getAttribute('type')).toBe(
+        'text',
+      );
+      expect(await form.locator('[name="username"]').inputValue()).toBe(
+        'late-hydration-user',
+      );
+      expect(consoleErrors).toEqual([]);
+      expect(pageErrors).toEqual([]);
+
+      // Submitting after handoff sends exactly one POST (no duplicate listener).
+      await submit.click();
+      await page.waitForURL(origin + '/chatflow/4.0');
+      expect(apiHits).toBe(1);
+    } finally {
+      releaseScript();
+      await context.close();
+    }
+  });
+
+  it('ignores third-party script errors, upgrades slow to degraded on ChunkLoadError, and preserves fallback error across late hydration', async () => {
+    const context = await browser.newContext();
+    let releaseScript!: () => void;
+    const scriptHeld = new Promise<void>((resolve) => {
+      releaseScript = resolve;
+    });
+    const consoleErrors: string[] = [];
+    const pageErrors: string[] = [];
+    try {
+      const page = await context.newPage();
+      page.on('console', (msg) => {
+        if (msg.type() === 'error') consoleErrors.push(msg.text());
+      });
+      page.on('pageerror', (err) => pageErrors.push(err.message));
+      await page.route('https://foreign.example/**', (route) =>
+        route.fulfill({ status: 500, body: 'third-party error' }),
+      );
+      await page.route('**/app.js', async (route) => {
+        await scriptHeld;
+        await route.continue();
+      });
+      await page.route('**/api/v1/auth/login', (route) =>
+        route.fulfill({
+          status: 401,
+          json: {
+            error: {
+              code: 'AUTHENTICATION_REQUIRED',
+              message: 'Authentication failed',
+            },
+          },
+        }),
+      );
+
+      await page.goto(
+        `${origin}/login?extraScript=${encodeURIComponent('https://foreign.example/ext.js')}`,
+        { waitUntil: 'commit' },
+      );
+      const form = page.locator('form');
+      await form.waitFor();
+      const submit = form.locator('[type="submit"]');
+      const status = form.locator('[data-lf="status"]');
+
+      // Third-party script 500 must NOT prematurely trigger degraded fallback.
+      await page.waitForTimeout(400);
+      expect(await submit.isDisabled()).toBe(true);
+      expect(await status.isVisible()).toBe(false);
+
+      // Slow timeout unlocks in slow state, then ChunkLoadError upgrades slow -> degraded.
+      await expect
+        .poll(() => status.getAttribute('data-state'), { timeout: 6000 })
+        .toBe('slow');
+      await page.evaluate(() => {
+        const err = new Error('chunk failed');
+        err.name = 'ChunkLoadError';
+        const ev = new Event('unhandledrejection') as Event & {
+          reason?: Error;
+        };
+        ev.reason = err;
+        window.dispatchEvent(ev);
+      });
+      expect(await status.getAttribute('data-state')).toBe('degraded');
+      expect(await status.innerText()).toContain(
+        '部分页面资源加载失败，你仍可直接登录，或刷新页面重试。',
+      );
+
+      // Trigger a fallback login failure, then let React hydrate and verify error survives.
+      await form.locator('[name="username"]').fill('err-handoff-user');
+      await form.locator('[name="password"]').fill(password);
+      await submit.click();
+      await expect
+        .poll(() =>
+          form
+            .getByRole('alert')
+            .textContent()
+            .catch(() => ''),
+        )
+        .toBe('账号或密码不对，请检查后重新输入。');
+
+      releaseScript();
+      await expect.poll(() => status.isVisible()).toBe(false);
+      expect(await form.getByRole('alert').textContent()).toBe(
+        '账号或密码不对，请检查后重新输入。',
+      );
+      expect(await form.textContent()).not.toContain('部分页面资源加载失败');
+      expect(pageErrors).toEqual([]);
+      expect(consoleErrors.filter((line) => /hydrat/i.test(line))).toEqual([]);
+    } finally {
+      releaseScript();
+      await context.close();
+    }
+  });
+
+  it('keeps fallback banner light-consistent with >=4.5:1 contrast and zero overflow at 390px in both themes', async () => {
+    const contrastRatio = (a: string, b: string) => {
+      const lum = (value: string) => {
+        const [r, g, bl] = value
+          .match(/[\d.]+/g)!
+          .slice(0, 3)
+          .map((v) => {
+            const c = Number(v) / 255;
+            return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+          });
+        return 0.2126 * r! + 0.7152 * g! + 0.0722 * bl!;
+      };
+      const [x, y] = [lum(a), lum(b)].sort((m, n) => n - m);
+      return (x! + 0.05) / (y! + 0.05);
+    };
+    for (const theme of ['light', 'dark'] as const) {
+      const context = await browser.newContext({
+        viewport: { width: 390, height: 844 },
+      });
+      try {
+        const page = await context.newPage();
+        await page.route('**/app.js', (route) =>
+          route.fulfill({ status: 500, body: 'err' }),
+        );
+        await page.goto(`${origin}/login?theme=${theme}`);
+        const status = page.locator('[data-lf="status"]');
+        await expect.poll(() => status.isVisible()).toBe(true);
+        const look = await status.evaluate((node) => {
+          const style = getComputedStyle(node);
+          const reload = node.querySelector('[data-lf="reload"]')!;
+          const reloadStyle = getComputedStyle(reload);
+          return {
+            color: style.color,
+            bg: style.backgroundColor,
+            border: style.borderColor,
+            reloadColor: reloadStyle.color,
+            reloadBg: reloadStyle.backgroundColor,
+            overflow:
+              document.documentElement.scrollWidth >
+              document.documentElement.clientWidth,
+          };
+        });
+        expect(look.overflow, theme).toBe(false);
+        expect(look.bg, theme).toBe('rgb(249, 250, 251)');
+        expect(look.reloadBg, theme).toBe('rgb(255, 255, 255)');
+        expect(
+          contrastRatio(look.color, look.bg),
+          theme,
+        ).toBeGreaterThanOrEqual(4.5);
+        expect(
+          contrastRatio(look.reloadColor, look.reloadBg),
+          theme,
+        ).toBeGreaterThanOrEqual(4.5);
+      } finally {
+        await context.close();
+      }
+    }
+  });
+
+  it('preserves pending lock across late React hydration during an in-flight fallback login', async () => {
+    const context = await browser.newContext();
+    let releaseScript!: () => void;
+    const scriptHeld = new Promise<void>((resolve) => {
+      releaseScript = resolve;
+    });
+    let releaseLogin!: () => void;
+    const loginHeld = new Promise<void>((resolve) => {
+      releaseLogin = resolve;
+    });
+    const consoleErrors: string[] = [];
+    const pageErrors: string[] = [];
+    try {
+      const page = await context.newPage();
+      page.on('console', (msg) => {
+        if (msg.type() === 'error') consoleErrors.push(msg.text());
+      });
+      page.on('pageerror', (err) => pageErrors.push(err.message));
+      await page.route('**/app.js', async (route) => {
+        await scriptHeld;
+        await route.continue();
+      });
+      let apiHits = 0;
+      await page.route('**/api/v1/auth/login', async (route) => {
+        apiHits += 1;
+        await loginHeld;
+        await route.fulfill({
+          status: 401,
+          json: {
+            error: {
+              code: 'AUTHENTICATION_REQUIRED',
+              message: 'Authentication failed',
+            },
+          },
+        });
+      });
+
+      await page.goto(origin + '/login', { waitUntil: 'commit' });
+      const form = page.locator('form');
+      await form.waitFor();
+      const submit = form.locator('[type="submit"]');
+      const status = form.locator('[data-lf="status"]');
+
+      await expect.poll(() => status.isVisible(), { timeout: 6000 }).toBe(true);
+      await form.locator('[name="username"]').fill('inflight-user');
+      await form.locator('[name="password"]').fill(password);
+      await submit.click();
+      await expect.poll(() => apiHits).toBe(1);
+      expect(await submit.isDisabled()).toBe(true);
+
+      // Hydrate React while the fallback login request is still in flight.
+      releaseScript();
+      await expect.poll(() => status.isVisible()).toBe(false);
+      expect(await submit.isDisabled()).toBe(true);
+      expect(await submit.innerText()).toBe('登录中…');
+      await form.evaluate((node) => {
+        node.dispatchEvent(
+          new Event('submit', { bubbles: true, cancelable: true }),
+        );
+      });
+      expect(apiHits).toBe(1);
+
+      // Once the in-flight fallback POST fails, React receives settlement and unlocks.
+      releaseLogin();
+      await expect
+        .poll(() =>
+          form
+            .getByRole('alert')
+            .textContent()
+            .catch(() => ''),
+        )
+        .toBe('账号或密码不对，请检查后重新输入。');
+      await expect.poll(() => submit.isEnabled()).toBe(true);
+      expect(await submit.innerText()).toBe('登录');
+      expect(pageErrors).toEqual([]);
+      expect(consoleErrors.filter((line) => /hydrat/i.test(line))).toEqual([]);
+    } finally {
+      releaseScript();
+      releaseLogin();
+      await context.close();
+    }
+  });
 });
 
 type Page = Awaited<ReturnType<Browser['newPage']>>;

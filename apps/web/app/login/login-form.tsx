@@ -1,7 +1,8 @@
 'use client';
 
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { loginDestination } from '../../lib/portal/login-destination';
+import type { LoginFormElementWithFallback } from './login-fallback-script';
 import { loginFailure, loginUnavailable } from './login-failure';
 
 /** Without `entry` the form acts as an employee entry of the shared deployment. */
@@ -14,12 +15,31 @@ export function LoginForm(props: {
     employeeHost: 'allrice.bplabs.xyz',
     adminHost: 'allrice-admin.bplabs.xyz',
   };
+  const formRef = useRef<LoginFormElementWithFallback | null>(null);
   const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState('');
   const [pending, setPending] = useState(false);
   const [ready, setReady] = useState(false);
 
-  useEffect(() => setReady(true), []);
+  useEffect(() => {
+    const fallback = formRef.current?.__allriceLoginFallback;
+    if (!fallback) {
+      setReady(true);
+      return;
+    }
+    const handoff = fallback.handoff();
+    setShowPassword(handoff.showPassword);
+    if (handoff.error) setError(handoff.error);
+    if (handoff.inFlight || handoff.completed) setPending(true);
+    setReady(true);
+    if (!handoff.inFlight) return;
+    return handoff.onSettled((result) => {
+      if (!result.ok) {
+        setError(result.error ?? loginUnavailable);
+        setPending(false);
+      }
+    });
+  }, []);
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -62,7 +82,14 @@ export function LoginForm(props: {
   }
 
   return (
-    <form method="post" onSubmit={submit} className="auth-form">
+    <form
+      ref={formRef}
+      method="post"
+      onSubmit={submit}
+      className="auth-form"
+      data-allrice-login-form=""
+      suppressHydrationWarning
+    >
       <label>
         {props.bootstrap?.homePath === '/runtime-console'
           ? '管理员账号'
@@ -86,13 +113,18 @@ export function LoginForm(props: {
             autoComplete="current-password"
             minLength={1}
             required
+            suppressHydrationWarning
           />
           <button
             type="button"
             className="auth-password-toggle"
             aria-label={showPassword ? '隐藏密码' : '显示密码'}
             aria-pressed={showPassword}
-            onClick={() => setShowPassword((value) => !value)}
+            onClick={() => {
+              if (!ready) return;
+              setShowPassword((value) => !value);
+            }}
+            suppressHydrationWarning
           >
             <svg
               width="18"
@@ -105,32 +137,63 @@ export function LoginForm(props: {
             >
               <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Z" />
               <circle cx="12" cy="12" r="3" />
-              {showPassword && <path d="m3 3 18 18" />}
+              <path
+                d="m3 3 18 18"
+                data-lf="slash"
+                display={showPassword ? undefined : 'none'}
+                suppressHydrationWarning
+              />
             </svg>
           </button>
         </span>
       </label>
-      {error ? <p role="alert">{error}</p> : null}
+      <p role="alert" data-lf="err" hidden={!error} suppressHydrationWarning>
+        {error || ' '}
+      </p>
       <button
         type="submit"
         disabled={!ready || pending}
         className="auth-submit"
+        suppressHydrationWarning
       >
-        {!ready ? '准备登录…' : pending ? '登录中…' : '登录'}
-        {!pending && (
-          <svg
-            width="18"
-            height="18"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="1.7"
-            aria-hidden="true"
-          >
-            <path d="M4 12h16m-6-6 6 6-6 6" />
-          </svg>
-        )}
+        <span data-lf="label" suppressHydrationWarning>
+          {!ready ? '准备登录…' : pending ? '登录中…' : '登录'}
+        </span>
+        <svg
+          width="18"
+          height="18"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.7"
+          aria-hidden="true"
+          data-lf="arrow"
+          display={pending ? 'none' : undefined}
+          suppressHydrationWarning
+        >
+          <path d="M4 12h16m-6-6 6 6-6 6" />
+        </svg>
       </button>
+      <div
+        className="auth-hydration-status"
+        data-lf="status"
+        role="status"
+        aria-live="polite"
+        hidden
+        suppressHydrationWarning
+      >
+        <span data-lf="msg" suppressHydrationWarning>
+          {' '}
+        </span>
+        <button
+          type="button"
+          className="auth-hydration-reload"
+          data-lf="reload"
+          onClick={() => window.location.reload()}
+        >
+          刷新页面
+        </button>
+      </div>
     </form>
   );
 }

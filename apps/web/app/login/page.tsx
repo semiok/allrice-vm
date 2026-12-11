@@ -9,6 +9,7 @@ import {
   resolvePortal,
 } from '../../lib/portal/config';
 import { LoginForm } from './login-form';
+import { buildLoginFallbackScript } from './login-fallback-script';
 import { EmployeeShowcase } from './employee-showcase';
 
 export const dynamic = 'force-dynamic';
@@ -17,6 +18,18 @@ export default async function LoginPage() {
   const host = (await headers()).get('host');
   const portal = portalAuthEnabled() ? resolvePortal(host) : null;
   const publicPortal = portal ? portalPublicView(portal) : null;
+  const bootstrap = publicPortal
+    ? {
+        username: publicPortal.username,
+        homePath: publicPortal.homePath,
+      }
+    : undefined;
+  const entry = {
+    employee: isEmployeePortalHost(host),
+    employeeHost: employeePortalAuthority(),
+    adminHost: adminPortalAuthority(),
+  };
+  const fallbackScript = buildLoginFallbackScript({ bootstrap, entry });
   return (
     <main className="auth-shell auth-workspace">
       <header className="auth-workspace-brand">
@@ -50,21 +63,8 @@ export default async function LoginPage() {
                 ? publicPortal.subtitle
                 : '欢迎回来，使用你的账号继续。'}
             </p>
-            <LoginForm
-              bootstrap={
-                publicPortal
-                  ? {
-                      username: publicPortal.username,
-                      homePath: publicPortal.homePath,
-                    }
-                  : undefined
-              }
-              entry={{
-                employee: isEmployeePortalHost(host),
-                employeeHost: employeePortalAuthority(),
-                adminHost: adminPortalAuthority(),
-              }}
-            />
+            <LoginForm bootstrap={bootstrap} entry={entry} />
+            <script dangerouslySetInnerHTML={{ __html: fallbackScript }} />
             <p className="auth-form-footnote">还没有账号？请联系你的团队。</p>
           </div>
         </section>
