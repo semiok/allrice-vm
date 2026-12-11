@@ -450,6 +450,14 @@ it('requires the current login scope and sealed assets before publishing the top
   expect(response.headers.get('content-security-policy')).toContain(
     "frame-ancestors 'none'",
   );
+  const serverTiming = response.headers.get('server-timing') ?? '';
+  expect(serverTiming).toMatch(
+    /^auth;dur=\d+, prepare;dur=\d+, bootstrap;dur=\d+, assets;dur=\d+, appearance;dur=\d+, ssr;dur=\d+$/,
+  );
+  expect(serverTiming).not.toContain(accountId);
+  expect(serverTiming).not.toContain(context.organizationId);
+  expect(serverTiming).not.toContain(context.actor.id);
+  expect(serverTiming).not.toContain(selection.workspaceId);
   const html = await response.text();
   expect(html).toContain('data-ds-theme-source="light"');
   expect(html).toContain('<meta name="color-scheme" content="light">');

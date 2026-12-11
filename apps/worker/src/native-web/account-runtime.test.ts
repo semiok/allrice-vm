@@ -400,7 +400,7 @@ describe('afterAccountPhysicalStart event-driven wakeup and capped backoff', () 
 
       await flushMicrotasks();
       expect(harness.acquireCount).toBe(1);
-      // Settle at 260 ms (> legacy 200 ms poll interval, < 1_000 ms heartbeat).
+      // Settle at 260 ms (> legacy 200 ms poll interval, < 2_000 ms heartbeat).
       setTimeout(() => {
         bootContentionActive = false;
         harness.setGuestReady(true);
@@ -413,7 +413,7 @@ describe('afterAccountPhysicalStart event-driven wakeup and capped backoff', () 
       expect(harness.acquireCount).toBe(2);
       expect(harness.acquireCount).toBeLessThanOrEqual(3);
       expect(harness.leaseConflictCount).toBe(0);
-      // Must wake immediately after 260ms settlement rather than waiting for 1_000ms heartbeat.
+      // Must wake immediately after 260ms settlement rather than waiting for 2_000ms heartbeat.
       expect(elapsedMs).toBeLessThan(700);
       expect(onReady).toHaveBeenCalledOnce();
       expect(harness.hostRecord?.phase).toBe('running');
@@ -426,7 +426,7 @@ describe('afterAccountPhysicalStart event-driven wakeup and capped backoff', () 
     }
   });
 
-  it('uses 1_000ms -> 2_000ms capped heartbeat while local opening is active and wakes immediately on settle', async () => {
+  it('uses 2_000ms -> 3_000ms capped heartbeat while local opening is active and wakes immediately at ~3.7s guestAuth with acquireCount <= 3', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     const opening = createDeferred<void>();
     let bootContentionActive = false;
@@ -451,8 +451,8 @@ describe('afterAccountPhysicalStart event-driven wakeup and capped backoff', () 
       expect(harness.acquireCount).toBe(1);
       expect(vi.getTimerCount()).toBe(2);
 
-      // First heartbeat must not fire before 1_000 ms (0..900 ms lock window sees 0 conflicting polls).
-      await vi.advanceTimersByTimeAsync(900);
+      // First heartbeat must not fire before 2_000 ms (0..1_900 ms lock window sees 0 conflicting polls).
+      await vi.advanceTimersByTimeAsync(1_900);
       expect(harness.acquireCount).toBe(1);
       expect(harness.leaseConflictCount).toBe(0);
       bootContentionActive = false;
@@ -464,8 +464,10 @@ describe('afterAccountPhysicalStart event-driven wakeup and capped backoff', () 
       await flushMicrotasks();
       expect(harness.acquireCount).toBe(2);
 
-      // Second heartbeat uses the 2_000 ms cap; settle mid-way at +600 ms must wake immediately.
-      await vi.advanceTimersByTimeAsync(600);
+      // Second heartbeat uses the 3_000 ms cap (fires at t = 5_000 ms).
+      // Settling at t = 3_664 ms (+1_664 ms, Wave 1 mean guestAuth) must avoid a 3rd heartbeat
+      // and wake immediately on settle with acquireCount === 3.
+      await vi.advanceTimersByTimeAsync(1_664);
       expect(harness.acquireCount).toBe(2);
 
       harness.setGuestReady(true);
@@ -475,7 +477,7 @@ describe('afterAccountPhysicalStart event-driven wakeup and capped backoff', () 
       expect(harness.acquireCount).toBe(3);
       expect(harness.acquireCount).toBeLessThanOrEqual(3);
       expect(harness.leaseConflictCount).toBe(0);
-      // Losing 2_000ms heartbeat timer + 60_000ms overall timer must both be cleared.
+      // Losing 3_000ms heartbeat timer + 60_000ms overall timer must both be cleared.
       expect(vi.getTimerCount()).toBe(0);
       expect(getEventListeners(caller.signal, 'abort')).toHaveLength(0);
     } finally {
@@ -486,7 +488,7 @@ describe('afterAccountPhysicalStart event-driven wakeup and capped backoff', () 
     }
   });
 
-  it('caps active local opening heartbeat strictly at 2_000ms across repeated beats', async () => {
+  it('caps active local opening heartbeat strictly at 3_000ms across repeated beats', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     const opening = createDeferred<void>();
     const harness = createRuntimeHarness({
@@ -506,22 +508,22 @@ describe('afterAccountPhysicalStart event-driven wakeup and capped backoff', () 
       expect(harness.acquireCount).toBe(1);
       expect(vi.getTimerCount()).toBe(2);
 
-      // Beat 1: 1_000 ms
-      await vi.advanceTimersByTimeAsync(999);
+      // Beat 1: 2_000 ms
+      await vi.advanceTimersByTimeAsync(1_999);
       expect(harness.acquireCount).toBe(1);
       await vi.advanceTimersByTimeAsync(1);
       await flushMicrotasks();
       expect(harness.acquireCount).toBe(2);
 
-      // Beat 2: 2_000 ms
-      await vi.advanceTimersByTimeAsync(1_999);
+      // Beat 2: 3_000 ms
+      await vi.advanceTimersByTimeAsync(2_999);
       expect(harness.acquireCount).toBe(2);
       await vi.advanceTimersByTimeAsync(1);
       await flushMicrotasks();
       expect(harness.acquireCount).toBe(3);
 
-      // Beat 3: still capped at 2_000 ms
-      await vi.advanceTimersByTimeAsync(1_999);
+      // Beat 3: still capped at 3_000 ms
+      await vi.advanceTimersByTimeAsync(2_999);
       expect(harness.acquireCount).toBe(3);
       await vi.advanceTimersByTimeAsync(1);
       await flushMicrotasks();
@@ -646,7 +648,7 @@ describe('afterAccountPhysicalStart event-driven wakeup and capped backoff', () 
         expect(
           getEventListeners(firstCaller.signal, 'abort').length,
         ).toBeLessThanOrEqual(1);
-        await vi.advanceTimersByTimeAsync(i === 0 ? 1_000 : 2_000);
+        await vi.advanceTimersByTimeAsync(i === 0 ? 2_000 : 3_000);
         await flushMicrotasks();
         expect(harness.acquireCount).toBe(i + 2);
       }
@@ -758,7 +760,7 @@ describe('afterAccountPhysicalStart event-driven wakeup and capped backoff', () 
     expect(vi.getTimerCount()).toBe(0);
     expect(getEventListeners(caller.signal, 'abort')).toHaveLength(0);
 
-    // Phase 2: close() called while actively waiting in waitForNextAcquire (2 timers live: 60s + 1_000ms)
+    // Phase 2: close() called while actively waiting in waitForNextAcquire (2 timers live: 60s + 2_000ms)
     // must wake & cancel both timers immediately with 0 ms fake timer advance.
     const pendingOpening = createDeferred<void>();
     const harness2 = createRuntimeHarness({
@@ -898,8 +900,8 @@ describe('afterAccountPhysicalStart event-driven wakeup and capped backoff', () 
       await expect(waitA).rejects.toBe(disconnect);
       expect(getEventListeners(callerA.signal, 'abort')).toHaveLength(0);
 
-      // Advance 400ms (still below 1_000ms heartbeat, proving Caller B did not downgrade to 250ms backoff).
-      await vi.advanceTimersByTimeAsync(400);
+      // Advance 1_200ms (still below 2_000ms heartbeat, proving Caller B did not downgrade to 250ms backoff).
+      await vi.advanceTimersByTimeAsync(1_200);
       expect(harness.acquireCount).toBe(2);
 
       // Settle opening -> Caller B wakes immediately without timer advance.
@@ -1433,8 +1435,8 @@ describe('afterAccountPhysicalStart event-driven wakeup and capped backoff', () 
       expect(reserveCalls).toBe(1);
       expect(vi.getTimerCount()).toBe(2);
 
-      // First wait matches gen 1 (1_000 ms heartbeat).
-      await vi.advanceTimersByTimeAsync(1_000);
+      // First wait matches gen 1 (2_000 ms heartbeat).
+      await vi.advanceTimersByTimeAsync(2_000);
       await flushMicrotasks();
       expect(reserveCalls).toBe(2);
 
@@ -1653,8 +1655,8 @@ describe('afterAccountPhysicalStart event-driven wakeup and capped backoff', () 
       expect(reserveCalls).toBe(2);
       expect(recoveryCalls).toBe(2);
 
-      // Caller B must be racing Caller A's active opening signal (1_000ms heartbeat, not 250ms backoff).
-      await vi.advanceTimersByTimeAsync(400);
+      // Caller B must be racing Caller A's active opening signal (2_000ms heartbeat, not 250ms backoff).
+      await vi.advanceTimersByTimeAsync(1_200);
       expect(reserveCalls).toBe(2);
 
       // Caller A's recoverRetained settles -> both Caller A and Caller B finish immediately.
@@ -2026,7 +2028,7 @@ describe('afterAccountPhysicalStart event-driven wakeup and capped backoff', () 
       await expect(wait2).rejects.toBe(abort2);
 
       // Verify binding2's openingSignal was cleared (250 ms no-signal backoff for host2,
-      // not 1_000 ms) while Caller 1 is STILL registered on binding1 (which also proves
+      // not 2_000 ms) while Caller 1 is STILL registered on binding1 (which also proves
       // Caller 1 exiting later won't touch a different VM binding).
       const beforeFollowup = host2ReserveCalls;
       wait2Followup = runtime.runtime.afterAccountPhysicalStart!(

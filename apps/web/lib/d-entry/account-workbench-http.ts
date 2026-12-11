@@ -682,11 +682,14 @@ function assertInitialScope(
 
 export async function renderAccountWorkbenchDocument(request: Request) {
   let stage: 'prepare' | 'bootstrap' | 'sealed-assets' | undefined;
+  const ssrStartedAt = performance.now();
   try {
     const destination = request.headers.get('sec-fetch-dest');
     if (destination && destination !== 'document')
       throw new DataAccessError('authorization_denied');
+    const authStartedAt = performance.now();
     const input = await currentAccountRequest(request);
+    const authMs = Math.max(0, Math.round(performance.now() - authStartedAt));
     const selection = DEntrySelectionInputSchema.parse(
       exactProfileQuery(request.url),
     );
@@ -708,6 +711,7 @@ export async function renderAccountWorkbenchDocument(request: Request) {
 
     const checking = AbortSignal.timeout(1100);
     const preparationSignal = AbortSignal.any([input.signal, checking]);
+    const prepareStartedAt = performance.now();
     stage = 'prepare';
     try {
       const prepared = await readDEntryWorkerJson(
@@ -727,8 +731,13 @@ export async function renderAccountWorkbenchDocument(request: Request) {
         return waiting();
       throw error;
     }
+    const prepareMs = Math.max(
+      0,
+      Math.round(performance.now() - prepareStartedAt),
+    );
     // A ready Host can still need to enroll the first employee and bind the
     // native root. The Worker adapter bounds this separately from cold wake.
+    const bootstrapStartedAt = performance.now();
     stage = 'bootstrap';
     const readyBudget = AbortSignal.timeout(25_000);
     const signal = AbortSignal.any([input.signal, readyBudget]);
@@ -770,9 +779,17 @@ export async function renderAccountWorkbenchDocument(request: Request) {
       }
     }
     if (!opened) return waiting();
+    const bootstrapMs = Math.max(
+      0,
+      Math.round(performance.now() - bootstrapStartedAt),
+    );
     const { value: bootstrap, upstream } = opened;
     assertInitialScope(input, selection, bootstrap);
     stage = 'sealed-assets';
+    let assetsMs = 0;
+    let appearanceMs = 0;
+    const assetsStartedAt = performance.now();
+    const appearanceStartedAt = performance.now();
     const appearanceProbe = AbortSignal.timeout(1_000);
     const appearanceSignal = AbortSignal.any([input.signal, appearanceProbe]);
     const resolved = await Promise.all([
@@ -780,7 +797,9 @@ export async function renderAccountWorkbenchDocument(request: Request) {
         bootstrap.profile.manifestSha256,
         undefined,
         'account',
-      ),
+      ).finally(() => {
+        assetsMs = Math.max(0, Math.round(performance.now() - assetsStartedAt));
+      }),
       readAccountWorkbenchAppearance(bootstrap.accountId, async (rpc) => {
         const upstream = await requestAccountWorkbench(
           { ...input, signal: appearanceSignal },
@@ -799,15 +818,22 @@ export async function renderAccountWorkbenchDocument(request: Request) {
           return;
         }
         return readDEntryWorkerJson(upstream, (reply) => reply);
-      }).catch((error: unknown) => {
-        input.signal.throwIfAborted();
-        if (
-          accountDocumentCanWait(error) ||
-          error instanceof DEntryDependencyUnavailable
-        )
-          return undefined;
-        throw error;
-      }),
+      })
+        .catch((error: unknown) => {
+          input.signal.throwIfAborted();
+          if (
+            accountDocumentCanWait(error) ||
+            error instanceof DEntryDependencyUnavailable
+          )
+            return undefined;
+          throw error;
+        })
+        .finally(() => {
+          appearanceMs = Math.max(
+            0,
+            Math.round(performance.now() - appearanceStartedAt),
+          );
+        }),
     ]).catch((error: unknown) => {
       if (error instanceof AccountAppearanceDocumentLost) return undefined;
       throw error;
@@ -852,12 +878,25 @@ export async function renderAccountWorkbenchDocument(request: Request) {
       bootstrap.directory,
     );
     const html = `<!doctype html><html lang="zh-CN"${theme.root}><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">${theme.head}<title>员工工作区</title>${modules}${styles}${theme.canvas}${accountWorkbenchLoading.styles}</head><body${theme.body}>${theme.beforeApp}<div id="app" style="height:100%"></div>${accountWorkbenchLoading.overlay}<script type="application/json" id="allrice-account-bootstrap">${state}</script>${entry}</body></html>`;
+    const totalSsrMs = Math.max(
+      0,
+      Math.round(performance.now() - ssrStartedAt),
+    );
+    const serverTiming = [
+      `auth;dur=${authMs}`,
+      `prepare;dur=${prepareMs}`,
+      `bootstrap;dur=${bootstrapMs}`,
+      `assets;dur=${assetsMs}`,
+      `appearance;dur=${appearanceMs}`,
+      `ssr;dur=${totalSsrMs}`,
+    ].join(', ');
     return reply(
       new Response(html, {
         headers: {
           'content-type': 'text/html; charset=utf-8',
           'content-security-policy':
             "frame-ancestors 'none'; base-uri 'none'; object-src 'none'",
+          'server-timing': serverTiming,
         },
       }),
     );

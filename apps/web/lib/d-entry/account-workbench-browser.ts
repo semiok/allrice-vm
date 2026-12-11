@@ -56,8 +56,206 @@ import {
 } from './schedule-directory';
 import './account-workbench-status.css';
 import { saveAccountSelection } from './account-selection';
+import { createAccountWorkbenchTiming } from './account-workbench-timing';
 
 const controls = '/api/v1/d-entry/account/';
+
+type DedupedStartupEndpoint =
+  'schedule/catalog' | 'session/modelCatalog' | 'settings/describe';
+
+// Read-only unary RPC methods published on this transport (matching profile-browser.ts).
+// Any endpoint outside this set is treated as a mutating write and immediately evicts
+// all startup read-only RPC dedupe entries.
+const STARTUP_READ_ONLY_METHODS = new Set<string>([
+  'settings/describe',
+  'dynamicCordisRunner/inventory',
+  'session/list',
+  'session/modelCatalog',
+  'session/attachment',
+  'session/page',
+  'session/projections',
+  'commands/list',
+  'skills/list',
+  'agentPresets/list',
+  'permissionPresets/catalog',
+  'schedule/list',
+  'schedule/catalog',
+  'schedule/history',
+  'terminal/list',
+]);
+
+// Short burst window for startup duplicate read-only RPC pairs (settings/describe,
+// session/modelCatalog, schedule/catalog) fired back-to-back across sibling mounts.
+// Basis: Wave 1 Dev traces show initial mount pairs fire within ~0-600 ms on the
+// same unchanged root; 1_500 ms absorbs slow hydration while staying short and
+// immediately evicted on any write, root/selection change, reconnect, or error.
+const STARTUP_READ_RPC_SHORT_WINDOW_MS = 1_500;
+const STARTUP_READ_RPC_MAX_CACHE_ENTRIES = 16;
+
+type SettledStartupRpcResult =
+  | {
+      readonly kind: 'ok-envelope';
+      readonly status: 200;
+      readonly contentType: string;
+      readonly envelope: Record<string, unknown>;
+      readonly leaderRpcId: string;
+      readonly onCacheHit?: () => void;
+    }
+  | {
+      readonly kind: 'passthrough';
+      readonly status: number;
+      readonly contentType: string | null;
+      readonly bodyText: string;
+      readonly parsedEnvelope?: Record<string, unknown>;
+      readonly leaderRpcId?: string;
+    };
+
+function canonicalJson(value: unknown, depth = 0): string | undefined {
+  if (depth > 16) return undefined;
+  if (value === null || typeof value === 'boolean' || typeof value === 'string')
+    return JSON.stringify(value);
+  if (typeof value === 'number')
+    return Number.isFinite(value) ? JSON.stringify(value) : undefined;
+  if (Array.isArray(value)) {
+    const items: string[] = [];
+    for (const item of value) {
+      if (item === undefined) {
+        items.push('null');
+        continue;
+      }
+      const encoded = canonicalJson(item, depth + 1);
+      if (encoded === undefined) return undefined;
+      items.push(encoded);
+    }
+    return '[' + items.join(',') + ']';
+  }
+  if (typeof value === 'object') {
+    const proto = Object.getPrototypeOf(value);
+    if (proto !== Object.prototype && proto !== null) return undefined;
+    const record = value as Record<string, unknown>;
+    const keys = Object.keys(record).sort();
+    const parts: string[] = [];
+    for (const key of keys) {
+      const entry = record[key];
+      if (entry === undefined) continue;
+      const encoded = canonicalJson(entry, depth + 1);
+      if (encoded === undefined) return undefined;
+      parts.push(JSON.stringify(key) + ':' + encoded);
+    }
+    return '{' + parts.join(',') + '}';
+  }
+  return undefined;
+}
+
+function parseStartupRpcEnvelope(
+  endpoint: DedupedStartupEndpoint,
+  rawBody: string,
+) {
+  let decoded: unknown;
+  try {
+    decoded = JSON.parse(rawBody);
+  } catch {
+    return undefined;
+  }
+  const parsed = dEntryNativeRequestEnvelope.safeParse(decoded);
+  if (!parsed.success || parsed.data.method !== endpoint) return undefined;
+  return parsed.data;
+}
+
+function isOkServerEnvelope(
+  value: unknown,
+  expectedRpcId: string,
+): value is Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const record = value as {
+    type?: unknown;
+    rpcId?: unknown;
+    result?: { ok?: unknown };
+  };
+  return (
+    record.type === 'server-response' &&
+    record.rpcId === expectedRpcId &&
+    record.result?.ok === true
+  );
+}
+
+function buildStartupRpcCallerResponse(
+  settled: SettledStartupRpcResult,
+  callerRpcId: string,
+) {
+  if (settled.kind === 'ok-envelope') {
+    return new Response(
+      JSON.stringify({ ...settled.envelope, rpcId: callerRpcId }),
+      {
+        status: 200,
+        headers: { 'content-type': settled.contentType },
+      },
+    );
+  }
+  const headers = settled.contentType
+    ? { 'content-type': settled.contentType }
+    : undefined;
+  if (
+    settled.parsedEnvelope &&
+    settled.leaderRpcId !== undefined &&
+    settled.parsedEnvelope.type === 'server-response' &&
+    settled.parsedEnvelope.rpcId === settled.leaderRpcId
+  ) {
+    return new Response(
+      JSON.stringify({ ...settled.parsedEnvelope, rpcId: callerRpcId }),
+      { status: settled.status, headers },
+    );
+  }
+  return new Response(
+    [204, 205, 304].includes(settled.status) ? null : settled.bodyText,
+    { status: settled.status, headers },
+  );
+}
+
+function directoryMateriallyChanged(
+  previous: ReturnType<
+    ReturnType<typeof createAccountDirectory>['getDirectory']
+  >,
+  next: AccountDirectory,
+) {
+  if (!previous) return true;
+  if (previous.workspace.writable !== next.workspace.writable) return true;
+  if (previous.roots.length !== next.roots.length) return true;
+  for (let i = 0; i < previous.roots.length; i++) {
+    if (!sameAccountWorkbenchRoot(previous.roots[i]!.target, next.roots[i]!))
+      return true;
+  }
+  const prevEmployees = previous.workspace.employees;
+  const nextEmployees = next.workspace.employees;
+  if (prevEmployees.length !== nextEmployees.length) return true;
+  for (let i = 0; i < prevEmployees.length; i++) {
+    const a = prevEmployees[i]!;
+    const b = nextEmployees[i]!;
+    if (
+      a.id !== b.id ||
+      a.instanceId !== b.instanceId ||
+      a.currentVersion?.id !== b.currentVersion?.id ||
+      a.currentVersion?.manifest.name !== b.currentVersion?.manifest.name
+    )
+      return true;
+  }
+  const prevSessions = previous.workspace.sessions;
+  const nextSessions = next.workspace.sessions;
+  if (prevSessions.length !== nextSessions.length) return true;
+  for (let i = 0; i < prevSessions.length; i++) {
+    const a = prevSessions[i]!;
+    const b = nextSessions[i]!;
+    if (
+      a.id !== b.id ||
+      a.archivedAt !== b.archivedAt ||
+      a.employeeAssignmentId !== b.employeeAssignmentId ||
+      a.employeeInstanceId !== b.employeeInstanceId ||
+      a.employeeVersionId !== b.employeeVersionId
+    )
+      return true;
+  }
+  return false;
+}
 
 function createNavigationPeer() {
   let admit!: () => void;
@@ -98,6 +296,7 @@ export function createAccountWorkbenchBrowser(
 ) {
   const owner = new AbortController();
   const { signal } = owner;
+  const timing = createAccountWorkbenchTiming(signal);
   const directory = createAccountDirectory(bootstrap, signal);
   const { accountId, profile } = bootstrap;
   const { organizationId, viewerId, workspaceId } =
@@ -158,6 +357,316 @@ export function createAccountWorkbenchBrowser(
       }
     | undefined;
 
+  type StartupReadRpcFlight = {
+    readonly generation: number;
+    readonly rootRef: AccountWorkbenchRoot | undefined;
+    readonly businessSignal: AbortSignal;
+    readonly extraSignal: AbortSignal | undefined;
+    readonly controller: AbortController;
+    readonly flightSignal: AbortSignal;
+    readonly waiters: Set<symbol>;
+    readonly promise: Promise<SettledStartupRpcResult>;
+  };
+  type StartupReadRpcCached = {
+    readonly endpoint: DedupedStartupEndpoint;
+    readonly generation: number;
+    readonly rootRef: AccountWorkbenchRoot;
+    readonly businessSignal: AbortSignal;
+    readonly extraSignal: AbortSignal | undefined;
+    readonly expiresAt: number;
+    readonly settled: Extract<SettledStartupRpcResult, { kind: 'ok-envelope' }>;
+  };
+  let startupReadRpcGeneration = 0;
+  const startupReadRpcInFlight = new Map<string, StartupReadRpcFlight>();
+  const startupReadRpcCache = new Map<string, StartupReadRpcCached>();
+
+  function invalidateStartupReadRpcs() {
+    startupReadRpcGeneration++;
+    startupReadRpcCache.clear();
+    startupReadRpcInFlight.clear();
+  }
+
+  function invalidateStartupReadRpcEndpoint(endpoint: DedupedStartupEndpoint) {
+    for (const [key, cached] of startupReadRpcCache) {
+      if (cached.endpoint === endpoint) startupReadRpcCache.delete(key);
+    }
+  }
+
+  function startupReadRpcKey(
+    endpoint: DedupedStartupEndpoint,
+    canonicalArgs: string,
+    root: AccountWorkbenchRoot | undefined,
+    extraKey?: string,
+  ) {
+    const rootIdentity = root
+      ? [
+          'root',
+          root.target.organizationId,
+          root.target.personId,
+          root.target.workspaceId,
+          root.target.vmId,
+          root.target.employeeInstanceId,
+          root.target.threadId,
+          root.target.nativeWorkspaceId,
+          root.target.nativeSessionId,
+        ]
+      : [
+          'selection',
+          catalogSelection.workspaceId,
+          catalogSelection.employeeInstanceId,
+          catalogSelection.threadId ?? '',
+        ];
+    return JSON.stringify([
+      organizationId,
+      viewerId,
+      workspaceId,
+      loginSessionId,
+      accountId,
+      bootstrap.vmId,
+      endpoint,
+      rootIdentity,
+      extraKey ?? '',
+      canonicalArgs,
+    ]);
+  }
+
+  async function parseStartupRpcResponse(
+    reply: Response,
+    leaderRpcId: string,
+    active: AbortSignal,
+  ): Promise<SettledStartupRpcResult> {
+    active.throwIfAborted();
+    const contentType = reply.headers.get('content-type');
+    if ([204, 205, 304].includes(reply.status)) {
+      return {
+        kind: 'passthrough',
+        status: reply.status,
+        contentType,
+        bodyText: '',
+      };
+    }
+    const bodyText = await reply.text();
+    active.throwIfAborted();
+    if (reply.status === 200) {
+      try {
+        const decoded: unknown = JSON.parse(bodyText);
+        if (isOkServerEnvelope(decoded, leaderRpcId)) {
+          return {
+            kind: 'ok-envelope',
+            status: 200,
+            contentType: contentType ?? 'application/json',
+            envelope: decoded,
+            leaderRpcId,
+          };
+        }
+        if (decoded && typeof decoded === 'object' && !Array.isArray(decoded)) {
+          return {
+            kind: 'passthrough',
+            status: 200,
+            contentType,
+            bodyText,
+            parsedEnvelope: decoded as Record<string, unknown>,
+            leaderRpcId,
+          };
+        }
+      } catch {
+        // Non-JSON or malformed body is returned untouched and never cached.
+      }
+    }
+    return {
+      kind: 'passthrough',
+      status: reply.status,
+      contentType,
+      bodyText,
+    };
+  }
+
+  async function runDedupedStartupReadRpc(
+    endpoint: DedupedStartupEndpoint,
+    callerRpcId: string,
+    canonicalArgs: string,
+    root: AccountWorkbenchRoot | undefined,
+    caller: AbortSignal | null | undefined,
+    extraKey: string | undefined,
+    extraSignal: AbortSignal | undefined,
+    execute: (flightSignal: AbortSignal) => Promise<SettledStartupRpcResult>,
+    onDispatchMode?: (
+      mode: 'upstream' | 'deduped-inflight' | 'deduped-cache',
+    ) => void,
+  ): Promise<{
+    response: Response;
+    outcome: 'upstream' | 'deduped-inflight' | 'deduped-cache';
+  }> {
+    const active = AbortSignal.any([
+      signal,
+      ...(caller ? [caller] : []),
+      ...(extraSignal ? [extraSignal] : []),
+    ]);
+    active.throwIfAborted();
+    // Never cache or coalesce while Host focus is transitional/unconfirmed
+    // (hostRoot === undefined during employee/thread switching).
+    if (!root || root.signal.aborted || hostRoot !== root) {
+      onDispatchMode?.('upstream');
+      const settled = await execute(active);
+      active.throwIfAborted();
+      if (
+        settled.kind === 'passthrough' &&
+        [401, 403, 404, 409, 410].includes(settled.status)
+      )
+        invalidateStartupReadRpcs();
+      return {
+        response: buildStartupRpcCallerResponse(settled, callerRpcId),
+        outcome: 'upstream',
+      };
+    }
+    const confirmedRoot = root;
+    const key = startupReadRpcKey(
+      endpoint,
+      canonicalArgs,
+      confirmedRoot,
+      extraKey,
+    );
+    const cached = startupReadRpcCache.get(key);
+    if (cached) {
+      if (
+        Date.now() < cached.expiresAt &&
+        cached.generation === startupReadRpcGeneration &&
+        cached.rootRef === confirmedRoot &&
+        !cached.rootRef.signal.aborted &&
+        !cached.businessSignal.aborted &&
+        !businessReads.signal.aborted &&
+        cached.extraSignal === extraSignal &&
+        !cached.extraSignal?.aborted
+      ) {
+        cached.settled.onCacheHit?.();
+        onDispatchMode?.('deduped-cache');
+        return {
+          response: buildStartupRpcCallerResponse(cached.settled, callerRpcId),
+          outcome: 'deduped-cache',
+        };
+      }
+      startupReadRpcCache.delete(key);
+    }
+
+    let flight = startupReadRpcInFlight.get(key);
+    let joined = false;
+    if (
+      flight &&
+      flight.generation === startupReadRpcGeneration &&
+      flight.rootRef === confirmedRoot &&
+      !flight.rootRef.signal.aborted &&
+      !flight.businessSignal.aborted &&
+      !businessReads.signal.aborted &&
+      !flight.flightSignal.aborted &&
+      flight.extraSignal === extraSignal &&
+      !flight.extraSignal?.aborted
+    ) {
+      joined = true;
+    } else {
+      if (flight) startupReadRpcInFlight.delete(key);
+      const generation = startupReadRpcGeneration;
+      const businessSignal = businessReads.signal;
+      const controller = new AbortController();
+      const flightSignal = AbortSignal.any([
+        signal,
+        ...(extraSignal ? [extraSignal] : []),
+        controller.signal,
+      ]);
+      const waiters = new Set<symbol>();
+      const created: StartupReadRpcFlight = {
+        generation,
+        rootRef: confirmedRoot,
+        businessSignal,
+        extraSignal,
+        controller,
+        flightSignal,
+        waiters,
+        promise: Promise.resolve().then(async () => {
+          try {
+            const settled = await execute(flightSignal);
+            if (startupReadRpcInFlight.get(key) === created)
+              startupReadRpcInFlight.delete(key);
+            if (
+              settled.kind === 'ok-envelope' &&
+              generation === startupReadRpcGeneration &&
+              !flightSignal.aborted &&
+              !signal.aborted &&
+              !businessSignal.aborted &&
+              !businessReads.signal.aborted &&
+              !confirmedRoot.signal.aborted &&
+              hostRoot === confirmedRoot &&
+              (!extraSignal || !extraSignal.aborted)
+            ) {
+              if (startupReadRpcCache.has(key)) startupReadRpcCache.delete(key);
+              startupReadRpcCache.set(key, {
+                endpoint,
+                generation,
+                rootRef: confirmedRoot,
+                businessSignal,
+                extraSignal,
+                expiresAt: Date.now() + STARTUP_READ_RPC_SHORT_WINDOW_MS,
+                settled,
+              });
+              while (
+                startupReadRpcCache.size > STARTUP_READ_RPC_MAX_CACHE_ENTRIES
+              ) {
+                const oldest = startupReadRpcCache.keys().next().value;
+                if (oldest === undefined) break;
+                startupReadRpcCache.delete(oldest);
+              }
+            } else if (
+              settled.kind === 'passthrough' &&
+              [401, 403, 404, 409, 410].includes(settled.status)
+            ) {
+              invalidateStartupReadRpcs();
+            } else if (generation === startupReadRpcGeneration) {
+              startupReadRpcCache.delete(key);
+            }
+            return settled;
+          } catch (error) {
+            if (startupReadRpcInFlight.get(key) === created)
+              startupReadRpcInFlight.delete(key);
+            if (generation === startupReadRpcGeneration)
+              startupReadRpcCache.delete(key);
+            throw error;
+          }
+        }),
+      };
+      void created.promise.catch(() => {});
+      startupReadRpcInFlight.set(key, created);
+      flight = created;
+    }
+
+    onDispatchMode?.(joined ? 'deduped-inflight' : 'upstream');
+    const waiter = Symbol('startup-rpc-waiter');
+    const currentFlight = flight;
+    currentFlight.waiters.add(waiter);
+    let onAbort!: () => void;
+    const cancelled = new Promise<never>((_resolve, reject) => {
+      onAbort = () => {
+        currentFlight.waiters.delete(waiter);
+        if (currentFlight.waiters.size === 0) {
+          if (startupReadRpcInFlight.get(key) === currentFlight)
+            startupReadRpcInFlight.delete(key);
+          currentFlight.controller.abort(active.reason);
+        }
+        reject(active.reason);
+      };
+      active.addEventListener('abort', onAbort, { once: true });
+    });
+    try {
+      const settled = await Promise.race([currentFlight.promise, cancelled]);
+      active.throwIfAborted();
+      return {
+        response: buildStartupRpcCallerResponse(settled, callerRpcId),
+        outcome: joined ? 'deduped-inflight' : 'upstream',
+      };
+    } finally {
+      active.removeEventListener('abort', onAbort);
+      currentFlight.waiters.delete(waiter);
+    }
+  }
+
   function isHostSelectionCurrent(root: DEntryAccountWorkbenchRoot) {
     return (
       !!hostRoot &&
@@ -181,9 +690,17 @@ export function createAccountWorkbenchBrowser(
 
   function publishDirectory(snapshot: AccountDirectory) {
     const previous = directoryRevision;
+    const before = directory.getDirectory();
     directoryRevision = Math.max(previous, snapshot.revision);
     try {
-      return directory.publish(snapshot);
+      const published = directory.publish(snapshot);
+      if (
+        published &&
+        (directoryMateriallyChanged(before, snapshot) ||
+          (hostRoot && hostRoot !== knownRoot(hostRoot.target)))
+      )
+        invalidateStartupReadRpcs();
+      return published;
     } catch (error) {
       if (directoryRevision === snapshot.revision) directoryRevision = previous;
       throw error;
@@ -210,6 +727,7 @@ export function createAccountWorkbenchBrowser(
 
   function cancel(reason?: 'sign-in' | 'denied' | 'renew') {
     if (signal.aborted) return;
+    invalidateStartupReadRpcs();
     owner.abort(reason);
     businessReads.abort();
     publishScheduleDirectory(null);
@@ -276,6 +794,7 @@ export function createAccountWorkbenchBrowser(
     const check = new AbortController();
     reconnectCheck = check;
     if (!restoreVisibility) {
+      invalidateStartupReadRpcs();
       businessReads.abort();
       invalidateDelegationReads();
       const status = document.createElement('p');
@@ -365,6 +884,7 @@ export function createAccountWorkbenchBrowser(
     // the same target again with its original history action.
     if (pendingAddress && !sameSelection(pendingAddress.root.target, selection))
       pendingAddress = undefined;
+    invalidateStartupReadRpcs();
     currentNavigation = current;
     previous.abort(new DOMException('Selection superseded', 'AbortError'));
     return {
@@ -518,6 +1038,7 @@ export function createAccountWorkbenchBrowser(
       if (!observed.accepts(confirmed)) throw Error('Session unavailable');
       return { receipt, confirmed };
     }
+    const endSelectTiming = timing.onSelectStart();
     try {
       let { receipt, confirmed } = await readSelection(selection, operationId);
       active.throwIfAborted();
@@ -544,9 +1065,11 @@ export function createAccountWorkbenchBrowser(
       if (!current || receipt.directory.revision < directoryRevision)
         throw Error('Session unavailable');
       hostRoot = current;
+      invalidateStartupReadRpcs();
       publishSelectedAddress();
       return receipt.threadId;
     } finally {
+      endSelectTiming();
       observed.stop();
     }
   };
@@ -584,7 +1107,10 @@ export function createAccountWorkbenchBrowser(
         catalogFocus = undefined;
         // Once dispatched, an interrupted response no longer proves where the
         // Host is focused. The existing retained-root recovery can reselect it.
-        if (!hostOwns(selection)) hostRoot = undefined;
+        if (!hostOwns(selection)) {
+          hostRoot = undefined;
+          invalidateStartupReadRpcs();
+        }
         active.throwIfAborted();
         return fetch(
           '/api/v1/d-entry/panels/' +
@@ -634,6 +1160,7 @@ export function createAccountWorkbenchBrowser(
       const current = observed.confirms(root);
       if (!current) throw Error('BrandMedia unavailable');
       hostRoot = current;
+      invalidateStartupReadRpcs();
       const admitted = AbortSignal.any([authority, current.signal]);
       return {
         root: current.target,
@@ -675,6 +1202,7 @@ export function createAccountWorkbenchBrowser(
     // Keep the old root fenced until the native selection commits or the
     // navigation is abandoned, including time spent waiting for native lists.
     navigation.addEventListener('abort', finish, { once: true });
+    invalidateStartupReadRpcs();
     teamReads.abort(new DOMException('Session unavailable', 'AbortError'));
     invalidateDelegationReads();
   }
@@ -698,6 +1226,7 @@ export function createAccountWorkbenchBrowser(
     catalogFocus?.stop.abort();
     catalogFocus = undefined;
     hostRoot = undefined;
+    invalidateStartupReadRpcs();
     return selectThread(selection, options);
   };
   function syncCatalogSelection(
@@ -714,6 +1243,7 @@ export function createAccountWorkbenchBrowser(
       return catalogFocus;
     catalogFocus?.stop.abort();
     hostRoot = undefined;
+    invalidateStartupReadRpcs();
     const stop = new AbortController();
     const acknowledged = selectThread(selection, {
       create: false,
@@ -767,7 +1297,10 @@ export function createAccountWorkbenchBrowser(
     const changed = !sameSelection(selection, catalogSelection);
     catalogSelection = selection;
     if (teamReads.signal.aborted) teamReads = new AbortController();
-    if (changed) invalidateDelegationReads();
+    if (changed) {
+      invalidateStartupReadRpcs();
+      invalidateDelegationReads();
+    }
     if (!hostOwns(selection) || catalogFocus) {
       const retain = options?.retainViewOnTemporaryFailure;
       const confirmation = waitForCatalogFocus(
@@ -842,7 +1375,7 @@ export function createAccountWorkbenchBrowser(
     }
   }
 
-  async function readNativeSettings(
+  async function readNativeSettingsRaw(
     fields: { endpoint: string; envelope: string },
     caller?: AbortSignal | null,
   ) {
@@ -877,6 +1410,41 @@ export function createAccountWorkbenchBrowser(
         clearTimeout(timer);
       }
     }
+  }
+
+  async function readNativeSettings(
+    fields: { endpoint: string; envelope: string },
+    caller?: AbortSignal | null,
+    onOutcome?: (
+      outcome: 'upstream' | 'deduped-inflight' | 'deduped-cache',
+    ) => void,
+  ) {
+    const parsed = parseStartupRpcEnvelope(
+      'settings/describe',
+      fields.envelope,
+    );
+    const canonicalArgs = parsed
+      ? canonicalJson(parsed.payload.args)
+      : undefined;
+    if (!parsed || canonicalArgs === undefined) {
+      onOutcome?.('upstream');
+      return readNativeSettingsRaw(fields, caller);
+    }
+    const result = await runDedupedStartupReadRpc(
+      'settings/describe',
+      parsed.rpcId,
+      canonicalArgs,
+      hostRoot,
+      caller,
+      undefined,
+      undefined,
+      async (flightSignal) => {
+        const reply = await readNativeSettingsRaw(fields, flightSignal);
+        return parseStartupRpcResponse(reply, parsed.rpcId, flightSignal);
+      },
+      onOutcome,
+    );
+    return result.response;
   }
 
   async function waitForCatalogFocus(
@@ -1064,6 +1632,9 @@ export function createAccountWorkbenchBrowser(
   async function readModelCatalog(
     fields: { endpoint: string; envelope: string },
     caller?: AbortSignal | null,
+    onOutcome?: (
+      outcome: 'upstream' | 'deduped-inflight' | 'deduped-cache',
+    ) => void,
   ) {
     const active = caller ? AbortSignal.any([signal, caller]) : signal;
     try {
@@ -1080,7 +1651,33 @@ export function createAccountWorkbenchBrowser(
       active.throwIfAborted();
       return new Response(null, { status: 503 });
     }
-    return request('rpc', fields, active);
+    const parsed = parseStartupRpcEnvelope(
+      'session/modelCatalog',
+      fields.envelope,
+    );
+    const canonicalArgs = parsed
+      ? canonicalJson(parsed.payload.args)
+      : undefined;
+    if (!parsed || canonicalArgs === undefined) {
+      onOutcome?.('upstream');
+      return request('rpc', fields, active);
+    }
+    const focusedRoot = hostRoot;
+    const result = await runDedupedStartupReadRpc(
+      'session/modelCatalog',
+      parsed.rpcId,
+      canonicalArgs,
+      focusedRoot,
+      caller,
+      undefined,
+      undefined,
+      async (flightSignal) => {
+        const reply = await request('rpc', fields, flightSignal);
+        return parseStartupRpcResponse(reply, parsed.rpcId, flightSignal);
+      },
+      onOutcome,
+    );
+    return result.response;
   }
 
   const teamSessions = new Map<
@@ -1160,6 +1757,7 @@ export function createAccountWorkbenchBrowser(
             instance.ownerId !== viewerId
           )
             return;
+          invalidateStartupReadRpcs();
           refreshDirectory();
         },
       },
@@ -1172,8 +1770,14 @@ export function createAccountWorkbenchBrowser(
         },
         lifetime: signal,
         acceptSessionChangeReply: (reply) => acceptAccountReply(reply, signal),
-        onSessionChanged: () => void refreshDirectory(),
-        onEmployeeChanged: () => void refreshDirectory(),
+        onSessionChanged: () => {
+          invalidateStartupReadRpcs();
+          void refreshDirectory();
+        },
+        onEmployeeChanged: () => {
+          invalidateStartupReadRpcs();
+          void refreshDirectory();
+        },
       },
       openEmployeeSettings() {},
     },
@@ -1263,8 +1867,10 @@ export function createAccountWorkbenchBrowser(
         expectedHref,
         previousAuthority?.aborted || hostRoot !== root,
       );
-      if (previousAuthority?.aborted && pendingAddress?.root === root)
+      if (previousAuthority?.aborted && pendingAddress?.root === root) {
         hostRoot = undefined;
+        invalidateStartupReadRpcs();
+      }
       if (
         businessReads.signal.aborted ||
         navigationPeer.controller.signal.aborted
@@ -1327,6 +1933,7 @@ export function createAccountWorkbenchBrowser(
       const endpoint = state
         ? 'allrice-ant-collab/set'
         : 'allrice-ant-collab/read';
+      if (state) invalidateStartupReadRpcs();
       const rpcId = crypto.randomUUID();
       const reply = await request(
         'rpc',
@@ -1382,53 +1989,117 @@ export function createAccountWorkbenchBrowser(
   async function readScheduleCatalog(
     envelope: string,
     caller?: AbortSignal | null,
+    onOutcome?: (
+      outcome: 'upstream' | 'deduped-inflight' | 'deduped-cache',
+    ) => void,
   ) {
     const message = dEntryNativeRequestEnvelope.parse(JSON.parse(envelope));
     const manager = scheduleManagerSignal();
-    const active = AbortSignal.any([
-      signal,
-      ...(caller ? [caller] : []),
-      ...(manager ? [manager] : []),
-    ]);
-    const revision = ++scheduleRead;
-    try {
-      const response = await request(
-        'rpc',
-        {
-          endpoint: 'schedule/catalog',
-          envelope: manager
-            ? JSON.stringify({
-                ...message,
-                payload: {
-                  args: { ...message.payload.args, includeUnopened: true },
-                },
-              })
-            : envelope,
-        },
-        active,
-      );
-      active.throwIfAborted();
-      if (!response.ok) {
-        if (revision === scheduleRead) publishScheduleDirectory(null);
-        return response;
-      }
-      const result = await response.json();
-      active.throwIfAborted();
-      const { scheduleDirectory, ...native } = result;
-      if (revision === scheduleRead)
-        publishScheduleDirectory(
-          native.type === 'server-response' &&
-            native.rpcId === message.rpcId &&
-            native.result?.ok === true
-            ? scheduleDirectory
-            : null,
+    const effectiveArgs = manager
+      ? { ...message.payload.args, includeUnopened: true }
+      : message.payload.args;
+    const effectiveEnvelope = manager
+      ? JSON.stringify({
+          ...message,
+          payload: { args: effectiveArgs },
+        })
+      : envelope;
+    const executeUpstream = async (
+      active: AbortSignal,
+    ): Promise<SettledStartupRpcResult> => {
+      const revision = ++scheduleRead;
+      try {
+        const response = await request(
+          'rpc',
+          {
+            endpoint: 'schedule/catalog',
+            envelope: effectiveEnvelope,
+          },
+          active,
         );
-      return Response.json(native, { status: response.status });
-    } catch (error) {
-      if (!active.aborted && revision === scheduleRead)
-        publishScheduleDirectory(null);
-      throw error;
+        active.throwIfAborted();
+        if (!response.ok) {
+          if (revision === scheduleRead) {
+            publishScheduleDirectory(null);
+            invalidateStartupReadRpcEndpoint('schedule/catalog');
+          }
+          const bodyText = await response.text().catch(() => '');
+          active.throwIfAborted();
+          return {
+            kind: 'passthrough',
+            status: response.status,
+            contentType: response.headers.get('content-type'),
+            bodyText,
+          };
+        }
+        const result = await response.json();
+        active.throwIfAborted();
+        const { scheduleDirectory, ...native } = result;
+        const ok = isOkServerEnvelope(native, message.rpcId);
+        const latest = revision === scheduleRead;
+        if (latest) {
+          publishScheduleDirectory(ok ? scheduleDirectory : null);
+          if (!ok) invalidateStartupReadRpcEndpoint('schedule/catalog');
+        }
+        if (response.status === 200 && ok && latest) {
+          return {
+            kind: 'ok-envelope',
+            status: 200,
+            contentType: 'application/json',
+            envelope: native,
+            leaderRpcId: message.rpcId,
+            onCacheHit() {
+              const hitRevision = ++scheduleRead;
+              if (hitRevision === scheduleRead)
+                publishScheduleDirectory(scheduleDirectory);
+            },
+          };
+        }
+        return {
+          kind: 'passthrough',
+          status: response.status,
+          contentType: 'application/json',
+          bodyText: JSON.stringify(native),
+          parsedEnvelope:
+            native && typeof native === 'object' && !Array.isArray(native)
+              ? (native as Record<string, unknown>)
+              : undefined,
+          leaderRpcId: message.rpcId,
+        };
+      } catch (error) {
+        if (!active.aborted && revision === scheduleRead) {
+          publishScheduleDirectory(null);
+          invalidateStartupReadRpcEndpoint('schedule/catalog');
+        }
+        throw error;
+      }
+    };
+    const canonicalArgs =
+      message.method === 'schedule/catalog'
+        ? canonicalJson(effectiveArgs)
+        : undefined;
+    if (canonicalArgs === undefined) {
+      const active = AbortSignal.any([
+        signal,
+        ...(caller ? [caller] : []),
+        ...(manager ? [manager] : []),
+      ]);
+      onOutcome?.('upstream');
+      const settled = await executeUpstream(active);
+      return buildStartupRpcCallerResponse(settled, message.rpcId);
     }
+    const result = await runDedupedStartupReadRpc(
+      'schedule/catalog',
+      message.rpcId,
+      canonicalArgs,
+      hostRoot,
+      caller,
+      manager ? 'manager' : '',
+      manager ?? undefined,
+      executeUpstream,
+      onOutcome,
+    );
+    return result.response;
   }
 
   function nameRestoredSession(envelope: string) {
@@ -1484,14 +2155,61 @@ export function createAccountWorkbenchBrowser(
           typeof init.body !== 'string'
         )
           return Promise.resolve(new Response(null, { status: 403 }));
-        if (endpoint.data === 'schedule/catalog')
-          return readScheduleCatalog(init.body, init.signal);
+        if (!STARTUP_READ_ONLY_METHODS.has(endpoint.data))
+          invalidateStartupReadRpcs();
+        const finishRpcTiming = timing.onRpcStart(endpoint.data);
+        const trackRpc = (
+          task: Promise<Response>,
+          getOutcome?: () =>
+            'upstream' | 'deduped-inflight' | 'deduped-cache' | 'local-error',
+        ) =>
+          task.then(
+            (response) => {
+              const mode = getOutcome?.() ?? 'upstream';
+              if (response.ok) {
+                finishRpcTiming(mode === 'local-error' ? 'upstream' : mode);
+              } else {
+                finishRpcTiming(
+                  mode === 'local-error'
+                    ? 'local-error'
+                    : mode === 'deduped-inflight'
+                      ? 'deduped-error'
+                      : 'upstream-error',
+                );
+              }
+              return response;
+            },
+            (error: unknown) => {
+              const mode = getOutcome?.() ?? 'upstream';
+              finishRpcTiming(
+                mode === 'local-error'
+                  ? 'local-error'
+                  : mode === 'deduped-inflight'
+                    ? 'deduped-error'
+                    : 'upstream-error',
+              );
+              throw error;
+            },
+          );
+        if (endpoint.data === 'schedule/catalog') {
+          let outcome:
+            'upstream' | 'deduped-inflight' | 'deduped-cache' | 'local-error' =
+            'local-error';
+          return trackRpc(
+            readScheduleCatalog(init.body, init.signal, (next) => {
+              outcome = next;
+            }),
+            () => outcome,
+          );
+        }
         if (endpoint.data === 'session/prompt') {
           const root = knownRoot(catalogSelection);
           // rc.2 restores the draft on rejection. Never buffer a prompt across
           // a pending selection or send a detached draft from the old root.
-          if (openingThread || !root || root !== hostRoot)
+          if (openingThread || !root || root !== hostRoot) {
+            finishRpcTiming('local-error');
             return Promise.resolve(new Response(null, { status: 409 }));
+          }
           try {
             const envelope = dEntryNativeRequestEnvelope.parse(
               JSON.parse(init.body),
@@ -1499,9 +2217,12 @@ export function createAccountWorkbenchBrowser(
             const request = z
               .object({ sessionId: z.string() })
               .parse(envelope.payload.args.request);
-            if (request.sessionId !== root.target.nativeSessionId)
+            if (request.sessionId !== root.target.nativeSessionId) {
+              finishRpcTiming('local-error');
               return Promise.resolve(new Response(null, { status: 409 }));
+            }
           } catch {
+            finishRpcTiming('local-error');
             return Promise.resolve(new Response(null, { status: 403 }));
           }
         }
@@ -1512,15 +2233,35 @@ export function createAccountWorkbenchBrowser(
               ? nameRestoredSession(init.body)
               : init.body,
         };
-        if (endpoint.data === 'session/modelCatalog')
-          return readModelCatalog(fields, init.signal);
-        if (endpoint.data === 'settings/describe')
-          return readNativeSettings(fields, init.signal);
+        if (endpoint.data === 'session/modelCatalog') {
+          let outcome:
+            'upstream' | 'deduped-inflight' | 'deduped-cache' | 'local-error' =
+            'local-error';
+          return trackRpc(
+            readModelCatalog(fields, init.signal, (next) => {
+              outcome = next;
+            }),
+            () => outcome,
+          );
+        }
+        if (endpoint.data === 'settings/describe') {
+          let outcome:
+            'upstream' | 'deduped-inflight' | 'deduped-cache' | 'local-error' =
+            'local-error';
+          return trackRpc(
+            readNativeSettings(fields, init.signal, (next) => {
+              outcome = next;
+            }),
+            () => outcome,
+          );
+        }
         const teamThreadId = teamHttpThread(fields.endpoint, fields.envelope);
-        return request(
-          'rpc',
-          teamThreadId ? { ...fields, teamThreadId } : fields,
-          init.signal,
+        return trackRpc(
+          request(
+            'rpc',
+            teamThreadId ? { ...fields, teamThreadId } : fields,
+            init.signal,
+          ),
         );
       },
       createWebSocket(input) {
@@ -1563,7 +2304,11 @@ export function createAccountWorkbenchBrowser(
             return super.send(data);
           }
         }
+        timing.onWsCreate();
         const connecting = new AccountSocket(url);
+        connecting.addEventListener('open', () => timing.onWsOpen(), {
+          once: true,
+        });
         if (socket) {
           reconnectCheck?.abort();
           navigationPeer.controller.abort();
@@ -1603,6 +2348,7 @@ export function createAccountWorkbenchBrowser(
               return;
             peer.connectionId = ticket;
             peer.admit();
+            timing.onWsAdmit();
             reconnectCheck?.abort();
             restoreVisibility?.();
           } catch {
@@ -1632,6 +2378,7 @@ export function createAccountWorkbenchBrowser(
         const entry = profileBundleReference(profile.graph, reference);
         if (!entry) throw Error('Native bundle was not published');
         const sealed = findPublicProfileBundle(assets, entry);
+        const bundleTiming = timing.onBundleStart(Boolean(sealed));
         const bytes = sealed
           ? await downloadProfileResource(
               sealed.url,
@@ -1648,6 +2395,7 @@ export function createAccountWorkbenchBrowser(
                 return reply.arrayBuffer();
               },
             );
+        bundleTiming.onDownloadEnd();
         signal.throwIfAborted();
         const script = document.createElement('script');
         script.textContent = new TextDecoder('utf-8', { fatal: true }).decode(
@@ -1663,6 +2411,7 @@ export function createAccountWorkbenchBrowser(
           appendAccountBundle(script, signal, viewerId);
           if (failed) throw Error('Native bundle execution failed');
         } finally {
+          bundleTiming.onExecEnd();
           script.remove();
           window.removeEventListener('error', check);
         }
@@ -1680,6 +2429,7 @@ export function createAccountWorkbenchBrowser(
         return Promise.resolve(new Response(null, { status: 403 }));
       const params = new URLSearchParams(query);
       params.append('accountId', accountId);
+      invalidateStartupReadRpcs();
       const active = init.signal
         ? AbortSignal.any([signal, init.signal])
         : signal;
@@ -1695,6 +2445,7 @@ export function createAccountWorkbenchBrowser(
     },
     bootstrap(active) {
       active.throwIfAborted();
+      timing.onBootstrap();
       return Promise.resolve(profile.injections);
     },
     cancel,

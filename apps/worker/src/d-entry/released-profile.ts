@@ -154,7 +154,10 @@ const guestAttestations = new WeakMap<
   object,
   { key: string; verified: Promise<void> }
 >();
-async function waitForGuestProof(proof: Promise<void>, caller: AbortSignal) {
+async function waitForAbortable<T>(
+  promise: Promise<T>,
+  caller: AbortSignal,
+): Promise<T> {
   caller.throwIfAborted();
   let cancel!: () => void;
   const stopped = new Promise<never>((_, reject) => {
@@ -162,43 +165,249 @@ async function waitForGuestProof(proof: Promise<void>, caller: AbortSignal) {
     caller.addEventListener('abort', cancel, { once: true });
   });
   try {
-    await Promise.race([proof, stopped]);
+    const result = await Promise.race([promise, stopped]);
     caller.throwIfAborted();
+    return result;
   } finally {
     caller.removeEventListener('abort', cancel);
   }
 }
 const parallelGuestEntries = 4;
-type SealedFiles = Map<string, Promise<Buffer>>;
-let loadedRelease: { key: string; files: SealedFiles } | undefined;
 
-function sealedFilesFor(frozenRoot: string, digest: string) {
+// Bounded LRU capacities for local immutable static release parsing cache.
+// Basis: holds active employee + account releases with rollover headroom (4),
+// all client modules per release (256), and multi-entry batches (8 entries /
+// 48 MiB byte cap) without duplicating single-entry buffers or exceeding
+// M1's shared Dev Worker memory budget under rc.2 tie-break permutations.
+const MAX_RELEASE_STATIC_CACHES = 4;
+const MAX_CACHED_ENTRIES_PER_RELEASE = 256;
+const MAX_CACHED_SOURCEMAPS_PER_RELEASE = 256;
+const MAX_CACHED_COMBOS_PER_RELEASE = 8;
+const MAX_CACHED_COMBO_BYTES_PER_RELEASE = 48 * 1024 * 1024;
+
+class BoundedLruCache<K, V> {
+  private readonly entries = new Map<K, V>();
+
+  constructor(private readonly maxEntries: number) {}
+
+  peek(key: K): V | undefined {
+    return this.entries.get(key);
+  }
+
+  get(key: K): V | undefined {
+    const value = this.entries.get(key);
+    if (value === undefined) return undefined;
+    this.entries.delete(key);
+    this.entries.set(key, value);
+    return value;
+  }
+
+  set(key: K, value: V) {
+    if (this.entries.has(key)) this.entries.delete(key);
+    this.entries.set(key, value);
+    while (this.entries.size > this.maxEntries) {
+      const oldest = this.entries.keys().next().value;
+      if (oldest === undefined) break;
+      this.entries.delete(oldest);
+    }
+  }
+
+  delete(key: K) {
+    this.entries.delete(key);
+  }
+
+  get size() {
+    return this.entries.size;
+  }
+}
+
+type SealedFiles = Map<string, Promise<Buffer>>;
+type ManifestEntry = z.infer<typeof bytesEntry>;
+type ManifestBundleEntry = z.infer<
+  typeof manifestSchema
+>['profile']['files'][number];
+
+type ParsedStaticEntry = Readonly<{
+  data: Buffer;
+  lineCount: number;
+  map: string;
+  media: string;
+}>;
+
+type CachedStaticCombo = {
+  readonly scriptsData: Buffer;
+  readonly media: string;
+  readonly nativeMaps: readonly { reference: string; line: number }[];
+  sourceMapBuffer?: Promise<Buffer>;
+  approxBytes: number;
+};
+
+type ValidatedReleaseManifest = Readonly<{
+  manifest: z.infer<typeof manifestSchema>;
+  files: ReadonlyMap<string, ManifestEntry>;
+  modules: ReadonlyMap<string, Graph['entries'][number]>;
+  bundles: ReadonlyMap<string, ManifestBundleEntry>;
+}>;
+
+type ReleaseStaticCache = {
+  readonly files: SealedFiles;
+  readonly parsedEntries: BoundedLruCache<string, Promise<ParsedStaticEntry>>;
+  readonly parsedSourceMaps: BoundedLruCache<string, Promise<string>>;
+  readonly combos: Map<string, Promise<CachedStaticCombo>>;
+  readonly comboBytes: Map<string, number>;
+  totalComboBytes: number;
+  validatedManifest?: ValidatedReleaseManifest;
+  sealedBatchesVerified?: Promise<void>;
+};
+
+const releaseStaticCaches = new BoundedLruCache<string, ReleaseStaticCache>(
+  MAX_RELEASE_STATIC_CACHES,
+);
+
+function createReleaseStaticCache(): ReleaseStaticCache {
+  return {
+    files: new Map(),
+    parsedEntries: new BoundedLruCache(MAX_CACHED_ENTRIES_PER_RELEASE),
+    parsedSourceMaps: new BoundedLruCache(MAX_CACHED_SOURCEMAPS_PER_RELEASE),
+    combos: new Map(),
+    comboBytes: new Map(),
+    totalComboBytes: 0,
+  };
+}
+
+function getComboFromReleaseCache(cache: ReleaseStaticCache, key: string) {
+  const existing = cache.combos.get(key);
+  if (existing === undefined) return undefined;
+  cache.combos.delete(key);
+  cache.combos.set(key, existing);
+  return existing;
+}
+
+function deleteComboFromReleaseCache(cache: ReleaseStaticCache, key: string) {
+  cache.combos.delete(key);
+  const bytes = cache.comboBytes.get(key);
+  if (bytes !== undefined) {
+    cache.comboBytes.delete(key);
+    cache.totalComboBytes = Math.max(0, cache.totalComboBytes - bytes);
+  }
+}
+
+function setComboInReleaseCache(
+  cache: ReleaseStaticCache,
+  key: string,
+  value: Promise<CachedStaticCombo>,
+) {
+  deleteComboFromReleaseCache(cache, key);
+  cache.combos.set(key, value);
+  cache.comboBytes.set(key, 0);
+  evictCombosToBudget(cache, key);
+}
+
+function updateComboBytesInReleaseCache(
+  cache: ReleaseStaticCache,
+  key: string,
+  expected: Promise<CachedStaticCombo>,
+  bytes: number,
+) {
+  if (cache.combos.get(key) !== expected) return;
+  const previous = cache.comboBytes.get(key) ?? 0;
+  cache.comboBytes.set(key, bytes);
+  cache.totalComboBytes = Math.max(0, cache.totalComboBytes - previous + bytes);
+  evictCombosToBudget(cache, key);
+}
+
+function evictCombosToBudget(cache: ReleaseStaticCache, protectKey?: string) {
+  while (
+    cache.combos.size > MAX_CACHED_COMBOS_PER_RELEASE ||
+    (cache.totalComboBytes > MAX_CACHED_COMBO_BYTES_PER_RELEASE &&
+      cache.combos.size > 1)
+  ) {
+    let victim: string | undefined;
+    for (const candidate of cache.combos.keys()) {
+      if (candidate !== protectKey) {
+        victim = candidate;
+        break;
+      }
+    }
+    if (victim === undefined) break;
+    deleteComboFromReleaseCache(cache, victim);
+  }
+}
+
+function releaseStaticCacheFor(frozenRoot: string, digest: string) {
   const key = JSON.stringify([frozenRoot, digest]);
-  if (loadedRelease?.key !== key) loadedRelease = { key, files: new Map() };
-  return loadedRelease.files;
+  let cache = releaseStaticCaches.get(key);
+  if (!cache) {
+    cache = createReleaseStaticCache();
+    releaseStaticCaches.set(key, cache);
+  }
+  return cache;
+}
+
+const singletonSourceMapSchema = z.strictObject({
+  version: z.literal(3),
+  file: z.literal('client.js'),
+  sections: z.tuple([
+    z.strictObject({
+      offset: z.strictObject({
+        line: z.literal(0),
+        column: z.literal(0),
+      }),
+      map: z.json(),
+    }),
+  ]),
+});
+
+function countNewlines(data: Buffer) {
+  let count = 0;
+  let index = -1;
+  while ((index = data.indexOf(10, index + 1)) !== -1) count++;
+  return count;
+}
+
+function parseSingletonSourceMapSection(data: Buffer) {
+  const singleton = singletonSourceMapSchema.parse(
+    JSON.parse(data.toString('utf8')),
+  );
+  return JSON.stringify(singleton.sections[0].map);
+}
+
+function assembleSourceMapBuffer(
+  sections: readonly { line: number; serializedMap: string }[],
+) {
+  const encoded = sections.map(
+    ({ line, serializedMap }) =>
+      `{"offset":{"line":${line},"column":0},"map":${serializedMap}}`,
+  );
+  return Buffer.from(
+    `{"version":3,"file":"client.js","sections":[${encoded.join(',')}]}\n`,
+  );
 }
 
 async function verifyReleaseBytes(
   frozenRoot: string,
-  row: z.infer<typeof bytesEntry>,
+  row: ManifestEntry,
   signal: AbortSignal,
   files?: SealedFiles,
 ) {
   signal.throwIfAborted();
-  async function readChecked() {
+  async function readChecked(readSignal?: AbortSignal) {
     const selected = resolve(frozenRoot, row.path);
     if (
       !selected.startsWith(frozenRoot + sep) ||
       (await realpath(selected)) !== selected
     )
       throw new DEntryNativeUnavailable();
-    const data = await readFile(selected, { signal });
-    signal.throwIfAborted();
+    const data = await readFile(
+      selected,
+      readSignal ? { signal: readSignal } : undefined,
+    );
+    readSignal?.throwIfAborted();
     if (data.length !== row.bytes || hash(data) !== row.sha256)
       throw new DEntryNativeUnavailable();
     return data;
   }
-  if (!files) return readChecked();
+  if (!files) return readChecked(signal);
   let pending = files.get(row.path);
   if (!pending) {
     const read = readChecked();
@@ -208,9 +417,7 @@ async function verifyReleaseBytes(
     });
     pending = read;
   }
-  const data = await pending;
-  signal.throwIfAborted();
-  return data;
+  return waitForAbortable(pending, signal);
 }
 
 const parserModule = '@deepseek-ai/dsh-client-modules';
@@ -334,12 +541,29 @@ async function readManifest(
   const raw = await readFile(join(frozenRoot, 'artifact.json'), {
     signal: active,
   });
-  if (manifestSha256 && hash(raw) !== manifestSha256)
+  const computedDigest = hash(raw);
+  if (manifestSha256 && computedDigest !== manifestSha256)
     throw new DEntryNativeUnavailable();
+  const digest = manifestSha256 ?? computedDigest;
+  const cacheKey = JSON.stringify([frozenRoot, digest]);
+  const existing = releaseStaticCaches.get(cacheKey);
+  if (existing?.validatedManifest) {
+    return {
+      frozenRoot,
+      digest,
+      manifest: existing.validatedManifest.manifest,
+      cache: existing,
+    };
+  }
+  // Parse before inserting into the LRU so a malformed artifact.json never
+  // evicts a valid cached release.
+  const manifest = manifestSchema.parse(JSON.parse(raw.toString('utf8')));
+  const cache = existing ?? releaseStaticCacheFor(frozenRoot, digest);
   return {
     frozenRoot,
-    digest: manifestSha256 ?? hash(raw),
-    manifest: manifestSchema.parse(JSON.parse(raw.toString('utf8'))),
+    digest,
+    manifest,
+    cache,
   };
 }
 
@@ -356,12 +580,12 @@ export async function primeWorkerEmployeeWebRelease(
   profile: EmployeeWebProfile = 'employee',
 ) {
   const seal = await readWorkerEmployeeWebSeal(signal, profile);
-  const { frozenRoot, manifest } = await readManifest(
+  const { frozenRoot, manifest, cache } = await readManifest(
     seal.directory,
     signal,
     seal.manifestSha256,
   );
-  const files = sealedFilesFor(frozenRoot, seal.manifestSha256);
+  const files = cache.files;
   for (const file of verified(manifest.files, (row) => row.path).values()) {
     if (isStatic(file.path) || file.path.startsWith('plugins/'))
       await verifyReleaseBytes(frozenRoot, file, signal, files);
@@ -428,30 +652,11 @@ export async function readReleasedGuestProfile(
   return Object.freeze(staged);
 }
 
-export async function holdReleasedProfile(
-  directory: string,
-  source: DEntryFixedProfileSource,
-  signal: AbortSignal,
-  manifestSha256?: string,
-) {
-  const sources = [signal, source.revoked];
-  using setup = createLinkedAbortSignal(sources);
-  const active = setup.signal;
-  const {
-    frozenRoot,
-    digest: manifestDigest,
-    manifest,
-  } = await readManifest(directory, active, manifestSha256);
-  const sealedFiles = manifestSha256
-    ? sealedFilesFor(frozenRoot, manifestSha256)
-    : undefined;
+function validateReleaseManifest(
+  manifest: z.infer<typeof manifestSchema>,
+): ValidatedReleaseManifest {
   const { graph: sealedGraph, bootInjections } = manifest.profile;
-  const graph = DEntryProfileGraphSchema.parse(
-    await source.readImmutableGraph(active),
-  );
-  active.throwIfAborted();
   assertNativeGraph(sealedGraph, sealedGraph);
-  assertNativeGraph(graph, sealedGraph);
   const files = verified(manifest.files, (entry) => entry.path);
   const refs = verified(
     [...sealedGraph.entries, ...sealedGraph.batches],
@@ -513,6 +718,35 @@ export async function holdReleasedProfile(
     ...[...nativeAliases].map((alias) => 'native/' + alias),
   ])
     if (!files.has(pathname)) throw new DEntryNativeUnavailable();
+  return Object.freeze({ manifest, files, modules, bundles });
+}
+
+export async function holdReleasedProfile(
+  directory: string,
+  source: DEntryFixedProfileSource,
+  signal: AbortSignal,
+  manifestSha256?: string,
+) {
+  const sources = [signal, source.revoked];
+  using setup = createLinkedAbortSignal(sources);
+  const active = setup.signal;
+  const {
+    frozenRoot,
+    digest: manifestDigest,
+    manifest,
+    cache: releaseCache,
+  } = await readManifest(directory, active, manifestSha256);
+  const sealedFiles = manifestSha256 ? releaseCache.files : undefined;
+  const { graph: sealedGraph, bootInjections } = manifest.profile;
+  const graph = DEntryProfileGraphSchema.parse(
+    await source.readImmutableGraph(active),
+  );
+  active.throwIfAborted();
+  const validated =
+    releaseCache.validatedManifest ??
+    (releaseCache.validatedManifest = validateReleaseManifest(manifest));
+  assertNativeGraph(graph, sealedGraph);
+  const { files, modules, bundles } = validated;
 
   async function assertGraph(current: AbortSignal) {
     current.throwIfAborted();
@@ -588,69 +822,225 @@ export async function holdReleasedProfile(
     const sealed = modules.get(id);
     if (!sealed) throw new DEntryNativeUnavailable();
     const map = rc2Resource([id], sealed.rev, true);
-    const { data, media } = await readBytes(proof(sealed.url), signal);
-    return { data: withoutMapTrailer(data, map), media, map };
+    const row = proof(sealed.url);
+    if (!sealedFiles) {
+      const { data, media } = await readBytes(row, signal);
+      const stripped = withoutMapTrailer(data, map);
+      return {
+        data: stripped,
+        lineCount: countNewlines(stripped),
+        media,
+        map,
+      };
+    }
+    const cacheKey = id + '\0' + row.sha256;
+    let pending = releaseCache.parsedEntries.get(cacheKey);
+    if (!pending) {
+      const parse = (async (): Promise<ParsedStaticEntry> => {
+        const media = mime.get(extname(row.path));
+        if (!media) throw new DEntryNativeUnavailable();
+        const data = await verifyReleaseBytes(
+          frozenRoot,
+          row,
+          new AbortController().signal,
+          sealedFiles,
+        );
+        const stripped = withoutMapTrailer(data, map);
+        return Object.freeze({
+          data: stripped,
+          lineCount: countNewlines(stripped),
+          media,
+          map,
+        });
+      })();
+      releaseCache.parsedEntries.set(cacheKey, parse);
+      void parse.catch(() => {
+        if (releaseCache.parsedEntries.peek(cacheKey) === parse)
+          releaseCache.parsedEntries.delete(cacheKey);
+      });
+      pending = parse;
+    }
+    return waitForAbortable(pending, signal);
+  }
+  async function readParsedSourceMap(reference: string, signal: AbortSignal) {
+    const row = proof(reference);
+    const cacheKey = reference + '\0' + row.sha256;
+    if (!sealedFiles) {
+      // Unsealed callers always verify disk bytes against row.bytes/row.sha256
+      // before reusing the parsed JSON/Zod section for those verified bytes.
+      const { data } = await readBytes(row, signal);
+      const cached = releaseCache.parsedSourceMaps.get(cacheKey);
+      if (cached) return waitForAbortable(cached, signal);
+      const serialized = parseSingletonSourceMapSection(data);
+      releaseCache.parsedSourceMaps.set(cacheKey, Promise.resolve(serialized));
+      return serialized;
+    }
+    let pending = releaseCache.parsedSourceMaps.get(cacheKey);
+    if (!pending) {
+      const parse = (async () => {
+        const media = mime.get(extname(row.path));
+        if (!media) throw new DEntryNativeUnavailable();
+        const data = await verifyReleaseBytes(
+          frozenRoot,
+          row,
+          new AbortController().signal,
+          sealedFiles,
+        );
+        return parseSingletonSourceMapSection(data);
+      })();
+      releaseCache.parsedSourceMaps.set(cacheKey, parse);
+      void parse.catch(() => {
+        if (releaseCache.parsedSourceMaps.peek(cacheKey) === parse)
+          releaseCache.parsedSourceMaps.delete(cacheKey);
+      });
+      pending = parse;
+    }
+    return waitForAbortable(pending, signal);
   }
   async function readCombo(
     ids: readonly string[],
     map: string,
     current: AbortSignal,
   ) {
-    const scripts: Buffer[] = [];
-    const nativeMaps: { reference: string; line: number }[] = [];
-    let line = 0;
-    for (const id of ids) {
-      const entry = await readEntry(id, current);
-      scripts.push(entry.data);
-      nativeMaps.push({ reference: entry.map, line });
-      for (const byte of entry.data) if (byte === 10) line++;
+    if (!sealedFiles || ids.length <= 1) {
+      // Unsealed callers always verify disk bytes; single-entry combos already
+      // hit parsedEntries/parsedSourceMaps in O(1) without duplicating buffers.
+      const scripts: Buffer[] = [];
+      const nativeMaps: { reference: string; line: number }[] = [];
+      let line = 0;
+      for (const id of ids) {
+        const entry = await readEntry(id, current);
+        scripts.push(entry.data);
+        nativeMaps.push({ reference: entry.map, line });
+        line += entry.lineCount;
+      }
+      return {
+        data: Buffer.concat([...scripts, mapTrailer(map)]),
+        media: 'text/javascript; charset=utf-8',
+        async sourceMap(signal: AbortSignal) {
+          const sections: { line: number; serializedMap: string }[] = [];
+          for (const { reference, line } of nativeMaps) {
+            sections.push({
+              line,
+              serializedMap: await readParsedSourceMap(reference, signal),
+            });
+          }
+          return assembleSourceMapBuffer(sections);
+        },
+      };
     }
-    return {
-      data: Buffer.concat([...scripts, mapTrailer(map)]),
-      media: 'text/javascript; charset=utf-8',
-      async sourceMap(signal: AbortSignal) {
-        const sections = [];
-        for (const { reference, line } of nativeMaps) {
-          const { data } = await readBytes(proof(reference), signal);
-          const singleton = z
-            .strictObject({
-              version: z.literal(3),
-              file: z.literal('client.js'),
-              sections: z.tuple([
-                z.strictObject({
-                  offset: z.strictObject({
-                    line: z.literal(0),
-                    column: z.literal(0),
-                  }),
-                  map: z.json(),
-                }),
-              ]),
-            })
-            .parse(JSON.parse(data.toString('utf8')));
-          sections.push({
-            offset: { line, column: 0 },
-            map: singleton.sections[0].map,
-          });
+    const comboKey = ids.join('\0');
+    let pendingCombo = getComboFromReleaseCache(releaseCache, comboKey);
+    if (!pendingCombo) {
+      const build = (async (): Promise<CachedStaticCombo> => {
+        const internalSignal = new AbortController().signal;
+        const scripts: Buffer[] = [];
+        const nativeMaps: { reference: string; line: number }[] = [];
+        let line = 0;
+        for (const id of ids) {
+          const entry = await readEntry(id, internalSignal);
+          scripts.push(entry.data);
+          nativeMaps.push({ reference: entry.map, line });
+          line += entry.lineCount;
         }
-        return Buffer.from(
-          JSON.stringify({ version: 3, file: 'client.js', sections }) + '\n',
-        );
+        const scriptsData = Buffer.concat(scripts);
+        return {
+          scriptsData,
+          media: 'text/javascript; charset=utf-8',
+          nativeMaps,
+          approxBytes: scriptsData.byteLength,
+        };
+      })();
+      setComboInReleaseCache(releaseCache, comboKey, build);
+      void build.then(
+        (comboEntry) => {
+          updateComboBytesInReleaseCache(
+            releaseCache,
+            comboKey,
+            build,
+            comboEntry.approxBytes,
+          );
+        },
+        () => {
+          if (releaseCache.combos.get(comboKey) === build)
+            deleteComboFromReleaseCache(releaseCache, comboKey);
+        },
+      );
+      pendingCombo = build;
+    }
+    const comboPromise = pendingCombo;
+    const combo = await waitForAbortable(comboPromise, current);
+    return {
+      // Allocate a fresh Buffer so wire consumers cannot mutate cached bytes.
+      data: Buffer.concat([combo.scriptsData, mapTrailer(map)]),
+      media: combo.media,
+      sourceMap(signal: AbortSignal) {
+        let pendingMap = combo.sourceMapBuffer;
+        if (!pendingMap) {
+          const buildMap = (async () => {
+            const internalSignal = new AbortController().signal;
+            const sections: { line: number; serializedMap: string }[] = [];
+            for (const { reference, line } of combo.nativeMaps) {
+              sections.push({
+                line,
+                serializedMap: await readParsedSourceMap(
+                  reference,
+                  internalSignal,
+                ),
+              });
+            }
+            const buffer = assembleSourceMapBuffer(sections);
+            combo.approxBytes =
+              combo.scriptsData.byteLength + buffer.byteLength;
+            updateComboBytesInReleaseCache(
+              releaseCache,
+              comboKey,
+              comboPromise,
+              combo.approxBytes,
+            );
+            return buffer;
+          })();
+          combo.sourceMapBuffer = buildMap;
+          void buildMap.catch(() => {
+            if (combo.sourceMapBuffer === buildMap)
+              combo.sourceMapBuffer = undefined;
+          });
+          pendingMap = buildMap;
+        }
+        return waitForAbortable(pendingMap, signal);
       },
     };
   }
 
   // Check the sealer's native combos as well as the guest's exact orders.
-  async function attestGuest() {
+  async function verifySealedBatches(signal: AbortSignal) {
     for (const batch of sealedGraph.batches) {
       const map = rc2Resource(batch.entries, batch.rev, true);
-      const expected = await readCombo(batch.entries, map, active);
-      const original = await readBytes(proof(batch.url), active);
-      const originalMap = await readBytes(proof(map), active);
+      const expected = await readCombo(batch.entries, map, signal);
+      const original = await readBytes(proof(batch.url), signal);
+      const originalMap = await readBytes(proof(map), signal);
       if (
         !original.data.equals(expected.data) ||
-        !originalMap.data.equals(await expected.sourceMap(active))
+        !originalMap.data.equals(await expected.sourceMap(signal))
       )
         throw new DEntryNativeUnavailable();
+    }
+  }
+  async function attestGuest() {
+    if (sealedFiles) {
+      let pending = releaseCache.sealedBatchesVerified;
+      if (!pending) {
+        const verify = verifySealedBatches(new AbortController().signal);
+        releaseCache.sealedBatchesVerified = verify;
+        void verify.catch(() => {
+          if (releaseCache.sealedBatchesVerified === verify)
+            releaseCache.sealedBatchesVerified = undefined;
+        });
+        pending = verify;
+      }
+      await waitForAbortable(pending, active);
+    } else {
+      await verifySealedBatches(active);
     }
     await attestEntries();
   }
@@ -695,7 +1085,7 @@ export async function holdReleasedProfile(
     const held = owner && guestAttestations.get(owner);
     if (owner && held?.key === key) {
       try {
-        await waitForGuestProof(held.verified, active);
+        await waitForAbortable(held.verified, active);
         break;
       } catch {
         active.throwIfAborted();
