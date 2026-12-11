@@ -3,7 +3,6 @@ import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client';
 import {
   Badge,
   Button,
-  CapabilityGrid,
   StatusNotice,
   Tabs,
   TabsContent,
@@ -138,10 +137,11 @@ type ShelfEmployee = {
   name: string;
   appearance: EmployeeVersion['manifest']['appearance'];
 };
-type EmployeeExpansion = {
+type SelectedEmployeeState = {
   employeeId: string;
-  ids: ReadonlySet<string>;
+  selectedId: string;
 };
+type EmployeeGroupKey = 'skills' | 'workflows' | 'plugins' | 'solutions';
 
 export function bindEmployeeVocationalSkills(
   ctx: Context,
@@ -156,7 +156,7 @@ export function bindEmployeeVocationalSkills(
   >();
   const inFlightPluginChanges = new Map<string, Promise<void>>();
   // Sidebar navigation unmounts the panel while keeping this workbench bound.
-  const expansionByWorkspace = new Map<string, EmployeeExpansion>();
+  const selectedEmployeeByWorkspace = new Map<string, SelectedEmployeeState>();
   const recoveries = new WeakMap<
     AbortSignal,
     Map<string, VocationalRecovery>
@@ -383,7 +383,7 @@ export function bindEmployeeVocationalSkills(
         cache={cache}
         recovery={recovery}
         employees={employees}
-        expansionByWorkspace={expansionByWorkspace}
+        selectedEmployeeByWorkspace={selectedEmployeeByWorkspace}
         writes={writes}
         pendingPluginChanges={pendingPluginChanges}
         inFlightPluginChanges={inFlightPluginChanges}
@@ -436,11 +436,11 @@ export function bindEmployeeVocationalSkills(
     const current = selection.getSnapshot();
     if (!current || current.signal.aborted) return;
     const { workspaceId, employeeInstanceId } = current.root.target;
-    const saved = expansionByWorkspace.get(workspaceId);
+    const saved = selectedEmployeeByWorkspace.get(workspaceId);
     if (saved && saved.employeeId !== employeeInstanceId)
-      expansionByWorkspace.set(workspaceId, {
+      selectedEmployeeByWorkspace.set(workspaceId, {
         employeeId: employeeInstanceId,
-        ids: new Set(saved.ids).add(employeeInstanceId),
+        selectedId: employeeInstanceId,
       });
   });
   return () => {
@@ -631,7 +631,7 @@ function VocationalView({
   cache,
   recovery,
   employees,
-  expansionByWorkspace,
+  selectedEmployeeByWorkspace,
   writes,
   pendingPluginChanges,
   inFlightPluginChanges,
@@ -646,7 +646,7 @@ function VocationalView({
   cache: VocationalPanelCache;
   recovery: VocationalRecovery;
   employees: readonly ShelfEmployee[];
-  expansionByWorkspace: Map<string, EmployeeExpansion>;
+  selectedEmployeeByWorkspace: Map<string, SelectedEmployeeState>;
   writes: EmployeeSkillWriteStore;
   pendingPluginChanges: Map<string, EmployeeApplicationPluginChange>;
   inFlightPluginChanges: Map<string, Promise<void>>;
@@ -772,6 +772,9 @@ function VocationalView({
   const [batchChanges, setBatchChanges] = useState<
     ReadonlyMap<string, EmployeeBindingChange>
   >(() => new Map());
+  const [directChanges, setDirectChanges] = useState<
+    ReadonlyMap<string, EmployeeBindingChange>
+  >(() => new Map());
   const [remainingPlugins, setRemainingPlugins] = useState(
     recovery.remainingPlugins,
   );
@@ -786,25 +789,48 @@ function VocationalView({
   const batchInFlight = useRef(false);
   const { workspaceId, employeeInstanceId } = scope;
   const employeeIds = useCurrentEmployeeIds(employees);
-  const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => {
-    const saved = expansionByWorkspace.get(workspaceId);
-    return saved?.employeeId === employeeInstanceId
-      ? saved.ids
-      : new Set(saved?.ids).add(employeeInstanceId);
+  const [selectedEmployeeId, setSelectedEmployeeId] = useState<string>(() => {
+    const saved = selectedEmployeeByWorkspace.get(workspaceId);
+    if (
+      saved?.employeeId === employeeInstanceId &&
+      employees.some(({ id }) => id === saved.selectedId)
+    )
+      return saved.selectedId;
+    return employees.some(({ id }) => id === employeeInstanceId)
+      ? employeeInstanceId
+      : (employees[0]?.id ?? '');
   });
+  const [collapsedEmployeeGroups, setCollapsedEmployeeGroups] = useState<
+    ReadonlySet<EmployeeGroupKey>
+  >(() => new Set());
   useLayoutEffect(() => {
     if (section !== 'employees') return;
-    expansionByWorkspace.set(workspaceId, {
+    const activeId = employees.some(({ id }) => id === selectedEmployeeId)
+      ? selectedEmployeeId
+      : employees.some(({ id }) => id === employeeInstanceId)
+        ? employeeInstanceId
+        : employees[0]?.id;
+    if (!activeId) return;
+    selectedEmployeeByWorkspace.set(workspaceId, {
       employeeId: employeeInstanceId,
-      ids: expanded,
+      selectedId: activeId,
     });
   }, [
     section,
     workspaceId,
     employeeInstanceId,
-    expanded,
-    expansionByWorkspace,
+    selectedEmployeeId,
+    employees,
+    selectedEmployeeByWorkspace,
   ]);
+  function toggleEmployeeGroup(groupKey: EmployeeGroupKey) {
+    setCollapsedEmployeeGroups((current) => {
+      const next = new Set(current);
+      if (next.has(groupKey)) next.delete(groupKey);
+      else next.add(groupKey);
+      return next;
+    });
+  }
   const actionInFlight = useRef(false);
   const dialogOpener = useRef<HTMLElement | null>(null);
   const heading = useRef<HTMLHeadingElement>(null);
@@ -1006,15 +1032,16 @@ function VocationalView({
   function batchFeedback(employeeId: string, id: string) {
     const key = bindingKey(employeeId, id);
     return {
-      batchChange: batchChanges.get(key),
+      batchChange: batchChanges.get(key) ?? directChanges.get(key),
       batchPending: activeBatchKeys.has(key),
-      onDirectChange() {
+      onDirectChange(change: EmployeeBindingChange) {
         if (batchChanges.has(key))
           setBatchChanges((previous) => {
             const next = new Map(previous);
             next.delete(key);
             return next;
           });
+        setDirectChanges((previous) => new Map(previous).set(key, change));
       },
     };
   }
@@ -1296,14 +1323,12 @@ function VocationalView({
       onChange: (next: boolean) =>
         submit(makeWrite(item, next ? 'enable' : 'disable', employee.id)),
     };
-    if (hasUnsupportedResources(item))
-      return (
-        <span className={css.bindingNote}>
-          <span className={css.muted}>未生效 · 含资源文件</span>
-          <VocationalBindingSwitch {...control} disableOnly />
-        </span>
-      );
-    return <VocationalBindingSwitch {...control} />;
+    return (
+      <VocationalBindingSwitch
+        {...control}
+        disableOnly={hasUnsupportedResources(item)}
+      />
+    );
   }
 
   async function bringIntoConversation(name: string, prompt: string) {
@@ -1748,53 +1773,192 @@ function VocationalView({
     const generalRows = skillRows.filter((row) => !workflowRows.includes(row));
     const activePlugins = plugins.filter(({ installed }) => installed);
 
-    function renderSkills(
-      title: string,
-      rows: typeof skillRows,
-      employee: ShelfEmployee,
-    ) {
+    if (!employees.length)
       return (
-        <section aria-label={title}>
-          <h3>{title}</h3>
-          {rows.length ? (
-            <ul className={css.bindings}>
-              {rows.map(({ item, detail, label }) => (
-                <li key={detail.id}>
-                  <Button
-                    variant="outline"
-                    className={css.bindingTitle}
-                    onClick={(event) =>
-                      selectDetails(detail, event.currentTarget)
-                    }
-                  >
-                    {label}
-                  </Button>
-                  {toggle(item, employee, label)}
-                </li>
-              ))}
-            </ul>
-          ) : (
-            <p className={css.muted}>暂无已安装项目。</p>
-          )}
+        <>
+          {pluginFeedback()}
+          <p className={css.empty}>创建员工后，可管理员工启停。</p>
+        </>
+      );
+
+    function employeeSummaryData(employee: ShelfEmployee) {
+      const enabledFor = ({ item }: (typeof skillRows)[number]) =>
+        enabledEmployeesFor(item).includes(employee.id);
+      const employeePlugins = activePlugins.flatMap((plugin) => {
+        const choice = plugin.choices.find(({ id }) => id === employee.id);
+        return choice ? [{ plugin, choice }] : [];
+      });
+      const pluginsReady = plugins.every(
+        (plugin) =>
+          plugin.installed !== undefined &&
+          plugin.choices.some(
+            ({ id, revision }) => id === employee.id && revision !== undefined,
+          ),
+      );
+      const generalEnabled = generalRows.filter(enabledFor).length;
+      const workflowEnabled = workflowRows.filter(enabledFor).length;
+      const pluginEnabled = employeePlugins.filter(
+        ({ choice }) => choice.checked,
+      ).length;
+      const solutionEnabled = industryPackages.filter(
+        ({ enabledEmployeeIds }) => enabledEmployeeIds.includes(employee.id),
+      ).length;
+      return {
+        enabledFor,
+        employeePlugins,
+        pluginsReady,
+        generalEnabled,
+        workflowEnabled,
+        pluginEnabled,
+        solutionEnabled,
+        totalCount: pluginsReady
+          ? generalEnabled + workflowEnabled + pluginEnabled + solutionEnabled
+          : '—',
+      };
+    }
+
+    function renderEmployeeGroup(
+      groupKey: EmployeeGroupKey,
+      title: string,
+      countText: string,
+      content: ReactNode,
+    ) {
+      const open = !collapsedEmployeeGroups.has(groupKey);
+      const panelId = `${id}-employee-group-${groupKey}`;
+      return (
+        <section
+          key={groupKey}
+          className={css.employeeGroup}
+          aria-label={title}
+        >
+          <h3 className={css.employeeGroupHeading}>
+            <Button
+              variant="ghost"
+              type="button"
+              className={css.employeeGroupToggle}
+              aria-expanded={open}
+              aria-controls={panelId}
+              onClick={() => toggleEmployeeGroup(groupKey)}
+            >
+              <span className={css.employeeGroupLabel}>
+                <span className={css.employeeGroupTitle}>{title}</span>
+                <span className={css.count}>{countText}</span>
+              </span>
+              <span className={css.employeeGroupChevron} aria-hidden="true">
+                <IconChevronDownOutlineRegular size={16} />
+              </span>
+            </Button>
+          </h3>
+          <div
+            id={panelId}
+            hidden={!open}
+            className={css.employeeBindingContainer}
+          >
+            {content}
+          </div>
         </section>
       );
     }
 
+    function renderSkillGroup(
+      groupKey: 'skills' | 'workflows',
+      title: string,
+      rows: typeof skillRows,
+      employee: ShelfEmployee,
+      enabledCount: number,
+    ) {
+      return renderEmployeeGroup(
+        groupKey,
+        title,
+        `${enabledCount} / ${rows.length}`,
+        rows.length ? (
+          <ul
+            className={css.employeeBindings}
+            data-vocational-employee-bindings
+          >
+            {rows.map(({ item, detail, label }) => {
+              const unsupported = hasUnsupportedResources(item);
+              const titleButton = (
+                <Button
+                  variant="ghost"
+                  className={css.bindingTitle}
+                  title={label}
+                  onClick={(event) =>
+                    selectDetails(detail, event.currentTarget)
+                  }
+                >
+                  <span className={css.bindingTitleText}>{label}</span>
+                </Button>
+              );
+              return (
+                <li key={detail.id} data-unsupported={unsupported || undefined}>
+                  {unsupported ? (
+                    <div className={css.bindingMain}>
+                      {titleButton}
+                      <span
+                        className={css.bindingNoteText}
+                        title="未生效 · 含资源文件"
+                      >
+                        未生效 · 含资源文件
+                      </span>
+                    </div>
+                  ) : (
+                    titleButton
+                  )}
+                  {toggle(item, employee, label)}
+                </li>
+              );
+            })}
+          </ul>
+        ) : (
+          <p className={css.muted}>暂无已安装项目。</p>
+        ),
+      );
+    }
+
+    const activeEmployee =
+      employees.find(({ id }) => id === selectedEmployeeId) ?? employees[0]!;
+    const activeEmployeeId = activeEmployee.id;
+
     return (
       <>
         {pluginFeedback()}
-        <CapabilityGrid mode="employee" className={css.people}>
-          {employees.map((employee) => {
-            const open = expanded.has(employee.id);
+        <VocationalCategorySidebar
+          label="员工列表"
+          categories={employees.map((employee) => {
+            const { totalCount } = employeeSummaryData(employee);
+            return {
+              id: employee.id,
+              label: employee.name,
+              count: totalCount,
+              disabled: employeeBatch && employee.id !== activeEmployeeId,
+              media: (
+                <EmployeeVocationalAvatar
+                  name={employee.name}
+                  appearance={employee.appearance}
+                  className={css.sidebarAvatar}
+                />
+              ),
+            };
+          })}
+          active={activeEmployeeId}
+          onSelect={(nextId) => {
+            if (!employeeBatch) setSelectedEmployeeId(nextId);
+          }}
+        >
+          {(selectedId) => {
+            const employee =
+              employees.find(({ id }) => id === selectedId) ?? activeEmployee;
             const detailsId = id + '-employee-' + employee.id;
-            const enabledFor = ({ item }: (typeof skillRows)[number]) =>
-              enabledEmployeesFor(item).includes(employee.id);
-            const employeePlugins = activePlugins.flatMap((plugin) => {
-              const choice = plugin.choices.find(
-                ({ id }) => id === employee.id,
-              );
-              return choice ? [{ plugin, choice }] : [];
-            });
+            const {
+              enabledFor,
+              employeePlugins,
+              pluginsReady,
+              generalEnabled,
+              workflowEnabled,
+              pluginEnabled,
+              solutionEnabled,
+            } = employeeSummaryData(employee);
             const pluginChoices = employeePlugins.flatMap(
               ({ plugin, choice }) =>
                 plugin.canManage &&
@@ -1810,14 +1974,6 @@ function VocationalView({
                     ]
                   : [],
             );
-            const pluginsReady = plugins.every(
-              (plugin) =>
-                plugin.installed !== undefined &&
-                plugin.choices.some(
-                  ({ id, revision }) =>
-                    id === employee.id && revision !== undefined,
-                ),
-            );
             const skillChoices = catalog.canManage
               ? skillRows.filter(
                   (row) =>
@@ -1825,50 +1981,24 @@ function VocationalView({
                 )
               : [];
             return (
-              <section
-                key={employee.id}
-                className={css.person}
-                aria-label={employee.name}
-              >
-                <div className={css.personTop}>
-                  <Button
-                    variant="outline"
-                    className={css.personHeader}
-                    aria-label={employee.name}
-                    aria-describedby={detailsId + '-summary'}
-                    aria-controls={detailsId}
-                    aria-expanded={open}
-                    onClick={() =>
-                      setExpanded((current) => {
-                        const next = new Set(current);
-                        if (next.has(employee.id)) next.delete(employee.id);
-                        else next.add(employee.id);
-                        return next;
-                      })
-                    }
-                  >
+              <section className={css.employeePanel} aria-label={employee.name}>
+                <div className={css.employeeHeader}>
+                  <div className={css.employeeIdentity}>
                     <EmployeeVocationalAvatar
                       name={employee.name}
                       appearance={employee.appearance}
                     />
-                    <span className={css.personIdentity}>
-                      <strong>{employee.name}</strong>
-                      <span className={css.meta} id={detailsId + '-summary'}>
-                        已启用：技能 {generalRows.filter(enabledFor).length} ·
-                        流程 {workflowRows.filter(enabledFor).length} · 插件{' '}
-                        {pluginsReady
-                          ? employeePlugins.filter(
-                              ({ choice }) => choice.checked,
-                            ).length
-                          : '—'}
+                    <div className={css.employeeIdentityText}>
+                      <h2>{employee.name}</h2>
+                      <span
+                        className={css.employeeSummary}
+                        id={detailsId + '-summary'}
+                      >
+                        已启用：技能 {generalEnabled} · 流程 {workflowEnabled} ·
+                        插件 {pluginsReady ? pluginEnabled : '—'}
                       </span>
-                    </span>
-                    {open ? (
-                      <IconChevronDownOutlineRegular size={16} />
-                    ) : (
-                      <IconChevronRightOutlineRegular size={16} />
-                    )}
-                  </Button>
+                    </div>
+                  </div>
                   <VocationalSelectAll
                     choices={[
                       ...skillChoices.map((row) => ({
@@ -1912,65 +2042,102 @@ function VocationalView({
                     }
                   />
                 </div>
-                <div
-                  id={detailsId}
-                  hidden={!open}
-                  className={css.personCapabilities}
-                >
-                  {open && (
-                    <>
-                      {renderSkills('通用技能', generalRows, employee)}
-                      {renderSkills('工作流程', workflowRows, employee)}
-                      <section aria-label="应用插件">
-                        <h3>应用插件</h3>
-                        {employeePlugins.length ? (
-                          <ul className={css.bindings}>
-                            {employeePlugins.map(({ plugin, choice }) => (
-                              <li key={plugin.id}>
-                                <Button
-                                  variant="outline"
-                                  className={css.bindingTitle}
-                                  onClick={(event) =>
-                                    showPluginDetails(
-                                      plugin,
-                                      'details',
-                                      event.currentTarget,
-                                    )
-                                  }
-                                >
-                                  {plugin.title}
-                                </Button>
-                                <VocationalBindingSwitch
-                                  label={`${employee.name} · ${plugin.title}`}
-                                  checked={choice.checked}
-                                  reading={choice.reading ?? plugin.reading}
-                                  readFailed={choice.readFailed}
-                                  unconfirmed={choice.unconfirmed}
-                                  {...batchFeedback(employee.id, plugin.id)}
-                                  disabled={
-                                    choice.disabled ||
-                                    plugin.saving ||
-                                    !plugin.canManage ||
-                                    employeeBatch
-                                  }
-                                  onChange={(next) =>
-                                    plugin.setEmployees([employee.id], next)
-                                  }
-                                />
-                              </li>
-                            ))}
-                          </ul>
-                        ) : (
-                          <p className={css.muted}>暂无已安装项目。</p>
-                        )}
-                      </section>
-                    </>
+                <div className={css.employeeGroups}>
+                  {renderSkillGroup(
+                    'skills',
+                    '通用技能',
+                    generalRows,
+                    employee,
+                    generalEnabled,
                   )}
+                  {renderSkillGroup(
+                    'workflows',
+                    '工作流程',
+                    workflowRows,
+                    employee,
+                    workflowEnabled,
+                  )}
+                  {renderEmployeeGroup(
+                    'plugins',
+                    '应用插件',
+                    pluginsReady
+                      ? `${pluginEnabled} / ${employeePlugins.length}`
+                      : '—',
+                    employeePlugins.length ? (
+                      <ul
+                        className={css.employeeBindings}
+                        data-vocational-employee-bindings
+                      >
+                        {employeePlugins.map(({ plugin, choice }) => (
+                          <li key={plugin.id}>
+                            <Button
+                              variant="ghost"
+                              className={css.bindingTitle}
+                              title={plugin.title}
+                              onClick={(event) =>
+                                showPluginDetails(
+                                  plugin,
+                                  'details',
+                                  event.currentTarget,
+                                )
+                              }
+                            >
+                              <span className={css.bindingTitleText}>
+                                {plugin.title}
+                              </span>
+                            </Button>
+                            <VocationalBindingSwitch
+                              label={`${employee.name} · ${plugin.title}`}
+                              checked={choice.checked}
+                              reading={choice.reading ?? plugin.reading}
+                              readFailed={choice.readFailed}
+                              unconfirmed={choice.unconfirmed}
+                              {...batchFeedback(employee.id, plugin.id)}
+                              disabled={
+                                choice.disabled ||
+                                plugin.saving ||
+                                !plugin.canManage ||
+                                employeeBatch
+                              }
+                              onChange={(next) =>
+                                plugin.setEmployees([employee.id], next)
+                              }
+                            />
+                          </li>
+                        ))}
+                      </ul>
+                    ) : (
+                      <p className={css.muted}>暂无已安装项目。</p>
+                    ),
+                  )}
+                  {industryPackages.length > 0 &&
+                    renderEmployeeGroup(
+                      'solutions',
+                      '行业能力',
+                      `${solutionEnabled} / ${industryPackages.length}`,
+                      <ul
+                        className={css.employeeBindings}
+                        data-vocational-employee-bindings
+                      >
+                        {industryPackages.map((pkg) => (
+                          <li key={pkg.id}>
+                            <span className={css.bindingTitleText}>
+                              {pkg.title}
+                            </span>
+                            <span className={css.bindingNoteText}>
+                              {pkg.enabledEmployeeIds.includes(employee.id)
+                                ? '已启用'
+                                : '未启用'}
+                            </span>
+                          </li>
+                        ))}
+                      </ul>,
+                    )}
                 </div>
               </section>
             );
-          })}
-        </CapabilityGrid>
+          }}
+        </VocationalCategorySidebar>
       </>
     );
   }

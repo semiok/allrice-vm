@@ -5,14 +5,16 @@ import {
   TabsList,
   TabsTrigger,
 } from '@allrice/ui/workbench';
-import { useSyncExternalStore, type ReactNode } from 'react';
+import { useRef, useSyncExternalStore, type ReactNode } from 'react';
 import css from './employee-vocational-catalog.module.css';
 
 export type VocationalCategory = Readonly<{
   id: string;
   label: string;
-  count: number;
+  count: number | string;
   startsGroup?: boolean;
+  media?: ReactNode;
+  disabled?: boolean;
 }>;
 
 function narrowLayout() {
@@ -37,6 +39,7 @@ export function VocationalCategorySidebar({
   onSelect(id: string): void;
   children(active: string): ReactNode;
 }) {
+  const directoryRef = useRef<HTMLDivElement>(null);
   const narrow = useSyncExternalStore(
     subscribeLayout,
     () => narrowLayout().matches,
@@ -46,10 +49,31 @@ export function VocationalCategorySidebar({
     ? active
     : categories[0]?.id;
   if (!value) return null;
+  function selectCategory(next: string) {
+    onSelect(next);
+    const directory = directoryRef.current;
+    const scroller = directory?.closest('[data-allrice-vocational-catalog]');
+    if (!directory || !scroller) return;
+    const sidebar = directory.querySelector('[role="tablist"]');
+    const stickyTop = sidebar
+      ? Number.parseFloat(getComputedStyle(sidebar).insetBlockStart)
+      : Number.NaN;
+    const offset = !narrow && Number.isFinite(stickyTop) ? stickyTop : 12;
+    const delta =
+      directory.getBoundingClientRect().top -
+      (scroller.getBoundingClientRect().top + offset);
+    if (delta < -1) {
+      scroller.scrollTo({
+        top: Math.max(0, scroller.scrollTop + delta),
+        behavior: 'instant',
+      });
+    }
+  }
   return (
     <Tabs
+      ref={directoryRef}
       value={value}
-      onValueChange={onSelect}
+      onValueChange={selectCategory}
       orientation={narrow ? 'horizontal' : 'vertical'}
       className={css.directory}
     >
@@ -58,16 +82,30 @@ export function VocationalCategorySidebar({
         className={css.categorySidebar}
         activateOnFocus
       >
-        {categories.map(({ id, label, count, startsGroup }) => (
-          <TabsTrigger
-            key={id}
-            value={id}
-            className={css.categoryTab}
-            data-starts-group={startsGroup || undefined}
-          >
-            <span>{label}</span> <span className={css.count}>{count}</span>
-          </TabsTrigger>
-        ))}
+        {categories.map(
+          ({ id, label, count, startsGroup, media, disabled }) => (
+            <TabsTrigger
+              key={id}
+              value={id}
+              disabled={disabled}
+              className={css.categoryTab}
+              data-starts-group={startsGroup || undefined}
+              data-has-media={media ? 'true' : undefined}
+            >
+              {media ? (
+                <span className={css.categoryLead}>
+                  {media}
+                  <span className={css.categoryLabel} title={label}>
+                    {label}
+                  </span>
+                </span>
+              ) : (
+                <span>{label}</span>
+              )}{' '}
+              <span className={css.count}>{count}</span>
+            </TabsTrigger>
+          ),
+        )}
       </TabsList>
       <TabsContent key={value} value={value} className={css.categoryContent}>
         {children(value)}
