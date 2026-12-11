@@ -7,8 +7,13 @@ import type {
   PersonVmAdmissionBoundary,
   PersonVmBinding,
 } from '@allrice/person-vm';
+import { Context } from '@deepseek-ai/cordis';
+import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
+import ToolRuntime from '@deepseek-ai/dsh-tools';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createAccountEmployeeToolRegistry } from '../native-web/account-capabilities/registry.js';
 import { createProductionEgressAuthority } from '../person-vm/model-authorization/egress-authority.js';
+// @ts-expect-error The sealed guest plugin is copied as JavaScript.
 import { observeScienceProxyCalls } from '../../dsh/allrice-native-web-owner.mjs';
 import {
   MATERIALS_PROJECT_ORIGIN,
@@ -99,9 +104,11 @@ function makeAdmissionFixture() {
   };
   const permitSignal = new AbortController().signal;
   const admission: PersonVmAdmissionBoundary = {
-    admit: vi.fn(async () => ({
+    admit: vi.fn(async (_ctx, binding, participant) => ({
+      permitId: randomUUID(),
+      binding,
+      participant,
       disposition: 'queued' as const,
-      id: randomUUID(),
       signal: permitSignal,
     })),
     queued: vi.fn(async (_permit, fn) => fn(new AbortController().signal)),
@@ -485,7 +492,9 @@ describe('materials-project-proxy', () => {
     const ctx = makeContext();
     const binding = makeBinding();
     const bound = vi.fn();
-    let activeGuest: ReturnType<typeof observeScienceProxyCalls> | undefined;
+    const guestRef: {
+      current?: ReturnType<typeof observeScienceProxyCalls>;
+    } = {};
 
     const e2eFixture = makeAdmissionFixture();
     const services = createTurnMaterialsProjectProxyServices({
@@ -494,7 +503,7 @@ describe('materials-project-proxy', () => {
       admission: e2eFixture.admission,
       scopedApplies: () => true,
       authorizeAccountScienceProxy: async (_b, wanted, caller) => {
-        const res = activeGuest!.observe(wanted, { signal: caller });
+        const res = guestRef.current!.observe(wanted, { signal: caller });
         expect(res.status).toBe(200);
         const reader = res.body!.getReader();
         const firstChunk = await reader.read();
@@ -502,9 +511,9 @@ describe('materials-project-proxy', () => {
         const proof = JSON.parse(line) as { sessionId: string };
         expect(proof.sessionId).toBe(sessionId);
         // Replaying the consumed single-use ticket must return 404.
-        expect(activeGuest!.observe(wanted, { signal: caller }).status).toBe(
-          404,
-        );
+        expect(
+          guestRef.current!.observe(wanted, { signal: caller }).status,
+        ).toBe(404);
         return {
           context: ctx,
           binding,
@@ -570,7 +579,7 @@ describe('materials-project-proxy', () => {
       });
     };
 
-    activeGuest = observeScienceProxyCalls(
+    guestRef.current = observeScienceProxyCalls(
       {
         tools: {
           register: (tool: {
@@ -614,10 +623,11 @@ describe('materials-project-proxy', () => {
     expect(registeredTools.map((t) => t.name)).toEqual([
       'materials_project_query',
     ]);
-    const toolResult = (await registeredTools[0]!.execute(
+    const rawToolResult = (await registeredTools[0]!.execute(
       { endpoint: 'materials/summary', materialIds: ['mp-149'] },
       { session: { id: sessionId }, callId: 'tool-mp-1' },
-    )) as {
+    )) as string;
+    const toolResult = JSON.parse(rawToolResult) as {
       source: string;
       endpoint: string;
       data: { data: { material_id: string }[] };
@@ -625,9 +635,9 @@ describe('materials-project-proxy', () => {
     expect(toolResult.source).toBe('materials-project');
     expect(toolResult.endpoint).toBe('materials/summary');
     expect(toolResult.data.data[0]?.material_id).toBe('mp-149');
-    expect(JSON.stringify(toolResult)).not.toContain(mpSecret);
+    expect(rawToolResult).not.toContain(mpSecret);
     expect(bound).toHaveBeenCalledTimes(1);
-    activeGuest.dispose();
+    guestRef.current.dispose();
 
     // 3. Missing API key MUST NOT debit tenant quota, AND rejecting closeProof MUST still call admission.finish!
     vi.stubEnv('ALLRICE_MP_API_KEY', '');
@@ -681,5 +691,129 @@ describe('materials-project-proxy', () => {
       ),
     ).rejects.toThrow('proof_close_boom');
     expect(missingFixture.admission.finish).toHaveBeenCalledTimes(3);
+  });
+
+  it('registers materials_project_query on real DSH ToolRuntime + Account registry, cleans up on dispose, and surfaces offline fallback volumes in errors', async () => {
+    vi.stubEnv('ALLRICE_MP_API_KEY', '');
+    vi.stubEnv('MP_API_KEY', '');
+
+    const dshCtx = new Context();
+    await dshCtx.plugin(SystemPrompt, {});
+    await dshCtx.plugin(ToolRuntime, {});
+    try {
+      const registry = createAccountEmployeeToolRegistry(dshCtx);
+      const binding = makeBinding();
+      const reqCtx = makeContext();
+      const adapterId = randomUUID();
+      const sessionId = randomUUID();
+      const capability = 'mp-real-dsh-cap-secret';
+
+      const fixture = makeAdmissionFixture();
+      const proxy = createHostMaterialsProjectProxy({
+        vm: fixture.vm,
+        admission: fixture.admission,
+        requestsPerTenantPerMinute: 5,
+        assertSciencePackEnabled: async () => true,
+        onMetric: () => {},
+      });
+
+      const guest = observeScienceProxyCalls(
+        dshCtx,
+        adapterId,
+        new AbortController().signal,
+        (sid: string) =>
+          sid === sessionId
+            ? {
+                signal: new AbortController().signal,
+                proof: {
+                  rootSessionId: sessionId,
+                  claims: [
+                    {
+                      sessionId,
+                      requestId: randomUUID(),
+                      messageId: randomUUID(),
+                      turn: 1,
+                    },
+                  ],
+                  turn: 1,
+                  cursor: 0,
+                },
+              }
+            : null,
+        {
+          origin: 'http://127.0.0.1:43210',
+          capability,
+          enabled: true,
+          fetch: async (_target: URL, init: RequestInit) => {
+            const parsed = JSON.parse(String(init.body)) as {
+              endpoint: 'materials/summary';
+              materialIds?: string[];
+            };
+            const rec = makeResponseRecorder();
+            await proxy(
+              {
+                context: reqCtx,
+                binding,
+                employeeInstanceId: EMPLOYEE_ID,
+                signal: init.signal!,
+                assertCurrent: async () => {},
+                closeProof: async () => {},
+              },
+              {
+                endpoint: parsed.endpoint,
+                materialIds: parsed.materialIds,
+              },
+              rec.res,
+              init.signal!,
+            );
+            return new Response(rec.getBodyText(), {
+              status: rec.getStatus(),
+              headers: { 'content-type': 'application/json' },
+            });
+          },
+        },
+      );
+
+      // 1. Real DSH ToolRuntime accepted registration (valid output schema + render)
+      expect(guest.definition).toBeDefined();
+      expect(dshCtx.tools.get('materials_project_query')).toBe(
+        guest.definition,
+      );
+
+      // 2. Real Account registry admits exact registered definition and rejects duplicates
+      registry.admitScienceProxyTool(guest.definition as never);
+      expect(registry.admitted.get('materials_project_query')).toBe(
+        guest.definition,
+      );
+      expect(() =>
+        registry.admitScienceProxyTool(guest.definition as never),
+      ).toThrow();
+
+      // 3. Executing when MP_API_KEY is missing surfaces code + offline mount paths in Error.message
+      let thrownMessage = '';
+      try {
+        await (
+          guest.definition as {
+            execute: (args: unknown, ctx: unknown) => Promise<unknown>;
+          }
+        ).execute(
+          { endpoint: 'materials/summary', materialIds: ['mp-149'] },
+          { session: { id: sessionId }, callId: 'tool-mp-offline-1' },
+        );
+      } catch (error) {
+        thrownMessage = error instanceof Error ? error.message : String(error);
+      }
+      expect(thrownMessage).toContain('[MP_API_KEY_NOT_CONFIGURED]');
+      expect(thrownMessage).toContain('/opt/refdata/materials-cod');
+      expect(thrownMessage).toContain('/opt/refdata/materials-oqmd');
+      expect(thrownMessage).toContain('/opt/refdata/materials-alexandria');
+
+      // 4. Disposing releases both ToolRuntime registration and Account registry admission
+      guest.dispose();
+      expect(dshCtx.tools.get('materials_project_query')).toBeUndefined();
+      expect(registry.admitted.has('materials_project_query')).toBe(false);
+    } finally {
+      await dshCtx.fiber.dispose();
+    }
   });
 });

@@ -431,7 +431,12 @@ export async function publishCapturedDEntryDelivery(
           if (committed.versionId) versionIds.push(committed.versionId);
           if (committed.receipt) {
             receipts.push(committed.receipt);
-          } else if (scienceEvaluation && committed.versionId) {
+          } else if (
+            scienceEvaluation &&
+            committed.versionId &&
+            (scienceEvaluation.verdict === 'pass' ||
+              scienceEvaluation.verdict === 'not_applicable')
+          ) {
             const receipt = await recordScienceDeliveryReceipt(tx, {
               organizationId,
               workspaceId,
@@ -447,11 +452,7 @@ export async function publishCapturedDEntryDelivery(
               outputTreeDigest: scienceEvaluation.outputTreeDigest,
               deliverableVersionId: committed.versionId,
               draftObjectId: null,
-              citationVerdict:
-                scienceEvaluation.verdict === 'blocked' ||
-                scienceEvaluation.verdict === 'warn'
-                  ? 'pass'
-                  : scienceEvaluation.verdict,
+              citationVerdict: scienceEvaluation.verdict,
               citationSummary: scienceEvaluation.citationSummary,
               envLock: scienceEvaluation.envLock,
             });

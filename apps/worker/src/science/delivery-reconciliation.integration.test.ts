@@ -346,7 +346,13 @@ suite(
 
         const ackedCallIds: string[] = [];
         const rejectedCalls: { callId: string; message: string }[] = [];
-        const pendingOffers = new Map([
+        const pendingOffers = new Map<
+          string,
+          {
+            offer: typeof blockedOffer;
+            files: { path: string; base64: string }[];
+          }
+        >([
           [
             blockedOffer.ticket,
             {

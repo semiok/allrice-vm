@@ -661,6 +661,77 @@ describe('citation-l1-verifier', () => {
         thrownMessage = error instanceof Error ? error.message : String(error);
       }
       expect(thrownMessage).not.toContain(secretKey);
+
+      // Regression [P2-4]: CSV skips Erratum & Corrigendum (parity with SQLite), never lets
+      // a trailing Erratum overwrite an earlier Retraction, and 6-way concurrent cold-start
+      // SQLite lookups serialize cleanly on pendingSqliteInit without FD leaks.
+      const csvPath = join(multiDir, 'retraction-parity.csv');
+      await writeFile(
+        csvPath,
+        [
+          'Record ID,Title,Subject,Institution,Journal,Publisher,Country,Author,URLS,ArticleType,RetractionDate,RetractionDOI,RetractionPubMedID,OriginalPaperDate,OriginalPaperDOI,OriginalPaperPubMedID,RetractionNature,Reason,Paywalled,Notes',
+          '1,Paper A,Mat,Inst,J,Pub,US,Auth,,Article,2024,10.1038/err-1,,2023,10.1038/erratum-only,,Erratum,Minor typo,No,',
+          '2,Paper B,Mat,Inst,J,Pub,US,Auth,,Article,2024,10.1038/corrig-1,,2023,10.1038/corrigendum-only,,Corrigendum,Label fix,No,',
+          '3,Paper C,Mat,Inst,J,Pub,US,Auth,,Article,2024,10.1038/retr-c,,2022,10.1038/retracted-then-erratum,,Retraction,Falsification,No,',
+          '4,Paper C,Mat,Inst,J,Pub,US,Auth,,Article,2025,10.1038/err-c,,2022,10.1038/retracted-then-erratum,,Erratum,Note update,No,',
+        ].join('\n'),
+        'utf8',
+      );
+      const csvParityVerifier = createCitationL1Verifier({
+        retractionWatchPath: csvPath,
+        fetcher: async (url) => ({
+          kind: 'ok',
+          status: 200,
+          byteLength: 80,
+          data:
+            url.origin === CROSSREF_ORIGIN
+              ? { message: { title: ['Parity Study'] } }
+              : { title: 'Parity Study', is_retracted: false },
+        }),
+      });
+      const csvBatch = await csvParityVerifier.verifyBatch(
+        [
+          { doi: '10.1038/erratum-only' },
+          { doi: '10.1038/corrigendum-only' },
+          { doi: '10.1038/retracted-then-erratum' },
+        ],
+        new AbortController().signal,
+      );
+      expect(csvBatch.summary.entries[0]?.status).toBe('verified');
+      expect(csvBatch.summary.entries[1]?.status).toBe('verified');
+      expect(csvBatch.summary.entries[2]?.status).toBe('blocked_retracted');
+      expect(csvBatch.summary.entries[2]?.retractionNoticeDoi).toBe(
+        '10.1038/retr-c',
+      );
+
+      // 6-way concurrent cold-start SQLite lookup on a fresh verifier instance
+      const coldSqliteVerifier = createCitationL1Verifier({
+        retractionWatchPath: sqlitePath,
+        crossrefMaxRps: 1_000,
+        openAlexMaxRps: 1_000,
+        fetcher: async (url) => ({
+          kind: 'ok',
+          status: 200,
+          byteLength: 60,
+          data:
+            url.origin === CROSSREF_ORIGIN
+              ? { message: { title: ['Cold Start Study'] } }
+              : { title: 'Cold Start Study', is_retracted: false },
+        }),
+      });
+      const coldBatch = await coldSqliteVerifier.verifyBatch(
+        [
+          { doi: '10.1038/multi-row-retracted' },
+          { doi: '10.1038/cold-1' },
+          { doi: '10.1038/cold-2' },
+          { doi: '10.1038/cold-3' },
+          { doi: '10.1038/cold-4' },
+          { doi: '10.1038/cold-5' },
+        ],
+        new AbortController().signal,
+      );
+      expect(coldBatch.summary.retractedCount).toBe(1);
+      expect(coldBatch.summary.verifiedCount).toBe(5);
     } finally {
       await rm(multiDir, { recursive: true, force: true });
     }

@@ -36,6 +36,7 @@ import {
 import {
   applyScienceGateOverride,
   getScienceDeliveryReceipt,
+  isOrganizationMaterialsSciencePackEnabled,
   listScienceDeliveryReceiptsForThread,
   readEmployeeMaterialsSciencePackState,
   recordScienceDeliveryReceipt,
@@ -1010,6 +1011,102 @@ suite('4.2.5 L1 science citation gate PostgreSQL integration (0281)', () => {
     }
   });
 
+  it('does not fabricate a contradictory pass receipt when retrying a pre-pack deliverable after pack enablement (P1-1)', async () => {
+    const env = await prepareDeliveryContext({ enablePack: false });
+    try {
+      const { db } = fixture;
+      const signal = new AbortController().signal;
+      const assertCurrent = (tx: postgres.TransactionSql) =>
+        assertDEntryNativeDeliveryRun(tx, env.candidate, env.owner, signal);
+      const reportPath = '/work/pre-pack-report.md';
+
+      expect(
+        await isOrganizationMaterialsSciencePackEnabled(
+          env.owner.organizationId,
+          db,
+        ),
+      ).toBe(false);
+
+      // 1. Publish deliverable before materials-science pack is enabled -> 0 receipts.
+      const first = await publishCapturedDEntryDelivery(
+        env.candidate,
+        {
+          ticket: randomUUID(),
+          sessionId: env.rootSessionId,
+          turn: 1,
+          callId: 'call-prepack-1',
+          callSequence: 31,
+          attemptId: env.attempt.attemptId,
+          cursor: env.attempt.cursor,
+          files: [
+            {
+              path: reportPath,
+              base64: Buffer.from('# Pre-pack report').toString('base64'),
+            },
+          ],
+        },
+        env.storage,
+        assertCurrent,
+        signal,
+        db,
+        undefined,
+        { evaluateScienceGate: async () => null },
+      );
+      expect(first.outcome).toBe('published');
+      expect(first.versionIds).toHaveLength(1);
+      expect(first.receipts).toHaveLength(0);
+
+      // 2. Admin enables materials-science pack.
+      await enableMaterialsPack(env.owner.organizationId);
+      expect(
+        await isOrganizationMaterialsSciencePackEnabled(
+          env.owner.organizationId,
+          db,
+        ),
+      ).toBe(true);
+
+      // 3. Idempotent retry of the already-published callId when evaluator returns 'blocked'
+      //    replays the existing published version WITHOUT writing a contradictory 'pass' receipt!
+      const retry = await publishCapturedDEntryDelivery(
+        env.candidate,
+        {
+          ticket: randomUUID(),
+          sessionId: env.rootSessionId,
+          turn: 1,
+          callId: 'call-prepack-1',
+          callSequence: 31,
+          attemptId: env.attempt.attemptId,
+          cursor: env.attempt.cursor,
+          files: [
+            {
+              path: reportPath,
+              base64: Buffer.from('# Pre-pack report').toString('base64'),
+            },
+          ],
+        },
+        env.storage,
+        assertCurrent,
+        signal,
+        db,
+        undefined,
+        { evaluateScienceGate: async () => makeEvaluation('blocked') },
+      );
+      expect(retry.outcome).toBe('published');
+      expect(retry.versionIds).toEqual(first.versionIds);
+      expect(retry.receipts).toHaveLength(0);
+
+      const [receiptRow] = await db<{ count: string }[]>`
+        select count(*)::text as count
+        from allrice_science_delivery_receipts
+        where organization_id = ${env.owner.organizationId}
+          and workspace_id = ${env.owner.workspaceId}
+          and deliverable_version_id = ${first.versionIds[0]!}`;
+      expect(Number(receiptRow?.count)).toBe(0);
+    } finally {
+      env.cleanup();
+    }
+  });
+
   it('maintains strictly O(1) SQL statement counts across 0 / 1 / 8 / 50 receipts and uses composite indexes (D1 / D4.7)', async () => {
     const env = await prepareDeliveryContext({ enablePack: true });
     try {
@@ -1018,6 +1115,7 @@ suite('4.2.5 L1 science citation gate PostgreSQL integration (0281)', () => {
       const scales = [0, 1, 8, 50] as const;
       let seeded = 0;
       let latestReceiptId: string | undefined;
+      let latestDraftId: string | undefined;
       const counts: Record<
         number,
         { listSql: number; packStateSql: number; getReceiptSql: number }
@@ -1059,6 +1157,7 @@ suite('4.2.5 L1 science citation gate PostgreSQL integration (0281)', () => {
               envLock: { seq: seeded },
             });
             latestReceiptId = rec.id;
+            latestDraftId = draftId;
           });
         }
 
@@ -1169,6 +1268,7 @@ suite('4.2.5 L1 science citation gate PostgreSQL integration (0281)', () => {
 
         await db`analyze allrice_science_delivery_receipts`;
         await db`analyze allrice_science_gate_overrides`;
+        await db`analyze allrice_storage_objects`;
         const planRows = await db`
           explain (analyze, buffers, format json)
           select id, created_at
@@ -1187,6 +1287,33 @@ suite('4.2.5 L1 science citation gate PostgreSQL integration (0281)', () => {
         );
         expect(plan.seqScanTables).toEqual([]);
         expect(plan.sortNodes).toBe(0);
+
+        // Verify migration 0282 partial index (allrice_science_receipts_draft_object_idx)
+        // serves the draft_object_id anti-join without Seq Scan on receipts (D4.7 / P2-2).
+        const draftLookupPlanRows = await db`
+          explain (analyze, buffers, format json)
+          select o.id
+          from allrice_storage_objects o
+          where o.organization_id = ${env.owner.organizationId}
+            and o.workspace_id = ${env.owner.workspaceId}
+            and o.id = ${latestDraftId!}
+            and not exists (
+              select 1
+              from allrice_science_delivery_receipts s
+              where s.organization_id = o.organization_id
+                and s.workspace_id = o.workspace_id
+                and s.draft_object_id = o.id
+                and s.deliverable_version_id is null
+            )`;
+        const draftLookupPlan = summarizeExplain(
+          (draftLookupPlanRows[0] as { 'QUERY PLAN': unknown })['QUERY PLAN'],
+        );
+        expect(draftLookupPlan.indexes).toContain(
+          'allrice_science_receipts_draft_object_idx',
+        );
+        expect(draftLookupPlan.seqScanTables).not.toContain(
+          'allrice_science_delivery_receipts',
+        );
       } finally {
         bgEnv.cleanup();
       }

@@ -21,12 +21,23 @@ import {
 } from './content-maintenance.ts';
 
 const readySchemas = new WeakSet<object>();
+const readyScienceReceiptSchemas = new WeakSet<object>();
+
 export async function workbenchFileSchemaReady(sql: FilePolicyDatabase) {
   if (readySchemas.has(sql)) return true;
   const [row] = await sql<{ ready: boolean }[]>`
     select to_regclass('allrice_workbench_file_policies') is not null as ready
   `;
   if (row?.ready) readySchemas.add(sql);
+  return row?.ready === true;
+}
+
+export async function scienceReceiptSchemaReady(sql: FilePolicyDatabase) {
+  if (readyScienceReceiptSchemas.has(sql)) return true;
+  const [row] = await sql<{ ready: boolean }[]>`
+    select to_regclass('allrice_science_delivery_receipts') is not null as ready
+  `;
+  if (row?.ready) readyScienceReceiptSchemas.add(sql);
   return row?.ready === true;
 }
 
@@ -58,6 +69,7 @@ export async function readOrdinaryReadyStorageObject(
   sql: FilePolicyDatabase,
   purpose?: 'brand-media',
 ) {
+  const scienceReceipts = await scienceReceiptSchemaReady(sql);
   const rows = await sql<StorageObjectRow[]>`
     select o.* from allrice_storage_objects o
     where id = ${UuidSchema.parse(objectId)}
@@ -71,7 +83,7 @@ export async function readOrdinaryReadyStorageObject(
       and not exists(select 1 from allrice_knowledge_revisions retained where retained.file_object_id=o.id)
       and not exists(select 1 from allrice_company_asset_materials m where m.object_id=o.id)
       and not exists(select 1 from allrice_company_run_assets r where r.material_object_id=o.id)
-      and not exists(select 1 from allrice_science_delivery_receipts s where s.organization_id=o.organization_id and s.workspace_id=o.workspace_id and s.draft_object_id=o.id and s.deliverable_version_id is null)
+      ${scienceReceipts ? sql`and not exists(select 1 from allrice_science_delivery_receipts s where s.organization_id=o.organization_id and s.workspace_id=o.workspace_id and s.draft_object_id=o.id and s.deliverable_version_id is null)` : sql``}
   `;
   return rows[0];
 }

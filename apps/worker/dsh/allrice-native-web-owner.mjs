@@ -1846,9 +1846,27 @@ export function observeScienceProxyCalls(
       if (!response.ok) {
         const errorCode =
           payload?.error?.code ?? payload?.code ?? `HTTP_${response.status}`;
-        const message =
+        const baseMessage =
           payload?.error?.message ??
           `Materials Project proxy failed (${errorCode})`;
+        const fallbackHint =
+          typeof payload?.error?.fallback?.hint === 'string' &&
+          payload.error.fallback.hint.trim()
+            ? payload.error.fallback.hint.trim()
+            : '';
+        const fallbackPaths = Array.isArray(payload?.error?.fallback?.volumes)
+          ? payload.error.fallback.volumes
+              .map((v) => v?.guestMount)
+              .filter((p) => typeof p === 'string' && p.length > 0)
+              .join(', ')
+          : '';
+        const message = [
+          `[${errorCode}] ${baseMessage}`,
+          fallbackHint,
+          fallbackPaths ? `Offline volumes: ${fallbackPaths}` : '',
+        ]
+          .filter(Boolean)
+          .join(' ');
         const err = new Error(message);
         err.code = errorCode;
         err.status = response.status;
@@ -1862,6 +1880,8 @@ export function observeScienceProxyCalls(
   }
 
   let disposeTool;
+  let disposePromptFilter;
+  let toolDefinition;
   if (
     options.enabled === true &&
     typeof scope?.tools?.register === 'function' &&
@@ -1901,19 +1921,48 @@ export function observeScienceProxyCalls(
           limit: { type: 'integer', minimum: 1, maximum: 50 },
         },
       },
+      output: {
+        schema: { type: 'string' },
+        render: (_ctx, text) => [{ type: 'text', text }],
+      },
       async execute(args, context) {
         const sessionId =
           context?.agent?.session?.id ?? context?.session?.id ?? '';
         const { endpoint, ...rest } = args ?? {};
-        return await call({
+        const result = await call({
           sessionId,
           callId: context?.callId,
           endpoint,
           query: rest,
           signal: context?.signal,
         });
+        return JSON.stringify(result);
       },
     });
+    toolDefinition =
+      typeof scope.tools.get === 'function'
+        ? scope.tools.get('materials_project_query')
+        : undefined;
+    if (typeof scope.on === 'function') {
+      disposePromptFilter = scope.on(
+        'system-prompt/assemble',
+        async (_assembly, context, next) => {
+          const prompt = await next();
+          if (
+            context.agent &&
+            isNativeOrdinaryRoot(context.agent.session.header)
+          )
+            return prompt;
+          return {
+            ...prompt,
+            tools: prompt.tools.filter(
+              ({ name }) => name !== 'materials_project_query',
+            ),
+          };
+        },
+        { global: true, prepend: true },
+      );
+    }
   }
 
   function observe(wanted, request) {
@@ -1958,8 +2007,10 @@ export function observeScienceProxyCalls(
   return {
     observe,
     call,
+    definition: toolDefinition,
     dispose() {
       pending.clear();
+      if (typeof disposePromptFilter === 'function') disposePromptFilter();
       if (typeof disposeTool === 'function') disposeTool();
     },
   };
@@ -3356,6 +3407,9 @@ export function applyNativeWebOwner(
               enabled: modelAdapter.materialsScienceEnabled === true,
             },
           );
+          if (openScienceProxy.definition) {
+            account?.admitScienceProxyTool?.(openScienceProxy.definition);
+          }
           scope.on('dispose', () => openScienceProxy.dispose());
           let openSearch;
           if (modelAdapter.webSearchEnabled) {

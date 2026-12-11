@@ -996,102 +996,102 @@ export async function apply(ctx: Context, config: Configuration) {
       () => readBrandMediaOrigin,
       z,
     );
-  const { admitMemoryTools, prepareTeamModelRequest, hasManagedWebSearch } =
-    await installAccountEmployeeTools(ctx, {
-      antCollab: ant,
-      brandMedia,
-      ...(turnContext && {
-        assemblyReadSignal: turnContext.assemblyReadSignal,
-        preparedBrandMedia: (context) => {
-          const prep = turnContext.prepFor(context);
-          if (prep && !('status' in prep))
-            return prep.brandMediaGrant ?? undefined;
-        },
-        preparedVocational: (context) => {
-          const prep = turnContext.prepFor(context);
-          if (prep)
-            return (
-              ('status' in prep ? undefined : prep.sessionBinding.vocational) ??
-              'projection'
-            );
-        },
-      }),
-      readToolTurn(id) {
-        const agent = ctx.agents.get(id as SessionId);
-        return agent && delegationFence.blocks(agent)
-          ? 'other'
-          : (readToolTurn?.(id) ?? 'other');
+  const {
+    admitMemoryTools,
+    admitScienceProxyTool,
+    prepareTeamModelRequest,
+    hasManagedWebSearch,
+  } = await installAccountEmployeeTools(ctx, {
+    antCollab: ant,
+    brandMedia,
+    ...(turnContext && {
+      assemblyReadSignal: turnContext.assemblyReadSignal,
+      preparedBrandMedia: (context) => {
+        const prep = turnContext.prepFor(context);
+        if (prep && !('status' in prep))
+          return prep.brandMediaGrant ?? undefined;
       },
-      joinContextSections,
-      goalDefinition: goal?.toolDefinition,
-      vocational: vocational.registration,
-      subagents: subagentAuthority,
-      readToolLease: (agent, kind) =>
-        delegationFence.blocks(agent)
-          ? undefined
-          : toolLeases.read(agent, kind),
-      waitForToolLease: async (agent, signal) => {
-        if (!delegationFence.blocks(agent))
-          await toolLeases.ready(agent, signal);
-      },
-      readReturnToolLease: (agent, kind) => {
-        if (!delegationFence.returnHistory(agent)) return;
-        if (kind === 'subagent') {
-          const projected = toolLeases.read(agent, 'return-subagent');
-          if (projected) return projected;
-          const live = toolLeases.read(agent, 'subagent');
-          return live && !live.blocked ? live : undefined;
-        }
-        return toolLeases.read(agent, kind);
-      },
-      waitForReturnToolLease: async (agent, signal) => {
-        if (delegationFence.returnHistory(agent))
-          await toolLeases.ready(agent, signal);
-      },
-      appendAccountHistory: (session, record) =>
-        appendPluginRecord(session, accountHistoryRecord, record),
-      readTeamReturnNotices(root) {
-        const agent = ctx.agents.get(root);
-        return agent && toolLeases.returnNotices(agent);
-      },
-      teamReturnHistory: delegationFence.returnHistory,
-      modules: await loadAccountEmployeeToolModules(
-        config.cliPath,
-        config.webSearchEnabled,
-      ),
-      plugins: config.plugins,
-      webSearchEnabled: config.webSearchEnabled,
-      linux: goal ? { run: goal.runLinux } : guest.linux,
-      writes: {
-        async register(id, operationId, signal) {
-          await registerToolWrite(id, operationId, signal);
-        },
-        registerSchedule(id, operationId, schedule, signal) {
-          return registerToolWrite(id, operationId, signal, schedule);
-        },
-        discard(id, operationId) {
-          return submitAccountWriteReceipt(
-            (signal) =>
-              observeWrite('discard-tool-a2-write', id, operationId, signal),
-            closing.signal,
+      preparedVocational: (context) => {
+        const prep = turnContext.prepFor(context);
+        if (prep)
+          return (
+            ('status' in prep ? undefined : prep.sessionBinding.vocational) ??
+            'projection'
           );
-        },
-        finish(id, operationId) {
-          return submitAccountWriteReceipt(
-            (signal) =>
-              observeWrite('finish-a2-write', id, operationId, signal),
-            closing.signal,
-          );
-        },
       },
-      lifetime: closing.signal,
-      async readCurrent(agent, active) {
-        const current = await readSession(agent.id, active);
-        if (!current) throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
-        assertNativeEmployeeAgent(ctx, agent, current.binding);
-        return current;
+    }),
+    readToolTurn(id) {
+      const agent = ctx.agents.get(id as SessionId);
+      return agent && delegationFence.blocks(agent)
+        ? 'other'
+        : (readToolTurn?.(id) ?? 'other');
+    },
+    joinContextSections,
+    goalDefinition: goal?.toolDefinition,
+    vocational: vocational.registration,
+    subagents: subagentAuthority,
+    readToolLease: (agent, kind) =>
+      delegationFence.blocks(agent) ? undefined : toolLeases.read(agent, kind),
+    waitForToolLease: async (agent, signal) => {
+      if (!delegationFence.blocks(agent)) await toolLeases.ready(agent, signal);
+    },
+    readReturnToolLease: (agent, kind) => {
+      if (!delegationFence.returnHistory(agent)) return;
+      if (kind === 'subagent') {
+        const projected = toolLeases.read(agent, 'return-subagent');
+        if (projected) return projected;
+        const live = toolLeases.read(agent, 'subagent');
+        return live && !live.blocked ? live : undefined;
+      }
+      return toolLeases.read(agent, kind);
+    },
+    waitForReturnToolLease: async (agent, signal) => {
+      if (delegationFence.returnHistory(agent))
+        await toolLeases.ready(agent, signal);
+    },
+    appendAccountHistory: (session, record) =>
+      appendPluginRecord(session, accountHistoryRecord, record),
+    readTeamReturnNotices(root) {
+      const agent = ctx.agents.get(root);
+      return agent && toolLeases.returnNotices(agent);
+    },
+    teamReturnHistory: delegationFence.returnHistory,
+    modules: await loadAccountEmployeeToolModules(
+      config.cliPath,
+      config.webSearchEnabled,
+    ),
+    plugins: config.plugins,
+    webSearchEnabled: config.webSearchEnabled,
+    linux: goal ? { run: goal.runLinux } : guest.linux,
+    writes: {
+      async register(id, operationId, signal) {
+        await registerToolWrite(id, operationId, signal);
       },
-    });
+      registerSchedule(id, operationId, schedule, signal) {
+        return registerToolWrite(id, operationId, signal, schedule);
+      },
+      discard(id, operationId) {
+        return submitAccountWriteReceipt(
+          (signal) =>
+            observeWrite('discard-tool-a2-write', id, operationId, signal),
+          closing.signal,
+        );
+      },
+      finish(id, operationId) {
+        return submitAccountWriteReceipt(
+          (signal) => observeWrite('finish-a2-write', id, operationId, signal),
+          closing.signal,
+        );
+      },
+    },
+    lifetime: closing.signal,
+    async readCurrent(agent, active) {
+      const current = await readSession(agent.id, active);
+      if (!current) throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+      assertNativeEmployeeAgent(ctx, agent, current.binding);
+      return current;
+    },
+  });
   for (const preset of config.presets)
     await guest.sessions.ensurePreset(preset);
 
@@ -2512,6 +2512,7 @@ export async function apply(ctx: Context, config: Configuration) {
   });
   ctx.provide('allriceAccountGuestReady', {
     admitMemoryTools,
+    admitScienceProxyTool,
     prepareTeamModelRequest,
     pinTeamWritePreference: ant.pinWritePreference,
     subagentChildEpoch: subagentAuthority.childEpoch,

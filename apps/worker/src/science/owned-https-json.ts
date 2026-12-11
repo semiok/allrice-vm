@@ -187,7 +187,7 @@ function executePinnedHttpsJsonRequest(
 
         const status = res.statusCode ?? 0;
         const encoding = res.headers['content-encoding'];
-        if (encoding && encoding !== 'identity') {
+        if (encoding && encoding.trim().toLowerCase() !== 'identity') {
           outcome = { kind: 'upstream_error', status };
           res.destroy();
           return;

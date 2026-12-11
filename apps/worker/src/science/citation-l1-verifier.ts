@@ -325,8 +325,11 @@ function buildRetractionMapFromCsv(
     if (!normalized.valid) continue;
 
     const nature = natureCol >= 0 ? cells[natureCol]?.trim() : undefined;
-    // Skip non-retraction correction/expression-of-concern rows if nature explicitly says correction.
-    if (nature && /^correction$/i.test(nature)) continue;
+    // Skip non-retraction correction/erratum/corrigendum rows consistently with SQLite.
+    if (nature && /^(?:correction|erratum|corrigendum)$/i.test(nature))
+      continue;
+    // Never overwrite an already-recorded retraction with a later row for the same DOI.
+    if (map.has(normalized.doi)) continue;
 
     const rawNotice =
       retractionDoiCol >= 0 ? cells[retractionDoiCol]?.trim() : undefined;
@@ -431,21 +434,33 @@ export function createFileRetractionWatchReader(
     }[];
   }
   let cachedSqlite: CachedSqliteReader | undefined;
+  let pendingSqliteInit: Promise<CachedSqliteReader | null> | undefined;
 
-  async function lookupSqlite(
+  async function ensureSqliteReader(
     resolvedPath: string,
     mtimeMs: number,
     size: number,
-    normalizedDoi: string,
-    signal: AbortSignal,
-  ): Promise<RetractionWatchLookupResult> {
-    signal.throwIfAborted();
+  ): Promise<CachedSqliteReader | null> {
     if (
-      !cachedSqlite ||
-      cachedSqlite.resolvedPath !== resolvedPath ||
-      cachedSqlite.mtimeMs !== mtimeMs ||
-      cachedSqlite.size !== size
+      cachedSqlite &&
+      cachedSqlite.resolvedPath === resolvedPath &&
+      cachedSqlite.mtimeMs === mtimeMs &&
+      cachedSqlite.size === size
     ) {
+      return cachedSqlite;
+    }
+    if (pendingSqliteInit) {
+      const existing = await pendingSqliteInit;
+      if (
+        existing &&
+        existing.resolvedPath === resolvedPath &&
+        existing.mtimeMs === mtimeMs &&
+        existing.size === size
+      ) {
+        return existing;
+      }
+    }
+    const init = (async (): Promise<CachedSqliteReader | null> => {
       if (cachedSqlite) {
         try {
           cachedSqlite.db.close();
@@ -467,7 +482,7 @@ export function createFileRetractionWatchReader(
           !/^[A-Za-z_][A-Za-z0-9_]*$/.test(tableRow.name)
         ) {
           db.close();
-          return { status: 'error' };
+          return null;
         }
         const columns = db
           .prepare(`pragma table_info("${tableRow.name}")`)
@@ -485,7 +500,7 @@ export function createFileRetractionWatchReader(
         ]);
         if (!doiCol || !/^[A-Za-z_][A-Za-z0-9_ ]*$/.test(doiCol)) {
           db.close();
-          return { status: 'error' };
+          return null;
         }
         const noticeCol = findCol([
           'retractiondoi',
@@ -517,7 +532,7 @@ export function createFileRetractionWatchReader(
         const stmt = db.prepare(
           `select ${selectCols} from "${tableRow.name}" where ${safeCol(doiCol)} = ? collate nocase limit 50`,
         );
-        cachedSqlite = {
+        const reader: CachedSqliteReader = {
           resolvedPath,
           mtimeMs,
           size,
@@ -531,6 +546,8 @@ export function createFileRetractionWatchReader(
               nature?: string | null;
             }[],
         };
+        cachedSqlite = reader;
+        return reader;
       } catch (error) {
         try {
           db.close();
@@ -539,9 +556,27 @@ export function createFileRetractionWatchReader(
         }
         throw error;
       }
+    })();
+    pendingSqliteInit = init;
+    try {
+      return await init;
+    } finally {
+      if (pendingSqliteInit === init) pendingSqliteInit = undefined;
     }
+  }
 
-    const rows = cachedSqlite.queryRows(normalizedDoi);
+  async function lookupSqlite(
+    resolvedPath: string,
+    mtimeMs: number,
+    size: number,
+    normalizedDoi: string,
+    signal: AbortSignal,
+  ): Promise<RetractionWatchLookupResult> {
+    signal.throwIfAborted();
+    const reader = await ensureSqliteReader(resolvedPath, mtimeMs, size);
+    signal.throwIfAborted();
+    if (!reader) return { status: 'error' };
+    const rows = reader.queryRows(normalizedDoi);
     if (rows.length === 0) return { status: 'clean' };
     const retractionRow = rows.find(
       (row) =>
@@ -1543,7 +1578,7 @@ export function createCitationL1Verifier(
         ? normalized.doi
         : citation.doi.trim().slice(0, 256) || 'unknown';
       return {
-        id: (citation.id?.trim() || `cite-${index + 1}`).slice(0, 128),
+        id: (citation.id?.trim() || `cite-${index + 1}`).slice(0, 120),
         doi: doiValue,
         status: 'warn_unverified',
         reasons: ['batch_budget_exceeded'],

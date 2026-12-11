@@ -674,34 +674,54 @@ export function createDeliveryScienceGateEvaluator(
     if (extracted.archiveWarnings.length > 0) {
       const extraEntries = [...verified.summary.entries];
       const extraWarningIds = new Set(verified.summary.warningIds);
-      let addedWarn = 0;
+      let verifiedCount = verified.summary.verifiedCount;
+      let warnCount = verified.summary.warnCount;
       for (const archiveWarning of extracted.archiveWarnings) {
-        if (extraEntries.length >= 200) break;
         const warnId =
           `warn:archive:${sha256(archiveWarning.path).slice(0, 16)}`.slice(
             0,
             120,
           );
         extraWarningIds.add(warnId);
-        extraEntries.push({
+        const archiveEntry = {
           id: warnId,
           doi: `archive:${posix.basename(archiveWarning.path)}`.slice(0, 256),
-          status: 'warn_unverified',
+          status: 'warn_unverified' as const,
           reasons: [`archive_inspection_failed:${archiveWarning.code}`],
           sources: {
-            crossref: 'skipped',
-            openalex: 'skipped',
-            semanticScholar: 'skipped',
+            crossref: 'skipped' as const,
+            openalex: 'skipped' as const,
+            semanticScholar: 'skipped' as const,
           },
           url: null,
           title: `ZIP archive could not be unpacked for citation inspection (${archiveWarning.code})`,
-        });
-        addedWarn += 1;
+        };
+        if (extraEntries.length < 200) {
+          extraEntries.push(archiveEntry);
+          warnCount += 1;
+        } else {
+          // Preserve all blocked entries and stay strictly within schema max(200)
+          // by replacing the last verified entry (if any) so warnCount >= 1 and
+          // totalCitations === verifiedCount + warnCount + blockedCount holds.
+          let replaceIdx = -1;
+          for (let i = extraEntries.length - 1; i >= 0; i -= 1) {
+            if (extraEntries[i]!.status === 'verified') {
+              replaceIdx = i;
+              break;
+            }
+          }
+          if (replaceIdx >= 0) {
+            extraEntries[replaceIdx] = archiveEntry;
+            verifiedCount -= 1;
+            warnCount += 1;
+          }
+        }
       }
       finalSummary = {
         ...verified.summary,
-        totalCitations: verified.summary.totalCitations + addedWarn,
-        warnCount: verified.summary.warnCount + addedWarn,
+        totalCitations: extraEntries.length,
+        verifiedCount,
+        warnCount,
         warningIds: [...extraWarningIds].sort().slice(0, 50),
         entries: extraEntries,
       };

@@ -70,6 +70,7 @@ export const isSubagentTool = (name: string) =>
   subagentTools.some(([, names]) => names.some((known) => known === name));
 export const requiresRootAgent = (name: string) =>
   name === 'web_search' ||
+  name === 'materials_project_query' ||
   name === DEntryDelegationToolName ||
   scheduleTools.some((tool) => tool === name);
 
@@ -155,10 +156,11 @@ export function createAccountEmployeeToolRegistry(ctx: Context) {
     'mcp__allrice__memory_read',
     'mcp__allrice__memory_remember',
   ];
+  const dynamicAdmittedNames = [...memoryNames, 'materials_project_query'];
   ctx.on(
     'tools/change',
     () => {
-      for (const name of memoryNames) {
+      for (const name of dynamicAdmittedNames) {
         const definition = admitted.get(name);
         if (definition && ctx.tools.get(name) !== definition)
           admitted.delete(name);
@@ -238,11 +240,21 @@ export function createAccountEmployeeToolRegistry(ctx: Context) {
       throw Error(unavailable);
     for (const tool of tools) admitted.set(tool.name, tool);
   }
+  function admitScienceProxyTool(tool: ToolDefinition) {
+    if (
+      tool?.name !== 'materials_project_query' ||
+      ctx.tools.get('materials_project_query') !== tool ||
+      admitted.get('materials_project_query') === tool
+    )
+      throw Error(unavailable);
+    admitted.set(tool.name, tool);
+  }
   return {
     admitted,
     subagentDefinitions,
     mountTools,
     admitMemoryTools,
+    admitScienceProxyTool,
     hasManagedWebSearch() {
       const definition = admitted.get('web_search');
       return (

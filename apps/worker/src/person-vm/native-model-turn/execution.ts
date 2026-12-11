@@ -427,6 +427,16 @@ export function createProductionNativeModelExecution(
           active,
         );
         active.throwIfAborted();
+        const materialsScienceEnabled = input.materialsProjectProxy
+          ?.readMaterialsScienceEnabled
+          ? await input.materialsProjectProxy
+              .readMaterialsScienceEnabled(binding.organizationId, active)
+              .catch((error: unknown) => {
+                if (active.aborted) throw error;
+                return false;
+              })
+          : false;
+        active.throwIfAborted();
         const routing = input.scoped;
         return {
           ...access,
@@ -455,6 +465,7 @@ export function createProductionNativeModelExecution(
           webSearchEnabled:
             input.webSearch !== undefined &&
             (authorizeAccount !== undefined || !scoped),
+          ...(materialsScienceEnabled ? { materialsScienceEnabled: true } : {}),
           ...(authorizeAccount && vocational && { vocationalTools }),
         };
       };

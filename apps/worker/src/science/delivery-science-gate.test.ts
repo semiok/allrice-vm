@@ -1,8 +1,10 @@
 import { createHash, randomUUID } from 'node:crypto';
-import type {
-  DEntryNativeRunCandidate,
-  DEntryNativeRunJournalOwner,
-  getDatabase,
+import { MATERIALS_SCIENCE_PACK_ID } from '@allrice/contracts';
+import {
+  ScienceGateEvaluationSchema,
+  type DEntryNativeRunCandidate,
+  type DEntryNativeRunJournalOwner,
+  type getDatabase,
 } from '@allrice/database';
 import { createFileArchive } from '@allrice/file-archives';
 import { describe, expect, it, vi } from 'vitest';
@@ -381,5 +383,180 @@ describe('delivery-science-gate', () => {
     expect(corruptResult?.citationSummary.warningIds[0]).toMatch(
       /^warn:archive:/,
     );
+    expect(() =>
+      ScienceGateEvaluationSchema.parse(corruptResult),
+    ).not.toThrow();
+
+    // Regression [P1-2]: 200 valid DOIs + corrupt ZIP archive MUST stay <= 200 entries,
+    // preserve the archive warningId, maintain exact count invariants, and pass Zod schema!
+    const twoHundredDois = Array.from(
+      { length: 200 },
+      (_, i) =>
+        `Ref ${i + 1}: https://doi.org/10.1016/j.mat.2024.${String(i + 1).padStart(6, '0')}`,
+    ).join('\n');
+    const fastOkVerifier = createCitationL1Verifier({
+      retractionWatchReader: createInMemoryRetractionWatchReader([]),
+      crossrefMaxRps: 1_000,
+      openAlexMaxRps: 1_000,
+      fetcher: async (url) => ({
+        kind: 'ok',
+        status: 200,
+        byteLength: 64,
+        data:
+          url.origin === CROSSREF_ORIGIN
+            ? { message: { title: ['Valid Paper'] } }
+            : { title: 'Valid Paper', is_retracted: false },
+      }),
+    });
+    const fullAndCorruptEvaluator = createDeliveryScienceGateEvaluator({
+      verifier: fastOkVerifier,
+      onMetric: () => {},
+      readPackState: async () => ({
+        enabled: true,
+        packId: MATERIALS_SCIENCE_PACK_ID,
+        packVersion: '1.0.0',
+        releaseDigest: 'sha256:' + 'a'.repeat(64),
+        memoryTierMiB: 4096,
+        revision: 1,
+      }),
+    });
+    const fullAndCorrupt = await fullAndCorruptEvaluator({
+      candidate: {
+        organizationId: ORG_ID,
+        workspaceId: WORKSPACE_ID,
+        ownerId: OWNER_ID,
+        threadId: randomUUID(),
+        runId: RUN_ID,
+      } as unknown as DEntryNativeRunCandidate,
+      scope: {
+        organizationId: ORG_ID,
+        workspaceId: WORKSPACE_ID,
+        personId: OWNER_ID,
+        vmId: randomUUID(),
+        vmInstanceId: randomUUID(),
+        leaseEpoch: 1,
+        employeeInstanceId: EMPLOYEE_ID,
+        employeeRelease: randomUUID(),
+      },
+      files: [
+        makeFile(
+          '/work/report-200.md',
+          Buffer.from(twoHundredDois),
+          'markdown',
+        ),
+        makeFile(
+          '/work/corrupt-extra.zip',
+          Buffer.from('broken-zip-payload'),
+          'zip',
+        ),
+      ],
+      sql: {} as never,
+      signal: new AbortController().signal,
+    });
+    expect(fullAndCorrupt?.verdict).toBe('warn');
+    expect(fullAndCorrupt?.citationSummary.entries).toHaveLength(200);
+    expect(fullAndCorrupt?.citationSummary.totalCitations).toBe(200);
+    expect(fullAndCorrupt?.citationSummary.verifiedCount).toBe(199);
+    expect(fullAndCorrupt?.citationSummary.warnCount).toBe(1);
+    expect(
+      fullAndCorrupt?.citationSummary.warningIds.some((id) =>
+        id.startsWith('warn:archive:'),
+      ),
+    ).toBe(true);
+    expect(() =>
+      ScienceGateEvaluationSchema.parse(fullAndCorrupt),
+    ).not.toThrow();
+
+    // Regression [P1-2]: Long citation ID (>120 chars) hitting batch budget timeout
+    // MUST clamp entry.id and warningId to <= 120 chars and pass ScienceGateEvaluationSchema!
+    const longDoi = `10.1016/${'a'.repeat(145)}`;
+    const budgetVerifier = createCitationL1Verifier({
+      retractionWatchReader: createInMemoryRetractionWatchReader([]),
+      batchBudgetMs: 1,
+      fetcher: async () => {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        return { kind: 'timeout' };
+      },
+    });
+    const budgetEvaluator = createDeliveryScienceGateEvaluator({
+      verifier: budgetVerifier,
+      onMetric: () => {},
+      readPackState: async () => ({
+        enabled: true,
+        packId: MATERIALS_SCIENCE_PACK_ID,
+        packVersion: '1.0.0',
+        releaseDigest: 'sha256:' + 'a'.repeat(64),
+        memoryTierMiB: 4096,
+        revision: 1,
+      }),
+    });
+    const budgetResult = await budgetEvaluator({
+      candidate: {
+        organizationId: ORG_ID,
+        workspaceId: WORKSPACE_ID,
+        ownerId: OWNER_ID,
+        threadId: randomUUID(),
+        runId: RUN_ID,
+      } as unknown as DEntryNativeRunCandidate,
+      scope: {
+        organizationId: ORG_ID,
+        workspaceId: WORKSPACE_ID,
+        personId: OWNER_ID,
+        vmId: randomUUID(),
+        vmInstanceId: randomUUID(),
+        leaseEpoch: 1,
+        employeeInstanceId: EMPLOYEE_ID,
+        employeeRelease: randomUUID(),
+      },
+      files: [
+        makeFile(
+          `/work/${'nested-dir-'.repeat(14)}long-budget.md`,
+          Buffer.from(
+            `Primary: doi:${longDoi}\nSecondary: doi:10.1016/${'b'.repeat(145)}\n`,
+          ),
+          'markdown',
+        ),
+      ],
+      sql: {} as never,
+      signal: new AbortController().signal,
+    });
+    expect(budgetResult?.verdict).toBe('warn');
+    expect(budgetResult?.citationSummary.totalCitations).toBe(2);
+    for (const entry of budgetResult?.citationSummary.entries ?? []) {
+      expect(entry.id.length).toBeLessThanOrEqual(120);
+    }
+    for (const wid of budgetResult?.citationSummary.warningIds ?? []) {
+      expect(wid.length).toBeLessThanOrEqual(120);
+    }
+    expect(() => ScienceGateEvaluationSchema.parse(budgetResult)).not.toThrow();
+
+    // Direct verifier check: caller-supplied 150-char ID hitting budget timeout
+    // MUST clamp entry.id <= 120 and validate against ScienceGateEvaluationSchema.
+    const directBudget = await budgetVerifier.verifyBatch(
+      [
+        { id: 'c'.repeat(150), doi: longDoi },
+        { id: 'd'.repeat(150), doi: `10.1016/${'e'.repeat(145)}` },
+      ],
+      new AbortController().signal,
+    );
+    expect(directBudget.verdict).toBe('warn');
+    for (const entry of directBudget.summary.entries) {
+      expect(entry.id.length).toBeLessThanOrEqual(120);
+    }
+    for (const wid of directBudget.summary.warningIds) {
+      expect(wid.length).toBeLessThanOrEqual(120);
+    }
+    expect(() =>
+      ScienceGateEvaluationSchema.parse({
+        packId: MATERIALS_SCIENCE_PACK_ID,
+        packVersion: '1.0.0',
+        manifestType: 'research-report-delivery',
+        inputTreeDigest: `sha256:${'0'.repeat(64)}`,
+        outputTreeDigest: `sha256:${'1'.repeat(64)}`,
+        verdict: directBudget.verdict,
+        citationSummary: directBudget.summary,
+        envLock: {},
+      }),
+    ).not.toThrow();
   });
 });

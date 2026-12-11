@@ -451,6 +451,26 @@ function toReceiptDetailFromJoined(
 }
 
 /**
+ * Fast O(1), zero-lock PK lookup checking whether `allrice.materials-science`
+ * is enabled for an organization (used once at VM adapter preparation; every
+ * host Materials Project proxy request STILL re-verifies org + employee opt-out
+ * state in real time before and after fetching).
+ */
+export async function isOrganizationMaterialsSciencePackEnabled(
+  organizationIdInput: string,
+  sql: Sql = getDatabase(),
+): Promise<boolean> {
+  const organizationId = UuidSchema.parse(organizationIdInput).toLowerCase();
+  const [row] = await sql<{ enabled: boolean }[]>`
+    select enabled
+    from allrice_organization_industry_packs
+    where organization_id = ${organizationId}
+      and pack_id = ${MATERIALS_SCIENCE_PACK_ID}
+    limit 1`;
+  return row?.enabled === true;
+}
+
+/**
  * Single O(1) indexed lookup verifying whether `allrice.materials-science` is
  * enabled for the organization and not opted out for the employee instance.
  * Takes zero locks when `lockForWrite` is false (default).

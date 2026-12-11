@@ -3847,6 +3847,7 @@ export async function installAccountEmployeeTools(
   });
   return {
     admitMemoryTools: registry.admitMemoryTools,
+    admitScienceProxyTool: registry.admitScienceProxyTool,
     prepareTeamModelRequest,
     hasManagedWebSearch: registry.hasManagedWebSearch,
   };
