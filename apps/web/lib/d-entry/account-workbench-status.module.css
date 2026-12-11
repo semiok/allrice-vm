@@ -1,0 +1,80 @@
+.reconnectSurface {
+  display: grid;
+  place-items: center;
+  position: fixed;
+  inset: 0;
+  z-index: 2147483647;
+  box-sizing: border-box;
+  margin: 0;
+  padding: var(--ar-space-6);
+  color: var(--dsw-alias-label-primary);
+  background: var(--dsw-alias-bg-base);
+}
+
+.waitCard {
+  max-width: 360px;
+  text-align: center;
+}
+
+.waitIndicator {
+  display: grid;
+  place-items: center;
+  height: 36px;
+  margin-block-end: var(--ar-space-4);
+  color: var(--dsw-alias-label-tertiary);
+}
+
+.waitTitle {
+  margin: 0 0 var(--ar-space-2);
+  font: var(--ar-font-title);
+  color: var(--dsw-alias-label-primary);
+}
+
+.waitDescription {
+  margin: 0;
+  font: var(--ar-font-body);
+  color: var(--dsw-alias-label-secondary);
+}
+
+.spinner {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2.33;
+  stroke-linecap: round;
+  transform-origin: center;
+  animation: reconnect-spin 1.5s linear infinite;
+}
+
+.track {
+  opacity: 0.25;
+}
+
+.arc {
+  stroke-dasharray: 13.93 100;
+  animation: reconnect-sweep 1.5s ease-in-out infinite;
+}
+
+@keyframes reconnect-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes reconnect-sweep {
+  50% {
+    stroke-dasharray: 27.85 100;
+    stroke-dashoffset: -6.96;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .spinner,
+  .arc {
+    animation: none;
+  }
+
+  .arc {
+    stroke-dasharray: 20.89 100;
+    stroke-dashoffset: -3.48;
+  }
+}

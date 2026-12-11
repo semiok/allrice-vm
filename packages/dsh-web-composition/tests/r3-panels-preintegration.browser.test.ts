@@ -557,18 +557,16 @@ suite('R3 preintegration through the installed workbench', () => {
             .toBe('true');
         };
 
+        const buttons = entries.getByRole('button');
+        await buttons.last().waitFor();
+        expect(
+          await buttons.evaluateAll((rows) =>
+            rows.map((row) => row.getAttribute('aria-label')?.split('，')[0]),
+          ),
+        ).toEqual(labels);
         if (mobile) {
-          expect(await entries.isVisible()).toBe(false);
           await corner.click();
           for (const label of labels) await card(label).waitFor();
-        } else {
-          const buttons = entries.getByRole('button');
-          await buttons.last().waitFor();
-          expect(
-            await buttons.evaluateAll((rows) =>
-              rows.map((row) => row.getAttribute('aria-label')?.split('，')[0]),
-            ),
-          ).toEqual(labels);
         }
         await shot('entries');
         const file = data.references[1]!;
@@ -650,7 +648,7 @@ suite('R3 preintegration through the installed workbench', () => {
           .getByRole('button', { name: '设置', exact: true });
         if (!(await settingsTrigger.isVisible()))
           await page
-            .getByRole('button', { name: '打开侧边栏', exact: true })
+            .getByRole('button', { name: '展开侧边栏', exact: true })
             .click();
         const settings = page.getByRole('dialog', {
           name: '设置',
@@ -660,10 +658,14 @@ suite('R3 preintegration through the installed workbench', () => {
         await settings.waitFor();
         await page.keyboard.press('Escape');
         await settings.waitFor({ state: 'hidden' });
-        await page
+        const automationsTrigger = page
           .locator('#chat-sidebar')
-          .getByRole('button', { name: '自动化任务', exact: true })
-          .click();
+          .getByRole('button', { name: '自动化任务', exact: true });
+        if (!(await automationsTrigger.isVisible()))
+          await page
+            .getByRole('button', { name: '展开侧边栏', exact: true })
+            .click();
+        await automationsTrigger.click();
         await page
           .getByText('还没有自动化任务，在会话中创建的任务会显示在这里', {
             exact: true,
@@ -672,7 +674,7 @@ suite('R3 preintegration through the installed workbench', () => {
         await shot('schedule');
         if (!(await settingsTrigger.isVisible()))
           await page
-            .getByRole('button', { name: '打开侧边栏', exact: true })
+            .getByRole('button', { name: '展开侧边栏', exact: true })
             .click();
         await settingsTrigger.click();
         await settings.waitFor();

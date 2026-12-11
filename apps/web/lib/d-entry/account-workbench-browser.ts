@@ -54,7 +54,8 @@ import {
   publishScheduleDirectory,
   scheduleManagerSignal,
 } from './schedule-directory';
-import './account-workbench-status.css';
+import statusCss from './account-workbench-status.module.css';
+import { createAccountWaitOverlay } from './account-workbench-loading';
 import { saveAccountSelection } from './account-selection';
 import { createAccountWorkbenchTiming } from './account-workbench-timing';
 
@@ -884,10 +885,21 @@ export function createAccountWorkbenchBrowser(
       invalidateStartupReadRpcs();
       businessReads.abort();
       invalidateDelegationReads();
-      const status = document.createElement('p');
-      status.setAttribute('data-allrice-account-reconnect-status', '');
-      status.setAttribute('role', 'status');
-      status.textContent = '正在重新连接';
+      const status = createAccountWaitOverlay(document, {
+        title: '正在重新连接…',
+        description: '准备好后会自动继续。',
+        reconnect: true,
+        classes: {
+          surface: statusCss.reconnectSurface,
+          card: statusCss.waitCard,
+          indicator: statusCss.waitIndicator,
+          spinner: statusCss.spinner,
+          track: statusCss.track,
+          arc: statusCss.arc,
+          title: statusCss.waitTitle,
+          description: statusCss.waitDescription,
+        },
+      });
       const hidden = new Map<
         HTMLElement,
         { display: string; priority: string; inert: boolean }

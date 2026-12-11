@@ -314,12 +314,11 @@ return module.exports.createCarrierProbe(require);
     });
     const openCapability = async () => {
       if (await launcher.isVisible()) return;
-      if (width < 768) {
-        const expand = workbench.getByRole('button', {
-          name: '打开右侧边栏',
-          exact: true,
-        });
-        if (await expand.isVisible()) await expand.click();
+      const expand = workbench.getByRole('button', {
+        name: '打开右侧边栏',
+        exact: true,
+      });
+      if (width < 768 && !(await expand.isVisible())) {
         const entry = workbench.getByRole('button').filter({
           has: workbench.locator('strong').filter({ hasText: /^能力$/ }),
         });

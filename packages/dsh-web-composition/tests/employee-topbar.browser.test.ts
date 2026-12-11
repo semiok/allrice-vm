@@ -135,10 +135,6 @@ suite('installed employee topbar and native Start', () => {
         label,
       );
   };
-  const fourHidden = async () => {
-    expect(await entries().isVisible()).toBe(false);
-    expect(await entries().getByRole('button').count()).toBe(0);
-  };
   const nativeHeader = async (text: string, width: number) => {
     const current = title(text);
     await current.waitFor();
@@ -304,15 +300,28 @@ suite('installed employee topbar and native Start', () => {
     }
   });
 
-  for (const width of [1440, 390])
+  for (const viewport of [
+    { width: 1440, height: 1000 },
+    { width: 390, height: 844 },
+    { width: 740, height: 360 },
+  ])
     for (const theme of ['light', 'dark'] as const) {
-      it(`keeps controls in native order, opens Start, switches panels and returns closed ${width} ${theme}`, async () => {
-        const mobile = width <= 760;
-        await page.setViewportSize({ width, height: 1000 });
+      it(`keeps controls in native order, opens Start, switches panels and returns closed ${viewport.width}x${viewport.height} ${theme}`, async () => {
+        const { width, height } = viewport;
+        const mobile = width < 768;
+        await page.setViewportSize({ width, height });
         await command('setTheme', theme);
         await settle(page);
         await command('renameSession', shortTitle);
         await nativeHeader(shortTitle, width);
+        const headerMetrics = await page
+          .locator('header[data-window-drag]')
+          .evaluate((node) => ({
+            top: node.getBoundingClientRect().top,
+            borderBottomWidth: getComputedStyle(node).borderBottomWidth,
+          }));
+        expect(headerMetrics.top).toBe(0);
+        expect(headerMetrics.borderBottomWidth).toBe('1px');
         const shortMetrics = await title(shortTitle).evaluate((node) => ({
           clientWidth: node.clientWidth,
           scrollWidth: node.scrollWidth,
@@ -352,38 +361,48 @@ suite('installed employee topbar and native Start', () => {
         await command('renameSession', shortTitle);
         await nativeHeader(shortTitle, width);
         await writeFile(
-          join(artifacts, `title-geometry-${width}-${theme}.json`),
+          join(artifacts, `title-geometry-${width}x${height}-${theme}.json`),
           JSON.stringify({ shortMetrics, longMetrics }, null, 2),
         );
         expect(await page.getByText('标准模式', { exact: true }).count()).toBe(
           0,
         );
-        if (mobile) await fourHidden();
-        else {
-          await fourVisible();
-          const launchers = entries().getByRole('button');
-          expect((await launchers.all()).length).toBe(4);
-          expect(
-            (
-              await launchers.evaluateAll((nodes) =>
-                nodes.map((node) => node.getAttribute('aria-label')),
-              )
-            ).map((label) => label?.split('，')[0]),
-          ).toEqual(labels);
-          const countBox = (await catalog().boundingBox())!,
-            firstBox = (await launchers.first().boundingBox())!,
-            lastBox = (await launchers.last().boundingBox())!,
-            cornerBox = (await corner().boundingBox())!;
-          expect(countBox.x + countBox.width).toBeLessThanOrEqual(firstBox.x);
-          expect(lastBox.x + lastBox.width).toBeLessThanOrEqual(cornerBox.x);
-        }
+        await fourVisible();
+        const launchers = entries().getByRole('button');
+        expect((await launchers.all()).length).toBe(4);
+        expect(
+          (
+            await launchers.evaluateAll((nodes) =>
+              nodes.map((node) => node.getAttribute('aria-label')),
+            )
+          ).map((label) => label?.split('，')[0]),
+        ).toEqual(labels);
+        const countBox = (await catalog().boundingBox())!,
+          firstBox = (await launchers.first().boundingBox())!,
+          lastBox = (await launchers.last().boundingBox())!,
+          cornerBox = (await corner().boundingBox())!;
+        expect(countBox.x + countBox.width).toBeLessThanOrEqual(firstBox.x);
+        expect(lastBox.x + lastBox.width).toBeLessThanOrEqual(cornerBox.x);
         await catalog().click();
         const tree = page.getByRole('tree', { name: '子智能体会话' });
         await tree.waitFor();
         await page.keyboard.press('Escape');
         await tree.waitFor({ state: 'hidden' });
-        await shot(`topbar-closed-${width}-${theme}`);
+        await shot(`topbar-closed-${width}x${height}-${theme}`);
         await openStart();
+        const stripMetrics = await right()
+          .locator('[data-dockkit-strip]')
+          .first()
+          .evaluate((strip) => ({
+            height: Math.round(strip.getBoundingClientRect().height),
+            bottom: Math.round(strip.getBoundingClientRect().bottom),
+            borderBottomWidth: getComputedStyle(strip).borderBottomWidth,
+          }));
+        expect(stripMetrics).toEqual({
+          height: 38,
+          bottom: 38,
+          borderBottomWidth: '1px',
+        });
         const cards = right()
           .getByRole('button')
           .filter({ has: page.locator('strong') });
@@ -398,7 +417,7 @@ suite('installed employee topbar and native Start', () => {
         expect(
           await page.getByRole('button', { name: /新建终端/ }).count(),
         ).toBe(0);
-        await shot(`start-${width}-${theme}`);
+        await shot(`start-${width}x${height}-${theme}`);
         for (const [index, kind] of kinds.entries()) {
           if (index > 0) {
             await collapse();
@@ -412,7 +431,8 @@ suite('installed employee topbar and native Start', () => {
             kind,
           );
           await tab(labels[index]!).waitFor();
-          if (index === 0) await shot(`topbar-open-${width}-${theme}`);
+          if (index === 0)
+            await shot(`topbar-open-${width}x${height}-${theme}`);
         }
         expect(
           await right()
@@ -427,8 +447,7 @@ suite('installed employee topbar and native Start', () => {
             .getByRole('button', { name: '收起右侧边栏', exact: true })
             .count(),
         ).toBe(1);
-        if (mobile) await fourHidden();
-        else {
+        if (!mobile) {
           await fourVisible();
           for (const [index, kind] of kinds.entries()) {
             await entries()
@@ -446,10 +465,21 @@ suite('installed employee topbar and native Start', () => {
           }
         }
         await collapse();
+        await fourVisible();
+        await nativeHeader(shortTitle, width);
         if (mobile) {
-          await fourHidden();
-          await nativeHeader(shortTitle, width);
-        } else await fourVisible();
+          // Clicking any of the four topbar entries directly on mobile opens its pane.
+          await entries()
+            .getByRole('button', { name: /^记忆(?:，|$)/ })
+            .click();
+          await page.waitForFunction(
+            () =>
+              window.__allricePanelsIntegration!.evidence().activeKind ===
+              'allrice-employee-panels.experience',
+          );
+          await collapse();
+          await fourVisible();
+        }
         await openStart(); // Reopening after a selected business tab must be Start.
         await collapse();
         expect(
@@ -460,6 +490,57 @@ suite('installed employee topbar and native Start', () => {
         expect(runtimeErrors).toEqual([]);
       });
     }
+
+  it('pins the chat header at top=0 while scrolling a long transcript at 390x844', async () => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await command('setTheme', 'light');
+    await settle(page);
+    await command('renameSession', shortTitle);
+    await fourVisible();
+    try {
+      // Inject a tall spacer inside the message scroller so scrollTop > 400 exercises real scroll lock.
+      const scrolled = await page.evaluate(() => {
+        const scroller = document.querySelector<HTMLElement>(
+          '[data-conversation-content] > [data-conversation-scroll]',
+        );
+        if (!scroller) return null;
+        const spacer = document.createElement('div');
+        spacer.dataset.stickyScrollProbe = '';
+        spacer.style.height = '1800px';
+        spacer.style.flexShrink = '0';
+        scroller.prepend(spacer);
+        scroller.scrollTop = 600;
+        const header = document.querySelector<HTMLElement>(
+          'header[data-window-drag]',
+        );
+        const headerRect = header?.getBoundingClientRect();
+        return {
+          scrollerTop: scroller.scrollTop,
+          docScrollTop: document.documentElement.scrollTop,
+          overflowX: document.documentElement.scrollWidth > window.innerWidth,
+          headerTop: headerRect?.top ?? -1,
+          headerBorderBottom: header
+            ? getComputedStyle(header).borderBottomWidth
+            : '',
+        };
+      });
+      expect(scrolled).toEqual({
+        scrollerTop: 600,
+        docScrollTop: 0,
+        overflowX: false,
+        headerTop: 0,
+        headerBorderBottom: '1px',
+      });
+      await fourVisible();
+      await reachable(corner(), '原生侧栏总开关');
+      await shot('topbar-sticky-scrolled-390-light');
+      expect(runtimeErrors).toEqual([]);
+    } finally {
+      await page.evaluate(() => {
+        document.querySelector('[data-sticky-scroll-probe]')?.remove();
+      });
+    }
+  });
 
   it('preserves the native catalog trailing arrow and opens the same read-only right child', async () => {
     await page

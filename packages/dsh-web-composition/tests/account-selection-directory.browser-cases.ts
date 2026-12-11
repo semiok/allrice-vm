@@ -1028,7 +1028,10 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             });
           });
           const sidebar = page.locator('#chat-sidebar');
-          const expand = sidebar.getByRole('button', { name: '展开侧边栏' });
+          const expand = page.getByRole('button', {
+            name: '展开侧边栏',
+            exact: true,
+          });
           if (await expand.isVisible()) await expand.click();
           const colleague = sidebar.getByRole('region', {
             name: name.b,
@@ -1094,11 +1097,23 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           await expect
             .poll(() => page.evaluate(() => window.__f0.selection().thread))
             .toBe(next.root.threadId);
-          await sidebar
-            .getByRole('button', {
-              name: sidebarState === 'reopened' ? '收起侧边栏' : '展开侧边栏',
-            })
-            .waitFor();
+          if (sidebarState === 'reopened') {
+            await sidebar.getByRole('button', { name: '收起侧边栏' }).waitFor();
+          } else {
+            await expect
+              .poll(() =>
+                sidebar.evaluate(
+                  (node) =>
+                    node.hasAttribute('data-mobile-hidden') &&
+                    node.getAttribute('aria-modal') === null,
+                ),
+              )
+              .toBe(true);
+            await sidebar
+              .getByRole('button', { name: '收起侧边栏' })
+              .waitFor({ state: 'hidden' });
+            await expand.waitFor();
+          }
         } finally {
           allowDirectory.resolve();
           allowSelection.resolve();
@@ -1272,11 +1287,42 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           );
           await page.evaluate(() => window.__f0Document.reconnect());
           await status;
+          const reconnectOverlay = page.locator(
+            '[data-allrice-account-reconnect-status]',
+          );
+          expect(await reconnectOverlay.isVisible()).toBe(true);
           expect(
-            await page
-              .locator('[data-allrice-account-reconnect-status]')
+            await reconnectOverlay.getAttribute(
+              'data-allrice-account-wait-surface',
+            ),
+          ).toBe('');
+          expect(
+            await reconnectOverlay
+              .locator('svg.allrice-loading-spinner')
               .isVisible(),
           ).toBe(true);
+          expect(await reconnectOverlay.locator('h1').textContent()).toBe(
+            '正在重新连接…',
+          );
+          expect(await reconnectOverlay.locator('p').textContent()).toBe(
+            '准备好后会自动继续。',
+          );
+          expect(
+            await page
+              .getByRole('status')
+              .filter({ hasText: '正在重新连接' })
+              .isVisible(),
+          ).toBe(true);
+          if (
+            process.env.ALLRICE_COMPOSITION_TEST_ARTIFACT_DIR ||
+            process.env.ALLRICE_RUN_MOBILE_SCREENSHOTS
+          ) {
+            const dir = await createBrowserArtifacts();
+            console.info('Reconnect overlay Chromium evidence:', dir);
+            await page.screenshot({
+              path: join(dir, 'reconnect-overlay.png'),
+            });
+          }
           await page.evaluate(
             (directory) => window.__f0Document.admitReplacement(directory),
             bootstrap.directory,

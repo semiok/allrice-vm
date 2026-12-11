@@ -18,11 +18,7 @@ import { employeeDetailsFixture } from '../../../apps/web/test/employee-details-
 import { documentSession, processSession } from './native-history.mjs';
 import { createBrowserArtifacts } from './browser-artifacts';
 import { createSidebarFixtureData } from './fixtures/sidebar-data.mjs';
-import {
-  compareSidebarPixels,
-  matchesRasterEdges,
-  type RasterEdgeBudget,
-} from './sidebar-pixels';
+import { compareSidebarPixels } from './sidebar-pixels';
 import {
   sidebarBaselineHead,
   writeLegacySidebarBaseline,
@@ -264,36 +260,6 @@ const sidebarGeometry = (view: Page, selector = '#chat-sidebar') =>
   }, avatarSelector);
 
 type SidebarGeometry = Awaited<ReturnType<typeof sidebarGeometry>>;
-
-function previewAvatarEdges(before: SidebarGeometry, after: SidebarGeometry) {
-  const root = before.root?.rect;
-  const actualRoot = after.root?.rect;
-  if (!root || root.x !== actualRoot?.x || root.y !== actualRoot.y) return [];
-  const rectangles: RasterEdgeBudget['rectangles'][number][] = [];
-  for (const [index, { avatar }] of before.groups.entries()) {
-    const actual = after.groups[index]?.avatar;
-    if (
-      !avatar ||
-      !actual ||
-      avatar.backgroundImage !== 'none' ||
-      actual.backgroundImage !== 'none' ||
-      avatar.borderRadius !== '10px' ||
-      actual.borderRadius !== avatar.borderRadius ||
-      actual.backgroundColor !== avatar.backgroundColor ||
-      actual.leafText !== avatar.leafText ||
-      avatar.rect.width !== 36 ||
-      avatar.rect.height !== 36 ||
-      JSON.stringify(avatar.rect) !== JSON.stringify(actual.rect)
-    )
-      return [];
-    const x = avatar.rect.x - root.x;
-    const y = avatar.rect.y - root.y;
-    if (!Number.isInteger(x) || !Number.isInteger(y)) return [];
-    // Bound the allowance to the two 6×5 strips seen in the original captures.
-    rectangles.push([x, y + 1, x + 5, y + 5], [x, y + 30, x + 5, y + 34]);
-  }
-  return [{ rectangles, maxPixels: 29, maxRgbDelta: 1 }];
-}
 
 const sidebarVisualDifferences = (
   before: SidebarGeometry,
@@ -831,7 +797,7 @@ suite('real AllRice sidebar in installed native profiles', () => {
     ).toEqual([workspace.workspaceId, workspace.workspaceId]);
   });
 
-  it('keeps the mobile create dialog focused when opened from the collapsed rail', async () => {
+  it('keeps the mobile create dialog focused when opened from the View B sidebar page', async () => {
     personalCreationPage = page;
     const workspace = {
       organizationId: randomUUID(),
@@ -846,11 +812,16 @@ suite('real AllRice sidebar in installed native profiles', () => {
     const dialog = page.getByRole('dialog', { name: '创建 AI 员工' });
     await page.setViewportSize({ width: 390, height: 900 });
     try {
-      // The native layout collapses after measuring the new viewport width.
-      await sidebar
-        .getByRole('button', { name: '展开侧边栏', exact: true })
-        .waitFor({ state: 'visible', timeout: 3000 });
+      // View A hides the narrow rail; the header leading `=` button opens View B.
+      const menuTrigger = page.getByRole('button', {
+        name: '展开侧边栏',
+        exact: true,
+      });
+      await menuTrigger.waitFor({ state: 'visible', timeout: 3000 });
       expect(await sidebar.getAttribute('aria-modal')).toBeNull();
+      expect(await sidebar.getAttribute('data-mobile-hidden')).toBe('');
+      await menuTrigger.click({ timeout: 3000 });
+      await expect.poll(() => sidebar.getAttribute('aria-modal')).toBe('true');
       await sidebar
         .getByRole('button', { name: '创建员工', exact: true })
         .click({ timeout: 3000 });
@@ -1704,7 +1675,7 @@ suite('real AllRice sidebar in installed native profiles', () => {
     );
   }, 60_000);
 
-  it('replays identical Frame/View data in light/dark at 1440/390 and keeps mobile keyboard focus bounded', async () => {
+  it('replays identical Frame/View data in light/dark at 1440 and enforces the 390px two-page contract with bounded focus', async () => {
     await mkdir(artifacts, { recursive: true });
     const comparisons: {
       width: number;
@@ -1714,265 +1685,367 @@ suite('real AllRice sidebar in installed native profiles', () => {
       pixels: ReturnType<typeof compareSidebarPixels>;
       referenceAvatarRasterization: boolean;
     }[] = [];
-    for (const width of [1440, 390])
-      for (const theme of ['light', 'dark'] as const) {
-        await page.setViewportSize({ width, height: 1000 });
-        await page.evaluate(
-          (mode) => window.__allriceSidebarTest!.setTheme(mode),
-          theme,
-        );
-        if (width === 390) {
-          await page
-            .getByRole('button', { name: '展开侧边栏', exact: true })
-            .click();
-          await page
-            .getByRole('dialog', { name: '任务与历史', exact: true })
-            .waitFor();
-        }
-        await prepareSidebarCapture(page);
-        expect
-          .soft(
-            await page.evaluate(
-              () => document.documentElement.scrollWidth > innerWidth,
-            ),
-          )
-          .toBe(false);
-        const nativeFrame = page.locator('#chat-sidebar');
-        const frameBox = await nativeFrame.boundingBox();
-        const native = nativeFrame.locator(':scope > div').last();
-        const box = await native.boundingBox();
-        const baseUrl = new URL(legacyUrl);
-        baseUrl.searchParams.set('theme', theme);
-        // sidebarWidth is the containing column's border-box budget. Passing
-        // the inner width would subtract the Frame's 1px border a second time.
-        baseUrl.searchParams.set('sidebarWidth', String(frameBox!.width));
-        await legacy.setViewportSize({ width, height: 1000 });
-        await legacy.goto(baseUrl.href);
-        await legacy.locator('#chat-sidebar').waitFor();
-        await settle(legacy);
-        const old = legacy.locator('#chat-sidebar > div').last();
-        const capturePair = async (state: 'preview' | 'expanded') => {
-          await prepareSidebarCapture(page);
-          await prepareSidebarCapture(legacy);
-          const current = await sidebarGeometry(page),
-            previous = await sidebarGeometry(legacy);
-          await appendFile(
-            join(artifacts, 'sidebar-geometry.jsonl'),
-            `${JSON.stringify({
-              width,
-              theme,
-              phase:
-                state === 'preview' ? 'pinned-base' : 'pinned-base-expanded',
-              measuredNative: { frame: frameBox, root: box },
-              native: current,
-              legacy: previous,
-            })}\n`,
-          );
-          const suffix = `${state === 'expanded' ? 'expanded-' : ''}${width}-${theme}`;
-          const actual = await native.screenshot({
-            animations: 'disabled',
-            path: join(artifacts, `native-${suffix}.png`),
-          });
-          const expected = await old.screenshot({
-            animations: 'disabled',
-            path: join(artifacts, `base3x-${suffix}.png`),
-          });
-          const geometryDifferences = sidebarVisualDifferences(
-            previous,
-            current,
-          );
-          const pixels = compareSidebarPixels(expected, actual);
-          // #23 and main run 45810403193 isolated rounding differences to
-          // the same avatar corners in compact previews in both themes.
-          const compactPreview = width === 390 && state === 'preview';
-          const referenceAvatarRasterization =
-            process.platform === 'linux' &&
-            browser.version() === '151.0.7922.34' &&
-            compactPreview &&
-            current.document.dpr === 1 &&
-            previous.document.dpr === 1 &&
-            geometryDifferences.length === 0 &&
-            pixels.dimensionsMatch &&
-            pixels.expected.width === 352 &&
-            pixels.expected.height === 1000 &&
-            pixels.changedPixels !== 0 &&
-            matchesRasterEdges(
-              expected,
-              actual,
-              previewAvatarEdges(previous, current),
-            );
-          const comparison = {
-            width,
-            theme,
-            state,
-            geometryDifferences,
-            pixels,
-            referenceAvatarRasterization,
-          };
-          comparisons.push(comparison);
-          // Preserve all four screens before the final zero-pixel assertion.
-          await appendFile(
-            join(artifacts, 'sidebar-visual-comparison.jsonl'),
-            `${JSON.stringify(comparison)}\n`,
-          );
-          if (compactPreview && theme === 'light') {
-            const edges = previewAvatarEdges(previous, current);
-            expect
-              .soft(edges.flatMap(({ rectangles }) => rectangles))
-              .toHaveLength(6);
-            // The screenshot-only style keeps the avatar boxes in place and
-            // tests the pixel gate against a visible change on the same edges.
-            const squareAvatars = await native.screenshot({
-              animations: 'disabled',
-              style: `#chat-sidebar ${avatarSelector} { border-radius: 0 !important; }`,
-            });
-            expect
-              .soft(compareSidebarPixels(actual, squareAvatars).dimensionsMatch)
-              .toBe(true);
-            expect
-              .soft(matchesRasterEdges(actual, squareAvatars, edges))
-              .toBe(false);
-          }
-          return { current, previous };
-        };
-        const { current, previous } = await capturePair('preview');
-        await page.screenshot({
-          animations: 'disabled',
-          path: join(artifacts, `native-page-${width}-${theme}.png`),
-          fullPage: true,
-        });
-        await legacy.screenshot({
-          animations: 'disabled',
-          path: join(artifacts, `base3x-page-${width}-${theme}.png`),
-          fullPage: true,
-        });
-        const guards = {
-          width,
-          theme,
-          nativeAnchor: {
-            actual: current.frame!.rect.width,
-            budget: current.anchorBudget,
-          },
-          legacyAnchor: {
-            actual: previous.frame!.rect.width,
-            budget: previous.anchorBudget,
-          },
-          desktopAnchorDifference: current.compact
-            ? null
-            : Math.abs(previous.frame!.rect.width - frameBox!.width),
-          visibleRootDifference: Math.abs(
-            previous.root!.rect.width - box!.width,
+    for (const theme of ['light', 'dark'] as const) {
+      const width = 1440;
+      await page.setViewportSize({ width, height: 1000 });
+      await page.evaluate(
+        (mode) => window.__allriceSidebarTest!.setTheme(mode),
+        theme,
+      );
+      await prepareSidebarCapture(page);
+      expect
+        .soft(
+          await page.evaluate(
+            () => document.documentElement.scrollWidth > innerWidth,
           ),
-        };
-        // Capture both pages and their CSS budgets before any geometry guard.
-        // Soft assertions still fail this test, but preserve all eight pairs.
-        await appendFile(
-          join(artifacts, 'sidebar-width-guards.jsonl'),
-          `${JSON.stringify(guards)}\n`,
-        );
-        expect
-          .soft(
-            Math.abs(
-              guards.nativeAnchor.actual - guards.nativeAnchor.budget.width,
-            ),
-          )
-          .toBeLessThanOrEqual(0.5);
-        expect
-          .soft(
-            Math.abs(
-              guards.legacyAnchor.actual - guards.legacyAnchor.budget.width,
-            ),
-          )
-          .toBeLessThanOrEqual(0.5);
-        if (guards.desktopAnchorDifference !== null)
-          expect.soft(guards.desktopAnchorDifference).toBeLessThanOrEqual(0.5);
-        expect.soft(guards.visibleRootDifference).toBeLessThanOrEqual(0.5);
-        await page.evaluate(
-          (size) => window.__allriceSidebarTest!.baseline(true, size),
-          frameBox!.width,
-        );
-        const baseline = page.locator('[data-sidebar-baseline] #chat-sidebar');
-        await baseline.waitFor();
+        )
+        .toBe(false);
+      // Desktop keeps the leading slot clean (no mobile `=` menu button).
+      expect
+        .soft(
+          await page
+            .locator('[data-conversation-header-leading]')
+            .getByRole('button', { name: '展开侧边栏', exact: true })
+            .count(),
+        )
+        .toBe(0);
+      const nativeFrame = page.locator('#chat-sidebar');
+      const frameBox = await nativeFrame.boundingBox();
+      const native = nativeFrame.locator(':scope > div').last();
+      const box = await native.boundingBox();
+      const baseUrl = new URL(legacyUrl);
+      baseUrl.searchParams.set('theme', theme);
+      // sidebarWidth is the containing column's border-box budget. Passing
+      // the inner width would subtract the Frame's 1px border a second time.
+      baseUrl.searchParams.set('sidebarWidth', String(frameBox!.width));
+      await legacy.setViewportSize({ width, height: 1000 });
+      await legacy.goto(baseUrl.href);
+      await legacy.locator('#chat-sidebar').waitFor();
+      await settle(legacy);
+      const old = legacy.locator('#chat-sidebar > div').last();
+      const capturePair = async (state: 'preview' | 'expanded') => {
+        await prepareSidebarCapture(page);
+        await prepareSidebarCapture(legacy);
+        const current = await sidebarGeometry(page),
+          previous = await sidebarGeometry(legacy);
         await appendFile(
           join(artifacts, 'sidebar-geometry.jsonl'),
           `${JSON.stringify({
             width,
             theme,
-            phase: 'shared-frame',
+            phase: state === 'preview' ? 'pinned-base' : 'pinned-base-expanded',
             measuredNative: { frame: frameBox, root: box },
-            supplementary: await sidebarGeometry(
-              page,
-              '[data-sidebar-baseline] #chat-sidebar',
-            ),
+            native: current,
+            legacy: previous,
           })}\n`,
         );
-        expect
-          .soft(
-            Math.abs((await baseline.boundingBox())!.width - frameBox!.width),
-          )
-          .toBeLessThanOrEqual(0.5);
-        expect
-          .soft(
-            Math.abs(
-              (await baseline.locator(':scope > div').last().boundingBox())!
-                .width - box!.width,
-            ),
-          )
-          .toBeLessThanOrEqual(0.5);
-        await baseline.screenshot({
+        const suffix = `${state === 'expanded' ? 'expanded-' : ''}${width}-${theme}`;
+        const actual = await native.screenshot({
           animations: 'disabled',
-          path: join(artifacts, `shared-frame-baseline-${width}-${theme}.png`),
+          path: join(artifacts, `native-${suffix}.png`),
         });
-        await page.evaluate(() => window.__allriceSidebarTest!.baseline(false));
-        await page
-          .locator('#chat-sidebar')
-          .getByRole('button', { name: /^展开其余/ })
-          .first()
-          .click();
-        await legacy
-          .locator('#chat-sidebar')
-          .getByRole('button', { name: /^展开其余/ })
-          .first()
-          .click();
-        await settle(page);
-        await settle(legacy);
-        expect
-          .soft(await page.locator('[data-row-key^="session:"]').count())
-          .toBeGreaterThan(30);
-        expect
-          .soft(await legacy.locator('[data-row-key^="session:"]').count())
-          .toBeGreaterThan(30);
-        await capturePair('expanded');
-        await page
-          .getByRole('button', { name: '收起更多会话', exact: true })
-          .first()
-          .click();
-        if (width === 390) {
-          const dialog = page.getByRole('dialog', {
-            name: '任务与历史',
-            exact: true,
+        const expected = await old.screenshot({
+          animations: 'disabled',
+          path: join(artifacts, `base3x-${suffix}.png`),
+        });
+        const geometryDifferences = sidebarVisualDifferences(previous, current);
+        const pixels = compareSidebarPixels(expected, actual);
+        const comparison = {
+          width,
+          theme,
+          state,
+          geometryDifferences,
+          pixels,
+          referenceAvatarRasterization: false,
+        };
+        comparisons.push(comparison);
+        // Preserve all four screens before the final zero-pixel assertion.
+        await appendFile(
+          join(artifacts, 'sidebar-visual-comparison.jsonl'),
+          `${JSON.stringify(comparison)}\n`,
+        );
+        if (state === 'preview' && theme === 'light') {
+          // Verify the pixel gate detects a real visual regression on the desktop sidebar.
+          const squareAvatars = await native.screenshot({
+            animations: 'disabled',
+            style: `#chat-sidebar ${avatarSelector} { border-radius: 0 !important; }`,
           });
+          const negativeDiff = compareSidebarPixels(actual, squareAvatars);
+          expect.soft(negativeDiff.dimensionsMatch).toBe(true);
+          expect.soft(negativeDiff.changedPixels).toBeGreaterThan(0);
+        }
+        return { current, previous };
+      };
+      const { current, previous } = await capturePair('preview');
+      await page.screenshot({
+        animations: 'disabled',
+        path: join(artifacts, `native-page-${width}-${theme}.png`),
+        fullPage: true,
+      });
+      await legacy.screenshot({
+        animations: 'disabled',
+        path: join(artifacts, `base3x-page-${width}-${theme}.png`),
+        fullPage: true,
+      });
+      const guards = {
+        width,
+        theme,
+        nativeAnchor: {
+          actual: current.frame!.rect.width,
+          budget: current.anchorBudget,
+        },
+        legacyAnchor: {
+          actual: previous.frame!.rect.width,
+          budget: previous.anchorBudget,
+        },
+        desktopAnchorDifference: Math.abs(
+          previous.frame!.rect.width - frameBox!.width,
+        ),
+        visibleRootDifference: Math.abs(previous.root!.rect.width - box!.width),
+      };
+      // Capture both pages and their CSS budgets before any geometry guard.
+      // Soft assertions still fail this test, but preserve all four desktop pairs.
+      await appendFile(
+        join(artifacts, 'sidebar-width-guards.jsonl'),
+        `${JSON.stringify(guards)}\n`,
+      );
+      expect
+        .soft(
+          Math.abs(
+            guards.nativeAnchor.actual - guards.nativeAnchor.budget.width,
+          ),
+        )
+        .toBeLessThanOrEqual(0.5);
+      expect
+        .soft(
+          Math.abs(
+            guards.legacyAnchor.actual - guards.legacyAnchor.budget.width,
+          ),
+        )
+        .toBeLessThanOrEqual(0.5);
+      expect.soft(guards.desktopAnchorDifference).toBeLessThanOrEqual(0.5);
+      expect.soft(guards.visibleRootDifference).toBeLessThanOrEqual(0.5);
+      await page.evaluate(
+        (size) => window.__allriceSidebarTest!.baseline(true, size),
+        frameBox!.width,
+      );
+      const baseline = page.locator('[data-sidebar-baseline] #chat-sidebar');
+      await baseline.waitFor();
+      await appendFile(
+        join(artifacts, 'sidebar-geometry.jsonl'),
+        `${JSON.stringify({
+          width,
+          theme,
+          phase: 'shared-frame',
+          measuredNative: { frame: frameBox, root: box },
+          supplementary: await sidebarGeometry(
+            page,
+            '[data-sidebar-baseline] #chat-sidebar',
+          ),
+        })}\n`,
+      );
+      expect
+        .soft(Math.abs((await baseline.boundingBox())!.width - frameBox!.width))
+        .toBeLessThanOrEqual(0.5);
+      expect
+        .soft(
+          Math.abs(
+            (await baseline.locator(':scope > div').last().boundingBox())!
+              .width - box!.width,
+          ),
+        )
+        .toBeLessThanOrEqual(0.5);
+      await baseline.screenshot({
+        animations: 'disabled',
+        path: join(artifacts, `shared-frame-baseline-${width}-${theme}.png`),
+      });
+      await page.evaluate(() => window.__allriceSidebarTest!.baseline(false));
+      await page
+        .locator('#chat-sidebar')
+        .getByRole('button', { name: /^展开其余/ })
+        .first()
+        .click();
+      await legacy
+        .locator('#chat-sidebar')
+        .getByRole('button', { name: /^展开其余/ })
+        .first()
+        .click();
+      await settle(page);
+      await settle(legacy);
+      expect
+        .soft(await page.locator('[data-row-key^="session:"]').count())
+        .toBeGreaterThan(30);
+      expect
+        .soft(await legacy.locator('[data-row-key^="session:"]').count())
+        .toBeGreaterThan(30);
+      await capturePair('expanded');
+      await page
+        .getByRole('button', { name: '收起更多会话', exact: true })
+        .first()
+        .click();
+    }
+
+    // 390px mobile two-page contract (View A <-> View B, light & dark).
+    for (const theme of ['light', 'dark'] as const) {
+      await page.setViewportSize({ width: 390, height: 844 });
+      await page.evaluate(
+        (mode) => window.__allriceSidebarTest!.setTheme(mode),
+        theme,
+      );
+      await settle(page);
+
+      // View A: 0px left rail, zero .railItem/.flyout, 0 horizontal overflow, sticky header + `=` trigger.
+      const menuTrigger = page.getByRole('button', {
+        name: '展开侧边栏',
+        exact: true,
+      });
+      await menuTrigger.waitFor({ state: 'visible' });
+      const viewA = await page.evaluate(() => {
+        const sidebar = document.querySelector('#chat-sidebar');
+        const railCol = sidebar?.parentElement;
+        const header = document.querySelector('header[data-window-drag]');
+        const headerRect = header?.getBoundingClientRect();
+        const headerStyle = header ? getComputedStyle(header) : null;
+        return {
+          railColWidth: railCol?.getBoundingClientRect().width ?? -1,
+          mobileHidden: sidebar?.hasAttribute('data-mobile-hidden') ?? false,
+          railItems: document.querySelectorAll('#chat-sidebar [role="tree"]')
+            .length,
+          overflowX: document.documentElement.scrollWidth > window.innerWidth,
+          headerTop: headerRect?.top ?? -1,
+          headerWidth: headerRect?.width ?? -1,
+          headerBorderBottom: headerStyle?.borderBottomWidth ?? '',
+        };
+      });
+      expect.soft(viewA).toEqual({
+        railColWidth: 0,
+        mobileHidden: true,
+        railItems: 0,
+        overflowX: false,
+        headerTop: 0,
+        headerWidth: 390,
+        headerBorderBottom: '1px',
+      });
+      await page.screenshot({
+        animations: 'disabled',
+        path: join(artifacts, `native-mobile-viewA-390-${theme}.png`),
+      });
+
+      // Open View B via `=`.
+      await menuTrigger.focus();
+      await menuTrigger.press('Enter');
+      const dialog = page.getByRole('dialog', {
+        name: '任务与历史',
+        exact: true,
+      });
+      await dialog.waitFor();
+      await settle(page);
+      const viewB = await dialog.evaluate((node) => {
+        const panel = node.querySelector(':scope > div');
+        const rect = panel?.getBoundingClientRect();
+        const style = panel ? getComputedStyle(panel) : null;
+        return {
+          mobilePage: node.hasAttribute('data-mobile-page'),
+          width: Math.round(rect?.width ?? 0),
+          height: Math.round(rect?.height ?? 0),
+          viewportHeight: window.innerHeight,
+          boxShadow: style?.boxShadow ?? '',
+        };
+      });
+      expect.soft(viewB.mobilePage).toBe(true);
+      expect.soft(viewB.width).toBe(390);
+      expect.soft(viewB.height).toBe(viewB.viewportHeight);
+      expect.soft(viewB.boxShadow).toBe('none');
+
+      // View B footer has ONLY the single `设置` button — NO `新建对话` or `返回聊天` capsules.
+      expect
+        .soft(
           await dialog
             .getByRole('button', { name: '设置', exact: true })
-            .focus();
-          await page.keyboard.press('Tab');
-          expect
-            .soft(
-              await page
-                .getByRole('button', { name: '收起侧边栏', exact: true })
-                .evaluate((node) => node === document.activeElement),
-            )
-            .toBe(true);
-          await page.keyboard.press('Escape');
-          expect
-            .soft(
-              await page
-                .getByRole('dialog', { name: '任务与历史', exact: true })
-                .count(),
-            )
-            .toBe(0);
-        }
-      }
+            .isVisible(),
+        )
+        .toBe(true);
+      expect
+        .soft(await dialog.getByRole('button', { name: /新建对话/ }).count())
+        .toBe(0);
+      expect
+        .soft(await dialog.getByRole('button', { name: /返回聊天/ }).count())
+        .toBe(0);
+      expect
+        .soft(await dialog.locator('[data-row-key^="session:"]').count())
+        .toBeGreaterThan(0);
+
+      await page.screenshot({
+        animations: 'disabled',
+        path: join(artifacts, `native-mobile-viewB-390-${theme}.png`),
+      });
+
+      // Expand & collapse extra sessions inside View B.
+      await dialog
+        .getByRole('button', { name: /^展开其余/ })
+        .first()
+        .click();
+      await settle(page);
+      expect
+        .soft(await dialog.locator('[data-row-key^="session:"]').count())
+        .toBeGreaterThan(30);
+      await dialog
+        .getByRole('button', { name: '收起更多会话', exact: true })
+        .first()
+        .click();
+
+      // Tab from the footer `设置` button wraps to the first View B header button, and Shift+Tab wraps back.
+      const firstHeaderButton = dialog.getByRole('button', {
+        name: '查看归档',
+        exact: true,
+      });
+      const settingsButton = dialog.getByRole('button', {
+        name: '设置',
+        exact: true,
+      });
+      await settingsButton.focus();
+      await page.keyboard.press('Tab');
+      expect
+        .soft(
+          await firstHeaderButton.evaluate(
+            (node) => node === document.activeElement,
+          ),
+        )
+        .toBe(true);
+      await page.keyboard.press('Shift+Tab');
+      expect
+        .soft(
+          await settingsButton.evaluate(
+            (node) => node === document.activeElement,
+          ),
+        )
+        .toBe(true);
+
+      // Escape closes View B and restores focus to View A's `=` trigger.
+      await page.keyboard.press('Escape');
+      expect.soft(await dialog.count()).toBe(0);
+      await expect
+        .poll(() =>
+          menuTrigger.evaluate((node) => node === document.activeElement),
+        )
+        .toBe(true);
+
+      // Clicking View B's `×` button also closes back to View A.
+      await menuTrigger.click();
+      await dialog.waitFor();
+      await dialog
+        .getByRole('button', { name: '收起侧边栏', exact: true })
+        .click();
+      expect.soft(await dialog.count()).toBe(0);
+
+      // Clicking a session row inside View B automatically closes back to View A.
+      await menuTrigger.click();
+      await dialog.waitFor();
+      await dialog.locator('[data-row-key^="session:"]').first().click();
+      expect.soft(await dialog.count()).toBe(0);
+    }
+
+    await page.setViewportSize({ width: 1440, height: 1000 });
     await writeFile(
       join(artifacts, 'sidebar-visual-comparison.json'),
       JSON.stringify(
@@ -2004,7 +2077,7 @@ suite('real AllRice sidebar in installed native profiles', () => {
           pixelComparison: pixelTolerance,
           widths: [1440, 390],
           themes: ['light', 'dark'],
-          baseline: `Actual pre-extraction ChatSidebar/EmployeeSidebar/SidebarSettings sources and layout CSS from ${sidebarBaselineHead}; same deterministic sidebar-data.mjs and measured width. Shared-frame image is supplementary current-head container comparison only.`,
+          baseline: `Actual pre-extraction ChatSidebar/EmployeeSidebar/SidebarSettings sources and layout CSS from ${sidebarBaselineHead}; same deterministic sidebar-data.mjs and measured width. Desktop 1440px retains zero-pixel baseline; 390px asserts the V2 Codex two-page contract.`,
           errors,
           legacyRequests,
         },
@@ -2017,16 +2090,15 @@ suite('real AllRice sidebar in installed native profiles', () => {
       `<!doctype html><meta charset="utf-8"><title>MET-276 真实侧栏对照</title>
 <style>body{font:16px system-ui;margin:24px;background:#f3f4f6;color:#111}main{display:flex;gap:24px;align-items:flex-start}img{max-width:100%;border:1px solid #bbb}section{min-width:0}p{max-width:900px}select{font:inherit;margin:12px}</style>
 <h1>MET-276 真实 AllRice Frame/View → 原生 sidebar</h1>
-<p>待主线逐屏复核。两侧使用同一 sidebar-data.mjs 合成数据、固定时间、DPR1、减少动态效果、相同鼠标/焦点状态和实测相同宽度。左侧真实旧 ChatSidebar 及 main.frame/shell 从固定 base ${sidebarBaselineHead} 编译，源码哈希保存在 legacy-base-sources.json。逐项几何差异、像素读数和旧参考图头像边缘容差见 <a href="sidebar-visual-comparison.json">对比记录</a>。正式 SSO、同 origin 员工草稿隔离、跨根附件/scroll 仍未接通。</p>
-<label>画布<select id="width"><option>1440</option><option>390</option></select></label><label>主题<select id="theme"><option>light</option><option>dark</option></select></label>
+<p>桌面 1440px 保持与固定 base ${sidebarBaselineHead} 的零像素对照；390px 验证 V2 Codex 双页切换（View A 全宽聊天 + View B 全屏侧边栏，底部仅保留单一「设置」入口）。</p>
+<label>主题<select id="theme"><option>light</option><option>dark</option></select></label>
 <label>列表<select id="expanded"><option value="">预览</option><option value="expanded-">展开其余</option></select></label>
-<main><section><h2>固定 base 的真实 3.x 入口</h2><img id="before"></section><section><h2>原生 sidebar 内实现</h2><img id="after"></section></main>
-<p><a href="capture-context.json">浏览器与源码记录</a> · <a href="native-storage-boundary.json">同 origin 同 ID 负向原件</a> · <a href="native-reading-anchor.json">同根阅读位置记录</a></p>
-<script>const w=document.getElementById('width'),t=document.getElementById('theme'),e=document.getElementById('expanded');function show(){document.getElementById('before').src='base3x-'+e.value+w.value+'-'+t.value+'.png';document.getElementById('after').src='native-'+e.value+w.value+'-'+t.value+'.png'}w.onchange=t.onchange=e.onchange=show;show();</script>`,
+<main><section><h2>固定 base 的真实 3.x 入口 (1440px)</h2><img id="before"></section><section><h2>原生 sidebar 内实现 (1440px)</h2><img id="after"></section></main>
+<script>const t=document.getElementById('theme'),e=document.getElementById('expanded');function show(){document.getElementById('before').src='base3x-'+e.value+'1440-'+t.value+'.png';document.getElementById('after').src='native-'+e.value+'1440-'+t.value+'.png'}t.onchange=e.onchange=show;show();</script>`,
     );
     expect(errors).toEqual([]);
     expect(legacyRequests).toEqual([]);
-    expect(comparisons).toHaveLength(8);
+    expect(comparisons).toHaveLength(4);
     expect(
       comparisons.filter(
         ({ geometryDifferences, pixels, referenceAvatarRasterization }) =>
