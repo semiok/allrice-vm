@@ -7,8 +7,9 @@ import {
   type ComponentProps,
   type ComponentType,
 } from 'react';
-import { flushSync } from 'react-dom';
+import { createPortal, flushSync } from 'react-dom';
 import type { Context } from '@deepseek-ai/cordis';
+import { Button } from '@deepseek-ai/dsh-client-ui-primitives';
 import type { SidebarOwnerProps } from '@deepseek-ai/dsh-client-ui-layout/client';
 import type { PropsRenderSlots } from '@deepseek-ai/dsh-client-ui-slots';
 import type {} from '@deepseek-ai/dsh-client-ui-sidebar/client';
@@ -28,14 +29,35 @@ import {
 } from '../../../apps/web/app/chatflow/sidebar-settings-trigger';
 import '@allrice/ui/tokens.css';
 import '../../../apps/web/app/styles/sidebar-palette.css';
+import mobileCss from './employee-mobile-shell.module.css';
 
-const compactQuery = '(max-width: 760px)';
+const compactQuery = '(max-width: 767.98px)';
 const compactSnapshot = () => window.matchMedia(compactQuery).matches;
 const subscribeCompact = (listener: () => void) => {
   const media = window.matchMedia(compactQuery);
   media.addEventListener('change', listener);
   return () => media.removeEventListener('change', listener);
 };
+
+function MobileMenuGlyph() {
+  return (
+    <svg
+      className={mobileCss.menuIcon}
+      width="18"
+      height="18"
+      viewBox="0 0 18 18"
+      fill="none"
+      aria-hidden="true"
+    >
+      <path
+        d="M3 6.5h12M3 11.5h9"
+        stroke="currentColor"
+        strokeWidth="1.75"
+        strokeLinecap="round"
+      />
+    </svg>
+  );
+}
 
 type Tree = ComponentProps<typeof EmployeeSidebarView>;
 type SidebarSlots = 'sidebar.settings' | 'sidebar.session.row.leading';
@@ -156,6 +178,17 @@ export function EmployeeSidebar({
         )
       : undefined,
   );
+  const panelMenuTriggerRef = useRef<HTMLButtonElement>(null);
+  const openedFromPanelMenu = useRef(false);
+  const mobileHidden = compact && collapsed;
+  const mobilePage = compact && !collapsed;
+  useEffect(() => {
+    if (!mobilePage && openedFromPanelMenu.current) {
+      openedFromPanelMenu.current = false;
+      if (mobileHidden && panel.activePanelId !== null)
+        panelMenuTriggerRef.current?.focus();
+    }
+  }, [mobilePage, mobileHidden, panel.activePanelId]);
   if (!snapshot) return null;
   const archive = management?.archive ?? snapshot.archive;
   const creation = port.createEmployee;
@@ -167,7 +200,9 @@ export function EmployeeSidebar({
           management?.showArchive ?? snapshot.employeeArchiveOpen
         }
         collapsed={collapsed}
-        overlay={compact && !collapsed}
+        overlay={mobilePage}
+        mobileHidden={mobileHidden}
+        mobilePage={mobilePage}
         style={{ height: '100%' }}
         onCollapsedChange={() => ctx.layout.toggleSidebar()}
         onCreateEmployee={
@@ -191,53 +226,82 @@ export function EmployeeSidebar({
           panel.activePanelId === port.vocationalSkillsPanel
         }
         employeeTree={
-          <>
-            {snapshot.error && <p role="alert">{snapshot.error}</p>}
-            {management?.archive.error && (
-              <p role="alert">{management.archive.error}</p>
-            )}
-            <EmployeeSidebarView
-              {...snapshot.tree}
-              archive={archive}
-              collapsed={collapsed}
-              renderSessionLeading={(id) => {
-                const sessionId = snapshot.nativeSessionIds?.get(id);
-                if (sessionId)
-                  return renderSlot('sidebar.session.row.leading', {
-                    sessionId,
-                  });
-              }}
-              showSelection={panel.activePanelId === null}
-              onDetails={management?.openDetails ?? snapshot.tree.onDetails}
-              onNewSession={(id) => {
-                closePanel();
-                archive?.setFilter('default');
-                snapshot.tree.onNewSession(id);
-                closeMobile();
-              }}
-              onSelectSession={(id) => {
-                const revision = sidebarRevision.current;
-                const selection = snapshot.tree.onSelectSession(id);
-                if (!selection) {
+          mobileHidden ? null : (
+            <>
+              {snapshot.error && <p role="alert">{snapshot.error}</p>}
+              {management?.archive.error && (
+                <p role="alert">{management.archive.error}</p>
+              )}
+              <EmployeeSidebarView
+                {...snapshot.tree}
+                archive={archive}
+                collapsed={collapsed}
+                renderSessionLeading={(id) => {
+                  const sessionId = snapshot.nativeSessionIds?.get(id);
+                  if (sessionId)
+                    return renderSlot('sidebar.session.row.leading', {
+                      sessionId,
+                    });
+                }}
+                showSelection={panel.activePanelId === null}
+                onDetails={management?.openDetails ?? snapshot.tree.onDetails}
+                onNewSession={(id) => {
                   closePanel();
+                  archive?.setFilter('default');
+                  snapshot.tree.onNewSession(id);
                   closeMobile();
-                  return;
-                }
-                return selection.then((opened) => {
-                  if (opened && sidebarRevision.current === revision)
+                }}
+                onSelectSession={(id) => {
+                  const revision = sidebarRevision.current;
+                  const selection = snapshot.tree.onSelectSession(id);
+                  if (!selection) {
+                    closePanel();
                     closeMobile();
-                  return opened;
-                });
-              }}
-              onEmployeeNavigate={(id) => {
-                closePanel();
-                snapshot.tree.onEmployeeNavigate(id);
-              }}
-            />
-          </>
+                    return;
+                  }
+                  return selection.then((opened) => {
+                    if (opened && sidebarRevision.current === revision)
+                      closeMobile();
+                    return opened;
+                  });
+                }}
+                onEmployeeNavigate={(id) => {
+                  closePanel();
+                  snapshot.tree.onEmployeeNavigate(id);
+                }}
+              />
+            </>
+          )
         }
         settings={renderSlot('sidebar.settings', { wide: !collapsed })}
       />
+      {compact &&
+        panel.activePanelId !== null &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            className={mobileCss.panelMenuBar}
+            hidden={!mobileHidden}
+            inert={!mobileHidden || undefined}
+            aria-hidden={!mobileHidden || undefined}
+          >
+            <Button
+              ref={panelMenuTriggerRef}
+              size="sm"
+              variant="ghost"
+              type="button"
+              className={mobileCss.menuButton}
+              aria-label="展开侧边栏"
+              onClick={() => {
+                openedFromPanelMenu.current = true;
+                ctx.layout.toggleSidebar();
+              }}
+            >
+              <MobileMenuGlyph />
+            </Button>
+          </div>,
+          document.body,
+        )}
       {management?.overlays}
       {creating && typeof creation !== 'function' && (
         <EmployeeCreateDialog
@@ -258,6 +322,31 @@ export function EmployeeSidebar({
 /** Registers only after the real owner port and native layout are available. */
 export function apply(ctx: Context) {
   ctx.inject(['allriceEmployeeSidebar', 'layout'], (scope) => {
+    scope.slots.inject('conversation.header.leading', () =>
+      scope.slots.register(
+        { name: 'conversation.header.leading', priority: -100 },
+        function MobileSidebarMenuTrigger() {
+          const compact = useSyncExternalStore(
+            subscribeCompact,
+            compactSnapshot,
+            () => false,
+          );
+          if (!compact) return null;
+          return (
+            <Button
+              size="sm"
+              variant="ghost"
+              type="button"
+              className={mobileCss.menuButton}
+              aria-label="展开侧边栏"
+              onClick={() => scope.layout.toggleSidebar()}
+            >
+              <MobileMenuGlyph />
+            </Button>
+          );
+        },
+      ),
+    );
     scope.slots.inject('sidebar', () => {
       const lifetime = new AbortController();
       const current = () => !lifetime.signal.aborted;

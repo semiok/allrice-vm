@@ -559,25 +559,27 @@ suite('installed native employee panels with synthetic business owner', () => {
     });
     let entry = launcher;
     if (page.viewportSize()!.width < 768) {
-      // The compact native header exposes only its right-bar control. The
-      // guide supplies the same actions inside the authorized native pane.
+      // On mobile (<768px), the topbar 4 entries are directly clickable while
+      // the right sidebar is collapsed; once expanded fullscreen, switch via Start.
       const expand = page.getByRole('button', {
         name: '打开右侧边栏',
         exact: true,
       });
-      if (await expand.isVisible()) await expand.click();
-      entry = page.getByRole('button').filter({
-        has: page
-          .locator('strong')
-          .filter({ hasText: new RegExp(`^${labels[kind]}$`) }),
-      });
-      if (!(await entry.isVisible())) {
-        const guide = page.getByRole('tab', { name: /^开始/ });
-        if (await guide.isVisible()) await guide.click();
-        else
-          await page
-            .getByRole('button', { name: '新标签页', exact: true })
-            .click();
+      const collapsed = await expand.isVisible();
+      if (!collapsed) {
+        entry = page.getByRole('button').filter({
+          has: page
+            .locator('strong')
+            .filter({ hasText: new RegExp(`^${labels[kind]}$`) }),
+        });
+        if (!(await entry.isVisible())) {
+          const guide = page.getByRole('tab', { name: /^开始/ });
+          if (await guide.isVisible()) await guide.click();
+          else
+            await page
+              .getByRole('button', { name: '新标签页', exact: true })
+              .click();
+        }
       }
     }
     await Promise.all([catalogResponse(page, kind, state), entry.click()]);
@@ -807,15 +809,26 @@ suite('installed native employee panels with synthetic business owner', () => {
   });
 
   it.each([390, 767])(
-    'opens all four original entries through the native compact guide at %ipx',
+    'exposes all four original entries in the mobile topbar and opens panels at %ipx',
     async (width) => {
       await page.setViewportSize({ width, height: 1000 });
-      expect(await page.getByLabel('工作台入口').isVisible()).toBe(false);
+      await settle(page);
+      expect(await page.getByLabel('工作台入口').isVisible()).toBe(true);
       for (const kind of kinds) {
         await open(kind);
         expect((await evidence()).expanded).toBe(true);
         expect(await body(page, kind).count()).toBe(1);
       }
+      // Also verify collapsing returns the 4 topbar entries and Start guide still opens.
+      await page
+        .getByRole('button', { name: '收起右侧边栏', exact: true })
+        .click();
+      await settle(page);
+      expect(await page.getByLabel('工作台入口').isVisible()).toBe(true);
+      await page
+        .getByRole('button', { name: '打开右侧边栏', exact: true })
+        .click();
+      await page.getByRole('tab', { name: /^开始/ }).waitFor();
     },
   );
 

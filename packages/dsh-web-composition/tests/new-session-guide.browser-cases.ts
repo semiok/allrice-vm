@@ -226,8 +226,9 @@ export async function exerciseGuideDraft(page: Page, editor: Locator) {
     await guide.locator('[data-guide-pages]').getAttribute('data-guide-pages'),
   ).toBe('1');
 
+  const lineEndKey = process.platform === 'darwin' ? 'Meta+ArrowRight' : 'End';
   await editor.fill('前文后文');
-  await editor.press('End');
+  await editor.press(lineEndKey);
   await editor.press('ArrowLeft');
   await editor.press('ArrowLeft');
   await card.click();
@@ -243,7 +244,7 @@ export async function exerciseGuideDraft(page: Page, editor: Locator) {
 
   // Moving the caret without editing after opening the guide must win.
   await editor.focus();
-  await editor.press('End');
+  await editor.press(lineEndKey);
   await editor.press('ArrowLeft');
   await guide.getByRole('button', { name: /^定时任务/ }).click();
   const example = guide.getByRole('region', { name: '定时任务' });
@@ -670,6 +671,113 @@ async function checkThreeCardLayout(
   }
 }
 
+async function checkLandscapeHeroAntiClip(page: Page) {
+  const viewport = page.viewportSize()!;
+  const desktopEntryLabels = await page.evaluate(() =>
+    Array.from(
+      document.querySelectorAll<HTMLButtonElement>(
+        '[aria-label="工作台入口"] button',
+      ),
+      (button) => button.getAttribute('aria-label') ?? '',
+    ),
+  );
+  expect(desktopEntryLabels.length).toBeGreaterThanOrEqual(3);
+  try {
+    for (const size of [
+      { width: 740, height: 360 },
+      { width: 667, height: 375 },
+    ]) {
+      await page.setViewportSize(size);
+      await waitForGuideSidebar(page, true);
+      const metrics = await page.evaluate(() => {
+        const header = document.querySelector<HTMLElement>(
+          'header[data-window-drag]',
+        );
+        const heading = document.querySelector<HTMLElement>(
+          'section[aria-label="新建对话引导"] h1',
+        );
+        const scroll = document.querySelector<HTMLElement>(
+          '[data-allrice-guide-scroll]',
+        );
+        const entries = document.querySelector<HTMLElement>(
+          '[aria-label="工作台入口"]',
+        );
+        const menu = document.querySelector<HTMLElement>(
+          'button[aria-label="展开侧边栏"]',
+        );
+        const corner = document.querySelector<HTMLElement>(
+          '[data-conversation-header-corner]',
+        );
+        const headerRect = header?.getBoundingClientRect();
+        const headingRect = heading?.getBoundingClientRect();
+        const menuRect = menu?.getBoundingClientRect();
+        const cornerRect = corner?.getBoundingClientRect();
+        const overflowY = scroll ? getComputedStyle(scroll).overflowY : '';
+        const scrollMax = scroll
+          ? Math.max(0, scroll.scrollHeight - scroll.clientHeight)
+          : 0;
+        let scrolledTop = 0;
+        let docScrollTop = 0;
+        if (scroll && scrollMax > 0) {
+          scroll.scrollTop = scrollMax;
+          scrolledTop = scroll.scrollTop;
+          docScrollTop = document.documentElement.scrollTop;
+          scroll.scrollTop = 0;
+        }
+        return {
+          headerBottom: headerRect?.bottom ?? -1,
+          headerBorderBottom: header
+            ? getComputedStyle(header).borderBottomWidth
+            : '',
+          headingTop: headingRect?.top ?? -1,
+          entryLabels: Array.from(
+            entries?.querySelectorAll<HTMLButtonElement>('button') ?? [],
+            (button) => button.getAttribute('aria-label') ?? '',
+          ),
+          hasMenu: !!menu && (menuRect?.width ?? 0) > 0,
+          menuRight: menuRect?.right ?? -1,
+          cornerLeft: cornerRect?.left ?? -1,
+          cornerRight: cornerRect?.right ?? -1,
+          overflowX: document.documentElement.scrollWidth > window.innerWidth,
+          overflowY,
+          scrollMax,
+          scrolledTop,
+          docScrollTop,
+        };
+      });
+      expect(metrics.headerBorderBottom).toBe('1px');
+      expect(metrics.headingTop).toBeGreaterThanOrEqual(
+        metrics.headerBottom - 0.5,
+      );
+      expect(metrics.entryLabels).toEqual(desktopEntryLabels);
+      expect(metrics.hasMenu).toBe(true);
+      expect(metrics.cornerLeft).toBeGreaterThan(metrics.menuRight + 40);
+      expect(metrics.cornerRight).toBeGreaterThanOrEqual(size.width - 24);
+      expect(metrics.cornerRight).toBeLessThanOrEqual(size.width - 2);
+      expect(metrics.overflowX).toBe(false);
+      expect(metrics.overflowY).toBe('auto');
+      if (metrics.scrollMax > 0) {
+        expect(metrics.scrolledTop).toBeGreaterThan(0);
+        expect(metrics.docScrollTop).toBe(0);
+      }
+      if (
+        process.env.ALLRICE_COMPOSITION_TEST_ARTIFACT_DIR ||
+        process.env.ALLRICE_RUN_MOBILE_SCREENSHOTS
+      ) {
+        const dir = await createBrowserArtifacts();
+        console.info('Landscape hero Chromium evidence:', dir);
+        await page.screenshot({
+          animations: 'disabled',
+          path: join(dir, `landscape-hero-${size.width}x${size.height}.png`),
+        });
+      }
+    }
+  } finally {
+    await page.setViewportSize(viewport);
+    await waitForGuideSidebar(page, false);
+  }
+}
+
 export async function captureNewSessionGuide(
   page: Page,
   browserVersion: string,
@@ -695,6 +803,9 @@ export async function captureNewSessionGuide(
   }
   const enabled = process.env.ALLRICE_RUN_GUIDE_ARTIFACTS;
   const parent = process.env.ALLRICE_COMPOSITION_TEST_ARTIFACT_DIR;
+  if (variant === 'single') {
+    await checkLandscapeHeroAntiClip(page);
+  }
   if (variant === 'double') {
     await checkShortHomeBack(page);
     await checkGuideSidebarResize(page, guide.locator('[data-guide-pages]'));

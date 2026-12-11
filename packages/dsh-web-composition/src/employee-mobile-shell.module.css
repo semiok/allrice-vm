@@ -1,0 +1,230 @@
+/* Scope viewport locking, sticky header, rightbar strip divider and mobile shell
+ * overrides to this profile (same pattern as employee-settings.module.css). */
+.workbenchShell:global(html:has(#app)),
+.workbenchShell:global(body:has(#app)),
+.workbenchShell :global(#app) {
+  height: 100%;
+  height: 100dvh;
+  max-height: 100dvh;
+  width: 100%;
+  max-width: 100%;
+  overflow: hidden;
+  overscroll-behavior: none;
+}
+
+/* Keep every conversation phase inside its flex column so only the message scroller scrolls. */
+.workbenchShell
+  :global(
+    div:has(> header[data-window-drag]):has(> [data-conversation-content])
+  ) {
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
+  isolation: isolate;
+}
+
+/* Pin the conversation header to the top edge with a consistent 1px divider in both blank and active states. */
+.workbenchShell
+  :global(
+    header[data-window-drag]:has(> [data-conversation-header-leading]):has(
+        [data-conversation-header-corner],
+        nav,
+        > [data-conversation-header-leading] > *
+      )
+  ) {
+  flex: none;
+  position: sticky;
+  top: 0;
+  z-index: 8;
+  background: var(--dsw-alias-bg-base);
+  border-bottom: 1px solid var(--dsw-alias-border-l2);
+}
+
+.workbenchShell
+  :global(
+    header[data-window-drag]:has(> [data-conversation-header-leading]):has(
+        [data-conversation-header-corner],
+        nav,
+        > [data-conversation-header-leading] > *
+      ):not(:has([data-conversation-tabs]))
+  ) {
+  padding-bottom: 10px;
+}
+
+/* Add a 1px divider under the right-sidebar tab strip while preserving its exact 38px height. */
+.workbenchShell :global([data-sidebar-right-panel] [data-dockkit-strip]) {
+  box-sizing: border-box;
+  height: 38px;
+  padding-block: 4px 5px;
+  border-bottom: 1px solid var(--dsw-alias-border-l2);
+}
+
+/* Prevent short landscape viewports from clipping the top of the blank-session hero greeting. */
+.workbenchShell
+  :global(
+    [data-conversation-content][data-conversation-region='chat'][data-content-phase='hero']
+      > [data-conversation-scroll]
+  ) {
+  justify-content: safe flex-end;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
+}
+
+.workbenchShell
+  :global(
+    [data-conversation-content][data-content-phase='hero']
+      [data-composer-seat]
+      :has(> [data-slot='conversation.composer.bar'])
+  ) {
+  justify-content: safe flex-end;
+}
+
+/* Constrain the active message list to vertical-only scrolling inside the locked shell. */
+.workbenchShell
+  :global(
+    [data-conversation-content][data-content-phase='active']
+      > [data-conversation-scroll]
+  ) {
+  flex: 1;
+  min-height: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
+}
+
+.menuButton {
+  display: none;
+}
+
+.menuIcon {
+  display: block;
+  flex: none;
+}
+
+.panelMenuBar {
+  display: none;
+}
+
+@media (width < 768px) {
+  /* Collapse the native 56px web rail on phones so View A uses 100% width. */
+  .workbenchShell :global(div:has(> [data-shell-bottom]):has(#chat-sidebar)) {
+    grid-template-columns: 0px minmax(0, 1fr) 0px !important;
+  }
+
+  /* View A (collapsed): keep the zero-width sidebar host hidden and non-interactive. */
+  .workbenchShell
+    :global(
+      div[data-sidebar-collapsed]:has(> [data-shell-bottom])
+        > div:has(#chat-sidebar)
+    ) {
+    width: 0;
+    border-right: none;
+    overflow: hidden;
+    visibility: hidden;
+    pointer-events: none;
+  }
+
+  /* View B (expanded): allow the fullscreen fixed page to cover the viewport cleanly. */
+  .workbenchShell
+    :global(
+      div:not([data-sidebar-collapsed]):has(> [data-shell-bottom])
+        > div:has(#chat-sidebar)
+    ) {
+    border-right: none;
+    overflow: visible;
+  }
+
+  /* Compact mobile header spacing so =, title, catalog, 4 entries and [|] fit cleanly at 390px. */
+  .workbenchShell
+    :global(
+      header[data-window-drag]:has(> [data-conversation-header-leading])
+    ) {
+    padding-inline: var(--ar-space-1);
+  }
+
+  .workbenchShell
+    :global(header[data-window-drag] [data-conversation-header-corner]) {
+    margin-inline-end: 0;
+  }
+
+  .workbenchShell
+    :global(
+      header[data-window-drag]:has(nav) [data-conversation-header-corner]
+    ) {
+    margin-inline-start: 0;
+  }
+
+  .workbenchShell :global(header[data-window-drag] div:has(> nav)) {
+    gap: var(--ar-space-1);
+  }
+
+  .workbenchShell :global(header[data-window-drag] div:has(> nav) > div) {
+    gap: var(--ar-space-1);
+  }
+
+  .workbenchShell
+    :global(header[data-window-drag] nav > span > :is(span, button)) {
+    padding-inline: 0;
+  }
+
+  /* Tighten 4.0 mobile workbench entry hit-boxes while keeping native 20x20 desktop SVG icons 1:1. */
+  .workbenchShell :global(header[data-window-drag] [aria-label='工作台入口']) {
+    gap: 2px;
+  }
+
+  .workbenchShell
+    :global(header[data-window-drag] [aria-label='工作台入口'] > button) {
+    width: 26px;
+  }
+
+  /* Tighten composer clearance and allow stat chips to wrap naturally with 0 horizontal overflow. */
+  .workbenchShell :global([data-conversation-content]) {
+    --dsh-composer-side-clearance: var(--ar-space-3);
+  }
+
+  .workbenchShell
+    :global([data-slot='conversation.composer.bar'] [data-composer-dock]) {
+    flex-wrap: wrap;
+    row-gap: var(--ar-space-1);
+  }
+
+  .menuButton.menuButton {
+    display: inline-grid;
+    place-items: center;
+    flex: none;
+    width: 28px;
+    margin-inline-end: var(--ar-space-1);
+    padding-inline: 0;
+    border: 0;
+    border-radius: var(--dsw-radius-sm);
+    background: transparent;
+    color: var(--dsw-alias-label-primary);
+  }
+
+  .menuButton.menuButton:hover:not(:disabled) {
+    background: var(--dsw-alias-interactive-bg-hover);
+  }
+
+  .panelMenuBar {
+    position: fixed;
+    bottom: calc(var(--ar-space-4) + env(safe-area-inset-bottom));
+    left: var(--ar-space-3);
+    z-index: 30;
+    display: inline-flex;
+    align-items: center;
+    padding: 2px;
+    border: 1px solid var(--dsw-alias-border-l2);
+    border-radius: var(--dsw-radius-md);
+    background: var(--dsw-alias-bg-base);
+    box-shadow: var(--dsw-elevation-soft);
+  }
+
+  .panelMenuBar[hidden] {
+    display: none;
+  }
+
+  .panelMenuBar .menuButton.menuButton {
+    margin-inline-end: 0;
+  }
+}

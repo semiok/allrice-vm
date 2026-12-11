@@ -47,10 +47,15 @@
   display: contents;
 }
 
-/* Mobile B keeps the native title, catalog and sidebar corner in charge. */
+.blankCorner {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--ar-space-2);
+}
+
 @media (width < 768px) {
-  .header {
-    display: none;
+  .blankCorner {
+    gap: 2px;
   }
 }
 

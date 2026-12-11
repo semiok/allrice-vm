@@ -256,3 +256,66 @@ it('retains the native corner component/store/injection and routes the expand ge
     ctx.slots.entriesOfSlot('conversation.session.header.corner')[0]?.component,
   ).toBe(Native);
 });
+
+it('renders the same EmployeePanelsHeader alongside the native corner only in blank sessions without duplicating in active sessions', async () => {
+  const { ctx } = setup();
+  const owner = syntheticPanelsOwner();
+  await bindEmployeePanels(ctx, owner.port);
+  const storeRequire = createRequire(
+    require.resolve('@deepseek-ai/dsh-client-ui-primitives/package.json'),
+  );
+  const { defineStore } = storeRequire('@deepseek-ai/dsh-client-store');
+  const store = defineStore({ init: () => ({}), actions: {} });
+  const inject = () => ({
+    hooks: { shortcuts: { getSnapshot: () => [], subscribe: () => () => {} } },
+  });
+  const Native = () =>
+    React.createElement('button', { 'aria-label': '打开右侧边栏' }, 'expand');
+  ctx.slots.register(
+    {
+      name: 'conversation.session.header.corner',
+      store,
+      locale: 'sidebarRight',
+      inject,
+    },
+    Native,
+  );
+  const plugin = ctx.plugin({ apply: applyTopbar });
+  await plugin;
+  await new Promise<void>((resolve) => queueMicrotask(resolve));
+  const entry = ctx.slots.entriesOfSlot(
+    'conversation.session.header.corner',
+  )[0]!;
+  const Wrapped = entry.component as ReturnType<typeof nativeStartCorner>;
+  const renderWithBlank = (blank: boolean) =>
+    renderToStaticMarkup(
+      React.createElement(Wrapped, {
+        sessionId: owner.sessionId,
+        actions: { setExpanded: vi.fn() },
+        useSession: (selector: (s: unknown) => unknown) =>
+          selector({
+            blank,
+            running: false,
+            promptAttempted: false,
+            awaitingFirstTurn: false,
+          }),
+        useConversation: (selector: (c: unknown) => unknown) =>
+          selector({ activeTargets: new Set() }),
+      } as unknown as ExpandButtonProps),
+    );
+  const blankHtml = renderWithBlank(true);
+  expect(
+    [...blankHtml.matchAll(/<button\b[^>]*aria-label="([^"]+)"/g)].map(
+      (match) => match[1],
+    ),
+  ).toEqual(['交付成果，2 项新增', '企业资料', '记忆', '能力', '打开右侧边栏']);
+
+  const activeHtml = renderWithBlank(false);
+  expect(
+    [...activeHtml.matchAll(/<button\b[^>]*aria-label="([^"]+)"/g)].map(
+      (match) => match[1],
+    ),
+  ).toEqual(['打开右侧边栏']);
+
+  await plugin.dispose();
+});
