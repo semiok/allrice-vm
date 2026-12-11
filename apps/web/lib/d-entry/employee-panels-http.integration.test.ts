@@ -33,6 +33,7 @@ import {
   PersonalSceneSkillSchema,
   encodeEmployeeFileMention,
   encodeReferenceShortId,
+  makeObjectKey,
   REFERENCE_UPLOAD_MAX_BYTES,
   type EmployeeFileMentionPin,
 } from '@allrice/contracts';
@@ -132,6 +133,11 @@ import { GET as readMemory } from '../../app/api/v1/memories/[id]/route';
 import { GET as readMemorySource } from '../../app/api/v1/memories/[id]/source/route';
 import { POST as confirmMemory } from '../../app/api/v1/memories/[id]/promote/route';
 import { seedPersonalMemoryPair } from '../../../../packages/database/src/workspace/employee-memory-pair.fixture.ts';
+import {
+  addEmployeeInstanceModule,
+  exportBrandMediaArticle,
+} from '../../../../packages/database/src/brand-media/server-wiring.ts';
+import { brandMediaAiDeliveryPrefix } from '../../../../packages/database/src/brand-media/account-root.ts';
 
 // Next's request-local Cookie carrier is replaced, not authentication. The
 // real production session adapter, opaque token and current DB readers run.
@@ -6259,6 +6265,328 @@ suite(
       } finally {
         writing.mockRestore();
       }
+    });
+    it('lists, publishes and quotes BrandMedia exported .md/.png deliverables and non-text uploads over 4.0 panels HTTP', async () => {
+      const p = await person();
+      await release(p);
+      const storage = runtimeFixtureStorage(f.db);
+      const pngBytes = Buffer.from(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==',
+        'base64',
+      );
+      const sha = (bytes: Buffer) =>
+        `sha256:${createHash('sha256').update(bytes).digest('hex')}` as const;
+
+      const thread = await createChatSession(p.context, p.selection, {
+        executionGeneration: '4.0',
+      });
+      const identity = await requireDEntryNativeIdentity(p.context, {
+        workspaceId: p.selection.workspaceId,
+        employeeInstanceId: p.selection.employeeInstanceId,
+        threadId: thread.id,
+      });
+      const { binding } = await addEmployeeInstanceModule(
+        p.context,
+        {
+          workspaceId: p.selection.workspaceId,
+          instanceId: p.selection.employeeInstanceId,
+          release: brandMediaRelease,
+          requestId: randomUUID(),
+        },
+        f.db,
+        { identity, signal: signal() },
+      );
+
+      // Seed a BrandMedia scheduled article with AI body + uploaded PNG image, then export it
+      const topicRunId = randomUUID();
+      await f.db`insert into allrice_runs(id,organization_id,workspace_id,owner_id,state,visibility,execution_spec)
+        values(${topicRunId},${p.context.organizationId},${p.selection.workspaceId},${p.context.actor.id},'succeeded','private','{}'::jsonb)`;
+      const topicId = randomUUID();
+      await f.db`insert into allrice_brand_media_topics
+        (id,organization_id,workspace_id,owner_id,instance_id,candidate,direction,source_run_id)
+        values(${topicId},${p.context.organizationId},${p.selection.workspaceId},${p.context.actor.id},${p.selection.employeeInstanceId},
+          '{"title":"春季发布会","summary":"品牌传播"}','品牌传播',${topicRunId})`;
+      const articleId = randomUUID();
+      await f.db`insert into allrice_brand_media_articles
+        (id,organization_id,workspace_id,owner_id,instance_id,topic_id,title)
+        values(${articleId},${p.context.organizationId},${p.selection.workspaceId},${p.context.actor.id},${p.selection.employeeInstanceId},${topicId},
+          '春季发布会推文')`;
+
+      const aiRunId = randomUUID();
+      const aiObjId = randomUUID();
+      const aiVerId = randomUUID();
+      const aiBodyBytes = Buffer.from('# 春季发布会\n\n新品亮点汇总。', 'utf8');
+      const aiChecksum = sha(aiBodyBytes);
+      const aiKey = makeObjectKey({
+        organizationId: p.context.organizationId,
+        workspaceId: p.selection.workspaceId,
+        ownerId: p.context.actor.id,
+        category: 'exports',
+        objectId: aiObjId,
+      });
+      await storage.put(
+        {
+          id: aiObjId,
+          organizationId: p.context.organizationId,
+          workspaceId: p.selection.workspaceId,
+          ownerId: p.context.actor.id,
+          key: aiKey,
+          checksum: aiChecksum,
+          mediaType: 'text/plain',
+          sizeBytes: aiBodyBytes.byteLength,
+          immutable: true,
+          deletedAt: null,
+          retentionUntil: null,
+        },
+        new Blob([new Uint8Array(aiBodyBytes)]).stream(),
+      );
+      await f.db`insert into allrice_runs(id,organization_id,workspace_id,owner_id,state,visibility,execution_spec)
+        values(${aiRunId},${p.context.organizationId},${p.selection.workspaceId},${p.context.actor.id},'succeeded','private','{}'::jsonb)`;
+      await f.db`insert into allrice_d_entry_task_quotas(person_id)
+        values(${p.context.actor.id}) on conflict do nothing`;
+      await f.db`insert into allrice_d_entry_task_queue
+        (id,position,dispatch_position,person_id,organization_id,workspace_id,employee_instance_id,thread_id,vm_id,native_session_id,source,request_id,login_session_id,input,state)
+        values(${aiRunId},9001,9001,${p.context.actor.id},${p.context.organizationId},${p.selection.workspaceId},${p.selection.employeeInstanceId},${thread.id},${randomUUID()},'native-http-bm','prompt',${randomUUID()},${p.context.sessionId!},
+          ${f.db.json({
+            brandMediaAi: {
+              identity,
+              bindingRevision: binding.revision,
+              input: {
+                operation: 'draft',
+                topicId,
+                expectedRevision: 1,
+                instructions: '',
+                requestId: randomUUID(),
+              },
+              sources: { body: null, references: [] },
+            },
+          })},'succeeded')`;
+      await f.db`insert into allrice_storage_objects
+        (id,organization_id,workspace_id,owner_id,object_key,category,media_type,size_bytes,checksum,visibility,state,immutable)
+        values(${aiObjId},${p.context.organizationId},${p.selection.workspaceId},${p.context.actor.id},${aiKey},'exports','text/plain',${aiBodyBytes.byteLength},${aiChecksum},'private','ready',true)`;
+      await f.db`insert into allrice_deliverable_versions
+        (id,organization_id,workspace_id,owner_id,object_id,series_id,version,session_id,file_name,format)
+        values(${aiVerId},${p.context.organizationId},${p.selection.workspaceId},${p.context.actor.id},${aiObjId},${aiVerId},1,${thread.id},'AI正文.txt','text')`;
+      await f.db`insert into allrice_workbench_artifacts
+        (version_id,organization_id,workspace_id,owner_id,run_id,kind,provenance,request_id,request_digest)
+        values(${aiVerId},${p.context.organizationId},${p.selection.workspaceId},${p.context.actor.id},${aiRunId},'file',
+          ${f.db.json({ kind: 'tool_result', runId: aiRunId, operationId: null, stepId: aiRunId })},
+          ${`${brandMediaAiDeliveryPrefix}${aiRunId}:text`},${aiChecksum})`;
+
+      const srcImgId = randomUUID();
+      const srcImgChecksum = sha(pngBytes);
+      const srcImgKey = makeObjectKey({
+        organizationId: p.context.organizationId,
+        workspaceId: p.selection.workspaceId,
+        ownerId: p.context.actor.id,
+        category: 'uploads',
+        objectId: srcImgId,
+      });
+      await storage.put(
+        {
+          id: srcImgId,
+          organizationId: p.context.organizationId,
+          workspaceId: p.selection.workspaceId,
+          ownerId: p.context.actor.id,
+          key: srcImgKey,
+          checksum: srcImgChecksum,
+          mediaType: 'image/png',
+          sizeBytes: pngBytes.byteLength,
+          immutable: true,
+          deletedAt: null,
+          retentionUntil: null,
+        },
+        new Blob([new Uint8Array(pngBytes)]).stream(),
+      );
+      await f.db`insert into allrice_storage_objects
+        (id,organization_id,workspace_id,owner_id,object_key,category,media_type,size_bytes,checksum,visibility,state,immutable)
+        values(${srcImgId},${p.context.organizationId},${p.selection.workspaceId},${p.context.actor.id},${srcImgKey},'uploads','image/png',${pngBytes.byteLength},${srcImgChecksum},'private','ready',true)`;
+      await f.db`update allrice_brand_media_articles
+        set body_file=${f.db.json({ objectId: aiObjId, versionId: aiVerId, checksum: aiChecksum })},
+          images=${f.db.json([{ source: 'uploaded', origin: 'upload', file: { objectId: srcImgId, checksum: srcImgChecksum } }])},
+          revision=revision+1
+        where id=${articleId}`;
+      await f.db`update allrice_brand_media_articles
+        set state='scheduled', planned_at='2026-12-28T10:00:00.000Z', timezone='Asia/Shanghai', revision=revision+1
+        where id=${articleId}`;
+
+      const exported = await exportBrandMediaArticle(
+        p.context,
+        {
+          workspaceId: p.selection.workspaceId,
+          instanceId: p.selection.employeeInstanceId,
+          articleId,
+          expectedRevision: 3,
+          requestId: randomUUID(),
+        },
+        storage,
+        { identity, bindingRevision: binding.revision, signal: signal() },
+        f.db,
+      );
+      const exportedMd = exported.deliverable;
+      const exportedPng = exported.images[0]!;
+
+      // Upload additional unreferenced PDF + unsupported WebP / binary files
+      const uploadedPdf = await p.client.uploadDeliverable(
+        {
+          workspaceId: p.selection.workspaceId,
+          requestId: randomUUID(),
+          fileName: 'brief.pdf',
+          mediaType: 'application/pdf',
+          contentBase64: Buffer.from('%PDF-1.4\n%%EOF\n').toString('base64'),
+        },
+        signal(),
+      );
+      const uploadedWebp = await p.client.uploadDeliverable(
+        {
+          workspaceId: p.selection.workspaceId,
+          requestId: randomUUID(),
+          fileName: 'skip.webp',
+          mediaType: 'image/webp',
+          contentBase64: Buffer.from('RIFFxxxxWEBP').toString('base64'),
+        },
+        signal(),
+      );
+      const uploadedBin = await p.client.uploadDeliverable(
+        {
+          workspaceId: p.selection.workspaceId,
+          requestId: randomUUID(),
+          fileName: 'raw.bin',
+          mediaType: 'application/octet-stream',
+          contentBase64: Buffer.from([1, 2, 3]).toString('base64'),
+        },
+        signal(),
+      );
+
+      // 1. listDeliverables returns canPublishReference: true for exported .md/.png
+      //    and includes .md, .png, .pdf in quotableFileIds while excluding .webp/.bin
+      const list = await p.client.listDeliverables(
+        { workspaceId: p.selection.workspaceId },
+        signal(),
+      );
+      expect(
+        list.files.find((item) => item.objectId === exportedMd.objectId)
+          ?.canPublishReference,
+      ).toBe(true);
+      expect(
+        list.files.find((item) => item.objectId === exportedPng.objectId)
+          ?.canPublishReference,
+      ).toBe(true);
+      expect(list.quotableFileIds).toContain(exportedMd.objectId);
+      expect(list.quotableFileIds).toContain(exportedPng.objectId);
+      expect(list.quotableFileIds).toContain(uploadedPdf.objectId);
+      expect(list.quotableFileIds).not.toContain(uploadedWebp.objectId);
+      expect(list.quotableFileIds).not.toContain(uploadedBin.objectId);
+
+      // ?mention=1 preserves exact mention-mode filtering (text + zip only)
+      const mentionList = await p.client.listDeliverables(
+        { workspaceId: p.selection.workspaceId, mention: true },
+        signal(),
+      );
+      expect(mentionList.quotableFileIds).toContain(exportedMd.objectId);
+      expect(mentionList.quotableFileIds).not.toContain(exportedPng.objectId);
+
+      // 2. Bug 1 over HTTP: publish both exported .md and exported .png as enterprise materials
+      const publishedMd = await p.client.publishFile(
+        {
+          origin: 'file',
+          workspaceId: p.selection.workspaceId,
+          objectId: exportedMd.objectId,
+          requestId: randomUUID(),
+          purpose: '春季发布会文案',
+          audience: { scope: 'company', departmentIds: [] },
+        },
+        signal(),
+      );
+      await processed(publishedMd.revisionId, '春季发布会 新品亮点汇总。');
+      const selectedMd = await p.client.selectMaterial(
+        {
+          workspaceId: p.selection.workspaceId,
+          revisionId: publishedMd.revisionId,
+        },
+        signal(),
+      );
+      expect(selectedMd.readCapabilities).toEqual({
+        text: true,
+        image: false,
+        archive: false,
+      });
+
+      const publishedPng = await p.client.publishFile(
+        {
+          origin: 'file',
+          workspaceId: p.selection.workspaceId,
+          objectId: exportedPng.objectId,
+          requestId: randomUUID(),
+          purpose: '春季发布会配图',
+          audience: { scope: 'company', departmentIds: [] },
+        },
+        signal(),
+      );
+      const selectedPublishedPng = await p.client.selectMaterial(
+        {
+          workspaceId: p.selection.workspaceId,
+          revisionId: publishedPng.revisionId,
+        },
+        signal(),
+      );
+      expect(selectedPublishedPng.readCapabilities).toEqual({
+        text: false,
+        image: true,
+        archive: false,
+      });
+
+      // 3. Bug 2 over HTTP: captureReference on exported .png is immediately ready & selectable
+      const capturedPng = await p.client.captureReference(
+        {
+          workspaceId: p.selection.workspaceId,
+          objectId: exportedPng.objectId,
+          requestId: randomUUID(),
+        },
+        signal(),
+      );
+      expect(capturedPng.reference).toMatchObject({
+        processing: 'ready',
+        canReference: true,
+        readCapabilities: { text: false, image: true, archive: false },
+      });
+      const selectedCapturedPng = await p.client.selectMaterial(
+        {
+          workspaceId: p.selection.workspaceId,
+          revisionId: capturedPng.reference.revisionId,
+        },
+        signal(),
+      );
+      expect(selectedCapturedPng.readCapabilities).toEqual({
+        text: false,
+        image: true,
+        archive: false,
+      });
+
+      // Unreferenced PDF captures to saved and becomes selectable once processed
+      const capturedPdf = await p.client.captureReference(
+        {
+          workspaceId: p.selection.workspaceId,
+          objectId: uploadedPdf.objectId,
+          requestId: randomUUID(),
+        },
+        signal(),
+      );
+      expect(capturedPdf.reference.processing).toBe('saved');
+      await processed(capturedPdf.reference.revisionId, '春季发布会PDF简报');
+      const readyPdf = await p.client.readPreparedReference(
+        {
+          workspaceId: p.selection.workspaceId,
+          sourceId: capturedPdf.reference.sourceId,
+          revisionId: capturedPdf.reference.revisionId,
+        },
+        signal(),
+      );
+      expect(readyPdf).toMatchObject({
+        processing: 'ready',
+        canReference: true,
+        readCapabilities: { text: true, image: false, archive: false },
+      });
     });
   },
 );

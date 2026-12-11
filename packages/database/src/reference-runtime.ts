@@ -69,7 +69,7 @@ export async function readReferenceSelection(
           or (s.publication_kind is null and s.ownership->>'scope'='platform'))`;
     if (!locator) throw new ReferenceRuntimeError();
     publicationSource = !!locator.publication_kind;
-    const { source, ownership, legacy, publication, access } =
+    const { source, ownership, legacy, publication, access, bound } =
       await referenceSourceAccess(
         context,
         locator.knowledge_source_id,
@@ -94,6 +94,7 @@ export async function readReferenceSelection(
     if (!o) throw new ReferenceRuntimeError();
     const readCapabilities = referenceReadCapabilities({
       publication: !!publication,
+      bound,
       available: true,
       textReady: !!p,
       definition: r.definition,
@@ -103,9 +104,13 @@ export async function readReferenceSelection(
     // Exact image reads can verify older publications without stored type facts.
     // Input selection still requires a known readable capability.
     if (
-      readKind !== undefined
+      readKind === 'quote-original'
         ? !publication
-        : !Object.values(readCapabilities).some(Boolean)
+        : readKind === 'image'
+          ? !publication && !(bound && readCapabilities.image)
+          : readKind === 'archive'
+            ? !publication && !(bound && readCapabilities.archive)
+            : !Object.values(readCapabilities).some(Boolean)
     )
       throw new ReferenceRuntimeError();
     return {

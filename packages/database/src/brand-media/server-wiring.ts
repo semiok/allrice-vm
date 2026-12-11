@@ -2103,6 +2103,7 @@ export async function authorizeAccountBrandMediaHistory(
           id: string;
           source_id: string;
           publication: boolean;
+          bound: boolean;
           definition: unknown;
           revision: number;
           digest: string;
@@ -2112,6 +2113,11 @@ export async function authorizeAccountBrandMediaHistory(
         }[]
       >`
     select r.id,s.id as source_id,s.publication_kind is not null as publication,
+      (s.publication_kind is null and s.legacy_company_asset_id is null
+        and exists(
+          select 1 from allrice_workbench_reference_bindings b
+          where b.source_id=s.id and b.organization_id=s.organization_id
+        )) as bound,
       r.definition,r.revision,r.checksum as digest,o.checksum,o.size_bytes,o.media_type
     from allrice_knowledge_revisions r
     join allrice_knowledge_sources s on s.id=r.knowledge_source_id and s.status='active'
@@ -2153,10 +2159,15 @@ export async function authorizeAccountBrandMediaHistory(
         (row) =>
           currentSources.has(row.source_id) &&
           Object.values(
-            projectReferenceReadCapabilities(true, row.publication, {
-              ...row,
-              state: states.get(row.id),
-            }),
+            projectReferenceReadCapabilities(
+              true,
+              row.publication,
+              {
+                ...row,
+                state: states.get(row.id),
+              },
+              row.bound,
+            ),
           ).some(Boolean),
       )
       .map((row) => row.source_id + ':' + row.id),

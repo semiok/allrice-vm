@@ -1,14 +1,10 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type postgres from 'postgres';
-import { z } from 'zod';
 import {
   BrandMediaAiTicketSchema,
   BrandMediaExportInputSchema,
   BrandMediaExportReceiptSchema,
   BrandMediaExportResultSchema,
-  BrandMediaFileSchema,
-  BrandMediaImagesSchema,
-  BrandMediaReferencesSchema,
   ContentOwnershipSchema,
   DEntryIdentitySchema,
   brandMediaRelease,
@@ -59,6 +55,10 @@ import {
 } from './account-root.ts';
 import { readBrandMediaSourceDeadline } from './delivery-access.ts';
 import { brandMediaFail as fail } from './errors.ts';
+import {
+  BrandMediaExportStoredRecordSchema,
+  type BrandMediaExportFrozenSources,
+} from './export-record.ts';
 import { readArticle, readTopic, type BrandMediaScope } from './repository.ts';
 import type { DEntryBrandMediaAccess } from './server-wiring.ts';
 
@@ -67,26 +67,6 @@ type Db = ReturnType<typeof getDatabase>;
 
 type ImageFormat = 'png' | 'jpeg' | 'webp';
 type ImageMediaType = 'image/png' | 'image/jpeg' | 'image/webp';
-
-const BrandMediaExportFrozenSourcesSchema = z
-  .object({
-    body: BrandMediaFileSchema,
-    images: BrandMediaImagesSchema,
-    references: BrandMediaReferencesSchema,
-    topicReferences: BrandMediaReferencesSchema,
-  })
-  .strict();
-
-type BrandMediaExportFrozenSources = z.infer<
-  typeof BrandMediaExportFrozenSourcesSchema
->;
-
-const BrandMediaExportStoredRecordSchema = z
-  .object({
-    receipt: BrandMediaExportReceiptSchema,
-    frozenSources: BrandMediaExportFrozenSourcesSchema,
-  })
-  .strict();
 
 type SourceFileRequirement = {
   objectId: string;
@@ -748,12 +728,18 @@ async function assertExportSources(
         id: string;
         source_id: string;
         publication: boolean;
+        bound: boolean;
         definition: unknown;
         checksum: string;
         size_bytes: number | string;
       }[]
     >`
       select r.id, s.id as source_id, s.publication_kind is not null as publication,
+        (s.publication_kind is null and s.legacy_company_asset_id is null
+          and exists(
+            select 1 from allrice_workbench_reference_bindings b
+            where b.source_id=s.id and b.organization_id=s.organization_id
+          )) as bound,
         r.definition, o.checksum, o.size_bytes
       from allrice_knowledge_revisions r
       join allrice_knowledge_sources s on s.id=r.knowledge_source_id and s.status='active'
@@ -796,11 +782,16 @@ async function assertExportSources(
         row.source_id !== expectedSourceId ||
         !activeSources.has(row.source_id) ||
         !Object.values(
-          projectReferenceReadCapabilities(true, row.publication, {
-            ...row,
-            size_bytes: Number(row.size_bytes),
-            state: stateByRev.get(row.id),
-          }),
+          projectReferenceReadCapabilities(
+            true,
+            row.publication,
+            {
+              ...row,
+              size_bytes: Number(row.size_bytes),
+              state: stateByRev.get(row.id),
+            },
+            row.bound,
+          ),
         ).some(Boolean)
       ) {
         fail('source_unavailable');

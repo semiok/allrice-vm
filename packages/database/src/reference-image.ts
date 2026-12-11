@@ -120,6 +120,7 @@ export function inspectReferenceImage(
 
 export function referenceReadCapabilities(input: {
   publication: boolean;
+  bound?: boolean;
   available: boolean;
   textReady: boolean;
   definition: unknown;
@@ -133,9 +134,7 @@ export function referenceReadCapabilities(input: {
   const fact = ReferenceImageFactsSchema.safeParse(
     definition?.referenceImageFacts,
   );
-  const image =
-    input.publication &&
-    input.available &&
+  const validImageFacts =
     fact.success &&
     fact.data.checksum === input.checksum &&
     fact.data.sizeBytes === input.sizeBytes &&
@@ -143,16 +142,28 @@ export function referenceReadCapabilities(input: {
     fact.data.width <= referenceImagePolicy.maximumDimension &&
     fact.data.height <= referenceImagePolicy.maximumDimension &&
     fact.data.width * fact.data.height <= referenceImagePolicy.maximumPixels;
+  const image =
+    (input.publication || !!input.bound) && input.available && validImageFacts;
   const archiveFact = ReferenceArchiveFactsSchema.safeParse(
     definition?.referenceArchiveFacts,
   );
-  const archive =
-    input.publication &&
-    input.available &&
+  const validArchiveFacts =
     archiveFact.success &&
     archiveFact.data.checksum === input.checksum &&
     archiveFact.data.sizeBytes === input.sizeBytes;
-  return { text: input.available && input.textReady, image, archive };
+  const archive =
+    (input.publication || !!input.bound) &&
+    input.available &&
+    validArchiveFacts;
+  return {
+    text:
+      input.available &&
+      input.textReady &&
+      !validImageFacts &&
+      !validArchiveFacts,
+    image,
+    archive,
+  };
 }
 
 export async function inspectReferenceArchive(bytes: Buffer) {

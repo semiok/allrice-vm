@@ -4,7 +4,7 @@ import {
   readWorkbenchFileCatalog,
   readWorkbenchDeliverables,
   uploadWorkbenchFile,
-  isIndexableKnowledgeTextSource,
+  quotableWorkbenchFileIds,
 } from '@allrice/database';
 import { z } from 'zod';
 import {
@@ -47,21 +47,7 @@ export async function GET(request: Request) {
           );
     // This only projects existing processing capabilities; reference preparation
     // still checks current authority and exact bytes on the original endpoint.
-    const quotableFileIds = catalog.files
-      .filter((file) => {
-        if (file.reference?.companyTemplate) return true;
-        const current =
-          file.reference?.checksum === file.checksum ? file.reference : null;
-        if (current?.status === 'archived') return false;
-        if (current?.processing === 'ready') return true;
-        if (
-          current &&
-          ['unsupported', 'failed', 'uploading'].includes(current.processing)
-        )
-          return false;
-        return isIndexableKnowledgeTextSource(file);
-      })
-      .map((file) => file.objectId);
+    const quotableFileIds = quotableWorkbenchFileIds(catalog.files);
     return Response.json(
       { ...catalog, quotableFileIds },
       { headers: workbenchFileHeaders },

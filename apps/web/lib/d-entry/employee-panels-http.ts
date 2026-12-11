@@ -1,4 +1,3 @@
-import { referenceArchivePolicy } from '@allrice/file-archives';
 import { z } from 'zod';
 import {
   MaterialsActionCommandProjectionSchema,
@@ -8,7 +7,6 @@ import {
   ReferencePublishInputSchema,
   REFERENCE_UPLOAD_MAX_BYTES,
   UuidSchema,
-  supportsEmployeeFileMentionText,
   WorkbenchDeliverablesFilterSchema,
   WorkbenchFileFavoriteSchema,
   WorkbenchFileUploadSchema,
@@ -16,7 +14,7 @@ import {
 import {
   DataAccessError,
   findDEntryNativeDelivery,
-  isIndexableKnowledgeTextSource,
+  quotableWorkbenchFileIds,
   readWorkbenchDeliverableIds,
   ReferenceRuntimeError,
 } from '@allrice/database';
@@ -388,31 +386,9 @@ export function createEmployeePanelsHandlers(
         throw new DataAccessError('authorization_denied');
       return {
         ...catalog,
-        quotableFileIds: catalog.files
-          .filter((file) => {
-            if (params.get('mention') === '1')
-              return (
-                supportsEmployeeFileMentionText(file) ||
-                (file.mediaType === 'application/zip' &&
-                  file.sizeBytes <= referenceArchivePolicy.maximumBytes)
-              );
-            if (file.reference?.companyTemplate) return true;
-            const current =
-              file.reference?.checksum === file.checksum
-                ? file.reference
-                : null;
-            if (current?.status === 'archived') return false;
-            if (current?.processing === 'ready') return true;
-            if (
-              current &&
-              ['unsupported', 'failed', 'uploading'].includes(
-                current.processing,
-              )
-            )
-              return false;
-            return isIndexableKnowledgeTextSource(file);
-          })
-          .map((file) => file.objectId),
+        quotableFileIds: quotableWorkbenchFileIds(catalog.files, {
+          mention: params.get('mention') === '1',
+        }),
       };
     }),
     captureReference: route(true, async (scope, params, request) => {

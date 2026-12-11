@@ -87,5 +87,28 @@ describe('server-owned image eligibility facts', () => {
         textReady: true,
       }).text,
     ).toBe(true);
+    expect(
+      referenceReadCapabilities({
+        ...input,
+        publication: false,
+        bound: true,
+        textReady: true,
+      }),
+    ).toEqual({
+      text: false,
+      image: true,
+      archive: false,
+    });
+    expect(
+      referenceReadCapabilities({
+        ...input,
+        publication: true,
+        textReady: true,
+      }),
+    ).toEqual({
+      text: false,
+      image: true,
+      archive: false,
+    });
   });
 });
