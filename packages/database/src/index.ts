@@ -560,3 +560,4 @@ export * from './employees/vocational-skill-state.ts';
 export * from './platform-content/vocational-skill-sources.ts';
 export * from './employees/employee-authored-skill-drafts.ts';
 export * from './science-pack.ts';
+export * from './science-review-board.ts';

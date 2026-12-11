@@ -1,0 +1,172 @@
+// Isolated browser+DB E2E harness for 4.2.5 PR-2B Science Review Board.
+// Renders the real ScienceReviewBoardView inside a DSH-styled chat + right-sidebar
+// shell with a simulated native composer (Option A draft insertion, zero auto-send)
+// and QueueDock coexistence bar, backed by real HTTP routes & PostgreSQL.
+import { StrictMode, useMemo, useRef, useState } from 'react';
+import { createRoot } from 'react-dom/client';
+import { Button, Input } from '@deepseek-ai/dsh-client-ui-primitives';
+import { Badge } from '@allrice/ui/workbench';
+import {
+  insertScienceRevisionDraftText,
+  ScienceReviewBoardView,
+} from '../../../packages/dsh-web-composition/src/employee-science-review-board';
+import {
+  createScienceReviewBoardCache,
+  type RevisionDraftClientResponse,
+} from '../../../packages/dsh-web-composition/src/employee-science-review-board-client';
+
+type HarnessBootstrap = {
+  organizationId: string;
+  workspaceId: string;
+  viewerId: string;
+  loginSessionId: string;
+  threadId: string;
+  employees: Array<{ id: string; name: string; enabled: boolean }>;
+};
+
+function readBootstrap(): HarnessBootstrap {
+  const el = document.getElementById('science-board-e2e-bootstrap');
+  if (!el?.textContent) {
+    throw new Error('Missing #science-board-e2e-bootstrap JSON payload');
+  }
+  return JSON.parse(el.textContent) as HarnessBootstrap;
+}
+
+function ScienceReviewBoardE2EApp() {
+  const bootstrap = useMemo(() => readBootstrap(), []);
+  const cache = useMemo(() => createScienceReviewBoardCache(), []);
+  const [selectedEmployeeId, setSelectedEmployeeId] = useState(
+    bootstrap.employees[0]?.id ?? '',
+  );
+  const [composerDraft, setComposerDraft] = useState('');
+  const [submitCount, setSubmitCount] = useState(0);
+  const [accessLossEvents, setAccessLossEvents] = useState<string[]>([]);
+  const composerRef = useRef<HTMLInputElement | null>(null);
+  const draftRef = useRef(composerDraft);
+  draftRef.current = composerDraft;
+
+  const scope = useMemo(
+    () => ({
+      organizationId: bootstrap.organizationId,
+      workspaceId: bootstrap.workspaceId,
+      viewerId: bootstrap.viewerId,
+      loginSessionId: bootstrap.loginSessionId,
+      employeeInstanceId: selectedEmployeeId,
+    }),
+    [bootstrap, selectedEmployeeId],
+  );
+
+  const handleInsertDraft = (draft: RevisionDraftClientResponse) => {
+    const res = insertScienceRevisionDraftText(
+      {
+        inputActions: {
+          captureInsertion: () => ({
+            start: draftRef.current.length,
+            end: draftRef.current.length,
+            draftRev: 1,
+          }),
+          insertText: (text: string) => {
+            setComposerDraft((prev) => `${prev}${text}`);
+            return true;
+          },
+        },
+        focusInput: () => composerRef.current?.focus(),
+      },
+      draft.draftText,
+    );
+    return { inserted: res.inserted };
+  };
+
+  return (
+    <div className="e2e-shell" data-testid="science-board-shell">
+      <section className="e2e-chat-pane" aria-label="模拟员工对话工作台">
+        <header className="e2e-chat-head">
+          <div className="e2e-chat-title-row">
+            <strong>材料科研工作台</strong>
+            <Badge tone="neutral">4.2.5 PR-2B 实测</Badge>
+          </div>
+          <div className="e2e-emp-switch" aria-label="切换测试员工">
+            {bootstrap.employees.map((emp) => (
+              <Button
+                key={emp.id}
+                type="button"
+                variant={emp.id === selectedEmployeeId ? 'primary' : 'outline'}
+                size="sm"
+                data-testid={`switch-emp-${emp.id}`}
+                onClick={() => setSelectedEmployeeId(emp.id)}
+              >
+                {emp.name}
+              </Button>
+            ))}
+          </div>
+        </header>
+
+        <div className="e2e-chat-feed">
+          <div className="e2e-msg-card">
+            <div className="e2e-msg-meta">材料计算助手 · 已交付科研产物包</div>
+            <p className="e2e-msg-body">
+              已完成 LiFePO4 充放电图谱（v1 → v2）、Si 晶胞 DFT 收敛分析与
+              Si-XRD 表征拟合，可在右侧「科研评审板」审阅、圈选批注或对比版本。
+            </p>
+          </div>
+          <div className="e2e-queue-dock" data-testid="queue-dock">
+            <span>QueueDock 共存区 · 待执行队列 0 项</span>
+            <span data-testid="access-loss-count">
+              权限失效清空次数：{accessLossEvents.length}
+            </span>
+          </div>
+        </div>
+
+        <footer className="e2e-composer">
+          <Input
+            ref={composerRef}
+            data-testid="native-composer-input"
+            aria-label="员工对话输入框"
+            placeholder="点击右侧「填入对话草稿（零误发）」将修订指令带入此处，由人工确认后再发送"
+            value={composerDraft}
+            onChange={(event) => setComposerDraft(event.target.value)}
+          />
+          <div className="e2e-composer-meta">
+            <span data-testid="composer-submit-count">
+              自动发送次数：{submitCount}
+            </span>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              data-testid="manual-send-btn"
+              disabled={!composerDraft.trim()}
+              onClick={() => {
+                setSubmitCount((n) => n + 1);
+                setComposerDraft('');
+              }}
+            >
+              手动发送
+            </Button>
+          </div>
+        </footer>
+      </section>
+
+      <aside className="e2e-board-pane" aria-label="右侧科研评审板容器">
+        <ScienceReviewBoardView
+          scope={scope}
+          cache={cache}
+          threadId={bootstrap.threadId}
+          onInsertDraft={handleInsertDraft}
+          onAccessLost={(reason) => {
+            setAccessLossEvents((prev) => [...prev, reason ?? 'lost']);
+          }}
+        />
+      </aside>
+    </div>
+  );
+}
+
+const mount = document.getElementById('root');
+if (mount) {
+  createRoot(mount).render(
+    <StrictMode>
+      <ScienceReviewBoardE2EApp />
+    </StrictMode>,
+  );
+}
