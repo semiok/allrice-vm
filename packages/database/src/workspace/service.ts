@@ -10,8 +10,7 @@ import { notifyNativeRosterInsert } from '../employees/native-roster-notificatio
 import {
   assertLegacyBrandMediaWriter,
   assertLegacyBrowserWriter,
-  hasDEntryEligibleRelease,
-  readDEntryReleasePolicy,
+  readDEntryOrganizationRelease,
 } from '../d-entry-release-policy.ts';
 import { readContentPrincipal } from '../content-maintenance.ts';
 import {
@@ -354,14 +353,16 @@ export async function ensureDefaultEmployee(
       union all select id from allrice_organizations where id=${context.organizationId} and managed_employee_roster limit 1`;
     if (
       managed ||
-      (await hasDEntryEligibleRelease(
-        await readDEntryReleasePolicy(transaction, true),
-        {
-          organizationId: context.organizationId,
-          personId: userId,
-        },
-        transaction,
-      ))
+      (
+        await readDEntryOrganizationRelease(
+          {
+            organizationId: context.organizationId,
+            personId: userId,
+          },
+          transaction,
+          true,
+        )
+      ).released
     ) {
       // Managed and person-released workspaces may deliberately be empty.
       // Reading them must not recreate a default employee or revive an assignment.

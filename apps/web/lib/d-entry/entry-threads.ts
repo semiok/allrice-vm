@@ -10,9 +10,8 @@ import {
   createAssignedChatSession,
   getDatabase,
   getEmployeeInstance,
-  hasDEntryEligibleRelease,
   readContentPrincipal,
-  readDEntryReleasePolicy,
+  readDEntryOrganizationRelease,
   resolveEmployeeSessionInstance,
 } from '@allrice/database';
 import { z } from 'zod';
@@ -27,10 +26,12 @@ export const dEntryThreadRequest = z
 export async function isDEntryPersonReleased(context: RequestContext) {
   return (
     context.actor.type === 'user' &&
-    hasDEntryEligibleRelease(await readDEntryReleasePolicy(), {
-      organizationId: context.organizationId,
-      personId: context.actor.id,
-    })
+    (
+      await readDEntryOrganizationRelease({
+        organizationId: context.organizationId,
+        personId: context.actor.id,
+      })
+    ).released
   );
 }
 
@@ -98,8 +99,7 @@ export async function openDEntryThread(
       employeeVersionId: instance.source.employeeVersionId,
       threadId: null,
     });
-    const policy = await readDEntryReleasePolicy(tx, true);
-    if (!(await hasDEntryEligibleRelease(policy, identity, tx)))
+    if (!(await readDEntryOrganizationRelease(identity, tx, true)).released)
       throw new DataAccessError('authorization_denied');
     signal.throwIfAborted();
     const [existing] = await tx<{ id: string }[]>`

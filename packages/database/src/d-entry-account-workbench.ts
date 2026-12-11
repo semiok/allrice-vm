@@ -23,10 +23,7 @@ import {
   readDEntryEmployeeDirectoryProjection,
   requireDEntryNativeIdentity,
 } from './d-entry.ts';
-import {
-  hasDEntryEligibleRelease,
-  readDEntryReleasePolicy,
-} from './d-entry-release-policy.ts';
+import { readDEntryOrganizationRelease } from './d-entry-release-policy.ts';
 import { ensureWorkspaceManagedBrowserReady } from './tenant-employee-access.ts';
 
 const denied = () => new DataAccessError('authorization_denied');
@@ -75,11 +72,7 @@ async function firstEmployeeAvailable(
   if (
     !(await readContentPrincipal(scope, tx, lock ? 'update_user' : false))
       ?.writable ||
-    !(await hasDEntryEligibleRelease(
-      await readDEntryReleasePolicy(tx, lock),
-      owner,
-      tx,
-    ))
+    !(await readDEntryOrganizationRelease(owner, tx, lock)).released
   )
     throw denied();
   const [history] = await tx`select 1 where exists (
@@ -240,11 +233,7 @@ export async function openDEntryAccountThread(
     await assertDEntryCutoverAdmission(tx, 'account');
     if (
       !(await readContentPrincipal(scope, tx, 'update_user'))?.writable ||
-      !(await hasDEntryEligibleRelease(
-        await readDEntryReleasePolicy(tx, true),
-        identity,
-        tx,
-      ))
+      !(await readDEntryOrganizationRelease(identity, tx, true)).released
     )
       throw denied();
     await authorizeDelegation?.(tx);

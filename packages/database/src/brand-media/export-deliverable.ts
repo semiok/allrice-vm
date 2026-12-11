@@ -26,10 +26,7 @@ import { readContentPrincipal } from '../content-maintenance.ts';
 import { isPlatformAdmin } from '../platform-authority.ts';
 import { requireEmployeePanelsAccess } from '../employee-panels-access.ts';
 import { getEmployeeInstance } from '../employees/employee-instances.ts';
-import {
-  hasDEntryEligibleRelease,
-  readDEntryReleasePolicy,
-} from '../d-entry-release-policy.ts';
+import { readDEntryOrganizationRelease } from '../d-entry-release-policy.ts';
 import { requireEmployeeModuleBinding } from '../employees/employee-module-bindings.ts';
 import {
   EmployeeAccessBusyError,
@@ -337,11 +334,7 @@ async function authorizeExportAccess(
     if (
       !active ||
       !sameDEntryIdentity(live, access.identity) ||
-      !(await hasDEntryEligibleRelease(
-        await readDEntryReleasePolicy(tx),
-        live,
-        tx,
-      ))
+      !(await readDEntryOrganizationRelease(live, tx)).released
     ) {
       throw new DataAccessError('authorization_denied');
     }

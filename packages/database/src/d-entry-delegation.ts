@@ -24,7 +24,7 @@ import {
 } from './d-entry-account-host.ts';
 import { readDEntryEmployeeSessionOrigin } from './d-entry-employee-session.ts';
 import {
-  hasDEntryEligibleRelease,
+  readDEntryOrganizationRelease,
   readDEntryReleasePolicy,
 } from './d-entry-release-policy.ts';
 import { getEmployeeInstance } from './employees/employee-instances.ts';
@@ -689,11 +689,7 @@ export async function publishDEntryAccountHistoryCatalog(
       await assertDEntryAccountHostWriter(tx, host, true);
       if (
         !(await readContentPrincipal(context, tx, true))?.writable ||
-        !(await hasDEntryEligibleRelease(
-          await readDEntryReleasePolicy(tx, true),
-          host,
-          tx,
-        ))
+        !(await readDEntryOrganizationRelease(host, tx, true)).released
       )
         throw new DataAccessError('authorization_denied');
       const inScope = directory.filter(
@@ -822,13 +818,7 @@ export async function readDEntryDelegationTeam(
       });
       const write = read?.write;
       if (write) {
-        if (
-          !(await hasDEntryEligibleRelease(
-            await readDEntryReleasePolicy(tx, true),
-            host,
-            tx,
-          ))
-        )
+        if (!(await readDEntryOrganizationRelease(host, tx, true)).released)
           throw new DataAccessError('authorization_denied');
 
         // Both team roots and ordinary roots must still exist at write time.

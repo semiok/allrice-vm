@@ -23,7 +23,7 @@ import {
 import type { SessionAuthorityRead } from './workspace/service.ts';
 import { requireCurrentWorkspaceWriteAuthority } from './identity.ts';
 import {
-  hasDEntryEligibleRelease,
+  readDEntryOrganizationRelease,
   readDEntryReleasePolicy,
 } from './d-entry-release-policy.ts';
 import { getDatabase } from './core/client.ts';
@@ -331,9 +331,8 @@ export async function requireDEntryNativeIdentity(
     ...proofArgs,
   );
   const sql = proof?.tx ?? getDatabase();
-  const policy = await readDEntryReleasePolicy(sql);
   if (
-    !(await hasDEntryEligibleRelease(policy, identity, sql)) ||
+    !(await readDEntryOrganizationRelease(identity, sql)).released ||
     (identity.threadId &&
       // resolveDEntryIdentity has already authorized this exact owner and
       // thread. The birth generation is immutable for that business row.
@@ -374,14 +373,15 @@ export function readDEntrySessionArchivePage(
     async (sql) => {
       if (
         !(await readContentPrincipal(scope, sql)) ||
-        !(await hasDEntryEligibleRelease(
-          await readDEntryReleasePolicy(sql),
-          {
-            organizationId: scope.organizationId,
-            personId,
-          },
-          sql,
-        ))
+        !(
+          await readDEntryOrganizationRelease(
+            {
+              organizationId: scope.organizationId,
+              personId,
+            },
+            sql,
+          )
+        ).released
       )
         throw new DataAccessError('authorization_denied');
       const lane = await readDEntryCutoverState(sql);
@@ -651,9 +651,11 @@ export async function readDEntryEmployeeDirectoryProjection(
   signal.throwIfAborted();
   const scope = { ...context, workspaceId: identity.workspaceId };
   const read = async (sql: TransactionSql) => {
-    const policy = await readDEntryReleasePolicy(sql);
-    if (!(await hasDEntryEligibleRelease(policy, identity, sql)))
-      throw new DataAccessError('authorization_denied');
+    const { policy, released } = await readDEntryOrganizationRelease(
+      identity,
+      sql,
+    );
+    if (!released) throw new DataAccessError('authorization_denied');
     const principal = await readContentPrincipal(scope, sql);
     if (!principal) {
       if (employee) throw new DataAccessError('authorization_denied');

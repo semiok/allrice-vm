@@ -11,10 +11,7 @@ import {
   getEmployeeInstance,
   resolveEmployeeSessionInstance,
 } from './employees/employee-instances.ts';
-import {
-  hasDEntryEligibleRelease,
-  readDEntryReleasePolicy,
-} from './d-entry-release-policy.ts';
+import { readDEntryOrganizationRelease } from './d-entry-release-policy.ts';
 import { isPlatformAdmin } from './platform-authority.ts';
 import {
   authorizeSessionHistoryOwner,
@@ -58,14 +55,7 @@ export async function readLiveEmployeePanelIdentity(
     employeeVersionId: employee.source.employeeVersionId,
     threadId: selection.threadId,
   });
-  if (
-    !thread ||
-    !(await hasDEntryEligibleRelease(
-      await readDEntryReleasePolicy(tx),
-      identity,
-      tx,
-    ))
-  )
+  if (!thread || !(await readDEntryOrganizationRelease(identity, tx)).released)
     throw new DataAccessError('authorization_denied');
   return identity;
 }
@@ -146,11 +136,13 @@ export async function requireEmployeePanelsAccess(
     threadId: selection.threadId ?? null,
   });
   if (
-    !(await hasDEntryEligibleRelease(
-      await readDEntryReleasePolicy(transaction, transaction !== undefined),
-      identity,
-      transaction,
-    ))
+    !(
+      await readDEntryOrganizationRelease(
+        identity,
+        transaction,
+        transaction !== undefined,
+      )
+    ).released
   )
     throw new DataAccessError('authorization_denied');
   return identity;

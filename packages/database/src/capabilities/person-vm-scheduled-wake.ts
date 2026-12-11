@@ -17,10 +17,7 @@ import {
 import type { ISql, Sql, TransactionSql } from 'postgres';
 import { joinCallerSave } from '../business-runtime/caller-transaction.ts';
 import { createDedicatedDatabase, getDatabase } from '../core/client.ts';
-import {
-  hasDEntryEligibleRelease,
-  readDEntryReleasePolicy,
-} from '../d-entry-release-policy.ts';
+import { readDEntryOrganizationRelease } from '../d-entry-release-policy.ts';
 import { readNativeWebEmployeeIds } from '../employees/native-web-roster.ts';
 import {
   readNativeScheduleSnapshotReceipts,
@@ -184,10 +181,14 @@ async function readWakeRosterEntries(
     signal?.throwIfAborted();
     if (deployments.some(({ active }) => !active)) return null;
   }
-  const policy = await readDEntryReleasePolicy(tx, Boolean(lock), signal);
+  const { policy, released } = await readDEntryOrganizationRelease(
+    binding,
+    tx,
+    Boolean(lock),
+    signal,
+  );
   signal?.throwIfAborted();
-  if (!ids.length && !(await hasDEntryEligibleRelease(policy, binding, tx)))
-    return null;
+  if (!ids.length && !released) return null;
   const entries = rows
     .map((row) => ({
       workspaceId: row.workspace_id,
