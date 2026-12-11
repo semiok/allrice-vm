@@ -5,7 +5,6 @@ import {
   DefaultPartnerProfile,
   EmployeeInstanceProfileSchema,
   EmployeeManifestSchema,
-  hasDEntryPersonRelease,
   selectDEntryGeneration,
 } from '@allrice/contracts';
 import {
@@ -18,7 +17,10 @@ import {
 import type { ISql, Sql, TransactionSql } from 'postgres';
 import { joinCallerSave } from '../business-runtime/caller-transaction.ts';
 import { createDedicatedDatabase, getDatabase } from '../core/client.ts';
-import { readDEntryReleasePolicy } from '../d-entry-release-policy.ts';
+import {
+  hasDEntryEligibleRelease,
+  readDEntryReleasePolicy,
+} from '../d-entry-release-policy.ts';
 import { readNativeWebEmployeeIds } from '../employees/native-web-roster.ts';
 import {
   readNativeScheduleSnapshotReceipts,
@@ -145,7 +147,7 @@ async function readWakeRosterEntries(
     join allrice_employees e on e.id=a.employee_id
       and e.organization_id=i.organization_id and e.workspace_id=i.workspace_id and e.status='active'
     join allrice_users u on u.id=i.owner_id and u.status='active'
-    join allrice_organizations o on o.id=i.organization_id and o.archived_at is null
+    join allrice_organizations o on o.id=i.organization_id and o.archived_at is null and o.slug<>'allrice-platform'
     join allrice_workspaces ws on ws.id=i.workspace_id and ws.organization_id=o.id and ws.archived_at is null
     join lateral (
       select m.id from allrice_memberships m where m.organization_id=o.id and m.user_id=u.id
@@ -184,7 +186,8 @@ async function readWakeRosterEntries(
   }
   const policy = await readDEntryReleasePolicy(tx, Boolean(lock), signal);
   signal?.throwIfAborted();
-  if (!ids.length && !hasDEntryPersonRelease(policy, binding)) return null;
+  if (!ids.length && !(await hasDEntryEligibleRelease(policy, binding, tx)))
+    return null;
   const entries = rows
     .map((row) => ({
       workspaceId: row.workspace_id,

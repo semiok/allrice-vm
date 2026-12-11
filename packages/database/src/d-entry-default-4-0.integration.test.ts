@@ -13,19 +13,26 @@ import {
   isDEntryFirstEmployee,
 } from './d-entry-account-workbench.ts';
 import {
+  assertDEntryAccountBrowserRelease,
   dEntryReleasePolicyKey,
   getDEntryPersonRollout,
+  hasDEntryEligibleRelease,
   readDEntryReleasePolicy,
   readPersonVmDiskPreparationRoster,
   readPersonVmDiskPreparationTarget,
   updateDEntryPersonRollout,
   updateDEntryReleasePolicy,
 } from './d-entry-release-policy.ts';
-import { findDEntryEmployee } from './d-entry.ts';
+import {
+  findDEntryEmployee,
+  prepareDEntryEntryAssignments,
+} from './d-entry.ts';
+import { EmployeeAccessBusyError } from './employees/employee-access-cancellation.ts';
 import {
   createEmployee,
   manageEmployeeAssignments,
 } from './employees/employeehub.ts';
+import { EmployeeInstanceError } from './employees/employee-instances.ts';
 import {
   authenticateSession,
   createSession,
@@ -175,15 +182,35 @@ suite(
         }),
       ).rejects.toMatchObject({ code: 'authorization_denied' });
 
-      // Disk preparation roster includes non-platform org members and excludes platform admin.
+      // Platform control-plane organization (allrice-platform) is NEVER admitted to 4.0/4.2 even under defaultGeneration='4.0'.
       const signal = new AbortController().signal;
-      const roster = (await readPersonVmDiskPreparationRoster(signal)).page(
-        0,
-        100,
-      );
-      expect(roster.personIds).toContain(personA.userId.toLowerCase());
-      expect(roster.personIds).toContain(personB.userId.toLowerCase());
-      expect(roster.personIds).not.toContain(
+      await expect(
+        hasDEntryEligibleRelease(defaultPolicy, {
+          organizationId: adminPrincipal.organizationId,
+          personId: adminPrincipal.user.id,
+        }),
+      ).resolves.toBe(false);
+      await expect(findDEntryEmployee(adminContext)).resolves.toBeNull();
+      await expect(
+        isDEntryFirstEmployee(adminContext, adminPrincipal.workspaceId),
+      ).rejects.toMatchObject({ code: 'authorization_denied' });
+      await expect(
+        prepareDEntryEntryAssignments(adminContext),
+      ).rejects.toMatchObject({ code: 'authorization_denied' });
+      await expect(
+        assertDEntryAccountBrowserRelease(
+          { ...adminContext, workspaceId: adminPrincipal.workspaceId },
+          signal,
+        ),
+      ).rejects.toMatchObject({ code: 'authorization_denied' });
+
+      // Disk preparation roster filters in PG: 0-employee users and platform admin are NOT included.
+      const emptyRoster = (
+        await readPersonVmDiskPreparationRoster(signal)
+      ).page(0, 100);
+      expect(emptyRoster.personIds).not.toContain(personA.userId.toLowerCase());
+      expect(emptyRoster.personIds).not.toContain(personB.userId.toLowerCase());
+      expect(emptyRoster.personIds).not.toContain(
         adminPrincipal.user.id.toLowerCase(),
       );
 
@@ -256,6 +283,18 @@ suite(
         }),
       ).toBeNull();
 
+      // While VM is running / native_created=true, personA is NOT in the disk-preparation roster.
+      expect(
+        (await readPersonVmDiskPreparationRoster(signal)).page(0, 100)
+          .personIds,
+      ).not.toContain(personA.userId.toLowerCase());
+      // When VM is stopped and not yet native_created, personA IS eligible in the PG-filtered roster.
+      await db`update person_virtual_machines set phase='stopped',instance_id=null,native_created=false where person_id=${personA.userId}`;
+      expect(
+        (await readPersonVmDiskPreparationRoster(signal)).page(0, 100)
+          .personIds,
+      ).toContain(personA.userId.toLowerCase());
+
       // Revoking login session or disabling the account immediately revokes access under default 4.0.
       await revokeSession(signedA.session.token);
       expect(await findDEntryEmployee(contextA)).toBeNull();
@@ -273,7 +312,10 @@ suite(
         personA.userId,
         { active: false, expectedVersion: personARecord.version },
       );
-      await db`update person_virtual_machines set phase='stopped',instance_id=null,native_created=false where person_id=${personA.userId}`;
+      expect(
+        (await readPersonVmDiskPreparationRoster(signal)).page(0, 100)
+          .personIds,
+      ).not.toContain(personA.userId.toLowerCase());
       expect(
         await readPersonVmDiskPreparationTarget(personA.userId, signal),
       ).toBeNull();
@@ -305,8 +347,8 @@ suite(
       const person1 = imported.created[0]!.userId;
       const person2 = imported.created[1]!.userId;
 
-      // Seed a legacy 3.x policy with a long revision (120 chars) and only person1 selected.
-      const longRevision = 'r'.repeat(120);
+      // Seed a legacy 3.x policy with a revision longer than 128 chars (valid per DEntryRolloutPolicySchema) and only person1 selected.
+      const longRevision = 'r'.repeat(140);
       await db`insert into allrice_settings(scope_type,key,value)
       values('system',${dEntryReleasePolicyKey},${db.json({
         revision: longRevision,
@@ -341,12 +383,11 @@ suite(
         new URL('../migrations/0280_d_entry_default_4_0.sql', import.meta.url),
         'utf8',
       );
-      // Run migration 0280 twice to verify strict idempotency.
+      // Run migration 0280 twice to verify strict idempotency without arbitrary revision truncation.
       await db.unsafe(sql0280);
       const afterFirst = await readDEntryReleasePolicy();
       expect(afterFirst.defaultGeneration).toBe('4.0');
-      expect(afterFirst.revision.startsWith('migrated-0280:')).toBe(true);
-      expect(afterFirst.revision.length).toBeLessThanOrEqual(128);
+      expect(afterFirst.revision).toBe(`migrated-0280:${longRevision}`);
       expect(
         hasDEntryPersonRelease(afterFirst, {
           organizationId: org.organizationId,
@@ -404,6 +445,34 @@ suite(
       })})`;
       expect((await readWake()).revoked_at).not.toBeNull();
 
+      // 5b) Non-UUID selection strings in a 4.0 policy MUST fail closed (matching DEntryRolloutPolicySchema) and revoke wake.
+      await db`delete from allrice_settings where scope_type='system' and scope_id is null and key=${dEntryReleasePolicyKey}`;
+      await insertWake();
+      await db`insert into allrice_settings(scope_type,key,value)
+      values('system',${dEntryReleasePolicyKey},${db.json({
+        revision: 'non-uuid-selection',
+        defaultGeneration: '4.0',
+        selections: [{ organizationId: 'not-a-uuid', personId: person1 }],
+      })})`;
+      expect((await readWake()).revoked_at).not.toBeNull();
+
+      // 5c) Case-insensitive duplicate selections in a 4.0 policy MUST fail closed and revoke wake.
+      await db`delete from allrice_settings where scope_type='system' and scope_id is null and key=${dEntryReleasePolicyKey}`;
+      await insertWake();
+      await db`insert into allrice_settings(scope_type,key,value)
+      values('system',${dEntryReleasePolicyKey},${db.json({
+        revision: 'duplicate-selection',
+        defaultGeneration: '4.0',
+        selections: [
+          { organizationId: org.organizationId, personId: person1 },
+          {
+            organizationId: org.organizationId.toUpperCase(),
+            personId: person1.toUpperCase(),
+          },
+        ],
+      })})`;
+      expect((await readWake()).revoked_at).not.toBeNull();
+
       // 6) Unrelated setting INSERT/UPDATE/DELETE does not disturb wake.
       await db`delete from allrice_settings where scope_type='system' and scope_id is null and key=${dEntryReleasePolicyKey}`;
       await insertWake();
@@ -412,18 +481,39 @@ suite(
       await db`delete from allrice_settings where scope_type='system' and key='unrelated_setting_key'`;
       expect((await readWake()).revoked_at).toBeNull();
 
-      // 7) Corrupt pre-existing 3.x row is NOT auto-mutated by 0280 (preserves fail-closed repair).
-      await db`insert into allrice_settings(scope_type,key,value)
-      values('system',${dEntryReleasePolicyKey},${db.json({
-        revision: 'corrupt-3x',
-        defaultGeneration: '3.x',
-        selections: [],
-        extra: 'bad',
-      })})`;
-      await db.unsafe(sql0280);
-      await expect(readDEntryReleasePolicy()).rejects.toThrow(
-        'D entry published policy is unavailable',
-      );
+      // 7) Corrupt pre-existing 3.x rows (extra key, non-UUID selection, or duplicate selection) are NOT auto-mutated by 0280.
+      for (const corruptValue of [
+        {
+          revision: 'corrupt-3x',
+          defaultGeneration: '3.x',
+          selections: [],
+          extra: 'bad',
+        },
+        {
+          revision: 'corrupt-3x-non-uuid',
+          defaultGeneration: '3.x',
+          selections: [{ organizationId: 'not-a-uuid', personId: person1 }],
+        },
+        {
+          revision: 'corrupt-3x-dup',
+          defaultGeneration: '3.x',
+          selections: [
+            { organizationId: org.organizationId, personId: person1 },
+            {
+              organizationId: org.organizationId.toUpperCase(),
+              personId: person1.toUpperCase(),
+            },
+          ],
+        },
+      ]) {
+        await db`insert into allrice_settings(scope_type,key,value)
+        values('system',${dEntryReleasePolicyKey},${db.json(corruptValue)})
+        on conflict (scope_type,scope_id,key) do update set value=excluded.value`;
+        await db.unsafe(sql0280);
+        await expect(readDEntryReleasePolicy()).rejects.toThrow(
+          'D entry published policy is unavailable',
+        );
+      }
     }, 60_000);
 
     it('keeps manageEmployeeAssignments strictly O(1) SQL across 1/8/50 members under default 4.0 policy', async () => {
@@ -509,6 +599,162 @@ suite(
       expect(counts[50]).toBe(counts[1]);
       expect(counts[8]).toBe(counts[1]);
       expect(counts[50]).toBeLessThanOrEqual(45);
+    }, 60_000);
+
+    it('enforces deterministic write-gate batch lock contention and 3.x->4.0 rollout capacity gates under real PostgreSQL', async () => {
+      fixture = await createRuntimeFixtureDatabase({ ownSchemaOnly: true });
+      const { db } = fixture;
+      vi.spyOn(client, 'getDatabase').mockReturnValue(db);
+      const { adminContext } = await bootstrapPlatformAdmin(db);
+      const org = await createManagedOrganization(adminContext, {
+        name: '并发锁序与容量门禁组织',
+      });
+      const people = await importOrganizationPeople(
+        adminContext,
+        org.organizationId,
+        {
+          people: [
+            {
+              username: `lock-admin-${randomUUID().slice(0, 6)}`,
+              displayName: '管理员',
+            },
+            {
+              username: `lock-u1-${randomUUID().slice(0, 6)}`,
+              displayName: '成员一',
+            },
+            {
+              username: `lock-u2-${randomUUID().slice(0, 6)}`,
+              displayName: '成员二',
+            },
+          ],
+        },
+      );
+      const [orgAdminId, member1Id, member2Id] = people.created.map(
+        (item) => item.userId,
+      ) as [string, string, string];
+      await db`update allrice_memberships set role='admin'
+      where organization_id=${org.organizationId} and user_id=${orgAdminId}`;
+      await authorizeFixturePlatformAdministrator(db, orgAdminId);
+      const orgAdmin = (await authenticateSession(
+        (await createSession(orgAdminId)).token,
+        {
+          organizationId: org.organizationId,
+          workspaceId: org.defaultWorkspaceId,
+        },
+      ))!;
+      const emp1 = await createEmployee(orgAdmin, {
+        workspaceId: org.defaultWorkspaceId,
+        name: '锁序员工 1',
+        description: '验证 NOWAIT 行锁与咨询锁',
+        partnerProfile: DefaultPartnerProfile,
+      });
+      const emp2 = await createEmployee(orgAdmin, {
+        workspaceId: org.defaultWorkspaceId,
+        name: '锁序员工 2',
+        description: '验证 3.x -> 4.0 扩容门禁',
+        partnerProfile: DefaultPartnerProfile,
+      });
+
+      // Helper: hold a transaction open on an independent reserved connection until released.
+      const withHeldLock = async (
+        lockFn: (conn: Awaited<ReturnType<typeof db.reserve>>) => Promise<void>,
+        during: () => Promise<void>,
+      ) => {
+        const conn = await db.reserve();
+        let locked!: () => void;
+        let release!: () => void;
+        const lockAcquired = new Promise<void>((resolve) => {
+          locked = resolve;
+        });
+        const gate = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        const holder = (async () => {
+          await conn`begin`;
+          try {
+            await lockFn(conn);
+            locked();
+            await gate;
+          } finally {
+            await conn`rollback`;
+            conn.release();
+          }
+        })();
+        await lockAcquired;
+        try {
+          await during();
+        } finally {
+          release();
+          await holder;
+        }
+      };
+
+      // (a) Interleaved user-row FOR NO KEY UPDATE contention -> EmployeeAccessBusyError (no deadlock).
+      await withHeldLock(
+        async (conn) => {
+          await conn`select id from allrice_users where id=${member2Id} for no key update`;
+        },
+        async () => {
+          await expect(
+            manageEmployeeAssignments(orgAdmin, {
+              workspaceId: org.defaultWorkspaceId,
+              employeeId: emp1.employeeId,
+              userIds: [member1Id, member2Id],
+            }),
+          ).rejects.toBeInstanceOf(EmployeeAccessBusyError);
+        },
+      );
+
+      // (b) Interleaved exclusive person-vm advisory lock contention -> EmployeeAccessBusyError via ordered pg_try_advisory_xact_lock_shared.
+      await withHeldLock(
+        async (conn) => {
+          await conn`select pg_advisory_xact_lock(hashtextextended('person-vm:' || ${member1Id.toLowerCase()}, 0))`;
+        },
+        async () => {
+          await expect(
+            manageEmployeeAssignments(orgAdmin, {
+              workspaceId: org.defaultWorkspaceId,
+              employeeId: emp1.employeeId,
+              userIds: [member1Id, member2Id],
+            }),
+          ).rejects.toBeInstanceOf(EmployeeAccessBusyError);
+        },
+      );
+
+      // After locks are released, the exact same batch assignment commits cleanly.
+      await manageEmployeeAssignments(orgAdmin, {
+        workspaceId: org.defaultWorkspaceId,
+        employeeId: emp1.employeeId,
+        userIds: [member1Id, member2Id],
+      });
+
+      // (c) Upgrading 3.x -> 4.0 enforces assertNativeWebRolloutCapacity even for disabled users.
+      await updateDEntryReleasePolicy(adminContext, {
+        revision: 'rollback-to-3x-for-capacity-test',
+        defaultGeneration: '3.x',
+        selections: [],
+      });
+      await manageEmployeeAssignments(orgAdmin, {
+        workspaceId: org.defaultWorkspaceId,
+        employeeId: emp2.employeeId,
+        userIds: [member1Id],
+      });
+      await db`insert into person_virtual_machines
+      (person_id,vm_id,organization_id,phase,disk_tier,native_created,lease_epoch,verified_web_slot_capacity)
+      values (${member1Id},${randomUUID()},${org.organizationId},'stopped','warm',false,1,1)`;
+      await db`update allrice_users set status='disabled' where id=${member1Id}`;
+      let upgradeError: unknown;
+      try {
+        await updateDEntryReleasePolicy(adminContext, {
+          revision: 'attempt-over-capacity-4-0',
+          defaultGeneration: '4.0',
+          selections: [],
+        });
+      } catch (error) {
+        upgradeError = error;
+      }
+      expect(upgradeError).toBeInstanceOf(EmployeeInstanceError);
+      expect(upgradeError).toMatchObject({ code: 'employee_port_slots_full' });
     }, 60_000);
   },
 );

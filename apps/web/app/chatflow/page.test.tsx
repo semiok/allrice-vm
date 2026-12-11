@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { encodeReferenceShortId } from '@allrice/contracts';
 import { IdentityError } from '@allrice/database';
 import type * as Database from '@allrice/database';
 import ChatFlowPage from './page';
@@ -91,17 +92,34 @@ describe('ChatFlow 4.2 default entry routing', () => {
     expect(entry.find).not.toHaveBeenCalled();
   });
 
-  it('forwards only a valid workspaceId when redirecting /chatflow to /chatflow/4.0', async () => {
+  it('routes /r/[id] reference deep-links directly to authenticated download and forwards only valid same-org workspaceId', async () => {
+    const organizationId = '10000000-0000-4000-8000-000000000000';
     const workspaceId = '10000000-0000-4000-8000-000000000001';
+    const referenceSource = '10000000-0000-4000-8000-000000000002';
+    const referenceRevision = '10000000-0000-4000-8000-000000000003';
     await expect(
       ChatFlowPage({
         searchParams: Promise.resolve({
+          organizationId,
           workspaceId,
-          referenceSource: '10000000-0000-4000-8000-000000000002',
-          referenceRevision: '10000000-0000-4000-8000-000000000003',
+          referenceSource,
+          referenceRevision,
         }),
       }),
+    ).rejects.toThrow(
+      `/r/${encodeReferenceShortId(referenceRevision)}?download=1`,
+    );
+    await expect(
+      ChatFlowPage({
+        searchParams: Promise.resolve({ workspaceId }),
+      }),
     ).rejects.toThrow(`/chatflow/4.0?workspaceId=${workspaceId}`);
+    // Cross-org workspaceId without reference target must not be forwarded as a same-org workspaceId.
+    await expect(
+      ChatFlowPage({
+        searchParams: Promise.resolve({ organizationId, workspaceId }),
+      }),
+    ).rejects.toThrow('/chatflow/4.0');
     await expect(
       ChatFlowPage({
         searchParams: Promise.resolve({ workspaceId: 'not-a-uuid' }),

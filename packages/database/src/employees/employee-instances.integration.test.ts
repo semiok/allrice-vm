@@ -313,7 +313,7 @@ suite('MET179 employee instances (isolated PostgreSQL; no model)', () => {
             personId: binding.personId,
           },
         ],
-      })})`;
+      })}) on conflict (scope_type,scope_id,key) do update set value=excluded.value`;
     try {
       const entry = {
         workspaceId: employee.workspaceId,
@@ -2196,7 +2196,7 @@ suite('MET179 employee instances (isolated PostgreSQL; no model)', () => {
         revision: 'restorable-employee-history-test',
         defaultGeneration: '3.x',
         selections: [{ organizationId, personId: user.id }],
-      })})`;
+      })}) on conflict (scope_type,scope_id,key) do update set value=excluded.value`;
     e3HttpAuth.context = context;
     try {
       const create = (name: string) =>

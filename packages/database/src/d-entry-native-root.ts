@@ -14,7 +14,6 @@ import {
   type DEntrySessionActivitySchema,
   UuidSchema,
   sameDEntryIdentity,
-  selectDEntryGeneration,
   type DEntryAccountHostKey,
   type DEntryIdentity,
   type RequestContext,
@@ -26,7 +25,10 @@ import {
   requireDEntryNativeIdentity,
   resolveDEntryIdentity,
 } from './d-entry.ts';
-import { readDEntryReleasePolicy } from './d-entry-release-policy.ts';
+import {
+  hasDEntryEligibleRelease,
+  readDEntryReleasePolicy,
+} from './d-entry-release-policy.ts';
 import {
   getEmployeeInstance,
   resolveEmployeeSessionInstance,
@@ -465,7 +467,7 @@ export async function writeDEntryAccountSessionMetadata(
     )
       return deny();
     const policy = await readDEntryReleasePolicy(tx, true);
-    if (selectDEntryGeneration(policy, identity) !== '4.0') return deny();
+    if (!(await hasDEntryEligibleRelease(policy, identity, tx))) return deny();
     const [session] = await tx<{ archived_at: Date | null; title: string }[]>`
     select archived_at, title from allrice_chat_sessions
     where id=${selection.threadId} and organization_id=${identity.organizationId}
@@ -683,7 +685,8 @@ async function syncDEntryNativeRootMetadata(
         ensureRoot(locked.d_entry_native_root);
         if (locked.version !== before.version) return false;
         const policy = await readDEntryReleasePolicy(tx, true);
-        if (selectDEntryGeneration(policy, identity) !== '4.0') return deny();
+        if (!(await hasDEntryEligibleRelease(policy, identity, tx)))
+          return deny();
         await lockRunningVm(tx, { ...binding, vmId: root.vmId }, identity);
         signal.throwIfAborted();
         // Even a rename back to the stored title fences older observations.
@@ -834,7 +837,7 @@ export async function registerDEntryPageNativeRoot(
     )
       return deny();
     const policy = await readDEntryReleasePolicy(tx, true);
-    if (selectDEntryGeneration(policy, identity) !== '4.0') return deny();
+    if (!(await hasDEntryEligibleRelease(policy, identity, tx))) return deny();
     await lockRunningVm(tx, binding, identity);
     signal.throwIfAborted();
     if (forkSource) {
@@ -996,7 +999,7 @@ export async function ensureDEntryNativeRoot(
   for update`;
     if (!thread) return deny();
     const policy = await readDEntryReleasePolicy(tx, true);
-    if (selectDEntryGeneration(policy, identity) !== '4.0') return deny();
+    if (!(await hasDEntryEligibleRelease(policy, identity, tx))) return deny();
     active.throwIfAborted();
     return { thread, policy };
   };

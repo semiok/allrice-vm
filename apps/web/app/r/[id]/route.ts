@@ -11,6 +11,7 @@ import {
   referenceError,
   referenceHeaders,
 } from '../../../lib/reference-library';
+import { getStorageAdapter } from '../../../lib/storage/runtime';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -55,6 +56,29 @@ export async function GET(
     );
     if (file.sourceId !== location.sourceId)
       throw new DataAccessError('not_found');
+    if (new URL(request.url).searchParams.get('download') === '1') {
+      const stream = await getStorageAdapter().get(file.object);
+      try {
+        const rechecked = await getAuthorizedReferenceFile(
+          context,
+          workspaceId,
+          revisionId,
+        );
+        if (rechecked.sourceId !== location.sourceId)
+          throw new DataAccessError('not_found');
+      } catch (error) {
+        await stream.cancel();
+        throw error;
+      }
+      return new Response(stream, {
+        headers: {
+          ...referenceHeaders,
+          'Content-Type': file.object.mediaType,
+          'Content-Length': String(file.object.sizeBytes),
+          'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(file.fileName.replace(/[\r\n/\\]/g, '-'))}`,
+        },
+      });
+    }
     return redirect(
       '/chatflow',
       new URLSearchParams({

@@ -3,14 +3,16 @@ import {
   DEntryIdentitySchema,
   EmployeeBusinessScopeProjectionSchema,
   EmployeeBusinessTargetProjectionSchema,
-  hasDEntryPersonRelease,
   type ApplicationBuiltinModulesProjection,
   type EmployeeBusinessTargetProjection,
   type RequestContext,
 } from '@allrice/contracts';
 import type { Sql, TransactionSql } from 'postgres';
 import { DataAccessError } from './data.ts';
-import { readDEntryReleasePolicy } from './d-entry-release-policy.ts';
+import {
+  hasDEntryEligibleRelease,
+  readDEntryReleasePolicy,
+} from './d-entry-release-policy.ts';
 import { resolveEmployeeSessionInstance } from './employees/employee-instances.ts';
 
 /** Same owner, assigned employee, active thread and rollout, held until commit.
@@ -70,10 +72,14 @@ export async function readLockedNativeMemoryScopeAuthority(
   const currentPolicy = await readDEntryReleasePolicy(tx, true);
   signal.throwIfAborted();
   if (
-    !hasDEntryPersonRelease(currentPolicy, {
-      organizationId: employee.organizationId,
-      personId: employee.ownerId,
-    })
+    !(await hasDEntryEligibleRelease(
+      currentPolicy,
+      {
+        organizationId: employee.organizationId,
+        personId: employee.ownerId,
+      },
+      tx,
+    ))
   )
     throw new DataAccessError('authorization_denied');
 

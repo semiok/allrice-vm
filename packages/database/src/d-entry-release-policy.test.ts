@@ -90,12 +90,15 @@ function fixture(
         },
       ];
     }
+    if (
+      query.includes('from allrice_employee_instances') &&
+      query.includes('as person_id')
+    ) {
+      return [...new Set(instances.map((row) => row.owner_id))]
+        .sort()
+        .map((person_id) => ({ person_id }));
+    }
     if (query.includes('from allrice_memberships')) {
-      if (query.includes('as person_id')) {
-        return [...new Set(memberships.map((row) => row.user_id))]
-          .sort()
-          .map((person_id) => ({ person_id }));
-      }
       const ownerId = String(params[0]).toLowerCase();
       const vmOrg =
         params.length > 1 && typeof params[1] === 'string'
@@ -199,15 +202,30 @@ it('does not prepare without a current employee of the released person and organ
 });
 
 it('admits active tenant members without allowlist selections when defaultGeneration is 4.0 and fails closed on corrupt policy', async () => {
-  fixture([], [], '4.0', false, true, [instance(first, org, person)], [
-    { organization_id: org, user_id: person },
-    { organization_id: secondOrg, user_id: other },
-  ]);
+  const { seen } = fixture(
+    [],
+    [],
+    '4.0',
+    false,
+    true,
+    [instance(first, org, person), instance(second, secondOrg, other)],
+    [
+      { organization_id: org, user_id: person },
+      { organization_id: secondOrg, user_id: other },
+    ],
+  );
   const roster = await readPersonVmDiskPreparationRoster(signal());
   expect(roster.page(0, 10)).toEqual({
     personIds: [person, other],
     nextOffset: null,
   });
+  const rosterQuery = seen.find(({ query }) =>
+    query.includes('as person_id'),
+  )?.query;
+  expect(rosterQuery).toContain('from allrice_employee_instances i');
+  expect(rosterQuery).toContain('not exists (');
+  expect(rosterQuery).toContain('from person_virtual_machines vm');
+  expect(rosterQuery).toContain('limit 1000');
   expect(
     await readPersonVmDiskPreparationTarget(person, signal()),
   ).toMatchObject({

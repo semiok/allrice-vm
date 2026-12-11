@@ -112,10 +112,12 @@ async function assertCapacities(
       // wait on the VM lock while holding the user row needed by its roster.
       const locks = await tx<{ locked: boolean }[]>`
         select pg_try_advisory_xact_lock_shared(
-          hashtextextended('person-vm:' || id::text, 0)
+          hashtextextended('person-vm:' || ordered.id::text, 0)
         ) as locked
-        from unnest(${tx.array(missing)}::uuid[]) as id
-        order by id`;
+        from (
+          select id from unnest(${tx.array(missing)}::uuid[]) as id
+          order by id
+        ) ordered`;
       if (
         locks.length !== missing.length ||
         locks.some((r) => r.locked !== true)

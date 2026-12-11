@@ -20,7 +20,7 @@ import type {
 } from '../../../worker/node_modules/playwright-core/index.js';
 import * as client from '../../../../packages/database/src/core/client.ts';
 import { createRuntimeFixtureDatabase } from '../../../../packages/database/src/runtime.fixture.ts';
-import { withLegacy3xRolloutPolicy } from '../../../../packages/database/src/d-entry-release-policy.fixture.ts';
+import { seedLegacy3xRolloutPolicy } from '../../../../packages/database/src/d-entry-release-policy.fixture.ts';
 import { createRunAuthorityFixture } from '../../../../packages/database/src/run-authority.fixture.ts';
 import { getPersonalEmployeeMemory } from '../../../../packages/database/src/employee-memory-management.ts';
 import {
@@ -85,6 +85,7 @@ suite('candidate memory: real auth/API/PG + both product hosts', () => {
 
   beforeAll(async () => {
     f = await createRuntimeFixtureDatabase();
+    await seedLegacy3xRolloutPolicy(f.db);
     vi.spyOn(client, 'getDatabase').mockReturnValue(f.db);
     identity = await createRunAuthorityFixture(f.db);
     foreign = await createRunAuthorityFixture(f.db);
@@ -111,13 +112,13 @@ suite('candidate memory: real auth/API/PG + both product hosts', () => {
       organizationId: identity.org,
       workspaceId: otherWorkspace,
     }))!;
-    otherInstance = (await withLegacy3xRolloutPolicy(f.db, () =>
-      ensureDefaultEmployee(otherOwner, otherWorkspace),
-    ))!.id;
+    otherInstance = (await ensureDefaultEmployee(otherOwner, otherWorkspace))!
+      .id;
     await ensureGeneralEmployeeInstance(f.db, otherInstance);
     candidate = await remember('真实候选：看数据时先看表格，再看文字说明。');
-    const readerAssignment = await withLegacy3xRolloutPolicy(f.db, () =>
-      ensureDefaultEmployee(reader, identity.workspace),
+    const readerAssignment = await ensureDefaultEmployee(
+      reader,
+      identity.workspace,
     );
     await ensureGeneralEmployeeInstance(f.db, readerAssignment!.id);
     shared = await seedPending(reader, {

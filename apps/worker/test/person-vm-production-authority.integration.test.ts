@@ -239,7 +239,13 @@ suite(
         vm = owner();
       await enable(f);
       const work = vi.fn(async () => {
-        await db.db`delete from allrice_settings where scope_type='system' and key=${dEntryReleasePolicyKey}`;
+        await db.db`insert into allrice_settings(scope_type,key,value)
+          values('system',${dEntryReleasePolicyKey},${db.db.json({
+            revision: randomUUID(),
+            defaultGeneration: '3.x',
+            selections: [],
+          })})
+          on conflict (scope_type,scope_id,key) do update set value=excluded.value`;
         return 'private native-operation result';
       });
       await expect(

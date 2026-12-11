@@ -6,6 +6,7 @@ import { parsePersonalSkill } from '@allrice/skill-import';
 import { runtimePolicyDigest } from './runtime-policy.ts';
 import * as client from './core/client.ts';
 import { createRuntimeFixtureDatabase } from './runtime.fixture.ts';
+import { seedLegacy3xRolloutPolicy } from './d-entry-release-policy.fixture.ts';
 import { createCompletedRunFixture } from './completed-run.fixture.ts';
 import { enableSyntheticMemorySourceCollection } from './memory-source.fixture.ts';
 import { approveSyntheticCurrentEmployeeExecution } from './current-execution.fixture.ts';
@@ -45,6 +46,7 @@ suite(
     beforeAll(async () => {
       fixture = await createRuntimeFixtureDatabase();
       db = fixture.db;
+      await seedLegacy3xRolloutPolicy(db);
       vi.spyOn(client, 'getDatabase').mockImplementation(() => db);
       approveSyntheticCurrentEmployeeExecution();
       vi.stubEnv('ALLRICE_MEMORY_SOURCE_CAPTURE_ENABLED', '1');

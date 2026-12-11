@@ -576,7 +576,13 @@ function WorkspaceFolderRules({
                                     : '正在校验原件'}
                             </span>
                             {e.runId && e.sessionId ? (
-                              <Link href={`/chatflow?session=${e.sessionId}`}>
+                              <Link
+                                href={
+                                  workspaceId
+                                    ? `/chatflow/4.0?${new URLSearchParams({ workspaceId })}`
+                                    : '/chatflow/4.0'
+                                }
+                              >
                                 查看工作与成果
                               </Link>
                             ) : null}

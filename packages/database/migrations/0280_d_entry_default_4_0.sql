@@ -36,8 +36,9 @@ begin
       and jsonb_typeof(old.value) = 'object'
       and (old.value - array['revision','defaultGeneration','selections']) = '{}'::jsonb
       and jsonb_typeof(old.value->'revision') = 'string'
-      and length(old.value->>'revision') between 1 and 128
-      and coalesce(old.value->>'defaultGeneration','') in ('3.x','4.0')
+      and length(old.value->>'revision') >= 1
+      and jsonb_typeof(old.value->'defaultGeneration') = 'string'
+      and (old.value->>'defaultGeneration') in ('3.x','4.0')
       and jsonb_typeof(old.value->'selections') = 'array'
       and not exists (
         select 1 from jsonb_array_elements(old.value->'selections') item
@@ -45,6 +46,13 @@ begin
           or (item - array['organizationId','personId']) <> '{}'::jsonb
           or jsonb_typeof(item->'organizationId') is distinct from 'string'
           or jsonb_typeof(item->'personId') is distinct from 'string'
+          or (item->>'organizationId') !~* '^([0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$'
+          or (item->>'personId') !~* '^([0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$'
+      )
+      and not exists (
+        select 1 from jsonb_array_elements(old.value->'selections') item
+        group by lower(item->>'organizationId'), lower(item->>'personId')
+        having count(*) > 1
       )
     then
       previous_default := old.value->>'defaultGeneration';
@@ -63,8 +71,9 @@ begin
       and jsonb_typeof(new.value) = 'object'
       and (new.value - array['revision','defaultGeneration','selections']) = '{}'::jsonb
       and jsonb_typeof(new.value->'revision') = 'string'
-      and length(new.value->>'revision') between 1 and 128
-      and coalesce(new.value->>'defaultGeneration','') in ('3.x','4.0')
+      and length(new.value->>'revision') >= 1
+      and jsonb_typeof(new.value->'defaultGeneration') = 'string'
+      and (new.value->>'defaultGeneration') in ('3.x','4.0')
       and jsonb_typeof(new.value->'selections') = 'array'
       and not exists (
         select 1 from jsonb_array_elements(new.value->'selections') item
@@ -72,6 +81,13 @@ begin
           or (item - array['organizationId','personId']) <> '{}'::jsonb
           or jsonb_typeof(item->'organizationId') is distinct from 'string'
           or jsonb_typeof(item->'personId') is distinct from 'string'
+          or (item->>'organizationId') !~* '^([0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$'
+          or (item->>'personId') !~* '^([0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$'
+      )
+      and not exists (
+        select 1 from jsonb_array_elements(new.value->'selections') item
+        group by lower(item->>'organizationId'), lower(item->>'personId')
+        having count(*) > 1
       )
     then
       current_default := new.value->>'defaultGeneration';
@@ -170,7 +186,7 @@ update allrice_settings
 set value = jsonb_set(
       jsonb_set(value, '{defaultGeneration}', '"4.0"'::jsonb, true),
       '{revision}',
-      to_jsonb(left('migrated-0280:' || coalesce(nullif(value->>'revision', ''), 'legacy'), 128)),
+      to_jsonb('migrated-0280:' || (value->>'revision')),
       true
     ),
     updated_at = clock_timestamp()
@@ -180,7 +196,8 @@ where scope_type = 'system'
   and jsonb_typeof(value) = 'object'
   and (value - array['revision','defaultGeneration','selections']) = '{}'::jsonb
   and jsonb_typeof(value->'revision') = 'string'
-  and length(value->>'revision') between 1 and 128
+  and length(value->>'revision') >= 1
+  and jsonb_typeof(value->'defaultGeneration') = 'string'
   and value->>'defaultGeneration' = '3.x'
   and jsonb_typeof(value->'selections') = 'array'
   and not exists (
@@ -189,4 +206,11 @@ where scope_type = 'system'
       or (item - array['organizationId','personId']) <> '{}'::jsonb
       or jsonb_typeof(item->'organizationId') is distinct from 'string'
       or jsonb_typeof(item->'personId') is distinct from 'string'
+      or (item->>'organizationId') !~* '^([0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$'
+      or (item->>'personId') !~* '^([0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$'
+  )
+  and not exists (
+    select 1 from jsonb_array_elements(value->'selections') item
+    group by lower(item->>'organizationId'), lower(item->>'personId')
+    having count(*) > 1
   );

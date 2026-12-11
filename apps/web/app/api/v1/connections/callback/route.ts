@@ -17,14 +17,14 @@ export async function GET(request: Request) {
       state: query.get('state') ?? '',
       code: query.get('code') ?? '',
     });
-    const destination = new URLSearchParams({ settings: 'apps' });
-    const sessionId = UuidSchema.safeParse(result.returnSessionId).data;
-    if (sessionId) destination.set('session', sessionId);
+    const workspaceId = UuidSchema.safeParse(result.workspaceId).data;
     return new Response(null, {
       status: 302,
       headers: {
         ...headers,
-        Location: `/chatflow?${destination}`,
+        Location: workspaceId
+          ? `/chatflow/4.0?${new URLSearchParams({ workspaceId })}`
+          : '/chatflow/4.0',
       },
     });
   } catch {

@@ -490,11 +490,13 @@ async function readWorkflowAddress(
   );
   // Check the active pin again when earlier address reads use READ COMMITTED.
   const [pin] = await tx<{ execution_generation: unknown }[]>`
-    select execution_generation from allrice_chat_sessions
-    where id=${thread.id} and owner_id=${context.actor.id}
-      and workspace_id=${selection.workspaceId} and organization_id=${context.organizationId}
-      and coalesce(employee_instance_id,employee_assignment_id)=${instance.id}
-      and archived_at is null`;
+    select execution_generation from allrice_chat_sessions s
+    join allrice_organizations o
+      on o.id=s.organization_id and o.archived_at is null and o.slug<>'allrice-platform'
+    where s.id=${thread.id} and s.owner_id=${context.actor.id}
+      and s.workspace_id=${selection.workspaceId} and s.organization_id=${context.organizationId}
+      and coalesce(s.employee_instance_id,s.employee_assignment_id)=${instance.id}
+      and s.archived_at is null`;
   if (!pin) throw new DataAccessError('not_found');
   const identity = DEntryIdentitySchema.parse({
     organizationId: context.organizationId,

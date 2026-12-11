@@ -55,6 +55,6 @@ export default async function WorkspaceMcpPage({
         <p role="alert">当前账号没有此工作区的应用连接权限。</p>
       </main>
     );
-  // Keep old bookmarks and in-flight authorizations on the native settings surface.
-  redirect('/chatflow?settings=apps');
+  // Keep old bookmarks and in-flight authorizations on the 4.2 native entry.
+  redirect('/chatflow/4.0?' + new URLSearchParams({ workspaceId }));
 }

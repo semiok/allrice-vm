@@ -52,12 +52,14 @@ suite('account stream authority on committed PostgreSQL changes', () => {
       if (!context?.sessionId) throw Error('missing fixture login');
       await db`update allrice_sessions set last_seen_at='2000-01-01T00:00:00Z'
         where id=${context.sessionId}`;
-      const employee = await createEmployeeInstance(context, {
-        assignmentId: f.assignment,
-        workspaceId: f.workspace,
-        requestId: randomUUID(),
-        profile: { name: 'Stream authority fixture' },
-      });
+      const employee = await withLegacy3xRolloutPolicy(db, () =>
+        createEmployeeInstance(context, {
+          assignmentId: f.assignment,
+          workspaceId: f.workspace,
+          requestId: randomUUID(),
+          profile: { name: 'Stream authority fixture' },
+        }),
+      );
       const caller = new AbortController();
       const withdrawn = Error(action);
       const authority = await openAccountStreamAuthority(

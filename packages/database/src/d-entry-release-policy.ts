@@ -69,6 +69,27 @@ function recoveryRevision(value: string) {
   return `repair:${createHash('sha256').update(value).digest('hex')}`;
 }
 
+export async function isDEntryEligibleOrganization(
+  organizationId: string,
+  sql: ReturnType<typeof getDatabase> | postgres.TransactionSql = getDatabase(),
+): Promise<boolean> {
+  const [row] = await sql<{ eligible: boolean }[]>`
+    select exists (
+      select 1 from allrice_organizations
+      where id=${organizationId} and archived_at is null and slug<>'allrice-platform'
+    ) as eligible`;
+  return row?.eligible === true;
+}
+
+export async function hasDEntryEligibleRelease(
+  policy: DEntryRolloutPolicy,
+  target: { organizationId: string; personId: string },
+  sql: ReturnType<typeof getDatabase> | postgres.TransactionSql = getDatabase(),
+): Promise<boolean> {
+  if (!hasDEntryPersonRelease(policy, target)) return false;
+  return isDEntryEligibleOrganization(target.organizationId, sql);
+}
+
 /** Internal host read; callers establish current session/employee authority.
  * Missing configuration uses the default 4.0/4.2 policy. Invalid stored
  * configuration fails closed rather than silently changing a thread. */
@@ -400,10 +421,14 @@ export async function assertDEntryAccountBrowserRelease(
     async (sql) => {
       await assertDEntryCutoverAdmission(sql, 'account');
       if (
-        !hasDEntryPersonRelease(await readDEntryReleasePolicy(sql), {
-          organizationId: context.organizationId,
-          personId: actor,
-        })
+        !(await hasDEntryEligibleRelease(
+          await readDEntryReleasePolicy(sql),
+          {
+            organizationId: context.organizationId,
+            personId: actor,
+          },
+          sql,
+        ))
       )
         throw new DataAccessError('authorization_denied');
       const principal = await readContentPrincipal(context, sql);
@@ -435,18 +460,39 @@ export async function readPersonVmDiskPreparationRoster(signal: AbortSignal) {
       const policy = await readDEntryReleasePolicy(sql);
       if (policy.defaultGeneration === '4.0') {
         const rows = await sql<{ person_id: string }[]>`
-          select distinct m.user_id as person_id
-          from allrice_memberships m
+          select distinct i.owner_id as person_id
+          from allrice_employee_instances i
+          join allrice_employee_assignments a
+            on a.id=i.assignment_id
+            and a.organization_id=i.organization_id
+            and a.workspace_id=i.workspace_id
+            and a.user_id=i.owner_id
+            and a.active
           join allrice_organizations o
-            on o.id=m.organization_id and o.archived_at is null and o.slug<>'allrice-platform'
+            on o.id=i.organization_id and o.archived_at is null and o.slug<>'allrice-platform'
+          join allrice_workspaces w
+            on w.id=i.workspace_id and w.organization_id=o.id and w.archived_at is null
           join allrice_users u
-            on u.id=m.user_id and u.status='active'
-          where m.active and m.role in ('admin','member')
-            and (m.workspace_id is null or exists (
-              select 1 from allrice_workspaces w
-              where w.id=m.workspace_id and w.organization_id=m.organization_id and w.archived_at is null
-            ))
-          order by m.user_id`;
+            on u.id=i.owner_id and u.status='active'
+          where i.archived_at is null
+            and exists (
+              select 1 from allrice_memberships m
+              where m.organization_id=o.id and m.user_id=u.id
+                and m.active and m.role in ('admin','member')
+                and (m.workspace_id is null or m.workspace_id=w.id)
+            )
+            and not exists (
+              select 1 from person_virtual_machines vm
+              where vm.person_id=i.owner_id
+                and (
+                  not vm.disk_retained
+                  or vm.native_created
+                  or vm.instance_id is not null
+                  or vm.phase in ('deleted','running')
+                )
+            )
+          order by i.owner_id
+          limit 1000`;
         return rows.map(({ person_id }) => person_id.toLowerCase());
       }
       return [

@@ -49,5 +49,5 @@ export default async function WorkspaceLocalBrowserPage({
         <p>当前账号没有此工作区的本地浏览器使用权限。</p>
       </main>
     );
-  redirect('/chatflow?settings=computer');
+  redirect('/chatflow/4.0?' + new URLSearchParams({ workspaceId }));
 }
