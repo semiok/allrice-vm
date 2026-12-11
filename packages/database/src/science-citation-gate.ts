@@ -738,6 +738,77 @@ export async function recordScienceDeliveryReceipt(
   return toReceiptDetailFromJoined(existing);
 }
 
+/**
+ * O(1) zero-lock lookup of already-committed science delivery receipts for a
+ * native run + file request_id batch. Uses the unique index on
+ * `(organization_id, workspace_id, run_id, request_id)` so delivery retries
+ * replay committed outcomes deterministically without re-hitting external
+ * citation upstreams or suffering cross-attempt verdict drift.
+ */
+export async function readCommittedScienceDeliveryReceipts(
+  input: {
+    organizationId: string;
+    workspaceId: string;
+    ownerId: string;
+    runId: string;
+    requestIds: readonly string[];
+  },
+  sql: Sql = getDatabase(),
+): Promise<Map<string, ScienceDeliveryReceiptDetail>> {
+  const result = new Map<string, ScienceDeliveryReceiptDetail>();
+  if (input.requestIds.length === 0) return result;
+  const organizationId = UuidSchema.parse(input.organizationId).toLowerCase();
+  const workspaceId = UuidSchema.parse(input.workspaceId).toLowerCase();
+  const ownerId = UuidSchema.parse(input.ownerId).toLowerCase();
+  const runId = UuidSchema.parse(input.runId).toLowerCase();
+  const requestIds = [...new Set(input.requestIds)].slice(0, 64);
+
+  const rows = await sql<ReceiptWithOverrideRow[]>`
+    select
+      r.id,
+      r.organization_id,
+      r.workspace_id,
+      r.owner_id,
+      r.thread_id,
+      r.run_id,
+      r.request_id,
+      r.pack_id,
+      r.pack_version,
+      r.manifest_type,
+      r.candidate_digest,
+      r.input_tree_digest,
+      r.output_tree_digest,
+      r.deliverable_version_id,
+      r.draft_object_id,
+      r.citation_verdict,
+      r.citation_summary,
+      r.env_lock,
+      r.created_at,
+      o.id as override_id,
+      o.actor_id as override_actor_id,
+      o.warning_ids as override_warning_ids,
+      o.reason as override_reason,
+      o.published_version_id as override_published_version_id,
+      o.created_at as override_created_at
+    from allrice_science_delivery_receipts r
+    left join allrice_science_gate_overrides o
+      on o.organization_id = r.organization_id
+      and o.workspace_id = r.workspace_id
+      and o.receipt_id = r.id
+      and o.candidate_digest = r.candidate_digest
+    where r.organization_id = ${organizationId}
+      and r.workspace_id = ${workspaceId}
+      and r.owner_id = ${ownerId}
+      and r.run_id = ${runId}
+      and r.request_id in ${sql(requestIds)}
+    order by r.created_at asc, r.id asc`;
+
+  for (const row of rows) {
+    result.set(row.request_id, toReceiptDetailFromJoined(row));
+  }
+  return result;
+}
+
 async function requireLiveMemberPrincipal(
   context: RequestContext,
   workspaceId: string,

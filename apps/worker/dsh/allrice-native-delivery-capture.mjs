@@ -324,19 +324,25 @@ export function observeNativeDeliveries(
       globalThis.AbortSignal.timeout(60_000),
     ]);
     const saved = await new Promise((resolve) => {
-      const finish = (accepted) => {
+      const finish = (outcome) => {
         pending.delete(ticket);
         signal.removeEventListener('abort', cancel);
-        resolve(accepted);
+        resolve(outcome);
       };
-      const cancel = () => finish(false);
+      const cancel = () => finish(null);
       pending.set(ticket, { ...found, signal, finish });
       signal.addEventListener('abort', cancel, { once: true });
       if (signal.aborted) cancel();
     });
-    return saved && !signal.aborted && isLive(found.session)
-      ? selected
-      : unavailable();
+    if (signal.aborted || !isLive(found.session)) return unavailable();
+    if (saved === true || saved?.kind === 'ack') return selected;
+    if (saved?.kind === 'reject' && typeof saved.message === 'string') {
+      return {
+        kind: 'block',
+        feedback: [{ type: 'text', text: saved.message }],
+      };
+    }
+    return unavailable();
   });
 
   return function delivery(value) {
@@ -383,7 +389,14 @@ export function observeNativeDeliveries(
       );
     if (value.action === 'delivery-live')
       return globalThis.Response.json(true, { headers });
-    entry.finish(true);
+    if (value.action === 'delivery-reject') {
+      const rawMessage =
+        typeof value.message === 'string' ? value.message.trim() : '';
+      if (!rawMessage) return new globalThis.Response(null, { status: 400 });
+      entry.finish({ kind: 'reject', message: rawMessage.slice(0, 2_000) });
+      return globalThis.Response.json(true, { headers });
+    }
+    entry.finish({ kind: 'ack' });
     return globalThis.Response.json(true, { headers });
   };
 }

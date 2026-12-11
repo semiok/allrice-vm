@@ -273,7 +273,7 @@ describe('science-citation-gate-http security & error mapping', () => {
     expect(okRes.headers.get('cache-control')).toBe('private, no-store');
   });
 
-  it('prioritizes auth/domain errors ahead of wrapped PG SQLSTATE and maps PG concurrency errors to 503 Retry-After', async () => {
+  it('prioritizes auth/domain errors ahead of wrapped PG SQLSTATE and follows D4.8 error mapping (40P01/55P03/40001 -> 503, 23505 -> 409)', async () => {
     const wrapped403 = Object.assign(
       new DataAccessError('authorization_denied'),
       { cause: { code: '55P03' } },
@@ -296,14 +296,7 @@ describe('science-citation-gate-http security & error mapping', () => {
     expect(mapScienceCitationGateError(wrapped404).status).toBe(404);
     expect(mapScienceCitationGateError(wrappedConflict).status).toBe(409);
 
-    for (const code of [
-      '40P01',
-      '55P03',
-      '40001',
-      '23505',
-      '57014',
-      '53300',
-    ] as const) {
+    for (const code of ['40P01', '55P03', '40001', '57014', '53300'] as const) {
       const res = mapScienceCitationGateError(
         new Error('db contention', { cause: { code } }),
       );
@@ -317,5 +310,45 @@ describe('science-citation-gate-http security & error mapping', () => {
       expect(body.error.message).not.toContain(code);
       expect(body.error.message).not.toContain('SQL');
     }
+
+    // D4.8: 23505 unique_violation maps to non-retryable 409 CONFLICT (no Retry-After).
+    const dupRes = mapScienceCitationGateError(
+      new Error('unique violation', { cause: { code: '23505' } }),
+    );
+    expect(dupRes.status).toBe(409);
+    expect(dupRes.headers.get('retry-after')).toBeNull();
+    expect(dupRes.headers.get('x-allrice-panel-access-loss')).toBeNull();
+    const dupBody = (await dupRes.json()) as {
+      error: { code: string; retryable: boolean; message: string };
+    };
+    expect(dupBody.error.code).toBe('CONFLICT');
+    expect(dupBody.error.retryable).toBe(false);
+    expect(dupBody.error.message).not.toContain('23505');
+    expect(dupBody.error.message).not.toContain('SQL');
+
+    // Stale expected-session-id triggers 403 access-loss even with malformed JSON body.
+    const handlers = createScienceCitationGateHandlers(makeDependencies());
+    const staleBeforeBody = await handlers.postReceiptOverride(
+      new Request(
+        `http://localhost:3000/api/v1/d-entry/employees/${EMPLOYEE_ID}/science/receipts/${RECEIPT_ID}/override`,
+        {
+          method: 'POST',
+          headers: sameOriginHeaders({
+            'x-allrice-expected-session-id': 'stale-session-id',
+          }),
+          body: '{invalid-json',
+        },
+      ),
+      {
+        params: Promise.resolve({
+          panelEmployeeInstanceId: EMPLOYEE_ID,
+          receiptId: RECEIPT_ID,
+        }),
+      },
+    );
+    expect(staleBeforeBody.status).toBe(403);
+    expect(staleBeforeBody.headers.get('x-allrice-panel-access-loss')).toBe(
+      'login',
+    );
   });
 });

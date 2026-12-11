@@ -314,6 +314,7 @@ export async function prepareStorageDelete(
       and state = 'ready'
       and not exists(select 1 from allrice_deliverable_versions d where d.object_id=allrice_storage_objects.id)
       and not exists(select 1 from allrice_knowledge_revisions retained where retained.file_object_id=allrice_storage_objects.id)
+      and not exists(select 1 from allrice_science_delivery_receipts s where s.organization_id=allrice_storage_objects.organization_id and s.workspace_id=allrice_storage_objects.workspace_id and s.draft_object_id=allrice_storage_objects.id)
   `;
   const row = rows[0];
   if (!row) throw new DataAccessError('not_found');
@@ -334,6 +335,7 @@ export async function completeStorageDelete(
       and state = 'ready'
       and not exists(select 1 from allrice_deliverable_versions d where d.object_id=allrice_storage_objects.id)
       and not exists(select 1 from allrice_knowledge_revisions retained where retained.file_object_id=allrice_storage_objects.id)
+      and not exists(select 1 from allrice_science_delivery_receipts s where s.organization_id=allrice_storage_objects.organization_id and s.workspace_id=allrice_storage_objects.workspace_id and s.draft_object_id=allrice_storage_objects.id)
     returning *
   `;
   const row = rows[0];

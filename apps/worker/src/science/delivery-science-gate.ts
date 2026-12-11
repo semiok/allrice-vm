@@ -12,7 +12,7 @@ import {
   type getDatabase,
   type ScienceGateEvaluation,
 } from '@allrice/database';
-import { readFileArchive } from '@allrice/file-archives';
+import { FileArchiveError, readFileArchive } from '@allrice/file-archives';
 import {
   createCitationL1Verifier,
   normalizeDoi,
@@ -28,9 +28,18 @@ const SECRET_KEY_PATTERN =
   /(?:api[_-]?key|secret|token|password|passwd|auth|credential)/i;
 
 // Technical DOI identifier extraction for structured reports/manifests only (R6).
+// Allow balanced parentheses inside DOIs (e.g. Wiley SICI DOIs); normalizeDoi trims
+// unmatched trailing ')' from Markdown links `[text](https://doi.org/...)`.
 const REPORT_DOI_URL_PATTERN =
-  /https?:\/\/(?:dx\.)?doi\.org\/(10\.\d{4,9}\/[^\s\])}>,"'`]+)/gi;
-const REPORT_DOI_PREFIX_PATTERN = /\bdoi:\s*(10\.\d{4,9}\/[^\s\])}>,"'`]+)/gi;
+  /https?:\/\/(?:dx\.)?doi\.org\/(10\.\d{4,9}\/[^\s\]}>,"'`]+)/gi;
+const REPORT_DOI_PREFIX_PATTERN = /\bdoi:\s*(10\.\d{4,9}\/[^\s\]}>,"'`]+)/gi;
+const STRUCTURAL_DOI_STRING =
+  /^(?:https?:\/\/(?:dx\.)?doi\.org\/|doi:\s*)?10\.\d{4,9}\//i;
+const DEDICATED_CITATION_JSON_FILES = new Set([
+  'citations.json',
+  'references.json',
+  'bibliography.json',
+]);
 
 const sha256 = (input: string | Uint8Array) =>
   createHash('sha256').update(input).digest('hex');
@@ -167,10 +176,12 @@ function parseFirstAuthor(record: Record<string, unknown>): string | undefined {
 function extractStructuredCitationsFromJson(
   data: unknown,
   sourceFile: string,
+  options: { allowRootArray: boolean },
 ): CitationVerificationInput[] {
   if (!data || typeof data !== 'object') return [];
   let list: unknown[];
   if (Array.isArray(data)) {
+    if (!options.allowRootArray) return [];
     list = data;
   } else {
     const obj = data as Record<string, unknown>;
@@ -182,12 +193,15 @@ function extractStructuredCitationsFromJson(
   const extracted: CitationVerificationInput[] = [];
   for (let i = 0; i < list.length; i += 1) {
     const item = list[i];
-    if (typeof item === 'string' && item.trim()) {
-      extracted.push({
-        id: `${sourceFile}#${i + 1}`,
-        doi: item.trim(),
-        sourceFile,
-      });
+    if (typeof item === 'string') {
+      const trimmed = item.trim();
+      if (trimmed && STRUCTURAL_DOI_STRING.test(trimmed)) {
+        extracted.push({
+          id: `${sourceFile}#${i + 1}`,
+          doi: trimmed,
+          sourceFile,
+        });
+      }
       continue;
     }
     if (!item || typeof item !== 'object') continue;
@@ -401,6 +415,10 @@ interface ExtractedDeliveryArtifacts {
   readonly outputTreeDigest: string;
   readonly envLock: Record<string, unknown>;
   readonly citations: readonly CitationVerificationInput[];
+  readonly archiveWarnings: readonly {
+    readonly path: string;
+    readonly code: string;
+  }[];
 }
 
 function normalizedArchivePath(entryPath: string): string {
@@ -416,6 +434,7 @@ export async function extractScienceDeliveryArtifacts(
   let envLock: Record<string, unknown> = {};
   const structuredCitations: CitationVerificationInput[] = [];
   const fallbackTextCitations: CitationVerificationInput[] = [];
+  const archiveWarnings: { path: string; code: string }[] = [];
   const inputHashes: [string, string][] = [];
   const outputHashes: [string, string][] = [];
 
@@ -426,10 +445,19 @@ export async function extractScienceDeliveryArtifacts(
     const ext = posix.extname(file.path).toLowerCase();
 
     if (ext === '.zip') {
-      const members = await readFileArchive(file.bytes, {
-        signal,
-        maximumFiles: MAX_ZIP_ENTRIES,
-      });
+      let members: Awaited<ReturnType<typeof readFileArchive>>;
+      try {
+        members = await readFileArchive(file.bytes, {
+          signal,
+          maximumFiles: MAX_ZIP_ENTRIES,
+        });
+      } catch (error) {
+        if (error instanceof FileArchiveError) {
+          archiveWarnings.push({ path: file.path, code: error.code });
+          continue;
+        }
+        throw error;
+      }
       for (const member of members) {
         signal.throwIfAborted();
         const rel = normalizedArchivePath(member.path);
@@ -460,7 +488,9 @@ export async function extractScienceDeliveryArtifacts(
               };
             }
             structuredCitations.push(
-              ...extractStructuredCitationsFromJson(parsed, member.path),
+              ...extractStructuredCitationsFromJson(parsed, member.path, {
+                allowRootArray: false,
+              }),
             );
           }
         } else if (
@@ -469,13 +499,19 @@ export async function extractScienceDeliveryArtifacts(
         ) {
           const parsed = parseJsonSafe(member.bytes);
           envLock = { ...envLock, ...sanitizeEnvLockObject(parsed) };
-        } else if (
-          memberBase === 'citations.json' ||
-          memberBase === 'references.json'
-        ) {
+        } else if (DEDICATED_CITATION_JSON_FILES.has(memberBase)) {
           const parsed = parseJsonSafe(member.bytes);
           structuredCitations.push(
-            ...extractStructuredCitationsFromJson(parsed, member.path),
+            ...extractStructuredCitationsFromJson(parsed, member.path, {
+              allowRootArray: true,
+            }),
+          );
+        } else if (memberBase.endsWith('.json')) {
+          const parsed = parseJsonSafe(member.bytes);
+          structuredCitations.push(
+            ...extractStructuredCitationsFromJson(parsed, member.path, {
+              allowRootArray: false,
+            }),
           );
         } else if (memberBase.endsWith('.bib')) {
           if (member.bytes.byteLength <= MAX_TEXT_SCAN_BYTES) {
@@ -529,17 +565,23 @@ export async function extractScienceDeliveryArtifacts(
           };
         }
         structuredCitations.push(
-          ...extractStructuredCitationsFromJson(parsed, file.path),
+          ...extractStructuredCitationsFromJson(parsed, file.path, {
+            allowRootArray: false,
+          }),
         );
       } else if (base === 'lock.json') {
         envLock = { ...envLock, ...sanitizeEnvLockObject(parsed) };
-      } else if (base === 'citations.json' || base === 'references.json') {
+      } else if (DEDICATED_CITATION_JSON_FILES.has(base)) {
         structuredCitations.push(
-          ...extractStructuredCitationsFromJson(parsed, file.path),
+          ...extractStructuredCitationsFromJson(parsed, file.path, {
+            allowRootArray: true,
+          }),
         );
       } else {
         structuredCitations.push(
-          ...extractStructuredCitationsFromJson(parsed, file.path),
+          ...extractStructuredCitationsFromJson(parsed, file.path, {
+            allowRootArray: false,
+          }),
         );
       }
       continue;
@@ -580,6 +622,7 @@ export async function extractScienceDeliveryArtifacts(
       structuredCitations,
       fallbackTextCitations,
     ),
+    archiveWarnings,
   };
 }
 
@@ -626,6 +669,47 @@ export function createDeliveryScienceGateEvaluator(
     const extracted = await extractScienceDeliveryArtifacts(files, signal);
     const verified = await verifier.verifyBatch(extracted.citations, signal);
 
+    let finalVerdict = verified.verdict;
+    let finalSummary = verified.summary;
+    if (extracted.archiveWarnings.length > 0) {
+      const extraEntries = [...verified.summary.entries];
+      const extraWarningIds = new Set(verified.summary.warningIds);
+      let addedWarn = 0;
+      for (const archiveWarning of extracted.archiveWarnings) {
+        if (extraEntries.length >= 200) break;
+        const warnId =
+          `warn:archive:${sha256(archiveWarning.path).slice(0, 16)}`.slice(
+            0,
+            120,
+          );
+        extraWarningIds.add(warnId);
+        extraEntries.push({
+          id: warnId,
+          doi: `archive:${posix.basename(archiveWarning.path)}`.slice(0, 256),
+          status: 'warn_unverified',
+          reasons: [`archive_inspection_failed:${archiveWarning.code}`],
+          sources: {
+            crossref: 'skipped',
+            openalex: 'skipped',
+            semanticScholar: 'skipped',
+          },
+          url: null,
+          title: `ZIP archive could not be unpacked for citation inspection (${archiveWarning.code})`,
+        });
+        addedWarn += 1;
+      }
+      finalSummary = {
+        ...verified.summary,
+        totalCitations: verified.summary.totalCitations + addedWarn,
+        warnCount: verified.summary.warnCount + addedWarn,
+        warningIds: [...extraWarningIds].sort().slice(0, 50),
+        entries: extraEntries,
+      };
+      if (finalVerdict !== 'blocked') {
+        finalVerdict = 'warn';
+      }
+    }
+
     if (verified.upstream429Count > 0) {
       emitMetric({
         name: 'science.citation_l1.upstream_429',
@@ -642,17 +726,17 @@ export function createDeliveryScienceGateEvaluator(
       workspaceId: candidate.workspaceId,
       runId: candidate.runId,
       manifestType: extracted.manifestType,
-      verdict: verified.verdict,
-      totalCitations: verified.summary.totalCitations,
-      verifiedCount: verified.summary.verifiedCount,
-      warnCount: verified.summary.warnCount,
-      blockedCount: verified.summary.blockedCount,
-      retractedCount: verified.summary.retractedCount,
-      fabricatedCount: verified.summary.fabricatedCount,
+      verdict: finalVerdict,
+      totalCitations: finalSummary.totalCitations,
+      verifiedCount: finalSummary.verifiedCount,
+      warnCount: finalSummary.warnCount,
+      blockedCount: finalSummary.blockedCount,
+      retractedCount: finalSummary.retractedCount,
+      fabricatedCount: finalSummary.fabricatedCount,
       cacheHits: verified.cacheHits,
       elapsedMs: verified.elapsedMs,
-      ...(verified.summary.providerSkipped
-        ? { providerSkipped: verified.summary.providerSkipped }
+      ...(finalSummary.providerSkipped
+        ? { providerSkipped: finalSummary.providerSkipped }
         : {}),
     });
 
@@ -662,8 +746,8 @@ export function createDeliveryScienceGateEvaluator(
       manifestType: extracted.manifestType,
       inputTreeDigest: extracted.inputTreeDigest,
       outputTreeDigest: extracted.outputTreeDigest,
-      verdict: verified.verdict,
-      citationSummary: verified.summary,
+      verdict: finalVerdict,
+      citationSummary: finalSummary,
       envLock: extracted.envLock,
     };
   };

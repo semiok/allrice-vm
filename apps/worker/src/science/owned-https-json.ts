@@ -1,9 +1,8 @@
-import { randomUUID } from 'node:crypto';
 import { lookup } from 'node:dns/promises';
+import { request as httpsRequest } from 'node:https';
 import { isIP } from 'node:net';
 import { networkInterfaces } from 'node:os';
 import { EgressError } from '@allrice/egress-gateway';
-import { createOwnedModelTransport } from '@allrice/model-gateway';
 import { createLinkedAbortSignal } from '@allrice/person-vm';
 import { sandboxPublicAddress } from '@allrice/project-runtime';
 
@@ -38,6 +37,10 @@ export type OwnedHttpsJsonFetcher = (
     timeoutMs: number;
   },
 ) => Promise<OwnedHttpsJsonResult>;
+
+function sanitizedAbortError(): DOMException {
+  return new DOMException('Science upstream request aborted', 'AbortError');
+}
 
 export function parseRetryAfterMs(
   headerValue: string | null | undefined,
@@ -75,13 +78,18 @@ export function assertAllowedScienceHttpsUrl(
   }
 }
 
-async function assertPublicDnsHost(
+interface PinnedDnsAddress {
+  readonly address: string;
+  readonly family: 4 | 6;
+}
+
+async function resolvePinnedPublicDnsHost(
   hostname: string,
   signal: AbortSignal,
-): Promise<void> {
-  signal.throwIfAborted();
+): Promise<PinnedDnsAddress> {
+  if (signal.aborted) throw sanitizedAbortError();
   const answers = await lookup(hostname, { all: true, verbatim: true });
-  signal.throwIfAborted();
+  if (signal.aborted) throw sanitizedAbortError();
   const ownAddresses = new Set(
     Object.values(networkInterfaces()).flatMap(
       (items) => items?.map((item) => item.address) ?? [],
@@ -97,38 +105,177 @@ async function assertPublicDnsHost(
   ) {
     throw new EgressError('DENIED');
   }
+  const chosen = answers[0]!;
+  return {
+    address: chosen.address,
+    family: chosen.family === 6 ? 6 : 4,
+  };
 }
 
-async function readBoundedResponseBuffer(
-  response: Response,
+function executePinnedHttpsJsonRequest(
+  url: URL,
+  pinned: PinnedDnsAddress,
+  headers: Record<string, string>,
   maxBytes: number,
-  signal: AbortSignal,
-): Promise<Buffer> {
-  if (!response.body) return Buffer.alloc(0);
-  const declared = Number(response.headers.get('content-length'));
-  if (Number.isFinite(declared) && declared > maxBytes) {
-    await response.body.cancel().catch(() => {});
-    throw new EgressError('LIMIT_EXCEEDED');
-  }
-  const reader = response.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let bytes = 0;
-  try {
-    for (;;) {
-      signal.throwIfAborted();
-      const next = await reader.read();
-      if (next.done) break;
-      bytes += next.value.byteLength;
-      if (bytes > maxBytes) {
-        await reader.cancel().catch(() => {});
-        throw new EgressError('LIMIT_EXCEEDED');
-      }
-      chunks.push(next.value);
+  active: AbortSignal,
+): Promise<OwnedHttpsJsonResult> {
+  return new Promise<OwnedHttpsJsonResult>((resolve, reject) => {
+    if (active.aborted) {
+      reject(sanitizedAbortError());
+      return;
     }
-  } finally {
-    reader.releaseLock();
-  }
-  return Buffer.concat(chunks, bytes);
+
+    let settled = false;
+    let requestClosed = false;
+    let responseClosed = true;
+    let outcome: OwnedHttpsJsonResult | undefined;
+    let failure: unknown;
+
+    const trySettle = () => {
+      if (settled || !requestClosed || !responseClosed) return;
+      settled = true;
+      if (failure !== undefined) {
+        reject(failure);
+      } else if (outcome !== undefined) {
+        resolve(outcome);
+      } else if (active.aborted) {
+        reject(sanitizedAbortError());
+      } else {
+        resolve({ kind: 'network_error' });
+      }
+    };
+
+    const fail = (err: unknown) => {
+      if (failure === undefined) failure = err;
+    };
+
+    const req = httpsRequest(
+      {
+        hostname: url.hostname,
+        servername: url.hostname,
+        port: 443,
+        path: url.pathname + url.search,
+        method: 'GET',
+        agent: false,
+        family: pinned.family,
+        signal: active,
+        headers: {
+          ...headers,
+          'accept-encoding': 'identity',
+        },
+        // Pin the exact validated IP address to eliminate DNS rebinding TOCTOU.
+        lookup: (_hostname, _options, callback) => {
+          callback(null, pinned.address, pinned.family);
+        },
+      },
+      (res) => {
+        responseClosed = false;
+        const finishResponse = () => {
+          responseClosed = true;
+          trySettle();
+        };
+        res.once('close', finishResponse);
+        res.once('error', () => {
+          if (outcome === undefined) {
+            fail(
+              active.aborted
+                ? sanitizedAbortError()
+                : new Error('upstream_response_error'),
+            );
+          }
+        });
+
+        const status = res.statusCode ?? 0;
+        const encoding = res.headers['content-encoding'];
+        if (encoding && encoding !== 'identity') {
+          outcome = { kind: 'upstream_error', status };
+          res.destroy();
+          return;
+        }
+        if (status === 404) {
+          outcome = { kind: 'not_found', status: 404 };
+          res.destroy();
+          return;
+        }
+        if (status === 429) {
+          const rawRetry = res.headers['retry-after'];
+          const retryHeader = Array.isArray(rawRetry) ? rawRetry[0] : rawRetry;
+          const retryAfterMs = parseRetryAfterMs(retryHeader);
+          outcome = {
+            kind: 'rate_limited',
+            status: 429,
+            ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+          };
+          res.destroy();
+          return;
+        }
+        // Reject redirects (3xx) and all non-200 status codes without following.
+        if (status !== 200) {
+          outcome = { kind: 'upstream_error', status };
+          res.destroy();
+          return;
+        }
+
+        const declaredLength = Number(res.headers['content-length']);
+        if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
+          outcome = { kind: 'body_too_large' };
+          res.destroy();
+          return;
+        }
+
+        const chunks: Buffer[] = [];
+        let bytes = 0;
+        res.on('data', (chunk: Buffer | string) => {
+          if (outcome !== undefined || failure !== undefined) return;
+          const buf = Buffer.isBuffer(chunk)
+            ? chunk
+            : Buffer.from(chunk, 'utf8');
+          bytes += buf.byteLength;
+          if (bytes > maxBytes) {
+            outcome = { kind: 'body_too_large' };
+            res.destroy();
+            return;
+          }
+          chunks.push(buf);
+        });
+        res.once('end', () => {
+          if (outcome !== undefined || failure !== undefined) return;
+          if (!res.complete) {
+            outcome = { kind: 'network_error' };
+            return;
+          }
+          try {
+            const data = JSON.parse(
+              Buffer.concat(chunks, bytes).toString('utf8'),
+            ) as unknown;
+            outcome = {
+              kind: 'ok',
+              status: 200,
+              data,
+              byteLength: bytes,
+            };
+          } catch {
+            outcome = { kind: 'upstream_error', status: 200 };
+          }
+        });
+      },
+    );
+
+    req.once('close', () => {
+      requestClosed = true;
+      trySettle();
+    });
+    req.once('error', () => {
+      if (outcome === undefined) {
+        fail(
+          active.aborted
+            ? sanitizedAbortError()
+            : new Error('upstream_request_error'),
+        );
+      }
+    });
+    req.end();
+  });
 }
 
 /**
@@ -137,10 +284,11 @@ async function readBoundedResponseBuffer(
  *
  * Security guarantees:
  *  - Fixed HTTPS origin allowlist; rejects IP literals, credentials, and redirects.
- *  - Public DNS verification via sandboxPublicAddress before socket open.
- *  - Owned Undici transport via createOwnedModelTransport joined/closed on settle/abort.
- *  - Strict timeout (default 6s) and streaming response cap (default 256 KiB).
- *  - Zero secrets returned in errors or diagnostics.
+ *  - Public DNS verification via sandboxPublicAddress with pinned-IP socket
+ *    connection (lookup callback + TLS servername) eliminating DNS rebinding TOCTOU.
+ *  - Dedicated unpooled HTTPS socket (`agent: false`) joined/closed on settle/abort.
+ *  - Strict timeout (default 6s), identity encoding, and streaming cap (default 256 KiB).
+ *  - Zero secrets or query-string credentials ever leaked in errors or diagnostics.
  */
 export async function fetchOwnedScienceJson(
   url: URL,
@@ -162,7 +310,7 @@ export async function fetchOwnedScienceJson(
   };
 
   if (options.fetcher) {
-    options.signal.throwIfAborted();
+    if (options.signal.aborted) throw sanitizedAbortError();
     using budget = createLinkedAbortSignal([options.signal], { timeoutMs });
     try {
       return await options.fetcher(url, {
@@ -172,7 +320,7 @@ export async function fetchOwnedScienceJson(
         timeoutMs,
       });
     } catch (error) {
-      if (options.signal.aborted) throw error;
+      if (options.signal.aborted) throw sanitizedAbortError();
       if (budget.signal.aborted) return { kind: 'timeout' };
       if (error instanceof EgressError && error.code === 'LIMIT_EXCEEDED')
         return { kind: 'body_too_large' };
@@ -181,64 +329,24 @@ export async function fetchOwnedScienceJson(
     }
   }
 
-  options.signal.throwIfAborted();
+  if (options.signal.aborted) throw sanitizedAbortError();
   using budget = createLinkedAbortSignal([options.signal], { timeoutMs });
   const active = budget.signal;
-  await assertPublicDnsHost(url.hostname, active);
-
-  const owner = createOwnedModelTransport(randomUUID(), 1);
   try {
-    const request = new Request(url, {
-      method: 'GET',
+    const pinned = await resolvePinnedPublicDnsHost(url.hostname, active);
+    return await executePinnedHttpsJsonRequest(
+      url,
+      pinned,
       headers,
-      redirect: 'error',
-    });
-    const response = await owner.fetchOwned(globalThis.fetch, request, {
-      signal: active,
-      redirect: 'error',
-    });
-
-    if (response.status === 404) {
-      await response.body?.cancel().catch(() => {});
-      return { kind: 'not_found', status: 404 };
-    }
-    if (response.status === 429) {
-      const retryAfterMs = parseRetryAfterMs(
-        response.headers.get('retry-after'),
-      );
-      await response.body?.cancel().catch(() => {});
-      return {
-        kind: 'rate_limited',
-        status: 429,
-        ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
-      };
-    }
-    if (response.status !== 200) {
-      await response.body?.cancel().catch(() => {});
-      return { kind: 'upstream_error', status: response.status };
-    }
-
-    const buffer = await readBoundedResponseBuffer(response, maxBytes, active);
-    let data: unknown;
-    try {
-      data = JSON.parse(buffer.toString('utf8')) as unknown;
-    } catch {
-      return { kind: 'upstream_error', status: 200 };
-    }
-    return {
-      kind: 'ok',
-      status: 200,
-      data,
-      byteLength: buffer.byteLength,
-    };
+      maxBytes,
+      active,
+    );
   } catch (error) {
-    if (options.signal.aborted) throw error;
+    if (options.signal.aborted) throw sanitizedAbortError();
     if (error instanceof EgressError && error.code === 'DENIED') throw error;
     if (error instanceof EgressError && error.code === 'LIMIT_EXCEEDED')
       return { kind: 'body_too_large' };
     if (active.aborted) return { kind: 'timeout' };
     return { kind: 'network_error' };
-  } finally {
-    await owner.close().catch(() => {});
   }
 }

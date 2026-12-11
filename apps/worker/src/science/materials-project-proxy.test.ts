@@ -9,9 +9,12 @@ import type {
 } from '@allrice/person-vm';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createProductionEgressAuthority } from '../person-vm/model-authorization/egress-authority.js';
+import { observeScienceProxyCalls } from '../../dsh/allrice-native-web-owner.mjs';
 import {
   MATERIALS_PROJECT_ORIGIN,
   createHostMaterialsProjectProxy,
+  createTurnMaterialsProjectProxyServices,
+  materialsProjectProxyPath,
   materialsProjectProxyRoute,
   readGuestMaterialsProjectRequest,
   resolveMaterialsProjectApiKey,
@@ -446,5 +449,237 @@ describe('materials-project-proxy', () => {
     await expect(
       egress.authority.allow(ctx, binding, materialsProjectProxyRoute, signal),
     ).rejects.toMatchObject({ code: 'DENIED' });
+  });
+
+  it('decouples Guest observeScienceProxyCalls + Host service from web_search, skips quota debit on missing key, and always finishes admission even if closeProof rejects', async () => {
+    const adapterId = 'b'.repeat(64);
+    const capability = 'cap-secret-token-xyz';
+    const mpSecret = 'mp-live-secret-roundtrip';
+    const sessionId = 'root-session-science-1';
+    const registeredTools: {
+      name: string;
+      execute: (args: unknown, ctx: unknown) => Promise<unknown>;
+    }[] = [];
+
+    // 1. Default non-science session registers ZERO tools (S2 tool stability).
+    const defaultTools: unknown[] = [];
+    const defaultGuest = observeScienceProxyCalls(
+      {
+        tools: {
+          register: (tool: unknown) => {
+            defaultTools.push(tool);
+            return () => {};
+          },
+        },
+      },
+      adapterId,
+      new AbortController().signal,
+      () => null,
+      { origin: 'http://127.0.0.1:43210', capability, enabled: false },
+    );
+    expect(defaultTools).toHaveLength(0);
+    defaultGuest.dispose();
+
+    // 2. Materials-science session registers `materials_project_query` and
+    // completes a real Guest -> Host round-trip WITHOUT webSearch / DEEPSEEK_API_KEY!
+    const ctx = makeContext();
+    const binding = makeBinding();
+    const bound = vi.fn();
+    let activeGuest: ReturnType<typeof observeScienceProxyCalls> | undefined;
+
+    const e2eFixture = makeAdmissionFixture();
+    const services = createTurnMaterialsProjectProxyServices({
+      bind: bound,
+      vm: e2eFixture.vm,
+      admission: e2eFixture.admission,
+      scopedApplies: () => true,
+      authorizeAccountScienceProxy: async (_b, wanted, caller) => {
+        const res = activeGuest!.observe(wanted, { signal: caller });
+        expect(res.status).toBe(200);
+        const reader = res.body!.getReader();
+        const firstChunk = await reader.read();
+        const line = Buffer.from(firstChunk.value!).toString('utf8').trim();
+        const proof = JSON.parse(line) as { sessionId: string };
+        expect(proof.sessionId).toBe(sessionId);
+        // Replaying the consumed single-use ticket must return 404.
+        expect(activeGuest!.observe(wanted, { signal: caller }).status).toBe(
+          404,
+        );
+        return {
+          context: ctx,
+          binding,
+          employeeInstanceId: EMPLOYEE_ID,
+          signal: caller,
+          assertCurrent: async () => {},
+          closeProof: async () => {
+            await reader.cancel().catch(() => {});
+          },
+        };
+      },
+      run: (_sig, fn) => fn(new AbortController().signal),
+      selected: new Map(),
+      live: new AbortController().signal,
+      resolveLiveSession: vi.fn(),
+      findPromptContributors: vi.fn(),
+      proxyOptions: {
+        apiKey: mpSecret,
+        requestsPerTenantPerMinute: 1,
+        assertSciencePackEnabled: async () => true,
+        fetcher: async (url, opts) => {
+          expect(url.origin).toBe(MATERIALS_PROJECT_ORIGIN);
+          expect(opts.headers['x-api-key']).toBe(mpSecret);
+          return {
+            kind: 'ok',
+            status: 200,
+            byteLength: 48,
+            data: { data: [{ material_id: 'mp-149', formula_pretty: 'Si' }] },
+          };
+        },
+        onMetric: () => {},
+      },
+    });
+    expect(services).toHaveLength(1);
+    const service = services[0]!;
+    expect(service.path).toBe(materialsProjectProxyPath);
+
+    const guestFetch = async (target: URL, init: RequestInit) => {
+      expect(target.pathname).toBe(materialsProjectProxyPath);
+      expect((init.headers as Record<string, string>).authorization).toBe(
+        `Bearer ${capability}`,
+      );
+      const bodyStr = String(init.body);
+      const req = Readable.from([Buffer.from(bodyStr)]) as IncomingMessage;
+      req.headers = {
+        'content-type': 'application/json',
+        'content-length': String(Buffer.byteLength(bodyStr)),
+      };
+      const resolved = await service.resolve!(
+        req,
+        binding,
+        init.signal!,
+        (val: string) => {
+          if (val.includes(capability)) throw new Error('CAPABILITY_LEAK');
+        },
+      );
+      const rec = makeResponseRecorder();
+      await resolved.dispatch!(rec.res, init.signal!);
+      await resolved.close?.();
+      return new Response(rec.getBodyText(), {
+        status: rec.getStatus(),
+        headers: { 'content-type': 'application/json' },
+      });
+    };
+
+    activeGuest = observeScienceProxyCalls(
+      {
+        tools: {
+          register: (tool: {
+            name: string;
+            execute: (args: unknown, ctx: unknown) => Promise<unknown>;
+          }) => {
+            registeredTools.push(tool);
+            return () => {};
+          },
+        },
+      },
+      adapterId,
+      new AbortController().signal,
+      (sid: string) =>
+        sid === sessionId
+          ? {
+              signal: new AbortController().signal,
+              proof: {
+                rootSessionId: sessionId,
+                claims: [
+                  {
+                    sessionId,
+                    requestId: randomUUID(),
+                    messageId: randomUUID(),
+                    turn: 1,
+                  },
+                ],
+                turn: 1,
+                cursor: 0,
+              },
+            }
+          : null,
+      {
+        origin: 'http://127.0.0.1:43210',
+        capability,
+        enabled: true,
+        fetch: guestFetch,
+      },
+    );
+
+    expect(registeredTools.map((t) => t.name)).toEqual([
+      'materials_project_query',
+    ]);
+    const toolResult = (await registeredTools[0]!.execute(
+      { endpoint: 'materials/summary', materialIds: ['mp-149'] },
+      { session: { id: sessionId }, callId: 'tool-mp-1' },
+    )) as {
+      source: string;
+      endpoint: string;
+      data: { data: { material_id: string }[] };
+    };
+    expect(toolResult.source).toBe('materials-project');
+    expect(toolResult.endpoint).toBe('materials/summary');
+    expect(toolResult.data.data[0]?.material_id).toBe('mp-149');
+    expect(JSON.stringify(toolResult)).not.toContain(mpSecret);
+    expect(bound).toHaveBeenCalledTimes(1);
+    activeGuest.dispose();
+
+    // 3. Missing API key MUST NOT debit tenant quota, AND rejecting closeProof MUST still call admission.finish!
+    vi.stubEnv('ALLRICE_MP_API_KEY', '');
+    vi.stubEnv('MP_API_KEY', '');
+    const missingFixture = makeAdmissionFixture();
+    const proxy = createHostMaterialsProjectProxy({
+      vm: missingFixture.vm,
+      admission: missingFixture.admission,
+      requestsPerTenantPerMinute: 1,
+      assertSciencePackEnabled: async () => true,
+      onMetric: () => {},
+    });
+
+    // Call twice with requestsPerMinute = 1 -> BOTH return 503 (never 429!),
+    // proving missing-key fail-closed does not burn tenant quota.
+    for (let i = 0; i < 2; i += 1) {
+      const rec = makeResponseRecorder();
+      await proxy(
+        {
+          context: ctx,
+          binding,
+          employeeInstanceId: EMPLOYEE_ID,
+          signal: new AbortController().signal,
+          assertCurrent: async () => {},
+          closeProof: async () => {},
+        },
+        { endpoint: 'materials/summary', materialIds: ['mp-149'] },
+        rec.res,
+        new AbortController().signal,
+      );
+      expect(rec.getStatus()).toBe(503);
+    }
+
+    // Throwing closeProof still invokes admission.finish(permit).
+    const rec3 = makeResponseRecorder();
+    await expect(
+      proxy(
+        {
+          context: ctx,
+          binding,
+          employeeInstanceId: EMPLOYEE_ID,
+          signal: new AbortController().signal,
+          assertCurrent: async () => {},
+          closeProof: async () => {
+            throw new Error('proof_close_boom');
+          },
+        },
+        { endpoint: 'materials/summary', materialIds: ['mp-149'] },
+        rec3.res,
+        new AbortController().signal,
+      ),
+    ).rejects.toThrow('proof_close_boom');
+    expect(missingFixture.admission.finish).toHaveBeenCalledTimes(3);
   });
 });

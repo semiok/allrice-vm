@@ -345,6 +345,7 @@ suite(
         };
 
         const ackedCallIds: string[] = [];
+        const rejectedCalls: { callId: string; message: string }[] = [];
         const pendingOffers = new Map([
           [
             blockedOffer.ticket,
@@ -415,6 +416,14 @@ suite(
                     pendingOffers.delete(request.ticket);
                     return true;
                   }
+                  if (request.action === 'delivery-reject') {
+                    rejectedCalls.push({
+                      callId: entry.offer.callId,
+                      message: request.message,
+                    });
+                    pendingOffers.delete(request.ticket);
+                    return true;
+                  }
                   return null;
                 },
               },
@@ -452,6 +461,9 @@ suite(
               expect(ackedCallIds).toEqual(
                 expect.arrayContaining(['reconcile-warn', 'reconcile-pass']),
               );
+              expect(rejectedCalls.map((item) => item.callId)).toContain(
+                'reconcile-blocked',
+              );
               expect(
                 metrics.filter((m) => m.name === 'science.citation_l1.verdict'),
               ).toHaveLength(3);
@@ -463,8 +475,16 @@ suite(
           await task;
         }
 
-        // Blocked offer MUST NEVER be acked.
+        // Blocked offer MUST NEVER be acked, and MUST immediately receive
+        // structured delivery-reject feedback containing SCIENCE_CITATION_BLOCKED + DOI.
         expect(ackedCallIds).not.toContain('reconcile-blocked');
+        const blockedReject = rejectedCalls.find(
+          (item) => item.callId === 'reconcile-blocked',
+        );
+        expect(blockedReject?.message).toContain('[SCIENCE_CITATION_BLOCKED]');
+        expect(blockedReject?.message).toContain(
+          '10.1038/retracted-materials-2024',
+        );
         expect(
           metrics.some((m) => m.name === 'science.citation_l1.upstream_429'),
         ).toBe(true);

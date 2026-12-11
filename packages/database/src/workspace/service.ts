@@ -1829,6 +1829,7 @@ async function persistChatMessageInTransaction(
     and not exists(select 1 from allrice_knowledge_revisions retained where retained.file_object_id=o.id)
     and not exists(select 1 from allrice_company_asset_materials reserved where reserved.object_id=o.id)
     and not exists(select 1 from allrice_company_run_assets reserved where reserved.material_object_id=o.id)
+    and not exists(select 1 from allrice_science_delivery_receipts reserved where reserved.organization_id=o.organization_id and reserved.workspace_id=o.workspace_id and reserved.draft_object_id=o.id and reserved.deliverable_version_id is null)
           and o.state = 'ready'
           and f.session_id = ${session.id}
       `;
@@ -2671,6 +2672,7 @@ export async function listWorkspaceFiles(
       and not exists(select 1 from allrice_knowledge_revisions retained where retained.file_object_id=o.id)
       and not exists(select 1 from allrice_company_asset_materials reserved where reserved.object_id=o.id)
       and not exists(select 1 from allrice_company_run_assets reserved where reserved.material_object_id=o.id)
+      and not exists(select 1 from allrice_science_delivery_receipts reserved where reserved.organization_id=o.organization_id and reserved.workspace_id=o.workspace_id and reserved.draft_object_id=o.id and reserved.deliverable_version_id is null)
     group by o.id, deliverable.file_name, deliverable.version
     order by o.created_at desc
     limit 100
@@ -2729,6 +2731,7 @@ export async function linkWorkspaceFileToSession(input: {
       and not exists(select 1 from allrice_knowledge_revisions retained where retained.file_object_id=o.id)
       and not exists(select 1 from allrice_company_asset_materials reserved where reserved.object_id=o.id)
       and not exists(select 1 from allrice_company_run_assets reserved where reserved.material_object_id=o.id)
+      and not exists(select 1 from allrice_science_delivery_receipts reserved where reserved.organization_id=o.organization_id and reserved.workspace_id=o.workspace_id and reserved.draft_object_id=o.id and reserved.deliverable_version_id is null)
     group by o.id
   `;
   const file = rows[0];

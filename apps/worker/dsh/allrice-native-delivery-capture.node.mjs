@@ -209,7 +209,43 @@ test('keeps native success behind the exact archive acknowledgement', async (t) 
   assert.equal((await complete).kind, 'accept');
   assert.equal(receive({ ...offer, action: 'delivery-read' }).status, 404);
 
+  // Structured delivery-reject (e.g. SCIENCE_CITATION_BLOCKED) resolves immediately
+  // without stalling 60s and returns actionable feedback directly to the Agent.
   observeCall(2, 10);
+  const blockedExec = { ...exec, token: Symbol() };
+  await callbacks.get('tools/execute')(blockedExec, async () => result);
+  const blockedComplete = callbacks.get('tools/post-execute')(
+    blockedExec,
+    result,
+    async () => ({ kind: 'accept' }),
+  );
+  await nextTick();
+  const [blockedOffer] = await receive({ action: 'delivery-pending' }).json();
+  assert.equal(
+    receive({ ...blockedOffer, action: 'delivery-reject', message: '' }).status,
+    400,
+  );
+  const rejectMsg =
+    '[SCIENCE_CITATION_BLOCKED] Delivery blocked: 10.1038/retracted (blocked_retracted).';
+  assert.equal(
+    receive({
+      ...blockedOffer,
+      action: 'delivery-reject',
+      message: rejectMsg,
+    }).status,
+    200,
+  );
+  const blockedOutcome = await blockedComplete;
+  assert.equal(blockedOutcome.kind, 'block');
+  assert.deepEqual(blockedOutcome.feedback, [
+    { type: 'text', text: rejectMsg },
+  ]);
+  assert.equal(
+    receive({ ...blockedOffer, action: 'delivery-read' }).status,
+    404,
+  );
+
+  observeCall(3, 14);
   const next = { ...exec, token: Symbol() };
   await callbacks.get('tools/execute')(next, async () => result);
   const interrupted = callbacks.get('tools/post-execute')(

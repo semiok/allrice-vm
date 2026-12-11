@@ -1,12 +1,28 @@
 import { randomUUID } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { performance } from 'node:perf_hooks';
-import type { RequestContext } from '@allrice/contracts';
+import { isDeepStrictEqual } from 'node:util';
+import {
+  sameDEntryAccountHost,
+  sameDEntryAccountVm,
+  type DEntryAccountHostKey,
+  type RequestContext,
+} from '@allrice/contracts';
 import {
   DataAccessError,
+  assertDEntryAccountHostWriter,
+  assertDEntryBusinessRunOrigin,
+  createDEntryAccountHostStore,
+  createDEntryTaskQueue,
+  readCurrentWorkspaceWriteContext,
   readDEntryEmployeeSessionOrigin,
   readEmployeeMaterialsSciencePackState,
+  withDEntryBusinessAuthority,
 } from '@allrice/database';
+import {
+  createDEntryEmployeeSessionGate,
+  type DEntryEmployeeSessionNativePort,
+} from '@allrice/d-entry-principal/policy';
 import {
   EgressError,
   sendEgressResponse,
@@ -22,10 +38,7 @@ import {
   type PersonVmBinding,
 } from '@allrice/person-vm';
 import { z } from 'zod';
-import {
-  searchWhileAuthorized,
-  type GuestSearchRequest,
-} from '../person-vm/production-web-search.js';
+import { searchWhileAuthorized } from '../person-vm/production-web-search.js';
 import type { NativeWebOwner } from '../native-web/owner.js';
 import type { NativePromptOccurrence } from '../native-web/prompt-observation.js';
 import type {
@@ -417,21 +430,6 @@ export function createHostMaterialsProjectProxy(
                   }
                   current.throwIfAborted();
 
-                  try {
-                    spendTenantQuota(context.organizationId);
-                  } catch (error) {
-                    emitMetric({
-                      name: 'science.mp_proxy.request',
-                      organizationId: context.organizationId,
-                      endpoint: parsedQuery.endpoint,
-                      outcome: 'tenant_limit_exceeded',
-                      status: 429,
-                      responseBytes: 0,
-                      elapsedMs: Math.max(0, Math.round(now() - started)),
-                    });
-                    throw error;
-                  }
-
                   const executeAndDeliver = async (
                     runSignal: AbortSignal,
                     assertLease = () => runSignal.throwIfAborted(),
@@ -453,6 +451,20 @@ export function createHostMaterialsProjectProxy(
                         binding,
                         runSignal,
                       );
+                      if (
+                        !(await assertSciencePackEnabled(packScope, runSignal))
+                      ) {
+                        emitMetric({
+                          name: 'science.mp_proxy.request',
+                          organizationId: context.organizationId,
+                          endpoint: parsedQuery.endpoint,
+                          outcome: 'denied',
+                          status: 403,
+                          responseBytes: 0,
+                          elapsedMs: Math.max(0, Math.round(now() - started)),
+                        });
+                        throw new EgressError('DENIED');
+                      }
                       assertLease();
                       runSignal.throwIfAborted();
                       await sendEgressResponse(
@@ -475,6 +487,22 @@ export function createHostMaterialsProjectProxy(
                         elapsedMs: Math.max(0, Math.round(now() - started)),
                       });
                       return;
+                    }
+
+                    // Only debit tenant quota when an upstream call will actually run.
+                    try {
+                      spendTenantQuota(context.organizationId);
+                    } catch (error) {
+                      emitMetric({
+                        name: 'science.mp_proxy.request',
+                        organizationId: context.organizationId,
+                        endpoint: parsedQuery.endpoint,
+                        outcome: 'tenant_limit_exceeded',
+                        status: 429,
+                        responseBytes: 0,
+                        elapsedMs: Math.max(0, Math.round(now() - started)),
+                      });
+                      throw error;
                     }
 
                     const upstreamUrl =
@@ -693,7 +721,11 @@ export function createHostMaterialsProjectProxy(
       );
       if (!outcome.ok) throw outcome.error;
     } finally {
-      await closeProof().then(() => options.admission.finish(permit));
+      try {
+        await closeProof();
+      } finally {
+        await options.admission.finish(permit);
+      }
     }
   };
 }
@@ -722,6 +754,203 @@ function assertNoCapabilityInQuery(
   for (const field of query.fields ?? []) assertNoCapability(field);
 }
 
+export interface GuestScienceProxyProofRequest {
+  readonly adapterId: string;
+  readonly sessionId: string;
+  readonly ticket: string;
+  readonly endpoint: MaterialsProjectEndpoint;
+}
+
+type AccountScienceProxyGuest = Pick<
+  NativeWebOwner,
+  'modelAdapterId' | 'revoked'
+> &
+  Partial<Pick<NativeWebOwner, 'observeNativeScienceProxyCallFor'>>;
+
+type AccountScienceProxyOwner = {
+  currentModel(
+    binding: PersonVmBinding,
+    signal: AbortSignal,
+  ): Promise<{
+    key: DEntryAccountHostKey;
+    guest: AccountScienceProxyGuest;
+    sessions: DEntryEmployeeSessionNativePort;
+  }>;
+};
+
+function makeIdempotentClose(fn: () => Promise<void>): () => Promise<void> {
+  let promise: Promise<void> | undefined;
+  return () => {
+    promise ??= fn();
+    return promise;
+  };
+}
+
+/**
+ * Dedicated account-backed authority for Materials Project host proxy calls.
+ * Completely decoupled from `web_search` and `DEEPSEEK_API_KEY`: verifies the
+ * A3 writer, A1 employee session, A4 human task admission, and Guest single-use
+ * `observe-science-proxy-call` proof directly.
+ */
+export function createProductionAccountMaterialsProjectAuthority(
+  owner: AccountScienceProxyOwner,
+) {
+  const store = createDEntryAccountHostStore(undefined, undefined, {
+    requireCutover: true,
+  });
+  const queue = createDEntryTaskQueue(undefined, store, {
+    requireCutover: true,
+  });
+  const deny = () => new EgressError('DENIED');
+
+  return async (
+    binding: PersonVmBinding,
+    wanted: GuestScienceProxyProofRequest,
+    caller: AbortSignal,
+  ) => {
+    const { key, guest, sessions } = await owner.currentModel(binding, caller);
+    if (
+      !sameDEntryAccountVm(key, binding) ||
+      guest.modelAdapterId !== wanted.adapterId ||
+      !guest.observeNativeScienceProxyCallFor
+    )
+      throw deny();
+    const lifetime = createLinkedAbortSignal([caller, guest.revoked]);
+    const scope = lifetime.signal;
+    let watch:
+      | Awaited<
+          ReturnType<NonNullable<typeof guest.observeNativeScienceProxyCallFor>>
+        >
+      | undefined;
+    let observation: LinkedAbortSignal | undefined;
+    const closeProof = makeIdempotentClose(async () => {
+      try {
+        await watch?.close();
+      } finally {
+        observation?.dispose();
+        lifetime.dispose();
+      }
+    });
+    try {
+      scope.throwIfAborted();
+      const address = {
+        organizationId: key.organizationId,
+        personId: key.personId,
+        vmId: key.vmId,
+        nativeSessionId: wanted.sessionId,
+      };
+      const entry = await readDEntryEmployeeSessionOrigin(address);
+      scope.throwIfAborted();
+      if (!entry || entry.binding.parentNativeSessionId !== null) throw deny();
+      const session = entry.binding;
+      const requestId = randomUUID();
+      const selector: RequestContext = {
+        requestId,
+        sessionId: requestId,
+        actor: { type: 'user', id: key.personId },
+        organizationId: key.organizationId,
+        workspaceId: session.workspaceId,
+        memberships: [],
+        authenticatedAt: new Date().toISOString(),
+      };
+      watch = await guest.observeNativeScienceProxyCallFor(
+        selector,
+        wanted,
+        scope,
+      );
+      const { proof } = watch;
+      const [claim] = proof.claims;
+      const { cursor } = proof;
+      if (
+        proof.sessionId !== wanted.sessionId ||
+        proof.rootSessionId !== wanted.sessionId ||
+        proof.claims.length !== 1 ||
+        !claim ||
+        claim.parentSessionId !== undefined ||
+        claim.sessionId !== proof.rootSessionId ||
+        typeof cursor !== 'number' ||
+        !Number.isSafeInteger(cursor) ||
+        cursor < 0 ||
+        proof.turn !== claim.turn
+      )
+        throw deny();
+      const rootCursor = cursor;
+      const { requestId: nativeRequestId, messageId } = claim;
+      observation = createLinkedAbortSignal([scope, watch.signal]);
+      const signal = observation.signal;
+      signal.throwIfAborted();
+      const task = await queue.readModelAdmission(
+        key,
+        session,
+        'prompt',
+        messageId,
+        rootCursor,
+      );
+      if (!task?.loginSessionId || task.requestId !== nativeRequestId)
+        throw deny();
+      const { id: taskId, claimId } = task;
+      const context = await readCurrentWorkspaceWriteContext(
+        { ...selector, sessionId: task.loginSessionId },
+        session.workspaceId,
+      );
+      const gate = createDEntryEmployeeSessionGate(sessions);
+      const source = { kind: 'human' as const, context };
+      async function assertCurrent(current: AbortSignal) {
+        using checking = createLinkedAbortSignal([current, signal]);
+        const active = checking.signal;
+        active.throwIfAborted();
+        const now = await owner.currentModel(binding, active);
+        if (!sameDEntryAccountHost(now.key, key) || now.guest !== guest)
+          throw deny();
+        await gate.assertPreset(session, active);
+        await withDEntryBusinessAuthority(
+          {
+            address: session,
+            host: binding,
+            source,
+          },
+          active,
+          async (business, tx, verifying) => {
+            await assertDEntryAccountHostWriter(tx, key, true);
+            const leaf = await readDEntryEmployeeSessionOrigin(address, tx);
+            const renewed = await queue.readModelAdmission(
+              key,
+              session,
+              'prompt',
+              messageId,
+              rootCursor,
+              tx,
+            );
+            if (
+              !isDeepStrictEqual(leaf?.binding, session) ||
+              renewed?.id !== taskId ||
+              renewed.claimId !== claimId ||
+              renewed.loginSessionId !== context.sessionId ||
+              renewed.requestId !== nativeRequestId
+            )
+              throw deny();
+            await assertDEntryBusinessRunOrigin(tx, business, taskId, source);
+            verifying.throwIfAborted();
+          },
+        );
+        active.throwIfAborted();
+      }
+      return {
+        context,
+        binding,
+        employeeInstanceId: session.employeeInstanceId,
+        signal,
+        assertCurrent,
+        closeProof,
+        renewWhileRunning: true,
+      };
+    } catch (error) {
+      await closeProof();
+      throw error;
+    }
+  };
+}
+
 export interface MaterialsProjectTurnServiceDependencies {
   readonly bind: (
     context: RequestContext,
@@ -732,13 +961,14 @@ export interface MaterialsProjectTurnServiceDependencies {
   readonly vm: PersonVmAdmissionBindingPort;
   readonly admission: PersonVmAdmissionBoundary;
   readonly scopedApplies?: (binding: PersonVmBinding) => boolean;
-  readonly authorizeAccountSearch?: (
+  readonly authorizeAccountScienceProxy?: (
     binding: PersonVmBinding,
-    wanted: GuestSearchRequest,
+    wanted: GuestScienceProxyProofRequest,
     caller: AbortSignal,
   ) => Promise<{
     context: RequestContext;
     binding: PersonVmBinding;
+    employeeInstanceId: string;
     signal: AbortSignal;
     assertCurrent(signal: AbortSignal): Promise<void>;
     closeProof(): Promise<void>;
@@ -773,8 +1003,8 @@ export interface MaterialsProjectTurnServiceDependencies {
 }
 
 /**
- * Registers the host-controlled `science-mp-proxy` ManagedHostService alongside
- * `createTurnSearchServices`, following the exact same VM capability, session
+ * Registers the host-controlled `science-mp-proxy` ManagedHostService
+ * independently of `web_search`, following the exact VM capability, session
  * proof, and single-use egress authority binding contract.
  */
 export function createTurnMaterialsProjectProxyServices(
@@ -785,7 +1015,7 @@ export function createTurnMaterialsProjectProxyServices(
     vm,
     admission,
     scopedApplies,
-    authorizeAccountSearch,
+    authorizeAccountScienceProxy,
     run,
     selected,
     live,
@@ -808,7 +1038,7 @@ export function createTurnMaterialsProjectProxyServices(
       timeoutMs: MATERIALS_PROJECT_SERVICE_TIMEOUT_MS,
       admissionOwner: 'service',
       async resolve(request, binding, signal, assertNoCapability) {
-        if (!authorizeAccountSearch && scopedApplies?.(binding)) {
+        if (!authorizeAccountScienceProxy && scopedApplies?.(binding)) {
           throw new EgressError('DENIED');
         }
         return run(signal, async (active) => {
@@ -821,44 +1051,30 @@ export function createTurnMaterialsProjectProxyServices(
           assertNoCapabilityInQuery(wanted, assertNoCapability);
           const queryPayload = extractQueryPayload(wanted);
 
-          if (authorizeAccountSearch) {
+          if (authorizeAccountScienceProxy) {
             const transfer = createLinkedAbortSignal([live, signal]);
-            const originEntry = await readDEntryEmployeeSessionOrigin({
-              organizationId: binding.organizationId,
-              personId: binding.personId,
-              vmId: binding.vmId,
-              nativeSessionId: wanted.sessionId,
-            });
-            if (
-              !originEntry ||
-              originEntry.binding.parentNativeSessionId !== null
-            ) {
-              transfer.dispose();
-              throw new EgressError('DENIED');
-            }
-            const employeeInstanceId = originEntry.binding.employeeInstanceId;
-            const searchProofRequest: GuestSearchRequest = {
-              adapterId: wanted.adapterId,
-              sessionId: wanted.sessionId,
-              ticket: wanted.ticket,
-              query: wanted.endpoint,
-            };
-            const authority = await authorizeAccountSearch(
-              binding,
-              searchProofRequest,
-              transfer.signal,
-            ).catch((error: unknown) => {
-              transfer.dispose();
-              throw error;
-            });
-            const closeProof = async () => {
+            let authority:
+              | Awaited<ReturnType<typeof authorizeAccountScienceProxy>>
+              | undefined;
+            const closeProof = makeIdempotentClose(async () => {
               try {
-                await authority.closeProof();
+                await authority?.closeProof();
               } finally {
                 transfer.dispose();
               }
-            };
+            });
             try {
+              const proofRequest: GuestScienceProxyProofRequest = {
+                adapterId: wanted.adapterId,
+                sessionId: wanted.sessionId,
+                ticket: wanted.ticket,
+                endpoint: wanted.endpoint,
+              };
+              authority = await authorizeAccountScienceProxy(
+                binding,
+                proofRequest,
+                transfer.signal,
+              );
               bind(authority.context, binding, signal, authority.assertCurrent);
               return {
                 context: authority.context,
@@ -866,8 +1082,7 @@ export function createTurnMaterialsProjectProxyServices(
                 dispatch: (response, caller) =>
                   dispatchQuery(
                     {
-                      ...authority,
-                      employeeInstanceId,
+                      ...authority!,
                       closeProof,
                     },
                     queryPayload,
@@ -918,31 +1133,31 @@ export function createTurnMaterialsProjectProxyServices(
             }
             const { owner } = fact.profile;
             const transfer = createLinkedAbortSignal([live, signal]);
-            const watch = await owner
-              .observeNativeSearchCallFor(
+            let watch:
+              | Awaited<
+                  ReturnType<typeof owner.observeNativeScienceProxyCallFor>
+                >
+              | undefined;
+            let queryLifetime: LinkedAbortSignal | undefined;
+            const closeProof = makeIdempotentClose(async () => {
+              try {
+                await watch?.close();
+              } finally {
+                queryLifetime?.dispose();
+                transfer.dispose();
+              }
+            });
+            try {
+              watch = await owner.observeNativeScienceProxyCallFor(
                 probe.context,
                 {
                   adapterId: wanted.adapterId,
                   sessionId: wanted.sessionId,
                   ticket: wanted.ticket,
-                  query: wanted.endpoint,
+                  endpoint: wanted.endpoint,
                 },
                 transfer.signal,
-              )
-              .catch((error: unknown) => {
-                transfer.dispose();
-                throw error;
-              });
-            let queryLifetime: LinkedAbortSignal | undefined;
-            const closeProof = async () => {
-              try {
-                await watch.close();
-              } finally {
-                queryLifetime?.dispose();
-                transfer.dispose();
-              }
-            };
-            try {
+              );
               const { claims, rootSessionId } = watch.proof;
               if (
                 rootSessionId !== probe.root ||

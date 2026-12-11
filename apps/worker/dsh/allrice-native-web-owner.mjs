@@ -1757,6 +1757,214 @@ export function observeNativePrompts(scope, lifetime, capture) {
   });
 }
 
+const SCIENCE_MP_PROXY_ENDPOINTS = new Set([
+  'materials/summary',
+  'materials/core',
+  'materials/thermo',
+]);
+
+/**
+ * Independent Guest-side single-use proof observer and optional tool bridge for
+ * host-controlled Materials Project proxy calls (`POST /v1/science/materials-project/query`).
+ * Completely decoupled from `web_search` / `DEEPSEEK_API_KEY`.
+ */
+export function observeScienceProxyCalls(
+  scope,
+  adapterId,
+  lifetime,
+  readOrigin,
+  options = {},
+) {
+  const pending = new Map();
+  const originUrl = options.origin;
+  const capability = options.capability;
+  const fetchImpl = options.fetch ?? globalThis.fetch;
+
+  async function call({ sessionId, callId, endpoint, query = {}, signal }) {
+    if (!originUrl || !capability) {
+      throw new Error('Materials Project host proxy is unavailable');
+    }
+    if (
+      typeof endpoint !== 'string' ||
+      !SCIENCE_MP_PROXY_ENDPOINTS.has(endpoint)
+    ) {
+      throw new Error('Unsupported Materials Project endpoint');
+    }
+    const originInfo = readOrigin(sessionId);
+    if (!originInfo) {
+      throw new Error(
+        'Materials Project proxy requires an active root conversation turn',
+      );
+    }
+    const active = signal
+      ? globalThis.AbortSignal.any([lifetime, originInfo.signal, signal])
+      : globalThis.AbortSignal.any([lifetime, originInfo.signal]);
+    if (active.aborted) {
+      throw new Error('Materials Project proxy request aborted');
+    }
+    const ticket = randomUUID();
+    const body = JSON.stringify({
+      adapterId,
+      sessionId,
+      ticket,
+      endpoint,
+      ...query,
+    });
+    if (body.includes(capability)) {
+      throw new Error('Materials Project query contains a host credential');
+    }
+    if (Buffer.byteLength(body, 'utf8') > 8_192) {
+      throw new Error('Materials Project query payload exceeds 8 KiB limit');
+    }
+    pending.set(ticket, {
+      endpoint,
+      sessionId,
+      signal: active,
+      expires: globalThis.performance.now() + 10_000,
+      proof: {
+        ...originInfo.proof,
+        callId:
+          typeof callId === 'string' && callId.trim()
+            ? callId
+            : `mp-proxy:${ticket}`,
+        sessionId,
+      },
+    });
+    try {
+      const target = new URL('/v1/science/materials-project/query', originUrl);
+      const response = await fetchImpl(target, {
+        method: 'POST',
+        signal: active,
+        redirect: 'error',
+        headers: {
+          authorization: 'Bearer ' + capability,
+          'content-type': 'application/json',
+        },
+        body,
+      });
+      const payload = await response.json().catch(() => null);
+      if (!response.ok) {
+        const errorCode =
+          payload?.error?.code ?? payload?.code ?? `HTTP_${response.status}`;
+        const message =
+          payload?.error?.message ??
+          `Materials Project proxy failed (${errorCode})`;
+        const err = new Error(message);
+        err.code = errorCode;
+        err.status = response.status;
+        if (payload?.error?.fallback) err.fallback = payload.error.fallback;
+        throw err;
+      }
+      return payload;
+    } finally {
+      pending.delete(ticket);
+    }
+  }
+
+  let disposeTool;
+  if (
+    options.enabled === true &&
+    typeof scope?.tools?.register === 'function' &&
+    originUrl &&
+    capability
+  ) {
+    disposeTool = scope.tools.register({
+      name: 'materials_project_query',
+      description:
+        'Query the host-proxied Materials Project API without exposing MP_API_KEY in the sandbox. When MP_API_KEY is unconfigured, returns offline COD/OQMD/Alexandria fallback guidance.',
+      timeoutMs: 15_000,
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['endpoint'],
+        properties: {
+          endpoint: {
+            type: 'string',
+            enum: [...SCIENCE_MP_PROXY_ENDPOINTS],
+          },
+          materialIds: {
+            type: 'array',
+            items: { type: 'string' },
+            maxItems: 20,
+          },
+          formula: { type: 'string', maxLength: 64 },
+          elements: {
+            type: 'array',
+            items: { type: 'string' },
+            maxItems: 8,
+          },
+          fields: {
+            type: 'array',
+            items: { type: 'string' },
+            maxItems: 25,
+          },
+          limit: { type: 'integer', minimum: 1, maximum: 50 },
+        },
+      },
+      async execute(args, context) {
+        const sessionId =
+          context?.agent?.session?.id ?? context?.session?.id ?? '';
+        const { endpoint, ...rest } = args ?? {};
+        return await call({
+          sessionId,
+          callId: context?.callId,
+          endpoint,
+          query: rest,
+          signal: context?.signal,
+        });
+      },
+    });
+  }
+
+  function observe(wanted, request) {
+    const entry = pending.get(wanted.ticket);
+    const notFound = () => new globalThis.Response(null, { status: 404 });
+    if (
+      !entry ||
+      entry.signal.aborted ||
+      entry.expires < globalThis.performance.now() ||
+      entry.sessionId !== wanted.sessionId ||
+      entry.endpoint !== wanted.endpoint
+    ) {
+      return notFound();
+    }
+    pending.delete(wanted.ticket);
+    const active = globalThis.AbortSignal.any([entry.signal, request.signal]);
+    if (active.aborted) return notFound();
+    let detach;
+    const encoder = new TextEncoder();
+    const body = new ReadableStream({
+      start(controller) {
+        const close = () => {
+          controller.enqueue(encoder.encode('ended\n'));
+          controller.close();
+        };
+        detach = () => active.removeEventListener('abort', close);
+        active.addEventListener('abort', close, { once: true });
+        controller.enqueue(encoder.encode(JSON.stringify(entry.proof) + '\n'));
+      },
+      cancel() {
+        detach?.();
+      },
+    });
+    return new globalThis.Response(body, {
+      headers: {
+        'cache-control': 'no-store',
+        'content-type': 'text/plain; charset=utf-8',
+      },
+    });
+  }
+
+  return {
+    observe,
+    call,
+    dispose() {
+      pending.clear();
+      if (typeof disposeTool === 'function') disposeTool();
+    },
+  };
+}
+
 // Only provenance is kept here. DSH owns delivery, scheduling, and teardown.
 export function observeDelegatedInputs(scope, observedClaim = () => false) {
   const turns = new WeakMap();
@@ -3124,7 +3332,7 @@ export function applyNativeWebOwner(
           }
           const delegations = observeDelegatedInputs(
             scope,
-            modelAdapter.webSearchEnabled ? promptFacts.claimed : undefined,
+            promptFacts.claimed,
           );
           const removeAntProof = ctx
             .get('allriceAccountGuestReady')
@@ -3137,6 +3345,18 @@ export function applyNativeWebOwner(
               delegations.toolTurn,
             );
           if (removeAntProof) scope.effect(() => removeAntProof);
+          const openScienceProxy = observeScienceProxyCalls(
+            scope,
+            id,
+            signal,
+            delegations.searchOrigin,
+            {
+              origin,
+              capability,
+              enabled: modelAdapter.materialsScienceEnabled === true,
+            },
+          );
+          scope.on('dispose', () => openScienceProxy.dispose());
           let openSearch;
           if (modelAdapter.webSearchEnabled) {
             const disposeSearch = await managed.applyManagedSearch(scope, {
@@ -3318,6 +3538,7 @@ export function applyNativeWebOwner(
                   'delivery-read',
                   'delivery-live',
                   'delivery-ack',
+                  'delivery-reject',
                 ].includes(value.action)
               )
                 return delivery(value);
@@ -3363,6 +3584,12 @@ export function applyNativeWebOwner(
                 openSearch
               )
                 return openSearch(value, request);
+              if (
+                value?.adapterId === id &&
+                value.action === 'observe-science-proxy-call' &&
+                openScienceProxy
+              )
+                return openScienceProxy.observe(value, request);
               if (
                 value?.adapterId === id &&
                 (value.action === 'observe-prompt' ||

@@ -113,7 +113,10 @@ import {
   type ModelReferenceStage,
 } from './reference-request.js';
 import { createTurnSearchServices } from './search.js';
-import { createTurnMaterialsProjectProxyServices } from '../../science/materials-project-proxy.js';
+import {
+  createProductionAccountMaterialsProjectAuthority,
+  createTurnMaterialsProjectProxyServices,
+} from '../../science/materials-project-proxy.js';
 import {
   createManagedStream,
   proveManagedAttempt,
@@ -293,6 +296,9 @@ export function createProductionNativeModelExecution(
         input.webSearch &&
         host.account &&
         createProductionAccountSearchAuthority(host.account);
+      const authorizeAccountScienceProxy =
+        host.account &&
+        createProductionAccountMaterialsProjectAuthority(host.account);
       const stopped = new AbortController();
       const live = createLinkedAbortSignal([
         host.lifetime,
@@ -3193,7 +3199,7 @@ export function createProductionNativeModelExecution(
                 vm: host.vm,
                 admission: host.admission,
                 scopedApplies: input.scoped?.applies,
-                authorizeAccountSearch,
+                authorizeAccountScienceProxy,
                 run,
                 selected,
                 live,

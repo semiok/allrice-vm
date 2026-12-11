@@ -3,6 +3,7 @@ import { extname } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { setTimeout as wait } from 'node:timers/promises';
 import { LRUCache } from 'lru-cache';
+import { createLinkedAbortSignal } from '@allrice/person-vm';
 import type {
   ScienceCitationEntry,
   ScienceCitationSourceOutcome,
@@ -30,8 +31,12 @@ const DOI_CACHE_TTL_MS = 24 * 60 * 60 * 1_000;
 const DOI_CACHE_MAX_ENTRIES = 4_096;
 const MAX_RETRACTION_CSV_BYTES = 64 * 1024 * 1024;
 const MAX_CITATIONS_PER_BATCH = 200;
+const DEFAULT_BATCH_CONCURRENCY = 6;
+const DEFAULT_BATCH_BUDGET_MS = 30_000;
+const RATE_LIMITER_MAX_QUEUED = 64;
 
 const DOI_SYNTAX = /^10\.\d{4,9}\/[^\s"<>]+$/;
+const DOI_TRAVERSAL_SEGMENT = /(?:^|\/)\.\.(?:\/|$)/;
 
 export interface CitationVerificationInput {
   readonly id?: string;
@@ -76,6 +81,8 @@ export interface CitationL1VerifierOptions {
   readonly openAlexMaxRps?: number;
   readonly semanticScholarMaxRps?: number;
   readonly now?: () => number;
+  readonly batchBudgetMs?: number;
+  readonly batchConcurrency?: number;
   readonly onMetric?: (metric: ScienceCitationMetricEvent) => void;
 }
 
@@ -105,58 +112,118 @@ export type NormalizedDoiResult =
 export function normalizeDoi(rawInput: string): NormalizedDoiResult {
   const raw = rawInput.trim();
   if (!raw || raw.length > 256) return { valid: false, raw };
+  const hadUrlPrefix = /^https?:\/\/(?:dx\.)?doi\.org\//i.test(raw);
   let cleaned = raw
     .replace(/^https?:\/\/(?:dx\.)?doi\.org\//i, '')
     .replace(/^doi:\s*/i, '')
     .trim();
-  // Strip trailing sentence punctuation when unbalanced.
-  while (/[.,;]$/.test(cleaned)) {
-    cleaned = cleaned.slice(0, -1);
+  // Strip query string / fragment suffixes from doi.org URLs before decoding.
+  if (hadUrlPrefix) {
+    cleaned = cleaned.replace(/[?#].*$/, '').trim();
   }
-  while (cleaned.endsWith(')') && !cleaned.includes('(')) {
-    cleaned = cleaned.slice(0, -1);
+  // Decode percent-encoded slashes/punctuation once so %2F is never double-encoded to %252f.
+  if (cleaned.includes('%')) {
+    try {
+      cleaned = decodeURIComponent(cleaned).trim();
+    } catch {
+      return { valid: false, raw };
+    }
+  }
+  // Strip trailing sentence punctuation and unmatched closing parentheses while
+  // preserving balanced chemistry/SICI parentheses like 10.1002/(SICI)...(1999)...
+  for (;;) {
+    if (/[.,;]$/.test(cleaned)) {
+      cleaned = cleaned.slice(0, -1);
+      continue;
+    }
+    if (cleaned.endsWith(')')) {
+      let openCount = 0;
+      let closeCount = 0;
+      for (const ch of cleaned) {
+        if (ch === '(') openCount += 1;
+        else if (ch === ')') closeCount += 1;
+      }
+      if (closeCount > openCount) {
+        cleaned = cleaned.slice(0, -1);
+        continue;
+      }
+    }
+    break;
   }
   const normalized = cleaned.toLowerCase();
-  if (!DOI_SYNTAX.test(normalized) || normalized.length > 256) {
+  if (
+    !DOI_SYNTAX.test(normalized) ||
+    DOI_TRAVERSAL_SEGMENT.test(normalized) ||
+    Array.from(normalized).some((ch) => ch < ' ' || ch === '\u007f') ||
+    normalized.length > 256
+  ) {
     return { valid: false, raw };
   }
+  const canonicalPath = normalized
+    .split('/')
+    .map((segment) => encodeURIComponent(segment))
+    .join('/');
   return {
     valid: true,
     doi: normalized,
-    url: `https://doi.org/${encodeURI(normalized)}`,
+    url: `https://doi.org/${canonicalPath}`,
   };
 }
 
 class SlidingWindowRateLimiter {
   private readonly timestamps: number[] = [];
   private tail: Promise<void> = Promise.resolve();
+  private queued = 0;
 
   constructor(
     private readonly maxPerSecond: number,
     private readonly now: () => number,
+    private readonly maxQueued = RATE_LIMITER_MAX_QUEUED,
   ) {}
 
-  acquire(signal: AbortSignal): Promise<void> {
+  acquire(signal: AbortSignal, maxWaitMs = 5_000): Promise<boolean> {
     signal.throwIfAborted();
+    if (this.queued >= this.maxQueued) {
+      return Promise.resolve(false);
+    }
+    // Fail fast when projected queue wait exceeds caller budget so one large
+    // batch never starves peer tenants behind a long FIFO tail (P2-5).
+    const projectedWaitMs =
+      Math.floor(this.queued / Math.max(1, this.maxPerSecond)) * 1_000;
+    if (projectedWaitMs > maxWaitMs) {
+      return Promise.resolve(false);
+    }
+    const deadlineMs = this.now() + maxWaitMs;
+    this.queued += 1;
     const run = this.tail.then(async () => {
-      for (;;) {
-        signal.throwIfAborted();
-        const current = this.now();
-        while (
-          this.timestamps.length > 0 &&
-          current - this.timestamps[0]! >= 1_000
-        ) {
-          this.timestamps.shift();
+      try {
+        for (;;) {
+          signal.throwIfAborted();
+          const current = this.now();
+          while (
+            this.timestamps.length > 0 &&
+            current - this.timestamps[0]! >= 1_000
+          ) {
+            this.timestamps.shift();
+          }
+          if (this.timestamps.length < this.maxPerSecond) {
+            this.timestamps.push(current);
+            return true;
+          }
+          const waitMs = Math.max(1, 1_000 - (current - this.timestamps[0]!));
+          if (current + waitMs > deadlineMs) {
+            return false;
+          }
+          await wait(waitMs, undefined, { signal });
         }
-        if (this.timestamps.length < this.maxPerSecond) {
-          this.timestamps.push(current);
-          return;
-        }
-        const waitMs = Math.max(1, 1_000 - (current - this.timestamps[0]!));
-        await wait(waitMs, undefined, { signal });
+      } finally {
+        this.queued = Math.max(0, this.queued - 1);
       }
     });
-    this.tail = run.catch(() => {});
+    this.tail = run.then(
+      () => {},
+      () => {},
+    );
     return run;
   }
 }
@@ -350,97 +417,162 @@ export function createFileRetractionWatchReader(
     return hit ? { status: 'hit', record: hit } : { status: 'clean' };
   }
 
+  interface CachedSqliteReader {
+    resolvedPath: string;
+    mtimeMs: number;
+    size: number;
+    db: { close(): void };
+    queryRows(normalizedDoi: string): {
+      doi?: string;
+      notice_doi?: string | null;
+      retraction_date?: string | null;
+      reason?: string | null;
+      nature?: string | null;
+    }[];
+  }
+  let cachedSqlite: CachedSqliteReader | undefined;
+
   async function lookupSqlite(
     resolvedPath: string,
+    mtimeMs: number,
+    size: number,
     normalizedDoi: string,
     signal: AbortSignal,
   ): Promise<RetractionWatchLookupResult> {
     signal.throwIfAborted();
-    const { DatabaseSync } = await import('node:sqlite');
-    const db = new DatabaseSync(resolvedPath, { readOnly: true });
-    try {
-      const tableRow = db
-        .prepare(
-          "select name from sqlite_master where type = 'table' and name not like 'sqlite_%' order by case when lower(name) = 'retractions' then 0 else 1 end, name limit 1",
-        )
-        .get() as { name?: string } | undefined;
-      if (!tableRow?.name || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(tableRow.name)) {
-        return { status: 'error' };
+    if (
+      !cachedSqlite ||
+      cachedSqlite.resolvedPath !== resolvedPath ||
+      cachedSqlite.mtimeMs !== mtimeMs ||
+      cachedSqlite.size !== size
+    ) {
+      if (cachedSqlite) {
+        try {
+          cachedSqlite.db.close();
+        } catch {
+          // Ignore close error on invalidated handle.
+        }
+        cachedSqlite = undefined;
       }
-      const columns = db
-        .prepare(`pragma table_info("${tableRow.name}")`)
-        .all() as { name: string }[];
-      const findCol = (candidates: readonly string[]) =>
-        columns.find((col) =>
-          candidates.includes(
-            col.name.toLowerCase().replace(/[^a-z0-9]+/g, '_'),
-          ),
-        )?.name;
-      const doiCol = findCol(['originalpaperdoi', 'original_paper_doi', 'doi']);
-      if (!doiCol || !/^[A-Za-z_][A-Za-z0-9_ ]*$/.test(doiCol)) {
-        return { status: 'error' };
-      }
-      const noticeCol = findCol([
-        'retractiondoi',
-        'retraction_doi',
-        'notice_doi',
-      ]);
-      const dateCol = findCol(['retractiondate', 'retraction_date']);
-      const reasonCol = findCol(['reason', 'retraction_reason']);
-      const natureCol = findCol([
-        'retractionnature',
-        'retraction_nature',
-        'nature',
-      ]);
+      const { DatabaseSync } = await import('node:sqlite');
+      const db = new DatabaseSync(resolvedPath, { readOnly: true });
+      try {
+        const tableRow = db
+          .prepare(
+            "select name from sqlite_master where type = 'table' and name not like 'sqlite_%' order by case when lower(name) = 'retractions' then 0 else 1 end, name limit 1",
+          )
+          .get() as { name?: string } | undefined;
+        if (
+          !tableRow?.name ||
+          !/^[A-Za-z_][A-Za-z0-9_]*$/.test(tableRow.name)
+        ) {
+          db.close();
+          return { status: 'error' };
+        }
+        const columns = db
+          .prepare(`pragma table_info("${tableRow.name}")`)
+          .all() as { name: string }[];
+        const findCol = (candidates: readonly string[]) =>
+          columns.find((col) =>
+            candidates.includes(
+              col.name.toLowerCase().replace(/[^a-z0-9]+/g, '_'),
+            ),
+          )?.name;
+        const doiCol = findCol([
+          'originalpaperdoi',
+          'original_paper_doi',
+          'doi',
+        ]);
+        if (!doiCol || !/^[A-Za-z_][A-Za-z0-9_ ]*$/.test(doiCol)) {
+          db.close();
+          return { status: 'error' };
+        }
+        const noticeCol = findCol([
+          'retractiondoi',
+          'retraction_doi',
+          'notice_doi',
+        ]);
+        const dateCol = findCol(['retractiondate', 'retraction_date']);
+        const reasonCol = findCol(['reason', 'retraction_reason']);
+        const natureCol = findCol([
+          'retractionnature',
+          'retraction_nature',
+          'nature',
+        ]);
 
-      const safeCol = (name: string) => `"${name.replaceAll('"', '""')}"`;
-      const selectCols = [
-        `${safeCol(doiCol)} as doi`,
-        noticeCol
-          ? `${safeCol(noticeCol)} as notice_doi`
-          : 'null as notice_doi',
-        dateCol
-          ? `${safeCol(dateCol)} as retraction_date`
-          : 'null as retraction_date',
-        reasonCol ? `${safeCol(reasonCol)} as reason` : 'null as reason',
-        natureCol ? `${safeCol(natureCol)} as nature` : 'null as nature',
-      ].join(', ');
-      const row = db
-        .prepare(
-          `select ${selectCols} from "${tableRow.name}" where lower(${safeCol(doiCol)}) = ? limit 1`,
-        )
-        .get(normalizedDoi) as
-        | {
-            doi?: string;
-            notice_doi?: string | null;
-            retraction_date?: string | null;
-            reason?: string | null;
-            nature?: string | null;
-          }
-        | undefined;
-      if (!row?.doi) return { status: 'clean' };
-      if (row.nature && /^correction$/i.test(row.nature.trim()))
-        return { status: 'clean' };
-      const parsedNotice = row.notice_doi
-        ? normalizeDoi(row.notice_doi)
-        : undefined;
-      return {
-        status: 'hit',
-        record: {
-          doi: normalizedDoi,
-          ...(parsedNotice?.valid
-            ? { retractionNoticeDoi: parsedNotice.doi }
-            : {}),
-          ...(row.retraction_date
-            ? { retractionDate: row.retraction_date.trim().slice(0, 64) }
-            : {}),
-          ...(row.reason ? { reason: row.reason.trim().slice(0, 500) } : {}),
-          ...(row.nature ? { nature: row.nature.trim().slice(0, 120) } : {}),
-        },
-      };
-    } finally {
-      db.close();
+        const safeCol = (name: string) => `"${name.replaceAll('"', '""')}"`;
+        const selectCols = [
+          `${safeCol(doiCol)} as doi`,
+          noticeCol
+            ? `${safeCol(noticeCol)} as notice_doi`
+            : 'null as notice_doi',
+          dateCol
+            ? `${safeCol(dateCol)} as retraction_date`
+            : 'null as retraction_date',
+          reasonCol ? `${safeCol(reasonCol)} as reason` : 'null as reason',
+          natureCol ? `${safeCol(natureCol)} as nature` : 'null as nature',
+        ].join(', ');
+        // Scan up to 50 matching rows for this DOI (never limit 1!) so a
+        // Correction row before a Retraction row can never hide a retraction.
+        const stmt = db.prepare(
+          `select ${selectCols} from "${tableRow.name}" where ${safeCol(doiCol)} = ? collate nocase limit 50`,
+        );
+        cachedSqlite = {
+          resolvedPath,
+          mtimeMs,
+          size,
+          db,
+          queryRows: (doi) =>
+            stmt.all(doi) as {
+              doi?: string;
+              notice_doi?: string | null;
+              retraction_date?: string | null;
+              reason?: string | null;
+              nature?: string | null;
+            }[],
+        };
+      } catch (error) {
+        try {
+          db.close();
+        } catch {
+          // Ignore close error on failed init.
+        }
+        throw error;
+      }
     }
+
+    const rows = cachedSqlite.queryRows(normalizedDoi);
+    if (rows.length === 0) return { status: 'clean' };
+    const retractionRow = rows.find(
+      (row) =>
+        row.doi &&
+        (!row.nature ||
+          !/^(?:correction|erratum|corrigendum)$/i.test(row.nature.trim())),
+    );
+    if (!retractionRow) return { status: 'clean' };
+    const parsedNotice = retractionRow.notice_doi
+      ? normalizeDoi(retractionRow.notice_doi)
+      : undefined;
+    return {
+      status: 'hit',
+      record: {
+        doi: normalizedDoi,
+        ...(parsedNotice?.valid
+          ? { retractionNoticeDoi: parsedNotice.doi }
+          : {}),
+        ...(retractionRow.retraction_date
+          ? {
+              retractionDate: retractionRow.retraction_date.trim().slice(0, 64),
+            }
+          : {}),
+        ...(retractionRow.reason
+          ? { reason: retractionRow.reason.trim().slice(0, 500) }
+          : {}),
+        ...(retractionRow.nature
+          ? { nature: retractionRow.nature.trim().slice(0, 120) }
+          : {}),
+      },
+    };
   }
 
   return {
@@ -456,7 +588,13 @@ export function createFileRetractionWatchReader(
           extension === '.sqlite3' ||
           extension === '.db'
         ) {
-          return await lookupSqlite(resolved, normalizedDoi, signal);
+          return await lookupSqlite(
+            resolved,
+            stat.mtimeMs,
+            stat.size,
+            normalizedDoi,
+            signal,
+          );
         }
         return await lookupCsv(
           resolved,
@@ -479,6 +617,7 @@ interface ProviderDoiFact {
   readonly authors?: readonly string[];
   readonly firstAuthor?: string;
   readonly year?: number;
+  readonly years?: readonly number[];
   readonly retractionNoticeDoi?: string;
   readonly retractionDate?: string;
   readonly retractionReason?: string;
@@ -528,11 +667,12 @@ function extractCrossrefFact(data: unknown): ProviderDoiFact | null {
     }
   }
 
-  let year: number | undefined;
+  const years: number[] = [];
   for (const field of [
     'issued',
     'published-print',
     'published-online',
+    'published',
     'created',
   ]) {
     const dateObj = message[field];
@@ -546,10 +686,10 @@ function extractCrossrefFact(data: unknown): ProviderDoiFact | null {
       parts[0][0] >= 1600 &&
       parts[0][0] <= 2200
     ) {
-      year = parts[0][0];
-      break;
+      if (!years.includes(parts[0][0])) years.push(parts[0][0]);
     }
   }
+  const year = years[0];
 
   let retracted = false;
   let retractionNoticeDoi: string | undefined;
@@ -617,6 +757,7 @@ function extractCrossrefFact(data: unknown): ProviderDoiFact | null {
     ...(title ? { title } : {}),
     ...(authors.length ? { authors, firstAuthor: authors[0] } : {}),
     ...(year !== undefined ? { year } : {}),
+    ...(years.length ? { years } : {}),
     ...(retractionNoticeDoi ? { retractionNoticeDoi } : {}),
     ...(retractionReason ? { retractionReason } : {}),
   };
@@ -692,8 +833,26 @@ function extractSemanticScholarFact(data: unknown): ProviderDoiFact | null {
   };
 }
 
+function stripMarkupForTitle(title: string): string {
+  return (
+    title
+      // Strip JATS/XML/HTML tags like <scp>Li</scp>, <sub>4</sub>, <italic>...</italic>
+      .replace(/<[^>]+>/g, ' ')
+      // Decode common XML entities
+      .replace(/&amp;/gi, '&')
+      .replace(/&lt;/gi, '<')
+      .replace(/&gt;/gi, '>')
+      .replace(/&quot;/gi, '"')
+      .replace(/&apos;/gi, "'")
+      .replace(/&#x[0-9a-f]+;|&#\d+;/gi, ' ')
+      // Strip LaTeX commands (\textbf, \emph, \mathrm, etc.) and braces
+      .replace(/\\[a-zA-Z]+\*?/g, ' ')
+      .replace(/[{}]/g, ' ')
+  );
+}
+
 function tokenizeTitle(title: string): string[] {
-  return title
+  return stripMarkupForTitle(title)
     .normalize('NFKD')
     .replace(/[\u0300-\u036f]/g, '')
     .toLowerCase()
@@ -725,80 +884,123 @@ function computeTitleOverlap(
   };
 }
 
-function extractSurname(author: string): string {
+/**
+ * Extract candidate surname tokens handling BOTH Western ("Given Family" /
+ * "Family, Given") and East Asian ("Family Given" without comma, e.g.,
+ * "Zhang Wei" vs Crossref "Wei Zhang") name orders.
+ */
+function extractSurnameCandidates(author: string): string[] {
   const normalized = author
     .normalize('NFKD')
     .replace(/[\u0300-\u036f]/g, '')
     .toLowerCase()
     .trim();
-  if (!normalized) return '';
-  // Handle "Family, Given" vs "Given Family".
+  if (!normalized) return [];
   const commaParts = normalized.split(',');
-  const candidate =
-    commaParts.length >= 2 && commaParts[0]!.trim().length >= 2
-      ? commaParts[0]!.trim()
-      : normalized;
-  const tokens = candidate
+  if (commaParts.length >= 2 && commaParts[0]!.trim().length >= 2) {
+    const tokens = commaParts[0]!
+      .replace(/[^a-z0-9\p{Script=Han}\s-]+/gu, ' ')
+      .trim()
+      .split(/\s+/)
+      .filter((token) => token.length >= 2);
+    return tokens.length ? [tokens.at(-1)!] : [];
+  }
+  const tokens = normalized
     .replace(/[^a-z0-9\p{Script=Han}\s-]+/gu, ' ')
     .trim()
     .split(/\s+/)
-    .filter(Boolean);
-  return tokens.at(-1) ?? '';
+    .filter((token) => token.length >= 2);
+  if (tokens.length === 0) return [];
+  if (tokens.length === 1) return [tokens[0]!];
+  return [...new Set([tokens[0]!, tokens.at(-1)!])];
 }
 
 function checkDeterministicMetadataMismatch(
   declared: CitationVerificationInput,
-  upstream: ProviderDoiFact,
-): string[] {
-  const mismatches: string[] = [];
-  let titleMatchedStrongly = false;
+  resolvedSources: readonly ProviderDoiFact[],
+): {
+  readonly blockedReasons: string[];
+  readonly warnReasons: string[];
+} {
+  const blockedReasons: string[] = [];
+  const warnReasons: string[] = [];
+  if (resolvedSources.length === 0) return { blockedReasons, warnReasons };
 
-  if (declared.title && upstream.title) {
-    const titleCmp = computeTitleOverlap(declared.title, upstream.title);
-    if (titleCmp.comparable) {
-      if (titleCmp.overlap < 0.25) {
-        mismatches.push('metadata_title_mismatch');
-      } else if (titleCmp.overlap >= 0.5) {
+  const titles = resolvedSources
+    .map((source) => source.title)
+    .filter((t): t is string => Boolean(t));
+  const authors = resolvedSources.flatMap((source) => source.authors ?? []);
+  const years = [
+    ...new Set(
+      resolvedSources.flatMap((source) => [
+        ...(source.years ?? []),
+        ...(source.year !== undefined ? [source.year] : []),
+      ]),
+    ),
+  ];
+
+  let titleMatchedStrongly = false;
+  let titleContradictedAll = false;
+  if (declared.title && titles.length > 0) {
+    const comparisons = titles.map((t) =>
+      computeTitleOverlap(declared.title!, t),
+    );
+    const comparable = comparisons.filter((cmp) => cmp.comparable);
+    if (comparable.length > 0) {
+      const bestOverlap = Math.max(...comparable.map((cmp) => cmp.overlap));
+      if (bestOverlap < 0.25) {
+        titleContradictedAll = true;
+        blockedReasons.push('metadata_title_mismatch');
+      } else if (bestOverlap >= 0.5) {
         titleMatchedStrongly = true;
       }
     }
   }
 
-  if (
-    declared.firstAuthor &&
-    upstream.authors &&
-    upstream.authors.length > 0 &&
-    !titleMatchedStrongly
-  ) {
-    const declaredSurname = extractSurname(declared.firstAuthor);
-    if (declaredSurname.length >= 2) {
-      const upstreamSurnames = upstream.authors
-        .map(extractSurname)
-        .filter((s) => s.length >= 2);
+  let authorMismatch = false;
+  if (declared.firstAuthor && authors.length > 0 && !titleMatchedStrongly) {
+    const declaredCandidates = extractSurnameCandidates(declared.firstAuthor);
+    if (declaredCandidates.length > 0) {
+      const upstreamCandidates = authors.flatMap(extractSurnameCandidates);
       if (
-        upstreamSurnames.length > 0 &&
-        !upstreamSurnames.some(
-          (surname) =>
-            surname === declaredSurname ||
-            surname.includes(declaredSurname) ||
-            declaredSurname.includes(surname),
+        upstreamCandidates.length > 0 &&
+        !declaredCandidates.some((declaredSurname) =>
+          upstreamCandidates.some(
+            (surname) =>
+              surname === declaredSurname ||
+              surname.includes(declaredSurname) ||
+              declaredSurname.includes(surname),
+          ),
         )
       ) {
-        mismatches.push('metadata_author_mismatch');
+        authorMismatch = true;
       }
     }
   }
 
+  let yearMismatch = false;
   if (
     declared.year !== undefined &&
-    upstream.year !== undefined &&
-    Math.abs(declared.year - upstream.year) > 2 &&
-    !titleMatchedStrongly
+    years.length > 0 &&
+    !titleMatchedStrongly &&
+    years.every((upstreamYear) => Math.abs(declared.year! - upstreamYear) > 2)
   ) {
-    mismatches.push('metadata_year_mismatch');
+    yearMismatch = true;
   }
 
-  return mismatches;
+  // Only hard-block an already-resolved DOI when the title itself contradicts
+  // every authoritative source OR BOTH author AND year simultaneously disagree.
+  // An isolated year-only (preprint vs print) or author-only (transliteration)
+  // delta on a short/uncomparable title downgrades to human-overridable warn.
+  if (titleContradictedAll || (authorMismatch && yearMismatch)) {
+    if (authorMismatch) blockedReasons.push('metadata_author_mismatch');
+    if (yearMismatch) blockedReasons.push('metadata_year_mismatch');
+  } else {
+    if (authorMismatch) warnReasons.push('metadata_author_mismatch');
+    if (yearMismatch) warnReasons.push('metadata_year_mismatch');
+  }
+
+  return { blockedReasons, warnReasons };
 }
 
 function mapTransportFailureOutcome(
@@ -887,7 +1089,8 @@ export function createCitationL1Verifier(
     const cached = crossrefCache.get(doi);
     if (cached) return { ok: true, fact: cached, fromCache: true };
 
-    await crossrefLimiter.acquire(signal);
+    const admitted = await crossrefLimiter.acquire(signal, timeoutMs);
+    if (!admitted) return { ok: false, outcome: 'rate_limited' };
     const url = new URL(`/works/${encodeURIComponent(doi)}`, CROSSREF_ORIGIN);
     if (crossrefMailto) url.searchParams.set('mailto', crossrefMailto);
     const headers: Record<string, string> = {
@@ -937,7 +1140,8 @@ export function createCitationL1Verifier(
     const cached = openAlexCache.get(doi);
     if (cached) return { ok: true, fact: cached, fromCache: true };
 
-    await openAlexLimiter.acquire(signal);
+    const admitted = await openAlexLimiter.acquire(signal, timeoutMs);
+    if (!admitted) return { ok: false, outcome: 'rate_limited' };
     const url = new URL(
       `/works/https://doi.org/${encodeURIComponent(doi)}`,
       OPENALEX_ORIGIN,
@@ -993,7 +1197,8 @@ export function createCitationL1Verifier(
     const cached = s2Cache.get(doi);
     if (cached) return { ok: true, fact: cached, fromCache: true };
 
-    await s2Limiter.acquire(signal);
+    const admitted = await s2Limiter.acquire(signal, timeoutMs);
+    if (!admitted) return { ok: false, outcome: 'rate_limited' };
     const url = new URL(
       `/graph/v1/paper/DOI:${encodeURIComponent(doi)}`,
       SEMANTIC_SCHOLAR_ORIGIN,
@@ -1113,14 +1318,11 @@ export function createCitationL1Verifier(
     const openAlexFact = openAlexRes.ok ? openAlexRes.fact : undefined;
     const s2Fact = 'ok' in s2Res && s2Res.ok ? s2Res.fact : undefined;
 
-    const primaryMetadata =
-      (crossrefFact && crossrefFact.status !== 'not_found'
-        ? crossrefFact
-        : undefined) ??
-      (openAlexFact && openAlexFact.status !== 'not_found'
-        ? openAlexFact
-        : undefined) ??
-      (s2Fact && s2Fact.status !== 'not_found' ? s2Fact : undefined);
+    const resolvedSources = [crossrefFact, openAlexFact, s2Fact].filter(
+      (fact): fact is ProviderDoiFact =>
+        fact !== undefined && fact.status !== 'not_found',
+    );
+    const primaryMetadata = resolvedSources[0];
 
     // 1. Retraction checks (HIGHEST priority -> hard block, NEVER overridable).
     const retractionReasons: string[] = [];
@@ -1190,34 +1392,34 @@ export function createCitationL1Verifier(
       };
     }
 
-    // 3. Fabricated check B: deterministic metadata mismatch against authoritative record.
-    if (primaryMetadata) {
-      const mismatches = checkDeterministicMetadataMismatch(
-        citation,
-        primaryMetadata,
-      );
-      if (mismatches.length > 0) {
+    // 3. Fabricated check B: deterministic metadata mismatch across authoritative sources.
+    const metadataWarnings: string[] = [];
+    if (resolvedSources.length > 0) {
+      const { blockedReasons, warnReasons: metaWarns } =
+        checkDeterministicMetadataMismatch(citation, resolvedSources);
+      if (blockedReasons.length > 0) {
         return {
           entry: {
             id: entryId,
             doi,
             status: 'blocked_fabricated',
-            reasons: mismatches,
+            reasons: blockedReasons,
             sources,
             url: normalized.url,
-            title: primaryMetadata.title ?? null,
-            firstAuthor: primaryMetadata.firstAuthor ?? null,
-            year: primaryMetadata.year ?? null,
+            title: primaryMetadata?.title ?? null,
+            firstAuthor: primaryMetadata?.firstAuthor ?? null,
+            year: primaryMetadata?.year ?? null,
           },
           upstream429Sources,
           cacheHits,
         };
       }
+      metadataWarnings.push(...metaWarns);
     }
 
     // 4. Non-blocking warning check (NEVER false-block network flakes, 429, 5xx, timeout,
-    // or single-source outage preventing cross-verification).
-    const warnReasons: string[] = [];
+    // isolated preprint/transliteration deltas, or single-source outage preventing cross-verification).
+    const warnReasons: string[] = [...metadataWarnings];
     if (rwResult.status === 'error') {
       warnReasons.push('retraction_watch_unavailable');
     }
@@ -1298,22 +1500,114 @@ export function createCitationL1Verifier(
       };
     }
 
-    const bounded = citations.slice(0, MAX_CITATIONS_PER_BATCH);
-    const entries: ScienceCitationEntry[] = [];
+    const truncatedCount = Math.max(
+      0,
+      citations.length - MAX_CITATIONS_PER_BATCH,
+    );
+    // Reserve 1 slot for the explicit truncation warning entry when a delivery
+    // exceeds MAX_CITATIONS_PER_BATCH so entries never silently drop >200 DOIs
+    // with an unqualified 'pass' and always satisfy schema bounds (<= 200).
+    const verifyLimit =
+      truncatedCount > 0 ? MAX_CITATIONS_PER_BATCH - 1 : citations.length;
+    const bounded = citations.slice(0, verifyLimit);
+    const entries: (ScienceCitationEntry | undefined)[] = Array.from({
+      length: bounded.length,
+    });
     const all429Sources = new Set<string>();
     let upstream429Count = 0;
     let cacheHits = 0;
 
-    for (let i = 0; i < bounded.length; i += 1) {
-      signal.throwIfAborted();
-      const result = await verifyCitation(bounded[i]!, i, signal);
-      entries.push(result.entry);
-      cacheHits += result.cacheHits;
-      if (result.upstream429Sources.length > 0) {
-        upstream429Count += result.upstream429Sources.length;
-        for (const source of result.upstream429Sources)
-          all429Sources.add(source);
+    const batchBudgetMs = Math.max(
+      100,
+      options.batchBudgetMs ?? DEFAULT_BATCH_BUDGET_MS,
+    );
+    const concurrency = Math.max(
+      1,
+      Math.min(
+        options.batchConcurrency ?? DEFAULT_BATCH_CONCURRENCY,
+        bounded.length,
+      ),
+    );
+    using batchTimer = createLinkedAbortSignal([signal], {
+      timeoutMs: batchBudgetMs,
+    });
+    const batchSignal = batchTimer.signal;
+
+    let nextIndex = 0;
+    const makeBudgetFallbackEntry = (
+      citation: CitationVerificationInput,
+      index: number,
+    ): ScienceCitationEntry => {
+      const normalized = normalizeDoi(citation.doi);
+      const doiValue = normalized.valid
+        ? normalized.doi
+        : citation.doi.trim().slice(0, 256) || 'unknown';
+      return {
+        id: (citation.id?.trim() || `cite-${index + 1}`).slice(0, 128),
+        doi: doiValue,
+        status: 'warn_unverified',
+        reasons: ['batch_budget_exceeded'],
+        sources: {
+          crossref: 'timeout',
+          openalex: 'timeout',
+          semanticScholar: semanticScholarApiKey ? 'timeout' : 'skipped',
+        },
+        url: normalized.valid ? normalized.url : null,
+      };
+    };
+
+    const worker = async () => {
+      for (;;) {
+        signal.throwIfAborted();
+        const index = nextIndex;
+        if (index >= bounded.length) return;
+        nextIndex += 1;
+        const citation = bounded[index]!;
+        if (batchSignal.aborted) {
+          entries[index] = makeBudgetFallbackEntry(citation, index);
+          continue;
+        }
+        try {
+          const result = await verifyCitation(citation, index, batchSignal);
+          entries[index] = result.entry;
+          cacheHits += result.cacheHits;
+          if (result.upstream429Sources.length > 0) {
+            upstream429Count += result.upstream429Sources.length;
+            for (const source of result.upstream429Sources)
+              all429Sources.add(source);
+          }
+        } catch (error) {
+          if (signal.aborted) throw error;
+          if (batchSignal.aborted) {
+            entries[index] = makeBudgetFallbackEntry(citation, index);
+            continue;
+          }
+          throw error;
+        }
       }
+    };
+
+    await Promise.all(Array.from({ length: concurrency }, () => worker()));
+    signal.throwIfAborted();
+
+    const finalizedEntries: ScienceCitationEntry[] = entries.map(
+      (entry, index) =>
+        entry ?? makeBudgetFallbackEntry(bounded[index]!, index),
+    );
+    if (truncatedCount > 0) {
+      finalizedEntries.push({
+        id: 'batch-limit-warning',
+        doi: `batch-limit-exceeded:${citations.length}`,
+        status: 'warn_unverified',
+        reasons: ['citation_batch_limit_exceeded'],
+        sources: {
+          crossref: 'skipped',
+          openalex: 'skipped',
+          semanticScholar: 'skipped',
+        },
+        url: null,
+        title: `${citations.length - verifyLimit} additional citation(s) exceeded the per-delivery verification limit (${MAX_CITATIONS_PER_BATCH})`,
+      });
     }
 
     let verifiedCount = 0;
@@ -1323,12 +1617,15 @@ export function createCitationL1Verifier(
     const warningIdSet = new Set<string>();
     const blockedCitations: ScienceGateBlockedCitation[] = [];
 
-    for (const entry of entries) {
+    for (const entry of finalizedEntries) {
       if (entry.status === 'verified') {
         verifiedCount += 1;
       } else if (entry.status === 'warn_unverified') {
         warnCount += 1;
-        const warnId = `warn:doi:${entry.doi}`.slice(0, 120);
+        const warnId =
+          entry.id === 'batch-limit-warning'
+            ? 'warn:batch:citation_limit_exceeded'
+            : `warn:doi:${entry.doi}`.slice(0, 120);
         warningIdSet.add(warnId);
       } else if (entry.status === 'blocked_retracted') {
         retractedCount += 1;
@@ -1378,7 +1675,7 @@ export function createCitationL1Verifier(
     return {
       verdict,
       summary: {
-        totalCitations: entries.length,
+        totalCitations: finalizedEntries.length,
         verifiedCount,
         warnCount,
         blockedCount,
@@ -1386,7 +1683,7 @@ export function createCitationL1Verifier(
         fabricatedCount,
         warningIds,
         ...(Object.keys(providerSkipped).length > 0 ? { providerSkipped } : {}),
-        entries,
+        entries: finalizedEntries,
         ...(blockedError ? { blockedError } : {}),
       },
       upstream429Count,

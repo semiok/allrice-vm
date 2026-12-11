@@ -184,8 +184,35 @@ async function reconcileDeliveries(
       if (published.outcome === 'blocked') {
         // Hard-blocked citations are persisted as private drafts + immutable
         // blocked receipts (deliverable_version_id IS NULL) and NEVER acked as
-        // official deliverables. Remember the ticket so the 2s poll does not
-        // re-hit upstream APIs before the Guest's blocked present finishes.
+        // official deliverables. Immediately return a structured negative-ack
+        // (delivery-reject) so Guest `present` fails fast with actionable
+        // SCIENCE_CITATION_BLOCKED feedback instead of stalling for 60s.
+        const blockedItems = published.blockedError.blockedCitations
+          .slice(0, 10)
+          .map((item) => {
+            const detail = [
+              item.status,
+              ...item.reasons.slice(0, 3),
+              ...(item.retractionNoticeDoi
+                ? [`notice:${item.retractionNoticeDoi}`]
+                : []),
+            ].join(', ');
+            return `${item.doi} (${detail})`;
+          });
+        const rejectMessage =
+          `[SCIENCE_CITATION_BLOCKED] ${published.blockedError.message}` +
+          (blockedItems.length > 0
+            ? ` Blocked citations: ${blockedItems.join('; ')}.`
+            : '') +
+          ' Remove or replace the retracted/fabricated citation(s) before presenting again.';
+        await owner.exchangeNativeDeliveryFor(
+          {
+            ...offer,
+            action: 'delivery-reject',
+            message: rejectMessage.slice(0, 1_800),
+          },
+          active,
+        );
         settledBlockedTickets.set(
           offer.ticket,
           Date.now() + SETTLED_BLOCKED_TICKET_TTL_MS,

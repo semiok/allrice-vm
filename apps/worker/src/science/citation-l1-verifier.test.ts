@@ -461,4 +461,208 @@ describe('citation-l1-verifier', () => {
     expect(serialized).not.toContain(s2Secret);
     expect(serialized).not.toContain(oaSecret);
   });
+
+  it('handles SICI parentheses, %2F URL encoding, JATS/LaTeX titles, CJK surname order, preprint year deltas, >200 batch limit, and SQLite Correction-before-Retraction', async () => {
+    // 1. DOI normalization edge cases
+    const sici = normalizeDoi(
+      'https://doi.org/10.1002/(SICI)1521-3773(1999)38:1)',
+    );
+    expect(sici.valid).toBe(true);
+    if (sici.valid) {
+      expect(sici.doi).toBe('10.1002/(sici)1521-3773(1999)38:1');
+    }
+    const encoded = normalizeDoi(
+      'https://doi.org/10.1002%2Fadma.202000001?utm_source=test#sec1',
+    );
+    expect(encoded.valid).toBe(true);
+    if (encoded.valid) {
+      expect(encoded.doi).toBe('10.1002/adma.202000001');
+      expect(encoded.url).toBe('https://doi.org/10.1002/adma.202000001');
+    }
+    expect(normalizeDoi('10.1002/../secret').valid).toBe(false);
+
+    // 2. SQLite Retraction Watch: Correction row BEFORE Retraction row MUST NOT mask retraction!
+    const { DatabaseSync } = await import('node:sqlite');
+    const multiDir = await mkdtemp(join(tmpdir(), 'science-l1-multi-'));
+    const sqlitePath = join(multiDir, 'retraction-multi.sqlite');
+    try {
+      const sqliteDb = new DatabaseSync(sqlitePath);
+      try {
+        sqliteDb.exec(`
+        create table retractions (
+          OriginalPaperDOI text,
+          RetractionDOI text,
+          RetractionNature text,
+          Reason text
+        );
+        insert into retractions values
+          ('10.1038/multi-row-retracted', '10.1038/corr-1', 'Correction', 'Typo in figure'),
+          ('10.1038/multi-row-retracted', '10.1038/retr-2', 'Retraction', 'Data fabrication');
+      `);
+      } finally {
+        sqliteDb.close();
+      }
+
+      const secretKey = 'openalex-top-secret-999';
+      const verifier = createCitationL1Verifier({
+        retractionWatchPath: sqlitePath,
+        openAlexApiKey: secretKey,
+        fetcher: async (url) => {
+          if (url.pathname.includes('multi-row-retracted')) {
+            return {
+              kind: 'ok',
+              status: 200,
+              byteLength: 60,
+              data:
+                url.origin === CROSSREF_ORIGIN
+                  ? { message: { title: ['Some Retracted Study'] } }
+                  : { title: 'Some Retracted Study', is_retracted: false },
+            };
+          }
+          if (url.pathname.includes('jats-cjk-paper')) {
+            return {
+              kind: 'ok',
+              status: 200,
+              byteLength: 140,
+              data:
+                url.origin === CROSSREF_ORIGIN
+                  ? {
+                      message: {
+                        title: [
+                          '<scp>Li</scp>FePO<sub>4</sub> Cathode Stability and <italic>In Situ</italic> Diffraction',
+                        ],
+                        author: [{ given: 'Wei', family: 'Zhang' }],
+                        issued: { 'date-parts': [[2024]] },
+                        'published-online': { 'date-parts': [[2021]] },
+                      },
+                    }
+                  : {
+                      title:
+                        'LiFePO4 Cathode Stability and In Situ Diffraction',
+                      publication_year: 2024,
+                      is_retracted: false,
+                      authorships: [{ author: { display_name: 'Wei Zhang' } }],
+                    },
+            };
+          }
+          if (url.pathname.includes('short-preprint-delta')) {
+            return {
+              kind: 'ok',
+              status: 200,
+              byteLength: 100,
+              data:
+                url.origin === CROSSREF_ORIGIN
+                  ? {
+                      message: {
+                        title: ['Graphene'],
+                        author: [{ given: 'Wei', family: 'Zhang' }],
+                        issued: { 'date-parts': [[2024]] },
+                      },
+                    }
+                  : {
+                      title: 'Graphene',
+                      publication_year: 2024,
+                      is_retracted: false,
+                      authorships: [{ author: { display_name: 'Wei Zhang' } }],
+                    },
+            };
+          }
+          return {
+            kind: 'ok',
+            status: 200,
+            byteLength: 80,
+            data:
+              url.origin === CROSSREF_ORIGIN
+                ? { message: { title: ['Valid Materials Study'] } }
+                : { title: 'Valid Materials Study', is_retracted: false },
+          };
+        },
+      });
+
+      // Multi-row SQLite retraction detected despite Correction appearing first.
+      const multiRes = await verifier.verifyCitation(
+        { doi: '10.1038/multi-row-retracted' },
+        new AbortController().signal,
+      );
+      expect(multiRes.entry.status).toBe('blocked_retracted');
+      expect(multiRes.entry.retractionNoticeDoi).toBe('10.1038/retr-2');
+
+      // JATS XML + CJK "Zhang Wei" + online-first 2021 vs issued 2024 passes cleanly!
+      const jatsRes = await verifier.verifyCitation(
+        {
+          doi: '10.1038/jats-cjk-paper',
+          title: '\\textbf{LiFePO4} Cathode Stability and In Situ Diffraction',
+          firstAuthor: 'Zhang Wei',
+          year: 2021,
+        },
+        new AbortController().signal,
+      );
+      expect(jatsRes.entry.status).toBe('verified');
+
+      // Isolated year delta on short title downgrades to warn_unverified (NOT unoverridable blocked_fabricated).
+      const preprintRes = await verifier.verifyCitation(
+        {
+          doi: '10.1038/short-preprint-delta',
+          title: 'Graphene',
+          firstAuthor: 'Zhang Wei',
+          year: 2020,
+        },
+        new AbortController().signal,
+      );
+      expect(preprintRes.entry.status).toBe('warn_unverified');
+      expect(preprintRes.entry.reasons).toContain('metadata_year_mismatch');
+
+      // >200 citations MUST NOT silently pass: emits warn:batch:citation_limit_exceeded with <= 200 entries.
+      const bigBatch = Array.from({ length: 205 }, (_, i) => ({
+        doi: `10.1016/j.mat.2024.${String(i + 1).padStart(6, '0')}`,
+      }));
+      const bigVerifier = createCitationL1Verifier({
+        retractionWatchReader: createInMemoryRetractionWatchReader([]),
+        crossrefMaxRps: 1_000,
+        openAlexMaxRps: 1_000,
+        fetcher: async (url) => ({
+          kind: 'ok',
+          status: 200,
+          byteLength: 60,
+          data:
+            url.origin === CROSSREF_ORIGIN
+              ? { message: { title: ['Valid Batch Paper'] } }
+              : { title: 'Valid Batch Paper', is_retracted: false },
+        }),
+      });
+      const bigResult = await bigVerifier.verifyBatch(
+        bigBatch,
+        new AbortController().signal,
+      );
+      expect(bigResult.verdict).toBe('warn');
+      expect(bigResult.summary.entries).toHaveLength(200);
+      expect(bigResult.summary.totalCitations).toBe(200);
+      expect(bigResult.summary.warningIds).toContain(
+        'warn:batch:citation_limit_exceeded',
+      );
+
+      // Aborted OpenAlex fetch MUST NOT leak api_key in thrown error!
+      const abortController = new AbortController();
+      const leakyVerifier = createCitationL1Verifier({
+        openAlexApiKey: secretKey,
+        retractionWatchReader: createInMemoryRetractionWatchReader([]),
+        fetcher: async (url) => {
+          abortController.abort();
+          throw new Error(`fetch failed for ${url.toString()}`);
+        },
+      });
+      let thrownMessage = '';
+      try {
+        await leakyVerifier.verifyCitation(
+          { doi: '10.1038/abort-secret-test' },
+          abortController.signal,
+        );
+      } catch (error) {
+        thrownMessage = error instanceof Error ? error.message : String(error);
+      }
+      expect(thrownMessage).not.toContain(secretKey);
+    } finally {
+      await rm(multiDir, { recursive: true, force: true });
+    }
+  });
 });

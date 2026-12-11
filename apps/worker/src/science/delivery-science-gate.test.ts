@@ -259,4 +259,127 @@ describe('delivery-science-gate', () => {
       'science.citation_l1.verdict',
     ]);
   });
+
+  it('ignores non-DOI string arrays in arbitrary JSON/manifests, preserves parenthesized SICI DOIs in Markdown, and degrades corrupt ZIPs cleanly to warn', async () => {
+    // Arbitrary materials JSON arrays MUST NOT produce false DOI citations.
+    const extractedJson = await extractScienceDeliveryArtifacts(
+      [
+        makeFile(
+          '/work/elements.json',
+          Buffer.from(JSON.stringify(['Li', 'Fe', 'P', 'O'])),
+          'json',
+        ),
+        makeFile(
+          '/work/mp_ids.json',
+          Buffer.from(JSON.stringify(['mp-149', 'mp-19017'])),
+          'json',
+        ),
+        makeFile(
+          '/work/manifest.json',
+          Buffer.from(
+            JSON.stringify({
+              type: 'research-computation-bundle',
+              references: ['inputs/cif/LiFePO4.cif', 'mp-19017'],
+            }),
+          ),
+          'json',
+        ),
+        makeFile(
+          '/work/report.md',
+          Buffer.from(
+            'See [Wiley SICI](https://doi.org/10.1002/(SICI)1521-3773(1999)38:1) for details.',
+          ),
+          'markdown',
+        ),
+      ],
+      new AbortController().signal,
+    );
+    expect(extractedJson.citations.map((c) => c.doi)).toEqual([
+      '10.1002/(sici)1521-3773(1999)38:1',
+    ]);
+    expect(extractedJson.archiveWarnings).toEqual([]);
+
+    // Corrupt ZIP archive degrades to structured warn_unverified instead of throwing.
+    const verifier = createCitationL1Verifier({
+      retractionWatchReader: createInMemoryRetractionWatchReader([]),
+      fetcher: async () => ({
+        kind: 'ok',
+        status: 200,
+        byteLength: 20,
+        data: {},
+      }),
+    });
+    const evaluator = createDeliveryScienceGateEvaluator({
+      verifier,
+      onMetric: () => {},
+      readPackState: async () => ({
+        enabled: true,
+        packId: 'allrice.materials-science',
+        packVersion: '1.0.0',
+        releaseDigest: 'sha256:' + 'a'.repeat(64),
+        memoryTierMiB: 4096,
+        revision: 1,
+      }),
+    });
+    const corruptResult = await evaluator({
+      candidate: {
+        runId: randomUUID(),
+        organizationId: randomUUID(),
+        workspaceId: randomUUID(),
+        ownerId: randomUUID(),
+        executionId: randomUUID(),
+        prompt: {
+          generation: '4.0',
+          source: 'dsh-native-prompt',
+          threadId: randomUUID(),
+          employeeInstanceId: randomUUID(),
+          employeeRelease: randomUUID(),
+          personId: randomUUID(),
+          vmId: randomUUID(),
+          rootSessionId: 'root-corrupt',
+          adapterId: 'a'.repeat(64),
+          loginSessionId: randomUUID(),
+          nativeRequestId: randomUUID(),
+        },
+        attempt: {
+          source: 'dsh-native-attempt',
+          profile: 'a'.repeat(64),
+          sessionId: 'root-corrupt',
+          parentSessionId: null,
+          nativeInstanceId: randomUUID(),
+          vmInstanceId: randomUUID(),
+          leaseEpoch: 1,
+          attemptId: 'root-corrupt:1',
+          kind: 'assistant',
+          cursor: 1,
+          turn: 1,
+          contributingRequestIds: [randomUUID()],
+        },
+      },
+      scope: {
+        organizationId: randomUUID(),
+        workspaceId: randomUUID(),
+        personId: randomUUID(),
+        vmId: randomUUID(),
+        vmInstanceId: randomUUID(),
+        leaseEpoch: 1,
+        employeeInstanceId: randomUUID(),
+        employeeRelease: randomUUID(),
+      },
+      files: [
+        makeFile(
+          '/work/corrupt-bundle.zip',
+          Buffer.from('not-a-valid-zip-header'),
+          'zip',
+        ),
+      ],
+      sql: {} as never,
+      signal: new AbortController().signal,
+    });
+    expect(corruptResult?.verdict).toBe('warn');
+    expect(corruptResult?.citationSummary.warnCount).toBe(1);
+    expect(corruptResult?.citationSummary.warningIds[0]).toMatch(
+      /^warn:archive:/,
+    );
+  });
 });

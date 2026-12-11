@@ -8,6 +8,11 @@ import {
 import * as database from './core/client.ts';
 import { lockWorkspaceStorageQuota } from './core/storage-quota.ts';
 import {
+  completeStorageDelete,
+  getStoredFile,
+  prepareStorageDelete,
+} from './data.ts';
+import {
   findDEntryNativeDelivery,
   publishCapturedDEntryDelivery,
 } from './d-entry-native-delivery.ts';
@@ -40,6 +45,7 @@ import {
   setMeIndustryPackEmployees,
   setOrganizationIndustryPack,
 } from './science-pack.ts';
+import { listWorkspaceFiles } from './workspace/service.ts';
 
 type PlanNode = {
   'Node Type': string;
@@ -569,7 +575,8 @@ suite('4.2.5 L1 science citation gate PostgreSQL integration (0281)', () => {
       expect(blockedReceipt.deliverableVersionId).toBeNull();
       expect(blockedReceipt.draftObjectId).toBeTruthy();
 
-      // Official deliverables MUST have 0 exposure.
+      // Official deliverables MUST have 0 exposure, AND ordinary storage /
+      // workspace APIs MUST hide and refuse deleting blocked draft_object_id (P0-1).
       const selection = {
         workspaceId: env.owner.workspaceId,
         employeeInstanceId: env.owner.employeeInstanceId,
@@ -582,6 +589,24 @@ suite('4.2.5 L1 science citation gate PostgreSQL integration (0281)', () => {
           coordinate([env.rootSessionId, blockedPath]),
         ),
       ).rejects.toThrow();
+      await expect(
+        getStoredFile(env.context, blockedReceipt.draftObjectId!),
+      ).rejects.toMatchObject({ code: 'not_found' });
+      const listedWhileBlocked = await listWorkspaceFiles(
+        env.context,
+        env.owner.workspaceId,
+      );
+      expect(
+        listedWhileBlocked.some(
+          (item) => item.id === blockedReceipt.draftObjectId,
+        ),
+      ).toBe(false);
+      await expect(
+        prepareStorageDelete(env.context, blockedReceipt.draftObjectId!),
+      ).rejects.toMatchObject({ code: 'not_found' });
+      await expect(
+        completeStorageDelete(env.context, blockedReceipt.draftObjectId!),
+      ).rejects.toMatchObject({ code: 'not_found' });
 
       // applyScienceGateOverride MUST reject blocked receipts with receipt_blocked_unoverridable!
       await expect(
@@ -709,7 +734,7 @@ suite('4.2.5 L1 science citation gate PostgreSQL integration (0281)', () => {
         employeeInstanceId: env.owner.employeeInstanceId,
         threadId: env.f.session,
       };
-      // Not yet published to official deliverables.
+      // Not yet published to official deliverables AND hidden/undeletable in ordinary storage APIs.
       await expect(
         findDEntryNativeDelivery(
           env.context,
@@ -717,6 +742,47 @@ suite('4.2.5 L1 science citation gate PostgreSQL integration (0281)', () => {
           coordinate([env.rootSessionId, warnPath]),
         ),
       ).rejects.toThrow();
+      await expect(
+        getStoredFile(env.context, receipt.draftObjectId!),
+      ).rejects.toMatchObject({ code: 'not_found' });
+      await expect(
+        prepareStorageDelete(env.context, receipt.draftObjectId!),
+      ).rejects.toMatchObject({ code: 'not_found' });
+
+      // Cross-attempt verdict-drift idempotency (P1-1 / D4.5): retrying the
+      // exact same callId after a lost ack when upstream now returns 'pass'
+      // replays the committed 'warn_draft' deterministically WITHOUT throwing
+      // not_found and WITHOUT re-calling evaluateScienceGate!
+      const replayEvalSpy = vi.fn(async () => makeEvaluation('pass'));
+      const replayedWarn = await publishCapturedDEntryDelivery(
+        env.candidate,
+        {
+          ticket: randomUUID(),
+          sessionId: env.rootSessionId,
+          turn: 1,
+          callId: 'call-warn-1',
+          callSequence: 19,
+          attemptId: env.attempt.attemptId,
+          cursor: env.attempt.cursor,
+          files: [
+            {
+              path: warnPath,
+              base64: Buffer.from('# Report with 429 warning').toString(
+                'base64',
+              ),
+            },
+          ],
+        },
+        env.storage,
+        assertCurrent,
+        signal,
+        db,
+        undefined,
+        { evaluateScienceGate: replayEvalSpy },
+      );
+      expect(replayEvalSpy).not.toHaveBeenCalled();
+      expect(replayedWarn.outcome).toBe('warn_draft');
+      expect(replayedWarn.receipts[0]?.id).toBe(receipt.id);
 
       // Cross-tenant override attempt fails closed with receipt_not_found (no existence leak).
       await expect(
@@ -899,13 +965,22 @@ suite('4.2.5 L1 science citation gate PostgreSQL integration (0281)', () => {
       expect(published.version).toBe(1);
       expect(published.fileName).toBe('warn-report.md');
 
-      // Official delivery is now resolvable and receipt points to publishedVersionId.
+      // Official delivery is now resolvable via both native delivery and getStoredFile,
+      // while ordinary storage delete STILL refuses to delete the published deliverable.
       const resolvedObjectId = await findDEntryNativeDelivery(
         env.context,
         selection,
         coordinate([env.rootSessionId, warnPath]),
       );
       expect(resolvedObjectId).toBe(receipt.draftObjectId);
+      const promotedFile = await getStoredFile(
+        env.context,
+        receipt.draftObjectId!,
+      );
+      expect(promotedFile.object.id).toBe(receipt.draftObjectId);
+      await expect(
+        prepareStorageDelete(env.context, receipt.draftObjectId!),
+      ).rejects.toMatchObject({ code: 'not_found' });
 
       const refreshed = await getScienceDeliveryReceipt(
         env.context,

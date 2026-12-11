@@ -84,10 +84,9 @@ async function readBoundedJson(
   return JSON.parse(decoded) as unknown;
 }
 
-function assertExpectedIdentityHeaders(
+function assertExpectedSessionAndScopeHeaders(
   request: Request,
   context: RequestContext,
-  workspaceId: string,
   employeeInstanceId: string,
 ) {
   const expectedSession = request.headers.get('x-allrice-expected-session-id');
@@ -112,6 +111,19 @@ function assertExpectedIdentityHeaders(
       throw new EmployeePanelAccessLost('workspace');
   }
 
+  for (const employeeHeader of [
+    request.headers.get('x-allrice-expected-employee-id'),
+    request.headers.get('x-allrice-employee-id'),
+  ]) {
+    if (
+      employeeHeader !== null &&
+      employeeHeader.toLowerCase() !== employeeInstanceId.toLowerCase()
+    )
+      throw new EmployeePanelAccessLost('employee');
+  }
+}
+
+function assertExpectedWorkspaceHeaders(request: Request, workspaceId: string) {
   for (const workspaceHeader of [
     request.headers.get('x-allrice-expected-workspace-id'),
     request.headers.get('x-allrice-workspace-id'),
@@ -122,15 +134,6 @@ function assertExpectedIdentityHeaders(
     )
       throw new EmployeePanelAccessLost('workspace');
   }
-
-  const expectedEmployee = request.headers.get(
-    'x-allrice-expected-employee-id',
-  );
-  if (
-    expectedEmployee !== null &&
-    expectedEmployee.toLowerCase() !== employeeInstanceId.toLowerCase()
-  )
-    throw new EmployeePanelAccessLost('employee');
 }
 
 function assertWorkspaceAuthorized(
@@ -174,10 +177,11 @@ function extractTransientPgSqlState(error: unknown): string | undefined {
 /**
  * Error mapper enforcing D4.8 & Playbook §3.5:
  *   1. Auth/access/domain errors ALWAYS take priority over wrapped PG SQLSTATE causes.
- *   2. Blocked citation receipts map to 403 SCIENCE_CITATION_BLOCKED_UNOVERRIDABLE
+ *   2. Blocked citation receipts map to 403 AUTHORIZATION_DENIED
  *      (without x-allrice-panel-access-loss).
- *   3. Member write routes map ALL PG concurrency SQLSTATEs (40P01/55P03/40001/23505)
- *      and transient saturation (57014/53300) to 503 + Retry-After: 1.
+ *   3. D4.8 PG error mapping: 40P01/55P03/40001 and transient saturation
+ *      (57014/53300) map to retryable 503 + Retry-After: 1; 23505 unique
+ *      violation maps to non-retryable 409 CONFLICT.
  *   4. Unhandled errors return safe JSON 500 with zero SQL/secret leakage.
  */
 export function mapScienceCitationGateError(error: unknown): Response {
@@ -312,6 +316,17 @@ export function mapScienceCitationGateError(error: unknown): Response {
         ...(pg.tableName ? { tableName: pg.tableName } : {}),
       },
     );
+    if (pg.code === '23505') {
+      return applyHeaders(
+        apiProblem({
+          status: 409,
+          code: 'CONFLICT',
+          message:
+            '该质检回执状态已发生冲突或已被放行，请刷新页面核对最新状态。',
+          retryable: false,
+        }),
+      );
+    }
     return applyHeaders(
       apiProblem({
         status: 503,
@@ -383,17 +398,20 @@ export function createScienceCitationGateHandlers(
         ).toLowerCase();
         const normalizedReceiptId = UuidSchema.parse(receiptId).toLowerCase();
 
+        // Check session/viewer/org/employee identity headers BEFORE parsing
+        // request body so stale tabs never get masked as 400 VALIDATION_FAILED.
+        assertExpectedSessionAndScopeHeaders(
+          request,
+          context,
+          normalizedEmployeeId,
+        );
+
         const body = ScienceGateOverrideInputSchema.parse(
           await readBoundedJson(request),
         );
         const normalizedWorkspaceId = body.workspaceId.toLowerCase();
 
-        assertExpectedIdentityHeaders(
-          request,
-          context,
-          normalizedWorkspaceId,
-          normalizedEmployeeId,
-        );
+        assertExpectedWorkspaceHeaders(request, normalizedWorkspaceId);
         assertWorkspaceAuthorized(context, normalizedWorkspaceId);
 
         const result = dependencies.applyOverride
