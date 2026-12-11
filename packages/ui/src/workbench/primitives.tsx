@@ -35,7 +35,7 @@ export const Button = forwardRef<HTMLElement, Omit<ButtonProps, 'ref'>>(
       <BaseButton
         {...props}
         ref={ref}
-        type={type}
+        type={props.nativeButton === false ? undefined : type}
         disabled={disabled || loading}
         focusableWhenDisabled={loading || props.focusableWhenDisabled}
         aria-busy={loading || props['aria-busy']}

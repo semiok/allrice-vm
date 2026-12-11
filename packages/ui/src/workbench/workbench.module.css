@@ -645,6 +645,16 @@
     min-inline-size: 44px;
     min-block-size: 44px;
   }
+
+  .dialogBody span:has(> input:not([type='checkbox']):not([type='radio'])) {
+    height: auto;
+    min-block-size: 40px;
+  }
+
+  .dialogBody input:not([type='checkbox']):not([type='radio']) {
+    align-self: stretch;
+    min-block-size: 40px;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {

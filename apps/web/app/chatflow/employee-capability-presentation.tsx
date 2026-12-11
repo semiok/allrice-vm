@@ -246,16 +246,22 @@ export function EmployeePluginOpenLink({
       {children}
     </Button>
   ) : (
-    <a
+    <Button
+      variant="default"
+      nativeButton={false}
+      endIcon={icon}
       className={css.primaryLink}
-      href={href}
-      target="_blank"
-      rel="noopener noreferrer"
-      aria-label={`${children} ${pluginName}，在新标签页打开`}
+      render={
+        <a
+          href={href}
+          target="_blank"
+          rel="noopener noreferrer"
+          aria-label={`${children} ${pluginName}，在新标签页打开`}
+        />
+      }
     >
       {children}
-      {icon}
-    </a>
+    </Button>
   );
 }
 

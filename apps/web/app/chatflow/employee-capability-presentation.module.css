@@ -188,30 +188,8 @@
 }
 
 .primaryLink {
-  box-sizing: border-box;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex: none;
-  gap: var(--ar-space-1);
-  min-block-size: 36px;
-  padding-inline: var(--ar-space-3);
-  border-radius: var(--dsw-radius-md);
-  color: var(--dsw-static-neutral-00);
-  background: var(--dsw-static-neutral-1000);
-  font: var(--ar-font-body);
   text-decoration: none;
   white-space: nowrap;
-}
-
-.primaryLink:hover {
-  background: var(--dsw-static-neutral-900);
-}
-
-.primaryLink:focus-visible {
-  outline: var(--dsw-focus-ring-width) solid
-    var(--dsw-alias-state-business-primary);
-  outline-offset: 2px;
 }
 
 .dangerZone {

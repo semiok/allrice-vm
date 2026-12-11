@@ -9083,6 +9083,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 await page.getByText('AI 员工', { exact: true }).count(),
               ).toBe(0);
               const catalog = page.getByRole('region', { name: '职业技能' });
+              await staleShelf();
               const actualCatalog = page.waitForResponse(
                 (reply) =>
                   reply.request().method() === 'GET' &&
@@ -9099,7 +9100,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               await catalog.waitFor({ state: 'hidden' });
               // Hold the real background GET after the freshness window.
               await page.clock.setFixedTime(
-                (await page.evaluate(() => Date.now())) + 2_500,
+                (await page.evaluate(() => Date.now())) + 300_500,
               );
               const catalogRead = Promise.withResolvers<void>();
               holdVocationalCatalog = catalogRead.promise;

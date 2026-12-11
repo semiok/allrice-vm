@@ -252,6 +252,21 @@
   font: var(--ar-font-reading);
 }
 
+.small .header {
+  padding-bottom: 0;
+  border: 0;
+}
+
+.small .body {
+  padding-top: var(--ar-space-4);
+  padding-bottom: var(--ar-space-6);
+}
+
+.small .footer {
+  padding-top: 0;
+  border: 0;
+}
+
 @keyframes spin {
   to {
     transform: rotate(360deg);
@@ -266,6 +281,20 @@
 }
 
 @media (max-width: 700px) {
+  .small .header {
+    padding: var(--ar-space-6) var(--ar-space-5) 0;
+  }
+
+  .small .body {
+    padding: var(--ar-space-4) var(--ar-space-5) var(--ar-space-6);
+  }
+
+  .small .footer {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    padding: 0 var(--ar-space-5) var(--ar-space-5);
+  }
+
   .drop {
     padding: 28px var(--ar-space-4);
   }

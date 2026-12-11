@@ -53,6 +53,7 @@ import {
   EmployeeSkillSuccess,
   employeeSkillPreviewName,
 } from './employee-skill-confirmation';
+import css from './employee-skills-host.module.css';
 
 /** The host supplies user-facing text without changing the API outcome rules. */
 export interface EmployeeSkillHostCopy {
@@ -214,6 +215,7 @@ export function EmployeeSkillLayerDialog({
         aria-label={layer.title}
         aria-labelledby={undefined}
         size={layer.small ? 'compact' : layer.detail ? 'wide' : 'default'}
+        className={layer.small ? css.small : undefined}
       >
         {layer.content}
       </DialogContent>

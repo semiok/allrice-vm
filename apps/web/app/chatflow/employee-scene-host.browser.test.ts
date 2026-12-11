@@ -2954,7 +2954,7 @@ suite('U1 mounted employee Workflow host', () => {
           if (width < 700) {
             expect(
               actions.slice(0, 2).map((action) => action.minHeight),
-            ).toEqual(['40px', '40px']);
+            ).toEqual(['44px', '44px']);
             for (const name of ['更新', '开始工作']) {
               const box = await detail
                 .getByRole('button', { name, exact: true })

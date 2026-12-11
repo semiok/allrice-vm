@@ -153,10 +153,9 @@ export function VocationalBindingSwitch({
   const statusId = useId();
   const change = batchChange ?? changes.get(label);
   const optimisticChecked =
-    !unconfirmed &&
     change !== undefined &&
     (change.confirmed === undefined ||
-      (change.confirmed === true && (batchPending || reading)))
+      (!unconfirmed && change.confirmed === true && (batchPending || reading)))
       ? change.enabled
       : checked;
   const update = (enabled: boolean) => {
@@ -324,10 +323,10 @@ export function VocationalEmployeePicker({
                   locked &&
                   rowChange?.confirmed !== undefined));
             const optimisticRowChecked =
-              !rowIsUnconfirmed &&
               rowChange !== undefined &&
               (rowChange.confirmed === undefined ||
-                (rowChange.confirmed === true &&
+                (!rowIsUnconfirmed &&
+                  rowChange.confirmed === true &&
                   ((rowReading ?? reading) || writingIds.includes(id))))
                 ? rowChange.enabled
                 : checked;

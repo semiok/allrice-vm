@@ -193,6 +193,11 @@
   width: 100%;
 }
 
+.input > input {
+  align-self: stretch;
+  padding-inline: var(--ar-space-2);
+}
+
 .fileDrop {
   display: flex;
   flex-direction: column;
@@ -322,6 +327,11 @@
 @media (max-width: 700px) {
   .delivery {
     padding: var(--ar-space-4);
+  }
+
+  .input > input {
+    font: var(--dsw-font-base-16, var(--ar-font-heading));
+    font-weight: var(--ar-font-weight-regular);
   }
 
   .metadata > div {

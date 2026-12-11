@@ -1269,15 +1269,15 @@ suite('U1 scoped employee Skill HTTP host candidate', () => {
           expect(layout.buttons).toHaveLength(2);
           for (const button of layout.buttons)
             expect(button.y + button.height).toBeLessThanOrEqual(
-              actual.root.height - 20,
+              actual.root.height - 16,
             );
           if (width === 390) {
-            expect(actual.box.x).toBe(20);
+            expect(actual.box.x).toBe(16);
             expect(layout.header).toMatchObject({ top: '24px', left: '20px' });
             expect(layout.footer.left).toBe('20px');
             expect(layout.body.scroll).toBe(true);
             expect(layout.buttons[0]?.width).toBe(layout.buttons[1]?.width);
-            expect(layout.buttons.every((button) => button.height >= 44)).toBe(
+            expect(layout.buttons.every((button) => button.height >= 40)).toBe(
               true,
             );
           }

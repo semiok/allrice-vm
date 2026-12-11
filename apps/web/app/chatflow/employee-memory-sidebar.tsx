@@ -247,10 +247,11 @@ function Sidebar(props: Props) {
     if (
       available &&
       props.active !== false &&
+      !pendingWrite.current &&
       selected &&
       !props.rows.some(({ id }) => id === selected.id)
     )
-      dismiss(pendingWrite.current ? '' : '这条记忆已无法查看。');
+      dismiss('这条记忆已无法查看。');
   }, [available, dismiss, props.active, props.rows, selected]);
 
   function close() {
