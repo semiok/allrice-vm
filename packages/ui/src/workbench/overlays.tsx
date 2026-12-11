@@ -242,13 +242,17 @@ export const PopoverDescription = BasePopover.Description;
 
 export function PopoverContent({
   container,
+  size = 'default',
   side = 'bottom',
   align = 'start',
   sideOffset = 6,
   alignOffset,
   className,
   ...props
-}: Position & ComponentPropsWithRef<typeof BasePopover.Popup>) {
+}: Position &
+  ComponentPropsWithRef<typeof BasePopover.Popup> & {
+    size?: 'compact' | 'default' | 'wide';
+  }) {
   const inherited = useContext(PortalContext);
   return (
     <BasePopover.Portal container={container ?? inherited}>
@@ -262,6 +266,7 @@ export function PopoverContent({
         <BasePopover.Popup
           {...props}
           data-slot="workbench-popover-content"
+          data-size={size}
           className={classes(styles.popup + ' ' + styles.popover, className)}
         />
       </BasePopover.Positioner>

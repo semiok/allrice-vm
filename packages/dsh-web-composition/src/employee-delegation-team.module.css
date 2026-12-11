@@ -29,8 +29,6 @@
   --dsh-scrollbar-thumb: var(--dsw-alias-scrollbar-bg-l2);
   --dsh-scrollbar-thumb-hover: var(--dsw-alias-scrollbar-hover-l2);
 
-  position: fixed;
-  z-index: 100;
   box-sizing: border-box;
   display: flex;
   flex-direction: column;
@@ -38,6 +36,7 @@
   max-block-size: min(680px, calc(100dvh - 32px));
   overflow: hidden;
   padding: 8px 2px 0;
+  border: 0;
   background: var(--dsw-alias-bg-layer-2);
   color: var(--dsw-alias-label-primary);
   border-radius: var(--dsw-radius-md);

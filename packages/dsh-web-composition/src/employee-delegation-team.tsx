@@ -7,7 +7,6 @@ import {
   useState,
   useSyncExternalStore,
 } from 'react';
-import { createPortal } from 'react-dom';
 import type { Context } from '@deepseek-ai/cordis';
 import {
   Button,
@@ -17,8 +16,6 @@ import {
   StateDot,
   Tag,
   Tooltip,
-  useAnchoredPosition,
-  useDismissOnOutsidePointer,
   type StateDotState,
 } from '@deepseek-ai/dsh-client-ui-primitives';
 import {
@@ -31,11 +28,11 @@ import {
 import type { EmployeeTeamTaskDock } from './employee-ant-collab';
 import type { EmployeeAccountActiveRoot } from './employee-account-workbench';
 import type { bindEmployeeDelegationSidebar } from './employee-delegation-sidebar';
+import { DelegationTeamPopover } from './employee-delegation-popover';
 import css from './employee-delegation-team.module.css';
 
 const header = 'conversation.session.header.actions';
 const panelGap = 5;
-const panelMargin = 16;
 const status: Record<DEntryTaskQueueState, [string, StateDotState]> = {
   queued: ['待处理', 'idle'],
   reserved: ['准备中', 'ongoing'],
@@ -261,35 +258,6 @@ export function bindEmployeeDelegationTeam(
       height: number;
       compact: boolean;
     }>(undefined);
-    const [roomBelow, setRoomBelow] = useState<number>();
-    useLayoutEffect(() => {
-      if (!open) return;
-      const measure = () => {
-        const bounds = trigger.current?.getBoundingClientRect();
-        if (bounds)
-          setRoomBelow(
-            Math.max(
-              0,
-              Math.floor(innerHeight - bounds.bottom - panelGap - panelMargin),
-            ),
-          );
-      };
-      measure();
-      window.addEventListener('resize', measure);
-      window.addEventListener('scroll', measure, true);
-      return () => {
-        window.removeEventListener('resize', measure);
-        window.removeEventListener('scroll', measure, true);
-      };
-    }, [open]);
-    const position = useAnchoredPosition({
-      open,
-      anchorRef: trigger,
-      panelRef: panel,
-      gap: panelGap,
-      margin: panelMargin,
-    });
-    const positioned = position !== null;
     const threadId = owner.root.target.threadId;
     const stopHover = useCallback(() => window.clearTimeout(hover.current), []);
     const close = useCallback(() => {
@@ -299,29 +267,9 @@ export function bindEmployeeDelegationTeam(
     }, [stopHover]);
 
     useEffect(() => stopHover, [stopHover]);
-    useDismissOnOutsidePointer(
-      root,
-      open,
-      (next) => {
-        if (!next) close();
-      },
-      panel,
-    );
     useLayoutEffect(() => {
-      if (open && positioned && pinned.current) panel.current?.focus();
-    }, [open, positioned]);
-    useEffect(() => {
-      if (!open) return;
-      const escape = (event: KeyboardEvent) => {
-        if (event.key !== 'Escape') return;
-        event.preventDefault();
-        if (panel.current?.contains(document.activeElement))
-          trigger.current?.focus();
-        close();
-      };
-      document.addEventListener('keydown', escape);
-      return () => document.removeEventListener('keydown', escape);
-    }, [open, close]);
+      if (open && pinned.current) panel.current?.focus();
+    }, [open]);
 
     useEffect(() => {
       if (!open) return;
@@ -417,125 +365,132 @@ export function bindEmployeeDelegationTeam(
       return () => observer.disconnect();
     }, [open, view, owner, compact]);
     return (
-      <div className={css.root} ref={root} onMouseLeave={scheduleClose}>
-        <Button
-          ref={trigger}
-          className={css.trigger}
-          variant="ghost"
-          size="sm"
-          aria-label="智能体团队"
-          aria-haspopup="dialog"
-          aria-expanded={open}
-          onMouseEnter={scheduleOpen}
-          onClick={() => {
+      <DelegationTeamPopover
+        open={open}
+        compact={!!compact}
+        sideOffset={panelGap}
+        rootRef={root}
+        rootClassName={css.root}
+        panelRef={panel}
+        panelClassName={
+          compact ? css.panel + ' ' + css.panelCompact : css.panel
+        }
+        ariaLabel="智能体团队"
+        onOpenChange={(nextOpen, reason) => {
+          if (nextOpen) {
             stopHover();
             pinned.current = true;
-            if (open) panel.current?.focus();
-            else reveal();
-          }}
+            setReceipt(undefined);
+            setOpen(true);
+            return;
+          }
+          if (reason === 'trigger-press') {
+            stopHover();
+            pinned.current = true;
+            panel.current?.focus();
+            return;
+          }
+          close();
+        }}
+        onRootMouseLeave={scheduleClose}
+        onPanelMouseEnter={stopHover}
+        onPanelMouseLeave={scheduleClose}
+        trigger={
+          <Button
+            ref={trigger}
+            className={css.trigger}
+            variant="ghost"
+            size="sm"
+            aria-label="智能体团队"
+            aria-haspopup="dialog"
+            aria-expanded={open}
+            onMouseEnter={scheduleOpen}
+            onClick={() => {
+              stopHover();
+              pinned.current = true;
+              if (open) panel.current?.focus();
+              else reveal();
+            }}
+          >
+            <IconUsersOutlineRegular size={14} />
+            <span ref={label} className={css.triggerLabel}>
+              智能体团队
+            </span>
+          </Button>
+        }
+      >
+        <div
+          ref={body}
+          className={css.body}
+          style={{ flexBasis: view ? undefined : previous?.height }}
         >
-          <IconUsersOutlineRegular size={14} />
-          <span ref={label} className={css.triggerLabel}>
-            智能体团队
-          </span>
-        </Button>
-        {open &&
-          createPortal(
-            <div
-              className={
-                compact ? css.panel + ' ' + css.panelCompact : css.panel
-              }
-              ref={panel}
-              style={{
-                ...(position ?? { visibility: 'hidden', left: 0, top: 0 }),
-                maxBlockSize:
-                  roomBelow === undefined
-                    ? undefined
-                    : Math.min(680, roomBelow),
-              }}
-              role="dialog"
-              tabIndex={-1}
-              aria-label="智能体团队"
-              onMouseEnter={stopHover}
-              onMouseLeave={scheduleClose}
-            >
-              <div
-                ref={body}
-                className={css.body}
-                style={{ flexBasis: view ? undefined : previous?.height }}
-              >
-                <section>
-                  <h3>
-                    成员 {members.length > 1 && <span>{members.length}</span>}
-                  </h3>
-                  {failed ? (
-                    <div className={css.notice} role="alert">
-                      <StateDot state="error" /> 暂时无法读取团队进展。
-                      <Button
-                        size="sm"
-                        onClick={() => setRetry((value) => value + 1)}
-                      >
-                        重试
-                      </Button>
-                    </div>
-                  ) : view ? (
-                    <div className={css.roster}>
-                      {members.map(({ member, label, dot }) => (
-                        <MemberCard
-                          key={member.threadId}
-                          member={member}
-                          label={label}
-                          dot={dot}
-                          current={member.threadId === threadId}
-                          highlight={
-                            member.threadId === threadId && members.length > 1
-                          }
-                          accent={
-                            member.threadId === threadId
-                              ? employeeAccent(member.employeeInstanceId)
-                              : undefined
-                          }
-                          disabled={!sidebar.canOpen(member)}
-                          onOpen={() => openConversation(member)}
-                        />
-                      ))}
-                    </div>
-                  ) : (
-                    <div className={css.notice} role="status">
-                      <StateDot state="ongoing" /> 正在加载团队…
-                    </div>
-                  )}
-                </section>
-                {view && (
-                  <section>
-                    {view.tasks.length ? (
-                      <>
-                        <h3>
-                          共享任务 <span>{view.tasks.length}</span>
-                        </h3>
-                        <div className={css.tasks}>
-                          {view.tasks.map((task) => (
-                            <TaskCard
-                              key={task.id}
-                              task={task}
-                              disabled={!sidebar.canOpen(task)}
-                              onOpen={() => openConversation(task)}
-                            />
-                          ))}
-                        </div>
-                      </>
-                    ) : (
-                      <p className={css.emptyNotice}>
-                        暂无共享任务，可以通过对话创建
-                      </p>
-                    )}
-                  </section>
-                )}
+          <section>
+            <h3>成员 {members.length > 1 && <span>{members.length}</span>}</h3>
+            {failed ? (
+              <div className={css.notice} role="alert">
+                <StateDot state="error" /> 暂时无法读取团队进展。
+                <Button
+                  size="sm"
+                  onClick={() => setRetry((value) => value + 1)}
+                >
+                  重试
+                </Button>
               </div>
-            </div>,
-            document.body,
+            ) : view ? (
+              <div className={css.roster}>
+                {members.map(({ member, label, dot }) => (
+                  <MemberCard
+                    key={member.threadId}
+                    member={member}
+                    label={label}
+                    dot={dot}
+                    current={member.threadId === threadId}
+                    highlight={
+                      member.threadId === threadId && members.length > 1
+                    }
+                    accent={
+                      member.threadId === threadId
+                        ? employeeAccent(member.employeeInstanceId)
+                        : undefined
+                    }
+                    disabled={!sidebar.canOpen(member)}
+                    onOpen={() => openConversation(member)}
+                  />
+                ))}
+              </div>
+            ) : (
+              <div className={css.notice} role="status">
+                <StateDot state="ongoing" /> 正在加载团队…
+              </div>
+            )}
+          </section>
+          {view && (
+            <section>
+              {view.tasks.length ? (
+                <>
+                  <h3>
+                    共享任务 <span>{view.tasks.length}</span>
+                  </h3>
+                  <div className={css.tasks}>
+                    {view.tasks.map((task) => (
+                      <TaskCard
+                        key={task.id}
+                        task={task}
+                        disabled={!sidebar.canOpen(task)}
+                        onOpen={() => openConversation(task)}
+                      />
+                    ))}
+                  </div>
+                </>
+              ) : (
+                <p className={css.emptyNotice}>
+                  暂无共享任务，可以通过对话创建
+                </p>
+              )}
+            </section>
           )}
-      </div>
+        </div>
+      </DelegationTeamPopover>
     );
   }
 

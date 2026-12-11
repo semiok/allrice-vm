@@ -46,7 +46,6 @@ describe('root layout structure', () => {
       "import './styles/base.css';",
       "import './styles/auth.css';",
       "import './styles/focus.css';",
-      "import '@allrice/ui/styles.css';",
     ];
 
     const positions = expectedImports.map((statement) =>
@@ -56,6 +55,13 @@ describe('root layout structure', () => {
     expect(positions.every((position) => position >= 0)).toBe(true);
     expect(positions).toEqual(
       [...positions].sort((left, right) => left - right),
+    );
+    expect(layoutSource).not.toContain('@allrice/ui/styles.css');
+  });
+
+  it('declares resizes-content interactiveWidget viewport for mobile keyboard stability', () => {
+    expect(layoutSource).toMatch(
+      /export const viewport:\s*Viewport\s*=\s*\{[^}]*interactiveWidget:\s*'resizes-content'/s,
     );
   });
 

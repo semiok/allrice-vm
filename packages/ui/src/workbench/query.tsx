@@ -4,7 +4,9 @@ import {
   QueryClient,
   QueryClientProvider,
   keepPreviousData,
+  useInfiniteQuery,
   useQuery,
+  type InfiniteData,
 } from '@tanstack/react-query';
 import {
   createContext,
@@ -112,6 +114,28 @@ export interface WorkbenchRead<T> {
   gcTime?: number;
   keepPreviousData?: boolean;
   initialData?: T;
+  initialDataUpdatedAt?: number;
+  enabled?: boolean;
+}
+
+export type WorkbenchInfiniteData<
+  TPage,
+  TPageParam = string | null,
+> = InfiniteData<TPage, TPageParam>;
+
+export interface WorkbenchInfiniteRead<TPage, TPageParam = string | null> {
+  resource: string;
+  params?: readonly WorkbenchKeyPart[];
+  initialPageParam: TPageParam;
+  getNextPageParam(
+    lastPage: TPage,
+    allPages: readonly TPage[],
+  ): TPageParam | undefined;
+  read(pageParam: TPageParam, signal: AbortSignal): Promise<TPage>;
+  staleTime?: number;
+  gcTime?: number;
+  keepPreviousData?: boolean;
+  enabled?: boolean;
 }
 
 export interface WorkbenchOptimisticWrite<T> {
@@ -120,9 +144,20 @@ export interface WorkbenchOptimisticWrite<T> {
   rollback(): Promise<void>;
 }
 
+export interface WorkbenchOptimisticBatch {
+  readonly writes: readonly WorkbenchOptimisticWrite<unknown>[];
+  rollback(): Promise<void>;
+}
+
+export interface WorkbenchRevalidateOptions {
+  refetchType?: 'active' | 'inactive' | 'all' | 'none';
+}
+
 export interface WorkbenchQueryLru {
   readonly maxEntries: number;
   touch(resource: string, ...params: WorkbenchKeyPart[]): void;
+  delete(resource: string, ...params: WorkbenchKeyPart[]): void;
+  has(resource: string, ...params: WorkbenchKeyPart[]): boolean;
   fetch<T>(read: WorkbenchRead<T>): Promise<T>;
   size(): number;
   keys(): readonly string[];
@@ -133,6 +168,9 @@ export interface WorkbenchQueryScope {
   readonly signal: AbortSignal;
   fetch<T>(read: WorkbenchRead<T>): Promise<T>;
   prefetch<T>(read: WorkbenchRead<T>): Promise<void>;
+  prefetchInfinite<TPage, TPageParam = string | null>(
+    read: WorkbenchInfiniteRead<TPage, TPageParam>,
+  ): Promise<void>;
   getData<T>(resource: string, ...params: WorkbenchKeyPart[]): T | undefined;
   /** Timestamp (`Date.now()`) of the last committed data for this resource, if present. */
   getDataUpdatedAt(
@@ -145,10 +183,22 @@ export interface WorkbenchQueryScope {
     updater: T | ((previous: T | undefined) => T),
     ...params: WorkbenchKeyPart[]
   ): Promise<WorkbenchOptimisticWrite<T>>;
+  /** Optimistic/authoritative update across every cached param variant of a resource. */
+  setResourceData<T>(
+    resource: string,
+    updater: (previous: T, params: readonly WorkbenchKeyPart[]) => T,
+  ): Promise<WorkbenchOptimisticBatch>;
   /** Soft SWR background refresh that keeps prior cached data visible. */
   revalidate(resource: string, ...params: WorkbenchKeyPart[]): Promise<void>;
+  /** Soft SWR background refresh across all cached param variants of a resource. */
+  revalidateResource(
+    resource: string,
+    options?: WorkbenchRevalidateOptions,
+  ): Promise<void>;
   /** Hard eviction: retires the key generation and removes cached data immediately. */
   evict(resource: string, ...params: WorkbenchKeyPart[]): Promise<void>;
+  /** Hard eviction across all cached param variants of a resource. */
+  evictResource(resource: string): void;
   /** Hard eviction alias kept for existing callers. */
   invalidate(resource: string, ...params: WorkbenchKeyPart[]): Promise<void>;
   /** Hard-evict every resource currently registered under this scope. */
@@ -228,12 +278,15 @@ interface ResourceGeneration {
 }
 
 function createResource(
+  resourceName: string,
+  params: readonly WorkbenchKeyPart[],
   key: readonly WorkbenchKeyPart[],
   authority: AbortSignal,
   client: QueryClient,
   nextGeneration: () => number,
   forget: () => void,
 ) {
+  const frozenParams = Object.freeze([...params]);
   let retirement = new AbortController();
   let readCycle = new AbortController();
   let epoch = 0;
@@ -288,6 +341,8 @@ function createResource(
   }
 
   return {
+    resourceName,
+    params: frozenParams,
     snapshot: () => current,
     subscribe(listener: () => void) {
       listeners.add(listener);
@@ -362,7 +417,7 @@ function createResource(
         },
       };
     },
-    async revalidate() {
+    async revalidate(options?: WorkbenchRevalidateOptions) {
       authority.throwIfAborted();
       const targetKey = current.key;
       advanceWriteEpoch();
@@ -372,7 +427,11 @@ function createResource(
       );
       if (authority.aborted || current.key !== targetKey) return;
       await client.invalidateQueries(
-        { queryKey: targetKey, exact: true },
+        {
+          queryKey: targetKey,
+          exact: true,
+          refetchType: options?.refetchType ?? 'active',
+        },
         { cancelRefetch: true },
       );
     },
@@ -392,6 +451,8 @@ function resourceFor(
   let entry = resources.get(index);
   if (!entry) {
     const created = createResource(
+      identityPart(resource),
+      params,
       key,
       scope.signal,
       client,
@@ -418,6 +479,9 @@ function optionsFor<T>(
     ...(request.initialData !== undefined && {
       initialData: request.initialData,
     }),
+    ...(request.initialDataUpdatedAt !== undefined && {
+      initialDataUpdatedAt: request.initialDataUpdatedAt,
+    }),
     meta: { collectWorkbenchResource: generation.collectIfCurrent },
     // Mounting and unmounting observers does not own the lifetime of a shared
     // read. The admitted scope and exact invalidation own its cancellation.
@@ -427,6 +491,47 @@ function optionsFor<T>(
       const readSignal = generation.readSignal();
       readSignal.throwIfAborted();
       const value = await request.read(readSignal);
+      generation.signal.throwIfAborted();
+      if (capturedWriteEpoch !== generation.writeEpoch()) {
+        throw new DOMException(
+          'Stale read superseded by newer write',
+          'AbortError',
+        );
+      }
+      return value;
+    },
+  };
+}
+
+function infiniteOptionsFor<TPage, TPageParam>(
+  request: WorkbenchInfiniteRead<TPage, TPageParam>,
+  generation: ResourceGeneration,
+) {
+  return {
+    queryKey: generation.key,
+    initialPageParam: request.initialPageParam,
+    getNextPageParam: (
+      lastPage: TPage,
+      allPages: TPage[],
+    ): TPageParam | undefined => request.getNextPageParam(lastPage, allPages),
+    staleTime: request.staleTime,
+    ...(request.gcTime !== undefined && { gcTime: request.gcTime }),
+    ...(request.keepPreviousData && {
+      placeholderData: (
+        previousData: InfiniteData<TPage, TPageParam> | undefined,
+      ) => previousData,
+    }),
+    meta: { collectWorkbenchResource: generation.collectIfCurrent },
+    async queryFn({ pageParam }: { pageParam?: unknown }) {
+      generation.signal.throwIfAborted();
+      const capturedWriteEpoch = generation.writeEpoch();
+      const readSignal = generation.readSignal();
+      readSignal.throwIfAborted();
+      const resolvedParam =
+        pageParam === undefined
+          ? request.initialPageParam
+          : (pageParam as TPageParam);
+      const value = await request.read(resolvedParam, readSignal);
       generation.signal.throwIfAborted();
       if (capturedWriteEpoch !== generation.writeEpoch()) {
         throw new DOMException(
@@ -627,6 +732,20 @@ export function createWorkbenchQueryDocument(
         await client.prefetchQuery(optionsFor(read, generation));
         generation.signal.throwIfAborted();
       },
+      async prefetchInfinite<TPage, TPageParam = string | null>(
+        read: WorkbenchInfiniteRead<TPage, TPageParam>,
+      ) {
+        lifetime.throwIfAborted();
+        const generation = resourceFor(
+          scope,
+          read.resource,
+          read.params ?? [],
+        ).snapshot();
+        await client.prefetchInfiniteQuery(
+          infiniteOptionsFor(read, generation),
+        );
+        generation.signal.throwIfAborted();
+      },
       getData<T>(resource: string, ...params: WorkbenchKeyPart[]) {
         if (lifetime.aborted) return undefined;
         const key = resourceKey(prefix, resource, params);
@@ -647,13 +766,58 @@ export function createWorkbenchQueryDocument(
         lifetime.throwIfAborted();
         return resourceFor(scope, resource, params).setData(updater);
       },
+      async setResourceData<T>(
+        resource: string,
+        updater: (previous: T, params: readonly WorkbenchKeyPart[]) => T,
+      ) {
+        lifetime.throwIfAborted();
+        const targetName = identityPart(resource);
+        const targets = [...resources.values()].filter(
+          (entry) =>
+            entry.resourceName === targetName &&
+            entry.getData<T>() !== undefined,
+        );
+        const writes = await Promise.all(
+          targets.map((entry) =>
+            entry.setData<T>((previous) =>
+              previous === undefined
+                ? (previous as T)
+                : updater(previous, entry.params),
+            ),
+          ),
+        );
+        return {
+          writes,
+          async rollback() {
+            await Promise.all(writes.map((write) => write.rollback()));
+          },
+        };
+      },
       async revalidate(resource: string, ...params: WorkbenchKeyPart[]) {
         lifetime.throwIfAborted();
         await resourceFor(scope, resource, params).revalidate();
       },
+      async revalidateResource(
+        resource: string,
+        options?: WorkbenchRevalidateOptions,
+      ) {
+        lifetime.throwIfAborted();
+        const targetName = identityPart(resource);
+        const targets = [...resources.values()].filter(
+          (entry) => entry.resourceName === targetName,
+        );
+        await Promise.all(targets.map((entry) => entry.revalidate(options)));
+      },
       async evict(resource: string, ...params: WorkbenchKeyPart[]) {
         lifetime.throwIfAborted();
         resourceFor(scope, resource, params).evict();
+      },
+      evictResource(resource: string) {
+        if (lifetime.aborted) return;
+        const targetName = identityPart(resource);
+        for (const entry of [...resources.values()]) {
+          if (entry.resourceName === targetName) entry.evict();
+        }
       },
       async invalidate(resource: string, ...params: WorkbenchKeyPart[]) {
         lifetime.throwIfAborted();
@@ -699,9 +863,22 @@ export function createWorkbenchQueryDocument(
             }
           }
         };
+        const remove = (resource: string, ...params: WorkbenchKeyPart[]) => {
+          const logicalKey = JSON.stringify([resource, ...params]);
+          entries.delete(logicalKey);
+          if (!lifetime.aborted) {
+            const key = resourceKey(prefix, resource, params);
+            resources.get(JSON.stringify(key))?.evict();
+          }
+        };
+        const has = (resource: string, ...params: WorkbenchKeyPart[]) =>
+          !lifetime.aborted &&
+          entries.has(JSON.stringify([resource, ...params]));
         return Object.freeze({
           maxEntries,
           touch,
+          delete: remove,
+          has,
           async fetch<T>(read: WorkbenchRead<T>) {
             lifetime.throwIfAborted();
             const params = read.params ?? [];
@@ -1033,19 +1210,84 @@ export function useOptionalWorkbenchQueryScope() {
 export function useWorkbenchQuery<T, Selected = T>(
   request: WorkbenchRead<T>,
   select?: (data: T) => Selected,
+  scopeOverride?: WorkbenchQueryScope,
 ) {
-  const scope = useContext(ScopeContext);
+  const inherited = useContext(ScopeContext);
+  const scope = scopeOverride ?? inherited;
   if (!scope) throw new Error('Workbench queries need an admitted scope');
+  const binding = getBinding(scope);
+  const scopeActive = useSyncExternalStore(
+    binding.subscribe,
+    binding.active,
+    binding.active,
+  );
   const resource = resourceFor(scope, request.resource, request.params ?? []);
   const generation = useSyncExternalStore(
     resource.subscribe,
     resource.snapshot,
     resource.snapshot,
   );
-  const { data, error, status, fetchStatus, isPending, isFetching } = useQuery({
-    ...optionsFor(request, generation),
-    enabled: !generation.signal.aborted,
-    select,
-  });
-  return { data, error, status, fetchStatus, isPending, isFetching };
+  const enabled =
+    scopeActive && request.enabled !== false && !generation.signal.aborted;
+  const { data, error, status, fetchStatus, isPending, isFetching, refetch } =
+    useQuery(
+      {
+        ...optionsFor(request, generation),
+        enabled,
+        select,
+      },
+      binding.client,
+    );
+  return {
+    data: scopeActive ? data : undefined,
+    error: scopeActive ? error : null,
+    status: scopeActive ? status : ('pending' as const),
+    fetchStatus: scopeActive ? fetchStatus : ('idle' as const),
+    isPending: scopeActive ? isPending : false,
+    isFetching: scopeActive ? isFetching : false,
+    refetch,
+  };
+}
+
+/** Cursor-paginated SWR read bound to an admitted workbench query scope. */
+export function useWorkbenchInfiniteQuery<TPage, TPageParam = string | null>(
+  request: WorkbenchInfiniteRead<TPage, TPageParam>,
+  scopeOverride?: WorkbenchQueryScope,
+) {
+  const inherited = useContext(ScopeContext);
+  const scope = scopeOverride ?? inherited;
+  if (!scope) throw new Error('Workbench queries need an admitted scope');
+  const binding = getBinding(scope);
+  const scopeActive = useSyncExternalStore(
+    binding.subscribe,
+    binding.active,
+    binding.active,
+  );
+  const resource = resourceFor(scope, request.resource, request.params ?? []);
+  const generation = useSyncExternalStore(
+    resource.subscribe,
+    resource.snapshot,
+    resource.snapshot,
+  );
+  const enabled =
+    scopeActive && request.enabled !== false && !generation.signal.aborted;
+  const result = useInfiniteQuery(
+    {
+      ...infiniteOptionsFor(request, generation),
+      enabled,
+    },
+    binding.client,
+  );
+  return {
+    data: scopeActive ? result.data : undefined,
+    error: scopeActive ? result.error : null,
+    status: scopeActive ? result.status : ('pending' as const),
+    fetchStatus: scopeActive ? result.fetchStatus : ('idle' as const),
+    isPending: scopeActive ? result.isPending : false,
+    isFetching: scopeActive ? result.isFetching : false,
+    isFetchingNextPage: scopeActive ? result.isFetchingNextPage : false,
+    hasNextPage: scopeActive ? result.hasNextPage : false,
+    fetchNextPage: result.fetchNextPage,
+    refetch: result.refetch,
+  };
 }

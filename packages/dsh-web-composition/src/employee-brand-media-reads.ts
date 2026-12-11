@@ -32,6 +32,8 @@ export type BrandMediaMonth = Omit<
   'complete'
 >;
 export type BrandMediaReadGroup = 'context' | View['view'];
+export const brandMediaListStaleTimeMs = 15_000;
+
 export const brandMediaReadGroups = [
   'context',
   'calendar',
@@ -104,6 +106,47 @@ function viewParams(input: View): ResourceParams {
   }
 }
 
+export function brandMediaAuthorityParams(
+  grant: EmployeePluginWriteTarget['grant'],
+): ResourceParams {
+  return [
+    grant.release.digest,
+    grant.employee?.versionId ?? null,
+    grant.employee?.revision ?? null,
+  ];
+}
+
+export async function prefetchBrandMediaReads(
+  client: Client,
+  target: EmployeePluginWriteTarget,
+  queries: WorkbenchQueryScope,
+  signal: AbortSignal,
+) {
+  const active = AbortSignal.any([target.signal, queries.signal, signal]);
+  if (active.aborted) return;
+  const authority = brandMediaAuthorityParams(target.grant);
+  const initialCalendar = brandMediaInitialCalendar();
+  await Promise.all([
+    queries
+      .prefetch({
+        resource: 'brand-media.context',
+        params: [...authority],
+        staleTime: Infinity,
+        read: (readSignal) => client.context(readSignal),
+      })
+      .catch(() => {}),
+    queries
+      .prefetch({
+        resource: 'brand-media.calendar',
+        params: [...authority, initialCalendar.month, initialCalendar.timezone],
+        staleTime: brandMediaListStaleTimeMs,
+        read: (readSignal) =>
+          client.read({ view: 'calendar', ...initialCalendar }, readSignal),
+      })
+      .catch(() => {}),
+  ]);
+}
+
 export function createBrandMediaReads(client: Client, panel: BrandMediaPanel) {
   const { grant, queries, brandMediaBootstrap } = panel;
   const calendar = brandMediaBootstrap?.calendar;
@@ -120,11 +163,7 @@ export function createBrandMediaReads(client: Client, panel: BrandMediaPanel) {
     }
   >();
   const uncachedReads = new Map<string, AbortController>();
-  const authority = [
-    grant.release.digest,
-    grant.employee?.versionId ?? null,
-    grant.employee?.revision ?? null,
-  ];
+  const authority = brandMediaAuthorityParams(grant);
   let first: Promise<BrandMediaWorkspaceBootstrapResult> | undefined;
   let contextSeed = Boolean(brandMediaBootstrap);
   let calendarSeed = Boolean(brandMediaBootstrap);
@@ -174,8 +213,15 @@ export function createBrandMediaReads(client: Client, panel: BrandMediaPanel) {
     const value = await queries.fetch({
       resource: name,
       params,
-      // The module feed covers grants. Record reads also check live source ACLs.
-      staleTime: group === 'context' ? Infinity : 0,
+      // List views (calendar/topics/articles) use 15s SWR strictly bound to
+      // the live grant and brandMediaReadAuthority(); article detail rechecks
+      // per-record ACLs live.
+      staleTime:
+        group === 'context'
+          ? Infinity
+          : group === 'article'
+            ? 0
+            : brandMediaListStaleTimeMs,
       read,
     });
     active.throwIfAborted();

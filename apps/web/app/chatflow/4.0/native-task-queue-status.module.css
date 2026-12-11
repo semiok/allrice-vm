@@ -88,10 +88,6 @@
   font-weight: 500;
 }
 
-.dock .header:hover:not(:disabled) {
-  background: var(--dsw-alias-interactive-bg-hover);
-}
-
 .dock .header:focus-visible {
   outline: var(--dsw-focus-ring-width) solid
     var(--dsw-alias-state-business-primary);
@@ -199,15 +195,10 @@
 
 .dock .compactBtn {
   flex: none;
-  background: var(--dsw-alias-bg-base);
   color: var(--dsw-alias-label-primary);
   font: var(--ar-font-caption);
   font-weight: 500;
   white-space: nowrap;
-}
-
-.dock .compactBtn:hover:not(:disabled) {
-  background: var(--dsw-alias-interactive-bg-hover);
 }
 
 .attachments {
@@ -316,7 +307,6 @@
 }
 
 .dock .action {
-  width: 28px;
   color: var(--dsw-alias-label-tertiary);
   border-radius: var(--ar-radius-pill);
   flex: none;
@@ -326,12 +316,7 @@
 }
 
 .dock .action:hover:not(:disabled) {
-  background: var(--dsw-alias-interactive-bg-hover);
   color: var(--dsw-alias-label-primary);
-}
-
-.dock .action:active:not(:disabled) {
-  background: var(--dsw-alias-interactive-bg-active);
 }
 
 .dock .action:focus-visible {

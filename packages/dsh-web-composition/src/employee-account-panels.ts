@@ -1,4 +1,5 @@
 import type { Context } from '@deepseek-ai/cordis';
+import type { WorkbenchDeliverable } from '@allrice/contracts';
 import type { WorkbenchQueryScope } from '@allrice/ui/workbench';
 import {
   employeeChoice,
@@ -138,8 +139,13 @@ export function bindEmployeeAccountPanels(
     if (typeof window !== 'undefined') {
       window.addEventListener(
         'allrice:workbench-files-changed',
-        () => {
+        (event) => {
           if (active.aborted) return;
+          if (
+            (event as CustomEvent<{ kind?: string }>).detail?.kind ===
+            'favorite'
+          )
+            return;
           fileKeys = undefined;
           fileRead = false;
           refresh(true);
@@ -419,23 +425,57 @@ export function bindEmployeeAccountPanels(
     active.addEventListener('abort', stopObserving, { once: true });
     observeTurn();
 
+    let filesQueryScope: WorkbenchQueryScope | undefined;
+    let materialsQueryScope: WorkbenchQueryScope | undefined;
+    if (
+      !signal.aborted &&
+      workbenchQueries &&
+      !workbenchQueries.document.isDenied({ workspaceId })
+    ) {
+      try {
+        filesQueryScope = workbenchQueries.openWorkspaceScope(
+          workspaceId,
+          'workbench-files',
+        );
+      } catch {
+        filesQueryScope = undefined;
+      }
+      try {
+        materialsQueryScope = workbenchQueries.openWorkspaceScope(
+          workspaceId,
+          'enterprise-materials',
+        );
+      } catch {
+        materialsQueryScope = undefined;
+      }
+    }
+
     return {
       scopeKey,
       publicationManagement: { organizationId, employeeInstanceId, threadId },
       filesUnread: null,
       filesUnreadSource: fileUnreadSource,
-      materials: common,
+      materials: {
+        ...common,
+        queryScope: materialsQueryScope,
+      },
       files: {
         ...common,
+        queryScope: filesQueryScope,
         refreshKey: scopeKey,
         currentEmployee: { id: employeeInstanceId, name: employeeName },
         onRead: readFileCatalog(view),
         onOpen(file) {
           if (active.aborted || snapshot?.scopeKey !== scopeKey) return;
+          const initialDeliverable =
+            'origin' in file && 'sources' in file
+              ? (file as WorkbenchDeliverable)
+              : undefined;
           snapshot = {
             ...snapshot,
             filePreview: {
               objectId: file.objectId,
+              initialDeliverable,
               close() {
                 if (active.aborted || snapshot?.scopeKey !== scopeKey) return;
                 snapshot = { ...snapshot, filePreview: undefined };

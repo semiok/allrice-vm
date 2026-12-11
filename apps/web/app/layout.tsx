@@ -1,4 +1,4 @@
-import type { Metadata } from 'next';
+import type { Metadata, Viewport } from 'next';
 import type { ReactNode } from 'react';
 
 import './dsh-upstream/design-platform.css';
@@ -8,7 +8,6 @@ import '@allrice/ui/tokens.css';
 import './styles/base.css';
 import './styles/auth.css';
 import './styles/focus.css';
-import '@allrice/ui/styles.css';
 
 import { ThemeController } from '../components/theme/theme-controller';
 import { FocusController } from '../components/theme/focus-controller';
@@ -37,6 +36,12 @@ const thirdPartyErrorGuard = `
   window.addEventListener('unhandledrejection', stopExternalError, true);
 })();
 `;
+
+export const viewport: Viewport = {
+  width: 'device-width',
+  initialScale: 1,
+  interactiveWidget: 'resizes-content',
+};
 
 export const metadata: Metadata = {
   title: 'AllRice',

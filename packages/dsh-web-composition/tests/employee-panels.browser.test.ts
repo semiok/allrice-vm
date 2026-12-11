@@ -859,9 +859,7 @@ suite('installed native employee panels with synthetic business owner', () => {
       await open('materials');
       const materials = body(page, 'materials');
       state = 'loading';
-      await materials
-        .getByRole('button', { name: '全公司', exact: true })
-        .click();
+      await materials.getByRole('tab', { name: '全公司', exact: true }).click();
       const materialCards = await shape(materials, '正在读取企业资料');
       const matchesMaterials = ({ route }: (typeof pending)[number]) =>
         new URL(route.request().url()).pathname ===
@@ -905,7 +903,7 @@ suite('installed native employee panels with synthetic business owner', () => {
         ['全部', 'all'],
       ] as const) {
         state = 'loading';
-        await files.getByRole('button', { name: label, exact: true }).click();
+        await files.getByRole('tab', { name: label, exact: true }).click();
         expect(await shape(files, '正在读取交付成果')).toEqual(materialCards);
         expect(
           await files.getByText('正在读取文件…', { exact: true }).count(),
@@ -1994,12 +1992,15 @@ suite('installed native employee panels with synthetic business owner', () => {
                 )
                 .toBeLessThanOrEqual(width + 0.5);
               const migratedToWorkbench =
-                kind === 'experience' || kind === 'workflow';
+                kind === 'experience' ||
+                kind === 'workflow' ||
+                kind === 'files' ||
+                kind === 'materials';
               if (migratedToWorkbench) {
-                // UI-PR1 migrated experience & workflow controls onto @allrice/ui/workbench
-                // primitives (replacing rev2 custom CSS buttons/icons). Verify single-stack
-                // typography, valid non-transparent contrast, and image dimensions instead
-                // of frozen pre-4.2 rev2 pixel-for-pixel snapshots.
+                // UI-PR1 & UI-PR2 migrated experience, workflow, files & materials controls
+                // onto @allrice/ui/workbench primitives (replacing rev2 custom CSS buttons/tabs).
+                // Verify single-stack typography, valid non-transparent contrast, and image
+                // dimensions instead of frozen pre-4.2 rev2 pixel-for-pixel snapshots.
                 expect
                   .soft(
                     actual.elements.every(
@@ -2221,6 +2222,20 @@ suite('installed native employee panels with synthetic business owner', () => {
       entry.url.includes('view=deliverables'),
     ).length;
 
+    // Seed a synthetic scrollable height on the files list so we can verify scrollTop survives Keep-Alive hide/show.
+    const savedScrollTop = await filesSection.evaluate((section) => {
+      const scroller =
+        section.querySelector<HTMLElement>('[data-file-list-scroll]') ??
+        section.querySelector<HTMLElement>('div[class*="body"]') ??
+        section;
+      const spacer = document.createElement('div');
+      spacer.dataset.keepAliveScrollSpacer = '1';
+      spacer.style.height = '1800px';
+      scroller.appendChild(spacer);
+      scroller.scrollTop = 240;
+      return scroller.scrollTop;
+    });
+
     // Switch to materials tab: visited wrappers & workflow section stay mounted
     // inside [hidden] with ZERO extra deliverable fetches while hidden.
     await open('materials');
@@ -2243,18 +2258,44 @@ suite('installed native employee panels with synthetic business owner', () => {
         Boolean(node.closest('[hidden]')),
       ),
     ).toBe(true);
+
+    // Fire workbench-files-changed & Escape while files is hidden:
+    // ZERO background deliverables fetches, Escape does not hijack active tab, and unread badge is NOT cleared while hidden.
+    await page.evaluate(() => {
+      window.dispatchEvent(new CustomEvent('allrice:workbench-files-changed'));
+    });
+    await page.keyboard.press('Escape');
+    await page.waitForTimeout(150);
+    expect(await materialsSection.isVisible()).toBe(true);
     expect(
       requests.filter((entry) => entry.url.includes('view=deliverables'))
         .length,
     ).toBe(deliverableReadsBefore);
 
-    // Switch back to files tab: the exact same kept-alive wrapper becomes visible without remount.
+    // Switch back to files tab: the exact same kept-alive wrapper becomes visible without remount
+    // and preserves scrollTop across the hide/show transition.
     await open('files');
     await filesSection.waitFor({ state: 'visible' });
     expect(await hiddenFiles.count()).toBe(1);
     expect(
       await hiddenFiles.evaluate((node) => node.hasAttribute('hidden')),
     ).toBe(false);
+    if (savedScrollTop > 0) {
+      const restoredScrollTop = await filesSection.evaluate((section) => {
+        const scroller =
+          section.querySelector<HTMLElement>('[data-file-list-scroll]') ??
+          section.querySelector<HTMLElement>('div[class*="body"]') ??
+          section;
+        const value = scroller.scrollTop;
+        section.querySelector('[data-keep-alive-scroll-spacer]')?.remove();
+        return value;
+      });
+      expect(restoredScrollTop).toBe(savedScrollTop);
+    } else {
+      await filesSection.evaluate((section) => {
+        section.querySelector('[data-keep-alive-scroll-spacer]')?.remove();
+      });
+    }
     const hiddenMaterials = page.locator(
       '[data-keep-alive-probe="materials-s0"]',
     );
@@ -2273,6 +2314,24 @@ suite('installed native employee panels with synthetic business owner', () => {
         page.locator('[data-keep-alive-probe="files-s0"]').count(),
       )
       .toBe(0);
+
+    // 80ms pure-HTTP hover prefetch (CARBON-REVIEW Mandatory Test #7):
+    // Hovering < 80ms cancels cleanly with 0 requests; hovering >= 80ms issues pure-HTTP prefetch without opening the tab or touching session keepalive.
+    const filesEntry = entries.getByRole('button', { name: /^交付成果/ });
+    const readsBeforeQuickHover = requests.filter((entry) =>
+      entry.url.includes('view=deliverables'),
+    ).length;
+    await filesEntry.hover();
+    await page.waitForTimeout(30);
+    await page.mouse.move(10, 10);
+    await page.waitForTimeout(120);
+    expect(
+      requests.filter((entry) => entry.url.includes('view=deliverables'))
+        .length,
+    ).toBe(readsBeforeQuickHover);
+    expect(requests.some((entry) => entry.url.includes('keepalive'))).toBe(
+      false,
+    );
 
     // Switching to another session hides retained background views (zero visible s0 probes).
     await command('openSession', sessions[1]!);

@@ -110,7 +110,7 @@ function fixture(documentGeneration = 'document-1', useQueries = true) {
   return { admission, start };
 }
 
-it('shares the same grant and request key, rechecks record ACLs and invalidates only changed resources', async () => {
+it('shares the same grant and request key, serves 15s SWR for lists, rechecks article ACLs and invalidates only changed resources', async () => {
   const { reads, fetcher } = fixture().start();
   const reader = new AbortController().signal;
   await expect(
@@ -121,14 +121,48 @@ it('shares the same grant and request key, rechecks record ACLs and invalidates 
     reads.read(draftList, reader),
   ]);
   expect(fetcher).toHaveBeenCalledTimes(2);
+  // Within the 15s SWR window, repeating the same list query hits cache.
+  await reads.read(draftList, reader);
+  expect(fetcher).toHaveBeenCalledTimes(2);
+  // Invalidating only articles forces a fresh list read without evicting context.
+  await reads.invalidate(['articles']);
   await reads.read(draftList, reader);
   expect(fetcher).toHaveBeenCalledTimes(3);
-  await reads.invalidate(['articles']);
   await reads.context(reader);
   expect(fetcher).toHaveBeenCalledTimes(3);
+  // Single article reads always recheck per-record ACLs (staleTime: 0).
+  const articleInput = { view: 'article' as const, articleId: id(9) };
+  fetcher.mockImplementation(async (input) => {
+    const url = new URL(String(input), 'https://brand.test');
+    if (url.pathname.endsWith('/context')) return Response.json(context);
+    if (url.searchParams.get('view') === 'article') {
+      return Response.json({
+        view: 'article',
+        article: {
+          id: id(9),
+          topicId: id(12),
+          workspaceId: scope.workspaceId,
+          instanceId: scope.employeeInstanceId,
+          title: 'ACL 核验稿件',
+          revision: 1,
+          createdAt: '2026-12-04T00:00:00.000Z',
+          updatedAt: '2026-12-04T00:00:00.000Z',
+          requirements: '',
+          body: null,
+          references: [],
+          images: [],
+          publication: { state: 'draft', schedule: null, links: null },
+        },
+      });
+    }
+    return Response.json({ view: 'articles', items: [], nextCursor: null });
+  });
+  await reads.read(articleInput, reader);
+  await reads.read(articleInput, reader);
+  expect(fetcher).toHaveBeenCalledTimes(5);
   await reads.invalidate(['context']);
   await reads.context(reader);
-  expect(fetcher).toHaveBeenCalledTimes(4);
+  expect(fetcher).toHaveBeenCalledTimes(6);
 });
 
 it('does not reuse revoked, previous-root, other-employee or other-document data', async () => {

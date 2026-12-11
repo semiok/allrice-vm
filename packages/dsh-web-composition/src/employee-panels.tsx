@@ -24,6 +24,7 @@ import type {} from '@deepseek-ai/dsh-api-session-controller/client';
 import { parseFileAddress } from '@deepseek-ai/dsh-util-workspace-path';
 import { EnterpriseMaterialsPanel } from '../../../apps/web/app/chatflow/enterprise-materials-panel';
 import { DocumentPreviewLoading } from '../../../apps/web/app/chatflow/document-preview-controls';
+import { WorkbenchToastNotice } from '../../../apps/web/app/chatflow/workbench-panel-alert';
 import { WorkbenchFilesPanel } from '../../../apps/web/app/chatflow/workbench-files-panel';
 import { EmployeeMemorySidebar } from '../../../apps/web/app/chatflow/employee-memory-sidebar';
 import { EmployeeMemoryManager } from '../../../apps/web/app/chatflow/employee-memory-manager';
@@ -34,6 +35,19 @@ import {
   WorkbenchStart,
   moduleLabels,
 } from '../../../apps/web/app/chatflow/workbench-modules';
+import {
+  deliverablesQueryParams,
+  ENTERPRISE_MATERIALS_RESOURCE,
+  materialsQueryParams,
+  WORKBENCH_FILES_RESOURCE,
+  WORKBENCH_LIST_GC_MS,
+  WORKBENCH_LIST_STALE_MS,
+} from '../../../apps/web/app/chatflow/use-workbench-panel-query-scope';
+import {
+  ReferencePublicationQuerySchema,
+  type ReferenceSearchCursorSchema,
+} from '@allrice/contracts';
+import type { z } from 'zod';
 import {
   assertEmployeePanelsCurrent,
   assertEmployeePanelSession,
@@ -53,7 +67,6 @@ import type {
 import { WorkbenchDeliverablePreview } from '../../../apps/web/app/chatflow/workspace-file-preview';
 import type { ReferencePublicationTarget } from '../../../apps/web/app/chatflow/reference-publication-dialog';
 import type { ReferencePublicationOptions } from '../../../apps/web/app/chatflow/use-reference-publication-options';
-import publicationCss from '../../../apps/web/app/chatflow/enterprise-materials-panel.module.css';
 import '@allrice/ui/tokens.css';
 import css from './employee-panels.module.css';
 import {
@@ -246,9 +259,9 @@ function EmployeePublicationPanel({
         </Suspense>
       )}
       {isActive && notice && (
-        <div className={publicationCss.toast} role="status">
+        <WorkbenchToastNotice className={css.publicationNotice}>
           {notice}
-        </div>
+        </WorkbenchToastNotice>
       )}
     </>
   );
@@ -338,9 +351,11 @@ function employeePanelView(
             scope={snapshot.scopeKey}
             viewerId={props.viewerId}
             objectId={snapshot.filePreview.objectId}
+            initialDeliverable={snapshot.filePreview.initialDeliverable}
             workspaceId={props.workspaceId}
             tenantHeaders={props.headers}
             dataClient={props.dataClient}
+            queryScope={props.queryScope}
             active={isActive}
             onBack={() => {
               current();
@@ -640,6 +655,101 @@ export function EmployeePanelsEntries({
         assertEmployeePanelSession(ctx, sessionId);
         assertEmployeePanelsCurrent(binding, sessionId, snapshot);
         ctx.sidebarRight.openTab(employeePanelKinds[kind]);
+      }}
+      onPrefetch={(kind) => {
+        if (binding.signal.aborted) return;
+        if (kind === 'experience') {
+          if (snapshot.experience && 'management' in snapshot.experience) {
+            void snapshot.experience.management.listSource
+              ?.ensure()
+              ?.catch(() => {});
+          }
+          return;
+        }
+        if (kind === 'files') {
+          const {
+            queryScope,
+            dataClient,
+            workspaceId,
+            currentEmployee,
+            viewerId,
+          } = snapshot.files;
+          if (!queryScope || queryScope.signal.aborted || !dataClient) return;
+          const employeeId = currentEmployee?.id ?? '';
+          void queryScope
+            .prefetchInfinite<
+              Awaited<ReturnType<typeof dataClient.listDeliverables>>,
+              string | null
+            >({
+              resource: WORKBENCH_FILES_RESOURCE,
+              params: deliverablesQueryParams('all', employeeId, ''),
+              initialPageParam: null,
+              getNextPageParam: (lastPage) => lastPage.nextCursor ?? undefined,
+              staleTime: WORKBENCH_LIST_STALE_MS,
+              gcTime: WORKBENCH_LIST_GC_MS,
+              async read(pageParam, signal) {
+                const value = await dataClient.listDeliverables(
+                  {
+                    workspaceId,
+                    category: 'all',
+                    ...(employeeId ? { employeeInstanceId: employeeId } : {}),
+                    query: '',
+                    ...(pageParam ? { cursor: pageParam } : {}),
+                  },
+                  signal,
+                );
+                if (value.viewerId && viewerId && value.viewerId !== viewerId) {
+                  throw Error('文件加载失败，请重新加载。');
+                }
+                return value;
+              },
+            })
+            .catch(() => {});
+          return;
+        }
+        if (kind === 'materials') {
+          const { queryScope, dataClient, workspaceId, viewerId } =
+            snapshot.materials;
+          if (
+            !queryScope ||
+            queryScope.signal.aborted ||
+            !dataClient ||
+            !viewerId
+          )
+            return;
+          void queryScope
+            .prefetchInfinite<
+              Awaited<ReturnType<typeof dataClient.queryMaterials>>,
+              z.infer<typeof ReferenceSearchCursorSchema> | null
+            >({
+              resource: ENTERPRISE_MATERIALS_RESOURCE,
+              params: materialsQueryParams('all', '', undefined),
+              initialPageParam: null,
+              getNextPageParam: (lastPage) => lastPage.nextCursor ?? undefined,
+              staleTime: WORKBENCH_LIST_STALE_MS,
+              gcTime: WORKBENCH_LIST_GC_MS,
+              async read(pageParam, signal) {
+                const input = ReferencePublicationQuerySchema.parse({
+                  query: '',
+                  category: 'all',
+                  limit: 20,
+                  ...(pageParam ? { cursor: pageParam } : {}),
+                });
+                const value = await dataClient.queryMaterials(
+                  { workspaceId, query: input },
+                  signal,
+                );
+                if (
+                  value.viewerId !== viewerId ||
+                  value.options.workspaceId !== workspaceId
+                ) {
+                  throw Error('资料加载失败');
+                }
+                return value;
+              },
+            })
+            .catch(() => {});
+        }
       }}
     />
   );

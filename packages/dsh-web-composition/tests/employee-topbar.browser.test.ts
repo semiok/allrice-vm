@@ -542,6 +542,215 @@ suite('installed employee topbar and native Start', () => {
     }
   });
 
+  for (const theme of ['light', 'dark'] as const) {
+    it(`pins composer above shrunk iOS visualViewport without outer scroll at 390x844 ${theme}`, async () => {
+      await page.setViewportSize({ width: 390, height: 844 });
+      await command('setTheme', theme);
+      await settle(page);
+      await command('renameSession', shortTitle);
+
+      const metrics = await page.evaluate(async () => {
+        const vv = window.visualViewport;
+        if (!vv) return null;
+        const origHeight = Object.getOwnPropertyDescriptor(
+          Object.getPrototypeOf(vv),
+          'height',
+        );
+        const origOffsetTop = Object.getOwnPropertyDescriptor(
+          Object.getPrototypeOf(vv),
+          'offsetTop',
+        );
+        let mockHeight = 500;
+        let mockOffsetTop = 44;
+        Object.defineProperty(vv, 'height', {
+          configurable: true,
+          get: () => mockHeight,
+        });
+        Object.defineProperty(vv, 'offsetTop', {
+          configurable: true,
+          get: () => mockOffsetTop,
+        });
+        try {
+          const input = document.querySelector<HTMLElement>(
+            '[data-composer-seat] textarea, [data-composer-seat] [contenteditable="true"]',
+          );
+          input?.focus();
+          vv.dispatchEvent(new Event('resize'));
+          vv.dispatchEvent(new Event('scroll'));
+          await new Promise<void>((r) =>
+            requestAnimationFrame(() => requestAnimationFrame(() => r())),
+          );
+          const cssVar = document.documentElement.style.getPropertyValue(
+            '--ar-viewport-height',
+          );
+          const appRect = document
+            .getElementById('app')
+            ?.getBoundingClientRect();
+          const seatRect = document
+            .querySelector<HTMLElement>('[data-composer-seat]')
+            ?.getBoundingClientRect();
+          const scroller = document.querySelector<HTMLElement>(
+            '[data-conversation-content] > [data-conversation-scroll]',
+          );
+          const whileOpen = {
+            cssVar,
+            appHeight: appRect ? Math.round(appRect.height) : -1,
+            seatTop: seatRect ? Math.round(seatRect.top) : -1,
+            seatBottom: seatRect ? Math.round(seatRect.bottom) : -1,
+            windowScrollY: Math.round(window.scrollY),
+            scrollerOverflowY: scroller
+              ? getComputedStyle(scroller).overflowY
+              : '',
+          };
+
+          // Close keyboard -> viewport restores cleanly.
+          mockHeight = window.innerHeight;
+          mockOffsetTop = 0;
+          vv.dispatchEvent(new Event('resize'));
+          await new Promise<void>((r) =>
+            requestAnimationFrame(() => requestAnimationFrame(() => r())),
+          );
+          const restoredVar = document.documentElement.style.getPropertyValue(
+            '--ar-viewport-height',
+          );
+          return { whileOpen, restoredVar };
+        } finally {
+          if (origHeight) Object.defineProperty(vv, 'height', origHeight);
+          else delete (vv as unknown as Record<string, unknown>).height;
+          if (origOffsetTop)
+            Object.defineProperty(vv, 'offsetTop', origOffsetTop);
+          else delete (vv as unknown as Record<string, unknown>).offsetTop;
+          vv.dispatchEvent(new Event('resize'));
+        }
+      });
+
+      expect(metrics).not.toBeNull();
+      expect(metrics!.whileOpen.cssVar).toBe('500px');
+      expect(metrics!.whileOpen.appHeight).toBe(500);
+      expect(metrics!.whileOpen.windowScrollY).toBe(0);
+      expect(metrics!.whileOpen.seatTop).toBeGreaterThanOrEqual(0);
+      expect(metrics!.whileOpen.seatBottom).toBeLessThanOrEqual(501);
+      expect(metrics!.whileOpen.scrollerOverflowY).toBe('auto');
+      expect(metrics!.restoredVar).toBe('');
+      expect(runtimeErrors).toEqual([]);
+    });
+  }
+
+  for (const viewport of [
+    { width: 1440, height: 900 },
+    { width: 390, height: 844 },
+  ]) {
+    for (const theme of ['light', 'dark'] as const) {
+      it(`shows centered floating scroll-to-bottom button in active conversation and scrolls back to bottom ${viewport.width}x${viewport.height} ${theme}`, async () => {
+        await page.setViewportSize(viewport);
+        await command('setTheme', theme);
+        await settle(page);
+        await command('renameSession', shortTitle);
+
+        const scrollBtn = page.getByRole('button', {
+          name: '回到底部',
+          exact: true,
+        });
+        try {
+          // Ensure active conversation has long scrollable content and starts at bottom.
+          const setup = await page.evaluate(async () => {
+            const content = document.querySelector<HTMLElement>(
+              '[data-conversation-content]',
+            );
+            const scroller = content?.querySelector<HTMLElement>(
+              ':scope > [data-conversation-scroll]',
+            );
+            if (!content || !scroller) return null;
+            const priorPhase = content.getAttribute('data-content-phase');
+            content.setAttribute('data-content-phase', 'active');
+            const spacer = document.createElement('div');
+            spacer.dataset.scrollBottomProbe = '';
+            spacer.style.height = '2400px';
+            spacer.style.flexShrink = '0';
+            scroller.prepend(spacer);
+            scroller.scrollTop = scroller.scrollHeight;
+            scroller.dispatchEvent(new Event('scroll'));
+            await new Promise<void>((r) =>
+              requestAnimationFrame(() => requestAnimationFrame(() => r())),
+            );
+            return { priorPhase };
+          });
+          expect(setup).not.toBeNull();
+          // Hidden when at bottom.
+          await expect(scrollBtn).toBeHidden();
+
+          // Scroll up past 80px threshold -> button appears centered directly above composer.
+          await page.evaluate(async () => {
+            const scroller = document.querySelector<HTMLElement>(
+              '[data-conversation-content][data-content-phase="active"] > [data-conversation-scroll]',
+            )!;
+            scroller.scrollTop = 400;
+            scroller.dispatchEvent(new Event('scroll'));
+            await new Promise<void>((r) =>
+              requestAnimationFrame(() => requestAnimationFrame(() => r())),
+            );
+          });
+          await scrollBtn.waitFor({ state: 'visible' });
+
+          const geometry = await page.evaluate(() => {
+            const btn = document.querySelector<HTMLElement>(
+              '[data-scroll-to-bottom]',
+            )!;
+            const scroller = document.querySelector<HTMLElement>(
+              '[data-conversation-content][data-content-phase="active"] > [data-conversation-scroll]',
+            )!;
+            const seat = document.querySelector<HTMLElement>(
+              '[data-conversation-content][data-content-phase="active"] [data-composer-seat]',
+            )!;
+            const btnRect = btn.getBoundingClientRect();
+            const scrollRect = scroller.getBoundingClientRect();
+            const seatRect = seat.getBoundingClientRect();
+            const style = getComputedStyle(btn);
+            return {
+              width: Math.round(btnRect.width),
+              height: Math.round(btnRect.height),
+              centerDeltaX: Math.abs(
+                btnRect.left +
+                  btnRect.width / 2 -
+                  (scrollRect.left + scrollRect.width / 2),
+              ),
+              gapAboveSeat: Math.round(seatRect.top - btnRect.bottom),
+              bg: style.backgroundColor,
+              color: style.color,
+              borderRadius: parseFloat(style.borderTopLeftRadius),
+            };
+          });
+          expect(geometry.width).toBe(36);
+          expect(geometry.height).toBe(36);
+          expect(geometry.borderRadius).toBeGreaterThanOrEqual(18);
+          expect(geometry.centerDeltaX).toBeLessThanOrEqual(2);
+          expect(geometry.gapAboveSeat).toBeGreaterThanOrEqual(10);
+          expect(geometry.gapAboveSeat).toBeLessThanOrEqual(14);
+          expect(geometry.bg).not.toBe('rgba(0, 0, 0, 0)');
+          expect(geometry.color).not.toBe(geometry.bg);
+
+          // Click scrolls smoothly back to bottom and hides the button automatically.
+          await scrollBtn.click();
+          await expect(scrollBtn).toBeHidden();
+          const distanceAfter = await page.evaluate(() => {
+            const scroller = document.querySelector<HTMLElement>(
+              '[data-conversation-content][data-content-phase="active"] > [data-conversation-scroll]',
+            )!;
+            return (
+              scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight
+            );
+          });
+          expect(distanceAfter).toBeLessThanOrEqual(40);
+          expect(runtimeErrors).toEqual([]);
+        } finally {
+          await page.evaluate(() => {
+            document.querySelector('[data-scroll-bottom-probe]')?.remove();
+          });
+        }
+      });
+    }
+  }
+
   it('preserves the native catalog trailing arrow and opens the same read-only right child', async () => {
     await page
       .getByRole('button', { name: '1 个子智能体', exact: true })

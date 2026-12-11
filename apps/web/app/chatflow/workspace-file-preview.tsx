@@ -1,6 +1,6 @@
 'use client';
 import { documentPreviewPresentation } from './document-preview-presentation';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import type { EmployeePanelDataClient } from '../../lib/chatflow/employee-panel-data';
 import {
   useEmployeePanelData,
@@ -12,6 +12,11 @@ import type {
 } from '@allrice/contracts';
 import {
   Button,
+  StatusNotice,
+  useWorkbenchQuery,
+  type WorkbenchQueryScope,
+} from '@allrice/ui/workbench';
+import {
   IconPlusOutlineRegular,
   IconDownloadOutlineRegular,
   Tooltip,
@@ -44,6 +49,17 @@ import { employeeAccentStyle } from './employee-navigation';
 import { useWorkbenchFileFavorite } from './use-workbench-file-favorite';
 import { WorkbenchIcon } from './workbench-modules';
 import { useReferencePublicationOptions } from './use-reference-publication-options';
+import {
+  previewLruForScope,
+  useWorkbenchPanelQueryScope,
+  WORKBENCH_FILE_DETAIL_RESOURCE,
+  WORKBENCH_FILE_PREVIEW_RESOURCE,
+  WORKBENCH_LIST_GC_MS,
+  WORKBENCH_LIST_STALE_MS,
+  WORKBENCH_PREVIEW_GC_MS,
+  WORKBENCH_PREVIEW_STALE_MS,
+  type DeliverableDetailCacheEntry,
+} from './use-workbench-panel-query-scope';
 
 const accessDenied = (error: unknown) =>
   error instanceof Error &&
@@ -52,6 +68,14 @@ const accessDenied = (error: unknown) =>
     (error.status === 409 &&
       'code' in error &&
       error.code === 'EMPLOYEE_INSTANCE_ARCHIVED'));
+
+class DeliverableDeniedError extends Error {
+  status = 403;
+  constructor() {
+    super('无权访问');
+    this.name = 'DeliverableDeniedError';
+  }
+}
 
 /** Used by business file cards as well as the owner directory. Resolve metadata
  * before the toolbar mounts, including when an old card points at a denied file. */
@@ -63,6 +87,8 @@ export function WorkbenchDeliverablePreview(props: {
   tenantHeaders: Record<string, string>;
   active: boolean;
   dataClient?: EmployeePanelDataClient;
+  queryScope?: WorkbenchQueryScope;
+  initialDeliverable?: WorkbenchDeliverable;
   employeeColors?: Record<string, EmployeeAccentColor | undefined>;
   onBack: () => void;
   onSource?: (sessionId: string) => void;
@@ -77,113 +103,120 @@ export function WorkbenchDeliverablePreview(props: {
   >;
 }) {
   const data = useEmployeePanelData({ ...props, headers: props.tenantHeaders });
+  const queryScope = useWorkbenchPanelQueryScope({
+    queryScope: props.queryScope,
+    ownerKey: props.scope,
+    workspaceId: props.workspaceId,
+    viewerId: props.viewerId,
+    moduleId: 'workbench-files',
+    headers: props.tenantHeaders,
+    dataClient: data,
+  });
   const key = `${props.scope}/${props.objectId}`;
-  const [snapshot, setSnapshot] = useState<{
-    key: string;
-    client: EmployeePanelDataClient;
-    file: WorkbenchDeliverable;
-    quotable: boolean;
-    publicationViewerId?: string;
-  } | null>(null);
-  const [failure, setFailure] = useState<{
-    key: string;
-    denied: boolean;
-  } | null>(null);
-  const [attempt, setAttempt] = useState(0);
-  const loaded = useRef<{
-    key: string;
-    attempt: number;
-    client: EmployeePanelDataClient;
-  } | null>(null);
+  const [deniedKey, setDeniedKey] = useState<string | null>(null);
+  const denied = deniedKey === key;
+
   const forgetPreview = useCallback(() => {
-    loaded.current = null;
-    setSnapshot(null);
-    setFailure({ key, denied: true });
-  }, [key]);
-  useEffect(() => {
-    const changed = () => setAttempt((n) => n + 1);
-    window.addEventListener('allrice:workbench-files-changed', changed);
-    return () =>
-      window.removeEventListener('allrice:workbench-files-changed', changed);
-  }, []);
-  useEffect(() => {
-    if (!props.active) {
-      loaded.current = null;
-      return;
+    setDeniedKey(key);
+    if (!queryScope.signal.aborted) {
+      void queryScope
+        .evict(WORKBENCH_FILE_DETAIL_RESOURCE, props.objectId)
+        .catch(() => {});
     }
-    if (
-      loaded.current?.key === key &&
-      loaded.current.attempt === attempt &&
-      loaded.current.client === data
-    )
-      return;
-    const abort = new AbortController();
-    setSnapshot((prior) => (prior?.key === key ? prior : null));
-    setFailure(null);
-    void data
-      .listDeliverables(
-        { workspaceId: props.workspaceId, objectId: props.objectId },
-        abort.signal,
-      )
-      .then((catalog) => {
-        if (abort.signal.aborted) return;
+  }, [key, props.objectId, queryScope]);
+
+  const initialSeed = useMemo<DeliverableDetailCacheEntry | undefined>(() => {
+    if (!props.initialDeliverable) return undefined;
+    if (props.initialDeliverable.objectId !== props.objectId) return undefined;
+    return {
+      file: props.initialDeliverable,
+      quotable: false,
+      publicationViewerId: props.viewerId,
+    };
+  }, [props.initialDeliverable, props.objectId, props.viewerId]);
+
+  const detailQuery = useWorkbenchQuery<DeliverableDetailCacheEntry>(
+    {
+      resource: WORKBENCH_FILE_DETAIL_RESOURCE,
+      params: [props.objectId],
+      staleTime: WORKBENCH_LIST_STALE_MS,
+      gcTime: WORKBENCH_LIST_GC_MS,
+      initialData: initialSeed,
+      initialDataUpdatedAt: initialSeed ? 0 : undefined,
+      enabled: props.active && !denied,
+      async read(signal) {
+        const catalog = await data.listDeliverables(
+          { workspaceId: props.workspaceId, objectId: props.objectId },
+          signal,
+        );
         if (
           catalog.viewerId &&
           props.viewerId &&
           catalog.viewerId !== props.viewerId
-        )
+        ) {
           throw Error('文件加载失败，请重新加载。');
+        }
         const file = catalog.files.find(
-          (file) => file.objectId === props.objectId,
+          (entry) => entry.objectId === props.objectId,
         );
-        if (file) {
-          loaded.current = { key, attempt, client: data };
-          setSnapshot({
-            key,
-            client: data,
-            file,
-            quotable: catalog.quotableFileIds.includes(file.objectId),
-            publicationViewerId: catalog.viewerId,
-          });
-        } else forgetPreview();
-      })
-      .catch((error) => {
-        if (abort.signal.aborted) return;
-        if (accessDenied(error)) forgetPreview();
-        else setFailure({ key, denied: false });
-      });
-    return () => abort.abort();
-  }, [
-    key,
-    props.workspaceId,
-    props.objectId,
-    props.tenantHeaders,
-    props.active,
-    attempt,
-    data,
-    forgetPreview,
-  ]);
-  if (
-    failure?.key === key &&
-    (failure.denied || snapshot?.key !== key || snapshot.client !== data)
-  )
-    return failure.denied ? (
-      <p className={detail.empty}>无权访问</p>
-    ) : (
+        if (!file) throw new DeliverableDeniedError();
+        return {
+          file,
+          quotable: catalog.quotableFileIds.includes(file.objectId),
+          publicationViewerId: catalog.viewerId,
+        };
+      },
+    },
+    undefined,
+    queryScope,
+  );
+
+  useEffect(() => {
+    if (detailQuery.error && accessDenied(detailQuery.error)) {
+      forgetPreview();
+    }
+  }, [detailQuery.error, forgetPreview]);
+
+  useEffect(() => {
+    const changed = () => {
+      if (!queryScope.signal.aborted) {
+        void queryScope
+          .revalidate(WORKBENCH_FILE_DETAIL_RESOURCE, props.objectId)
+          .catch(() => {});
+      }
+    };
+    window.addEventListener('allrice:workbench-files-changed', changed);
+    return () =>
+      window.removeEventListener('allrice:workbench-files-changed', changed);
+  }, [queryScope, props.objectId]);
+
+  const reloadMetadata = useCallback(() => {
+    setDeniedKey(null);
+    void detailQuery.refetch().catch(() => {});
+  }, [detailQuery.refetch]);
+
+  const metadataError = !!detailQuery.error && !accessDenied(detailQuery.error);
+  const snapshot = denied ? undefined : detailQuery.data;
+
+  if (denied || (detailQuery.error && accessDenied(detailQuery.error))) {
+    return <p className={detail.empty}>无权访问</p>;
+  }
+  if (metadataError && !snapshot) {
+    return (
       <WorkbenchPanelAlert>
         预览加载失败{' '}
         <Button
           type="button"
           variant="outline"
           size="sm"
-          onClick={() => setAttempt((n) => n + 1)}
+          onClick={reloadMetadata}
         >
           重新加载
         </Button>
       </WorkbenchPanelAlert>
     );
-  if (snapshot?.key !== key || snapshot.client !== data)
-    return <DocumentPreviewLoading />;
+  }
+  if (!snapshot) return <DocumentPreviewLoading />;
   return (
     <div
       className={reader.reader}
@@ -192,6 +225,7 @@ export function WorkbenchDeliverablePreview(props: {
       <WorkspaceFilePreview
         key={key}
         {...props}
+        queryScope={queryScope}
         ownerKey={props.scope}
         title={snapshot.file.fileName}
         unified
@@ -202,8 +236,8 @@ export function WorkbenchDeliverablePreview(props: {
             : undefined
         }
         quotable={snapshot.quotable}
-        metadataError={failure?.key === key}
-        onReloadMetadata={() => setAttempt((n) => n + 1)}
+        metadataError={metadataError}
+        onReloadMetadata={reloadMetadata}
         onAccessDenied={forgetPreview}
       />
     </div>
@@ -219,6 +253,7 @@ export function WorkspaceFilePreview(props: {
   tenantHeaders: Record<string, string>;
   active?: boolean;
   dataClient?: EmployeePanelDataClient;
+  queryScope?: WorkbenchQueryScope;
   unified?: boolean;
   deliverable?: WorkbenchDeliverable;
   employeeColors?: Record<string, EmployeeAccentColor | undefined>;
@@ -239,22 +274,46 @@ export function WorkspaceFilePreview(props: {
   >;
 }) {
   const data = useEmployeePanelData({ ...props, headers: props.tenantHeaders });
+  const queryScope = useWorkbenchPanelQueryScope({
+    queryScope: props.queryScope,
+    ownerKey: props.ownerKey ?? props.workspaceId,
+    workspaceId: props.workspaceId,
+    viewerId: props.viewerId,
+    moduleId: 'workbench-files',
+    headers: props.tenantHeaders,
+    dataClient: data,
+  });
+  const previewLru = useMemo(
+    () => previewLruForScope(queryScope),
+    [queryScope],
+  );
+  const previewParams = useMemo(
+    () =>
+      [
+        props.objectId,
+        props.title,
+        props.unified ? 'workbench' : 'files',
+      ] as const,
+    [props.objectId, props.title, props.unified],
+  );
   const download = useEmployeePanelDownload(
     data,
     `${props.ownerKey}/${props.workspaceId}/${props.objectId}`,
     props.active ?? true,
   );
   const [denied, setDenied] = useState(false);
+  const [source, setSource] = useState(false);
+  const [interactive, setInteractive] = useState(false);
   const onAccessDenied = props.onAccessDenied;
   const rejectPreview = useCallback(
     (error: unknown, signal: AbortSignal) => {
       if (!signal.aborted && accessDenied(error)) {
-        setPreview(null);
+        previewLru.delete(WORKBENCH_FILE_PREVIEW_RESOURCE, ...previewParams);
         setDenied(true);
         onAccessDenied?.();
       }
     },
-    [onAccessDenied],
+    [onAccessDenied, previewLru, previewParams],
   );
   const readPage = useCallback(
     (page: { source: true; offset?: number }, signal: AbortSignal) =>
@@ -288,11 +347,76 @@ export function WorkspaceFilePreview(props: {
           }),
       props.title,
     );
-  const [preview, setPreview] = useState<ArtifactPreview | null>(null);
-  const [error, setError] = useState('');
-  const [attempt, setAttempt] = useState(0);
-  const [source, setSource] = useState(false);
-  const [interactive, setInteractive] = useState(false);
+
+  const baseUrl = props.unified ? '/api/v1/workbench/files' : '/api/v1/files';
+  const base = `${baseUrl}/${encodeURIComponent(props.objectId)}`;
+  const query = `?workspaceId=${encodeURIComponent(props.workspaceId)}&name=${encodeURIComponent(props.title)}`;
+  const downloadUrl = `${base}/download${query}`;
+  const previewActive =
+    (!props.dataClient || props.active !== false) && !denied;
+
+  useEffect(() => {
+    setDenied(false);
+    setSource(false);
+    setInteractive(false);
+  }, [props.objectId, props.title, props.workspaceId, props.unified]);
+
+  const previewQuery = useWorkbenchQuery<ArtifactPreview>(
+    {
+      resource: WORKBENCH_FILE_PREVIEW_RESOURCE,
+      params: previewParams,
+      staleTime: WORKBENCH_PREVIEW_STALE_MS,
+      gcTime: WORKBENCH_PREVIEW_GC_MS,
+      enabled: previewActive,
+      async read(signal) {
+        try {
+          const raw = props.dataClient
+            ? await data.previewDeliverable(
+                {
+                  workspaceId: props.workspaceId,
+                  objectId: props.objectId,
+                  fileName: props.title,
+                },
+                signal,
+              )
+            : await workbenchJson(
+                `${base}/preview${query}`,
+                props.tenantHeaders,
+                {
+                  signal,
+                },
+              );
+          return parseArtifactPreview(raw);
+        } catch (cause) {
+          rejectPreview(cause, signal);
+          throw cause;
+        }
+      },
+    },
+    undefined,
+    queryScope,
+  );
+
+  useEffect(() => {
+    if (previewQuery.data && !queryScope.signal.aborted) {
+      previewLru.touch(WORKBENCH_FILE_PREVIEW_RESOURCE, ...previewParams);
+    }
+  }, [previewQuery.data, queryScope, previewLru, previewParams]);
+
+  const reloadPreview = useCallback(() => {
+    setDenied(false);
+    previewLru.delete(WORKBENCH_FILE_PREVIEW_RESOURCE, ...previewParams);
+    void previewQuery.refetch().catch(() => {});
+  }, [previewLru, previewParams, previewQuery.refetch]);
+
+  const preview = denied ? null : (previewQuery.data ?? null);
+  const error =
+    !denied && previewQuery.error && !accessDenied(previewQuery.error)
+      ? previewQuery.error instanceof Error
+        ? previewQuery.error.message
+        : '文件不可用，请刷新文件列表。'
+      : '';
+
   const favorite = useWorkbenchFileFavorite({
     ownerKey: `${props.ownerKey ?? ''}/${props.objectId}`,
     viewerId: props.viewerId,
@@ -300,6 +424,7 @@ export function WorkspaceFilePreview(props: {
     headers: props.tenantHeaders,
     active: props.active ?? true,
     dataClient: props.dataClient,
+    queryScope,
   });
   const reference = useWorkbenchFileReference({
     workspaceId: props.workspaceId,
@@ -324,6 +449,7 @@ export function WorkspaceFilePreview(props: {
     headers: props.tenantHeaders,
     active: !!props.active && !!publication,
     dataClient: props.dataClient,
+    queryScope,
   }).options;
   const publicationLabel = publication ? '已添加为企业资料' : '添加为企业资料';
   const publishDisabled =
@@ -346,62 +472,15 @@ export function WorkspaceFilePreview(props: {
   const favoriteDisabled = favorite.disabled || !!favorite.using;
   const toggleFavorite = () => {
     if (props.deliverable)
-      void favorite.setFavorite(props.objectId, !props.deliverable.favorite);
+      void favorite.setFavorite(
+        props.objectId,
+        !props.deliverable.favorite,
+        props.deliverable,
+        props.quotable,
+      );
   };
   const toolResult = isToolResultFile(props.title, props.objectId);
-  const baseUrl = props.unified ? '/api/v1/workbench/files' : '/api/v1/files';
-  const base = `${baseUrl}/${encodeURIComponent(props.objectId)}`;
-  const query = `?workspaceId=${encodeURIComponent(props.workspaceId)}&name=${encodeURIComponent(props.title)}`;
-  const downloadUrl = `${base}/download${query}`;
-  const previewActive = !props.dataClient || props.active !== false;
-  useEffect(() => {
-    if (!previewActive) return;
-    const controller = new AbortController();
-    setError('');
-    setDenied(false);
-    setPreview(null);
-    setSource(false);
-    setInteractive(false);
-    void (
-      props.dataClient
-        ? data.previewDeliverable(
-            {
-              workspaceId: props.workspaceId,
-              objectId: props.objectId,
-              fileName: props.title,
-            },
-            controller.signal,
-          )
-        : workbenchJson(`${base}/preview${query}`, props.tenantHeaders, {
-            signal: controller.signal,
-          })
-    )
-      .then((value) => {
-        if (!controller.signal.aborted) setPreview(parseArtifactPreview(value));
-      })
-      .catch((error) => {
-        rejectPreview(error, controller.signal);
-        if (!controller.signal.aborted)
-          setError(
-            error instanceof Error
-              ? error.message
-              : '文件不可用，请刷新文件列表。',
-          );
-      });
-    return () => controller.abort();
-  }, [
-    base,
-    query,
-    props.tenantHeaders,
-    attempt,
-    data,
-    props.dataClient,
-    previewActive,
-    props.workspaceId,
-    props.objectId,
-    props.title,
-    rejectPreview,
-  ]);
+
   if (denied) return <p className={detail.empty}>无权访问</p>;
   const footer = props.deliverable ? (
     <footer className={detail.detailFooter}>
@@ -437,26 +516,39 @@ export function WorkspaceFilePreview(props: {
         <dt>来自对话</dt>
         <dd>
           {props.deliverable.sources.length
-            ? props.deliverable.sources.map((source) => (
-                <button
+            ? props.deliverable.sources.map((sourceItem) => (
+                <Button
                   type="button"
+                  variant="ghost"
+                  size="sm"
                   className={detail.sourceLink}
-                  key={source.sessionId}
-                  onClick={() => props.onSource?.(source.sessionId)}
+                  key={sourceItem.sessionId}
+                  onClick={() => props.onSource?.(sourceItem.sessionId)}
                 >
-                  {source.sessionTitle} ›
-                </button>
+                  {sourceItem.sessionTitle} ›
+                </Button>
               ))
             : '—'}
         </dd>
       </dl>
       <div className={detail.detailActions}>
-        <button type="button" disabled={quoteDisabled} onClick={quote}>
-          <IconPlusOutlineRegular size={18} />
-          引用到对话
-        </button>
-        <button
+        <Button
           type="button"
+          variant="outline"
+          size="sm"
+          className={detail.detailActionButton}
+          startIcon={<IconPlusOutlineRegular size={16} />}
+          disabled={quoteDisabled}
+          onClick={quote}
+        >
+          引用到对话
+        </Button>
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          className={detail.detailActionButton}
+          startIcon={<IconDownloadOutlineRegular size={16} />}
           onClick={() => {
             if (props.dataClient) {
               downloadFile();
@@ -470,34 +562,44 @@ export function WorkspaceFilePreview(props: {
             a.remove();
           }}
         >
-          <IconDownloadOutlineRegular size={18} />
           下载
-        </button>
-        <button
+        </Button>
+        <Button
           type="button"
-          className={detail.favoriteButton}
+          variant="outline"
+          size="sm"
+          className={`${detail.detailActionButton} ${detail.favoriteButton}`}
+          startIcon={
+            <WorkbenchIcon
+              kind="star"
+              filled={props.deliverable.favorite}
+              size={16}
+            />
+          }
           aria-pressed={props.deliverable.favorite}
           disabled={favoriteDisabled}
           onClick={toggleFavorite}
         >
-          <WorkbenchIcon
-            kind="star"
-            filled={props.deliverable.favorite}
-            size={18}
-          />
           {favoriteLabel}
-        </button>
+        </Button>
         {props.onPublish && (
-          <button type="button" disabled={publishDisabled} onClick={publish}>
-            <WorkbenchIcon kind="materials" size={18} />
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            className={detail.detailActionButton}
+            startIcon={<WorkbenchIcon kind="materials" size={16} />}
+            disabled={publishDisabled}
+            onClick={publish}
+          >
             {publicationLabel}
-          </button>
+          </Button>
         )}
       </div>
       {reference.notice && (
-        <p role="status" className={detail.notice}>
+        <StatusNotice className={detail.notice}>
           {reference.notice}
-        </p>
+        </StatusNotice>
       )}
       {reference.pending && (
         <p>
@@ -539,7 +641,7 @@ export function WorkspaceFilePreview(props: {
                 type="button"
                 variant="outline"
                 size="sm"
-                onClick={() => setAttempt((n) => n + 1)}
+                onClick={reloadPreview}
               >
                 重新加载
               </Button>
@@ -575,18 +677,21 @@ export function WorkspaceFilePreview(props: {
         beforeActions={
           publication &&
           audienceLabel && (
-            <div className={detail.publicationNotice}>
+            <StatusNotice className={detail.publicationNotice}>
               <WorkbenchIcon kind="materials" size={18} />
               <span>已添加为企业资料 · {audienceLabel}</span>
               {props.onOpenPublication && (
-                <button
+                <Button
                   type="button"
+                  variant="ghost"
+                  size="sm"
+                  className={detail.publicationNoticeAction}
                   onClick={() => props.onOpenPublication?.(publication)}
                 >
                   查看 ›
-                </button>
+                </Button>
               )}
-            </div>
+            </StatusNotice>
           )
         }
         downloadUrl={props.dataClient ? undefined : downloadUrl}
@@ -670,7 +775,7 @@ export function WorkspaceFilePreview(props: {
             : []),
         ]}
         onAction={(id) => {
-          if (id === 'refresh') setAttempt((n) => n + 1);
+          if (id === 'refresh') reloadPreview();
           if (id === 'source') setSource((v) => !v);
           if (id === 'interactive') {
             setInteractive((value) => !value);
@@ -688,9 +793,7 @@ export function WorkspaceFilePreview(props: {
               variant="outline"
               size="sm"
               onClick={
-                props.metadataError
-                  ? props.onReloadMetadata
-                  : () => setAttempt((n) => n + 1)
+                props.metadataError ? props.onReloadMetadata : reloadPreview
               }
             >
               重新加载

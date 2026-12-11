@@ -2,6 +2,8 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type ReactNode,
@@ -17,13 +19,25 @@ import {
 } from '@allrice/contracts';
 import {
   Button,
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+  IconButton,
+  StatusNotice,
+  Tabs,
+  TabsList,
+  TabsTrigger,
+  useWorkbenchInfiniteQuery,
+  type WorkbenchQueryScope,
+} from '@allrice/ui/workbench';
+import {
   IconPlusOutlineRegular,
   IconLinkOutlineRegular,
   IconEllipsisOutlineRegular,
   IconEditOutlineRegular,
   IconTrashOutlineRegular,
   IconDownloadOutlineRegular,
-  Menu,
   Tooltip,
 } from '@deepseek-ai/dsh-client-ui-primitives';
 import {
@@ -58,6 +72,15 @@ import css from './enterprise-materials-panel.module.css';
 import nativeFiles from './dsh-upstream/files/FilesBody.module.css';
 import { FileRow } from './dsh-upstream/files/FileRow';
 import { formatFileListDate } from '../../lib/chatflow/file-list-date';
+import {
+  ENTERPRISE_MATERIALS_RESOURCE,
+  MATERIAL_PREVIEW_RESOURCE,
+  materialsQueryParams,
+  previewLruForScope,
+  useWorkbenchPanelQueryScope,
+  WORKBENCH_LIST_GC_MS,
+  WORKBENCH_LIST_STALE_MS,
+} from './use-workbench-panel-query-scope';
 
 export type ReferencePublicationOptions = z.infer<
   typeof ReferenceLibraryOptionsSchema
@@ -65,12 +88,16 @@ export type ReferencePublicationOptions = z.infer<
 export type ReferencePublicationManagementAction =
   'audience' | 'revoke' | 'delete';
 type ReferenceLocation = { sourceId: string; revisionId: string };
+type MaterialCursor = z.infer<typeof ReferenceSearchCursorSchema>;
+type MaterialsCatalog = z.infer<typeof MaterialsCatalogSchema>;
+
 const categories = {
   all: '全部',
   company: '全公司',
   departments: '部门',
   mine: '我的',
 } as const;
+type MaterialCategory = keyof typeof categories;
 
 export function EnterpriseMaterialsPanel(props: {
   ownerKey: string;
@@ -80,6 +107,7 @@ export function EnterpriseMaterialsPanel(props: {
   headers: Record<string, string>;
   active: boolean;
   dataClient?: EmployeePanelDataClient;
+  queryScope?: WorkbenchQueryScope;
   readOnly?: boolean;
   initialReference?: ReferenceLocation;
   onUse: (reference: ReferenceDraft) => void;
@@ -93,6 +121,15 @@ export function EnterpriseMaterialsPanel(props: {
 }) {
   const data = useEmployeePanelData(props);
   const identity = `${props.ownerKey}/${props.workspaceId}/${props.viewerId}/${props.sessionId ?? 'draft'}`;
+  const queryScope = useWorkbenchPanelQueryScope({
+    queryScope: props.queryScope,
+    ownerKey: props.ownerKey,
+    workspaceId: props.workspaceId,
+    viewerId: props.viewerId,
+    moduleId: 'enterprise-materials',
+    headers: props.headers,
+    dataClient: data,
+  });
   const download = useEmployeePanelDownload(data, identity, props.active);
   const scopedDownload = !!props.dataClient || !!props.initialReference;
   const current = useRef(identity);
@@ -103,26 +140,12 @@ export function EnterpriseMaterialsPanel(props: {
   active.current = props.active;
   const inputAllowed = useRef(false);
   inputAllowed.current = props.active && !props.readOnly;
-  const [category, setCategory] = useState<keyof typeof categories>('all');
+  const [category, setCategory] = useState<MaterialCategory>('all');
   const [query, setQuery] = useState('');
-  const [page, setPage] = useState<{
-    key: string;
-    cursor: z.infer<typeof ReferenceSearchCursorSchema>;
-  } | null>(null);
+  const [debouncedSearch, setDebouncedSearch] = useState('');
   const [selected, setSelected] = useState<ReferenceLocation | null>(
     props.initialReference ?? null,
   );
-  const [snapshot, setSnapshot] = useState<{
-    key: string;
-    client: EmployeePanelDataClient;
-    value: z.infer<typeof MaterialsCatalogSchema>;
-  } | null>(null);
-  const [status, setStatus] = useState({
-    key: '',
-    loading: false,
-    error: '',
-    denied: false,
-  });
   const [action, setAction] = useState<{
     key: string;
     busy: string;
@@ -136,30 +159,119 @@ export function EnterpriseMaterialsPanel(props: {
     notice: '',
   });
   const [deniedRevisions, setDeniedRevisions] = useState<string[]>([]);
-  const [attempt, setAttempt] = useState(0);
   const operation = useRef<AbortController | null>(null);
   const quoteOperation = useRef<AbortController | null>(null);
   const retryRequests = useRef(new Map<string, string>());
   const list = useRef<HTMLDivElement>(null);
+  const savedScrollTop = useRef(0);
+  const wasActive = useRef(props.active);
   const sourceId = props.initialReference?.sourceId;
   const revisionId = props.initialReference?.revisionId;
   const locatedSourceId =
     selected?.sourceId === sourceId && selected?.revisionId === revisionId
       ? sourceId
       : undefined;
-  const search = query.trim();
-  const filterKey = `${identity}/${category}/${search}/${locatedSourceId ?? ''}`;
-  const cursor = page?.key === filterKey ? page.cursor : undefined;
-  const requestKey = `${filterKey}/${cursor ? JSON.stringify(cursor) : ''}`;
-  const listRequest = useRef({ requestKey, data, attempt });
-  listRequest.current = { requestKey, data, attempt };
-  const reading = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    const trimmed = query.trim();
+    if (!trimmed) {
+      setDebouncedSearch('');
+      return;
+    }
+    const timer = window.setTimeout(() => setDebouncedSearch(trimmed), 180);
+    return () => window.clearTimeout(timer);
+  }, [query]);
+
+  const effectiveCategory: MaterialCategory = locatedSourceId
+    ? 'all'
+    : category;
+  const effectiveSearch = locatedSourceId ? '' : debouncedSearch;
+  const queryParams = useMemo(
+    () =>
+      materialsQueryParams(effectiveCategory, effectiveSearch, locatedSourceId),
+    [effectiveCategory, effectiveSearch, locatedSourceId],
+  );
+
+  const filterIdentity = `${identity}/${effectiveCategory}/${effectiveSearch}/${locatedSourceId ?? ''}`;
+  const prevFilterIdentity = useRef(filterIdentity);
+  useLayoutEffect(() => {
+    if (prevFilterIdentity.current !== filterIdentity) {
+      prevFilterIdentity.current = filterIdentity;
+      savedScrollTop.current = 0;
+      if (list.current) list.current.scrollTop = 0;
+    }
+  }, [filterIdentity]);
+
+  useLayoutEffect(() => {
+    if (props.active && !wasActive.current && list.current) {
+      list.current.scrollTop = savedScrollTop.current;
+    }
+    wasActive.current = props.active;
+  }, [props.active]);
+
+  const materialsQuery = useWorkbenchInfiniteQuery<
+    MaterialsCatalog,
+    MaterialCursor | null
+  >(
+    {
+      resource: ENTERPRISE_MATERIALS_RESOURCE,
+      params: queryParams,
+      initialPageParam: null,
+      getNextPageParam: (lastPage) => lastPage.nextCursor ?? undefined,
+      staleTime: WORKBENCH_LIST_STALE_MS,
+      gcTime: WORKBENCH_LIST_GC_MS,
+      keepPreviousData: true,
+      enabled: props.active && !!props.viewerId,
+      async read(pageParam, signal) {
+        const input = ReferencePublicationQuerySchema.parse({
+          query: effectiveSearch,
+          category: effectiveCategory,
+          limit: 20,
+          ...(locatedSourceId ? { sourceId: locatedSourceId } : {}),
+          ...(pageParam ? { cursor: pageParam } : {}),
+        });
+        try {
+          const value = await data.queryMaterials(
+            { workspaceId: props.workspaceId, query: input },
+            signal,
+          );
+          if (
+            value.viewerId !== props.viewerId ||
+            value.options.workspaceId !== props.workspaceId
+          ) {
+            throw Error('资料加载失败');
+          }
+          return value;
+        } catch (cause) {
+          if (!signal.aborted) {
+            const status = (cause as { status?: number } | null | undefined)
+              ?.status;
+            if (status === 401 || status === 403 || status === 404) {
+              queryScope.evictResource(ENTERPRISE_MATERIALS_RESOURCE);
+            }
+          }
+          throw cause;
+        }
+      },
+    },
+    queryScope,
+  );
+
   const reload = useCallback(() => {
-    setPage(null);
-    setAttempt((n) => n + 1);
-  }, []);
+    if (!queryScope.signal.aborted) {
+      void queryScope
+        .revalidateResource(ENTERPRISE_MATERIALS_RESOURCE, {
+          refetchType: 'active',
+        })
+        .catch(() => {});
+    }
+    if (props.active && props.viewerId) {
+      void materialsQuery.refetch().catch(() => {});
+    }
+  }, [queryScope, props.active, props.viewerId, materialsQuery.refetch]);
+
   const onResourceFailure = useCallback(
-    (cause: unknown) => {
+    (cause: unknown, failedRevisionId?: string) => {
       if (
         !referenceReadDenied(cause) ||
         !active.current ||
@@ -167,11 +279,16 @@ export function EnterpriseMaterialsPanel(props: {
         currentClient.current !== data
       )
         return;
-      reading.current?.abort();
-      setStatus((prior) => ({ ...prior, loading: false }));
-      setSnapshot(null);
+      if (!queryScope.signal.aborted) {
+        queryScope.evictResource(ENTERPRISE_MATERIALS_RESOURCE);
+        if (failedRevisionId) {
+          previewLruForScope(queryScope).delete(
+            MATERIAL_PREVIEW_RESOURCE,
+            failedRevisionId,
+          );
+        }
+      }
       setSelected(null);
-      setPage(null);
       setDeniedRevisions([]);
       setAction((prior) => ({
         ...prior,
@@ -179,8 +296,9 @@ export function EnterpriseMaterialsPanel(props: {
       }));
       if ((cause as { status?: number }).status === 404) reload();
     },
-    [identity, data, reload],
+    [identity, data, queryScope, reload],
   );
+
   const downloadFile = (r: ReferenceRevision) =>
     void download.download(async (signal) => {
       try {
@@ -189,18 +307,32 @@ export function EnterpriseMaterialsPanel(props: {
           signal,
         );
       } catch (cause) {
-        if (!signal.aborted) onResourceFailure(cause);
+        if (!signal.aborted) onResourceFailure(cause, r.revisionId);
         throw cause;
       }
     }, r.fileName);
+
   useEffect(() => {
     setSelected(sourceId && revisionId ? { sourceId, revisionId } : null);
   }, [identity, sourceId, revisionId]);
+
   useEffect(() => {
-    window.addEventListener('allrice:workbench-files-changed', reload);
+    const onChanged = (event: Event) => {
+      const detail = (event as CustomEvent<{ kind?: string }>).detail;
+      if (detail?.kind === 'favorite') return;
+      if (!queryScope.signal.aborted) {
+        void queryScope
+          .revalidateResource(ENTERPRISE_MATERIALS_RESOURCE, {
+            refetchType: 'active',
+          })
+          .catch(() => {});
+      }
+    };
+    window.addEventListener('allrice:workbench-files-changed', onChanged);
     return () =>
-      window.removeEventListener('allrice:workbench-files-changed', reload);
-  }, [reload]);
+      window.removeEventListener('allrice:workbench-files-changed', onChanged);
+  }, [queryScope]);
+
   useEffect(() => {
     setAction((prior) =>
       prior.key === identity
@@ -214,6 +346,7 @@ export function EnterpriseMaterialsPanel(props: {
     );
     return () => operation.current?.abort();
   }, [identity, props.active, data]);
+
   const cancelQuote = useCallback(() => {
     const controller = quoteOperation.current;
     if (!controller) return;
@@ -222,116 +355,54 @@ export function EnterpriseMaterialsPanel(props: {
     if (operation.current === controller)
       setAction((prior) => ({ ...prior, busy: '', quoting: false }));
   }, []);
+
   useEffect(() => {
     if (props.readOnly) cancelQuote();
   }, [props.readOnly, cancelQuote]);
-  useEffect(() => {
-    if (!props.active || !props.viewerId) return;
-    const controller = new AbortController();
-    reading.current = controller;
-    const live = () =>
-      !controller.signal.aborted &&
-      active.current &&
-      current.current === identity &&
-      listRequest.current.data === data &&
-      listRequest.current.requestKey === requestKey &&
-      listRequest.current.attempt === attempt;
-    setStatus({ key: requestKey, loading: true, error: '', denied: false });
-    const input = ReferencePublicationQuerySchema.parse({
-      query: locatedSourceId ? '' : search,
-      category: locatedSourceId ? 'all' : category,
-      limit: 20,
-      ...(locatedSourceId ? { sourceId: locatedSourceId } : {}),
-      ...(cursor ? { cursor } : {}),
-    });
-    const read = () =>
-      void data
-        .queryMaterials(
-          { workspaceId: props.workspaceId, query: input },
-          controller.signal,
-        )
-        .then((value) => {
-          if (!live()) return;
-          if (
-            value.viewerId !== props.viewerId ||
-            value.options.workspaceId !== props.workspaceId
-          )
-            throw Error('资料加载失败');
-          const denied =
-            !!locatedSourceId &&
-            !value.references.some(
-              (r) =>
-                r.sourceId === locatedSourceId && r.revisionId === revisionId,
-            );
-          setSnapshot((prior) => ({
-            key: filterKey,
-            client: data,
-            value:
-              cursor && prior?.key === filterKey && prior.client === data
-                ? {
-                    ...value,
-                    references: [
-                      ...new Map(
-                        [...prior.value.references, ...value.references].map(
-                          (r) => [r.revisionId, r],
-                        ),
-                      ).values(),
-                    ],
-                    matches: [
-                      ...new Map(
-                        [...prior.value.matches, ...value.matches].map(
-                          (match) => [match.revisionId, match],
-                        ),
-                      ).values(),
-                    ],
-                  }
-                : value,
-          }));
-          setStatus({ key: requestKey, loading: false, error: '', denied });
-        })
-        .catch((cause) => {
-          if (!live()) return;
-          setSnapshot(null);
-          setStatus({
-            key: requestKey,
-            loading: false,
-            error: '资料加载失败',
-            denied:
-              !!locatedSourceId &&
-              [401, 403, 404].includes(
-                (cause as { status?: number }).status ?? 0,
-              ),
-          });
-        });
-    if (!search || cursor || locatedSourceId) {
-      read();
-      return () => controller.abort();
-    }
-    const timer = window.setTimeout(read, 180);
-    return () => {
-      window.clearTimeout(timer);
-      controller.abort();
+
+  const catalog = useMemo<MaterialsCatalog | null>(() => {
+    if (materialsQuery.error) return null;
+    const pages = materialsQuery.data?.pages;
+    if (!pages?.length) return null;
+    const latest = pages[pages.length - 1]!;
+    return {
+      ...latest,
+      references: [
+        ...new Map(
+          pages.flatMap((p) => p.references).map((r) => [r.revisionId, r]),
+        ).values(),
+      ],
+      matches: [
+        ...new Map(
+          pages
+            .flatMap((p) => p.matches)
+            .map((match) => [match.revisionId, match]),
+        ).values(),
+      ],
     };
-  }, [
-    identity,
-    requestKey,
-    filterKey,
-    search,
-    category,
-    cursor,
-    props.active,
-    props.viewerId,
-    props.workspaceId,
-    locatedSourceId,
-    revisionId,
-    attempt,
-    data,
-  ]);
-  const catalog =
-    snapshot?.key === filterKey && snapshot.client === data
-      ? snapshot.value
-      : null;
-  const visibleStatus = status.key === requestKey ? status : null;
+  }, [materialsQuery.data, materialsQuery.error]);
+
+  const queryDenied = useMemo(() => {
+    if (!locatedSourceId) return false;
+    if (materialsQuery.error) {
+      return [401, 403, 404].includes(
+        (materialsQuery.error as { status?: number }).status ?? 0,
+      );
+    }
+    if (catalog) {
+      return !catalog.references.some(
+        (r) => r.sourceId === locatedSourceId && r.revisionId === revisionId,
+      );
+    }
+    return false;
+  }, [locatedSourceId, revisionId, materialsQuery.error, catalog]);
+
+  const queryError = materialsQuery.error && !queryDenied ? '资料加载失败' : '';
+  const loading =
+    props.active &&
+    ((!catalog && !queryError && !queryDenied && materialsQuery.isFetching) ||
+      materialsQuery.isFetchingNextPage);
+
   const activeAction = action.key === identity ? action : null;
   const reference = selected
     ? catalog?.references.find(
@@ -367,6 +438,7 @@ export function EnterpriseMaterialsPanel(props: {
     !!activeAction?.busy ||
     r.status !== 'active' ||
     r.processing !== 'ready';
+
   async function quote(r: ReferenceRevision) {
     if (quoteDisabled(r) || !props.active || !props.viewerId) return;
     operation.current?.abort();
@@ -415,7 +487,7 @@ export function EnterpriseMaterialsPanel(props: {
       if (cause instanceof ReferenceSelectionUnavailableError) {
         setDeniedRevisions((ids) => [...new Set([...ids, r.revisionId])]);
         setSelected(null);
-      } else onResourceFailure(cause);
+      } else onResourceFailure(cause, r.revisionId);
       setAction({
         key: identity,
         busy: '',
@@ -426,6 +498,7 @@ export function EnterpriseMaterialsPanel(props: {
       if (quoteOperation.current === controller) quoteOperation.current = null;
     }
   }
+
   async function copy(r: ReferenceRevision) {
     try {
       await navigator.clipboard.writeText(
@@ -453,6 +526,7 @@ export function EnterpriseMaterialsPanel(props: {
         }));
     }
   }
+
   async function retry(r: ReferenceRevision) {
     if (props.readOnly) return;
     if (
@@ -465,10 +539,10 @@ export function EnterpriseMaterialsPanel(props: {
     operation.current?.abort();
     const controller = new AbortController();
     operation.current = controller;
-    const requestKey = `${identity}/${r.sourceId}/${r.revision}`;
+    const retryKey = `${identity}/${r.sourceId}/${r.revision}`;
     const requestId =
-      retryRequests.current.get(requestKey) ?? crypto.randomUUID();
-    retryRequests.current.set(requestKey, requestId);
+      retryRequests.current.get(retryKey) ?? crypto.randomUUID();
+    retryRequests.current.set(retryKey, requestId);
     setAction({ key: identity, busy: r.revisionId, error: '', notice: '' });
     try {
       await data.changeSource(
@@ -486,7 +560,7 @@ export function EnterpriseMaterialsPanel(props: {
       if (controller.signal.aborted || current.current !== identity) return;
       // A later processing failure is a new user retry, while an unconfirmed
       // transport keeps the same key above until its receipt is received.
-      retryRequests.current.delete(requestKey);
+      retryRequests.current.delete(retryKey);
       setAction({ key: identity, busy: '', error: '', notice: '' });
       reload();
     } catch (cause) {
@@ -500,12 +574,14 @@ export function EnterpriseMaterialsPanel(props: {
         });
     }
   }
+
   const manage = (
     r: ReferenceRevision,
     kind: ReferencePublicationManagementAction,
   ) => {
     if (catalog && canManage(r)) props.onManage?.(r, kind, catalog.options);
   };
+
   const iconAction = (
     label: string,
     icon: ReactNode,
@@ -514,69 +590,90 @@ export function EnterpriseMaterialsPanel(props: {
     className?: string,
     quoteControl = false,
   ) => {
-    const buttonProps = {
-      'aria-label': label,
-      onClick,
-      disabled,
-      children: icon,
-    };
     return (
       <Tooltip label={label} side="bottom" portal>
         <span data-reference-quote={quoteControl || undefined}>
           {className ? (
-            <Button
-              {...buttonProps}
+            <IconButton
+              aria-label={label}
+              onClick={onClick}
+              disabled={disabled}
               size="sm"
+              variant="ghost"
               type="button"
-              className={`${className} ${files.iconAction}`}
-            />
+              className={`${className} ${files.iconAction} ${files.rowIconButton}`}
+            >
+              {icon}
+            </IconButton>
           ) : (
-            <DocumentToolbarButton {...buttonProps} />
+            <DocumentToolbarButton
+              aria-label={label}
+              onClick={onClick}
+              disabled={disabled}
+            >
+              {icon}
+            </DocumentToolbarButton>
           )}
         </span>
       </Tooltip>
     );
   };
+
   const management = (r: ReferenceRevision) =>
     canManage(r) && props.onManage ? (
       <section className={css.management}>
         <p>管理（只有你能看到）</p>
         <div className={files.detailActions}>
-          <button type="button" onClick={() => manage(r, 'audience')}>
-            编辑资料
-          </button>
-          <button
+          <Button
             type="button"
-            className={css.destructive}
+            variant="outline"
+            size="sm"
+            className={files.detailActionButton}
+            onClick={() => manage(r, 'audience')}
+          >
+            编辑资料
+          </Button>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            tone="danger"
+            className={files.detailActionButton}
             onClick={() =>
               manage(r, r.publication!.origin === 'file' ? 'revoke' : 'delete')
             }
           >
             {r.publication!.origin === 'file' ? '撤销资料' : '删除资料'}
-          </button>
+          </Button>
         </div>
       </section>
     ) : null;
-  if (!props.active) return null;
-  if (visibleStatus?.denied)
+
+  if (queryDenied)
     return (
-      <section className={files.empty} aria-label="企业资料">
+      <section
+        className={files.empty}
+        aria-label="企业资料"
+        hidden={!props.active || undefined}
+      >
         <p>无权访问</p>
       </section>
     );
+
   const actionError = activeAction?.error || download.error;
   return (
     <section
       className={`${files.panel} ${css.panel} ${reference ? css.detail : ''}`}
       aria-label="企业资料"
+      hidden={!props.active || undefined}
     >
       {!reference && actionError && (
         <WorkbenchPanelAlert>{actionError}</WorkbenchPanelAlert>
       )}
       {activeAction?.notice && (
-        <div className={css.toast} role="status">
+        <StatusNotice className={css.noticeBar}>
           {activeAction.notice}
-        </div>
+        </StatusNotice>
       )}
       {reference ? (
         <>
@@ -595,8 +692,11 @@ export function EnterpriseMaterialsPanel(props: {
             headers={props.headers}
             active={props.active}
             dataClient={props.dataClient}
+            queryScope={queryScope}
             scopedDownload={scopedDownload}
-            onReadFailure={onResourceFailure}
+            onReadFailure={(cause) =>
+              onResourceFailure(cause, reference.revisionId)
+            }
             material={{
               purpose: reference.purpose,
               quickActions: (
@@ -664,6 +764,7 @@ export function EnterpriseMaterialsPanel(props: {
                             type="button"
                             variant="outline"
                             size="sm"
+                            className={css.failureAction}
                             disabled={!!activeAction?.busy}
                             onClick={() => void retry(reference)}
                           >
@@ -688,32 +789,44 @@ export function EnterpriseMaterialsPanel(props: {
                     </dd>
                   </dl>
                   <div className={files.detailActions}>
-                    <button
+                    <Button
                       type="button"
+                      variant="outline"
+                      size="sm"
+                      className={files.detailActionButton}
+                      startIcon={<IconPlusOutlineRegular size={16} />}
                       disabled={quoteDisabled(reference)}
                       onClick={() => void quote(reference)}
                     >
-                      <IconPlusOutlineRegular size={18} />
                       引用到对话
-                    </button>
+                    </Button>
                     {scopedDownload ? (
-                      <button
+                      <Button
                         type="button"
+                        variant="outline"
+                        size="sm"
+                        className={files.detailActionButton}
+                        startIcon={<IconDownloadOutlineRegular size={16} />}
                         onClick={() => downloadFile(reference)}
                       >
-                        <IconDownloadOutlineRegular size={18} />
                         下载
-                      </button>
+                      </Button>
                     ) : (
                       <a href={downloadUrl(reference)} download>
                         <IconDownloadOutlineRegular size={18} />
                         下载
                       </a>
                     )}
-                    <button type="button" onClick={() => void copy(reference)}>
-                      <IconLinkOutlineRegular size={18} />
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      className={files.detailActionButton}
+                      startIcon={<IconLinkOutlineRegular size={16} />}
+                      onClick={() => void copy(reference)}
+                    >
                       复制链接
-                    </button>
+                    </Button>
                   </div>
                   {management(reference)}
                 </footer>
@@ -730,43 +843,53 @@ export function EnterpriseMaterialsPanel(props: {
               placeholder="查找资料（文件名、用途、正文）"
               maxLength={referenceSearchPolicy.maximumQueryCharacters}
               value={query}
-              onChange={(event) => {
-                setQuery(event.target.value);
-                setPage(null);
-              }}
+              onChange={(event) => setQuery(event.target.value)}
             />
             {props.onUpload && catalog?.options.writable && (
-              <button
+              <Button
                 type="button"
+                variant="outline"
+                size="sm"
+                className={css.uploadButton}
+                startIcon={<WorkbenchFileIcon kind="upload" />}
                 onClick={() => props.onUpload?.(catalog.options)}
               >
-                <WorkbenchFileIcon kind="upload" />
                 上传
-              </button>
+              </Button>
             )}
           </div>
-          <div className={files.tabs} aria-label="资料范围">
-            {Object.entries(categories).map(([value, label]) => (
-              <button
-                type="button"
-                key={value}
-                aria-pressed={category === value}
-                onClick={() => {
-                  setCategory(value as keyof typeof categories);
-                  setPage(null);
-                }}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
-          {visibleStatus?.error ? (
+          <Tabs
+            value={category}
+            onValueChange={(value) => {
+              if (
+                value === 'all' ||
+                value === 'company' ||
+                value === 'departments' ||
+                value === 'mine'
+              ) {
+                setCategory(value);
+              }
+            }}
+          >
+            <TabsList className={files.tabsList} aria-label="资料范围">
+              {Object.entries(categories).map(([value, label]) => (
+                <TabsTrigger
+                  key={value}
+                  value={value}
+                  className={files.tabTrigger}
+                >
+                  {label}
+                </TabsTrigger>
+              ))}
+            </TabsList>
+          </Tabs>
+          {queryError ? (
             <WorkbenchPanelAlert>
               资料加载失败{' '}
               <Button
                 type="button"
                 variant="outline"
-                size="sm"
+                size="xs"
                 onClick={reload}
               >
                 重新加载
@@ -778,17 +901,21 @@ export function EnterpriseMaterialsPanel(props: {
             <div
               className={nativeFiles.body}
               ref={list}
-              aria-busy={visibleStatus?.loading}
+              aria-busy={loading}
               onScroll={() => {
                 const node = list.current;
+                if (!node) return;
+                savedScrollTop.current = node.scrollTop;
                 if (
-                  node &&
+                  props.active &&
                   node.scrollHeight - node.scrollTop - node.clientHeight < 80 &&
-                  catalog.nextCursor &&
-                  !visibleStatus?.loading &&
-                  !visibleStatus?.error
-                )
-                  setPage({ key: filterKey, cursor: catalog.nextCursor });
+                  materialsQuery.hasNextPage &&
+                  !materialsQuery.isFetchingNextPage &&
+                  !loading &&
+                  !queryError
+                ) {
+                  void materialsQuery.fetchNextPage();
+                }
               }}
             >
               {catalog.references
@@ -853,6 +980,7 @@ export function EnterpriseMaterialsPanel(props: {
                             true,
                           )}
                           <MaterialMenu
+                            active={props.active}
                             reference={r}
                             downloadUrl={downloadUrl(r)}
                             onDownload={
@@ -864,7 +992,7 @@ export function EnterpriseMaterialsPanel(props: {
                                 ? (kind) => manage(r, kind)
                                 : undefined
                             }
-                            className={nativeFiles.tool}
+                            className={`${nativeFiles.tool} ${files.rowIconButton}`}
                             iconSize={15}
                           />
                         </>
@@ -883,9 +1011,7 @@ export function EnterpriseMaterialsPanel(props: {
                   </p>
                 </div>
               )}
-              {visibleStatus?.loading && (
-                <WorkbenchListLoading label="正在读取企业资料" />
-              )}
+              {loading && <WorkbenchListLoading label="正在读取企业资料" />}
             </div>
           )}
         </>
@@ -908,6 +1034,7 @@ function MarkedExcerpt({ content, query }: { content: string; query: string }) {
 }
 
 function MaterialMenu(props: {
+  active: boolean;
   reference: ReferenceRevision;
   downloadUrl: string;
   onDownload?: () => void;
@@ -917,56 +1044,74 @@ function MaterialMenu(props: {
   onManage?: (action: ReferencePublicationManagementAction) => void;
 }) {
   const [open, setOpen] = useState(false);
+  useEffect(() => {
+    if (!props.active && open) setOpen(false);
+  }, [props.active, open]);
   const withdrawal =
     props.reference.publication!.origin === 'file' ? 'revoke' : 'delete';
   return (
-    <Menu
-      open={open}
-      anchor={
-        <Tooltip label="更多操作" side="bottom" disabled={open} portal>
-          <button
-            type="button"
-            className={props.className ?? css.menuButton}
-            aria-label={`资料选项 ${props.reference.fileName}`}
-            aria-haspopup="menu"
-            aria-expanded={open}
-            onClick={() => setOpen(!open)}
-          >
-            <IconEllipsisOutlineRegular size={props.iconSize ?? 20} />
-          </button>
-        </Tooltip>
-      }
-      items={[
-        { id: 'download', label: '下载' },
-        { id: 'copy', label: '复制链接' },
-        ...(props.onManage
-          ? [
-              { id: 'audience', label: '编辑资料' },
-              {
-                id: withdrawal,
-                label: withdrawal === 'revoke' ? '撤销资料' : '删除资料',
-              },
-            ]
-          : []),
-      ]}
-      onClose={() => setOpen(false)}
-      onSelect={(id) => {
-        setOpen(false);
-        if (id === 'copy') props.onCopy();
-        else if (id === 'download') {
-          if (props.onDownload) {
-            props.onDownload();
-            return;
-          }
-          const link = document.createElement('a');
-          link.href = props.downloadUrl;
-          link.download = props.reference.fileName;
-          link.click();
-        } else if (id === 'audience' || id === 'revoke' || id === 'delete')
-          props.onManage?.(id);
-      }}
-      align="end"
-      portal
-    />
+    <DropdownMenu open={props.active && open} onOpenChange={setOpen}>
+      <Tooltip label="更多操作" side="bottom" disabled={open} portal>
+        <span>
+          <DropdownMenuTrigger
+            render={
+              <IconButton
+                variant="ghost"
+                size="sm"
+                className={props.className ?? css.menuButton}
+                aria-label={`资料选项 ${props.reference.fileName}`}
+              >
+                <IconEllipsisOutlineRegular size={props.iconSize ?? 20} />
+              </IconButton>
+            }
+          />
+        </span>
+      </Tooltip>
+      <DropdownMenuContent align="end">
+        <DropdownMenuItem
+          onClick={() => {
+            setOpen(false);
+            if (props.onDownload) {
+              props.onDownload();
+              return;
+            }
+            const link = document.createElement('a');
+            link.href = props.downloadUrl;
+            link.download = props.reference.fileName;
+            link.click();
+          }}
+        >
+          下载
+        </DropdownMenuItem>
+        <DropdownMenuItem
+          onClick={() => {
+            setOpen(false);
+            props.onCopy();
+          }}
+        >
+          复制链接
+        </DropdownMenuItem>
+        {props.onManage && (
+          <>
+            <DropdownMenuItem
+              onClick={() => {
+                setOpen(false);
+                props.onManage?.('audience');
+              }}
+            >
+              编辑资料
+            </DropdownMenuItem>
+            <DropdownMenuItem
+              onClick={() => {
+                setOpen(false);
+                props.onManage?.(withdrawal);
+              }}
+            >
+              {withdrawal === 'revoke' ? '撤销资料' : '删除资料'}
+            </DropdownMenuItem>
+          </>
+        )}
+      </DropdownMenuContent>
+    </DropdownMenu>
   );
 }

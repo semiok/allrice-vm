@@ -1,4 +1,5 @@
 import type { ComponentProps } from 'react';
+import type { WorkbenchDeliverable } from '@allrice/contracts';
 import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client';
 import type { SessionIdOf } from '@deepseek-ai/dsh-client-ui-slots';
 import type { EnterpriseMaterialsPanel } from '../../../apps/web/app/chatflow/enterprise-materials-panel';
@@ -45,7 +46,11 @@ export interface EmployeePanelsSnapshot {
   readonly publicationManagement?: ReferencePublicationScope;
   readonly materials: Omit<Materials, 'active' | 'onUse'>;
   readonly files: Omit<Files, 'active' | 'onUse'>;
-  readonly filePreview?: { readonly objectId: string; close(): void };
+  readonly filePreview?: {
+    readonly objectId: string;
+    readonly initialDeliverable?: WorkbenchDeliverable;
+    close(): void;
+  };
   readonly experience?:
     | Omit<Memory, 'active'>
     | {

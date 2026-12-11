@@ -123,10 +123,30 @@ export function WorkbenchEntries(props: {
   schedule?: boolean;
   onSchedule?: () => void;
   onOpen: (kind: WorkbenchModule) => void;
+  onPrefetch?: (kind: WorkbenchModule) => void;
   onToggle: () => void;
   entryRef?: Ref<HTMLButtonElement>;
   showToggle?: boolean;
 }) {
+  const prefetchTimer = useRef<number | undefined>(undefined);
+  const cancelPrefetch = useCallback(() => {
+    if (prefetchTimer.current !== undefined) {
+      window.clearTimeout(prefetchTimer.current);
+      prefetchTimer.current = undefined;
+    }
+  }, []);
+  const schedulePrefetch = useCallback(
+    (kind: WorkbenchModule) => {
+      cancelPrefetch();
+      if (!props.onPrefetch) return;
+      prefetchTimer.current = window.setTimeout(() => {
+        prefetchTimer.current = undefined;
+        props.onPrefetch?.(kind);
+      }, 80);
+    },
+    [cancelPrefetch, props.onPrefetch],
+  );
+  useEffect(() => cancelPrefetch, [cancelPrefetch]);
   return (
     <div className={css.entries} aria-label="工作台入口">
       {(
@@ -147,7 +167,15 @@ export function WorkbenchEntries(props: {
               className={`${css.entry} ${css[kind]}`}
               aria-pressed={props.open && props.selected === kind}
               aria-label={`${moduleLabels[kind]}${memoryPending ? '，有待确认记忆' : props.counts[kind] ? `，${props.counts[kind]} 项新增` : ''}`}
-              onClick={() => props.onOpen(kind)}
+              onPointerEnter={() => schedulePrefetch(kind)}
+              onPointerLeave={cancelPrefetch}
+              onFocus={() => schedulePrefetch(kind)}
+              onBlur={cancelPrefetch}
+              onPointerDown={cancelPrefetch}
+              onClick={() => {
+                cancelPrefetch();
+                props.onOpen(kind);
+              }}
             >
               <WorkbenchIcon kind={kind} />
               {memoryPending ? (

@@ -2,12 +2,19 @@
 
 import { memo, useMemo, useState, type ReactNode } from 'react';
 import {
+  Button,
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from '@allrice/ui/workbench';
+import {
   CodeBlock,
   FileTypeIcon,
   IconDownloadOutlineRegular,
   IconEllipsisOutlineRegular,
   IconRefreshOutlineRegular,
-  Menu,
   PathLabel,
   Tooltip,
   languageForPath,
@@ -106,35 +113,43 @@ export function DocumentToolbar(props: {
         </Tooltip>
         {props.trailingActions}
         {hasMenuActions && (
-          <Menu
-            open={open}
-            anchor={
-              <Tooltip
-                label="更多文件操作"
-                side="bottom"
-                delayMs={500}
-                disabled={open}
-                portal
-              >
-                <DocumentToolbarButton
-                  aria-label="更多文件操作"
-                  aria-haspopup="menu"
-                  aria-expanded={open}
-                  onClick={() => setOpen(!open)}
-                >
-                  <IconEllipsisOutlineRegular size={16} />
-                </DocumentToolbarButton>
-              </Tooltip>
-            }
-            items={menuActions}
-            onSelect={(id) => {
-              setOpen(false);
-              props.onAction(id);
-            }}
-            onClose={() => setOpen(false)}
-            align="end"
-            portal
-          />
+          <DropdownMenu open={open} onOpenChange={setOpen}>
+            <Tooltip
+              label="更多文件操作"
+              side="bottom"
+              delayMs={500}
+              disabled={open}
+              portal
+            >
+              <span>
+                <DropdownMenuTrigger
+                  render={
+                    <DocumentToolbarButton aria-label="更多文件操作">
+                      <IconEllipsisOutlineRegular size={16} />
+                    </DocumentToolbarButton>
+                  }
+                />
+              </span>
+            </Tooltip>
+            <DropdownMenuContent align="end">
+              {menuActions.map((action, index) =>
+                'label' in action ? (
+                  <DropdownMenuItem
+                    key={action.id}
+                    disabled={action.disabled}
+                    onClick={() => {
+                      setOpen(false);
+                      props.onAction(action.id);
+                    }}
+                  >
+                    {action.label}
+                  </DropdownMenuItem>
+                ) : (
+                  <DropdownMenuSeparator key={`sep-${index}`} />
+                ),
+              )}
+            </DropdownMenuContent>
+          </DropdownMenu>
         )}
       </div>
     </header>
@@ -198,8 +213,11 @@ export const DocumentText = memo(function DocumentText(props: {
     >
       {paginated && (
         <nav className={styles.pagination} aria-label="文本分页">
-          <button
+          <Button
             type="button"
+            variant="outline"
+            size="sm"
+            className={styles.pageButton}
             disabled={
               props.pagination?.busy || (!index && !props.pagination?.previous)
             }
@@ -210,10 +228,13 @@ export const DocumentText = memo(function DocumentText(props: {
             }
           >
             上一页
-          </button>
+          </Button>
           <span>第 {(props.pagination?.firstPage ?? 1) + index} 页</span>
-          <button
+          <Button
             type="button"
+            variant="outline"
+            size="sm"
+            className={styles.pageButton}
             disabled={
               props.pagination?.busy ||
               (index === pages.length - 1 && !props.pagination?.next)
@@ -225,7 +246,7 @@ export const DocumentText = memo(function DocumentText(props: {
             }
           >
             {props.pagination?.busy ? '正在加载…' : '下一页'}
-          </button>
+          </Button>
         </nav>
       )}
       {search && !props.source ? (

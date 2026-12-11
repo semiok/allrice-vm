@@ -2,7 +2,7 @@
 
 import { NativeImagePages } from './native-image-preview';
 import type { OfficePreview as Preview } from '@allrice/contracts';
-import styles from './workbench.module.css';
+import styles from './document-canvas.module.css';
 
 export function OfficePreview({ preview }: { preview: Preview }) {
   return (

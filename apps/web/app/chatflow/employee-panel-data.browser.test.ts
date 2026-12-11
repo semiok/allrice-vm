@@ -1340,7 +1340,7 @@ suite(
           ).toBe(uid(3));
           await screenshot('files-list');
           await root(page)
-            .getByRole('button', { name: '我的收藏', exact: true })
+            .getByRole('tab', { name: '我的收藏', exact: true })
             .click();
           await root(page)
             .getByText('销售复盘与行动清单.md', { exact: true })
@@ -1358,7 +1358,7 @@ suite(
           await screenshot('files-favorites');
 
           await root(page)
-            .getByRole('button', { name: '全部', exact: true })
+            .getByRole('tab', { name: '全部', exact: true })
             .click();
           await root(page)
             .getByRole('combobox', { name: '按员工筛选' })

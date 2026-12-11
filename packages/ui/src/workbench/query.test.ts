@@ -647,9 +647,131 @@ describe('workbench query authority', () => {
       expect(scope.getData('document-preview', 'rev-5')).toBe('content-5');
       expect(scope.getData('document-preview', 'rev-6')).toBeUndefined();
       expect(scope.getData('document-preview', 'rev-21')).toBe('content-21');
+
+      expect(lru.has('document-preview', 'rev-21')).toBe(true);
+      lru.delete('document-preview', 'rev-21');
+      expect(lru.has('document-preview', 'rev-21')).toBe(false);
+      expect(scope.getData('document-preview', 'rev-21')).toBeUndefined();
+      expect(lru.size()).toBe(15);
     } finally {
       document.dispose();
       mounted.mockRestore();
+    }
+  });
+
+  it('supports prefetchInfinite, cross-param setResourceData with atomic rollback, and revalidateResource', async () => {
+    const document = createWorkbenchQueryDocument(
+      identity,
+      new AbortController().signal,
+    );
+    try {
+      const scope = document.openWorkspaceScope(
+        { workspaceId: 'workspace-1', moduleId: 'workbench-files' },
+        document.signal,
+      );
+      type Page = {
+        items: Array<{ id: string; favorite: boolean }>;
+        nextCursor: string | null;
+      };
+      const allPage1: Page = {
+        items: [{ id: 'obj-1', favorite: false }],
+        nextCursor: 'c-2',
+      };
+      const favPage1: Page = { items: [], nextCursor: null };
+
+      await scope.prefetchInfinite<Page, string | null>({
+        resource: 'deliverables',
+        params: ['all', '', 'updated_desc'],
+        initialPageParam: null,
+        getNextPageParam: (page) => page.nextCursor ?? undefined,
+        staleTime: 30_000,
+        read: async () => allPage1,
+      });
+      await scope.prefetchInfinite<Page, string | null>({
+        resource: 'deliverables',
+        params: ['favorite', '', 'updated_desc'],
+        initialPageParam: null,
+        getNextPageParam: (page) => page.nextCursor ?? undefined,
+        staleTime: 30_000,
+        read: async () => favPage1,
+      });
+
+      const batch = await scope.setResourceData<{
+        pages: Page[];
+        pageParams: Array<string | null>;
+      }>('deliverables', (previous, params) => {
+        const filter = params[0];
+        if (filter === 'favorite') {
+          return {
+            ...previous,
+            pages: [
+              {
+                items: [{ id: 'obj-1', favorite: true }],
+                nextCursor: previous.pages[0]?.nextCursor ?? null,
+              },
+              ...previous.pages.slice(1),
+            ],
+          };
+        }
+        return {
+          ...previous,
+          pages: previous.pages.map((page) => ({
+            ...page,
+            items: page.items.map((item) =>
+              item.id === 'obj-1' ? { ...item, favorite: true } : item,
+            ),
+          })),
+        };
+      });
+
+      const allAfter = scope.getData<{ pages: Page[] }>(
+        'deliverables',
+        'all',
+        '',
+        'updated_desc',
+      );
+      const favAfter = scope.getData<{ pages: Page[] }>(
+        'deliverables',
+        'favorite',
+        '',
+        'updated_desc',
+      );
+      expect(allAfter?.pages[0]?.items[0]?.favorite).toBe(true);
+      expect(favAfter?.pages[0]?.items).toEqual([
+        { id: 'obj-1', favorite: true },
+      ]);
+
+      await batch.rollback();
+      const allRolledBack = scope.getData<{ pages: Page[] }>(
+        'deliverables',
+        'all',
+        '',
+        'updated_desc',
+      );
+      const favRolledBack = scope.getData<{ pages: Page[] }>(
+        'deliverables',
+        'favorite',
+        '',
+        'updated_desc',
+      );
+      expect(allRolledBack?.pages[0]?.items[0]?.favorite).toBe(false);
+      expect(favRolledBack?.pages[0]?.items).toEqual([]);
+
+      await scope.revalidateResource('deliverables', { refetchType: 'active' });
+      // Data remains visible (not evicted) until active refetch completes.
+      expect(
+        scope.getData('deliverables', 'all', '', 'updated_desc'),
+      ).toBeDefined();
+
+      scope.evictResource('deliverables');
+      expect(
+        scope.getData('deliverables', 'all', '', 'updated_desc'),
+      ).toBeUndefined();
+      expect(
+        scope.getData('deliverables', 'favorite', '', 'updated_desc'),
+      ).toBeUndefined();
+    } finally {
+      document.dispose();
     }
   });
 });

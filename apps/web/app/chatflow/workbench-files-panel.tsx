@@ -1,5 +1,12 @@
 'use client';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import { SelectField } from '../../components/select-field';
 import { SearchField } from '../../components/search-field';
 import {
@@ -9,9 +16,21 @@ import {
   type WorkbenchDeliverable,
 } from '@allrice/contracts';
 import {
-  Menu,
-  IconEllipsisOutlineRegular,
   Button,
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+  IconButton,
+  StatusNotice,
+  Tabs,
+  TabsList,
+  TabsTrigger,
+  useWorkbenchInfiniteQuery,
+  type WorkbenchQueryScope,
+} from '@allrice/ui/workbench';
+import {
+  IconEllipsisOutlineRegular,
   IconPlusOutlineRegular,
   Tooltip,
 } from '@deepseek-ai/dsh-client-ui-primitives';
@@ -32,9 +51,23 @@ import nativeFiles from './dsh-upstream/files/FilesBody.module.css';
 import { FileRow } from './dsh-upstream/files/FileRow';
 import { formatFileListDate } from '../../lib/chatflow/file-list-date';
 import { useReferencePublicationOptions } from './use-reference-publication-options';
+import {
+  deliverablesQueryParams,
+  getPendingDeliverableFavorites,
+  useWorkbenchPanelQueryScope,
+  WORKBENCH_FILE_DETAIL_RESOURCE,
+  WORKBENCH_FILES_RESOURCE,
+  WORKBENCH_LIST_GC_MS,
+  WORKBENCH_LIST_STALE_MS,
+  type DeliverableDetailCacheEntry,
+} from './use-workbench-panel-query-scope';
+
+type FileCategory = 'all' | 'artifact' | 'upload' | 'favorite';
+
 function message(error: unknown) {
   return error instanceof Error ? error.message : '操作未完成，请重试。';
 }
+
 export function WorkbenchFilesPanel(props: {
   workspaceId: string;
   ownerKey: string;
@@ -46,6 +79,7 @@ export function WorkbenchFilesPanel(props: {
   headers: Record<string, string>;
   active: boolean;
   dataClient?: EmployeePanelDataClient;
+  queryScope?: WorkbenchQueryScope;
   initialCategory?: 'all' | 'artifact' | 'reference';
   readOnly?: boolean;
   onOpen: (file: WorkbenchFile) => void;
@@ -55,9 +89,19 @@ export function WorkbenchFilesPanel(props: {
   onPublish?: (file: WorkbenchDeliverable) => void;
 }) {
   const data = useEmployeePanelData(props);
+  const queryScope = useWorkbenchPanelQueryScope({
+    queryScope: props.queryScope,
+    ownerKey: props.ownerKey,
+    workspaceId: props.workspaceId,
+    viewerId: props.viewerId,
+    moduleId: 'workbench-files',
+    headers: props.headers,
+    dataClient: data,
+  });
   const download = useEmployeePanelDownload(data, props.ownerKey, props.active);
   const publicationOptions = useReferencePublicationOptions({
     ...props,
+    queryScope,
     active: props.active && !!props.onPublish,
   }).options;
   const employeeScope = `${props.ownerKey}/${props.currentEmployee?.id ?? ''}`;
@@ -70,126 +114,237 @@ export function WorkbenchFilesPanel(props: {
       ? employeeChoice.id
       : (props.currentEmployee?.id ?? '');
   const [query, setQuery] = useState('');
-  const [category, setCategory] = useState<
-    'all' | 'artifact' | 'upload' | 'favorite'
-  >(props.initialCategory === 'artifact' ? 'artifact' : 'all');
-  const [revision, setRevision] = useState(0);
-  const employeeId = category === 'favorite' ? '' : selectedEmployeeId;
-  const [page, setPage] = useState<{ key: string; cursor: string } | null>(
-    null,
+  const [debouncedQuery, setDebouncedQuery] = useState('');
+  const [category, setCategory] = useState<FileCategory>(
+    props.initialCategory === 'artifact' ? 'artifact' : 'all',
   );
-  const [snapshot, setSnapshot] = useState<{
-    key: string;
-    client: EmployeePanelDataClient;
-    value: WorkbenchDeliverablesActionsCatalog;
-  } | null>(null);
-  const [status, setStatus] = useState({ key: '', loading: false, error: '' });
+  const [linkRevision, setLinkRevision] = useState(0);
   const [linkStatus, setLinkStatus] = useState<{
     scope: string;
     denied: boolean;
     error: string;
   } | null>(null);
   const list = useRef<HTMLDivElement>(null);
-  const params = new URLSearchParams({
-    workspaceId: props.workspaceId,
-    view: 'deliverables',
-    category,
-    ...(employeeId ? { employeeInstanceId: employeeId } : {}),
-    ...(query.trim() ? { query: query.trim() } : {}),
-  });
-  const request = params.toString(),
-    key = `${props.ownerKey}/${request}`;
-  if (page && page.key !== key) setPage(null);
-  const cursor = page?.key === key ? page.cursor : null;
-  const catalog =
-    snapshot?.key === key && snapshot.client === data ? snapshot.value : null;
-  const error = status.key === key ? status.error : '';
-  const loading =
-    (props.active && !catalog && !error) ||
-    (status.key === key && status.loading);
-  const referenceActions = useWorkbenchFileReference(props);
-  const favorite = useWorkbenchFileFavorite(props);
-  const reload = useCallback(() => setRevision((n) => n + 1), []);
+  const savedScrollTop = useRef(0);
+  const wasActive = useRef(props.active);
+  const needsRead = useRef(true);
+  const prevRefreshKey = useRef(props.refreshKey);
+  const prevOwnerKey = useRef(props.ownerKey);
+
+  // Only debounce user search typing; mount, tab switches, and employee filters fire at 0ms.
+  useEffect(() => {
+    const trimmed = query.trim();
+    if (!trimmed) {
+      setDebouncedQuery('');
+      return;
+    }
+    const timer = window.setTimeout(() => setDebouncedQuery(trimmed), 180);
+    return () => window.clearTimeout(timer);
+  }, [query]);
+
   useEffect(() => {
     if (props.initialCategory)
       setCategory(props.initialCategory === 'artifact' ? 'artifact' : 'all');
   }, [props.initialCategory]);
-  useEffect(() => {
-    if (!props.active) return;
-    const controller = new AbortController();
-    const timer = setTimeout(() => {
-      setStatus({ key, loading: true, error: '' });
-      void data
-        .listDeliverables(
-          {
-            workspaceId: props.workspaceId,
-            category,
-            ...(employeeId ? { employeeInstanceId: employeeId } : {}),
-            query: query.trim(),
-            ...(cursor ? { cursor } : {}),
-          },
-          controller.signal,
-        )
-        .then((value) => {
-          if (controller.signal.aborted) return;
+
+  const employeeId = category === 'favorite' ? '' : selectedEmployeeId;
+  const queryParams = useMemo(
+    () => deliverablesQueryParams(category, employeeId, debouncedQuery),
+    [category, employeeId, debouncedQuery],
+  );
+
+  // Reset saved scroll position when filter/owner changes, not when tab hides/shows.
+  const filterIdentity = `${props.ownerKey}/${category}/${employeeId}/${debouncedQuery}`;
+  const prevFilterIdentity = useRef(filterIdentity);
+  useLayoutEffect(() => {
+    if (prevFilterIdentity.current !== filterIdentity) {
+      prevFilterIdentity.current = filterIdentity;
+      savedScrollTop.current = 0;
+      if (list.current) list.current.scrollTop = 0;
+    }
+  }, [filterIdentity]);
+
+  // Chromium resets scrollTop to 0 when an ancestor toggles display:none (`hidden`).
+  useLayoutEffect(() => {
+    if (props.active && !wasActive.current && list.current) {
+      list.current.scrollTop = savedScrollTop.current;
+    }
+    wasActive.current = props.active;
+  }, [props.active]);
+
+  const deliverablesQuery = useWorkbenchInfiniteQuery<
+    WorkbenchDeliverablesActionsCatalog,
+    string | null
+  >(
+    {
+      resource: WORKBENCH_FILES_RESOURCE,
+      params: queryParams,
+      initialPageParam: null,
+      getNextPageParam: (lastPage) => lastPage.nextCursor ?? undefined,
+      staleTime: WORKBENCH_LIST_STALE_MS,
+      gcTime: WORKBENCH_LIST_GC_MS,
+      keepPreviousData: true,
+      enabled: props.active,
+      async read(pageParam, signal) {
+        try {
+          const value = await data.listDeliverables(
+            {
+              workspaceId: props.workspaceId,
+              category,
+              ...(employeeId ? { employeeInstanceId: employeeId } : {}),
+              query: debouncedQuery,
+              ...(pageParam ? { cursor: pageParam } : {}),
+            },
+            signal,
+          );
           if (
             value.viewerId &&
             props.viewerId &&
             value.viewerId !== props.viewerId
-          )
+          ) {
             throw Error('文件加载失败，请重新加载。');
-          setSnapshot((prior) => ({
-            key,
-            client: data,
-            value:
-              cursor && prior?.key === key && prior.client === data
-                ? {
-                    ...value,
-                    files: [
-                      ...new Map(
-                        [...prior.value.files, ...value.files].map((file) => [
-                          file.objectId,
-                          file,
-                        ]),
-                      ).values(),
-                    ],
-                    quotableFileIds: [
-                      ...new Set([
-                        ...prior.value.quotableFileIds,
-                        ...value.quotableFileIds,
-                      ]),
-                    ],
-                  }
-                : value,
-          }));
-          props.onRead?.();
-          setStatus({ key, loading: false, error: '' });
-        })
-        .catch((cause) => {
-          if (!controller.signal.aborted) {
-            if (props.dataClient) setSnapshot(null);
-            setStatus({ key, loading: false, error: message(cause) });
           }
+          return value;
+        } catch (cause) {
+          if (!signal.aborted && props.dataClient) {
+            const status = (cause as { status?: number } | null | undefined)
+              ?.status;
+            if (status === 401 || status === 403 || status === 404) {
+              queryScope.evictResource(WORKBENCH_FILES_RESOURCE);
+            }
+          }
+          throw cause;
+        }
+      },
+    },
+    queryScope,
+  );
+
+  const catalog = useMemo<WorkbenchDeliverablesActionsCatalog | null>(() => {
+    const pages = deliverablesQuery.data?.pages;
+    if (!pages?.length) return null;
+    if (deliverablesQuery.error && props.dataClient) return null;
+    const latest = pages[pages.length - 1]!;
+    const mergedFiles = [
+      ...new Map(
+        pages.flatMap((p) => p.files).map((file) => [file.objectId, file]),
+      ).values(),
+    ];
+    const quotableSet = new Set(pages.flatMap((p) => p.quotableFileIds));
+    const pendingFavorites = getPendingDeliverableFavorites(queryScope);
+    let files = mergedFiles;
+    if (pendingFavorites.size > 0) {
+      if (category === 'favorite') {
+        files = mergedFiles.filter((file) => {
+          const pending = pendingFavorites.get(file.objectId);
+          return pending ? pending.favorite : true;
         });
-    }, 180);
-    return () => {
-      controller.abort();
-      clearTimeout(timer);
+        if (!debouncedQuery) {
+          for (const [objectId, pending] of pendingFavorites) {
+            if (
+              pending.favorite &&
+              pending.file &&
+              !files.some((f) => f.objectId === objectId)
+            ) {
+              files = [{ ...pending.file, favorite: true }, ...files];
+              if (pending.quotable) quotableSet.add(objectId);
+            }
+          }
+        }
+      } else {
+        files = mergedFiles.map((file) => {
+          const pending = pendingFavorites.get(file.objectId);
+          return pending ? { ...file, favorite: pending.favorite } : file;
+        });
+      }
+    }
+    return {
+      ...latest,
+      files,
+      quotableFileIds: [...quotableSet],
     };
-  }, [props.active, props.headers, request, key, revision, cursor, data]);
+  }, [
+    deliverablesQuery.data,
+    deliverablesQuery.error,
+    props.dataClient,
+    queryScope,
+    category,
+    debouncedQuery,
+  ]);
+
+  const error = deliverablesQuery.error ? message(deliverablesQuery.error) : '';
+  const loading =
+    props.active &&
+    ((!catalog && !error && deliverablesQuery.isFetching) ||
+      deliverablesQuery.isFetchingNextPage ||
+      (!catalog && !error && deliverablesQuery.isPending));
+
+  const referenceActions = useWorkbenchFileReference(props);
+  const favorite = useWorkbenchFileFavorite({ ...props, queryScope });
+
+  const reload = useCallback(() => {
+    setLinkRevision((n) => n + 1);
+    if (!queryScope.signal.aborted) {
+      void queryScope
+        .revalidateResource(WORKBENCH_FILES_RESOURCE, { refetchType: 'active' })
+        .catch(() => {});
+    }
+    if (props.active) {
+      void deliverablesQuery.refetch().catch(() => {});
+    }
+  }, [queryScope, props.active, deliverablesQuery.refetch]);
+
+  // Acknowledge unread deliverables strictly when visible (`props.active === true`).
+  const onReadRef = useRef(props.onRead);
+  onReadRef.current = props.onRead;
   useEffect(() => {
-    setPage(null);
-    reload();
-  }, [props.refreshKey, reload]);
+    if (prevOwnerKey.current !== props.ownerKey) {
+      prevOwnerKey.current = props.ownerKey;
+      needsRead.current = true;
+    }
+  }, [props.ownerKey]);
   useEffect(() => {
-    const changed = () => {
-      setPage(null);
-      reload();
+    if (prevRefreshKey.current !== props.refreshKey) {
+      prevRefreshKey.current = props.refreshKey;
+      needsRead.current = true;
+      if (!queryScope.signal.aborted) {
+        void queryScope
+          .revalidateResource(WORKBENCH_FILES_RESOURCE, {
+            refetchType: 'active',
+          })
+          .catch(() => {});
+      }
+    }
+  }, [props.refreshKey, queryScope]);
+  useEffect(() => {
+    if (!props.active) return;
+    if (catalog && !deliverablesQuery.isFetching && needsRead.current) {
+      needsRead.current = false;
+      onReadRef.current?.();
+    }
+  }, [props.active, catalog, deliverablesQuery.isFetching]);
+
+  // Bridge external deliverable updates without fetching or acknowledging while hidden.
+  useEffect(() => {
+    const changed = (event: Event) => {
+      const detail = (event as CustomEvent<{ kind?: string }>).detail;
+      if (detail?.kind !== 'favorite') {
+        needsRead.current = true;
+      }
+      if (!queryScope.signal.aborted) {
+        void queryScope
+          .revalidateResource(WORKBENCH_FILES_RESOURCE, {
+            refetchType: 'active',
+          })
+          .catch(() => {});
+      }
     };
     window.addEventListener('allrice:workbench-files-changed', changed);
     return () =>
       window.removeEventListener('allrice:workbench-files-changed', changed);
-  }, [reload]);
+  }, [queryScope]);
+
+  // DeepLink `?file=` strictly guarded by `props.active` (zero hidden execution).
   useEffect(() => {
     if (!props.active) return;
     const url = new URL(window.location.href),
@@ -219,6 +374,19 @@ export function WorkbenchFilesPanel(props: {
           setLinkStatus({ scope: props.ownerKey, denied: true, error: '' });
           return;
         }
+        if (!queryScope.signal.aborted) {
+          void queryScope
+            .setData<DeliverableDetailCacheEntry>(
+              WORKBENCH_FILE_DETAIL_RESOURCE,
+              {
+                file,
+                quotable: value.quotableFileIds.includes(file.objectId),
+                publicationViewerId: value.viewerId,
+              },
+              file.objectId,
+            )
+            .catch(() => {});
+        }
         props.onOpen(file);
       })
       .catch((cause) => {
@@ -238,16 +406,43 @@ export function WorkbenchFilesPanel(props: {
     props.ownerKey,
     props.workspaceId,
     props.headers,
-    revision,
+    linkRevision,
     data,
+    queryScope,
   ]);
-  if (!props.active) return null;
+
+  const handleOpen = useCallback(
+    (file: WorkbenchDeliverable) => {
+      if (!queryScope.signal.aborted) {
+        void queryScope
+          .setData<DeliverableDetailCacheEntry>(
+            WORKBENCH_FILE_DETAIL_RESOURCE,
+            {
+              file,
+              quotable:
+                catalog?.quotableFileIds.includes(file.objectId) ?? false,
+              publicationViewerId: catalog?.viewerId,
+            },
+            file.objectId,
+          )
+          .catch(() => {});
+      }
+      props.onOpen(file);
+    },
+    [queryScope, catalog, props.onOpen],
+  );
+
   if (linkStatus?.scope === props.ownerKey && linkStatus.denied)
     return (
-      <section className={css.empty} aria-label="交付成果">
+      <section
+        className={css.empty}
+        aria-label="交付成果"
+        hidden={!props.active || undefined}
+      >
         <p>无权访问</p>
       </section>
     );
+
   const employees = [
     ...new Map(
       [...(catalog?.employees ?? []), ...(props.employees ?? [])].map(
@@ -261,8 +456,13 @@ export function WorkbenchFilesPanel(props: {
   )
     employees.unshift(props.currentEmployee);
   const files = catalog?.files ?? [];
+
   return (
-    <section className={css.panel} aria-label="交付成果">
+    <section
+      className={css.panel}
+      aria-label="交付成果"
+      hidden={!props.active || undefined}
+    >
       <div className={css.toolbar}>
         <SelectField
           className={css.scopePicker}
@@ -292,25 +492,34 @@ export function WorkbenchFilesPanel(props: {
           onChange={(event) => setQuery(event.target.value)}
         />
       </div>
-      <nav className={css.tabs} aria-label="文件类型">
-        {(
-          [
-            ['all', '全部'],
-            ['artifact', '员工交付'],
-            ['upload', '我的上传'],
-            ['favorite', '我的收藏'],
-          ] as const
-        ).map(([id, label]) => (
-          <button
-            type="button"
-            aria-pressed={category === id}
-            key={id}
-            onClick={() => setCategory(id)}
-          >
-            {label}
-          </button>
-        ))}
-      </nav>
+      <Tabs
+        value={category}
+        onValueChange={(value) => {
+          if (
+            value === 'all' ||
+            value === 'artifact' ||
+            value === 'upload' ||
+            value === 'favorite'
+          ) {
+            setCategory(value);
+          }
+        }}
+      >
+        <TabsList className={css.tabsList} aria-label="文件类型">
+          {(
+            [
+              ['all', '全部'],
+              ['artifact', '员工交付'],
+              ['upload', '我的上传'],
+              ['favorite', '我的收藏'],
+            ] as const
+          ).map(([id, label]) => (
+            <TabsTrigger key={id} value={id} className={css.tabTrigger}>
+              {label}
+            </TabsTrigger>
+          ))}
+        </TabsList>
+      </Tabs>
       {(error ||
         download.error ||
         referenceActions.error ||
@@ -323,16 +532,16 @@ export function WorkbenchFilesPanel(props: {
             favorite.error ||
             linkStatus?.error}
           {(error || linkStatus?.error) && (
-            <Button type="button" variant="outline" size="sm" onClick={reload}>
+            <Button type="button" variant="outline" size="xs" onClick={reload}>
               重新加载
             </Button>
           )}
         </WorkbenchPanelAlert>
       )}
       {referenceActions.notice && (
-        <p className={css.notice} role="status">
+        <StatusNotice className={css.notice}>
           {referenceActions.notice}
-        </p>
+        </StatusNotice>
       )}
       <div
         className={nativeFiles.body}
@@ -340,14 +549,18 @@ export function WorkbenchFilesPanel(props: {
         aria-busy={loading}
         onScroll={() => {
           const node = list.current;
+          if (!node) return;
+          savedScrollTop.current = node.scrollTop;
           if (
-            node &&
+            props.active &&
             node.scrollHeight - node.scrollTop - node.clientHeight < 80 &&
-            catalog?.nextCursor &&
+            deliverablesQuery.hasNextPage &&
+            !deliverablesQuery.isFetchingNextPage &&
             !loading &&
             !error
-          )
-            setPage({ key, cursor: catalog.nextCursor });
+          ) {
+            void deliverablesQuery.fetchNextPage();
+          }
         }}
       >
         {files.map((file) => {
@@ -366,12 +579,13 @@ export function WorkbenchFilesPanel(props: {
                     .map((department) => department.name)
                     .join('、')
             : '';
+          const isQuotable = !!catalog?.quotableFileIds.includes(file.objectId);
           return (
             <FileRow
               key={file.objectId}
               fileId={file.objectId}
               fileName={file.fileName}
-              onOpen={() => props.onOpen(file)}
+              onOpen={() => handleOpen(file)}
               titleLeading={
                 file.favorite ? (
                   <span className={css.favorite} aria-label="已收藏">
@@ -401,11 +615,12 @@ export function WorkbenchFilesPanel(props: {
                     />
                   )}
                   <FileMenu
+                    active={props.active}
                     file={file}
                     disabled={
                       !referenceActions.canUse ||
                       referenceActions.using !== null ||
-                      !catalog?.quotableFileIds.includes(file.objectId)
+                      !isQuotable
                     }
                     onUse={() => void referenceActions.useFile(file)}
                     onDownload={
@@ -426,7 +641,12 @@ export function WorkbenchFilesPanel(props: {
                     }
                     favoriteDisabled={favorite.disabled || !!favorite.using}
                     onFavorite={() =>
-                      void favorite.setFavorite(file.objectId, !file.favorite)
+                      void favorite.setFavorite(
+                        file.objectId,
+                        !file.favorite,
+                        file,
+                        isQuotable,
+                      )
                     }
                     onPublish={
                       props.onPublish && catalog?.viewerId === props.viewerId
@@ -461,7 +681,9 @@ export function WorkbenchFilesPanel(props: {
     </section>
   );
 }
+
 function FileMenu({
+  active,
   file,
   disabled,
   onUse,
@@ -470,6 +692,7 @@ function FileMenu({
   onPublish,
   onDownload,
 }: {
+  active: boolean;
   file: WorkbenchDeliverable;
   disabled: boolean;
   onUse: () => void;
@@ -479,79 +702,83 @@ function FileMenu({
   onDownload?: () => void;
 }) {
   const [open, setOpen] = useState(false);
+  useEffect(() => {
+    if (!active && open) setOpen(false);
+  }, [active, open]);
   return (
     <>
       <Tooltip label="引用到对话" side="bottom" portal>
         <span data-reference-quote>
-          <Button
+          <IconButton
             size="sm"
+            variant="ghost"
             type="button"
-            className={`${nativeFiles.tool} ${css.iconAction}`}
+            className={`${nativeFiles.tool} ${css.iconAction} ${css.rowIconButton}`}
             aria-label={`引用到对话 ${file.fileName}`}
             disabled={disabled}
             onClick={onUse}
           >
             <IconPlusOutlineRegular size={15} />
-          </Button>
+          </IconButton>
         </span>
       </Tooltip>
-      <Menu
-        open={open}
-        anchor={
-          <Tooltip label="更多操作" side="bottom" disabled={open} portal>
-            <button
-              type="button"
-              className={nativeFiles.tool}
-              aria-label={`文件选项 ${file.fileName}`}
-              aria-haspopup="menu"
-              aria-expanded={open}
-              onClick={() => setOpen(!open)}
+      <DropdownMenu open={active && open} onOpenChange={setOpen}>
+        <Tooltip label="更多操作" side="bottom" disabled={open} portal>
+          <span>
+            <DropdownMenuTrigger
+              render={
+                <IconButton
+                  variant="ghost"
+                  size="sm"
+                  className={`${nativeFiles.tool} ${css.rowIconButton}`}
+                  aria-label={`文件选项 ${file.fileName}`}
+                >
+                  <IconEllipsisOutlineRegular size={15} />
+                </IconButton>
+              }
+            />
+          </span>
+        </Tooltip>
+        <DropdownMenuContent align="end">
+          <DropdownMenuItem
+            onClick={() => {
+              setOpen(false);
+              if (onDownload) {
+                onDownload();
+                return;
+              }
+              const a = document.createElement('a');
+              a.href = `/api/v1/workbench/files/${file.objectId}/download?workspaceId=${file.workspaceId}`;
+              a.download = file.fileName;
+              document.body.append(a);
+              a.click();
+              a.remove();
+            }}
+          >
+            下载
+          </DropdownMenuItem>
+          <DropdownMenuItem
+            disabled={favoriteDisabled}
+            onClick={() => {
+              setOpen(false);
+              onFavorite();
+            }}
+          >
+            {file.favorite ? '取消收藏' : '收藏'}
+          </DropdownMenuItem>
+          {onPublish && (
+            <DropdownMenuItem
+              disabled={!!file.publication || file.canPublishReference !== true}
+              onClick={() => {
+                setOpen(false);
+                onPublish();
+              }}
             >
-              <IconEllipsisOutlineRegular size={15} />
-            </button>
-          </Tooltip>
-        }
-        items={[
-          { id: 'download', label: '下载' },
-          {
-            id: 'favorite',
-            label: file.favorite ? '取消收藏' : '收藏',
-            disabled: favoriteDisabled,
-          },
-          ...(onPublish
-            ? [
-                {
-                  id: 'publish',
-                  label: file.publication
-                    ? '已添加为企业资料'
-                    : '添加为企业资料',
-                  disabled:
-                    !!file.publication || file.canPublishReference !== true,
-                },
-              ]
-            : []),
-        ]}
-        onClose={() => setOpen(false)}
-        onSelect={(id) => {
-          setOpen(false);
-          if (id === 'favorite') onFavorite();
-          if (id === 'publish') onPublish?.();
-          if (id === 'download') {
-            if (onDownload) {
-              onDownload();
-              return;
-            }
-            const a = document.createElement('a');
-            a.href = `/api/v1/workbench/files/${file.objectId}/download?workspaceId=${file.workspaceId}`;
-            a.download = file.fileName;
-            document.body.append(a);
-            a.click();
-            a.remove();
-          }
-        }}
-        align="end"
-        portal
-      />
+              {file.publication ? '已添加为企业资料' : '添加为企业资料'}
+            </DropdownMenuItem>
+          )}
+        </DropdownMenuContent>
+      </DropdownMenu>
     </>
   );
 }

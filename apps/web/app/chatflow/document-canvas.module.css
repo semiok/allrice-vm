@@ -1,0 +1,158 @@
+.officePreview {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  height: 100%;
+  min-height: 0;
+  min-width: 0;
+}
+
+.previewNotice,
+.officeDetails {
+  flex: none;
+  padding: 8px 16px;
+  margin: 0;
+  font: var(--ar-font-caption);
+  color: var(--dsw-alias-label-secondary);
+  border-bottom: 1px solid var(--dsw-alias-border-l1);
+}
+
+.officeDetails summary {
+  cursor: pointer;
+}
+
+.officeDetails[open] {
+  max-height: 35%;
+  overflow: auto;
+}
+
+.documentPages {
+  flex: 1;
+  min-height: 240px;
+  min-width: 0;
+  height: min(70vh, 800px);
+}
+
+.documentPages,
+.previewCanvas {
+  background: var(--dsw-static-neutral-100);
+}
+
+:global(body[data-ds-dark-theme]) .documentPages,
+:global(body[data-ds-dark-theme]) .previewCanvas {
+  background: var(--dsw-static-neutral-900);
+}
+
+.documentCanvas {
+  box-sizing: border-box;
+  min-height: 100%;
+  min-width: 100%;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 24px;
+  padding: 24px;
+  padding-top: 12px;
+}
+
+.previewMarkdown.previewMarkdown,
+.previewSpreadsheet > div {
+  padding: 12px;
+}
+
+.previewImage > div {
+  padding-inline: 4px;
+}
+
+.previewImage [data-image-preview] {
+  padding: 12px 8px;
+}
+
+.documentPaper,
+.previewMarkdown > section {
+  flex: none;
+  margin-inline: auto;
+}
+
+.documentPaper,
+.previewSpreadsheet > div > [data-excel-preview],
+.previewImage [data-document-zoom-surface] {
+  background: var(--dsw-static-neutral-00);
+  box-shadow: var(--dsw-shadow-lv1);
+  outline: 1px solid var(--dsw-alias-border-l2);
+}
+
+.previewMarkdown {
+  composes: documentCanvas;
+  height: auto;
+}
+
+.previewMarkdown > section {
+  width: 100%;
+  max-width: 760px;
+  padding: 28px 36px;
+  background: var(--dsw-alias-bg-base);
+  color: var(--dsw-alias-label-primary);
+  box-shadow: var(--dsw-shadow-lv1);
+  outline: 1px solid var(--dsw-alias-border-l2);
+}
+
+.previewSpreadsheet > div > [data-excel-preview] {
+  color: var(--dsw-static-neutral-900);
+}
+
+.previewMarkdown > section h1 {
+  margin-top: 0;
+}
+
+.previewImage [data-document-zoom-surface] img {
+  border-radius: 0;
+}
+
+@media (max-width: 600px) {
+  .documentCanvas {
+    padding-top: 8px;
+  }
+
+  .previewMarkdown.previewMarkdown,
+  .previewSpreadsheet > div {
+    padding: 8px;
+  }
+
+  .previewImage > div {
+    padding-inline: 0;
+  }
+
+  .previewImage [data-image-preview] {
+    padding-block: 8px;
+  }
+
+  .previewMarkdown > section {
+    padding: 22px 20px;
+  }
+}
+
+.officeResults {
+  overflow-x: auto;
+  max-height: 280px;
+}
+
+.officeResults table {
+  border-collapse: collapse;
+  font: var(--ar-font-caption);
+  width: 100%;
+}
+
+.officeResults th,
+.officeResults td {
+  text-align: left;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--dsw-alias-border-l2);
+  overflow-wrap: anywhere;
+}
+
+.zoomPreview {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+}

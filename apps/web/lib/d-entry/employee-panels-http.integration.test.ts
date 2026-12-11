@@ -2742,7 +2742,7 @@ suite(
             .getByRole('combobox', { name: '按员工筛选' })
             .selectOption('');
           await files
-            .getByRole('button', { name: '我的上传', exact: true })
+            .getByRole('tab', { name: '我的上传', exact: true })
             .click();
           const options = files.getByRole('button', {
             name: '文件选项 ' + input.fileName,
@@ -2752,14 +2752,19 @@ suite(
             .getByRole('menuitem', { name: '收藏', exact: true })
             .click();
           await files.getByLabel('已收藏').waitFor();
-          expect(
-            (
-              await p.client.listDeliverables(
-                { workspaceId: p.selection.workspaceId, category: 'favorite' },
-                signal(),
-              )
-            ).files.map((file) => file.objectId),
-          ).toEqual([original.objectId]);
+          await expect
+            .poll(async () =>
+              (
+                await p.client.listDeliverables(
+                  {
+                    workspaceId: p.selection.workspaceId,
+                    category: 'favorite',
+                  },
+                  signal(),
+                )
+              ).files.map((file) => file.objectId),
+            )
+            .toEqual([original.objectId]);
 
           const row = files.getByRole('button', {
             name: input.fileName,
@@ -2801,7 +2806,7 @@ suite(
             .getByRole('combobox', { name: '按员工筛选' })
             .selectOption('');
           await files
-            .getByRole('button', { name: '我的上传', exact: true })
+            .getByRole('tab', { name: '我的上传', exact: true })
             .click();
 
           expect(await captured()).toEqual(noCapture);

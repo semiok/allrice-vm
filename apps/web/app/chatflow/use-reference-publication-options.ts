@@ -1,9 +1,18 @@
 'use client';
-import { useEffect, useState } from 'react';
 import type { z } from 'zod';
 import type { ReferenceLibraryOptionsSchema } from '@allrice/contracts';
+import {
+  useWorkbenchQuery,
+  type WorkbenchQueryScope,
+} from '@allrice/ui/workbench';
 import type { EmployeePanelDataClient } from '../../lib/chatflow/employee-panel-data';
 import { useEmployeePanelData } from './use-employee-panel-data';
+import {
+  PUBLICATION_OPTIONS_RESOURCE,
+  useWorkbenchPanelQueryScope,
+  WORKBENCH_OPTIONS_STALE_MS,
+  WORKBENCH_PREVIEW_GC_MS,
+} from './use-workbench-panel-query-scope';
 
 export type ReferencePublicationOptions = z.infer<
   typeof ReferenceLibraryOptionsSchema
@@ -22,48 +31,51 @@ export function useReferencePublicationOptions(props: {
   active: boolean;
   dataClient?: EmployeePanelDataClient;
   supplied?: ReferencePublicationOptions;
+  queryScope?: WorkbenchQueryScope;
 }): ReferencePublicationOptionsResult {
   const data = useEmployeePanelData(props);
-  const headerKey = JSON.stringify(props.headers);
-  const key = `${props.workspaceId}/${props.viewerId}/${headerKey}`;
-  const [result, setResult] = useState<
-    | (ReferencePublicationOptionsResult & {
-        key: string;
-        client: EmployeePanelDataClient;
-      })
-    | null
-  >(null);
-  useEffect(() => {
-    if (!props.active || !props.viewerId || props.supplied) return;
-    const controller = new AbortController();
-    void data
-      .publicationOptions({ workspaceId: props.workspaceId }, controller.signal)
-      .then((value) => {
-        if (controller.signal.aborted) return;
+  const scope = useWorkbenchPanelQueryScope({
+    queryScope: props.queryScope,
+    ownerKey: props.workspaceId,
+    workspaceId: props.workspaceId,
+    viewerId: props.viewerId,
+    moduleId: 'workbench-files',
+    headers: props.headers,
+    dataClient: data,
+  });
+  const enabled =
+    props.active &&
+    !!props.viewerId &&
+    !(props.supplied?.workspaceId === props.workspaceId);
+  const query = useWorkbenchQuery<ReferencePublicationOptions>(
+    {
+      resource: PUBLICATION_OPTIONS_RESOURCE,
+      params: [props.workspaceId, props.viewerId ?? ''],
+      staleTime: WORKBENCH_OPTIONS_STALE_MS,
+      gcTime: WORKBENCH_PREVIEW_GC_MS,
+      enabled,
+      async read(signal) {
+        const value = await data.publicationOptions(
+          { workspaceId: props.workspaceId },
+          signal,
+        );
         if (
           value.viewerId !== props.viewerId ||
           value.options.workspaceId !== props.workspaceId
-        )
+        ) {
           throw Error('Publication viewer changed');
-        setResult({ key, client: data, options: value.options });
-      })
-      .catch(() => {
-        if (!controller.signal.aborted)
-          setResult({ key, client: data, error: '发布未完成，请重试。' });
-      });
-    return () => controller.abort();
-  }, [
-    key,
-    props.active,
-    props.supplied,
-    props.workspaceId,
-    props.viewerId,
-    headerKey,
-    data,
-  ]);
-  return props.supplied?.workspaceId === props.workspaceId
-    ? { options: props.supplied }
-    : result?.key === key && result.client === data
-      ? result
-      : {};
+        }
+        return value.options;
+      },
+    },
+    undefined,
+    scope,
+  );
+  if (props.supplied?.workspaceId === props.workspaceId) {
+    return { options: props.supplied };
+  }
+  if (query.error) {
+    return { error: '发布未完成，请重试。' };
+  }
+  return query.data ? { options: query.data } : {};
 }

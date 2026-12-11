@@ -8,7 +8,7 @@ import {
   useSyncExternalStore,
   type ReactNode,
 } from 'react';
-import { Button, Modal } from '@deepseek-ai/dsh-client-ui-primitives';
+import { Modal } from '@deepseek-ai/dsh-client-ui-primitives';
 import {
   DEntrySelectionInputSchema,
   accountFirstEntryResult,
@@ -17,7 +17,10 @@ import {
 } from '@allrice/contracts';
 import { warmPublicProfileAssets } from '../../../lib/d-entry/public-profile-warmup';
 import { waitForPrewarmPoll } from '../../../lib/d-entry/entry-client';
-import { EntryStatus } from './employee-entry-status';
+import {
+  EmployeeFirstConversationPrompt,
+  EntryStatus,
+} from './employee-entry-status';
 import styles from './employee-native-page.module.css';
 
 const subscribeToPortal = () => () => {};
@@ -615,19 +618,10 @@ export function EmployeeAccountFirstConversation({
   }
 
   return (
-    <main className={styles.status}>
-      <section>
-        <h1>开始与员工对话</h1>
-        <Button
-          variant="primary"
-          type="button"
-          disabled={state === 'creating'}
-          onClick={() => void create()}
-        >
-          {state === 'creating' ? '正在创建会话' : '新建会话'}
-        </Button>
-        {state === 'failed' && <p role="alert">暂时无法创建会话，请重试。</p>}
-      </section>
-    </main>
+    <EmployeeFirstConversationPrompt
+      creating={state === 'creating'}
+      failed={state === 'failed'}
+      onCreate={() => void create()}
+    />
   );
 }

@@ -1,8 +1,6 @@
 @import './sidebar-palette.css';
 
 :root {
-  background: var(--ar-legacy-canvas, #f5f6f2);
-  color: var(--ar-legacy-text, #152018);
   color-scheme: light;
   font-family:
     Inter,

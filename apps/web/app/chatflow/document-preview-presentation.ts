@@ -1,5 +1,5 @@
 import type { ArtifactPreview } from '../../lib/chatflow/workbench-model';
-import styles from './workbench.module.css';
+import styles from './document-canvas.module.css';
 
 /** Shared delivery/material presentation; native renderers keep their behavior. */
 export function documentPreviewPresentation(

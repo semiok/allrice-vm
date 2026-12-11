@@ -225,6 +225,8 @@ export function EmployeePluginOpenLink({
   children,
   disabled,
   onOpen,
+  onPrefetchStart,
+  onPrefetchCancel,
   buttonRef,
   compact = false,
 }: {
@@ -233,6 +235,8 @@ export function EmployeePluginOpenLink({
   children: string;
   disabled?: boolean;
   onOpen?: () => void;
+  onPrefetchStart?: () => void;
+  onPrefetchCancel?: () => void;
   buttonRef?: Ref<HTMLButtonElement>;
   compact?: boolean;
 }) {
@@ -257,6 +261,11 @@ export function EmployeePluginOpenLink({
       ref={buttonRef}
       size={compactSize}
       className={compactClass}
+      onPointerEnter={onPrefetchStart}
+      onPointerLeave={onPrefetchCancel}
+      onFocus={onPrefetchStart}
+      onBlur={onPrefetchCancel}
+      onPointerDown={onPrefetchCancel}
       onClick={onOpen}
       aria-label={`${children} ${pluginName}`}
       endIcon={icon}
@@ -332,6 +341,8 @@ export function EmployeePluginSection({
     description: string;
     href: string;
     onOpen?: () => void;
+    onPrefetchStart?: () => void;
+    onPrefetchCancel?: () => void;
     openButtonRef?: Ref<HTMLButtonElement>;
     opening?: boolean;
   }>;
@@ -372,6 +383,8 @@ export function EmployeePluginSection({
                   compact={compactOpen}
                   href={plugin.href}
                   onOpen={plugin.onOpen}
+                  onPrefetchStart={plugin.onPrefetchStart}
+                  onPrefetchCancel={plugin.onPrefetchCancel}
                   pluginName={plugin.name}
                   buttonRef={plugin.openButtonRef}
                   disabled={plugin.opening}
