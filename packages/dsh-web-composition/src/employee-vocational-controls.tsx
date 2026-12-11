@@ -318,7 +318,11 @@ export function VocationalEmployeePicker({
           }) => {
             const rowChange = changes.get(id);
             const rowIsUnconfirmed =
-              rowUnconfirmed ?? (unconfirmed || (changes.has(id) && locked));
+              rowUnconfirmed ??
+              (unconfirmed ||
+                (changes.has(id) &&
+                  locked &&
+                  rowChange?.confirmed !== undefined));
             const optimisticRowChecked =
               !rowIsUnconfirmed &&
               rowChange !== undefined &&

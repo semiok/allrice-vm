@@ -1,6 +1,6 @@
-.button[data-slot='workbench-button'],
-.selectTrigger[data-slot='workbench-select-trigger'],
-.tab[data-slot='workbench-tab'] {
+.button,
+.selectTrigger,
+.tab {
   --ar-workbench-height: 32px;
   --ar-workbench-fill: var(--dsw-alias-bg-layer-1);
   --ar-workbench-hover: var(--dsw-alias-interactive-bg-hover-solid);
@@ -52,6 +52,8 @@
 .button[data-variant='ghost'] {
   --ar-workbench-fill: transparent;
   --ar-workbench-edge: transparent;
+  border: 0;
+  background: transparent;
 }
 
 .button[data-variant='installed'] {

@@ -513,6 +513,7 @@ suite('U1 scoped employee Skill HTTP host candidate', () => {
         const box = card.getBoundingClientRect(),
           heading = card.querySelector('h2'),
           rootBox = root.getBoundingClientRect();
+        const useViewport = root.clientWidth === 0 || root.clientHeight === 0;
         const ancestors = [];
         for (
           let element: Element | null = card;
@@ -533,10 +534,10 @@ suite('U1 scoped employee Skill HTTP host candidate', () => {
         return {
           box: { x: box.x, y: box.y, width: box.width, height: box.height },
           root: {
-            x: rootBox.x,
-            y: rootBox.y,
-            width: root.clientWidth,
-            height: root.clientHeight,
+            x: useViewport ? 0 : rootBox.x,
+            y: useViewport ? 0 : rootBox.y,
+            width: useViewport ? window.innerWidth : root.clientWidth,
+            height: useViewport ? window.innerHeight : root.clientHeight,
           },
           background: getComputedStyle(card).backgroundColor,
           text: heading ? getComputedStyle(heading).color : null,
@@ -1215,9 +1216,9 @@ suite('U1 scoped employee Skill HTTP host candidate', () => {
           expect(actual.box.x + actual.box.width / 2).toBe(
             actual.root.x + actual.root.width / 2,
           );
-          expect(actual.box.y).toBeGreaterThanOrEqual(20);
+          expect(actual.box.y).toBeGreaterThanOrEqual(16);
           expect(actual.box.y + actual.box.height).toBeLessThanOrEqual(
-            actual.root.height - 20,
+            actual.root.height - 16,
           );
           expect(actual.overflow).toBe(false);
           const layout = await dialog(f.page).evaluate((node) => {

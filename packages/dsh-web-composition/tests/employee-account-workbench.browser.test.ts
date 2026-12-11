@@ -1342,7 +1342,7 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
         let promptRequests = 0;
         const staleShelf = async () =>
           page.clock.setFixedTime(
-            (await page.evaluate(() => Date.now())) + 2_500,
+            (await page.evaluate(() => Date.now())) + 300_500,
           );
         page.on('request', (request) => {
           if (

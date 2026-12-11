@@ -667,7 +667,7 @@ suite('U1 employee persona card', () => {
       await editor.waitFor();
       expect(
         await editor.getByRole('button', { name: '关闭', exact: true }).count(),
-      ).toBe(0);
+      ).toBe(1);
       await editor
         .getByRole('button', { name: '返回员工详情', exact: true })
         .focus();
@@ -719,7 +719,7 @@ suite('U1 employee persona card', () => {
       await editor.getByRole('alert').waitFor();
       expect(
         await editor.getByRole('button', { name: '关闭', exact: true }).count(),
-      ).toBe(0);
+      ).toBe(1);
       expect(await editor.getByRole('textbox').count()).toBe(0);
       await editor
         .getByRole('button', { name: '返回员工详情', exact: true })

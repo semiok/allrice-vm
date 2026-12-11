@@ -2976,8 +2976,8 @@ suite('U1 mounted employee Workflow host', () => {
               };
             });
           expect(deliveryAppearance.linkToken).not.toBe('');
-          expect(geometry.titleSize).toBe('18px');
-          expect(geometry.titleLine).toBe('26px');
+          expect(geometry.titleSize).toBe('20px');
+          expect(geometry.titleLine).toBe('28px');
           expect(geometry.fits).toBe(true);
           const panelBox = await root
             .getByRole('region', { name: / · 能力$/ })

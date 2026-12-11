@@ -835,7 +835,7 @@ export function useEmployeeSceneCatalog(input: Scope) {
       }
       if (current() && !controller.signal.aborted) {
         store({ ...operation, busy: false, uncertain: false, receipt });
-        void load(true);
+        void load();
         return receipt;
       }
     } catch (cause) {
@@ -941,7 +941,7 @@ export function useEmployeeSceneCatalog(input: Scope) {
       if (current() && !controller.signal.aborted) {
         store({ ...operation, busy: false, uncertain: false, receipt });
         clearSelection();
-        void load(true);
+        void load();
         return receipt;
       }
     } catch (cause) {

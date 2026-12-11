@@ -327,9 +327,21 @@ export function bindEmployeeAccountWorkbench(
       const queryDocument = documentQueriesFor(port);
       const effectiveReadAuthority = () => directoryReadAuthority?.() ?? active;
       const workspaceControllers = new Map<string, AbortController>();
-      const employeeControllers = new Map<string, AbortController>();
+      const employeeControllers = new Map<
+        string,
+        {
+          controller: AbortController;
+          workspaceSignal: AbortSignal;
+          signal: AbortSignal;
+        }
+      >();
       const activeEmployeeScopes = new Map<string, WorkbenchQueryScope>();
       const activeWorkspaceScopes = new Map<string, WorkbenchQueryScope>();
+      const documentAuthorityCache = new WeakMap<AbortSignal, AbortSignal>();
+      const scopedAuthorityCache = new WeakMap<
+        AbortSignal,
+        WeakMap<AbortSignal, AbortSignal>
+      >();
       const employeeControllerKey = (
         workspaceId: string,
         employeeInstanceId: string,
@@ -341,6 +353,33 @@ export function bindEmployeeAccountWorkbench(
       ) => JSON.stringify([workspaceId, employeeInstanceId, moduleId]);
       const workspaceScopeKey = (workspaceId: string, moduleId: string) =>
         JSON.stringify([workspaceId, moduleId]);
+
+      function documentLifetimeAuthority(admitted: AbortSignal) {
+        let combined = documentAuthorityCache.get(admitted);
+        if (!combined) {
+          combined =
+            admitted === active ? active : AbortSignal.any([active, admitted]);
+          documentAuthorityCache.set(admitted, combined);
+        }
+        return combined;
+      }
+
+      function combinedLifetimeAuthority(
+        ownerSignal: AbortSignal,
+        admitted: AbortSignal,
+      ) {
+        let byAdmitted = scopedAuthorityCache.get(ownerSignal);
+        if (!byAdmitted) {
+          byAdmitted = new WeakMap();
+          scopedAuthorityCache.set(ownerSignal, byAdmitted);
+        }
+        let combined = byAdmitted.get(admitted);
+        if (!combined) {
+          combined = AbortSignal.any([active, ownerSignal, admitted]);
+          byAdmitted.set(admitted, combined);
+        }
+        return combined;
+      }
 
       function workspaceLifetimeSignal(workspaceId: string) {
         let controller = workspaceControllers.get(workspaceId);
@@ -356,15 +395,22 @@ export function bindEmployeeAccountWorkbench(
         employeeInstanceId: string,
       ) {
         const key = employeeControllerKey(workspaceId, employeeInstanceId);
-        let controller = employeeControllers.get(key);
-        if (!controller || controller.signal.aborted) {
-          controller = new AbortController();
-          employeeControllers.set(key, controller);
+        const wsSignal = workspaceLifetimeSignal(workspaceId);
+        let entry = employeeControllers.get(key);
+        if (
+          !entry ||
+          entry.controller.signal.aborted ||
+          entry.workspaceSignal !== wsSignal
+        ) {
+          const controller = new AbortController();
+          entry = {
+            controller,
+            workspaceSignal: wsSignal,
+            signal: AbortSignal.any([wsSignal, controller.signal]),
+          };
+          employeeControllers.set(key, entry);
         }
-        return AbortSignal.any([
-          workspaceLifetimeSignal(workspaceId),
-          controller.signal,
-        ]);
+        return entry.signal;
       }
 
       function reconcileDirectoryQueryScopes() {
@@ -388,7 +434,7 @@ export function bindEmployeeAccountWorkbench(
             ? employeeChoices(validWorkspace).map(employeeChoiceId)
             : [],
         );
-        for (const [key, controller] of [...employeeControllers]) {
+        for (const [key, entry] of [...employeeControllers]) {
           const [wsId, empId] = JSON.parse(key) as [string, string];
           if (
             !validWorkspace ||
@@ -396,7 +442,7 @@ export function bindEmployeeAccountWorkbench(
             !liveEmployees.has(empId)
           ) {
             employeeControllers.delete(key);
-            controller.abort();
+            entry.controller.abort();
           }
         }
       }
@@ -409,7 +455,7 @@ export function bindEmployeeAccountWorkbench(
             admitted.throwIfAborted();
             return queryDocument.openDocumentScope(
               { moduleId, moduleRevision },
-              AbortSignal.any([active, admitted]),
+              documentLifetimeAuthority(admitted),
             );
           },
           openOrgScope(moduleId, moduleRevision = 0) {
@@ -417,7 +463,7 @@ export function bindEmployeeAccountWorkbench(
             admitted.throwIfAborted();
             return queryDocument.openDocumentScope(
               { moduleId: `org:${moduleId}`, moduleRevision },
-              AbortSignal.any([active, admitted]),
+              documentLifetimeAuthority(admitted),
             );
           },
           openWorkspaceScope(workspaceId, moduleId, moduleRevision = 0) {
@@ -425,22 +471,23 @@ export function bindEmployeeAccountWorkbench(
             admitted.throwIfAborted();
             const scope = queryDocument.openWorkspaceScope(
               { workspaceId, moduleId, moduleRevision },
-              AbortSignal.any([
-                active,
+              combinedLifetimeAuthority(
                 workspaceLifetimeSignal(workspaceId),
                 admitted,
-              ]),
+              ),
             );
             const key = workspaceScopeKey(workspaceId, moduleId);
-            activeWorkspaceScopes.set(key, scope);
-            scope.signal.addEventListener(
-              'abort',
-              () => {
-                if (activeWorkspaceScopes.get(key) === scope)
-                  activeWorkspaceScopes.delete(key);
-              },
-              { once: true },
-            );
+            if (activeWorkspaceScopes.get(key) !== scope) {
+              activeWorkspaceScopes.set(key, scope);
+              scope.signal.addEventListener(
+                'abort',
+                () => {
+                  if (activeWorkspaceScopes.get(key) === scope)
+                    activeWorkspaceScopes.delete(key);
+                },
+                { once: true },
+              );
+            }
             return scope;
           },
           openEmployeeScope(
@@ -453,26 +500,27 @@ export function bindEmployeeAccountWorkbench(
             admitted.throwIfAborted();
             const scope = queryDocument.openEmployeeScope(
               { workspaceId, employeeInstanceId, moduleId, moduleRevision },
-              AbortSignal.any([
-                active,
+              combinedLifetimeAuthority(
                 employeeLifetimeSignal(workspaceId, employeeInstanceId),
                 admitted,
-              ]),
+              ),
             );
             const key = employeeScopeKey(
               workspaceId,
               employeeInstanceId,
               moduleId,
             );
-            activeEmployeeScopes.set(key, scope);
-            scope.signal.addEventListener(
-              'abort',
-              () => {
-                if (activeEmployeeScopes.get(key) === scope)
-                  activeEmployeeScopes.delete(key);
-              },
-              { once: true },
-            );
+            if (activeEmployeeScopes.get(key) !== scope) {
+              activeEmployeeScopes.set(key, scope);
+              scope.signal.addEventListener(
+                'abort',
+                () => {
+                  if (activeEmployeeScopes.get(key) === scope)
+                    activeEmployeeScopes.delete(key);
+                },
+                { once: true },
+              );
+            }
             return scope;
           },
           peekEmployeeScope(workspaceId, employeeInstanceId, moduleId) {
@@ -1790,8 +1838,8 @@ export function bindEmployeeAccountWorkbench(
         for (const controller of workspaceControllers.values())
           controller.abort();
         workspaceControllers.clear();
-        for (const controller of employeeControllers.values())
-          controller.abort();
+        for (const entry of employeeControllers.values())
+          entry.controller.abort();
         employeeControllers.clear();
         activeEmployeeScopes.clear();
         activeWorkspaceScopes.clear();

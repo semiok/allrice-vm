@@ -266,12 +266,6 @@
   font: var(--ar-font-label);
 }
 
-.section :is(button, a):focus-visible,
-.detail :is(button, a):focus-visible {
-  outline: var(--ar-focus-ring-width) solid var(--ar-focus-ring);
-  outline-offset: 2px;
-}
-
 @media (max-width: 700px) {
   .row {
     flex-wrap: wrap;

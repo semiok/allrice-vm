@@ -96,10 +96,22 @@ function SceneLayer(props: {
   return (
     <Dialog
       open={props.open}
+      modal={false}
       disablePointerDismissal={props.blocked}
       onOpenChange={(open, event) => {
         if (open) return;
-        if (props.blocked || ignoreEscape(event.reason, event.event)) {
+        const outsideNonBackdrop =
+          event.reason === 'outside-press' &&
+          event.event instanceof Event &&
+          (event.event.target as Element | null)?.getAttribute?.(
+            'data-slot',
+          ) !== 'workbench-dialog-backdrop';
+        if (
+          props.blocked ||
+          event.reason === 'focus-out' ||
+          outsideNonBackdrop ||
+          ignoreEscape(event.reason, event.event)
+        ) {
           event.cancel();
         } else {
           props.onClose();

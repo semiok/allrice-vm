@@ -624,7 +624,7 @@ suite('U1 S1 standalone employee Skill display candidate', () => {
           expect(detailPaint.background).not.toBe('rgba(0, 0, 0, 0)');
           expect(detailPaint.text).toBe(paint.text);
           const box = detailPaint.box;
-          const expectedWidth = width === 390 ? width - 32 : 640;
+          const expectedWidth = width === 390 ? 390 : 552;
           expect(box.x).toBeGreaterThanOrEqual(0);
           expect(box.x + box.width).toBeLessThanOrEqual(width);
           expect(box.width).toBe(expectedWidth);
