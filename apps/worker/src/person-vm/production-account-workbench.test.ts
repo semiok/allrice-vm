@@ -63,13 +63,14 @@ function workbench(
   restoreEgress?: Parameters<
     typeof createProductionAccountWorkbench
   >[0]['restoreEgress'],
+  idleMs = 1_200_000,
 ) {
   return createProductionAccountWorkbench({
     providers: { native: { requireAccountLaunchProfile: vi.fn() }, disk: {} },
     vm: { store: { read: fixture.read }, diskPool },
     upgradeVmReader: { read: fixture.read },
     control: {},
-    idle: { idleMs: 1_200_000, sampleIntervalMs: 60_000, enabled: () => false },
+    idle: { idleMs, sampleIntervalMs: 60_000, enabled: () => false },
     restoreEgress,
     store: { read: fixture.readHost },
     authority: { withCurrentSelection: fixture.withCurrentSelection },
@@ -428,4 +429,33 @@ describe('production account workbench physical startup', () => {
     expect(fixture.create).not.toHaveBeenCalled();
     expect(fixture.start).not.toHaveBeenCalled();
   });
+
+  it.each([5 * 60_000, 20 * 60_000, 60 * 60_000])(
+    'passes configured input.idle.idleMs (%d ms) dynamically as reconnectGraceMs',
+    async (idleMs) => {
+      const lifetime = new AbortController();
+      fixture.owner.mockReturnValueOnce({ close: async () => {} });
+      const mounted = workbench(lifetime.signal, undefined, undefined, idleMs);
+      try {
+        expect(fixture.owner).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({
+            reconnectGraceMs: idleMs,
+          }),
+        );
+      } finally {
+        await mounted.close();
+      }
+    },
+  );
+
+  it.each([0, -1, Number.NaN, 2_147_483_648])(
+    'rejects invalid input.idle.idleMs (%s) before allocating workbench owners',
+    (invalidIdleMs) => {
+      const lifetime = new AbortController();
+      expect(() =>
+        workbench(lifetime.signal, undefined, undefined, invalidIdleMs),
+      ).toThrow(RangeError);
+      expect(fixture.owner).not.toHaveBeenCalled();
+    },
+  );
 });

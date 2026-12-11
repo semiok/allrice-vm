@@ -81,6 +81,12 @@ export function createProductionAccountWorkbench(input: {
   const { native, disk, resolveLaunchProfile, memoryGuestPlan } =
     input.providers;
   native.requireAccountLaunchProfile();
+  if (
+    !Number.isSafeInteger(input.idle.idleMs) ||
+    input.idle.idleMs <= 0 ||
+    input.idle.idleMs > 2_147_483_647
+  )
+    throw new RangeError('D_ENTRY_ACCOUNT_RECONNECT_GRACE_INVALID');
   const scheduleOwner = createAccountScheduleRetirementOwner({
     store: input.store,
     lifetime: input.lifetime,
@@ -280,6 +286,7 @@ export function createProductionAccountWorkbench(input: {
     runtime,
     openCarrier: input.openCarrier,
     lifetime: input.lifetime,
+    reconnectGraceMs: input.idle.idleMs,
     waitForStartupMemory: input.waitForStartupMemory,
     trackBrowserPresence: idle.trackBrowserPresence,
     startFirstVm: startFirstAccount,

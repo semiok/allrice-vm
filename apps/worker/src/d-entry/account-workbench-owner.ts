@@ -124,7 +124,8 @@ const denied = () => new DataAccessError('authorization_denied');
 const archiveEndpoint = Workspace.methods['workspace/archiveSession'];
 const archiveInput = archiveEndpoint.input({ strict: true }).create();
 const archiveResult = archiveEndpoint.result.create();
-const reconnectGraceMs = 60_000;
+const defaultReconnectGraceMs = 60_000;
+const maxReconnectGraceMs = 2_147_483_647;
 // Bounded long-poll ceiling for an already in-flight first-entry / prepare
 // attempt (runs with 0 PG transactions held). Sized below Next.js proxy
 // observation (12_000 ms, 4 s headroom) and prewarmHttpTimeoutMs (15_000 ms,
@@ -215,6 +216,7 @@ export function createStageAAccountWorkbenchOwner(input: {
     identity?: DEntryIdentity,
   ) => Promise<boolean>;
   lifetime: AbortSignal;
+  reconnectGraceMs?: number;
   waitForStartupMemory?: VmStartupMemoryWait | undefined;
   trackBrowserPresence?(
     host: DEntryAccountHostKey,
@@ -224,6 +226,16 @@ export function createStageAAccountWorkbenchOwner(input: {
   ): Promise<void>;
   onStartupTiming?: (report: DEntryStartupTimingReport) => void;
 }) {
+  const graceMs =
+    input.reconnectGraceMs === undefined
+      ? defaultReconnectGraceMs
+      : input.reconnectGraceMs;
+  if (
+    !Number.isSafeInteger(graceMs) ||
+    graceMs <= 0 ||
+    graceMs > maxReconnectGraceMs
+  )
+    throw new RangeError('D_ENTRY_ACCOUNT_RECONNECT_GRACE_INVALID');
   const closing = new AbortController();
   const setups = new Map<
     string,
@@ -250,21 +262,23 @@ export function createStageAAccountWorkbenchOwner(input: {
       wait: (timeoutMs: number, caller: AbortSignal) => Promise<void>;
     }
   >();
-  const shutdown = () => {
-    closing.abort(new DEntryNativeUnavailable());
-    for (const attempt of setups.values()) attempt.settle();
-    for (const attempt of preparations.values()) attempt.settle();
-  };
-  input.lifetime.addEventListener('abort', shutdown, { once: true });
-  if (input.lifetime.aborted) shutdown();
-  const lifetime = closing.signal;
-  const documents = new Map<string, DEntryAccountDocument>();
   const expired = new Map<
     string,
     Pick<DEntryAccountDocument, 'scope' | 'personId' | 'loginSessionId'> & {
       timer: ReturnType<typeof setTimeout>;
     }
   >();
+  const shutdown = () => {
+    closing.abort(new DEntryNativeUnavailable());
+    for (const attempt of setups.values()) attempt.settle();
+    for (const attempt of preparations.values()) attempt.settle();
+    for (const { timer } of expired.values()) clearTimeout(timer);
+    expired.clear();
+  };
+  input.lifetime.addEventListener('abort', shutdown, { once: true });
+  if (input.lifetime.aborted) shutdown();
+  const lifetime = closing.signal;
+  const documents = new Map<string, DEntryAccountDocument>();
   const joined = new Set<Promise<void>>();
   const { runtime } = input;
 
@@ -839,10 +853,7 @@ export function createStageAAccountWorkbenchOwner(input: {
             scope,
             personId: identity.personId,
             loginSessionId: context.sessionId,
-            timer: setTimeout(
-              () => expired.delete(accountId),
-              reconnectGraceMs,
-            ).unref(),
+            timer: setTimeout(() => expired.delete(accountId), graceMs).unref(),
           });
         }
         if (!pendingClose) {
@@ -886,7 +897,7 @@ export function createStageAAccountWorkbenchOwner(input: {
           detachTimer = setTimeout(() => {
             // dispose tracks a failed close for the owner shutdown.
             void retire().catch(() => {});
-          }, reconnectGraceMs).unref();
+          }, graceMs).unref();
       }
 
       async function assertCurrent(
