@@ -210,6 +210,11 @@ export interface ProductionNativeModelExecution {
           typeof createProductionEgressAuthority
         >['bindWebSearch'];
       };
+      materialsProjectProxy?: {
+        bind: ReturnType<
+          typeof createProductionEgressAuthority
+        >['bindMaterialsProjectProxy'];
+      };
     },
   ): Promise<{
     resolveSendRoute: ResolveProductionDEntrySendRoute;
@@ -362,6 +367,13 @@ export function createProductionPersonVmSources(
           issueCall: calls.issue,
           ...(provider
             ? { webSearch: { provider, bind: egress.bindWebSearch } }
+            : {}),
+          ...(egress.bindMaterialsProjectProxy
+            ? {
+                materialsProjectProxy: {
+                  bind: egress.bindMaterialsProjectProxy,
+                },
+              }
             : {}),
         });
         const owned = native;

@@ -1,0 +1,1122 @@
+import { createHash, randomUUID } from 'node:crypto';
+import type postgres from 'postgres';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import {
+  MATERIALS_SCIENCE_PACK_ID,
+  MATERIALS_SCIENCE_PACK_VERSION,
+} from '@allrice/contracts';
+import * as database from './core/client.ts';
+import { lockWorkspaceStorageQuota } from './core/storage-quota.ts';
+import {
+  findDEntryNativeDelivery,
+  publishCapturedDEntryDelivery,
+} from './d-entry-native-delivery.ts';
+import {
+  assertDEntryNativeDeliveryRun,
+  listDEntryNativeRunCandidates,
+} from './d-entry-native-execution.ts';
+import * as rootPin from './d-entry-native-root.ts';
+import { dEntryReleasePolicyKey } from './d-entry-release-policy.ts';
+import { ensureGeneralEmployeeInstance } from './employees/employee-instances.ts';
+import {
+  authenticateSession,
+  createSession,
+  ensureBootstrapPortalPrincipal,
+} from './identity.ts';
+import { createRunAuthorityFixture } from './run-authority.fixture.ts';
+import {
+  createRuntimeFixtureDatabase,
+  runtimeFixtureStorage,
+} from './runtime.fixture.ts';
+import {
+  applyScienceGateOverride,
+  getScienceDeliveryReceipt,
+  listScienceDeliveryReceiptsForThread,
+  readEmployeeMaterialsSciencePackState,
+  recordScienceDeliveryReceipt,
+  type ScienceGateEvaluation,
+} from './science-citation-gate.ts';
+import {
+  setMeIndustryPackEmployees,
+  setOrganizationIndustryPack,
+} from './science-pack.ts';
+
+type PlanNode = {
+  'Node Type': string;
+  'Relation Name'?: string;
+  'Index Name'?: string;
+  Plans?: PlanNode[];
+};
+
+function collectPlanNodes(root: PlanNode): PlanNode[] {
+  const result: PlanNode[] = [root];
+  for (const child of root.Plans ?? []) result.push(...collectPlanNodes(child));
+  return result;
+}
+
+function summarizeExplain(json: unknown) {
+  const rows = json as [{ Plan: PlanNode; 'Execution Time': number }];
+  const nodes = collectPlanNodes(rows[0]!.Plan);
+  return {
+    executionTimeMs: rows[0]!['Execution Time'],
+    indexes: [
+      ...new Set(
+        nodes
+          .map((n) => n['Index Name'])
+          .filter((name): name is string => typeof name === 'string'),
+      ),
+    ],
+    seqScanTables: [
+      ...new Set(
+        nodes
+          .filter((n) => n['Node Type'] === 'Seq Scan')
+          .map((n) => n['Relation Name'])
+          .filter((name): name is string => typeof name === 'string'),
+      ),
+    ],
+    sortNodes: nodes.filter((n) => n['Node Type'] === 'Sort').length,
+  };
+}
+
+function createCountingDatabase(db: ReturnType<typeof database.getDatabase>) {
+  let count = 0;
+  function wrapSql<T extends object>(target: T): T {
+    return new Proxy(target, {
+      apply(fn, thisArg, argArray) {
+        if (Array.isArray(argArray[0]) && 'raw' in argArray[0]) {
+          count += 1;
+        }
+        return Reflect.apply(
+          fn as (...args: unknown[]) => unknown,
+          thisArg,
+          argArray,
+        );
+      },
+      get(obj, prop, receiver) {
+        if (prop === 'begin') {
+          return (...args: unknown[]) => {
+            const cbIndex = typeof args[0] === 'function' ? 0 : 1;
+            const cb = args[cbIndex] as (
+              tx: postgres.TransactionSql,
+            ) => Promise<unknown>;
+            const wrappedArgs = [...args];
+            wrappedArgs[cbIndex] = (tx: postgres.TransactionSql) =>
+              cb(wrapSql(tx));
+            return (
+              obj as unknown as {
+                begin: (...a: unknown[]) => Promise<unknown>;
+              }
+            ).begin(...wrappedArgs);
+          };
+        }
+        const value = Reflect.get(obj, prop, receiver);
+        return typeof value === 'function' ? value.bind(obj) : value;
+      },
+    });
+  }
+  return {
+    db: wrapSql(db),
+    reset() {
+      count = 0;
+    },
+    getCount() {
+      return count;
+    },
+  };
+}
+
+const sha256 = (value: string | Uint8Array) =>
+  `sha256:${createHash('sha256').update(value).digest('hex')}`;
+
+const coordinate = (parts: (string | number)[]) =>
+  createHash('sha256').update(JSON.stringify(parts)).digest('hex');
+
+const suite =
+  process.env.ALLRICE_RUN_DB_INTEGRATION === '1'
+    ? describe.sequential
+    : describe.skip;
+
+suite('4.2.5 L1 science citation gate PostgreSQL integration (0281)', () => {
+  let fixture: Awaited<ReturnType<typeof createRuntimeFixtureDatabase>>;
+  let platformAdmin: {
+    context: NonNullable<Awaited<ReturnType<typeof authenticateSession>>>;
+    email: string;
+  };
+  const releaseSelections: { organizationId: string; personId: string }[] = [];
+  const rootPinsByThread = new Map<
+    string,
+    Awaited<ReturnType<typeof rootPin.getDEntryNativeRootPin>>
+  >();
+
+  async function enableMaterialsPack(organizationId: string) {
+    await setOrganizationIndustryPack(
+      platformAdmin.context,
+      organizationId,
+      {
+        packId: MATERIALS_SCIENCE_PACK_ID,
+        enabled: true,
+        memoryTierMiB: 4096,
+        expectedRevision: 0,
+        reason: 'Enable materials science pack for citation gate test',
+      },
+      undefined,
+      fixture.db,
+    );
+  }
+
+  async function prepareDeliveryContext(options?: { enablePack?: boolean }) {
+    const { db } = fixture;
+    const f = await createRunAuthorityFixture(db, {
+      configure: false,
+      executionGeneration: '4.0',
+    });
+    const { organizationId, workspaceId } = f.task.scope;
+    const personId = f.context.actor.id;
+    const login = await createSession(personId);
+    const context = (await authenticateSession(login.token, {
+      organizationId,
+      workspaceId,
+    }))!;
+    releaseSelections.push({ organizationId, personId });
+    await db`insert into allrice_settings(scope_type,key,value)
+      values ('system',${dEntryReleasePolicyKey},${db.json({
+        revision: randomUUID(),
+        defaultGeneration: '3.x',
+        selections: [...releaseSelections],
+      })})
+      on conflict(scope_type,scope_id,key) do update set value=excluded.value`;
+
+    const rootSessionId = 'session-' + randomUUID();
+    const runId = randomUUID();
+    const executionId = randomUUID();
+    const prompt = {
+      generation: '4.0' as const,
+      source: 'dsh-native-prompt' as const,
+      threadId: f.session,
+      employeeInstanceId: f.assignment,
+      employeeRelease: f.version,
+      personId,
+      vmId: randomUUID(),
+      rootSessionId,
+      adapterId: 'native-adapter',
+      loginSessionId: context.sessionId!,
+      nativeRequestId: randomUUID(),
+    };
+    const attempt = {
+      source: 'dsh-native-attempt' as const,
+      profile: prompt.adapterId,
+      sessionId: rootSessionId,
+      parentSessionId: null,
+      nativeInstanceId: randomUUID(),
+      vmInstanceId: randomUUID(),
+      leaseEpoch: 3,
+      attemptId: `${rootSessionId}:1`,
+      kind: 'assistant' as const,
+      cursor: 11,
+      turn: 1,
+      contributingRequestIds: [prompt.nativeRequestId],
+    };
+    const owner = {
+      organizationId,
+      workspaceId,
+      personId,
+      vmId: prompt.vmId,
+      vmInstanceId: attempt.vmInstanceId,
+      leaseEpoch: attempt.leaseEpoch,
+      employeeInstanceId: prompt.employeeInstanceId,
+      employeeRelease: prompt.employeeRelease,
+    };
+    const identity = {
+      organizationId,
+      workspaceId,
+      personId,
+      employeeInstanceId: prompt.employeeInstanceId,
+      employeeRevision: 1,
+      employeeVersionId: prompt.employeeRelease,
+      threadId: prompt.threadId,
+    };
+    const originalCreation = {
+      schemaVersion: 1,
+      identity,
+      host: {
+        binding: {
+          organizationId,
+          personId,
+          vmId: owner.vmId,
+          instanceId: owner.vmInstanceId,
+          leaseEpoch: owner.leaseEpoch,
+        },
+        bindingRef: randomUUID(),
+        rosterDigest: `sha256:${'a'.repeat(64)}`,
+      },
+      operationId: randomUUID(),
+      releaseRevision: 'science-citation-fixture',
+    };
+    rootPinsByThread.set(f.session, {
+      vmId: prompt.vmId,
+      rootNativeSessionId: rootSessionId,
+      rootOriginDigest: `sha256:${'a'.repeat(64)}`,
+      rootBindingRef: originalCreation.operationId,
+      identity,
+    });
+    await db.begin(async (tx) => {
+      await ensureGeneralEmployeeInstance(tx, f.assignment);
+      await tx`update allrice_chat_sessions
+        set d_entry_native_root_claim=${tx.json(originalCreation)} where id=${f.session}`;
+      await tx`update allrice_chat_sessions
+        set d_entry_native_root=${tx.json({ ...originalCreation, nativeSessionId: rootSessionId })}
+        where id=${f.session}`;
+      await tx`insert into person_virtual_machines
+        (person_id,vm_id,organization_id,phase,disk_tier,native_created,instance_id,lease_epoch,egress_receipt)
+        values (${personId},${owner.vmId},${organizationId},'running','warm',true,
+          ${owner.vmInstanceId},${owner.leaseEpoch},'{}')`;
+      await tx`insert into allrice_runs
+        (id,organization_id,workspace_id,owner_id,state,execution_spec,started_at)
+        values (${runId},${organizationId},${workspaceId},${personId},'running',${tx.json(prompt)},clock_timestamp())`;
+      await tx`insert into allrice_run_events
+        (id,organization_id,workspace_id,run_id,sequence,event_type,payload)
+        values (${executionId},${organizationId},${workspaceId},${runId},0,'step.started',${tx.json(attempt)})`;
+    });
+    if (options?.enablePack !== false) {
+      await enableMaterialsPack(organizationId);
+    }
+    const scan = await listDEntryNativeRunCandidates(
+      owner,
+      undefined,
+      64,
+      undefined,
+      db,
+    );
+    const candidate = scan.candidates[0]!;
+    return {
+      f,
+      context,
+      owner,
+      candidate,
+      rootSessionId,
+      attempt,
+      runId,
+      executionId,
+      storage: runtimeFixtureStorage(db),
+      cleanup: () => {
+        rootPinsByThread.delete(f.session);
+      },
+    };
+  }
+
+  function makeEvaluation(
+    verdict: ScienceGateEvaluation['verdict'],
+    warningIds: string[] = [],
+  ): ScienceGateEvaluation {
+    if (verdict === 'not_applicable') {
+      return {
+        packId: MATERIALS_SCIENCE_PACK_ID,
+        packVersion: MATERIALS_SCIENCE_PACK_VERSION,
+        manifestType: 'research-computation-bundle',
+        inputTreeDigest: sha256('in-na'),
+        outputTreeDigest: sha256('out-na'),
+        verdict: 'not_applicable',
+        citationSummary: {
+          totalCitations: 0,
+          verifiedCount: 0,
+          warnCount: 0,
+          blockedCount: 0,
+          retractedCount: 0,
+          fabricatedCount: 0,
+          warningIds: [],
+          providerSkipped: { semanticScholar: 'no_commercial_key' },
+          entries: [],
+        },
+        envLock: { solver: 'QE 7.5', arch: 'linux/arm64' },
+      };
+    }
+    if (verdict === 'pass') {
+      return {
+        packId: MATERIALS_SCIENCE_PACK_ID,
+        packVersion: MATERIALS_SCIENCE_PACK_VERSION,
+        manifestType: 'research-report-delivery',
+        inputTreeDigest: sha256('in-pass'),
+        outputTreeDigest: sha256('out-pass'),
+        verdict: 'pass',
+        citationSummary: {
+          totalCitations: 1,
+          verifiedCount: 1,
+          warnCount: 0,
+          blockedCount: 0,
+          retractedCount: 0,
+          fabricatedCount: 0,
+          warningIds: [],
+          entries: [
+            {
+              id: 'cite-1',
+              doi: '10.1103/physrevlett.77.3865',
+              status: 'verified',
+              reasons: [],
+              sources: { crossref: 'found', openalex: 'found' },
+              url: 'https://doi.org/10.1103/physrevlett.77.3865',
+            },
+          ],
+        },
+        envLock: { arch: 'linux/arm64' },
+      };
+    }
+    if (verdict === 'warn') {
+      const ids = warningIds.length
+        ? warningIds
+        : ['warn:doi:10.1038/s41586-020-2649-2'];
+      return {
+        packId: MATERIALS_SCIENCE_PACK_ID,
+        packVersion: MATERIALS_SCIENCE_PACK_VERSION,
+        manifestType: 'research-report-delivery',
+        inputTreeDigest: sha256('in-warn'),
+        outputTreeDigest: sha256('out-warn'),
+        verdict: 'warn',
+        citationSummary: {
+          totalCitations: ids.length,
+          verifiedCount: 0,
+          warnCount: ids.length,
+          blockedCount: 0,
+          retractedCount: 0,
+          fabricatedCount: 0,
+          warningIds: ids,
+          entries: ids.map((id, i) => ({
+            id: `cite-w-${i + 1}`,
+            doi: id.replace(/^warn:doi:/, ''),
+            status: 'warn_unverified' as const,
+            reasons: ['crossref_rate_limited'],
+            sources: {
+              crossref: 'rate_limited' as const,
+              openalex: 'found' as const,
+            },
+            url: `https://doi.org/${id.replace(/^warn:doi:/, '')}`,
+          })),
+        },
+        envLock: { arch: 'linux/arm64' },
+      };
+    }
+    return {
+      packId: MATERIALS_SCIENCE_PACK_ID,
+      packVersion: MATERIALS_SCIENCE_PACK_VERSION,
+      manifestType: 'research-report-delivery',
+      inputTreeDigest: sha256('in-blocked'),
+      outputTreeDigest: sha256('out-blocked'),
+      verdict: 'blocked',
+      citationSummary: {
+        totalCitations: 1,
+        verifiedCount: 0,
+        warnCount: 0,
+        blockedCount: 1,
+        retractedCount: 1,
+        fabricatedCount: 0,
+        warningIds: [],
+        entries: [
+          {
+            id: 'cite-bad',
+            doi: '10.1038/retracted-paper',
+            status: 'blocked_retracted',
+            reasons: ['retraction_watch_hit'],
+            sources: { retractionWatch: 'retracted' },
+            url: 'https://doi.org/10.1038/retracted-paper',
+            retractionNoticeDoi: '10.1038/notice-1',
+            retractionReason: 'Fabricated spectra',
+          },
+        ],
+        blockedError: {
+          code: 'SCIENCE_CITATION_BLOCKED',
+          message: 'Blocked retracted citation 10.1038/retracted-paper',
+          blockedCitations: [
+            {
+              id: 'cite-bad',
+              doi: '10.1038/retracted-paper',
+              status: 'blocked_retracted',
+              reasons: ['retraction_watch_hit'],
+              retractionNoticeDoi: '10.1038/notice-1',
+              retractionReason: 'Fabricated spectra',
+            },
+          ],
+        },
+      },
+      envLock: { arch: 'linux/arm64' },
+    };
+  }
+
+  beforeAll(async () => {
+    fixture = await createRuntimeFixtureDatabase({
+      ownSchemaOnly: true,
+      ownDatabase: true,
+    });
+    if (!fixture.databaseUrl) throw new Error('Isolated database required');
+    vi.stubEnv('DATABASE_URL', fixture.databaseUrl);
+    vi.spyOn(database, 'getDatabase').mockReturnValue(fixture.db);
+    vi.spyOn(rootPin, 'getDEntryNativeRootPin').mockImplementation(
+      async (_context, input) => {
+        const threadId =
+          input &&
+          typeof input === 'object' &&
+          'threadId' in input &&
+          typeof input.threadId === 'string'
+            ? input.threadId
+            : undefined;
+        const pin = threadId ? rootPinsByThread.get(threadId) : undefined;
+        if (!pin)
+          throw new Error(`Missing test root pin for ${String(threadId)}`);
+        return pin;
+      },
+    );
+    const slug = `admin-${randomUUID().slice(0, 8)}`;
+    const principal = await ensureBootstrapPortalPrincipal(
+      {
+        organizationSlug: slug,
+        organizationName: 'Platform Control',
+        workspaceSlug: 'default',
+        workspaceName: 'Default',
+        email: `${slug}@example.test`,
+        displayName: 'Platform Admin',
+        role: 'admin',
+      },
+      fixture.db,
+    );
+    await fixture.db`
+      update allrice_organizations
+      set slug = 'allrice-platform'
+      where id = ${principal.organizationId}`;
+    const login = await createSession(principal.user.id);
+    const ctx = await authenticateSession(login.token, {
+      organizationId: principal.organizationId,
+      workspaceId: principal.workspaceId,
+    });
+    if (!ctx) throw new Error('Failed to authenticate platform admin');
+    platformAdmin = { context: ctx, email: principal.user.email };
+    vi.stubEnv('ALLRICE_PLATFORM_ADMIN_EMAILS', platformAdmin.email);
+  }, 120_000);
+
+  afterAll(async () => {
+    try {
+      await database.closeDatabase();
+      await fixture?.close();
+    } finally {
+      rootPinsByThread.clear();
+      releaseSelections.length = 0;
+      vi.restoreAllMocks();
+      vi.unstubAllEnvs();
+    }
+  }, 30_000);
+
+  it('enforces out-of-transaction evaluation (D3), hard-blocks retracted citations, and rejects blocked overrides', async () => {
+    const env = await prepareDeliveryContext({ enablePack: true });
+    try {
+      const { db } = fixture;
+      const signal = new AbortController().signal;
+      const assertCurrent = (tx: postgres.TransactionSql) =>
+        assertDEntryNativeDeliveryRun(tx, env.candidate, env.owner, signal);
+
+      // 1. Blocked delivery: verify locks are NOT held during evaluateScienceGate (D3).
+      const blockedPath = '/work/retracted-report.md';
+      let verifiedUnlockedDuringEval = false;
+      const blockedResult = await publishCapturedDEntryDelivery(
+        env.candidate,
+        {
+          ticket: randomUUID(),
+          sessionId: env.rootSessionId,
+          turn: 1,
+          callId: 'call-blocked-1',
+          callSequence: 17,
+          attemptId: env.attempt.attemptId,
+          cursor: env.attempt.cursor,
+          files: [
+            {
+              path: blockedPath,
+              base64: Buffer.from(
+                '# Report citing 10.1038/retracted-paper',
+              ).toString('base64'),
+            },
+          ],
+        },
+        env.storage,
+        assertCurrent,
+        signal,
+        db,
+        undefined,
+        {
+          evaluateScienceGate: async () => {
+            // Prove no PG row/advisory locks are held during external verification!
+            await db.begin(async (tx) => {
+              await tx`set local lock_timeout = '50ms'`;
+              const [run] =
+                await tx`select id from allrice_runs where id=${env.runId} for update nowait`;
+              expect(run?.id).toBe(env.runId);
+              await lockWorkspaceStorageQuota(
+                tx,
+                env.owner.organizationId,
+                env.owner.workspaceId,
+              );
+              verifiedUnlockedDuringEval = true;
+            });
+            return makeEvaluation('blocked');
+          },
+        },
+      );
+
+      expect(verifiedUnlockedDuringEval).toBe(true);
+      expect(blockedResult.outcome).toBe('blocked');
+      if (blockedResult.outcome !== 'blocked')
+        throw new Error('expected blocked');
+      expect(blockedResult.versionIds).toEqual([]);
+      expect(blockedResult.blockedError.code).toBe('SCIENCE_CITATION_BLOCKED');
+      expect(blockedResult.receipts).toHaveLength(1);
+      const blockedReceipt = blockedResult.receipts[0]!;
+      expect(blockedReceipt.citationVerdict).toBe('blocked');
+      expect(blockedReceipt.deliverableVersionId).toBeNull();
+      expect(blockedReceipt.draftObjectId).toBeTruthy();
+
+      // Official deliverables MUST have 0 exposure.
+      const selection = {
+        workspaceId: env.owner.workspaceId,
+        employeeInstanceId: env.owner.employeeInstanceId,
+        threadId: env.f.session,
+      };
+      await expect(
+        findDEntryNativeDelivery(
+          env.context,
+          selection,
+          coordinate([env.rootSessionId, blockedPath]),
+        ),
+      ).rejects.toThrow();
+
+      // applyScienceGateOverride MUST reject blocked receipts with receipt_blocked_unoverridable!
+      await expect(
+        applyScienceGateOverride(
+          env.context,
+          env.owner.employeeInstanceId,
+          blockedReceipt.id,
+          {
+            workspaceId: env.owner.workspaceId,
+            candidateDigest: blockedReceipt.candidateDigest,
+            warningIds: ['warn:doi:10.1038/retracted-paper'],
+            reason: 'Attempting illegal override of blocked retracted citation',
+          },
+          db,
+        ),
+      ).rejects.toMatchObject({
+        name: 'ScienceCitationGateError',
+        code: 'receipt_blocked_unoverridable',
+      });
+
+      // Raw DB guard: inserting an override for a blocked receipt violates composite FK (23503).
+      await expect(
+        db`
+          insert into allrice_science_gate_overrides (
+            id, organization_id, workspace_id, receipt_id, candidate_digest,
+            receipt_citation_verdict, actor_id, warning_ids, reason
+          )
+          values (
+            ${randomUUID()}, ${env.owner.organizationId}, ${env.owner.workspaceId},
+            ${blockedReceipt.id}, ${blockedReceipt.candidateDigest}, 'warn',
+            ${env.owner.personId}, '["warn:doi:10.1038/retracted-paper"]'::jsonb,
+            'Raw SQL bypass attempt'
+          )`,
+      ).rejects.toMatchObject({ code: '23503' });
+
+      // 2. Pass delivery: publishes official version AND links receipt.deliverableVersionId.
+      const passPath = '/work/verified-report.md';
+      const passResult = await publishCapturedDEntryDelivery(
+        env.candidate,
+        {
+          ticket: randomUUID(),
+          sessionId: env.rootSessionId,
+          turn: 1,
+          callId: 'call-pass-1',
+          callSequence: 18,
+          attemptId: env.attempt.attemptId,
+          cursor: env.attempt.cursor,
+          files: [
+            {
+              path: passPath,
+              base64: Buffer.from('# Verified report').toString('base64'),
+            },
+          ],
+        },
+        env.storage,
+        assertCurrent,
+        signal,
+        db,
+        undefined,
+        { evaluateScienceGate: async () => makeEvaluation('pass') },
+      );
+      expect(passResult.outcome).toBe('published');
+      expect(passResult.versionIds).toHaveLength(1);
+      expect(passResult.receipts[0]?.deliverableVersionId).toBe(
+        passResult.versionIds[0],
+      );
+      expect(passResult.receipts[0]?.draftObjectId).toBeNull();
+      expect(
+        await findDEntryNativeDelivery(
+          env.context,
+          selection,
+          coordinate([env.rootSessionId, passPath]),
+        ),
+      ).toBeTruthy();
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  it('publishes warn draft via CAS human override, enforces cross-tenant/opt-out isolation, and serializes concurrent 2-connection overrides deterministically (D4)', async () => {
+    const env = await prepareDeliveryContext({ enablePack: true });
+    const otherTenant = await prepareDeliveryContext({ enablePack: true });
+    try {
+      const { db } = fixture;
+      const signal = new AbortController().signal;
+      const assertCurrent = (tx: postgres.TransactionSql) =>
+        assertDEntryNativeDeliveryRun(tx, env.candidate, env.owner, signal);
+      const warnPath = '/work/warn-report.md';
+      const warnIds = ['warn:doi:10.1038/s41586-020-2649-2'];
+
+      const warnResult = await publishCapturedDEntryDelivery(
+        env.candidate,
+        {
+          ticket: randomUUID(),
+          sessionId: env.rootSessionId,
+          turn: 1,
+          callId: 'call-warn-1',
+          callSequence: 19,
+          attemptId: env.attempt.attemptId,
+          cursor: env.attempt.cursor,
+          files: [
+            {
+              path: warnPath,
+              base64: Buffer.from('# Report with 429 warning').toString(
+                'base64',
+              ),
+            },
+          ],
+        },
+        env.storage,
+        assertCurrent,
+        signal,
+        db,
+        undefined,
+        { evaluateScienceGate: async () => makeEvaluation('warn', warnIds) },
+      );
+
+      expect(warnResult.outcome).toBe('warn_draft');
+      const receipt = warnResult.receipts[0]!;
+      expect(receipt.deliverableVersionId).toBeNull();
+      expect(receipt.draftObjectId).toBeTruthy();
+
+      const selection = {
+        workspaceId: env.owner.workspaceId,
+        employeeInstanceId: env.owner.employeeInstanceId,
+        threadId: env.f.session,
+      };
+      // Not yet published to official deliverables.
+      await expect(
+        findDEntryNativeDelivery(
+          env.context,
+          selection,
+          coordinate([env.rootSessionId, warnPath]),
+        ),
+      ).rejects.toThrow();
+
+      // Cross-tenant override attempt fails closed with receipt_not_found (no existence leak).
+      await expect(
+        applyScienceGateOverride(
+          otherTenant.context,
+          otherTenant.owner.employeeInstanceId,
+          receipt.id,
+          {
+            workspaceId: otherTenant.owner.workspaceId,
+            candidateDigest: receipt.candidateDigest,
+            warningIds: warnIds,
+            reason: 'Cross-tenant override attempt',
+          },
+          db,
+        ),
+      ).rejects.toMatchObject({ code: 'receipt_not_found' });
+
+      // Wrong digest and wrong warningIds rejected.
+      await expect(
+        applyScienceGateOverride(
+          env.context,
+          env.owner.employeeInstanceId,
+          receipt.id,
+          {
+            workspaceId: env.owner.workspaceId,
+            candidateDigest: sha256('wrong-digest'),
+            warningIds: warnIds,
+            reason: 'Digest mismatch test',
+          },
+          db,
+        ),
+      ).rejects.toMatchObject({ code: 'receipt_digest_mismatch' });
+
+      await expect(
+        applyScienceGateOverride(
+          env.context,
+          env.owner.employeeInstanceId,
+          receipt.id,
+          {
+            workspaceId: env.owner.workspaceId,
+            candidateDigest: receipt.candidateDigest,
+            warningIds: ['warn:doi:10.1000/different'],
+            reason: 'Warning mismatch test',
+          },
+          db,
+        ),
+      ).rejects.toMatchObject({ code: 'receipt_warning_mismatch' });
+
+      // Opt-out employee -> pack_not_enabled; restore -> allowed again.
+      await setMeIndustryPackEmployees(
+        env.context,
+        MATERIALS_SCIENCE_PACK_ID,
+        {
+          workspaceId: env.owner.workspaceId,
+          employeeIds: [env.owner.employeeInstanceId],
+          enabled: false,
+        },
+        db,
+      );
+      await expect(
+        applyScienceGateOverride(
+          env.context,
+          env.owner.employeeInstanceId,
+          receipt.id,
+          {
+            workspaceId: env.owner.workspaceId,
+            candidateDigest: receipt.candidateDigest,
+            warningIds: warnIds,
+            reason: 'Attempt override while employee opted out',
+          },
+          db,
+        ),
+      ).rejects.toMatchObject({ code: 'pack_not_enabled' });
+      await setMeIndustryPackEmployees(
+        env.context,
+        MATERIALS_SCIENCE_PACK_ID,
+        {
+          workspaceId: env.owner.workspaceId,
+          employeeIds: [env.owner.employeeInstanceId],
+          enabled: true,
+        },
+        db,
+      );
+
+      // Deterministic 2-connection PG interleaving barrier (D4):
+      // Hold workspace storage quota advisory lock while TWO concurrent override calls
+      // line up on the exact same warn receipt, verify both are blocked via pg_blocking_pids,
+      // release the barrier, and prove EXACTLY ONE wins CAS publish while the second fails cleanly
+      // with receipt_already_published (0 deadlocks, 0 raw 23505, 1 version, 1 override).
+      let notifyLocked!: (pid: number) => void;
+      let releaseBarrier!: () => void;
+      const barrierLocked = new Promise<number>((resolve) => {
+        notifyLocked = resolve;
+      });
+      const holdGate = new Promise<void>((resolve) => {
+        releaseBarrier = resolve;
+      });
+
+      const holderTx = db.begin(async (tx) => {
+        const [pidRow] = await tx<
+          { pid: number }[]
+        >`select pg_backend_pid() as pid`;
+        await lockWorkspaceStorageQuota(
+          tx,
+          env.owner.organizationId,
+          env.owner.workspaceId,
+        );
+        notifyLocked(pidRow!.pid);
+        await holdGate;
+      });
+
+      const holderPid = await barrierLocked;
+      const overrideA = applyScienceGateOverride(
+        env.context,
+        env.owner.employeeInstanceId,
+        receipt.id,
+        {
+          workspaceId: env.owner.workspaceId,
+          candidateDigest: receipt.candidateDigest,
+          warningIds: warnIds,
+          reason: 'Concurrent override attempt A after manual verification',
+        },
+        db,
+      );
+      const overrideB = applyScienceGateOverride(
+        env.context,
+        env.owner.employeeInstanceId,
+        receipt.id,
+        {
+          workspaceId: env.owner.workspaceId,
+          candidateDigest: receipt.candidateDigest,
+          warningIds: warnIds,
+          reason: 'Concurrent override attempt B after manual verification',
+        },
+        db,
+      );
+
+      try {
+        await vi.waitFor(
+          async () => {
+            const rows = await db<{ pid: number; blockers: number[] }[]>`
+              select pid, pg_blocking_pids(pid) as blockers
+              from pg_stat_activity
+              where coalesce(array_length(pg_blocking_pids(pid), 1), 0) > 0`;
+            const blocked = new Set<number>([holderPid]);
+            let changed = true;
+            while (changed) {
+              changed = false;
+              for (const row of rows) {
+                if (
+                  !blocked.has(row.pid) &&
+                  row.blockers.some((b) => blocked.has(b))
+                ) {
+                  blocked.add(row.pid);
+                  changed = true;
+                }
+              }
+            }
+            expect(blocked.size - 1).toBeGreaterThanOrEqual(2);
+          },
+          { timeout: 400, interval: 5 },
+        );
+      } finally {
+        releaseBarrier();
+      }
+
+      await holderTx;
+      const settled = await Promise.allSettled([overrideA, overrideB]);
+      const fulfilled = settled.filter((r) => r.status === 'fulfilled');
+      const rejected = settled.filter((r) => r.status === 'rejected');
+      expect(fulfilled).toHaveLength(1);
+      expect(rejected).toHaveLength(1);
+      expect(rejected[0]!.reason).toMatchObject({
+        name: 'ScienceCitationGateError',
+        code: 'receipt_already_published',
+      });
+
+      const published = fulfilled[0]!.value;
+      expect(published.receiptId).toBe(receipt.id);
+      expect(published.version).toBe(1);
+      expect(published.fileName).toBe('warn-report.md');
+
+      // Official delivery is now resolvable and receipt points to publishedVersionId.
+      const resolvedObjectId = await findDEntryNativeDelivery(
+        env.context,
+        selection,
+        coordinate([env.rootSessionId, warnPath]),
+      );
+      expect(resolvedObjectId).toBe(receipt.draftObjectId);
+
+      const refreshed = await getScienceDeliveryReceipt(
+        env.context,
+        {
+          workspaceId: env.owner.workspaceId,
+          employeeInstanceId: env.owner.employeeInstanceId,
+          receiptId: receipt.id,
+        },
+        db,
+      );
+      expect(refreshed.deliverableVersionId).toBe(published.publishedVersionId);
+      expect(refreshed.override?.id).toBe(published.overrideId);
+
+      const [versionCountRow] = await db<{ count: string }[]>`
+        select count(*)::text as count
+        from allrice_deliverable_versions
+        where object_id = ${receipt.draftObjectId!}`;
+      const [overrideCountRow] = await db<{ count: string }[]>`
+        select count(*)::text as count
+        from allrice_science_gate_overrides
+        where receipt_id = ${receipt.id}`;
+      expect(Number(versionCountRow?.count)).toBe(1);
+      expect(Number(overrideCountRow?.count)).toBe(1);
+    } finally {
+      env.cleanup();
+      otherTenant.cleanup();
+    }
+  });
+
+  it('maintains strictly O(1) SQL statement counts across 0 / 1 / 8 / 50 receipts and uses composite indexes (D1 / D4.7)', async () => {
+    const env = await prepareDeliveryContext({ enablePack: true });
+    try {
+      const { db } = fixture;
+      const counter = createCountingDatabase(db);
+      const scales = [0, 1, 8, 50] as const;
+      let seeded = 0;
+      let latestReceiptId: string | undefined;
+      const counts: Record<
+        number,
+        { listSql: number; packStateSql: number; getReceiptSql: number }
+      > = {};
+
+      for (const target of scales) {
+        while (seeded < target) {
+          seeded += 1;
+          const draftId = randomUUID();
+          const digest = sha256(`scale-draft-${seeded}`);
+          await db.begin(async (tx) => {
+            await tx`
+              insert into allrice_storage_objects (
+                id, organization_id, workspace_id, owner_id, object_key,
+                category, media_type, size_bytes, checksum, visibility, state, immutable
+              )
+              values (
+                ${draftId}, ${env.owner.organizationId}, ${env.owner.workspaceId},
+                ${env.owner.personId}, ${`exports/${draftId}`}, 'exports',
+                'text/markdown', 128, ${digest}, 'private', 'ready', true
+              )`;
+            const rec = await recordScienceDeliveryReceipt(tx, {
+              organizationId: env.owner.organizationId,
+              workspaceId: env.owner.workspaceId,
+              ownerId: env.owner.personId,
+              threadId: env.f.session,
+              runId: env.runId,
+              requestId: `scale-req-${seeded}`,
+              packId: MATERIALS_SCIENCE_PACK_ID,
+              packVersion: MATERIALS_SCIENCE_PACK_VERSION,
+              manifestType: 'research-report-delivery',
+              candidateDigest: digest,
+              inputTreeDigest: sha256(`in-${seeded}`),
+              outputTreeDigest: sha256(`out-${seeded}`),
+              deliverableVersionId: null,
+              draftObjectId: draftId,
+              citationVerdict: 'warn',
+              citationSummary: makeEvaluation('warn').citationSummary,
+              envLock: { seq: seeded },
+            });
+            latestReceiptId = rec.id;
+          });
+        }
+
+        counter.reset();
+        const listed = await listScienceDeliveryReceiptsForThread(
+          env.context,
+          {
+            workspaceId: env.owner.workspaceId,
+            employeeInstanceId: env.owner.employeeInstanceId,
+            threadId: env.f.session,
+            limit: 20,
+          },
+          counter.db,
+        );
+        const listSql = counter.getCount();
+        expect(listed).toHaveLength(Math.min(target, 20));
+
+        counter.reset();
+        const packState = await readEmployeeMaterialsSciencePackState(
+          {
+            organizationId: env.owner.organizationId,
+            workspaceId: env.owner.workspaceId,
+            ownerId: env.owner.personId,
+            employeeInstanceId: env.owner.employeeInstanceId,
+          },
+          counter.db,
+          false,
+        );
+        const packStateSql = counter.getCount();
+        expect(packState.enabled).toBe(true);
+
+        let getReceiptSql = 0;
+        if (latestReceiptId) {
+          counter.reset();
+          const detail = await getScienceDeliveryReceipt(
+            env.context,
+            {
+              workspaceId: env.owner.workspaceId,
+              employeeInstanceId: env.owner.employeeInstanceId,
+              receiptId: latestReceiptId,
+            },
+            counter.db,
+          );
+          getReceiptSql = counter.getCount();
+          expect(detail.id).toBe(latestReceiptId);
+        }
+
+        counts[target] = { listSql, packStateSql, getReceiptSql };
+      }
+
+      // Strictly O(1) SQL across 0 / 1 / 8 / 50 receipts!
+      expect(counts[0]!.listSql).toBe(counts[1]!.listSql);
+      expect(counts[1]!.listSql).toBe(counts[8]!.listSql);
+      expect(counts[8]!.listSql).toBe(counts[50]!.listSql);
+
+      expect(counts[0]!.packStateSql).toBe(1);
+      expect(counts[50]!.packStateSql).toBe(1);
+
+      expect(counts[1]!.getReceiptSql).toBe(counts[8]!.getReceiptSql);
+      expect(counts[8]!.getReceiptSql).toBe(counts[50]!.getReceiptSql);
+
+      // Seed 2,000 realistic sibling receipts in a second thread so the
+      // planner evaluates representative selectivity (2,050 rows total) before
+      // verifying EXPLAIN (ANALYZE, BUFFERS) index plans (D4.7).
+      const bgEnv = await prepareDeliveryContext({ enablePack: true });
+      try {
+        await db`
+          insert into allrice_science_delivery_receipts (
+            id,
+            organization_id,
+            workspace_id,
+            owner_id,
+            thread_id,
+            run_id,
+            request_id,
+            pack_id,
+            pack_version,
+            manifest_type,
+            candidate_digest,
+            input_tree_digest,
+            output_tree_digest,
+            deliverable_version_id,
+            draft_object_id,
+            citation_verdict,
+            citation_summary,
+            env_lock
+          )
+          select
+            gen_random_uuid(),
+            ${bgEnv.owner.organizationId},
+            ${bgEnv.owner.workspaceId},
+            ${bgEnv.owner.personId},
+            ${bgEnv.f.session},
+            ${bgEnv.runId},
+            'bg-req-' || gs::text,
+            ${MATERIALS_SCIENCE_PACK_ID},
+            ${MATERIALS_SCIENCE_PACK_VERSION},
+            'research-report-delivery',
+            ${sha256('bg-candidate')},
+            ${sha256('bg-in')},
+            ${sha256('bg-out')},
+            null,
+            null,
+            'pass',
+            '{"totalCitations":0,"verifiedCount":0,"warnCount":0,"blockedCount":0,"retractedCount":0,"fabricatedCount":0,"warningIds":[],"entries":[]}'::jsonb,
+            '{}'::jsonb
+          from generate_series(1, 2000) as gs`;
+
+        await db`analyze allrice_science_delivery_receipts`;
+        await db`analyze allrice_science_gate_overrides`;
+        const planRows = await db`
+          explain (analyze, buffers, format json)
+          select id, created_at
+          from allrice_science_delivery_receipts
+          where organization_id = ${env.owner.organizationId}
+            and workspace_id = ${env.owner.workspaceId}
+            and owner_id = ${env.owner.personId}
+            and thread_id = ${env.f.session}
+          order by created_at desc, id desc
+          limit 20`;
+        const plan = summarizeExplain(
+          (planRows[0] as { 'QUERY PLAN': unknown })['QUERY PLAN'],
+        );
+        expect(plan.indexes).toContain(
+          'allrice_science_receipts_thread_recent_idx',
+        );
+        expect(plan.seqScanTables).toEqual([]);
+        expect(plan.sortNodes).toBe(0);
+      } finally {
+        bgEnv.cleanup();
+      }
+    } finally {
+      env.cleanup();
+    }
+  });
+});

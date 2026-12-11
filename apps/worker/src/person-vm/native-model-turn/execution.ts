@@ -113,6 +113,7 @@ import {
   type ModelReferenceStage,
 } from './reference-request.js';
 import { createTurnSearchServices } from './search.js';
+import { createTurnMaterialsProjectProxyServices } from '../../science/materials-project-proxy.js';
 import {
   createManagedStream,
   proveManagedAttempt,
@@ -3186,6 +3187,20 @@ export function createProductionNativeModelExecution(
             resolveLiveSession,
             findPromptContributors,
           }),
+          ...(input.materialsProjectProxy
+            ? createTurnMaterialsProjectProxyServices({
+                bind: input.materialsProjectProxy.bind,
+                vm: host.vm,
+                admission: host.admission,
+                scopedApplies: input.scoped?.applies,
+                authorizeAccountSearch,
+                run,
+                selected,
+                live,
+                resolveLiveSession,
+                findPromptContributors,
+              })
+            : []),
         ],
         accountWebSearchEnabled: authorizeAccountSearch !== undefined,
         readMemoryIndex,

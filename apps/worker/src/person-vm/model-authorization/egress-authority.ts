@@ -26,6 +26,7 @@ import {
   type PersonVmBinding,
 } from '@allrice/person-vm';
 import { webSearchRoute } from '../production-web-search.js';
+import { materialsProjectProxyRoute } from '../../science/materials-project-proxy.js';
 import type { AssignedNativeWebCatalog } from '../../native-web/composition.js';
 
 type Catalog = Omit<AssignedNativeWebCatalog, 'owner'> & {
@@ -76,6 +77,14 @@ export function createProductionEgressAuthority(input: {
       assertCurrent(signal: AbortSignal): Promise<void>;
     }
   >();
+  const materialsProjectProxies = new WeakMap<
+    RequestContext,
+    {
+      binding: PersonVmBinding;
+      signal: AbortSignal;
+      assertCurrent(signal: AbortSignal): Promise<void>;
+    }
+  >();
   const accountControls = new WeakMap<
     RequestContext,
     {
@@ -118,6 +127,19 @@ export function createProductionEgressAuthority(input: {
         )
           throw denied();
         await search.assertCurrent(signal);
+        signal.throwIfAborted();
+        return;
+      }
+      if (routeId === materialsProjectProxyRoute) {
+        const mpProxy = materialsProjectProxies.get(context);
+        materialsProjectProxies.delete(context);
+        if (
+          !mpProxy ||
+          mpProxy.signal !== signal ||
+          !sameVmBinding(mpProxy.binding, binding)
+        )
+          throw denied();
+        await mpProxy.assertCurrent(signal);
         signal.throwIfAborted();
         return;
       }
@@ -270,6 +292,23 @@ export function createProductionEgressAuthority(input: {
       )
         throw denied();
       webSearches.set(context, { binding, signal, assertCurrent });
+    },
+    bindMaterialsProjectProxy(
+      context: RequestContext,
+      binding: PersonVmBinding,
+      signal: AbortSignal,
+      assertCurrent: (signal: AbortSignal) => Promise<void>,
+    ) {
+      input.lifetime.throwIfAborted();
+      signal.throwIfAborted();
+      if (
+        materialsProjectProxies.has(context) ||
+        context.actor.type !== 'user' ||
+        context.actor.id !== binding.personId ||
+        context.organizationId !== binding.organizationId
+      )
+        throw denied();
+      materialsProjectProxies.set(context, { binding, signal, assertCurrent });
     },
     /** Register the private clone owned by ManagedHostService.resolve. Gateway
      * passes its exact context and service signal to allow before dispatch.
