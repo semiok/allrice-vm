@@ -2,6 +2,8 @@
 
 适用 M1 本机及 `ssh m1` 的全部开发/复核/发布会话（`CLAUDE.md` 引用本文件）。修改本文件或 `scripts/m1/` 须走 PR 并同步 `MET-220` 第 10/11 章；只读查最新规则用 `git -C ~/allrice40-repo show origin/main:AGENTS.md`。命令参数、模板与细则见 [M1/M5 命令手册](docs/runbooks/m1-agent-commands.md) 与 [协作与交接参考](docs/runbooks/m1-agent-workflow.md)。
 
+> **铁律与经验分工**：强门禁见本文件；工程选型、PG 并发锁序、冷启动与前端踩坑经验见 [工程与性能优化经验手册](docs/development/allrice-optimization-playbook.md)。
+
 ## 0. 仓库边界与共享调度例外
 
 - **4.x 仓库边界（MET-260）**：仅适用 `semiok/allrice-vm`（repo ID `1469490636`），canonical clone `~/allrice40-repo`（**主仓不切分支、不改文件、不构建**），worktree `~/allrice40-worktrees/<任务名>`。旧 `semiok/allrice` / `~/allrice-repo` / 3.x Dev / `5432` PG 保持独立；新任务显式用完整 URL 或 `gh --repo semiok/allrice-vm`，不用裸 PR 号或旧仓成功替代新仓验证；不复制 3.x `.env`、库或整份凭据。

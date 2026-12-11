@@ -24,6 +24,7 @@ This directory is the collaboration entry point for AllRice. A feature is not re
 - [V1 core contracts](architecture/v1-core-contracts.md)
 - [V1 contract test matrix](architecture/v1-contract-test-matrix.md)
 - [Development workflow](development/README.md)
+- [AllRice 工程方案选型与性能优化经验手册](development/allrice-optimization-playbook.md)
 - [AllRice Apache-2.0 license decision](audits/allrice-license-decision.md)
 - [MET-62 production acceptance](operations/met62-production-acceptance.md)
 - [Rice conversation harness and Tool Broker](features/agent-conversation/README.md)

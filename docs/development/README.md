@@ -1,5 +1,7 @@
 # Development workflow
 
+> **Engineering playbook**: For architectural trade-offs, PostgreSQL concurrency/lock-order patterns, cold-start tuning, and frontend/plugin pitfalls, see [AllRice 工程方案选型与性能优化经验手册](allrice-optimization-playbook.md) (mandatory hard gates remain in [AGENTS.md](../../AGENTS.md)).
+
 The fresh-clone path prepares the native Worker before database setup:
 
 ```bash
