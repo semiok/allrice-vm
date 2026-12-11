@@ -58,6 +58,7 @@ import {
   bindEmployeeVocationalSkills,
   vocationalSkillsPanel,
 } from './employee-vocational-skills';
+import { bindEmployeeScienceMention } from './employee-science-mention';
 
 export interface EmployeeAccountActiveRoot {
   readonly root: AccountWorkbenchRoot;
@@ -1463,6 +1464,7 @@ export function bindEmployeeAccountWorkbench(
           selection,
           port.accountId,
         );
+        bindEmployeeScienceMention(native, port, selection);
         bindEmployeeAutomations(native, {
           create: (employee) =>
             select(

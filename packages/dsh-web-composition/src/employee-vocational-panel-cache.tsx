@@ -1,7 +1,12 @@
 import type { VocationalSkillScope } from './employee-vocational-skills-http';
 
 export type VocationalPanelRead =
-  'skills' | 'workflows' | 'brand-media' | 'team-task' | 'subagent';
+  | 'skills'
+  | 'workflows'
+  | 'brand-media'
+  | 'team-task'
+  | 'subagent'
+  | 'industry-packs';
 
 export function panelReadStatus(error: unknown) {
   return error instanceof Error &&

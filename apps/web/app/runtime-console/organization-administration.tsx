@@ -30,6 +30,7 @@ import {
 } from './organization-departments';
 import { OrganizationAiAssignments } from './organization-ai-assignments';
 import { OrganizationAiDirectory } from './organization-ai-directory';
+import { TenantIndustryPacks } from './tenant-industry-packs';
 import { TenantResourceEditor } from './tenant-resource-editor';
 import {
   AdminButton,
@@ -43,10 +44,16 @@ import legacyStyles from './tenant-administration.module.css';
 import styles from './organization-administration.module.css';
 
 type OrganizationView =
-  'people' | 'employees' | 'directory' | 'environments' | 'quotas';
+  | 'people'
+  | 'employees'
+  | 'industry-packs'
+  | 'directory'
+  | 'environments'
+  | 'quotas';
 const companyTabs: { id: OrganizationView; label: string }[] = [
   { id: 'people', label: '员工账号' },
   { id: 'employees', label: '公司 AI 员工' },
+  { id: 'industry-packs', label: '行业解决方案' },
   { id: 'directory', label: 'AI 员工与工作沉淀' },
   { id: 'environments', label: '应用与电脑' },
   { id: 'quotas', label: '用量' },
@@ -1264,7 +1271,7 @@ function CompanyConfiguration({
   }, [dirty, onDirty]);
   return (
     <div className={styles.configuration}>
-      {organization.workspaces.length > 1 && (
+      {organization.workspaces.length > 1 && view !== 'industry-packs' && (
         <label className={styles.workspaceSelector}>
           历史工作区
           <SelectField
@@ -1286,7 +1293,17 @@ function CompanyConfiguration({
           </SelectField>
         </label>
       )}
-      {workspaceId ? (
+      {view === 'industry-packs' ? (
+        <div className={`${legacyStyles.panel} ${styles.resourcePanel}`}>
+          <TenantIndustryPacks
+            key={organization.id}
+            organizationId={organization.id}
+            tenantName={organization.name}
+            onDirty={setDirty}
+            onBusy={setBusy}
+          />
+        </div>
+      ) : workspaceId ? (
         view === 'employees' ? (
           <OrganizationAiAssignments
             key={workspaceId}

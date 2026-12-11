@@ -36,6 +36,7 @@ import { organizationActivityHttp } from '../../lib/organization-administration/
 import { companyDeliverablesHttp } from '../../lib/organization-administration/deliverables-http';
 import { companyAssetsHttp } from '../../lib/organization-administration/company-assets-http';
 import { tenantValidationHttp } from '../../lib/tenant-administration/validation-http';
+import { sciencePackHandlers } from '../../lib/d-entry/science-pack-http';
 import { organizationAdministrationHttp } from '../../lib/organization-administration/http';
 import { organizationAssignmentsHttp } from '../../lib/organization-administration/assignments-http';
 import { organizationAiDirectoryHttp } from '../../lib/organization-administration/ai-directory-http';
@@ -160,23 +161,41 @@ integration('company administration UI -> HTTP -> isolated PostgreSQL', () => {
                       : await runtimeInventoryHttp(request)
                     : parts[4] === 'activity'
                       ? await organizationActivityHttp(request)
-                      : parts[4] === 'tenants' && parts[6] === 'validation'
-                        ? await tenantValidationHttp(request, parts[5]!)
-                        : parts[6] === 'deliverables'
-                          ? await companyDeliverablesHttp(request, parts[5]!)
-                          : parts[6] === 'assets'
-                            ? await companyAssetsHttp(request, parts[5]!)
-                            : parts[6] === 'ai-employees'
-                              ? await organizationAssignmentsHttp(
-                                  request,
-                                  parts[5]!,
-                                )
-                              : await organizationAdministrationHttp(
-                                  request,
-                                  parts[5],
-                                  parts[7],
-                                  action,
-                                );
+                      : parts[4] === 'tenants' && parts[6] === 'industry-packs'
+                        ? request.method === 'PUT'
+                          ? await sciencePackHandlers.adminPutIndustryPacks(
+                              request,
+                              {
+                                params: Promise.resolve({
+                                  organizationId: parts[5]!,
+                                }),
+                              },
+                            )
+                          : await sciencePackHandlers.adminGetIndustryPacks(
+                              request,
+                              {
+                                params: Promise.resolve({
+                                  organizationId: parts[5]!,
+                                }),
+                              },
+                            )
+                        : parts[4] === 'tenants' && parts[6] === 'validation'
+                          ? await tenantValidationHttp(request, parts[5]!)
+                          : parts[6] === 'deliverables'
+                            ? await companyDeliverablesHttp(request, parts[5]!)
+                            : parts[6] === 'assets'
+                              ? await companyAssetsHttp(request, parts[5]!)
+                              : parts[6] === 'ai-employees'
+                                ? await organizationAssignmentsHttp(
+                                    request,
+                                    parts[5]!,
+                                  )
+                                : await organizationAdministrationHttp(
+                                    request,
+                                    parts[5],
+                                    parts[7],
+                                    action,
+                                  );
           res.writeHead(response.status, Object.fromEntries(response.headers));
           res.end(Buffer.from(await response.arrayBuffer()));
           return;

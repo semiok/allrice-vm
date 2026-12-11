@@ -20,6 +20,7 @@ import {
   employeeAccent,
   employeeAccentStyle,
 } from '../../../apps/web/app/chatflow/employee-navigation';
+import { isScienceMentionPath } from './employee-science-mention';
 import sidebarCss from '../../../apps/web/app/chatflow/employee-sidebar.module.css';
 
 type MentionPage<T, Cursor> = { choices: T[]; next: Cursor | null };
@@ -85,7 +86,8 @@ function employeeMentionRows(
   workspace: Workspace | undefined,
   query: string,
 ): InputTriggerCandidate[] {
-  if (!workspace || isMaterialMentionPath(query)) return [];
+  if (!workspace || isMaterialMentionPath(query) || isScienceMentionPath(query))
+    return [];
   const search = query.toLowerCase();
   return employeeChoices(workspace).flatMap((employee) => {
     const { name, appearance } = employee.currentVersion.manifest;

@@ -100,7 +100,7 @@ import {
 import {
   EmployeeVocationalIndustry,
   independentVocationalEntries,
-  type VocationalIndustryPackage,
+  useVocationalIndustryPacks,
 } from './employee-vocational-industry';
 import {
   EmployeeVocationalPluginCard,
@@ -128,7 +128,6 @@ const sections = [
   ['employees', '员工启停'],
 ] as const;
 type Section = (typeof sections)[number][0];
-const industryPackages: readonly VocationalIndustryPackage[] = [];
 type PublishedWorkflows = ReadonlyArray<
   Awaited<ReturnType<typeof readVocationalWorkflows>>[number]
 >;
@@ -729,6 +728,7 @@ function VocationalView({
     ({ ref }) => !cache.workflowWithdrawn(scope, JSON.stringify(ref)),
   );
   const [catalogRead, setCatalogRead] = useState(0);
+  const [industryRead, setIndustryRead] = useState(0);
   const invalidateSkills = () => cache.invalidate('skills');
   const refresh = () => {
     setReadBusy(true);
@@ -868,6 +868,13 @@ function VocationalView({
     refresh: pluginRead,
     back,
   });
+  const industry = useVocationalIndustryPacks({
+    scope,
+    scopeSignal,
+    cache,
+    refresh: industryRead,
+  });
+  const industryPackages = industry.packages;
   const plugins = independentVocationalEntries(
     [brand, ...managedPlugins],
     industryPackages,
@@ -1693,6 +1700,13 @@ function VocationalView({
         <EmployeeVocationalIndustry
           packages={industryPackages}
           employees={employees}
+          activeEmployeeId={scope.employeeInstanceId}
+          loading={industry.loading}
+          failed={industry.failed}
+          saving={industry.saving}
+          onRetry={industry.retry}
+          stageDraft={stageDraft}
+          setEmployees={industry.setEmployees}
         />
       );
     if (section === 'plugins')
@@ -2132,13 +2146,24 @@ function VocationalView({
                             >
                               {pkg.title}
                             </span>
-                            <span className={css.bindingControl}>
-                              <span className={css.bindingNoteText}>
-                                {pkg.enabledEmployeeIds.includes(employee.id)
-                                  ? '已启用'
-                                  : '未启用'}
-                              </span>
-                            </span>
+                            <VocationalBindingSwitch
+                              label={`${employee.name} · ${pkg.title}`}
+                              checked={pkg.enabledEmployeeIds.includes(
+                                employee.id,
+                              )}
+                              disabled={
+                                pkg.canManage === false ||
+                                industry.saving ||
+                                employeeBatch
+                              }
+                              onChange={(next) =>
+                                industry.setEmployees(
+                                  pkg.id,
+                                  [employee.id],
+                                  next,
+                                )
+                              }
+                            />
                           </li>
                         ))}
                       </ul>,
@@ -2224,6 +2249,9 @@ function VocationalView({
                 }
                 return changed ? next : previous;
               });
+            }
+            if (next === 'solutions' || next === 'employees') {
+              setIndustryRead((read) => read + 1);
             }
             setSection(next);
           }}
