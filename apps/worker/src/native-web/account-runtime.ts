@@ -178,11 +178,14 @@ const accountHome = '/var/lib/allrice/host-private/dsh';
 const AFTER_PHYSICAL_START_TIMEOUT_MS = 60_000;
 
 // Heartbeat fallback schedule when an active local opening/reattach signal is
-// tracked in this Worker (1_000 ms -> 2_000 ms cap). The settle notification
-// wakes the waiter immediately upon carrier readiness; the heartbeat only
-// guards against a missed wakeup or a silent host exit without creating a
-// 200 ms observe()/hdiutil/PG reserve storm during ~4 s Guest boot.
-const ACTIVE_OPENING_HEARTBEAT_SCHEDULE_MS = [1_000, 2_000] as const;
+// tracked in this Worker (2_000 ms -> 3_000 ms cap). Empirical basis (Wave 1
+// 61b8b4a9a 12-round Dev benchmark): guestAuth averages 3_664 ms (P50 3_699 ms);
+// the previous [1_000, 2_000] schedule summed to 3_000 ms, firing an extra 3rd
+// observe() ~0.66 s before Guest auth finished (11/12 rounds acquireCount=4 and
+// guestReadyTail=1.04 s vs 291 ms when acquireCount=3). Checking at 2 s / 5 s
+// avoids lock contention during the ~3.7 s auth window while local settle
+// wakeup remains immediate (<1 ms).
+const ACTIVE_OPENING_HEARTBEAT_SCHEDULE_MS = [2_000, 3_000] as const;
 
 // Capped backoff schedule when no active local opening/reattach signal exists
 // in this Worker (e.g., cross-generation stop/reattach, another process owning

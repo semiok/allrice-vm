@@ -1418,3 +1418,395 @@ it('attests each exact resource in independent rc.2 graph orders and rejects a m
     await rm(root, { recursive: true, force: true });
   }
 });
+
+it('caches immutable (frozenRoot, manifestDigest) static parse/combo results across guests while always re-attesting remote guest bundles and rejecting corrupt or cross-version data', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'allrice-static-profile-cache-'));
+  const install = createRequire(
+    new URL(
+      '../../../../packages/dsh-web-composition/package.json',
+      import.meta.url,
+    ),
+  );
+  const api = await import(
+    pathToFileURL(install.resolve('@deepseek-ai/dsh-client-modules')).href
+  );
+  const names = [
+    '@deepseek-ai/dsh-client-modules',
+    '@allrice/dsh-web-composition',
+    '@allrice/static-cache-mod-a',
+    '@allrice/static-cache-mod-b',
+  ];
+  type Registry = {
+    graph(): ReturnType<typeof DEntryProfileGraphSchema.parse>;
+    fetchBundle(request: Request): Promise<Response>;
+  };
+  const contexts: Context[] = [];
+  async function makeRegistry(label: string, mtime: number, bodySuffix = '') {
+    const directory = join(root, label);
+    const entries = await Promise.all(
+      names.map(async (name, index) => {
+        const pkg = join(directory, name);
+        await mkdir(pkg, { recursive: true });
+        const entry = join(pkg, 'host.js');
+        await writeFile(entry, 'export function apply() {}\n');
+        await writeFile(
+          join(pkg, 'client.js'),
+          `globalThis.staticCacheBundle = ${JSON.stringify(label + ':' + index + bodySuffix)};\n`.repeat(
+            index + 2,
+          ),
+        );
+        const { utimes } = await import('node:fs/promises');
+        await utimes(join(pkg, 'client.js'), mtime, mtime);
+        await writeFile(
+          join(pkg, 'package.json'),
+          JSON.stringify({
+            name,
+            type: 'module',
+            exports: { '.': './host.js', './client': './client.js' },
+            dsh: {
+              client: {
+                platform: 'web',
+                immediately: index === 0,
+              },
+            },
+          }),
+        );
+        return {
+          options: { name: pathToFileURL(entry).href },
+          fiber: {},
+          disabled: false,
+          parent: { tree: { ctx: { baseUrl: pathToFileURL(entry).href } } },
+        };
+      }),
+    );
+    const context = new Context();
+    contexts.push(context);
+    context.provide('loader', {
+      entries: () => entries,
+    } as unknown as Context['loader']);
+    await context.plugin(api.ClientModuleRegistry);
+    return context.get('clientModules') as Registry;
+  }
+  async function bundle(registry: Registry, reference: string) {
+    const reply = await registry.fetchBundle(
+      new Request('http://localhost/' + reference),
+    );
+    expect(reply.ok).toBe(true);
+    return Buffer.from(await reply.arrayBuffer());
+  }
+  async function writeSealedRelease(
+    label: string,
+    registry: Registry,
+    override?: (reference: string, data: Buffer) => Buffer | undefined,
+  ) {
+    const directory = join(root, label);
+    const graph = DEntryProfileGraphSchema.parse(registry.graph());
+    const files: Array<{ path: string; bytes: number; sha256: string }> = [];
+    async function seal(path: string, data: Buffer) {
+      const descriptor = {
+        path,
+        bytes: data.byteLength,
+        sha256: createHash('sha256').update(data).digest('hex'),
+      };
+      await mkdir(dirname(join(directory, path)), { recursive: true });
+      await writeFile(join(directory, path), data);
+      files.push(descriptor);
+      return descriptor;
+    }
+    for (const name of [
+      'managed/employee-web-entry.js',
+      'managed/employee-web-entry.css',
+      'managed/employee-account-entry.js',
+      'managed/employee-account-entry.css',
+      'native/assets/index-CN7NIWNw.js',
+      'native/assets/vendor-DcuzkuQH.js',
+      'native/assets/vendor-DV2921Zo.css',
+      'native/assets/index-BxpfOGf3.css',
+    ])
+      await seal(name, Buffer.from(`/* ${label}:${name} */`));
+    const proofs = [];
+    for (const resource of [...graph.entries, ...graph.batches]) {
+      for (const reference of [
+        resource.url,
+        resource.url.replaceAll('/client.js', '/client.js.map'),
+      ]) {
+        const original = await bundle(registry, reference);
+        const finalBytes = override?.(reference, original) ?? original;
+        proofs.push({
+          reference,
+          ...(await seal(
+            'plugins/' +
+              createHash('sha256').update(reference).digest('hex') +
+              (reference === resource.url ? '.js' : '.map'),
+            finalBytes,
+          )),
+        });
+      }
+    }
+    const manifestJson = JSON.stringify({
+      format: 1,
+      status: 'code-artifacts-only',
+      source: { dirty: false },
+      nativeRelease: {
+        name: '@deepseek-ai/dsh-web-frontend',
+        version: '0.2.1-rc.2',
+      },
+      closure: {
+        publicNativeDist: true,
+        sourceBuiltContribution: true,
+        profileScripts: true,
+        managedEntry: true,
+      },
+      managedEntry: 'managed/employee-web-entry.js',
+      files,
+      profile: {
+        graph,
+        bootInjections: api.bootInjections(graph),
+        files: proofs,
+        sourceBuiltClient: true,
+      },
+    });
+    await writeFile(join(directory, 'artifact.json'), manifestJson);
+    const manifestSha256 = createHash('sha256')
+      .update(manifestJson)
+      .digest('hex');
+    return { directory, graph, manifestSha256, proofs };
+  }
+
+  const lifetime = new AbortController().signal;
+  try {
+    const regV1 = await makeRegistry('release-v1', 1_000_000);
+    const regV2 = await makeRegistry('release-v2', 2_000_000, '-v2');
+    const sealedV1 = await writeSealedRelease('sealed-v1', regV1);
+    const sealedV2 = await writeSealedRelease('sealed-v2', regV2);
+
+    const makeGuestSource = (registry: Registry, verificationOwner: object) => {
+      const guestGraph = DEntryProfileGraphSchema.parse(registry.graph());
+      return {
+        revoked: lifetime,
+        verificationOwner,
+        readImmutableGraph: vi.fn(async () => guestGraph),
+        readImmutableBundle: vi.fn(
+          async (reference: string, expectedBytes: number) => {
+            const value = await bundle(registry, reference);
+            expect(expectedBytes).toBe(value.byteLength);
+            return value;
+          },
+        ),
+      };
+    };
+
+    const expectedGuestReads =
+      (sealedV1.graph.entries.length + sealedV1.graph.batches.length) * 2;
+
+    // 1. First Guest cold-populates local static parse/combo cache; remote attestEntries runs in full.
+    const guest1 = makeGuestSource(regV1, {});
+    const held1 = await holdReleasedProfile(
+      sealedV1.directory,
+      guest1,
+      lifetime,
+      sealedV1.manifestSha256,
+    );
+    expect(guest1.readImmutableBundle).toHaveBeenCalledTimes(
+      expectedGuestReads,
+    );
+
+    // 2. Brand-new Guest (distinct verificationOwner) hits local static sourceMap/combo cache
+    //    (zero repeated sourceMap JSON.parse) while STILL executing full remote HTTP attestEntries().
+    const parseSpy = vi.spyOn(JSON, 'parse');
+    try {
+      const guest2 = makeGuestSource(regV1, {});
+      const held2 = await holdReleasedProfile(
+        sealedV1.directory,
+        guest2,
+        lifetime,
+        sealedV1.manifestSha256,
+      );
+      expect(guest2.readImmutableBundle).toHaveBeenCalledTimes(
+        expectedGuestReads,
+      );
+      // Zero JSON.parse calls needed on warm (frozenRoot, manifestDigest) cache hit.
+      expect(parseSpy).not.toHaveBeenCalled();
+
+      // Mutating a returned reference Buffer must not corrupt cached static combo bytes.
+      const batch = sealedV1.graph.batches[0]!;
+      const refBytes = (
+        await held2.readReference(batch.url, batch.rev, lifetime)
+      ).data;
+      const expectedBatchBytes = await bundle(regV1, batch.url);
+      expect(refBytes).toEqual(expectedBatchBytes);
+      refBytes.fill(0);
+      expect(
+        (await held1.readReference(batch.url, batch.rev, lifetime)).data,
+      ).toEqual(expectedBatchBytes);
+    } finally {
+      parseSpy.mockRestore();
+    }
+
+    // 3. Different (frozenRoot, manifestDigest) release is completely isolated (no cross-version reuse).
+    const guestV2 = makeGuestSource(regV2, {});
+    const heldV2 = await holdReleasedProfile(
+      sealedV2.directory,
+      guestV2,
+      lifetime,
+      sealedV2.manifestSha256,
+    );
+    expect(guestV2.readImmutableBundle).toHaveBeenCalledTimes(
+      expectedGuestReads,
+    );
+    const v2Batch = sealedV2.graph.batches[0]!;
+    expect(
+      (await heldV2.readReference(v2Batch.url, v2Batch.rev, lifetime)).data,
+    ).toEqual(await bundle(regV2, v2Batch.url));
+
+    // 4. Corrupt sourceMap content must fail and MUST NOT be cached.
+    const corruptEntryMap = sealedV1.graph.entries[0]!.url.replaceAll(
+      '/client.js',
+      '/client.js.map',
+    );
+    const corruptRelease = await writeSealedRelease(
+      'sealed-corrupt-map',
+      regV1,
+      (reference) =>
+        reference === corruptEntryMap
+          ? Buffer.from('{"version":3,"file":"corrupt.js","sections":[]}\n')
+          : undefined,
+    );
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await expect(
+        holdReleasedProfile(
+          corruptRelease.directory,
+          makeGuestSource(regV1, {}),
+          lifetime,
+          corruptRelease.manifestSha256,
+        ),
+      ).rejects.toBeDefined();
+    }
+
+    // 5. Unsealed calls (manifestSha256 omitted) must still detect post-call disk tampering.
+    const unsealedRelease = await writeSealedRelease('unsealed-tamper', regV1);
+    await holdReleasedProfile(
+      unsealedRelease.directory,
+      makeGuestSource(regV1, {}),
+      lifetime,
+    );
+    const firstPlugin = unsealedRelease.proofs.find((row) =>
+      row.path.endsWith('.js'),
+    )!;
+    const tamperedBytes = Buffer.from(
+      await readFile(join(unsealedRelease.directory, firstPlugin.path)),
+    );
+    tamperedBytes[0] = tamperedBytes[0]! ^ 1;
+    await writeFile(
+      join(unsealedRelease.directory, firstPlugin.path),
+      tamperedBytes,
+    );
+    await expect(
+      holdReleasedProfile(
+        unsealedRelease.directory,
+        makeGuestSource(regV1, {}),
+        lifetime,
+      ),
+    ).rejects.toThrow('D entry native owner is not bound');
+
+    // 6. Semantically invalid manifests (schema-valid but rejected by validateReleaseManifest)
+    //    must NOT occupy or evict valid releases from the 4-slot LRU cache, and pre-aborted callers
+    //    must reject cleanly without spawning background work.
+    for (let i = 0; i < 5; i++) {
+      const invalidDir = join(root, `invalid-semantic-${i}`);
+      await mkdir(invalidDir, { recursive: true });
+      const originalArtifact = JSON.parse(
+        await readFile(join(sealedV1.directory, 'artifact.json'), 'utf8'),
+      ) as {
+        profile: { bootInjections: Array<{ kind: string; text?: string }> };
+      };
+      // Trigger validateReleaseManifest rejection while still satisfying manifestSchema.parse.
+      originalArtifact.profile.bootInjections[0] = {
+        ...originalArtifact.profile.bootInjections[0]!,
+        kind: 'script',
+        text: `/* invalid-${i} */ window.__DSH_BOOT_READY__ = true;`,
+      };
+      const invalidJson = JSON.stringify(originalArtifact);
+      await writeFile(join(invalidDir, 'artifact.json'), invalidJson);
+      const invalidSha = createHash('sha256').update(invalidJson).digest('hex');
+      await expect(
+        holdReleasedProfile(
+          invalidDir,
+          makeGuestSource(regV1, {}),
+          lifetime,
+          invalidSha,
+        ),
+      ).rejects.toThrow('D entry native owner is not bound');
+    }
+    // sealedV1 must STILL be hot in the 4-slot LRU (zero JSON.parse needed)!
+    const parseSpyAfterInvalid = vi.spyOn(JSON, 'parse');
+    try {
+      const guestAfterInvalid = makeGuestSource(regV1, {});
+      const heldAfterInvalid = await holdReleasedProfile(
+        sealedV1.directory,
+        guestAfterInvalid,
+        lifetime,
+        sealedV1.manifestSha256,
+      );
+      expect(guestAfterInvalid.readImmutableBundle).toHaveBeenCalledTimes(
+        expectedGuestReads,
+      );
+      expect(parseSpyAfterInvalid).not.toHaveBeenCalled();
+
+      // Pre-aborted readReference rejects immediately without touching remote graph.
+      const aborted = new AbortController();
+      aborted.abort(new DOMException('pre-aborted', 'AbortError'));
+      const batch = sealedV1.graph.batches[0]!;
+      const beforeGraphCalls =
+        guestAfterInvalid.readImmutableGraph.mock.calls.length;
+      await expect(
+        heldAfterInvalid.readReference(batch.url, batch.rev, aborted.signal),
+      ).rejects.toMatchObject({ name: 'AbortError' });
+      expect(guestAfterInvalid.readImmutableGraph).toHaveBeenCalledTimes(
+        beforeGraphCalls,
+      );
+    } finally {
+      parseSpyAfterInvalid.mockRestore();
+    }
+
+    // Pre-aborted holdReleasedProfile rejects immediately without reading graph or bundles.
+    const preAbortedHold = new AbortController();
+    preAbortedHold.abort(new DOMException('pre-aborted-hold', 'AbortError'));
+    const abortedGuest = makeGuestSource(regV1, {});
+    await expect(
+      holdReleasedProfile(
+        sealedV1.directory,
+        abortedGuest,
+        preAbortedHold.signal,
+        sealedV1.manifestSha256,
+      ),
+    ).rejects.toMatchObject({ name: 'AbortError' });
+    expect(abortedGuest.readImmutableGraph).not.toHaveBeenCalled();
+    expect(abortedGuest.readImmutableBundle).not.toHaveBeenCalled();
+
+    // 7. Bounded LRU capacity (> 4 releases) evicts oldest release cleanly without errors or cross-bleed.
+    for (let i = 0; i < 6; i++) {
+      const extra = await writeSealedRelease(`sealed-lru-${i}`, regV1);
+      await holdReleasedProfile(
+        extra.directory,
+        makeGuestSource(regV1, {}),
+        lifetime,
+        extra.manifestSha256,
+      );
+    }
+    // Re-verifying sealedV1 after LRU eviction still succeeds cleanly and re-attests Guest in full.
+    const guestAfterEvict = makeGuestSource(regV1, {});
+    await holdReleasedProfile(
+      sealedV1.directory,
+      guestAfterEvict,
+      lifetime,
+      sealedV1.manifestSha256,
+    );
+    expect(guestAfterEvict.readImmutableBundle).toHaveBeenCalledTimes(
+      expectedGuestReads,
+    );
+  } finally {
+    for (const context of contexts.reverse()) await context.fiber.dispose();
+    await rm(root, { recursive: true, force: true });
+  }
+});

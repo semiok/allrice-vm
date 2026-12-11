@@ -9,6 +9,12 @@ import {
   accountFramePrefix,
   type AccountBootstrap,
 } from './account-workbench-wire';
+import {
+  getScheduleDirectory,
+  registerScheduleManager,
+  subscribeScheduleDirectory,
+} from './schedule-directory';
+import { createAccountWorkbenchTiming } from './account-workbench-timing';
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -1730,5 +1736,2095 @@ describe('BrandMedia account navigation', () => {
     );
     await expect(opened).rejects.toBeDefined();
     expect(f.workbench.signal.reason).toBe('renew');
+  });
+});
+
+describe('startup read-only RPC deduplication and post-nav client timing', () => {
+  function rpcEnvelope(
+    method: string,
+    rpcId: string,
+    args: Record<string, unknown> = {},
+  ) {
+    return JSON.stringify({
+      type: 'client-request',
+      method,
+      rpcId,
+      payload: { args },
+    });
+  }
+
+  function serverOk(
+    rpcId: string,
+    value: unknown,
+    extra?: Record<string, unknown>,
+  ) {
+    return Response.json({
+      type: 'server-response',
+      rpcId,
+      result: { ok: true, value },
+      ...extra,
+    });
+  }
+
+  it('coalesces concurrent in-flight and short-window pairs for settings/describe, session/modelCatalog, and schedule/catalog with per-caller rpcId rewriting', async () => {
+    vi.useFakeTimers();
+    const f = fixture();
+    const pendingUpstream: {
+      endpoint: string;
+      rpcId: string;
+      args: Record<string, unknown>;
+      resolve: (reply: Response) => void;
+    }[] = [];
+    const upstream = vi.fn(
+      (_path: string, init: RequestInit) =>
+        new Promise<Response>((resolve) => {
+          const body = JSON.parse(String(init.body));
+          const env = JSON.parse(body.envelope);
+          pendingUpstream.push({
+            endpoint: body.endpoint,
+            rpcId: env.rpcId,
+            args: env.payload.args,
+            resolve,
+          });
+        }),
+    );
+    vi.stubGlobal('fetch', upstream);
+
+    // 1. settings/describe concurrent pair with reordered identical args keys
+    const s1 = f.transport.fetch('api/settings/describe', {
+      method: 'POST',
+      body: rpcEnvelope('settings/describe', 'settings-1', { b: 2, a: 1 }),
+    });
+    const s2 = f.transport.fetch('api/settings/describe', {
+      method: 'POST',
+      body: rpcEnvelope('settings/describe', 'settings-2', { a: 1, b: 2 }),
+    });
+    await vi.waitFor(() => expect(pendingUpstream).toHaveLength(1));
+    expect(upstream).toHaveBeenCalledTimes(1);
+    pendingUpstream[0]!.resolve(
+      serverOk('settings-1', { namespaces: [{ ns: 'ui-theme', value: {} }] }),
+    );
+    const [rS1, rS2] = await Promise.all([s1, s2]);
+    expect(rS1.status).toBe(200);
+    expect(rS2.status).toBe(200);
+    expect(await rS1.json()).toEqual({
+      type: 'server-response',
+      rpcId: 'settings-1',
+      result: {
+        ok: true,
+        value: { namespaces: [{ ns: 'ui-theme', value: {} }] },
+      },
+    });
+    expect(await rS2.json()).toEqual({
+      type: 'server-response',
+      rpcId: 'settings-2',
+      result: {
+        ok: true,
+        value: { namespaces: [{ ns: 'ui-theme', value: {} }] },
+      },
+    });
+
+    // Short-window sequential hit (< 1_500 ms) reuses cached response with its own rpcId.
+    const s3 = await f.transport.fetch('api/settings/describe', {
+      method: 'POST',
+      body: rpcEnvelope('settings/describe', 'settings-3', { a: 1, b: 2 }),
+    });
+    expect(upstream).toHaveBeenCalledTimes(1);
+    expect((await s3.json()).rpcId).toBe('settings-3');
+
+    // After short window expires (>= 1_500 ms), call goes upstream fresh.
+    await vi.advanceTimersByTimeAsync(1_500);
+    const s4 = f.transport.fetch('api/settings/describe', {
+      method: 'POST',
+      body: rpcEnvelope('settings/describe', 'settings-4', { a: 1, b: 2 }),
+    });
+    await vi.waitFor(() => expect(pendingUpstream).toHaveLength(2));
+    pendingUpstream[1]!.resolve(serverOk('settings-4', { namespaces: [] }));
+    expect((await (await s4).json()).rpcId).toBe('settings-4');
+
+    // 2. session/modelCatalog concurrent pair on same focused hostRoot
+    const m1 = f.transport.fetch('api/session/modelCatalog', {
+      method: 'POST',
+      body: rpcEnvelope('session/modelCatalog', 'model-1', {}),
+    });
+    const m2 = f.transport.fetch('api/session/modelCatalog', {
+      method: 'POST',
+      body: rpcEnvelope('session/modelCatalog', 'model-2', {}),
+    });
+    await vi.waitFor(() => expect(pendingUpstream).toHaveLength(3));
+    expect(pendingUpstream[2]!.endpoint).toBe('session/modelCatalog');
+    pendingUpstream[2]!.resolve(serverOk('model-1', { models: ['m1'] }));
+    const [rM1, rM2] = await Promise.all([m1, m2]);
+    expect(await rM1.json()).toMatchObject({
+      rpcId: 'model-1',
+      result: { ok: true, value: { models: ['m1'] } },
+    });
+    expect(await rM2.json()).toMatchObject({
+      rpcId: 'model-2',
+      result: { ok: true, value: { models: ['m1'] } },
+    });
+
+    // 3. schedule/catalog concurrent pair preserves publishScheduleDirectory
+    const scheduleDir = {
+      employees: [
+        {
+          id: crypto.randomUUID(),
+          workspaceId: f.first.workspaceId,
+          name: '策划',
+          available: true,
+        },
+      ],
+      tasks: [],
+    };
+    const c1 = f.transport.fetch('api/schedule/catalog', {
+      method: 'POST',
+      body: rpcEnvelope('schedule/catalog', 'sched-1', {}),
+    });
+    const c2 = f.transport.fetch('api/schedule/catalog', {
+      method: 'POST',
+      body: rpcEnvelope('schedule/catalog', 'sched-2', {}),
+    });
+    await vi.waitFor(() => expect(pendingUpstream).toHaveLength(4));
+    pendingUpstream[3]!.resolve(
+      serverOk('sched-1', { items: [] }, { scheduleDirectory: scheduleDir }),
+    );
+    const [rC1, rC2] = await Promise.all([c1, c2]);
+    expect(await rC1.json()).toEqual({
+      type: 'server-response',
+      rpcId: 'sched-1',
+      result: { ok: true, value: { items: [] } },
+    });
+    expect(await rC2.json()).toEqual({
+      type: 'server-response',
+      rpcId: 'sched-2',
+      result: { ok: true, value: { items: [] } },
+    });
+    expect(getScheduleDirectory()).toEqual(scheduleDir);
+  });
+
+  it('never merges requests with different parameters (locale / includeUnopened) or different instances, and never caches write RPCs', async () => {
+    const f1 = fixture();
+    const calls: {
+      endpoint: string;
+      args: Record<string, unknown>;
+      rpcId: string;
+    }[] = [];
+    vi.stubGlobal('fetch', async (_path: string, init: RequestInit) => {
+      const body = JSON.parse(String(init.body));
+      const env = JSON.parse(body.envelope);
+      calls.push({
+        endpoint: body.endpoint,
+        args: env.payload.args,
+        rpcId: env.rpcId,
+      });
+      return serverOk(env.rpcId, { echo: env.payload.args });
+    });
+
+    // Different locale params must NOT merge.
+    const [zh, en] = await Promise.all([
+      f1.transport.fetch('api/settings/describe', {
+        method: 'POST',
+        body: rpcEnvelope('settings/describe', 'r-zh', { locale: 'zh-CN' }),
+      }),
+      f1.transport.fetch('api/settings/describe', {
+        method: 'POST',
+        body: rpcEnvelope('settings/describe', 'r-en', { locale: 'en-US' }),
+      }),
+    ]);
+    expect(calls).toHaveLength(2);
+    expect((await zh.json()).result.value.echo).toEqual({ locale: 'zh-CN' });
+    expect((await en.json()).result.value.echo).toEqual({ locale: 'en-US' });
+
+    // schedule/catalog without vs with schedule manager (includeUnopened) must NOT merge.
+    const baseSched = await f1.transport.fetch('api/schedule/catalog', {
+      method: 'POST',
+      body: rpcEnvelope('schedule/catalog', 'sc-1', {}),
+    });
+    expect((await baseSched.json()).rpcId).toBe('sc-1');
+    const stopManager = registerScheduleManager();
+    try {
+      const mgrSched = await f1.transport.fetch('api/schedule/catalog', {
+        method: 'POST',
+        body: rpcEnvelope('schedule/catalog', 'sc-2', {}),
+      });
+      expect((await mgrSched.json()).rpcId).toBe('sc-2');
+      expect(calls.at(-1)?.args).toEqual({ includeUnopened: true });
+    } finally {
+      stopManager();
+    }
+    expect(calls).toHaveLength(4);
+
+    // Write RPC (settings/mutate) is never cached and immediately invalidates read cache.
+    await f1.transport.fetch('api/settings/mutate', {
+      method: 'POST',
+      body: rpcEnvelope('settings/mutate', 'mut-1', { ns: 'ui-theme' }),
+    });
+    await f1.transport.fetch('api/settings/mutate', {
+      method: 'POST',
+      body: rpcEnvelope('settings/mutate', 'mut-2', { ns: 'ui-theme' }),
+    });
+    expect(calls).toHaveLength(6);
+
+    // Next settings/describe with previously seen locale must hit upstream fresh after mutation.
+    await f1.transport.fetch('api/settings/describe', {
+      method: 'POST',
+      body: rpcEnvelope('settings/describe', 'r-zh-2', { locale: 'zh-CN' }),
+    });
+    expect(calls).toHaveLength(7);
+
+    // session/prompt and session/create are never cached.
+    await f1.transport.fetch('api/session/prompt', {
+      method: 'POST',
+      body: rpcEnvelope('session/prompt', 'p-1', {
+        request: { sessionId: f1.first.nativeSessionId },
+      }),
+    });
+    await f1.transport.fetch('api/session/prompt', {
+      method: 'POST',
+      body: rpcEnvelope('session/prompt', 'p-2', {
+        request: { sessionId: f1.first.nativeSessionId },
+      }),
+    });
+    expect(calls).toHaveLength(9);
+
+    // Separate browser instance (distinct tenant/user/login) has zero shared cache state.
+    const f2 = fixture();
+    const f2Calls: string[] = [];
+    vi.stubGlobal('fetch', async (_path: string, init: RequestInit) => {
+      const body = JSON.parse(String(init.body));
+      const env = JSON.parse(body.envelope);
+      f2Calls.push(env.rpcId);
+      return serverOk(env.rpcId, { isolated: true });
+    });
+    const resF2 = await f2.transport.fetch('api/settings/describe', {
+      method: 'POST',
+      body: rpcEnvelope('settings/describe', 'f2-r1', { locale: 'zh-CN' }),
+    });
+    expect(f2Calls).toEqual(['f2-r1']);
+    expect((await resF2.json()).result.value).toEqual({ isolated: true });
+  });
+
+  it('never caches 401/403/404/error/ok:false responses and evicts immediately on root switch, reconnect, or logout', async () => {
+    const f = fixture();
+    const selectPending = f.pending;
+    let modelReplies = 0;
+    let settingsMode: 'ok' | '403' | '404' | 'ok-false' | '401' = 'ok';
+    let settingsCalls = 0;
+    const baseFetch = globalThis.fetch;
+    vi.stubGlobal('fetch', async (path: string, init: RequestInit) => {
+      if (!path.endsWith('/rpc')) return baseFetch(path, init);
+      const body = JSON.parse(String(init.body));
+      const env = JSON.parse(body.envelope);
+      if (body.endpoint === 'session/modelCatalog') {
+        modelReplies++;
+        return serverOk(env.rpcId, { generation: modelReplies });
+      }
+      if (body.endpoint === 'settings/describe') {
+        settingsCalls++;
+        if (settingsMode === '403') return new Response(null, { status: 403 });
+        if (settingsMode === '404') return new Response(null, { status: 404 });
+        if (settingsMode === '401') return new Response(null, { status: 401 });
+        if (settingsMode === 'ok-false') {
+          return Response.json({
+            type: 'server-response',
+            rpcId: env.rpcId,
+            result: { ok: false, error: { code: 'gateway/internal' } },
+          });
+        }
+        return serverOk(env.rpcId, { call: settingsCalls });
+      }
+      return baseFetch(path, init);
+    });
+
+    // Warm modelCatalog on first root, then switch root to next -> MUST evict and re-fetch!
+    const mFirst = await f.transport.fetch('api/session/modelCatalog', {
+      method: 'POST',
+      body: rpcEnvelope('session/modelCatalog', 'mc-1', {}),
+    });
+    expect((await mFirst.json()).result.value).toEqual({ generation: 1 });
+    const switching = f.commit(f.next);
+    selectPending[0]!.acknowledge();
+    await switching;
+    const mNext = await f.transport.fetch('api/session/modelCatalog', {
+      method: 'POST',
+      body: rpcEnvelope('session/modelCatalog', 'mc-2', {}),
+    });
+    expect((await mNext.json()).result.value).toEqual({ generation: 2 });
+
+    // ok: false must not be cached.
+    settingsMode = 'ok-false';
+    const fail1 = await f.transport.fetch('api/settings/describe', {
+      method: 'POST',
+      body: rpcEnvelope('settings/describe', 'sd-fail', {}),
+    });
+    expect((await fail1.json()).result.ok).toBe(false);
+    settingsMode = 'ok';
+    const okAfterFail = await f.transport.fetch('api/settings/describe', {
+      method: 'POST',
+      body: rpcEnvelope('settings/describe', 'sd-ok', {}),
+    });
+    expect((await okAfterFail.json()).result.value).toEqual({ call: 2 });
+
+    // 403 must not be cached AND must evict sibling short-window entries (modelCatalog).
+    settingsMode = '403';
+    const forbidden = await f.transport.fetch('api/settings/describe', {
+      method: 'POST',
+      body: rpcEnvelope('settings/describe', 'sd-403', { probe: '403' }),
+    });
+    expect(forbidden.status).toBe(403);
+    const mAfter403 = await f.transport.fetch('api/session/modelCatalog', {
+      method: 'POST',
+      body: rpcEnvelope('session/modelCatalog', 'mc-3', {}),
+    });
+    expect((await mAfter403.json()).result.value).toEqual({ generation: 3 });
+
+    // 404 must not be cached.
+    settingsMode = '404';
+    expect(
+      (
+        await f.transport.fetch('api/settings/describe', {
+          method: 'POST',
+          body: rpcEnvelope('settings/describe', 'sd-404', {}),
+        })
+      ).status,
+    ).toBe(404);
+    settingsMode = 'ok';
+    expect(
+      (
+        await (
+          await f.transport.fetch('api/settings/describe', {
+            method: 'POST',
+            body: rpcEnvelope('settings/describe', 'sd-ok2', {}),
+          })
+        ).json()
+      ).result.value,
+    ).toEqual({ call: 5 });
+
+    // WebSocket close (revalidate) must evict cached startup reads.
+    f.socket().close();
+    const repl = f.mux();
+    f.publishMux(repl);
+    const mAfterReconnect = await f.transport.fetch(
+      'api/session/modelCatalog',
+      {
+        method: 'POST',
+        body: rpcEnvelope('session/modelCatalog', 'mc-4', {}),
+      },
+    );
+    expect((await mAfterReconnect.json()).result.value).toEqual({
+      generation: 4,
+    });
+
+    // 401 cancels session and aborts/evicts.
+    settingsMode = '401';
+    await expect(
+      f.transport.fetch('api/settings/describe', {
+        method: 'POST',
+        body: rpcEnvelope('settings/describe', 'sd-401', { probe: '401' }),
+      }),
+    ).rejects.toBeDefined();
+    expect(f.workbench.signal.reason).toBe('sign-in');
+  });
+
+  it('isolates per-caller aborts during in-flight dedupe and aborts upstream only when all callers cancel', async () => {
+    const f = fixture();
+    const flights: {
+      signal: AbortSignal;
+      resolve: (reply: Response) => void;
+    }[] = [];
+    vi.stubGlobal(
+      'fetch',
+      (_path: string, init: RequestInit) =>
+        new Promise<Response>((resolve, reject) => {
+          const signal = init.signal!;
+          signal.addEventListener('abort', () => reject(signal.reason), {
+            once: true,
+          });
+          flights.push({ signal, resolve });
+        }),
+    );
+
+    const c1 = new AbortController();
+    const c2 = new AbortController();
+    const p1 = f.transport.fetch('api/settings/describe', {
+      method: 'POST',
+      body: rpcEnvelope('settings/describe', 'ab-1', {}),
+      signal: c1.signal,
+    });
+    const p2 = f.transport.fetch('api/settings/describe', {
+      method: 'POST',
+      body: rpcEnvelope('settings/describe', 'ab-2', {}),
+      signal: c2.signal,
+    });
+    await vi.waitFor(() => expect(flights).toHaveLength(1));
+
+    // Caller 1 aborts -> Caller 1 rejects, upstream stays alive for Caller 2.
+    const abortReason = new DOMException('caller-1-cancelled', 'AbortError');
+    c1.abort(abortReason);
+    await expect(p1).rejects.toBe(abortReason);
+    expect(flights[0]!.signal.aborted).toBe(false);
+    flights[0]!.resolve(serverOk('ab-1', { survived: true }));
+    expect(await (await p2).json()).toEqual({
+      type: 'server-response',
+      rpcId: 'ab-2',
+      result: { ok: true, value: { survived: true } },
+    });
+
+    // When all callers abort, upstream signal must abort immediately and not cache.
+    const c3 = new AbortController();
+    const c4 = new AbortController();
+    const p3 = f.transport.fetch('api/settings/describe', {
+      method: 'POST',
+      body: rpcEnvelope('settings/describe', 'ab-3', { distinct: 1 }),
+      signal: c3.signal,
+    });
+    const p4 = f.transport.fetch('api/settings/describe', {
+      method: 'POST',
+      body: rpcEnvelope('settings/describe', 'ab-4', { distinct: 1 }),
+      signal: c4.signal,
+    });
+    await vi.waitFor(() => expect(flights).toHaveLength(2));
+    c3.abort(new DOMException('c3', 'AbortError'));
+    await expect(p3).rejects.toMatchObject({ name: 'AbortError' });
+    expect(flights[1]!.signal.aborted).toBe(false);
+    c4.abort(new DOMException('c4', 'AbortError'));
+    await expect(p4).rejects.toMatchObject({ name: 'AbortError' });
+    expect(flights[1]!.signal.aborted).toBe(true);
+  });
+
+  it('emits zero-PII [d-entry.client-timing] sub-phase breakdown across workbench-init, ws-admitted, and composer-editable and disconnects observer cleanly', async () => {
+    const timingEvents: Record<string, unknown>[] = [];
+    const infoSpy = vi
+      .spyOn(console, 'info')
+      .mockImplementation((prefix?: unknown, payload?: unknown) => {
+        if (
+          prefix === '[d-entry.client-timing]' &&
+          typeof payload === 'string'
+        ) {
+          timingEvents.push(JSON.parse(payload) as Record<string, unknown>);
+        }
+      });
+
+    let observerCallback: (() => void) | undefined;
+    let disconnectCalls = 0;
+    let hasBootChild = true;
+    let hasComposer = false;
+    const appElement = {
+      get children() {
+        return hasBootChild
+          ? [{ hasAttribute: (name: string) => name === 'data-dsh-boot' }]
+          : [];
+      },
+      querySelector(selector: string) {
+        if (
+          hasComposer &&
+          selector === '[data-composer-input][contenteditable="true"]'
+        ) {
+          return { isConnected: true };
+        }
+        return null;
+      },
+    };
+
+    try {
+      const f = fixture(true, true, false);
+      timingEvents.length = 0;
+
+      // Stub navigation + Server-Timing, #app element, and MutationObserver before creating a fresh browser instance.
+      const originalGetEntriesByType =
+        performance.getEntriesByType?.bind(performance);
+      vi.spyOn(performance, 'getEntriesByType').mockImplementation((type) => {
+        if (type === 'navigation') {
+          return [
+            {
+              fetchStart: 10,
+              requestStart: 20,
+              responseStart: 420,
+              responseEnd: 430,
+              domInteractive: 510,
+              domContentLoadedEventEnd: 520,
+              serverTiming: [
+                { name: 'auth', duration: 8 },
+                { name: 'prepare', duration: 35 },
+                { name: 'bootstrap', duration: 310 },
+                { name: 'assets', duration: 4 },
+                { name: 'appearance', duration: 42 },
+                { name: 'ssr', duration: 399 },
+              ],
+            } as unknown as PerformanceEntry,
+          ];
+        }
+        return originalGetEntriesByType ? originalGetEntriesByType(type) : [];
+      });
+      vi.stubGlobal(
+        'document',
+        Object.assign(new EventTarget(), {
+          cookie: '',
+          baseURI: 'https://example.test/',
+          body: { children: [], append() {} },
+          createElement: () => ({ setAttribute() {}, remove() {} }),
+          getElementById: (id: string) => (id === 'app' ? appElement : null),
+        }),
+      );
+      vi.stubGlobal(
+        'MutationObserver',
+        class {
+          constructor(cb: () => void) {
+            observerCallback = cb;
+          }
+          observe() {}
+          disconnect() {
+            disconnectCalls++;
+          }
+        },
+      );
+      vi.stubGlobal('getComputedStyle', () => ({
+        display: 'block',
+        visibility: 'visible',
+      }));
+
+      const organizationId = crypto.randomUUID();
+      const viewerId = crypto.randomUUID();
+      const workspaceId = crypto.randomUUID();
+      const vmId = crypto.randomUUID();
+      const employeeInstanceId = crypto.randomUUID();
+      const threadId = crypto.randomUUID();
+      const accountId = crypto.randomUUID();
+      const loginSessionId = crypto.randomUUID();
+      const nativeSessionId = 'native-secret-session-id';
+      const employeeVersionId = crypto.randomUUID();
+      const bootstrap: AccountBootstrap = {
+        accountId,
+        vmId,
+        initial: { workspaceId, employeeInstanceId, threadId },
+        profile: {
+          manifestSha256: 'b'.repeat(64),
+          graph: {
+            rev: '1',
+            release: { version: '0.2.1-rc.2' },
+            entries: [{ id: 'fixture', url: 'plugins/??fixture', rev: '1' }],
+            batches: [
+              {
+                url: 'plugins/??fixture',
+                rev: '1',
+                phase: 'bootstrap',
+                entries: ['fixture'],
+              },
+            ],
+          },
+          injections: [{ kind: 'global', name: '__DSH_BOOT__', value: true }],
+        },
+        directory: {
+          revision: 1,
+          workspace: {
+            organizationId,
+            viewerId,
+            workspaceId,
+            employees: [
+              {
+                id: employeeInstanceId,
+                instanceId: employeeInstanceId,
+                employeeId: crypto.randomUUID(),
+                isDefault: true,
+                currentVersion: {
+                  id: employeeVersionId,
+                  manifest: { name: '策划' },
+                },
+                versions: [],
+              },
+            ],
+            sessions: [
+              {
+                id: threadId,
+                title: 'Sensitive User Title',
+                ownerId: viewerId,
+                employeeAssignmentId: employeeInstanceId,
+                employeeVersionId,
+                visibility: 'private',
+                archivedAt: null,
+                updatedAt: '2026-12-10T00:00:00Z',
+              },
+            ],
+          },
+          roots: [
+            {
+              organizationId,
+              personId: viewerId,
+              workspaceId,
+              vmId,
+              employeeInstanceId,
+              threadId,
+              nativeSessionId,
+              nativeWorkspaceId: 'native-secret-workspace',
+            },
+          ],
+        },
+      };
+
+      let upstreamFetchCount = 0;
+      vi.stubGlobal('fetch', async (_path: string, init: RequestInit) => {
+        upstreamFetchCount++;
+        const body = JSON.parse(String(init.body));
+        const env = JSON.parse(body.envelope);
+        return serverOk(env.rpcId, { namespaces: [] });
+      });
+
+      const browser = createAccountWorkbenchBrowser(bootstrap, loginSessionId, {
+        root: '',
+        bundles: [],
+      });
+      await browser.profileTransport.bootstrap(new AbortController().signal);
+      const sock = browser.profileTransport.transport.createWebSocket(
+        'wss://example.test/api/remote.mux',
+      );
+      if (!(sock instanceof WebSocket)) throw Error('Missing browser socket');
+      sock.dispatchEvent(new Event('open'));
+      sock.dispatchEvent(
+        new MessageEvent('message', {
+          data:
+            accountFramePrefix +
+            JSON.stringify({
+              type: 'directory',
+              directory: bootstrap.directory,
+              brandMediaConnectionId: crypto.randomUUID(),
+            }),
+        }),
+      );
+
+      // Fire a duplicate settings/describe pair before composer becomes editable.
+      await Promise.all([
+        browser.profileTransport.transport.fetch('api/settings/describe', {
+          method: 'POST',
+          body: rpcEnvelope('settings/describe', 't-1', {}),
+        }),
+        browser.profileTransport.transport.fetch('api/settings/describe', {
+          method: 'POST',
+          body: rpcEnvelope('settings/describe', 't-2', {}),
+        }),
+      ]);
+      expect(upstreamFetchCount).toBe(1);
+
+      // While [data-dsh-boot] is still present, composer-editable must NOT fire.
+      hasComposer = true;
+      observerCallback?.();
+      expect(timingEvents.some((e) => e.phase === 'composer-editable')).toBe(
+        false,
+      );
+
+      // Once [data-dsh-boot] clears and composer is mounted, emit composer-editable and disconnect observer.
+      hasBootChild = false;
+      observerCallback?.();
+
+      const phases = timingEvents.map((e) => e.phase);
+      expect(phases).toEqual([
+        'workbench-init',
+        'ws-admitted',
+        'composer-editable',
+      ]);
+      expect(disconnectCalls).toBe(1);
+
+      const initEvent = timingEvents[0]!;
+      expect(initEvent).toMatchObject({
+        flow: 'account-workbench',
+        phase: 'workbench-init',
+        ssrResponseStartMs: 420,
+        ssrResponseEndMs: 430,
+        ssrAuthMs: 8,
+        ssrPrepareMs: 35,
+        ssrBootstrapMs: 310,
+        ssrAssetsMs: 4,
+        ssrAppearanceMs: 42,
+        ssrTotalMs: 399,
+      });
+
+      const editableEvent = timingEvents[2]!;
+      expect(editableEvent).toMatchObject({
+        flow: 'account-workbench',
+        phase: 'composer-editable',
+        ssrBootstrapMs: 310,
+        rpcTotalCalls: 2,
+        rpcUpstreamCalls: 1,
+        rpcDedupedCalls: 1,
+        rpcInFlightDedupedCalls: 1,
+        rpcShortWindowHits: 0,
+      });
+      expect(
+        (
+          editableEvent.rpcEndpoints as Record<
+            string,
+            { count: number; deduped: number }
+          >
+        )['settings/describe'],
+      ).toMatchObject({ count: 2, deduped: 1 });
+
+      // Zero PII / secret IDs in serialized timing events.
+      const serialized = JSON.stringify(timingEvents);
+      for (const forbidden of [
+        organizationId,
+        viewerId,
+        workspaceId,
+        vmId,
+        employeeInstanceId,
+        threadId,
+        accountId,
+        loginSessionId,
+        nativeSessionId,
+        'Sensitive User Title',
+      ]) {
+        expect(serialized).not.toContain(forbidden);
+      }
+
+      // Clean cancel() disconnects observer when composer never mounts.
+      hasBootChild = true;
+      hasComposer = false;
+      const beforeDisconnect = disconnectCalls;
+      const cancelled = createAccountWorkbenchBrowser(
+        bootstrap,
+        loginSessionId,
+        { root: '', bundles: [] },
+      );
+      cancelled.profileTransport.cancel();
+      expect(disconnectCalls).toBe(beforeDisconnect + 1);
+      f.cancel();
+    } finally {
+      infoSpy.mockRestore();
+      vi.restoreAllMocks();
+    }
+  });
+
+  it('restores scheduleDirectory after sibling manager failure, never caches transitional hostRoot=undefined settings, and ignores hidden ancestor composers', async () => {
+    // 1. P1-1: schedule/catalog sibling manager failure evicts base schedule/catalog cache so retry restores scheduleDirectory.
+    const f = fixture();
+    const dirBasic = {
+      employees: [
+        {
+          id: crypto.randomUUID(),
+          workspaceId: f.first.workspaceId,
+          name: '策划',
+          available: true,
+        },
+      ],
+      tasks: [],
+    };
+    let scheduleUpstream = 0;
+    let failManager = false;
+    const baseFetch = globalThis.fetch;
+    vi.stubGlobal('fetch', async (path: string, init: RequestInit) => {
+      if (!path.endsWith('/rpc')) return baseFetch(path, init);
+      const body = JSON.parse(String(init.body));
+      const env = JSON.parse(body.envelope);
+      if (body.endpoint === 'schedule/catalog') {
+        scheduleUpstream++;
+        if (env.payload.args.includeUnopened && failManager) {
+          return new Response(null, { status: 500 });
+        }
+        return serverOk(
+          env.rpcId,
+          { count: scheduleUpstream },
+          { scheduleDirectory: dirBasic },
+        );
+      }
+      if (body.endpoint === 'settings/describe') {
+        return serverOk(env.rpcId, {
+          fromEmployee: env.rpcId,
+        });
+      }
+      return baseFetch(path, init);
+    });
+
+    const firstSched = await f.transport.fetch('api/schedule/catalog', {
+      method: 'POST',
+      body: rpcEnvelope('schedule/catalog', 'sc-base-1', {}),
+    });
+    expect(firstSched.status).toBe(200);
+    expect(getScheduleDirectory()).toEqual(dirBasic);
+    expect(scheduleUpstream).toBe(1);
+
+    failManager = true;
+    const stopMgr = registerScheduleManager();
+    try {
+      const mgrFail = await f.transport.fetch('api/schedule/catalog', {
+        method: 'POST',
+        body: rpcEnvelope('schedule/catalog', 'sc-mgr-fail', {}),
+      });
+      expect(mgrFail.status).toBe(500);
+      expect(getScheduleDirectory()).toBeNull();
+    } finally {
+      stopMgr();
+    }
+    expect(scheduleUpstream).toBe(2);
+
+    // Immediate retry without manager must NOT serve stale cache without publishing; must re-fetch & restore scheduleDirectory.
+    const recoveredSched = await f.transport.fetch('api/schedule/catalog', {
+      method: 'POST',
+      body: rpcEnvelope('schedule/catalog', 'sc-base-2', {}),
+    });
+    expect(recoveredSched.status).toBe(200);
+    expect(scheduleUpstream).toBe(3);
+    expect(getScheduleDirectory()).toEqual(dirBasic);
+
+    // 2. P1-2: settings/describe while hostRoot === undefined during switch must NOT cache under the new selection.
+    let settingsHits = 0;
+    vi.stubGlobal('fetch', async (path: string, init: RequestInit) => {
+      if (!path.endsWith('/rpc')) return baseFetch(path, init);
+      const body = JSON.parse(String(init.body));
+      const env = JSON.parse(body.envelope);
+      if (body.endpoint === 'settings/describe') {
+        settingsHits++;
+        return serverOk(env.rpcId, { hit: settingsHits });
+      }
+      return baseFetch(path, init);
+    });
+    const switching = f.commit(f.next);
+    // hostRoot is undefined while select(next) is still in-flight!
+    const midSwitch1 = await f.transport.fetch('api/settings/describe', {
+      method: 'POST',
+      body: rpcEnvelope('settings/describe', 'mid-1', {}),
+    });
+    const midSwitch2 = await f.transport.fetch('api/settings/describe', {
+      method: 'POST',
+      body: rpcEnvelope('settings/describe', 'mid-2', {}),
+    });
+    expect((await midSwitch1.json()).result.value).toEqual({ hit: 1 });
+    expect((await midSwitch2.json()).result.value).toEqual({ hit: 2 });
+    f.pending[0]!.acknowledge();
+    await switching;
+    const postSwitch = await f.transport.fetch('api/settings/describe', {
+      method: 'POST',
+      body: rpcEnvelope('settings/describe', 'post-1', {}),
+    });
+    expect((await postSwitch.json()).result.value).toEqual({ hit: 3 });
+    expect(settingsHits).toBe(3);
+
+    // 3. P1-3 & P2-2/P2-3: hidden ancestor / inert composer does not trigger composer-editable;
+    //    second visible composer triggers it; prototype Server-Timing token ignored; local 409 does not inflate rpcUpstreamCalls.
+    const events: Record<string, unknown>[] = [];
+    const infoSpy = vi
+      .spyOn(console, 'info')
+      .mockImplementation((prefix?: unknown, payload?: unknown) => {
+        if (
+          prefix === '[d-entry.client-timing]' &&
+          typeof payload === 'string'
+        ) {
+          events.push(JSON.parse(payload) as Record<string, unknown>);
+        }
+      });
+    try {
+      let observerCb: (() => void) | undefined;
+      let secondVisible = false;
+      const hiddenParent = {
+        inert: false,
+        parentElement: null,
+        hasAttribute: () => false,
+        __display: 'none',
+      };
+      const hiddenEditor = {
+        inert: false,
+        parentElement: hiddenParent,
+        hasAttribute: () => false,
+        closest: () => null,
+        __display: 'block',
+      };
+      const visibleParent = {
+        inert: false,
+        parentElement: null,
+        hasAttribute: () => false,
+        __display: 'block',
+      };
+      const visibleEditor = {
+        inert: false,
+        parentElement: visibleParent,
+        hasAttribute: () => false,
+        closest: () => null,
+        __display: 'block',
+      };
+      const appMock = {
+        children: [],
+        querySelectorAll(selector: string) {
+          if (selector !== '[data-composer-input][contenteditable="true"]')
+            return [];
+          return secondVisible ? [hiddenEditor, visibleEditor] : [hiddenEditor];
+        },
+        querySelector() {
+          return hiddenEditor;
+        },
+      };
+      vi.spyOn(performance, 'getEntriesByType').mockImplementation((type) => {
+        if (type === 'navigation') {
+          return [
+            {
+              responseStart: 100,
+              responseEnd: 110,
+              serverTiming: [
+                { name: 'toString', duration: 999 },
+                { name: 'ssr', duration: 95 },
+              ],
+            } as unknown as PerformanceEntry,
+          ];
+        }
+        return [];
+      });
+      vi.stubGlobal(
+        'document',
+        Object.assign(new EventTarget(), {
+          cookie: '',
+          baseURI: 'https://example.test/',
+          body: { children: [], append() {} },
+          createElement: () => ({ setAttribute() {}, remove() {} }),
+          getElementById: (id: string) => (id === 'app' ? appMock : null),
+        }),
+      );
+      vi.stubGlobal(
+        'MutationObserver',
+        class {
+          constructor(cb: () => void) {
+            observerCb = cb;
+          }
+          observe() {}
+          disconnect() {}
+        },
+      );
+      vi.stubGlobal('getComputedStyle', (el: { __display?: string }) => ({
+        display: el?.__display ?? 'block',
+        visibility: 'visible',
+        opacity: '1',
+      }));
+
+      const organizationId = crypto.randomUUID();
+      const viewerId = crypto.randomUUID();
+      const workspaceId = crypto.randomUUID();
+      const vmId = crypto.randomUUID();
+      const employeeInstanceId = crypto.randomUUID();
+      const employeeVersionId = crypto.randomUUID();
+      const threadId = crypto.randomUUID();
+      const visBootstrap: AccountBootstrap = {
+        accountId: crypto.randomUUID(),
+        vmId,
+        initial: { workspaceId, employeeInstanceId, threadId },
+        profile: {
+          manifestSha256: 'c'.repeat(64),
+          graph: {
+            rev: '1',
+            release: { version: '0.2.1-rc.2' },
+            entries: [{ id: 'fixture', url: 'plugins/??fixture', rev: '1' }],
+            batches: [
+              {
+                url: 'plugins/??fixture',
+                rev: '1',
+                phase: 'bootstrap',
+                entries: ['fixture'],
+              },
+            ],
+          },
+          injections: [{ kind: 'global', name: '__DSH_BOOT__', value: true }],
+        },
+        directory: {
+          revision: 1,
+          workspace: {
+            organizationId,
+            viewerId,
+            workspaceId,
+            employees: [
+              {
+                id: employeeInstanceId,
+                instanceId: employeeInstanceId,
+                employeeId: crypto.randomUUID(),
+                isDefault: true,
+                currentVersion: {
+                  id: employeeVersionId,
+                  manifest: { name: '策划' },
+                },
+                versions: [],
+              },
+            ],
+            sessions: [
+              {
+                id: threadId,
+                title: '会话',
+                ownerId: viewerId,
+                employeeAssignmentId: employeeInstanceId,
+                employeeVersionId,
+                visibility: 'private',
+                archivedAt: null,
+                updatedAt: '2026-12-10T00:00:00Z',
+              },
+            ],
+          },
+          roots: [
+            {
+              organizationId,
+              personId: viewerId,
+              workspaceId,
+              vmId,
+              employeeInstanceId,
+              threadId,
+              nativeSessionId: 'native-vis-session',
+              nativeWorkspaceId: 'native-vis-workspace',
+            },
+          ],
+        },
+      };
+      const fVis = createAccountWorkbenchBrowser(
+        visBootstrap,
+        crypto.randomUUID(),
+        { root: '', bundles: [] },
+      );
+      // Local prompt rejection (wrong sessionId -> 409) must record rpcErrorCalls=1, rpcUpstreamCalls=0.
+      const local409 = await fVis.profileTransport.transport.fetch(
+        'api/session/prompt',
+        {
+          method: 'POST',
+          body: rpcEnvelope('session/prompt', 'p-wrong', {
+            request: { sessionId: 'other-session' },
+          }),
+        },
+      );
+      expect(local409.status).toBe(409);
+
+      // Only hiddenEditor is mounted -> composer-editable MUST NOT fire.
+      observerCb?.();
+      expect(events.some((e) => e.phase === 'composer-editable')).toBe(false);
+
+      // Mount visibleEditor as second match -> composer-editable fires now!
+      secondVisible = true;
+      observerCb?.();
+      const editable = events.find((e) => e.phase === 'composer-editable');
+      expect(editable).toBeDefined();
+      expect(editable).toMatchObject({
+        ssrTotalMs: 95,
+        rpcTotalCalls: 1,
+        rpcUpstreamCalls: 0,
+        rpcErrorCalls: 1,
+      });
+      expect(Object.hasOwn(editable!, 'toString')).toBe(false);
+      fVis.profileTransport.cancel();
+    } finally {
+      infoSpy.mockRestore();
+      vi.restoreAllMocks();
+    }
+  });
+
+  it('evicts cached and in-flight startup reads on WebSocket $events / modelSelection frames and session title changes (P1-1)', async () => {
+    const f = fixture();
+    const sock = f.socket();
+    const pendingUpstream: {
+      endpoint: string;
+      rpcId: string;
+      resolve: (reply: Response) => void;
+    }[] = [];
+    let settingsVersion = 0;
+    let scheduleVersion = 0;
+    let modelVersion = 0;
+    let holdUpstream = false;
+
+    const dirAt = (label: string) => ({
+      employees: [
+        {
+          id: crypto.randomUUID(),
+          workspaceId: f.first.workspaceId,
+          name: label,
+          available: true,
+        },
+      ],
+      tasks: [],
+    });
+
+    vi.stubGlobal('fetch', async (_path: string, init: RequestInit) => {
+      const body = JSON.parse(String(init.body));
+      const env = JSON.parse(body.envelope);
+      if (holdUpstream) {
+        return new Promise<Response>((resolve) => {
+          pendingUpstream.push({
+            endpoint: body.endpoint,
+            rpcId: env.rpcId,
+            resolve,
+          });
+        });
+      }
+      if (body.endpoint === 'settings/describe') {
+        settingsVersion++;
+        return serverOk(env.rpcId, { version: settingsVersion });
+      }
+      if (body.endpoint === 'schedule/catalog') {
+        scheduleVersion++;
+        return serverOk(
+          env.rpcId,
+          { version: scheduleVersion },
+          { scheduleDirectory: dirAt(`sched-${scheduleVersion}`) },
+        );
+      }
+      if (body.endpoint === 'session/modelCatalog') {
+        modelVersion++;
+        return serverOk(env.rpcId, { version: modelVersion });
+      }
+      throw new Error(`Unexpected endpoint: ${body.endpoint}`);
+    });
+
+    // 1. Warm all 3 caches, verify hits, then verify unrelated / malformed / baseline frames do NOT evict.
+    expect(
+      (
+        await (
+          await f.transport.fetch('api/settings/describe', {
+            method: 'POST',
+            body: rpcEnvelope('settings/describe', 's-1', {}),
+          })
+        ).json()
+      ).result.value,
+    ).toEqual({ version: 1 });
+    expect(
+      (
+        await (
+          await f.transport.fetch('api/schedule/catalog', {
+            method: 'POST',
+            body: rpcEnvelope('schedule/catalog', 'sc-1', {}),
+          })
+        ).json()
+      ).result.value,
+    ).toEqual({ version: 1 });
+    expect(
+      (
+        await (
+          await f.transport.fetch('api/session/modelCatalog', {
+            method: 'POST',
+            body: rpcEnvelope('session/modelCatalog', 'mc-1', {}),
+          })
+        ).json()
+      ).result.value,
+    ).toEqual({ version: 1 });
+
+    // Malformed JSON and session/control baseline containing "modelSelection" must not throw or evict.
+    sock.dispatchEvent(
+      new MessageEvent('message', {
+        data: '{not-valid-json "settings/document-updated" "schedule/changed"',
+      }),
+    );
+    sock.dispatchEvent(
+      new MessageEvent('message', {
+        data: JSON.stringify({
+          type: 'item',
+          streamId: 'ctrl-1',
+          value: {
+            type: 'baseline',
+            value: {
+              projections: {
+                [f.first.nativeSessionId]: {
+                  values: { modelSelection: { lastUsed: 'm1' } },
+                },
+              },
+            },
+          },
+        }),
+      }),
+    );
+    expect(
+      (
+        await (
+          await f.transport.fetch('api/session/modelCatalog', {
+            method: 'POST',
+            body: rpcEnvelope('session/modelCatalog', 'mc-hit', {}),
+          })
+        ).json()
+      ).result.value,
+    ).toEqual({ version: 1 });
+    expect(modelVersion).toBe(1);
+
+    // 2. Simulate DSH $on listeners attached AFTER createWebSocket firing synchronously on the same WS message.
+    let refetchPromise: Promise<Response> | undefined;
+    const onDshMessage = (event: Event) => {
+      const raw = (event as MessageEvent).data;
+      if (typeof raw !== 'string') return;
+      const msg = JSON.parse(raw) as {
+        type?: string;
+        value?: { type?: string; event?: string; key?: string };
+      };
+      if (
+        msg.type === 'item' &&
+        msg.value?.type === 'emit' &&
+        msg.value.event === 'settings/document-updated'
+      ) {
+        refetchPromise = f.transport.fetch('api/settings/describe', {
+          method: 'POST',
+          body: rpcEnvelope('settings/describe', 's-on-event', {}),
+        });
+      } else if (
+        msg.type === 'item' &&
+        msg.value?.type === 'emit' &&
+        msg.value.event === 'schedule/changed'
+      ) {
+        refetchPromise = f.transport.fetch('api/schedule/catalog', {
+          method: 'POST',
+          body: rpcEnvelope('schedule/catalog', 'sc-on-event', {}),
+        });
+      }
+    };
+    sock.addEventListener('message', onDshMessage);
+    try {
+      // settings/document-updated evicts settings/describe before DSH listener runs; other caches remain intact.
+      sock.dispatchEvent(
+        new MessageEvent('message', {
+          data: JSON.stringify({
+            type: 'item',
+            streamId: 'ev-1',
+            value: {
+              type: 'emit',
+              event: 'settings/document-updated',
+              args: ['locale', 2],
+            },
+          }),
+        }),
+      );
+      expect(refetchPromise).toBeDefined();
+      expect((await (await refetchPromise!).json()).result.value).toEqual({
+        version: 2,
+      });
+      expect(settingsVersion).toBe(2);
+      // schedule/catalog still cached (not evicted by settings event).
+      expect(
+        (
+          await (
+            await f.transport.fetch('api/schedule/catalog', {
+              method: 'POST',
+              body: rpcEnvelope('schedule/catalog', 'sc-still-cached', {}),
+            })
+          ).json()
+        ).result.value,
+      ).toEqual({ version: 1 });
+      expect(scheduleVersion).toBe(1);
+
+      // schedule/changed evicts schedule/catalog before DSH listener runs.
+      refetchPromise = undefined;
+      sock.dispatchEvent(
+        new MessageEvent('message', {
+          data: JSON.stringify({
+            type: 'item',
+            streamId: 'ev-1',
+            value: {
+              type: 'emit',
+              event: 'schedule/changed',
+              args: [],
+            },
+          }),
+        }),
+      );
+      expect(refetchPromise).toBeDefined();
+      expect((await (await refetchPromise!).json()).result.value).toEqual({
+        version: 2,
+      });
+      expect(scheduleVersion).toBe(2);
+      expect(getScheduleDirectory()?.employees[0]?.name).toBe('sched-2');
+    } finally {
+      sock.removeEventListener('message', onDshMessage);
+    }
+
+    // modelSelection projection & api-session/status each evict session/modelCatalog.
+    sock.dispatchEvent(
+      new MessageEvent('message', {
+        data: JSON.stringify({
+          type: 'item',
+          streamId: 'ctrl-1',
+          value: {
+            type: 'projection',
+            key: 'modelSelection',
+            sessionId: f.first.nativeSessionId,
+            value: { lastUsed: 'm2' },
+          },
+        }),
+      }),
+    );
+    expect(
+      (
+        await (
+          await f.transport.fetch('api/session/modelCatalog', {
+            method: 'POST',
+            body: rpcEnvelope('session/modelCatalog', 'mc-2', {}),
+          })
+        ).json()
+      ).result.value,
+    ).toEqual({ version: 2 });
+    expect(modelVersion).toBe(2);
+
+    sock.dispatchEvent(
+      new MessageEvent('message', {
+        data: JSON.stringify({
+          type: 'item',
+          streamId: 'ev-1',
+          value: {
+            type: 'emit',
+            event: 'api-session/status',
+            args: [f.first.nativeSessionId, true],
+          },
+        }),
+      }),
+    );
+    expect(
+      (
+        await (
+          await f.transport.fetch('api/session/modelCatalog', {
+            method: 'POST',
+            body: rpcEnvelope('session/modelCatalog', 'mc-3', {}),
+          })
+        ).json()
+      ).result.value,
+    ).toEqual({ version: 3 });
+    expect(modelVersion).toBe(3);
+
+    // 3. Pre-event in-flight requests completing AFTER the WS event must never coalesce post-event reads or backfill cache.
+    holdUpstream = true;
+    const preSettings = f.transport.fetch('api/settings/describe', {
+      method: 'POST',
+      body: rpcEnvelope('settings/describe', 'pre-s', { scope: 'inflight' }),
+    });
+    const preSchedule = f.transport.fetch('api/schedule/catalog', {
+      method: 'POST',
+      body: rpcEnvelope('schedule/catalog', 'pre-sc', { scope: 'inflight' }),
+    });
+    const preModel = f.transport.fetch('api/session/modelCatalog', {
+      method: 'POST',
+      body: rpcEnvelope('session/modelCatalog', 'pre-mc', {
+        scope: 'inflight',
+      }),
+    });
+    await vi.waitFor(() => expect(pendingUpstream).toHaveLength(3));
+
+    // Deliver all 3 invalidation frames while pre-event flights are still in flight.
+    sock.dispatchEvent(
+      new MessageEvent('message', {
+        data: JSON.stringify({
+          type: 'item',
+          streamId: 'ev-1',
+          value: {
+            type: 'emit',
+            event: 'settings/document-updated',
+            args: ['locale', 3],
+          },
+        }),
+      }),
+    );
+    sock.dispatchEvent(
+      new MessageEvent('message', {
+        data: JSON.stringify({
+          type: 'item',
+          streamId: 'ev-1',
+          value: {
+            type: 'emit',
+            event: 'schedule/changed',
+            args: [],
+          },
+        }),
+      }),
+    );
+    sock.dispatchEvent(
+      new MessageEvent('message', {
+        data: JSON.stringify({
+          type: 'item',
+          streamId: 'ctrl-1',
+          value: {
+            type: 'projection',
+            key: 'modelSelection',
+            sessionId: f.first.nativeSessionId,
+            value: { lastUsed: 'm3' },
+          },
+        }),
+      }),
+    );
+
+    // Resolve pre-event flights AFTER the WS events -> must NOT backfill stale values or overwrite scheduleDirectory!
+    pendingUpstream[0]!.resolve(serverOk('pre-s', { stale: 'settings' }));
+    pendingUpstream[1]!.resolve(
+      serverOk(
+        'pre-sc',
+        { stale: 'schedule' },
+        { scheduleDirectory: dirAt('stale-pre-event') },
+      ),
+    );
+    pendingUpstream[2]!.resolve(serverOk('pre-mc', { stale: 'model' }));
+    await Promise.all([preSettings, preSchedule, preModel]);
+    expect(getScheduleDirectory()?.employees[0]?.name).toBe('sched-2');
+
+    // Subsequent calls MUST go upstream fresh (not hitting stale backfilled cache).
+    holdUpstream = false;
+    expect(
+      (
+        await (
+          await f.transport.fetch('api/settings/describe', {
+            method: 'POST',
+            body: rpcEnvelope('settings/describe', 'post-s', {
+              scope: 'inflight',
+            }),
+          })
+        ).json()
+      ).result.value,
+    ).toEqual({ version: 3 });
+    expect(
+      (
+        await (
+          await f.transport.fetch('api/schedule/catalog', {
+            method: 'POST',
+            body: rpcEnvelope('schedule/catalog', 'post-sc', {
+              scope: 'inflight',
+            }),
+          })
+        ).json()
+      ).result.value,
+    ).toEqual({ version: 3 });
+    expect(
+      (
+        await (
+          await f.transport.fetch('api/session/modelCatalog', {
+            method: 'POST',
+            body: rpcEnvelope('session/modelCatalog', 'post-mc', {
+              scope: 'inflight',
+            }),
+          })
+        ).json()
+      ).result.value,
+    ).toEqual({ version: 4 });
+
+    // Also test post-event flight starting BEFORE pre-event flight settles: must NOT join pre-event flight,
+    // and pre-event completion must NOT erase post-event's fresh cache entry.
+    holdUpstream = true;
+    pendingUpstream.length = 0;
+    const preRace = f.transport.fetch('api/settings/describe', {
+      method: 'POST',
+      body: rpcEnvelope('settings/describe', 'race-pre', { race: 1 }),
+    });
+    await vi.waitFor(() => expect(pendingUpstream).toHaveLength(1));
+    sock.dispatchEvent(
+      new MessageEvent('message', {
+        data: JSON.stringify({
+          type: 'item',
+          streamId: 'ev-1',
+          value: {
+            type: 'emit',
+            event: 'settings/document-updated',
+            args: ['locale', 4],
+          },
+        }),
+      }),
+    );
+    const postRace = f.transport.fetch('api/settings/describe', {
+      method: 'POST',
+      body: rpcEnvelope('settings/describe', 'race-post', { race: 1 }),
+    });
+    await vi.waitFor(() => expect(pendingUpstream).toHaveLength(2));
+    pendingUpstream[1]!.resolve(serverOk('race-post', { fresh: true }));
+    expect((await (await postRace).json()).result.value).toEqual({
+      fresh: true,
+    });
+    // Now resolve the pre-event flight with stale/error-like data; fresh cache must remain intact!
+    pendingUpstream[0]!.resolve(serverOk('race-pre', { fresh: false }));
+    await preRace;
+    const afterRace = await f.transport.fetch('api/settings/describe', {
+      method: 'POST',
+      body: rpcEnvelope('settings/describe', 'race-after', { race: 1 }),
+    });
+    expect(pendingUpstream).toHaveLength(2);
+    expect((await afterRace.json()).result.value).toEqual({ fresh: true });
+
+    // 4. directoryMateriallyChanged detects session.title rename and evicts schedule/catalog cache.
+    holdUpstream = false;
+    const beforeRename = await f.transport.fetch('api/schedule/catalog', {
+      method: 'POST',
+      body: rpcEnvelope('schedule/catalog', 'rename-1', {}),
+    });
+    expect((await beforeRename.json()).result.value).toEqual({ version: 4 });
+    const renamedDirectory = {
+      ...f.initialProjection,
+      revision: f.initialProjection.revision + 1,
+      workspace: {
+        ...f.initialProjection.workspace,
+        sessions: f.initialProjection.workspace.sessions.map((session, i) =>
+          i === 0 ? { ...session, title: '改名后的会话' } : session,
+        ),
+      },
+    };
+    f.publishMux(sock, f.connectionId, renamedDirectory);
+    const afterRename = await f.transport.fetch('api/schedule/catalog', {
+      method: 'POST',
+      body: rpcEnvelope('schedule/catalog', 'rename-2', {}),
+    });
+    expect((await afterRename.json()).result.value).toEqual({ version: 5 });
+  });
+
+  it('prevents concurrent reads during in-flight mutating writes from backfilling stale cache and re-invalidates on write completion (P1-2)', async () => {
+    const f = fixture();
+    const pendingWrites: { resolve: (reply: Response) => void }[] = [];
+    let settingsReadCount = 0;
+    let modelReadCount = 0;
+    let committedSettingsValue = 'old';
+    let committedModelValue = 'old-model';
+
+    vi.stubGlobal('fetch', async (path: string, init: RequestInit) => {
+      if (path.startsWith('/api/v1/d-entry/account/attachment?')) {
+        return new Promise<Response>((resolve) => {
+          pendingWrites.push({ resolve });
+        });
+      }
+      const body = JSON.parse(String(init.body));
+      const env = JSON.parse(body.envelope);
+      if (body.endpoint === 'settings/mutate') {
+        return new Promise<Response>((resolve) => {
+          pendingWrites.push({
+            resolve: (reply) => {
+              committedSettingsValue = 'new';
+              resolve(reply);
+            },
+          });
+        });
+      }
+      if (body.endpoint === 'allrice-ant-collab/set') {
+        return new Promise<Response>((resolve) => {
+          pendingWrites.push({
+            resolve: (reply) => {
+              committedModelValue = 'new-model';
+              resolve(reply);
+            },
+          });
+        });
+      }
+      if (body.endpoint === 'settings/describe') {
+        settingsReadCount++;
+        return serverOk(env.rpcId, {
+          val: committedSettingsValue,
+          read: settingsReadCount,
+        });
+      }
+      if (body.endpoint === 'session/modelCatalog') {
+        modelReadCount++;
+        return serverOk(env.rpcId, {
+          val: committedModelValue,
+          read: modelReadCount,
+        });
+      }
+      throw new Error(`Unexpected fetch: ${path} ${body.endpoint}`);
+    });
+
+    // 1. Non-read-only RPC (settings/mutate) in-flight: concurrent settings/describe returns pre-write value
+    //    but MUST NOT backfill the 1,500 ms cache.
+    const mutatePromise = f.transport.fetch('api/settings/mutate', {
+      method: 'POST',
+      body: rpcEnvelope('settings/mutate', 'mut-1', { ns: 'locale' }),
+    });
+    await vi.waitFor(() => expect(pendingWrites).toHaveLength(1));
+
+    // Concurrent read finishes BEFORE write commits -> gets old value, must NOT populate cache.
+    const midRead = await f.transport.fetch('api/settings/describe', {
+      method: 'POST',
+      body: rpcEnvelope('settings/describe', 'mid-s', {}),
+    });
+    expect((await midRead.json()).result.value).toEqual({
+      val: 'old',
+      read: 1,
+    });
+
+    // Complete write -> finally decrements inFlightMutatingWrites and re-invalidates.
+    pendingWrites[0]!.resolve(serverOk('mut-1', { ok: true }));
+    await mutatePromise;
+
+    // Post-write read MUST hit upstream and see the committed new value (not cached old value).
+    const postWriteRead = await f.transport.fetch('api/settings/describe', {
+      method: 'POST',
+      body: rpcEnvelope('settings/describe', 'post-s', {}),
+    });
+    expect((await postWriteRead.json()).result.value).toEqual({
+      val: 'new',
+      read: 2,
+    });
+    // Subsequent read with no write in-flight CAN hit cache normally.
+    const cachedAfterWrite = await f.transport.fetch('api/settings/describe', {
+      method: 'POST',
+      body: rpcEnvelope('settings/describe', 'post-s-2', {}),
+    });
+    expect((await cachedAfterWrite.json()).result.value).toEqual({
+      val: 'new',
+      read: 2,
+    });
+    expect(settingsReadCount).toBe(2);
+
+    // 2. allrice-ant-collab/set in-flight blocks modelCatalog cache backfill and re-invalidates in finally.
+    const collabWrite = f.enable(f.first);
+    await vi.waitFor(() => expect(pendingWrites).toHaveLength(2));
+    const midModel = await f.transport.fetch('api/session/modelCatalog', {
+      method: 'POST',
+      body: rpcEnvelope('session/modelCatalog', 'mid-m', {}),
+    });
+    expect((await midModel.json()).result.value).toEqual({
+      val: 'old-model',
+      read: 1,
+    });
+    pendingWrites[1]!.resolve(
+      Response.json({
+        rpcId: 'ignored',
+        result: { ok: false },
+      }),
+    );
+    await expect(collabWrite).rejects.toBeDefined();
+    const postCollabModel = await f.transport.fetch(
+      'api/session/modelCatalog',
+      {
+        method: 'POST',
+        body: rpcEnvelope('session/modelCatalog', 'post-m', {}),
+      },
+    );
+    expect((await postCollabModel.json()).result.value).toEqual({
+      val: 'new-model',
+      read: 2,
+    });
+
+    // 3. uploadAttachment in-flight blocks cache backfill and re-invalidates in finally.
+    committedSettingsValue = 'after-upload';
+    const upload = f.uploadAttachment!(
+      accountAttachmentUploadPath + '?name=test.txt',
+      {
+        method: 'POST',
+        body: new Blob(['hello']),
+      },
+    );
+    await vi.waitFor(() => expect(pendingWrites).toHaveLength(3));
+    const midUploadRead = await f.transport.fetch('api/settings/describe', {
+      method: 'POST',
+      body: rpcEnvelope('settings/describe', 'mid-up', {}),
+    });
+    expect((await midUploadRead.json()).result.value).toEqual({
+      val: 'after-upload',
+      read: 3,
+    });
+    pendingWrites[2]!.resolve(new Response(null, { status: 200 }));
+    await upload;
+    const postUploadRead = await f.transport.fetch('api/settings/describe', {
+      method: 'POST',
+      body: rpcEnvelope('settings/describe', 'post-up', {}),
+    });
+    expect((await postUploadRead.json()).result.value).toEqual({
+      val: 'after-upload',
+      read: 4,
+    });
+  });
+
+  it('prevents cross-key scheduleDirectory regression after manager closes and prevents aborted delayed flights from advancing scheduleRead (P1-3)', async () => {
+    const f = fixture();
+    const empId = crypto.randomUUID();
+    const dirOld = {
+      employees: [
+        {
+          id: empId,
+          workspaceId: f.first.workspaceId,
+          name: '策划',
+          available: true,
+        },
+      ],
+      tasks: [],
+    };
+    const dirNew = {
+      employees: [
+        {
+          id: empId,
+          workspaceId: f.first.workspaceId,
+          name: '策划',
+          available: true,
+        },
+      ],
+      tasks: [
+        {
+          id: 'task-new',
+          sessionId: f.first.nativeSessionId,
+          employeeId: empId,
+          threadId: f.first.threadId,
+          sessionTitle: '会话',
+        },
+      ],
+    };
+    const dirLatestNonManager = {
+      employees: [
+        {
+          id: empId,
+          workspaceId: f.first.workspaceId,
+          name: '策划',
+          available: true,
+        },
+      ],
+      tasks: [
+        {
+          id: 'task-new',
+          sessionId: f.first.nativeSessionId,
+          employeeId: empId,
+          threadId: f.first.threadId,
+          sessionTitle: '会话',
+        },
+      ],
+    };
+
+    let upstreamCalls = 0;
+    const pendingCatalog: {
+      rpcId: string;
+      args: Record<string, unknown>;
+      resolve: (reply: Response) => void;
+    }[] = [];
+    let deferCatalog = false;
+
+    vi.stubGlobal('fetch', async (_path: string, init: RequestInit) => {
+      const body = JSON.parse(String(init.body));
+      const env = JSON.parse(body.envelope);
+      upstreamCalls++;
+      if (deferCatalog) {
+        return new Promise<Response>((resolve) => {
+          pendingCatalog.push({
+            rpcId: env.rpcId,
+            args: env.payload.args,
+            resolve,
+          });
+        });
+      }
+      if (upstreamCalls === 1) {
+        return serverOk(env.rpcId, { seq: 1 }, { scheduleDirectory: dirOld });
+      }
+      if (upstreamCalls === 2) {
+        return serverOk(env.rpcId, { seq: 2 }, { scheduleDirectory: dirNew });
+      }
+      return serverOk(
+        env.rpcId,
+        { seq: upstreamCalls },
+        { scheduleDirectory: dirLatestNonManager },
+      );
+    });
+
+    // Part 1: non-manager caches dirOld -> manager publishes dirNew -> close manager -> non-manager MUST NOT regress to dirOld!
+    let directoryChangeEvents = 0;
+    const stopSub = subscribeScheduleDirectory(() => {
+      directoryChangeEvents++;
+    });
+    try {
+      await f.transport.fetch('api/schedule/catalog', {
+        method: 'POST',
+        body: rpcEnvelope('schedule/catalog', 'sc-old', {}),
+      });
+      expect(getScheduleDirectory()).toEqual(dirOld);
+      expect(upstreamCalls).toBe(1);
+
+      const stopManager = registerScheduleManager();
+      try {
+        await f.transport.fetch('api/schedule/catalog', {
+          method: 'POST',
+          body: rpcEnvelope('schedule/catalog', 'sc-mgr-1', {}),
+        });
+        expect(getScheduleDirectory()).toEqual(dirNew);
+        expect(upstreamCalls).toBe(2);
+
+        // Second identical manager call hits cache WITHOUT firing redundant schedule-directory change events.
+        const eventsBeforeHit = directoryChangeEvents;
+        const mgrCached = await f.transport.fetch('api/schedule/catalog', {
+          method: 'POST',
+          body: rpcEnvelope('schedule/catalog', 'sc-mgr-2', {}),
+        });
+        expect((await mgrCached.json()).rpcId).toBe('sc-mgr-2');
+        expect(upstreamCalls).toBe(2);
+        expect(directoryChangeEvents).toBe(eventsBeforeHit);
+      } finally {
+        stopManager();
+      }
+
+      // Close manager and call non-manager within 1,500 ms -> old non-manager cache must have been evicted!
+      const afterClose = await f.transport.fetch('api/schedule/catalog', {
+        method: 'POST',
+        body: rpcEnvelope('schedule/catalog', 'sc-after-close', {}),
+      });
+      expect((await afterClose.json()).result.value).toEqual({ seq: 3 });
+      expect(upstreamCalls).toBe(3);
+      expect(getScheduleDirectory()).toEqual(dirLatestNonManager);
+
+      // Part 2: Aborted delayed flight MUST NOT advance scheduleRead and suppress an earlier valid in-flight read!
+      deferCatalog = true;
+      const legitPromise = f.transport.fetch('api/schedule/catalog', {
+        method: 'POST',
+        body: rpcEnvelope('schedule/catalog', 'sc-legit', { page: 1 }),
+      });
+      await vi.waitFor(() => expect(pendingCatalog).toHaveLength(1));
+
+      // Launch a distinct schedule/catalog flight and abort it synchronously BEFORE its delayed microtask runs.
+      const abortedController = new AbortController();
+      const abortedPromise = f.transport.fetch('api/schedule/catalog', {
+        method: 'POST',
+        body: rpcEnvelope('schedule/catalog', 'sc-aborted', { page: 2 }),
+        signal: abortedController.signal,
+      });
+      abortedController.abort(
+        new DOMException('cancelled-early', 'AbortError'),
+      );
+      await expect(abortedPromise).rejects.toMatchObject({
+        name: 'AbortError',
+      });
+      // No upstream call should have been started for the aborted flight.
+      expect(pendingCatalog).toHaveLength(1);
+
+      const dirLegit = {
+        employees: [
+          {
+            id: empId,
+            workspaceId: f.first.workspaceId,
+            name: '策划-legit',
+            available: true,
+          },
+        ],
+        tasks: [],
+      };
+      pendingCatalog[0]!.resolve(
+        serverOk('sc-legit', { ok: true }, { scheduleDirectory: dirLegit }),
+      );
+      await legitPromise;
+      // Earlier legitimate flight must still be latest and publish dirLegit!
+      expect(getScheduleDirectory()).toEqual(dirLegit);
+    } finally {
+      stopSub();
+    }
+  });
+
+  it('auto-disconnects composer MutationObserver after 60s timeout, guards onExecEnd re-entrancy, and classifies locally aborted secondary dedupe callers as local-error (P2-2 & P2-3)', async () => {
+    vi.useFakeTimers();
+    const timingEvents: Record<string, unknown>[] = [];
+    const infoSpy = vi
+      .spyOn(console, 'info')
+      .mockImplementation((prefix?: unknown, payload?: unknown) => {
+        if (
+          prefix === '[d-entry.client-timing]' &&
+          typeof payload === 'string'
+        ) {
+          timingEvents.push(JSON.parse(payload) as Record<string, unknown>);
+        }
+      });
+
+    try {
+      // 1. P2-2: 60s observer bounded timeout + onExecEnd re-entrancy guard.
+      let nowMs = 100;
+      vi.spyOn(performance, 'now').mockImplementation(() => nowMs);
+      let disconnectCalls = 0;
+      let observerCb: (() => void) | undefined;
+      let composerReady = false;
+      const appMock = {
+        children: [],
+        querySelectorAll(selector: string) {
+          if (
+            composerReady &&
+            selector === '[data-composer-input][contenteditable="true"]'
+          ) {
+            return [
+              {
+                inert: false,
+                parentElement: null,
+                hasAttribute: () => false,
+                closest: () => null,
+              },
+            ];
+          }
+          return [];
+        },
+        querySelector() {
+          return null;
+        },
+      };
+      vi.stubGlobal(
+        'document',
+        Object.assign(new EventTarget(), {
+          cookie: '',
+          baseURI: 'https://example.test/',
+          body: { children: [], append() {} },
+          createElement: () => ({ setAttribute() {}, remove() {} }),
+          getElementById: (id: string) => (id === 'app' ? appMock : null),
+        }),
+      );
+      vi.stubGlobal(
+        'MutationObserver',
+        class {
+          constructor(cb: () => void) {
+            observerCb = cb;
+          }
+          observe() {}
+          disconnect() {
+            disconnectCalls++;
+          }
+        },
+      );
+      vi.stubGlobal('getComputedStyle', () => ({
+        display: 'block',
+        visibility: 'visible',
+        opacity: '1',
+      }));
+
+      // Page that never mounts composer -> observer auto-stops at 60_000 ms.
+      const timeoutOwner = new AbortController();
+      createAccountWorkbenchTiming(timeoutOwner.signal);
+      expect(disconnectCalls).toBe(0);
+      await vi.advanceTimersByTimeAsync(59_999);
+      expect(disconnectCalls).toBe(0);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(disconnectCalls).toBe(1);
+      timeoutOwner.abort();
+      expect(disconnectCalls).toBe(1);
+
+      // onExecEnd() called twice must not double-count bundleExecMs or move lastBundleEndMs.
+      timingEvents.length = 0;
+      const execOwner = new AbortController();
+      const tracker = createAccountWorkbenchTiming(execOwner.signal);
+      nowMs = 200;
+      const bundle = tracker.onBundleStart(true);
+      nowMs = 240;
+      bundle.onDownloadEnd();
+      nowMs = 270;
+      bundle.onExecEnd();
+      nowMs = 500;
+      bundle.onExecEnd(); // duplicate call must be ignored
+      composerReady = true;
+      observerCb?.();
+      const execEditable = timingEvents.find(
+        (e) => e.phase === 'composer-editable',
+      );
+      expect(execEditable).toMatchObject({
+        bundleDownloadMs: 40,
+        bundleExecMs: 30,
+        lastBundleEndMs: 270,
+      });
+      execOwner.abort();
+
+      // 2. P2-3: Secondary caller joining an in-flight RPC and locally aborting must be recorded
+      //    as local-error, NOT deduped-error / rpcDedupedCalls / rpcInFlightDedupedCalls.
+      timingEvents.length = 0;
+      composerReady = false;
+      const organizationId = crypto.randomUUID();
+      const viewerId = crypto.randomUUID();
+      const workspaceId = crypto.randomUUID();
+      const vmId = crypto.randomUUID();
+      const employeeInstanceId = crypto.randomUUID();
+      const employeeVersionId = crypto.randomUUID();
+      const threadId = crypto.randomUUID();
+      const bootstrap: AccountBootstrap = {
+        accountId: crypto.randomUUID(),
+        vmId,
+        initial: { workspaceId, employeeInstanceId, threadId },
+        profile: {
+          manifestSha256: 'd'.repeat(64),
+          graph: {
+            rev: '1',
+            release: { version: '0.2.1-rc.2' },
+            entries: [{ id: 'fixture', url: 'plugins/??fixture', rev: '1' }],
+            batches: [
+              {
+                url: 'plugins/??fixture',
+                rev: '1',
+                phase: 'bootstrap',
+                entries: ['fixture'],
+              },
+            ],
+          },
+          injections: [{ kind: 'global', name: '__DSH_BOOT__', value: true }],
+        },
+        directory: {
+          revision: 1,
+          workspace: {
+            organizationId,
+            viewerId,
+            workspaceId,
+            employees: [
+              {
+                id: employeeInstanceId,
+                instanceId: employeeInstanceId,
+                employeeId: crypto.randomUUID(),
+                isDefault: true,
+                currentVersion: {
+                  id: employeeVersionId,
+                  manifest: { name: '策划' },
+                },
+                versions: [],
+              },
+            ],
+            sessions: [
+              {
+                id: threadId,
+                title: '会话',
+                ownerId: viewerId,
+                employeeAssignmentId: employeeInstanceId,
+                employeeVersionId,
+                visibility: 'private',
+                archivedAt: null,
+                updatedAt: '2026-12-10T00:00:00Z',
+              },
+            ],
+          },
+          roots: [
+            {
+              organizationId,
+              personId: viewerId,
+              workspaceId,
+              vmId,
+              employeeInstanceId,
+              threadId,
+              nativeSessionId: 'native-p23',
+              nativeWorkspaceId: 'native-ws-p23',
+            },
+          ],
+        },
+      };
+      const pendingSettings: { resolve: (reply: Response) => void }[] = [];
+      vi.stubGlobal(
+        'fetch',
+        () =>
+          new Promise<Response>((resolve) => {
+            pendingSettings.push({ resolve });
+          }),
+      );
+      const browser = createAccountWorkbenchBrowser(
+        bootstrap,
+        crypto.randomUUID(),
+        { root: '', bundles: [] },
+      );
+
+      const c2 = new AbortController();
+      const p1 = browser.profileTransport.transport.fetch(
+        'api/settings/describe',
+        {
+          method: 'POST',
+          body: rpcEnvelope('settings/describe', 'p23-1', {}),
+        },
+      );
+      const p2 = browser.profileTransport.transport.fetch(
+        'api/settings/describe',
+        {
+          method: 'POST',
+          body: rpcEnvelope('settings/describe', 'p23-2', {}),
+          signal: c2.signal,
+        },
+      );
+      await vi.waitFor(() => expect(pendingSettings).toHaveLength(1));
+
+      // Caller 2 locally aborts while Caller 1 stays alive and succeeds.
+      c2.abort(new DOMException('caller-2-local-abort', 'AbortError'));
+      await expect(p2).rejects.toMatchObject({ name: 'AbortError' });
+      pendingSettings[0]!.resolve(serverOk('p23-1', { namespaces: [] }));
+      expect((await p1).status).toBe(200);
+
+      composerReady = true;
+      observerCb?.();
+      const p23Editable = timingEvents.find(
+        (e) => e.phase === 'composer-editable',
+      );
+      expect(p23Editable).toMatchObject({
+        rpcTotalCalls: 2,
+        rpcUpstreamCalls: 1,
+        rpcDedupedCalls: 0,
+        rpcInFlightDedupedCalls: 0,
+        rpcShortWindowHits: 0,
+        rpcErrorCalls: 1,
+      });
+      expect(
+        (
+          p23Editable!.rpcEndpoints as Record<
+            string,
+            { count: number; deduped: number }
+          >
+        )['settings/describe'],
+      ).toMatchObject({ count: 2, deduped: 0 });
+      browser.profileTransport.cancel();
+    } finally {
+      infoSpy.mockRestore();
+      vi.restoreAllMocks();
+    }
   });
 });
