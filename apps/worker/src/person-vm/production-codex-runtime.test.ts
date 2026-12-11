@@ -206,7 +206,6 @@ it('routes the same root from Codex Sol to official Sol High and back using dist
       },
     ],
     rules: [],
-    openAiSolHigh: [{ organizationId, personId }],
   };
   const signal = controller().signal;
   const denyConfig = async (candidate: object) => {
@@ -217,7 +216,10 @@ it('routes the same root from Codex Sol to official Sol High and back using dist
       }),
     ).rejects.toMatchObject({ code: 'BINDING_INVALID' });
   };
-  await denyConfig({ ...config, openAiSolHigh: undefined });
+  await denyConfig({
+    ...config,
+    openAiSolHigh: [{ organizationId: 'synthetic-official-api', personId }],
+  });
   await denyConfig({
     ...config,
     rules: [{ personId, organizationId, route: 'official-sol', scope: 'root' }],
@@ -330,9 +332,19 @@ it('routes the same root from Codex Sol to official Sol High and back using dist
         expect.objectContaining({ provider: api.provider, model: api.model }),
       ]),
     );
-    const foreign = { ...base.vm, personId: 'unlisted-person' };
-    expect(routing.offersOpenAiSolHigh(foreign)).toBe(false);
-    expect(routing.matches({ ...official, vm: foreign })).toBe(false);
+    const foreign = {
+      ...base.vm,
+      organizationId: '00000000-0000-4000-8000-000000000099',
+      personId: 'unlisted-person',
+    };
+    expect(routing.offersOpenAiSolHigh(foreign)).toBe(true);
+    const foreignCatalog = await routing.guestCatalog(foreign, signal);
+    expect(foreignCatalog?.models).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ provider: api.provider, model: api.model }),
+      ]),
+    );
+    expect(routing.matches({ ...official, vm: foreign })).toBe(true);
     expect(
       routing.matches({
         ...official,
@@ -379,7 +391,9 @@ it('routes the same root from Codex Sol to official Sol High and back using dist
     ]);
     vi.stubEnv('ALLRICE_OPENAI_API_KEY', 'new-synthetic-key');
     expect(routing.offersOpenAiSolHigh(base.vm)).toBe(false);
+    expect(routing.offersOpenAiSolHigh(foreign)).toBe(false);
     expect(routing.matches(official)).toBe(false);
+    expect(routing.matches({ ...official, vm: foreign })).toBe(false);
     expect(routing.matches(fallback)).toBe(true);
     const withdrawn = await routing.guestCatalog(base.vm, signal);
     expect(
