@@ -254,7 +254,7 @@ export class AccountUpgradeVmStore extends PostgresPersonVmStore {
   constructor(
     private readonly openAccountSql: PersonVmSqlFactory,
     private readonly upgradeFence?: PersonVmLeaseFencePort,
-    maxResidentVms?: number,
+    capacity?: ConstructorParameters<typeof PostgresPersonVmStore>[2],
   ) {
     super(
       openAccountSql,
@@ -276,7 +276,7 @@ export class AccountUpgradeVmStore extends PostgresPersonVmStore {
             });
         },
       },
-      maxResidentVms,
+      capacity,
     );
   }
 

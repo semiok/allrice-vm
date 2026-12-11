@@ -13,6 +13,13 @@ import { createHash } from 'node:crypto';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import {
+  PERSON_VM_INDUSTRY_ARTIFACT_ID_PATTERN,
+  PERSON_VM_INDUSTRY_VOLUME_MOUNT_ROOTS,
+  PersonVmLaunchMemoryMiBSchema,
+  PLATFORM_PERSON_VM_MEMORY_MAX_MIB,
+  type PersonVmIndustryVolumeRole,
+} from '@allrice/contracts';
+import {
   PersonVmAccountAttestationFailed,
   PersonVmError,
   type PersonVmBinding,
@@ -54,6 +61,7 @@ export type ReadOnlyVolume = Readonly<{
   format: 'raw';
   fsType: 'ext4';
   mode: 'ro';
+  role?: PersonVmIndustryVolumeRole;
 }>;
 export type PersonVmLaunchProfile = Readonly<{
   imageRef: string;
@@ -105,7 +113,21 @@ type SealedLaunch = Readonly<
   }
 >;
 
-export const INDUSTRY_VM_MEMORY_MIB = 4096;
+export const INDUSTRY_VM_MEMORY_MIB = PLATFORM_PERSON_VM_MEMORY_MAX_MIB;
+const INDUSTRY_VOLUME_ROOTS = Object.freeze(
+  Object.values(PERSON_VM_INDUSTRY_VOLUME_MOUNT_ROOTS),
+);
+export function industryVolumeGuestMount(
+  role: PersonVmIndustryVolumeRole,
+  artifactId: string,
+) {
+  if (
+    !PERSON_VM_INDUSTRY_ARTIFACT_ID_PATTERN.test(artifactId) ||
+    (role !== 'env' && role !== 'data')
+  )
+    invalid();
+  return `${PERSON_VM_INDUSTRY_VOLUME_MOUNT_ROOTS[role]}/${artifactId}`;
+}
 const PROTECTED_GUEST_PATHS = [
   '/bin',
   '/boot',
@@ -140,9 +162,7 @@ export function checkedPersonVmLaunchProfile(
     !/^[^@\s]+@sha256:[a-f0-9]{64}$/.test(imageRef) ||
     !imageRef.endsWith('@' + imageDigest) ||
     platform !== 'linux/arm64' ||
-    !Number.isInteger(memoryMiB) ||
-    memoryMiB < 1024 ||
-    memoryMiB > 4096
+    !PersonVmLaunchMemoryMiBSchema.safeParse(memoryMiB).success
   )
     invalid();
   const paths = [...PROTECTED_GUEST_PATHS];
@@ -156,12 +176,16 @@ export function checkedPersonVmLaunchProfile(
       format,
       fsType,
       mode,
+      role,
     } = volume;
     const source = artifactId + '/' + sha256;
     if (
       sources.has(source) ||
-      !/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(artifactId) ||
+      !PERSON_VM_INDUSTRY_ARTIFACT_ID_PATTERN.test(artifactId) ||
       !digest(sha256) ||
+      (role !== undefined
+        ? guestMount !== industryVolumeGuestMount(role, artifactId)
+        : INDUSTRY_VOLUME_ROOTS.some((root) => overlaps(guestMount, root))) ||
       !/^\/(?:[A-Za-z0-9_-][A-Za-z0-9._-]*\/)*[A-Za-z0-9_-][A-Za-z0-9._-]*$/.test(
         guestMount,
       ) ||
@@ -182,6 +206,7 @@ export function checkedPersonVmLaunchProfile(
       format,
       fsType,
       mode,
+      ...(role !== undefined && { role }),
     });
   });
   volumes.sort((a, b) => a.guestMount.localeCompare(b.guestMount, 'en'));
@@ -305,6 +330,7 @@ export function createReadonlyVolumeResolver(
         }>,
   ): Promise<SealedLaunch> => {
     try {
+      profile = checkedPersonVmLaunchProfile(profile);
       await publishedDirectory(root);
       // Only the Host release builder supplies this digest. The sealed raw
       // control image contains the statically linked readonly-mount-probe.
@@ -1072,8 +1098,12 @@ export async function readonlyArtifactReference(
       }
     : launch;
   function reference(runtimeDisk?: ReadonlyDshRuntimeDisk) {
+    const industry =
+      launch &&
+      (launch.memoryMiB > PLATFORM_PERSON_VM_MEMORY_MAX_MIB ||
+        launch.readOnlyVolumes.some((volume) => volume.role !== undefined));
     return {
-      version: launch ? 3 : 2,
+      version: industry ? 4 : launch ? 3 : 2,
       vmId: binding.vmId,
       personId: binding.personId,
       ...c,
@@ -1165,12 +1195,21 @@ export async function readonlyArtifactReference(
   }
 }
 
+function mountOptions(purpose: 'runtime' | 'work' | 'env' | 'data') {
+  return {
+    readonly: purpose !== 'work',
+    noexec: purpose === 'data',
+    nosuid: purpose !== 'runtime',
+    nodev: purpose !== 'runtime',
+  };
+}
+
 type ExpectedMount = Readonly<{
   host: string;
   guest: string;
   type: 'Bind' | 'DiskImage';
-  dataOnly: boolean;
-  writableWork?: true;
+  options: Readonly<ReturnType<typeof mountOptions>>;
+  executable?: true;
 }>;
 
 export function readonlyArtifactMounts(
@@ -1185,21 +1224,22 @@ export function readonlyArtifactMounts(
       host: disk?.diskPath ?? directory.hostDirectory,
       guest: directory.guestDirectory,
       type: disk ? 'DiskImage' : 'Bind',
-      dataOnly: false,
+      options: mountOptions('runtime'),
     });
   if (controls)
     mounts.push({
       host: controls.hostDirectory,
       guest: controls.guestDirectory,
       type: 'Bind',
-      dataOnly: false,
+      options: mountOptions('runtime'),
     });
   if (launch)
     mounts.push({
       host: launch.mountProbe.hostPath,
       guest: GUEST_MOUNT_PROBE_DIRECTORY,
       type: 'DiskImage',
-      dataOnly: false,
+      options: mountOptions('runtime'),
+      executable: true,
     });
   const workDisk = launch?.workDisk;
   if (workDisk) {
@@ -1215,8 +1255,7 @@ export function readonlyArtifactMounts(
       host: workDisk.hostPath,
       guest: WORK_DISK_TARGET,
       type: 'DiskImage',
-      dataOnly: false,
-      writableWork: true,
+      options: mountOptions('work'),
     });
   }
   for (const volume of launch?.readOnlyVolumes ?? []) {
@@ -1224,7 +1263,7 @@ export function readonlyArtifactMounts(
       mounts.some(
         (mount) =>
           overlaps(mount.guest, volume.guestMount) ||
-          (mount.writableWork && mount.host === volume.hostPath),
+          mount.host === volume.hostPath,
       )
     )
       invalid();
@@ -1232,7 +1271,8 @@ export function readonlyArtifactMounts(
       host: volume.hostPath,
       guest: volume.guestMount,
       type: 'DiskImage',
-      dataOnly: true,
+      options: mountOptions(volume.role ?? 'data'),
+      ...(volume.role === 'env' && { executable: true as const }),
     });
   }
   return mounts;
@@ -1289,18 +1329,13 @@ export function assertReadonlyArtifactInspection(
     if (!Array.isArray(v.mounts) || v.mounts.length !== expected.length)
       invalid();
     const mounts = v.mounts.map(object);
-    for (const { type, host, guest, dataOnly, writableWork } of expected) {
+    for (const { type, host, guest, options } of expected) {
       const mount = mounts.find((candidate) => candidate.guest === guest);
       const common = {
         type,
         host,
         guest,
-        options: {
-          readonly: !writableWork,
-          noexec: dataOnly,
-          nosuid: dataOnly || !!writableWork,
-          nodev: dataOnly || !!writableWork,
-        },
+        options,
       };
       const sealed =
         type === 'DiskImage'
@@ -1395,7 +1430,7 @@ export function assertReadonlyGuestMounts(
     });
 
   const targets = new Set(expected.map((mount) => mount.guest));
-  const withWork = expected.some((mount) => mount.writableWork);
+  const withWork = expected.some((mount) => !mount.options.readonly);
   const roots = mounts.filter((mount) => mount.guest === '/');
   const [root] = roots;
   const privateTarget = LINUX_EMPLOYEE_GUEST.private;
@@ -1456,16 +1491,17 @@ export function assertReadonlyGuestMounts(
       invalid();
   }
   const used = new Set<string>();
-  for (const { guest, type, dataOnly, writableWork } of expected) {
+  for (const { guest, type, options, executable } of expected) {
     const matching = mounts.filter(
       (mount) => mount.guest === guest || mount.guest.startsWith(guest + '/'),
     );
     const [mount] = matching;
-    const access = writableWork ? 'rw' : 'ro';
-    const deniedAccess = writableWork ? 'ro' : 'rw';
+    const access = options.readonly ? 'ro' : 'rw';
+    const deniedAccess = options.readonly ? 'rw' : 'ro';
     const required = [access];
-    if (dataOnly || writableWork) required.push('nosuid', 'nodev');
-    if (dataOnly) required.push('noexec');
+    if (options.nosuid) required.push('nosuid');
+    if (options.nodev) required.push('nodev');
+    if (options.noexec) required.push('noexec');
     if (
       matching.length !== 1 ||
       !mount ||
@@ -1473,6 +1509,9 @@ export function assertReadonlyGuestMounts(
       visible.get(guest) !== mount.mountId ||
       mount.root !== '/' ||
       mount.options.includes(deniedAccess) ||
+      (executable &&
+        (mount.options.includes('noexec') ||
+          mount.fsOptions.includes('noexec'))) ||
       !required.every((option) => mount.options.includes(option))
     )
       invalid();
@@ -1484,11 +1523,9 @@ export function assertReadonlyGuestMounts(
     const device = devices.get(mount.device);
     if (
       mount.fsType !== 'ext4' ||
-      (guest === GUEST_MOUNT_PROBE_DIRECTORY &&
-        mount.options.includes('noexec')) ||
       !mount.fsOptions.includes(access) ||
       mount.fsOptions.includes(deniedAccess) ||
-      device?.readonly !== !writableWork ||
+      device?.readonly !== options.readonly ||
       device.serial !== tag ||
       used.has(mount.device) ||
       (mount.source !== device.source &&

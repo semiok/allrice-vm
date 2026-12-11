@@ -259,6 +259,124 @@ suite(
       });
     });
 
+    it('charges wide industry reservations atomically and retains the charge after policy removal', async () => {
+      const [research, other] = [context(), context()] as const;
+      const budgetMiB = 13100; // 8 GiB + one ordinary charge is 13,312 MiB.
+      const store = new PostgresPersonVmStore(openWorker, undefined, {
+        budgetMiB,
+        memoryMiB: (organizationId) =>
+          organizationId === research.organizationId ? 8192 : 2048,
+      });
+      const h = harness(store);
+      const vm = new PersonVmService({
+        ...h.options,
+        nativeCapacityAccounting: true,
+      });
+      await vm.create(research, signal());
+      await vm.create(other, signal());
+      const results = await Promise.allSettled([
+        vm.start(research, signal()),
+        vm.start(other, signal()),
+      ]);
+      expect(results.map(({ status }) => status).sort()).toEqual([
+        'fulfilled',
+        'rejected',
+      ]);
+      const rejected = results.find((entry) => entry.status === 'rejected');
+      expect(rejected?.reason).toMatchObject({ code: 'RUNTIME_NOT_READY' });
+      expect(rejected?.reason.constructor.name).toBe(
+        'PersonVmHostCapacityUnavailable',
+      );
+      // The loser can try again only after the real stop of the winner.
+      if (results[0]?.status !== 'fulfilled') {
+        const active = await vm.resolve(other, signal());
+        h.states.set(active.vmId, 'stopped');
+        await vm.stop(other, signal());
+        await vm.start(research, signal());
+      }
+      const active = await vm.resolve(research, signal());
+      const reopened = new PostgresPersonVmStore(openWorker, undefined, {
+        budgetMiB,
+        memoryMiB: () => 2048,
+      });
+      expect(await reopened.hasUnreleasedExpandedCapacity()).toBe(true);
+      const lowered = new PersonVmService({
+        ...h.options,
+        store: reopened,
+        nativeCapacityAccounting: true,
+      });
+      await expect(lowered.start(other, signal())).rejects.toMatchObject({
+        code: 'RUNTIME_NOT_READY',
+      });
+      const charge =
+        await db`select error_code from person_vm_audit where vm_id=${active.vmId}
+        and lease_epoch=${active.leaseEpoch} and action='capacity.industry-reservation'`;
+      expect(charge).toEqual([{ error_code: '8704' }]);
+      h.states.set(active.vmId, 'stopped');
+      await lowered.stop(research, signal());
+      expect(await reopened.hasUnreleasedExpandedCapacity()).toBe(false);
+      await expect(lowered.start(other, signal())).resolves.toMatchObject({
+        ready: true,
+      });
+    });
+
+    it('gates 16 GiB reservations atomically with deterministic concurrent barrier', async () => {
+      const [heavy, ordinary] = [context(), context()] as const;
+      const budgetMiB = 20480; // 16 GiB (16896) + 2 GiB (4608) = 21504 > 20480.
+      const store = new PostgresPersonVmStore(openWorker, undefined, {
+        budgetMiB,
+        memoryMiB: (organizationId) =>
+          organizationId === heavy.organizationId ? 16384 : 2048,
+      });
+      const h = harness(store);
+      const vm = new PersonVmService({
+        ...h.options,
+        nativeCapacityAccounting: true,
+      });
+      await vm.create(heavy, signal());
+      await vm.create(ordinary, signal());
+      // Deterministically hold the heavy VM's reservation across a barrier while
+      // the ordinary VM attempts admission on a second PG connection.
+      let entered!: () => void;
+      let release!: () => void;
+      const heavyInCreate = new Promise<void>((done) => {
+        entered = done;
+      });
+      const allowCreate = new Promise<void>((done) => {
+        release = done;
+      });
+      const originalCreate = h.native.create.bind(h.native);
+      h.native.create = async (binding, receipt, active) => {
+        if (binding.organizationId === heavy.organizationId) {
+          entered();
+          await allowCreate;
+        }
+        return originalCreate(binding, receipt, active);
+      };
+      const heavyStart = vm.start(heavy, signal());
+      try {
+        await heavyInCreate;
+        await expect(vm.start(ordinary, signal())).rejects.toMatchObject({
+          code: 'RUNTIME_NOT_READY',
+        });
+      } finally {
+        release();
+      }
+      await expect(heavyStart).resolves.toMatchObject({ ready: true });
+      const active = await vm.resolve(heavy, signal());
+      const charge =
+        await db`select error_code from person_vm_audit where vm_id=${active.vmId}
+        and lease_epoch=${active.leaseEpoch} and action='capacity.industry-reservation'`;
+      expect(charge).toEqual([{ error_code: '16896' }]);
+      expect(await store.hasUnreleasedExpandedCapacity()).toBe(true);
+      h.states.set(active.vmId, 'stopped');
+      await vm.stop(heavy, signal());
+      expect(await store.hasUnreleasedExpandedCapacity()).toBe(false);
+      await expect(vm.start(ordinary, signal())).resolves.toMatchObject({
+        ready: true,
+      });
+    });
+
     it('returns a scheduled startup reservation denied before native dispatch', async () => {
       const store = new PostgresPersonVmStore(openWorker, undefined, 1);
       const h = harness(store);

@@ -66,6 +66,7 @@ import {
   type PersonVmBinding,
   type PersonVmEgressPort,
   type PersonVmEgressReceipt,
+  type PersonVmLaunchProfile,
   type PersonVmNativeActivityPort,
   type PersonVmIdleStopSource,
   type PersonVmGuestLaunchDispatch,
@@ -269,6 +270,7 @@ type UpgradeDrainReceipt = Readonly<{ stopped: number; expiresAt: string }>;
 
 export interface ProductionPersonVmHost {
   readonly upgradeDrainTimeoutMs?: number;
+  resolveLaunchProfile(organizationId: string): PersonVmLaunchProfile;
   recoveryState(): 'host-ready' | 'wake-ready' | 'drain-required';
   prepareStopWithWake(
     request: PersonVmWakePreparation,
@@ -820,7 +822,11 @@ export function createProductionPersonVmHost(input: {
         lifetime,
         async ({ binding, memoryMiB }, signal) => {
           const store = capacityStore;
-          if (!store || providers?.platform.memoryMiB !== memoryMiB)
+          if (
+            !store ||
+            providers?.resolveLaunchProfile(binding.organizationId)
+              .memoryMiB !== memoryMiB
+          )
             throw new PersonVmError('RUNTIME_NOT_READY');
           const assertCurrent = async (
             request: { binding: PersonVmBinding; memoryMiB: number },
@@ -901,8 +907,6 @@ export function createProductionPersonVmHost(input: {
       const budget = providers.configuration.lifecycle.hostVmBudgetMiB;
       if (budget !== undefined && budget * 1024 ** 2 > totalmem())
         throw new PersonVmError('PROVIDER_FAILED');
-      // Existing VM rows do not record their launch cap. Charge the maximum
-      // supported guest size plus overhead through confirmed physical release.
       const diskRoot = providers.configuration.disk.root;
       const accountDisk = providers.disk;
       const Store = input.account
@@ -921,8 +925,19 @@ export function createProductionPersonVmHost(input: {
               return 'absent';
             },
           ),
-        budget === undefined ? undefined : Math.floor(budget / (4096 + 512)),
+        budget === undefined
+          ? undefined
+          : {
+              budgetMiB: budget,
+              memoryMiB: (organizationId) =>
+                providers!.resolveLaunchProfile(organizationId).memoryMiB,
+            },
       );
+      if (
+        budget === undefined &&
+        (await store.hasUnreleasedExpandedCapacity(lifetime))
+      )
+        throw new PersonVmError('RUNTIME_NOT_READY');
       if (budget !== undefined) capacityStore = store;
       const employeeRuntime = createProductionEmployeeRuntime(
         providers.employeeRuntimeSettings,
@@ -2006,6 +2021,8 @@ export function createProductionPersonVmHost(input: {
       }
       return Object.freeze({
         ...(accountWorkbench && { upgradeDrainTimeoutMs: UPGRADE_WAIT_MS }),
+        resolveLaunchProfile: (organizationId: string) =>
+          providers!.resolveLaunchProfile(organizationId),
         recoveryState: () =>
           upgradeDrainRequested
             ? 'drain-required'

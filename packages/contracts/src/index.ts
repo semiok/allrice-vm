@@ -226,8 +226,18 @@ export * from './d-entry-goal.ts';
 export * from './host-history.ts';
 export {
   PlatformPersonVmPolicySchema,
+  PersonVmLaunchMemoryMiBSchema,
+  PersonVmIndustryVolumeRoleSchema,
+  PersonVmIndustryArtifactIdSchema,
+  PersonVmArtifactDigestSchema,
+  PLATFORM_PERSON_VM_MEMORY_MAX_MIB,
+  PERSON_VM_LAUNCH_MEMORY_MAX_MIB,
+  PERSON_VM_INDUSTRY_ARTIFACT_ID_PATTERN,
+  PERSON_VM_ARTIFACT_DIGEST_PATTERN,
+  PERSON_VM_INDUSTRY_VOLUME_MOUNT_ROOTS,
   readPlatformPersonVmConfiguration,
   MAX_PERSON_VM_EMPLOYEE_PORT_SLOTS,
+  type PersonVmIndustryVolumeRole,
   type PlatformPersonVmConfiguration,
 } from './platform-person-vm-configuration.ts';
 export * from './employee-memory-port.ts';

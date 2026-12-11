@@ -1,13 +1,37 @@
 import { z } from 'zod';
 
 const minuteMs = 60 * 1000;
+export const PLATFORM_PERSON_VM_MEMORY_MAX_MIB = 4096;
+export const PERSON_VM_LAUNCH_MEMORY_MAX_MIB = 16 * 1024;
+export const PersonVmLaunchMemoryMiBSchema = z
+  .number()
+  .int()
+  .min(1024)
+  .max(PERSON_VM_LAUNCH_MEMORY_MAX_MIB);
+export const PersonVmIndustryVolumeRoleSchema = z.enum(['env', 'data']);
+export type PersonVmIndustryVolumeRole = z.infer<
+  typeof PersonVmIndustryVolumeRoleSchema
+>;
+export const PERSON_VM_INDUSTRY_ARTIFACT_ID_PATTERN =
+  /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
+export const PersonVmIndustryArtifactIdSchema = z
+  .string()
+  .regex(PERSON_VM_INDUSTRY_ARTIFACT_ID_PATTERN);
+export const PERSON_VM_ARTIFACT_DIGEST_PATTERN = /^[a-f0-9]{64}$/;
+export const PersonVmArtifactDigestSchema = z
+  .string()
+  .regex(PERSON_VM_ARTIFACT_DIGEST_PATTERN);
+export const PERSON_VM_INDUSTRY_VOLUME_MOUNT_ROOTS: Readonly<
+  Record<PersonVmIndustryVolumeRole, string>
+> = Object.freeze({
+  env: '/opt/science',
+  data: '/opt/refdata',
+});
 
 export const PlatformPersonVmPolicySchema = z.strictObject({
-  memoryMiB: z
-    .number()
-    .int()
-    .min(1024)
-    .max(4 * 1024),
+  memoryMiB: PersonVmLaunchMemoryMiBSchema.max(
+    PLATFORM_PERSON_VM_MEMORY_MAX_MIB,
+  ),
   idleMs: z
     .number()
     .int()

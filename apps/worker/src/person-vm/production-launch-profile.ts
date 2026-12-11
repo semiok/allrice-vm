@@ -1,8 +1,23 @@
 import {
   checkedPersonVmLaunchProfile,
+  industryVolumeGuestMount,
   type PersonVmLaunchProfile,
   type PublicImageCache,
 } from '@allrice/person-vm';
+import {
+  ProductionHostConfigurationUnavailable,
+  type SealedIndustryVmPolicy,
+} from './production-config.js';
+
+export type PersonVmLaunchProfileResolver = (
+  organizationId: string,
+  industryId?: string,
+) => PersonVmLaunchProfile;
+
+export type SealedIndustryLaunchPolicy = Readonly<{
+  resolve(organizationId: string): PersonVmLaunchProfile;
+  maximumMemoryMiB: number;
+}>;
 
 type LaunchProfilePolicy = Readonly<{
   platform: PersonVmLaunchProfile;
@@ -33,6 +48,67 @@ export function createLaunchProfileResolver(policy: LaunchProfilePolicy) {
       platform
     );
   };
+}
+
+/** A VM's organization is the only selection input at the account entry. */
+export function sealedIndustryLaunchPolicy(
+  platform: PersonVmLaunchProfile,
+  policy: SealedIndustryVmPolicy,
+): SealedIndustryLaunchPolicy {
+  const industries = new Map(
+    Object.entries(policy.industries).map(([id, industry]) => {
+      const seen = new Set<string>();
+      const readOnlyVolumes = industry.artifacts.map((artifactId) => {
+        if (seen.has(artifactId))
+          throw new ProductionHostConfigurationUnavailable();
+        seen.add(artifactId);
+        const artifact =
+          Object.hasOwn(policy.artifacts, artifactId) &&
+          policy.artifacts[artifactId];
+        if (!artifact) throw new ProductionHostConfigurationUnavailable();
+        return {
+          ...artifact,
+          artifactId,
+          guestMount: industryVolumeGuestMount(artifact.role, artifactId),
+          kind: 'disk' as const,
+          format: 'raw' as const,
+          fsType: 'ext4' as const,
+          mode: 'ro' as const,
+        };
+      });
+      return [
+        id,
+        checkedPersonVmLaunchProfile({
+          ...platform,
+          memoryMiB: industry.memoryMiB,
+          readOnlyVolumes,
+        }),
+      ] as const;
+    }),
+  );
+  const organizations = new Map(
+    Object.entries(policy.organizations).map(([id, organization]) => {
+      const selected = industries.get(organization.industryId);
+      if (!selected) throw new ProductionHostConfigurationUnavailable();
+      return [
+        id.toLowerCase(),
+        checkedPersonVmLaunchProfile({
+          ...selected,
+          memoryMiB: organization.memoryMiB ?? selected.memoryMiB,
+        }),
+      ] as const;
+    }),
+  );
+  if (organizations.size !== Object.keys(policy.organizations).length)
+    throw new ProductionHostConfigurationUnavailable();
+  const resolve = createLaunchProfileResolver({ platform, organizations });
+  return Object.freeze({
+    resolve: (organizationId: string) => resolve(organizationId.toLowerCase()),
+    maximumMemoryMiB: Math.max(
+      platform.memoryMiB,
+      ...Array.from(organizations.values(), ({ memoryMiB }) => memoryMiB),
+    ),
+  });
 }
 
 export function selectLaunchImageCache(

@@ -1023,4 +1023,112 @@ describe('private production Host configuration', () => {
     }
     expect(close).toHaveBeenCalledOnce();
   });
+  it('accepts sealed industryVm policy and rejects invalid roles, tiers, or dangling refs', async () => {
+    const orgId = '11111111-1111-4aaa-8bbb-111111111111';
+    const baseAccountLaunch = {
+      artifactRoot: join(root, 'private/artifacts'),
+      probeSha256: 'e'.repeat(64),
+      workTemplate: {
+        path: join(root, 'private/artifacts/empty-work.ext4'),
+        sha256: 'd'.repeat(64),
+      },
+    };
+    const validIndustryVm = {
+      artifacts: {
+        'materials-crystal': { role: 'env' as const, digest: 'a'.repeat(64) },
+        'materials-sssp': { role: 'data' as const, digest: 'b'.repeat(64) },
+      },
+      industries: {
+        'materials-science': {
+          memoryMiB: 4096,
+          artifacts: ['materials-crystal', 'materials-sssp'],
+        },
+      },
+      organizations: {
+        [orgId]: { industryId: 'materials-science', memoryMiB: 8192 },
+      },
+    };
+    const valid = value();
+    await seal({
+      ...valid,
+      native: {
+        ...valid.native,
+        accountLaunch: {
+          ...baseAccountLaunch,
+          industryVm: validIndustryVm,
+        },
+      },
+    });
+    const parsed = await readProductionHostConfiguration(signal());
+    expect(parsed.configuration.native.accountLaunch?.industryVm).toEqual(
+      validIndustryVm,
+    );
+
+    const invalidCases = [
+      {
+        ...validIndustryVm,
+        artifacts: {
+          'materials-crystal': { role: 'exec', digest: 'a'.repeat(64) },
+        },
+      },
+      {
+        ...validIndustryVm,
+        industries: {
+          'materials-science': {
+            memoryMiB: 16385,
+            artifacts: ['materials-crystal'],
+          },
+        },
+      },
+      {
+        ...validIndustryVm,
+        industries: {
+          'materials-science': {
+            memoryMiB: 4096,
+            artifacts: ['missing-artifact'],
+          },
+        },
+      },
+      {
+        ...validIndustryVm,
+        industries: {
+          'materials-science': {
+            memoryMiB: 4096,
+            artifacts: ['materials-crystal', 'materials-crystal'],
+          },
+        },
+      },
+      {
+        ...validIndustryVm,
+        organizations: {
+          [orgId]: { industryId: 'unknown-industry' },
+        },
+      },
+      {
+        ...validIndustryVm,
+        organizations: {
+          [orgId]: { industryId: 'materials-science' },
+          [orgId.toUpperCase()]: {
+            industryId: 'materials-science',
+            memoryMiB: 4096,
+          },
+        },
+      },
+    ];
+    for (const bad of invalidCases) {
+      await seal({
+        ...value(),
+        native: {
+          ...value().native,
+          accountLaunch: {
+            ...baseAccountLaunch,
+            industryVm: bad,
+          },
+        },
+      });
+      await expect(
+        readProductionHostConfiguration(signal()),
+      ).rejects.toBeInstanceOf(ProductionHostConfigurationUnavailable);
+    }
+  });
 });

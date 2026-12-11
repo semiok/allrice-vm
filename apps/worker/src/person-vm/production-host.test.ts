@@ -372,6 +372,10 @@ async function receiptFixture() {
 }
 beforeEach(async () => {
   vi.clearAllMocks();
+  vi.spyOn(
+    PostgresPersonVmStore.prototype,
+    'hasUnreleasedExpandedCapacity',
+  ).mockResolvedValue(false);
   io.authority.mockReset();
   io.installation.mockReset();
   io.diskPreprovision.mockReset();
@@ -2099,4 +2103,34 @@ it('a real duplicate port registration failure rolls back without replacing the 
   } finally {
     uninstall();
   }
+});
+
+it('blocks disabling hostVmBudgetMiB while an unreleased expanded industry capacity reservation exists and exposes read-only resolveLaunchProfile', async () => {
+  const value = fixture();
+  vi.spyOn(
+    PostgresPersonVmStore.prototype,
+    'hasUnreleasedExpandedCapacity',
+  ).mockResolvedValueOnce(true);
+  await expect(
+    createProductionPersonVmHost({
+      sources: value.sources,
+      lifetime: signal(),
+    }),
+  ).rejects.toMatchObject({ code: 'RUNTIME_NOT_READY' });
+  expectUninstalled();
+
+  const ok = fixture();
+  const host = await createProductionPersonVmHost({
+    sources: ok.sources,
+    lifetime: signal(),
+  });
+  cleanup.push(() => host.close());
+  const resolved = host.resolveLaunchProfile(randomUUID());
+  expect(resolved).toMatchObject({
+    platform: 'linux/arm64',
+    memoryMiB: f.loaded.platform.memoryMiB,
+    readOnlyVolumes: [],
+  });
+  expect(Object.isFrozen(resolved)).toBe(true);
+  expect(Object.isFrozen(resolved.readOnlyVolumes)).toBe(true);
 });

@@ -28,6 +28,7 @@ import {
   checkedPersonVmLaunchProfile,
   createReadonlyVolumeResolver,
   guestHasA2PrivateMount,
+  industryVolumeGuestMount,
   issuePersonVmWorkDisk,
   readonlyArtifactMounts,
   readonlyArtifactReference,
@@ -248,17 +249,15 @@ function sealedConfig(
       },
     },
     manifest_digest: imageDigest,
-    resources: { memory_mib: 4096, max_memory_mib: 4096 },
-    mounts: mounts.map(({ type, host, guest, dataOnly, writableWork }) => ({
+    resources: {
+      memory_mib: launch.memoryMiB,
+      max_memory_mib: launch.memoryMiB,
+    },
+    mounts: mounts.map(({ type, host, guest, options }) => ({
       type,
       host,
       guest,
-      options: {
-        readonly: !writableWork,
-        noexec: dataOnly,
-        nodev: dataOnly || !!writableWork,
-        nosuid: dataOnly || !!writableWork,
-      },
+      options: { ...options },
       ...(type === 'DiskImage'
         ? { format: 'Raw', fstype: 'ext4' }
         : {
@@ -270,6 +269,212 @@ function sealedConfig(
     })),
   };
 }
+
+it.each([8192, 16384])(
+  'seals %d MiB and enforces matching industry role in both configuration and live mounts',
+  async (memoryMiB) => {
+    const f = await library();
+    const binding = accountVm();
+    const volumes = (['env', 'data'] as const).map((role, i) => {
+      const id = i === 0 ? 'a' : 'b';
+      return { ...block(id, industryVolumeGuestMount(role, id)), role };
+    });
+    const selected = { ...profile, memoryMiB, readOnlyVolumes: volumes };
+    const launch = await f.resolve(selected, signal);
+    for (const guestMount of [
+      '/opt/allrice/dsh/a',
+      '/opt/refdata/a',
+      '/opt/science/a/child',
+      '/opt/science/wrong',
+    ])
+      await expect(
+        f.resolve(
+          { ...selected, readOnlyVolumes: [{ ...volumes[0]!, guestMount }] },
+          signal,
+        ),
+      ).rejects.toMatchObject(failure);
+    // Role-less legacy volumes cannot squat on canonical industry mount roots.
+    for (const guestMount of [
+      '/opt/science',
+      '/opt/science/a',
+      '/opt/refdata',
+      '/opt/refdata/b',
+    ])
+      await expect(
+        f.resolve(
+          {
+            ...profile,
+            memoryMiB: 4096,
+            readOnlyVolumes: [block('a', guestMount)],
+          },
+          signal,
+        ),
+      ).rejects.toMatchObject(failure);
+    await expect(
+      f.resolve({ ...selected, memoryMiB: 16385 }, signal),
+    ).rejects.toMatchObject(failure);
+
+    const home = join(f.dir, 'vm');
+    await mkdir(home);
+    const seal = (create: boolean, v = launch) =>
+      readonlyArtifactReference(
+        home,
+        binding,
+        undefined,
+        create,
+        signal,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        v,
+      );
+    await seal(true);
+    expect(
+      JSON.parse(
+        await readFile(join(home, 'allrice-readonly-dsh.json'), 'utf8'),
+      ),
+    ).toMatchObject({ version: 4, launch: { ...launch, memoryMiB } });
+    await seal(false);
+    await expect(
+      seal(false, { ...launch, memoryMiB: 4096 }),
+    ).rejects.toMatchObject(failure);
+
+    // A legacy v3 seal stays readable for the same role-less <=4 GiB profile,
+    // and rejects an in-place upgrade to an industry v4 profile (fail-closed).
+    const legacyHome = join(f.dir, 'vm-legacy');
+    await mkdir(legacyHome);
+    const legacyLaunch = await f.resolve(f.selected, signal);
+    await readonlyArtifactReference(
+      legacyHome,
+      binding,
+      undefined,
+      true,
+      signal,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      legacyLaunch,
+    );
+    expect(
+      JSON.parse(
+        await readFile(join(legacyHome, 'allrice-readonly-dsh.json'), 'utf8'),
+      ),
+    ).toMatchObject({ version: 3 });
+    await expect(
+      readonlyArtifactReference(
+        legacyHome,
+        binding,
+        undefined,
+        false,
+        signal,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        legacyLaunch,
+      ),
+    ).resolves.toBeUndefined();
+    await expect(
+      readonlyArtifactReference(
+        legacyHome,
+        binding,
+        undefined,
+        false,
+        signal,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        launch,
+      ),
+    ).rejects.toBeInstanceOf(PersonVmAccountAttestationFailed);
+
+    const config = sealedConfig(launch);
+    const check = (saved: typeof config, active = config) =>
+      assertReadonlyArtifactInspection(
+        {
+          name: 'industry',
+          status: 'Running',
+          pending_changes: [],
+          config: saved,
+          active_config: active,
+        },
+        'industry',
+        undefined,
+        true,
+        undefined,
+        undefined,
+        launch,
+      );
+    expect(() => check(config)).not.toThrow();
+    for (const guest of ['/opt/science/a', '/opt/refdata/b']) {
+      const bad = structuredClone(config);
+      const mount = bad.mounts.find((entry) => entry.guest === guest)!;
+      expect(mount.options).toEqual({
+        readonly: true,
+        noexec: guest.includes('refdata'),
+        nosuid: true,
+        nodev: true,
+      });
+      mount.options.noexec = !mount.options.noexec;
+      expect(() => check(config, bad)).toThrow(
+        expect.objectContaining(failure),
+      );
+      expect(() => check(bad)).toThrow(expect.objectContaining(failure));
+    }
+    expect(() =>
+      check(config, {
+        ...config,
+        resources: { ...config.resources, max_memory_mib: 4096 },
+      }),
+    ).toThrow(expect.objectContaining(failure));
+    const targets = [
+      '/opt/allrice/readonly-volume-probe',
+      '/opt/science/a',
+      '/opt/refdata/b',
+    ];
+    const report = [
+      `99 95 254:16 / ${targets[0]} ro - ext4 /dev/vdb ro`,
+      `100 95 254:32 / ${targets[1]} ro,nosuid,nodev - ext4 /dev/vdc ro`,
+      `101 95 254:48 / ${targets[2]} ro,nosuid,nodev,noexec - ext4 /dev/vdd ro`,
+      '---allrice-block-devices---',
+      ...targets.map(
+        (path, i) =>
+          `vd${'bcd'[i]} 254:${16 * (i + 1)} 1 ${path.slice(1).replaceAll('/', '_').slice(0, 11)}_${digest(path).slice(7, 15)}`,
+      ),
+      '---allrice-visible-mounts---',
+      ...targets.map((path, i) => `${99 + i} ${path}`),
+      '',
+    ].join('\n');
+    const mounts = readonlyArtifactMounts(
+      undefined,
+      undefined,
+      undefined,
+      launch,
+    );
+    expect(() => assertReadonlyGuestMounts(report, mounts)).not.toThrow();
+    for (const bad of [
+      report.replace(
+        '/opt/science/a ro,nosuid,nodev',
+        '/opt/science/a ro,nosuid,nodev,noexec',
+      ),
+      report.replace('nodev,noexec', 'nodev'),
+      report.replace(
+        '/opt/science/a ro,nosuid,nodev',
+        '/opt/science/a ro,nodev',
+      ),
+      report.replace(
+        '/opt/science/a ro,nosuid,nodev',
+        '/opt/science/a ro,nosuid',
+      ),
+    ])
+      expect(() => assertReadonlyGuestMounts(bad, mounts)).toThrow(
+        expect.objectContaining(failure),
+      );
+  },
+);
 
 it.each([false, true])(
   'checks exact saved and live mounts and kernel evidence with a managed work disk: %s',
@@ -656,6 +861,8 @@ it.each([
   'with work disk',
   'work disk replaced during pull',
   'account attestation uses the disk custody fence',
+  'industry 8 GiB',
+  'industry 16 GiB',
 ] as const)(
   'guards native startup and cleans up failed readiness: %s',
   checkFailedStartupCleanup,
@@ -702,7 +909,9 @@ async function checkFailedStartupCleanup(
     | 'legacy'
     | 'with work disk'
     | 'work disk replaced during pull'
-    | 'account attestation uses the disk custody fence',
+    | 'account attestation uses the disk custody fence'
+    | 'industry 8 GiB'
+    | 'industry 16 GiB',
 ) {
   const withWork = scenario !== 'legacy';
   const replaceWork = scenario === 'work disk replaced during pull';
@@ -713,7 +922,28 @@ async function checkFailedStartupCleanup(
   let probeAcknowledged = false;
   const cleanupCalls: { args: string[]; diskHeld: boolean }[] = [];
   const f = await library();
-  const launch = await f.resolve(f.selected, signal);
+  const expandedMemory =
+    scenario === 'industry 8 GiB'
+      ? 8192
+      : scenario === 'industry 16 GiB'
+        ? 16384
+        : undefined;
+  const picked = expandedMemory
+    ? {
+        ...f.selected,
+        memoryMiB: expandedMemory,
+        readOnlyVolumes: f.selected.readOnlyVolumes.map((volume) => {
+          const role =
+            volume.artifactId === 'a' ? ('env' as const) : ('data' as const);
+          return {
+            ...volume,
+            guestMount: industryVolumeGuestMount(role, volume.artifactId),
+            role,
+          };
+        }),
+      }
+    : f.selected;
+  const launch = await f.resolve(picked, signal);
   const home = join(f.dir, 'owned-vm');
   await mkdir(home);
   const socket = await mkdtemp('/tmp/v');
@@ -738,6 +968,7 @@ async function checkFailedStartupCleanup(
   const config = sealedConfig(launch);
   const work = join(home, ACCOUNT_WORK_DISK_NAME);
   let diskHeld = false;
+  let capacityChecked = false;
   if (withWork) await writeFile(work, 'account backing', { mode: 0o600 });
   const native = new MicrosandboxPersonVm({
     binary: '/fixture/msb',
@@ -747,11 +978,28 @@ async function checkFailedStartupCleanup(
     memoryMiB: 4096,
     socketRoot: socket,
     rootDiskGiB: 8,
+    ...(expandedMemory && {
+      restartMemory: {
+        memoryMiB: 4096,
+        async reserve(request) {
+          expect(request.binding.organizationId).toBe(rc.organizationId);
+          expect(request.memoryMiB).toBe(expandedMemory);
+          const check = async () => {
+            capacityChecked = true;
+          };
+          return { signal, assertCurrent: check, commitRunning: check };
+        },
+      },
+    }),
     launch: {
       artifactRoot: f.dir,
       probeSha256: f.probeSha256,
       organizationId: rc.organizationId,
       profile: f.selected,
+      ...(expandedMemory && {
+        resolveProfile: (id) =>
+          id === rc.organizationId ? picked : f.selected,
+      }),
       imageProof: { manifestJson, configJson },
       ...(withWork && {
         workDisk: {
@@ -791,6 +1039,19 @@ async function checkFailedStartupCleanup(
         case 'list':
           return JSON.stringify(name ? [{ name, status: state }] : []);
         case 'create':
+          if (expandedMemory) {
+            expect(capacityChecked).toBe(true);
+            for (const flag of ['--memory', '--max-memory'])
+              expect(args[args.indexOf(flag) + 1]).toBe(`${expandedMemory}M`);
+            expect(args).toContain(
+              f.pathA +
+                ':/opt/science/a:format=raw,fstype=ext4,ro,nodev,nosuid',
+            );
+            expect(args).toContain(
+              f.pathB +
+                ':/opt/refdata/b:format=raw,fstype=ext4,ro,nodev,nosuid,noexec',
+            );
+          }
           if (withWork) {
             expect(diskHeld).toBe(true);
             expect(args).toContain(
@@ -831,8 +1092,7 @@ async function checkFailedStartupCleanup(
             READONLY_GUEST_MOUNT_PROBE,
             '/opt/allrice/readonly-volume-probe',
             ...(withWork ? ['/work'] : []),
-            '/mnt/a',
-            '/mnt/b',
+            ...launch.readOnlyVolumes.map(({ guestMount }) => guestMount),
             ...(withWork ? ['/'] : []),
           ]);
           probeAcknowledged = true;
@@ -947,7 +1207,7 @@ async function checkFailedStartupCleanup(
   expect(h.log).toContain('disk:detach');
   expect(h.log).not.toContain('runtime:start');
   expect(state).toBe(replaceWork ? 'Absent' : 'Stopped');
-  await expect(f.resolve(f.selected, signal)).resolves.toEqual(launch);
+  await expect(f.resolve(picked, signal)).resolves.toEqual(launch);
 }
 
 it('binds workDisk custody credentials to the active WeakMap transaction and expires them on exit', async () => {
@@ -1738,6 +1998,181 @@ it('deduplicates workDisk tx in attest, falls back on missing/plain-dir A2 with 
         }
       ).run = prevPortsRun;
     }
+  } finally {
+    await chmod(join(hostDirectory, 'sandbox-bin'), 0o700).catch(() => {});
+  }
+});
+
+it('prewarms organization industry volumes before acquiring work-disk custody during attestAccountGuest and fails closed on tampered disk', async () => {
+  const f = await library();
+  const home = join(f.dir, 'owned-industry-attest');
+  await mkdir(home, { mode: 0o700 });
+  const socket = await mkdtemp('/tmp/v');
+  dirs.push(socket);
+  const work = join(home, ACCOUNT_WORK_DISK_NAME);
+  await writeFile(work, 'account work backing', { mode: 0o600 });
+  const binding = accountVm();
+
+  // Minimal valid readonlyDshDirectory fixture with bubblewrap sandbox backend.
+  const bwrapBytes = Buffer.from('synthetic-bwrap-industry-attest');
+  const bwrapSha = createHash('sha256').update(bwrapBytes).digest('hex');
+  const artifactSha256 = 'a'.repeat(64);
+  const manifestSha256 = 'b'.repeat(64);
+  const treeSha256 = 'c'.repeat(64);
+  const dshRoot = join(f.dir, 'dsh-industry', artifactSha256);
+  const hostDirectory = join(dshRoot, 'public');
+  const descriptorPath = join(dshRoot, 'descriptor.json');
+  const guestDirectory = `/opt/allrice/dsh/${artifactSha256}`;
+  const baseImage =
+    'docker.io/library/node@sha256:af0bb4bf5b7318e3269417a7684a9e116c3c22eaf05382578b0d0d33de597ad2';
+  const baseConfigJson = JSON.stringify({ os: 'linux', architecture: 'arm64' });
+  const baseManifestJson = JSON.stringify({
+    schemaVersion: 2,
+    config: {
+      digest:
+        'sha256:' + createHash('sha256').update(baseConfigJson).digest('hex'),
+    },
+  });
+  await mkdir(join(hostDirectory, 'sandbox-bin'), {
+    recursive: true,
+    mode: 0o700,
+  });
+  await writeFile(join(hostDirectory, 'sandbox-bin', 'bwrap'), bwrapBytes, {
+    mode: 0o555,
+  });
+  await chmod(join(hostDirectory, 'sandbox-bin'), 0o555);
+  const descriptor = JSON.stringify({
+    kind: 'allrice-dsh-readonly-directory-v2',
+    baseImage,
+    hostDirectory,
+    guestDirectory,
+    artifactSha256,
+    manifestSha256,
+    treeSha256,
+    dshVersion: '0.2.1-rc.2',
+    nodeVersion: '22.23.2',
+    publisherSha256: '1'.repeat(64),
+    gateSha256: '2'.repeat(64),
+    sandboxBackend: {
+      kind: 'bubblewrap',
+      path: 'sandbox-bin/bwrap',
+      mode: 0o555,
+      architecture: 'arm64',
+      packageVersion: '0.8.0-2+deb12u1',
+      packageSha256:
+        'd044ba1d7961d835669035fcd1e11121f1dc960a1a2e1c6489a93ea44e083557',
+      sha256: bwrapSha,
+    },
+  });
+  await writeFile(descriptorPath, descriptor, { mode: 0o444 });
+  const sealedManifestSha256 = createHash('sha256')
+    .update(descriptor)
+    .digest('hex');
+  const readonlyDshDirectory: ReadonlyDshDirectory = {
+    descriptorPath,
+    hostDirectory,
+    guestDirectory,
+    artifactSha256,
+    manifestSha256,
+    sealedManifestSha256,
+    treeSha256,
+  };
+
+  // Use imgRef matching baseManifestJson for assertLaunchImagePlatform;
+  // pre-warm rejects the tampered env volume before reaching PG work-disk lock.
+  const imgDigest =
+    'sha256:' + createHash('sha256').update(baseManifestJson).digest('hex');
+  const imgRef = `docker.io/library/node@${imgDigest}`;
+  const imgPlatformProfile: PersonVmLaunchProfile = {
+    imageRef: imgRef,
+    imageDigest: imgDigest,
+    platform: 'linux/arm64',
+    memoryMiB: 2048,
+    readOnlyVolumes: [],
+  };
+  const imgIndustryProfile: PersonVmLaunchProfile = {
+    ...imgPlatformProfile,
+    memoryMiB: 8192,
+    readOnlyVolumes: [
+      { ...block('a', industryVolumeGuestMount('env', 'a')), role: 'env' },
+      { ...block('b', industryVolumeGuestMount('data', 'b')), role: 'data' },
+    ],
+  };
+
+  let withCurrentCalled = 0;
+  const workDiskOwner: PersonVmWorkDiskOwner = {
+    disk: {
+      inspect: vi.fn(),
+      inspectMount: vi.fn(),
+      inspectAttachedMount: vi.fn(async () => ({
+        state: 'attached' as const,
+        mount: home,
+        disk: { vmId: binding.vmId, tier: 'warm' as const },
+        image: { device: '7', inode: '8' },
+      })),
+    },
+    async withCurrent(_b, active, operation) {
+      withCurrentCalled += 1;
+      return operation(active, async () => active.throwIfAborted());
+    },
+  };
+
+  const native = new MicrosandboxPersonVm({
+    binary: '/fixture/msb',
+    libkrunfw: '/fixture/libkrunfw',
+    agentd: '/fixture/agentd',
+    image: imgRef,
+    memoryMiB: 2048,
+    socketRoot: socket,
+    rootDiskGiB: 8,
+    readonlyDshDirectory,
+    restartMemory: {
+      memoryMiB: 2048,
+      reserve: async () => ({
+        signal,
+        assertCurrent: async () => {},
+        commitRunning: async () => {},
+      }),
+    },
+    launch: {
+      artifactRoot: f.dir,
+      probeSha256: f.probeSha256,
+      profile: imgPlatformProfile,
+      resolveProfile: (orgId) =>
+        orgId === binding.organizationId
+          ? imgIndustryProfile
+          : imgPlatformProfile,
+      imageProof: {
+        manifestJson: baseManifestJson,
+        configJson: baseConfigJson,
+      },
+      workDisk: workDiskOwner,
+    },
+    runner: async ({ args }) => {
+      if (args[0] === '--version') return 'msb 0.7.16';
+      if (args[0] === 'list')
+        return JSON.stringify([
+          { name: `allrice-${binding.vmId}`, status: 'Running' },
+        ]);
+      throw Error('Unexpected command ' + args[0]);
+    },
+  });
+
+  try {
+    await native.prepare(binding, home, signal);
+    // Tamper the industry env volume on disk AFTER prepare, BEFORE attestAccountGuest.
+    await rm(f.pathA);
+    await writeFile(f.pathA, 'tampered env bytes', { mode: 0o444 });
+    // Pre-warming the org's selected industry profile MUST detect the tampered
+    // volume and fail closed BEFORE acquiring the PG FOR SHARE work-disk lock!
+    await expect(
+      native.attestAccountGuest(
+        { binding, signal, assertCurrent: async () => {} },
+        imgIndustryProfile,
+        { attachedMount: home, stage: 'before-layout' },
+      ),
+    ).rejects.toBeInstanceOf(PersonVmAccountAttestationFailed);
+    expect(withCurrentCalled).toBe(0);
   } finally {
     await chmod(join(hostDirectory, 'sandbox-bin'), 0o700).catch(() => {});
   }

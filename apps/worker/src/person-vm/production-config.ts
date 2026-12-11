@@ -13,6 +13,10 @@ import {
   readSealedPersonVmHostConfiguration,
 } from '@allrice/database';
 import {
+  PersonVmArtifactDigestSchema,
+  PersonVmIndustryArtifactIdSchema,
+  PersonVmIndustryVolumeRoleSchema,
+  PersonVmLaunchMemoryMiBSchema,
   PlatformPersonVmPolicySchema,
   readPlatformPersonVmConfiguration,
 } from '@allrice/contracts';
@@ -33,7 +37,55 @@ function platformSetting(field: 'memoryMiB' | 'idleMs', value: unknown) {
 }
 
 const checksum = z.string().regex(/^sha256:[a-f0-9]{64}$/);
-const bareHash = z.string().regex(/^[a-f0-9]{64}$/);
+const bareHash = PersonVmArtifactDigestSchema;
+const industryVm = z
+  .strictObject({
+    artifacts: z.record(
+      PersonVmIndustryArtifactIdSchema,
+      z.strictObject({
+        digest: bareHash,
+        role: PersonVmIndustryVolumeRoleSchema,
+      }),
+    ),
+    industries: z.record(
+      PersonVmIndustryArtifactIdSchema,
+      z.strictObject({
+        memoryMiB: PersonVmLaunchMemoryMiBSchema,
+        artifacts: z.array(PersonVmIndustryArtifactIdSchema),
+      }),
+    ),
+    organizations: z.record(
+      z.uuid(),
+      z.strictObject({
+        industryId: PersonVmIndustryArtifactIdSchema,
+        memoryMiB: PersonVmLaunchMemoryMiBSchema.optional(),
+      }),
+    ),
+  })
+  .refine((policy) => {
+    for (const industry of Object.values(policy.industries)) {
+      const seen = new Set<string>();
+      for (const artifactId of industry.artifacts) {
+        if (
+          !Object.hasOwn(policy.artifacts, artifactId) ||
+          seen.has(artifactId)
+        )
+          return false;
+        seen.add(artifactId);
+      }
+    }
+    const organizations = new Set<string>();
+    for (const [id, organization] of Object.entries(policy.organizations)) {
+      const normalized = id.toLowerCase();
+      if (
+        organizations.has(normalized) ||
+        !Object.hasOwn(policy.industries, organization.industryId)
+      )
+        return false;
+      organizations.add(normalized);
+    }
+    return true;
+  });
 const absolute = z
   .string()
   .refine(
@@ -131,6 +183,7 @@ const configuration = z
               path: absolute,
               sha256: bareHash,
             }),
+            industryVm: industryVm.optional(),
             imageProof: z
               .strictObject({
                 manifestJson: z
@@ -323,6 +376,7 @@ const configuration = z
   });
 
 export type ProductionHostConfiguration = z.infer<typeof configuration>;
+export type SealedIndustryVmPolicy = z.infer<typeof industryVm>;
 export class ProductionHostConfigurationUnavailable extends Error {
   constructor() {
     super('PERSON_VM_HOST_CONFIGURATION_UNAVAILABLE');
