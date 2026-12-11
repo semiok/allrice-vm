@@ -35,6 +35,7 @@ const SERVER_TIMING_FIELDS = new Map<string, keyof NavigationSnapshot>([
 
 const COMPOSER_EDITABLE_SELECTOR =
   '[data-composer-input][contenteditable="true"]';
+const COMPOSER_OBSERVER_MAX_WAIT_MS = 60_000;
 
 function safeNow() {
   try {
@@ -265,6 +266,7 @@ export function createAccountWorkbenchTiming(
 
   let editableRecorded = false;
   let observer: MutationObserver | undefined;
+  let observerTimeout: ReturnType<typeof setTimeout> | undefined;
 
   emitWorkbenchClientTiming('workbench-init', {
     ...nav,
@@ -273,6 +275,10 @@ export function createAccountWorkbenchTiming(
 
   function stopObserver() {
     signal.removeEventListener('abort', stopObserver);
+    if (observerTimeout !== undefined) {
+      clearTimeout(observerTimeout);
+      observerTimeout = undefined;
+    }
     if (!observer) return;
     try {
       observer.disconnect();
@@ -375,6 +381,8 @@ export function createAccountWorkbenchTiming(
           'aria-disabled',
         ],
       });
+      observerTimeout = setTimeout(stopObserver, COMPOSER_OBSERVER_MAX_WAIT_MS);
+      (observerTimeout as { unref?: () => void } | undefined)?.unref?.();
       signal.addEventListener('abort', stopObserver, { once: true });
     } catch {
       stopObserver();
@@ -398,6 +406,7 @@ export function createAccountWorkbenchTiming(
           firstBundleStartMs = roundMs(start);
       }
       let downloadEndedAt: number | undefined;
+      let execEnded = false;
       return {
         onDownloadEnd() {
           if (downloadEndedAt !== undefined) return;
@@ -406,6 +415,8 @@ export function createAccountWorkbenchTiming(
             bundleDownloadMs += Math.max(0, downloadEndedAt - start);
         },
         onExecEnd() {
+          if (execEnded) return;
+          execEnded = true;
           const end = safeNow();
           if (!editableRecorded) {
             if (downloadEndedAt !== undefined)

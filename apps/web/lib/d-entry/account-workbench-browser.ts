@@ -99,7 +99,7 @@ type SettledStartupRpcResult =
       readonly contentType: string;
       readonly envelope: Record<string, unknown>;
       readonly leaderRpcId: string;
-      readonly onCacheHit?: () => void;
+      readonly canHitCache?: () => boolean;
     }
   | {
       readonly kind: 'passthrough';
@@ -247,6 +247,7 @@ function directoryMateriallyChanged(
     const b = nextSessions[i]!;
     if (
       a.id !== b.id ||
+      a.title !== b.title ||
       a.archivedAt !== b.archivedAt ||
       a.employeeAssignmentId !== b.employeeAssignmentId ||
       a.employeeInstanceId !== b.employeeInstanceId ||
@@ -358,7 +359,9 @@ export function createAccountWorkbenchBrowser(
     | undefined;
 
   type StartupReadRpcFlight = {
+    readonly endpoint: DedupedStartupEndpoint;
     readonly generation: number;
+    readonly endpointGeneration: number;
     readonly rootRef: AccountWorkbenchRoot | undefined;
     readonly businessSignal: AbortSignal;
     readonly extraSignal: AbortSignal | undefined;
@@ -370,6 +373,7 @@ export function createAccountWorkbenchBrowser(
   type StartupReadRpcCached = {
     readonly endpoint: DedupedStartupEndpoint;
     readonly generation: number;
+    readonly endpointGeneration: number;
     readonly rootRef: AccountWorkbenchRoot;
     readonly businessSignal: AbortSignal;
     readonly extraSignal: AbortSignal | undefined;
@@ -377,6 +381,15 @@ export function createAccountWorkbenchBrowser(
     readonly settled: Extract<SettledStartupRpcResult, { kind: 'ok-envelope' }>;
   };
   let startupReadRpcGeneration = 0;
+  let inFlightMutatingWrites = 0;
+  const startupReadRpcEndpointGeneration: Record<
+    DedupedStartupEndpoint,
+    number
+  > = {
+    'schedule/catalog': 0,
+    'session/modelCatalog': 0,
+    'settings/describe': 0,
+  };
   const startupReadRpcInFlight = new Map<string, StartupReadRpcFlight>();
   const startupReadRpcCache = new Map<string, StartupReadRpcCached>();
 
@@ -386,9 +399,63 @@ export function createAccountWorkbenchBrowser(
     startupReadRpcInFlight.clear();
   }
 
-  function invalidateStartupReadRpcEndpoint(endpoint: DedupedStartupEndpoint) {
+  function clearStartupReadRpcCacheEndpoint(endpoint: DedupedStartupEndpoint) {
     for (const [key, cached] of startupReadRpcCache) {
       if (cached.endpoint === endpoint) startupReadRpcCache.delete(key);
+    }
+  }
+
+  function invalidateStartupReadRpcEndpoint(endpoint: DedupedStartupEndpoint) {
+    startupReadRpcEndpointGeneration[endpoint]++;
+    clearStartupReadRpcCacheEndpoint(endpoint);
+    for (const [key, flight] of startupReadRpcInFlight) {
+      if (flight.endpoint === endpoint) startupReadRpcInFlight.delete(key);
+    }
+  }
+
+  async function runMutatingWrite<T>(task: () => Promise<T>): Promise<T> {
+    inFlightMutatingWrites++;
+    invalidateStartupReadRpcs();
+    try {
+      return await task();
+    } finally {
+      inFlightMutatingWrites--;
+      invalidateStartupReadRpcs();
+    }
+  }
+
+  function handleNativeMuxInvalidationFrame(raw: string) {
+    if (
+      !raw.includes('settings/document-updated') &&
+      !raw.includes('schedule/changed') &&
+      !raw.includes('modelSelection') &&
+      !raw.includes('api-session/status')
+    )
+      return;
+    let decoded: unknown;
+    try {
+      decoded = JSON.parse(raw);
+    } catch {
+      return;
+    }
+    if (!decoded || typeof decoded !== 'object' || Array.isArray(decoded))
+      return;
+    const frame = decoded as { type?: unknown; value?: unknown };
+    if (frame.type !== 'item') return;
+    const value = frame.value;
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return;
+    const item = value as { type?: unknown; event?: unknown; key?: unknown };
+    if (item.type === 'emit') {
+      if (item.event === 'settings/document-updated') {
+        invalidateStartupReadRpcEndpoint('settings/describe');
+      } else if (item.event === 'schedule/changed') {
+        scheduleRead++;
+        invalidateStartupReadRpcEndpoint('schedule/catalog');
+      } else if (item.event === 'api-session/status') {
+        invalidateStartupReadRpcEndpoint('session/modelCatalog');
+      }
+    } else if (item.type === 'projection' && item.key === 'modelSelection') {
+      invalidateStartupReadRpcEndpoint('session/modelCatalog');
     }
   }
 
@@ -491,7 +558,7 @@ export function createAccountWorkbenchBrowser(
     extraSignal: AbortSignal | undefined,
     execute: (flightSignal: AbortSignal) => Promise<SettledStartupRpcResult>,
     onDispatchMode?: (
-      mode: 'upstream' | 'deduped-inflight' | 'deduped-cache',
+      mode: 'upstream' | 'deduped-inflight' | 'deduped-cache' | 'local-error',
     ) => void,
   ): Promise<{
     response: Response;
@@ -529,16 +596,19 @@ export function createAccountWorkbenchBrowser(
     const cached = startupReadRpcCache.get(key);
     if (cached) {
       if (
+        inFlightMutatingWrites === 0 &&
         Date.now() < cached.expiresAt &&
         cached.generation === startupReadRpcGeneration &&
+        cached.endpointGeneration ===
+          startupReadRpcEndpointGeneration[endpoint] &&
         cached.rootRef === confirmedRoot &&
         !cached.rootRef.signal.aborted &&
         !cached.businessSignal.aborted &&
         !businessReads.signal.aborted &&
         cached.extraSignal === extraSignal &&
-        !cached.extraSignal?.aborted
+        !cached.extraSignal?.aborted &&
+        (cached.settled.canHitCache?.() ?? true)
       ) {
-        cached.settled.onCacheHit?.();
         onDispatchMode?.('deduped-cache');
         return {
           response: buildStartupRpcCallerResponse(cached.settled, callerRpcId),
@@ -553,6 +623,8 @@ export function createAccountWorkbenchBrowser(
     if (
       flight &&
       flight.generation === startupReadRpcGeneration &&
+      flight.endpointGeneration ===
+        startupReadRpcEndpointGeneration[endpoint] &&
       flight.rootRef === confirmedRoot &&
       !flight.rootRef.signal.aborted &&
       !flight.businessSignal.aborted &&
@@ -565,6 +637,7 @@ export function createAccountWorkbenchBrowser(
     } else {
       if (flight) startupReadRpcInFlight.delete(key);
       const generation = startupReadRpcGeneration;
+      const endpointGeneration = startupReadRpcEndpointGeneration[endpoint];
       const businessSignal = businessReads.signal;
       const controller = new AbortController();
       const flightSignal = AbortSignal.any([
@@ -574,7 +647,9 @@ export function createAccountWorkbenchBrowser(
       ]);
       const waiters = new Set<symbol>();
       const created: StartupReadRpcFlight = {
+        endpoint,
         generation,
+        endpointGeneration,
         rootRef: confirmedRoot,
         businessSignal,
         extraSignal,
@@ -583,12 +658,17 @@ export function createAccountWorkbenchBrowser(
         waiters,
         promise: Promise.resolve().then(async () => {
           try {
+            flightSignal.throwIfAborted();
             const settled = await execute(flightSignal);
             if (startupReadRpcInFlight.get(key) === created)
               startupReadRpcInFlight.delete(key);
+            const currentGenerationMatch =
+              generation === startupReadRpcGeneration &&
+              endpointGeneration === startupReadRpcEndpointGeneration[endpoint];
             if (
               settled.kind === 'ok-envelope' &&
-              generation === startupReadRpcGeneration &&
+              inFlightMutatingWrites === 0 &&
+              currentGenerationMatch &&
               !flightSignal.aborted &&
               !signal.aborted &&
               !businessSignal.aborted &&
@@ -601,6 +681,7 @@ export function createAccountWorkbenchBrowser(
               startupReadRpcCache.set(key, {
                 endpoint,
                 generation,
+                endpointGeneration,
                 rootRef: confirmedRoot,
                 businessSignal,
                 extraSignal,
@@ -619,14 +700,17 @@ export function createAccountWorkbenchBrowser(
               [401, 403, 404, 409, 410].includes(settled.status)
             ) {
               invalidateStartupReadRpcs();
-            } else if (generation === startupReadRpcGeneration) {
+            } else if (currentGenerationMatch) {
               startupReadRpcCache.delete(key);
             }
             return settled;
           } catch (error) {
             if (startupReadRpcInFlight.get(key) === created)
               startupReadRpcInFlight.delete(key);
-            if (generation === startupReadRpcGeneration)
+            if (
+              generation === startupReadRpcGeneration &&
+              endpointGeneration === startupReadRpcEndpointGeneration[endpoint]
+            )
               startupReadRpcCache.delete(key);
             throw error;
           }
@@ -661,6 +745,9 @@ export function createAccountWorkbenchBrowser(
         response: buildStartupRpcCallerResponse(settled, callerRpcId),
         outcome: joined ? 'deduped-inflight' : 'upstream',
       };
+    } catch (error) {
+      if (joined && active.aborted) onDispatchMode?.('local-error');
+      throw error;
     } finally {
       active.removeEventListener('abort', onAbort);
       currentFlight.waiters.delete(waiter);
@@ -1416,7 +1503,8 @@ export function createAccountWorkbenchBrowser(
     fields: { endpoint: string; envelope: string },
     caller?: AbortSignal | null,
     onOutcome?: (
-      outcome: 'upstream' | 'deduped-inflight' | 'deduped-cache',
+      outcome:
+        'upstream' | 'deduped-inflight' | 'deduped-cache' | 'local-error',
     ) => void,
   ) {
     const parsed = parseStartupRpcEnvelope(
@@ -1633,7 +1721,8 @@ export function createAccountWorkbenchBrowser(
     fields: { endpoint: string; envelope: string },
     caller?: AbortSignal | null,
     onOutcome?: (
-      outcome: 'upstream' | 'deduped-inflight' | 'deduped-cache',
+      outcome:
+        'upstream' | 'deduped-inflight' | 'deduped-cache' | 'local-error',
     ) => void,
   ) {
     const active = caller ? AbortSignal.any([signal, caller]) : signal;
@@ -1933,39 +2022,41 @@ export function createAccountWorkbenchBrowser(
       const endpoint = state
         ? 'allrice-ant-collab/set'
         : 'allrice-ant-collab/read';
-      if (state) invalidateStartupReadRpcs();
       const rpcId = crypto.randomUUID();
-      const reply = await request(
-        'rpc',
-        {
-          endpoint,
-          envelope: JSON.stringify({
-            type: 'client-request',
-            method: endpoint,
-            rpcId,
-            payload: {
-              args: {
-                sessionId: root.nativeSessionId,
-                ...(state && { state }),
-                ...(readbackGrantEpoch && { readbackGrantEpoch }),
-                ...(wanted && { rootProof: wanted.rootProof }),
+      const dispatch = async () => {
+        const reply = await request(
+          'rpc',
+          {
+            endpoint,
+            envelope: JSON.stringify({
+              type: 'client-request',
+              method: endpoint,
+              rpcId,
+              payload: {
+                args: {
+                  sessionId: root.nativeSessionId,
+                  ...(state && { state }),
+                  ...(readbackGrantEpoch && { readbackGrantEpoch }),
+                  ...(wanted && { rootProof: wanted.rootProof }),
+                },
               },
-            },
-          }),
-        },
-        owned,
-      );
-      if (reply.status === 403 || reply.status === 404)
-        throw new DOMException(
-          'Ant collaboration unavailable',
-          'NotAllowedError',
+            }),
+          },
+          owned,
         );
-      if (!reply.ok) throw Error('Ant collaboration unavailable');
-      const wire = await reply.json();
-      owned.throwIfAborted();
-      if (wire.rpcId !== rpcId || wire.result?.ok !== true)
-        throw Error('Ant collaboration unavailable');
-      return accountAntCollabViewStateSchema.parse(wire.result.value);
+        if (reply.status === 403 || reply.status === 404)
+          throw new DOMException(
+            'Ant collaboration unavailable',
+            'NotAllowedError',
+          );
+        if (!reply.ok) throw Error('Ant collaboration unavailable');
+        const wire = await reply.json();
+        owned.throwIfAborted();
+        if (wire.rpcId !== rpcId || wire.result?.ok !== true)
+          throw Error('Ant collaboration unavailable');
+        return accountAntCollabViewStateSchema.parse(wire.result.value);
+      };
+      return state ? runMutatingWrite(dispatch) : dispatch();
     },
     onSelectionCommitted(selection, replace, options) {
       signal.throwIfAborted();
@@ -1990,7 +2081,8 @@ export function createAccountWorkbenchBrowser(
     envelope: string,
     caller?: AbortSignal | null,
     onOutcome?: (
-      outcome: 'upstream' | 'deduped-inflight' | 'deduped-cache',
+      outcome:
+        'upstream' | 'deduped-inflight' | 'deduped-cache' | 'local-error',
     ) => void,
   ) {
     const message = dEntryNativeRequestEnvelope.parse(JSON.parse(envelope));
@@ -2007,6 +2099,7 @@ export function createAccountWorkbenchBrowser(
     const executeUpstream = async (
       active: AbortSignal,
     ): Promise<SettledStartupRpcResult> => {
+      active.throwIfAborted();
       const revision = ++scheduleRead;
       try {
         const response = await request(
@@ -2040,6 +2133,7 @@ export function createAccountWorkbenchBrowser(
         if (latest) {
           publishScheduleDirectory(ok ? scheduleDirectory : null);
           if (!ok) invalidateStartupReadRpcEndpoint('schedule/catalog');
+          else clearStartupReadRpcCacheEndpoint('schedule/catalog');
         }
         if (response.status === 200 && ok && latest) {
           return {
@@ -2048,11 +2142,7 @@ export function createAccountWorkbenchBrowser(
             contentType: 'application/json',
             envelope: native,
             leaderRpcId: message.rpcId,
-            onCacheHit() {
-              const hitRevision = ++scheduleRead;
-              if (hitRevision === scheduleRead)
-                publishScheduleDirectory(scheduleDirectory);
-            },
+            canHitCache: () => revision === scheduleRead,
           };
         }
         return {
@@ -2155,8 +2245,7 @@ export function createAccountWorkbenchBrowser(
           typeof init.body !== 'string'
         )
           return Promise.resolve(new Response(null, { status: 403 }));
-        if (!STARTUP_READ_ONLY_METHODS.has(endpoint.data))
-          invalidateStartupReadRpcs();
+        const isMutatingRpc = !STARTUP_READ_ONLY_METHODS.has(endpoint.data);
         const finishRpcTiming = timing.onRpcStart(endpoint.data);
         const trackRpc = (
           task: Promise<Response>,
@@ -2182,7 +2271,8 @@ export function createAccountWorkbenchBrowser(
             (error: unknown) => {
               const mode = getOutcome?.() ?? 'upstream';
               finishRpcTiming(
-                mode === 'local-error'
+                mode === 'local-error' ||
+                  (mode === 'deduped-inflight' && Boolean(init.signal?.aborted))
                   ? 'local-error'
                   : mode === 'deduped-inflight'
                     ? 'deduped-error'
@@ -2256,12 +2346,14 @@ export function createAccountWorkbenchBrowser(
           );
         }
         const teamThreadId = teamHttpThread(fields.endpoint, fields.envelope);
-        return trackRpc(
+        const dispatch = () =>
           request(
             'rpc',
             teamThreadId ? { ...fields, teamThreadId } : fields,
             init.signal,
-          ),
+          );
+        return trackRpc(
+          isMutatingRpc ? runMutatingWrite(dispatch) : dispatch(),
         );
       },
       createWebSocket(input) {
@@ -2317,11 +2409,16 @@ export function createAccountWorkbenchBrowser(
         const peer = navigationPeer;
         socket = connecting;
         connecting.addEventListener('message', (event) => {
-          if (
-            typeof event.data !== 'string' ||
-            !event.data.startsWith(accountFramePrefix)
-          )
+          if (typeof event.data !== 'string') return;
+          if (!event.data.startsWith(accountFramePrefix)) {
+            if (
+              !signal.aborted &&
+              socket === connecting &&
+              !peer.controller.signal.aborted
+            )
+              handleNativeMuxInvalidationFrame(event.data);
             return;
+          }
           event.stopImmediatePropagation();
           if (
             signal.aborted ||
@@ -2429,19 +2526,20 @@ export function createAccountWorkbenchBrowser(
         return Promise.resolve(new Response(null, { status: 403 }));
       const params = new URLSearchParams(query);
       params.append('accountId', accountId);
-      invalidateStartupReadRpcs();
       const active = init.signal
         ? AbortSignal.any([signal, init.signal])
         : signal;
-      return fetch(controls + 'attachment?' + params.toString(), {
-        method: 'POST',
-        credentials: 'same-origin',
-        cache: 'no-store',
-        redirect: 'error',
-        headers: { ...headers, 'content-type': accountAttachmentBinary },
-        body: init.body,
-        signal: active,
-      }).then((reply) => acceptAccountReply(reply, active));
+      return runMutatingWrite(() =>
+        fetch(controls + 'attachment?' + params.toString(), {
+          method: 'POST',
+          credentials: 'same-origin',
+          cache: 'no-store',
+          redirect: 'error',
+          headers: { ...headers, 'content-type': accountAttachmentBinary },
+          body: init.body,
+          signal: active,
+        }).then((reply) => acceptAccountReply(reply, active)),
+      );
     },
     bootstrap(active) {
       active.throwIfAborted();

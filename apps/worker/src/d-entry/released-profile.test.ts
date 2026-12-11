@@ -1709,7 +1709,82 @@ it('caches immutable (frozenRoot, manifestDigest) static parse/combo results acr
       ),
     ).rejects.toThrow('D entry native owner is not bound');
 
-    // 6. Bounded LRU capacity (> 4 releases) evicts oldest release cleanly without errors or cross-bleed.
+    // 6. Semantically invalid manifests (schema-valid but rejected by validateReleaseManifest)
+    //    must NOT occupy or evict valid releases from the 4-slot LRU cache, and pre-aborted callers
+    //    must reject cleanly without spawning background work.
+    for (let i = 0; i < 5; i++) {
+      const invalidDir = join(root, `invalid-semantic-${i}`);
+      await mkdir(invalidDir, { recursive: true });
+      const originalArtifact = JSON.parse(
+        await readFile(join(sealedV1.directory, 'artifact.json'), 'utf8'),
+      ) as {
+        profile: { bootInjections: Array<{ kind: string; text?: string }> };
+      };
+      // Trigger validateReleaseManifest rejection while still satisfying manifestSchema.parse.
+      originalArtifact.profile.bootInjections[0] = {
+        ...originalArtifact.profile.bootInjections[0]!,
+        kind: 'script',
+        text: `/* invalid-${i} */ window.__DSH_BOOT_READY__ = true;`,
+      };
+      const invalidJson = JSON.stringify(originalArtifact);
+      await writeFile(join(invalidDir, 'artifact.json'), invalidJson);
+      const invalidSha = createHash('sha256').update(invalidJson).digest('hex');
+      await expect(
+        holdReleasedProfile(
+          invalidDir,
+          makeGuestSource(regV1, {}),
+          lifetime,
+          invalidSha,
+        ),
+      ).rejects.toThrow('D entry native owner is not bound');
+    }
+    // sealedV1 must STILL be hot in the 4-slot LRU (zero JSON.parse needed)!
+    const parseSpyAfterInvalid = vi.spyOn(JSON, 'parse');
+    try {
+      const guestAfterInvalid = makeGuestSource(regV1, {});
+      const heldAfterInvalid = await holdReleasedProfile(
+        sealedV1.directory,
+        guestAfterInvalid,
+        lifetime,
+        sealedV1.manifestSha256,
+      );
+      expect(guestAfterInvalid.readImmutableBundle).toHaveBeenCalledTimes(
+        expectedGuestReads,
+      );
+      expect(parseSpyAfterInvalid).not.toHaveBeenCalled();
+
+      // Pre-aborted readReference rejects immediately without touching remote graph.
+      const aborted = new AbortController();
+      aborted.abort(new DOMException('pre-aborted', 'AbortError'));
+      const batch = sealedV1.graph.batches[0]!;
+      const beforeGraphCalls =
+        guestAfterInvalid.readImmutableGraph.mock.calls.length;
+      await expect(
+        heldAfterInvalid.readReference(batch.url, batch.rev, aborted.signal),
+      ).rejects.toMatchObject({ name: 'AbortError' });
+      expect(guestAfterInvalid.readImmutableGraph).toHaveBeenCalledTimes(
+        beforeGraphCalls,
+      );
+    } finally {
+      parseSpyAfterInvalid.mockRestore();
+    }
+
+    // Pre-aborted holdReleasedProfile rejects immediately without reading graph or bundles.
+    const preAbortedHold = new AbortController();
+    preAbortedHold.abort(new DOMException('pre-aborted-hold', 'AbortError'));
+    const abortedGuest = makeGuestSource(regV1, {});
+    await expect(
+      holdReleasedProfile(
+        sealedV1.directory,
+        abortedGuest,
+        preAbortedHold.signal,
+        sealedV1.manifestSha256,
+      ),
+    ).rejects.toMatchObject({ name: 'AbortError' });
+    expect(abortedGuest.readImmutableGraph).not.toHaveBeenCalled();
+    expect(abortedGuest.readImmutableBundle).not.toHaveBeenCalled();
+
+    // 7. Bounded LRU capacity (> 4 releases) evicts oldest release cleanly without errors or cross-bleed.
     for (let i = 0; i < 6; i++) {
       const extra = await writeSealedRelease(`sealed-lru-${i}`, regV1);
       await holdReleasedProfile(

@@ -555,15 +555,14 @@ async function readManifest(
       cache: existing,
     };
   }
-  // Parse before inserting into the LRU so a malformed artifact.json never
-  // evicts a valid cached release.
+  // Defer LRU insertion until validateReleaseManifest succeeds so malformed
+  // or semantically invalid manifests never evict a valid cached release.
   const manifest = manifestSchema.parse(JSON.parse(raw.toString('utf8')));
-  const cache = existing ?? releaseStaticCacheFor(frozenRoot, digest);
   return {
     frozenRoot,
     digest,
     manifest,
-    cache,
+    cache: existing,
   };
 }
 
@@ -580,13 +579,18 @@ export async function primeWorkerEmployeeWebRelease(
   profile: EmployeeWebProfile = 'employee',
 ) {
   const seal = await readWorkerEmployeeWebSeal(signal, profile);
-  const { frozenRoot, manifest, cache } = await readManifest(
-    seal.directory,
-    signal,
-    seal.manifestSha256,
-  );
+  const {
+    frozenRoot,
+    digest,
+    manifest,
+    cache: existingCache,
+  } = await readManifest(seal.directory, signal, seal.manifestSha256);
+  const validated =
+    existingCache?.validatedManifest ?? validateReleaseManifest(manifest);
+  const cache = existingCache ?? releaseStaticCacheFor(frozenRoot, digest);
+  cache.validatedManifest ??= validated;
   const files = cache.files;
-  for (const file of verified(manifest.files, (row) => row.path).values()) {
+  for (const file of validated.files.values()) {
     if (isStatic(file.path) || file.path.startsWith('plugins/'))
       await verifyReleaseBytes(frozenRoot, file, signal, files);
   }
@@ -734,18 +738,20 @@ export async function holdReleasedProfile(
     frozenRoot,
     digest: manifestDigest,
     manifest,
-    cache: releaseCache,
+    cache: existingCache,
   } = await readManifest(directory, active, manifestSha256);
-  const sealedFiles = manifestSha256 ? releaseCache.files : undefined;
   const { graph: sealedGraph, bootInjections } = manifest.profile;
   const graph = DEntryProfileGraphSchema.parse(
     await source.readImmutableGraph(active),
   );
   active.throwIfAborted();
   const validated =
-    releaseCache.validatedManifest ??
-    (releaseCache.validatedManifest = validateReleaseManifest(manifest));
+    existingCache?.validatedManifest ?? validateReleaseManifest(manifest);
   assertNativeGraph(graph, sealedGraph);
+  const releaseCache =
+    existingCache ?? releaseStaticCacheFor(frozenRoot, manifestDigest);
+  releaseCache.validatedManifest ??= validated;
+  const sealedFiles = manifestSha256 ? releaseCache.files : undefined;
   const { files, modules, bundles } = validated;
 
   async function assertGraph(current: AbortSignal) {
@@ -819,6 +825,7 @@ export async function holdReleasedProfile(
     ({ reference }) => reference,
   );
   async function readEntry(id: string, signal: AbortSignal) {
+    signal.throwIfAborted();
     const sealed = modules.get(id);
     if (!sealed) throw new DEntryNativeUnavailable();
     const map = rc2Resource([id], sealed.rev, true);
@@ -863,6 +870,7 @@ export async function holdReleasedProfile(
     return waitForAbortable(pending, signal);
   }
   async function readParsedSourceMap(reference: string, signal: AbortSignal) {
+    signal.throwIfAborted();
     const row = proof(reference);
     const cacheKey = reference + '\0' + row.sha256;
     if (!sealedFiles) {
@@ -902,6 +910,7 @@ export async function holdReleasedProfile(
     map: string,
     current: AbortSignal,
   ) {
+    current.throwIfAborted();
     if (!sealedFiles || ids.length <= 1) {
       // Unsealed callers always verify disk bytes; single-entry combos already
       // hit parsedEntries/parsedSourceMaps in O(1) without duplicating buffers.
@@ -974,7 +983,8 @@ export async function holdReleasedProfile(
       // Allocate a fresh Buffer so wire consumers cannot mutate cached bytes.
       data: Buffer.concat([combo.scriptsData, mapTrailer(map)]),
       media: combo.media,
-      sourceMap(signal: AbortSignal) {
+      async sourceMap(signal: AbortSignal) {
+        signal.throwIfAborted();
         let pendingMap = combo.sourceMapBuffer;
         if (!pendingMap) {
           const buildMap = (async () => {
@@ -1027,6 +1037,7 @@ export async function holdReleasedProfile(
     }
   }
   async function attestGuest() {
+    active.throwIfAborted();
     if (sealedFiles) {
       let pending = releaseCache.sealedBatchesVerified;
       if (!pending) {
