@@ -187,7 +187,11 @@ export function VocationalBindingSwitch({
           label={label}
           checked={checked}
           disabled={disabled || saving}
-          aria-busy={saving || undefined}
+          aria-busy={
+            saving ||
+            (change !== undefined && change.confirmed === undefined) ||
+            undefined
+          }
           aria-describedby={statusId}
           onCheckedChange={update}
         />
@@ -317,7 +321,10 @@ export function VocationalEmployeePicker({
                   reading={rowReading ?? reading}
                   readFailed={readFailed}
                   batchPending={writingIds.includes(id)}
-                  unconfirmed={rowUnconfirmed ?? (unconfirmed || locked)}
+                  unconfirmed={
+                    rowUnconfirmed ??
+                    (unconfirmed || (changes.has(id) && locked))
+                  }
                 />
               )}
               <Switch

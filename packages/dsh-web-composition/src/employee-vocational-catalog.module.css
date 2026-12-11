@@ -48,8 +48,10 @@
 }
 
 .count {
+  flex: none;
   color: var(--dsw-alias-label-secondary);
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 .body {
@@ -154,13 +156,8 @@
   overflow-wrap: anywhere;
 }
 
-.meta,
 .muted {
   color: var(--dsw-alias-label-secondary);
-}
-
-.meta {
-  font: var(--ar-font-caption);
 }
 
 .empty {
@@ -398,13 +395,18 @@
   grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
   column-gap: var(--ar-space-2);
-  padding: var(--ar-space-1) var(--ar-space-3);
+  padding: 0 var(--ar-space-3);
 }
 
 .bindingMain {
   display: grid;
   gap: 0;
   min-inline-size: 0;
+}
+
+.bindingMain > .bindingNoteText {
+  margin-block-start: calc(-1 * var(--ar-space-1));
+  padding-block-end: calc(var(--ar-space-1) / 2);
 }
 
 .bindingNoteText {

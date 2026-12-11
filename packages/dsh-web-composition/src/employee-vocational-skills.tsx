@@ -803,24 +803,21 @@ function VocationalView({
   const [collapsedEmployeeGroups, setCollapsedEmployeeGroups] = useState<
     ReadonlySet<EmployeeGroupKey>
   >(() => new Set());
+  const activeEmployee =
+    employees.find(({ id }) => id === selectedEmployeeId) ??
+    employees.find(({ id }) => id === employeeInstanceId) ??
+    employees[0];
   useLayoutEffect(() => {
-    if (section !== 'employees') return;
-    const activeId = employees.some(({ id }) => id === selectedEmployeeId)
-      ? selectedEmployeeId
-      : employees.some(({ id }) => id === employeeInstanceId)
-        ? employeeInstanceId
-        : employees[0]?.id;
-    if (!activeId) return;
+    if (section !== 'employees' || !activeEmployee) return;
     selectedEmployeeByWorkspace.set(workspaceId, {
       employeeId: employeeInstanceId,
-      selectedId: activeId,
+      selectedId: activeEmployee.id,
     });
   }, [
     section,
     workspaceId,
     employeeInstanceId,
-    selectedEmployeeId,
-    employees,
+    activeEmployee,
     selectedEmployeeByWorkspace,
   ]);
   function toggleEmployeeGroup(groupKey: EmployeeGroupKey) {
@@ -1035,12 +1032,12 @@ function VocationalView({
       batchChange: batchChanges.get(key) ?? directChanges.get(key),
       batchPending: activeBatchKeys.has(key),
       onDirectChange(change: EmployeeBindingChange) {
-        if (batchChanges.has(key))
-          setBatchChanges((previous) => {
-            const next = new Map(previous);
-            next.delete(key);
-            return next;
-          });
+        setBatchChanges((previous) => {
+          if (!previous.has(key)) return previous;
+          const next = new Map(previous);
+          next.delete(key);
+          return next;
+        });
         setDirectChanges((previous) => new Map(previous).set(key, change));
       },
     };
@@ -1224,6 +1221,18 @@ function VocationalView({
       ...batch.changes.map(({ id }) => id),
     ].map((id) => bindingKey(batch.employeeId, id));
     setActiveBatchKeys(new Set(keys));
+    setDirectChanges((previous) => {
+      const prefix = `${batch.employeeId}/`;
+      let changed = false;
+      const next = new Map(previous);
+      for (const key of previous.keys()) {
+        if (key.startsWith(prefix)) {
+          next.delete(key);
+          changed = true;
+        }
+      }
+      return changed ? next : previous;
+    });
     setBatchChanges((previous) => {
       const next = new Map(previous);
       for (const key of keys) next.set(key, { enabled: batch.enabled });
@@ -1773,7 +1782,7 @@ function VocationalView({
     const generalRows = skillRows.filter((row) => !workflowRows.includes(row));
     const activePlugins = plugins.filter(({ installed }) => installed);
 
-    if (!employees.length)
+    if (!activeEmployee)
       return (
         <>
           {pluginFeedback()}
@@ -1916,8 +1925,6 @@ function VocationalView({
       );
     }
 
-    const activeEmployee =
-      employees.find(({ id }) => id === selectedEmployeeId) ?? employees[0]!;
     const activeEmployeeId = activeEmployee.id;
 
     return (
@@ -1949,7 +1956,6 @@ function VocationalView({
           {(selectedId) => {
             const employee =
               employees.find(({ id }) => id === selectedId) ?? activeEmployee;
-            const detailsId = id + '-employee-' + employee.id;
             const {
               enabledFor,
               employeePlugins,
@@ -1990,12 +1996,11 @@ function VocationalView({
                     />
                     <div className={css.employeeIdentityText}>
                       <h2>{employee.name}</h2>
-                      <span
-                        className={css.employeeSummary}
-                        id={detailsId + '-summary'}
-                      >
+                      <span className={css.employeeSummary}>
                         已启用：技能 {generalEnabled} · 流程 {workflowEnabled} ·
                         插件 {pluginsReady ? pluginEnabled : '—'}
+                        {industryPackages.length > 0 &&
+                          ` · 行业 ${solutionEnabled}`}
                       </span>
                     </div>
                   </div>
@@ -2121,13 +2126,18 @@ function VocationalView({
                       >
                         {industryPackages.map((pkg) => (
                           <li key={pkg.id}>
-                            <span className={css.bindingTitleText}>
+                            <span
+                              className={css.bindingTitleText}
+                              title={pkg.title}
+                            >
                               {pkg.title}
                             </span>
-                            <span className={css.bindingNoteText}>
-                              {pkg.enabledEmployeeIds.includes(employee.id)
-                                ? '已启用'
-                                : '未启用'}
+                            <span className={css.bindingControl}>
+                              <span className={css.bindingNoteText}>
+                                {pkg.enabledEmployeeIds.includes(employee.id)
+                                  ? '已启用'
+                                  : '未启用'}
+                              </span>
                             </span>
                           </li>
                         ))}
@@ -2201,6 +2211,19 @@ function VocationalView({
             if (next === 'plugins' || next === 'employees') {
               setLoadPlugins(true);
               setPluginRead((read) => read + 1);
+            }
+            if (section === 'employees') {
+              setDirectChanges((previous) => {
+                let changed = false;
+                const next = new Map(previous);
+                for (const [key, entry] of previous) {
+                  if (entry.confirmed !== undefined) {
+                    next.delete(key);
+                    changed = true;
+                  }
+                }
+                return changed ? next : previous;
+              });
             }
             setSection(next);
           }}

@@ -1091,21 +1091,34 @@ export function registerVocationalCatalogTests() {
             animations: 'disabled',
             caret: 'hide',
           });
-          await filters.getByRole('tab', { name: /^研究与证据 / }).click();
+          // Non-vacuous scroll-to-top alignment check: use a viewport height
+          // where the destination tab (`已安装`) still overflows the scroller
+          // so browser clamping alone cannot bring the heading back into view.
+          await page.setViewportSize({ width: 1440, height: 480 });
+          await shelf.evaluate((el) => {
+            el.scrollTop = 520;
+          });
+          await filters.getByRole('tab', { name: /^已安装 / }).click();
           const afterCategoryClick = await shelf.evaluate((el) => {
             const pageBox = el.getBoundingClientRect();
             const heading = el.querySelector(
-              'section[aria-label="研究与证据"] h2',
+              'section[aria-label="文档办公"] h2',
             );
             return {
+              scrollTop: el.scrollTop,
+              maxScroll: el.scrollHeight - el.clientHeight,
               headingVisibleTop: heading
                 ? heading.getBoundingClientRect().top - pageBox.top
                 : -999,
             };
           });
+          expect(afterCategoryClick.maxScroll).toBeGreaterThan(120);
+          expect(afterCategoryClick.scrollTop).toBeLessThan(520);
           expect(afterCategoryClick.headingVisibleTop).toBeGreaterThanOrEqual(
             18,
           );
+          expect(afterCategoryClick.headingVisibleTop).toBeLessThanOrEqual(40);
+          await page.setViewportSize({ width: 1440, height: 900 });
           await filters.getByRole('tab', { name: /^全部 / }).click();
           await shelf.evaluate((el) => {
             el.scrollTop = 0;
@@ -1754,6 +1767,18 @@ export function registerVocationalCatalogTests() {
               0,
             );
           }
+          const employeeGridHeights = await shelf
+            .locator('[data-vocational-employee-bindings]')
+            .first()
+            .evaluate((grid) =>
+              Array.from(grid.children).map(
+                (child) => child.getBoundingClientRect().height,
+              ),
+            );
+          expect(employeeGridHeights.length).toBeGreaterThanOrEqual(4);
+          for (const h of employeeGridHeights) {
+            expect(h).toBeCloseTo(employeeGridHeights[0]!, 0);
+          }
           await page.setViewportSize({ width: 1160, height: 900 });
           await expect
             .poll(() =>
@@ -1843,6 +1868,17 @@ export function registerVocationalCatalogTests() {
           expect(
             await page.evaluate(() => document.documentElement.scrollWidth),
           ).toBe(390);
+          expect(
+            await employeeTabs.evaluate((el) => ({
+              position: getComputedStyle(el).position,
+              flexDirection: getComputedStyle(el).flexDirection,
+              orientation: el.getAttribute('data-orientation'),
+            })),
+          ).toEqual({
+            position: 'static',
+            flexDirection: 'row',
+            orientation: 'horizontal',
+          });
           await page.mouse.move(0, 0);
           await page.screenshot({
             path: join(out, 'employee-collapsed-390-dark.png'),
