@@ -80,6 +80,7 @@ export function EmployeeVocationalDialog({
   return (
     <Dialog
       open
+      disablePointerDismissal={blocked}
       onOpenChange={(open, event) => {
         if (open) return;
         if (
@@ -94,7 +95,6 @@ export function EmployeeVocationalDialog({
         ref={popup}
         aria-modal="true"
         size={size}
-        backdrop={pluginDetail ? 'soft' : undefined}
         initialFocus={initialFocus}
         finalFocus={returnFocus}
       >
@@ -116,11 +116,7 @@ export function EmployeeVocationalDialog({
           </div>
           <DialogClose
             render={
-              <IconButton
-                variant={pluginDetail ? 'ghost' : undefined}
-                disabled={blocked}
-                aria-label="关闭"
-              >
+              <IconButton disabled={blocked} aria-label="关闭">
                 <IconCloseOutlineRegular size={16} />
               </IconButton>
             }

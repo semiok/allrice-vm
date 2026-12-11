@@ -6,11 +6,37 @@ import {
   useModalLayer,
 } from '@deepseek-ai/dsh-client-ui-primitives';
 
-/** A Base UI portal can mount after its parent effect. Register its actual popup. */
-export function useEmployeeDialogLayer(close: () => void, open = true) {
+let activeModalScrollLocks = 0;
+let savedBodyOverflow: string | null = null;
+
+/** A Base UI portal can mount after its parent effect. Register its actual popup,
+ * trap Tab/Escape via DSH's modal layer, and optionally lock background scroll
+ * for modal={false} dialogs where Base UI does not own document scroll lock. */
+export function useEmployeeDialogLayer(
+  close: () => void,
+  open = true,
+  options?: { lockScroll?: boolean },
+) {
   const [popup, setPopup] = useState<HTMLDivElement | null>(null);
   const layer = useMemo(() => ({ current: popup }), [popup]);
-  useModalLayer(layer, open && popup !== null, close);
+  const active = open && popup !== null;
+  const lockScroll = Boolean(active && options?.lockScroll);
+  useModalLayer(layer, active, close);
+  useLayoutEffect(() => {
+    if (!lockScroll || typeof document === 'undefined') return;
+    if (activeModalScrollLocks === 0) {
+      savedBodyOverflow = document.body.style.overflow;
+      document.body.style.overflow = 'hidden';
+    }
+    activeModalScrollLocks += 1;
+    return () => {
+      activeModalScrollLocks = Math.max(0, activeModalScrollLocks - 1);
+      if (activeModalScrollLocks === 0) {
+        document.body.style.overflow = savedBodyOverflow ?? '';
+        savedBodyOverflow = null;
+      }
+    };
+  }, [lockScroll]);
   return setPopup;
 }
 

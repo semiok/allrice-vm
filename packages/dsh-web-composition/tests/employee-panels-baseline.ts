@@ -188,3 +188,59 @@ export async function writeEmployeePanelsBaseline(
   );
   return pathToFileURL(join(artifacts, 'panels-rev2.html'));
 }
+
+/** Build the same standalone reference document from the current working tree
+ * for panels migrated onto @allrice/ui/workbench (same synthetic props/data,
+ * zero DSH native slot wrapper) so placement/origin diagnostics prove 0-pixel
+ * and 0-style-diff fidelity on the live 4.2 Workbench panel. */
+export async function writeCurrentEmployeePanelsReference(artifacts: string) {
+  const common = {
+    absWorkingDir: repoRoot,
+    nodePaths: [resolve(repoRoot, 'apps/web/node_modules')],
+    bundle: true,
+    write: false,
+    minify: true,
+    outdir: join(artifacts, 'current-reference-assets'),
+    loader: {
+      '.woff': 'dataurl',
+      '.woff2': 'dataurl',
+      '.ttf': 'dataurl',
+      '.svg': 'dataurl',
+    } as Record<string, Loader>,
+  };
+  const result = await build({
+    ...common,
+    entryPoints: [fileURLToPath(entry)],
+    format: 'iife',
+    platform: 'browser',
+    jsx: 'automatic',
+    define: { 'process.env.NODE_ENV': '"production"' },
+  });
+  const layoutSource = await readFile(
+    resolve(repoRoot, 'apps/web/app/layout.tsx'),
+    'utf8',
+  );
+  const styles = [...layoutSource.matchAll(/^import '([^']+\.css)';$/gm)]
+    .map((match) => `@import '${match[1]}';`)
+    .join('\n');
+  if (!styles) throw Error('Current layout has no global style imports');
+  const globals = await build({
+    ...common,
+    stdin: {
+      contents: styles,
+      loader: 'css',
+      resolveDir: resolve(repoRoot, 'apps/web/app'),
+    },
+  });
+  const js = result.outputFiles!.find((file) =>
+    file.path.endsWith('.js'),
+  )!.text;
+  const css = result.outputFiles!.find((file) =>
+    file.path.endsWith('.css'),
+  )!.text;
+  const wrapper =
+    '.m0-before{height:100%;overflow:auto;background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-primary)}';
+  const html = `<!doctype html><html lang="zh-CN" data-allrice-framework="v2"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>${globals.outputFiles![0]!.text}\n${css}\n${wrapper}</style></head><body><div id="root"></div><script>${js.replaceAll('</script', '<\\/script')}</script></body></html>`;
+  await writeFile(join(artifacts, 'panels-current-reference.html'), html);
+  return pathToFileURL(join(artifacts, 'panels-current-reference.html'));
+}

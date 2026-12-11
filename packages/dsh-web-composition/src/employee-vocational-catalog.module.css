@@ -471,7 +471,6 @@
   display: flex;
   align-items: center;
   gap: var(--ar-space-2);
-  font: var(--ar-font-title);
 }
 
 .pluginDetailTitle > svg {
@@ -568,16 +567,6 @@
 .sourcePanel input::placeholder {
   color: var(--dsw-alias-label-tertiary);
   opacity: 1;
-}
-
-.hostTitle {
-  position: absolute;
-  overflow: hidden;
-  clip-path: inset(50%);
-}
-
-.hostBody.hostBody {
-  padding: 0;
 }
 
 @media (max-width: 600px) {

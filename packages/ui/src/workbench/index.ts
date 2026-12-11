@@ -6,12 +6,9 @@ export {
   IconButton,
   StatusNotice,
   Switch,
-  Tabs,
-  TabsContent,
-  TabsList,
-  TabsTrigger,
   type ButtonProps,
 } from './primitives';
+export { Tabs, TabsContent, TabsList, TabsTrigger } from './tabs';
 export {
   Dialog,
   DialogBody,
@@ -46,12 +43,18 @@ export {
 } from './capability-card';
 export {
   createWorkbenchQueryDocument,
+  useOptionalWorkbenchQueryScope,
   useWorkbenchQuery,
   workbenchQueryKey,
   WorkbenchQueryProvider,
   type WorkbenchDocumentIdentity,
+  type WorkbenchKeyPart,
+  type WorkbenchOptimisticWrite,
   type WorkbenchQueryAddress,
   type WorkbenchQueryDocument,
+  type WorkbenchQueryLru,
   type WorkbenchQueryScope,
   type WorkbenchRead,
+  type WorkbenchScopeDenialLevel,
+  type WorkbenchScopeDenialTarget,
 } from './query';

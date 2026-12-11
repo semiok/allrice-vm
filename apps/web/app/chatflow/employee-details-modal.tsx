@@ -200,7 +200,12 @@ export function EmployeeDetailsModal({
               {subview?.title ?? title}
             </DialogTitle>
             {!onBack && (
-              <IconButton ref={dismiss} aria-label="关闭" onClick={onClose}>
+              <IconButton
+                ref={dismiss}
+                aria-label="关闭"
+                disabled={closeDisabled}
+                onClick={onClose}
+              >
                 <IconCloseOutlineRegular size={16} />
               </IconButton>
             )}
@@ -306,8 +311,13 @@ export function EmployeeReferencePreview({
   }, [base, query, headers, key]);
   return (
     <section className={css.preview} aria-label="参考资料预览">
-      <Button variant="outline" className={css.back} onClick={onBack}>
-        ← 返回员工详情
+      <Button
+        variant="outline"
+        className={css.back}
+        startIcon={<IconChevronLeftOutlineRegular size={16} />}
+        onClick={onBack}
+      >
+        返回员工详情
       </Button>
       {current?.failed ? (
         <>

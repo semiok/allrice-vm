@@ -287,7 +287,7 @@ const actions =
           { selector: `button:has-text("${memory.summary}")` },
           { role: 'button', name: '修改' },
         ]
-      : [{ role: 'button', name: '＋ 新增' }]
+      : [{ role: 'button', name: '新增' }]
     : undefined;
 function publish() {
   window.__focusCapture = {

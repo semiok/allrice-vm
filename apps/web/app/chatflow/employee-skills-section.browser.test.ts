@@ -291,9 +291,9 @@ suite('U1 S1 standalone employee Skill display candidate', () => {
                 };
               }),
             ).toEqual({
-              minHeight: width < 700 ? '36px' : '32px',
-              padding: width < 700 ? '8px 10px' : '6px 10px',
-              borderRadius: '8px',
+              minHeight: width === 390 ? '44px' : '32px',
+              padding: '0px 12px',
+              borderRadius: '12px',
               fontSize: '12px',
               lineHeight: '18px',
               fontWeight: '500',
@@ -514,7 +514,7 @@ suite('U1 S1 standalone employee Skill display candidate', () => {
                   fontSize: getComputedStyle(node).fontSize,
                   lineHeight: getComputedStyle(node).lineHeight,
                 })),
-              ).toEqual({ fontSize: '12px', lineHeight: '20px' });
+              ).toEqual({ fontSize: '12px', lineHeight: '18px' });
               expect(
                 await empty.locator('svg').evaluate((node) => {
                   const box = node.getBoundingClientRect();
@@ -619,7 +619,7 @@ suite('U1 S1 standalone employee Skill display candidate', () => {
             await detail
               .getByRole('button', { name: '关闭', exact: true })
               .count(),
-          ).toBe(0);
+          ).toBe(1);
           const detailPaint = await waitForDetailPaint(detail);
           expect(detailPaint.background).toBe(paint.background);
           expect(detailPaint.text).toBe(paint.text);

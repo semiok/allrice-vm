@@ -1,4 +1,5 @@
 import type { Context } from '@deepseek-ai/cordis';
+import type { WorkbenchQueryScope } from '@allrice/ui/workbench';
 import {
   employeeChoice,
   employeeChoiceId,
@@ -42,7 +43,6 @@ export function bindEmployeeAccountPanels(
   const listeners = new Set<() => void>();
   let selected: EmployeeAccountActiveRoot | null = null;
   let snapshot: EmployeePanelsSnapshot | null = null;
-  let focus = 0;
   const memoryState = new Map<
     string,
     {
@@ -51,11 +51,13 @@ export function bindEmployeeAccountPanels(
         'organizationId' | 'personId' | 'workspaceId' | 'employeeInstanceId'
       >;
       lifetime: AbortController;
+      queryScope?: WorkbenchQueryScope;
       drafts: ReturnType<typeof createEmployeeMemoryDrafts>;
       writes: MemoryWriteStore;
       list: EmployeeMemoryListSource;
     }
   >();
+  let fileCatalogOwner: string | undefined;
   let fileKeys: string[] | undefined;
   let fileUnread: number | null = null;
   let fileRead = false;
@@ -89,6 +91,13 @@ export function bindEmployeeAccountPanels(
       'files',
     ];
     const key = storageKey[0] + storageKey.slice(1).join('/');
+    if (fileCatalogOwner !== key) {
+      fileCatalogOwner = key;
+      fileKeys = undefined;
+      fileUnread = null;
+      fileRead = false;
+      fileReading = undefined;
+    }
     const remember = (ids: string[]) => {
       try {
         localStorage.setItem(key, JSON.stringify(ids.slice(-2000)));
@@ -96,14 +105,16 @@ export function bindEmployeeAccountPanels(
         // The account can still acknowledge its catalog for this document.
       }
     };
-    function refresh() {
-      if (active.aborted || fileKeys || (fileReading && !fileReading.aborted))
-        return;
-      fileReading = active;
+    function refresh(force = false) {
+      if (active.aborted) return;
+      if (!force && (fileKeys || (fileReading && !fileReading.aborted))) return;
+      const attempt = new AbortController();
+      const attemptSignal = AbortSignal.any([active, attempt.signal]);
+      fileReading = attemptSignal;
       void client
-        .listDeliverableIds({ workspaceId }, active)
+        .listDeliverableIds({ workspaceId }, attemptSignal)
         .then((ids) => {
-          if (active.aborted || fileReading !== active) return;
+          if (attemptSignal.aborted || fileReading !== attemptSignal) return;
           fileKeys = ids;
           let previous: Set<string> | null = null;
           try {
@@ -120,10 +131,22 @@ export function bindEmployeeAccountPanels(
         })
         .catch(() => {})
         .finally(() => {
-          if (fileReading === active) fileReading = undefined;
+          if (fileReading === attemptSignal) fileReading = undefined;
         });
     }
     refresh();
+    if (typeof window !== 'undefined') {
+      window.addEventListener(
+        'allrice:workbench-files-changed',
+        () => {
+          if (active.aborted) return;
+          fileKeys = undefined;
+          fileRead = false;
+          refresh(true);
+        },
+        { signal: active },
+      );
+    }
     return () => {
       if (active.aborted) return;
       fileRead = true;
@@ -250,7 +273,7 @@ export function bindEmployeeAccountPanels(
       workspaceId,
       employeeInstanceId,
     ]);
-    const scopeKey = JSON.stringify([ownerKey, threadId, ++focus]);
+    const scopeKey = JSON.stringify([ownerKey, threadId]);
     const active = view.signal;
     const headers = {
       'x-allrice-organization-id': organizationId,
@@ -276,30 +299,72 @@ export function bindEmployeeAccountPanels(
         }),
       },
     };
+    const workbenchQueries = ctx.get?.('allriceWorkbenchQueries');
+    const employeeScopeTarget = {
+      workspaceId,
+      employeeInstanceId,
+      moduleId: 'employee',
+    };
     let employee = memoryState.get(ownerKey);
+    if (
+      employee &&
+      employee.lifetime.signal.aborted &&
+      workbenchQueries &&
+      !workbenchQueries.document.isDenied(employeeScopeTarget)
+    ) {
+      memoryState.delete(ownerKey);
+      employee = undefined;
+    }
     if (!employee) {
       const lifetime = new AbortController();
-      const memorySignal = AbortSignal.any([signal, lifetime.signal]);
+      let queryScope: WorkbenchQueryScope | undefined;
+      if (!signal.aborted && workbenchQueries) {
+        if (workbenchQueries.document.isDenied(employeeScopeTarget)) {
+          lifetime.abort();
+        } else {
+          try {
+            queryScope = workbenchQueries.openEmployeeScope(
+              workspaceId,
+              employeeInstanceId,
+              'employee',
+            );
+          } catch {
+            queryScope = undefined;
+            if (workbenchQueries.document.isDenied(employeeScopeTarget)) {
+              lifetime.abort();
+            }
+          }
+        }
+      }
+      const memorySignal = AbortSignal.any([
+        signal,
+        lifetime.signal,
+        ...(queryScope ? [queryScope.signal] : []),
+      ]);
       const drafts = createEmployeeMemoryDrafts();
       const writes: MemoryWriteStore = new Map();
       const client = employeeMemoryClient(memoryTarget, writes);
-      const list = createEmployeeMemoryList(async (reader, cursor) => {
-        try {
-          return await client.list(reader, cursor);
-        } catch (cause) {
-          if (!reader?.aborted && cause instanceof MemoryAccessLost) {
-            if (cause.status === 401) {
-              clearMemoryState();
-              requireSignIn();
-            } else {
-              drafts.clear();
-              // Keep unknown write identities for an authorized retry in
-              // this login. They carry no memory text or credential.
+      const list = createEmployeeMemoryList(
+        async (reader, cursor) => {
+          try {
+            return await client.list(reader, cursor);
+          } catch (cause) {
+            if (!reader?.aborted && cause instanceof MemoryAccessLost) {
+              if (cause.status === 401) {
+                clearMemoryState();
+                requireSignIn();
+              } else {
+                drafts.clear();
+                // Keep unknown write identities for an authorized retry in
+                // this login. They carry no memory text or credential.
+              }
             }
+            throw cause;
           }
-          throw cause;
-        }
-      }, memorySignal);
+        },
+        memorySignal,
+        { queryScope },
+      );
       const stopMemoryAccess = drafts.subscribeDrafts((change) => {
         if (change.type === 'revoked') list.clear();
         if (change.type === 'recheck-access')
@@ -307,7 +372,16 @@ export function bindEmployeeAccountPanels(
         if (change.type === 'refresh')
           void list.refresh(undefined, { silent: false });
       });
-      memorySignal.addEventListener('abort', stopMemoryAccess, { once: true });
+      memorySignal.addEventListener(
+        'abort',
+        () => {
+          stopMemoryAccess();
+          drafts.clear();
+          list.clear();
+          lifetime.abort();
+        },
+        { once: true },
+      );
       window.addEventListener(
         'allrice:memory-changed',
         (event) => {
@@ -319,13 +393,14 @@ export function bindEmployeeAccountPanels(
       employee = {
         target: { organizationId, personId, workspaceId, employeeInstanceId },
         lifetime,
+        queryScope,
         drafts,
         writes,
         list,
       };
       memoryState.set(ownerKey, employee);
     }
-    const { drafts, writes, list: memory } = employee;
+    const { drafts, writes, list: memory, queryScope } = employee;
     if (loginSessionId) void memory.ensure();
     else void memory.refresh(active, { recheckAccess: true });
     const observeMemory = trackEmployeeMemoryTurn(memory.afterTurn);
@@ -381,6 +456,7 @@ export function bindEmployeeAccountPanels(
           drafts,
           writes,
           listSource: memory,
+          queryScope,
           readSource: personalEmployeeMemorySourceReader(headers),
         },
       },

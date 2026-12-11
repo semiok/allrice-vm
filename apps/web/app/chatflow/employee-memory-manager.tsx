@@ -11,9 +11,14 @@ import {
 } from 'react';
 import type { EmployeeAccentColor } from '@allrice/contracts';
 import {
+  useOptionalWorkbenchQueryScope,
+  type WorkbenchQueryScope,
+} from '@allrice/ui/workbench';
+import {
   employeeMemoryClient,
   MemoryAccessLost,
   MemoryClientError,
+  memoryReadFailed,
   memorySignInRequired,
   type MemoryWriteStore,
   type EmployeeMemorySourceReader,
@@ -52,6 +57,7 @@ type Props = {
   drafts?: ReturnType<typeof createEmployeeMemoryDrafts>;
   readSource?: EmployeeMemorySourceReader;
   listSource?: EmployeeMemoryListSource;
+  queryScope?: WorkbenchQueryScope;
 };
 
 /** The production owner host consumes only the complete schemaVersion2 API. */
@@ -72,10 +78,14 @@ export function EmployeeMemoryManager(props: Props) {
   );
 }
 function Manager(props: Props & { writes: MemoryWriteStore }) {
+  const inheritedScope = useOptionalWorkbenchQueryScope();
+  const queryScope = props.queryScope ?? inheritedScope ?? undefined;
+  const detailLru = useMemo(() => queryScope?.createLru(32), [queryScope]);
   const [localDrafts] = useState(createEmployeeMemoryDrafts);
   const ownedDrafts = props.drafts ?? localDrafts;
   const alive = useRef(true);
   const active = useRef(props.active !== false);
+  const unconfirmedRollbacks = useRef<Set<() => Promise<void>>>(new Set());
   const source = useRef({});
   const client = useMemo(
     () =>
@@ -107,23 +117,28 @@ function Manager(props: Props & { writes: MemoryWriteStore }) {
   const list = useMemo(
     () =>
       props.listSource ??
-      createEmployeeMemoryList(async (signal, cursor) => {
-        try {
-          return await client.list(signal, cursor);
-        } catch (cause) {
-          if (!signal?.aborted && cause instanceof MemoryAccessLost) {
-            if (cause.status === 401) props.onSignInRequired?.();
-            clearDrafts();
+      createEmployeeMemoryList(
+        async (signal, cursor) => {
+          try {
+            return await client.list(signal, cursor);
+          } catch (cause) {
+            if (!signal?.aborted && cause instanceof MemoryAccessLost) {
+              if (cause.status === 401) props.onSignInRequired?.();
+              clearDrafts();
+            }
+            throw cause;
           }
-          throw cause;
-        }
-      }, props.lifetimeSignal),
+        },
+        props.lifetimeSignal,
+        { queryScope },
+      ),
     [
       client,
       props.listSource,
       props.lifetimeSignal,
       props.onSignInRequired,
       clearDrafts,
+      queryScope,
     ],
   );
   const {
@@ -136,10 +151,18 @@ function Manager(props: Props & { writes: MemoryWriteStore }) {
     moreFailed,
     accessRevision,
   } = useSyncExternalStore(list.subscribe, list.getSnapshot, list.getSnapshot);
-  useEffect(() => {
+  useLayoutEffect(() => {
     alive.current = true;
+    const rollbacks = unconfirmedRollbacks.current;
     return () => {
       alive.current = false;
+      // Never leave an unconfirmed optimistic mutation as committed state after
+      // the originating tab unmounts; the in-flight HTTP receipt will still
+      // notify the new tab once the server acknowledges the write.
+      for (const rollback of [...rollbacks].reverse()) {
+        void rollback();
+      }
+      rollbacks.clear();
     };
   }, []);
   useLayoutEffect(() => {
@@ -164,6 +187,28 @@ function Manager(props: Props & { writes: MemoryWriteStore }) {
     clearDrafts();
     if (list.getSnapshot().accessRevision === revision) list.clear();
   }, [list, clearDrafts]);
+  useLayoutEffect(() => {
+    const scopeSignal = queryScope?.signal;
+    const ownerSignal = props.ownerSignal;
+    const listSignal = props.listSource?.signal;
+    if (scopeSignal?.aborted || ownerSignal?.aborted || listSignal?.aborted) {
+      clearPrivate();
+      return;
+    }
+    const onRevoked = () => clearPrivate();
+    const signals = new Set<AbortSignal>();
+    if (scopeSignal) signals.add(scopeSignal);
+    if (ownerSignal) signals.add(ownerSignal);
+    if (listSignal) signals.add(listSignal);
+    for (const sig of signals) {
+      sig.addEventListener('abort', onRevoked, { once: true });
+    }
+    return () => {
+      for (const sig of signals) {
+        sig.removeEventListener('abort', onRevoked);
+      }
+    };
+  }, [clearPrivate, props.ownerSignal, props.listSource?.signal, queryScope]);
   useLayoutEffect(
     () =>
       ownedDrafts.subscribeDrafts((change) => {
@@ -275,6 +320,13 @@ function Manager(props: Props & { writes: MemoryWriteStore }) {
   async function changed(
     intent: Parameters<EmployeeMemoryPageWrites['mutate']>[0],
   ) {
+    let rollback: (() => Promise<void>) | undefined;
+    if (!props.pageWrites && intent.action === 'confirm') {
+      rollback = list.optimisticConfirm(intent.row);
+    } else if (!props.pageWrites && intent.action === 'remove') {
+      rollback = list.optimisticRemove(intent.row);
+    }
+    if (rollback) unconfirmedRollbacks.current.add(rollback);
     try {
       if (props.pageWrites)
         await props.pageWrites.mutate(intent, assertTab, source.current);
@@ -288,27 +340,32 @@ function Manager(props: Props & { writes: MemoryWriteStore }) {
         else await writer[intent.action](intent.row);
       }
     } catch (cause) {
+      if (rollback) unconfirmedRollbacks.current.delete(rollback);
       // Only a verified 201/200/204 receipt resolves.
       if (cause instanceof MemoryAccessLost) {
         // A denied mutation can leave the record readable. Recheck current
         // access before dropping a draft the user can still edit.
         recheckItemAccess(cause, Boolean(intent.row));
-      } else if (
-        cause instanceof MemoryClientError &&
-        cause.reason === 'cas_conflict'
-      ) {
-        ownedDrafts.refresh(intent.row ?? undefined);
-        if (props.pageWrites) await load(undefined, { silent: false });
-      } else if (
-        available() &&
-        cause instanceof MemoryClientError &&
-        ['memory_limit_reached', 'contract_changed'].includes(
-          cause.reason ?? '',
+      } else {
+        await rollback?.();
+        if (
+          cause instanceof MemoryClientError &&
+          cause.reason === 'cas_conflict'
+        ) {
+          ownedDrafts.refresh(intent.row ?? undefined);
+          if (props.pageWrites) await load(undefined, { silent: false });
+        } else if (
+          available() &&
+          cause instanceof MemoryClientError &&
+          ['memory_limit_reached', 'contract_changed'].includes(
+            cause.reason ?? '',
+          )
         )
-      )
-        await load(undefined, { silent: false });
+          await load(undefined, { silent: false });
+      }
       throw cause;
     }
+    if (rollback) unconfirmedRollbacks.current.delete(rollback);
     // The document owns write receipts across tab visits. A newer tab in the
     // same document must refresh even after the tab that sent the write closed.
     if (
@@ -332,6 +389,10 @@ function Manager(props: Props & { writes: MemoryWriteStore }) {
       await load(undefined, { silent: false });
   }
   const signedOut = props.ownerSignal?.aborted === true;
+  const scopeRevoked =
+    signedOut ||
+    queryScope?.signal.aborted === true ||
+    props.listSource?.signal?.aborted === true;
   return (
     <div
       role="region"
@@ -339,15 +400,15 @@ function Manager(props: Props & { writes: MemoryWriteStore }) {
       style={{ height: '100%', minHeight: 0 }}
     >
       <EmployeeMemorySidebar
-        targetKey={`${props.scopeId}/${props.workspaceId}/${props.instanceId}/${signedOut ? 'signed-out' : accessRevision}`}
+        targetKey={`${props.scopeId}/${props.workspaceId}/${props.instanceId}/${signedOut ? 'signed-out' : scopeRevoked ? 'revoked' : accessRevision}`}
         drafts={drafts}
-        active={!signedOut && props.active !== false && !recheckingAccess}
+        active={!scopeRevoked && props.active !== false && !recheckingAccess}
         employeeName={props.employeeName ?? 'AI 员工'}
         employeeColor={props.employeeColor}
-        rows={page && !signedOut ? [...page.pending, ...page.active] : []}
-        pendingTotal={signedOut ? undefined : page?.counts.pending}
+        rows={page && !scopeRevoked ? [...page.pending, ...page.active] : []}
+        pendingTotal={scopeRevoked ? undefined : page?.counts.pending}
         pendingPage={
-          !signedOut && page?.nextPendingCursor
+          !scopeRevoked && page?.nextPendingCursor
             ? {
                 loading: loadingMore || revalidating,
                 error: moreFailed,
@@ -357,15 +418,35 @@ function Manager(props: Props & { writes: MemoryWriteStore }) {
               }
             : undefined
         }
-        loading={!signedOut && (loading || (recheckingAccess && revalidating))}
+        loading={
+          !scopeRevoked && (loading || (recheckingAccess && revalidating))
+        }
         revalidating={revalidating}
-        error={signedOut ? memorySignInRequired : error}
+        error={
+          signedOut
+            ? memorySignInRequired
+            : scopeRevoked
+              ? error || memoryReadFailed
+              : error
+        }
         onReload={
-          signedOut ? undefined : () => void load(undefined, { silent: false })
+          scopeRevoked
+            ? undefined
+            : () => void load(undefined, { silent: false })
         }
         onReadSource={readSource}
         onReadDetail={async (row, signal) => {
+          const detailKey = `memory-detail:${row.id}:${row.revision}:${row.pairDigest}`;
           try {
+            if (queryScope && detailLru && !queryScope.signal.aborted) {
+              return await detailLru.fetch({
+                resource: detailKey,
+                read: (scopeSignal) =>
+                  client.detail(row, AbortSignal.any([scopeSignal, signal])),
+                staleTime: 60_000,
+                gcTime: 120_000,
+              });
+            }
             return await client.detail(row, signal);
           } catch (cause) {
             if (
@@ -373,6 +454,9 @@ function Manager(props: Props & { writes: MemoryWriteStore }) {
               !signal.aborted &&
               cause instanceof MemoryAccessLost
             ) {
+              if (queryScope && !queryScope.signal.aborted) {
+                void queryScope.evict(detailKey).catch(() => {});
+              }
               if (cause.status === 403 || cause.status === 404)
                 clearItemDraft(row);
               recheckItemAccess(cause);

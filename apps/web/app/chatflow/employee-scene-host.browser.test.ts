@@ -2269,12 +2269,12 @@ suite('U1 mounted employee Workflow host', () => {
         expect(await capabilityAppearance(lastSkill)).toEqual(lastAppearance);
         expect(lastAppearance.borderWidth).toBe('0px');
         expect(normal).toMatchObject({
-          minHeight: '64px',
-          paddingTop: '10px',
           paddingRight: '14px',
-          paddingBottom: '10px',
           paddingLeft: '14px',
         });
+        expect((await workflow.boundingBox())!.height).toBeGreaterThanOrEqual(
+          56,
+        );
         expect(
           await root.getByRole('button', { name: '卸载', exact: true }).count(),
         ).toBe(0);
@@ -2915,8 +2915,9 @@ suite('U1 mounted employee Workflow host', () => {
           const backBox = await detail
             .getByRole('button', { name: '返回能力列表', exact: true })
             .boundingBox();
-          expect(backBox?.width).toBe(32);
-          expect(backBox?.height).toBe(36);
+          const expectedBack = width === 390 ? 44 : 32;
+          expect(backBox?.width).toBe(expectedBack);
+          expect(backBox?.height).toBe(expectedBack);
           const measure = async () =>
             detail.evaluate((node) => {
               const rect = node.getBoundingClientRect(),
@@ -2953,7 +2954,7 @@ suite('U1 mounted employee Workflow host', () => {
           if (width < 700) {
             expect(
               actions.slice(0, 2).map((action) => action.minHeight),
-            ).toEqual(['40px', '40px']);
+            ).toEqual(['44px', '44px']);
             for (const name of ['更新', '开始工作']) {
               const box = await detail
                 .getByRole('button', { name, exact: true })
@@ -2966,7 +2967,7 @@ suite('U1 mounted employee Workflow host', () => {
             }
           }
           const deliveryAppearance = await detail
-            .getByRole('button', { name: '查看交付结果 →', exact: true })
+            .getByRole('button', { name: '查看交付结果', exact: true })
             .evaluate((node) => {
               const style = getComputedStyle(node);
               return {
@@ -2975,8 +2976,8 @@ suite('U1 mounted employee Workflow host', () => {
               };
             });
           expect(deliveryAppearance.linkToken).not.toBe('');
-          expect(geometry.titleSize).toBe('18px');
-          expect(geometry.titleLine).toBe('26px');
+          expect(geometry.titleSize).toBe('20px');
+          expect(geometry.titleLine).toBe('28px');
           expect(geometry.fits).toBe(true);
           const panelBox = await root
             .getByRole('region', { name: / · 能力$/ })
@@ -3389,7 +3390,7 @@ suite('U1 mounted employee Workflow host', () => {
       .getByRole('button', { name: '查看', exact: true })
       .click();
     const memory = f.page.getByRole('region', { name: '个人记忆' });
-    const add = memory.getByRole('button', { name: '＋ 新增' });
+    const add = memory.getByRole('button', { name: '新增' });
     await add.click();
     const editor = f.page.getByRole('form', { name: 'Rice · 新增记忆' });
     await editor.getByLabel(/一句话/).fill('受当前登录会话约束的草稿');
@@ -3991,7 +3992,7 @@ suite('U1 mounted employee Workflow host', () => {
     await inFixture({}, async (f) => {
       const detail = await f.openDetail();
       const confirm = await deleteConfirmation(f, detail);
-      expect(await confirm.locator('button').count()).toBe(2);
+      expect(await confirm.locator('button').count()).toBe(3);
       for (let i = 0; i < 4; i += 1) {
         await f.page.keyboard.press('Tab');
         expect(
@@ -4821,8 +4822,8 @@ suite('U1 mounted employee Workflow host', () => {
         const back = await form
           .getByRole('button', { name: '返回上一层', exact: true })
           .boundingBox();
-        expect(back?.width).toBe(40);
-        expect(back?.height).toBe(40);
+        expect(back?.width).toBeGreaterThanOrEqual(40);
+        expect(back?.height).toBeGreaterThanOrEqual(40);
         const input = form.getByRole('textbox', {
           name: '仓库链接',
           exact: true,

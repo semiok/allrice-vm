@@ -10,6 +10,7 @@ import {
   useContext,
   type ComponentPropsWithRef,
   type ComponentPropsWithoutRef,
+  type ReactNode,
 } from 'react';
 import { classes } from './class-name';
 import styles from './workbench.module.css';
@@ -37,7 +38,11 @@ export const DialogContent = forwardRef<
   const target = container ?? inherited;
   return (
     <BaseDialog.Portal container={target}>
-      <BaseDialog.Backdrop className={styles.backdrop} data-tone={backdrop} />
+      <BaseDialog.Backdrop
+        data-slot="workbench-dialog-backdrop"
+        className={styles.backdrop}
+        data-tone={backdrop}
+      />
       <BaseDialog.Popup
         {...props}
         ref={ref}
@@ -55,10 +60,33 @@ export const DialogContent = forwardRef<
 
 export function DialogHeader({
   className,
+  leading,
+  close,
+  children,
   ...props
-}: ComponentPropsWithRef<'header'>) {
+}: ComponentPropsWithRef<'header'> & {
+  leading?: ReactNode;
+  close?: ReactNode;
+}) {
+  if (leading !== undefined || close !== undefined) {
+    return (
+      <header
+        {...props}
+        className={classes(
+          `${styles.dialogHeader} ${styles.dialogHeaderRow}`,
+          className,
+        )}
+      >
+        {leading && <span className={styles.dialogHeaderSlot}>{leading}</span>}
+        <div className={styles.dialogHeaderHeading}>{children}</div>
+        {close && <span className={styles.dialogHeaderSlot}>{close}</span>}
+      </header>
+    );
+  }
   return (
-    <header {...props} className={classes(styles.dialogHeader, className)} />
+    <header {...props} className={classes(styles.dialogHeader, className)}>
+      {children}
+    </header>
   );
 }
 

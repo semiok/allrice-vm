@@ -4,6 +4,7 @@ import {
   useCallback,
   useEffect,
   useMemo,
+  useRef,
   useState,
   useSyncExternalStore,
 } from 'react';
@@ -183,6 +184,7 @@ function EmployeePublicationPanel({
   viewerId: string;
 }) {
   const { binding, kind, signal, snapshot } = props;
+  const isActive = props.active !== false;
   const { workspaceId, headers, dataClient } = snapshot[kind];
   const [publication, setPublication] = useState<{
     target: ReferencePublicationTarget;
@@ -203,7 +205,7 @@ function EmployeePublicationPanel({
             receiptScope={snapshot.publicationManagement}
             dataClient={dataClient}
             panel={kind}
-            dialogOpen={publication !== null}
+            dialogOpen={isActive && publication !== null}
             signal={signal}
           />
         </Suspense>
@@ -211,11 +213,12 @@ function EmployeePublicationPanel({
       {employeePanelView(props, {
         createdMaterial,
         edit(target, options) {
+          if (!isActive) return;
           setNotice('');
           setPublication({ target, options });
         },
       })}
-      {publication && (
+      {isActive && publication && (
         <Suspense fallback={null}>
           <ReferencePublicationDialog
             workspaceId={workspaceId}
@@ -242,13 +245,23 @@ function EmployeePublicationPanel({
           />
         </Suspense>
       )}
-      {notice && (
+      {isActive && notice && (
         <div className={publicationCss.toast} role="status">
           {notice}
         </div>
       )}
     </>
   );
+}
+
+let cachedDeniedAbortSignal: AbortSignal | undefined;
+function getDeniedAbortSignal(): AbortSignal {
+  if (!cachedDeniedAbortSignal) {
+    const controller = new AbortController();
+    controller.abort();
+    cachedDeniedAbortSignal = controller.signal;
+  }
+  return cachedDeniedAbortSignal;
 }
 
 function employeePanelView(
@@ -259,9 +272,11 @@ function employeePanelView(
     sessionId,
     signal,
     snapshot,
+    active = true,
   }: EmployeePanelContentProps,
   publication?: PublicationActions,
 ) {
+  const isActive = active !== false;
   const current = () => {
     assertEmployeePanelSession(ctx, sessionId);
     assertEmployeePanelsCurrent(binding, sessionId, snapshot, signal);
@@ -276,6 +291,7 @@ function employeePanelView(
     target: ReferencePublicationTarget,
     options?: ReferencePublicationOptions,
   ) => {
+    if (!isActive) return;
     current();
     publication?.edit(target, options);
   };
@@ -285,7 +301,7 @@ function employeePanelView(
       return (
         <EnterpriseMaterialsPanel
           {...props}
-          active
+          active={isActive}
           readOnly={snapshot.materials.readOnly || !binding.port.useReference}
           initialReference={
             publication?.createdMaterial ?? props.initialReference
@@ -307,6 +323,12 @@ function employeePanelView(
     case 'files': {
       const readOnly = snapshot.files.readOnly || !binding.port.useReference;
       const props = guardEmployeePanelProps(snapshot.files, current);
+      const guardedOnRead = props.onRead
+        ? () => {
+            if (!isActive) return;
+            props.onRead?.();
+          }
+        : undefined;
       const publish: typeof props.onPublish = publication
         ? (file) => edit({ kind: 'file', file })
         : props.onPublish;
@@ -319,7 +341,7 @@ function employeePanelView(
             workspaceId={props.workspaceId}
             tenantHeaders={props.headers}
             dataClient={props.dataClient}
-            active
+            active={isActive}
             onBack={() => {
               current();
               snapshot.filePreview?.close();
@@ -335,7 +357,8 @@ function employeePanelView(
       return (
         <WorkbenchFilesPanel
           {...props}
-          active
+          active={isActive}
+          onRead={guardedOnRead}
           readOnly={readOnly}
           onUse={reference}
           onPublish={publish}
@@ -348,7 +371,7 @@ function employeePanelView(
       return (
         <EmployeeMemorySidebar
           {...guardEmployeePanelProps(snapshot.experience, current)}
-          active
+          active={isActive}
         />
       );
     case 'workflow': {
@@ -361,14 +384,42 @@ function employeePanelView(
       );
       const selection = snapshot.publicationManagement;
       const { viewerId, workspaceId, headers } = snapshot.files;
+      const workflowQuery = (() => {
+        const queries = ctx.get?.('allriceWorkbenchQueries');
+        if (!selection?.threadId || !queries || signal.aborted)
+          return { queryScope: undefined, denied: false };
+        const scopeTarget = {
+          workspaceId,
+          employeeInstanceId: selection.employeeInstanceId,
+          moduleId: 'employee',
+        };
+        if (queries.document.isDenied(scopeTarget))
+          return { queryScope: undefined, denied: true };
+        try {
+          return {
+            queryScope: queries.openEmployeeScope(
+              workspaceId,
+              selection.employeeInstanceId,
+              'employee',
+            ),
+            denied: false,
+          };
+        } catch {
+          return {
+            queryScope: undefined,
+            denied: queries.document.isDenied(scopeTarget),
+          };
+        }
+      })();
       return (
         <EmployeeCapabilitiesPanel
           {...props}
-          active
+          active={isActive}
           workflow={
             selection?.threadId && viewerId ? (
               <EmployeeCapabilitiesWorkflow
                 key={selection.threadId}
+                active={isActive}
                 organizationId={selection.organizationId}
                 scopeId={snapshot.scopeKey}
                 workspaceId={workspaceId}
@@ -380,8 +431,9 @@ function employeePanelView(
                   ...headers,
                   'x-allrice-expected-viewer-id': viewerId,
                 }}
-                signal={signal}
+                signal={workflowQuery.denied ? getDeniedAbortSignal() : signal}
                 ownerSignal={binding.signal}
+                queryScope={workflowQuery.queryScope}
                 onStart={async (scene, requireCurrent) => {
                   current();
                   const native = ctx.sessions.binding(sessionId);
@@ -456,7 +508,24 @@ export function EmployeePanelBody({
     snapshot?.experience &&
     'management' in snapshot.experience,
   );
-  const attached = keepMemory || tab.visible;
+  const [visitedScope, setVisitedScope] = useState<string | null>(() =>
+    tab.visible || keepMemory ? (snapshot?.scopeKey ?? null) : null,
+  );
+  const latestScopeKey = useRef<string | undefined>(snapshot?.scopeKey);
+  latestScopeKey.current = snapshot?.scopeKey;
+  useEffect(() => {
+    if (!snapshot?.scopeKey) {
+      if (visitedScope !== null) setVisitedScope(null);
+      return;
+    }
+    if ((tab.visible || keepMemory) && visitedScope !== snapshot.scopeKey) {
+      setVisitedScope(snapshot.scopeKey);
+    }
+  }, [tab.visible, keepMemory, snapshot?.scopeKey, visitedScope]);
+  const attached =
+    keepMemory ||
+    tab.visible ||
+    Boolean(snapshot?.scopeKey && visitedScope === snapshot.scopeKey);
   const lifetime = useMemo(
     () => new AbortController(),
     [sessionId, snapshot?.scopeKey, tab.signal, attached],
@@ -1007,7 +1076,7 @@ export function apply(ctx: Context) {
             id,
             kind: id,
             title: () => moduleLabels[kind],
-            ...(kind === 'experience' && { keepMounted: true }),
+            keepMounted: true,
           }),
         );
         const registerBody = (panelScope: Context) =>

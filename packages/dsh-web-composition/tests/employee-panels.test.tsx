@@ -591,3 +591,142 @@ describe('explicit reference and native main bridges', () => {
     expect(layout.selectPanel).toHaveBeenCalledExactlyOnceWith(key);
   });
 });
+
+describe('right-drawer keep-alive hidden-tab zero side effects & red-dot sync (CARBON-REVIEW Mandatory Tests #4 & #5)', () => {
+  it('propagates real active=false to every panel kind and suppresses hidden files.onRead()', () => {
+    const { ctx } = setup();
+    const owner = syntheticPanelsOwner();
+    const onRead = vi.fn();
+    const base = owner.snapshot();
+    owner.publish({
+      ...base,
+      files: {
+        ...base.files,
+        onRead,
+      },
+    });
+    for (const kind of Object.keys(employeePanelKinds) as Array<
+      keyof typeof employeePanelKinds
+    >) {
+      const hiddenEl = EmployeePanelContent({
+        ctx,
+        binding: owner.binding,
+        sessionId: owner.sessionId,
+        snapshot: owner.snapshot(),
+        signal: owner.lifetime.signal,
+        kind,
+        active: false,
+      });
+      expect(hiddenEl.props.active).toBe(false);
+    }
+
+    // Hidden files tab must NEVER invoke onRead() (preserving filesUnread badge).
+    const hiddenFiles = EmployeePanelContent({
+      ctx,
+      binding: owner.binding,
+      sessionId: owner.sessionId,
+      snapshot: owner.snapshot(),
+      signal: owner.lifetime.signal,
+      kind: 'files',
+      active: false,
+    });
+    hiddenFiles.props.onRead?.();
+    expect(onRead).not.toHaveBeenCalled();
+
+    // Visible files tab invokes onRead() normally to clear unread count.
+    const visibleFiles = EmployeePanelContent({
+      ctx,
+      binding: owner.binding,
+      sessionId: owner.sessionId,
+      snapshot: owner.snapshot(),
+      signal: owner.lifetime.signal,
+      kind: 'files',
+      active: true,
+    });
+    visibleFiles.props.onRead?.();
+    expect(onRead).toHaveBeenCalledOnce();
+  });
+
+  it('lights up EmployeePanelsHeader pending memory red dot and unread files count from live sources', () => {
+    const { ctx } = setup();
+    const owner = syntheticPanelsOwner();
+    let unread = 0;
+    const unreadListeners = new Set<() => void>();
+    let pendingCount = 0;
+    const memListeners = new Set<() => void>();
+    const base = owner.snapshot();
+    owner.publish({
+      ...base,
+      filesUnread: 0,
+      filesUnreadSource: {
+        getSnapshot: () => unread,
+        subscribe: (fn) => {
+          unreadListeners.add(fn);
+          return () => unreadListeners.delete(fn);
+        },
+      },
+      experience: {
+        management: {
+          listSource: {
+            getSnapshot: () => ({
+              page: {
+                schemaVersion: 2,
+                workspaceId: 'ws',
+                instanceId: 'emp',
+                counts: { active: 0, pending: pendingCount, maxActive: 100 },
+                active: [],
+                pending: [],
+              },
+              loading: false,
+              revalidating: false,
+              recheckingAccess: false,
+              loadingMore: false,
+              moreFailed: false,
+              error: '',
+              accessRevision: 0,
+            }),
+            subscribe: (fn: () => void) => {
+              memListeners.add(fn);
+              return () => memListeners.delete(fn);
+            },
+          },
+        },
+      } as unknown as typeof base.experience,
+    });
+
+    const renderHeader = () =>
+      renderToStaticMarkup(
+        createElement(EmployeePanelsHeader, headerProps(ctx, owner)),
+      );
+    expect(renderHeader()).not.toContain('项新增');
+
+    // New deliverable arrives while files tab is hidden -> header reflects unread badge.
+    unread = 3;
+    expect(renderHeader()).toContain('3 项新增');
+
+    // Pending memory red dot renders aria-label="记忆，有待确认记忆" when memoryPending > 0.
+    pendingCount = 2;
+    const entries = renderToStaticMarkup(
+      createElement(EmployeePanelsEntries, {
+        ...headerProps(ctx, owner),
+        snapshot: owner.snapshot(),
+        filesUnread: unread,
+        memoryPending:
+          (owner.snapshot().experience &&
+          'management' in owner.snapshot().experience!
+            ? ((
+                owner.snapshot().experience as {
+                  management: {
+                    listSource: {
+                      getSnapshot(): { page?: { counts: { pending: number } } };
+                    };
+                  };
+                }
+              ).management.listSource.getSnapshot().page?.counts.pending ?? 0)
+            : 0) > 0,
+      }),
+    );
+    expect(entries).toContain('3 项新增');
+    expect(entries).toContain('记忆，有待确认记忆');
+  });
+});

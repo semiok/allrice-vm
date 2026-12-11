@@ -158,6 +158,7 @@ export function EmployeeSidebar({
     : undefined;
   const EmployeePlugins = port.EmployeePlugins;
   const workspace = snapshot?.tree.workspace;
+  const workbenchQueries = ctx.get?.('allriceWorkbenchQueries');
   const management = useEmployeeSidebarManagement(
     workspace ?? null,
     port.management,
@@ -176,6 +177,32 @@ export function EmployeeSidebar({
             }}
           />
         )
+      : undefined,
+    workspace && workbenchQueries
+      ? (employeeInstanceId) => {
+          const target = {
+            workspaceId: workspace.workspaceId,
+            employeeInstanceId,
+            moduleId: 'employee',
+          };
+          if (workbenchQueries.document.isDenied(target))
+            return { scope: undefined, denied: true };
+          try {
+            return {
+              scope: workbenchQueries.openEmployeeScope(
+                workspace.workspaceId,
+                employeeInstanceId,
+                'employee',
+              ),
+              denied: false,
+            };
+          } catch {
+            return {
+              scope: undefined,
+              denied: workbenchQueries.document.isDenied(target),
+            };
+          }
+        }
       : undefined,
   );
   const panelMenuTriggerRef = useRef<HTMLButtonElement>(null);

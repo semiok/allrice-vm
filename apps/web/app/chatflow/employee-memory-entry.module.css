@@ -34,24 +34,14 @@
   display: flex;
   flex: none;
   align-items: center;
-  gap: var(--ar-space-3);
+  gap: var(--ar-space-2);
 }
 
 .link {
-  border: 0;
-  background: transparent;
   color: var(--ar-link);
   font: var(--ar-font-caption);
   font-weight: var(--ar-font-weight-medium);
-  padding: var(--ar-space-1) 0;
   white-space: nowrap;
-  cursor: pointer;
-}
-
-.link:focus-visible {
-  outline: 2px solid var(--ar-focus-ring);
-  outline-offset: 2px;
-  border-radius: var(--ar-radius-sm);
 }
 
 @media (max-width: 700px) {
@@ -62,15 +52,5 @@
 
   .icon {
     display: none;
-  }
-
-  .link {
-    min-height: 36px;
-  }
-}
-
-@media (pointer: coarse) {
-  .link {
-    min-height: 44px;
   }
 }

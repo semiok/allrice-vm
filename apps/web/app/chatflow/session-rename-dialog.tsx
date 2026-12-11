@@ -72,7 +72,7 @@ export function SessionRenameDialog({
           finalFocus={returnFocus ? false : undefined}
         >
           <DialogHeader className={styles.header}>
-            <DialogTitle className={styles.title}>重命名会话</DialogTitle>
+            <DialogTitle>重命名会话</DialogTitle>
             <IconButton aria-label="关闭" disabled={busy} onClick={onClose}>
               <IconCloseOutlineRegular size={16} />
             </IconButton>

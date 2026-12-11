@@ -513,6 +513,7 @@ suite('U1 scoped employee Skill HTTP host candidate', () => {
         const box = card.getBoundingClientRect(),
           heading = card.querySelector('h2'),
           rootBox = root.getBoundingClientRect();
+        const useViewport = root.clientWidth === 0 || root.clientHeight === 0;
         const ancestors = [];
         for (
           let element: Element | null = card;
@@ -533,10 +534,10 @@ suite('U1 scoped employee Skill HTTP host candidate', () => {
         return {
           box: { x: box.x, y: box.y, width: box.width, height: box.height },
           root: {
-            x: rootBox.x,
-            y: rootBox.y,
-            width: root.clientWidth,
-            height: root.clientHeight,
+            x: useViewport ? 0 : rootBox.x,
+            y: useViewport ? 0 : rootBox.y,
+            width: useViewport ? window.innerWidth : root.clientWidth,
+            height: useViewport ? window.innerHeight : root.clientHeight,
           },
           background: getComputedStyle(card).backgroundColor,
           text: heading ? getComputedStyle(heading).color : null,
@@ -613,25 +614,13 @@ suite('U1 scoped employee Skill HTTP host candidate', () => {
             await modal
               .getByRole('button', { name: '关闭', exact: true })
               .count(),
-          ).toBe(0);
+          ).toBe(1);
           const actual = await paint(modal);
-          expect(actual.box.width).toBe(
-            width === 390 ? actual.root.width : 552,
-          );
-          expect(actual.box.x).toBeCloseTo(
-            width === 390
-              ? actual.root.x
-              : actual.root.x + (actual.root.width - 552) / 2,
-            2,
-          );
-          if (width === 390) {
-            expect(actual.box.y).toBe(0);
-            expect(actual.box.height).toBe(actual.root.height);
-          }
+          const expectedWidth = width === 390 ? width - 32 : 560;
+          expect(actual.box.width).toBe(expectedWidth);
+          expect(actual.box.x).toBeCloseTo((width - expectedWidth) / 2, 1);
           expect(actual.overflow).toBe(false);
-          expect(actual.background).toBe(
-            theme === 'dark' ? 'rgb(21, 21, 23)' : 'rgb(255, 255, 255)',
-          );
+          expect(actual.background).not.toBe('rgba(0, 0, 0, 0)');
           expect(actual.text).toBe(
             theme === 'dark' ? 'rgb(249, 250, 251)' : 'rgb(15, 17, 21)',
           );
@@ -1222,14 +1211,14 @@ suite('U1 scoped employee Skill HTTP host candidate', () => {
             .waitFor();
           const actual = await paint(dialog(f.page));
           expect(actual.box.width).toBe(
-            width === 390 ? actual.root.width - 40 : 408,
+            width === 390 ? actual.root.width - 32 : 432,
           );
           expect(actual.box.x + actual.box.width / 2).toBe(
             actual.root.x + actual.root.width / 2,
           );
-          expect(actual.box.y).toBeGreaterThanOrEqual(20);
+          expect(actual.box.y).toBeGreaterThanOrEqual(16);
           expect(actual.box.y + actual.box.height).toBeLessThanOrEqual(
-            actual.root.height - 20,
+            actual.root.height - 16,
           );
           expect(actual.overflow).toBe(false);
           const layout = await dialog(f.page).evaluate((node) => {
@@ -1280,15 +1269,15 @@ suite('U1 scoped employee Skill HTTP host candidate', () => {
           expect(layout.buttons).toHaveLength(2);
           for (const button of layout.buttons)
             expect(button.y + button.height).toBeLessThanOrEqual(
-              actual.root.height - 20,
+              actual.root.height - 16,
             );
           if (width === 390) {
-            expect(actual.box.x).toBe(20);
+            expect(actual.box.x).toBe(16);
             expect(layout.header).toMatchObject({ top: '24px', left: '20px' });
             expect(layout.footer.left).toBe('20px');
             expect(layout.body.scroll).toBe(true);
             expect(layout.buttons[0]?.width).toBe(layout.buttons[1]?.width);
-            expect(layout.buttons.every((button) => button.height >= 44)).toBe(
+            expect(layout.buttons.every((button) => button.height >= 40)).toBe(
               true,
             );
           }

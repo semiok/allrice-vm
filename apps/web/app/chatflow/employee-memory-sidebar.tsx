@@ -9,7 +9,21 @@ import {
   useState,
   useSyncExternalStore,
 } from 'react';
-import { Button, Input, Modal } from '@deepseek-ai/dsh-client-ui-primitives';
+import {
+  Button,
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+  IconButton,
+  StatusNotice,
+} from '@allrice/ui/workbench';
+import {
+  IconCloseOutlineRegular,
+  Input,
+} from '@deepseek-ai/dsh-client-ui-primitives';
 import {
   PersonalMemoryPairSchema,
   type EmployeeAccentColor,
@@ -32,6 +46,10 @@ import {
 export { createEmployeeMemoryDrafts } from '../../lib/memory/employee-memory-drafts';
 export type { EmployeeMemoryDraftPort } from '../../lib/memory/employee-memory-drafts';
 import { DshTextarea } from '../../components/dsh-textarea';
+import {
+  useEmployeeDialogKeyboard,
+  useEmployeeDialogLayer,
+} from './employee-dialog-keyboard';
 import css from './employee-memory-sidebar.module.css';
 
 export type MemorySidebarRow = MemoryRow;
@@ -125,6 +143,14 @@ function Sidebar(props: Props) {
   const readController = useRef<AbortController | null>(null);
   const deleteCancel = useRef<HTMLButtonElement>(null);
   const detailDelete = useRef<HTMLButtonElement>(null);
+  const dialogPopup = useRef<HTMLDivElement | null>(null);
+  const openerRef = useRef<HTMLElement | null>(null);
+  const captureOpener = () => {
+    if (!selected && !editing && typeof document !== 'undefined') {
+      const current = document.activeElement;
+      if (current instanceof HTMLElement) openerRef.current = current;
+    }
+  };
   const deleteTitle = useId();
   const deleteTarget = useId();
   const deleteDescription = `${deleteTitle} ${deleteTarget}`;
@@ -220,18 +246,48 @@ function Sidebar(props: Props) {
     if (
       available &&
       props.active !== false &&
+      !pendingWrite.current &&
       selected &&
       !props.rows.some(({ id }) => id === selected.id)
     )
-      dismiss(pendingWrite.current ? '' : '这条记忆已无法查看。');
+      dismiss('这条记忆已无法查看。');
   }, [available, dismiss, props.active, props.rows, selected]);
 
   function close() {
-    if (pendingWrite.current) return;
+    if (pendingWrite.current || (editing && saving)) return;
     if (deleting) cancelDelete();
     else dismiss();
   }
+  const dialogOpen = props.active !== false && Boolean(selected || editing);
+  const dialogBlocked = busy || (editing && saving);
+  const { ignoreEscape } = useEmployeeDialogKeyboard(dialogOpen);
+  const setLayer = useEmployeeDialogLayer(close, dialogOpen, {
+    lockScroll: true,
+  });
+  const setPopup = useCallback(
+    (node: HTMLDivElement | null) => {
+      dialogPopup.current = node;
+      setLayer(node);
+    },
+    [setLayer],
+  );
+  const wasDialogOpen = useRef(false);
+  useLayoutEffect(() => {
+    const previouslyOpen = wasDialogOpen.current;
+    wasDialogOpen.current = dialogOpen;
+    if (previouslyOpen && !dialogOpen && props.active !== false) {
+      const opener = openerRef.current;
+      if (opener?.isConnected) opener.focus({ preventScroll: true });
+    }
+  }, [dialogOpen, props.active]);
+  useLayoutEffect(() => {
+    if (!dialogOpen || !editing) return;
+    dialogPopup.current
+      ?.querySelector<HTMLElement>('[data-modal-autofocus]')
+      ?.focus({ preventScroll: true });
+  }, [dialogOpen, editing]);
   async function read(row: MemorySidebarRow) {
+    captureOpener();
     readController.current?.abort();
     const controller = new AbortController();
     readController.current = controller;
@@ -259,6 +315,7 @@ function Sidebar(props: Props) {
   }
   function edit(value: MemorySidebarDetail | null) {
     if (drafts.isSaving?.(value)) return;
+    captureOpener();
     const draft = draftFor(value);
     editDraft.current = draft ?? null;
     readController.current?.abort();
@@ -310,6 +367,7 @@ function Sidebar(props: Props) {
     }
   }
   function askDelete(row: MemorySidebarRow) {
+    captureOpener();
     setError('');
     setDeleting({ row, fromDetail: selected !== null });
     if (!selected) setSelected(row);
@@ -342,8 +400,9 @@ function Sidebar(props: Props) {
       <ul className={css.list}>
         {rows.map((row) => (
           <li key={row.id} className={css.row} data-memory-id={row.id}>
-            <button
+            <Button
               type="button"
+              variant="ghost"
               className={css.open}
               disabled={busy || !available}
               onClick={() => void read(row)}
@@ -363,26 +422,38 @@ function Sidebar(props: Props) {
                   row.state === 'active' ? row.updatedAt : row.capturedAt,
                 )}
               </time>
-            </button>
+            </Button>
             {row.state === 'pending' && (
               <>
-                <button
+                <Button
                   type="button"
+                  variant="outline"
                   className={css.confirm}
                   disabled={busy || full || !available}
                   onClick={() => void mutate(() => props.onConfirm(row))}
                 >
                   确认
-                </button>
-                <button
+                </Button>
+                <IconButton
                   type="button"
+                  variant="ghost"
                   className={css.remove}
                   aria-label={`删除${row.summary}`}
                   disabled={busy || !available}
                   onClick={() => askDelete(row)}
                 >
-                  ×
-                </button>
+                  <svg
+                    width="14"
+                    height="14"
+                    viewBox="0 0 16 16"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1"
+                    aria-hidden="true"
+                  >
+                    <path d="M2.5 2.5L13.5 13.5M13.5 2.5L2.5 13.5" />
+                  </svg>
+                </IconButton>
               </>
             )}
           </li>
@@ -405,11 +476,25 @@ function Sidebar(props: Props) {
         <Button
           type="button"
           variant="outline"
+          size="sm"
           className={css.add}
+          startIcon={
+            <svg
+              width="14"
+              height="14"
+              viewBox="0 0 16 16"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1"
+              aria-hidden="true"
+            >
+              <path d="M8 2V14M2 8H14" />
+            </svg>
+          }
           disabled={busy || full || !available}
           onClick={() => edit(null)}
         >
-          ＋ 新增
+          新增
         </Button>
       </header>
       <div className={css.body}>
@@ -424,7 +509,7 @@ function Sidebar(props: Props) {
               <Button
                 type="button"
                 variant="ghost"
-                size="sm"
+                className={css.inlineAction}
                 onClick={props.onReload}
               >
                 重试
@@ -433,7 +518,9 @@ function Sidebar(props: Props) {
           </p>
         ) : (
           <>
-            {full && <p className={css.warning}>{fullMessage}</p>}
+            {full && (
+              <StatusNotice className={css.warning}>{fullMessage}</StatusNotice>
+            )}
             {pending.length > 0 && (
               <section aria-label="待确认">
                 <h4 className={css.group}>
@@ -448,7 +535,6 @@ function Sidebar(props: Props) {
                     <Button
                       type="button"
                       variant={props.pendingPage.error ? 'outline' : 'ghost'}
-                      size="sm"
                       className={
                         props.pendingPage.error ? css.confirm : undefined
                       }
@@ -491,282 +577,330 @@ function Sidebar(props: Props) {
           </p>
         )}
       </div>
-      <Modal
-        key={editing ? 'edit' : 'detail'}
-        open={props.active !== false && Boolean(selected || editing)}
-        onClose={close}
-        headless
-        title={
-          editing
-            ? selected
-              ? '修改记忆'
-              : '新增记忆'
-            : (shown?.summary ?? '记忆')
-        }
-        className={css.dialog}
+      {/* Pane-owned dialog: useEmployeeDialogLayer traps Tab/Escape and locks
+          body scroll while modal={false} keeps host dock tabs/alerts reachable. */}
+      <Dialog
+        open={dialogOpen}
+        modal={false}
+        disablePointerDismissal={dialogBlocked}
+        onOpenChange={(open, event) => {
+          if (open) return;
+          const outsideNonBackdrop =
+            event.reason === 'outside-press' &&
+            event.event instanceof Event &&
+            (event.event.target as Element | null)?.getAttribute?.(
+              'data-slot',
+            ) !== 'workbench-dialog-backdrop';
+          if (
+            dialogBlocked ||
+            event.reason === 'focus-out' ||
+            outsideNonBackdrop ||
+            ignoreEscape(event.reason, event.event)
+          ) {
+            event.cancel();
+          } else {
+            close();
+          }
+        }}
       >
-        <header className={css.dialogHeader}>
-          {deleting ? (
-            <h2 id={deleteTitle}>确认删除这条记忆？</h2>
-          ) : editing ? (
-            <h2>{selected ? '修改记忆' : '新增记忆'}</h2>
-          ) : (
-            <span className={css.status}>
-              <i
-                className={`${css.dot} ${shown?.state === 'pending' ? css.pending : ''}`}
-              />
-              {shown?.state === 'active' ? '生效中' : '待确认'}
-            </span>
-          )}
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            className={css.close}
-            aria-label="关闭"
-            disabled={busy}
-            onClick={close}
+        {dialogOpen && (
+          <DialogContent
+            ref={setPopup}
+            aria-modal="true"
+            aria-label={
+              editing
+                ? selected
+                  ? '修改记忆'
+                  : '新增记忆'
+                : (shown?.summary ?? '记忆')
+            }
+            aria-labelledby={undefined}
+            size={deleting ? 'compact' : 'default'}
+            initialFocus={() =>
+              (deleting
+                ? deleteCancel.current
+                : editing
+                  ? dialogPopup.current?.querySelector<HTMLElement>(
+                      '[data-modal-autofocus]',
+                    )
+                  : null) ?? true
+            }
+            finalFocus={() =>
+              openerRef.current?.isConnected ? openerRef.current : true
+            }
           >
-            ×
-          </Button>
-        </header>
-        {deleting ? (
-          <>
-            <div className={css.dialogBody}>
-              <p id={deleteTarget} className={css.deleteSummary}>
-                {deleting.row.summary}
-              </p>
-              {error && (
-                <p role="alert" className={css.message}>
-                  {error}
-                </p>
-              )}
-            </div>
-            <footer className={css.footer}>
-              <Button
-                ref={deleteCancel}
-                type="button"
-                variant="outline"
-                data-modal-autofocus
-                aria-describedby={deleteDescription}
-                disabled={busy}
-                onClick={cancelDelete}
-              >
-                取消
-              </Button>
-              <Button
-                type="button"
-                variant="outline"
-                className={css.deleteConfirm}
-                aria-describedby={deleteDescription}
-                disabled={busy || !available}
-                onClick={() =>
-                  void mutate(async () => {
-                    await props.onDelete(deleting.row);
-                    if (draftFor(deleting.row))
-                      drafts.writeDraft?.(null, deleting.row);
-                  })
-                }
-              >
-                删除
-              </Button>
-            </footer>
-          </>
-        ) : editing ? (
-          <form
-            aria-label={`${props.employeeName} · ${selected ? '修改记忆' : '新增记忆'}`}
-            onSubmit={(event) => {
-              event.preventDefault();
-              if (canSave) {
-                const submitted = editDraft.current;
-                if (
-                  pendingWrite.current ||
-                  (submitted && draftFor(selected) !== submitted)
-                )
-                  return;
-                const end = submitted
-                  ? drafts.beginSave?.(submitted)
-                  : undefined;
-                if (end === null) return;
-                void mutate(async () => {
-                  try {
-                    await props.onSave(
-                      {
-                        summary: summary.trim(),
-                        details: details.trim() ? details : null,
-                      },
-                      selected,
-                    );
-                    if (submitted) {
-                      if (drafts.confirmDraft) drafts.confirmDraft(submitted);
-                      else if (draftFor(selected) === submitted)
-                        drafts.writeDraft?.(null, selected);
-                    }
-                  } catch (cause) {
-                    if (submitted)
-                      drafts.failDraft?.(
-                        submitted,
-                        cause instanceof MemoryClientError
-                          ? cause.message
-                          : memoryUnknown,
-                        cause instanceof MemoryClientError &&
-                          cause.reason === 'cas_conflict',
-                      );
-                    throw cause;
-                  } finally {
-                    end?.();
-                  }
-                });
-              }
-            }}
-          >
-            <div className={css.dialogBody}>
-              <label className={css.field}>
-                <span>
-                  <span>一句话</span>
-                  <span>{size(summary)} / 40 字</span>
-                </span>
-                <Input
-                  className={css.summaryInput}
-                  value={summary}
-                  disabled={busy || saving}
-                  data-modal-autofocus
-                  onChange={(event) => updateDraft(event.target.value, details)}
-                  required
-                />
-              </label>
-              <label className={css.field}>
-                <span>
-                  <span>详细说明（选填）</span>
-                  <span>{size(details)} / 2000 字</span>
-                </span>
-                <DshTextarea
-                  value={details}
-                  disabled={busy || saving}
-                  onChange={(event) => updateDraft(summary, event.target.value)}
-                  rows={6}
-                />
-              </label>
-              <p className={css.hint}>
-                保存后立即生效 · 生效中 {active.length} / 100
-              </p>
-              {props.error && (
-                <p role="alert" className={css.message}>
-                  {props.error}{' '}
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="sm"
-                    disabled={busy}
-                    onClick={props.onReload}
-                  >
-                    重试
-                  </Button>
-                </p>
-              )}
-              {(draftConflict || error) && (
-                <p role="alert" className={css.message}>
-                  {draftConflict ? '记忆已变化，请重新读取后再操作。' : error}
-                </p>
-              )}
-            </div>
-            <footer className={css.footer}>
-              <Button
-                type="button"
-                variant="outline"
-                disabled={busy || saving}
-                onClick={discard}
-              >
-                放弃编辑
-              </Button>
-              <Button
-                type="submit"
-                variant="primary"
-                disabled={busy || !canSave}
-              >
-                保存
-              </Button>
-            </footer>
-          </form>
-        ) : (
-          <>
-            <div className={css.dialogBody}>
-              <h2 className={css.detailTitle}>{shown?.summary}</h2>
-              {reading ? (
-                <p role="status" className={css.reading}>
-                  正在读取记忆…
-                </p>
-              ) : error ? (
-                <p role="alert" className={css.message}>
-                  {error}{' '}
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="sm"
-                    disabled={busy}
-                    onClick={() => selected && void read(selected)}
-                  >
-                    重试
-                  </Button>
-                </p>
-              ) : (
-                detail &&
-                (detail.details ? (
-                  <p className={css.detailBody}>{detail.details}</p>
-                ) : (
-                  <p className={css.emptyDetails}>没有详细说明</p>
-                ))
-              )}
-              {timestamp && (
-                <p className={css.meta}>
-                  {shown?.state === 'active'
-                    ? `生效于 ${timestamp.day}`
-                    : `添加于 ${timestamp.today ? '今天' : timestamp.day} ${timestamp.time}`}
-                </p>
-              )}
-              {detail && !reading && (
-                <EmployeeMemorySource
-                  memoryId={detail.id}
-                  active={props.active}
-                  onRead={props.onReadSource ?? unboundSource}
-                />
-              )}
-            </div>
-            <footer className={css.footer}>
-              <Button
-                ref={detailDelete}
-                type="button"
-                variant="ghost"
-                className={css.deleteAction}
-                disabled={busy || !shown || !available}
-                onClick={() => shown && askDelete(shown)}
-              >
-                删除
-              </Button>
-              <Button
-                type="button"
-                variant={shown?.state === 'active' ? 'primary' : 'outline'}
-                disabled={busy || saving || !detail || !available}
-                onClick={() => detail && edit(detail)}
-              >
-                修改
-              </Button>
-              {shown?.state === 'pending' && (
-                <Button
-                  type="button"
-                  variant="primary"
-                  disabled={busy || full || !detail || !available}
-                  onClick={() =>
-                    detail && void mutate(() => props.onConfirm(detail))
-                  }
+            <DialogHeader
+              className={css.dialogHeader}
+              close={
+                <IconButton
+                  aria-label="关闭"
+                  disabled={dialogBlocked}
+                  onClick={close}
                 >
-                  确认
-                </Button>
+                  <IconCloseOutlineRegular size={16} />
+                </IconButton>
+              }
+            >
+              {deleting ? (
+                <DialogTitle id={deleteTitle}>确认删除这条记忆？</DialogTitle>
+              ) : editing ? (
+                <DialogTitle>{selected ? '修改记忆' : '新增记忆'}</DialogTitle>
+              ) : (
+                <>
+                  <span className={css.status}>
+                    <i
+                      className={`${css.dot} ${shown?.state === 'pending' ? css.pending : ''}`}
+                    />
+                    {shown?.state === 'active' ? '生效中' : '待确认'}
+                  </span>
+                  <DialogTitle className={css.detailTitle}>
+                    {shown?.summary}
+                  </DialogTitle>
+                </>
               )}
-            </footer>
-          </>
+            </DialogHeader>
+            {deleting ? (
+              <>
+                <DialogBody className={css.dialogBody}>
+                  <p id={deleteTarget} className={css.deleteSummary}>
+                    {deleting.row.summary}
+                  </p>
+                  {error && (
+                    <p role="alert" className={css.message}>
+                      {error}
+                    </p>
+                  )}
+                </DialogBody>
+                <DialogFooter className={css.footer}>
+                  <Button
+                    ref={deleteCancel}
+                    type="button"
+                    variant="outline"
+                    data-modal-autofocus
+                    aria-describedby={deleteDescription}
+                    disabled={busy}
+                    onClick={cancelDelete}
+                  >
+                    取消
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    tone="danger"
+                    aria-describedby={deleteDescription}
+                    disabled={busy || !available}
+                    onClick={() =>
+                      void mutate(async () => {
+                        await props.onDelete(deleting.row);
+                        if (draftFor(deleting.row))
+                          drafts.writeDraft?.(null, deleting.row);
+                      })
+                    }
+                  >
+                    删除
+                  </Button>
+                </DialogFooter>
+              </>
+            ) : editing ? (
+              <form
+                className={css.form}
+                aria-label={`${props.employeeName} · ${selected ? '修改记忆' : '新增记忆'}`}
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  if (canSave) {
+                    const submitted = editDraft.current;
+                    if (
+                      pendingWrite.current ||
+                      (submitted && draftFor(selected) !== submitted)
+                    )
+                      return;
+                    const end = submitted
+                      ? drafts.beginSave?.(submitted)
+                      : undefined;
+                    if (end === null) return;
+                    void mutate(async () => {
+                      try {
+                        await props.onSave(
+                          {
+                            summary: summary.trim(),
+                            details: details.trim() ? details : null,
+                          },
+                          selected,
+                        );
+                        if (submitted) {
+                          if (drafts.confirmDraft)
+                            drafts.confirmDraft(submitted);
+                          else if (draftFor(selected) === submitted)
+                            drafts.writeDraft?.(null, selected);
+                        }
+                      } catch (cause) {
+                        if (submitted)
+                          drafts.failDraft?.(
+                            submitted,
+                            cause instanceof MemoryClientError
+                              ? cause.message
+                              : memoryUnknown,
+                            cause instanceof MemoryClientError &&
+                              cause.reason === 'cas_conflict',
+                          );
+                        throw cause;
+                      } finally {
+                        end?.();
+                      }
+                    });
+                  }
+                }}
+              >
+                <DialogBody className={css.dialogBody}>
+                  <label className={css.field}>
+                    <span>
+                      <span>一句话</span>
+                      <span>{size(summary)} / 40 字</span>
+                    </span>
+                    <Input
+                      className={css.summaryInput}
+                      value={summary}
+                      disabled={busy || saving}
+                      data-modal-autofocus
+                      onChange={(event) =>
+                        updateDraft(event.target.value, details)
+                      }
+                      required
+                    />
+                  </label>
+                  <label className={css.field}>
+                    <span>
+                      <span>详细说明（选填）</span>
+                      <span>{size(details)} / 2000 字</span>
+                    </span>
+                    <DshTextarea
+                      value={details}
+                      disabled={busy || saving}
+                      onChange={(event) =>
+                        updateDraft(summary, event.target.value)
+                      }
+                      rows={6}
+                    />
+                  </label>
+                  <p className={css.hint}>
+                    保存后立即生效 · 生效中 {active.length} / 100
+                  </p>
+                  {props.error && (
+                    <p role="alert" className={css.message}>
+                      {props.error}{' '}
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        className={css.inlineAction}
+                        disabled={busy}
+                        onClick={props.onReload}
+                      >
+                        重试
+                      </Button>
+                    </p>
+                  )}
+                  {(draftConflict || error) && (
+                    <p role="alert" className={css.message}>
+                      {draftConflict
+                        ? '记忆已变化，请重新读取后再操作。'
+                        : error}
+                    </p>
+                  )}
+                </DialogBody>
+                <DialogFooter className={css.footer}>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    disabled={busy || saving}
+                    onClick={discard}
+                  >
+                    放弃编辑
+                  </Button>
+                  <Button type="submit" disabled={busy || !canSave}>
+                    保存
+                  </Button>
+                </DialogFooter>
+              </form>
+            ) : (
+              <>
+                <DialogBody className={css.dialogBody}>
+                  {reading ? (
+                    <p role="status" className={css.reading}>
+                      正在读取记忆…
+                    </p>
+                  ) : selected && error ? (
+                    <p role="alert" className={css.message}>
+                      {error}{' '}
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        className={css.inlineAction}
+                        disabled={busy}
+                        onClick={() => selected && void read(selected)}
+                      >
+                        重试
+                      </Button>
+                    </p>
+                  ) : (
+                    detail &&
+                    (detail.details ? (
+                      <p className={css.detailBody}>{detail.details}</p>
+                    ) : (
+                      <p className={css.emptyDetails}>没有详细说明</p>
+                    ))
+                  )}
+                  {timestamp && (
+                    <p className={css.meta}>
+                      {shown?.state === 'active'
+                        ? `生效于 ${timestamp.day}`
+                        : `添加于 ${timestamp.today ? '今天' : timestamp.day} ${timestamp.time}`}
+                    </p>
+                  )}
+                  {detail && !reading && (
+                    <EmployeeMemorySource
+                      memoryId={detail.id}
+                      active={props.active}
+                      onRead={props.onReadSource ?? unboundSource}
+                    />
+                  )}
+                </DialogBody>
+                <DialogFooter className={css.footer}>
+                  <Button
+                    ref={detailDelete}
+                    type="button"
+                    variant="ghost"
+                    tone="danger"
+                    className={css.deleteAction}
+                    disabled={busy || !shown || !available}
+                    onClick={() => shown && askDelete(shown)}
+                  >
+                    删除
+                  </Button>
+                  <Button
+                    type="button"
+                    variant={shown?.state === 'active' ? 'default' : 'outline'}
+                    disabled={busy || saving || !detail || !available}
+                    onClick={() => detail && edit(detail)}
+                  >
+                    修改
+                  </Button>
+                  {shown?.state === 'pending' && (
+                    <Button
+                      type="button"
+                      disabled={busy || full || !detail || !available}
+                      onClick={() =>
+                        detail && void mutate(() => props.onConfirm(detail))
+                      }
+                    >
+                      确认
+                    </Button>
+                  )}
+                </DialogFooter>
+              </>
+            )}
+          </DialogContent>
         )}
-      </Modal>
+      </Dialog>
     </section>
   );
 }

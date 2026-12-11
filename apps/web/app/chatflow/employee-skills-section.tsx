@@ -2,7 +2,7 @@
 
 import { useId } from 'react';
 import type { EmployeeSkillCatalog } from '@allrice/contracts';
-import { Button } from '@deepseek-ai/dsh-client-ui-primitives';
+import { Button } from '@allrice/ui/workbench';
 import {
   EmployeeCapabilityAddButton,
   EmployeeCapabilityDanger,
@@ -78,12 +78,7 @@ export function EmployeeSkillsSection({
         <div className={css.feedback}>
           <p role="alert">{view.message}</p>
           {view.onRetry && (
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              onClick={view.onRetry}
-            >
+            <Button type="button" variant="outline" onClick={view.onRetry}>
               重试
             </Button>
           )}
@@ -121,7 +116,6 @@ export function EmployeeSkillsSection({
                 type="button"
                 key={skill.id}
                 variant="outline"
-                size="sm"
                 className={css.chip}
                 disabled={disabled}
                 onClick={() => onOpen(skill)}
@@ -142,6 +136,7 @@ export function EmployeeSkillDetails({
   skill,
   canInstall,
   onBack,
+  onClose,
   onUpdate,
   onUninstall,
   onStart,
@@ -153,6 +148,7 @@ export function EmployeeSkillDetails({
   skill: EmployeeSkill;
   canInstall: EmployeeSkillCatalog['canInstall'];
   onBack: () => void;
+  onClose?: () => void;
   onUpdate?: (skill: EmployeePersonalSkill) => void;
   onUninstall?: (skill: EmployeePersonalSkill) => void;
   onStart?: () => void;
@@ -177,6 +173,7 @@ export function EmployeeSkillDetails({
         version={employeeSkillVersion(skill.version)}
         backLabel={backLabel}
         onBack={onBack}
+        onClose={onClose}
         onUpdate={update}
         onStart={onStart}
         starting={starting}

@@ -2,6 +2,11 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { parseRemoteStreamClientMessage } from '@deepseek-ai/dsh-api-gateway/stream-protocol';
 import { createAccountWorkbenchBrowser } from './account-workbench-browser';
 import {
+  AUTH_AUTHORITY_CHANNEL,
+  AUTH_AUTHORITY_STORAGE_KEY,
+  broadcastAuthEpoch,
+} from './auth-authority-broadcast';
+import {
   accountAttachmentUploadPath,
   type BrandMediaWorkspaceBootstrapResult,
 } from '@allrice/contracts';
@@ -3826,5 +3831,141 @@ describe('startup read-only RPC deduplication and post-nav client timing', () =>
       infoSpy.mockRestore();
       vi.restoreAllMocks();
     }
+  });
+});
+
+describe('cross-window 0ms auth fence (CARBON-REVIEW P0-1 / Mandatory Test #1)', () => {
+  it('cancels a visible sibling window immediately on BroadcastChannel login/logout and localStorage fallback', () => {
+    const channels = new Map<string, Set<EventTarget & { close(): void }>>();
+    class FakeBroadcastChannel extends EventTarget {
+      constructor(readonly name: string) {
+        super();
+        let peers = channels.get(name);
+        if (!peers) {
+          peers = new Set();
+          channels.set(name, peers);
+        }
+        peers.add(this);
+      }
+      postMessage(data: unknown) {
+        for (const peer of channels.get(this.name) ?? []) {
+          if (peer === this) continue;
+          peer.dispatchEvent(new MessageEvent('message', { data }));
+        }
+      }
+      close() {
+        channels.get(this.name)?.delete(this);
+      }
+    }
+
+    vi.stubGlobal('BroadcastChannel', FakeBroadcastChannel);
+    const windowTarget = new EventTarget();
+    vi.stubGlobal('window', windowTarget);
+
+    const a = fixture();
+    Object.defineProperty(document, 'visibilityState', {
+      configurable: true,
+      value: 'visible',
+    });
+    const readsA = a.workbench.queryReadAuthority!();
+    expect(document.visibilityState).toBe('visible');
+    expect(a.workbench.signal.aborted).toBe(false);
+    expect(readsA.aborted).toBe(false);
+
+    // Sibling Window B logs in while Window A stays completely visible.
+    broadcastAuthEpoch('login');
+    expect(a.workbench.signal.aborted).toBe(true);
+    expect(a.workbench.signal.reason).toBe('sign-in');
+    expect(readsA.aborted).toBe(true);
+
+    // Sibling Window B logs out via confirmLogout -> Window C cancels too.
+    const c = fixture();
+    const b = fixture();
+    const readsC = c.workbench.queryReadAuthority!();
+    expect(b.workbench.confirmLogout!(b.workbench.loginSessionId!)).toBe(true);
+    expect(b.workbench.signal.reason).toBe('sign-in');
+    expect(c.workbench.signal.aborted).toBe(true);
+    expect(c.workbench.signal.reason).toBe('sign-in');
+    expect(readsC.aborted).toBe(true);
+
+    // Fallback when BroadcastChannel is unavailable: localStorage `storage` event.
+    vi.stubGlobal('BroadcastChannel', undefined);
+    const fallbackWin = new EventTarget();
+    vi.stubGlobal('window', fallbackWin);
+    const d = fixture();
+    const readsD = d.workbench.queryReadAuthority!();
+    fallbackWin.dispatchEvent(
+      Object.assign(new Event('storage'), {
+        key: AUTH_AUTHORITY_STORAGE_KEY,
+        newValue: JSON.stringify({
+          epoch: 'fallback-epoch-1',
+          kind: 'login',
+          sourceId: 'other-window',
+          at: Date.now(),
+        }),
+      }),
+    );
+    expect(d.workbench.signal.aborted).toBe(true);
+    expect(d.workbench.signal.reason).toBe('sign-in');
+    expect(readsD.aborted).toBe(true);
+    expect(AUTH_AUTHORITY_CHANNEL).toBe('allrice:auth-authority');
+  });
+
+  it('triggers a 0ms focus/visibility session check with zero >3s blind window and tears down on 401 or viewer swap', async () => {
+    const windowTarget = new EventTarget();
+    vi.stubGlobal('window', windowTarget);
+    const first = fixture();
+    Object.defineProperty(document, 'visibilityState', {
+      configurable: true,
+      writable: true,
+      value: 'visible',
+    });
+    const readsFirst = first.workbench.queryReadAuthority!();
+    const statusCalls: string[] = [];
+    vi.stubGlobal('fetch', async (path: string) => {
+      statusCalls.push(path);
+      return new Response(null, { status: 401 });
+    });
+
+    // External cookie swap with no BroadcastChannel: immediate window.focus check (<50ms, no >3s wait).
+    windowTarget.dispatchEvent(new Event('focus'));
+    await vi.waitFor(() => {
+      expect(statusCalls).toEqual(['/api/v1/d-entry/account/status']);
+      expect(first.workbench.signal.aborted).toBe(true);
+    });
+    expect(first.workbench.signal.reason).toBe('sign-in');
+    expect(readsFirst.aborted).toBe(true);
+
+    // Quick hidden -> visible switch where server responds with a different viewerId.
+    const secondWin = new EventTarget();
+    vi.stubGlobal('window', secondWin);
+    const second = fixture();
+    Object.defineProperty(document, 'visibilityState', {
+      configurable: true,
+      writable: true,
+      value: 'hidden',
+    });
+    const readsSecond = second.workbench.queryReadAuthority!();
+    vi.stubGlobal('fetch', async () =>
+      Response.json({
+        ...second.initialProjection,
+        revision: second.initialProjection.revision + 1,
+        workspace: {
+          ...second.initialProjection.workspace,
+          viewerId: crypto.randomUUID(),
+        },
+      }),
+    );
+    Object.defineProperty(document, 'visibilityState', {
+      configurable: true,
+      writable: true,
+      value: 'visible',
+    });
+    document.dispatchEvent(new Event('visibilitychange'));
+    await vi.waitFor(() => {
+      expect(second.workbench.signal.aborted).toBe(true);
+    });
+    expect(second.workbench.signal.reason).toBe('sign-in');
+    expect(readsSecond.aborted).toBe(true);
   });
 });

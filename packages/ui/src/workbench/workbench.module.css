@@ -18,7 +18,7 @@
   border-radius: var(--dsw-radius-md);
   background: transparent;
   color: var(--dsw-alias-label-primary);
-  font: var(--dsw-font-s-14);
+  font: var(--ar-font-body, var(--dsw-font-s-14));
   cursor: pointer;
 }
 
@@ -52,6 +52,8 @@
 .button[data-variant='ghost'] {
   --ar-workbench-fill: transparent;
   --ar-workbench-edge: transparent;
+  border: 0;
+  background: transparent;
 }
 
 .button[data-variant='installed'] {
@@ -66,6 +68,13 @@
   --ar-workbench-hover: var(--dsw-static-neutral-900);
   --ar-workbench-edge: transparent;
   color: var(--dsw-static-neutral-00);
+}
+
+.button[data-size='sm'] {
+  --ar-workbench-height: 32px;
+  font: var(--ar-font-caption);
+  font-weight: var(--ar-font-weight-medium);
+  white-space: nowrap;
 }
 
 :global([data-ds-dark-theme]) .button[data-variant='default'] {
@@ -87,6 +96,11 @@
     var(--dsw-static-red-400)
   );
   color: var(--dsw-static-red-100);
+}
+
+.button[data-variant='ghost'][data-tone='danger'] {
+  --ar-workbench-fill: transparent;
+  --ar-workbench-edge: transparent;
 }
 
 :is(.button, .selectTrigger, .tab, .switchControl, .popupItem)[data-disabled] {
@@ -272,10 +286,11 @@
   margin: auto 0;
   border: 1px solid var(--dsw-alias-border-l2);
   border-radius: var(--dsw-radius-panel);
+  overflow: hidden;
   background: var(--dsw-alias-bg-layer-2);
   box-shadow: var(--dsw-elevation-prominent);
   color: var(--dsw-alias-label-primary);
-  font: var(--dsw-font-s-14);
+  font: var(--ar-font-body, var(--dsw-font-s-14));
   transition: opacity 140ms ease-out;
 }
 
@@ -301,9 +316,27 @@
   padding: var(--ar-space-5) var(--ar-space-6);
 }
 
+.dialogHeaderRow {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--ar-space-3);
+}
+
+.dialogHeaderHeading {
+  flex: 1;
+  min-inline-size: 0;
+}
+
+.dialogHeaderSlot {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+}
+
 .dialogTitle {
   margin: 0;
-  font: var(--dsw-font-l-20);
+  font: var(--ar-font-title);
   overflow-wrap: anywhere;
 }
 
@@ -343,7 +376,7 @@
   background: var(--dsw-alias-bg-layer-2);
   box-shadow: var(--dsw-elevation-prominent);
   color: var(--dsw-alias-label-primary);
-  font: var(--dsw-font-s-14);
+  font: var(--ar-font-body, var(--dsw-font-s-14));
   transition: opacity 100ms ease-out;
 }
 
@@ -609,12 +642,27 @@
   :is(.dialogHeader, .dialogBody, .dialogFooter) {
     padding-inline: var(--ar-space-4);
   }
+
+  .dialogFooter .button {
+    min-block-size: 40px;
+  }
 }
 
 @media (pointer: coarse) {
   :is(.button, .selectTrigger, .tab, .switchControl, .popupItem) {
     min-inline-size: 44px;
     min-block-size: 44px;
+  }
+
+  :where(
+    .dialogBody span:has(> input:not([type='checkbox']):not([type='radio']))
+  ) {
+    min-block-size: 40px;
+  }
+
+  :where(.dialogBody input:not([type='checkbox']):not([type='radio'])) {
+    align-self: stretch;
+    min-block-size: 40px;
   }
 }
 

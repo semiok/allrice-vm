@@ -1,3 +1,4 @@
+import { createWorkbenchQueryDocument } from '@allrice/ui/workbench';
 import type { Context } from '@deepseek-ai/cordis';
 import { afterEach, expect, it, vi } from 'vitest';
 import { employeeMemoryClient } from '../../../apps/web/lib/memory/employee-memory-client';
@@ -21,8 +22,37 @@ const personId = id(3);
 const firstEmployee = id(4);
 const secondEmployee = id(5);
 
-function fixture() {
+function fixture(options?: { withQueryHub?: boolean }) {
   const owner = new AbortController();
+  const queryDocument = options?.withQueryHub
+    ? createWorkbenchQueryDocument(
+        {
+          documentGeneration: id(19),
+          organizationId,
+          personId,
+        },
+        owner.signal,
+      )
+    : undefined;
+  const queryHub = queryDocument
+    ? {
+        document: queryDocument,
+        openWorkspaceScope(wsId: string, moduleId: string) {
+          return queryDocument.openWorkspaceScope(
+            { workspaceId: wsId, moduleId },
+            owner.signal,
+          );
+        },
+        peekWorkspaceScope: () => undefined,
+        openEmployeeScope(wsId: string, empId: string, moduleId: string) {
+          return queryDocument.openEmployeeScope(
+            { workspaceId: wsId, employeeInstanceId: empId, moduleId },
+            owner.signal,
+          );
+        },
+        peekEmployeeScope: () => undefined,
+      }
+    : undefined;
   const selected = new Set<() => void>();
   const directory = new Set<() => void>();
   let dispose: (() => void) | undefined;
@@ -51,6 +81,9 @@ function fixture() {
   vi.stubGlobal('window', new EventTarget());
   vi.stubGlobal('fetch', memoryReads);
   const ctx = {
+    get(key: string) {
+      return key === 'allriceWorkbenchQueries' ? queryHub : undefined;
+    },
     effect(start: () => () => void) {
       dispose = start();
     },
@@ -139,6 +172,7 @@ function fixture() {
           ? [JSON.parse(options.body).idempotencyKey as string]
           : [],
       ),
+    queryDocument,
     close() {
       owner.abort();
       scope.abort();
@@ -263,6 +297,97 @@ it('clears the current employee after a retired conversation confirms sign-in is
     expect(previous.drafts?.readDraft()).toBeNull();
     expect(current.drafts?.readDraft()).toBeNull();
     expect(current.listSource?.getSnapshot().page).toBeNull();
+  } finally {
+    f.close();
+  }
+});
+
+it('increments filesUnread on allrice:workbench-files-changed after prior read and clears only when onRead is called (CARBON-REVIEW Mandatory Tests #4 & #5)', async () => {
+  const storage = new Map<string, string>();
+  vi.stubGlobal('localStorage', {
+    getItem: (k: string) => storage.get(k) ?? null,
+    setItem: (k: string, v: string) => void storage.set(k, v),
+    removeItem: (k: string) => void storage.delete(k),
+  });
+  const win = new EventTarget();
+  const f = fixture();
+  vi.stubGlobal('window', win);
+  let deliverableIds = [id(101)];
+  vi.stubGlobal('fetch', async (input: string) => {
+    if (String(input).includes('/deliverables')) {
+      return Response.json({
+        viewerId: personId,
+        objectIds: deliverableIds,
+      });
+    }
+    return new Response(null, { status: 500 });
+  });
+  try {
+    const [, port] = vi.mocked(bindEmployeePanelsHttp).mock.lastCall!;
+    f.open(firstEmployee, id(11));
+    const snapshot = port.getSnapshot(
+      id(11) as Parameters<typeof port.getSnapshot>[0],
+    )!;
+    // Initial catalog load records baseline ids as seen (unread = 0).
+    await vi.waitFor(() =>
+      expect(snapshot.filesUnreadSource?.getSnapshot()).toBe(0),
+    );
+    // User views files tab once -> marks file-1 as read.
+    snapshot.files.onRead?.();
+    expect(snapshot.filesUnreadSource?.getSnapshot()).toBe(0);
+
+    // User switches away (files tab hidden -> onRead NOT called) and a new deliverable arrives.
+    deliverableIds = [id(101), id(102)];
+    win.dispatchEvent(new Event('allrice:workbench-files-changed'));
+    await vi.waitFor(() =>
+      expect(snapshot.filesUnreadSource?.getSnapshot()).toBe(1),
+    );
+
+    // Only when user switches back to files tab and calls onRead() does unread clear to 0.
+    snapshot.files.onRead?.();
+    expect(snapshot.filesUnreadSource?.getSnapshot()).toBe(0);
+  } finally {
+    f.close();
+  }
+});
+
+it('never re-fetches memories when openEmployeeScope is denied for an active or unopened employee (P1-A)', async () => {
+  const f = fixture({ withQueryHub: true });
+  try {
+    f.serveMemory(200);
+    const first = f.open(firstEmployee, id(11));
+    await first.listSource?.ensure();
+    expect(f.memoryReads()).toHaveLength(1);
+    expect(first.listSource?.getSnapshot().page?.instanceId).toBe(
+      firstEmployee,
+    );
+
+    // Deny the active employee through QueryDocument (e.g. from another module).
+    f.queryDocument!.denyScope('employee', {
+      workspaceId,
+      employeeInstanceId: firstEmployee,
+    });
+    expect(first.listSource?.getSnapshot().page).toBeNull();
+    expect(first.listSource?.signal?.aborted).toBe(true);
+
+    // Switching conversations or re-opening the denied employee must NOT fall back to un-scoped fetches.
+    const firstReopened = f.open(firstEmployee, id(12));
+    await firstReopened.listSource?.ensure();
+    await firstReopened.listSource?.refresh();
+    expect(firstReopened.listSource?.signal?.aborted).toBe(true);
+    expect(firstReopened.listSource?.getSnapshot().page).toBeNull();
+    expect(f.memoryReads()).toHaveLength(1);
+
+    // Deny a second employee BEFORE its memory state is ever created -> still ZERO fetches on first open.
+    f.queryDocument!.denyScope('employee', {
+      workspaceId,
+      employeeInstanceId: secondEmployee,
+    });
+    const secondDenied = f.open(secondEmployee, id(13));
+    await secondDenied.listSource?.ensure();
+    expect(secondDenied.listSource?.signal?.aborted).toBe(true);
+    expect(secondDenied.listSource?.getSnapshot().page).toBeNull();
+    expect(f.memoryReads()).toHaveLength(1);
   } finally {
     f.close();
   }

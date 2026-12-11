@@ -1641,7 +1641,7 @@ suite(
 
         await close.click();
         await shelf.waitFor({ state: 'hidden' });
-        await page.clock.setFixedTime(mark + 2_500);
+        await page.clock.setFixedTime(mark + 300_500);
         holdCatalog = true;
         const revalidated = replyFor('GET', '/vocational-skills');
         const reopened = replyFor('HEAD', '/vocational-skills');
@@ -1760,7 +1760,7 @@ suite(
           checkingNewLogin = true;
           // The catalog is inside its hot window. Hold the real forbidden
           // authority response and require zero old rendering before it lands.
-          await page.clock.setFixedTime(mark + 3_000);
+          await page.clock.setFixedTime(mark + 301_000);
           const before = requests.length;
           const denied = replyFor('HEAD', '/vocational-skills');
           await open();

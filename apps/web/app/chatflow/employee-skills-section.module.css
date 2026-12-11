@@ -136,19 +136,9 @@
 }
 
 .chip {
-  height: auto;
-  min-height: 28px;
-  padding: var(--ar-space-1) 9px;
-  border: 1px solid var(--ar-border);
-  background: var(--ar-surface);
   text-align: left;
   white-space: normal;
   overflow-wrap: anywhere;
-}
-
-.chip:hover:not(:disabled) {
-  border-color: var(--ar-border-strong);
-  background: var(--ar-surface-subtle);
 }
 
 .feedback {
@@ -248,7 +238,6 @@
 .metadata dt {
   color: var(--ar-text-secondary);
   font: var(--ar-font-caption);
-  line-height: 22px;
 }
 
 .metadata dd {
@@ -277,12 +266,6 @@
   font: var(--ar-font-label);
 }
 
-.section :is(button, a):focus-visible,
-.detail :is(button, a):focus-visible {
-  outline: var(--ar-focus-ring-width) solid var(--ar-focus-ring);
-  outline-offset: 2px;
-}
-
 @media (max-width: 700px) {
   .row {
     flex-wrap: wrap;
@@ -300,11 +283,6 @@
 
   .baseSkills {
     gap: var(--ar-space-2);
-  }
-
-  .chip {
-    min-height: 36px;
-    padding: 6px 10px;
   }
 
   .detailHeader {
@@ -325,9 +303,5 @@
   .detailFooter {
     padding: var(--ar-space-4) var(--ar-space-5)
       max(var(--ar-space-4), env(safe-area-inset-bottom));
-  }
-
-  .detailFooter button {
-    min-height: 44px;
   }
 }

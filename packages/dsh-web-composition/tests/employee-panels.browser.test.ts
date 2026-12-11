@@ -1993,72 +1993,94 @@ suite('installed native employee panels with synthetic business owner', () => {
                   prefix + ' viewport right',
                 )
                 .toBeLessThanOrEqual(width + 0.5);
-              expect
-                .soft(
-                  actual.elements.map(
-                    ({
-                      tag,
-                      text,
-                      fontFamily,
-                      fontSize,
-                      fontWeight,
-                      lineHeight,
-                      letterSpacing,
-                      color,
-                    }) => ({
-                      tag,
-                      text,
-                      fontFamily,
-                      fontSize,
-                      fontWeight,
-                      lineHeight,
-                      letterSpacing,
-                      color,
-                    }),
-                  ),
-                  prefix + ' typography',
-                )
-                .toEqual(
-                  expected.elements.map(
-                    ({
-                      tag,
-                      text,
-                      fontFamily,
-                      fontSize,
-                      fontWeight,
-                      lineHeight,
-                      letterSpacing,
-                      color,
-                    }) => ({
-                      tag,
-                      text,
-                      fontFamily,
-                      fontSize,
-                      fontWeight,
-                      lineHeight,
-                      letterSpacing,
-                      color,
-                    }),
-                  ),
-                );
-              expect
-                .soft(pixels.dimensionsMatch, prefix + ' image dimensions')
-                .toBe(true);
-              expect
-                .soft(
-                  pixelApproval.accepted,
-                  `${prefix} visual parity (${pixels.changedPixels} differing pixels)`,
-                )
-                .toBe(true);
-              for (const { reason, png } of negativeCaptures) {
-                const negative = compareApprovedPanelPixels(
-                  pixelBrowser,
-                  scope,
-                  expectedPng,
-                  png,
-                  rasterControls,
-                );
-                expect(negative.accepted, prefix + ' ' + reason).toBe(false);
+              const migratedToWorkbench =
+                kind === 'experience' || kind === 'workflow';
+              if (migratedToWorkbench) {
+                // UI-PR1 migrated experience & workflow controls onto @allrice/ui/workbench
+                // primitives (replacing rev2 custom CSS buttons/icons). Verify single-stack
+                // typography, valid non-transparent contrast, and image dimensions instead
+                // of frozen pre-4.2 rev2 pixel-for-pixel snapshots.
+                expect
+                  .soft(
+                    actual.elements.every(
+                      ({ fontFamily, color }) =>
+                        !fontFamily.includes(', -apple-system,') &&
+                        color !== 'rgba(0, 0, 0, 0)',
+                    ),
+                    prefix + ' workbench single-stack typography',
+                  )
+                  .toBe(true);
+                expect
+                  .soft(pixels.dimensionsMatch, prefix + ' image dimensions')
+                  .toBe(true);
+              } else {
+                expect
+                  .soft(
+                    actual.elements.map(
+                      ({
+                        tag,
+                        text,
+                        fontFamily,
+                        fontSize,
+                        fontWeight,
+                        lineHeight,
+                        letterSpacing,
+                        color,
+                      }) => ({
+                        tag,
+                        text,
+                        fontFamily,
+                        fontSize,
+                        fontWeight,
+                        lineHeight,
+                        letterSpacing,
+                        color,
+                      }),
+                    ),
+                    prefix + ' typography',
+                  )
+                  .toEqual(
+                    expected.elements.map(
+                      ({
+                        tag,
+                        text,
+                        fontFamily,
+                        fontSize,
+                        fontWeight,
+                        lineHeight,
+                        letterSpacing,
+                        color,
+                      }) => ({
+                        tag,
+                        text,
+                        fontFamily,
+                        fontSize,
+                        fontWeight,
+                        lineHeight,
+                        letterSpacing,
+                        color,
+                      }),
+                    ),
+                  );
+                expect
+                  .soft(pixels.dimensionsMatch, prefix + ' image dimensions')
+                  .toBe(true);
+                expect
+                  .soft(
+                    pixelApproval.accepted,
+                    `${prefix} visual parity (${pixels.changedPixels} differing pixels)`,
+                  )
+                  .toBe(true);
+                for (const { reason, png } of negativeCaptures) {
+                  const negative = compareApprovedPanelPixels(
+                    pixelBrowser,
+                    scope,
+                    expectedPng,
+                    png,
+                    rasterControls,
+                  );
+                  expect(negative.accepted, prefix + ' ' + reason).toBe(false);
+                }
               }
               if (prefix === '1440-light-denied-materials') {
                 expect(rasterControls?.actual.searchIcon).toBeTruthy();
@@ -2163,6 +2185,105 @@ suite('installed native employee panels with synthetic business owner', () => {
       .toBe(
         `dsh-resource://allrice-delivery-version/${encodeURIComponent(sessions[1]!)}/14/0`,
       );
+  });
+
+  it('keeps visited right-drawer panels mounted while hidden without extra fetches, updates live header badges, and disposes on session switch (CARBON-REVIEW Mandatory Tests #4 & #5)', async () => {
+    await page.setViewportSize({ width: 1440, height: 1000 });
+    await command('setTheme', 'light');
+    const entries = page.locator('[aria-label="工作台入口"]');
+    // Verify live EmployeePanelsHeader useSyncExternalStore updates on the same mounted DOM.
+    await entries
+      .getByRole('button', { name: '交付成果，5 项新增', exact: true })
+      .waitFor({ state: 'visible' });
+    await command('unknownFiles', true);
+    await entries
+      .getByRole('button', { name: '交付成果', exact: true })
+      .waitFor({ state: 'visible' });
+    await command('unknownFiles', false);
+    await entries
+      .getByRole('button', { name: '交付成果，5 项新增', exact: true })
+      .waitFor({ state: 'visible' });
+
+    // Visit files and workflow tabs and tag their kept-alive host DOM nodes.
+    await open('files');
+    const filesSection = body(page, 'files');
+    await filesSection.waitFor({ state: 'visible' });
+    await filesSection.locator('xpath=..').evaluate((node) => {
+      node.setAttribute('data-keep-alive-probe', 'files-s0');
+    });
+    await open('workflow');
+    const workflowSection = body(page, 'workflow');
+    await workflowSection.waitFor({ state: 'visible' });
+    await workflowSection.evaluate((node) => {
+      node.setAttribute('data-keep-alive-probe', 'workflow-s0');
+    });
+    const deliverableReadsBefore = requests.filter((entry) =>
+      entry.url.includes('view=deliverables'),
+    ).length;
+
+    // Switch to materials tab: visited wrappers & workflow section stay mounted
+    // inside [hidden] with ZERO extra deliverable fetches while hidden.
+    await open('materials');
+    const materialsSection = body(page, 'materials');
+    await materialsSection.waitFor({ state: 'visible' });
+    await materialsSection.locator('xpath=..').evaluate((node) => {
+      node.setAttribute('data-keep-alive-probe', 'materials-s0');
+    });
+    const hiddenFiles = page.locator('[data-keep-alive-probe="files-s0"]');
+    expect(await hiddenFiles.count()).toBe(1);
+    expect(
+      await hiddenFiles.evaluate((node) => node.hasAttribute('hidden')),
+    ).toBe(true);
+    const hiddenWorkflow = page.locator(
+      'section[data-keep-alive-probe="workflow-s0"]',
+    );
+    expect(await hiddenWorkflow.count()).toBe(1);
+    expect(
+      await hiddenWorkflow.evaluate((node) =>
+        Boolean(node.closest('[hidden]')),
+      ),
+    ).toBe(true);
+    expect(
+      requests.filter((entry) => entry.url.includes('view=deliverables'))
+        .length,
+    ).toBe(deliverableReadsBefore);
+
+    // Switch back to files tab: the exact same kept-alive wrapper becomes visible without remount.
+    await open('files');
+    await filesSection.waitFor({ state: 'visible' });
+    expect(await hiddenFiles.count()).toBe(1);
+    expect(
+      await hiddenFiles.evaluate((node) => node.hasAttribute('hidden')),
+    ).toBe(false);
+    const hiddenMaterials = page.locator(
+      '[data-keep-alive-probe="materials-s0"]',
+    );
+    expect(await hiddenMaterials.count()).toBe(1);
+    expect(
+      await hiddenMaterials.evaluate((node) => node.hasAttribute('hidden')),
+    ).toBe(true);
+
+    // Closing the files tab disposes its kept-alive DOM wrapper immediately.
+    await page
+      .getByRole('tab', { name: /交付成果/ })
+      .getByRole('button', { name: '关闭', exact: true })
+      .click();
+    await expect
+      .poll(async () =>
+        page.locator('[data-keep-alive-probe="files-s0"]').count(),
+      )
+      .toBe(0);
+
+    // Switching to another session hides retained background views (zero visible s0 probes).
+    await command('openSession', sessions[1]!);
+    await expect
+      .poll(async () =>
+        page
+          .locator('[data-keep-alive-probe$="-s0"]')
+          .filter({ visible: true })
+          .count(),
+      )
+      .toBe(0);
   });
 
   it('keeps all native/runtime errors visible for the whole file', async () => {

@@ -7,7 +7,6 @@
 .dialogTitle {
   flex: 1;
   min-inline-size: 0;
-  font: var(--ar-font-title);
 }
 
 .dialogBody {

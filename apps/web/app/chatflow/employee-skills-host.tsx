@@ -19,7 +19,11 @@ import type {
   PersonalSkillConfirmResponse,
   PersonalSkillPreviewResponse,
 } from '@allrice/contracts';
-import { Button, Modal } from '@deepseek-ai/dsh-client-ui-primitives';
+import { Button, Dialog, DialogContent } from '@allrice/ui/workbench';
+import {
+  useEmployeeDialogKeyboard,
+  useEmployeeDialogLayer,
+} from './employee-dialog-keyboard';
 import {
   EmployeeSkillApiError,
   confirmEmployeeSkill,
@@ -166,13 +170,22 @@ export interface EmployeeSkillLayer {
   vocationalSource?: VocationalSkillSourceProps;
 }
 
-/** One native modal at a time. The final details host must replace its reader
+/** One workbench modal at a time. The final details host must replace its reader
  * shell with this layer, rather than leave a second focus/Escape owner below. */
 export function EmployeeSkillLayerDialog({
   layer,
 }: {
   layer: EmployeeSkillLayer | null;
 }) {
+  const { ignoreEscape } = useEmployeeDialogKeyboard(
+    Boolean(layer && !layer.vocationalSource),
+  );
+  const popup = useEmployeeDialogLayer(
+    () => {
+      if (layer && !layer.blocked) layer.onBack();
+    },
+    Boolean(layer && !layer.vocationalSource),
+  );
   if (!layer) return null;
   if (layer.vocationalSource)
     return (
@@ -183,18 +196,30 @@ export function EmployeeSkillLayerDialog({
       />
     );
   return (
-    <Modal
+    <Dialog
       key={layer.navigationKey}
       open
-      headless
-      title={layer.title}
-      className={`${css.dialog} ${layer.small ? css.small : ''} ${layer.detail ? css.detailDialog : ''}`}
-      onClose={() => {
-        if (!layer.blocked) layer.onBack();
+      disablePointerDismissal={layer.blocked}
+      onOpenChange={(open, event) => {
+        if (open) return;
+        if (layer.blocked || ignoreEscape(event.reason, event.event)) {
+          event.cancel();
+        } else {
+          layer.onBack();
+        }
       }}
     >
-      {layer.content}
-    </Modal>
+      <DialogContent
+        ref={popup}
+        aria-modal="true"
+        aria-label={layer.title}
+        aria-labelledby={undefined}
+        size={layer.small ? 'compact' : layer.detail ? 'wide' : 'default'}
+        className={layer.small ? css.small : undefined}
+      >
+        {layer.content}
+      </DialogContent>
+    </Dialog>
   );
 }
 
@@ -1078,6 +1103,7 @@ const EmployeeSkillsReader = memo(function EmployeeSkillsReader({
           skill={page.skill}
           canInstall={catalog.current?.canInstall ?? false}
           onBack={back}
+          onClose={navigateHome}
           onUpdate={readOnly ? undefined : openSource}
           onUninstall={
             readOnly ? undefined : (skill) => openRemoval(skill, true)
@@ -1103,6 +1129,7 @@ const EmployeeSkillsReader = memo(function EmployeeSkillsReader({
           skill={skill}
           canInstall={view.status === 'ready' && view.catalog.canInstall}
           onBack={back}
+          onClose={navigateHome}
           onUpdate={readOnly ? undefined : openSource}
           onUninstall={readOnly ? undefined : (item) => openRemoval(item, true)}
           onStart={!readOnly && onStart ? () => void start(skill) : undefined}

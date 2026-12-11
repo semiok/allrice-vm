@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { broadcastAuthEpoch } from '../../lib/d-entry/auth-authority-broadcast';
 import { loginDestination } from '../../lib/portal/login-destination';
 import type { LoginFormElementWithFallback } from './login-fallback-script';
 import { loginFailure, loginUnavailable } from './login-failure';
@@ -61,6 +62,7 @@ export function LoginForm(props: {
       });
       if (response.ok) {
         const result = (await response.json()) as { homePath?: string };
+        broadcastAuthEpoch('login');
         window.location.assign(
           loginDestination(
             new URLSearchParams(window.location.search).get('next'),

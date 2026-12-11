@@ -1,3 +1,4 @@
+import type { EmployeeWorkbenchQueryHub } from './employee-account-workbench';
 import type { VocationalSkillScope } from './employee-vocational-skills-http';
 
 export type VocationalPanelRead =
@@ -7,6 +8,12 @@ export type VocationalPanelRead =
   | 'team-task'
   | 'subagent'
   | 'industry-packs';
+
+export interface VocationalPanelCacheOptions {
+  queryHub?: EmployeeWorkbenchQueryHub;
+  freshMs?: number;
+  lifetimeMs?: number;
+}
 
 export function panelReadStatus(error: unknown) {
   return error instanceof Error &&
@@ -76,10 +83,19 @@ function readKey(
   return JSON.stringify([scopeKey(scope), resource, variant ?? null]);
 }
 
+function employeeResourceEpochKey(
+  employee: string,
+  resource: VocationalPanelRead,
+) {
+  return `${employee}\u0000${resource}`;
+}
+
 type PanelRead = {
   key: string;
   scope: string;
   employee: string;
+  workspaceId: string;
+  employeeInstanceId: string;
   resource: VocationalPanelRead;
   detail?: string;
   controller: AbortController;
@@ -102,11 +118,16 @@ function waitForRead<T>(result: Promise<T>, signal: AbortSignal) {
 /** Lives with the authenticated workbench. Cached projections carry no write
  * authority, and private values never leave this document's memory. */
 export class VocationalPanelCache {
+  readonly freshMs: number;
+  readonly #lifetimeMs: number;
+  readonly #queryHub?: EmployeeWorkbenchQueryHub;
   #entries = new Map<
     string,
     {
       scope: string;
       employee: string;
+      workspaceId: string;
+      employeeInstanceId: string;
       resource: VocationalPanelRead;
       value: unknown;
       receivedAt: number;
@@ -123,6 +144,106 @@ export class VocationalPanelCache {
   #withdrawalRevision = 0;
   #withdrawn = new Set<string>();
   #loginLost = false;
+  #resetEpoch = 0;
+  #resourceEpochs = new Map<VocationalPanelRead, number>();
+  #employeeResourceEpochs = new Map<string, number>();
+  #trackedScopes = new Map<
+    string,
+    { workspaceId: string; employeeInstanceId: string; keys: Set<string> }
+  >();
+
+  constructor(options?: VocationalPanelCacheOptions) {
+    this.#queryHub = options?.queryHub;
+    this.freshMs = options?.freshMs ?? vocationalPanelFreshMs;
+    this.#lifetimeMs = Math.max(
+      options?.lifetimeMs ?? cacheLifetimeMs,
+      this.freshMs * 2,
+    );
+    if (this.#queryHub) {
+      const docSignal = this.#queryHub.document.signal;
+      if (docSignal.aborted) {
+        this.#loginLost = true;
+      } else {
+        let lastAccessVersion = this.#queryHub.document.accessRevision();
+        const stopAccess = this.#queryHub.document.subscribeAccess(() => {
+          const hub = this.#queryHub;
+          if (!hub) return;
+          const nextAccessVersion = hub.document.accessRevision();
+          const accessChanged = nextAccessVersion !== lastAccessVersion;
+          lastAccessVersion = nextAccessVersion;
+          if (hub.document.signal.aborted || hub.document.isDenied({})) {
+            this.#loginLost = true;
+            this.invalidate();
+            this.#revision++;
+            for (const listener of this.#listeners) listener();
+            return;
+          }
+          let purged = false;
+          for (const [key, entry] of this.#entries) {
+            if (
+              hub.document.isDenied({
+                workspaceId: entry.workspaceId,
+                employeeInstanceId: entry.employeeInstanceId,
+                moduleId: 'vocational',
+                scopeKey: entry.scope,
+              })
+            ) {
+              this.#entries.delete(key);
+              purged = true;
+            }
+          }
+          for (const request of this.#requests) {
+            if (
+              hub.document.isDenied({
+                workspaceId: request.workspaceId,
+                employeeInstanceId: request.employeeInstanceId,
+                moduleId: 'vocational',
+                scopeKey: request.scope,
+              })
+            ) {
+              request.discard = true;
+              request.controller.abort();
+              purged = true;
+            }
+          }
+          if (purged || accessChanged) {
+            this.#revision++;
+            for (const listener of this.#listeners) listener();
+          }
+        });
+        docSignal.addEventListener(
+          'abort',
+          () => {
+            stopAccess();
+            this.#loginLost = true;
+            this.reset();
+          },
+          { once: true },
+        );
+        if (typeof window !== 'undefined') {
+          window.addEventListener(
+            'allrice:industry-pack-changed',
+            () => this.invalidate('industry-packs'),
+            { signal: docSignal },
+          );
+        }
+      }
+    }
+  }
+
+  #openQueryScope(scope: VocationalSkillScope) {
+    if (!this.#queryHub || this.#queryHub.document.signal.aborted)
+      return undefined;
+    try {
+      return this.#queryHub.openEmployeeScope(
+        scope.workspaceId,
+        scope.employeeInstanceId,
+        'vocational',
+      );
+    } catch {
+      return undefined;
+    }
+  }
 
   subscribe = (listener: () => void) => {
     this.#listeners.add(listener);
@@ -137,7 +258,11 @@ export class VocationalPanelCache {
   withdrawalRevision = () => this.#withdrawalRevision;
 
   workflowWithdrawn(scope: VocationalSkillScope, detail: string) {
-    return this.#withdrawn.has(JSON.stringify([employeeKey(scope), detail]));
+    const withdrawnKey = JSON.stringify([employeeKey(scope), detail]);
+    if (this.#withdrawn.has(withdrawnKey)) return true;
+    return (
+      this.#queryHub?.document.isWithdrawn('workflow', withdrawnKey) ?? false
+    );
   }
 
   skillsChanged = () => {
@@ -153,26 +278,66 @@ export class VocationalPanelCache {
   };
 
   blocked(scope: VocationalSkillScope) {
-    return (
+    if (
       this.#loginLost ||
       this.#deniedWorkspaces.has(workspaceKey(scope)) ||
       this.#deniedEmployees.has(employeeKey(scope)) ||
       this.#denied.has(scopeKey(scope))
-    );
+    )
+      return true;
+    if (this.#queryHub) {
+      if (this.#queryHub.document.signal.aborted) return true;
+      if (
+        this.#queryHub.document.isDenied({
+          workspaceId: scope.workspaceId,
+          employeeInstanceId: scope.employeeInstanceId,
+          moduleId: 'vocational',
+          scopeKey: scopeKey(scope),
+        })
+      )
+        return true;
+    }
+    return false;
   }
 
   hasReads(scope: VocationalSkillScope) {
-    if (!scope.loginSessionId) return false;
+    if (!scope.loginSessionId || this.blocked(scope)) return false;
     const key = scopeKey(scope);
     for (const entry of this.#entries.values())
       if (
         entry.scope === key &&
-        Date.now() - entry.receivedAt < cacheLifetimeMs
+        Date.now() - entry.receivedAt < this.#lifetimeMs
       )
         return true;
     for (const request of this.#requests)
       if (request.scope === key && !request.controller.signal.aborted)
         return true;
+    const tracked = this.#trackedScopes.get(employeeKey(scope));
+    if (tracked && this.#queryHub) {
+      const queryScope = this.#queryHub.peekEmployeeScope(
+        scope.workspaceId,
+        scope.employeeInstanceId,
+        'vocational',
+      );
+      if (queryScope && !queryScope.signal.aborted) {
+        for (const entryKey of tracked.keys) {
+          let entryScope: unknown;
+          try {
+            const parsed = JSON.parse(entryKey) as unknown;
+            entryScope = Array.isArray(parsed) ? parsed[0] : undefined;
+          } catch {
+            entryScope = undefined;
+          }
+          if (entryScope !== key) continue;
+          const updatedAt = queryScope.getDataUpdatedAt(entryKey);
+          if (
+            updatedAt !== undefined &&
+            Date.now() - updatedAt < this.#lifetimeMs
+          )
+            return true;
+        }
+      }
+    }
     return false;
   }
 
@@ -182,19 +347,76 @@ export class VocationalPanelCache {
     variant?: string,
   ) {
     if (!scope.loginSessionId || this.blocked(scope)) return undefined;
-    const entry = this.#entries.get(readKey(scope, resource, variant));
-    return entry && Date.now() - entry.receivedAt < cacheLifetimeMs
-      ? (entry.value as T)
-      : undefined;
+    const key = readKey(scope, resource, variant);
+    const entry = this.#entries.get(key);
+    if (entry && Date.now() - entry.receivedAt < this.#lifetimeMs)
+      return entry.value as T;
+    const queryScope = this.#queryHub?.peekEmployeeScope(
+      scope.workspaceId,
+      scope.employeeInstanceId,
+      'vocational',
+    );
+    if (queryScope && !queryScope.signal.aborted) {
+      const updatedAt = queryScope.getDataUpdatedAt(key);
+      if (
+        updatedAt !== undefined &&
+        Date.now() - updatedAt < this.#lifetimeMs
+      ) {
+        return queryScope.getData<T>(key);
+      }
+    }
+    return undefined;
   }
 
   invalidate(...resources: VocationalPanelRead[]) {
-    for (const [key, entry] of this.#entries)
-      if (!resources.length || resources.includes(entry.resource))
+    if (!resources.length) {
+      this.#resetEpoch += 1;
+    } else {
+      for (const resource of resources) {
+        this.#resourceEpochs.set(
+          resource,
+          (this.#resourceEpochs.get(resource) ?? 0) + 1,
+        );
+      }
+    }
+    for (const [key, entry] of this.#entries) {
+      if (!resources.length || resources.includes(entry.resource)) {
         this.#entries.delete(key);
+      }
+    }
     for (const request of this.#requests) {
       if (resources.length && !resources.includes(request.resource)) continue;
       request.controller.abort();
+    }
+    if (this.#queryHub && !this.#queryHub.document.signal.aborted) {
+      if (!resources.length) {
+        this.#queryHub.document.evictModule('vocational');
+      } else {
+        for (const key of this.#trackedScopes.values()) {
+          const queryScope = this.#queryHub.peekEmployeeScope(
+            key.workspaceId,
+            key.employeeInstanceId,
+            'vocational',
+          );
+          if (!queryScope || queryScope.signal.aborted) continue;
+          for (const entryKey of [...key.keys]) {
+            let entryResource: unknown;
+            try {
+              const parsed = JSON.parse(entryKey) as unknown;
+              entryResource = Array.isArray(parsed) ? parsed[1] : undefined;
+            } catch {
+              entryResource = undefined;
+            }
+            if (
+              typeof entryResource === 'string' &&
+              resources.includes(entryResource as VocationalPanelRead)
+            ) {
+              void queryScope.evict(entryKey).catch(() => {});
+              key.keys.delete(entryKey);
+            }
+          }
+        }
+      }
     }
   }
 
@@ -204,6 +426,7 @@ export class VocationalPanelCache {
     this.#deniedEmployees.clear();
     this.#deniedWorkspaces.clear();
     this.#withdrawn.clear();
+    this.#trackedScopes.clear();
     this.#revision++;
     for (const listener of this.#listeners) listener();
   }
@@ -214,9 +437,23 @@ export class VocationalPanelCache {
     resource: VocationalPanelRead,
   ) {
     const employee = employeeKey(scope);
-    for (const [key, entry] of this.#entries)
-      if (entry.employee === employee && entry.resource === resource)
+    const epochKey = employeeResourceEpochKey(employee, resource);
+    this.#employeeResourceEpochs.set(
+      epochKey,
+      (this.#employeeResourceEpochs.get(epochKey) ?? 0) + 1,
+    );
+    const queryScope = this.#queryHub?.peekEmployeeScope(
+      scope.workspaceId,
+      scope.employeeInstanceId,
+      'vocational',
+    );
+    for (const [key, entry] of this.#entries) {
+      if (entry.employee === employee && entry.resource === resource) {
         this.#entries.delete(key);
+        if (queryScope && !queryScope.signal.aborted)
+          void queryScope.evict(key).catch(() => {});
+      }
+    }
     for (const request of this.#requests)
       if (
         request.employee === employee &&
@@ -228,7 +465,11 @@ export class VocationalPanelCache {
 
   #withdrawWorkflow(scope: VocationalSkillScope, detail: string) {
     const employee = employeeKey(scope);
-    this.#withdrawn.add(JSON.stringify([employee, detail]));
+    const withdrawnKey = JSON.stringify([employee, detail]);
+    this.#withdrawn.add(withdrawnKey);
+    if (this.#queryHub && !this.#queryHub.document.signal.aborted) {
+      this.#queryHub.document.markWithdrawn('workflow', withdrawnKey);
+    }
     for (const request of this.#requests)
       if (
         request.resource === 'workflows' &&
@@ -257,6 +498,7 @@ export class VocationalPanelCache {
       panelReadStatus(error) === 410
     ) {
       this.#loginLost = true;
+      this.#queryHub?.document.denyScope('login');
       this.reset();
     } else if (
       loss === 'workspace' ||
@@ -264,15 +506,37 @@ export class VocationalPanelCache {
       panelReadStatus(error) === 403
     ) {
       this.invalidate();
-      if (loss === 'workspace') this.#deniedWorkspaces.add(workspaceKey(scope));
-      else if (loss === 'employee')
+      if (loss === 'workspace') {
+        this.#deniedWorkspaces.add(workspaceKey(scope));
+        this.#queryHub?.document.denyScope('workspace', {
+          workspaceId: scope.workspaceId,
+        });
+      } else if (loss === 'employee') {
         this.#deniedEmployees.add(employeeKey(scope));
-      else this.#denied.add(scopeKey(scope));
+        this.#queryHub?.document.denyScope('employee', {
+          workspaceId: scope.workspaceId,
+          employeeInstanceId: scope.employeeInstanceId,
+        });
+      } else {
+        this.#denied.add(scopeKey(scope));
+        this.#queryHub?.document.denyScope('scope', {
+          workspaceId: scope.workspaceId,
+          employeeInstanceId: scope.employeeInstanceId,
+          moduleId: 'vocational',
+          scopeKey: scopeKey(scope),
+        });
+      }
       this.#revision++;
       for (const listener of this.#listeners) listener();
     } else if (resource === 'skills') {
       this.invalidate();
       this.#denied.add(scopeKey(scope));
+      this.#queryHub?.document.denyScope('scope', {
+        workspaceId: scope.workspaceId,
+        employeeInstanceId: scope.employeeInstanceId,
+        moduleId: 'vocational',
+        scopeKey: scopeKey(scope),
+      });
       this.#revision++;
       for (const listener of this.#listeners) listener();
     } else this.invalidate(resource);
@@ -315,7 +579,7 @@ export class VocationalPanelCache {
       if (
         !options?.revalidate &&
         entry &&
-        Date.now() - entry.receivedAt < vocationalPanelFreshMs
+        Date.now() - entry.receivedAt < this.freshMs
       )
         return entry.value as T;
     }
@@ -325,6 +589,8 @@ export class VocationalPanelCache {
       resource,
       detail,
       employee: employeeKey(scope),
+      workspaceId: scope.workspaceId,
+      employeeInstanceId: scope.employeeInstanceId,
       controller: new AbortController(),
       discard: false,
       result: Promise.resolve().then(() =>
@@ -342,6 +608,11 @@ export class VocationalPanelCache {
     store: boolean,
   ) {
     const { key, resource, employee, controller, detail } = request;
+    const capturedResetEpoch = this.#resetEpoch;
+    const capturedResourceEpoch = this.#resourceEpochs.get(resource) ?? 0;
+    const empResKey = employeeResourceEpochKey(employee, resource);
+    const capturedEmployeeResourceEpoch =
+      this.#employeeResourceEpochs.get(empResKey) ?? 0;
     const deadline = AbortSignal.any([
       controller.signal,
       AbortSignal.timeout(8_000),
@@ -350,19 +621,58 @@ export class VocationalPanelCache {
       deadline.throwIfAborted();
       const value = await waitForRead(read(deadline), deadline);
       deadline.throwIfAborted();
-      if (request.discard) throw new DOMException('Superseded', 'AbortError');
+      // Monotonic writeEpoch guard: drop responses superseded by an intervening
+      // write, invalidation, or access-loss eviction (P0-2).
+      if (
+        request.discard ||
+        capturedResetEpoch !== this.#resetEpoch ||
+        capturedResourceEpoch !== (this.#resourceEpochs.get(resource) ?? 0) ||
+        capturedEmployeeResourceEpoch !==
+          (this.#employeeResourceEpochs.get(empResKey) ?? 0) ||
+        this.blocked(scope)
+      )
+        throw new DOMException('Superseded', 'AbortError');
       if (scope.loginSessionId && detail === undefined && store) {
         this.#entries.delete(key);
         this.#entries.set(key, {
           scope: request.scope,
           employee,
+          workspaceId: scope.workspaceId,
+          employeeInstanceId: scope.employeeInstanceId,
           resource,
           value,
           receivedAt: Date.now(),
         });
+        const queryScope = this.#openQueryScope(scope);
+        if (queryScope && !queryScope.signal.aborted) {
+          void queryScope.setData(key, value).catch(() => {});
+          let tracked = this.#trackedScopes.get(employee);
+          if (!tracked) {
+            tracked = {
+              workspaceId: scope.workspaceId,
+              employeeInstanceId: scope.employeeInstanceId,
+              keys: new Set(),
+            };
+            this.#trackedScopes.set(employee, tracked);
+          }
+          tracked.keys.add(key);
+        }
         if (this.#entries.size > maxEntries) {
-          const [oldest] = this.#entries.keys();
-          this.#entries.delete(oldest!);
+          const oldest = this.#entries.entries().next().value;
+          if (oldest) {
+            const [oldestKey, oldestEntry] = oldest;
+            this.#entries.delete(oldestKey);
+            const oldestTracked = this.#trackedScopes.get(oldestEntry.employee);
+            oldestTracked?.keys.delete(oldestKey);
+            const oldestScope = this.#queryHub?.peekEmployeeScope(
+              oldestEntry.workspaceId,
+              oldestEntry.employeeInstanceId,
+              'vocational',
+            );
+            if (oldestScope && !oldestScope.signal.aborted) {
+              void oldestScope.evict(oldestKey).catch(() => {});
+            }
+          }
         }
       }
       return value;
@@ -376,8 +686,16 @@ export class VocationalPanelCache {
         this.forgetEmployeeResource(scope, resource);
         if (resource === 'workflows') this.#withdrawWorkflow(scope, detail);
       } else if (!controller.signal.aborted) {
-        if (!request.discard && !panelReadRetryable(error))
+        if (!request.discard && !panelReadRetryable(error)) {
           this.#entries.delete(key);
+          const queryScope = this.#queryHub?.peekEmployeeScope(
+            scope.workspaceId,
+            scope.employeeInstanceId,
+            'vocational',
+          );
+          if (queryScope && !queryScope.signal.aborted)
+            void queryScope.evict(key).catch(() => {});
+        }
         this.readFailed(scope, resource, error);
       }
       throw error;

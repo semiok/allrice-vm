@@ -1,4 +1,5 @@
 import { expect, it, vi } from 'vitest';
+import { createWorkbenchQueryDocument } from '@allrice/ui/workbench';
 import { MemoryAccessLost, type MemoryList } from './employee-memory-client';
 import {
   createEmployeeMemoryList,
@@ -388,4 +389,194 @@ it('refreshes once when the same root stops and ignores selection changes and ba
   observe({ root: 'b', running: false });
   observe({ root: 'b', running: false });
   expect(completed).toHaveBeenCalledOnce();
+});
+
+it('guards optimistic confirm and remove against stale slow reads via writeEpoch and rolls back on failure (CARBON-REVIEW Mandatory Test #3)', async () => {
+  const controller = new AbortController();
+  const doc = createWorkbenchQueryDocument(
+    {
+      documentGeneration: '00000000-0000-4000-8000-000000000012',
+      organizationId: '00000000-0000-4000-8000-000000000010',
+      personId: '00000000-0000-4000-8000-000000000011',
+    },
+    controller.signal,
+  );
+  const queryScope = doc.openEmployeeScope(
+    {
+      workspaceId: pending.workspaceId,
+      employeeInstanceId: pending.instanceId,
+      moduleId: 'employee',
+    },
+    controller.signal,
+  );
+  try {
+    let resolveSlowRead!: (page: MemoryList) => void;
+    const slowRead = new Promise<MemoryList>((done) => {
+      resolveSlowRead = done;
+    });
+    const list = vi
+      .fn()
+      .mockResolvedValueOnce(pending)
+      .mockReturnValueOnce(slowRead);
+    const source = createEmployeeMemoryList(list, undefined, {
+      queryScope,
+      staleTimeMs: 60_000,
+    });
+    await source.ensure();
+    expect(source.getSnapshot().page?.counts).toMatchObject({
+      active: 0,
+      pending: 1,
+    });
+
+    // Start slow read R1 that will return pre-write stale `pending`.
+    const r1 = source.refresh();
+    // Apply optimistic confirm W1 while R1 is in flight -> bumps writeEpoch immediately.
+    const rollbackConfirm = source.optimisticConfirm(pending.pending[0]!);
+    expect(source.getSnapshot().page?.counts).toMatchObject({
+      active: 1,
+      pending: 0,
+    });
+    expect(source.getSnapshot().page?.active[0]?.id).toBe(
+      pending.pending[0]!.id,
+    );
+
+    // Release slow stale R1 -> must NOT overwrite optimistic state!
+    resolveSlowRead(pending);
+    await r1;
+    expect(source.getSnapshot().page?.counts).toMatchObject({
+      active: 1,
+      pending: 0,
+    });
+
+    // Simulate 500/409 server error -> rollback restores original pending state
+    // AND rolls back the shared queryScope cache.
+    await rollbackConfirm();
+    expect(source.getSnapshot().page?.counts).toMatchObject({
+      active: 0,
+      pending: 1,
+    });
+    expect(source.getSnapshot().page?.pending[0]?.id).toBe(
+      pending.pending[0]!.id,
+    );
+    expect(queryScope.getData<MemoryList>('memory-list')?.counts).toMatchObject(
+      {
+        active: 0,
+        pending: 1,
+      },
+    );
+
+    // Optimistic remove + async rollback restores both snapshot and queryScope.
+    const rollbackRemove = source.optimisticRemove(pending.pending[0]!);
+    expect(source.getSnapshot().page?.counts.pending).toBe(0);
+    expect(source.getSnapshot().page?.pending).toHaveLength(0);
+    await rollbackRemove();
+    expect(source.getSnapshot().page?.counts.pending).toBe(1);
+    expect(source.getSnapshot().page?.pending).toHaveLength(1);
+    expect(queryScope.getData<MemoryList>('memory-list')?.counts.pending).toBe(
+      1,
+    );
+  } finally {
+    controller.abort();
+  }
+});
+
+it('serves 60s SWR without blanking yet still runs prompt afterTurn refresh at 5s to light up the pending red dot (CARBON-REVIEW Mandatory Test #5)', async () => {
+  vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+  const controller = new AbortController();
+  const doc = createWorkbenchQueryDocument(
+    {
+      documentGeneration: '00000000-0000-4000-8000-000000000022',
+      organizationId: '00000000-0000-4000-8000-000000000020',
+      personId: '00000000-0000-4000-8000-000000000021',
+    },
+    controller.signal,
+  );
+  const queryScope = doc.openEmployeeScope(
+    {
+      workspaceId: pending.workspaceId,
+      employeeInstanceId: pending.instanceId,
+      moduleId: 'employee',
+    },
+    controller.signal,
+  );
+  try {
+    const list = vi
+      .fn()
+      .mockResolvedValueOnce(empty)
+      .mockResolvedValueOnce(pending);
+    const source = createEmployeeMemoryList(list, undefined, {
+      queryScope,
+      staleTimeMs: 60_000,
+    });
+    await source.ensure();
+    expect(source.getSnapshot().page?.counts.pending).toBe(0);
+
+    // Within 60s SWR window, reopening hits cache with 0 extra fetches and no blanking.
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(source.ensure()).toBeUndefined();
+    expect(list).toHaveBeenCalledTimes(1);
+    expect(source.getSnapshot().page).toEqual(empty);
+
+    // Turn finishes inside the 60s SWR window -> afterTurn refreshes promptly at 5s!
+    source.afterTurn();
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(list).toHaveBeenCalledTimes(2);
+    expect(source.getSnapshot().page?.counts.pending).toBe(1);
+  } finally {
+    controller.abort();
+    vi.useRealTimers();
+  }
+});
+
+it('clears cached memories at 0ms when cross-module denyScope aborts queryScope and respects aged initialCached timestamps', async () => {
+  vi.useFakeTimers({
+    toFake: ['Date', 'performance', 'setTimeout', 'clearTimeout'],
+  });
+  const controller = new AbortController();
+  const doc = createWorkbenchQueryDocument(
+    {
+      documentGeneration: '00000000-0000-4000-8000-000000000032',
+      organizationId: '00000000-0000-4000-8000-000000000030',
+      personId: '00000000-0000-4000-8000-000000000031',
+    },
+    controller.signal,
+  );
+  const queryScope = doc.openEmployeeScope(
+    {
+      workspaceId: pending.workspaceId,
+      employeeInstanceId: pending.instanceId,
+      moduleId: 'employee',
+    },
+    controller.signal,
+  );
+  try {
+    await queryScope.setData('memory-list', pending);
+    // Advance wall clock beyond 60s SWR threshold before hydrating a new list.
+    await vi.advanceTimersByTimeAsync(70_000);
+    const list = vi.fn().mockResolvedValue(empty);
+    const source = createEmployeeMemoryList(list, undefined, {
+      queryScope,
+      staleTimeMs: 60_000,
+    });
+    // Aged initial cache renders immediately without blanking, yet triggers SWR on ensure().
+    expect(source.getSnapshot().page?.counts.pending).toBe(1);
+    await source.ensure();
+    expect(list).toHaveBeenCalledTimes(1);
+    expect(source.getSnapshot().page?.counts.pending).toBe(0);
+
+    // Cross-module employee denial aborts queryScope -> clears snapshot at 0ms.
+    const notified = vi.fn();
+    source.subscribe(notified);
+    const revBefore = source.getSnapshot().accessRevision;
+    doc.denyScope('employee', {
+      workspaceId: pending.workspaceId,
+      employeeInstanceId: pending.instanceId,
+    });
+    expect(source.getSnapshot().page).toBeNull();
+    expect(source.getSnapshot().accessRevision).toBe(revBefore + 1);
+    expect(notified).toHaveBeenCalled();
+  } finally {
+    controller.abort();
+    vi.useRealTimers();
+  }
 });

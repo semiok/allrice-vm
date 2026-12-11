@@ -207,9 +207,7 @@ export function EmployeeCreateDialog({
         >
           <DialogHeader className={createCss.header}>
             <div>
-              <DialogTitle className={createCss.title}>
-                创建 AI 员工
-              </DialogTitle>
+              <DialogTitle>创建 AI 员工</DialogTitle>
               <DialogDescription>
                 员工由人设、技能、工作场景、插件、记忆五部分组成
               </DialogDescription>
