@@ -13,6 +13,7 @@ import {
   afterAll,
   afterEach,
   beforeAll,
+  beforeEach,
   describe,
   expect,
   it,
@@ -36,6 +37,7 @@ import * as data from '../data.ts';
 import * as browserWriter from './personal-skill-browser.ts';
 import * as panelAccess from '../employee-panels-access.ts';
 import { updateDEntryReleasePolicy } from '../d-entry-release-policy.ts';
+import { seedLegacy3xRolloutPolicy } from '../d-entry-release-policy.fixture.ts';
 import { loadPlatformContentCatalog } from '../platform-content/catalog.ts';
 import { synchronizePlatformContent } from '../platform-content/sync.ts';
 import { previewPersonalSkillUpdateTarget } from './personal-skill-versions.ts';
@@ -108,6 +110,7 @@ suite('browser Skill source preview and confirmation', () => {
   let riceId: string;
   beforeAll(async () => {
     f = await createRuntimeFixtureDatabase();
+    await seedLegacy3xRolloutPolicy(f.db);
     vi.spyOn(client, 'getDatabase').mockReturnValue(f.db);
     browser.storage = runtimeFixtureStorage(f.db);
     const p = await principal();
@@ -130,6 +133,9 @@ suite('browser Skill source preview and confirmation', () => {
     await source.preview(riceId);
     expect((await source.publish(riceId)).valid).toBe(true);
   }, 120000);
+  beforeEach(async () => {
+    await seedLegacy3xRolloutPolicy(f.db);
+  });
   afterEach(() => {
     vi.unstubAllGlobals();
     browser.context = null;

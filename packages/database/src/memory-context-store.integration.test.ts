@@ -33,6 +33,7 @@ import {
 import { MemoryContextError } from './run-memory-context.ts';
 import { MemoryRuntimeModuleOriginSchema } from './memory-runtime-binding.ts';
 import { createRuntimeFixtureDatabase } from './runtime.fixture.ts';
+import { seedLegacy3xRolloutPolicy } from './d-entry-release-policy.fixture.ts';
 import { assertRuntimeFixtureDatabase } from './runtime-fixture-database.ts';
 import { runtimePolicyDigest } from './runtime-policy-digest.ts';
 import {
@@ -71,6 +72,7 @@ suite(
     let database: Awaited<ReturnType<typeof createRuntimeFixtureDatabase>>;
     beforeAll(async () => {
       database = await createRuntimeFixtureDatabase();
+      await seedLegacy3xRolloutPolicy(database.db);
       vi.spyOn(client, 'getDatabase').mockReturnValue(database.db);
     }, 120000);
     afterAll(async () => {

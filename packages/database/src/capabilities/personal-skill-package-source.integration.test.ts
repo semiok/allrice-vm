@@ -13,6 +13,7 @@ import {
   vi,
 } from 'vitest';
 import { createRuntimeFixtureDatabase } from '../runtime.fixture.ts';
+import { seedLegacy3xRolloutPolicy } from '../d-entry-release-policy.fixture.ts';
 import { createEmployeeAdministrationFixture } from '../employee-administration.fixture.ts';
 import { authenticateSession, createSession } from '../identity.ts';
 import { getEmployeeWorkspace } from '../workspace/service.ts';
@@ -79,6 +80,7 @@ suite(
     }
     beforeAll(async () => {
       f = await createRuntimeFixtureDatabase({ ownSchemaOnly: true });
+      await seedLegacy3xRolloutPolicy(f.db);
       client.db = f.db;
       host = await setup();
     }, 120000);

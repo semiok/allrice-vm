@@ -2,6 +2,7 @@ import { skillSourceErrorHeader } from '@allrice/contracts';
 import { createHash, randomUUID } from 'node:crypto';
 import {
   beforeAll,
+  beforeEach,
   afterAll,
   afterEach,
   describe,
@@ -21,6 +22,7 @@ import {
 import { createFileArchive } from '@allrice/file-archives';
 import * as client from '../core/client.ts';
 import { createRuntimeFixtureDatabase } from '../runtime.fixture.ts';
+import { seedLegacy3xRolloutPolicy } from '../d-entry-release-policy.fixture.ts';
 import { createEmployeeAdministrationFixture } from '../employee-administration.fixture.ts';
 import {
   ensureBootstrapPortalPrincipal,
@@ -98,6 +100,7 @@ suite('browser exact Workflow source confirmation', () => {
   }
   beforeAll(async () => {
     f = await createRuntimeFixtureDatabase();
+    await seedLegacy3xRolloutPolicy(f.db);
     vi.spyOn(client, 'getDatabase').mockReturnValue(f.db);
     const p = await principal();
     admin = p.context;
@@ -122,6 +125,9 @@ suite('browser exact Workflow source confirmation', () => {
     await publication.preview(riceId);
     expect((await publication.publish(riceId)).valid).toBe(true);
   }, 120000);
+  beforeEach(async () => {
+    await seedLegacy3xRolloutPolicy(f.db);
+  });
   afterEach(() => {
     vi.unstubAllGlobals();
     browser.context = null;

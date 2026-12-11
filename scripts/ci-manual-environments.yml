@@ -141,6 +141,7 @@ files:
     - packages/dsh-web-composition/tests/employee-account-workbench.browser.test.ts
     - apps/web/lib/d-entry/employee-panels-http.integration.test.ts
     - apps/web/app/chatflow/candidate-memory.browser.test.ts
+    - apps/web/app/chatflow/default-4-2-entry.browser.test.ts
     - apps/web/app/chatflow/reference-library.browser.test.ts
     - apps/web/app/chatflow/reference-publication-dialog.browser.test.ts
     - apps/web/app/chatflow/work-automation.browser.test.ts

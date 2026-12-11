@@ -3,6 +3,7 @@ import { beforeAll, afterAll, describe, expect, it, vi } from 'vitest';
 import type { RequestContext } from '@allrice/contracts';
 import * as client from './core/client.ts';
 import { createRuntimeFixtureDatabase } from './runtime.fixture.ts';
+import { seedLegacy3xRolloutPolicy } from './d-entry-release-policy.fixture.ts';
 import {
   ensureBootstrapPortalPrincipal,
   createSession,
@@ -74,6 +75,7 @@ suite('private publication canonical queue and authority boundaries', () => {
   };
   beforeAll(async () => {
     f = await createRuntimeFixtureDatabase();
+    await seedLegacy3xRolloutPolicy(f.db);
     vi.spyOn(client, 'getDatabase').mockReturnValue(f.db);
     vi.stubEnv(
       'ALLRICE_PLATFORM_ADMIN_EMAILS',

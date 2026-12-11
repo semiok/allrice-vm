@@ -9,6 +9,7 @@ import {
   afterAll,
   afterEach,
   beforeAll,
+  beforeEach,
   describe,
   expect,
   it,
@@ -68,6 +69,7 @@ import {
   updateEmployeeStatus,
 } from './employees/employeehub.ts';
 import { createRuntimeFixtureDatabase } from './runtime.fixture.ts';
+import { seedLegacy3xRolloutPolicy } from './d-entry-release-policy.fixture.ts';
 import {
   createChatSession,
   ensureDefaultEmployee,
@@ -160,6 +162,7 @@ suite(
     beforeAll(async () => {
       vi.stubEnv('ALLRICE_ASSISTANTS_ENABLED', '1');
       database = await createRuntimeFixtureDatabase();
+      await seedLegacy3xRolloutPolicy(database.db);
       vi.spyOn(client, 'getDatabase').mockReturnValue(database.db);
       await database.db`create table memory_runtime_owner_contract_fixture(
       id uuid primary key,owner_id uuid not null,allowed boolean not null default true,
@@ -200,6 +203,9 @@ suite(
       await database.db`create trigger memory_runtime_contract_context_gate before update on allrice_employee_memory_contexts
       for each row execute function memory_runtime_contract_context_gate()`;
     }, 120000);
+    beforeEach(async () => {
+      await seedLegacy3xRolloutPolicy(database.db);
+    });
     afterEach(async () => {
       for (const releaseGate of releases.splice(0)) releaseGate();
       await Promise.allSettled(pending.splice(0));

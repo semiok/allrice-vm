@@ -251,15 +251,45 @@ integration('MET-288 live administration HTTP contract', () => {
 
   it('publishes one pair and returns the exact committed audit receipt; denies stale and invalid changes', async () => {
     const org = selected().organizationId;
+    // Default policy (unpublished) admits all organization members to 4.0/4.2.
+    expect(await (await rolloutRead(operator.token)).json()).toEqual({
+      ...selected(),
+      enabled: true,
+      revision: 'unpublished',
+    });
+    expect(
+      (
+        await rolloutWrite(operator.token, {
+          ...selected(),
+          enabled: false,
+          expectedRevision: 'unpublished',
+        })
+      ).status,
+    ).toBe(403);
+    // Explicitly publish a 3.x scoped policy to verify per-person toggle, CAS and audit receipt.
+    cookie.token = operator.token;
+    const legacySeedResponse = await replaceRollout(
+      new Request(api + '/d-entry-release-policy', {
+        method: 'PUT',
+        headers: { origin, 'content-type': 'application/json' },
+        body: JSON.stringify({
+          revision: 'unpublished',
+          defaultGeneration: '3.x',
+          selections: [],
+        }),
+      }),
+    );
+    expect(legacySeedResponse.status).toBe(200);
+    const legacySeed = await legacySeedResponse.json();
     const input = {
       ...selected(),
       enabled: true,
-      expectedRevision: 'unpublished',
+      expectedRevision: legacySeed.revision,
     };
     expect(await (await rolloutRead(operator.token)).json()).toEqual({
       ...selected(),
       enabled: false,
-      revision: 'unpublished',
+      revision: legacySeed.revision,
     });
     expect((await rolloutWrite(manager.token, input)).status).toBe(403);
     expect(
@@ -307,7 +337,7 @@ integration('MET-288 live administration HTTP contract', () => {
       request_id: expect.any(String),
       action: 'd_entry_release.person.update',
       metadata: {
-        previousRevision: 'unpublished',
+        previousRevision: legacySeed.revision,
         revision: result.revision,
         previousEnabled: false,
         enabled: true,
@@ -320,7 +350,7 @@ integration('MET-288 live administration HTTP contract', () => {
         method: 'PUT',
         headers: { origin, 'content-type': 'application/json' },
         body: JSON.stringify({
-          revision: 'unpublished',
+          revision: legacySeed.revision,
           defaultGeneration: '3.x',
           selections: [],
         }),
@@ -712,7 +742,7 @@ integration('MET-288 live administration HTTP contract', () => {
     const first = await read.json();
     expect(first).toEqual({
       revision: expect.stringMatching(/^repair:[a-f0-9]{64}$/),
-      defaultGeneration: '3.x',
+      defaultGeneration: '4.0',
       selections: [],
     });
     await corrupt('{"private":"PRIVATE_ROLLOUT","integer":9007199254740993}');

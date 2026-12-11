@@ -39,7 +39,15 @@ import {
 } from './native-web-roster.ts';
 import { randomUUID } from 'node:crypto';
 
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import {
+  afterAll,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from 'vitest';
 import {
   dEntryEmployeeAgentPresetId,
   DefaultPartnerProfile,
@@ -58,6 +66,7 @@ import { updateEmployeeRelease } from './employee-quality.ts';
 import * as folderTriggers from '../folder-triggers.ts';
 import { lockSchedulePrincipal } from '../native-schedule-authority.ts';
 import { createRuntimeFixtureDatabase } from '../runtime.fixture.ts';
+import { seedLegacy3xRolloutPolicy } from '../d-entry-release-policy.fixture.ts';
 import { readPersonVmEmployeeInstructions } from '../capabilities/person-vm-scheduled-wake.ts';
 import { dEntryReleasePolicyKey } from '../d-entry-release-policy.ts';
 import { createDEntryAccountHostStore } from '../d-entry-account-host.ts';
@@ -144,8 +153,12 @@ suite('MET179 employee instances (isolated PostgreSQL; no model)', () => {
     vi.stubEnv('ALLRICE_DSH_NEW_ROOT_ARTIFACT_ID', 'sha256:' + 'a'.repeat(64));
     vi.stubEnv('ALLRICE_DSH_NATIVE_ARTIFACT_ID', 'sha256:' + 'a'.repeat(64));
     fixture = await createRuntimeFixtureDatabase();
+    await seedLegacy3xRolloutPolicy(fixture.db);
     vi.spyOn(client, 'getDatabase').mockReturnValue(fixture.db);
   }, 120000);
+  beforeEach(async () => {
+    await seedLegacy3xRolloutPolicy(fixture.db);
+  });
   afterAll(async () => {
     vi.restoreAllMocks();
     vi.unstubAllEnvs();

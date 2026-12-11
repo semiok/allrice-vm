@@ -7,6 +7,8 @@ import { EmployeeAccessBusyError } from './employee-access-cancellation.ts';
 import { EmployeeInstanceError } from './employee-instances.ts';
 import {
   readNativeWebEmployeeIds,
+  readNativeWebEmployeeIdsBatch,
+  rosterOwnerKey,
   type NativeWebCapacityEntry,
 } from './native-web-roster.ts';
 
@@ -42,6 +44,7 @@ async function lockPeople(tx: Tx, targets: readonly Owner[]) {
 }
 
 type VmCapacityRow = {
+  person_id: string;
   organization_id: string;
   phase: string;
   lease_owner: string | null;
@@ -67,11 +70,72 @@ async function readVm(
   try {
     const [row] = await tx<
       VmCapacityRow[]
-    >`select organization_id,phase,lease_owner,verified_web_slot_capacity
+    >`select person_id,organization_id,phase,lease_owner,verified_web_slot_capacity
       from person_virtual_machines where person_id=${personId} ${lock ? tx`for share nowait` : tx``}`;
     return row;
   } catch (error) {
     rethrowLockError(error);
+  }
+}
+
+async function readVms(
+  tx: Tx,
+  personIds: readonly string[],
+  lock = true,
+): Promise<Map<string, VmCapacityRow>> {
+  const unique = [...new Set(personIds.map((id) => id.toLowerCase()))].sort();
+  if (!unique.length) return new Map();
+  try {
+    const rows = await tx<VmCapacityRow[]>`
+      select person_id,organization_id,phase,lease_owner,verified_web_slot_capacity
+      from person_virtual_machines
+      where person_id=any(${tx.array(unique)}::uuid[])
+      order by person_id ${lock ? tx`for share nowait` : tx``}`;
+    return new Map(rows.map((row) => [row.person_id.toLowerCase(), row]));
+  } catch (error) {
+    rethrowLockError(error);
+  }
+}
+
+async function assertCapacities(
+  tx: Tx,
+  items: readonly { owner: Owner; after: number }[],
+  enrolling: boolean,
+) {
+  if (!items.length) return;
+  const personIds = items.map(({ owner }) => owner.personId.toLowerCase());
+  const vms = await readVms(tx, personIds);
+  if (enrolling) {
+    const missing = [...new Set(personIds)].filter((id) => !vms.has(id)).sort();
+    if (missing.length) {
+      // An empty row is not a fence against the first physical owner. Never
+      // wait on the VM lock while holding the user row needed by its roster.
+      const locks = await tx<{ locked: boolean }[]>`
+        select pg_try_advisory_xact_lock_shared(
+          hashtextextended('person-vm:' || id::text, 0)
+        ) as locked
+        from unnest(${tx.array(missing)}::uuid[]) as id
+        order by id`;
+      if (
+        locks.length !== missing.length ||
+        locks.some((r) => r.locked !== true)
+      )
+        refuseRoster(new EmployeeAccessBusyError());
+      for (const [id, row] of await readVms(tx, missing)) vms.set(id, row);
+    }
+  }
+  let defaultSlots: number | undefined;
+  const readDefaultSlots = async () =>
+    (defaultSlots ??= await readServicePersonVmEmployeePortSlots());
+  for (const { owner, after } of items) {
+    const refusal = await nativeWebCapacityRefusal(
+      vms.get(owner.personId.toLowerCase()),
+      owner,
+      after,
+      enrolling,
+      readDefaultSlots,
+    );
+    if (refusal) refuseRoster(refusal);
   }
 }
 
@@ -81,17 +145,7 @@ async function assertCapacity(
   after: number,
   enrolling: boolean,
 ) {
-  let vm = await readVm(tx, owner.personId);
-  if (!vm && enrolling) {
-    // An empty row is not a fence against the first physical owner. Never
-    // wait on the VM lock while holding the user row needed by its roster.
-    const [claim] = await tx`select pg_try_advisory_xact_lock_shared(
-      hashtextextended(${'person-vm:' + owner.personId},0)) as locked`;
-    if (claim?.locked !== true) refuseRoster(new EmployeeAccessBusyError());
-    vm = await readVm(tx, owner.personId);
-  }
-  const refusal = await nativeWebCapacityRefusal(vm, owner, after, enrolling);
-  if (refusal) refuseRoster(refusal);
+  await assertCapacities(tx, [{ owner, after }], enrolling);
 }
 
 async function nativeWebCapacityRefusal(
@@ -99,6 +153,7 @@ async function nativeWebCapacityRefusal(
   owner: Owner,
   after: number,
   enrolling: boolean,
+  readDefaultSlots: () => Promise<number> = readServicePersonVmEmployeePortSlots,
 ) {
   if (vm && vm.organization_id !== owner.organizationId) {
     if (enrolling) return new DataAccessError('authorization_denied');
@@ -114,9 +169,7 @@ async function nativeWebCapacityRefusal(
       'employee_port_slots_full',
       '当前工作台还没确认停机，停机后可以创建更多员工。',
     );
-  const capacity =
-    vm?.verified_web_slot_capacity ??
-    (await readServicePersonVmEmployeePortSlots());
+  const capacity = vm?.verified_web_slot_capacity ?? (await readDefaultSlots());
   if (after > capacity)
     return new EmployeeInstanceError(
       'employee_port_slots_full',
@@ -237,12 +290,15 @@ export async function captureNativeWebRosterChange(
   // A membership becoming writable must share the account row fence even
   // when the account is currently disabled and the visible roster is empty.
   if (options.lockBeforeRead) await lockPeople(tx, targets);
-  const readRoster = (owner: Owner) =>
-    readNativeWebEmployeeIds(tx, owner, options.whenEnabled);
-  type Roster = Awaited<ReturnType<typeof readRoster>>;
-  const previous: { owner: Owner; ids: Roster }[] = [];
-  for (const owner of targets)
-    previous.push({ owner, ids: await readRoster(owner) });
+  const previousMap = await readNativeWebEmployeeIdsBatch(
+    tx,
+    targets,
+    options.whenEnabled,
+  );
+  const previous = targets.map((owner) => ({
+    owner,
+    ids: previousMap.get(rosterOwnerKey(owner)) ?? new Map(),
+  }));
   return async (changed?: {
     assignmentIds?: ReadonlySet<string>;
     employeeId?: string;
@@ -250,6 +306,12 @@ export async function captureNativeWebRosterChange(
   }) => {
     if (changed?.assignmentIds?.size === 0 && !changed.grantedPeople?.size)
       return;
+    if (!previous.length) return;
+    const afterMap = await readNativeWebEmployeeIdsBatch(
+      tx,
+      targets,
+      options.whenEnabled,
+    );
     const additions = [];
     for (const { owner, ids } of previous) {
       const wasAdded = (entry: NativeWebCapacityEntry, id: string) =>
@@ -262,11 +324,10 @@ export async function captureNativeWebRosterChange(
       // A new or reactivated assignment is a grant even if the target
       // cannot currently log in. Check its physical owner and legacy phase.
       const granted = changed?.grantedPeople?.has(owner.personId) === true;
+      const afterEntries = afterMap.get(rosterOwnerKey(owner)) ?? new Map();
       if (
         granted ||
-        [...(await readRoster(owner))].some(([id, entry]) =>
-          wasAdded(entry, id),
-        )
+        [...afterEntries].some(([id, entry]) => wasAdded(entry, id))
       )
         additions.push({ owner, wasAdded, granted });
     }
@@ -277,16 +338,18 @@ export async function captureNativeWebRosterChange(
         tx,
         additions.map(({ owner }) => owner),
       );
+    const currentMap = await readNativeWebEmployeeIdsBatch(
+      tx,
+      additions.map(({ owner }) => owner),
+      options.whenEnabled,
+    );
+    const capacityChecks: { owner: Owner; after: number }[] = [];
     for (const { owner, wasAdded, granted } of additions) {
-      const current = await readRoster(owner);
+      const current = currentMap.get(rosterOwnerKey(owner)) ?? new Map();
       if (granted || [...current].some(([id, entry]) => wasAdded(entry, id)))
-        await assertCapacity(
-          tx,
-          owner,
-          current.size,
-          options.enrolling !== false,
-        );
+        capacityChecks.push({ owner, after: current.size });
     }
+    await assertCapacities(tx, capacityChecks, options.enrolling !== false);
   };
 }
 
@@ -305,12 +368,12 @@ export async function assertNativeWebRolloutCapacity(
   let targets: Owner[];
   if (next.defaultGeneration === '4.0') {
     const rows = await tx<{ organization_id: string; user_id: string }[]>`
-      select distinct a.organization_id, a.user_id
-      from allrice_employee_assignments a
+      select distinct m.organization_id, m.user_id
+      from allrice_memberships m
       join allrice_organizations o
-        on o.id=a.organization_id and o.archived_at is null and o.slug<>'allrice-platform'
-      where a.active
-      order by a.organization_id, a.user_id`;
+        on o.id=m.organization_id and o.archived_at is null and o.slug<>'allrice-platform'
+      where m.active and m.role in ('admin','member')
+      order by m.organization_id, m.user_id`;
     targets = rows
       .map(({ organization_id, user_id }) => ({
         organizationId: organization_id.toLowerCase(),
@@ -326,9 +389,14 @@ export async function assertNativeWebRolloutCapacity(
         !selections.has(`${organizationId}:${personId}`),
     );
   }
+  if (!targets.length) return;
   await lockPeople(tx, targets);
-  for (const owner of targets) {
-    const count = (await readNativeWebEmployeeIds(tx, owner, true)).size;
-    if (count) await assertCapacity(tx, owner, count, false);
-  }
+  const rosters = await readNativeWebEmployeeIdsBatch(tx, targets, true);
+  const checks = targets
+    .map((owner) => ({
+      owner,
+      after: rosters.get(rosterOwnerKey(owner))?.size ?? 0,
+    }))
+    .filter(({ after }) => after > 0);
+  await assertCapacities(tx, checks, false);
 }

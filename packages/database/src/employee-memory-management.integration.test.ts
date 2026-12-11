@@ -19,6 +19,7 @@ import {
   getPersonalEmployeeMemorySource,
 } from './employee-memory-management.ts';
 import { createRuntimeFixtureDatabase } from './runtime.fixture.ts';
+import { seedLegacy3xRolloutPolicy } from './d-entry-release-policy.fixture.ts';
 import { createRunAuthorityFixture } from './run-authority.fixture.ts';
 import {
   authenticateSession,
@@ -66,6 +67,7 @@ suite(
     let admin: RequestContext;
     beforeAll(async () => {
       fixture = await createRuntimeFixtureDatabase();
+      await seedLegacy3xRolloutPolicy(fixture.db);
       vi.spyOn(client, 'getDatabase').mockReturnValue(fixture.db);
       // Follow the existing cross-Web route integration seam: runtime-load real
       // handlers while Web's own bundler typecheck remains responsible for them.

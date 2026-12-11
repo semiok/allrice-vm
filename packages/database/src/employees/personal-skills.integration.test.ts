@@ -14,6 +14,7 @@ import {
   createRuntimeFixtureDatabase,
   runtimeFixtureStorage,
 } from '../runtime.fixture.ts';
+import { seedLegacy3xRolloutPolicy } from '../d-entry-release-policy.fixture.ts';
 import { createEmployeeAdministrationFixture } from '../employee-administration.fixture.ts';
 import {
   authenticateSession,
@@ -75,6 +76,7 @@ suite(
     let f: Awaited<ReturnType<typeof createRuntimeFixtureDatabase>>;
     beforeAll(async () => {
       f = await createRuntimeFixtureDatabase();
+      await seedLegacy3xRolloutPolicy(f.db);
       vi.spyOn(client, 'getDatabase').mockReturnValue(f.db);
       await synchronizePlatformContent(await loadPlatformContentCatalog());
     }, 120000);

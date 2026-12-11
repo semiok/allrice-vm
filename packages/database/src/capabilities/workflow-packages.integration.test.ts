@@ -20,6 +20,7 @@ import {
   runtimeFixtureStorage,
   createRuntimeFixtureDatabase,
 } from '../runtime.fixture.ts';
+import { seedLegacy3xRolloutPolicy } from '../d-entry-release-policy.fixture.ts';
 import {
   authenticateSession,
   createSession,
@@ -66,6 +67,7 @@ suite(
     let fixture: Awaited<ReturnType<typeof createRuntimeFixtureDatabase>>;
     beforeAll(async () => {
       fixture = await createRuntimeFixtureDatabase();
+      await seedLegacy3xRolloutPolicy(fixture.db);
       // Substitute only the connection destination. Every repository query,
       // trigger, constraint and transaction below runs on real PostgreSQL.
       vi.spyOn(client, 'getDatabase').mockReturnValue(fixture.db);

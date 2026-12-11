@@ -32,6 +32,7 @@ import {
   getEmployeeWorkspace,
   ensureDefaultEmployee,
 } from './workspace/service.ts';
+import { withLegacy3xRolloutPolicy } from './d-entry-release-policy.fixture.ts';
 
 const suite =
   process.env.ALLRICE_RUN_DB_INTEGRATION === '1'
@@ -261,7 +262,9 @@ suite('P18 exact package publication authority with real PostgreSQL', () => {
     });
     if (!context) throw Error('Synthetic publication login failed');
     // Preserve an explicitly pre-existing legacy employee; managed workspaces no longer create one on read.
-    await ensureDefaultEmployee(context, f.workspaceId);
+    await withLegacy3xRolloutPolicy(db, () =>
+      ensureDefaultEmployee(context, f.workspaceId),
+    );
     await f.preview();
     expect((await f.publish()).valid).toBe(true);
     const [assignment] =

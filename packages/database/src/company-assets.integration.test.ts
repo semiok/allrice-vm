@@ -11,6 +11,7 @@ import {
   createRuntimeFixtureDatabase,
   runtimeFixtureStorage,
 } from './runtime.fixture.ts';
+import { seedLegacy3xRolloutPolicy } from './d-entry-release-policy.fixture.ts';
 import { tenantValidationFixture } from './tenant-validation.fixture.ts';
 import {
   ensureBootstrapPortalPrincipal,
@@ -76,6 +77,7 @@ suite(
     beforeAll(async () => {
       vi.stubEnv('ALLRICE_ASSISTANTS_ENABLED', '1');
       f = await createRuntimeFixtureDatabase();
+      await seedLegacy3xRolloutPolicy(f.db);
       vi.spyOn(client, 'getDatabase').mockReturnValue(f.db);
       const p = await ensureBootstrapPortalPrincipal(
         {

@@ -32,6 +32,7 @@ import {
   createRuntimeFixtureDatabase,
   runtimeFixtureStorage,
 } from '../runtime.fixture.ts';
+import { seedLegacy3xRolloutPolicy } from '../d-entry-release-policy.fixture.ts';
 import { requireContentMaintenance } from '../content-maintenance.ts';
 import { getEmployeeInstance } from '../employees/employee-instances.ts';
 import { resolveEmployeeContentSource } from '../employees/employee-content-sources.ts';
@@ -80,6 +81,7 @@ suite('host caller transaction bindings with original SQL owners', () => {
   beforeAll(async () => {
     vi.stubEnv('ALLRICE_ASSISTANTS_ENABLED', '1');
     f = await createRuntimeFixtureDatabase();
+    await seedLegacy3xRolloutPolicy(f.db);
     vi.spyOn(client, 'getDatabase').mockReturnValue(f.db);
     const person = await ensureBootstrapPortalPrincipal(
       {

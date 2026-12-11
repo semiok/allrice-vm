@@ -38,6 +38,7 @@ import {
   createRuntimeFixtureDatabase,
   runtimeFixtureStorage,
 } from '../runtime.fixture.ts';
+import { seedLegacy3xRolloutPolicy } from '../d-entry-release-policy.fixture.ts';
 import { createEmployeeAdministrationFixture } from '../employee-administration.fixture.ts';
 import {
   authenticateSession,
@@ -141,6 +142,7 @@ suite(
       >;
     beforeAll(async () => {
       f = await createRuntimeFixtureDatabase();
+      await seedLegacy3xRolloutPolicy(f.db);
       vi.spyOn(client, 'getDatabase').mockReturnValue(f.db);
       const p = await ensureBootstrapPortalPrincipal({
         organizationSlug: 'allrice-platform',

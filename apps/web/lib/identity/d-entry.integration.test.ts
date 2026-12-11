@@ -2132,7 +2132,7 @@ suite(
         policyRevision: 'unpublished',
       });
     });
-    it('uses shared platform publication, defaults off, and never manufactures a 4.0 root pin or fallback', async () => {
+    it('uses shared platform publication, defaults to 4.0, and never manufactures a 4.0 root pin or fallback', async () => {
       const f = await setup();
       const thread = await four(f);
       const selection = { ...f.selection, threadId: thread.id };
@@ -2143,21 +2143,22 @@ suite(
       };
       expect(await readDEntryReleasePolicy()).toEqual({
         revision: 'unpublished',
-        defaultGeneration: '3.x',
+        defaultGeneration: '4.0',
         selections: [],
       });
-      expect((await POST(request(f, true, selection))).status).toBe(403);
+      // Default 4.0 admits the 4.0 thread immediately; without a live native owner it fails closed with 503.
+      expect((await POST(request(f, true, selection))).status).toBe(503);
       await expect(
         updateDEntryReleasePolicy(f.context, policy),
       ).rejects.toMatchObject({ code: 'authorization_denied' });
       await authorizeFixturePlatformAdministrator(fixture.db, f.user);
       try {
-        await expect(
-          updateDEntryReleasePolicy(f.context, {
-            ...policy,
-            defaultGeneration: '4.0',
-          }),
-        ).rejects.toMatchObject({ code: 'authorization_denied' });
+        const publishedDefault = await updateDEntryReleasePolicy(f.context, {
+          ...policy,
+          defaultGeneration: '4.0',
+          selections: [],
+        });
+        expect(publishedDefault.defaultGeneration).toBe('4.0');
         const published = await updateDEntryReleasePolicy(f.context, policy);
         expect(published.revision).not.toBe(policy.revision);
         expect(await readDEntryReleasePolicy()).toEqual(published);
@@ -2657,6 +2658,14 @@ suite(
       await authorizeFixturePlatformAdministrator(fixture.db, f.user);
       cookie.token = login.token;
       try {
+        // Default 4.0 admits organization members without allowlist registration.
+        expect(await isDEntryPersonReleased(owner)).toBe(true);
+        // Explicitly test legacy 3.x gate denial before opting in the owner.
+        await updateDEntryReleasePolicy(f.context, {
+          revision: 'legacy-3x-off',
+          defaultGeneration: '3.x',
+          selections: [],
+        });
         expect(await isDEntryPersonReleased(owner)).toBe(false);
         expect((await create()).status).toBe(403);
         const initial = {
@@ -3240,6 +3249,11 @@ suite(
         const source = await secondAssignmentSource(f);
         await authorizeFixturePlatformAdministrator(fixture.db, admin.user);
         await clearPublished();
+        const baseline3x = await updateDEntryReleasePolicy(admin.context, {
+          revision: 'legacy-3x-capacity-gate',
+          defaultGeneration: '3.x',
+          selections: [],
+        });
         const configured = vi
           .spyOn(serviceBuild, 'readServicePersonVmEmployeePortSlots')
           .mockResolvedValue(1);
@@ -3276,12 +3290,13 @@ suite(
             error: { code: 'QUOTA_EXCEEDED', message: '每人最多 1 个员工' },
           });
           expect((await readDEntryReleasePolicy()).revision).toBe(
-            'unpublished',
+            baseline3x.revision,
           );
           expect(configured).toHaveBeenCalledOnce();
           expect(
             await fixture.db`select id from allrice_audit_events
-          where actor_id=${admin.user} and action in ('d_entry_release.update','d_entry_release.person.update')`,
+          where actor_id=${admin.user} and action in ('d_entry_release.update','d_entry_release.person.update')
+            and metadata->>'revision' <> ${baseline3x.revision}`,
           ).toEqual([]);
           expect(
             await fixture.db`select i.id from allrice_employee_instances i
@@ -5032,10 +5047,17 @@ suite(
       const rows =
         () => fixture.db`select id,execution_generation,native_root_origin,d_entry_native_root
         from allrice_chat_sessions where owner_id=${f.user} order by id`;
+      // Default 4.0 discovers the user's employee immediately without an allowlist row.
+      expect(await findDEntryEmployee(f.context)).toEqual(selection);
+      await authorizeFixturePlatformAdministrator(fixture.db, f.user);
+      await updateDEntryReleasePolicy(f.context, {
+        revision: 'legacy-3x-off',
+        defaultGeneration: '3.x',
+        selections: [],
+      });
       expect(await findDEntryEmployee(f.context)).toBeNull();
       expect((await createBusinessThread(request())).status).toBe(403);
       expect(await rows()).toHaveLength(1);
-      await authorizeFixturePlatformAdministrator(fixture.db, f.user);
       await updateDEntryReleasePolicy(f.context, {
         revision: 'initial',
         defaultGeneration: '3.x',

@@ -177,6 +177,143 @@ export type NativeWebCapacityEntry = {
   workspaceId: string;
 };
 
+export function rosterOwnerKey({ organizationId, personId }: RosterOwner) {
+  return `${organizationId.toLowerCase()}:${personId.toLowerCase()}`;
+}
+
+/** O(1)-SQL batched equivalent of readNativeWebEmployeeIds across any number
+ * of owners and workspaces. Preserves exact per-owner map semantics. */
+export async function readNativeWebEmployeeIdsBatch(
+  tx: Tx,
+  owners: readonly RosterOwner[],
+  whenEnabled = false,
+  signal?: AbortSignal,
+) {
+  signal?.throwIfAborted();
+  const result = new Map<string, Map<string, NativeWebCapacityEntry>>();
+  const unique: RosterOwner[] = [];
+  for (const owner of owners) {
+    const key = rosterOwnerKey(owner);
+    if (result.has(key)) continue;
+    result.set(key, new Map());
+    unique.push({
+      organizationId: owner.organizationId.toLowerCase(),
+      personId: owner.personId.toLowerCase(),
+    });
+  }
+  if (!unique.length) return result;
+  const orgIds = unique.map(({ organizationId }) => organizationId);
+  const personIds = unique.map(({ personId }) => personId);
+  const rows = await tx<
+    {
+      organization_id: string;
+      person_id: string;
+      workspace_id: string;
+      assignment_id: string | null;
+      employee_id: string;
+      materialized: boolean;
+      instance_id: string | null;
+    }[]
+  >`
+    with targets(organization_id, person_id) as (
+      select distinct t.org_id, t.person_id
+      from unnest(${tx.array(orgIds)}::uuid[], ${tx.array(personIds)}::uuid[]) as t(org_id, person_id)
+    ),
+    workspaces as (
+      select t.organization_id, t.person_id, w.id as workspace_id
+      from targets t
+      join allrice_organizations o on o.id=t.organization_id and o.archived_at is null
+      join allrice_users u on u.id=t.person_id and (u.status='active' or (${whenEnabled} and u.status='disabled'))
+      join allrice_workspaces w on w.organization_id=t.organization_id and w.archived_at is null
+      where exists(select 1 from allrice_memberships m
+        where m.organization_id=w.organization_id and m.user_id=u.id and m.active
+          and m.role in ('admin','member') and (m.workspace_id is null or m.workspace_id=w.id))
+    ),
+    active_assignments as (
+      select w.organization_id, w.person_id, w.workspace_id,
+        a.id as assignment_id, a.employee_id, ${hasAssignmentRoot(tx)} as materialized
+      from workspaces w
+      join allrice_employee_assignments a on a.organization_id=w.organization_id
+        and a.workspace_id=w.workspace_id and a.user_id=w.person_id and a.active
+      join allrice_employees e on e.id=a.employee_id and e.organization_id=a.organization_id
+        and e.workspace_id=a.workspace_id and e.status='active'
+      join allrice_employee_versions v on v.id=a.employee_version_id and v.employee_id=e.id
+        and v.organization_id=a.organization_id and v.workspace_id=a.workspace_id
+      where not exists(select 1 from allrice_platform_employee_tenant_assignments d
+        where d.organization_id=a.organization_id and d.workspace_id=a.workspace_id
+          and d.tenant_employee_id=e.id and not d.active)
+    ),
+    pending_assignments as (
+      select w.organization_id, w.person_id, w.workspace_id,
+        a.id as assignment_id, d.tenant_employee_id as employee_id, ${hasAssignmentRoot(tx)} as materialized
+      from workspaces w
+      join allrice_platform_employee_tenant_assignments d
+        on d.organization_id=w.organization_id and d.workspace_id=w.workspace_id and d.active
+      join allrice_employees e on e.id=d.tenant_employee_id
+        and e.organization_id=d.organization_id and e.workspace_id=d.workspace_id and e.status='active'
+      join allrice_employee_versions v on v.id=d.tenant_employee_version_id and v.employee_id=e.id
+        and v.organization_id=e.organization_id and v.workspace_id=e.workspace_id
+      left join allrice_employee_assignments a on a.organization_id=d.organization_id
+        and a.workspace_id=d.workspace_id and a.employee_id=e.id and a.user_id=w.person_id
+      where ${whenEnabled}
+        and not exists(select 1 from allrice_platform_employee_tenant_assignments withdrawn
+          where withdrawn.organization_id=d.organization_id and withdrawn.workspace_id=d.workspace_id
+            and withdrawn.tenant_employee_id=e.id and not withdrawn.active)
+        and (a.selection_mode='include' or (d.inherit_by_default and coalesce(a.selection_mode,'inherit')='inherit'))
+    ),
+    sources as (
+      select distinct on (organization_id, person_id, workspace_id, employee_id)
+        organization_id, person_id, workspace_id, assignment_id, employee_id, materialized
+      from (
+        select *, 1 as priority from active_assignments
+        union all
+        select *, 2 as priority from pending_assignments
+      ) combined
+      order by organization_id, person_id, workspace_id, employee_id, priority
+    )
+    select s.organization_id, s.person_id, s.workspace_id,
+      s.assignment_id, s.employee_id, s.materialized, i.id as instance_id
+    from sources s
+    left join allrice_employee_instances i
+      on s.assignment_id is not null
+      and i.organization_id=s.organization_id and i.workspace_id=s.workspace_id
+      and i.owner_id=s.person_id and i.archived_at is null
+      and i.assignment_id=s.assignment_id
+    order by s.organization_id, s.person_id, s.workspace_id, s.employee_id, i.id`;
+  signal?.throwIfAborted();
+  for (const row of rows) {
+    const entries = result.get(
+      rosterOwnerKey({
+        organizationId: row.organization_id,
+        personId: row.person_id,
+      }),
+    );
+    if (!entries) continue;
+    const entry: NativeWebCapacityEntry = {
+      assignmentId: row.assignment_id,
+      employeeId: row.employee_id,
+      workspaceId: row.workspace_id,
+    };
+    if (!row.materialized) {
+      entries.set(
+        whenEnabled || row.assignment_id === null
+          ? `root:${row.employee_id}`
+          : row.assignment_id,
+        entry,
+      );
+    }
+    if (row.instance_id) {
+      entries.set(
+        whenEnabled && row.instance_id === row.assignment_id
+          ? `root:${row.employee_id}`
+          : row.instance_id,
+        entry,
+      );
+    }
+  }
+  return result;
+}
+
 /** The when-enabled projection counts pending assignments for enrollment.
  * Writers hold the person's fence. A read-only snapshot is advisory and neither
  * admits a disabled user nor materializes an intent. */

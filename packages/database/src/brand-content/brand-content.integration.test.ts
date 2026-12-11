@@ -30,6 +30,7 @@ import {
   runtimeFixtureStorage,
   createRuntimeFixtureDatabase,
 } from '../runtime.fixture.ts';
+import { seedLegacy3xRolloutPolicy } from '../d-entry-release-policy.fixture.ts';
 import * as client from '../core/client.ts';
 import { authenticateSession, createSession } from '../identity.ts';
 import { createEmployeeInstance } from '../employees/employee-instances.ts';
@@ -888,6 +889,7 @@ suite(
       // explicitly enable the existing isolated public SQL control fixture.
       vi.stubEnv('ALLRICE_NATIVE_ONCE_ENABLED', '0');
       fixture = await createRuntimeFixtureDatabase();
+      await seedLegacy3xRolloutPolicy(fixture.db);
       vi.spyOn(client, 'getDatabase').mockReturnValue(fixture.db);
       vi.stubEnv('ALLRICE_WORKBENCH_ENABLED', '1');
       // Only synthetic business INSERT metadata, never a measured native build.
