@@ -1,9 +1,18 @@
 import type * as ProductionConfig from './production-config.js';
 /** Real inert constructors/installation; synthetic seal, SQL and required external sources only. */
 import { createHash, randomUUID } from 'node:crypto';
-import { lstat, mkdir, readFile, realpath, rm, stat } from 'node:fs/promises';
+import {
+  lstat,
+  mkdir,
+  readFile,
+  realpath,
+  rm,
+  stat,
+  writeFile,
+} from 'node:fs/promises';
 import { IncomingMessage, ServerResponse } from 'node:http';
 import { Socket } from 'node:net';
+import { totalmem } from 'node:os';
 import { join } from 'node:path';
 import { setImmediate as turn } from 'node:timers/promises';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -2133,4 +2142,74 @@ it('blocks disabling hostVmBudgetMiB while an unreleased expanded industry capac
   });
   expect(Object.isFrozen(resolved)).toBe(true);
   expect(Object.isFrozen(resolved.readOnlyVolumes)).toBe(true);
+});
+
+it('rejects a 16 GiB industry tier when hostVmBudgetMiB omits overhead or exceeds physical totalmem', async () => {
+  const root = await realpath(f.root);
+  const artifactRoot = join(root, 'account-volume-artifacts');
+  const hash = (data: Uint8Array | string) =>
+    createHash('sha256').update(data).digest('hex');
+  const configJson = JSON.stringify({ os: 'linux', architecture: 'arm64' });
+  const manifestJson = JSON.stringify({
+    schemaVersion: 2,
+    config: { digest: `sha256:${hash(configJson)}` },
+  });
+  const probe = Buffer.from('synthetic host budget probe');
+  const probeSha256 = hash(probe);
+  const probeDir = join(artifactRoot, '.mount-probe', probeSha256);
+  await mkdir(probeDir, { recursive: true, mode: 0o700 });
+  await writeFile(join(probeDir, 'volume.ext4'), probe, { mode: 0o444 });
+  const workBytes = Buffer.alloc(1024 ** 2);
+  workBytes.writeUInt16LE(0xef53, 1024 + 56);
+  const workTemplate = join(artifactRoot, 'empty-work.ext4');
+  await writeFile(workTemplate, workBytes, { mode: 0o444 });
+
+  const scienceOrgId = randomUUID();
+  f.loaded.configuration.native.image = `example.test/platform-image@sha256:${hash(manifestJson)}`;
+  f.loaded.configuration.native.accountLaunch = {
+    artifactRoot,
+    probeSha256,
+    workTemplate: { path: workTemplate, sha256: hash(workBytes) },
+    imageProof: { manifestJson, configJson },
+    industryVm: {
+      artifacts: {},
+      industries: {
+        materials: { memoryMiB: 16384, artifacts: [] },
+      },
+      organizations: {
+        [scienceOrgId]: { industryId: 'materials', memoryMiB: 16384 },
+      },
+    },
+  };
+  const account = { prepareGuestModelAdapter: vi.fn() };
+
+  // Nominal 16 GiB budget (16384 MiB) is strictly below 16384 + 512 = 16896 MiB.
+  f.loaded.configuration.lifecycle.hostVmBudgetMiB = 16384;
+  await expect(
+    createProductionPersonVmHost({
+      sources: fixture().sources,
+      lifetime: signal(),
+      account,
+    }),
+  ).rejects.toMatchObject({
+    name: 'ProductionPersonVmHostUnavailable',
+    code: 'HOST_CONFIGURATION_UNAVAILABLE',
+  });
+  expectUninstalled();
+
+  // Setting hostVmBudgetMiB >= 16896 so provider check passes, while exceeding
+  // physical totalmem() (literally 16896 MiB on a 16 GiB host), fails closed
+  // at Host totalmem() verification with PROVIDER_FAILED.
+  f.loaded.configuration.lifecycle.hostVmBudgetMiB = Math.max(
+    16896,
+    Math.floor(totalmem() / 1024 ** 2) + 512,
+  );
+  await expect(
+    createProductionPersonVmHost({
+      sources: fixture().sources,
+      lifetime: signal(),
+      account,
+    }),
+  ).rejects.toMatchObject({ code: 'PROVIDER_FAILED' });
+  expectUninstalled();
 });

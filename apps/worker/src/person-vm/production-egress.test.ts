@@ -974,3 +974,46 @@ it('the actual native provider mounts both sealed directories and bootstraps the
   ]);
   expect(current).toHaveBeenCalled();
 });
+
+it('rejects invalid industry launchMemoryMiB or mismatched baseline physicalBytes in memoryGuestPlan', async () => {
+  const outOfRange = createProductionEgressInstallation(
+    f.loaded,
+    signal(),
+    () => 16385,
+  );
+  try {
+    await outOfRange.provisioner.install(binding, mount, access, signal());
+    await expect(
+      outOfRange.memoryGuestPlan(binding, signal()),
+    ).rejects.toMatchObject({ code: 'UNAVAILABLE' });
+  } finally {
+    await outOfRange.close();
+  }
+
+  const drifted = {
+    ...f.loaded,
+    configuration: {
+      ...f.loaded.configuration,
+      memory: {
+        ...f.loaded.configuration.memory,
+        policy: {
+          ...f.loaded.configuration.memory.policy,
+          physicalBytes: (f.loaded.platform.memoryMiB + 512) * 1024 ** 2,
+        },
+      },
+    },
+  };
+  const mismatched = createProductionEgressInstallation(
+    drifted,
+    signal(),
+    () => 8192,
+  );
+  try {
+    await mismatched.provisioner.install(binding, mount, access, signal());
+    await expect(
+      mismatched.memoryGuestPlan(binding, signal()),
+    ).rejects.toMatchObject({ code: 'UNAVAILABLE' });
+  } finally {
+    await mismatched.close();
+  }
+});

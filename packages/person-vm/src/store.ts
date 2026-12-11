@@ -684,8 +684,11 @@ export class PostgresPersonVmStore implements PersonVmStore {
     const available =
       typeof capacity === 'number' ? capacity : capacity?.budgetMiB;
     if (
-      available !== undefined &&
-      (!Number.isSafeInteger(available) || available < 1)
+      (available !== undefined &&
+        (!Number.isSafeInteger(available) || available < 1)) ||
+      (capacity !== undefined &&
+        typeof capacity !== 'number' &&
+        typeof capacity.memoryMiB !== 'function')
     )
       throw new PersonVmError('PROVIDER_FAILED');
   }
@@ -701,7 +704,9 @@ export class PostgresPersonVmStore implements PersonVmStore {
     try {
       const [row] = await sql.begin(async (tx) => {
         signal?.throwIfAborted();
+        await tx`set local lock_timeout = '500ms'`;
         await tx`set local statement_timeout = '2s'`;
+        await tx`select pg_advisory_xact_lock_shared(hashtextextended('person-vm:host-peak-capacity',0))`;
         return tx`select exists (
           select 1 from person_virtual_machines vm
           where vm.instance_id is not null and not ${releasedVmCapacity(tx)}

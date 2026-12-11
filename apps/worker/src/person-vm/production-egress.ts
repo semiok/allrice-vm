@@ -10,6 +10,7 @@ import {
 } from 'node:fs/promises';
 import { dirname, join, posix } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
+import { PersonVmLaunchMemoryMiBSchema } from '@allrice/contracts';
 import {
   EgressError,
   type EgressProvisioner,
@@ -518,11 +519,18 @@ export function createProductionEgressInstallation(
     return own(
       signal,
       async (signal) => {
-        const platformPhysicalBytes =
-          (launchMemoryMiB?.(binding.organizationId) ??
-            loaded.platform.memoryMiB) *
-          1024 ** 2;
         const memory = loaded.configuration.memory;
+        const baselinePhysicalBytes = loaded.platform.memoryMiB * 1024 ** 2;
+        let platformPhysicalBytes = baselinePhysicalBytes;
+        if (launchMemoryMiB) {
+          if (memory.policy.physicalBytes !== baselinePhysicalBytes)
+            throw unavailable();
+          const resolved = PersonVmLaunchMemoryMiBSchema.safeParse(
+            launchMemoryMiB(binding.organizationId),
+          );
+          if (!resolved.success) throw unavailable();
+          platformPhysicalBytes = resolved.data * 1024 ** 2;
+        }
         const plan = await createVmMemoryGuestPlan({
           ...memory,
           ...(launchMemoryMiB && {

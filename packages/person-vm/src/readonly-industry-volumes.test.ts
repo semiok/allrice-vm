@@ -18,6 +18,7 @@ import { MicrosandboxPersonVm } from './microsandbox.ts';
 import { PersonVmAccountAttestationFailed, PersonVmError } from './contract.ts';
 import { LINUX_EMPLOYEE_GUEST } from './linux-employee-layout.ts';
 import { PersonVmService } from './person-vm.ts';
+import { PostgresPersonVmStore } from './store.ts';
 import { context, currentReceipt, harness } from './test-support.ts';
 import {
   assertLaunchImagePlatform,
@@ -2176,4 +2177,643 @@ it('prewarms organization industry volumes before acquiring work-disk custody du
   } finally {
     await chmod(join(hostDirectory, 'sandbox-bin'), 0o700).catch(() => {});
   }
+});
+
+it.each([8192, 16384] as const)(
+  'propagates %d MiB capacity fence across create->bootstrap->running, commits once, and aborts bootstrap on fence loss',
+  async (memoryMiB) => {
+    const f = await library();
+    const home = join(f.dir, `owned-create-${memoryMiB}`);
+    await mkdir(home, { mode: 0o700 });
+    const socket = await mkdtemp('/tmp/v');
+    dirs.push(socket);
+    const rc = context();
+    const h = harness();
+    const attach = h.disk.attach;
+    const inspectMount = h.disk.inspectMount!;
+    h.disk.attach = async (...args) => {
+      await attach(...args);
+      return home;
+    };
+    h.disk.inspectMount = async (...args) => {
+      const view = await inspectMount(...args);
+      return view.state === 'attached'
+        ? { ...view, mount: home, image: { device: '1', inode: '2' } }
+        : view;
+    };
+    const picked: PersonVmLaunchProfile = {
+      ...f.selected,
+      memoryMiB,
+      readOnlyVolumes: f.selected.readOnlyVolumes.map((volume) => {
+        const role =
+          volume.artifactId === 'a' ? ('env' as const) : ('data' as const);
+        return {
+          ...volume,
+          guestMount: industryVolumeGuestMount(role, volume.artifactId),
+          role,
+        };
+      }),
+    };
+    const launch = await f.resolve(picked, signal);
+    const config = sealedConfig(launch);
+    const targets = [
+      '/opt/allrice/readonly-volume-probe',
+      '/opt/refdata/b',
+      '/opt/science/a',
+    ];
+    const validReport = [
+      `99 95 254:16 / ${targets[0]} ro - ext4 /dev/vdb ro`,
+      `100 95 254:32 / ${targets[1]} ro,nosuid,nodev,noexec - ext4 /dev/vdc ro`,
+      `101 95 254:48 / ${targets[2]} ro,nosuid,nodev - ext4 /dev/vdd ro`,
+      '---allrice-block-devices---',
+      ...targets.map(
+        (path, i) =>
+          `vd${'bcd'[i]} 254:${16 * (i + 1)} 1 ${path.slice(1).replaceAll('/', '_').slice(0, 11)}_${digest(path).slice(7, 15)}`,
+      ),
+      '---allrice-visible-mounts---',
+      ...targets.map((path, i) => `${99 + i} ${path}`),
+      '',
+    ].join('\n');
+
+    let name: string | undefined;
+    let state = 'Absent';
+    const validPlan = {
+      files: [
+        {
+          path: '/work/memory/init.cjs',
+          contents: '// synthetic initializer',
+          mode: 0o700,
+        },
+        {
+          path: '/work/memory/launcher',
+          contents: '#!/bin/sh\nexec "$@"\n',
+          mode: 0o700,
+        },
+        { path: '/work/memory/config.json', contents: '{}', mode: 0o600 },
+      ],
+      initialize: {
+        executable: 'node' as const,
+        args: ['/work/memory/init.cjs', '/work/memory/config.json'],
+      },
+      launcher: '/work/memory/launcher',
+      env: { BASH_ENV: '/work/memory/bash-env' },
+    };
+    h.runtime.memoryGuestPlan = async () => validPlan;
+    h.runtime.retireAfterNativeStop = async () => {};
+    h.runtime.start = async () => {};
+    const commitRunning = vi.fn(async () => {});
+    const assertCurrent = vi.fn(async () => {});
+    let fenceAbort = new AbortController();
+    const native = new MicrosandboxPersonVm({
+      binary: '/fixture/msb',
+      libkrunfw: '/fixture/libkrunfw',
+      agentd: '/fixture/agentd',
+      image: profile.imageRef,
+      memoryMiB: 4096,
+      socketRoot: socket,
+      rootDiskGiB: 8,
+      restartMemory: {
+        memoryMiB: 4096,
+        async reserve(request) {
+          expect(request.binding.organizationId).toBe(rc.organizationId);
+          expect(request.memoryMiB).toBe(memoryMiB);
+          return {
+            signal: fenceAbort.signal,
+            assertCurrent,
+            commitRunning,
+          };
+        },
+      },
+      launch: {
+        artifactRoot: f.dir,
+        probeSha256: f.probeSha256,
+        organizationId: rc.organizationId,
+        profile: f.selected,
+        resolveProfile: (id) =>
+          id === rc.organizationId ? picked : f.selected,
+        imageProof: { manifestJson, configJson },
+      },
+      runner: async ({ args }) => {
+        switch (args[0]) {
+          case '--version':
+            return 'msb 0.7.16';
+          case 'pull':
+          case 'cp':
+          case 'kill':
+            return '';
+          case 'list':
+            return JSON.stringify(name ? [{ name, status: state }] : []);
+          case 'create':
+            name = args[args.indexOf('--name') + 1];
+            state = 'Running';
+            return '';
+          case 'start':
+            state = 'Running';
+            return '';
+          case 'stop':
+            state = 'Stopped';
+            return '';
+          case 'inspect':
+            return JSON.stringify({
+              name,
+              config,
+              active_config: state === 'Running' ? config : null,
+              status: state,
+              pending_changes: [],
+            });
+          case 'exec':
+            return args.includes(READONLY_GUEST_MOUNT_PROBE)
+              ? 'job-probe'
+              : 'job-boot';
+          case 'wait':
+            return JSON.stringify({ code: 0, timed_out: false, success: true });
+          case 'logs':
+            return JSON.stringify({
+              id: 'job-probe',
+              s: 'stdout',
+              e: null,
+              d: validReport,
+            });
+          case 'ping':
+            return 'pong';
+          default:
+            throw Error('Unexpected command ' + args[0]);
+        }
+      },
+    });
+    const service = new PersonVmService({ ...h.options, native });
+    await service.create(rc, signal);
+    await expect(service.start(rc, signal)).resolves.toMatchObject({
+      phase: 'running',
+      ready: true,
+    });
+    expect(commitRunning).toHaveBeenCalledTimes(1);
+    expect(assertCurrent).toHaveBeenCalled();
+
+    // Retained restart at the exact same industry seal also commits once.
+    const runningBinding = await service.resolve(rc, signal);
+    await native.stop(runningBinding, signal);
+    await service.stop(rc, signal);
+    commitRunning.mockClear();
+    await expect(service.start(rc, signal)).resolves.toMatchObject({
+      phase: 'running',
+      ready: true,
+    });
+    expect(commitRunning).toHaveBeenCalledTimes(1);
+
+    // Tier drift on a stopped v4-sealed VM fails closed before native start.
+    const resumedBinding = await service.resolve(rc, signal);
+    await native.stop(resumedBinding, signal);
+    await service.stop(rc, signal);
+    const driftedProfile: PersonVmLaunchProfile = {
+      ...picked,
+      memoryMiB: memoryMiB === 8192 ? 16384 : 8192,
+    };
+    let driftedStartCalled = false;
+    const driftedNative = new MicrosandboxPersonVm({
+      binary: '/fixture/msb',
+      libkrunfw: '/fixture/libkrunfw',
+      agentd: '/fixture/agentd',
+      image: profile.imageRef,
+      memoryMiB: 4096,
+      socketRoot: socket,
+      rootDiskGiB: 8,
+      restartMemory: {
+        memoryMiB: 4096,
+        async reserve() {
+          throw Error('must not reserve on mismatched v4 seal');
+        },
+      },
+      launch: {
+        artifactRoot: f.dir,
+        probeSha256: f.probeSha256,
+        organizationId: rc.organizationId,
+        profile: f.selected,
+        resolveProfile: (id) =>
+          id === rc.organizationId ? driftedProfile : f.selected,
+        imageProof: { manifestJson, configJson },
+      },
+      runner: async ({ args }) => {
+        if (args[0] === '--version') return 'msb 0.7.16';
+        if (args[0] === 'list')
+          return JSON.stringify([{ name, status: 'Stopped' }]);
+        if (args[0] === 'stop') return '';
+        if (args[0] === 'inspect')
+          return JSON.stringify({
+            name,
+            config,
+            active_config: null,
+            status: 'Stopped',
+            pending_changes: [],
+          });
+        if (args[0] === 'start') driftedStartCalled = true;
+        throw Error('drifted start must fail closed before ' + args[0]);
+      },
+    });
+    const driftedService = new PersonVmService({
+      ...h.options,
+      native: driftedNative,
+    });
+    await expect(driftedService.start(rc, signal)).rejects.toMatchObject(
+      failure,
+    );
+    expect(driftedStartCalled).toBe(false);
+
+    // Second fresh account: abort capacity.signal during bootstrap -> stops VM,
+    // never calls commitRunning, never publishes running.
+    const rc2 = context();
+    const home2 = join(f.dir, `owned-abort-${memoryMiB}`);
+    await mkdir(home2, { mode: 0o700 });
+    const h2 = harness();
+    const attach2 = h2.disk.attach;
+    const inspectMount2 = h2.disk.inspectMount!;
+    h2.disk.attach = async (...args) => {
+      await attach2(...args);
+      return home2;
+    };
+    h2.disk.inspectMount = async (...args) => {
+      const view = await inspectMount2(...args);
+      return view.state === 'attached'
+        ? { ...view, mount: home2, image: { device: '3', inode: '4' } }
+        : view;
+    };
+    fenceAbort = new AbortController();
+    const commitRunning2 = vi.fn(async () => {});
+    const abortReason = new PersonVmError('LEASE_LOST');
+    h2.runtime.memoryGuestPlan = async () => validPlan;
+    h2.runtime.retireAfterNativeStop = async () => {};
+    h2.runtime.start = async (_b, active) => {
+      fenceAbort.abort(abortReason);
+      active.throwIfAborted();
+    };
+    let name2: string | undefined;
+    let state2 = 'Absent';
+    const native2 = new MicrosandboxPersonVm({
+      binary: '/fixture/msb',
+      libkrunfw: '/fixture/libkrunfw',
+      agentd: '/fixture/agentd',
+      image: profile.imageRef,
+      memoryMiB: 4096,
+      socketRoot: socket,
+      rootDiskGiB: 8,
+      restartMemory: {
+        memoryMiB: 4096,
+        async reserve() {
+          return {
+            signal: fenceAbort.signal,
+            assertCurrent: async () => {},
+            commitRunning: commitRunning2,
+          };
+        },
+      },
+      launch: {
+        artifactRoot: f.dir,
+        probeSha256: f.probeSha256,
+        organizationId: rc2.organizationId,
+        profile: f.selected,
+        resolveProfile: (id) =>
+          id === rc2.organizationId ? picked : f.selected,
+        imageProof: { manifestJson, configJson },
+      },
+      runner: async ({ args }) => {
+        switch (args[0]) {
+          case '--version':
+            return 'msb 0.7.16';
+          case 'pull':
+          case 'cp':
+          case 'kill':
+            return '';
+          case 'list':
+            return JSON.stringify(
+              name2 ? [{ name: name2, status: state2 }] : [],
+            );
+          case 'create':
+            name2 = args[args.indexOf('--name') + 1];
+            state2 = 'Running';
+            return '';
+          case 'stop':
+            state2 = 'Stopped';
+            return '';
+          case 'inspect':
+            return JSON.stringify({
+              name: name2,
+              config,
+              active_config: state2 === 'Running' ? config : null,
+              status: state2,
+              pending_changes: [],
+            });
+          case 'exec':
+            return args.includes(READONLY_GUEST_MOUNT_PROBE)
+              ? 'job-probe'
+              : 'job-boot';
+          case 'wait':
+            return JSON.stringify({ code: 0, timed_out: false, success: true });
+          case 'logs':
+            return JSON.stringify({
+              id: 'job-probe',
+              s: 'stdout',
+              e: null,
+              d: validReport,
+            });
+          default:
+            throw Error('Unexpected command ' + args[0]);
+        }
+      },
+    });
+    const service2 = new PersonVmService({ ...h2.options, native: native2 });
+    await service2.create(rc2, signal);
+    await expect(service2.start(rc2, signal)).rejects.toBe(abortReason);
+    expect(commitRunning2).not.toHaveBeenCalled();
+    expect(state2).toBe('Stopped');
+    expect(await service2.read(rc2, signal)).toMatchObject({
+      phase: 'stopped',
+      ready: false,
+    });
+  },
+);
+
+it('restores an 8 GiB industry VM snapshot with matching memory and volume flags and rejects drifted active memory', async () => {
+  const f = await library();
+  const home = join(f.dir, 'owned-restore-8g');
+  await mkdir(home, { mode: 0o700 });
+  const socket = await mkdtemp('/tmp/v');
+  dirs.push(socket);
+  const binding = accountVm();
+  const picked: PersonVmLaunchProfile = {
+    ...f.selected,
+    memoryMiB: 8192,
+    readOnlyVolumes: f.selected.readOnlyVolumes.map((volume) => {
+      const role =
+        volume.artifactId === 'a' ? ('env' as const) : ('data' as const);
+      return {
+        ...volume,
+        guestMount: industryVolumeGuestMount(role, volume.artifactId),
+        role,
+      };
+    }),
+  };
+  const launch = await f.resolve(picked, signal);
+  const config = sealedConfig(launch);
+  const targets = [
+    '/opt/allrice/readonly-volume-probe',
+    '/opt/refdata/b',
+    '/opt/science/a',
+  ];
+  const validReport = [
+    `99 95 254:16 / ${targets[0]} ro - ext4 /dev/vdb ro`,
+    `100 95 254:32 / ${targets[1]} ro,nosuid,nodev,noexec - ext4 /dev/vdc ro`,
+    `101 95 254:48 / ${targets[2]} ro,nosuid,nodev - ext4 /dev/vdd ro`,
+    '---allrice-block-devices---',
+    ...targets.map(
+      (path, i) =>
+        `vd${'bcd'[i]} 254:${16 * (i + 1)} 1 ${path.slice(1).replaceAll('/', '_').slice(0, 11)}_${digest(path).slice(7, 15)}`,
+    ),
+    '---allrice-visible-mounts---',
+    ...targets.map((path, i) => `${99 + i} ${path}`),
+    '',
+  ].join('\n');
+
+  let restoredArgs: string[] = [];
+  let activeMemoryDrift = false;
+  const legacyName = `allrice-${binding.vmId}`;
+  const webName = `${legacyName}-web`;
+  let webState = 'Absent';
+  let publishedPorts: { host: number; guest: number }[] = [];
+  const commitRunning = vi.fn(async () => {});
+  const native = new MicrosandboxPersonVm({
+    binary: '/fixture/msb',
+    libkrunfw: '/fixture/libkrunfw',
+    agentd: '/fixture/agentd',
+    image: profile.imageRef,
+    memoryMiB: 4096,
+    socketRoot: socket,
+    rootDiskGiB: 8,
+    employeePortSlots: 1,
+    restartMemory: {
+      memoryMiB: 4096,
+      async reserve(request) {
+        expect(request.memoryMiB).toBe(8192);
+        return {
+          signal,
+          assertCurrent: async () => {},
+          commitRunning,
+        };
+      },
+    },
+    launch: {
+      artifactRoot: f.dir,
+      probeSha256: f.probeSha256,
+      organizationId: binding.organizationId,
+      profile: f.selected,
+      resolveProfile: (id) =>
+        id === binding.organizationId ? picked : f.selected,
+      imageProof: { manifestJson, configJson },
+    },
+    runner: async ({ args }) => {
+      switch (args[0]) {
+        case '--version':
+          return 'msb 0.7.16';
+        case 'list':
+          return JSON.stringify([
+            { name: legacyName, status: 'Stopped' },
+            ...(webState !== 'Absent'
+              ? [{ name: webName, status: webState }]
+              : []),
+          ]);
+        case 'snap':
+          return args[1] === 'ls' ? '[]' : '';
+        case 'stop':
+          webState = 'Stopped';
+          return '';
+        case 'remove':
+          webState = 'Absent';
+          return '';
+        case 'restore': {
+          restoredArgs = [...args];
+          publishedPorts = [];
+          for (let i = 0; i < args.length; i += 1) {
+            if (args[i] === '-p') {
+              const [, hostPort, guestPort] = args[i + 1]!.split(':');
+              publishedPorts.push({
+                host: Number(hostPort),
+                guest: Number(guestPort),
+              });
+            }
+          }
+          webState = 'Running';
+          return '';
+        }
+        case 'inspect': {
+          const target = args[1];
+          const isWeb = target === webName;
+          const activeConfig = isWeb
+            ? {
+                ...config,
+                resources: activeMemoryDrift
+                  ? { memory_mib: 8192, max_memory_mib: 4096 }
+                  : config.resources,
+                network: {
+                  ports: publishedPorts.map((p) => ({
+                    host_bind: '127.0.0.1',
+                    host_port: p.host,
+                    guest_port: p.guest,
+                    protocol: 'tcp',
+                  })),
+                  policy: {
+                    default_ingress: 'deny',
+                    rules: publishedPorts.map((p) => ({
+                      action: 'allow',
+                      direction: 'ingress',
+                      destination: { cidr: '127.0.0.1/32' },
+                      protocols: ['tcp'],
+                      ports: [{ start: p.guest, end: p.guest }],
+                    })),
+                  },
+                },
+              }
+            : null;
+          return JSON.stringify({
+            name: target,
+            config: isWeb
+              ? { ...config, network: activeConfig!.network }
+              : config,
+            active_config: activeConfig,
+            status: isWeb ? webState : 'Stopped',
+            pending_changes: [],
+          });
+        }
+        case 'exec':
+          return 'job-restore-probe';
+        case 'wait':
+          return JSON.stringify({ code: 0, timed_out: false, success: true });
+        case 'logs':
+          return JSON.stringify({
+            id: 'job-restore-probe',
+            s: 'stdout',
+            e: null,
+            d: validReport,
+          });
+        default:
+          throw Error('Unexpected command ' + args[0]);
+      }
+    },
+  });
+
+  await native.prepare(binding, home, signal);
+  await readonlyArtifactReference(
+    join(socket, binding.vmId),
+    binding,
+    undefined,
+    true,
+    signal,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    launch,
+  );
+  const entry = {
+    workspaceId: randomUUID(),
+    employeeInstanceId: randomUUID(),
+    employeeRevision: 1,
+    employeeVersionId: randomUUID(),
+  };
+  const facts = {
+    personId: binding.personId,
+    organizationId: binding.organizationId,
+    entries: [entry],
+  };
+  const roster = {
+    ...facts,
+    digest: `sha256:${createHash('sha256').update(JSON.stringify(facts)).digest('hex')}`,
+  };
+  await writeFile(
+    join(home, 'microsandbox/allrice-native-web-endpoints.json'),
+    JSON.stringify({
+      version: 1,
+      vmId: binding.vmId,
+      personId: binding.personId,
+      organizationId: binding.organizationId,
+      digest: roster.digest,
+      endpoints: [{ ...entry, hostPort: 18101, guestPort: 18101 }],
+    }),
+    { mode: 0o600 },
+  );
+  const webReceipt = await native.prepareWebEndpoints(binding, roster, signal, {
+    retained: true,
+  });
+  expect(webReceipt.upgrade).toBe('pending');
+
+  // 1. Drifted active max_memory_mib (4096 != 8192) is rejected fail-closed.
+  activeMemoryDrift = true;
+  await expect(
+    native.startWithWebEndpoints(webReceipt, signal, {
+      binding,
+      bindingId: randomUUID(),
+      gatewayPorts: [],
+    }),
+  ).rejects.toMatchObject(failure);
+  expect(restoredArgs[restoredArgs.indexOf('--memory') + 1]).toBe('8192M');
+  expect(restoredArgs).toContain(
+    f.pathA + ':/opt/science/a:format=raw,fstype=ext4,ro,nodev,nosuid',
+  );
+  expect(restoredArgs).toContain(
+    f.pathB + ':/opt/refdata/b:format=raw,fstype=ext4,ro,nodev,nosuid,noexec',
+  );
+
+  // 2. Exact 8192 MiB restored readback succeeds and returns the capacity fence.
+  activeMemoryDrift = false;
+  webState = 'Absent';
+  const fence = await native.startWithWebEndpoints(webReceipt, signal, {
+    binding,
+    bindingId: randomUUID(),
+    gatewayPorts: [],
+  });
+  expect(fence).toBeDefined();
+  await fence!.commitRunning();
+  expect(commitRunning).toHaveBeenCalledOnce();
+});
+
+it('rejects malformed runtime role, non-string artifactId, and invalid store capacity object fail-closed', () => {
+  expect(() =>
+    industryVolumeGuestMount('env', null as unknown as string),
+  ).toThrow(expect.objectContaining(failure));
+  expect(() =>
+    checkedPersonVmLaunchProfile({
+      ...profile,
+      readOnlyVolumes: [
+        {
+          ...block('a', '/opt/science/a'),
+          artifactId: null as unknown as string,
+          role: 'env',
+        },
+      ],
+    }),
+  ).toThrow(expect.objectContaining(failure));
+  expect(() =>
+    readonlyArtifactMounts(undefined, undefined, undefined, {
+      ...profile,
+      mountProbe: { hostPath: '/probe', sha256: 'a'.repeat(64) },
+      readOnlyVolumes: [
+        {
+          ...block('a', '/opt/science/a'),
+          role: 'work' as unknown as 'env',
+          hostPath: '/objects/a/volume.ext4',
+        },
+      ],
+    }),
+  ).toThrow(expect.objectContaining(failure));
+  expect(
+    () =>
+      new PostgresPersonVmStore(
+        () => {
+          throw Error('unused');
+        },
+        undefined,
+        { budgetMiB: 8704 } as unknown as {
+          budgetMiB: number;
+          memoryMiB(orgId: string): number;
+        },
+      ),
+  ).toThrow(expect.objectContaining(failure));
 });

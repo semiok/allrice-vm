@@ -1939,10 +1939,10 @@ export class PersonVmService
       let capacity: Awaited<ReturnType<PersonVmNativePort['start']>>;
       let createdNative = false;
       if (!scheduled && state === 'absent' && !row.nativeCreated) {
-        capacity = undefined;
         const created = web
           ? await native.create(binding, receipt, signal, web.receipt)
           : await native.create(binding, receipt, signal);
+        capacity = created?.capacity;
         if (web && created?.webChecked === true) checkedWebAfterStart = true;
         createdNative = true;
         onNativeCreated?.();

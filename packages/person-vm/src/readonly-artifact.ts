@@ -122,6 +122,7 @@ export function industryVolumeGuestMount(
   artifactId: string,
 ) {
   if (
+    typeof artifactId !== 'string' ||
     !PERSON_VM_INDUSTRY_ARTIFACT_ID_PATTERN.test(artifactId) ||
     (role !== 'env' && role !== 'data')
   )
@@ -181,6 +182,7 @@ export function checkedPersonVmLaunchProfile(
     const source = artifactId + '/' + sha256;
     if (
       sources.has(source) ||
+      typeof artifactId !== 'string' ||
       !PERSON_VM_INDUSTRY_ARTIFACT_ID_PATTERN.test(artifactId) ||
       !digest(sha256) ||
       (role !== undefined
@@ -1267,12 +1269,18 @@ export function readonlyArtifactMounts(
       )
     )
       invalid();
+    const purpose =
+      volume.role === 'env'
+        ? 'env'
+        : volume.role === undefined || volume.role === 'data'
+          ? 'data'
+          : invalid();
     mounts.push({
       host: volume.hostPath,
       guest: volume.guestMount,
       type: 'DiskImage',
-      options: mountOptions(volume.role ?? 'data'),
-      ...(volume.role === 'env' && { executable: true as const }),
+      options: mountOptions(purpose),
+      ...(purpose === 'env' && { executable: true as const }),
     });
   }
   return mounts;

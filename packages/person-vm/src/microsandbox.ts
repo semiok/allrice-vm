@@ -291,7 +291,10 @@ export interface PersonVmNativePort extends PersonVmGuestBootstrapPort {
     receipt: PersonVmEgressReceipt,
     signal: AbortSignal,
     web?: PersonVmWebEndpointReceipt,
-  ): Promise<Readonly<{ webChecked?: true }> | void>;
+  ): Promise<Readonly<{
+    webChecked?: true;
+    capacity?: NativeStartFence;
+  }> | void>;
   prepareWebEndpoints?(
     binding: PersonVmBinding,
     roster: PersonVmWebRoster,
@@ -1258,8 +1261,11 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
         throw new PersonVmAccountAttestationFailed();
       const saved = await config.readFile('utf8');
       if (saved !== expected) {
-        // Preflight opens the retained CLI configuration read-only. A sealed
-        // memory change takes effect later, under the startup reservation.
+        // Preflight opens the retained CLI configuration read-only. For
+        // unsealed VMs, a memory change takes effect under startup reservation;
+        // for launch-sealed (v3/v4) VMs, tier changes still fail closed at
+        // readonlyArtifactReference() so the account disk stays intact for
+        // managed rebuild.
         if (!this.options.restartMemory)
           throw new PersonVmAccountAttestationFailed();
         let previous: unknown;
@@ -1703,7 +1709,12 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
       timing,
     );
     await capacity?.assertCurrent();
-    return web ? Object.freeze({ webChecked: true as const }) : undefined;
+    return web || capacity
+      ? Object.freeze({
+          ...(web && { webChecked: true as const }),
+          ...(capacity && { capacity }),
+        })
+      : undefined;
   }
   private mountArguments(
     artifact: Awaited<ReturnType<MicrosandboxPersonVm['artifact']>>,
