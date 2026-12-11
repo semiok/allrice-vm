@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { constants } from 'node:fs';
+import { constants, type BigIntStats } from 'node:fs';
 import {
   link,
   lstat,
@@ -30,6 +30,99 @@ import {
 export type PublicImageCache = Readonly<{
   directory: string;
   manifestSha256: string;
+}>;
+/** fstat metadata for a single directory in a seeded private OCI cache,
+ * captured via O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK after final
+ * fsync and before disk unmount. */
+export type PublicImageCacheSeedDirectory = Readonly<{
+  relPath: string;
+  dev: string;
+  ino: string;
+  ctimeNs: string;
+  uid: number;
+  mode: number;
+}>;
+/** fstat metadata for a single file in a seeded private OCI cache, captured
+ * from the same O_RDONLY | O_NOFOLLOW | O_NONBLOCK fd after 100% full SHA-256
+ * verification and final fsync, before disk unmount. */
+export type PublicImageCacheSeedFile = Readonly<{
+  relPath: string;
+  dev: string;
+  ino: string;
+  size: string;
+  mtimeNs: string;
+  ctimeNs: string;
+  uid: number;
+  mode: number;
+  sha256: string;
+}>;
+/** Bound OCI cache seed receipt (Cold-Start Wave 2 PR6).
+ *
+ * Approval basis: User explicit approval on 2026-12-10 ("A / 干都干了，那就干到底")
+ * following Wave 1 (61b8b4a9) real-Dev benchmark where `cacheVerify` averaged
+ * 5,864 ms (P50 5,798 ms, n=10, > 2 s threshold) despite the 2 MiB read-buffer
+ * experiment.
+ *
+ * Residual risk (Opus PR6 condition 6): If offline ciphertext blocks or
+ * underlying storage suffer silent bit rot or offline raw-block tampering that
+ * does not alter filesystem metadata (dev/ino/size/mtimeNs/ctimeNs/uid/mode/
+ * nlink), the fstat receipt cannot detect it; only full SHA-256 recomputation
+ * can detect silent block-level corruption. Any receipt absence, schema/seal
+ * mismatch, tree entry difference, metadata deviation, hard link, symlink, or
+ * open error fails closed by automatically falling back to full SHA-256
+ * verification while recording the fallback reason and counters. */
+export type PublicImageCacheSeed = Readonly<{
+  version: 1;
+  image: string;
+  manifestSha256: string;
+  root: PublicImageCacheSeedDirectory;
+  directories: readonly PublicImageCacheSeedDirectory[];
+  files: readonly PublicImageCacheSeedFile[];
+}>;
+export type PublicImageCacheVerifyFallbackReason =
+  | 'missing-receipt'
+  | 'invalid-receipt'
+  | 'seal-mismatch'
+  | 'root-mismatch'
+  | 'entry-set-mismatch'
+  | 'directory-mismatch'
+  | 'file-open-failed'
+  | 'file-stat-mismatch'
+  | 'file-nlink-invalid'
+  | 'file-sha256-mismatch';
+export type PublicImageCacheVerifyResult = Readonly<
+  | {
+      cacheReceipt: 'hit';
+      verifiedFiles: number;
+      verifiedDirectories: number;
+    }
+  | {
+      cacheReceipt: 'fallback-full';
+      reason: PublicImageCacheVerifyFallbackReason;
+      verifiedFiles: number;
+    }
+>;
+export type PublicImageCacheReceiptAttempt = Readonly<
+  | {
+      ok: true;
+      verifiedFiles: number;
+      verifiedDirectories: number;
+    }
+  | {
+      ok: false;
+      reason: PublicImageCacheVerifyFallbackReason;
+    }
+>;
+export type PublicImageCacheReceiptStats = Readonly<{
+  hitCount: number;
+  fallbackCount: number;
+  fallbackByReason: Readonly<
+    Partial<Record<PublicImageCacheVerifyFallbackReason, number>>
+  >;
+}>;
+export type PublicImageCacheVerifyOptions = Readonly<{
+  receipt?: PublicImageCacheSeed | null;
+  onFallback?(reason: PublicImageCacheVerifyFallbackReason): void;
 }>;
 export class PublicImageCacheBudgetExceeded extends Error {
   constructor(
@@ -94,6 +187,48 @@ const sourceDirectories = [
 ];
 const readOnly =
   constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
+const readOnlyDirectory =
+  constants.O_RDONLY |
+  constants.O_DIRECTORY |
+  constants.O_NOFOLLOW |
+  constants.O_NONBLOCK;
+const cacheDirectories = ['.', ...sourceDirectories] as const;
+const cacheDirectoriesBottomUp = [
+  ...[...sourceDirectories].reverse(),
+  '.',
+] as const;
+
+const processReceiptStats: {
+  hitCount: number;
+  fallbackCount: number;
+  fallbackByReason: Partial<
+    Record<PublicImageCacheVerifyFallbackReason, number>
+  >;
+} = {
+  hitCount: 0,
+  fallbackCount: 0,
+  fallbackByReason: {},
+};
+
+export function recordPublicImageCacheReceiptHit() {
+  processReceiptStats.hitCount += 1;
+}
+export function recordPublicImageCacheReceiptFallback(
+  reason: PublicImageCacheVerifyFallbackReason,
+) {
+  processReceiptStats.fallbackCount += 1;
+  processReceiptStats.fallbackByReason[reason] =
+    (processReceiptStats.fallbackByReason[reason] ?? 0) + 1;
+}
+export function readPublicImageCacheReceiptStats(): PublicImageCacheReceiptStats {
+  return Object.freeze({
+    hitCount: processReceiptStats.hitCount,
+    fallbackCount: processReceiptStats.fallbackCount,
+    fallbackByReason: Object.freeze({
+      ...processReceiptStats.fallbackByReason,
+    }),
+  });
+}
 
 function invalid(cause?: unknown): never {
   throw new PersonVmError('PROVIDER_FAILED', { cause });
@@ -103,6 +238,123 @@ function sha256(bytes: Buffer | string) {
 }
 function isHash(value: unknown): value is string {
   return typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+}
+function isDecimalBigInt(value: unknown): value is string {
+  return typeof value === 'string' && /^(?:0|[1-9][0-9]*)$/.test(value);
+}
+function isValidUid(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+function isValidMode(value: unknown): value is number {
+  return (
+    typeof value === 'number' &&
+    Number.isInteger(value) &&
+    value >= 0 &&
+    value <= 0o7777
+  );
+}
+function isSafeRelPath(value: unknown, allowDot: boolean): value is string {
+  if (typeof value !== 'string' || value.length === 0) return false;
+  if (allowDot && value === '.') return true;
+  if (
+    value.startsWith('/') ||
+    value.endsWith('/') ||
+    value.includes('\0') ||
+    value.includes('\\')
+  )
+    return false;
+  return value
+    .split('/')
+    .every(
+      (segment) => segment.length > 0 && segment !== '.' && segment !== '..',
+    );
+}
+function isValidSeedDirectory(
+  value: unknown,
+  allowDot: boolean,
+): value is PublicImageCacheSeedDirectory {
+  if (value === null || typeof value !== 'object' || Array.isArray(value))
+    return false;
+  const entry = value as Record<string, unknown>;
+  return (
+    isSafeRelPath(entry.relPath, allowDot) &&
+    isDecimalBigInt(entry.dev) &&
+    isDecimalBigInt(entry.ino) &&
+    isDecimalBigInt(entry.ctimeNs) &&
+    isValidUid(entry.uid) &&
+    isValidMode(entry.mode)
+  );
+}
+function isValidSeedFile(value: unknown): value is PublicImageCacheSeedFile {
+  if (value === null || typeof value !== 'object' || Array.isArray(value))
+    return false;
+  const entry = value as Record<string, unknown>;
+  return (
+    isSafeRelPath(entry.relPath, false) &&
+    isDecimalBigInt(entry.dev) &&
+    isDecimalBigInt(entry.ino) &&
+    isDecimalBigInt(entry.size) &&
+    entry.size !== '0' &&
+    isDecimalBigInt(entry.mtimeNs) &&
+    isDecimalBigInt(entry.ctimeNs) &&
+    isValidUid(entry.uid) &&
+    isValidMode(entry.mode) &&
+    isHash(entry.sha256)
+  );
+}
+export function isValidPublicImageCacheSeed(
+  value: unknown,
+): value is PublicImageCacheSeed {
+  if (value === null || typeof value !== 'object' || Array.isArray(value))
+    return false;
+  const seed = value as Record<string, unknown>;
+  if (
+    seed.version !== 1 ||
+    typeof seed.image !== 'string' ||
+    !/^docker\.io\/library\/node@sha256:[a-f0-9]{64}$/.test(seed.image) ||
+    !isHash(seed.manifestSha256) ||
+    !isValidSeedDirectory(seed.root, true) ||
+    seed.root.relPath !== '.' ||
+    !Array.isArray(seed.directories) ||
+    seed.directories.length === 0 ||
+    !Array.isArray(seed.files) ||
+    seed.files.length === 0
+  )
+    return false;
+  const root = seed.root;
+  const seenDirs = new Set<string>();
+  let matchedRoot = false;
+  for (const dir of seed.directories) {
+    if (
+      !isValidSeedDirectory(dir, true) ||
+      seenDirs.has(dir.relPath) ||
+      dir.dev !== root.dev
+    )
+      return false;
+    seenDirs.add(dir.relPath);
+    if (dir.relPath === '.') {
+      if (
+        dir.ino !== root.ino ||
+        dir.ctimeNs !== root.ctimeNs ||
+        dir.uid !== root.uid ||
+        dir.mode !== root.mode
+      )
+        return false;
+      matchedRoot = true;
+    }
+  }
+  if (!matchedRoot) return false;
+  const seenFiles = new Set<string>();
+  for (const file of seed.files) {
+    if (
+      !isValidSeedFile(file) ||
+      seenFiles.has(file.relPath) ||
+      file.dev !== root.dev
+    )
+      return false;
+    seenFiles.add(file.relPath);
+  }
+  return true;
 }
 function isDigest(value: unknown): value is string {
   return typeof value === 'string' && /^sha256:[a-f0-9]{64}$/.test(value);
@@ -536,6 +788,525 @@ async function checkedNativeCacheRoot(
   return root;
 }
 
+function expectedCacheChildren(files: ReadonlyMap<string, CacheFile>) {
+  const children = new Map<string, string[]>([['.', []]]);
+  for (const dir of sourceDirectories) children.set(dir, []);
+  for (const path of [...sourceDirectories, ...files.keys()]) {
+    const parent = dirname(path);
+    const names = children.get(parent);
+    if (!names) invalid();
+    names.push(basename(path));
+  }
+  for (const names of children.values()) names.sort();
+  return children;
+}
+
+async function openAndStatDirectory(path: string): Promise<BigIntStats> {
+  const handle = await open(path, readOnlyDirectory);
+  try {
+    return await handle.stat({ bigint: true });
+  } finally {
+    await handle.close();
+  }
+}
+
+async function capturePublicImageCacheSeed(
+  root: string,
+  input: PublicImageCache,
+  image: string,
+  files: ReadonlyMap<string, CacheFile>,
+  signal: AbortSignal,
+  budgeted: boolean,
+): Promise<PublicImageCacheSeed> {
+  const currentUid = process.getuid?.();
+  if (currentUid === undefined) invalid();
+  const uidBigInt = BigInt(currentUid);
+  const cache = join(root, 'cache');
+  const expectedChildren = expectedCacheChildren(files);
+  const runSync = <T>(work: () => Promise<T>) =>
+    budgeted ? writeToCache(work) : work();
+
+  // Persist stage removal and verify mount, nativeRoot, and cache all reside on
+  // the same volume. Capture runs post-link over only the 17 small fsyncs of an
+  // already-completed seed, so budget.checkpoint is not re-entered here (still
+  // honoring signal.throwIfAborted() on every entry).
+  let mountDev: bigint;
+  {
+    const mountStat = await openAndStatDirectory(dirname(root));
+    if (!mountStat.isDirectory()) invalid();
+    mountDev = mountStat.dev;
+  }
+
+  let nativeDev: bigint;
+  const nativeHandle = await open(root, readOnlyDirectory);
+  try {
+    await runSync(() => nativeHandle.sync());
+    const nativeStat = await nativeHandle.stat({ bigint: true });
+    if (
+      !nativeStat.isDirectory() ||
+      nativeStat.dev !== mountDev ||
+      nativeStat.uid !== uidBigInt ||
+      (nativeStat.mode & 0o7777n) !== 0o700n
+    )
+      invalid();
+    nativeDev = nativeStat.dev;
+  } finally {
+    await nativeHandle.close();
+  }
+
+  let rootDev: bigint;
+  {
+    const cacheStat = await openAndStatDirectory(cache);
+    if (
+      !cacheStat.isDirectory() ||
+      cacheStat.dev !== nativeDev ||
+      cacheStat.uid !== uidBigInt ||
+      (cacheStat.mode & 0o7022n) !== 0n ||
+      (await realpath(cache)) !== cache
+    )
+      invalid();
+    rootDev = cacheStat.dev;
+  }
+
+  // Sync and capture every file from the same O_RDONLY | O_NOFOLLOW | O_NONBLOCK
+  // descriptor after full SHA-256 verification and staging link removal.
+  const capturedFiles: PublicImageCacheSeedFile[] = [];
+  const sortedEntries = [...files.entries()].sort(([a], [b]) =>
+    a < b ? -1 : a > b ? 1 : 0,
+  );
+  for (const [relPath, entry] of sortedEntries) {
+    signal.throwIfAborted();
+    const filePath = join(cache, relPath);
+    const file = await open(filePath, readOnly);
+    try {
+      await runSync(() => file.sync());
+      const stat = await file.stat({ bigint: true });
+      if (
+        !stat.isFile() ||
+        stat.dev !== rootDev ||
+        stat.uid !== uidBigInt ||
+        (stat.mode & 0o7022n) !== 0n ||
+        stat.nlink !== 1n ||
+        stat.size !== BigInt(entry.bytes)
+      )
+        invalid();
+      capturedFiles.push(
+        Object.freeze({
+          relPath,
+          dev: String(stat.dev),
+          ino: String(stat.ino),
+          size: String(stat.size),
+          mtimeNs: String(stat.mtimeNs),
+          ctimeNs: String(stat.ctimeNs),
+          uid: Number(stat.uid),
+          mode: Number(stat.mode & 0o7777n),
+          sha256: entry.sha256,
+        }),
+      );
+    } finally {
+      await file.close();
+    }
+  }
+
+  // Sync and capture every directory bottom-up via O_DIRECTORY | O_NOFOLLOW.
+  const capturedDirs = new Map<string, PublicImageCacheSeedDirectory>();
+  for (const relPath of cacheDirectoriesBottomUp) {
+    signal.throwIfAborted();
+    const dirPath = relPath === '.' ? cache : join(cache, relPath);
+    const dir = await open(dirPath, readOnlyDirectory);
+    try {
+      await runSync(() => dir.sync());
+      if ((await realpath(dirPath)) !== dirPath) invalid();
+      const expectedNames = expectedChildren.get(relPath);
+      if (
+        !expectedNames ||
+        !isDeepStrictEqual((await readdir(dirPath)).sort(), expectedNames)
+      )
+        invalid();
+      const stat = await dir.stat({ bigint: true });
+      const pathStat = await lstat(dirPath, { bigint: true });
+      if (
+        !stat.isDirectory() ||
+        stat.dev !== rootDev ||
+        stat.uid !== uidBigInt ||
+        (stat.mode & 0o7022n) !== 0n ||
+        !pathStat.isDirectory() ||
+        pathStat.dev !== stat.dev ||
+        pathStat.ino !== stat.ino ||
+        pathStat.ctimeNs !== stat.ctimeNs
+      )
+        invalid();
+      capturedDirs.set(
+        relPath,
+        Object.freeze({
+          relPath,
+          dev: String(stat.dev),
+          ino: String(stat.ino),
+          ctimeNs: String(stat.ctimeNs),
+          uid: Number(stat.uid),
+          mode: Number(stat.mode & 0o7777n),
+        }),
+      );
+    } finally {
+      await dir.close();
+    }
+  }
+
+  const rootDir = capturedDirs.get('.');
+  if (!rootDir) invalid();
+  const sortedDirectories = [...cacheDirectories]
+    .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
+    .map((relPath) => capturedDirs.get(relPath)!);
+
+  signal.throwIfAborted();
+  return Object.freeze({
+    version: 1 as const,
+    image,
+    manifestSha256: input.manifestSha256,
+    root: rootDir,
+    directories: Object.freeze(sortedDirectories),
+    files: Object.freeze(capturedFiles),
+  });
+}
+
+async function verifyMountedCacheFull(
+  root: string,
+  files: ReadonlyMap<string, CacheFile>,
+  signal: AbortSignal,
+) {
+  const cache = join(root, 'cache');
+  for (const path of [
+    cache,
+    ...sourceDirectories.map((name) => join(cache, name)),
+  ]) {
+    if (!(await privateCacheDirectory(path, false))) invalid();
+  }
+  for (const [name, entry] of files)
+    await verifyFile(join(cache, name), entry, signal, false);
+  signal.throwIfAborted();
+}
+
+async function checkReceiptWithLoadedSeal(
+  root: string,
+  input: PublicImageCache,
+  image: string,
+  files: ReadonlyMap<string, CacheFile>,
+  receipt: PublicImageCacheSeed | null | undefined,
+  signal: AbortSignal,
+): Promise<PublicImageCacheReceiptAttempt> {
+  signal.throwIfAborted();
+  if (receipt === undefined) return { ok: false, reason: 'missing-receipt' };
+  if (!isValidPublicImageCacheSeed(receipt))
+    return { ok: false, reason: 'invalid-receipt' };
+  if (
+    receipt.image !== image ||
+    receipt.manifestSha256 !== input.manifestSha256
+  )
+    return { ok: false, reason: 'seal-mismatch' };
+
+  const receiptDirMap = new Map(
+    receipt.directories.map((dir) => [dir.relPath, dir]),
+  );
+  if (
+    receiptDirMap.size !== cacheDirectories.length ||
+    cacheDirectories.some((relPath) => !receiptDirMap.has(relPath))
+  )
+    return { ok: false, reason: 'entry-set-mismatch' };
+
+  const receiptFileMap = new Map(
+    receipt.files.map((file) => [file.relPath, file]),
+  );
+  if (
+    receiptFileMap.size !== files.size ||
+    [...files.keys()].some((relPath) => !receiptFileMap.has(relPath))
+  )
+    return { ok: false, reason: 'entry-set-mismatch' };
+
+  for (const [relPath, sealEntry] of files) {
+    const expected = receiptFileMap.get(relPath)!;
+    if (expected.sha256 !== sealEntry.sha256)
+      return { ok: false, reason: 'file-sha256-mismatch' };
+    if (expected.size !== String(sealEntry.bytes))
+      return { ok: false, reason: 'seal-mismatch' };
+  }
+
+  const currentUid = process.getuid?.();
+  if (currentUid === undefined) return { ok: false, reason: 'root-mismatch' };
+  const uidBigInt = BigInt(currentUid);
+
+  // Verify live mount (dirname(root)), nativeRoot, and cache root all reside on
+  // the same mounted volume so an overmount on mount/microsandbox cannot spoof
+  // the verified APFS mount. Note: macOS APFS sparseimage st_dev changes across
+  // detach/attach; therefore all directory and file checks compare
+  // stat.dev === liveRootDev (while internal receipt consistency already
+  // verified every receipt entry's dev matched receipt.root.dev at capture time).
+  let mountDev: bigint;
+  try {
+    const mountStat = await openAndStatDirectory(dirname(root));
+    if (!mountStat.isDirectory()) return { ok: false, reason: 'root-mismatch' };
+    mountDev = mountStat.dev;
+  } catch {
+    signal.throwIfAborted();
+    return { ok: false, reason: 'root-mismatch' };
+  }
+
+  let nativeDev: bigint;
+  try {
+    const nativeStat = await openAndStatDirectory(root);
+    if (
+      !nativeStat.isDirectory() ||
+      nativeStat.dev !== mountDev ||
+      nativeStat.uid !== uidBigInt ||
+      (nativeStat.mode & 0o7777n) !== 0o700n
+    )
+      return { ok: false, reason: 'root-mismatch' };
+    nativeDev = nativeStat.dev;
+  } catch {
+    signal.throwIfAborted();
+    return { ok: false, reason: 'root-mismatch' };
+  }
+
+  const cache = join(root, 'cache');
+  let liveRootDev: bigint;
+  try {
+    const cacheStat = await openAndStatDirectory(cache);
+    if (
+      !cacheStat.isDirectory() ||
+      cacheStat.dev !== nativeDev ||
+      cacheStat.uid !== uidBigInt ||
+      (cacheStat.mode & 0o7022n) !== 0n ||
+      (await realpath(cache)) !== cache
+    )
+      return { ok: false, reason: 'root-mismatch' };
+    liveRootDev = cacheStat.dev;
+  } catch {
+    signal.throwIfAborted();
+    return { ok: false, reason: 'root-mismatch' };
+  }
+
+  // Verify every directory in parent-before-child order via O_DIRECTORY | O_NOFOLLOW:
+  // 1) exact directory tree children set (no extra or missing files/directories);
+  // 2) dev === liveRootDev, ino, ctimeNs, uid, mode (prevents whole-dir rename swap).
+  const expectedChildren = expectedCacheChildren(files);
+  for (const relPath of cacheDirectories) {
+    signal.throwIfAborted();
+    const dirPath = relPath === '.' ? cache : join(cache, relPath);
+    const expectedDir = receiptDirMap.get(relPath)!;
+    let dirHandle: Awaited<ReturnType<typeof open>>;
+    try {
+      dirHandle = await open(dirPath, readOnlyDirectory);
+    } catch (error) {
+      signal.throwIfAborted();
+      return {
+        ok: false,
+        reason:
+          (error as NodeJS.ErrnoException)?.code === 'ENOENT'
+            ? 'entry-set-mismatch'
+            : 'directory-mismatch',
+      };
+    }
+    try {
+      const dirStat = await dirHandle.stat({ bigint: true });
+      if (
+        !dirStat.isDirectory() ||
+        dirStat.dev !== liveRootDev ||
+        dirStat.uid !== uidBigInt ||
+        (dirStat.mode & 0o7022n) !== 0n ||
+        (await realpath(dirPath)) !== dirPath
+      )
+        return { ok: false, reason: 'directory-mismatch' };
+      const actualNames = (await readdir(dirPath)).sort();
+      const expectedNames = expectedChildren.get(relPath)!;
+      if (!isDeepStrictEqual(actualNames, expectedNames))
+        return { ok: false, reason: 'entry-set-mismatch' };
+      const pathStat = await lstat(dirPath, { bigint: true });
+      const afterDirStat = await dirHandle.stat({ bigint: true });
+      if (
+        !pathStat.isDirectory() ||
+        pathStat.dev !== dirStat.dev ||
+        pathStat.ino !== dirStat.ino ||
+        pathStat.ctimeNs !== dirStat.ctimeNs ||
+        afterDirStat.ctimeNs !== dirStat.ctimeNs ||
+        String(dirStat.ino) !== expectedDir.ino ||
+        String(dirStat.ctimeNs) !== expectedDir.ctimeNs ||
+        dirStat.uid !== BigInt(expectedDir.uid) ||
+        (dirStat.mode & 0o7777n) !== BigInt(expectedDir.mode)
+      )
+        return { ok: false, reason: 'directory-mismatch' };
+    } catch {
+      signal.throwIfAborted();
+      return { ok: false, reason: 'directory-mismatch' };
+    } finally {
+      await dirHandle.close();
+    }
+  }
+
+  // Verify every file by opening with O_RDONLY | O_NOFOLLOW | O_NONBLOCK and
+  // calling fstat({ bigint: true }) on the exact same descriptor.
+  for (const [relPath, sealEntry] of files) {
+    signal.throwIfAborted();
+    const expectedFile = receiptFileMap.get(relPath)!;
+    const filePath = join(cache, relPath);
+    let file: Awaited<ReturnType<typeof open>>;
+    try {
+      file = await open(filePath, readOnly);
+    } catch {
+      signal.throwIfAborted();
+      return { ok: false, reason: 'file-open-failed' };
+    }
+    try {
+      const stat = await file.stat({ bigint: true });
+      if (!stat.isFile()) return { ok: false, reason: 'file-stat-mismatch' };
+      if (stat.nlink !== 1n) return { ok: false, reason: 'file-nlink-invalid' };
+      if (
+        stat.dev !== liveRootDev ||
+        String(stat.ino) !== expectedFile.ino ||
+        String(stat.size) !== expectedFile.size ||
+        stat.size !== BigInt(sealEntry.bytes) ||
+        String(stat.mtimeNs) !== expectedFile.mtimeNs ||
+        String(stat.ctimeNs) !== expectedFile.ctimeNs ||
+        stat.uid !== BigInt(expectedFile.uid) ||
+        stat.uid !== uidBigInt ||
+        (stat.mode & 0o7777n) !== BigInt(expectedFile.mode) ||
+        (stat.mode & 0o7022n) !== 0n
+      )
+        return { ok: false, reason: 'file-stat-mismatch' };
+      if (expectedFile.sha256 !== sealEntry.sha256)
+        return { ok: false, reason: 'file-sha256-mismatch' };
+    } catch {
+      signal.throwIfAborted();
+      return { ok: false, reason: 'file-stat-mismatch' };
+    } finally {
+      await file.close();
+    }
+  }
+
+  // Post-file-loop directory re-check closes any path-vs-fd race where an
+  // intermediate directory was replaced while individual files were opened.
+  for (const relPath of cacheDirectories) {
+    signal.throwIfAborted();
+    const dirPath = relPath === '.' ? cache : join(cache, relPath);
+    const expectedDir = receiptDirMap.get(relPath)!;
+    try {
+      const stat = await lstat(dirPath, { bigint: true });
+      if (
+        !stat.isDirectory() ||
+        stat.dev !== liveRootDev ||
+        String(stat.ino) !== expectedDir.ino ||
+        String(stat.ctimeNs) !== expectedDir.ctimeNs ||
+        stat.uid !== BigInt(expectedDir.uid) ||
+        stat.uid !== uidBigInt ||
+        (stat.mode & 0o7777n) !== BigInt(expectedDir.mode) ||
+        (stat.mode & 0o7022n) !== 0n
+      )
+        return { ok: false, reason: 'directory-mismatch' };
+    } catch {
+      signal.throwIfAborted();
+      return { ok: false, reason: 'directory-mismatch' };
+    }
+  }
+
+  signal.throwIfAborted();
+  return {
+    ok: true,
+    verifiedDirectories: cacheDirectories.length,
+    verifiedFiles: files.size,
+  };
+}
+
+/** Fast-path receipt check only (without running full SHA-256 fallback). Used
+ * so lease holders can execute fstat receipt verification inside a short-lived
+ * lease transaction and exit the transaction before any slow full-hash fallback. */
+export async function tryVerifyPublicImageCacheReceipt(
+  input: PublicImageCache,
+  image: string,
+  nativeRoot: string,
+  signal: AbortSignal,
+  receipt: PublicImageCacheSeed | null | undefined,
+): Promise<PublicImageCacheReceiptAttempt> {
+  try {
+    const root = await checkedNativeCacheRoot(input, nativeRoot);
+    const files = await readSeed(input, image, signal);
+    return await checkReceiptWithLoadedSeal(
+      root,
+      input,
+      image,
+      files,
+      receipt,
+      signal,
+    );
+  } catch {
+    signal.throwIfAborted();
+    invalid();
+  }
+}
+
+/** Verify a seeded private OCI cache using a bound fstat receipt when valid,
+ * automatically falling back (fail-closed) to full SHA-256 verification on any
+ * missing/invalid receipt, seal mismatch, tree entry difference, metadata
+ * deviation, hard link, symlink, or open error. */
+export async function verifySeededPublicImageCacheWithReceipt(
+  input: PublicImageCache,
+  image: string,
+  nativeRoot: string,
+  signal: AbortSignal,
+  options?: PublicImageCacheVerifyOptions,
+): Promise<PublicImageCacheVerifyResult> {
+  try {
+    const root = await checkedNativeCacheRoot(input, nativeRoot);
+    const files = await readSeed(input, image, signal);
+    const attempt = await checkReceiptWithLoadedSeal(
+      root,
+      input,
+      image,
+      files,
+      options?.receipt,
+      signal,
+    );
+    if (attempt.ok) {
+      recordPublicImageCacheReceiptHit();
+      return Object.freeze({
+        cacheReceipt: 'hit' as const,
+        verifiedFiles: attempt.verifiedFiles,
+        verifiedDirectories: attempt.verifiedDirectories,
+      });
+    }
+    recordPublicImageCacheReceiptFallback(attempt.reason);
+    try {
+      options?.onFallback?.(attempt.reason);
+    } catch {
+      // Telemetry callbacks must never abort fail-closed full verification.
+    }
+    await verifyMountedCacheFull(root, files, signal);
+    return Object.freeze({
+      cacheReceipt: 'fallback-full' as const,
+      reason: attempt.reason,
+      verifiedFiles: files.size,
+    });
+  } catch {
+    signal.throwIfAborted();
+    invalid();
+  }
+}
+
+/** Full SHA-256 verification returning the verified file count. */
+export async function verifySeededPublicImageCacheFull(
+  input: PublicImageCache,
+  image: string,
+  nativeRoot: string,
+  signal: AbortSignal,
+): Promise<number> {
+  try {
+    const root = await checkedNativeCacheRoot(input, nativeRoot);
+    const files = await readSeed(input, image, signal);
+    await verifyMountedCacheFull(root, files, signal);
+    return files.size;
+  } catch {
+    signal.throwIfAborted();
+    invalid();
+  }
+}
+
 /** A Host-verified pool binding already seeded these bytes. Rehash the exact
  * mounted files against the current seal without reopening public blobs. */
 export async function verifySeededPublicImageCache(
@@ -544,23 +1315,7 @@ export async function verifySeededPublicImageCache(
   nativeRoot: string,
   signal: AbortSignal,
 ) {
-  try {
-    const root = await checkedNativeCacheRoot(input, nativeRoot);
-    const files = await readSeed(input, image, signal);
-    const cache = join(root, 'cache');
-    for (const path of [
-      cache,
-      ...sourceDirectories.map((name) => join(cache, name)),
-    ]) {
-      if (!(await privateCacheDirectory(path, false))) invalid();
-    }
-    for (const [name, entry] of files)
-      await verifyFile(join(cache, name), entry, signal, false);
-    signal.throwIfAborted();
-  } catch {
-    signal.throwIfAborted();
-    invalid();
-  }
+  await verifySeededPublicImageCacheFull(input, image, nativeRoot, signal);
 }
 
 type CacheRefreshIntent = Readonly<{
@@ -882,6 +1637,14 @@ export async function seedPublicImageCache(
     }
     if (failure) throw failure.error;
     signal.throwIfAborted();
+    return await capturePublicImageCacheSeed(
+      root,
+      input,
+      image,
+      files,
+      signal,
+      Boolean(budget),
+    );
   } catch (error) {
     if (!budget) signal.throwIfAborted();
     if (
