@@ -1,5 +1,5 @@
 // Isolated browser+DB E2E harness for 4.2.5 Materials Science Industry Pack.
-// Renders real TenantAdministration, EmployeeVocationalIndustry, useVocationalIndustryPacks,
+// Renders live OrganizationAdministration, EmployeeVocationalIndustry, useVocationalIndustryPacks,
 // and bindEmployeeScienceMention against real HTTP handlers and isolated PostgreSQL.
 import { StrictMode, useEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
@@ -307,8 +307,10 @@ function ScienceVocationalAndMentionView() {
       return;
     }
     if (typeof outcome.text === 'string') {
-      // Example task: draft fill ONLY — never auto-submits or starts a Run.
-      setDraft(outcome.text);
+      // Example task: draft fill ONLY — never auto-submits, never overwrites a non-empty draft.
+      setDraft((prev) =>
+        prev.trim().length > 0 ? `${prev}\n${outcome.text}` : outcome.text!,
+      );
       return;
     }
     if (outcome.insert) {

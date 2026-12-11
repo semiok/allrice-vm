@@ -129,13 +129,6 @@ export async function readScopedIndustryPacks(
   }
 
   const capturedEpoch = scopeEpoch;
-  if (options?.bypassCache) {
-    const prior = inflight.get(key);
-    if (prior) {
-      inflight.delete(key);
-      prior.controller.abort(new DOMException('Superseded', 'AbortError'));
-    }
-  }
   let pending = options?.bypassCache ? undefined : inflight.get(key);
   if (pending?.controller.signal.aborted) {
     inflight.delete(key);
@@ -177,18 +170,19 @@ export async function readScopedIndustryPacks(
           switchIndustryPackScope(null);
           throw new VocationalSkillRequestError(403, 'workspace');
         }
-        if (
-          capturedEpoch !== scopeEpoch ||
-          currentScope !== key ||
-          latestSeqByKey.get(key) !== seq
-        ) {
+        if (capturedEpoch !== scopeEpoch || currentScope !== key) {
           throw new DOMException('Scope stale', 'AbortError');
         }
-        cachedEntries.set(key, {
-          scope: key,
-          value: parsed,
-          receivedAt: Date.now(),
-        });
+        // Only the newest sequence updates the shared cache; earlier concurrent
+        // same-scope reads still resolve cleanly for their own waiters without
+        // aborting Vocational loads or in-flight message serialization.
+        if (latestSeqByKey.get(key) === seq) {
+          cachedEntries.set(key, {
+            scope: key,
+            value: parsed,
+            receivedAt: Date.now(),
+          });
+        }
         return parsed;
       })().finally(() => {
         if (inflight.get(key) === entry) inflight.delete(key);

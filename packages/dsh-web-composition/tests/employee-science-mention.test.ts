@@ -634,6 +634,82 @@ describe('employee-science-mention & readScopedIndustryPacks', () => {
       level: 'error',
     });
 
+    // Tampered documentId payload is refused in BOTH onPick and codec.serialize.
+    const tamperedRef = JSON.stringify({
+      ...JSON.parse(picked.insert.ref),
+      documentId: 'other-document-id',
+    });
+    expect(
+      source.onPick({
+        candidate: { ...lammps!, value: tamperedRef },
+        session: { sessionId: SESSION_A },
+        position: 'inline',
+        via: 'menu',
+        action: 'pick',
+        span: { start: 0, end: 7, text: '@LAMMPS' },
+      }),
+    ).toBeUndefined();
+    await expect(source.codec!.serialize(tamperedRef, signal)).rejects.toThrow();
+
     fx.dispose();
+  });
+
+  it('lets concurrent bypassCache and normal reads both resolve without aborting while keeping newest cache value (R2-P1-1)', async () => {
+    const scopeA = {
+      organizationId: ORG_ID,
+      workspaceId: WS_ID,
+      personId: USER_ID,
+      employeeInstanceId: EMP_A,
+      loginSessionId: LOGIN_ID,
+    };
+    let resolveFirst!: (res: Response) => void;
+    let resolveSecond!: (res: Response) => void;
+    const firstPromise = new Promise<Response>((r) => {
+      resolveFirst = r;
+    });
+    const secondPromise = new Promise<Response>((r) => {
+      resolveSecond = r;
+    });
+    const olderResp = makeResponse({ enabledA: true, enabledB: false });
+    const newerResp = makeResponse({ enabledA: true, enabledB: true });
+
+    let call = 0;
+    const fetchMock = vi.fn<typeof globalThis.fetch>(() => {
+      call += 1;
+      if (call === 1) return firstPromise;
+      if (call === 2) return secondPromise;
+      return Promise.resolve(
+        new Response(JSON.stringify({}), {
+          status: 401,
+          headers: { 'x-allrice-panel-access-loss': 'login' },
+        }),
+      );
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const signal = new AbortController().signal;
+
+    // Launch non-bypass read (e.g. warm/candidates), then concurrent bypassCache read (e.g. Vocational/serialize).
+    const read1 = readScopedIndustryPacks(scopeA, signal);
+    const read2 = readScopedIndustryPacks(scopeA, signal, { bypassCache: true });
+
+    // Newer read settles FIRST, older read settles SECOND: neither aborts, and cache retains newerResp.
+    resolveSecond(new Response(JSON.stringify(newerResp)));
+    const result2 = await read2;
+    resolveFirst(new Response(JSON.stringify(olderResp)));
+    const result1 = await read1;
+
+    expect(result2.packs[0]!.employees.find((e) => e.instanceId === EMP_B)?.enabled).toBe(true);
+    expect(result1.packs[0]!.employees.find((e) => e.instanceId === EMP_B)?.enabled).toBe(false);
+
+    // Cached read must return newerResp (NOT overwritten by slower olderResp) without extra fetch!
+    const cached = await readScopedIndustryPacks(scopeA, signal);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(cached.packs[0]!.employees.find((e) => e.instanceId === EMP_B)?.enabled).toBe(true);
+
+    // 401 + x-allrice-panel-access-loss immediately clears cache on bypassCache refresh.
+    await expect(
+      readScopedIndustryPacks(scopeA, signal, { bypassCache: true }),
+    ).rejects.toThrow();
+    expect(fetchMock).toHaveBeenCalledTimes(3);
   });
 });

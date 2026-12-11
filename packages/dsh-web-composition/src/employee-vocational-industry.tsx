@@ -326,12 +326,12 @@ export function useVocationalIndustryPacks({
           setFailed(undefined);
         },
         (error) => {
-          if (
-            signal.aborted ||
-            cache.blocked(scope) ||
-            (error instanceof DOMException && error.name === 'AbortError')
-          )
+          if (signal.aborted || cache.blocked(scope)) return;
+          if (error instanceof DOMException && error.name === 'AbortError') {
+            setLoaded(true);
+            setFailed('retry');
             return;
+          }
           if (!panelReadRetryable(error)) {
             setRawPacks([]);
             invalidateIndustryPackCache();

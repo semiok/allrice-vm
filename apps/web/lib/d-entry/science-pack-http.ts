@@ -171,7 +171,7 @@ function assertWorkspaceAuthorized(
  *   2. Member routes map ALL PG concurrency errors (40P01/55P03/40001/23505) to 503 + Retry-After: 1
  *      (never 409) so transient contention cannot falsely trigger client identity/permission kickout.
  *   3. Admin routes follow D4.8 (40P01/55P03/40001 -> 503 retryable, 23505 -> 409 retryable).
- *   4. Unhandled errors fall through to workbenchFileError (never exposing SQL details or bare 500).
+ *   4. Transient PG timeout/saturation (57014/53300) maps to 503 Retry-After; unhandled errors return safe JSON 500 (never exposing SQL details).
  */
 export function mapSciencePackError(
   error: unknown,
