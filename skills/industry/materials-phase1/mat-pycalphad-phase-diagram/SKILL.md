@@ -1,0 +1,61 @@
+---
+name: mat-pycalphad-phase-diagram
+description: "用 pycalphad 基于热力学 TDB 数据库计算有限温度 CALPHAD 相平衡、相分数、系联线与杠杆规则验证，区分评估版本并交付计算包。"
+metadata:
+  displayName: "pycalphad 相平衡与相图计算"
+  version: "1.0.0"
+  matId: "MAT25"
+  packId: "materials-science-phase1"
+  deliverableType: "research-computation-bundle"
+  memoryTierMiB: 4096
+---
+
+# pycalphad 相平衡与相图计算（MAT25）
+
+本技能基于 `pycalphad`（Linux ARM64 SymEngine LLVM 后端）从已审核热力学数据库（`.tdb`）计算合金相平衡、摩尔相分数、相成分、系联线（tie-line）与二元/等温截面相图，并对质量守恒、杠杆规则与采样密度收敛性执行强制自检。
+
+## 科学工作流与关键守则
+
+1. **TDB 来源、评估范围与哈希强制锁定。** 必须记录每个 `.tdb` 文件的来源、作者/评估年份、许可、适用温度/压力/成分区间以及 SHA-256。对比不同评估版本（例如 Al–Zn 的 Mathon 2000 `AlZn-00Mat.tdb` 与 Dinsdale 2020 `AlZn-20Din-3g.tdb`）时必须保持条件完全一致，并严格区分**文献实验值**与**软件重算值**。
+2. **显式声明组元、空位 `VA` 与候选相列表。**
+   - 亚点阵模型含空位时必须在组元列表中包含 `VA`（但 `VA` 不作为独立体相摩尔分数条件）；
+   - 显式记录任何被排除的相（排除相会把计算变为亚稳态约束平衡）；
+   - 对有序/无序耦合模型，遵循 pycalphad 相兼容性规则，不重复选择已被有序模型包含的无序相；
+   - 输入必须为**摩尔分数**（K 与 Pa），若是质量百分比（wt%）须显式换算后再调用，绝不静默归一化。
+3. **质量守恒、杠杆规则与 `pdens` 加倍收敛检查。**
+   - 检查所有活跃顶点（忽略名称为空/NaN 的占位顶点；保留同一相名的多个成分集合以正确表达混溶隙 miscibility gap）的摩尔相分数之和 $\sum f_\phi = 1$（容差 $\le 10^{-6}$）；
+   - 重建总成分 $\sum f_\phi x_{i,\phi}$ 对照请求总成分，在两相区独立核验杠杆规则 $f_\beta = (x_{\text{bulk}} - x_\alpha)/(x_\beta - x_\alpha)$；
+   - 在临界相变点附近将采样密度 `pdens` 加倍重算（注意：在 `pycalphad 0.12+` 中需通过 `calc_opts={"pdens": ...}` 传入，顶层 `pdens=` 会被忽略并发出告警），检查系统总摩尔 Gibbs 能 `GM`（注意：`GM` 是全系统值而非单相能量）与相分数漂移；
+   - 注意 pycalphad 对独立摩尔分数的内部截断（如 `[1e-10, 1 - 1e-10]`），不据此宣称超痕量纯组元精确解。
+4. **物理适用边界。** CALPHAD 平衡仅刻画所选数据库在热力学平衡下的稳态相组合，不预测析出动力学、亚稳相滞留或数据库缺失相的性质；数值校验通过不代表该 TDB 对特定实验合金具有实验准确性。
+
+## AllRice 运行环境与资源适配
+
+- **环境激活路径（`role: 'env'`，`ro,nosuid,nodev`）**：
+  - 4.2 正式挂载点：`/opt/science/materials-phase-equilibrium/bin/python`（预装 `pycalphad >= 0.11.2`、Linux ARM64 `symengine` LLVM 后端、`numpy`、`xarray`、`matplotlib`）。
+  - 兼容当前只读测试盘前缀：`/opt/allrice/science/envs/materials/test-phase-arm64-20261130/phase-equilibrium-portable/bin/python`。
+- **参考数据路径（`role: 'data'`，`ro,noexec,nosuid,nodev`）**：
+  - 4.2 正式挂载点：`/opt/refdata/materials-tdb`（已封签 Al–Zn SGTE TDB：`AlZn-00Mat.tdb`、`AlZn-20Din-3g.tdb`）。
+  - 禁止从未经审核的远程 URL 直接拉取商业 TDB；用户私有评估 TDB 仅放当前受权项目目录。
+- **推荐线程数与内存档位（4 GiB vs 8 GiB）**：
+
+| 档位 | 适用规模 | 推荐环境变量 | 进程/内存护栏 |
+| --- | --- | --- | --- |
+| **4 GiB（默认中档）** | 2–3 元体系单点/系联线平衡、温度扫描（$\le 200$ 网格点）、二元小区间相图（`pdens ≤ 2000`） | `OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1` | 单线程 LLVM 编译最稳；对复杂体系避免一次对上千温度×成分点做全局三维网格 |
+| **8 GiB（扩容中重档）** | 4–6 元高熵/多组元合金等温截面、高密度相图步进扫描（`pdens = 4000–8000`）或批量 Scheil 凝固模拟 | `OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1` | 分温度段计算并落盘 CSV/NetCDF，防止 `xarray` 巨型高维数组触发 cgroup OOM |
+
+- **长计算提示与算力接力**：
+  - 二元平衡与小区间相图通常耗时 2–30 秒；多组元（$\ge 5$ 元）高密度相图网格或大范围 `pdens` 收敛扫描可能耗时超过 20 分钟，由 A3 受管执行 fence 保护并分批落盘中间平衡表。
+  - 若需 8 组元以上高通量网格扫图，建议切换 8 GiB 临时档或经用户授权的 SSH/HPC 算力接力，回传完整 TDB SHA-256、条件 JSON 与平衡表归档。
+- **标准化交付包与渲染规范**：
+  - 交付对象类型为 `research-computation-bundle`，完整契约见 [交付契约](references/delivery-contract.md)。
+  - 必须产出 `manifest.json`、`environment/lock.json`、`checks/receipt.json`、`results/metrics.json`、`results/phase_equilibria.csv`、`results/phase_diagram.svg`（带相区标签、系联线端点标注与温度/摩尔分数轴单位的相图或相分数-温度曲线图）及 `results/report.md`。
+  - 随包提供只读可复现基准脚本 [基准脚本](scripts/benchmark.py)。
+
+## 上游来源与许可
+
+- **上游作者与仓库**：K-Dense Inc.，`https://github.com/K-Dense-AI/scientific-agent-skills`
+- **固定提交 SHA**：`c21d13b3cc2894680229ba9959a53281acb9200e`
+- **上游文件**：`skills/pycalphad/SKILL.md`（SHA-256: `7748a9413e22566316893d882596b5c2a321e9e03de93e6097c59a003e899a24`）
+- **许可证**：`MIT`（详见随包 [原版许可](references/LICENSE.upstream.txt) 与 [上游原文](references/upstream.md)）
+- **AllRice 适配修改说明**：保留上游 Mass Balance、`pdens` 加倍验证、`VA` 空位与混溶隙多顶点规则；移除 `uv run` 在线装包命令，适配 AllRice Linux ARM64 `/opt/science/materials-phase-equilibrium`（SymEngine LLVM）与 `/opt/refdata/materials-tdb`（Al–Zn 双 TDB 对照）、4G/8G 档位及 `research-computation-bundle` 交付契约。

@@ -1,0 +1,55 @@
+---
+name: mat-mlip-mace-chgnet
+description: "在 Linux ARM64 CPU 上用 MACE-MP-0 与 CHGNet 执行通用机器学习原子势能量/受力/应力推断、微调规范检查及受限步数晶体结构松弛，交付标准计算包。"
+metadata:
+  displayName: "机器学习原子势推断与松弛（MACE / CHGNet）"
+  version: "1.0.0"
+  matId: "MAT08/MAT10"
+  packId: "materials-science-phase1"
+  deliverableType: "research-computation-bundle"
+  memoryTierMiB: 8192
+---
+
+# 机器学习原子势推断与松弛（MACE / CHGNet，MAT08 & MAT10）
+
+本技能整合 **MACE**（MAT08：多体等变通用势推断与微调规范）与 **CHGNet**（MAT10：含磁矩与电荷信息的通用晶体图神经网络势推断与结构松弛），全部面向 Linux ARM64 PyTorch CPU 只读封签权重运行，严禁隐式联网下载未审核权重。
+
+## 科学工作流与关键守则
+
+1. **权重许可与哈希强制锁定。**
+   - **MACE**：商用共享盘仅允许加载 MIT 许可的已封签权重（`MACE-MP-0 small / medium / large`，SHA-256 见数据盘 `source.json`）。`MACE-OFF23` 采用 Academic Software Licence（B 档非商），严禁写入商用共享盘或对外产品交付。
+   - **CHGNet**：采用官方 PyTorch CPU 接口（`CHGNet.load(use_device="cpu")` 或本地固定 `.pth.tar` 权重路径），**彻底剥离**上游 MindSpore/Ascend NPU (`npu-smi`/`torch_npu`) 依赖；记录 CHGNet 代码许可（Modified BSD-3）与权重训练数据源（MPtrj）适用域。
+2. **单点推断物理不变量校验。** 对形变/未弛豫晶胞执行能量（eV/atom）、原子力（eV/Å）、应力张量（eV/Å³ 或 GPa，明确换算 $1\text{ eV}/\text{Å}^3 = 160.21766208\text{ GPa}$）及 CHGNet 原子磁矩（$\mu_B$）预测后，必须校验：(a) 所有张量有限无 NaN/Inf；(b) 净合力近零 $\|\sum_i \mathbf{F}_i\| < 10^{-3}\text{ eV/Å}$；(c) 刚体平移不变性。
+3. **结构松弛步数上限与终止记录。** 使用 `ase.optimize.BFGS/FIRE`（配合 `FrechetCellFilter`）或 `chgnet.model.StructOptimizer` 时，显式设置 `fmax`（如 `0.02–0.05 eV/Å`）与 `steps` 上限（小样默认 `50` 步），逐帧记录每步能量、最大力 $F_{\max}$、体积及最终终止原因（`converged` / `max_steps_reached`）；未达力阈值时绝不伪装成已收敛。
+4. **微调数据防泄漏与单位陷阱（MACE）。**
+   - 按**母结构/原型分组**划分训练/验证/留出测试集，严禁将同一轨迹相邻帧同时放入训练集与留出集；无新标签时仅执行基线推断并明确标注 `finetuned: false`；
+   - VASP 原始应力单位为 kB，导入 MACE 前必须乘以 $-1/160.21766208$ 转为 eV/Å³；小数据集（$< 500$ 结构）优先冻结主干（`freeze_backbone=True`）并沿用基础模型原子参考能 `E0s`；注意学习率敏感性（MACE-MP-0 默认 `lr=0.01`，而 MACE-OMAT 需 `lr=1e-4`）。
+
+## AllRice 运行环境与资源适配
+
+- **环境激活路径（`role: 'env'`，`ro,nosuid,nodev`）**：
+  - 4.2 正式挂载点：`/opt/science/chem-mlip-cpu/bin/python`（预装 PyTorch CPU ARM64、`mace-torch`、`e3nn==0.4.4`、`chgnet`、`ase`、`pymatgen`；注意 `e3nn>=0.5` 反序列化 MACE-MP-0 旧权重会触发 `ValueError: too many values to unpack`，且 PyTorch $\ge 2.6$ 加载 MACE-MP-0 权重需显式设 `TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1`）。
+  - 兼容当前只读测试盘前缀：`/opt/allrice/science/envs/chem/test-ml-20261130/mlip-cpu/bin/python`（同盘预装 MACE 与 CHGNet）。
+- **参考数据路径（`role: 'data'`，`ro,noexec,nosuid,nodev`）**：
+  - 4.2 正式挂载点：`/opt/refdata/materials-phase1-models`（MIT 权重：`2023-12-10-mace-128-L0_energy_epoch-249.model` 等 6 份模型及 `source.json` 校验和）与 `/opt/refdata/materials-crystals`。
+  - 用户私有 DFT 微调标签仅存放在当前项目受权工作目录，禁止写入共享只读盘。
+- **推荐线程数与内存档位（4 GiB vs 8 GiB）**：
+
+| 档位 | 适用规模 | 推荐环境变量 | 进程/内存护栏 |
+| --- | --- | --- | --- |
+| **4 GiB（轻量单点推断档）** | 2–32 原子小晶胞单点推断、MACE-MP-0 small 或 CHGNet `float32` 短松弛（$\le 30$ 步） | `OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 TORCH_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1` | 单模型串行加载，切模型前显式 `del calc; gc.collect()` 防双权重叠加爆内存 |
+| **8 GiB（推荐标准/中重档）** | 32–256 原子超胞松弛（$\le 100$ 步）、MACE-MP-0 medium/large 批量推断、双势（MACE vs CHGNet）交叉对照、极小批量 CPU 微调验证 | `OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1 TORCH_NUM_THREADS=2 PYTHONDONTWRITEBYTECODE=1` | 必须使用 `default_dtype="float32"` 或小批次控制峰值 RSS；超过 8 GiB 预算禁止强启大微调 |
+
+- **长计算提示与算力接力**：
+  - CPU 上 MACE-MP-0 small / CHGNet 单结构推断约 0.5–5 秒，50 步松弛约 10–120 秒；大超胞松弛或超过 20 分钟的批量筛选由 A3 受管执行 fence 保护，每步写入轨迹以便断点续跑。
+  - 正式多 epoch 微调（$> 100$ 结构）或大体系 MLIP-MD 必须提示用户切换至经授权的 GPU/HPC SSH 算力接力，并将母结构拆分清单、基础权重 SHA-256、留出集 MAE 与最终 checkpoint 摘要归档回计算包。
+- **标准化交付包与渲染规范**：
+  - 交付对象类型为 `research-computation-bundle`，完整契约见 [交付契约](references/delivery-contract.md)。
+  - 必须产出 `manifest.json`、`environment/lock.json`、`checks/receipt.json`、`results/metrics.json`、`results/relaxation_trace.csv`、`results/mlip_relaxation.svg`（能量与最大力 $F_{\max}$ 随松弛步数双轴收敛图 + 对照阈值线）及 `results/report.md`。
+  - 随包提供只读可复现基准脚本 [基准脚本](scripts/benchmark.py)。
+
+## 上游来源与许可
+
+- **上游 1（MAT08 MACE）**：Bowen Deng / MIT Learning Matter Lab，`https://github.com/learningmatter-mit/AtomisticSkills`，commit `0aee5ec716616344a5420af74a6c43cf92fdc9ce`，文件 `skills/ml-mace-finetune/SKILL.md`（SHA-256: `a3ba3fb46441744ae7ca5412f3d2fbeb326837e293990e04d872c9bea65af441`），许可 `MIT`（详见 [MACE 原版许可](references/LICENSE.mace.txt) 与 [MACE 上游原文](references/upstream-mace.md)）。
+- **上游 2（MAT10 CHGNet）**：MindSpore Science Team，`https://github.com/mindspore-ai/mindscience`，commit `f6ab11f24b2bea6d98626c20ca240857b31c9dad`，文件 `MindScienceSkills/chemistry_and_materials/molecular_dynamics/chgnet/SKILL.md`（SHA-256: `b1d7fc174553b5eec1e2f1fe5ce9f99c39274214b397608c87e0a81fd29c076a`），许可 `Apache-2.0`（仓库许可）/ `MIT`（技能声明）（详见 [CHGNet 原版许可](references/LICENSE.chgnet.txt) 与 [CHGNet 上游原文](references/upstream-chgnet.md)）。
+- **AllRice 适配修改说明（含 Apache-2.0 §4(b) 变更声明）**：移除 `CLAUDE_SKILL_DIR` 路径与 MindSpore/Ascend NPU（`npu-smi`/`torch_npu`）绑定，改写为 Linux ARM64 官方 PyTorch CPU `mace_mp` 与 `CHGNet`/`StructOptimizer` 推断松弛流程；新增 MIT 权重白名单、MACE-OFF23 商用隔离规则、4G/8G 档位及 `research-computation-bundle` 交付契约。

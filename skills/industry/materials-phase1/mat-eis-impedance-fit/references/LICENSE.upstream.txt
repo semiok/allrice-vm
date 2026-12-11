@@ -1,0 +1,43 @@
+Upstream Repository: https://github.com/charlesxjyang/science-software-skills
+Pinned Commit: d4fd2abe8e9a990847d168e73794633f0ad65aeb
+License Evidence File: pyproject.toml (no standalone LICENSE file in pinned commit)
+Declared SPDX License: MIT
+
+--- Verbatim pyproject.toml at d4fd2abe8e9a990847d168e73794633f0ad65aeb ---
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "materials-skills"
+version = "0.1.0"
+description = "Environment-aware skill discovery for materials and chemistry Python stacks."
+requires-python = ">=3.10"
+readme = "README.md"
+license = "MIT"
+dependencies = []
+
+[project.scripts]
+materials-skills = "materials_skills.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/materials_skills"]
+
+--- Standard SPDX MIT License Text (for compliance notice) ---
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
