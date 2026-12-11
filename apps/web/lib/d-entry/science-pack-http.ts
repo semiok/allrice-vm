@@ -22,7 +22,7 @@ import { extractPgConcurrencyError } from '../execution/responses';
 import { requirePlatformAdminContext } from '../identity/platform-admin';
 import { sameOriginBrowserWrite } from '../identity/request-origin';
 import { getRequestContext } from '../identity/session';
-import { workbenchFileError, workbenchFileHeaders } from '../workbench-files';
+import { workbenchFileHeaders } from '../workbench-files';
 import {
   EmployeePanelAccessLost,
   withEmployeePanelAccessLoss,
@@ -93,11 +93,15 @@ async function readBoundedJson(request: Request, maxBytes = MAX_WRITE_BODY_BYTES
   } finally {
     reader.releaseLock();
   }
-  return JSON.parse(
-    new TextDecoder('utf-8', { fatal: true }).decode(
+  let decoded: string;
+  try {
+    decoded = new TextDecoder('utf-8', { fatal: true }).decode(
       Buffer.concat(chunks, bytes),
-    ),
-  ) as unknown;
+    );
+  } catch {
+    throw new SyntaxError('Request body must be valid UTF-8 JSON');
+  }
+  return JSON.parse(decoded) as unknown;
 }
 
 function assertExpectedIdentityHeaders(
@@ -116,23 +120,29 @@ function assertExpectedIdentityHeaders(
   )
     throw new EmployeePanelAccessLost('login');
 
-  const expectedOrg =
-    request.headers.get('x-allrice-expected-organization-id') ??
-    request.headers.get('x-allrice-organization-id');
-  if (
-    expectedOrg !== null &&
-    expectedOrg.toLowerCase() !== context.organizationId.toLowerCase()
-  )
-    throw new EmployeePanelAccessLost('workspace');
+  // Check every provided org/workspace header independently so a stale header
+  // can never be shadowed by an expected-* header.
+  for (const orgHeader of [
+    request.headers.get('x-allrice-expected-organization-id'),
+    request.headers.get('x-allrice-organization-id'),
+  ]) {
+    if (
+      orgHeader !== null &&
+      orgHeader.toLowerCase() !== context.organizationId.toLowerCase()
+    )
+      throw new EmployeePanelAccessLost('workspace');
+  }
 
-  const expectedWorkspace =
-    request.headers.get('x-allrice-expected-workspace-id') ??
-    request.headers.get('x-allrice-workspace-id');
-  if (
-    expectedWorkspace !== null &&
-    expectedWorkspace.toLowerCase() !== workspaceId.toLowerCase()
-  )
-    throw new EmployeePanelAccessLost('workspace');
+  for (const workspaceHeader of [
+    request.headers.get('x-allrice-expected-workspace-id'),
+    request.headers.get('x-allrice-workspace-id'),
+  ]) {
+    if (
+      workspaceHeader !== null &&
+      workspaceHeader.toLowerCase() !== workspaceId.toLowerCase()
+    )
+      throw new EmployeePanelAccessLost('workspace');
+  }
 }
 
 function assertWorkspaceAuthorized(
@@ -232,9 +242,9 @@ export function mapSciencePackError(
     if (error.code === 'pack_not_enabled')
       return applyHeaders(
         apiProblem({
-          status: 403,
-          code: 'AUTHORIZATION_DENIED',
-          message: '当前公司尚未开通此行业解决方案包。',
+          status: 409,
+          code: 'CONFLICT',
+          message: '当前公司尚未开通此行业解决方案包，请刷新页面核对最新状态。',
           retryable: false,
         }),
       );
@@ -294,7 +304,48 @@ export function mapSciencePackError(
     );
   }
 
-  return applyHeaders(workbenchFileError(error));
+  const transientSqlState = extractTransientPgSqlState(error);
+  if (transientSqlState) {
+    console.warn('Science pack route hit transient PostgreSQL unavailability', {
+      surface,
+      sqlState: transientSqlState,
+    });
+    return applyHeaders(
+      apiProblem({
+        status: 503,
+        code: 'DEPENDENCY_UNAVAILABLE',
+        message: '行业解决方案服务当前繁忙，请稍后重试。',
+        retryable: true,
+      }),
+      { 'Retry-After': '1' },
+    );
+  }
+
+  console.error('Unhandled science pack route error', {
+    surface,
+    name: error instanceof Error ? error.name : typeof error,
+  });
+  return applyHeaders(
+    apiProblem({
+      status: 500,
+      code: 'INTERNAL_ERROR',
+      message: '行业解决方案服务暂时不可用，请稍后重试。',
+      retryable: true,
+    }),
+  );
+}
+
+function extractTransientPgSqlState(error: unknown): string | undefined {
+  let cursor: unknown = error;
+  for (let depth = 0; depth < 6 && cursor && typeof cursor === 'object'; depth += 1) {
+    if ('code' in cursor && typeof cursor.code === 'string') {
+      if (cursor.code === '57014' || cursor.code === '53300') {
+        return cursor.code;
+      }
+    }
+    cursor = 'cause' in cursor ? cursor.cause : undefined;
+  }
+  return undefined;
 }
 
 export function createSciencePackHandlers(

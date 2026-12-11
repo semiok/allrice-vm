@@ -4,7 +4,7 @@
 import { StrictMode, useEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Badge, Button } from '@allrice/ui/workbench';
-import { TenantAdministration } from '../app/runtime-console/tenant-administration';
+import { OrganizationAdministration } from '../app/runtime-console/organization-administration';
 import {
   EmployeeVocationalIndustry,
   useVocationalIndustryPacks,
@@ -100,9 +100,17 @@ function ScienceVocationalAndMentionView() {
   const cache = useMemo(() => new VocationalPanelCache(), []);
   const scopeController = useMemo(() => new AbortController(), []);
   const sourceRef = useRef<HarnessInputTriggerSource | null>(null);
+  const userTextRuleRef = useRef<{
+    match(
+      text: string,
+      from: number,
+    ): { start: number; end: number; data: { display: string } } | undefined;
+  } | null>(null);
   const listenersRef = useRef(new Set<() => void>());
   const selectedRef = useRef(selectedEmployeeId);
   selectedRef.current = selectedEmployeeId;
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
 
   const sessionIdFor = (employeeId: string) => `native-session-${employeeId}`;
 
@@ -143,6 +151,34 @@ function ScienceVocationalAndMentionView() {
 
     const cleanups: Array<() => void> = [];
     const native = {
+      sessions: {
+        binding(sessionId: string) {
+          return { ctx: sessionId };
+        },
+      },
+      conversation: {
+        input: {
+          for() {
+            return { notify() {} };
+          },
+        },
+      },
+      uiConversation: {
+        userText: {
+          register(rule: {
+            match(
+              text: string,
+              from: number,
+            ): { start: number; end: number; data: { display: string } } | undefined;
+          }) {
+            userTextRuleRef.current = rule;
+            return () => {
+              if (userTextRuleRef.current === rule)
+                userTextRuleRef.current = null;
+            };
+          },
+        },
+      },
       inputTriggers: {
         registerSource(source: HarnessInputTriggerSource) {
           sourceRef.current = source;
@@ -369,11 +405,13 @@ function ScienceVocationalAndMentionView() {
           <EmployeeVocationalIndustry
             packages={industry.packages}
             employees={bootstrap.employees}
+            activeEmployeeId={selectedEmployeeId}
             loading={industry.loading}
             failed={industry.failed}
             saving={industry.saving}
             onRetry={industry.retry}
             stageDraft={(promptText) => {
+              if (draftRef.current.trim().length > 0) return false;
               setDraft(promptText);
               setActiveSurface('mention');
               return true;
@@ -395,7 +433,7 @@ function ScienceVocationalAndMentionView() {
             style={{
               border: '1px solid var(--dsw-alias-border-l2)',
               borderRadius: '14px',
-              background: 'var(--dsw-alias-bg-layer)',
+              background: 'var(--dsw-alias-bg-layer-1)',
               padding: '16px',
               display: 'grid',
               gap: '12px',
@@ -463,7 +501,7 @@ function ScienceVocationalAndMentionView() {
                     padding: '10px 12px',
                     borderRadius: '10px',
                     border: '1px solid var(--dsw-alias-border-l2)',
-                    background: 'var(--dsw-alias-bg-layer)',
+                    background: 'var(--dsw-alias-bg-layer-1)',
                     gap: '12px',
                   }}
                 >
@@ -497,7 +535,7 @@ function ScienceVocationalAndMentionView() {
                     gap: '10px',
                     borderRadius: '10px',
                     border: '1px solid var(--dsw-alias-border-l2)',
-                    background: 'var(--dsw-alias-bg-layer)',
+                    background: 'var(--dsw-alias-bg-layer-1)',
                     color: 'var(--dsw-alias-label-primary)',
                     cursor: 'pointer',
                     fontFamily: 'inherit',
@@ -543,9 +581,17 @@ function ScienceVocationalAndMentionView() {
                 aria-label="已插入科研引用芯片"
                 style={{ display: 'flex', flexWrap: 'wrap', gap: '8px' }}
               >
-                {insertedChips.map((chip, index) => (
-                  <Badge key={`${chip.ref}-${index}`}>{chip.label}</Badge>
-                ))}
+                {insertedChips.map((chip, index) => {
+                  const matched = userTextRuleRef.current?.match(
+                    chip.serialized,
+                    0,
+                  );
+                  return (
+                    <Badge key={`${chip.ref}-${index}`}>
+                      {matched?.data.display ?? chip.label}
+                    </Badge>
+                  );
+                })}
               </div>
             ) : null}
 
@@ -605,7 +651,7 @@ const view = new URLSearchParams(window.location.search).get('view') ?? 'admin';
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
     {view === 'admin' ? (
-      <TenantAdministration />
+      <OrganizationAdministration />
     ) : (
       <ScienceVocationalAndMentionView />
     )}

@@ -95,7 +95,10 @@ async function requireLiveMemberPrincipal(
 ) {
   if (context.actor.type !== 'user' || !context.sessionId)
     throw new DataAccessError('authentication_required');
-  if (context.workspaceId !== null && context.workspaceId !== workspaceId)
+  if (
+    context.workspaceId !== null &&
+    context.workspaceId.toLowerCase() !== workspaceId.toLowerCase()
+  )
     throw new DataAccessError('authorization_denied');
   const scoped = { ...context, workspaceId };
   const principal = await readContentPrincipal(scoped, sql, lockForWrite);
@@ -165,6 +168,13 @@ async function readAdminPackSummaries(
     with active_instances as (
       select i.id
       from allrice_employee_instances i
+      join allrice_workspaces w
+        on w.id = i.workspace_id
+        and w.organization_id = i.organization_id
+        and w.archived_at is null
+      join allrice_users u
+        on u.id = i.owner_id
+        and u.status = 'active'
       join allrice_employee_assignments a
         on a.id = i.assignment_id
         and a.active
@@ -178,6 +188,15 @@ async function readAdminPackSummaries(
         and e.workspace_id = a.workspace_id
       where i.organization_id = ${organizationId}
         and i.archived_at is null
+        and exists (
+          select 1
+          from allrice_memberships m
+          where m.organization_id = i.organization_id
+            and m.user_id = i.owner_id
+            and m.active
+            and m.role in ('admin', 'member')
+            and (m.workspace_id is null or m.workspace_id = i.workspace_id)
+        )
         and not exists (
           select 1
           from allrice_platform_employee_tenant_assignments d
@@ -234,7 +253,7 @@ export async function listAdminOrganizationIndustryPacks(
 ): Promise<AdminOrganizationIndustryPacksResponse> {
   const organizationId = UuidSchema.parse(organizationInput).toLowerCase();
   const { packRows, summaries } = await database.begin(
-    'isolation level read committed read only',
+    'isolation level repeatable read read only',
     async (tx) => {
       await requireTenantAdministrationAuthority(context, tx);
       await requireTenantAdministrationTarget(tx, organizationId, null);
@@ -607,7 +626,7 @@ export async function listMeIndustryPacks(
   const viewerId = UuidSchema.parse(context.actor.id).toLowerCase();
 
   const { principal, enabledPacks, employeeStates } = await database.begin(
-    'isolation level read committed read only',
+    'isolation level repeatable read read only',
     async (tx) => {
       const principal = await requireLiveMemberPrincipal(
         context,
@@ -776,60 +795,55 @@ export async function setMeIndustryPackEmployees(
     if (ownedInstances.length !== sortedEmployeeIds.length)
       throw new SciencePackError('employee_not_found');
 
-    // Lock 5: existing module bindings in a single sorted statement (D4.1).
-    const lockedBindings = await tx<
-      { instance_id: string; revoked_at: Date | null }[]
-    >`
-      select instance_id, revoked_at
-      from allrice_employee_module_bindings
-      where organization_id = ${organizationId}
-        and workspace_id = ${workspaceId}
-        and owner_id = ${ownerId}
-        and instance_id = any(${sortedEmployeeIds}::uuid[])
-        and module_id = ${packId}
-      order by instance_id
-      for update`;
-
-    const existingIds = new Set(lockedBindings.map((row) => row.instance_id));
-
+    // Lock 5 + atomic state write (D4.1 / D4.5):
+    // When opting out (!input.enabled), materialize any missing rows first via sorted
+    // targetless ON CONFLICT DO NOTHING so Lock 5 (ORDER BY instance_id FOR UPDATE)
+    // acquires real row locks on every target employee, serializing concurrent opt-out
+    // and restore transactions cleanly even from the 0-row initial state.
     if (!input.enabled) {
-      const missingIds = sortedEmployeeIds.filter((id) => !existingIds.has(id));
-      if (missingIds.length > 0) {
-        // Targetless ON CONFLICT DO NOTHING with single consistent timestamp so revoked_at >= enabled_at (D4.5).
-        await tx`
-          with now_ts as (select clock_timestamp() as ts)
-          insert into allrice_employee_module_bindings (
-            organization_id,
-            workspace_id,
-            owner_id,
-            instance_id,
-            module_id,
-            contract_version,
-            content_version,
-            digest,
-            revision,
-            enabled_at,
-            revoked_at
-          )
-          select
-            ${organizationId},
-            ${workspaceId},
-            ${ownerId},
-            req.id,
-            ${packId},
-            1,
-            ${orgPack.pack_version},
-            ${orgPack.release_digest},
-            1,
-            now_ts.ts,
-            now_ts.ts
-          from unnest(${missingIds}::uuid[]) as req(id)
-          cross join now_ts
-          order by req.id
-          on conflict do nothing`;
-      }
+      await tx`
+        with now_ts as (select clock_timestamp() as ts)
+        insert into allrice_employee_module_bindings (
+          organization_id,
+          workspace_id,
+          owner_id,
+          instance_id,
+          module_id,
+          contract_version,
+          content_version,
+          digest,
+          revision,
+          enabled_at,
+          revoked_at
+        )
+        select
+          ${organizationId},
+          ${workspaceId},
+          ${ownerId},
+          req.id,
+          ${packId},
+          1,
+          ${orgPack.pack_version},
+          ${orgPack.release_digest},
+          1,
+          now_ts.ts,
+          now_ts.ts
+        from unnest(${sortedEmployeeIds}::uuid[]) as req(id)
+        cross join now_ts
+        order by req.id
+        on conflict do nothing`;
 
-      // Single-statement update covers both pre-existing active rows and any concurrently inserted active row.
+      await tx<{ instance_id: string }[]>`
+        select instance_id
+        from allrice_employee_module_bindings
+        where organization_id = ${organizationId}
+          and workspace_id = ${workspaceId}
+          and owner_id = ${ownerId}
+          and instance_id = any(${sortedEmployeeIds}::uuid[])
+          and module_id = ${packId}
+        order by instance_id
+        for update`;
+
       await tx`
         update allrice_employee_module_bindings
         set
@@ -844,6 +858,17 @@ export async function setMeIndustryPackEmployees(
           and module_id = ${packId}
           and revoked_at is null`;
     } else {
+      await tx<{ instance_id: string }[]>`
+        select instance_id
+        from allrice_employee_module_bindings
+        where organization_id = ${organizationId}
+          and workspace_id = ${workspaceId}
+          and owner_id = ${ownerId}
+          and instance_id = any(${sortedEmployeeIds}::uuid[])
+          and module_id = ${packId}
+        order by instance_id
+        for update`;
+
       await tx`
         update allrice_employee_module_bindings
         set
@@ -861,7 +886,10 @@ export async function setMeIndustryPackEmployees(
     }
 
     // Same-transaction read-back verification (D4.5): confirm ownership, module, and post-write invariant.
-    const verifiedRows = await tx<
+    // For enabled=true from a 0-row starting state, a concurrent opt-out may have materialized
+    // and committed a revoked row right after Lock 5; if detected, lock and clear those newly
+    // materialized rows in canonical sorted order before final read-back verification.
+    let verifiedRows = await tx<
       {
         organization_id: string;
         workspace_id: string;
@@ -879,6 +907,57 @@ export async function setMeIndustryPackEmployees(
         and instance_id = any(${sortedEmployeeIds}::uuid[])
         and module_id = ${packId}
       order by instance_id`;
+
+    if (input.enabled) {
+      const newlyRevokedIds = verifiedRows
+        .filter((row) => row.revoked_at !== null)
+        .map((row) => row.instance_id)
+        .sort();
+      if (newlyRevokedIds.length > 0) {
+        await tx<{ instance_id: string }[]>`
+          select instance_id
+          from allrice_employee_module_bindings
+          where organization_id = ${organizationId}
+            and workspace_id = ${workspaceId}
+            and owner_id = ${ownerId}
+            and instance_id = any(${newlyRevokedIds}::uuid[])
+            and module_id = ${packId}
+          order by instance_id
+          for update`;
+        await tx`
+          update allrice_employee_module_bindings
+          set
+            content_version = ${orgPack.pack_version},
+            digest = ${orgPack.release_digest},
+            revision = revision + 1,
+            enabled_at = clock_timestamp(),
+            revoked_at = null
+          where organization_id = ${organizationId}
+            and workspace_id = ${workspaceId}
+            and owner_id = ${ownerId}
+            and instance_id = any(${newlyRevokedIds}::uuid[])
+            and module_id = ${packId}
+            and revoked_at is not null`;
+        verifiedRows = await tx<
+          {
+            organization_id: string;
+            workspace_id: string;
+            owner_id: string;
+            instance_id: string;
+            module_id: string;
+            revoked_at: Date | null;
+          }[]
+        >`
+          select organization_id, workspace_id, owner_id, instance_id, module_id, revoked_at
+          from allrice_employee_module_bindings
+          where organization_id = ${organizationId}
+            and workspace_id = ${workspaceId}
+            and owner_id = ${ownerId}
+            and instance_id = any(${sortedEmployeeIds}::uuid[])
+            and module_id = ${packId}
+          order by instance_id`;
+      }
+    }
 
     const verifiedById = new Map(verifiedRows.map((row) => [row.instance_id, row]));
     for (const instanceId of sortedEmployeeIds) {

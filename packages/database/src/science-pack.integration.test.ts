@@ -400,7 +400,8 @@ suite('4.2.5 science industry pack PostgreSQL integration (0281)', () => {
         )`,
     ).rejects.toMatchObject({ code: '23514' });
 
-    // Blocked receipt with NULL deliverable_version_id succeeds.
+    // Blocked receipt with NULL deliverable_version_id succeeds, and gate_overrides rejects overriding it.
+    const blockedReceiptId = randomUUID();
     await fixture.db`
       insert into allrice_science_delivery_receipts (
         id, organization_id, workspace_id, owner_id, thread_id, run_id, request_id,
@@ -408,12 +409,26 @@ suite('4.2.5 science industry pack PostgreSQL integration (0281)', () => {
         output_tree_digest, deliverable_version_id, citation_verdict
       )
       values (
-        ${randomUUID()}, ${tenant.organizationId}, ${tenant.workspaceId}, ${tenant.user.id},
+        ${blockedReceiptId}, ${tenant.organizationId}, ${tenant.workspaceId}, ${tenant.user.id},
         ${threadId}, ${runId}, 'req-blocked-valid',
         ${MATERIALS_SCIENCE_PACK_ID}, ${MATERIALS_SCIENCE_PACK_VERSION},
         'research-report-delivery', ${digest}, ${digest}, ${digest},
         null, 'blocked'
       )`;
+
+    // DB-level composite FK guarantees blocked receipts can never be overridden.
+    await expect(
+      fixture.db`
+        insert into allrice_science_gate_overrides (
+          id, organization_id, workspace_id, receipt_id, candidate_digest,
+          actor_id, warning_ids, reason
+        )
+        values (
+          ${randomUUID()}, ${tenant.organizationId}, ${tenant.workspaceId},
+          ${blockedReceiptId}, ${digest}, ${tenant.user.id},
+          ${fixture.db.json(['W-1'])}, 'Attempting to override blocked receipt'
+        )`,
+    ).rejects.toMatchObject({ code: '23503' });
   });
 
   it('enforces admin lifecycle, audit log, platform-org isolation, opt-out inheritance, and newly created employee inheritance', async () => {
@@ -1087,6 +1102,70 @@ suite('4.2.5 science industry pack PostgreSQL integration (0281)', () => {
       expect(dbRows[0]?.count).toBe(1);
     }
 
+    // 2b) Mixed concurrent enabled: false + enabled: true starting from 0 rows on a fresh employee:
+    // proves zero false invalid_pack_state (409), zero 23505, and zero deadlock (BE-P1-1).
+    {
+      const [eMixed] = await seedActiveEmployees(
+        {
+          organizationId: tenant.organizationId,
+          workspaceId: tenant.workspaceId,
+          ownerId: tenant.user.id,
+        },
+        1,
+        'MixedZeroRow',
+      );
+      const mixedResults = await Promise.all([
+        setMeIndustryPackEmployees(
+          tenant.context,
+          MATERIALS_SCIENCE_PACK_ID,
+          {
+            workspaceId: tenant.workspaceId,
+            employeeIds: [eMixed!],
+            enabled: false,
+          },
+          fixture.db,
+        ),
+        setMeIndustryPackEmployees(
+          tenant.context,
+          MATERIALS_SCIENCE_PACK_ID,
+          {
+            workspaceId: tenant.workspaceId,
+            employeeIds: [eMixed!],
+            enabled: true,
+          },
+          fixture.db,
+        ),
+        setMeIndustryPackEmployees(
+          tenant.context,
+          MATERIALS_SCIENCE_PACK_ID,
+          {
+            workspaceId: tenant.workspaceId,
+            employeeIds: [eMixed!],
+            enabled: false,
+          },
+          fixture.db,
+        ),
+        setMeIndustryPackEmployees(
+          tenant.context,
+          MATERIALS_SCIENCE_PACK_ID,
+          {
+            workspaceId: tenant.workspaceId,
+            employeeIds: [eMixed!],
+            enabled: true,
+          },
+          fixture.db,
+        ),
+      ]);
+      expect(mixedResults).toHaveLength(4);
+      const finalRows = await fixture.db<{ count: number }[]>`
+        select count(*)::int as count
+        from allrice_employee_module_bindings
+        where organization_id = ${tenant.organizationId}
+          and instance_id = ${eMixed!}
+          and module_id = ${MATERIALS_SCIENCE_PACK_ID}`;
+      expect(finalRows[0]?.count).toBe(1);
+    }
+
     // 3) Admin org disable vs member opt-out:
     // proves top-down lock order (allrice_organization_industry_packs FOR UPDATE vs FOR SHARE),
     // deterministic blocking via pg_blocking_pids, and fail-closed pack_not_enabled after commit.
@@ -1327,6 +1406,13 @@ suite('4.2.5 science industry pack PostgreSQL integration (0281)', () => {
     const targetSeriesId = randomUUID();
     const [targetAssign] = await db<{ employee_version_id: string }[]>`
       select employee_version_id from allrice_employee_assignments where id = ${targetEmpIds[0]!}`;
+    const [noiseAssign] = await db<
+      { id: string; employee_version_id: string }[]
+    >`
+      select id, employee_version_id
+      from allrice_employee_assignments
+      where organization_id = ${noiseTenant.organizationId}
+      limit 1`;
     await db`
       insert into allrice_chat_sessions
         (id, organization_id, workspace_id, owner_id, title, visibility,
@@ -1334,7 +1420,10 @@ suite('4.2.5 science industry pack PostgreSQL integration (0281)', () => {
       values
         (${targetThreadId}, ${tenant.organizationId}, ${tenant.workspaceId}, ${tenant.user.id},
          'Explain Science Thread', 'private',
-         ${targetEmpIds[0]!}, ${targetAssign!.employee_version_id}, ${targetEmpIds[0]!})`;
+         ${targetEmpIds[0]!}, ${targetAssign!.employee_version_id}, ${targetEmpIds[0]!}),
+        (${noiseThreadId}, ${noiseTenant.organizationId}, ${noiseTenant.workspaceId}, ${noiseTenant.user.id},
+         'Explain Noise Thread', 'private',
+         ${noiseAssign!.id}, ${noiseAssign!.employee_version_id}, ${noiseAssign!.id})`;
     await db`
       insert into allrice_runs (id, organization_id, workspace_id, owner_id, state)
       values

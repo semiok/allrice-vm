@@ -272,9 +272,15 @@ describe('science-pack-http security & error mapping', () => {
     );
     expect(meRes.status).toBe(401);
 
-    expect(
-      mapSciencePackError(new SciencePackError('pack_not_enabled'), 'me').status,
-    ).toBe(403);
+    const packNotEnabledRes = mapSciencePackError(
+      new SciencePackError('pack_not_enabled'),
+      'me',
+    );
+    expect(packNotEnabledRes.status).toBe(409);
+    expect(packNotEnabledRes.headers.get('x-allrice-panel-access-loss')).toBeNull();
+    expect(((await packNotEnabledRes.json()) as { error: { code: string } }).error.code).toBe(
+      'CONFLICT',
+    );
     expect(
       mapSciencePackError(new SciencePackError('employee_not_found'), 'me')
         .status,
@@ -283,6 +289,45 @@ describe('science-pack-http security & error mapping', () => {
       mapSciencePackError(new SciencePackError('revision_conflict'), 'admin')
         .status,
     ).toBe(409);
+
+    // PG statement_timeout (57014) and connection saturation (53300) map to retryable 503.
+    for (const code of ['57014', '53300'] as const) {
+      const res = mapSciencePackError({ cause: { code } }, 'me');
+      expect(res.status).toBe(503);
+      expect(res.headers.get('retry-after')).toBe('1');
+    }
+
+    // Invalid UTF-8 JSON body maps to 400 VALIDATION_FAILED (not 500 Storage request failed).
+    const validHandlers = createSciencePackHandlers(makeDependencies());
+    const badUtf8Res = await validHandlers.mePutIndustryPackEmployees(
+      new Request(
+        `http://localhost:3000/api/v1/me/industry-packs/${MATERIALS_SCIENCE_PACK_ID}/employees`,
+        {
+          method: 'PUT',
+          headers: sameOriginHeaders(),
+          body: new Uint8Array([0xff, 0xfe, 0xfd]),
+        },
+      ),
+      { params: Promise.resolve({ packId: MATERIALS_SCIENCE_PACK_ID }) },
+    );
+    expect(badUtf8Res.status).toBe(400);
+
+    // Conflicting x-allrice-workspace-id is NOT shadowed by a matching x-allrice-expected-workspace-id.
+    const conflictingHeaderRes = await validHandlers.meGetIndustryPacks(
+      new Request(
+        `http://localhost:3000/api/v1/me/industry-packs?workspaceId=${WORKSPACE_ID}`,
+        {
+          headers: sameOriginHeaders({
+            'x-allrice-expected-workspace-id': WORKSPACE_ID,
+            'x-allrice-workspace-id': '99999999-9999-4999-8999-999999999999',
+          }),
+        },
+      ),
+    );
+    expect(conflictingHeaderRes.status).toBe(403);
+    expect(conflictingHeaderRes.headers.get('x-allrice-panel-access-loss')).toBe(
+      'workspace',
+    );
   });
 
   it('forwards degraded volume health probe results outside DB transactions', async () => {

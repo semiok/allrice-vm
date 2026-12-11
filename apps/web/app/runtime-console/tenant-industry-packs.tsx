@@ -43,58 +43,66 @@ export function TenantIndustryPacks({
   const [drafts, setDrafts] = useState<Record<string, PackDraft>>({});
   const [loading, setLoading] = useState(true);
   const [busyPackId, setBusyPackId] = useState<string | null>(null);
+  const [dirty, setDirty] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const requestRef = useRef<AbortController | null>(null);
   const mountedRef = useRef(true);
 
-  const load = useCallback(async () => {
-    requestRef.current?.abort();
-    const controller = new AbortController();
-    requestRef.current = controller;
-    setLoading(true);
-    setError('');
-    try {
-      const response = await fetch(
-        `/api/v1/admin/tenants/${encodeURIComponent(organizationId)}/industry-packs`,
-        { cache: 'no-store', signal: controller.signal },
-      );
-      const body = (await response.json()) as {
-        error?: { message?: string };
-      };
-      if (!response.ok) {
-        throw new Error(body.error?.message ?? '行业解决方案读取失败。');
-      }
-      const parsed = AdminOrganizationIndustryPacksResponseSchema.parse(body);
-      if (parsed.organizationId !== organizationId.toLowerCase()) {
-        throw new Error('返回的租户行业包范围不匹配，请刷新核对。');
-      }
-      if (controller.signal.aborted) return;
-      setPacks(parsed.packs);
-      setDrafts(
-        Object.fromEntries(
-          parsed.packs.map((pack) => [
-            pack.packId,
-            {
-              enabled: pack.enabled,
-              memoryTierMiB: pack.memoryTierMiB,
-              reason: '',
-            },
-          ]),
-        ),
-      );
-      onDirty(false);
-    } catch (cause) {
-      if (!controller.signal.aborted) {
-        setPacks([]);
-        setError(
-          cause instanceof Error ? cause.message : '行业解决方案读取失败。',
+  const load = useCallback(
+    async (options?: { preserveExisting?: boolean }) => {
+      requestRef.current?.abort();
+      const controller = new AbortController();
+      requestRef.current = controller;
+      setLoading(true);
+      setError('');
+      try {
+        const response = await fetch(
+          `/api/v1/admin/tenants/${encodeURIComponent(organizationId)}/industry-packs`,
+          { cache: 'no-store', signal: controller.signal },
         );
+        const body = (await response.json().catch(() => ({}))) as {
+          error?: { message?: string };
+        };
+        if (!response.ok) {
+          throw new Error(body.error?.message ?? '行业解决方案读取失败。');
+        }
+        const parsed = AdminOrganizationIndustryPacksResponseSchema.parse(body);
+        if (parsed.organizationId !== organizationId.toLowerCase()) {
+          throw new Error('返回的租户行业包范围不匹配，请刷新核对。');
+        }
+        if (controller.signal.aborted) return;
+        setPacks(parsed.packs);
+        setDrafts(
+          Object.fromEntries(
+            parsed.packs.map((pack) => [
+              pack.packId,
+              {
+                enabled: pack.enabled,
+                memoryTierMiB: pack.memoryTierMiB,
+                reason: '',
+              },
+            ]),
+          ),
+        );
+        setDirty(false);
+        onDirty(false);
+      } catch (cause) {
+        if (!controller.signal.aborted) {
+          if (!options?.preserveExisting) {
+            setPacks([]);
+          }
+          setNotice('');
+          setError(
+            cause instanceof Error ? cause.message : '行业解决方案读取失败。',
+          );
+        }
+      } finally {
+        if (!controller.signal.aborted) setLoading(false);
       }
-    } finally {
-      if (!controller.signal.aborted) setLoading(false);
-    }
-  }, [organizationId, onDirty]);
+    },
+    [organizationId, onDirty],
+  );
 
   useEffect(() => {
     mountedRef.current = true;
@@ -102,8 +110,19 @@ export function TenantIndustryPacks({
     return () => {
       mountedRef.current = false;
       requestRef.current?.abort();
+      onDirty(false);
+      onBusy(false);
     };
-  }, [load]);
+  }, [load, onDirty, onBusy]);
+
+  useEffect(() => {
+    if (!dirty && !busyPackId) return;
+    const onBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [dirty, busyPackId]);
 
   function updateDraft(packId: string, patch: Partial<PackDraft>) {
     setDrafts((previous) => {
@@ -115,6 +134,7 @@ export function TenantIndustryPacks({
       };
     });
     setNotice('');
+    setDirty(true);
     onDirty(true);
   }
 
@@ -140,7 +160,7 @@ export function TenantIndustryPacks({
           }),
         },
       );
-      const body = (await response.json()) as {
+      const body = (await response.json().catch(() => ({}))) as {
         pack?: AdminOrganizationIndustryPack;
         changed?: boolean;
         error?: { message?: string };
@@ -156,8 +176,9 @@ export function TenantIndustryPacks({
           ? `${pack.displayName}已${draft.enabled ? '开通并默认对全员生效' : '关闭并撤销全员入口'}，审计日志已记录。`
           : '行业包配置未发生变化。',
       );
+      setDirty(false);
       onDirty(false);
-      await load();
+      await load({ preserveExisting: true });
     } catch (cause) {
       if (mountedRef.current) {
         setError(
@@ -167,8 +188,8 @@ export function TenantIndustryPacks({
     } finally {
       if (mountedRef.current) {
         setBusyPackId(null);
-        onBusy(false);
       }
+      onBusy(false);
     }
   }
 

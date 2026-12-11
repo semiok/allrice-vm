@@ -846,7 +846,12 @@ export function apply(ctx: Context) {
           order: 1,
           showGroupTitle: false,
           async candidates({ sessionId: id }, { query, quoted, signal }) {
-            if (signal.aborted || quoted || isMaterialMentionPath(query))
+            if (
+              signal.aborted ||
+              quoted ||
+              isMaterialMentionPath(query) ||
+              isScienceMentionPath(query)
+            )
               return [];
             const binding = current(id);
             const owner = resolveOwner(id);

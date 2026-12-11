@@ -3,9 +3,11 @@ import type {
   InputTriggerCandidate,
   InputTriggerCrumb,
 } from '@deepseek-ai/dsh-client-ui-input-trigger/client';
+import type { SessionIdOf } from '@deepseek-ai/dsh-client-ui-slots';
 import {
   MATERIALS_SCIENCE_PACK_ID,
   ScienceMentionItemKindSchema,
+  decodeScienceMention,
   encodeScienceMention,
   type MeIndustryPackView,
   type ScienceMentionItemKind,
@@ -29,6 +31,7 @@ import {
 export const scienceMentionSourceName = 'allrice-science-pack-mention';
 export const scienceMentionFolder = '材料科研';
 export const scienceMentionPath = `${scienceMentionFolder}/`;
+const scienceMentionPrefix = '[allrice-science:v1:';
 const scienceRootSection = '行业能力';
 
 const categoryFolders = [
@@ -346,6 +349,15 @@ export function bindEmployeeScienceMention(
     return view;
   }
 
+  const onReadAuthorityAbort = () => switchIndustryPackScope(null);
+  let inputFor:
+    | ((
+        id: SessionIdOf,
+      ) =>
+        | { notify?: (level: 'info' | 'error', text: string) => void }
+        | undefined)
+    | undefined;
+
   function syncAuthority() {
     const view = selection.getSnapshot();
     if (!view || view.signal.aborted) {
@@ -357,11 +369,11 @@ export function bindEmployeeScienceMention(
     }
     const signal = workbench.queryReadAuthority?.();
     if (signal === readAuthority) return;
-    readAuthority?.removeEventListener('abort', invalidateIndustryPackCache);
+    readAuthority?.removeEventListener('abort', onReadAuthorityAbort);
     readAuthority = signal;
     if (signal?.aborted) switchIndustryPackScope(null);
     else
-      signal?.addEventListener('abort', () => switchIndustryPackScope(null), {
+      signal?.addEventListener('abort', onReadAuthorityAbort, {
         once: true,
       });
   }
@@ -493,6 +505,54 @@ export function bindEmployeeScienceMention(
     }));
   }
 
+  ctx.inject(['conversation'], (native) => {
+    inputFor = (id) => {
+      const binding = native.sessions?.binding(id);
+      return binding ? native.conversation.input.for(binding.ctx) : undefined;
+    };
+    native.effect(() => () => {
+      inputFor = undefined;
+    });
+  });
+
+  ctx.inject(['uiConversation'], (native) => {
+    const conversation = native.uiConversation;
+    if (!conversation) return;
+    native.effect(() =>
+      conversation.userText.register({
+        id: 'allrice-science-mention',
+        order: 21,
+        match(text, from) {
+          let start = text.indexOf(scienceMentionPrefix, from);
+          while (start >= 0) {
+            const end = text.indexOf(']', start) + 1;
+            if (end > start) {
+              const raw = text.slice(start, end);
+              try {
+                const mention = decodeScienceMention(raw);
+                if (mention) {
+                  return {
+                    id: 'text',
+                    start,
+                    end,
+                    data: { text: raw, display: '@' + mention.label },
+                  };
+                }
+              } catch {
+                // Non-mention literal text stays untouched.
+              }
+            }
+            start = text.indexOf(
+              scienceMentionPrefix,
+              start + scienceMentionPrefix.length,
+            );
+          }
+          return undefined;
+        },
+      }),
+    );
+  });
+
   ctx.inject(['inputTriggers', 'sidebarRight'], (native) => {
     const offSelection = selection.subscribe(() => {
       syncAuthority();
@@ -511,13 +571,22 @@ export function bindEmployeeScienceMention(
       native.inputTriggers.registerSource({
         trigger: '@',
         name: scienceMentionSourceName,
-        order: 1,
+        // Strictly ordered after 企业资料 (0) and before sessionReference (1) / deliverable (2).
+        order: 0.5,
         showGroupTitle: false,
         warm({ sessionId }) {
           warmActiveView(activeViewForSession(sessionId));
         },
-        header(_session, { query, quoted = false }) {
+        header({ sessionId }, { query, quoted = false }) {
           if (!isScienceMentionPath(query)) return undefined;
+          const view = activeViewForSession(sessionId);
+          if (!view) return undefined;
+          const scope = scopeFromView(view, workbench.loginSessionId);
+          const cached = peekCachedIndustryPacks(scope);
+          const pack = cached
+            ? findEnabledPackForEmployee(cached.packs, scope.employeeInstanceId)
+            : undefined;
+          if (!pack) return undefined;
           const crumbs: InputTriggerCrumb[] = [
             {
               label: '全部',
@@ -610,8 +679,15 @@ export function bindEmployeeScienceMention(
             };
           }
 
+          if (payload.unavailable) {
+            inputFor?.(session.sessionId)?.notify?.(
+              'error',
+              '材料科研环境盘未就绪，暂不可使用本地计算盘能力。',
+            );
+            return;
+          }
+
           if (
-            payload.unavailable ||
             payload.sessionId !== session.sessionId ||
             payload.documentId !== documentId
           )
@@ -681,7 +757,7 @@ export function bindEmployeeScienceMention(
       offSelection();
       offDirectory();
       offPackChanges();
-      readAuthority?.removeEventListener('abort', invalidateIndustryPackCache);
+      readAuthority?.removeEventListener('abort', onReadAuthorityAbort);
       lifetime.abort();
     });
   });

@@ -41,8 +41,10 @@ const inflight = new Map<
   }
 >();
 const cachedEntries = new Map<string, CachedEntry>();
+const latestSeqByKey = new Map<string, number>();
 let currentScope: SciencePackScopeKey | null = null;
 let scopeEpoch = 0;
+let requestSeq = 0;
 
 export function sciencePackScopeKey(
   scope: SciencePackClientScope,
@@ -59,6 +61,7 @@ export function switchIndustryPackScope(
   for (const entry of inflight.values()) entry.controller.abort();
   inflight.clear();
   cachedEntries.clear();
+  latestSeqByKey.clear();
 }
 
 export function invalidateIndustryPackCache() {
@@ -66,6 +69,7 @@ export function invalidateIndustryPackCache() {
   for (const entry of inflight.values()) entry.controller.abort();
   inflight.clear();
   cachedEntries.clear();
+  latestSeqByKey.clear();
 }
 
 export function peekCachedIndustryPacks(
@@ -125,12 +129,21 @@ export async function readScopedIndustryPacks(
   }
 
   const capturedEpoch = scopeEpoch;
+  if (options?.bypassCache) {
+    const prior = inflight.get(key);
+    if (prior) {
+      inflight.delete(key);
+      prior.controller.abort(new DOMException('Superseded', 'AbortError'));
+    }
+  }
   let pending = options?.bypassCache ? undefined : inflight.get(key);
   if (pending?.controller.signal.aborted) {
     inflight.delete(key);
     pending = undefined;
   }
   if (!pending) {
+    const seq = ++requestSeq;
+    latestSeqByKey.set(key, seq);
     const controller = new AbortController();
     const entry = {
       controller,
@@ -164,7 +177,11 @@ export async function readScopedIndustryPacks(
           switchIndustryPackScope(null);
           throw new VocationalSkillRequestError(403, 'workspace');
         }
-        if (capturedEpoch !== scopeEpoch || currentScope !== key) {
+        if (
+          capturedEpoch !== scopeEpoch ||
+          currentScope !== key ||
+          latestSeqByKey.get(key) !== seq
+        ) {
           throw new DOMException('Scope stale', 'AbortError');
         }
         cachedEntries.set(key, {

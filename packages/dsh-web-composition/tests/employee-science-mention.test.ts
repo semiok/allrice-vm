@@ -122,6 +122,27 @@ function setupMentionFixture(
   const directoryListeners = new Set<() => void>();
   const cleanups: Array<() => void> = [];
   let registered: InputTriggerSource | undefined;
+  let userTextRule:
+    | {
+        id: string;
+        match(
+          text: string,
+          from: number,
+        ):
+          | {
+              id: string;
+              start: number;
+              end: number;
+              data: { text: string; display: string };
+            }
+          | undefined;
+      }
+    | undefined;
+  const notifications: Array<{
+    sessionId: string;
+    level: 'info' | 'error';
+    text: string;
+  }> = [];
 
   vi.stubGlobal('fetch', fetchImpl);
 
@@ -145,6 +166,32 @@ function setupMentionFixture(
   } as unknown as EmployeeAccountWorkbenchPort;
 
   const native = {
+    sessions: {
+      binding(sessionId: string) {
+        return { ctx: sessionId };
+      },
+    },
+    conversation: {
+      input: {
+        for(sessionId: string) {
+          return {
+            notify(level: 'info' | 'error', text: string) {
+              notifications.push({ sessionId, level, text });
+            },
+          };
+        },
+      },
+    },
+    uiConversation: {
+      userText: {
+        register(rule: NonNullable<typeof userTextRule>) {
+          userTextRule = rule;
+          return () => {
+            if (userTextRule === rule) userTextRule = undefined;
+          };
+        },
+      },
+    },
     inputTriggers: {
       registerSource(source: InputTriggerSource) {
         registered = source;
@@ -173,6 +220,8 @@ function setupMentionFixture(
 
   return {
     source: () => registered!,
+    userTextRule: () => userTextRule,
+    notifications,
     switchView(next: EmployeeAccountActiveRoot | null) {
       currentView = next;
       if (next)
@@ -205,7 +254,7 @@ describe('employee-science-mention & readScopedIndustryPacks', () => {
     const fx = setupMentionFixture(fetchMock, viewA);
     const source = fx.source();
     expect(source.name).toBe(scienceMentionSourceName);
-    expect(source.order).toBe(1);
+    expect(source.order).toBe(0.5);
 
     const signal = new AbortController().signal;
     const root = await source.candidates(
@@ -493,5 +542,98 @@ describe('employee-science-mention & readScopedIndustryPacks', () => {
     const result = await secondRead;
     expect(result.packs).toHaveLength(1);
     expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('registers uiConversation.userText, guards header() on opt-out, notifies on degraded pick, and rejects in-place opt-out serialization', async () => {
+    let payload = makeResponse({
+      enabledA: true,
+      enabledB: false,
+      volumeHealth: 'mounted',
+    });
+    const fetchMock = vi.fn<typeof globalThis.fetch>(async () => {
+      return new Response(JSON.stringify(payload), { status: 200 });
+    });
+    const fx = setupMentionFixture(fetchMock, makeView(EMP_A, SESSION_A));
+    const source = fx.source();
+    const signal = new AbortController().signal;
+
+    // Warm Employee A & verify header() returns crumbs when authorized.
+    const lammpsList = await source.candidates(
+      { sessionId: SESSION_A },
+      { query: 'LAMMPS', position: 'inline', drilled: false, signal },
+    );
+    const lammps = lammpsList.find((item) => item.name.includes('LAMMPS'));
+    expect(lammps).toBeDefined();
+    const authorizedHeader = source.header?.(
+      { sessionId: SESSION_A },
+      { query: scienceMentionPath, quoted: false },
+    );
+    expect(authorizedHeader?.map((c) => c.label)).toEqual(['全部', '材料科研']);
+
+    // Pick LAMMPS & verify codec.serialize + userText.match render clean @label.
+    const picked = source.onPick({
+      candidate: lammps!,
+      session: { sessionId: SESSION_A },
+      position: 'inline',
+      via: 'menu',
+      action: 'pick',
+      span: { start: 0, end: 7, text: '@LAMMPS' },
+    }) as { insert: { ref: string; label: string } };
+    const serialized = await source.codec!.serialize(picked.insert.ref, signal);
+    const rule = fx.userTextRule();
+    expect(rule).toBeDefined();
+    const matched = rule!.match(`请运行 ${serialized.trim()} 计算`, 0);
+    expect(matched?.data.display).toBe(`@${picked.insert.label}`);
+
+    // In-place opt-out (NO switchView!) must fail closed on serialize.
+    payload = makeResponse({ enabledA: false, enabledB: false, volumeHealth: 'mounted' });
+    await expect(
+      source.codec!.serialize(picked.insert.ref, signal),
+    ).rejects.toThrow();
+
+    // After switching to opted-out Employee B, header() returns undefined (no stray crumbs).
+    fx.switchView(makeView(EMP_B, SESSION_B));
+    await source.candidates(
+      { sessionId: SESSION_B },
+      { query: '', position: 'inline', drilled: false, signal },
+    );
+    expect(
+      source.header?.(
+        { sessionId: SESSION_B },
+        { query: scienceMentionPath, quoted: false },
+      ),
+    ).toBeUndefined();
+
+    // Degraded disk pick notifies user via uiConversation.input.for(sessionId).notify('error', ...).
+    payload = makeResponse({
+      enabledA: true,
+      enabledB: false,
+      volumeHealth: 'degraded_missing_disk',
+    });
+    fx.switchView(makeView(EMP_A, SESSION_A));
+    const degradedList = await source.candidates(
+      { sessionId: SESSION_A },
+      { query: 'LAMMPS', position: 'inline', drilled: false, signal },
+    );
+    const degradedLammps = degradedList.find((item) =>
+      item.name.includes('LAMMPS'),
+    );
+    expect(degradedLammps).toBeDefined();
+    const blockedResult = source.onPick({
+      candidate: degradedLammps!,
+      session: { sessionId: SESSION_A },
+      position: 'inline',
+      via: 'menu',
+      action: 'pick',
+      span: { start: 0, end: 7, text: '@LAMMPS' },
+    });
+    expect(blockedResult).toBeUndefined();
+    expect(fx.notifications).toHaveLength(1);
+    expect(fx.notifications[0]).toMatchObject({
+      sessionId: SESSION_A,
+      level: 'error',
+    });
+
+    fx.dispose();
   });
 });

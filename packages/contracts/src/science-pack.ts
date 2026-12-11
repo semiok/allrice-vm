@@ -502,25 +502,29 @@ const materialsScienceCatalog: SciencePackCatalog = {
       requiresLocalVolume: true,
     },
     {
-      id: 'pycalphad-eis',
-      name: 'pycalphad + impedance.py',
-      version: '0.11 / 1.7.1',
+      id: 'pycalphad',
+      name: 'pycalphad',
+      version: '0.11',
       envArtifactId: 'materials-phase-equilibrium',
-      memoryHintMiB: 4096,
+      memoryHintMiB: 2048,
       license: 'MIT',
       summary:
-        'CALPHAD 热力学相图与杠杆规则复算，以及电化学阻抗谱（EIS）Lin-KK 因果检验与等效电路拟合。',
-      aliases: [
-        'pycalphad',
-        'CALPHAD',
-        'TDB',
-        '相图',
-        'impedance.py',
-        'EIS',
-        '阻抗谱',
-        'PyBaMM',
-      ],
-      recommendedParams: 'pdens=2000 · Lin-KK 留出 20% 交叉复验',
+        'CALPHAD 热力学相图与平衡相分数计算，支持二元/多元 TDB 液相线、固相线与杠杆规则复算。',
+      aliases: ['pycalphad', 'CALPHAD', 'TDB', '相图', '热力学'],
+      recommendedParams: 'pdens=2000 · TDB 体系成分守恒复算',
+      requiresLocalVolume: true,
+    },
+    {
+      id: 'impedance-py',
+      name: 'impedance.py',
+      version: '1.7.1',
+      envArtifactId: 'materials-phase1-native',
+      memoryHintMiB: 2048,
+      license: 'MIT',
+      summary:
+        '电化学阻抗谱（EIS）Lin-KK 因果/线性一致性检验、等效电路建模与留出集交叉验证。',
+      aliases: ['impedance.py', 'EIS', '阻抗谱', 'Lin-KK', 'PyBaMM'],
+      recommendedParams: 'Lin-KK 检验 + 留出 20% 频点交叉复验',
       requiresLocalVolume: true,
     },
   ],
@@ -939,7 +943,7 @@ export const materialsSciencePackCanonicalDescriptor = {
 
 /** SHA-256 of JSON.stringify(materialsSciencePackCanonicalDescriptor), verified by unit test. */
 export const MATERIALS_SCIENCE_PACK_RELEASE_DIGEST =
-  'sha256:8f9225c80563876d53fabc145fa2b7c00fe27a75ca186db8992cffd37d7f6d5f' as const;
+  'sha256:ab713d1e29c07cfbba9d7a0eb220e75933a43dc682a30812c9d317b4510962ec' as const;
 
 export const materialsSciencePackRelease = {
   ...materialsSciencePackCanonicalDescriptor,

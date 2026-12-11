@@ -37,8 +37,9 @@ import {
 } from './employee-vocational-controls';
 import { EmployeeVocationalDialog } from './employee-vocational-dialog';
 import {
-  panelReadDenied,
+  panelReadAccessLoss,
   panelReadRetryable,
+  panelReadStatus,
   type VocationalPanelCache,
 } from './employee-vocational-panel-cache';
 import type { VocationalSkillScope } from './employee-vocational-skills-http';
@@ -307,8 +308,11 @@ export function useVocationalIndustryPacks({
         'industry-packs',
         signal,
         async (active) => {
+          // VocationalPanelCache owns panel caching/invalidation; always bypass
+          // the separate 30s mention-scoped cache here so cache.reset() or
+          // cache.invalidate() always reads fresh server state.
           const response = await readScopedIndustryPacks(scope, active, {
-            bypassCache: refresh > 0 || reloadTick > 0,
+            bypassCache: true,
           });
           return response.packs;
         },
@@ -377,8 +381,19 @@ export function useVocationalIndustryPacks({
         cache.invalidate('industry-packs');
         return true;
       } catch (error) {
-        if (!scopeSignal.aborted && panelReadDenied(error)) {
-          cache.readFailed(scope, 'industry-packs', error);
+        if (!scopeSignal.aborted) {
+          const status = panelReadStatus(error);
+          const accessLoss = panelReadAccessLoss(error);
+          if (accessLoss !== undefined || status === 401 || status === 410) {
+            cache.readFailed(scope, 'industry-packs', error);
+          } else if (status === 409 || status === 403 || status === 404) {
+            // Company disabled the pack (409 PACK_NOT_ENABLED), revision changed (409),
+            // or targeted employee changed: refresh industry packs cleanly without
+            // locking unrelated Vocational Center tabs.
+            invalidateIndustryPackCache();
+            cache.invalidate('industry-packs');
+            setReloadTick((value) => value + 1);
+          }
         }
         return false;
       } finally {
@@ -429,6 +444,7 @@ function memberIcon(kind: IndustryMemberKind) {
 export function EmployeeVocationalIndustry({
   packages,
   employees,
+  activeEmployeeId,
   loading,
   failed,
   saving,
@@ -438,6 +454,7 @@ export function EmployeeVocationalIndustry({
 }: {
   packages: readonly VocationalIndustryPackage[];
   employees: readonly { id: string; name: string }[];
+  activeEmployeeId?: string;
   loading?: boolean;
   failed?: 'retry' | 'error';
   saving?: boolean;
@@ -488,6 +505,10 @@ export function EmployeeVocationalIndustry({
   const detail = selectedPack?.members.find(
     ({ id, kind }) => id === opened?.id && kind === opened?.kind,
   );
+  const activeEmployeeEnabled =
+    !activeEmployeeId ||
+    !selectedPack ||
+    selectedPack.enabledEmployeeIds.includes(activeEmployeeId);
 
   return (
     <>
@@ -667,7 +688,8 @@ export function EmployeeVocationalIndustry({
               <Button
                 type="button"
                 disabled={
-                  selectedPack?.volumeHealth === 'degraded_missing_disk'
+                  selectedPack?.volumeHealth === 'degraded_missing_disk' ||
+                  !activeEmployeeEnabled
                 }
                 onClick={() => {
                   const applied = stageDraft(detail.draftPrompt!);
@@ -686,6 +708,9 @@ export function EmployeeVocationalIndustry({
         >
           <p>{detail.description}</p>
           {detail.details}
+          {detail.draftPrompt && !activeEmployeeEnabled && (
+            <StatusNotice>为当前员工启用后，可带入对话。</StatusNotice>
+          )}
           {draftNotice && <StatusNotice tone="danger">{draftNotice}</StatusNotice>}
           <StatusNotice>随所属行业包统一启停</StatusNotice>
         </EmployeeVocationalDialog>

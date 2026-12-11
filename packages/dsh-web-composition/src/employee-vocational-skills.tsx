@@ -1700,6 +1700,7 @@ function VocationalView({
         <EmployeeVocationalIndustry
           packages={industryPackages}
           employees={employees}
+          activeEmployeeId={scope.employeeInstanceId}
           loading={industry.loading}
           failed={industry.failed}
           saving={industry.saving}

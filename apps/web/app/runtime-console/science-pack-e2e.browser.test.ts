@@ -25,6 +25,7 @@ import {
   runtimeFixtureStorage,
 } from '../../../../packages/database/src/runtime.fixture.ts';
 import { sciencePackHandlers } from '../../lib/d-entry/science-pack-http';
+import { organizationAdministrationHttp } from '../../lib/organization-administration/http';
 import { tenantAdministrationHttp } from '../../lib/tenant-administration/http';
 import { tenantEmployeesHttp } from '../../lib/tenant-administration/tenant-employees-http';
 import { tenantPolicyHttp } from '../../lib/tenant-administration/policy-http';
@@ -342,6 +343,23 @@ integration(
               parts[6] === 'policy'
             ) {
               result = await tenantPolicyHttp(request, parts[5]);
+            } else if (parts[3] === 'admin' && parts[4] === 'organizations') {
+              const action =
+                parts[6] === 'departments'
+                  ? 'departments'
+                  : parts[8] === 'status'
+                    ? 'status'
+                    : parts[8] === 'password'
+                      ? 'password'
+                      : parts[6] === 'people' && !parts[7]
+                        ? 'people'
+                        : undefined;
+              result = await organizationAdministrationHttp(
+                request,
+                parts[5],
+                parts[7],
+                action,
+              );
             } else if (parts[3] === 'admin' && parts[4] === 'tenants') {
               result = await tenantAdministrationHttp(
                 request,
@@ -465,13 +483,16 @@ integration(
         try {
           await adminPage.goto(`${origin}/?view=admin`);
           await adminPage
-            .getByLabel('管理租户')
+            .getByLabel('管理公司', { exact: true })
             .selectOption(memberUser.organizationId);
           await adminPage
-            .getByRole('button', { name: '行业解决方案', exact: true })
+            .getByRole('tab', { name: '行业解决方案', exact: true })
             .click();
 
-          await adminPage.getByText('材料科研行业解决方案', { exact: false }).first().waitFor();
+          await adminPage
+            .getByText('材料科研行业解决方案', { exact: false })
+            .first()
+            .waitFor();
           await adminPage.getByText('状态：未开通').waitFor();
 
           // Enable pack, choose 4096 MiB tier, and provide an audit reason.
@@ -504,6 +525,18 @@ integration(
             height: 900,
             theme: 'dark',
             fileName: 'admin-1440-dark.png',
+          });
+          await assertNoOverflowAndCapture(adminPage, {
+            width: 390,
+            height: 844,
+            theme: 'light',
+            fileName: 'admin-390-light.png',
+          });
+          await assertNoOverflowAndCapture(adminPage, {
+            width: 390,
+            height: 844,
+            theme: 'dark',
+            fileName: 'admin-390-dark.png',
           });
         } finally {
           await adminContext.close();
@@ -626,10 +659,36 @@ integration(
               .getAttribute('aria-checked'),
           ).toBe('true');
 
-          // Test "用这个例子" inside an example card detail -> populates draft with 0 submit & 0 Run.
+          // Opted-out Employee B cannot populate example draft from vocational detail (FE-P1-3).
+          await memberPage
+            .getByLabel('当前测试员工')
+            .getByRole('button', { name: employeeB.name, exact: true })
+            .click();
           const examplesRegion = memberPage.getByRole('region', {
             name: '示例任务',
           });
+          await examplesRegion
+            .getByRole('button', { name: /查看.*详情/ })
+            .first()
+            .click();
+          const optedOutDialog = memberPage.getByRole('dialog');
+          await optedOutDialog.waitFor();
+          await optedOutDialog
+            .getByText('为当前员工启用后，可带入对话。')
+            .waitFor();
+          expect(
+            await optedOutDialog
+              .getByRole('button', { name: '用这个例子', exact: true })
+              .isDisabled(),
+          ).toBe(true);
+          await memberPage.keyboard.press('Escape');
+          await optedOutDialog.waitFor({ state: 'hidden' });
+
+          // Switch back to enabled Employee A and test "用这个例子" -> populates draft with 0 submit & 0 Run.
+          await memberPage
+            .getByLabel('当前测试员工')
+            .getByRole('button', { name: employeeA.name, exact: true })
+            .click();
           await examplesRegion
             .getByRole('button', { name: /查看.*详情/ })
             .first()
@@ -670,7 +729,7 @@ integration(
               .waitFor();
           }
 
-          // Capture @材料科研 drilldown screenshots at 1440 light/dark & 390 light.
+          // Capture @材料科研 drilldown screenshots at 1440 & 390 in BOTH light and dark.
           await assertNoOverflowAndCapture(memberPage, {
             width: 1440,
             height: 900,
@@ -688,6 +747,12 @@ integration(
             height: 844,
             theme: 'light',
             fileName: 'mention-390-light.png',
+          });
+          await assertNoOverflowAndCapture(memberPage, {
+            width: 390,
+            height: 844,
+            theme: 'dark',
+            fileName: 'mention-390-dark.png',
           });
           await memberPage.setViewportSize({ width: 1440, height: 900 });
           await setTheme(memberPage, 'light');

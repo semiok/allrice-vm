@@ -56,6 +56,8 @@ create table if not exists allrice_science_delivery_receipts (
   citation_summary jsonb not null default '{}'::jsonb,
   env_lock jsonb not null default '{}'::jsonb,
   created_at timestamptz not null default clock_timestamp(),
+  foreign key (organization_id, workspace_id, thread_id)
+    references allrice_chat_sessions(organization_id, workspace_id, id),
   foreign key (organization_id, workspace_id, deliverable_version_id)
     references allrice_deliverable_versions(organization_id, workspace_id, id),
   foreign key (organization_id, workspace_id, draft_object_id)
@@ -63,6 +65,7 @@ create table if not exists allrice_science_delivery_receipts (
   foreign key (organization_id, workspace_id, run_id)
     references allrice_runs(organization_id, workspace_id, id),
   unique (organization_id, workspace_id, id),
+  unique (organization_id, workspace_id, id, candidate_digest, citation_verdict),
   unique (organization_id, workspace_id, run_id, request_id),
   check (citation_verdict <> 'blocked' or deliverable_version_id is null)
 );
@@ -81,13 +84,14 @@ create table if not exists allrice_science_gate_overrides (
   workspace_id uuid not null,
   receipt_id uuid not null,
   candidate_digest text not null check (candidate_digest ~ '^sha256:[a-f0-9]{64}$'),
+  receipt_citation_verdict text not null default 'warn' check (receipt_citation_verdict = 'warn'),
   actor_id uuid not null references allrice_users(id),
   warning_ids jsonb not null check (jsonb_typeof(warning_ids) = 'array' and jsonb_array_length(warning_ids) between 1 and 50),
   reason text not null check (char_length(reason) between 5 and 500),
   published_version_id uuid,
   created_at timestamptz not null default clock_timestamp(),
-  foreign key (organization_id, workspace_id, receipt_id)
-    references allrice_science_delivery_receipts(organization_id, workspace_id, id),
+  foreign key (organization_id, workspace_id, receipt_id, candidate_digest, receipt_citation_verdict)
+    references allrice_science_delivery_receipts(organization_id, workspace_id, id, candidate_digest, citation_verdict),
   foreign key (organization_id, workspace_id, published_version_id)
     references allrice_deliverable_versions(organization_id, workspace_id, id),
   unique (organization_id, workspace_id, receipt_id, candidate_digest)
