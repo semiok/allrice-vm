@@ -1,4 +1,9 @@
-import { PlatformPersonVmPolicySchema, UuidSchema } from '@allrice/contracts';
+import {
+  PERSON_VM_LAUNCH_MEMORY_MAX_MIB,
+  PersonVmLaunchMemoryMiBSchema,
+  PLATFORM_PERSON_VM_MEMORY_MAX_MIB,
+  UuidSchema,
+} from '@allrice/contracts';
 import { constants } from 'node:fs';
 import {
   lstat,
@@ -286,7 +291,10 @@ export interface PersonVmNativePort extends PersonVmGuestBootstrapPort {
     receipt: PersonVmEgressReceipt,
     signal: AbortSignal,
     web?: PersonVmWebEndpointReceipt,
-  ): Promise<Readonly<{ webChecked?: true }> | void>;
+  ): Promise<Readonly<{
+    webChecked?: true;
+    capacity?: NativeStartFence;
+  }> | void>;
   prepareWebEndpoints?(
     binding: PersonVmBinding,
     roster: PersonVmWebRoster,
@@ -395,6 +403,8 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
       launch?: Readonly<{
         organizationId?: string;
         profile: PersonVmLaunchProfile;
+        /** Immutable, Host-sealed policy. The OCI inputs remain provider-wide. */
+        resolveProfile?(organizationId: string): PersonVmLaunchProfile;
         artifactRoot: string;
         probeSha256: string;
         /** Original digest-bound OCI bytes when no verified public cache is selected. */
@@ -522,6 +532,9 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
         !options.readonlyCommandMemoryDirectory) ||
       !Number.isSafeInteger(this.memoryMiB) ||
       this.memoryMiB <= 0 ||
+      (this.memoryMiB > PLATFORM_PERSON_VM_MEMORY_MAX_MIB &&
+        (!this.launch ||
+          typeof options.restartMemory?.reserve !== 'function')) ||
       !Number.isSafeInteger(this.memoryMiB * 1024 ** 2) ||
       !Number.isInteger(options.rootDiskGiB) ||
       options.rootDiskGiB <= 0 ||
@@ -725,10 +738,11 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     const owner = this.options.launch?.workDisk;
     // The retained read path has verified its on-disk config even when this
     // process has not reconstructed the live home map yet.
+    const selected = this.launchFor(binding.organizationId);
     const launch =
-      this.launch &&
+      selected &&
       (await this.resolveVolumes!(
-        this.launch,
+        selected,
         signal,
         owner &&
           (custody
@@ -921,10 +935,12 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
           this.options.launch.organizationId !== binding.organizationId)
       )
         throw new PersonVmError('PROVIDER_FAILED');
+      const selected = this.launchFor(binding.organizationId);
+      if (!selected) throw new PersonVmError('PROVIDER_FAILED');
       // Warm static read-only volume and runtime-disk SHA-256 caches BEFORE
       // acquiring the PG FOR SHARE work-disk custody lock so a cold Worker
       // restart never hashes large ext4 volumes while holding row locks.
-      await this.resolveVolumes!(this.launch, signal);
+      await this.resolveVolumes!(selected, signal);
       if (c && this.options.readonlyDshRuntimeDisk) {
         const warmDisk = await selectedReadonlyRuntimeDisk(
           paths.home,
@@ -1126,11 +1142,7 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
       this.inspectJson(binding, signal, paths),
     ]);
   }
-  private configurationBytes(
-    home: string,
-    target: string,
-    memoryMiB = this.memoryMiB,
-  ) {
+  private configurationBytes(home: string, target: string, memoryMiB: number) {
     return JSON.stringify({
       version: 1,
       home,
@@ -1178,6 +1190,7 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
       await symlink(target, home, 'dir');
   }
   async prepare(binding: PersonVmBinding, mount: string, signal: AbortSignal) {
+    const memoryMiB = this.memoryFor(binding);
     const home = join(this.options.socketRoot, binding.vmId);
     assertSocketHome(home);
     const target = join(mount, 'microsandbox');
@@ -1188,7 +1201,7 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     await privateDirectory(userHome);
     await this.ensureSocketAlias(home, target);
     const config = join(mount, 'msb-config.json');
-    await writeFile(config, this.configurationBytes(home, target), {
+    await writeFile(config, this.configurationBytes(home, target, memoryMiB), {
       mode: 0o600,
     });
     this.homes.set(binding.vmId, {
@@ -1227,18 +1240,32 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
       constants.O_RDONLY | constants.O_NOFOLLOW,
     );
     try {
-      const expected = this.configurationBytes(home, target);
+      const expected = this.configurationBytes(
+        home,
+        target,
+        this.memoryFor(binding),
+      );
       const stat = await config.stat();
       if (
         !stat.isFile() ||
         (stat.mode & 0o777) !== 0o600 ||
-        stat.size !== Buffer.byteLength(expected)
+        stat.size >
+          Buffer.byteLength(
+            this.configurationBytes(
+              home,
+              target,
+              PERSON_VM_LAUNCH_MEMORY_MAX_MIB,
+            ),
+          )
       )
         throw new PersonVmAccountAttestationFailed();
       const saved = await config.readFile('utf8');
       if (saved !== expected) {
-        // Preflight opens the retained CLI configuration read-only. A sealed
-        // memory change takes effect later, under the startup reservation.
+        // Preflight opens the retained CLI configuration read-only. For
+        // unsealed VMs, a memory change takes effect under startup reservation;
+        // for launch-sealed (v3/v4) VMs, tier changes still fail closed at
+        // readonlyArtifactReference() so the account disk stays intact for
+        // managed rebuild.
         if (!this.options.restartMemory)
           throw new PersonVmAccountAttestationFailed();
         let previous: unknown;
@@ -1247,8 +1274,7 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
         } catch (cause) {
           throw new PersonVmAccountAttestationFailed(cause);
         }
-        const memory =
-          PlatformPersonVmPolicySchema.shape.memoryMiB.safeParse(previous);
+        const memory = PersonVmLaunchMemoryMiBSchema.safeParse(previous);
         if (
           !memory.success ||
           saved !== this.configurationBytes(home, target, memory.data)
@@ -1443,7 +1469,7 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     signal: AbortSignal,
   ) {
     signal.throwIfAborted();
-    if (this.options.restartMemory) this.restartMemoryPolicy();
+    if (this.options.restartMemory) this.restartMemoryPolicy(binding);
     const paths = await this.readAttachedPaths(binding, mount, true);
     if (
       !/\b0\.7\.16\b/.test(
@@ -1466,6 +1492,7 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     signal: AbortSignal,
     web?: PersonVmWebEndpointReceipt,
   ) {
+    const memoryMiB = this.memoryFor(binding);
     const paths = this.homes.get(binding.vmId);
     if (!paths) throw new PersonVmError('PROVIDER_FAILED');
     const timing = this.options.onStartupTiming;
@@ -1644,9 +1671,9 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
       '--max-cpus',
       '2',
       '--memory',
-      `${this.memoryMiB}M`,
+      `${memoryMiB}M`,
       '--max-memory',
-      `${this.memoryMiB}M`,
+      `${memoryMiB}M`,
       '--root-disk',
       `flat:${this.options.rootDiskGiB}G,clone=reflink`,
       '--net-default',
@@ -1661,20 +1688,33 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
       ...this.networkArguments(receipt, web),
     );
     // No native idle-timeout: detached DSH jobs may be active without touching it.
+    const capacity =
+      memoryMiB > PLATFORM_PERSON_VM_MEMORY_MAX_MIB
+        ? await this.reserveRestartMemory(binding, signal)
+        : undefined;
+    await capacity?.assertCurrent();
+    const active = capacity?.signal ?? signal;
     await measurePersonVmStartupTiming(
       () =>
-        this.withWorkDisk(binding, artifact, signal, (active) =>
-          this.command(binding, args, active),
+        this.withWorkDisk(binding, artifact, active, (custody) =>
+          this.command(binding, args, custody),
         ),
       (durationMs) => ({ phase: 'msbCreate', durationMs }),
       timing,
     );
+    await capacity?.assertCurrent();
     await measurePersonVmStartupTiming(
-      () => this.assertArtifact(binding, signal, true, web),
+      () => this.assertArtifact(binding, active, true, web),
       (durationMs) => ({ phase: 'postCreateVerify', durationMs }),
       timing,
     );
-    return web ? Object.freeze({ webChecked: true as const }) : undefined;
+    await capacity?.assertCurrent();
+    return web || capacity
+      ? Object.freeze({
+          ...(web && { webChecked: true as const }),
+          ...(capacity && { capacity }),
+        })
+      : undefined;
   }
   private mountArguments(
     artifact: Awaited<ReturnType<MicrosandboxPersonVm['artifact']>>,
@@ -1685,15 +1725,15 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
       this.options.readonlyCommandMemoryDirectory,
       artifact?.disk,
       artifact?.launch,
-    ).flatMap(({ type, host, guest, dataOnly, writableWork }) => {
-      const modes = writableWork
-        ? 'rw,nodev,nosuid'
-        : dataOnly
-          ? 'ro,nodev,nosuid,noexec'
-          : 'ro';
+    ).flatMap(({ type, host, guest, options }) => {
+      const modes = [options.readonly ? 'ro' : 'rw'];
+      if (options.nodev) modes.push('nodev');
+      if (options.nosuid) modes.push('nosuid');
+      if (options.noexec) modes.push('noexec');
+      const flags = modes.join(',');
       return type === 'DiskImage'
-        ? ['--mount-disk', `${host}:${guest}:format=raw,fstype=ext4,${modes}`]
-        : [directoryOption, `${host}:${guest}:${modes}`];
+        ? ['--mount-disk', `${host}:${guest}:format=raw,fstype=ext4,${flags}`]
+        : [directoryOption, `${host}:${guest}:${flags}`];
     });
   }
   private networkArguments(
@@ -1875,7 +1915,7 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
             typeof saved.status !== 'string' ||
             !['Stopped', 'Created', 'Crashed'].includes(saved.status) ||
             saved.active_config !== null ||
-            !matchesNativeMemory(saved.config, this.memoryMiB)
+            !matchesNativeMemory(saved.config, this.memoryFor(binding))
           )
             throw new PersonVmError('PROVIDER_FAILED');
           return verified;
@@ -1904,7 +1944,7 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
       return;
     }
 
-    const configured = this.restartMemoryPolicy();
+    const configured = this.restartMemoryPolicy(binding);
     const { memoryMiB } = configured;
     const name = this.name(binding);
     const inspect = async (active: AbortSignal, running: boolean) => {
@@ -2010,13 +2050,16 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     );
     return fence;
   }
-  private restartMemoryPolicy() {
-    const { memoryMiB, reserve } = this.options.restartMemory ?? {};
+  private restartMemoryPolicy(binding: PersonVmBinding) {
+    const policy = this.options.restartMemory;
+    const { reserve } = policy ?? {};
+    const memoryMiB = this.options.launch?.resolveProfile
+      ? this.memoryFor(binding)
+      : policy?.memoryMiB;
     if (
       typeof memoryMiB !== 'number' ||
-      !Number.isInteger(memoryMiB) ||
-      memoryMiB < 1024 ||
-      memoryMiB > 4096 ||
+      !PersonVmLaunchMemoryMiBSchema.safeParse(memoryMiB).success ||
+      (memoryMiB > PLATFORM_PERSON_VM_MEMORY_MAX_MIB && !this.launch) ||
       typeof reserve !== 'function'
     )
       throw new PersonVmError('PROVIDER_FAILED');
@@ -2025,7 +2068,7 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
   private async reserveRestartMemory(
     binding: PersonVmBinding,
     signal: AbortSignal,
-    { memoryMiB, reserve } = this.restartMemoryPolicy(),
+    { memoryMiB, reserve } = this.restartMemoryPolicy(binding),
   ): Promise<NativeStartFence> {
     const request = Object.freeze({
       binding: Object.freeze({ ...binding }),
@@ -2075,8 +2118,9 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
   ) {
     const timing = this.options.onStartupTiming;
     const { binding } = web;
+    const memoryMiB = this.memoryFor(binding);
     const memory = this.options.restartMemory
-      ? this.restartMemoryPolicy()
+      ? this.restartMemoryPolicy(binding)
       : undefined;
     const paths = this.homes.get(binding.vmId);
     if (!paths || paths.upgrade !== 'pending' || !web.slots)
@@ -2166,7 +2210,7 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
                 '--cpus',
                 '2',
                 '--memory',
-                `${this.memoryMiB}M`,
+                `${memoryMiB}M`,
                 '--net-default',
                 'deny',
                 ...this.mountArguments(artifact, '--volume'),
@@ -2191,8 +2235,8 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
           if (
             restored?.name !== target ||
             restored.status !== 'Running' ||
-            !matchesNativeMemory(restored.config, this.memoryMiB) ||
-            !matchesNativeMemory(restored.active_config, this.memoryMiB)
+            !matchesNativeMemory(restored.config, memoryMiB) ||
+            !matchesNativeMemory(restored.active_config, memoryMiB)
           )
             throw new PersonVmError('PROVIDER_FAILED');
         },
@@ -2330,14 +2374,38 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
   }
   /** The production owner checks this before publishing the account entry.
    * The mounted disk and Guest are still attested on the current VM lease. */
-  requireAccountLaunchProfile(): PersonVmLaunchProfile {
+  requireAccountLaunchProfile(organizationId?: string): PersonVmLaunchProfile {
+    const launch =
+      organizationId === undefined
+        ? this.launch
+        : this.launchFor(organizationId);
     if (
-      !this.launch ||
+      !launch ||
       !this.options.launch?.workDisk ||
       !this.options.readonlyDshDirectory
     )
       throw new PersonVmError('PROVIDER_FAILED');
-    return this.launch;
+    return launch;
+  }
+
+  private launchFor(organizationId: string) {
+    const resolveProfile = this.options.launch?.resolveProfile;
+    if (!resolveProfile) return this.launch;
+    const profile = checkedPersonVmLaunchProfile(
+      resolveProfile(organizationId),
+    );
+    if (
+      profile.imageRef !== this.launch?.imageRef ||
+      profile.imageDigest !== this.launch.imageDigest ||
+      (profile.memoryMiB > PLATFORM_PERSON_VM_MEMORY_MAX_MIB &&
+        typeof this.options.restartMemory?.reserve !== 'function')
+    )
+      throw new PersonVmError('PROVIDER_FAILED');
+    return profile;
+  }
+
+  private memoryFor(binding: PersonVmBinding) {
+    return this.launchFor(binding.organizationId)?.memoryMiB ?? this.memoryMiB;
   }
 
   /** Bind the selected profile to this compute and its inspected work and
@@ -2352,7 +2420,9 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
   ) {
     return measurePersonVmStartupTiming(
       async () => {
-        const configured = this.requireAccountLaunchProfile();
+        const configured = this.requireAccountLaunchProfile(
+          scope.binding.organizationId,
+        );
         if (
           JSON.stringify(checkedPersonVmLaunchProfile(profile)) !==
           JSON.stringify(configured)

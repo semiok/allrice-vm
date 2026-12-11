@@ -6,6 +6,11 @@ import { addAbortListener } from 'node:events';
 import { setTimeout as sleep } from 'node:timers/promises';
 import type postgres from 'postgres';
 import {
+  PERSON_VM_LAUNCH_MEMORY_MAX_MIB,
+  PersonVmLaunchMemoryMiBSchema,
+  PLATFORM_PERSON_VM_MEMORY_MAX_MIB,
+} from '@allrice/contracts';
+import {
   PersonVmError,
   PersonVmHostCapacityUnavailable,
   type PersonVmBinding,
@@ -203,6 +208,34 @@ function releasedVmCapacity(sql: postgres.ISql) {
       ))
   )`;
 }
+
+export const PERSON_VM_CAPACITY_OVERHEAD_MIB = 512;
+const defaultCapacityCharge =
+  PLATFORM_PERSON_VM_MEMORY_MAX_MIB + PERSON_VM_CAPACITY_OVERHEAD_MIB;
+const maximumCapacityCharge =
+  PERSON_VM_LAUNCH_MEMORY_MAX_MIB + PERSON_VM_CAPACITY_OVERHEAD_MIB;
+const expandedCapacityAction = 'capacity.industry-reservation';
+
+// Charge retained 4.2 generations by their original reservation even if the
+// current Host policy has since removed or lowered an organization's tier.
+function expandedCapacityReservations(sql: postgres.ISql) {
+  return sql`from person_vm_audit a
+    where a.vm_id=vm.vm_id and a.person_id=vm.person_id
+      and a.organization_id=vm.organization_id and a.lease_epoch=vm.lease_epoch
+      and a.result='succeeded' and a.action=${expandedCapacityAction}`;
+}
+
+function residentCapacityCharge(sql: postgres.ISql) {
+  return sql`coalesce((select max(case when a.error_code ~ '^[0-9]{4,5}$' then
+      greatest(${defaultCapacityCharge}, least(${maximumCapacityCharge}, a.error_code::int))
+      else ${maximumCapacityCharge} end)
+    ${expandedCapacityReservations(sql)}), ${defaultCapacityCharge})`;
+}
+
+export type PersonVmHostMemoryCapacity = Readonly<{
+  budgetMiB: number;
+  memoryMiB(organizationId: string): number;
+}>;
 
 async function physicalLeaseHolder(
   session: VmSqlSession,
@@ -646,13 +679,50 @@ export class PostgresPersonVmStore implements PersonVmStore {
   constructor(
     private readonly openSql: PersonVmSqlFactory,
     private readonly fence?: PersonVmLeaseFencePort,
-    private readonly maxResidentVms?: number,
+    private readonly capacity?: number | PersonVmHostMemoryCapacity,
   ) {
+    const available =
+      typeof capacity === 'number' ? capacity : capacity?.budgetMiB;
     if (
-      maxResidentVms !== undefined &&
-      (!Number.isSafeInteger(maxResidentVms) || maxResidentVms < 1)
+      capacity !== undefined &&
+      (capacity === null ||
+        typeof available !== 'number' ||
+        !Number.isSafeInteger(available) ||
+        available < 1 ||
+        (typeof capacity !== 'number' &&
+          typeof capacity.memoryMiB !== 'function'))
     )
       throw new PersonVmError('PROVIDER_FAILED');
+  }
+  async hasUnreleasedExpandedCapacity(signal?: AbortSignal) {
+    signal?.throwIfAborted();
+    const sql = this.openSql();
+    let closing: Promise<void> | undefined;
+    const close = () => (closing ??= sql.end({ timeout: 0 }));
+    const abort = () => {
+      void close().catch(() => {});
+    };
+    signal?.addEventListener('abort', abort, { once: true });
+    try {
+      const [row] = await sql.begin(async (tx) => {
+        signal?.throwIfAborted();
+        await tx`set local lock_timeout = '500ms'`;
+        await tx`set local statement_timeout = '2s'`;
+        await tx`select pg_advisory_xact_lock_shared(hashtextextended('person-vm:host-peak-capacity',0))`;
+        return tx`select exists (
+          select 1 from person_virtual_machines vm
+          where vm.instance_id is not null and not ${releasedVmCapacity(tx)}
+            and exists (select 1 ${expandedCapacityReservations(tx)})
+        ) as expanded`;
+      });
+      if (typeof row?.expanded !== 'boolean')
+        throw new PersonVmError('PROVIDER_FAILED');
+      signal?.throwIfAborted();
+      return row.expanded;
+    } finally {
+      signal?.removeEventListener('abort', abort);
+      await close();
+    }
   }
   /** Admission and physical ownership must use the SAME trusted factory/DB.
    * Factories must not change database/schema between calls. No DSN is exposed. */
@@ -1465,7 +1535,7 @@ export class PostgresPersonVmStore implements PersonVmStore {
           assertAdmissionOpen(session, personId, change),
         guard: (expected) => guard(true, expected),
         assertPhysicalOwner: () => guard(false),
-        ...(this.maxResidentVms === undefined
+        ...(this.capacity === undefined
           ? {}
           : {
               reserveStartup: (record: VmRecord, audit?: VmAudit) =>
@@ -1474,19 +1544,61 @@ export class PostgresPersonVmStore implements PersonVmStore {
                     if (reviewOnly || erasing || !ownsDurable)
                       throw new PersonVmError('LEASE_LOST');
                     await tx`select pg_advisory_xact_lock(hashtextextended('person-vm:host-peak-capacity',0))`;
-                    const [used] = await tx`select count(*)::int as count
-                from person_virtual_machines vm
-                where vm.person_id<>${personId} and vm.instance_id is not null
-                  and not ${releasedVmCapacity(tx)}`;
-                    if (typeof used?.count !== 'number')
-                      throw new PersonVmError('RUNTIME_NOT_READY');
-                    if (used.count >= this.maxResidentVms!)
-                      throw new PersonVmHostCapacityUnavailable();
+                    const capacity = this.capacity!;
+                    let requested: number;
+                    if (typeof capacity === 'number') {
+                      requested = 1;
+                    } else {
+                      const parsed = PersonVmLaunchMemoryMiBSchema.safeParse(
+                        capacity.memoryMiB(record.organizationId),
+                      );
+                      if (!parsed.success)
+                        throw new PersonVmError('PROVIDER_FAILED');
+                      requested =
+                        Math.max(
+                          PLATFORM_PERSON_VM_MEMORY_MAX_MIB,
+                          parsed.data,
+                        ) + PERSON_VM_CAPACITY_OVERHEAD_MIB;
+                    }
                     const [previous] =
-                      await tx`select ${releasedVmCapacity(tx)} as released
+                      await tx`select ${releasedVmCapacity(tx)} as released,
+                      ${typeof capacity === 'number' ? tx`1` : residentCapacityCharge(tx)}::float8 as charge
                       from person_virtual_machines vm
                       where vm.person_id=${personId} and vm.lease_owner=${token}`;
+                    const charge =
+                      previous?.released === false
+                        ? Math.max(requested, Number(previous.charge))
+                        : requested;
+                    const metric =
+                      typeof capacity === 'number'
+                        ? tx`count(*)`
+                        : tx`coalesce(sum(${residentCapacityCharge(tx)}), 0)`;
+                    const [used] = await tx`select (${metric})::float8 as total
+                      from person_virtual_machines vm
+                      where vm.person_id<>${personId} and vm.instance_id is not null
+                        and not ${releasedVmCapacity(tx)}`;
+                    const limit =
+                      typeof capacity === 'number'
+                        ? capacity
+                        : capacity.budgetMiB;
+                    if (
+                      !Number.isSafeInteger(charge) ||
+                      !Number.isSafeInteger(used?.total)
+                    )
+                      throw new PersonVmError('RUNTIME_NOT_READY');
+                    if (used!.total + charge > limit)
+                      throw new PersonVmHostCapacityUnavailable();
                     await saveRecord(record, tx, audit);
+                    if (
+                      typeof capacity !== 'number' &&
+                      charge > defaultCapacityCharge
+                    )
+                      await insertVmAudit(tx, record, {
+                        requestId: randomUUID(),
+                        action: expandedCapacityAction,
+                        result: 'succeeded',
+                        errorCode: String(charge),
+                      });
                     return previous?.released === true;
                   }),
                 ),

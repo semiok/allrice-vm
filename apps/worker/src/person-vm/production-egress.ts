@@ -10,6 +10,7 @@ import {
 } from 'node:fs/promises';
 import { dirname, join, posix } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
+import { PersonVmLaunchMemoryMiBSchema } from '@allrice/contracts';
 import {
   EgressError,
   type EgressProvisioner,
@@ -94,6 +95,7 @@ async function finish<T>(
 export function createProductionEgressInstallation(
   loaded: Loaded,
   lifetime: AbortSignal,
+  launchMemoryMiB?: (organizationId: string) => number,
 ) {
   const config = loaded.configuration.egress;
   if (!config) throw unavailable();
@@ -517,9 +519,24 @@ export function createProductionEgressInstallation(
     return own(
       signal,
       async (signal) => {
+        const memory = loaded.configuration.memory;
+        const baselinePhysicalBytes = loaded.platform.memoryMiB * 1024 ** 2;
+        let platformPhysicalBytes = baselinePhysicalBytes;
+        if (launchMemoryMiB) {
+          if (memory.policy.physicalBytes !== baselinePhysicalBytes)
+            throw unavailable();
+          const resolved = PersonVmLaunchMemoryMiBSchema.safeParse(
+            launchMemoryMiB(binding.organizationId),
+          );
+          if (!resolved.success) throw unavailable();
+          platformPhysicalBytes = resolved.data * 1024 ** 2;
+        }
         const plan = await createVmMemoryGuestPlan({
-          ...loaded.configuration.memory,
-          platformPhysicalBytes: loaded.platform.memoryMiB * 1024 ** 2,
+          ...memory,
+          ...(launchMemoryMiB && {
+            policy: { ...memory.policy, physicalBytes: platformPhysicalBytes },
+          }),
+          platformPhysicalBytes,
           dshCommandMemory:
             loaded.configuration.native.readonlyCommandMemoryDirectory,
         });

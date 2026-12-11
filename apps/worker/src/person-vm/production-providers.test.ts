@@ -645,6 +645,200 @@ it('preserves targetReadyDisks default (1 on account lane) and exercises readPre
       fallbackCount: 0,
       fallbackByReason: {},
     });
+
+    // 3. Industry VM (env/data roles + 8192 MiB) coexists with PR6 seeded OCI
+    //    cache fstat receipt hit and propagates org memory tier to memoryGuestPlan.
+    const scienceOrgId = randomUUID();
+    const ordinaryOrgId = randomUUID();
+    const envDisk = Buffer.from('synthetic materials-crystal env ext4');
+    const dataDisk = Buffer.from('synthetic materials-sssp data ext4');
+    const envSha = hash(envDisk);
+    const dataSha = hash(dataDisk);
+    const envDir = join(artifactRoot, 'materials-crystal', envSha);
+    const dataDir = join(artifactRoot, 'materials-sssp', dataSha);
+    await mkdir(envDir, { recursive: true, mode: 0o700 });
+    await mkdir(dataDir, { recursive: true, mode: 0o700 });
+    const envPath = join(envDir, 'volume.ext4');
+    const dataPath = join(dataDir, 'volume.ext4');
+    await writeFile(envPath, envDisk, { mode: 0o444 });
+    await writeFile(dataPath, dataDisk, { mode: 0o444 });
+    cfg.native.accountLaunch = {
+      artifactRoot,
+      probeSha256,
+      workTemplate: { path: template, sha256: hash(contents) },
+      industryVm: {
+        artifacts: {
+          'materials-crystal': { role: 'env', digest: envSha },
+          'materials-sssp': { role: 'data', digest: dataSha },
+        },
+        industries: {
+          'materials-science': {
+            memoryMiB: 8192,
+            artifacts: ['materials-crystal', 'materials-sssp'],
+          },
+        },
+        organizations: {
+          [scienceOrgId]: { industryId: 'materials-science' },
+        },
+      },
+    };
+    // Reject non-account lane or insufficient hostVmBudgetMiB for 8 GiB tier.
+    await expect(createProductionPersonVmProviders(signal())).rejects.toThrow(
+      'PERSON_VM_HOST_CONFIGURATION_UNAVAILABLE',
+    );
+    const reserve = vi.fn(async () => ({
+      signal: signal(),
+      assertCurrent: async () => {},
+      commitRunning: async () => {},
+    }));
+    cfg.lifecycle.hostVmBudgetMiB = 8192; // Missing 512 MiB overhead (< 8704).
+    await expect(
+      createProductionPersonVmProviders(signal(), reserve, {
+        lane: 'account',
+        database,
+      }),
+    ).rejects.toThrow('PERSON_VM_HOST_CONFIGURATION_UNAVAILABLE');
+
+    cfg.lifecycle.hostVmBudgetMiB = 8192 + 512;
+    const industryProvider = await createProductionPersonVmProviders(
+      signal(),
+      reserve,
+      { lane: 'account', database },
+    );
+    expect(industryProvider.resolveLaunchProfile(scienceOrgId)).toMatchObject({
+      memoryMiB: 8192,
+      readOnlyVolumes: [
+        {
+          artifactId: 'materials-sssp',
+          role: 'data',
+          guestMount: '/opt/refdata/materials-sssp',
+        },
+        {
+          artifactId: 'materials-crystal',
+          role: 'env',
+          guestMount: '/opt/science/materials-crystal',
+        },
+      ],
+    });
+    expect(industryProvider.resolveLaunchProfile(ordinaryOrgId)).toMatchObject({
+      memoryMiB: f.loaded.platform.memoryMiB,
+      readOnlyVolumes: [],
+    });
+
+    const industryMount = join(root, 'industry-mount');
+    await mkdir(join(industryMount, 'microsandbox'), {
+      recursive: true,
+      mode: 0o700,
+    });
+    const industrySeed = await seedPublicImageCache(
+      cfg.native.publicImageCache,
+      image,
+      join(industryMount, 'microsandbox'),
+      signal(),
+    );
+    const industryBinding = {
+      vmId: randomUUID(),
+      personId: randomUUID(),
+      organizationId: scienceOrgId,
+      instanceId: randomUUID(),
+      leaseEpoch: 1,
+    };
+    source.withWorkDisk.mockImplementation(
+      async (
+        _db: unknown,
+        _binding: unknown,
+        _provision: boolean,
+        active: AbortSignal,
+        operation: (
+          scoped: AbortSignal,
+          assertCurrent: () => Promise<void>,
+        ) => Promise<unknown>,
+      ) => operation(active, async () => active.throwIfAborted()),
+    );
+    vi.spyOn(
+      ApfsPersonVmDisk.prototype,
+      'inspectAttachedMount',
+    ).mockResolvedValue({
+      state: 'attached',
+      mount: industryMount,
+      disk: { vmId: industryBinding.vmId, tier: 'warm' },
+      image: { device: '11', inode: '22' },
+    });
+    readCacheSpy.mockResolvedValueOnce(industrySeed);
+    let capturedCreateArgs: string[] = [];
+    const industryStop = new Error('stop-industry-after-cache-and-create');
+    source.run.mockImplementation(async ({ args }: { args: string[] }) => {
+      if (args[0] === '--version') return 'microsandbox 0.7.16';
+      if (args[0] === 'list') return '[]';
+      if (args[0] === 'create') {
+        capturedCreateArgs = [...args];
+        throw industryStop;
+      }
+      return '';
+    });
+    const infoSpy3 = vi.spyOn(console, 'info').mockImplementation(() => {});
+    try {
+      await industryProvider.native.prepare(
+        industryBinding,
+        industryMount,
+        signal(),
+      );
+      await expect(
+        industryProvider.native.create(
+          industryBinding,
+          {
+            binding: industryBinding,
+            bindingId: randomUUID(),
+            gatewayPorts: [],
+          },
+          signal(),
+        ),
+      ).rejects.toBe(industryStop);
+      // Verify memoryGuestPlan uses the 8192 MiB tier for the science org.
+      await industryProvider.egressInstallation.provisioner.install(
+        industryBinding,
+        industryMount,
+        {
+          origin: 'http://127.0.0.1:34568',
+          capability: 'synthetic-industry-capability',
+        },
+        signal(),
+      );
+      const guestPlan = await industryProvider.memoryGuestPlan(
+        industryBinding,
+        signal(),
+      );
+      const memConfig = guestPlan.files.find(
+        (file) => file.path === '/run/allrice-command-memory/config.json',
+      );
+      expect(JSON.parse(memConfig!.contents).platformPhysicalBytes).toBe(
+        8192 * 1024 ** 2,
+      );
+      expect(JSON.parse(memConfig!.contents).policy.physicalBytes).toBe(
+        8192 * 1024 ** 2,
+      );
+    } finally {
+      infoSpy3.mockRestore();
+      await industryProvider.egressInstallation.close();
+    }
+    expect(industryProvider.native.publicImageCacheReceiptStats()).toEqual({
+      hitCount: 1,
+      fallbackCount: 0,
+      fallbackByReason: {},
+    });
+    expect(reserve).toHaveBeenCalledOnce();
+    expect(capturedCreateArgs[capturedCreateArgs.indexOf('--memory') + 1]).toBe(
+      '8192M',
+    );
+    expect(
+      capturedCreateArgs[capturedCreateArgs.indexOf('--max-memory') + 1],
+    ).toBe('8192M');
+    expect(capturedCreateArgs).toContain(
+      `${envPath}:/opt/science/materials-crystal:format=raw,fstype=ext4,ro,nodev,nosuid`,
+    );
+    expect(capturedCreateArgs).toContain(
+      `${dataPath}:/opt/refdata/materials-sssp:format=raw,fstype=ext4,ro,nodev,nosuid,noexec`,
+    );
   } finally {
     for (const dir of [...cacheDirs].sort((a, b) => a.length - b.length))
       await chmod(dir, 0o700);

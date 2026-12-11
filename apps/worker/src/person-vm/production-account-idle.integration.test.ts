@@ -32,6 +32,7 @@ import {
 import {
   PERSON_VM_IDLE_MS,
   PersonVmError,
+  PersonVmHostCapacityUnavailable,
   PersonVmService,
   PostgresPersonVmStore,
 } from '@allrice/person-vm';
@@ -4116,4 +4117,81 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
       });
     },
   );
+
+  it('enforces AccountUpgradeVmStore 8 GiB capacity accounting and serializes hasUnreleasedExpandedCapacity behind the peak-capacity lock', async () => {
+    const isolated = await createRuntimeFixtureDatabase({
+      ownDatabase: true,
+      ownSchemaOnly: true,
+    });
+    const { db } = isolated;
+    try {
+      const researchOrg = randomUUID();
+      const ordinaryOrg = randomUUID();
+      const researchUser = randomUUID();
+      const ordinaryUser = randomUUID();
+      const openSql = () => openAccountPhysicalSql(db);
+      const budgetMiB = 13100; // 8 GiB (8704) + ordinary (4608) = 13312 > 13100.
+      const accountStore = new AccountUpgradeVmStore(openSql, undefined, {
+        budgetMiB,
+        memoryMiB: (orgId) => (orgId === researchOrg ? 8192 : 4096),
+      });
+      const h = harness(accountStore);
+      const vm = new PersonVmService({
+        ...h.options,
+        nativeCapacityAccounting: true,
+      });
+      const researchCtx = vmContext(researchOrg, researchUser);
+      const ordinaryCtx = vmContext(ordinaryOrg, ordinaryUser);
+      await vm.create(researchCtx, vmSignal());
+      await vm.create(ordinaryCtx, vmSignal());
+
+      // Hold the exclusive peak-capacity advisory lock in a competing transaction
+      // while verifying hasUnreleasedExpandedCapacity() waits for the shared lock
+      // and never observes a stale false before commit.
+      const locked = deferred();
+      const commit = deferred();
+      const writer = db.begin(async (tx) => {
+        await tx`select pg_advisory_xact_lock(hashtextextended('person-vm:host-peak-capacity',0))`;
+        locked.resolve();
+        await commit.promise;
+      });
+      void writer.catch(locked.reject);
+      let checkSettled = false;
+      let checkPromise!: Promise<boolean>;
+      try {
+        await locked.promise;
+        checkPromise = accountStore
+          .hasUnreleasedExpandedCapacity(vmSignal())
+          .finally(() => {
+            checkSettled = true;
+          });
+        await delay(60);
+        expect(checkSettled).toBe(false);
+      } finally {
+        commit.resolve();
+        await writer;
+      }
+      expect(await checkPromise).toBe(false);
+
+      // Reserve 8 GiB through AccountUpgradeVmStore -> ordinary VM is denied.
+      const active = await vm.start(researchCtx, vmSignal());
+      expect(active).toMatchObject({ ready: true });
+      expect(await accountStore.hasUnreleasedExpandedCapacity(vmSignal())).toBe(
+        true,
+      );
+      await expect(vm.start(ordinaryCtx, vmSignal())).rejects.toBeInstanceOf(
+        PersonVmHostCapacityUnavailable,
+      );
+      h.states.set(active.vmId, 'stopped');
+      await vm.stop(researchCtx, vmSignal());
+      expect(await accountStore.hasUnreleasedExpandedCapacity(vmSignal())).toBe(
+        false,
+      );
+      await expect(vm.start(ordinaryCtx, vmSignal())).resolves.toMatchObject({
+        ready: true,
+      });
+    } finally {
+      await isolated.close();
+    }
+  }, 60_000);
 });

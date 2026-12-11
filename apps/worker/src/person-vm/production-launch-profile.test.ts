@@ -5,6 +5,7 @@ import {
 } from '@allrice/person-vm';
 import {
   createLaunchProfileResolver,
+  sealedIndustryLaunchPolicy,
   selectLaunchImageCache,
 } from './production-launch-profile.js';
 
@@ -18,6 +19,75 @@ function profile(tag: string, memoryMiB: number): PersonVmLaunchProfile {
     readOnlyVolumes: [],
   };
 }
+
+it('uses sealed assignments before exposing an industry volume or memory tier', () => {
+  const platform = profile('1', 2048);
+  const configuration = {
+    artifacts: {
+      'materials-crystal': { role: 'env' as const, digest: 'a'.repeat(64) },
+      'materials-crystals': { role: 'data' as const, digest: 'b'.repeat(64) },
+    },
+    industries: {
+      'materials-science': {
+        memoryMiB: 8192,
+        artifacts: ['materials-crystal', 'materials-crystals'],
+      },
+    },
+    organizations: {
+      approved: { industryId: 'materials-science' },
+      expanded: { industryId: 'materials-science', memoryMiB: 16384 },
+    },
+  };
+  const policy = sealedIndustryLaunchPolicy(platform, configuration);
+  expect(Object.isFrozen(policy)).toBe(true);
+  expect(policy.maximumMemoryMiB).toBe(16384);
+  expect(policy.resolve('unlisted')).toEqual(platform);
+  expect(policy.resolve('approved')).toMatchObject({
+    memoryMiB: 8192,
+    readOnlyVolumes: [
+      {
+        artifactId: 'materials-crystals',
+        guestMount: '/opt/refdata/materials-crystals',
+        role: 'data',
+      },
+      {
+        artifactId: 'materials-crystal',
+        guestMount: '/opt/science/materials-crystal',
+        role: 'env',
+      },
+    ],
+  });
+  expect(policy.resolve('EXPANDED').memoryMiB).toBe(16384);
+  expect(() =>
+    sealedIndustryLaunchPolicy(platform, { ...configuration, artifacts: {} }),
+  ).toThrow('PERSON_VM_HOST_CONFIGURATION_UNAVAILABLE');
+  expect(() =>
+    sealedIndustryLaunchPolicy(platform, {
+      ...configuration,
+      industries: {
+        'materials-science': {
+          memoryMiB: 8192,
+          artifacts: ['materials-crystal', 'materials-crystal'],
+        },
+      },
+    }),
+  ).toThrow('PERSON_VM_HOST_CONFIGURATION_UNAVAILABLE');
+  expect(() =>
+    sealedIndustryLaunchPolicy(platform, {
+      ...configuration,
+      organizations: { spoof: { industryId: 'unlisted' } },
+    }),
+  ).toThrow('PERSON_VM_HOST_CONFIGURATION_UNAVAILABLE');
+  expect(() =>
+    sealedIndustryLaunchPolicy(platform, {
+      ...configuration,
+      organizations: {
+        approved: { industryId: 'materials-science' },
+        APPROVED: { industryId: 'materials-science', memoryMiB: 4096 },
+      },
+    }),
+  ).toThrow('PERSON_VM_HOST_CONFIGURATION_UNAVAILABLE');
+});
 
 it('uses explicit organization, industry or stage A platform policy in that order', () => {
   const platform = profile('1', 2048);

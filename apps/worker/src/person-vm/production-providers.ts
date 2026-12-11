@@ -1,10 +1,12 @@
 import { withDEntryAccountWorkDisk, type getDatabase } from '@allrice/database';
+import { PLATFORM_PERSON_VM_MEMORY_MAX_MIB } from '@allrice/contracts';
 import {
   ApfsPersonVmDisk,
   FilePersonVmKeyStore,
   MacosPersonVmDiskPool,
   MicrosandboxPersonVm,
   PersonVmError,
+  PERSON_VM_CAPACITY_OVERHEAD_MIB,
   checkedPersonVmLaunchProfile,
   createAccountWorkDiskProvisioner,
   createReadonlyVolumeResolver,
@@ -16,6 +18,7 @@ import { createProductionEgressInstallation } from './production-egress.js';
 import { ProductionHostConfigurationUnavailable } from './production-config.js';
 import {
   createLaunchProfileResolver,
+  sealedIndustryLaunchPolicy,
   selectLaunchImageCache,
 } from './production-launch-profile.js';
 
@@ -51,9 +54,24 @@ export async function createProductionPersonVmProviders(
     memoryMiB: loaded.platform.memoryMiB,
     readOnlyVolumes: [],
   });
-  const resolveLaunchProfile = createLaunchProfileResolver({
+  const platformResolver = createLaunchProfileResolver({
     platform: platformLaunch,
   });
+  const industryVm = nativeConfiguration.accountLaunch?.industryVm;
+  if (industryVm && !account)
+    throw new ProductionHostConfigurationUnavailable();
+  const industry =
+    industryVm && sealedIndustryLaunchPolicy(platformLaunch, industryVm);
+  const resolveLaunchProfile = (organizationId: string, industryId?: string) =>
+    industry
+      ? industry.resolve(organizationId)
+      : platformResolver(organizationId, industryId);
+  const maximum = industry?.maximumMemoryMiB ?? platformLaunch.memoryMiB;
+  if (
+    maximum > PLATFORM_PERSON_VM_MEMORY_MAX_MIB &&
+    (lifecycle.hostVmBudgetMiB ?? 0) < maximum + PERSON_VM_CAPACITY_OVERHEAD_MIB
+  )
+    throw new ProductionHostConfigurationUnavailable();
   const imageCache = selectLaunchImageCache(
     platformLaunch,
     nativeConfiguration.publicImageCache && {
@@ -143,6 +161,7 @@ export async function createProductionPersonVmProviders(
       probeSha256,
       imageProof,
       profile: platformLaunch,
+      ...(industry && { resolveProfile: resolveLaunchProfile }),
       workDisk,
     };
   }
@@ -187,7 +206,12 @@ export async function createProductionPersonVmProviders(
       poolPlatform?.refreshBoundPublicCache.bind(poolPlatform),
   });
   signal.throwIfAborted();
-  const egressInstallation = createProductionEgressInstallation(loaded, signal);
+  const egressInstallation = createProductionEgressInstallation(
+    loaded,
+    signal,
+    industry &&
+      ((organizationId) => resolveLaunchProfile(organizationId).memoryMiB),
+  );
   return Object.freeze({
     ...loaded,
     resolveLaunchProfile,
