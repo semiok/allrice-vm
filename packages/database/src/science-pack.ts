@@ -742,11 +742,7 @@ export async function setMeIndustryPackEmployees(
     const [orgPack] = await tx<
       Pick<
         OrgPackRow,
-        | 'pack_id'
-        | 'pack_version'
-        | 'release_digest'
-        | 'enabled'
-        | 'revision'
+        'pack_id' | 'pack_version' | 'release_digest' | 'enabled' | 'revision'
       >[]
     >`
       select pack_id, pack_version, release_digest, enabled, revision
@@ -959,7 +955,9 @@ export async function setMeIndustryPackEmployees(
       }
     }
 
-    const verifiedById = new Map(verifiedRows.map((row) => [row.instance_id, row]));
+    const verifiedById = new Map(
+      verifiedRows.map((row) => [row.instance_id, row]),
+    );
     for (const instanceId of sortedEmployeeIds) {
       const row = verifiedById.get(instanceId);
       if (row) {

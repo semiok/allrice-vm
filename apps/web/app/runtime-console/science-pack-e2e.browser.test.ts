@@ -512,7 +512,9 @@ integration(
           await adminPage
             .getByText('状态：公司已开通 · 账号全员默认启用')
             .waitFor();
-          await adminPage.getByText('启用 2 / 2 位（单员工停用 0 位）').waitFor();
+          await adminPage
+            .getByText('启用 2 / 2 位（单员工停用 0 位）')
+            .waitFor();
 
           await assertNoOverflowAndCapture(adminPage, {
             width: 1440,
@@ -710,8 +712,12 @@ integration(
           const listbox = memberPage.getByRole('listbox', {
             name: '@ 提及候选项',
           });
-          await listbox.locator('[data-peer-root="company-materials"]').waitFor();
-          const rootOption = listbox.locator('[data-candidate-label="材料科研"]');
+          await listbox
+            .locator('[data-peer-root="company-materials"]')
+            .waitFor();
+          const rootOption = listbox.locator(
+            '[data-candidate-label="材料科研"]',
+          );
           await rootOption.waitFor();
 
           // Drill down into @材料科研/ -> shows 4 category folders.
@@ -761,9 +767,7 @@ integration(
           for (const term of ['LAMMPS', 'pymatgen', 'MACE']) {
             await queryInput.fill(term);
             await expect
-              .poll(async () =>
-                listbox.locator('[role="option"]').count(),
-              )
+              .poll(async () => listbox.locator('[role="option"]').count())
               .toBeGreaterThan(0);
           }
 
@@ -779,7 +783,9 @@ integration(
             .getByText(/LAMMPS/)
             .waitFor();
           const draftWithCodec = await draftBox.inputValue();
-          const codecMatch = draftWithCodec.match(/\[allrice-science:v1:[^\]]+\]/);
+          const codecMatch = draftWithCodec.match(
+            /\[allrice-science:v1:[^\]]+\]/,
+          );
           expect(codecMatch).not.toBeNull();
           const decoded = decodeScienceMention(codecMatch![0]);
           expect(decoded).toMatchObject({

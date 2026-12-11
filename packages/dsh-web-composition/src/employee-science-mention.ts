@@ -234,10 +234,7 @@ export function searchScienceCatalogEntries(
       continue;
     let score = 10;
     if (idLower === normalized || nameLower === normalized) score += 100;
-    else if (
-      idLower.startsWith(normalized) ||
-      nameLower.startsWith(normalized)
-    )
+    else if (idLower.startsWith(normalized) || nameLower.startsWith(normalized))
       score += 60;
     else if (haystack.some((token) => token === normalized)) score += 50;
     else if (haystack.some((token) => token.startsWith(normalized)))
@@ -315,7 +312,9 @@ function findEnabledPackForEmployee(
   packs: readonly MeIndustryPackView[],
   employeeInstanceId: string,
 ): MeIndustryPackView | undefined {
-  const pack = packs.find((entry) => entry.packId === MATERIALS_SCIENCE_PACK_ID);
+  const pack = packs.find(
+    (entry) => entry.packId === MATERIALS_SCIENCE_PACK_ID,
+  );
   if (!pack) return undefined;
   const employee = pack.employees.find(
     (entry) =>
@@ -420,7 +419,8 @@ export function bindEmployeeScienceMention(
     sessionId: string,
   ): InputTriggerCandidate {
     const degraded =
-      pack.volumeHealth === 'degraded_missing_disk' && entry.requiresLocalVolume;
+      pack.volumeHealth === 'degraded_missing_disk' &&
+      entry.requiresLocalVolume;
     return {
       name: entry.name,
       description: degraded

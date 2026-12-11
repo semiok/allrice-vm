@@ -282,7 +282,8 @@ export function useVocationalIndustryPacks({
   refresh: number;
 }) {
   const [rawPacks, setRawPacks] = useState<readonly MeIndustryPackView[]>(
-    () => cache.get<readonly MeIndustryPackView[]>(scope, 'industry-packs') ?? [],
+    () =>
+      cache.get<readonly MeIndustryPackView[]>(scope, 'industry-packs') ?? [],
   );
   const [loaded, setLoaded] = useState(
     () => cache.get(scope, 'industry-packs') !== undefined,
@@ -373,7 +374,11 @@ export function useVocationalIndustryPacks({
         setRawPacks((previous) =>
           previous.map((pack) =>
             pack.packId === result.packId
-              ? { ...pack, revision: result.revision, employees: result.employees }
+              ? {
+                  ...pack,
+                  revision: result.revision,
+                  employees: result.employees,
+                }
               : pack,
           ),
         );
@@ -538,7 +543,9 @@ export function EmployeeVocationalIndustry({
             current.members,
             ({ kind }) => memberKinds[kind],
           );
-          const showGroupFilter = Boolean(current.packId && allGroups.length > 1);
+          const showGroupFilter = Boolean(
+            current.packId && allGroups.length > 1,
+          );
           const visibleGroups =
             showGroupFilter && activeGroup !== 'all'
               ? allGroups.filter(({ title }) => title === activeGroup)
@@ -711,7 +718,9 @@ export function EmployeeVocationalIndustry({
           {detail.draftPrompt && !activeEmployeeEnabled && (
             <StatusNotice>为当前员工启用后，可带入对话。</StatusNotice>
           )}
-          {draftNotice && <StatusNotice tone="danger">{draftNotice}</StatusNotice>}
+          {draftNotice && (
+            <StatusNotice tone="danger">{draftNotice}</StatusNotice>
+          )}
           <StatusNotice>随所属行业包统一启停</StatusNotice>
         </EmployeeVocationalDialog>
       )}

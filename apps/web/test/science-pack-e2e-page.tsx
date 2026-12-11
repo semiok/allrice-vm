@@ -169,7 +169,9 @@ function ScienceVocationalAndMentionView() {
             match(
               text: string,
               from: number,
-            ): { start: number; end: number; data: { display: string } } | undefined;
+            ):
+              | { start: number; end: number; data: { display: string } }
+              | undefined;
           }) {
             userTextRuleRef.current = rule;
             return () => {
@@ -543,7 +545,14 @@ function ScienceVocationalAndMentionView() {
                     fontFamily: 'inherit',
                   }}
                 >
-                  <span style={{ display: 'grid', gap: '4px', flex: '1 1 200px', minWidth: 0 }}>
+                  <span
+                    style={{
+                      display: 'grid',
+                      gap: '4px',
+                      flex: '1 1 200px',
+                      minWidth: 0,
+                    }}
+                  >
                     <span style={{ fontWeight: 600, fontSize: '14px' }}>
                       {candidate.name}
                     </span>
@@ -561,9 +570,18 @@ function ScienceVocationalAndMentionView() {
                       </span>
                     ) : null}
                   </span>
-                  <span style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', flexShrink: 0 }}>
+                  <span
+                    style={{
+                      display: 'flex',
+                      flexWrap: 'wrap',
+                      gap: '6px',
+                      flexShrink: 0,
+                    }}
+                  >
                     {candidate.hint ? <Badge>{candidate.hint}</Badge> : null}
-                    {candidate.section ? <Badge>{candidate.section}</Badge> : null}
+                    {candidate.section ? (
+                      <Badge>{candidate.section}</Badge>
+                    ) : null}
                   </span>
                 </button>
               ))}

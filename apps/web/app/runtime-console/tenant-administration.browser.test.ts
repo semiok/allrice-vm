@@ -264,28 +264,30 @@ integration('MET-151 management UI -> HTTP -> real isolated PostgreSQL', () => {
                                 },
                               )
                           : parts[6] === 'employees'
-                          ? await tenantEmployeesHttp(request, parts[5]!)
-                          : parts[6] === 'validation'
-                            ? await tenantValidationHttp(request, parts[5]!)
-                            : parts[6] === 'policy'
-                              ? await tenantPolicyHttp(request, parts[5]!)
-                              : parts[4] === 'tenants' &&
-                                  (!parts[6] ||
-                                    (parts[6] === 'members' &&
-                                      parts[7] &&
-                                      parts.length === 8))
-                                ? await tenantAdministrationHttp(
-                                    request,
-                                    parts[5],
-                                    parts[7],
-                                  )
-                                : new Response(
-                                    '<!DOCTYPE html><title>Not Found</title>',
-                                    {
-                                      status: 404,
-                                      headers: { 'Content-Type': 'text/html' },
-                                    },
-                                  );
+                            ? await tenantEmployeesHttp(request, parts[5]!)
+                            : parts[6] === 'validation'
+                              ? await tenantValidationHttp(request, parts[5]!)
+                              : parts[6] === 'policy'
+                                ? await tenantPolicyHttp(request, parts[5]!)
+                                : parts[4] === 'tenants' &&
+                                    (!parts[6] ||
+                                      (parts[6] === 'members' &&
+                                        parts[7] &&
+                                        parts.length === 8))
+                                  ? await tenantAdministrationHttp(
+                                      request,
+                                      parts[5],
+                                      parts[7],
+                                    )
+                                  : new Response(
+                                      '<!DOCTYPE html><title>Not Found</title>',
+                                      {
+                                        status: 404,
+                                        headers: {
+                                          'Content-Type': 'text/html',
+                                        },
+                                      },
+                                    );
           res.writeHead(result.status, Object.fromEntries(result.headers));
           res.end(await result.text());
           return;

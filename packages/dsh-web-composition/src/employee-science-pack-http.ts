@@ -52,9 +52,7 @@ export function sciencePackScopeKey(
   return `${scope.organizationId.toLowerCase()}:${scope.workspaceId.toLowerCase()}:${scope.personId.toLowerCase()}:${scope.loginSessionId ?? ''}:${scope.employeeInstanceId.toLowerCase()}`;
 }
 
-export function switchIndustryPackScope(
-  nextScope: SciencePackScopeKey | null,
-) {
+export function switchIndustryPackScope(nextScope: SciencePackScopeKey | null) {
   if (currentScope === nextScope && nextScope !== null) return;
   currentScope = nextScope;
   scopeEpoch += 1;
@@ -99,7 +97,10 @@ export function sciencePackHeaders(scope: SciencePackClientScope) {
   };
 }
 
-function waitWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+function waitWithAbort<T>(
+  promise: Promise<T>,
+  signal: AbortSignal,
+): Promise<T> {
   signal.throwIfAborted();
   let detach: (() => void) | undefined;
   const cancelled = new Promise<never>((_resolve, reject) => {
@@ -203,7 +204,8 @@ export async function readScopedIndustryPacks(
       pending.controller.abort(abortReason);
     }
   };
-  const onCallerAbort = () => releaseWaiter(signal.reason ?? new DOMException('Aborted', 'AbortError'));
+  const onCallerAbort = () =>
+    releaseWaiter(signal.reason ?? new DOMException('Aborted', 'AbortError'));
   signal.addEventListener('abort', onCallerAbort, { once: true });
   try {
     return await waitWithAbort(pending.promise, signal);

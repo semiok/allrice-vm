@@ -38,12 +38,14 @@ const EMP_B = '66666666-6666-4666-8666-666666666666';
 const SESSION_A = 'native-session-a' as SessionIdOf;
 const SESSION_B = 'native-session-b' as SessionIdOf;
 
-function makeResponse(options: {
-  enabledA?: boolean;
-  enabledB?: boolean;
-  volumeHealth?: IndustryPackVolumeHealth;
-  orgEnabled?: boolean;
-} = {}): MeIndustryPacksResponse {
+function makeResponse(
+  options: {
+    enabledA?: boolean;
+    enabledB?: boolean;
+    volumeHealth?: IndustryPackVolumeHealth;
+    orgEnabled?: boolean;
+  } = {},
+): MeIndustryPacksResponse {
   const {
     enabledA = true,
     enabledB = false,
@@ -347,9 +349,7 @@ describe('employee-science-mention & readScopedIndustryPacks', () => {
         label: '材料科研:LAMMPS@stable_22Jul2025',
       },
     });
-    const insertedRef = (
-      chipPick as { insert: { ref: string } }
-    ).insert.ref;
+    const insertedRef = (chipPick as { insert: { ref: string } }).insert.ref;
     const serialized = await source.codec!.serialize(insertedRef, signal);
     const decoded = decodeScienceMention(serialized.trim());
     expect(decoded).toMatchObject({
@@ -453,7 +453,12 @@ describe('employee-science-mention & readScopedIndustryPacks', () => {
     // Host-proxy dataset (Materials Project API) does not depend on local disk.
     const mp = await source.candidates(
       { sessionId: SESSION_A },
-      { query: 'Materials Project', position: 'inline', drilled: false, signal },
+      {
+        query: 'Materials Project',
+        position: 'inline',
+        drilled: false,
+        signal,
+      },
     );
     const mpCandidate: InputTriggerCandidate | undefined = mp.find((item) =>
       item.name.includes('Materials Project'),
@@ -468,7 +473,9 @@ describe('employee-science-mention & readScopedIndustryPacks', () => {
       action: 'pick',
       span: { start: 0, end: 18, text: '@Materials Project' },
     });
-    expect(allowed).toMatchObject({ insert: { source: scienceMentionSourceName } });
+    expect(allowed).toMatchObject({
+      insert: { source: scienceMentionSourceName },
+    });
 
     fx.dispose();
   });
@@ -586,7 +593,11 @@ describe('employee-science-mention & readScopedIndustryPacks', () => {
     expect(matched?.data.display).toBe(`@${picked.insert.label}`);
 
     // In-place opt-out (NO switchView!) must fail closed on serialize.
-    payload = makeResponse({ enabledA: false, enabledB: false, volumeHealth: 'mounted' });
+    payload = makeResponse({
+      enabledA: false,
+      enabledB: false,
+      volumeHealth: 'mounted',
+    });
     await expect(
       source.codec!.serialize(picked.insert.ref, signal),
     ).rejects.toThrow();
@@ -649,7 +660,9 @@ describe('employee-science-mention & readScopedIndustryPacks', () => {
         span: { start: 0, end: 7, text: '@LAMMPS' },
       }),
     ).toBeUndefined();
-    await expect(source.codec!.serialize(tamperedRef, signal)).rejects.toThrow();
+    await expect(
+      source.codec!.serialize(tamperedRef, signal),
+    ).rejects.toThrow();
 
     fx.dispose();
   });
@@ -690,7 +703,9 @@ describe('employee-science-mention & readScopedIndustryPacks', () => {
 
     // Launch non-bypass read (e.g. warm/candidates), then concurrent bypassCache read (e.g. Vocational/serialize).
     const read1 = readScopedIndustryPacks(scopeA, signal);
-    const read2 = readScopedIndustryPacks(scopeA, signal, { bypassCache: true });
+    const read2 = readScopedIndustryPacks(scopeA, signal, {
+      bypassCache: true,
+    });
 
     // Newer read settles FIRST, older read settles SECOND: neither aborts, and cache retains newerResp.
     resolveSecond(new Response(JSON.stringify(newerResp)));
@@ -698,13 +713,19 @@ describe('employee-science-mention & readScopedIndustryPacks', () => {
     resolveFirst(new Response(JSON.stringify(olderResp)));
     const result1 = await read1;
 
-    expect(result2.packs[0]!.employees.find((e) => e.instanceId === EMP_B)?.enabled).toBe(true);
-    expect(result1.packs[0]!.employees.find((e) => e.instanceId === EMP_B)?.enabled).toBe(false);
+    expect(
+      result2.packs[0]!.employees.find((e) => e.instanceId === EMP_B)?.enabled,
+    ).toBe(true);
+    expect(
+      result1.packs[0]!.employees.find((e) => e.instanceId === EMP_B)?.enabled,
+    ).toBe(false);
 
     // Cached read must return newerResp (NOT overwritten by slower olderResp) without extra fetch!
     const cached = await readScopedIndustryPacks(scopeA, signal);
     expect(fetchMock).toHaveBeenCalledTimes(2);
-    expect(cached.packs[0]!.employees.find((e) => e.instanceId === EMP_B)?.enabled).toBe(true);
+    expect(
+      cached.packs[0]!.employees.find((e) => e.instanceId === EMP_B)?.enabled,
+    ).toBe(true);
 
     // 401 + x-allrice-panel-access-loss immediately clears cache on bypassCache refresh.
     await expect(

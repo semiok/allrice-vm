@@ -302,10 +302,12 @@ suite('4.2.5 science industry pack PostgreSQL integration (0281)', () => {
       'allrice_d_entry_authority',
       (payload) => {
         try {
-          notifications.push(JSON.parse(payload) as {
-            table?: string;
-            organizationId?: string;
-          });
+          notifications.push(
+            JSON.parse(payload) as {
+              table?: string;
+              organizationId?: string;
+            },
+          );
         } catch {
           // Ignore non-JSON test payloads.
         }
@@ -864,9 +866,9 @@ suite('4.2.5 science industry pack PostgreSQL integration (0281)', () => {
           counter.db,
         );
         optOutAllSql = counter.getCount();
-        expect(
-          optOutRes.employees.filter((emp) => emp.optedOut).length,
-        ).toBe(targetCount);
+        expect(optOutRes.employees.filter((emp) => emp.optedOut).length).toBe(
+          targetCount,
+        );
 
         counter.reset();
         const restoreRes = await setMeIndustryPackEmployees(
@@ -880,9 +882,9 @@ suite('4.2.5 science industry pack PostgreSQL integration (0281)', () => {
           counter.db,
         );
         restoreAllSql = counter.getCount();
-        expect(
-          restoreRes.employees.filter((emp) => emp.enabled).length,
-        ).toBe(targetCount);
+        expect(restoreRes.employees.filter((emp) => emp.enabled).length).toBe(
+          targetCount,
+        );
       }
 
       results[targetCount] = {
@@ -1014,7 +1016,9 @@ suite('4.2.5 science industry pack PostgreSQL integration (0281)', () => {
         // BOTH opposite-order batches are queued on e1 in canonical sorted order.
         await vi.waitFor(
           async () => {
-            const rows = await fixture.db<{ pid: number; blockers: number[] }[]>`
+            const rows = await fixture.db<
+              { pid: number; blockers: number[] }[]
+            >`
               select pid, pg_blocking_pids(pid) as blockers
               from pg_stat_activity
               where coalesce(array_length(pg_blocking_pids(pid), 1), 0) > 0`;
@@ -1044,11 +1048,13 @@ suite('4.2.5 science industry pack PostgreSQL integration (0281)', () => {
       await holderTx;
       const [resA, resB] = await Promise.all([batchA, batchB]);
       expect(
-        resA.employees.filter((emp) => emp.instanceId === e1 || emp.instanceId === e2)
+        resA.employees
+          .filter((emp) => emp.instanceId === e1 || emp.instanceId === e2)
           .every((emp) => emp.optedOut),
       ).toBe(true);
       expect(
-        resB.employees.filter((emp) => emp.instanceId === e1 || emp.instanceId === e2)
+        resB.employees
+          .filter((emp) => emp.instanceId === e1 || emp.instanceId === e2)
           .every((emp) => emp.optedOut),
       ).toBe(true);
     }

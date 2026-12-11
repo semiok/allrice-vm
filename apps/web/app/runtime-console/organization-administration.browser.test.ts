@@ -180,22 +180,22 @@ integration('company administration UI -> HTTP -> isolated PostgreSQL', () => {
                               },
                             )
                         : parts[4] === 'tenants' && parts[6] === 'validation'
-                        ? await tenantValidationHttp(request, parts[5]!)
-                        : parts[6] === 'deliverables'
-                          ? await companyDeliverablesHttp(request, parts[5]!)
-                          : parts[6] === 'assets'
-                            ? await companyAssetsHttp(request, parts[5]!)
-                            : parts[6] === 'ai-employees'
-                              ? await organizationAssignmentsHttp(
-                                  request,
-                                  parts[5]!,
-                                )
-                              : await organizationAdministrationHttp(
-                                  request,
-                                  parts[5],
-                                  parts[7],
-                                  action,
-                                );
+                          ? await tenantValidationHttp(request, parts[5]!)
+                          : parts[6] === 'deliverables'
+                            ? await companyDeliverablesHttp(request, parts[5]!)
+                            : parts[6] === 'assets'
+                              ? await companyAssetsHttp(request, parts[5]!)
+                              : parts[6] === 'ai-employees'
+                                ? await organizationAssignmentsHttp(
+                                    request,
+                                    parts[5]!,
+                                  )
+                                : await organizationAdministrationHttp(
+                                    request,
+                                    parts[5],
+                                    parts[7],
+                                    action,
+                                  );
           res.writeHead(response.status, Object.fromEntries(response.headers));
           res.end(Buffer.from(await response.arrayBuffer()));
           return;

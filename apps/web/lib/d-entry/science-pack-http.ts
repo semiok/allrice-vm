@@ -42,15 +42,6 @@ export interface SciencePackHttpDependencies {
   }): Promise<IndustryPackVolumeHealth>;
 }
 
-export const defaultSciencePackDependencies: SciencePackHttpDependencies = {
-  adminContext: requirePlatformAdminContext,
-  memberContext: getRequestContext,
-  listAdminPacks: listAdminOrganizationIndustryPacks,
-  setAdminPack: setOrganizationIndustryPack,
-  listMePacks: listMeIndustryPacks,
-  setMePackEmployees: setMeIndustryPackEmployees,
-};
-
 const MAX_WRITE_BODY_BYTES = 32_768;
 
 function applyHeaders(response: Response, extra?: Record<string, string>) {
@@ -63,10 +54,16 @@ function applyHeaders(response: Response, extra?: Record<string, string>) {
   return response;
 }
 
-async function readBoundedJson(request: Request, maxBytes = MAX_WRITE_BODY_BYTES) {
+async function readBoundedJson(
+  request: Request,
+  maxBytes = MAX_WRITE_BODY_BYTES,
+) {
   if (
-    request.headers.get('content-type')?.split(';', 1)[0]?.trim().toLowerCase() !==
-    'application/json'
+    request.headers
+      .get('content-type')
+      ?.split(';', 1)[0]
+      ?.trim()
+      .toLowerCase() !== 'application/json'
   )
     throw new SyntaxError('Expected application/json content-type');
   const declaredLength = Number(request.headers.get('content-length'));
@@ -337,7 +334,11 @@ export function mapSciencePackError(
 
 function extractTransientPgSqlState(error: unknown): string | undefined {
   let cursor: unknown = error;
-  for (let depth = 0; depth < 6 && cursor && typeof cursor === 'object'; depth += 1) {
+  for (
+    let depth = 0;
+    depth < 6 && cursor && typeof cursor === 'object';
+    depth += 1
+  ) {
     if ('code' in cursor && typeof cursor.code === 'string') {
       if (cursor.code === '57014' || cursor.code === '53300') {
         return cursor.code;
@@ -349,13 +350,14 @@ function extractTransientPgSqlState(error: unknown): string | undefined {
 }
 
 export function createSciencePackHandlers(
-  dependencies: SciencePackHttpDependencies = defaultSciencePackDependencies,
+  dependencies: Partial<SciencePackHttpDependencies> = {},
 ) {
   async function resolveVolumeHealthMap(
     organizationId: string,
     signal: AbortSignal,
   ): Promise<
-    Readonly<Partial<Record<IndustryPackId, IndustryPackVolumeHealth>>> | undefined
+    | Readonly<Partial<Record<IndustryPackId, IndustryPackVolumeHealth>>>
+    | undefined
   > {
     if (!dependencies.probeVolumeHealth) return undefined;
     // Probing happens strictly outside any PG transaction (D3).
@@ -374,7 +376,9 @@ export function createSciencePackHandlers(
     ): Promise<Response> {
       try {
         const context = await withQueuedDatabaseRead(request.signal, () =>
-          dependencies.adminContext(request),
+          dependencies.adminContext
+            ? dependencies.adminContext(request)
+            : requirePlatformAdminContext(request),
         );
         const { organizationId } = await route.params;
         const normalizedOrgId = UuidSchema.parse(organizationId).toLowerCase();
@@ -383,9 +387,13 @@ export function createSciencePackHandlers(
           request.signal,
         );
         const result = await withQueuedDatabaseRead(request.signal, () =>
-          dependencies.listAdminPacks(context, normalizedOrgId, {
-            volumeHealthByPack,
-          }),
+          dependencies.listAdminPacks
+            ? dependencies.listAdminPacks(context, normalizedOrgId, {
+                volumeHealthByPack,
+              })
+            : listAdminOrganizationIndustryPacks(context, normalizedOrgId, {
+                volumeHealthByPack,
+              }),
         );
         return applyHeaders(Response.json(result));
       } catch (error) {
@@ -400,7 +408,9 @@ export function createSciencePackHandlers(
       try {
         if (!sameOriginBrowserWrite(request))
           throw new DataAccessError('authorization_denied');
-        const context = await dependencies.adminContext(request);
+        const context = dependencies.adminContext
+          ? await dependencies.adminContext(request)
+          : await requirePlatformAdminContext(request);
         const { organizationId } = await route.params;
         const normalizedOrgId = UuidSchema.parse(organizationId).toLowerCase();
         const input = AdminUpdateIndustryPackInputSchema.parse(
@@ -410,12 +420,13 @@ export function createSciencePackHandlers(
           normalizedOrgId,
           request.signal,
         );
-        const result = await dependencies.setAdminPack(
-          context,
-          normalizedOrgId,
-          input,
-          { volumeHealth: volumeHealthByPack?.[input.packId] },
-        );
+        const result = dependencies.setAdminPack
+          ? await dependencies.setAdminPack(context, normalizedOrgId, input, {
+              volumeHealth: volumeHealthByPack?.[input.packId],
+            })
+          : await setOrganizationIndustryPack(context, normalizedOrgId, input, {
+              volumeHealth: volumeHealthByPack?.[input.packId],
+            });
         return applyHeaders(Response.json(result));
       } catch (error) {
         return mapSciencePackError(error, 'admin');
@@ -425,7 +436,9 @@ export function createSciencePackHandlers(
     async meGetIndustryPacks(request: Request): Promise<Response> {
       try {
         const context = await withQueuedDatabaseRead(request.signal, () =>
-          dependencies.memberContext(request),
+          dependencies.memberContext
+            ? dependencies.memberContext(request)
+            : getRequestContext(request),
         );
         if (!context || context.actor.type !== 'user')
           throw new DataAccessError('authentication_required');
@@ -441,9 +454,13 @@ export function createSciencePackHandlers(
           request.signal,
         );
         const result = await withQueuedDatabaseRead(request.signal, () =>
-          dependencies.listMePacks(context, workspaceId, {
-            volumeHealthByPack,
-          }),
+          dependencies.listMePacks
+            ? dependencies.listMePacks(context, workspaceId, {
+                volumeHealthByPack,
+              })
+            : listMeIndustryPacks(context, workspaceId, {
+                volumeHealthByPack,
+              }),
         );
         return applyHeaders(Response.json(result));
       } catch (error) {
@@ -458,14 +475,15 @@ export function createSciencePackHandlers(
       try {
         if (!sameOriginBrowserWrite(request))
           throw new DataAccessError('authorization_denied');
-        const context = await dependencies.memberContext(request);
+        const context = dependencies.memberContext
+          ? await dependencies.memberContext(request)
+          : await getRequestContext(request);
         if (!context || context.actor.type !== 'user')
           throw new DataAccessError('authentication_required');
 
         const { packId } = await route.params;
         const parsedPackId = IndustryPackIdSchema.safeParse(packId);
-        if (!parsedPackId.success)
-          throw new SciencePackError('pack_not_found');
+        if (!parsedPackId.success) throw new SciencePackError('pack_not_found');
 
         const body = UpdateIndustryPackEmployeesInputSchema.parse(
           await readBoundedJson(request),
@@ -473,11 +491,13 @@ export function createSciencePackHandlers(
         assertExpectedIdentityHeaders(request, context, body.workspaceId);
         assertWorkspaceAuthorized(context, body.workspaceId);
 
-        const result = await dependencies.setMePackEmployees(
-          context,
-          parsedPackId.data,
-          body,
-        );
+        const result = dependencies.setMePackEmployees
+          ? await dependencies.setMePackEmployees(
+              context,
+              parsedPackId.data,
+              body,
+            )
+          : await setMeIndustryPackEmployees(context, parsedPackId.data, body);
         return applyHeaders(Response.json(result));
       } catch (error) {
         return mapSciencePackError(error, 'me');

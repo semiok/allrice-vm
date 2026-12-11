@@ -203,9 +203,12 @@ describe('science-pack-http security & error mapping', () => {
   });
 
   it('prioritizes 401/403/404 domain & auth errors ahead of wrapped PG SQLSTATE causes', async () => {
-    const wrapped403 = Object.assign(new DataAccessError('authorization_denied'), {
-      cause: { code: '55P03' },
-    });
+    const wrapped403 = Object.assign(
+      new DataAccessError('authorization_denied'),
+      {
+        cause: { code: '55P03' },
+      },
+    );
     const wrapped401 = Object.assign(
       new DataAccessError('authentication_required'),
       { cause: { code: '40P01' } },
@@ -257,17 +260,22 @@ describe('science-pack-http security & error mapping', () => {
     );
 
     const adminRes = await unauthHandlers.adminGetIndustryPacks(
-      new Request('http://localhost:3000/api/v1/admin/tenants/not-a-uuid/industry-packs'),
+      new Request(
+        'http://localhost:3000/api/v1/admin/tenants/not-a-uuid/industry-packs',
+      ),
       { params: Promise.resolve({ organizationId: 'not-a-uuid' }) },
     );
     expect(adminRes.status).toBe(401);
 
     const meRes = await unauthHandlers.mePutIndustryPackEmployees(
-      new Request('http://localhost:3000/api/v1/me/industry-packs/unknown/employees', {
-        method: 'PUT',
-        headers: sameOriginHeaders(),
-        body: '{}',
-      }),
+      new Request(
+        'http://localhost:3000/api/v1/me/industry-packs/unknown/employees',
+        {
+          method: 'PUT',
+          headers: sameOriginHeaders(),
+          body: '{}',
+        },
+      ),
       { params: Promise.resolve({ packId: 'unknown' }) },
     );
     expect(meRes.status).toBe(401);
@@ -277,10 +285,13 @@ describe('science-pack-http security & error mapping', () => {
       'me',
     );
     expect(packNotEnabledRes.status).toBe(409);
-    expect(packNotEnabledRes.headers.get('x-allrice-panel-access-loss')).toBeNull();
-    expect(((await packNotEnabledRes.json()) as { error: { code: string } }).error.code).toBe(
-      'CONFLICT',
-    );
+    expect(
+      packNotEnabledRes.headers.get('x-allrice-panel-access-loss'),
+    ).toBeNull();
+    expect(
+      ((await packNotEnabledRes.json()) as { error: { code: string } }).error
+        .code,
+    ).toBe('CONFLICT');
     expect(
       mapSciencePackError(new SciencePackError('employee_not_found'), 'me')
         .status,
@@ -325,9 +336,9 @@ describe('science-pack-http security & error mapping', () => {
       ),
     );
     expect(conflictingHeaderRes.status).toBe(403);
-    expect(conflictingHeaderRes.headers.get('x-allrice-panel-access-loss')).toBe(
-      'workspace',
-    );
+    expect(
+      conflictingHeaderRes.headers.get('x-allrice-panel-access-loss'),
+    ).toBe('workspace');
   });
 
   it('forwards degraded volume health probe results outside DB transactions', async () => {
@@ -340,7 +351,8 @@ describe('science-pack-http security & error mapping', () => {
     }));
     const handlers = createSciencePackHandlers(
       makeDependencies({
-        listMePacks: listMePacks as unknown as SciencePackHttpDependencies['listMePacks'],
+        listMePacks:
+          listMePacks as unknown as SciencePackHttpDependencies['listMePacks'],
         probeVolumeHealth: vi.fn(async () => 'degraded_missing_disk' as const),
       }),
     );
@@ -351,14 +363,10 @@ describe('science-pack-http security & error mapping', () => {
       ),
     );
     expect(res.status).toBe(200);
-    expect(listMePacks).toHaveBeenCalledWith(
-      expect.anything(),
-      WORKSPACE_ID,
-      {
-        volumeHealthByPack: {
-          [MATERIALS_SCIENCE_PACK_ID]: 'degraded_missing_disk',
-        },
+    expect(listMePacks).toHaveBeenCalledWith(expect.anything(), WORKSPACE_ID, {
+      volumeHealthByPack: {
+        [MATERIALS_SCIENCE_PACK_ID]: 'degraded_missing_disk',
       },
-    );
+    });
   });
 });

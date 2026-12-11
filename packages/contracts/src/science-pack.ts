@@ -436,8 +436,16 @@ const materialsScienceCatalog: SciencePackCatalog = {
       license: 'GPL-2.0',
       summary:
         '第一性原理平面波 DFT 求解器（pw.x），支持截断能与 k 点网格独立收敛、表面吸附与 SCF 弛豫。',
-      aliases: ['Quantum ESPRESSO', 'QE', 'pw.x', 'DFT', '第一性原理', '截断能'],
-      recommendedParams: 'ecutwfc=36/48 Ry · k-mesh=4×4×4 · 2 threads @ 4096 MiB',
+      aliases: [
+        'Quantum ESPRESSO',
+        'QE',
+        'pw.x',
+        'DFT',
+        '第一性原理',
+        '截断能',
+      ],
+      recommendedParams:
+        'ecutwfc=36/48 Ry · k-mesh=4×4×4 · 2 threads @ 4096 MiB',
       requiresLocalVolume: true,
     },
     {
@@ -537,7 +545,8 @@ const materialsScienceCatalog: SciencePackCatalog = {
       mode: 'local-ro',
       volumeArtifactId: 'materials-reference',
       mountSubpath: 'pseudo/sssp',
-      sha256: '22815ea7b9baa7bdb47fff94c79a3cedba4cd6cb428c462c74d246418dacc760',
+      sha256:
+        '22815ea7b9baa7bdb47fff94c79a3cedba4cd6cb428c462c74d246418dacc760',
       summary:
         '固定摘要的 SSSP 赝势与标准晶体算例参考集，用于 QE 收敛与离线复核。',
       aliases: ['SSSP', 'UPF', '赝势', 'Si', 'reference'],
@@ -551,7 +560,8 @@ const materialsScienceCatalog: SciencePackCatalog = {
       mode: 'local-ro',
       volumeArtifactId: 'materials-cod',
       mountSubpath: 'cod-2026-07-06',
-      sha256: 'db87c06a027f9ed6a4280c50e1c4f1ee586dbb2aeb54b556a9b548c46cf1684c',
+      sha256:
+        'db87c06a027f9ed6a4280c50e1c4f1ee586dbb2aeb54b556a9b548c46cf1684c',
       summary:
         'Crystallography Open Database 离线只读镜像，支持零外网 CIF 检索与 XRD 物相初筛。',
       aliases: ['COD', 'CIF', '晶体数据库', '物相'],
@@ -565,7 +575,8 @@ const materialsScienceCatalog: SciencePackCatalog = {
       mode: 'local-ro',
       volumeArtifactId: 'materials-oqmd',
       mountSubpath: 'oqmd-1.8',
-      sha256: '0c228fe660f2a441a67e45ce0de0da721d4e46c74395a8143680bde9ac53e395',
+      sha256:
+        '0c228fe660f2a441a67e45ce0de0da721d4e46c74395a8143680bde9ac53e395',
       summary:
         '离线形成能与 PBE 3D 结构参考库，支持带隙缺测 null 忠实保留与多库交叉核对。',
       aliases: ['OQMD', 'Alexandria', 'JARVIS', '形成能', '带隙'],
@@ -579,8 +590,10 @@ const materialsScienceCatalog: SciencePackCatalog = {
       mode: 'local-ro',
       volumeArtifactId: 'materials-tdb',
       mountSubpath: 'tdb/al-zn',
-      sha256: '3f5cbdfa9bd309f49ee527f10219a96aa83a8a4ff338d5281fce94908d8db4e8',
-      summary: 'Al-Zn 二元热力学 TDB 评估数据，用于有限温度相平衡与系联线验证。',
+      sha256:
+        '3f5cbdfa9bd309f49ee527f10219a96aa83a8a4ff338d5281fce94908d8db4e8',
+      summary:
+        'Al-Zn 二元热力学 TDB 评估数据，用于有限温度相平衡与系联线验证。',
       aliases: ['TDB', 'SGTE', 'Al-Zn', '热力学', 'CALPHAD'],
       requiresLocalVolume: true,
     },
@@ -604,7 +617,8 @@ const materialsScienceCatalog: SciencePackCatalog = {
       license: 'MIT',
       memoryHintMiB: 8192,
       volumeArtifactId: 'materials-phase1-models',
-      sha256: '0b43f17ad3ebb99a2240693da29fe4f1c724f31e4d347f101c8e59ec2c301d3b',
+      sha256:
+        '0b43f17ad3ebb99a2240693da29fe4f1c724f31e4d347f101c8e59ec2c301d3b',
       summary:
         '通用无机晶体等变机器学习原子间势（已核 MIT 权重许可），支持 ARM64 CPU 能量/受力推断。',
       aliases: ['MACE', 'MACE-MP-0', 'MLIP', '机器学习势'],
@@ -618,7 +632,8 @@ const materialsScienceCatalog: SciencePackCatalog = {
       license: 'MIT',
       memoryHintMiB: 8192,
       volumeArtifactId: 'materials-mattersim',
-      sha256: '1891b63eb53f12b2f7085d2e15c1db99f1e3abe3b0eab2fa387f50e15e2b04d3',
+      sha256:
+        '1891b63eb53f12b2f7085d2e15c1db99f1e3abe3b0eab2fa387f50e15e2b04d3',
       summary:
         '跨元素温度/压力范围通用机器学习原子间势，适合快速初猜松弛与批量筛选。',
       aliases: ['MatterSim', 'MatterSim-v1', 'MLIP', '通用势'],
@@ -632,7 +647,8 @@ const materialsScienceCatalog: SciencePackCatalog = {
       license: 'Modified BSD',
       memoryHintMiB: 8192,
       volumeArtifactId: 'materials-phase1-models',
-      sha256: '0b43f17ad3ebb99a2240693da29fe4f1c724f31e4d347f101c8e59ec2c301d3b',
+      sha256:
+        '0b43f17ad3ebb99a2240693da29fe4f1c724f31e4d347f101c8e59ec2c301d3b',
       summary:
         '带电荷态与磁矩感知的电池正极材料（如 LiFePO4 / NCM）晶体松弛机器学习势。',
       aliases: ['CHGNet', 'MLIP', '电荷态', '电池正极', '松弛'],
@@ -847,7 +863,8 @@ const materialsScienceCatalog: SciencePackCatalog = {
       deliverableType: 'research-computation-bundle',
       envArtifactId: 'materials-phase1-native',
       summary: '固定 SSSP Si 赝势独立扫描截断能与 k 网格，输出收敛曲线计算包。',
-      recommendedParams: 'ecutwfc=24/36/48 Ry · k-mesh=2×2×2..6×6×6 · 阈值 5 meV/atom',
+      recommendedParams:
+        'ecutwfc=24/36/48 Ry · k-mesh=2×2×2..6×6×6 · 阈值 5 meV/atom',
       draftPrompt:
         '请使用材料科研环境中的 Quantum ESPRESSO 与固定 SSSP Si PBE 赝势，对硅原胞分别独立扫描截断能（24/36/48 Ry）与 k 点网格（2×2×2 到 6×6×6），按 5 meV/atom 阈值输出收敛曲线、输入脚本与赝势 SHA-256 校验值的计算包。',
       aliases: ['MAT01', 'QE', 'Quantum ESPRESSO', 'DFT', '截断能', 'k点收敛'],
@@ -888,7 +905,8 @@ const materialsScienceCatalog: SciencePackCatalog = {
       title: 'MAT18 · 粉末 XRD 物相初筛与 Rietveld 精修',
       deliverableType: 'research-characterization-bundle',
       envArtifactId: 'materials-characterization-env',
-      summary: 'Cu Kα 20°–80° 峰位提取、COD 物相匹配与双背景阶数 Rietveld 对比。',
+      summary:
+        'Cu Kα 20°–80° 峰位提取、COD 物相匹配与双背景阶数 Rietveld 对比。',
       recommendedParams: 'Cu Kα 1.5406 Å · 2θ 20°–80° · 6 阶 vs 10 阶背景',
       draftPrompt:
         '请使用材料科研环境中的 GSAS-II 与离线 COD 快照，对 Si+NaCl 混合 Cu Kα 粉末 XRD 谱提取 20°–80° 衍射峰并匹配候选物相，对比 6 阶与 10 阶背景的分阶段 Rietveld 精修，输出含残差子图的表征数据包。',
@@ -916,7 +934,8 @@ const materialsScienceCatalog: SciencePackCatalog = {
       title: 'MAT08 · MACE-MP-0 与 CHGNet 晶体松弛对比',
       deliverableType: 'research-computation-bundle',
       envArtifactId: 'materials-phase1-native',
-      summary: '用封签 MIT MACE-MP-0 small 与 CHGNet 执行单点推断与受限步数松弛。',
+      summary:
+        '用封签 MIT MACE-MP-0 small 与 CHGNet 执行单点推断与受限步数松弛。',
       recommendedParams: 'ARM64 CPU · 8192 MiB 档 · MACE-MP-0 small + CHGNet',
       draftPrompt:
         '请使用材料科研环境中的封签 MIT MACE-MP-0 small 与 CHGNet 模型，对畸变硅晶胞执行单点推断与受限步数结构松弛，校验净合力与收敛曲线并交付计算包。',
