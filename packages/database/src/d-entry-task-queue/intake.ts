@@ -46,15 +46,28 @@ import type {
 
 /** Schedule callers provide the A5 transactional check of the exact occurrence.
  * No browser claims, guessed login sessions or native side effects in this callback. */
+import {
+  admittedSteersKey,
+  extractContentSummary,
+  steerAttemptKey,
+  steeredIntoKey,
+} from './steer.ts';
 import { stageDEntryTaskWake } from './wakeups.ts';
 
 const ownerSkipKey = 'ownerSkipRequest';
+const reservedInputKeys = [
+  ownerSkipKey,
+  steerAttemptKey,
+  steeredIntoKey,
+  admittedSteersKey,
+] as const;
 
 function editableContentSql(tx: TransactionSql) {
   return tx`case
     when q.state=${sqlState(tx, queueTransitions.edit.from[0])}
       and q.source='prompt'
       and not (q.input ? 'brandMediaAi')
+      and not (q.input ? ${steerAttemptKey})
       and jsonb_typeof(q.input->'request')='object'
     then case
       when jsonb_typeof(q.input->'request'->'content')='array'
@@ -76,6 +89,39 @@ function editableContentSql(tx: TransactionSql) {
       end
       else null
     end
+    else null
+  end`;
+}
+
+function contentSummarySql(tx: TransactionSql) {
+  return tx`case
+    when q.state=${sqlState(tx, queueTransitions.edit.from[0])}
+      and q.source='prompt'
+      and not (q.input ? 'brandMediaAi')
+      and jsonb_typeof(q.input->'request')='object'
+      and jsonb_typeof(q.input->'request'->'content')='array'
+    then (
+      select jsonb_agg(
+        case
+          when jsonb_typeof(elem)='object'
+            and elem->>'type'='text'
+            and jsonb_typeof(elem->'text')='string'
+            then jsonb_build_object('type', 'text', 'text', elem->'text')
+          when jsonb_typeof(elem)='object' and elem->>'type'='image'
+            then jsonb_build_object('type', 'image', 'name', elem->'name')
+          when jsonb_typeof(elem)='object' and elem->>'type'='file'
+            then jsonb_build_object(
+              'type', 'file',
+              'name', coalesce(elem->'name', elem->'filename'),
+              'bytes', coalesce(elem->'bytes', elem->'size')
+            )
+          else jsonb_build_object('type', 'other')
+        end
+        order by ord
+      )
+      from jsonb_array_elements(q.input->'request'->'content')
+        with ordinality as parts(elem, ord)
+    )
     else null
   end`;
 }
@@ -335,7 +381,7 @@ export function createIntakeMethods(
   ) {
     signal.throwIfAborted();
     const input = DEntryTaskEnqueueSchema.parse(submitted);
-    if (ownerSkipKey in input.input) return deny();
+    if (reservedInputKeys.some((key) => key in input.input)) return deny();
     return transaction(async (tx) => {
       if (options.requireCutover) {
         const { assertDEntryCutoverAdmission } =
@@ -423,7 +469,7 @@ export function createIntakeMethods(
               ? tx`((input - 'nativeDispatchScopeId' - 'teamReturnAuthorization' - 'teamReturnDisclosedMemberIds') #- '{delegation,callId}') =
                 ((${tx.json(input.input)}::jsonb - 'teamReturnAuthorization') #- '{delegation,callId}')`
               : source === 'prompt'
-                ? tx`input - 'teamReturnDismissed' - ${ownerSkipKey} = ${tx.json(input.input)}::jsonb`
+                ? tx`input - 'teamReturnDismissed' - ${ownerSkipKey} - ${steerAttemptKey} - ${steeredIntoKey} - ${admittedSteersKey} = ${tx.json(input.input)}::jsonb`
                 : tx`input=${tx.json(input.input)}`
           }`;
       if (!prior) throw Error('D_ENTRY_TASK_REQUEST_CONFLICT');
@@ -867,10 +913,18 @@ export function createIntakeMethods(
             | 'state'
             | 'enqueued_at'
             | 'position'
-          > & { editable_content: unknown })[]
+          > & {
+            request_id: string | null;
+            editable_content: unknown;
+            content_summary: unknown;
+            steering: boolean;
+          })[]
         >`
           select id,workspace_id,employee_instance_id,thread_id,source,state,enqueued_at,position,
-            case when ${thread}::uuid is not null then ${editableContentSql(tx)} else null end as editable_content
+            case when ${thread}::uuid is not null and q.source='prompt' then q.request_id else null end as request_id,
+            case when ${thread}::uuid is not null then ${editableContentSql(tx)} else null end as editable_content,
+            case when ${thread}::uuid is not null then ${contentSummarySql(tx)} else null end as content_summary,
+            (${thread}::uuid is not null and q.source='prompt' and q.state=${sqlState(tx, queueTransitions.edit.from[0])} and (q.input ? ${steerAttemptKey})) as steering
           from allrice_d_entry_task_queue q where ${visible(tx, context)}
             and (${thread}::uuid is null or q.thread_id=${thread})
             and q.state in ${tx(['queued', ...active])} and q.position>${after}::bigint
@@ -901,6 +955,10 @@ export function createIntakeMethods(
               thread !== null
                 ? extractEditableContent(row.editable_content)
                 : null;
+            const summary =
+              thread !== null
+                ? extractContentSummary(row.content_summary)
+                : { previewText: null, attachments: null };
             return {
               id: row.id,
               workspaceId: row.workspace_id,
@@ -909,7 +967,15 @@ export function createIntakeMethods(
               source: row.source,
               state: row.state,
               enqueuedAt: row.enqueued_at.toISOString(),
+              ...(row.request_id !== null && { requestId: row.request_id }),
               ...(editableText !== null && { editableText }),
+              ...(summary.previewText !== null && {
+                previewText: summary.previewText,
+              }),
+              ...(summary.attachments !== null && {
+                attachments: summary.attachments,
+              }),
+              ...(row.steering && { steering: true }),
             };
           }),
           nextCursor: tasks.length > 100 ? page.at(-1)!.position : null,
@@ -954,17 +1020,20 @@ export function createIntakeMethods(
           return deny();
         if ((await lockQuota(tx, context.actor.id)) === null)
           throw new DataAccessError('not_found');
-        const [row] = await tx<{ state: DEntryTaskQueueState }[]>`select q.state
+        const [row] = await tx<
+          { state: DEntryTaskQueueState; steering: boolean }[]
+        >`select q.state, (q.input ? ${steerAttemptKey}) as steering
           from allrice_d_entry_task_queue q where q.id=${taskId} and ${visible(tx, context)}
           for update of q`;
         if (!row) throw new DataAccessError('not_found');
         if (row.state === queueTransitions.cancel.to)
           return 'cancelled' as const;
-        if (row.state !== queueTransitions.cancel.from[0])
+        if (row.state !== queueTransitions.cancel.from[0] || row.steering)
           return 'already_started' as const;
         const [cancelled] =
           await tx`update allrice_d_entry_task_queue set state=${queueTransitions.cancel.to}, updated_at=clock_timestamp()
-          where id=${taskId} and source<>'goal' and state=${sqlState(tx, queueTransitions.cancel.from[0])} returning id`;
+          where id=${taskId} and source<>'goal' and state=${sqlState(tx, queueTransitions.cancel.from[0])}
+            and not (input ? ${steerAttemptKey}) returning id`;
         if (!cancelled) return 'already_started' as const;
         await stageDEntryTaskWake(tx, {
           personId: context.actor.id,
@@ -1005,14 +1074,15 @@ export function createIntakeMethods(
           {
             state: DEntryTaskQueueState;
             source: Source;
+            steering: boolean;
             editable_content: unknown;
           }[]
-        >`select q.state, q.source, ${editableContentSql(tx)} as editable_content
+        >`select q.state, q.source, (q.input ? ${steerAttemptKey}) as steering, ${editableContentSql(tx)} as editable_content
           from allrice_d_entry_task_queue q
           where q.id=${taskId} and ${visible(tx, context)}
           for update of q`;
         if (!row) throw new DataAccessError('not_found');
-        if (row.state !== queueTransitions.edit.from[0])
+        if (row.state !== queueTransitions.edit.from[0] || row.steering)
           return 'already_started' as const;
         if (row.source !== 'prompt') return 'not_editable' as const;
         const currentText = extractEditableContent(row.editable_content);
@@ -1031,6 +1101,7 @@ export function createIntakeMethods(
             and state=${sqlState(tx, queueTransitions.edit.from[0])}
             and source='prompt'
             and not (input ? 'brandMediaAi')
+            and not (input ? ${steerAttemptKey})
           returning id`;
         if (!updated) return 'already_started' as const;
         return 'edited' as const;

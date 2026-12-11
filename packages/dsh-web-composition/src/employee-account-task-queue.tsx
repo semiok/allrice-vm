@@ -1,8 +1,11 @@
 import type { Context } from '@deepseek-ai/cordis';
 import type {} from '@deepseek-ai/dsh-api-session-controller/client';
-import type { PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots';
+import type {
+  PropsRenderFactories,
+  PropsRuntime,
+} from '@deepseek-ai/dsh-client-ui-slots';
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client';
-import { useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useRef, useSyncExternalStore } from 'react';
 import { NativeTaskQueueStatus } from '../../../apps/web/app/chatflow/4.0/native-task-queue-status';
 import { useNativeTaskQueue } from '../../../apps/web/lib/d-entry/use-native-task-queue';
 import type { EmployeeAccountSelection } from './employee-account-workbench';
@@ -10,6 +13,10 @@ import type { EmployeeAccountSelection } from './employee-account-workbench';
 const dock = 'conversation.input.dock';
 const CANCELLED_TASK_PROMPT_CODE = 'gateway/cancelled';
 const CANCELLED_TASK_PROMPT_MESSAGE = 'ENTRY_TASK_CANCELLED';
+const QUEUE_TEXT_FACTS = {
+  collapseWhitespace: true,
+  trimWhitespace: true,
+} as const;
 
 class CancelledQueuedPromptError extends Error {
   constructor() {
@@ -37,8 +44,16 @@ type SubmissionHandleLike = {
 };
 
 type PromptSessionLike = {
+  readonly sessionId?: string;
   beginSubmission(input: unknown): SubmissionHandleLike;
   prompt(...args: unknown[]): Promise<unknown>;
+  getSnapshot?: () => {
+    readonly running?: boolean;
+    readonly pendingSubmissions?: readonly {
+      readonly requestId: string;
+      readonly placement: 'queued' | 'transcript' | 'steering';
+    }[];
+  };
 };
 
 type ConversationSendServiceLike = {
@@ -53,6 +68,12 @@ type ConversationSendServiceLike = {
   releaseDraftAttachments?(attachments: readonly unknown[]): void;
 };
 
+export type SessionTaskQueueRefreshHandle = Readonly<{
+  refreshNow(): void;
+  scheduleEnqueueBurst(requestId: string): void;
+  cancelEnqueueBurst(requestId: string): void;
+}>;
+
 /**
  * Silently converge user-cancelled queued prompts (`gateway/cancelled` /
  * `ENTRY_TASK_CANCELLED`) so DSH retires the optimistic submission echo and
@@ -60,8 +81,16 @@ type ConversationSendServiceLike = {
  * pops an error Toast) or restoring the cancelled message into the composer.
  * Real failures (`uncertain` / `failed` -> `gateway/unavailable`, caller
  * aborts, and other RPC errors) pass through untouched.
+ *
+ * When a session refresher registry is supplied, dispatching a prompt also
+ * triggers a short bounded burst refresh so the 0ms optimistic echo promotes
+ * to the durable PG queue row immediately, and settling always triggers a
+ * coalesced refresh.
  */
-export function bindCancelledQueuedPromptConvergence(ctx: Context) {
+export function bindCancelledQueuedPromptConvergence(
+  ctx: Context,
+  refreshers?: Map<string, SessionTaskQueueRefreshHandle>,
+) {
   ctx.inject(['conversation', 'remote.session'], (scope) => {
     const conversation = scope.get('conversation') as
       (ConversationSendServiceLike & Record<string, unknown>) | undefined;
@@ -131,7 +160,11 @@ export function bindCancelledQueuedPromptConvergence(ctx: Context) {
       mode,
       signal,
     ) {
+      const sessionId =
+        typeof session.sessionId === 'string' ? session.sessionId : undefined;
       let submissionHandle: SubmissionHandleLike | undefined;
+      let burstRequestId: string | undefined;
+      let shouldBurst = true;
       const trackedSession = new Proxy(session, {
         get(target, prop) {
           if (prop === 'beginSubmission') {
@@ -139,10 +172,27 @@ export function bindCancelledQueuedPromptConvergence(ctx: Context) {
               const handle = target.beginSubmission(input);
               submissionHandle = handle;
               activeSendRequests.add(handle.requestId);
+              const snapshot =
+                typeof target.getSnapshot === 'function'
+                  ? target.getSnapshot()
+                  : undefined;
+              const pendingEntry = snapshot?.pendingSubmissions?.find(
+                (entry) => entry.requestId === handle.requestId,
+              );
+              shouldBurst = snapshot
+                ? pendingEntry
+                  ? pendingEntry.placement === 'queued'
+                  : snapshot.running === true
+                : true;
               return {
                 requestId: handle.requestId,
                 abandon() {
                   activeSendRequests.delete(handle.requestId);
+                  if (sessionId) {
+                    refreshers
+                      ?.get(sessionId)
+                      ?.cancelEnqueueBurst(handle.requestId);
+                  }
                   handle.abandon();
                 },
               };
@@ -154,6 +204,10 @@ export function bindCancelledQueuedPromptConvergence(ctx: Context) {
                 typeof promptArgs[3] === 'string'
                   ? promptArgs[3]
                   : submissionHandle?.requestId;
+              if (sessionId && requestId && shouldBurst) {
+                burstRequestId = requestId;
+                refreshers?.get(sessionId)?.scheduleEnqueueBurst(requestId);
+              }
               try {
                 return await target.prompt(...promptArgs);
               } catch (error) {
@@ -198,6 +252,13 @@ export function bindCancelledQueuedPromptConvergence(ctx: Context) {
       } finally {
         if (submissionHandle)
           activeSendRequests.delete(submissionHandle.requestId);
+        if (sessionId) {
+          const handle = refreshers?.get(sessionId);
+          if (handle) {
+            if (burstRequestId) handle.cancelEnqueueBurst(burstRequestId);
+            handle.refreshNow();
+          }
+        }
       }
     };
 
@@ -243,13 +304,25 @@ export function bindCancelledQueuedPromptConvergence(ctx: Context) {
   });
 }
 
+type QueueDockInjected = Readonly<{
+  notify?: (level: 'info' | 'error', text: string) => void;
+}>;
+
 export function bindEmployeeAccountTaskQueue(
   ctx: Context,
   loginSessionId: string,
   selection: EmployeeAccountSelection,
+  accountId?: string,
 ) {
-  bindCancelledQueuedPromptConvergence(ctx);
-  function Queue({ sessionId }: Pick<PropsRuntime<typeof dock>, 'sessionId'>) {
+  const refreshers = new Map<string, SessionTaskQueueRefreshHandle>();
+  bindCancelledQueuedPromptConvergence(ctx, refreshers);
+
+  function Queue({
+    sessionId,
+    useSession,
+    renderFactorySlot,
+    notify,
+  }: PropsRuntime<typeof dock> & PropsRenderFactories & QueueDockInjected) {
     const view = useSyncExternalStore(
       selection.subscribe,
       selection.getSnapshot,
@@ -261,6 +334,11 @@ export function bindEmployeeAccountTaskQueue(
         ? view
         : null;
     const target = active?.root.target;
+    const pendingSubmissions = useSession((s) => s.pendingSubmissions);
+    const running = useSession((s) => s.running);
+    const queueMutable = useSession(
+      (s) => s.subagent === null || s.subagent.address.mode === 'continuable',
+    );
     const queue = useNativeTaskQueue(
       target
         ? {
@@ -272,15 +350,118 @@ export function bindEmployeeAccountTaskQueue(
         : null,
       target?.threadId,
       active?.signal,
+      {
+        accountId,
+        onNotify: notify,
+      },
     );
+
+    const { refreshNow, scheduleEnqueueBurst, cancelEnqueueBurst } = queue;
+    useEffect(() => {
+      if (!target) return;
+      const handle: SessionTaskQueueRefreshHandle = {
+        refreshNow: () => {
+          void refreshNow();
+        },
+        scheduleEnqueueBurst,
+        cancelEnqueueBurst,
+      };
+      refreshers.set(sessionId, handle);
+      return () => {
+        if (refreshers.get(sessionId) === handle) refreshers.delete(sessionId);
+      };
+    }, [
+      target,
+      sessionId,
+      refreshNow,
+      scheduleEnqueueBurst,
+      cancelEnqueueBurst,
+    ]);
+
+    const prevRunning = useRef<boolean | null>(null);
+    useEffect(() => {
+      if (!target) {
+        prevRunning.current = null;
+        return;
+      }
+      if (prevRunning.current !== null && prevRunning.current !== running) {
+        void refreshNow();
+      }
+      prevRunning.current = running;
+    }, [target, running, refreshNow]);
+
+    const renderUserText = useCallback(
+      (text: string) =>
+        renderFactorySlot('conversation.user.text', {
+          text,
+          facts: QUEUE_TEXT_FACTS,
+          interactive: false,
+          ellipsis: true,
+        }),
+      [renderFactorySlot],
+    );
+
     return target ? (
-      <NativeTaskQueueStatus queue={queue} threadId={target.threadId} />
+      <NativeTaskQueueStatus
+        queue={queue}
+        threadId={target.threadId}
+        pendingSubmissions={pendingSubmissions}
+        running={running}
+        queueMutable={queueMutable}
+        canSteer={Boolean(accountId)}
+        hasExternalNotify={Boolean(notify)}
+        renderUserText={renderUserText}
+      />
     ) : null;
   }
-  // Keep the queue adjacent to the editor, after the new-session guide.
+
+  // Match upstream DSH QueueDock slot order (20) so the frosted drawer nests
+  // directly onto the top edge of InputBar below any higher-order dock panels.
   ctx.slots.inject(dock, () =>
     ctx.slots.register(
-      { name: dock, id: 'allrice-account-task-queue', order: 1 },
+      {
+        name: dock,
+        id: 'allrice-account-task-queue',
+        order: 20,
+        inject: (sessionId) => {
+          const sessions = (
+            ctx as unknown as {
+              sessions?: {
+                scope(id: string):
+                  | {
+                      get(key: 'conversation'):
+                        | {
+                            input?: {
+                              for(scope: unknown): {
+                                notify(
+                                  level: 'info' | 'error',
+                                  text: string,
+                                ): void;
+                              };
+                            };
+                          }
+                        | undefined;
+                    }
+                  | undefined;
+              };
+            }
+          ).sessions;
+          const actx = sessions?.scope(sessionId);
+          const conversation = actx?.get('conversation');
+          return {
+            notify:
+              actx && conversation?.input
+                ? (level: 'info' | 'error', text: string) => {
+                    try {
+                      conversation.input?.for(actx).notify(level, text);
+                    } catch {
+                      // Session scope disposed between render and click.
+                    }
+                  }
+                : undefined,
+          };
+        },
+      },
       Queue,
     ),
   );

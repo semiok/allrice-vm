@@ -29,7 +29,9 @@ import {
   DEntryA2WriteFrozenError,
   getDatabase,
   getEmployeeInstance,
+  MAX_ADMITTED_STEERS_PER_TURN,
   readAccountBrandMediaGrant,
+  readAdmittedSteers,
   readCurrentWorkspaceWriteContext,
   readDEntryEmployeeSessionOrigin,
   readDEntryEmployeeSessionRoot,
@@ -385,20 +387,28 @@ export function createProductionAccountModel(
 
     const messages = attempt.scheduled;
     const goalInput = attempt.goal;
-    // A root holds one A4 slot. The human anchor and every co-adopted
-    // schedule must have current native receipts for this turn.
+    const extraPrompts = attempt.prompts.slice(1);
+    const hasExtraPrompts = extraPrompts.length > 0;
+    const maxTurnPrompts = MAX_ADMITTED_STEERS_PER_TURN + 1;
+    const allInherited =
+      attempt.inheritedPromptIndexes.length === attempt.prompts.length &&
+      attempt.inheritedPromptIndexes.every(
+        (index, position) => index === position,
+      );
+    // A root holds one A4 slot. Ordinary running root turns may absorb up to
+    // MAX_ADMITTED_STEERS_PER_TURN explicitly admitted steered prompts alongside
+    // prompts[0], and child/relay turns inherit that exact prompt tuple.
     if (
       (rootRelay &&
-        (parent ||
-          messages ||
-          kind === 'session-title' ||
-          attempt.inheritedPromptIndexes[0] !== 0)) ||
+        (parent || messages || kind === 'session-title' || !allInherited)) ||
       (messages && (parent || kind === 'session-title')) ||
       (goalInput && (messages || parent || attempt.prompts.length)) ||
-      attempt.prompts.length > 1 ||
-      (!goalInput && !messages && attempt.prompts.length !== 1) ||
+      attempt.prompts.length > maxTurnPrompts ||
+      (hasExtraPrompts &&
+        (goalInput || messages || wanted.brandMediaGrant || wanted.managed)) ||
+      (!goalInput && !messages && attempt.prompts.length < 1) ||
       (parent
-        ? attempt.inheritedPromptIndexes[0] !== 0
+        ? !allInherited
         : !rootRelay && attempt.inheritedPromptIndexes.length !== 0)
     )
       return denied();
@@ -411,6 +421,7 @@ export function createProductionAccountModel(
         goalInput ||
         messages ||
         !prompted ||
+        hasExtraPrompts ||
         kind !== 'assistant')
     )
       return denied();
@@ -422,7 +433,15 @@ export function createProductionAccountModel(
       (prompted &&
         (prompted.sessionId !== root.binding.nativeSessionId ||
           prompted.parentSessionId !== undefined ||
-          (!parent && !rootRelay && prompted.turn !== attempt.sourceTurn)))
+          (!parent && !rootRelay && prompted.turn !== attempt.sourceTurn))) ||
+      extraPrompts.some(
+        (extra) =>
+          extra.sessionId !== root.binding.nativeSessionId ||
+          extra.parentSessionId !== undefined ||
+          (!parent && !rootRelay && extra.turn !== attempt.sourceTurn) ||
+          typeof extra.scopeId !== 'string' ||
+          !extra.scopeId,
+      )
     )
       return denied();
     const scheduledOnly = !prompted && scheduled;
@@ -629,6 +648,61 @@ export function createProductionAccountModel(
     )
       return denied();
 
+    function verifyAdmittedSteers(
+      targetTask: NonNullable<typeof task>,
+    ): string[] {
+      if (!hasExtraPrompts) return [];
+      if (
+        targetTask.source !== 'prompt' ||
+        targetTask.input.brandMediaAi !== undefined ||
+        targetTask.input.teamReturnToLead === true
+      )
+        return denied();
+      const admitted = readAdmittedSteers(targetTask.input);
+      const seenScopes = new Set<string>();
+      const extraLogins = new Set<string>();
+      for (const extra of extraPrompts) {
+        if (
+          typeof extra.scopeId !== 'string' ||
+          !extra.scopeId ||
+          seenScopes.has(extra.scopeId)
+        )
+          return denied();
+        const match = admitted.find(
+          (entry) =>
+            entry.requestId === extra.requestId &&
+            entry.scopeId === extra.scopeId,
+        );
+        if (!match) return denied();
+        seenScopes.add(extra.scopeId);
+        if (match.loginSessionId !== targetTask.loginSessionId) {
+          extraLogins.add(match.loginSessionId);
+        }
+      }
+      return [...extraLogins];
+    }
+    const steerLoginSessionIds = verifyAdmittedSteers(task);
+
+    async function assertSteerLoginSessionsActive(
+      sql: BusinessTransaction,
+      sessionIds: readonly string[],
+    ) {
+      if (sessionIds.length === 0) return;
+      if (selector.actor.type !== 'user') return denied();
+      const uniqueIds = [...new Set(sessionIds)];
+      // O(1) batched verification across all distinct steer login sessions for
+      // this same user; user/org/workspace/membership write authority is already
+      // verified on the enclosing primary context check (D1).
+      const [row] = await sql<{ active: number }[]>`
+        select count(distinct id)::integer as active
+        from allrice_sessions
+        where id = any(${uniqueIds}::uuid[])
+          and user_id = ${selector.actor.id}
+          and revoked_at is null
+          and expires_at > clock_timestamp()`;
+      if ((row?.active ?? 0) !== uniqueIds.length) return denied();
+    }
+
     markStage?.('account_authority');
     const acceptedTask = task;
     const { context, origin, runId, employee } = await withDatabaseShortRead(
@@ -641,6 +715,7 @@ export function createProductionAccountModel(
               tx,
             )
           : selector;
+        await assertSteerLoginSessionsActive(tx, steerLoginSessionIds);
         let origin: DEntryBusinessRequest['source'] =
           source ??
           (acceptedTask.source === 'delegation'
@@ -663,6 +738,7 @@ export function createProductionAccountModel(
               ])
             : acceptedTask.id);
         if (parent && prompted) {
+          const inheritedRequestIds = attempt.prompts.map((p) => p.requestId);
           // The authenticated child carries the exact inherited native input.
           // Only a persisted A5 parent Run that used that source may authorize it.
           const parents = await tx<
@@ -675,7 +751,7 @@ export function createProductionAccountModel(
               and e.payload->>'nativeInstanceId'=${guest.nativeInstanceId}
               and e.payload->>'leaseEpoch'=${String(key.leaseEpoch)}
               and (${parent !== root.binding.nativeSessionId} or e.run_id=${acceptedTask.id})
-              and e.payload->'contributingRequestIds' ? ${prompted.requestId}
+              and e.payload->'contributingRequestIds' ?& ${inheritedRequestIds}::text[]
               and origin.origin->'employee'->'session'->>'threadId'=${session.threadId}
               and origin.origin->'employee'->'session'->>'personId'=${key.personId} limit 2`;
           if (parents.length !== 1) return denied();
@@ -683,7 +759,7 @@ export function createProductionAccountModel(
             kind: 'child',
             parentSessionId: parent,
             parentRunId: parents[0]!.run_id,
-            inheritedRequestIds: [prompted.requestId],
+            inheritedRequestIds,
           };
           runId = scheduledRunId([
             acceptedTask.id,
@@ -1060,10 +1136,22 @@ export function createProductionAccountModel(
             },
             tx,
           );
+          if (steerLoginSessionIds.length > 0) {
+            if (tx)
+              await assertSteerLoginSessionsActive(tx, steerLoginSessionIds);
+            else
+              await withDatabaseShortRead(
+                signal,
+                (sql) =>
+                  assertSteerLoginSessionsActive(sql, steerLoginSessionIds),
+                getDatabase(),
+              );
+          }
         } catch (error) {
           if (
             error instanceof DataAccessError &&
-            error.code === 'authorization_denied'
+            (error.code === 'authorization_denied' ||
+              error.code === 'authentication_required')
           )
             return denied();
           throw error;
@@ -1074,6 +1162,16 @@ export function createProductionAccountModel(
       const current = await readAdmission(tx);
       if (current?.id !== exactTaskId || current.claimId !== exactClaimId)
         return denied();
+      const recheckedSteerLogins = verifyAdmittedSteers(current);
+      if (recheckedSteerLogins.length > 0) {
+        if (tx) await assertSteerLoginSessionsActive(tx, recheckedSteerLogins);
+        else
+          await withDatabaseShortRead(
+            signal,
+            (sql) => assertSteerLoginSessionsActive(sql, recheckedSteerLogins),
+            getDatabase(),
+          );
+      }
       signal.throwIfAborted();
     }
     const teamEmployee = root.binding;
@@ -1727,6 +1825,7 @@ export function createProductionAccountModel(
           session.workspaceId,
           tx,
         );
+        await assertSteerLoginSessionsActive(tx, steerLoginSessionIds);
         if (
           wanted.subagentGrantEpoch &&
           (await readSubagentPluginGrant(tx, teamEmployee, false, active)) !==

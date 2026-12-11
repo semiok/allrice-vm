@@ -30,6 +30,7 @@ import { accountRpcFailures } from '../native-web/account-presentation-rpc.js';
 import { accountResponseGuard } from '../native-web/account-response-guard.js';
 import { AccountWorkbenchCarrierLoginDenied } from '../native-web/account-authority-cache.js';
 import { AccountAttachmentFailure } from '../native-web/attachment-diagnostics.js';
+import { AccountSteerUnconfirmedError } from '../native-web/account-host/tasks.js';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import {
   accountBrowserPresencePing,
@@ -3641,5 +3642,57 @@ it('calls owner.prepare with longPoll disabled on /bootstrap entry and LEASE_LOS
   expect(prepare).toHaveBeenCalledTimes(3);
   for (const call of prepare.mock.calls) {
     expect(call[3]).toEqual({ longPoll: false });
+  }
+});
+
+it('handles /steer-queued outcomes, unconfirmed 503, and maps PG SQLSTATE errors to retryable 503 without leaking SQL (D4.8)', async (t) => {
+  const f = await fixture(t);
+  const taskId = randomUUID();
+  const threadId = randomUUID();
+  const steerQueued = vi.fn();
+  f.document.steerQueued = steerQueued;
+
+  steerQueued.mockResolvedValueOnce({ outcome: 'steered' });
+  const ok = await f.post('steer-queued', { taskId, threadId });
+  expect(ok.status).toBe(200);
+  expect(await ok.json()).toEqual({ outcome: 'steered' });
+
+  steerQueued.mockRejectedValueOnce(new DataAccessError('not_found'));
+  const missing = await f.post('steer-queued', { taskId, threadId });
+  expect(missing.status).toBe(404);
+  expect(await missing.json()).toMatchObject({
+    error: { code: 'not_found' },
+  });
+
+  steerQueued.mockRejectedValueOnce(
+    new DataAccessError('authorization_denied'),
+  );
+  const denied = await f.post('steer-queued', { taskId, threadId });
+  expect(denied.status).toBe(403);
+  expect(await denied.json()).toMatchObject({
+    error: { code: 'authorization_denied' },
+  });
+
+  steerQueued.mockRejectedValueOnce(new AccountSteerUnconfirmedError());
+  const unconfirmed = await f.post('steer-queued', { taskId, threadId });
+  expect(unconfirmed.status).toBe(503);
+  expect(await unconfirmed.json()).toMatchObject({
+    error: { code: 'steer_unconfirmed', retryable: true },
+  });
+
+  // PG deadlock/lock_timeout/unique errors wrapped in .cause must map to retryable 503 queue_busy
+  // and never leak SQL constraint details or return 500.
+  for (const sqlState of ['40P01', '55P03', '40001', '23505']) {
+    const pgErr = Object.assign(new Error('secret_constraint_detail_xyz'), {
+      code: sqlState,
+    });
+    steerQueued.mockRejectedValueOnce(new Error('wrapper', { cause: pgErr }));
+    const busy = await f.post('steer-queued', { taskId, threadId });
+    expect(busy.status).toBe(503);
+    const body = await busy.json();
+    expect(body).toMatchObject({
+      error: { code: 'queue_busy', retryable: true },
+    });
+    expect(JSON.stringify(body)).not.toContain('secret_constraint_detail_xyz');
   }
 });

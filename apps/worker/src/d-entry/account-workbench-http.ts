@@ -15,6 +15,7 @@ import {
   DEntryDelegationTeamSchema,
   DEntrySelectionInputSchema,
   DEntrySessionChangeResultSchema,
+  DEntryTaskSteerSchema,
   accountAttachmentBinary,
   accountAttachmentMaxBytes,
   accountAttachmentQuerySchema,
@@ -37,6 +38,7 @@ import {
   accountSessionChangeSchema,
   accountSocketQuerySchema,
   accountStatusSchema,
+  accountSteerQueuedSchema,
   type DEntryAccountBootstrap,
   type DEntryAccountDirectory,
   type DEntryAccountHostKey,
@@ -68,6 +70,7 @@ import {
   EmployeeModuleError,
   assertDEntryCutoverOpen,
   DataAccessError,
+  databaseErrorCode,
   IdentityError,
   DEntryA2WriteFrozenError,
   DEntryAccountHostFenceError,
@@ -110,6 +113,7 @@ import type {
   AccountDelegationStatusRead,
 } from '../native-web/account-host/delegation.js';
 import { AccountWorkbenchCarrierLoginDenied } from '../native-web/account-authority-cache.js';
+import { AccountSteerUnconfirmedError } from '../native-web/account-host/tasks.js';
 import { accountWorkbenchClientDisconnected } from '../native-web/startup-diagnostic.js';
 import type { BusinessTransaction } from '../person-vm/production-dentry-business.js';
 import {
@@ -426,6 +430,7 @@ const inputs = {
   'session-change': accountSessionChangeSchema.extend({
     portalExpiresAt: z.int().positive().optional(),
   }),
+  'steer-queued': accountSteerQueuedSchema.extend({ organizationId }),
   bundle: accountBundleSchema.extend({ organizationId }),
 };
 type Frame = ReturnType<typeof parseRemoteStreamClientMessage>;
@@ -563,6 +568,11 @@ export interface DEntryAccountDocument {
     input: z.infer<typeof accountSessionChangeSchema>,
     signal: AbortSignal,
   ): Promise<z.infer<typeof DEntrySessionChangeResultSchema>>;
+  steerQueued?(
+    context: RequestContext,
+    input: z.infer<typeof accountSteerQueuedSchema>,
+    signal: AbortSignal,
+  ): Promise<z.infer<typeof DEntryTaskSteerSchema>>;
   /** Decodes the native envelope against the actual method descriptor before
    * accepting ingress. Prompt ingress must only enqueue in A4. */
   rpc(
@@ -2160,6 +2170,125 @@ export function createDEntryAccountWorkbenchHandlers(
               ],
             });
           }
+        }
+      } else if (operation === 'steer-queued') {
+        const input = inputs['steer-queued'].parse(body);
+        if (!document.steerQueued) throw unavailable();
+        try {
+          const result = DEntryTaskSteerSchema.parse(
+            await document.steerQueued(login, input, active),
+          );
+          await awaitAccountAuthorityRead(active, () => current(active));
+          active.throwIfAborted();
+          if (!response.destroyed) {
+            if (!capture.owner && !requestedPublication) {
+              json(response, result);
+            } else {
+              await publishJson(login, accountId, active, result, {
+                sources: [],
+              });
+            }
+          }
+        } catch (steerError) {
+          if (steerError instanceof AccountSteerUnconfirmedError) {
+            if (!response.destroyed && !response.headersSent) {
+              response.writeHead(503, {
+                'content-type': 'application/json',
+                'cache-control': 'private, no-store',
+                'retry-after': '1',
+              });
+              response.end(
+                JSON.stringify({
+                  error: {
+                    code: 'steer_unconfirmed',
+                    message: '暂时无法确认插话是否已送达，请稍候查看队列状态。',
+                    retryable: true,
+                  },
+                }),
+              );
+            }
+            return true;
+          }
+          if (
+            steerError instanceof DataAccessError &&
+            !(steerError instanceof DEntryAccountBrowserRevoked) &&
+            !(steerError instanceof DEntryAccountPublicationSourceDenied)
+          ) {
+            if (steerError.code === 'not_found') {
+              if (!response.destroyed && !response.headersSent) {
+                json(
+                  response,
+                  {
+                    error: {
+                      code: 'not_found',
+                      message: '这条排队消息已不存在。',
+                    },
+                  },
+                  404,
+                );
+              }
+              return true;
+            }
+            if (steerError.code === 'authorization_denied') {
+              if (!response.destroyed && !response.headersSent) {
+                json(
+                  response,
+                  {
+                    error: {
+                      code: 'authorization_denied',
+                      message: '当前登录或权限已变化，请刷新工作台。',
+                    },
+                  },
+                  403,
+                );
+              }
+              return true;
+            }
+          }
+          if (
+            !(steerError instanceof DataAccessError) &&
+            !(steerError instanceof IdentityError) &&
+            !(steerError instanceof DEntryAccountHostFenceError)
+          ) {
+            let pgCode: string | null = null;
+            let cursor: unknown = steerError;
+            for (
+              let depth = 0;
+              depth < 8 && cursor && typeof cursor === 'object' && !pgCode;
+              depth++
+            ) {
+              pgCode = databaseErrorCode(cursor);
+              cursor =
+                'cause' in cursor
+                  ? (cursor as { cause?: unknown }).cause
+                  : null;
+            }
+            if (
+              pgCode === '40P01' ||
+              pgCode === '55P03' ||
+              pgCode === '40001' ||
+              pgCode === '23505'
+            ) {
+              if (!response.destroyed && !response.headersSent) {
+                response.writeHead(503, {
+                  'content-type': 'application/json',
+                  'cache-control': 'private, no-store',
+                  'retry-after': '1',
+                });
+                response.end(
+                  JSON.stringify({
+                    error: {
+                      code: 'queue_busy',
+                      message: '任务队列正在并发更新，请稍后重试。',
+                      retryable: true,
+                    },
+                  }),
+                );
+              }
+              return true;
+            }
+          }
+          throw steerError;
         }
       } else if (rpc) {
         // The Team control records its own phases while it owns the request.

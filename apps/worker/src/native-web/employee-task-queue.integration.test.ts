@@ -17423,4 +17423,278 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       await rm(sessionDir, { recursive: true, force: true });
     }
   }, 60_000);
+
+  it('admits steered multi-prompt turns in account-model.ts, records contributingRequestIds, rejects forged prompts, and enforces steered login revocation (S1, S2)', async (test) => {
+    await openModelGate(test);
+    const f = await setup();
+    const queue = createDEntryTaskQueue(isolated.db, f.hostStore);
+
+    // 1. Enqueue & promote root task R to running on primary login session.
+    const rootReqId = randomUUID();
+    const rootTask = await f.prompt(f.a, rootReqId, '初始主任务消息');
+    const reserved = await queue.reserve(f.initial);
+    expect(reserved?.id).toBe(rootTask.id);
+    const armed = (await queue.arm(f.initial, reserved!, 'dispatch'))!;
+    const rootReceipt = acceptance(armed);
+    expect(await queue.accepted(f.initial, armed, rootReceipt)).toBe(true);
+
+    // 2. Enqueue & steer queued prompt Q using a distinct second login session
+    // for the same user so we can test independent login revocation of the steer!
+    const steerLoginId = randomUUID();
+    await isolated.db`insert into allrice_sessions (id,user_id,token_hash,expires_at)
+      values (${steerLoginId},${f.initial.personId},${randomBytes(32).toString('hex')},clock_timestamp()+interval '1 day')`;
+    const steerContext = {
+      ...f.context,
+      sessionId: steerLoginId,
+    };
+    const steerReqId = `steer-msg-${randomUUID()}`;
+    const steerTask = await queue.enqueuePrompt(
+      steerContext,
+      f.a,
+      {
+        requestId: steerReqId,
+        input: {
+          request: {
+            requestId: steerReqId,
+            sessionId: f.a.nativeSessionId,
+            mode: 'queue',
+            content: [{ type: 'text', text: '中途补充插话要求' }],
+          },
+        },
+      },
+      AbortSignal.timeout(5_000),
+    );
+    const begin = await queue.beginSteerQueued(
+      f.initial,
+      steerContext,
+      steerTask.id,
+      f.a.threadId,
+    );
+    expect(begin.kind).toBe('armed');
+    if (begin.kind !== 'armed') throw Error('expected armed steer');
+    const steerMsgId = `steered-occ-${randomUUID()}`;
+    expect(
+      await queue.commitSteerQueued(
+        f.initial,
+        steerTask.id,
+        begin.attempt.attemptId,
+        { receiptId: steerMsgId, messageId: steerMsgId, cursor: 9 },
+      ),
+    ).toBe(true);
+
+    // 3. Build real createProductionAccountModel against real PG.
+    const rootPrompt = {
+      sessionId: f.a.nativeSessionId,
+      messageId: rootReceipt.messageId,
+      requestId: rootReqId,
+      scopeId: armed.attempt!.attemptId,
+      turn: 1,
+    };
+    const validSteeredPrompt = {
+      sessionId: f.a.nativeSessionId,
+      messageId: steerMsgId,
+      requestId: steerReqId,
+      scopeId: begin.attempt.attemptId,
+      turn: 1,
+    };
+    let currentPrompts = [rootPrompt, validSteeredPrompt];
+    const currentAttempt = () => ({
+      kind: 'assistant' as const,
+      id: randomUUID(),
+      turn: 1,
+      cursor: SessionSeq(12),
+      sourceTurn: 1,
+      rootSessionId: f.a.nativeSessionId,
+      delegated: false,
+      inheritedPromptIndexes: [],
+      observation: null,
+      recipient: 'e'.repeat(43),
+      prompts: currentPrompts,
+      promptIds: currentPrompts.map((p) => p.requestId),
+      scheduled: undefined,
+    });
+    const guest: AccountNativeModelGuest = {
+      nativeInstanceId: randomUUID(),
+      modelAdapterId: 'd'.repeat(64),
+      revoked: signal,
+      readNativeAttemptFor: async () => currentAttempt(),
+      withNativeModelFirstWrite: async (_address, _opening, active, send) => {
+        await send(active);
+      },
+      async readScheduleCatalog() {
+        return [];
+      },
+      async readScheduleDelivery() {
+        return undefined;
+      },
+      async readManagedModelImageFor() {
+        throw Error('No fixture image');
+      },
+    };
+    const authorize = createProductionAccountModel({
+      runJournalOwners: () => [],
+      async currentModel() {
+        return {
+          key: f.initial,
+          guest,
+          sessions: f.sessionNative,
+          readAcceptedMessage: async () => null,
+        };
+      },
+    });
+    const selector = {
+      sessionId: f.a.nativeSessionId,
+      adapterId: guest.modelAdapterId!,
+      recipient: 'e'.repeat(43),
+    };
+
+    // 3a. Valid admitted steer [M1, M2] is ADMITTED with root anchor M1 and
+    // full prompt tuple [M1, M2] (which execution.ts persists to contributingRequestIds).
+    const admitted = await authorize(f.initial, selector, 'assistant', signal);
+    expect(admitted.requestId).toBe(rootReqId);
+    expect(admitted.attempt.prompts.map((p) => p.requestId)).toEqual([
+      rootReqId,
+      steerReqId,
+    ]);
+    await expect(admitted.assertAdmission(signal)).resolves.toBeUndefined();
+
+    // Also authorize a session-title attempt on the same steered turn so we can
+    // verify non-tx terminal delivery revocation after R succeeds (P1-1, S1).
+    const titleGuest: AccountNativeModelGuest = {
+      ...guest,
+      readNativeAttemptFor: async () => ({
+        ...currentAttempt(),
+        kind: 'session-title' as const,
+        turn: null,
+      }),
+    };
+    const authorizeTitle = createProductionAccountModel({
+      runJournalOwners: () => [],
+      async currentModel() {
+        return {
+          key: f.initial,
+          guest: titleGuest,
+          sessions: f.sessionNative,
+          readAcceptedMessage: async () => null,
+        };
+      },
+    });
+    const titleAdmitted = await authorizeTitle(
+      f.initial,
+      selector,
+      'session-title',
+      signal,
+    );
+
+    // 3b. Brand-media grant strictly rejects steered multi-prompt turns fail-closed.
+    await expect(
+      authorize(
+        f.initial,
+        { ...selector, brandMediaGrant: 'grant-1' },
+        'assistant',
+        signal,
+      ),
+    ).rejects.toMatchObject({ code: 'AUTHORIZATION_DENIED' });
+
+    // 3c. Forged 2nd prompt (mismatched scopeId) is DENIED fail-closed.
+    currentPrompts = [
+      rootPrompt,
+      { ...validSteeredPrompt, scopeId: randomUUID() },
+    ];
+    await expect(
+      authorize(f.initial, selector, 'assistant', signal),
+    ).rejects.toMatchObject({ code: 'AUTHORIZATION_DENIED' });
+
+    // 3d. Complete R cleanly while steerLoginId is valid: non-tx session-title
+    // terminal delivery SUCCEEDS. Then revoking steerLoginId DENIES non-tx
+    // session-title terminal delivery (P1-1, P1-4, S1)!
+    currentPrompts = [rootPrompt, validSteeredPrompt];
+    const [rBeforeRevoke] = await isolated.db<{ state: string }[]>`
+      select state from allrice_d_entry_task_queue where id=${rootTask.id}`;
+    expect(rBeforeRevoke?.state).toBe('running');
+    expect(
+      await queue.terminal(f.initial, armed, 'succeeded', randomUUID()),
+    ).toBe(true);
+    await expect(
+      titleAdmitted.assertAdmission(signal, undefined, true),
+    ).resolves.toBeUndefined();
+
+    await isolated.db`update allrice_sessions set revoked_at=clock_timestamp()
+      where id=${steerLoginId}`;
+    await expect(
+      titleAdmitted.assertAdmission(signal, undefined, true),
+    ).rejects.toMatchObject({ code: 'AUTHORIZATION_DENIED' });
+
+    // Also verify running-turn revocation denies in-flight assertAdmission and
+    // fresh authorize even while R's primary login remains valid!
+    const rootReqId2 = randomUUID();
+    const rootTask2 = await f.prompt(f.a, rootReqId2, '第二轮主任务');
+    const reserved2 = await queue.reserve(f.initial);
+    expect(reserved2?.id).toBe(rootTask2.id);
+    const armed2 = (await queue.arm(f.initial, reserved2!, 'dispatch'))!;
+    const rootReceipt2 = acceptance(armed2);
+    expect(await queue.accepted(f.initial, armed2, rootReceipt2)).toBe(true);
+    const steerLoginId2 = randomUUID();
+    await isolated.db`insert into allrice_sessions (id,user_id,token_hash,expires_at)
+      values (${steerLoginId2},${f.initial.personId},${randomBytes(32).toString('hex')},clock_timestamp()+interval '1 day')`;
+    const steerReqId2 = `steer-msg2-${randomUUID()}`;
+    const steerTask2 = await queue.enqueuePrompt(
+      { ...f.context, sessionId: steerLoginId2 },
+      f.a,
+      {
+        requestId: steerReqId2,
+        input: {
+          request: {
+            requestId: steerReqId2,
+            sessionId: f.a.nativeSessionId,
+            mode: 'queue',
+            content: [{ type: 'text', text: '第二轮插话' }],
+          },
+        },
+      },
+      AbortSignal.timeout(5_000),
+    );
+    const begin2 = await queue.beginSteerQueued(
+      f.initial,
+      { ...f.context, sessionId: steerLoginId2 },
+      steerTask2.id,
+      f.a.threadId,
+    );
+    expect(begin2.kind).toBe('armed');
+    if (begin2.kind !== 'armed') throw Error('expected armed steer 2');
+    const steerMsgId2 = `steered-occ2-${randomUUID()}`;
+    expect(
+      await queue.commitSteerQueued(
+        f.initial,
+        steerTask2.id,
+        begin2.attempt.attemptId,
+        { receiptId: steerMsgId2, messageId: steerMsgId2, cursor: 11 },
+      ),
+    ).toBe(true);
+    currentPrompts = [
+      {
+        sessionId: f.a.nativeSessionId,
+        messageId: rootReceipt2.messageId,
+        requestId: rootReqId2,
+        scopeId: armed2.attempt!.attemptId,
+        turn: 1,
+      },
+      {
+        sessionId: f.a.nativeSessionId,
+        messageId: steerMsgId2,
+        requestId: steerReqId2,
+        scopeId: begin2.attempt.attemptId,
+        turn: 1,
+      },
+    ];
+    const admitted2 = await authorize(f.initial, selector, 'assistant', signal);
+    await isolated.db`update allrice_sessions set revoked_at=clock_timestamp()
+      where id=${steerLoginId2}`;
+    await expect(admitted2.assertAdmission(signal)).rejects.toMatchObject({
+      code: 'AUTHORIZATION_DENIED',
+    });
+    await expect(
+      authorize(f.initial, selector, 'assistant', signal),
+    ).rejects.toMatchObject({ code: 'AUTHORIZATION_DENIED' });
+  }, 30_000);
 });

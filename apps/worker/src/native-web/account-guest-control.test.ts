@@ -2232,6 +2232,62 @@ it('accepts only the direct native tool call in the current human turn', () => {
       callId,
     ),
   ).toBeNull();
+
+  // When a queued message is steered into the running turn, nativeDelegationIssuer
+  // continues to anchor the turn to the FIRST direct user prompt (M1), not the steer (M2).
+  const steeredPrompt = createUserMessage({
+    content: [{ type: 'text', text: '补充插话消息' }],
+    source: {
+      kind: 'user',
+      rpcId: 'steer-req-1' as SessionRequestId,
+      principal: { kind: 'allrice-d-entry', scopeId: 'steer-scope-1' },
+    } as never,
+  });
+  const steeredEvent: SessionEvent = {
+    type: 'user/message',
+    surfaceOp: 'append',
+    seq: SessionSeq(3),
+    time: 3,
+    data: steeredPrompt,
+  };
+  expect(
+    nativeDelegationIssuer(
+      log([
+        insertion,
+        start,
+        used,
+        steeredEvent,
+        { ...call, seq: SessionSeq(4) },
+      ]),
+      callId,
+    ),
+  ).toBe(prompt.id);
+
+  // Steered inbox lookup matches ONLY target:'next-step' splices (or durable user/message),
+  // never an abort-race next-turn splice + inbox.remove.
+  const steerLookup = {
+    source: 'prompt' as const,
+    requestId: 'steer-req-1',
+    scopeId: 'steer-scope-1',
+    steered: true as const,
+  };
+  const nextTurnSplice: SessionEvent = {
+    type: 'agent/inbox/spliced',
+    seq: SessionSeq(0),
+    time: 0,
+    data: { target: 'next-turn', start: 0, inserted: [steeredPrompt] },
+  };
+  const nextStepSplice: SessionEvent = {
+    type: 'agent/inbox/spliced',
+    seq: SessionSeq(1),
+    time: 1,
+    data: { target: 'next-step', start: 0, inserted: [steeredPrompt] },
+  };
+  expect(nativeInboxFacts(log([nextTurnSplice]), steerLookup)).toBeNull();
+  expect(nativeInboxFacts(log([nextStepSplice]), steerLookup)).toMatchObject({
+    messageId: steeredPrompt.id,
+    cursor: 1,
+  });
 });
 
 it('finds one durable native input by its original delegation request without replay', async () => {
@@ -3223,6 +3279,361 @@ it('bypasses non-projection vocational refresh on delegation-fenced teamReturnTo
     await ctx.fiber.dispose();
     reverse.closeAllConnections();
     await new Promise<void>((resolve) => reverse.close(() => resolve()));
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+it('steers a queued prompt into nextStep synchronously, cleans up abort-race nextTurn fallback, and validates attachments in the staged Guest bundle', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'allrice-guest-steer-'));
+  const ctx = new Context();
+  const host = {
+    organizationId: randomUUID(),
+    personId: randomUUID(),
+    vmId: randomUUID(),
+    generation: randomUUID(),
+    instanceId: randomUUID(),
+    leaseEpoch: 1,
+  };
+  const binding = {
+    organizationId: host.organizationId,
+    personId: host.personId,
+    vmId: host.vmId,
+    employeeInstanceId: randomUUID(),
+    workspaceId: randomUUID(),
+    threadId: randomUUID(),
+    nativeSessionId: randomUUID(),
+    nativeWorkspaceId: randomUUID(),
+    cwd: '/work',
+    parentNativeSessionId: null,
+    preset: {
+      employeeRevision: 1,
+      employeeVersionId: randomUUID(),
+      agentPreset: 'fixture-preset',
+    },
+  } satisfies DEntryEmployeeSessionBinding;
+  const rootOccurrence = createUserMessage({
+    content: [{ type: 'text', text: '根运行回合' }],
+    source: { kind: 'user', rpcId: 'root-req-1' as SessionRequestId },
+  });
+  let currentStatus: 'running' | 'idle' = 'running';
+  let steerFallsIntoNextTurn = false;
+  let imageSupported = true;
+  let stagedReceipts = new Set<string>(['receipt-ok']);
+  const nextStep: Array<{ id: string; source: unknown }> = [];
+  const nextTurn: Array<{ id: string; source: unknown }> = [];
+  const events: SessionEvent[] = [
+    {
+      type: 'turn/start',
+      seq: SessionSeq(0),
+      time: 1,
+      data: { turn: 1 },
+    },
+    {
+      type: 'user/message',
+      surfaceOp: 'append',
+      seq: SessionSeq(1),
+      time: 2,
+      data: rootOccurrence,
+    },
+  ];
+  const session = {
+    id: binding.nativeSessionId,
+    header: {
+      id: binding.nativeSessionId,
+      cwd: binding.cwd,
+      workspaceId: binding.nativeWorkspaceId,
+    },
+    inheritedEventCount: 0,
+    get seq() {
+      return events.length;
+    },
+    snapshotEvents: () => [...events],
+  };
+  const agent = {
+    id: binding.nativeSessionId,
+    get status() {
+      return currentStatus;
+    },
+    options: { preset: binding.preset.agentPreset },
+    session,
+    inbox: {
+      nextStep,
+      nextTurn,
+      remove(messageId: string) {
+        const idx = nextTurn.findIndex((item) => item.id === messageId);
+        if (idx >= 0) nextTurn.splice(idx, 1);
+      },
+    },
+    steer(message: { id: string; source: unknown }) {
+      if (steerFallsIntoNextTurn) {
+        nextTurn.push(message);
+        events.push({
+          type: 'agent/inbox/spliced',
+          seq: SessionSeq(events.length),
+          time: Date.now(),
+          data: {
+            target: 'next-turn',
+            start: 0,
+            inserted: [message as never],
+          },
+        });
+      } else {
+        nextStep.push(message);
+        events.push({
+          type: 'agent/inbox/spliced',
+          seq: SessionSeq(events.length),
+          time: Date.now(),
+          data: {
+            target: 'next-step',
+            start: 0,
+            inserted: [message as never],
+          },
+        });
+      }
+    },
+  } as unknown as Agent;
+
+  const secret = 'c'.repeat(64);
+  const routes = new Map<string, (request: Request) => Promise<Response>>();
+  const callControl = async (
+    command: string,
+    args: Record<string, unknown>,
+  ) => {
+    const route = routes.get('/api/allrice-account/control')!;
+    const response = await route(
+      new Request('http://127.0.0.1/api/allrice-account/control', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-allrice-account-control': secret,
+        },
+        body: JSON.stringify({ generation: host.generation, command, args }),
+      }),
+    );
+    expect(response.status).toBe(200);
+    return (await response.json()) as { value: unknown };
+  };
+
+  try {
+    await stageAccountGuest(directory);
+    const require = createRequire(import.meta.url);
+    const terminal = require(
+      join(directory, 'account-terminal-provider.js'),
+    ) as typeof AccountTerminalProvider;
+    const control = require(
+      join(directory, 'account-guest-control.js'),
+    ) as typeof ProductionGuest;
+
+    await ctx.plugin(SystemPrompt, {});
+    await ctx.plugin(SessionProjectionRegistry);
+    await ctx.plugin(SkillRegistry, {});
+    await ctx.plugin(ToolRuntime, {});
+    vi.spyOn(ctx.sessionProjections, 'snapshot').mockImplementation(
+      () =>
+        ({
+          values: {
+            modelSelection: {
+              next: { provider: 'openai-codex', model: 'gpt-5' },
+              lastUsed: { provider: 'openai-codex', model: 'gpt-5' },
+            },
+          },
+        }) as never,
+    );
+    vi.spyOn(ctx.sessionProjections, 'stateOf').mockImplementation(((
+      _session: unknown,
+      key: string,
+    ) =>
+      key === 'agentPreset' ? binding.preset.agentPreset : undefined) as never);
+    const services = {
+      agentPresets: {
+        composedPreset: () => binding.preset.agentPreset,
+        register: async () => async () => {},
+        resolve: async (id: string) => ({ id }),
+      },
+      agents: {
+        get: (id: string) =>
+          id === binding.nativeSessionId ? agent : undefined,
+      },
+      sessions: {
+        get: (id: string) =>
+          id === binding.nativeSessionId ? session : undefined,
+        flush: async () => true,
+      },
+      llm: {
+        resolveModelInfo: async () => ({
+          inputModalities: imageSupported ? ['text', 'image'] : ['text'],
+        }),
+      },
+      workspaceRegistry: { archivedSessionIds: [] },
+      attachments: {
+        publish() {},
+        admitPromptContent: async (parts: unknown[]) => parts,
+      },
+      fileUploads: {
+        resolve: (_agent: unknown, receipt: string) =>
+          stagedReceipts.has(receipt)
+            ? { attachmentId: `att-${receipt}`, name: 'doc.pdf', bytes: 128 }
+            : undefined,
+        bindPrompt: () => ({
+          commit() {},
+          [Symbol.dispose]() {},
+        }),
+      },
+      connection: {
+        fetch: {
+          register(route: {
+            path: string;
+            fetch: (req: Request) => Promise<Response>;
+          }) {
+            routes.set(route.path, route.fetch);
+          },
+        },
+      },
+      shellEnv: { collect: () => ({}) },
+      workingDirectory: { ensure: async () => binding.cwd },
+      sandboxPolicy: { resolve: () => ({ mode: 'workspace-write' }) },
+      storageDomain: {
+        async open() {
+          return { table: () => new Map(), async close() {} };
+        },
+      },
+      subagents: {
+        getProvider: () => ({
+          name: 'spawn',
+          capabilities: { depthLimit: true },
+        }),
+        resolveMaxDepth: () => 1,
+      },
+      userQuestions: { ask: vi.fn(), askTimed: vi.fn() },
+    };
+    for (const name of control.inject) {
+      if (name !== 'subprocess' && !ctx.get(name))
+        ctx.provide(name, services[name as keyof typeof services] ?? {});
+    }
+    if (!ctx.get('llm')) ctx.provide('llm', services.llm);
+    const cliPath = import.meta.filename;
+    await ctx.plugin(terminal, { cliPath });
+    await ctx.plugin(control, {
+      host,
+      seal: { runtimeDigest: 'fixture', bwrapSha256: 'fixture' },
+      employees: [],
+      presets: [{ ...binding.preset, instructions: 'Assist.' }],
+      plugins: [
+        { name: '@deepseek-ai/dsh-tool-bash' },
+        {
+          name: '@deepseek-ai/dsh-tool-todo',
+          config: { allowParallelInProgress: true },
+        },
+        { name: '@deepseek-ai/dsh-tool-skill' },
+      ],
+      cliPath,
+      reverseOrigin: 'http://127.0.0.1:1',
+      secret,
+      egressCapability: 'fixture',
+      attachmentUploadMaxBytes: 1024,
+      previewMaxBytes: 1024,
+    });
+
+    // 1. Happy path: lands in nextStep & returns durable messageId + cursor.
+    const scope1 = randomUUID();
+    const ok = await callControl('steer-running-turn', {
+      binding,
+      sessionId: binding.nativeSessionId,
+      requestId: 'steer-req-ok',
+      scopeId: scope1,
+      allriceOccurrence: rootOccurrence.id,
+      content: [
+        { type: 'text', text: '先跳过第二章' },
+        { type: 'file', receiptId: 'receipt-ok' },
+      ],
+    });
+    expect(ok.value).toMatchObject({
+      kind: 'steered',
+      cursor: 2,
+    });
+    expect(nextStep).toHaveLength(1);
+    expect(nextTurn).toHaveLength(0);
+
+    // 2. Abort-race fallback: agent.steer routes into nextTurn -> synchronously removed
+    // and returns not-steered(steer_unavailable) with zero leaked nextTurn entry.
+    steerFallsIntoNextTurn = true;
+    const scopeRace = randomUUID();
+    const race = await callControl('steer-running-turn', {
+      binding,
+      sessionId: binding.nativeSessionId,
+      requestId: 'steer-req-race',
+      scopeId: scopeRace,
+      allriceOccurrence: rootOccurrence.id,
+      content: [{ type: 'text', text: '竞态插话' }],
+    });
+    expect(race.value).toEqual({
+      kind: 'not-steered',
+      reason: 'steer_unavailable',
+    });
+    expect(nextTurn).toHaveLength(0);
+    steerFallsIntoNextTurn = false;
+
+    // 3. Missing file receipt or unsupported image modality -> attachment_invalid.
+    stagedReceipts = new Set();
+    const badFile = await callControl('steer-running-turn', {
+      binding,
+      sessionId: binding.nativeSessionId,
+      requestId: 'steer-req-bad-file',
+      scopeId: randomUUID(),
+      allriceOccurrence: rootOccurrence.id,
+      content: [{ type: 'file', receiptId: 'missing-receipt' }],
+    });
+    expect(badFile.value).toEqual({
+      kind: 'not-steered',
+      reason: 'attachment_invalid',
+    });
+
+    imageSupported = false;
+    const badImg = await callControl('steer-running-turn', {
+      binding,
+      sessionId: binding.nativeSessionId,
+      requestId: 'steer-req-bad-img',
+      scopeId: randomUUID(),
+      allriceOccurrence: rootOccurrence.id,
+      content: [
+        { type: 'image', mediaType: 'image/png', data: 'AAAA', name: 'x.png' },
+      ],
+    });
+    expect(badImg.value).toEqual({
+      kind: 'not-steered',
+      reason: 'attachment_invalid',
+    });
+    imageSupported = true;
+
+    // 4. Wrong allriceOccurrence or idle agent -> steer_unavailable.
+    const wrongOcc = await callControl('steer-running-turn', {
+      binding,
+      sessionId: binding.nativeSessionId,
+      requestId: 'steer-req-wrong-occ',
+      scopeId: randomUUID(),
+      allriceOccurrence: 'other-message-id',
+      content: [{ type: 'text', text: '旧回合消息' }],
+    });
+    expect(wrongOcc.value).toEqual({
+      kind: 'not-steered',
+      reason: 'steer_unavailable',
+    });
+
+    currentStatus = 'idle';
+    const idleRes = await callControl('steer-running-turn', {
+      binding,
+      sessionId: binding.nativeSessionId,
+      requestId: 'steer-req-idle',
+      scopeId: randomUUID(),
+      allriceOccurrence: rootOccurrence.id,
+      content: [{ type: 'text', text: '空闲插话' }],
+    });
+    expect(idleRes.value).toEqual({
+      kind: 'not-steered',
+      reason: 'steer_unavailable',
+    });
+  } finally {
+    await ctx.fiber.dispose();
     await rm(directory, { recursive: true, force: true });
   }
 });

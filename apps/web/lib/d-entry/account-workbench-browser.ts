@@ -1822,6 +1822,7 @@ export function createAccountWorkbenchBrowser(
     signal,
     initial: bootstrap.initial,
     loginSessionId,
+    accountId,
     confirmLogout(expectedSessionId) {
       if (signal.aborted || expectedSessionId !== loginSessionId) return false;
       cancel('sign-in');
