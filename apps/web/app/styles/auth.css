@@ -462,3 +462,73 @@
 .auth-workspace .auth-form input {
   font-weight: 400;
 }
+
+.auth-form [hidden],
+.auth-hydration-status[hidden] {
+  display: none;
+}
+
+.auth-hydration-status {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--ar-space-2);
+  padding: var(--ar-space-2) var(--ar-space-3);
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-bg-module-platform);
+  color: var(--dsw-alias-label-secondary);
+  font: var(--ar-font-caption);
+}
+
+.auth-hydration-status > span {
+  min-width: 0;
+}
+
+.auth-hydration-status[data-state='degraded'] {
+  border-color: var(--dsw-alias-state-warn-label);
+  background: var(--dsw-alias-bg-module-platform);
+  color: var(--dsw-alias-label-primary);
+}
+
+.auth-form .auth-hydration-reload {
+  flex: none;
+  margin: 0;
+  padding: var(--ar-space-1) var(--ar-space-2);
+  border: 1px solid var(--dsw-alias-border-l3);
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-alias-bg-layer-1);
+  color: var(--dsw-alias-label-primary);
+  font: var(--ar-font-caption);
+  font-weight: var(--ar-font-weight-medium);
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.auth-form .auth-hydration-reload:hover:not(:disabled) {
+  background: var(--dsw-alias-interactive-bg-hover-solid);
+}
+
+/* .auth-workspace is a light-locked brand surface; keep fallback status
+   light-consistent even if body[data-ds-dark-theme] is active. */
+.auth-workspace .auth-hydration-status {
+  border-color: var(--dsw-static-neutral-bluish-150);
+  background: var(--dsw-static-neutral-bluish-50);
+  color: var(--dsw-static-neutral-bluish-700);
+}
+
+.auth-workspace .auth-hydration-status[data-state='degraded'] {
+  border-color: var(--dsw-alias-state-warn-label);
+  background: var(--dsw-static-neutral-bluish-50);
+  color: var(--dsw-static-neutral-bluish-1000);
+}
+
+.auth-workspace .auth-form .auth-hydration-reload {
+  border-color: var(--dsw-static-neutral-bluish-300);
+  background: var(--dsw-static-neutral-bluish-00);
+  color: var(--dsw-static-neutral-bluish-1000);
+}
+
+.auth-workspace .auth-form .auth-hydration-reload:hover:not(:disabled) {
+  background: var(--dsw-static-neutral-bluish-100);
+}
