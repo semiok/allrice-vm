@@ -952,8 +952,8 @@ it('binds PublicImageCacheSeed into StockProof within the 4096-char ledger limit
 
 it('enforces StockProof boundary guards: rejects zip-bomb deflate, rejects non-string proof.cache, and omits cache cleanly when >4096 chars', async () => {
   const f = await fixture();
-  // 28 layers -> 31 files pushes compressed StockProof over 4,096 chars.
-  const largeCache = await createMultiLayerPublicCache(f.root, 28);
+  // 80 layers -> 83 files reliably pushes compressed StockProof > 4,096 chars on both macOS and Linux zlib.
+  const largeCache = await createMultiLayerPublicCache(f.root, 80);
   try {
     const platform = new MacosPersonVmDiskPool({
       root: f.diskRoot,
@@ -975,7 +975,7 @@ it('enforces StockProof boundary guards: rejects zip-bomb deflate, rejects non-s
       { reserveBytes: 512n * 1024n ** 2n, minimumFreeBytes: 0n },
       signal(),
     );
-    expect(seed?.cache?.files).toHaveLength(31);
+    expect(seed?.cache?.files).toHaveLength(83);
     await platform.unmountDisk(ref, signal());
     const stockEntry = { ref, source: platform.source };
     const overflowProof = await platform.inspectStock(
