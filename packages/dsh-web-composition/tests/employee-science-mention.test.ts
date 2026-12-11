@@ -1,0 +1,497 @@
+import type { Context } from '@deepseek-ai/cordis';
+import type {
+  InputTriggerCandidate,
+  InputTriggerSource,
+} from '@deepseek-ai/dsh-client-ui-input-trigger/client';
+import type { SessionIdOf } from '@deepseek-ai/dsh-client-ui-slots';
+import {
+  MATERIALS_SCIENCE_PACK_ID,
+  decodeScienceMention,
+  materialsSciencePackRelease,
+  type IndustryPackVolumeHealth,
+  type MeIndustryPacksResponse,
+} from '@allrice/contracts';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type {
+  EmployeeAccountActiveRoot,
+  EmployeeAccountSelection,
+  EmployeeAccountWorkbenchPort,
+} from '../src/employee-account-workbench';
+import {
+  bindEmployeeScienceMention,
+  scienceMentionFolder,
+  scienceMentionPath,
+  scienceMentionSourceName,
+} from '../src/employee-science-mention';
+import {
+  invalidateIndustryPackCache,
+  readScopedIndustryPacks,
+  switchIndustryPackScope,
+} from '../src/employee-science-pack-http';
+
+const ORG_ID = '11111111-1111-4111-8111-111111111111';
+const WS_ID = '22222222-2222-4222-8222-222222222222';
+const USER_ID = '33333333-3333-4333-8333-333333333333';
+const LOGIN_ID = '44444444-4444-4444-8444-444444444444';
+const EMP_A = '55555555-5555-4555-8555-555555555555';
+const EMP_B = '66666666-6666-4666-8666-666666666666';
+const SESSION_A = 'native-session-a' as SessionIdOf;
+const SESSION_B = 'native-session-b' as SessionIdOf;
+
+function makeResponse(options: {
+  enabledA?: boolean;
+  enabledB?: boolean;
+  volumeHealth?: IndustryPackVolumeHealth;
+  orgEnabled?: boolean;
+} = {}): MeIndustryPacksResponse {
+  const {
+    enabledA = true,
+    enabledB = false,
+    volumeHealth = 'mounted',
+    orgEnabled = true,
+  } = options;
+  return {
+    organizationId: ORG_ID,
+    workspaceId: WS_ID,
+    viewerId: USER_ID,
+    packs: orgEnabled
+      ? [
+          {
+            packId: MATERIALS_SCIENCE_PACK_ID,
+            displayName: materialsSciencePackRelease.displayName,
+            shortName: materialsSciencePackRelease.shortName,
+            description: materialsSciencePackRelease.description,
+            contentVersion: materialsSciencePackRelease.contentVersion,
+            contractVersion: materialsSciencePackRelease.contractVersion,
+            releaseDigest: materialsSciencePackRelease.releaseDigest,
+            memoryTierMiB: 4096,
+            revision: 1,
+            volumeHealth,
+            volumes: [...materialsSciencePackRelease.volumes],
+            catalog: materialsSciencePackRelease.catalog,
+            employees: [
+              {
+                instanceId: EMP_A,
+                enabled: enabledA,
+                optedOut: !enabledA,
+                bindingRevision: enabledA ? null : 1,
+                revokedAt: enabledA ? null : '2026-12-11T00:00:00.000Z',
+              },
+              {
+                instanceId: EMP_B,
+                enabled: enabledB,
+                optedOut: !enabledB,
+                bindingRevision: enabledB ? null : 1,
+                revokedAt: enabledB ? null : '2026-12-11T00:00:00.000Z',
+              },
+            ],
+            canManage: true,
+          },
+        ]
+      : [],
+  };
+}
+
+function makeView(
+  employeeInstanceId: string,
+  nativeSessionId: string,
+): EmployeeAccountActiveRoot {
+  return {
+    signal: new AbortController().signal,
+    root: {
+      target: {
+        organizationId: ORG_ID,
+        workspaceId: WS_ID,
+        personId: USER_ID,
+        employeeInstanceId,
+        threadId: '77777777-7777-4777-8777-777777777777',
+        nativeSessionId,
+      },
+    } as EmployeeAccountActiveRoot['root'],
+  };
+}
+
+function setupMentionFixture(
+  fetchImpl: typeof globalThis.fetch,
+  initialView: EmployeeAccountActiveRoot,
+) {
+  let currentView: EmployeeAccountActiveRoot | null = initialView;
+  let mountedSession: SessionIdOf = initialView.root.target
+    .nativeSessionId as SessionIdOf;
+  const selectionListeners = new Set<() => void>();
+  const directoryListeners = new Set<() => void>();
+  const cleanups: Array<() => void> = [];
+  let registered: InputTriggerSource | undefined;
+
+  vi.stubGlobal('fetch', fetchImpl);
+
+  const selection: EmployeeAccountSelection = {
+    getSnapshot: () => currentView,
+    subscribe: (listener) => {
+      selectionListeners.add(listener);
+      return () => selectionListeners.delete(listener);
+    },
+  };
+
+  const workbench = {
+    principal: { organizationId: ORG_ID, personId: USER_ID },
+    signal: new AbortController().signal,
+    loginSessionId: LOGIN_ID,
+    subscribeDirectory: (listener: () => void) => {
+      directoryListeners.add(listener);
+      return () => directoryListeners.delete(listener);
+    },
+    queryReadAuthority: () => new AbortController().signal,
+  } as unknown as EmployeeAccountWorkbenchPort;
+
+  const native = {
+    inputTriggers: {
+      registerSource(source: InputTriggerSource) {
+        registered = source;
+        return () => {
+          registered = undefined;
+        };
+      },
+    },
+    sidebarRight: {
+      mounted: {
+        getSnapshot: () => mountedSession,
+      },
+    },
+    effect(fn: () => () => void) {
+      cleanups.push(fn());
+    },
+  };
+
+  const ctx = {
+    inject(_deps: string[], fn: (scope: typeof native) => void) {
+      fn(native);
+    },
+  } as unknown as Context;
+
+  bindEmployeeScienceMention(ctx, workbench, selection);
+
+  return {
+    source: () => registered!,
+    switchView(next: EmployeeAccountActiveRoot | null) {
+      currentView = next;
+      if (next)
+        mountedSession = next.root.target.nativeSessionId as SessionIdOf;
+      for (const listener of selectionListeners) listener();
+    },
+    dispose() {
+      for (const cleanup of cleanups) cleanup();
+    },
+  };
+}
+
+beforeEach(() => {
+  switchIndustryPackScope(null);
+  invalidateIndustryPackCache();
+});
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  switchIndustryPackScope(null);
+  invalidateIndustryPackCache();
+});
+
+describe('employee-science-mention & readScopedIndustryPacks', () => {
+  it('exposes @材料科研 at peer level, drills down, and fuzzy-searches @LAMMPS/@pymatgen/@MACE at 0ms without extra fetches', async () => {
+    const fetchMock = vi.fn<typeof globalThis.fetch>(
+      async () => new Response(JSON.stringify(makeResponse())),
+    );
+    const viewA = makeView(EMP_A, SESSION_A);
+    const fx = setupMentionFixture(fetchMock, viewA);
+    const source = fx.source();
+    expect(source.name).toBe(scienceMentionSourceName);
+    expect(source.order).toBe(1);
+
+    const signal = new AbortController().signal;
+    const root = await source.candidates(
+      { sessionId: SESSION_A },
+      { query: '', position: 'inline', drilled: false, signal },
+    );
+    expect(root).toHaveLength(1);
+    expect(root[0]).toMatchObject({
+      name: scienceMentionFolder,
+      drill: true,
+      icon: 'folder',
+    });
+
+    // Picking the folder drills into @材料科研/ without submitting.
+    const drillPick = source.onPick({
+      candidate: root[0]!,
+      session: { sessionId: SESSION_A },
+      position: 'inline',
+      via: 'menu',
+      action: 'pick',
+      span: { start: 0, end: 1, text: '@' },
+    });
+    expect(drillPick).toEqual({
+      text: `@${scienceMentionPath}`,
+      continue: true,
+    });
+
+    const fetchesAfterWarm = fetchMock.mock.calls.length;
+
+    // Drilling into @材料科研/ returns 4 categories with 0 additional fetches.
+    const categories = await source.candidates(
+      { sessionId: SESSION_A },
+      {
+        query: scienceMentionPath,
+        position: 'inline',
+        drilled: true,
+        signal,
+      },
+    );
+    expect(categories.map((c) => c.name)).toEqual([
+      '软件与环境',
+      '参考数据集',
+      '机器学习势模型',
+      '专用技能与示例任务',
+    ]);
+    expect(
+      source.header?.(
+        { sessionId: SESSION_A },
+        { query: scienceMentionPath, drilled: true },
+      ),
+    ).toEqual([
+      expect.objectContaining({ label: '全部' }),
+      expect.objectContaining({ label: '材料科研', current: true }),
+    ]);
+
+    // Root-level 0ms fuzzy searches: @LAMMPS, @pymatgen, @MACE.
+    for (const term of ['LAMMPS', 'pymatgen', 'MACE']) {
+      const hits = await source.candidates(
+        { sessionId: SESSION_A },
+        { query: term, position: 'inline', drilled: false, signal },
+      );
+      expect(hits.length).toBeGreaterThan(0);
+      expect(
+        hits.some((h) => h.name.toLowerCase().includes(term.toLowerCase())),
+      ).toBe(true);
+    }
+    // Zero extra network calls during all local fuzzy searches!
+    expect(fetchMock.mock.calls.length).toBe(fetchesAfterWarm);
+
+    // Picking a software item inserts a structured reference chip with codec serialization.
+    const lammpsHits = await source.candidates(
+      { sessionId: SESSION_A },
+      { query: 'LAMMPS', position: 'inline', drilled: false, signal },
+    );
+    const lammpsSoftware = lammpsHits.find((item) =>
+      item.name.startsWith('LAMMPS'),
+    )!;
+    const chipPick = source.onPick({
+      candidate: lammpsSoftware,
+      session: { sessionId: SESSION_A },
+      position: 'inline',
+      via: 'menu',
+      action: 'pick',
+      span: { start: 0, end: 7, text: '@LAMMPS' },
+    });
+    expect(chipPick).toMatchObject({
+      insert: {
+        source: scienceMentionSourceName,
+        appearance: 'file',
+        label: '材料科研:LAMMPS@stable_22Jul2025',
+      },
+    });
+    const insertedRef = (
+      chipPick as { insert: { ref: string } }
+    ).insert.ref;
+    const serialized = await source.codec!.serialize(insertedRef, signal);
+    const decoded = decodeScienceMention(serialized.trim());
+    expect(decoded).toMatchObject({
+      packId: MATERIALS_SCIENCE_PACK_ID,
+      itemKind: 'software',
+      itemId: 'lammps',
+    });
+
+    // Picking an example fills draft text ONLY (no submit flag, no continue).
+    const lammpsExample = lammpsHits.find((item) =>
+      item.name.includes('MAT05'),
+    )!;
+    const draftPick = source.onPick({
+      candidate: lammpsExample,
+      session: { sessionId: SESSION_A },
+      position: 'inline',
+      via: 'menu',
+      action: 'pick',
+      span: { start: 0, end: 7, text: '@LAMMPS' },
+    }) as { text?: string; continue?: boolean };
+    expect(draftPick.text).toContain('LAMMPS');
+    expect(draftPick.continue).toBeUndefined();
+
+    fx.dispose();
+  });
+
+  it('hides @材料科研 completely for opted-out employee B and rejects late serialize after opt-out', async () => {
+    let payload = makeResponse({ enabledA: true, enabledB: false });
+    const fetchMock = vi.fn<typeof globalThis.fetch>(
+      async () => new Response(JSON.stringify(payload)),
+    );
+    const viewA = makeView(EMP_A, SESSION_A);
+    const viewB = makeView(EMP_B, SESSION_B);
+    const fx = setupMentionFixture(fetchMock, viewA);
+    const source = fx.source();
+    const signal = new AbortController().signal;
+
+    // Employee A picks LAMMPS chip while enabled.
+    const hitsA = await source.candidates(
+      { sessionId: SESSION_A },
+      { query: 'LAMMPS', position: 'inline', drilled: false, signal },
+    );
+    const chipRef = (
+      source.onPick({
+        candidate: hitsA[0]!,
+        session: { sessionId: SESSION_A },
+        position: 'inline',
+        via: 'menu',
+        action: 'pick',
+        span: { start: 0, end: 7, text: '@LAMMPS' },
+      }) as { insert: { ref: string } }
+    ).insert.ref;
+
+    // Switch to opted-out Employee B -> @ menu returns [].
+    fx.switchView(viewB);
+    const hitsB = await source.candidates(
+      { sessionId: SESSION_B },
+      { query: '', position: 'inline', drilled: false, signal },
+    );
+    expect(hitsB).toEqual([]);
+
+    // Switch back to Employee A, who was just opted out server-side -> serialize rejects fail-closed!
+    payload = makeResponse({ enabledA: false, enabledB: false });
+    fx.switchView(viewA);
+    await expect(source.codec!.serialize(chipRef, signal)).rejects.toThrow();
+
+    fx.dispose();
+  });
+
+  it('fails closed on degraded_missing_disk for local-volume items while keeping host-proxy usable', async () => {
+    const fetchMock = vi.fn<typeof globalThis.fetch>(
+      async () =>
+        new Response(
+          JSON.stringify(
+            makeResponse({
+              enabledA: true,
+              volumeHealth: 'degraded_missing_disk',
+            }),
+          ),
+        ),
+    );
+    const fx = setupMentionFixture(fetchMock, makeView(EMP_A, SESSION_A));
+    const source = fx.source();
+    const signal = new AbortController().signal;
+
+    const lammps = await source.candidates(
+      { sessionId: SESSION_A },
+      { query: 'LAMMPS', position: 'inline', drilled: false, signal },
+    );
+    expect(lammps[0]?.hint).toBe('环境盘未就绪');
+    const refused = source.onPick({
+      candidate: lammps[0]!,
+      session: { sessionId: SESSION_A },
+      position: 'inline',
+      via: 'menu',
+      action: 'pick',
+      span: { start: 0, end: 7, text: '@LAMMPS' },
+    });
+    expect(refused).toBeUndefined();
+
+    // Host-proxy dataset (Materials Project API) does not depend on local disk.
+    const mp = await source.candidates(
+      { sessionId: SESSION_A },
+      { query: 'Materials Project', position: 'inline', drilled: false, signal },
+    );
+    const mpCandidate: InputTriggerCandidate | undefined = mp.find((item) =>
+      item.name.includes('Materials Project'),
+    );
+    expect(mpCandidate).toBeDefined();
+    expect(mpCandidate?.hint).not.toBe('环境盘未就绪');
+    const allowed = source.onPick({
+      candidate: mpCandidate!,
+      session: { sessionId: SESSION_A },
+      position: 'inline',
+      via: 'menu',
+      action: 'pick',
+      span: { start: 0, end: 18, text: '@Materials Project' },
+    });
+    expect(allowed).toMatchObject({ insert: { source: scienceMentionSourceName } });
+
+    fx.dispose();
+  });
+
+  it('immediately clears readScopedIndustryPacks cache on 401/403/404 and scope switch', async () => {
+    const scopeA = {
+      organizationId: ORG_ID,
+      workspaceId: WS_ID,
+      personId: USER_ID,
+      employeeInstanceId: EMP_A,
+      loginSessionId: LOGIN_ID,
+    };
+    const scopeB = { ...scopeA, employeeInstanceId: EMP_B };
+    const fetchMock = vi
+      .fn<typeof globalThis.fetch>()
+      .mockResolvedValueOnce(new Response(JSON.stringify(makeResponse())))
+      .mockResolvedValueOnce(new Response(JSON.stringify({}), { status: 403 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify(makeResponse())));
+    vi.stubGlobal('fetch', fetchMock);
+    const signal = new AbortController().signal;
+
+    await readScopedIndustryPacks(scopeA, signal);
+    // Second read in same scope hits cache (still 1 fetch).
+    await readScopedIndustryPacks(scopeA, signal);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // Switching employee clears cache and fetches fresh (which returns 403 -> clears domain).
+    await expect(readScopedIndustryPacks(scopeB, signal)).rejects.toThrow();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    // Re-reading scopeA must NOT return stale cached data after 403 cleared scope!
+    await readScopedIndustryPacks(scopeA, signal);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  it('starts a fresh fetch when an in-flight read is aborted and immediately remounted (StrictMode race)', async () => {
+    const scopeA = {
+      organizationId: ORG_ID,
+      workspaceId: WS_ID,
+      personId: USER_ID,
+      employeeInstanceId: EMP_A,
+      loginSessionId: LOGIN_ID,
+    };
+    const fetchMock = vi.fn<typeof globalThis.fetch>((_url, init) => {
+      const fetchSignal = init?.signal;
+      return new Promise<Response>((resolve, reject) => {
+        if (fetchSignal?.aborted) {
+          reject(new DOMException('Aborted', 'AbortError'));
+          return;
+        }
+        const onAbort = () => reject(new DOMException('Aborted', 'AbortError'));
+        fetchSignal?.addEventListener('abort', onAbort, { once: true });
+        queueMicrotask(() => {
+          if (!fetchSignal?.aborted) {
+            fetchSignal?.removeEventListener('abort', onAbort);
+            resolve(new Response(JSON.stringify(makeResponse())));
+          }
+        });
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const mount1 = new AbortController();
+    const firstRead = readScopedIndustryPacks(scopeA, mount1.signal);
+    // Synchronously abort mount 1 and immediately start mount 2 before microtasks flush.
+    mount1.abort();
+    const mount2 = new AbortController();
+    const secondRead = readScopedIndustryPacks(scopeA, mount2.signal);
+
+    await expect(firstRead).rejects.toThrow();
+    const result = await secondRead;
+    expect(result.packs).toHaveLength(1);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+});

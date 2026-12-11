@@ -16,6 +16,7 @@ import {
   encodeEmployeeFileMention,
   ReferenceSelectionSchema,
 } from '@allrice/contracts';
+import { isScienceMentionPath } from './employee-science-mention';
 import {
   conversationCandidate,
   conversationPick,
@@ -781,7 +782,8 @@ export function apply(ctx: Context) {
           order: 2,
           showGroupTitle: false,
           async candidates({ sessionId: id }, { query, signal }) {
-            if (isMaterialMentionPath(query)) return [];
+            if (isMaterialMentionPath(query) || isScienceMentionPath(query))
+              return [];
             const scope = panelQuery(id, signal);
             if (!scope?.valid()) return [];
             const { catalog, workspaceId, viewerId, attempt, valid, encode } =

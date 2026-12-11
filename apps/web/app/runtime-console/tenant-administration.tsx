@@ -11,6 +11,7 @@ import styles from './tenant-administration.module.css';
 import { TenantPolicyEditor } from './tenant-policy-editor';
 import { TenantResourceEditor } from './tenant-resource-editor';
 import { TenantEmployeeEditor } from './tenant-employee-editor';
+import { TenantIndustryPacks } from './tenant-industry-packs';
 
 const errors: Record<string, string> = {
   AUTHENTICATION_REQUIRED: '登录已失效，请重新登录。',
@@ -33,6 +34,7 @@ export function TenantAdministration() {
   const [view, setView] = useState<
     | 'employees'
     | 'members'
+    | 'industry-packs'
     | 'policy'
     | 'environments'
     | 'connection-debug'
@@ -84,21 +86,24 @@ export function TenantAdministration() {
         initialTarget.current = Boolean(tenant) || !data.nextCursor || !org;
         if (tenant) {
           setOrganizationId(tenant.id);
+          const requestedView = params.get('tenantView');
           if (tenant.workspaces.some((w) => w.id === workspace)) {
             setWorkspaceId(workspace!);
-            const requestedView = params.get('tenantView');
             setView(
               requestedView === 'environments' ||
                 requestedView === 'connection-debug' ||
                 requestedView === 'quotas' ||
                 requestedView === 'validation' ||
                 requestedView === 'members' ||
+                requestedView === 'industry-packs' ||
                 requestedView === 'employees'
                 ? requestedView
                 : requestedView === 'policy'
                   ? 'policy'
                   : 'employees',
             );
+          } else if (requestedView === 'industry-packs') {
+            setView('industry-packs');
           }
         }
       }
@@ -159,7 +164,8 @@ export function TenantAdministration() {
             onChange={(e) => {
               if (canSwitch()) {
                 setWorkspaceId(e.target.value);
-                if (!e.target.value) setView('members');
+                if (!e.target.value && view !== 'industry-packs')
+                  setView('members');
                 setDirty(false);
               }
             }}
@@ -214,6 +220,18 @@ export function TenantAdministration() {
               }}
             >
               租户账号
+            </button>
+            <button
+              disabled={busy}
+              aria-pressed={view === 'industry-packs'}
+              onClick={() => {
+                if (canSwitch()) {
+                  setView('industry-packs');
+                  setDirty(false);
+                }
+              }}
+            >
+              行业解决方案
             </button>
             <button
               disabled={busy || !workspaceId}
@@ -320,6 +338,14 @@ export function TenantAdministration() {
               key={`${organizationId}/${workspaceId}`}
               organizationId={organizationId}
               workspaceId={workspaceId}
+              onDirty={setDirty}
+              onBusy={setBusy}
+            />
+          ) : view === 'industry-packs' ? (
+            <TenantIndustryPacks
+              key={organizationId}
+              organizationId={organizationId}
+              tenantName={selected.name}
               onDirty={setDirty}
               onBusy={setBusy}
             />

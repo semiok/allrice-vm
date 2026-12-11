@@ -25,6 +25,7 @@ import {
   createChatSession,
 } from '../../../../packages/database/src/workspace/service.ts';
 import { tenantPolicyHttp } from '../../lib/tenant-administration/policy-http';
+import { sciencePackHandlers } from '../../lib/d-entry/science-pack-http';
 import { tenantResourcesHttp } from '../../lib/tenant-administration/resources-http';
 import { tenantValidationHttp } from '../../lib/tenant-administration/validation-http';
 import { tenantValidationFixture } from '../../../../packages/database/src/tenant-validation.fixture.ts';
@@ -244,7 +245,25 @@ integration('MET-151 management UI -> HTTP -> real isolated PostgreSQL', () => {
                             parts[6] as
                               'quotas' | 'environments' | 'mcp' | 'local-mcp',
                           )
-                        : parts[6] === 'employees'
+                        : parts[6] === 'industry-packs'
+                          ? request.method === 'PUT'
+                            ? await sciencePackHandlers.adminPutIndustryPacks(
+                                request,
+                                {
+                                  params: Promise.resolve({
+                                    organizationId: parts[5]!,
+                                  }),
+                                },
+                              )
+                            : await sciencePackHandlers.adminGetIndustryPacks(
+                                request,
+                                {
+                                  params: Promise.resolve({
+                                    organizationId: parts[5]!,
+                                  }),
+                                },
+                              )
+                          : parts[6] === 'employees'
                           ? await tenantEmployeesHttp(request, parts[5]!)
                           : parts[6] === 'validation'
                             ? await tenantValidationHttp(request, parts[5]!)
@@ -525,7 +544,7 @@ integration('MET-151 management UI -> HTTP -> real isolated PostgreSQL', () => {
       await context.close();
     }
   });
-  it('shows three tenant sections and a read-only connection overview without exposing engineering forms', async () => {
+  it('shows tenant sections including industry packs and a read-only connection overview without exposing engineering forms', async () => {
     const { page, context } = await pageFor(platform, 390);
     try {
       expect(
@@ -533,7 +552,7 @@ integration('MET-151 management UI -> HTTP -> real isolated PostgreSQL', () => {
           .getByRole('navigation', { name: '租户管理栏目', exact: true })
           .getByRole('button')
           .allTextContents(),
-      ).toEqual(['AI 员工团队', '租户账号', '连接与用量']);
+      ).toEqual(['AI 员工团队', '租户账号', '行业解决方案', '连接与用量']);
       expect(
         await page
           .getByRole('button', { name: '执行策略', exact: true })

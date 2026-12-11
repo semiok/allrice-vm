@@ -735,6 +735,50 @@
   overflow-wrap: anywhere;
 }
 
+.industrySummaryHeader {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--ar-space-2);
+  min-inline-size: 0;
+}
+
+.industrySummaryHeader h2 {
+  margin: 0;
+  font: var(--ar-font-heading);
+}
+
+.industryMeta {
+  display: grid;
+  grid-template-columns: minmax(0, auto) minmax(0, 1fr);
+  gap: var(--ar-space-1) var(--ar-space-3);
+  margin: 0;
+  font: var(--ar-font-caption);
+}
+
+.industryMeta dt {
+  color: var(--dsw-alias-label-secondary);
+}
+
+.industryMeta dd {
+  margin: 0;
+  color: var(--dsw-alias-label-primary);
+  overflow-wrap: anywhere;
+}
+
+.industryCode {
+  font: var(--ar-font-code);
+  overflow-wrap: anywhere;
+}
+
+.industryFilterBar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--ar-space-2);
+  margin-block-end: var(--ar-space-4);
+  min-inline-size: 0;
+}
+
 .industrySummary :is(h2, p, dl, dd) {
   margin: 0;
 }
@@ -812,6 +856,10 @@
 
   .employeeGroupLabel {
     padding-block: var(--ar-space-2);
+  }
+
+  .industrySummary .pickerGrid {
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 

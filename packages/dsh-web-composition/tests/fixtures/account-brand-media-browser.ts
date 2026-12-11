@@ -46,6 +46,8 @@ import {
 } from '../../../../apps/web/app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/subagent-plugin/route';
 import { GET as preview } from '../../../../apps/web/app/api/v1/workbench/files/[id]/preview/route';
 import { GET as download } from '../../../../apps/web/app/api/v1/workbench/files/[id]/download/route';
+import { GET as readIndustryPacks } from '../../../../apps/web/app/api/v1/me/industry-packs/route';
+import { PUT as updateIndustryPackEmployees } from '../../../../apps/web/app/api/v1/me/industry-packs/[packId]/employees/route';
 
 // The account harness forwards these same-origin requests to the actual Web
 // routes. A directly connected rc.2 Guest never receives the business request.
@@ -66,7 +68,11 @@ export async function serveAccountBrandMedia(
     /^\/api\/v1\/workbench\/files\/([^/]+)(?:\/(preview|download))?$/.exec(
       url.pathname,
     );
-  if (!panel && !employee && !file) return false;
+  const industryPack =
+    /^\/api\/v1\/me\/industry-packs(?:\/([^/]+)\/employees)?$/.exec(
+      url.pathname,
+    );
+  if (!panel && !employee && !file && !industryPack) return false;
 
   const active = new AbortController();
   outgoing.once('close', () => active.abort());
@@ -75,7 +81,11 @@ export async function serveAccountBrandMedia(
     if (value)
       headers.set(name, Array.isArray(value) ? value.join(', ') : value);
   const chunks: Buffer[] = [];
-  if (incoming.method === 'POST' || incoming.method === 'PATCH')
+  if (
+    incoming.method === 'POST' ||
+    incoming.method === 'PATCH' ||
+    incoming.method === 'PUT'
+  )
     for await (const chunk of incoming) chunks.push(chunk);
 
   const request = new Request(url, {
@@ -85,6 +95,16 @@ export async function serveAccountBrandMedia(
     signal: active.signal,
   });
   const dispatch = () => {
+    if (industryPack) {
+      if (industryPack[1]) {
+        return updateIndustryPackEmployees(request, {
+          params: Promise.resolve({
+            packId: decodeURIComponent(industryPack[1]),
+          }),
+        });
+      }
+      return readIndustryPacks(request);
+    }
     if (panel) {
       const route = {
         params: Promise.resolve({ panelEmployeeInstanceId: panel[1]! }),
