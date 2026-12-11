@@ -5,13 +5,17 @@ import sidebarCss from '../../../apps/web/app/chatflow/employee-sidebar.module.c
 export function EmployeeVocationalAvatar({
   name,
   appearance,
+  className,
 }: {
   name: string;
   appearance: EmployeeVersion['manifest']['appearance'];
+  className?: string;
 }) {
   return (
     <span
-      className={sidebarCss.initial}
+      className={
+        className ? `${sidebarCss.initial} ${className}` : sidebarCss.initial
+      }
       aria-hidden="true"
       style={employeeAccentStyle(name, appearance?.accentColor)}
     >

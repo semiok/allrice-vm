@@ -80,7 +80,11 @@ async function capture(
   locator: Locator,
   out: string,
   name: string,
-  options: { columns?: number; dialogWidth?: number } = {},
+  options: {
+    columns?: number;
+    gridSelector?: string;
+    dialogWidth?: number;
+  } = {},
 ) {
   for (const width of [1440, 390]) {
     const height = width === 1440 ? 900 : 844;
@@ -111,7 +115,11 @@ async function capture(
           .evaluate((element) => element.scrollWidth - element.clientWidth),
       ).toBeLessThanOrEqual(0);
       if (options.columns !== undefined) {
-        const grid = locator.locator('[data-slot="workbench-capability-grid"]');
+        const grid = locator.locator(
+          options.gridSelector ?? '[data-slot="workbench-capability-grid"]',
+        );
+        const count = await grid.count();
+        expect(count).toBeGreaterThan(0);
         expect(
           await grid.evaluateAll((elements) =>
             elements.map(
@@ -119,9 +127,7 @@ async function capture(
                 getComputedStyle(element).gridTemplateColumns.split(' ').length,
             ),
           ),
-        ).toEqual(
-          Array(await grid.count()).fill(width === 390 ? 1 : options.columns),
-        );
+        ).toEqual(Array(count).fill(width === 390 ? 1 : options.columns));
       }
       if (options.dialogWidth !== undefined) {
         const box = (await locator.boundingBox())!;
@@ -1037,6 +1043,86 @@ export function registerVocationalCatalogTests() {
           expect(await card('前端设计').count()).toBe(0);
           await installedFilter.press('Home');
           await card('前端设计').waitFor();
+          const catalogGridRects = await shelf
+            .getByRole('region', { name: '研究与证据', exact: true })
+            .locator('[data-slot="workbench-capability-grid"]')
+            .evaluate((grid) =>
+              Array.from(grid.children)
+                .slice(0, 3)
+                .map((child) => {
+                  const box = child.getBoundingClientRect();
+                  return { left: box.left, right: box.right, width: box.width };
+                }),
+            );
+          expect(catalogGridRects).toHaveLength(3);
+          expect(
+            await filters.evaluate((el) => getComputedStyle(el).position),
+          ).toBe('sticky');
+          const scrollerMetrics = await shelf.evaluate((el) => {
+            el.scrollTop = 520;
+            const pageBox = el.getBoundingClientRect();
+            const sidebar = el.querySelector(
+              '[role="tablist"][aria-label="通用技能筛选"]',
+            )!;
+            const sidebarBox = sidebar.getBoundingClientRect();
+            const scrolledMid = {
+              scrollTop: el.scrollTop,
+              relTop: sidebarBox.top - pageBox.top,
+              maxScroll: el.scrollHeight - el.clientHeight,
+            };
+            el.scrollTop = el.scrollHeight;
+            const bottomBox = sidebar.getBoundingClientRect();
+            return {
+              scrolledMid,
+              bottomScrollTop: el.scrollTop,
+              bottomRelTop: bottomBox.top - pageBox.top,
+            };
+          });
+          expect(scrollerMetrics.scrolledMid.maxScroll).toBeGreaterThan(200);
+          expect(scrollerMetrics.scrolledMid.scrollTop).toBeGreaterThan(200);
+          expect(scrollerMetrics.scrolledMid.relTop).toBeCloseTo(20, 0);
+          expect(scrollerMetrics.bottomRelTop).toBeCloseTo(20, 0);
+          await shelf.evaluate((el) => {
+            el.scrollTop = 520;
+          });
+          await page.mouse.move(0, 0);
+          await page.screenshot({
+            path: join(out, 'skills-sticky-scrolled-1440-light.png'),
+            animations: 'disabled',
+            caret: 'hide',
+          });
+          // Non-vacuous scroll-to-top alignment check: use a viewport height
+          // where the destination tab (`已安装`) still overflows the scroller
+          // so browser clamping alone cannot bring the heading back into view.
+          await page.setViewportSize({ width: 1440, height: 480 });
+          await shelf.evaluate((el) => {
+            el.scrollTop = 520;
+          });
+          await filters.getByRole('tab', { name: /^已安装 / }).click();
+          const afterCategoryClick = await shelf.evaluate((el) => {
+            const pageBox = el.getBoundingClientRect();
+            const heading = el.querySelector(
+              'section[aria-label="文档办公"] h2',
+            );
+            return {
+              scrollTop: el.scrollTop,
+              maxScroll: el.scrollHeight - el.clientHeight,
+              headingVisibleTop: heading
+                ? heading.getBoundingClientRect().top - pageBox.top
+                : -999,
+            };
+          });
+          expect(afterCategoryClick.maxScroll).toBeGreaterThan(120);
+          expect(afterCategoryClick.scrollTop).toBeLessThan(520);
+          expect(afterCategoryClick.headingVisibleTop).toBeGreaterThanOrEqual(
+            18,
+          );
+          expect(afterCategoryClick.headingVisibleTop).toBeLessThanOrEqual(40);
+          await page.setViewportSize({ width: 1440, height: 900 });
+          await filters.getByRole('tab', { name: /^全部 / }).click();
+          await shelf.evaluate((el) => {
+            el.scrollTop = 0;
+          });
           await capture(page, shelf, out, 'skills', { columns: 3 });
           const outline = card('前端设计').getByRole('button', {
             name: '安装',
@@ -1347,12 +1433,24 @@ export function registerVocationalCatalogTests() {
               peerModulesStarted.promise,
               'the held BrandMedia shelf read',
             );
+            const pendingEmployeeTabs = shelf.getByRole('tablist', {
+              name: '员工列表',
+            });
+            const pendingPeerTab = pendingEmployeeTabs.getByRole('tab', {
+              name: '产品策划 —',
+              exact: true,
+            });
+            await pendingPeerTab.waitFor();
+            await pendingPeerTab.click();
             expect(
               await shelf
                 .getByRole('region', { name: '产品策划', exact: true })
                 .getByRole('checkbox', { name: '全选' })
                 .isDisabled(),
             ).toBe(true);
+            await pendingEmployeeTabs
+              .getByRole('tab', { name: /^小 A / })
+              .click();
             await select(/^应用插件 /);
             expect(brandShelfReads).toBe(beforeBatch + 1);
             await media
@@ -1626,23 +1724,20 @@ export function registerVocationalCatalogTests() {
           await shelf.waitFor({ state: 'hidden' });
           await openCatalog(page);
           await select(/^员工启停 /);
-          const peerDisclosure = shelf.getByRole('button', {
-            name: '产品策划',
-            exact: true,
-          });
-          await peerDisclosure.click();
+          const employeeTabs = shelf.getByRole('tablist', { name: '员工列表' });
+          const currentTab = employeeTabs.getByRole('tab', { name: /^小 A / });
+          const peerTab = employeeTabs.getByRole('tab', { name: /^产品策划 / });
+          expect(await currentTab.getAttribute('aria-selected')).toBe('true');
+          expect(await peerTab.getAttribute('aria-selected')).toBe('false');
+          expect(
+            await employeeTabs.evaluate((el) => getComputedStyle(el).position),
+          ).toBe('sticky');
           const a = shelf.getByRole('switch', {
             name: '小 A · 文档共创',
             exact: true,
           });
-          const b = shelf.getByRole('switch', {
-            name: '产品策划 · 文档共创',
-            exact: true,
-          });
           await a.waitFor();
-          await b.waitFor();
           expect(await a.getAttribute('aria-checked')).toBe('true');
-          expect(await b.getAttribute('aria-checked')).toBe('true');
           const thumb = a.locator('[data-slot="workbench-switch-thumb"]');
           expect(
             await thumb.evaluate((node) => getComputedStyle(node).borderWidth),
@@ -1650,7 +1745,160 @@ export function registerVocationalCatalogTests() {
           expect(
             await thumb.evaluate((node) => getComputedStyle(node).boxShadow),
           ).not.toBe('none');
-          await capture(page, shelf, out, 'employee-controls', { columns: 2 });
+          const employeeGridRects = await shelf
+            .locator('[data-vocational-employee-bindings]')
+            .first()
+            .evaluate((grid) =>
+              Array.from(grid.children)
+                .slice(0, 3)
+                .map((child) => {
+                  const box = child.getBoundingClientRect();
+                  return { left: box.left, right: box.right, width: box.width };
+                }),
+            );
+          expect(employeeGridRects).toHaveLength(3);
+          for (let col = 0; col < 3; col++) {
+            expect(employeeGridRects[col]!.left).toBeCloseTo(
+              catalogGridRects[col]!.left,
+              0,
+            );
+            expect(employeeGridRects[col]!.width).toBeCloseTo(
+              catalogGridRects[col]!.width,
+              0,
+            );
+          }
+          const employeeGridHeights = await shelf
+            .locator('[data-vocational-employee-bindings]')
+            .first()
+            .evaluate((grid) =>
+              Array.from(grid.children).map(
+                (child) => child.getBoundingClientRect().height,
+              ),
+            );
+          expect(employeeGridHeights.length).toBeGreaterThanOrEqual(4);
+          for (const h of employeeGridHeights) {
+            expect(h).toBeCloseTo(employeeGridHeights[0]!, 0);
+          }
+          await page.setViewportSize({ width: 1160, height: 900 });
+          await expect
+            .poll(() =>
+              shelf
+                .locator('[data-vocational-employee-bindings]')
+                .first()
+                .evaluate(
+                  (el) =>
+                    getComputedStyle(el).gridTemplateColumns.split(' ').length,
+                ),
+            )
+            .toBe(2);
+          await page.setViewportSize({ width: 1440, height: 500 });
+          const empSticky = await shelf.evaluate((el) => {
+            el.scrollTop = el.scrollHeight;
+            const pageBox = el.getBoundingClientRect();
+            const sidebar = el.querySelector(
+              '[role="tablist"][aria-label="员工列表"]',
+            )!;
+            return {
+              scrollTop: el.scrollTop,
+              relTop: sidebar.getBoundingClientRect().top - pageBox.top,
+            };
+          });
+          expect(empSticky.scrollTop).toBeGreaterThan(80);
+          expect(empSticky.relTop).toBeCloseTo(20, 0);
+          await page.setViewportSize({ width: 1440, height: 900 });
+          await shelf.evaluate((el) => {
+            el.scrollTop = 0;
+          });
+          await capture(page, shelf, out, 'employee-controls', {
+            columns: 3,
+            gridSelector: '[data-vocational-employee-bindings]',
+          });
+          await page.evaluate(() => window.__a6Observed!.setTheme('light'));
+          await page.waitForFunction(
+            () => !document.body.hasAttribute('data-ds-dark-theme'),
+          );
+          const skillsGroupToggle = shelf
+            .getByRole('region', { name: '通用技能', exact: true })
+            .getByRole('button', { name: /^通用技能 / });
+          const workflowGroup = shelf.getByRole('region', {
+            name: '工作流程',
+            exact: true,
+          });
+          const workflowBeforeCollapse = (await workflowGroup.boundingBox())!.y;
+          expect(await skillsGroupToggle.getAttribute('aria-expanded')).toBe(
+            'true',
+          );
+          await skillsGroupToggle.click();
+          expect(await skillsGroupToggle.getAttribute('aria-expanded')).toBe(
+            'false',
+          );
+          const skillsPanelId =
+            (await skillsGroupToggle.getAttribute('aria-controls'))!;
+          expect(
+            await shelf
+              .locator(`[id="${skillsPanelId}"]`)
+              .evaluate((el) => el.hasAttribute('hidden')),
+          ).toBe(true);
+          expect((await workflowGroup.boundingBox())!.y).toBeLessThan(
+            workflowBeforeCollapse,
+          );
+          await page.mouse.move(0, 0);
+          await page.screenshot({
+            path: join(out, 'employee-collapsed-1440-light.png'),
+            animations: 'disabled',
+            caret: 'hide',
+          });
+          // Collapse state persists across switching employees in the left sidebar.
+          await peerTab.click();
+          expect(await peerTab.getAttribute('aria-selected')).toBe('true');
+          expect(await skillsGroupToggle.getAttribute('aria-expanded')).toBe(
+            'false',
+          );
+          await page.mouse.move(0, 0);
+          await page.screenshot({
+            path: join(out, 'employee-peer-collapsed-1440-light.png'),
+            animations: 'disabled',
+            caret: 'hide',
+          });
+          await page.setViewportSize({ width: 390, height: 844 });
+          await page.evaluate(() => window.__a6Observed!.setTheme('dark'));
+          await page.waitForFunction(() =>
+            document.body.hasAttribute('data-ds-dark-theme'),
+          );
+          expect(
+            await page.evaluate(() => document.documentElement.scrollWidth),
+          ).toBe(390);
+          expect(
+            await employeeTabs.evaluate((el) => ({
+              position: getComputedStyle(el).position,
+              flexDirection: getComputedStyle(el).flexDirection,
+              orientation: el.getAttribute('data-orientation'),
+            })),
+          ).toEqual({
+            position: 'static',
+            flexDirection: 'row',
+            orientation: 'horizontal',
+          });
+          await page.mouse.move(0, 0);
+          await page.screenshot({
+            path: join(out, 'employee-collapsed-390-dark.png'),
+            animations: 'disabled',
+            caret: 'hide',
+          });
+          await page.setViewportSize({ width: 1440, height: 900 });
+          await page.evaluate(() => window.__a6Observed!.setTheme('light'));
+          await page.waitForFunction(
+            () => !document.body.hasAttribute('data-ds-dark-theme'),
+          );
+          await skillsGroupToggle.click();
+          expect(await skillsGroupToggle.getAttribute('aria-expanded')).toBe(
+            'true',
+          );
+          await currentTab.click();
+          expect(await skillsGroupToggle.getAttribute('aria-expanded')).toBe(
+            'true',
+          );
+          const countBeforeToggle = await currentTab.innerText();
           await a.click();
           await expect.poll(() => a.getAttribute('aria-checked')).toBe('false');
           await a
@@ -1658,8 +1906,29 @@ export function registerVocationalCatalogTests() {
             .getByRole('status')
             .filter({ hasText: '已更新' })
             .waitFor();
-          expect(await b.getAttribute('aria-checked')).toBe('true');
+          expect(await currentTab.innerText()).not.toBe(countBeforeToggle);
           expect(writes).toHaveLength(6);
+
+          await peerTab.click();
+          await shelf
+            .getByRole('button', { name: '停用绑定', exact: true })
+            .waitFor();
+          await page.mouse.move(0, 0);
+          await page.screenshot({
+            path: join(out, 'employee-peer-expanded-1440-light.png'),
+            animations: 'disabled',
+            caret: 'hide',
+          });
+          await page.evaluate(() => window.__a6Observed!.setTheme('dark'));
+          await page.waitForFunction(() =>
+            document.body.hasAttribute('data-ds-dark-theme'),
+          );
+          const b = shelf.getByRole('switch', {
+            name: '产品策划 · 文档共创',
+            exact: true,
+          });
+          await b.waitFor();
+          expect(await b.getAttribute('aria-checked')).toBe('true');
           const peerBrand = shelf.getByRole('switch', {
             name: '产品策划 · 品牌自媒体',
             exact: true,
@@ -1681,15 +1950,7 @@ export function registerVocationalCatalogTests() {
             previouslyRevoked,
           );
 
-          const peerRow = shelf.getByRole('region', {
-            name: '产品策划',
-            exact: true,
-          });
-          const readyBulk = peerRow.getByRole('checkbox', {
-            name: '全选',
-            exact: true,
-          });
-          await readyBulk.waitFor();
+          await currentTab.click();
           const brandReconcile = brandStatus.getByRole('button', {
             name: '核对上次操作',
             exact: true,
@@ -1713,14 +1974,26 @@ export function registerVocationalCatalogTests() {
             instanceId: target.employeeInstanceId,
             enabled: true,
           });
-          await expect.poll(() => readyBulk.isEnabled()).toBe(true);
           expect(await currentBulk.isDisabled()).toBe(true);
+          await peerTab.click();
+          const peerRow = shelf.getByRole('region', {
+            name: '产品策划',
+            exact: true,
+          });
+          const readyBulk = peerRow.getByRole('checkbox', {
+            name: '全选',
+            exact: true,
+          });
+          await readyBulk.waitFor();
+          await expect.poll(() => readyBulk.isEnabled()).toBe(true);
+          await currentTab.click();
           await brandReconcile.click();
           await currentBrandStatus.filter({ hasText: '已更新' }).waitFor();
           await expect
             .poll(() => currentBrand.getAttribute('aria-checked'))
             .toBe('true');
           expect(lostBrandReplays).toBe(1);
+          await peerTab.click();
 
           expect(
             await readyBulk.evaluate(
@@ -1824,6 +2097,7 @@ export function registerVocationalCatalogTests() {
           await peerRow
             .getByRole('button', { name: '停用绑定', exact: true })
             .waitFor({ state: 'hidden' });
+          await peerRow.getByText('不可开启', { exact: true }).waitFor();
           expect(legacy.bindings[0]?.enabled).toBe(false);
           expect(lostSkillReplays).toBe(1);
           expect(teamWrites).toBe(2);

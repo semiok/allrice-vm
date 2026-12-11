@@ -26,18 +26,22 @@ export type EmployeeBindingChange = {
 };
 export type EmployeeBindingReceipt = (id: string) => void;
 
-function useEmployeeChange() {
+function useEmployeeChange(
+  onPublish?: (ids: readonly string[], change: EmployeeBindingChange) => void,
+) {
   const pending = useRef(false);
   const [changes, setChanges] = useState<
     ReadonlyMap<string, EmployeeBindingChange>
   >(() => new Map());
   const [writingIds, setWritingIds] = useState<readonly string[]>([]);
-  const publish = (ids: readonly string[], change: EmployeeBindingChange) =>
+  const publish = (ids: readonly string[], change: EmployeeBindingChange) => {
+    onPublish?.(ids, change);
     setChanges((previous) => {
       const next = new Map(previous);
       for (const id of ids) next.set(id, change);
       return next;
     });
+  };
   async function save(
     ids: readonly string[],
     enabled: boolean,
@@ -95,7 +99,7 @@ function ChangeStatus({
     else if (change.confirmed && !matches && (batchPending || reading))
       phase = 'saved';
     else if (matches) phase = 'done';
-  }
+  } else if (unconfirmed) phase = 'failed';
   const message =
     phase &&
     {
@@ -140,14 +144,15 @@ export function VocationalBindingSwitch({
   batchChange?: EmployeeBindingChange;
   batchPending?: boolean;
   disableOnly?: boolean;
-  onDirectChange?(): void;
+  onDirectChange?(change: EmployeeBindingChange): void;
   onChange(enabled: boolean): Promise<boolean>;
 }) {
-  const { changes, save, saving } = useEmployeeChange();
+  const { changes, save, saving } = useEmployeeChange((_ids, nextChange) =>
+    onDirectChange?.(nextChange),
+  );
   const statusId = useId();
   const change = batchChange ?? changes.get(label);
   const update = (enabled: boolean) => {
-    onDirectChange?.();
     void save([label], enabled, () => onChange(enabled));
   };
   return (
@@ -163,23 +168,30 @@ export function VocationalBindingSwitch({
         unconfirmed={unconfirmed}
       />
       {disableOnly ? (
-        checked && (
+        checked ? (
           <Button
             type="button"
             variant="outline"
+            className={css.disableBindingBtn}
             disabled={disabled || saving}
             aria-describedby={statusId}
             onClick={() => update(false)}
           >
             停用绑定
           </Button>
+        ) : (
+          <span className={css.bindingNoteText}>不可开启</span>
         )
       ) : (
         <Switch
           label={label}
           checked={checked}
           disabled={disabled || saving}
-          aria-busy={saving || undefined}
+          aria-busy={
+            saving ||
+            (change !== undefined && change.confirmed === undefined) ||
+            undefined
+          }
           aria-describedby={statusId}
           onCheckedChange={update}
         />
@@ -309,7 +321,10 @@ export function VocationalEmployeePicker({
                   reading={rowReading ?? reading}
                   readFailed={readFailed}
                   batchPending={writingIds.includes(id)}
-                  unconfirmed={rowUnconfirmed ?? (unconfirmed || locked)}
+                  unconfirmed={
+                    rowUnconfirmed ??
+                    (unconfirmed || (changes.has(id) && locked))
+                  }
                 />
               )}
               <Switch

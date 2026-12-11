@@ -1769,22 +1769,34 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
             .getByRole('tab', { name: label, exact: true })
             .waitFor();
         await typeTabs.getByRole('tab', { name: '员工启停 2' }).click();
-        const selectedEmployee = shelf.getByRole('button', {
+        const employeeList = shelf.getByRole('tablist', { name: '员工列表' });
+        const selectedEmployee = employeeList.getByRole('tab', {
+          name: /^产品策划 /,
+        });
+        const otherEmployee = employeeList.getByRole('tab', {
+          name: /^运营助理 /,
+        });
+        expect(await selectedEmployee.getAttribute('aria-selected')).toBe(
+          'true',
+        );
+        expect(await otherEmployee.getAttribute('aria-selected')).toBe('false');
+        const selectedPanel = shelf.getByRole('region', {
           name: '产品策划',
           exact: true,
         });
-        expect(await selectedEmployee.getAttribute('aria-expanded')).toBe(
-          'true',
-        );
-        expect(await selectedEmployee.locator('svg').count()).toBe(1);
         for (const group of ['通用技能', '工作流程', '应用插件']) {
-          await shelf
-            .getByRole('region', { name: group, exact: true })
-            .waitFor();
+          const region = selectedPanel.getByRole('region', {
+            name: group,
+            exact: true,
+          });
+          await region.waitFor();
+          expect(
+            await region
+              .getByRole('button', { name: new RegExp(`^${group} `) })
+              .getAttribute('aria-expanded'),
+          ).toBe('true');
         }
-        await expect
-          .poll(() => selectedEmployee.innerText())
-          .toContain('插件 1');
+        await expect.poll(() => selectedPanel.innerText()).toContain('插件 1');
         await expect.poll(() => shelf.getByRole('switch').count()).toBe(5);
         expect(
           await shelf
@@ -1800,38 +1812,26 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
             .getByRole('switch', { name: `产品策划 · ${title}`, exact: true })
             .waitFor();
         }
-        const otherEmployee = shelf.getByRole('button', {
-          name: '运营助理',
-          exact: true,
-        });
-        async function expectExpanded(selected: boolean, other: boolean) {
-          expect(await selectedEmployee.getAttribute('aria-expanded')).toBe(
+        async function expectSelected(selected: boolean, other: boolean) {
+          expect(await selectedEmployee.getAttribute('aria-selected')).toBe(
             String(selected),
           );
-          expect(await otherEmployee.getAttribute('aria-expanded')).toBe(
+          expect(await otherEmployee.getAttribute('aria-selected')).toBe(
             String(other),
           );
         }
-        const cardHeight = (header: Locator) =>
-          header
-            .locator('xpath=ancestor::section[1]')
-            .evaluate((card) => card.getBoundingClientRect().height);
-        await expectExpanded(true, false);
-        const collapsedHeight = await cardHeight(otherEmployee);
-        expect(collapsedHeight).toBeLessThan(
-          await cardHeight(selectedEmployee),
-        );
+        await expectSelected(true, false);
 
         await otherEmployee.click();
-        await expectExpanded(true, true);
+        await expectSelected(false, true);
         await typeTabs.getByRole('tab', { name: '通用技能 9' }).click();
         await typeTabs.getByRole('tab', { name: '员工启停 2' }).click();
-        await expectExpanded(true, true);
-        for (const [header, glyph, background] of [
+        await expectSelected(false, true);
+        for (const [tab, glyph, background] of [
           [selectedEmployee, '产', 'rgb(59, 130, 246)'],
           [otherEmployee, '运', 'rgb(249, 115, 22)'],
         ] as const) {
-          const avatar = header.locator('span[aria-hidden="true"]');
+          const avatar = tab.locator('span[aria-hidden="true"]');
           expect(await avatar.textContent()).toBe(glyph);
           expect(
             await avatar.evaluate(
@@ -1841,16 +1841,20 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
         }
         await capture('employee-toggles', shelf);
 
+        const skillsToggle = shelf
+          .getByRole('region', { name: '通用技能', exact: true })
+          .getByRole('button', { name: /^通用技能 / });
+        await skillsToggle.click();
+        expect(await skillsToggle.getAttribute('aria-expanded')).toBe('false');
         await selectedEmployee.click();
-        await expectExpanded(false, true);
-        await otherEmployee.click();
-        await expectExpanded(false, false);
+        await expectSelected(true, false);
+        expect(await skillsToggle.getAttribute('aria-expanded')).toBe('false');
         await typeTabs.getByRole('tab', { name: '通用技能 9' }).click();
         await typeTabs.getByRole('tab', { name: '员工启停 2' }).click();
-        await expectExpanded(false, false);
-        await selectedEmployee.click();
-        await expectExpanded(true, false);
-        expect(await cardHeight(otherEmployee)).toBe(collapsedHeight);
+        await expectSelected(true, false);
+        expect(await skillsToggle.getAttribute('aria-expanded')).toBe('false');
+        await skillsToggle.click();
+        expect(await skillsToggle.getAttribute('aria-expanded')).toBe('true');
         await typeTabs.getByRole('tab', { name: '通用技能 9' }).click();
         const filters = shelf.getByRole('tablist', { name: '通用技能筛选' });
         expect(await filters.getByRole('tab').allTextContents()).toEqual([
@@ -2060,7 +2064,7 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
           .getByRole('button', { name: '职业技能', exact: true })
           .click();
         await typeTabs.getByRole('tab', { name: '员工启停 2' }).click();
-        expect(await selectedEmployee.getAttribute('aria-expanded')).toBe(
+        expect(await selectedEmployee.getAttribute('aria-selected')).toBe(
           'true',
         );
         for (const label of [
@@ -5406,8 +5410,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             const employeeTab = vocational.getByRole('tab', {
               name: /^员工启停 /u,
             });
-            const employeeRow = (name: string) =>
-              vocational.getByRole('button', { name, exact: true });
+            const employeeChoiceTab = (name: string) =>
+              vocational
+                .getByRole('tablist', { name: '员工列表' })
+                .getByRole('tab', { name: new RegExp(`^${name} `) });
             const employeeGroup = vocational.getByRole('region', {
               name: '应用插件',
               exact: true,
@@ -5493,16 +5499,16 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await employeeTab.click();
             const currentSwitch = subagentSwitch('产品策划');
             await currentSwitch.waitFor();
-            const [currentRow, peerRow] = await employeeRow('产品策划')
-              .or(employeeRow('数据分析'))
+            const [currentRow, peerRow] = await employeeChoiceTab('产品策划')
+              .or(employeeChoiceTab('数据分析'))
               .evaluateAll((rows) =>
                 rows.map((row) => {
                   const { x, y } = row.getBoundingClientRect();
                   return { x, y };
                 }),
               );
-            expect(currentRow!.y).toBe(peerRow!.y);
-            expect(currentRow!.x).not.toBe(peerRow!.x);
+            expect(currentRow!.x).toBe(peerRow!.x);
+            expect(currentRow!.y).toBeLessThan(peerRow!.y);
             expect(await currentSwitch.getAttribute('aria-checked')).toBe(
               'true',
             );
@@ -5510,7 +5516,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await expect
               .poll(() => currentSwitch.getAttribute('aria-checked'))
               .toBe('false');
-            await employeeRow('数据分析').click();
+            await employeeChoiceTab('数据分析').click();
             expect(
               await subagentSwitch('数据分析').getAttribute('aria-checked'),
             ).toBe('true');
@@ -7009,28 +7015,29 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             name: /^员工启停 /u,
           });
           await employeeToggles.click();
-          const plannerCard = pluginShelf.getByRole('button', {
-            name: '产品策划',
-            exact: true,
+          const employeeList = pluginShelf.getByRole('tablist', {
+            name: '员工列表',
           });
-          const analystCard = pluginShelf.getByRole('button', {
-            name: '数据分析',
-            exact: true,
+          const plannerTab = employeeList.getByRole('tab', {
+            name: /^产品策划 /,
           });
-          if ((await analystCard.getAttribute('aria-expanded')) === 'true')
-            await analystCard.click();
-          expect(await plannerCard.getAttribute('aria-expanded')).toBe('true');
-          expect(await analystCard.getAttribute('aria-expanded')).toBe('false');
+          const analystTab = employeeList.getByRole('tab', {
+            name: /^数据分析 /,
+          });
+          if ((await plannerTab.getAttribute('aria-selected')) !== 'true')
+            await plannerTab.click();
+          expect(await plannerTab.getAttribute('aria-selected')).toBe('true');
+          expect(await analystTab.getAttribute('aria-selected')).toBe('false');
           await clickSidebarSession(/数据分析.*个工作/, pendingB.threadId);
           await pluginShelf.waitFor({ state: 'hidden' });
           await editor(roots[1]!).waitFor();
           await vocationalNavigation.click();
           await employeeToggles.click();
-          expect(await plannerCard.getAttribute('aria-expanded')).toBe('true');
-          expect(await analystCard.getAttribute('aria-expanded')).toBe('true');
+          expect(await plannerTab.getAttribute('aria-selected')).toBe('false');
+          expect(await analystTab.getAttribute('aria-selected')).toBe('true');
           // Switch away and back with the vocational panel unmounted.
-          await analystCard.click();
-          expect(await analystCard.getAttribute('aria-expanded')).toBe('false');
+          await plannerTab.click();
+          expect(await plannerTab.getAttribute('aria-selected')).toBe('true');
           await clickSidebarSession(/产品策划.*个工作/, threadId);
           await pluginShelf.waitFor({ state: 'hidden' });
           await editor(roots[0]!).waitFor();
@@ -7038,8 +7045,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           await editor(roots[1]!).waitFor();
           await vocationalNavigation.click();
           await employeeToggles.click();
-          expect(await plannerCard.getAttribute('aria-expanded')).toBe('true');
-          expect(await analystCard.getAttribute('aria-expanded')).toBe('true');
+          expect(await plannerTab.getAttribute('aria-selected')).toBe('false');
+          expect(await analystTab.getAttribute('aria-selected')).toBe('true');
           await pluginShelf
             .getByRole('button', { name: '返回聊天', exact: true })
             .click();
@@ -9383,18 +9390,18 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 name: '职业技能类型',
               });
               await typeTabs.getByRole('tab', { name: /^员工启停 /u }).click();
-              const planner = catalog.getByRole('button', {
+              const employeeList = catalog.getByRole('tablist', {
+                name: '员工列表',
+              });
+              const planner = employeeList.getByRole('tab', {
+                name: /^产品策划 /,
+              });
+              if ((await planner.getAttribute('aria-selected')) !== 'true')
+                await planner.click();
+              const plannerCard = catalog.getByRole('region', {
                 name: '产品策划',
                 exact: true,
               });
-              const employeeCapabilities = async (trigger: Locator) => {
-                const id = await trigger.getAttribute('aria-controls');
-                if (!id) throw Error('Employee toggle is missing its group');
-                return catalog.locator(`[id="${id}"]`);
-              };
-              if ((await planner.getAttribute('aria-expanded')) === 'false')
-                await planner.click();
-              const plannerCard = await employeeCapabilities(planner);
               await plannerCard
                 .getByRole('listitem')
                 .getByText('catalog-weekly', { exact: true })
@@ -9582,16 +9589,19 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 window.dispatchEvent(new CustomEvent(topic));
               }, `allrice.team-task-plugin:${organizationId}:${viewerId}`);
               await typeTabs.getByRole('tab', { name: /^员工启停 /u }).click();
-              const employeeStatus = catalog.getByRole('button', {
+              const analystTab = employeeList.getByRole('tab', {
+                name: /^数据分析 /,
+              });
+              await analystTab.click();
+              expect(await analystTab.getAttribute('aria-selected')).toBe(
+                'true',
+              );
+              const employeePanel = catalog.getByRole('region', {
                 name: '数据分析',
                 exact: true,
               });
-              expect(await employeeStatus.getAttribute('aria-expanded')).toBe(
-                'true',
-              );
-              const employeeGroups = await employeeCapabilities(employeeStatus);
               const groups = (name: string) =>
-                employeeGroups.getByRole('region', { name, exact: true });
+                employeePanel.getByRole('region', { name, exact: true });
               await groups('工作流程')
                 .getByRole('switch', {
                   name: '数据分析 · 品牌选题',
@@ -9606,13 +9616,13 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 exact: true,
               });
               await expect
-                .poll(() => employeeStatus.innerText())
+                .poll(() => employeePanel.innerText())
                 .toMatch(/流程 1 · 插件 3/u);
               await captureVocationalCatalog('employee-controls');
               phase = 'team-plugin-revoked';
               await teamEnabled.click();
               await expect
-                .poll(() => employeeStatus.innerText())
+                .poll(() => employeePanel.innerText())
                 .toMatch(/流程 1 · 插件 2/u);
               expect(
                 (await readTeamTaskPlugin(context, dockEmployee, db))
@@ -9620,13 +9630,23 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               ).toEqual([]);
               await teamEnabled.click();
               await expect
-                .poll(() => employeeStatus.innerText())
+                .poll(() => employeePanel.innerText())
                 .toMatch(/流程 1 · 插件 3/u);
-              await employeeStatus.click();
-              expect(await employeeStatus.getAttribute('aria-expanded')).toBe(
-                'false',
+              const pluginGroupToggle = groups('应用插件').getByRole('button', {
+                name: /^应用插件 /,
+              });
+              await pluginGroupToggle.click();
+              expect(
+                await pluginGroupToggle.getAttribute('aria-expanded'),
+              ).toBe('false');
+              expect(await groups('应用插件').getByRole('switch').count()).toBe(
+                0,
               );
-              expect(await groups('应用插件').count()).toBe(0);
+              await pluginGroupToggle.click();
+              expect(
+                await pluginGroupToggle.getAttribute('aria-expanded'),
+              ).toBe('true');
+              await planner.click();
               await plannerCard
                 .getByRole('region', { name: '应用插件', exact: true })
                 .waitFor();
@@ -9722,11 +9742,16 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                       name: '职业技能',
                       exact: true,
                     });
-                    const first = shelf.getByRole('button', {
-                      name: '产品策划',
-                      exact: true,
+                    const employeeList = shelf.getByRole('tablist', {
+                      name: '员工列表',
                     });
-                    const second = shelf.getByRole('button', {
+                    const first = employeeList.getByRole('tab', {
+                      name: /^产品策划 /u,
+                    });
+                    const second = employeeList.getByRole('tab', {
+                      name: /^数据分析 /u,
+                    });
+                    const panel = shelf.getByRole('region', {
                       name: '数据分析',
                       exact: true,
                     });
@@ -9734,14 +9759,24 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                       .poll(async () => {
                         const a = await first.boundingBox();
                         const b = await second.boundingBox();
-                        if (!a || !b) return 'hidden';
-                        if (Math.abs(a.y - b.y) < 1 && b.x >= a.x + a.width)
-                          return 'two columns';
-                        if (Math.abs(a.x - b.x) < 1 && b.y >= a.y + a.height)
-                          return 'one column';
+                        const list = await employeeList.boundingBox();
+                        const detail = await panel.boundingBox();
+                        if (!a || !b || !list || !detail) return 'hidden';
+                        if (
+                          Math.abs(a.x - b.x) < 1 &&
+                          b.y >= a.y + a.height &&
+                          detail.x >= list.x + list.width
+                        )
+                          return 'two panes';
+                        if (
+                          Math.abs(a.y - b.y) < 1 &&
+                          b.x >= a.x + a.width &&
+                          detail.y >= list.y + list.height
+                        )
+                          return 'stacked';
                         return 'misaligned';
                       })
-                      .toBe(width === 1440 ? 'two columns' : 'one column');
+                      .toBe(width === 1440 ? 'two panes' : 'stacked');
                   }
                   if (state === 'vocational') {
                     const nav = page.getByRole('button', {
