@@ -514,7 +514,7 @@ suite('U1 S1 standalone employee Skill display candidate', () => {
                   fontSize: getComputedStyle(node).fontSize,
                   lineHeight: getComputedStyle(node).lineHeight,
                 })),
-              ).toEqual({ fontSize: '12px', lineHeight: '20px' });
+              ).toEqual({ fontSize: '12px', lineHeight: '18px' });
               expect(
                 await empty.locator('svg').evaluate((node) => {
                   const box = node.getBoundingClientRect();

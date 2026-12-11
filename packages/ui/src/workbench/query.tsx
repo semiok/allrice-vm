@@ -35,6 +35,7 @@ export type WorkbenchScopeDenialLevel =
 export interface WorkbenchScopeDenialTarget {
   workspaceId?: string;
   employeeInstanceId?: string;
+  moduleId?: string;
   scopeKey?: string;
 }
 
@@ -133,6 +134,11 @@ export interface WorkbenchQueryScope {
   fetch<T>(read: WorkbenchRead<T>): Promise<T>;
   prefetch<T>(read: WorkbenchRead<T>): Promise<void>;
   getData<T>(resource: string, ...params: WorkbenchKeyPart[]): T | undefined;
+  /** Timestamp (`Date.now()`) of the last committed data for this resource, if present. */
+  getDataUpdatedAt(
+    resource: string,
+    ...params: WorkbenchKeyPart[]
+  ): number | undefined;
   /** Optimistic/authoritative in-place update guarded by monotonic writeEpoch. */
   setData<T>(
     resource: string,
@@ -293,6 +299,12 @@ function createResource(
     getData<T>() {
       return client.getQueryData<T>(current.key);
     },
+    getDataUpdatedAt() {
+      const state = client.getQueryState(current.key);
+      if (!state || state.data === undefined || !state.dataUpdatedAt)
+        return undefined;
+      return state.dataUpdatedAt;
+    },
     async setData<T>(
       updater: T | ((previous: T | undefined) => T),
     ): Promise<WorkbenchOptimisticWrite<T>> {
@@ -323,7 +335,12 @@ function createResource(
         previous,
         writeEpoch: appliedEpoch,
         async rollback() {
-          if (authority.aborted || current.key !== targetKey) return;
+          if (
+            authority.aborted ||
+            current.key !== targetKey ||
+            epoch !== appliedEpoch
+          )
+            return;
           const rollbackEpoch = advanceWriteEpoch();
           if (previous === undefined) {
             client.setQueryData(targetKey, undefined);
@@ -426,6 +443,14 @@ function deniedEmployeeKey(workspaceId: string, employeeInstanceId: string) {
   return JSON.stringify([workspaceId, employeeInstanceId]);
 }
 
+function deniedModuleScopeKey(
+  workspaceId: string,
+  employeeInstanceId: string,
+  moduleId: string,
+) {
+  return JSON.stringify([workspaceId, employeeInstanceId, moduleId]);
+}
+
 function withdrawnItemKey(namespace: string, itemKey: string) {
   return JSON.stringify([namespace, itemKey]);
 }
@@ -471,6 +496,7 @@ export function createWorkbenchQueryDocument(
   let loginDenied = false;
   const deniedWorkspaces = new Set<string>();
   const deniedEmployees = new Set<string>();
+  const deniedModuleScopes = new Set<string>();
   const deniedScopeKeys = new Set<string>();
   const withdrawnItems = new Set<string>();
   const accessListeners = new Set<() => void>();
@@ -494,6 +520,19 @@ export function createWorkbenchQueryDocument(
       )
     )
       return true;
+    if (
+      target.workspaceId &&
+      target.employeeInstanceId &&
+      target.moduleId &&
+      deniedModuleScopes.has(
+        deniedModuleScopeKey(
+          target.workspaceId,
+          target.employeeInstanceId,
+          target.moduleId,
+        ),
+      )
+    )
+      return true;
     if (target.scopeKey && deniedScopeKeys.has(target.scopeKey)) return true;
     return false;
   }
@@ -512,6 +551,7 @@ export function createWorkbenchQueryDocument(
       scopes.clear();
       deniedWorkspaces.clear();
       deniedEmployees.clear();
+      deniedModuleScopes.clear();
       deniedScopeKeys.clear();
       withdrawnItems.clear();
       unsubscribeCache();
@@ -542,6 +582,7 @@ export function createWorkbenchQueryDocument(
           address.employeeInstanceId === DOCUMENT_SENTINEL
             ? undefined
             : address.employeeInstanceId,
+        moduleId: address.moduleId,
         scopeKey,
       })
     ) {
@@ -591,6 +632,12 @@ export function createWorkbenchQueryDocument(
         const key = resourceKey(prefix, resource, params);
         const existing = resources.get(JSON.stringify(key));
         return existing?.getData<T>();
+      },
+      getDataUpdatedAt(resource: string, ...params: WorkbenchKeyPart[]) {
+        if (lifetime.aborted) return undefined;
+        const key = resourceKey(prefix, resource, params);
+        const existing = resources.get(JSON.stringify(key));
+        return existing?.getDataUpdatedAt();
       },
       async setData<T>(
         resource: string,
@@ -834,14 +881,44 @@ export function createWorkbenchQueryDocument(
             entry.active.retire.abort();
           }
         }
-      } else if (level === 'scope' && target?.scopeKey) {
-        deniedScopeKeys.add(target.scopeKey);
+      } else if (
+        level === 'scope' &&
+        (target?.scopeKey ||
+          (target?.workspaceId &&
+            target?.employeeInstanceId &&
+            target?.moduleId))
+      ) {
+        if (target.scopeKey) deniedScopeKeys.add(target.scopeKey);
+        if (
+          target.workspaceId &&
+          target.employeeInstanceId &&
+          target.moduleId
+        ) {
+          deniedModuleScopes.add(
+            deniedModuleScopeKey(
+              target.workspaceId,
+              target.employeeInstanceId,
+              target.moduleId,
+            ),
+          );
+        }
         for (const entry of [...scopes.values()]) {
-          if (
-            entry.active &&
+          if (!entry.active) continue;
+          const matchesKey =
+            Boolean(target.scopeKey) &&
             JSON.stringify(prefixFor(identity, entry.active.address)) ===
-              target.scopeKey
-          ) {
+              target.scopeKey;
+          const matchesModule =
+            Boolean(
+              target.workspaceId &&
+              target.employeeInstanceId &&
+              target.moduleId,
+            ) &&
+            entry.active.address.workspaceId === target.workspaceId &&
+            entry.active.address.employeeInstanceId ===
+              target.employeeInstanceId &&
+            entry.active.address.moduleId === target.moduleId;
+          if (matchesKey || matchesModule) {
             entry.active.retire.abort();
           }
         }
@@ -859,13 +936,22 @@ export function createWorkbenchQueryDocument(
       if (!target) {
         deniedWorkspaces.clear();
         deniedEmployees.clear();
+        deniedModuleScopes.clear();
         deniedScopeKeys.clear();
       } else {
         if (target.workspaceId && !target.employeeInstanceId)
           deniedWorkspaces.delete(target.workspaceId);
-        if (target.workspaceId && target.employeeInstanceId)
+        if (target.workspaceId && target.employeeInstanceId && !target.moduleId)
           deniedEmployees.delete(
             deniedEmployeeKey(target.workspaceId, target.employeeInstanceId),
+          );
+        if (target.workspaceId && target.employeeInstanceId && target.moduleId)
+          deniedModuleScopes.delete(
+            deniedModuleScopeKey(
+              target.workspaceId,
+              target.employeeInstanceId,
+              target.moduleId,
+            ),
           );
         if (target.scopeKey) deniedScopeKeys.delete(target.scopeKey);
       }

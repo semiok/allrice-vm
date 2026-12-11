@@ -556,3 +556,78 @@ it('drops a slow pre-write industry-pack GET when an intervening write bumps wri
   await expect(r1).rejects.toMatchObject({ name: 'AbortError' });
   expect(peekCachedIndustryPacks(s)).toBeUndefined();
 });
+
+it('propagates scope-level denial to QueryDocument, notifies empty caches on external denial, and keeps hasReads/get TTL in lockstep (P1-3)', async () => {
+  vi.useFakeTimers();
+  const orgId = '00000000-0000-4000-8000-000000000301';
+  const wsId = '00000000-0000-4000-8000-000000000302';
+  const personId = '00000000-0000-4000-8000-000000000303';
+  const empId = '00000000-0000-4000-8000-000000000304';
+  const s = {
+    organizationId: orgId,
+    workspaceId: wsId,
+    personId,
+    employeeInstanceId: empId,
+    loginSessionId: '00000000-0000-4000-8000-000000000305',
+  };
+  const { queryHub, document, controller } = createTestQueryHub(
+    orgId,
+    personId,
+  );
+  const emptyCache = new VocationalPanelCache({ queryHub });
+  const listener = vi.fn();
+  emptyCache.subscribe(listener);
+  try {
+    // 1. External employee denial notifies listeners even when #entries is empty.
+    const revBefore = emptyCache.revision();
+    document.denyScope('employee', {
+      workspaceId: wsId,
+      employeeInstanceId: empId,
+    });
+    expect(emptyCache.revision()).toBeGreaterThan(revBefore);
+    expect(listener).toHaveBeenCalled();
+    expect(emptyCache.blocked(s)).toBe(true);
+    document.clearDenied({ workspaceId: wsId, employeeInstanceId: empId });
+
+    // 2. Scope-level denial from VocationalPanelCache aborts the QueryDocument vocational scope.
+    const cache = new VocationalPanelCache({
+      queryHub,
+      freshMs: 5 * 60_000,
+      lifetimeMs: 10 * 60_000,
+    });
+    await cache.load(s, 'skills', signal, async () => ['skill-1']);
+    const vocationalScope = queryHub.peekEmployeeScope(
+      wsId,
+      empId,
+      'vocational',
+    );
+    expect(vocationalScope?.signal.aborted).toBe(false);
+    expect(cache.hasReads(s)).toBe(true);
+
+    // 3. TTL expiry keeps hasReads() and get() in lockstep (no HEAD gate bypass).
+    vi.advanceTimersByTime(10 * 60_000 + 1);
+    expect(cache.hasReads(s)).toBe(false);
+    expect(cache.get(s, 'skills')).toBeUndefined();
+
+    // Re-load and test scope-level 403 denial propagating into QueryDocument.
+    await cache.load(s, 'skills', signal, async () => ['skill-2']);
+    const liveScope = queryHub.peekEmployeeScope(wsId, empId, 'vocational');
+    expect(liveScope?.signal.aborted).toBe(false);
+    cache.readFailed(
+      s,
+      'skills',
+      Object.assign(Error('Forbidden'), { status: 403 }),
+    );
+    expect(liveScope?.signal.aborted).toBe(true);
+    expect(
+      document.isDenied({
+        workspaceId: wsId,
+        employeeInstanceId: empId,
+        moduleId: 'vocational',
+      }),
+    ).toBe(true);
+  } finally {
+    controller.abort();
+    vi.useRealTimers();
+  }
+});

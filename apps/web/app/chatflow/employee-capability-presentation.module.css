@@ -143,7 +143,7 @@
 .detailHeader {
   display: grid;
   flex: none;
-  grid-template-columns: 32px minmax(0, 1fr) auto;
+  grid-template-columns: minmax(32px, auto) minmax(0, 1fr) auto;
   align-items: center;
   gap: var(--ar-space-2);
   padding: var(--ar-space-5) var(--ar-space-6);
@@ -151,7 +151,7 @@
 }
 
 .detailHeaderClosable {
-  grid-template-columns: 32px minmax(0, 1fr) auto auto;
+  grid-template-columns: minmax(32px, auto) minmax(0, 1fr) auto auto;
 }
 
 .close {
@@ -285,13 +285,13 @@
 
 @container employee-capabilities (max-width: 440px) {
   .detailHeader {
-    grid-template-columns: 32px minmax(0, 1fr);
+    grid-template-columns: minmax(32px, auto) minmax(0, 1fr);
     padding: 14px var(--ar-space-5);
     gap: 6px var(--ar-space-2);
   }
 
   .detailHeaderClosable {
-    grid-template-columns: 32px minmax(0, 1fr) auto;
+    grid-template-columns: minmax(32px, auto) minmax(0, 1fr) auto;
   }
 
   .close {

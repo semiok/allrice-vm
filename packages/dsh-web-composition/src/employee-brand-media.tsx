@@ -110,6 +110,12 @@ export function observeBrandMediaGrant(
     opening.addEventListener('abort', aborted, { once: true });
     function unavailable(error: unknown) {
       cleanup();
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new Event(employeePluginDirectoryChanged));
+        window.dispatchEvent(
+          new Event(employeePluginGrantChanged(target.scope)),
+        );
+      }
       revoke();
       reject(error);
     }

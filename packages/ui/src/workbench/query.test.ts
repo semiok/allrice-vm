@@ -401,6 +401,80 @@ describe('workbench query authority', () => {
         starred: false,
         label: 'initial',
       });
+
+      // Stale rollback W1 after a newer write W2 must NOT clobber W2 (P2-1).
+      const w1 = await scope.setData('favorite-list', {
+        starred: true,
+        label: 'w1',
+      });
+      expect(scope.getDataUpdatedAt('favorite-list')).toBeTypeOf('number');
+      await scope.setData('favorite-list', {
+        starred: false,
+        label: 'w2-newer',
+      });
+      await w1.rollback();
+      expect(scope.getData('favorite-list')).toEqual({
+        starred: false,
+        label: 'w2-newer',
+      });
+    } finally {
+      document.dispose();
+    }
+  });
+
+  it('denies module-scoped targets via denyScope(scope, { workspaceId, employeeInstanceId, moduleId }) without touching sibling modules', async () => {
+    const document = createWorkbenchQueryDocument(
+      identity,
+      new AbortController().signal,
+    );
+    try {
+      const vocational = document.openEmployeeScope(
+        {
+          workspaceId: address.workspaceId,
+          employeeInstanceId: address.employeeInstanceId,
+          moduleId: 'vocational',
+        },
+        document.signal,
+      );
+      const memory = document.openEmployeeScope(
+        {
+          workspaceId: address.workspaceId,
+          employeeInstanceId: address.employeeInstanceId,
+          moduleId: 'employee',
+        },
+        document.signal,
+      );
+      await vocational.setData('skills', ['s1']);
+      await memory.setData('memory-list', ['m1']);
+
+      document.denyScope('scope', {
+        workspaceId: address.workspaceId,
+        employeeInstanceId: address.employeeInstanceId,
+        moduleId: 'vocational',
+      });
+      expect(vocational.signal.aborted).toBe(true);
+      expect(vocational.getData('skills')).toBeUndefined();
+      expect(vocational.getDataUpdatedAt('skills')).toBeUndefined();
+      expect(
+        document.isDenied({
+          workspaceId: address.workspaceId,
+          employeeInstanceId: address.employeeInstanceId,
+          moduleId: 'vocational',
+        }),
+      ).toBe(true);
+      expect(() =>
+        document.openEmployeeScope(
+          {
+            workspaceId: address.workspaceId,
+            employeeInstanceId: address.employeeInstanceId,
+            moduleId: 'vocational',
+          },
+          document.signal,
+        ),
+      ).toThrow();
+      // Sibling module scope remains healthy.
+      expect(memory.signal.aborted).toBe(false);
+      expect(memory.getData('memory-list')).toEqual(['m1']);
     } finally {
       document.dispose();
     }

@@ -351,7 +351,18 @@ export function bindEmployeeAccountPanels(
         if (change.type === 'refresh')
           void list.refresh(undefined, { silent: false });
       });
-      memorySignal.addEventListener('abort', stopMemoryAccess, { once: true });
+      memorySignal.addEventListener(
+        'abort',
+        () => {
+          stopMemoryAccess();
+          drafts.clear();
+          list.clear();
+          if (memoryState.get(ownerKey) === employee) {
+            memoryState.delete(ownerKey);
+          }
+        },
+        { once: true },
+      );
       window.addEventListener(
         'allrice:memory-changed',
         (event) => {

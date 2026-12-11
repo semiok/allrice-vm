@@ -589,10 +589,7 @@ export function bindEmployeeAccountWorkbench(
             if (active.aborted) return;
             for (const [key, scope] of activeWorkspaceScopes) {
               const [, moduleId] = JSON.parse(key) as [string, string];
-              if (
-                (moduleId === 'industry-packs' || moduleId === 'vocational') &&
-                !scope.signal.aborted
-              ) {
+              if (moduleId === 'industry-packs' && !scope.signal.aborted) {
                 void scope.revalidate('industry-packs').catch(() => {});
               }
             }

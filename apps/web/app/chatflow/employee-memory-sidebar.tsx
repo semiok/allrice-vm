@@ -553,6 +553,8 @@ function Sidebar(props: Props) {
           </p>
         )}
       </div>
+      {/* Pane-owned dialog: useEmployeeDialogLayer traps Tab/Escape and locks
+          body scroll while modal={false} keeps host dock tabs/alerts reachable. */}
       <Dialog
         open={dialogOpen}
         modal={false}

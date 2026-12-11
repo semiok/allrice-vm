@@ -252,7 +252,12 @@ export function sceneSelectionId(scene: SceneSelection) {
   return scene.personal ? scene.value.sceneId : scene.value.pin.sceneId;
 }
 
+const SCENE_CATALOG_STALE_MS = 60_000;
+const SCENE_CATALOG_RESOURCE = 'scene-catalog';
+
 type CachedSceneBundle = {
+  nativeThreadId?: string;
+  fetchedAt: number;
   instance: EmployeeInstance;
   details: EmployeeDetails;
   catalog: SceneCatalog;
@@ -263,7 +268,7 @@ type CachedSceneBundle = {
 export function useEmployeeSceneCatalog(input: Scope) {
   const inheritedScope = useOptionalWorkbenchQueryScope();
   const queryScope = input.queryScope ?? inheritedScope ?? undefined;
-  const catalogCacheKey = `scene-catalog:${input.nativeThreadId ?? 'legacy'}`;
+  const catalogCacheKey = SCENE_CATALOG_RESOURCE;
   const detailLru = useMemo(() => queryScope?.createLru(16), [queryScope]);
   const key = JSON.stringify([
     input.scopeId,
@@ -285,6 +290,7 @@ export function useEmployeeSceneCatalog(input: Scope) {
       const cached = queryScope.getData<CachedSceneBundle>(catalogCacheKey);
       if (
         cached &&
+        cached.nativeThreadId === input.nativeThreadId &&
         cached.instance.id === input.instanceId &&
         cached.instance.organizationId === input.organizationId &&
         cached.instance.workspaceId === input.workspaceId &&
@@ -402,6 +408,28 @@ export function useEmployeeSceneCatalog(input: Scope) {
     };
   }, [key, pending, input.ownerSignal]);
 
+  // Clear private scene catalog & detail state at 0ms when cross-module scope
+  // denial or login revocation aborts the WorkbenchQueryScope.
+  useEffect(() => {
+    if (!queryScope) return;
+    const onScopeAborted = () => {
+      directoryRead.current?.abort();
+      detailRead.current?.abort();
+      sourceRead.current?.abort();
+      detailLru?.clear();
+      setSelection({ key, loading: false });
+      setView({ key, loading: false, error: '当前会话已无权访问工作场景。' });
+    };
+    if (queryScope.signal.aborted) {
+      onScopeAborted();
+      return;
+    }
+    queryScope.signal.addEventListener('abort', onScopeAborted, { once: true });
+    return () => {
+      queryScope.signal.removeEventListener('abort', onScopeAborted);
+    };
+  }, [queryScope, key, detailLru]);
+
   function revoked(cause: unknown) {
     if (
       cause instanceof SceneSourceHttpError &&
@@ -440,6 +468,7 @@ export function useEmployeeSceneCatalog(input: Scope) {
   }
   async function load(fresh = false) {
     if (!available) return;
+    let backgroundRevalidate = false;
     if (
       !fresh &&
       queryScope &&
@@ -449,6 +478,7 @@ export function useEmployeeSceneCatalog(input: Scope) {
       const cached = queryScope.getData<CachedSceneBundle>(catalogCacheKey);
       if (
         cached &&
+        cached.nativeThreadId === input.nativeThreadId &&
         cached.instance.id === input.instanceId &&
         cached.instance.organizationId === input.organizationId &&
         cached.instance.workspaceId === input.workspaceId &&
@@ -463,17 +493,20 @@ export function useEmployeeSceneCatalog(input: Scope) {
           profile: cached.details.profile,
           catalog: cached.catalog,
         });
-        return;
+        if (Date.now() - cached.fetchedAt < SCENE_CATALOG_STALE_MS) return;
+        backgroundRevalidate = true;
       }
     }
     directoryRead.current?.abort();
     const controller = new AbortController();
     directoryRead.current = controller;
-    setView((previous) => ({
-      ...(!fresh && previous.key === key ? previous : { key }),
-      loading: true,
-      error: undefined,
-    }));
+    if (!backgroundRevalidate) {
+      setView((previous) => ({
+        ...(!fresh && previous.key === key ? previous : { key }),
+        loading: true,
+        error: undefined,
+      }));
+    }
     try {
       const read = async (url: string) => {
         try {
@@ -552,6 +585,8 @@ export function useEmployeeSceneCatalog(input: Scope) {
         if (queryScope && !queryScope.signal.aborted) {
           void queryScope
             .setData<CachedSceneBundle>(catalogCacheKey, {
+              nativeThreadId: input.nativeThreadId,
+              fetchedAt: Date.now(),
               instance,
               details,
               catalog,

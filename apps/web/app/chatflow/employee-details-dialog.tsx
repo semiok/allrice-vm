@@ -230,13 +230,19 @@ function EmployeeDetailsReader(
         throw new Error('Employee detail target changed');
       return next;
     };
+    let activeReadSignal: AbortSignal | undefined;
     const scopedRead: Promise<EmployeeDetails> =
       !props.organizationView && queryScope && !queryScope.signal.aborted
         ? (() => {
             const read = {
               resource: 'employee-details',
-              read: (scopeSignal: AbortSignal) =>
-                readCurrent(AbortSignal.any([scopeSignal, controller.signal])),
+              read: (scopeSignal: AbortSignal) => {
+                activeReadSignal = AbortSignal.any([
+                  scopeSignal,
+                  controller.signal,
+                ]);
+                return readCurrent(activeReadSignal);
+              },
               staleTime: 60_000,
             };
             return attempt > 0
@@ -256,6 +262,23 @@ function EmployeeDetailsReader(
       })
       .catch(async (cause: unknown) => {
         if (controller.signal.aborted) return;
+        const superseded =
+          !queryScope?.signal.aborted &&
+          (activeReadSignal?.aborted ||
+            (cause instanceof Error && cause.name === 'AbortError'));
+        if (superseded) {
+          const latest =
+            queryScope?.getData<EmployeeDetails>('employee-details');
+          if (
+            latest &&
+            latest.profile.instanceId === props.instanceId &&
+            (!props.employeeId ||
+              latest.content.employeeId === props.employeeId)
+          ) {
+            setResult({ attempt, data: latest });
+          }
+          return;
+        }
         if (
           !props.organizationView &&
           queryScope &&
@@ -501,8 +524,10 @@ function EmployeeDetailsReader(
       )
         throw Error('员工设置回执不匹配，请重新读取详情。');
       confirmed = 'recorded';
-      if (queryScope && !queryScope.signal.aborted)
+      if (queryScope && !queryScope.signal.aborted) {
         void queryScope.evict('employee-details').catch(() => {});
+        void queryScope.evict('scene-catalog').catch(() => {});
+      }
       if (!controller.signal.aborted) {
         props.onProfileUpdated?.(instance);
         refresh();

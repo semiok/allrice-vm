@@ -2187,6 +2187,84 @@ suite('installed native employee panels with synthetic business owner', () => {
       );
   });
 
+  it('keeps visited right-drawer panels mounted while hidden without extra fetches, updates live header badges, and disposes on session switch (CARBON-REVIEW Mandatory Tests #4 & #5)', async () => {
+    await page.setViewportSize({ width: 1440, height: 1000 });
+    await command('setTheme', 'light');
+    const entries = page.locator('[aria-label="工作台入口"]');
+    // Verify live EmployeePanelsHeader useSyncExternalStore updates on the same mounted DOM.
+    await entries
+      .getByRole('button', { name: '交付成果，5 项新增', exact: true })
+      .waitFor({ state: 'visible' });
+    await command('unknownFiles', true);
+    await entries
+      .getByRole('button', { name: '交付成果', exact: true })
+      .waitFor({ state: 'visible' });
+    await command('unknownFiles', false);
+    await entries
+      .getByRole('button', { name: '交付成果，5 项新增', exact: true })
+      .waitFor({ state: 'visible' });
+
+    // Visit files tab and tag its live DOM section.
+    await open('files');
+    const filesSection = body(page, 'files');
+    await filesSection.waitFor({ state: 'visible' });
+    await filesSection.evaluate((node) => {
+      node.setAttribute('data-keep-alive-probe', 'files-s0');
+    });
+    const deliverableReadsBefore = requests.filter((entry) =>
+      entry.url.includes('view=deliverables'),
+    ).length;
+
+    // Switch to materials tab: files section stays mounted inside a [hidden] wrapper
+    // and triggers ZERO extra deliverable fetches while hidden.
+    await open('materials');
+    const materialsSection = body(page, 'materials');
+    await materialsSection.waitFor({ state: 'visible' });
+    await materialsSection.evaluate((node) => {
+      node.setAttribute('data-keep-alive-probe', 'materials-s0');
+    });
+    const hiddenFiles = page.locator(
+      'section[aria-label="交付成果"][data-keep-alive-probe="files-s0"]',
+    );
+    expect(await hiddenFiles.count()).toBe(1);
+    expect(
+      await hiddenFiles.evaluate((node) => Boolean(node.closest('[hidden]'))),
+    ).toBe(true);
+    expect(
+      requests.filter((entry) => entry.url.includes('view=deliverables'))
+        .length,
+    ).toBe(deliverableReadsBefore);
+
+    // Switch back to files tab: the exact same DOM node becomes visible without remount.
+    await open('files');
+    await filesSection.waitFor({ state: 'visible' });
+    expect(await hiddenFiles.count()).toBe(1);
+    expect(
+      await hiddenFiles.evaluate((node) => Boolean(node.closest('[hidden]'))),
+    ).toBe(false);
+    const hiddenMaterials = page.locator(
+      'section[aria-label="企业资料"][data-keep-alive-probe="materials-s0"]',
+    );
+    expect(await hiddenMaterials.count()).toBe(1);
+    expect(
+      await hiddenMaterials.evaluate((node) =>
+        Boolean(node.closest('[hidden]')),
+      ),
+    ).toBe(true);
+
+    // Switching to another session disposes kept-alive DOM subtrees immediately.
+    await command('openSession', sessions[1]!);
+    await expect
+      .poll(
+        async () =>
+          (await page.locator('[data-keep-alive-probe="files-s0"]').count()) +
+          (await page
+            .locator('[data-keep-alive-probe="materials-s0"]')
+            .count()),
+      )
+      .toBe(0);
+  });
+
   it('keeps all native/runtime errors visible for the whole file', async () => {
     for (const observation of observations.values()) await observation.flush();
     const audit = network.audit();

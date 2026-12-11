@@ -18,6 +18,7 @@ import {
   employeeMemoryClient,
   MemoryAccessLost,
   MemoryClientError,
+  memoryReadFailed,
   memorySignInRequired,
   type MemoryWriteStore,
   type EmployeeMemorySourceReader,
@@ -177,6 +178,25 @@ function Manager(props: Props & { writes: MemoryWriteStore }) {
     clearDrafts();
     if (list.getSnapshot().accessRevision === revision) list.clear();
   }, [list, clearDrafts]);
+  useLayoutEffect(() => {
+    const scopeSignal = queryScope?.signal;
+    const lifeSignal = props.lifetimeSignal;
+    if (scopeSignal?.aborted || lifeSignal?.aborted) {
+      clearPrivate();
+      return;
+    }
+    const onRevoked = () => clearPrivate();
+    scopeSignal?.addEventListener('abort', onRevoked, { once: true });
+    if (lifeSignal && lifeSignal !== scopeSignal) {
+      lifeSignal.addEventListener('abort', onRevoked, { once: true });
+    }
+    return () => {
+      scopeSignal?.removeEventListener('abort', onRevoked);
+      if (lifeSignal && lifeSignal !== scopeSignal) {
+        lifeSignal.removeEventListener('abort', onRevoked);
+      }
+    };
+  }, [clearPrivate, props.lifetimeSignal, queryScope]);
   useLayoutEffect(
     () =>
       ownedDrafts.subscribeDrafts((change) => {
@@ -354,6 +374,10 @@ function Manager(props: Props & { writes: MemoryWriteStore }) {
       await load(undefined, { silent: false });
   }
   const signedOut = props.ownerSignal?.aborted === true;
+  const scopeRevoked =
+    signedOut ||
+    props.lifetimeSignal?.aborted === true ||
+    queryScope?.signal.aborted === true;
   return (
     <div
       role="region"
@@ -361,15 +385,15 @@ function Manager(props: Props & { writes: MemoryWriteStore }) {
       style={{ height: '100%', minHeight: 0 }}
     >
       <EmployeeMemorySidebar
-        targetKey={`${props.scopeId}/${props.workspaceId}/${props.instanceId}/${signedOut ? 'signed-out' : accessRevision}`}
+        targetKey={`${props.scopeId}/${props.workspaceId}/${props.instanceId}/${signedOut ? 'signed-out' : scopeRevoked ? 'revoked' : accessRevision}`}
         drafts={drafts}
-        active={!signedOut && props.active !== false && !recheckingAccess}
+        active={!scopeRevoked && props.active !== false && !recheckingAccess}
         employeeName={props.employeeName ?? 'AI 员工'}
         employeeColor={props.employeeColor}
-        rows={page && !signedOut ? [...page.pending, ...page.active] : []}
-        pendingTotal={signedOut ? undefined : page?.counts.pending}
+        rows={page && !scopeRevoked ? [...page.pending, ...page.active] : []}
+        pendingTotal={scopeRevoked ? undefined : page?.counts.pending}
         pendingPage={
-          !signedOut && page?.nextPendingCursor
+          !scopeRevoked && page?.nextPendingCursor
             ? {
                 loading: loadingMore || revalidating,
                 error: moreFailed,
@@ -379,11 +403,21 @@ function Manager(props: Props & { writes: MemoryWriteStore }) {
               }
             : undefined
         }
-        loading={!signedOut && (loading || (recheckingAccess && revalidating))}
+        loading={
+          !scopeRevoked && (loading || (recheckingAccess && revalidating))
+        }
         revalidating={revalidating}
-        error={signedOut ? memorySignInRequired : error}
+        error={
+          signedOut
+            ? memorySignInRequired
+            : scopeRevoked
+              ? error || memoryReadFailed
+              : error
+        }
         onReload={
-          signedOut ? undefined : () => void load(undefined, { silent: false })
+          scopeRevoked
+            ? undefined
+            : () => void load(undefined, { silent: false })
         }
         onReadSource={readSource}
         onReadDetail={async (row, signal) => {

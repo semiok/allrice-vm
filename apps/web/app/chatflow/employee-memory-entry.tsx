@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { EmployeeMemoryListSchema } from '@allrice/contracts';
 import { Button, useOptionalWorkbenchQueryScope } from '@allrice/ui/workbench';
 import { IconChevronRightOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives';
@@ -60,6 +60,7 @@ function MemoryEntry(props: Props) {
   });
   const [error, setError] = useState(false);
   const [revision, setRevision] = useState(0);
+  const fetchingRef = useRef(false);
   const encodedHeaders = JSON.stringify(
     Object.entries(props.headers).sort(([a], [b]) => a.localeCompare(b)),
   );
@@ -68,12 +69,19 @@ function MemoryEntry(props: Props) {
     [encodedHeaders],
   );
 
-  // Live-sync counts when the shared employee query scope updates memory-list
-  // (e.g. optimistic confirm/delete or background refresh).
+  // Live-sync counts when the shared employee query scope updates, evicts, or
+  // aborts memory-list (optimistic confirm/delete, background SWR, or denial).
   useEffect(() => {
-    if (!queryScope || queryScope.signal.aborted) return;
+    if (!queryScope) return;
+    if (queryScope.signal.aborted) {
+      setCounts(null);
+      return;
+    }
     const sync = () => {
-      if (queryScope.signal.aborted) return;
+      if (queryScope.signal.aborted) {
+        setCounts(null);
+        return;
+      }
       const next = readCachedCounts(
         queryScope.getData<MemoryList>('memory-list'),
         props.workspaceId,
@@ -82,10 +90,18 @@ function MemoryEntry(props: Props) {
       if (next) {
         setCounts(next);
         setError(false);
+      } else if (!fetchingRef.current) {
+        setCounts(null);
       }
     };
+    const onAbort = () => setCounts(null);
+    queryScope.signal.addEventListener('abort', onAbort, { once: true });
     sync();
-    return queryScope.subscribe(sync);
+    const unsubscribe = queryScope.subscribe(sync);
+    return () => {
+      unsubscribe();
+      queryScope.signal.removeEventListener('abort', onAbort);
+    };
   }, [queryScope, props.workspaceId, props.instanceId]);
 
   useEffect(() => {
@@ -118,17 +134,26 @@ function MemoryEntry(props: Props) {
         props.workspaceId,
         props.instanceId,
       );
-      if (cached && revision === 0) {
+      const cachedUpdatedAt = queryScope.getDataUpdatedAt('memory-list');
+      const cachedFresh =
+        cached !== null &&
+        cachedUpdatedAt !== undefined &&
+        Date.now() - cachedUpdatedAt < 60_000;
+      if (cachedFresh && revision === 0) {
         setCounts(cached);
         setError(false);
         return () => controller.abort();
       }
       setError(false);
       if (!cached) setCounts(null);
+      let activeReadSignal: AbortSignal | undefined;
+      fetchingRef.current = true;
       const read = {
         resource: 'memory-list',
-        read: (scopeSignal: AbortSignal) =>
-          fetchPage(AbortSignal.any([scopeSignal, controller.signal])),
+        read: (scopeSignal: AbortSignal) => {
+          activeReadSignal = AbortSignal.any([scopeSignal, controller.signal]);
+          return fetchPage(activeReadSignal);
+        },
         staleTime: 60_000,
       };
       const run: Promise<MemoryList> =
@@ -146,6 +171,25 @@ function MemoryEntry(props: Props) {
             });
         })
         .catch((cause: unknown) => {
+          if (controller.signal.aborted) return;
+          if (queryScope.signal.aborted) {
+            setCounts(null);
+            setError(true);
+            return;
+          }
+          const superseded =
+            activeReadSignal?.aborted ||
+            (cause instanceof Error && cause.name === 'AbortError');
+          if (superseded) {
+            const latest = readCachedCounts(
+              queryScope.getData<MemoryList>('memory-list'),
+              props.workspaceId,
+              props.instanceId,
+            );
+            setCounts(latest);
+            setError(false);
+            return;
+          }
           if (
             cause instanceof Error &&
             'status' in cause &&
@@ -154,12 +198,16 @@ function MemoryEntry(props: Props) {
             void queryScope.evict('memory-list').catch(() => {});
             if (cause.status === 401) props.onAuthenticationRequired?.();
           }
-          if (!controller.signal.aborted) {
-            setCounts(null);
-            setError(true);
-          }
+          setCounts(null);
+          setError(true);
+        })
+        .finally(() => {
+          fetchingRef.current = false;
         });
-      return () => controller.abort();
+      return () => {
+        fetchingRef.current = false;
+        controller.abort();
+      };
     }
 
     setCounts(null);

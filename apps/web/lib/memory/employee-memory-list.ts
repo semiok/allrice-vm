@@ -35,18 +35,27 @@ export function createEmployeeMemoryList(
   const freshnessMs =
     options?.staleTimeMs ??
     (queryScope ? scopedFreshnessMs : defaultFreshnessMs);
+  const abortedOnStart = Boolean(owner?.aborted || queryScope?.signal.aborted);
   const initialCached =
-    queryScope && !queryScope.signal.aborted
+    !abortedOnStart && queryScope
       ? queryScope.getData<MemoryList>('memory-list')
       : undefined;
+  const cachedUpdatedAt =
+    initialCached && queryScope
+      ? queryScope.getDataUpdatedAt('memory-list')
+      : undefined;
+  const cachedAgeMs =
+    cachedUpdatedAt !== undefined
+      ? Math.max(0, Date.now() - cachedUpdatedAt)
+      : Infinity;
   let snapshot: Snapshot = {
     page: initialCached ?? null,
-    loading: !initialCached,
+    loading: !abortedOnStart && !initialCached,
     revalidating: false,
     recheckingAccess: false,
     loadingMore: false,
     moreFailed: false,
-    error: '',
+    error: abortedOnStart ? memoryReadFailed : '',
     accessRevision: 0,
   };
   let pending:
@@ -58,8 +67,11 @@ export function createEmployeeMemoryList(
         writeEpoch: number;
       }
     | undefined;
-  let readAt = initialCached ? performance.now() : -Infinity;
-  let headStartedAt = initialCached ? performance.now() : -Infinity;
+  let readAt =
+    initialCached && Number.isFinite(cachedAgeMs)
+      ? performance.now() - cachedAgeMs
+      : -Infinity;
+  let headStartedAt = readAt;
   let headRevision = 0;
   let writeEpoch = 0;
   let turnRevision = 0;
@@ -94,6 +106,12 @@ export function createEmployeeMemoryList(
       error: memoryReadFailed,
       accessRevision: snapshot.accessRevision + 1,
     });
+  }
+  if (!abortedOnStart) {
+    owner?.addEventListener('abort', clear, { once: true });
+    if (queryScope && queryScope.signal !== owner) {
+      queryScope.signal.addEventListener('abort', clear, { once: true });
+    }
   }
   function hidePage() {
     update({

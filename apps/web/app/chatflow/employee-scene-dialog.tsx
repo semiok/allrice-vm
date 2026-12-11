@@ -93,6 +93,8 @@ function SceneLayer(props: {
       </section>
     ) : null;
   }
+  // Scene dialog: useEmployeeDialogLayer traps Tab/Escape and locks body
+  // scroll while modal={false} keeps host composer/dock regions reachable.
   return (
     <Dialog
       open={props.open}
