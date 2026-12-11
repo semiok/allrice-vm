@@ -1,0 +1,59 @@
+---
+name: mat-qe-dft-convergence
+description: "用 Quantum ESPRESSO (pw.x) 执行平面波 DFT 截断能与 k 点网格独立收敛测试及基础 SCF/弛豫计算，固定赝势摘要并交付标准计算包。"
+metadata:
+  displayName: "Quantum ESPRESSO DFT 收敛与基础算例"
+  version: "1.0.0"
+  matId: "MAT01"
+  packId: "materials-science-phase1"
+  deliverableType: "research-computation-bundle"
+  memoryTierMiB: 4096
+---
+
+# Quantum ESPRESSO DFT 收敛与基础算例（MAT01）
+
+本技能基于 Quantum ESPRESSO（`pw.x`）执行可审计、可复现的平面波第一性原理（DFT）截断能（`ecutwfc` / `ecutrho`）与 k 点网格独立收敛扫描，以及基础单点 SCF 与结构弛豫（`relax` / `vc-relax`）。
+
+## 科学工作流与关键守则
+
+1. **赝势显式锁定与单位自检。** 必须在清单中记录每个元素 UPF 文件的精确文件名、泛函（如 PBE/PBEsol）、系列版本（如 SSSP 1.3 Efficiency/Precision 或 PseudoDojo）及 SHA-256。严禁混淆单位：QE 内部能量与截断用 **Ry**（$1\text{ Ry} = 13.605693122994\text{ eV}$），`degauss` 展宽用 **Ry**（例如 `0.005 Ry ≈ 0.068 eV`，误填 eV 数值会导致展宽放大 ~14 倍），长度默认 bohr（卡片声明 `{angstrom}` 或 `{alat}` 时以声明为准）。
+2. **USPP/PAW 必须显式设置 `ecutrho`。** 模守恒赝势（NC）默认 `ecutrho = 4 × ecutwfc`；超软赝势（USPP）或 PAW **必须**显式设定 `ecutrho = 8–12 × ecutwfc`，否则会出现无报错的静默能量与受力错误。
+3. **截断能与 k 点独立单变量扫描。**
+   - 先固定较密 k 网格（如 Si 原胞 `4×4×4`，FCC 立方半导体使用 Monkhorst-Pack 偏移 `1 1 1` 以加速布里渊区收敛；六方/三角晶系如石墨烯须坚持 `0 0 0` $\Gamma$ 居中），逐步提高 `ecutwfc`（如 `24, 30, 36, 40, 48, 50 Ry`），计算相邻档位每原子总能差 $|\Delta E / N_{\text{atom}}|$（eV/atom）及受力/应力差；
+   - 再固定已收敛截断能，独立加密 k 网格（如 `2×2×2, 4×4×4, 6×6×6, 8×8×8`）；
+   - 以明确阈值（默认每原子 `5 meV`，声子/高精度力学收紧至 `1 meV`）给出逐点判定；若区间内未达标必须如实标注 `converged: false`，严禁虚报收敛。
+4. **独立 `prefix` 与终止核验。** 每次扫描必须使用独立 `prefix`（或 `disk_io='none'`）避免覆盖 `.save/` 波函数目录；仅当输出同时包含 `convergence has been achieved`、`!` 总能行与 `JOB DONE.` 且进程退出码为 0 时记为成功。`vc-relax` 完成后必须追加一次固定晶胞 `scf` 重算能量与应力。
+5. **非收敛排错边界。** 若 SCF 震荡，可适度降低 `mixing_beta`（`0.5 → 0.2`）、调大 `electron_maxstep` 或金属体系改用 Methfessel-Paxton (`mp`) 展宽；禁止通过放宽 `conv_thr` 掩盖不收敛。
+
+## AllRice 运行环境与资源适配
+
+- **环境激活路径（`role: 'env'`，`ro,nosuid,nodev`）**：
+  - 4.2 正式挂载点：`/opt/science/chem-qe/bin/pw.x`（预装 `conda-forge` Quantum ESPRESSO `7.5+`、Wannier90 及配套 Python 后处理环境；注意 Ubuntu 24.04 系统源 `quantum-espresso 6.7` 在 ARM64 上因 `_FORTIFY_SOURCE=3` 存在 `__snprintf_chk` 读赝势崩溃，必须使用 `conda-forge` 7.5+ 封盘构建）。
+  - 兼容当前只读测试盘前缀：`/opt/allrice/science/envs/chem/test-native-20261130/qe/bin/pw.x`。
+  - 禁止在运行时下载或编译赝势/求解器。
+- **参考数据路径（`role: 'data'`，`ro,noexec,nosuid,nodev`）**：
+  - 4.2 正式挂载点：`/opt/refdata/materials-sssp`（已验封 SSSP Efficiency/Precision UPF 赝势库，如 `sssp/efficiency/Si.pbe-n-rrkjus_psl.1.0.0.UPF`）与 `/opt/refdata/materials-crystals`。
+  - 兼容当前只读测试盘前缀：`/opt/refdata/materials/sssp/efficiency/`。
+  - 计算 `outdir` 仅指向当前任务可写目录，绝不写入 `/opt/refdata/`。
+- **推荐线程数与内存档位（4 GiB vs 8 GiB）**：
+
+| 档位 | 适用规模 | 推荐环境变量与并行参数 | 进程/内存护栏 |
+| --- | --- | --- | --- |
+| **4 GiB（标准单胞/小收敛档）** | 2–12 原子原胞/小常规胞、`ecutwfc ≤ 60 Ry`、单步 SCF 与独立收敛扫描 | `OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1`（单进程 `pw.x` 或 `mpirun -np 2` 且 `OMP_NUM_THREADS=1`） | 严禁同时设置高 MPI 进程数与高 `OMP_NUM_THREADS` 导致线程超订与内存倍增 |
+| **8 GiB（中重档）** | 12–48 原子超胞、中等 k 网格、`vc-relax`、金属体系高展宽/自旋极化（`nspin=2`） | `OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1`，必要时启用 k 点池并行 `mpirun -np 2 pw.x -npool 2` | cgroup `memory.high` 触发前优先设 `disk_io='none'`（仅 SCF）或收敛后清理大 `wfc*.dat` |
+
+- **长计算提示与算力接力**：
+  - 小原胞收敛扫描在 ARM64 CPU 通常耗时 10–120 秒；若超胞弛豫、密 k 网格 DOS/能带或 `ph.x` DFPT 声子预计超过 20 分钟，受管任务具备 A3 闲置停机豁免，但须逐点独立落盘 JSON/CSV 以便中断续跑。
+  - 超过 48 原子超胞、HSE06 杂化泛函或生产级声子/NEB 任务，必须提示用户切换 8 GiB 临时档或通过已授权 SSH/HPC 算力接力运行，远端回传完整 `.in`/`.out`/UPF SHA-256 校验后再封装入包。
+- **标准化交付包与渲染规范**：
+  - 交付对象类型为 `research-computation-bundle`，完整契约见 [交付契约](references/delivery-contract.md)。
+  - 必须产出 `manifest.json`、`environment/lock.json`、`checks/receipt.json`、`results/metrics.json`、`results/convergence.csv`、`results/convergence_curves.svg`（双联图：截断能收敛曲线 + k 点收敛曲线，标注阈值线与单位 eV/atom）及 `results/report.md`。
+  - 随包提供只读可复现基准脚本 [基准脚本](scripts/benchmark.py)。
+
+## 上游来源与许可
+
+- **上游作者与仓库**：Seifallah Elfetni / `deep-matter-chem-skills` contributors，`https://github.com/SFETNI/Deep-Matter-Chem-Skills`
+- **固定提交 SHA**：`0a3ad100a791b8e34facb423e4514a1ba4bd027f`
+- **上游文件**：`skills/electronic-structure/quantum-espresso/SKILL.md`（SHA-256: `20326cf47c9808bdd671ea8fad1f4e0d3458c3612099c835bfa71f2db8495ce9`）
+- **许可证**：`MIT`（详见随包 [原版许可](references/LICENSE.upstream.txt) 与 [上游原文](references/upstream.md)）
+- **AllRice 适配修改说明**：重构 frontmatter 以符合 DSH `FileSystemSkillProvider` 合同（补齐 `description` 与 `metadata`）；绑定 AllRice Linux ARM64 `/opt/science/chem-qe` 与 `/opt/refdata/materials-sssp` 只读盘、4G/8G 线程内存档位、A3 长任务与 SSH 算力接力边界及 `research-computation-bundle` 交付契约。

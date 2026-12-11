@@ -1,0 +1,966 @@
+{
+  "schemaVersion": 1,
+  "packId": "materials-science-phase1",
+  "version": "1.0.0",
+  "industryId": "materials-science",
+  "status": "standalone-skill-pack-pending-vm-base-registration",
+  "platform": "linux/arm64",
+  "vm": {
+    "defaultMemoryMiB": 4096,
+    "heavyMemoryMiB": 8192,
+    "readOnlyVolumes": [
+      {
+        "artifactId": "materials-crystal",
+        "role": "env",
+        "guestMount": "/opt/science/materials-crystal",
+        "mode": "ro,nosuid,nodev"
+      },
+      {
+        "artifactId": "chem-qe",
+        "role": "env",
+        "guestMount": "/opt/science/chem-qe",
+        "mode": "ro,nosuid,nodev"
+      },
+      {
+        "artifactId": "chem-lammps",
+        "role": "env",
+        "guestMount": "/opt/science/chem-lammps",
+        "mode": "ro,nosuid,nodev"
+      },
+      {
+        "artifactId": "chem-mlip-cpu",
+        "role": "env",
+        "guestMount": "/opt/science/chem-mlip-cpu",
+        "mode": "ro,nosuid,nodev"
+      },
+      {
+        "artifactId": "materials-diffraction",
+        "role": "env",
+        "guestMount": "/opt/science/materials-diffraction",
+        "mode": "ro,nosuid,nodev"
+      },
+      {
+        "artifactId": "materials-phase-equilibrium",
+        "role": "env",
+        "guestMount": "/opt/science/materials-phase-equilibrium",
+        "mode": "ro,nosuid,nodev"
+      },
+      {
+        "artifactId": "materials-cod-query",
+        "role": "env",
+        "guestMount": "/opt/science/materials-cod-query",
+        "mode": "ro,nosuid,nodev"
+      },
+      {
+        "artifactId": "materials-spectra",
+        "role": "env",
+        "guestMount": "/opt/science/materials-spectra",
+        "mode": "ro,nosuid,nodev"
+      },
+      {
+        "artifactId": "materials-eis",
+        "role": "env",
+        "guestMount": "/opt/science/materials-eis",
+        "mode": "ro,nosuid,nodev"
+      },
+      {
+        "artifactId": "materials-crystals",
+        "role": "data",
+        "guestMount": "/opt/refdata/materials-crystals",
+        "mode": "ro,noexec,nosuid,nodev"
+      },
+      {
+        "artifactId": "materials-sssp",
+        "role": "data",
+        "guestMount": "/opt/refdata/materials-sssp",
+        "mode": "ro,noexec,nosuid,nodev"
+      },
+      {
+        "artifactId": "chem-eam",
+        "role": "data",
+        "guestMount": "/opt/refdata/chem-eam",
+        "mode": "ro,noexec,nosuid,nodev"
+      },
+      {
+        "artifactId": "materials-phase1-models",
+        "role": "data",
+        "guestMount": "/opt/refdata/materials-phase1-models",
+        "mode": "ro,noexec,nosuid,nodev"
+      },
+      {
+        "artifactId": "materials-powder-xrd",
+        "role": "data",
+        "guestMount": "/opt/refdata/materials-powder-xrd",
+        "mode": "ro,noexec,nosuid,nodev"
+      },
+      {
+        "artifactId": "materials-tdb",
+        "role": "data",
+        "guestMount": "/opt/refdata/materials-tdb",
+        "mode": "ro,noexec,nosuid,nodev"
+      },
+      {
+        "artifactId": "materials-cod",
+        "role": "data",
+        "guestMount": "/opt/refdata/materials-cod",
+        "mode": "ro,noexec,nosuid,nodev"
+      },
+      {
+        "artifactId": "materials-oqmd",
+        "role": "data",
+        "guestMount": "/opt/refdata/materials-oqmd",
+        "mode": "ro,noexec,nosuid,nodev"
+      },
+      {
+        "artifactId": "materials-alexandria",
+        "role": "data",
+        "guestMount": "/opt/refdata/materials-alexandria",
+        "mode": "ro,noexec,nosuid,nodev"
+      },
+      {
+        "artifactId": "materials-raman-sers",
+        "role": "data",
+        "guestMount": "/opt/refdata/materials-raman-sers",
+        "mode": "ro,noexec,nosuid,nodev"
+      },
+      {
+        "artifactId": "materials",
+        "role": "data",
+        "guestMount": "/opt/refdata/materials",
+        "mode": "ro,noexec,nosuid,nodev"
+      },
+      {
+        "artifactId": "materials-characterization",
+        "role": "data",
+        "guestMount": "/opt/refdata/materials-characterization",
+        "mode": "ro,noexec,nosuid,nodev"
+      },
+      {
+        "artifactId": "materials-eis-example",
+        "role": "data",
+        "guestMount": "/opt/refdata/materials-eis-example",
+        "mode": "ro,noexec,nosuid,nodev"
+      }
+    ]
+  },
+  "deliverableTypes": [
+    {
+      "id": "research-computation-bundle",
+      "mediaTypes": [
+        "application/zip",
+        "image/svg+xml",
+        "image/png",
+        "application/pdf"
+      ]
+    },
+    {
+      "id": "research-characterization-bundle",
+      "mediaTypes": [
+        "application/zip",
+        "image/svg+xml",
+        "image/png",
+        "application/pdf"
+      ]
+    }
+  ],
+  "skills": [
+    {
+      "id": "f3d95b59-3ea9-5375-aff0-3c80f683fdbe",
+      "name": "mat-ase-structures",
+      "matIds": [
+        "MAT12"
+      ],
+      "title": "ASE 结构格式与超胞变换",
+      "shortDescription": "用 ASE 构建、转换与校验晶体/超胞/表面原子结构，核对 CIF 与扩展 XYZ 往返一致性、晶格矩阵、周期边界条件与丢失字段，交付可复现计算包。",
+      "version": "1.0.0",
+      "category": "晶体建模与预处理",
+      "tags": [
+        "ASE",
+        "CIF",
+        "extxyz",
+        "超胞"
+      ],
+      "deliverableType": "research-computation-bundle",
+      "directory": "skills/industry/materials-phase1/mat-ase-structures",
+      "sourceChecksum": "sha256:a3568ecafe738b114787f061a99c9861697c16cfb4f0f176c488a9f64dbff804",
+      "contentChecksum": "sha256:d46621a492ac0f3bab9d01e2107942feba09e3ed9199f16fc91ff6fe22d5be1c",
+      "resources": [
+        {
+          "path": "references/LICENSE.upstream.txt",
+          "bytes": 1069,
+          "checksum": "sha256:6eed3bfda4d8be702095696560789717f6b66bf35f7ba908e443be63129deeaa"
+        },
+        {
+          "path": "references/delivery-contract.md",
+          "bytes": 3046,
+          "checksum": "sha256:8067ac34e6544df73281a9cebe4f437f3447595aaa74bd0e42329ed48627f9d2"
+        },
+        {
+          "path": "references/upstream.md",
+          "bytes": 10517,
+          "checksum": "sha256:7c42a3880348ea2625322c053e1418260db1584cc9148927ccbc5ef6896a7b47"
+        },
+        {
+          "path": "scripts/benchmark.py",
+          "bytes": 12446,
+          "checksum": "sha256:31dc7f703208d5cfd521bd6cb7b471ca37b51adbb8e88e8ad497044fe912045d"
+        }
+      ],
+      "requirements": {
+        "envArtifactId": "materials-crystal",
+        "envMount": "/opt/science/materials-crystal",
+        "m5TestEnvPrefix": "/opt/allrice/science/envs/materials/test-crystal-20261130/crystal",
+        "refdataMounts": [
+          "/opt/refdata/materials-crystals",
+          "/opt/refdata/materials-cod"
+        ],
+        "recommendedMemoryMiB": 4096,
+        "heavyMemoryMiB": 8192,
+        "recommendedThreads": {
+          "4GiB": 1,
+          "8GiB": 2
+        }
+      },
+      "exampleTask": "把硅 CIF 转为扩展 XYZ，构建 2×2×1 超胞，反向读回并核对格矢、原子数、周期性与丢失字段，交付计算包。",
+      "upstreams": [
+        {
+          "author": "John Kitchin",
+          "repo": "https://github.com/jkitchin/skillz",
+          "commitSha": "4775feec8c945ab6337103ff1606e46c533de14c",
+          "skillPath": "skills/programming/python-ase/SKILL.md",
+          "license": "MIT",
+          "licenseUrl": "https://github.com/jkitchin/skillz/blob/4775feec8c945ab6337103ff1606e46c533de14c/LICENSE",
+          "bundledUpstream": "references/upstream.md",
+          "bundledLicense": "references/LICENSE.upstream.txt",
+          "upstreamSha256": "sha256:7c42a3880348ea2625322c053e1418260db1584cc9148927ccbc5ef6896a7b47"
+        }
+      ]
+    },
+    {
+      "id": "e882b6f5-0c90-5ac3-91b9-764daf7f926e",
+      "name": "mat-pymatgen-analysis",
+      "matIds": [
+        "MAT11"
+      ],
+      "title": "pymatgen 晶体结构与性质分析",
+      "shortDescription": "用 pymatgen 完成晶体结构校验、对称性容差扫描、原胞/常规胞标准化、StructureMatcher 对齐与局域配位/相图分析，交付可追溯计算包。",
+      "version": "1.0.0",
+      "category": "晶体建模与预处理",
+      "tags": [
+        "pymatgen",
+        "空间群",
+        "StructureMatcher",
+        "标准化"
+      ],
+      "deliverableType": "research-computation-bundle",
+      "directory": "skills/industry/materials-phase1/mat-pymatgen-analysis",
+      "sourceChecksum": "sha256:f47ad3448097b88c1d6f935656f518eafacc7e57b2c3326e663868a0dd073934",
+      "contentChecksum": "sha256:15535a44067a99550d5ecd03a864196893bec7149b6bc0eaac2a3a3a9eabe369",
+      "resources": [
+        {
+          "path": "references/LICENSE.upstream.txt",
+          "bytes": 1068,
+          "checksum": "sha256:09b02a3c9df3053c55531d503357a9c7cde275970e6c3ceaa1ddf5f0e90b40c1"
+        },
+        {
+          "path": "references/delivery-contract.md",
+          "bytes": 2800,
+          "checksum": "sha256:5cfcb205a1ae67b634d2dfbf1b6d6dbea809b871f151ea2d2b37cbda3199b664"
+        },
+        {
+          "path": "references/upstream.md",
+          "bytes": 18295,
+          "checksum": "sha256:4a106d7682cd9881765700d534cb419458ba407935a59168547da1ae6ea4b6b1"
+        },
+        {
+          "path": "scripts/benchmark.py",
+          "bytes": 11913,
+          "checksum": "sha256:c11941b707ce0d0c32625ddbc02c4dffb21d3daf1e00bf9e8abe51b01646bc2e"
+        }
+      ],
+      "requirements": {
+        "envArtifactId": "materials-crystal",
+        "envMount": "/opt/science/materials-crystal",
+        "m5TestEnvPrefix": "/opt/allrice/science/envs/materials/test-crystal-20261130/crystal",
+        "refdataMounts": [
+          "/opt/refdata/materials-crystals",
+          "/opt/refdata/materials-cod"
+        ],
+        "recommendedMemoryMiB": 4096,
+        "heavyMemoryMiB": 8192,
+        "recommendedThreads": {
+          "4GiB": 1,
+          "8GiB": 2
+        }
+      },
+      "exampleTask": "读取同一 NaCl 结构的原胞与常规胞两种表示，扫描对称性容差并执行 StructureMatcher 对齐，输出标准化 CIF 与计算包。",
+      "upstreams": [
+        {
+          "author": "K-Dense Inc.",
+          "repo": "https://github.com/K-Dense-AI/scientific-agent-skills",
+          "commitSha": "c21d13b3cc2894680229ba9959a53281acb9200e",
+          "skillPath": "skills/pymatgen/SKILL.md",
+          "license": "MIT",
+          "licenseUrl": "https://github.com/K-Dense-AI/scientific-agent-skills/blob/c21d13b3cc2894680229ba9959a53281acb9200e/LICENSE.md",
+          "bundledUpstream": "references/upstream.md",
+          "bundledLicense": "references/LICENSE.upstream.txt",
+          "upstreamSha256": "sha256:4a106d7682cd9881765700d534cb419458ba407935a59168547da1ae6ea4b6b1"
+        }
+      ]
+    },
+    {
+      "id": "36765408-9b97-575c-95ab-efbd6ccb307f",
+      "name": "mat-qe-dft-convergence",
+      "matIds": [
+        "MAT01"
+      ],
+      "title": "Quantum ESPRESSO DFT 收敛与基础算例",
+      "shortDescription": "用 Quantum ESPRESSO (pw.x) 执行平面波 DFT 截断能与 k 点网格独立收敛测试及基础 SCF/弛豫计算，固定赝势摘要并交付标准计算包。",
+      "version": "1.0.0",
+      "category": "第一性原理计算",
+      "tags": [
+        "Quantum ESPRESSO",
+        "DFT",
+        "截断能",
+        "k点收敛"
+      ],
+      "deliverableType": "research-computation-bundle",
+      "directory": "skills/industry/materials-phase1/mat-qe-dft-convergence",
+      "sourceChecksum": "sha256:898a49c1206854160c20e2ce13f6bbab251aa6884b5e681ff22bf212d031aeff",
+      "contentChecksum": "sha256:13512b066c63be2b1b68237bc240f6c0c6180590bb529dce4690154a6450d3b8",
+      "resources": [
+        {
+          "path": "references/LICENSE.upstream.txt",
+          "bytes": 1093,
+          "checksum": "sha256:8eca4f879a5eebb152272a5f8d0fa1cb27366555629ac9785e4bb402335c3bf9"
+        },
+        {
+          "path": "references/delivery-contract.md",
+          "bytes": 2893,
+          "checksum": "sha256:e588d622e390714745a8f5cba3731e2dab4098f9c00529ee836005fad89e7c19"
+        },
+        {
+          "path": "references/upstream.md",
+          "bytes": 31276,
+          "checksum": "sha256:20326cf47c9808bdd671ea8fad1f4e0d3458c3612099c835bfa71f2db8495ce9"
+        },
+        {
+          "path": "scripts/benchmark.py",
+          "bytes": 13429,
+          "checksum": "sha256:f851e3f37310cf6617447219448e2de7a90b7e2e8779699f864cc39ee57a71dc"
+        }
+      ],
+      "requirements": {
+        "envArtifactId": "chem-qe",
+        "envMount": "/opt/science/chem-qe",
+        "m5TestEnvPrefix": "/opt/allrice/science/envs/chem/test-native-20261130/qe",
+        "refdataMounts": [
+          "/opt/refdata/materials-sssp",
+          "/opt/refdata/materials-crystals"
+        ],
+        "recommendedMemoryMiB": 4096,
+        "heavyMemoryMiB": 8192,
+        "recommendedThreads": {
+          "4GiB": 2,
+          "8GiB": 2
+        }
+      },
+      "exampleTask": "用固定 SSSP Si PBE 赝势对硅原胞分别独立扫描截断能（24/36/48 Ry）与 k 网格（2×2×2 到 6×6×6），按 5 meV/atom 阈值验收并交付计算包。",
+      "upstreams": [
+        {
+          "author": "Seifallah Elfetni / deep-matter-chem-skills contributors",
+          "repo": "https://github.com/SFETNI/Deep-Matter-Chem-Skills",
+          "commitSha": "0a3ad100a791b8e34facb423e4514a1ba4bd027f",
+          "skillPath": "skills/electronic-structure/quantum-espresso/SKILL.md",
+          "license": "MIT",
+          "licenseUrl": "https://github.com/SFETNI/Deep-Matter-Chem-Skills/blob/0a3ad100a791b8e34facb423e4514a1ba4bd027f/LICENSE",
+          "bundledUpstream": "references/upstream.md",
+          "bundledLicense": "references/LICENSE.upstream.txt",
+          "upstreamSha256": "sha256:20326cf47c9808bdd671ea8fad1f4e0d3458c3612099c835bfa71f2db8495ce9"
+        }
+      ]
+    },
+    {
+      "id": "b5d19462-265c-55b7-a953-e31978be53c7",
+      "name": "mat-lammps-elastic-md",
+      "matIds": [
+        "MAT05"
+      ],
+      "title": "LAMMPS 分子动力学与弹性模拟",
+      "shortDescription": "用 LAMMPS 执行经典分子动力学与准静态弹性/体积模量模拟，核对单位制、力场摘要、应力-应变与能量曲率交叉验证，交付标准计算包。",
+      "version": "1.0.0",
+      "category": "分子动力学与力学",
+      "tags": [
+        "LAMMPS",
+        "EAM",
+        "体积模量",
+        "分子动力学"
+      ],
+      "deliverableType": "research-computation-bundle",
+      "directory": "skills/industry/materials-phase1/mat-lammps-elastic-md",
+      "sourceChecksum": "sha256:0f64d5caa417b88af5d0718484e224f1e74ab781c0fa6e11b2738a2688eb8e0f",
+      "contentChecksum": "sha256:441e2ac51d73c2ece3d706b4240da8e7ae60cd56c9ab5188a6e0a97e78e65647",
+      "resources": [
+        {
+          "path": "references/LICENSE.upstream.txt",
+          "bytes": 1093,
+          "checksum": "sha256:8eca4f879a5eebb152272a5f8d0fa1cb27366555629ac9785e4bb402335c3bf9"
+        },
+        {
+          "path": "references/delivery-contract.md",
+          "bytes": 2780,
+          "checksum": "sha256:ce97186e58f50b62f2ee919f66440f49d28c2b2cc31e721a7a89cd179e5f9503"
+        },
+        {
+          "path": "references/upstream.md",
+          "bytes": 33337,
+          "checksum": "sha256:4e37dd96f66730fbe0be7fef352d2d03ec5daa31736801a63eae9f6bc8b471b0"
+        },
+        {
+          "path": "scripts/benchmark.py",
+          "bytes": 13795,
+          "checksum": "sha256:ec048678679d4d71193ad85d72b13acf427a268eafca3dd0415235e80342b0dd"
+        }
+      ],
+      "requirements": {
+        "envArtifactId": "chem-lammps",
+        "envMount": "/opt/science/chem-lammps",
+        "m5TestEnvPrefix": "/opt/allrice/science/envs/chem/test-native-20261130/lammps",
+        "refdataMounts": [
+          "/opt/refdata/chem-eam",
+          "/opt/refdata/materials-crystals"
+        ],
+        "recommendedMemoryMiB": 4096,
+        "heavyMemoryMiB": 8192,
+        "recommendedThreads": {
+          "4GiB": 2,
+          "8GiB": 4
+        }
+      },
+      "exampleTask": "用固定 Al EAM 势对 108 原子 FCC 铝超胞施加 ±2% 体积应变，分别从压力斜率与势能曲率交叉复算体积模量并交付计算包。",
+      "upstreams": [
+        {
+          "author": "Seifallah Elfetni / deep-matter-chem-skills contributors",
+          "repo": "https://github.com/SFETNI/Deep-Matter-Chem-Skills",
+          "commitSha": "0a3ad100a791b8e34facb423e4514a1ba4bd027f",
+          "skillPath": "skills/atomistic-md/lammps-workflow/SKILL.md",
+          "license": "MIT",
+          "licenseUrl": "https://github.com/SFETNI/Deep-Matter-Chem-Skills/blob/0a3ad100a791b8e34facb423e4514a1ba4bd027f/LICENSE",
+          "bundledUpstream": "references/upstream.md",
+          "bundledLicense": "references/LICENSE.upstream.txt",
+          "upstreamSha256": "sha256:4e37dd96f66730fbe0be7fef352d2d03ec5daa31736801a63eae9f6bc8b471b0"
+        }
+      ],
+      "excludedUpstreams": [
+        {
+          "repo": "https://github.com/JCLiuGroup/AI-Computational-Chemist",
+          "commitSha": "e27b555ecfee3a7b66472c19c93b01ad0a1ccae1",
+          "license": "CC-BY-NC-4.0",
+          "reason": "Non-commercial license violates MET-301 commercial-permissive (MIT/Apache/LGPL) policy; zero text copied."
+        }
+      ]
+    },
+    {
+      "id": "fe2486c1-2552-532f-a303-7a33275c37ec",
+      "name": "mat-mlip-mace-chgnet",
+      "matIds": [
+        "MAT08",
+        "MAT10"
+      ],
+      "title": "机器学习原子势推断与松弛（MACE / CHGNet）",
+      "shortDescription": "在 Linux ARM64 CPU 上用 MACE-MP-0 与 CHGNet 执行通用机器学习原子势能量/受力/应力推断、微调规范检查及受限步数晶体结构松弛，交付标准计算包。",
+      "version": "1.0.0",
+      "category": "机器学习原子势",
+      "tags": [
+        "MACE",
+        "CHGNet",
+        "MLIP",
+        "结构松弛"
+      ],
+      "deliverableType": "research-computation-bundle",
+      "directory": "skills/industry/materials-phase1/mat-mlip-mace-chgnet",
+      "sourceChecksum": "sha256:77541c835e405d8ff2601e578be09e8f275e182b823d752022617f780b386c81",
+      "contentChecksum": "sha256:58499fc6153e7c955b9806d8242740cbc23bb0d9068a921bf4448fc51c3f4195",
+      "resources": [
+        {
+          "path": "references/LICENSE.chgnet.txt",
+          "bytes": 11357,
+          "checksum": "sha256:c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+        },
+        {
+          "path": "references/LICENSE.mace.txt",
+          "bytes": 1067,
+          "checksum": "sha256:9b2328c5b4db3992940035283da40649f16bb8885a47b688314ab358cfafff19"
+        },
+        {
+          "path": "references/delivery-contract.md",
+          "bytes": 2872,
+          "checksum": "sha256:4a1b735e7579e13ffa26fbd148475b7c41aa9348d5e37fb6abde6cdb23bd88aa"
+        },
+        {
+          "path": "references/upstream-chgnet.md",
+          "bytes": 9327,
+          "checksum": "sha256:b1d7fc174553b5eec1e2f1fe5ce9f99c39274214b397608c87e0a81fd29c076a"
+        },
+        {
+          "path": "references/upstream-mace.md",
+          "bytes": 10328,
+          "checksum": "sha256:a3ba3fb46441744ae7ca5412f3d2fbeb326837e293990e04d872c9bea65af441"
+        },
+        {
+          "path": "scripts/benchmark.py",
+          "bytes": 16157,
+          "checksum": "sha256:562bae79e022858dc7714ef929384dad0b64115c81279abc61b8bf3767f30b60"
+        }
+      ],
+      "requirements": {
+        "envArtifactId": "chem-mlip-cpu",
+        "envMount": "/opt/science/chem-mlip-cpu",
+        "m5TestEnvPrefix": "/opt/allrice/science/envs/chem/test-ml-20261130/mlip-cpu",
+        "refdataMounts": [
+          "/opt/refdata/materials-phase1-models",
+          "/opt/refdata/materials-crystals"
+        ],
+        "recommendedMemoryMiB": 8192,
+        "heavyMemoryMiB": 8192,
+        "recommendedThreads": {
+          "4GiB": 1,
+          "8GiB": 2
+        }
+      },
+      "exampleTask": "在 ARM64 CPU 上用封签 MIT MACE-MP-0 small 与 PyTorch CHGNet 对畸变硅晶胞执行单点推断与受限步数结构松弛，验证净合力与收敛曲线并交付计算包。",
+      "upstreams": [
+        {
+          "author": "Bowen Deng / MIT Learning Matter Lab",
+          "repo": "https://github.com/learningmatter-mit/AtomisticSkills",
+          "commitSha": "0aee5ec716616344a5420af74a6c43cf92fdc9ce",
+          "skillPath": "skills/ml-mace-finetune/SKILL.md",
+          "license": "MIT",
+          "licenseUrl": "https://github.com/learningmatter-mit/AtomisticSkills/blob/0aee5ec716616344a5420af74a6c43cf92fdc9ce/LICENSE",
+          "bundledUpstream": "references/upstream-mace.md",
+          "bundledLicense": "references/LICENSE.mace.txt",
+          "upstreamSha256": "sha256:a3ba3fb46441744ae7ca5412f3d2fbeb326837e293990e04d872c9bea65af441"
+        },
+        {
+          "author": "MindSpore Science Team",
+          "repo": "https://github.com/mindspore-ai/mindscience",
+          "commitSha": "f6ab11f24b2bea6d98626c20ca240857b31c9dad",
+          "skillPath": "MindScienceSkills/chemistry_and_materials/molecular_dynamics/chgnet/SKILL.md",
+          "license": "Apache-2.0",
+          "licenseUrl": "https://github.com/mindspore-ai/mindscience/blob/f6ab11f24b2bea6d98626c20ca240857b31c9dad/LICENSE",
+          "bundledUpstream": "references/upstream-chgnet.md",
+          "bundledLicense": "references/LICENSE.chgnet.txt",
+          "upstreamSha256": "sha256:b1d7fc174553b5eec1e2f1fe5ce9f99c39274214b397608c87e0a81fd29c076a"
+        }
+      ]
+    },
+    {
+      "id": "ff163965-9ca2-5a64-8dfa-0f3d1b67adb3",
+      "name": "mat-xrd-phase-rietveld",
+      "matIds": [
+        "MAT17",
+        "MAT18"
+      ],
+      "title": "粉末 XRD 物相鉴定与 Rietveld 精修",
+      "shortDescription": "执行粉末 XRD 衍射峰提取、Cu Kα 晶面间距换算与 COD 物相候选初筛，以及 GSAS-II 分阶段 Rietveld 精修与残差辩证审查，交付标准表征包。",
+      "version": "1.0.0",
+      "category": "材料表征与谱图分析",
+      "tags": [
+        "XRD",
+        "GSAS-II",
+        "Rietveld",
+        "物相鉴定"
+      ],
+      "deliverableType": "research-characterization-bundle",
+      "directory": "skills/industry/materials-phase1/mat-xrd-phase-rietveld",
+      "sourceChecksum": "sha256:20e88199a1315d2500208f4771d65940e89bea4a987a6fe53144c8228a1b6e50",
+      "contentChecksum": "sha256:e4bcc0acd8fce8f7987b9966a5e66d8bfaf09aa9b08f6bb274178fcf493714b4",
+      "resources": [
+        {
+          "path": "references/LICENSE.upstream.txt",
+          "bytes": 1064,
+          "checksum": "sha256:91b99055d336b8501171642306b4078dde90608c5b0c6a8e4e164f2b2c4e0d29"
+        },
+        {
+          "path": "references/delivery-contract.md",
+          "bytes": 2974,
+          "checksum": "sha256:f8a2bd62f51a98d52353d06261b59134d28d8f57d4484448e3e2535ef2036f20"
+        },
+        {
+          "path": "references/upstream.md",
+          "bytes": 6630,
+          "checksum": "sha256:021b6d10216b51a44dce2ac8d5fa61893146dc685771f88e3908cb6d2ff5e590"
+        },
+        {
+          "path": "scripts/benchmark.py",
+          "bytes": 20690,
+          "checksum": "sha256:13f685ff18d0448662d090f87312ab4968f6a4bb67da7acee25ff7e4e5fccd0e"
+        }
+      ],
+      "requirements": {
+        "envArtifactId": "materials-diffraction",
+        "envMount": "/opt/science/materials-diffraction",
+        "m5TestEnvPrefix": "/opt/allrice/science/envs/materials/test-characterization-arm64-20261130/diffraction",
+        "refdataMounts": [
+          "/opt/refdata/materials-powder-xrd",
+          "/opt/refdata/materials-cod"
+        ],
+        "recommendedMemoryMiB": 4096,
+        "heavyMemoryMiB": 8192,
+        "recommendedThreads": {
+          "4GiB": 1,
+          "8GiB": 2
+        }
+      },
+      "exampleTask": "对 Si+NaCl 混合 Cu Kα 粉末 XRD 谱提取 20°–80° 衍射峰并匹配候选物相，对比 6 阶与 10 阶背景的分阶段 Rietveld 精修并输出残差叠图与表征包。",
+      "upstreams": [
+        {
+          "author": "R3ze959",
+          "repo": "https://github.com/R3ze959/gsas-ii-rietveld-refinement-skill",
+          "commitSha": "6638e54e5161173ddb3a4bedc8854827b7c8ab67",
+          "skillPath": "gsas-ii-rietveld-refinement/SKILL.md",
+          "license": "MIT",
+          "licenseUrl": "https://github.com/R3ze959/gsas-ii-rietveld-refinement-skill/blob/6638e54e5161173ddb3a4bedc8854827b7c8ab67/LICENSE",
+          "bundledUpstream": "references/upstream.md",
+          "bundledLicense": "references/LICENSE.upstream.txt",
+          "upstreamSha256": "sha256:021b6d10216b51a44dce2ac8d5fa61893146dc685771f88e3908cb6d2ff5e590"
+        }
+      ],
+      "excludedUpstreams": [
+        {
+          "repo": "https://github.com/R3ze959/gsas-ii-rietveld-refinement-skill",
+          "commitSha": "v2.2.0+",
+          "license": "PolyForm-Noncommercial-1.0.0",
+          "reason": "Pinned strictly to MIT v2.1.0 commit 6638e54e5161173ddb3a4bedc8854827b7c8ab67 before license switch."
+        }
+      ]
+    },
+    {
+      "id": "3da37959-dc87-520f-9661-e3539bd483a7",
+      "name": "mat-pycalphad-phase-diagram",
+      "matIds": [
+        "MAT25"
+      ],
+      "title": "pycalphad 相平衡与相图计算",
+      "shortDescription": "用 pycalphad 基于热力学 TDB 数据库计算有限温度 CALPHAD 相平衡、相分数、系联线与杠杆规则验证，区分评估版本并交付计算包。",
+      "version": "1.0.0",
+      "category": "热力学与相图",
+      "tags": [
+        "pycalphad",
+        "CALPHAD",
+        "TDB",
+        "相平衡"
+      ],
+      "deliverableType": "research-computation-bundle",
+      "directory": "skills/industry/materials-phase1/mat-pycalphad-phase-diagram",
+      "sourceChecksum": "sha256:c16d1098ece10e1490af3045d49523ec0e96344c5da18842e7ac6b2269bee6f4",
+      "contentChecksum": "sha256:ec09c804d7ffebf4ef8f3e07f21186a8107e9aa6a2b6c42df7d938761c4a5633",
+      "resources": [
+        {
+          "path": "references/LICENSE.upstream.txt",
+          "bytes": 1068,
+          "checksum": "sha256:09b02a3c9df3053c55531d503357a9c7cde275970e6c3ceaa1ddf5f0e90b40c1"
+        },
+        {
+          "path": "references/delivery-contract.md",
+          "bytes": 2764,
+          "checksum": "sha256:5d48aba9a6ef1cdb35bda2e51db90dfea7d643b658e511de7dd8bca99f80c845"
+        },
+        {
+          "path": "references/upstream.md",
+          "bytes": 8194,
+          "checksum": "sha256:7748a9413e22566316893d882596b5c2a321e9e03de93e6097c59a003e899a24"
+        },
+        {
+          "path": "scripts/benchmark.py",
+          "bytes": 13474,
+          "checksum": "sha256:0445a8dc8615227b3d8eb94628a4c01e52237b28d754728b7d42ebb93086f9a7"
+        }
+      ],
+      "requirements": {
+        "envArtifactId": "materials-phase-equilibrium",
+        "envMount": "/opt/science/materials-phase-equilibrium",
+        "m5TestEnvPrefix": "/opt/allrice/science/envs/materials/test-phase-arm64-20261130/phase-equilibrium-portable",
+        "refdataMounts": [
+          "/opt/refdata/materials-tdb"
+        ],
+        "recommendedMemoryMiB": 4096,
+        "heavyMemoryMiB": 8192,
+        "recommendedThreads": {
+          "4GiB": 1,
+          "8GiB": 2
+        }
+      },
+      "exampleTask": "用 pycalphad 复算 Al–Zn 双 TDB 在 500 K 的 FCC/HCP 系联线与杠杆规则，并核对 700 K 理想混合解析 Gibbs 能与 pdens 加倍稳定性。",
+      "upstreams": [
+        {
+          "author": "K-Dense Inc.",
+          "repo": "https://github.com/K-Dense-AI/scientific-agent-skills",
+          "commitSha": "c21d13b3cc2894680229ba9959a53281acb9200e",
+          "skillPath": "skills/pycalphad/SKILL.md",
+          "license": "MIT",
+          "licenseUrl": "https://github.com/K-Dense-AI/scientific-agent-skills/blob/c21d13b3cc2894680229ba9959a53281acb9200e/LICENSE.md",
+          "bundledUpstream": "references/upstream.md",
+          "bundledLicense": "references/LICENSE.upstream.txt",
+          "upstreamSha256": "sha256:7748a9413e22566316893d882596b5c2a321e9e03de93e6097c59a003e899a24"
+        }
+      ]
+    },
+    {
+      "id": "c18a84dc-ee55-5e31-8448-3e6016012036",
+      "name": "mat-offline-refdb-verify",
+      "matIds": [
+        "MAT14",
+        "MAT15",
+        "MAT16"
+      ],
+      "title": "离线材料参考库复核（COD / OQMD / JARVIS / Alexandria）",
+      "shortDescription": "从离线只读参考盘复核 COD、OQMD、JARVIS-DFT 与 Alexandria 材料记录，校验 CIF 摘要、空间群、形成能参考态与带隙缺失策略，交付计算包。",
+      "version": "1.0.0",
+      "category": "参考数据与文献取证",
+      "tags": [
+        "COD",
+        "OQMD",
+        "JARVIS",
+        "Alexandria"
+      ],
+      "deliverableType": "research-computation-bundle",
+      "directory": "skills/industry/materials-phase1/mat-offline-refdb-verify",
+      "sourceChecksum": "sha256:f1a96b0257fa1bc4575ccb1a00496d46513a3da9189f3c00c0127921a21d9fd7",
+      "contentChecksum": "sha256:a055f2a229202f90f4f97a83252178e2b56c804d22992e9e43a65ceaa5d44bfd",
+      "resources": [
+        {
+          "path": "references/LICENSE.axscience.txt",
+          "bytes": 1083,
+          "checksum": "sha256:2f796c78d84842678621c90cdaba9ca98c834b4bdda9fad981348a608f59a195"
+        },
+        {
+          "path": "references/LICENSE.k-dense.txt",
+          "bytes": 1068,
+          "checksum": "sha256:09b02a3c9df3053c55531d503357a9c7cde275970e6c3ceaa1ddf5f0e90b40c1"
+        },
+        {
+          "path": "references/delivery-contract.md",
+          "bytes": 2907,
+          "checksum": "sha256:8b6270cce44ef9eadae9d3ee6b4ade1ba9a5a3d430bce41473be4cebeaf29f6d"
+        },
+        {
+          "path": "references/upstream-cod.md",
+          "bytes": 3097,
+          "checksum": "sha256:45569fbad65309ddff67bba27f2b7f231bc6e10d715e6ccd60ae8263fb509ed1"
+        },
+        {
+          "path": "references/upstream-matsci-db.md",
+          "bytes": 5653,
+          "checksum": "sha256:da95f059e61fdb5e9482c3a57d9523bb7778594579cf3db39fc3dba3b3d72a9c"
+        },
+        {
+          "path": "scripts/benchmark.py",
+          "bytes": 19561,
+          "checksum": "sha256:3d17a409dfb52fe0b38d001144bcc634a58b99336793abf7569dec11127bca53"
+        }
+      ],
+      "requirements": {
+        "envArtifactId": "materials-cod-query",
+        "envMount": "/opt/science/materials-cod-query",
+        "m5TestEnvPrefix": "/opt/allrice/science/envs/materials/test-cod-query-20261130/cod-query",
+        "refdataMounts": [
+          "/opt/refdata/materials-cod",
+          "/opt/refdata/materials-oqmd",
+          "/opt/refdata/materials",
+          "/opt/refdata/materials-alexandria"
+        ],
+        "recommendedMemoryMiB": 4096,
+        "heavyMemoryMiB": 8192,
+        "recommendedThreads": {
+          "4GiB": 1,
+          "8GiB": 2
+        }
+      },
+      "exampleTask": "离线核验 COD NaCl CIF 摘要、OQMD SiC 形成能、JARVIS-DFT Si 多泛函带隙与 Alexandria PBE 3D 分片条目，保留缺测值为 null 并交付计算包。",
+      "upstreams": [
+        {
+          "author": "K-Dense Inc.",
+          "repo": "https://github.com/K-Dense-AI/scientific-agent-skills",
+          "commitSha": "c21d13b3cc2894680229ba9959a53281acb9200e",
+          "skillPath": "skills/database-lookup/references/cod.md",
+          "license": "MIT",
+          "licenseUrl": "https://github.com/K-Dense-AI/scientific-agent-skills/blob/c21d13b3cc2894680229ba9959a53281acb9200e/LICENSE.md",
+          "bundledUpstream": "references/upstream-cod.md",
+          "bundledLicense": "references/LICENSE.k-dense.txt",
+          "upstreamSha256": "sha256:45569fbad65309ddff67bba27f2b7f231bc6e10d715e6ccd60ae8263fb509ed1"
+        },
+        {
+          "author": "matsci-skills contributors",
+          "repo": "https://github.com/axscience/matsci-skills",
+          "commitSha": "ac652c4de983c8fe74c8e6f191e492ad6acf53d9",
+          "skillPath": "materials-databases/SKILL.md",
+          "license": "MIT",
+          "licenseUrl": "https://github.com/axscience/matsci-skills/blob/ac652c4de983c8fe74c8e6f191e492ad6acf53d9/LICENSE.md",
+          "bundledUpstream": "references/upstream-matsci-db.md",
+          "bundledLicense": "references/LICENSE.axscience.txt",
+          "upstreamSha256": "sha256:da95f059e61fdb5e9482c3a57d9523bb7778594579cf3db39fc3dba3b3d72a9c"
+        }
+      ]
+    },
+    {
+      "id": "11b09abd-a1cc-5076-939e-c695335508b8",
+      "name": "mat-raman-spectroscopy",
+      "matIds": [
+        "MAT20"
+      ],
+      "title": "拉曼光谱基线校正与峰位拟合",
+      "shortDescription": "用 SciPy、pybaselines 与 lmfit 执行拉曼光谱宇宙射线去尖峰、AsLS 基线校正与 Voigt 峰位/峰宽拟合，保留原谱与残差并交付表征包。",
+      "version": "1.0.0",
+      "category": "材料表征与谱图分析",
+      "tags": [
+        "Raman",
+        "AsLS",
+        "Voigt",
+        "光谱拟合"
+      ],
+      "deliverableType": "research-characterization-bundle",
+      "directory": "skills/industry/materials-phase1/mat-raman-spectroscopy",
+      "sourceChecksum": "sha256:4dd5dc4ad7c861e96983026ee6d0e9d92bb98509e5a37d612f4a97aa18ed2924",
+      "contentChecksum": "sha256:c695ff709bf1098f639323d400c9456e8a36444a6d9bb755947182f32d3012ef",
+      "resources": [
+        {
+          "path": "references/LICENSE.upstream.txt",
+          "bytes": 1083,
+          "checksum": "sha256:2f796c78d84842678621c90cdaba9ca98c834b4bdda9fad981348a608f59a195"
+        },
+        {
+          "path": "references/delivery-contract.md",
+          "bytes": 2970,
+          "checksum": "sha256:2906f1e8b1db57d43e53623ae6f9ddbe4c86aa19ed8467e829d70790a44e36c7"
+        },
+        {
+          "path": "references/upstream-raman.md",
+          "bytes": 3387,
+          "checksum": "sha256:b9e1812cab93cb406c957c34c0fc1eaf2c65fd5bb01a7e75b88f7dfdabed92f1"
+        },
+        {
+          "path": "references/upstream.md",
+          "bytes": 3877,
+          "checksum": "sha256:ef14af9017e58a4359115d01a86dd18fab21ce455c2ba63e409f2d3d04420f9e"
+        },
+        {
+          "path": "scripts/benchmark.py",
+          "bytes": 14518,
+          "checksum": "sha256:5d4ceacc044914c0d9a6cbec6b4f31b67f6888f482ad281cc9ff765f3a18a69f"
+        }
+      ],
+      "requirements": {
+        "envArtifactId": "materials-spectra",
+        "envMount": "/opt/science/materials-spectra",
+        "m5TestEnvPrefix": "/opt/allrice/science/envs/materials/test-characterization-arm64-20261130/spectra",
+        "refdataMounts": [
+          "/opt/refdata/materials-raman-sers",
+          "/opt/refdata/materials-characterization"
+        ],
+        "recommendedMemoryMiB": 4096,
+        "heavyMemoryMiB": 8192,
+        "recommendedThreads": {
+          "4GiB": 1,
+          "8GiB": 2
+        }
+      },
+      "exampleTask": "对 490–550 cm⁻¹ 硅拉曼谱去除宇宙射线尖峰、执行 AsLS 基线校正与 Voigt 主峰拟合，比对应变峰位位移与基线敏感度并交付表征包。",
+      "upstreams": [
+        {
+          "author": "matsci-skills contributors",
+          "repo": "https://github.com/axscience/matsci-skills",
+          "commitSha": "ac652c4de983c8fe74c8e6f191e492ad6acf53d9",
+          "skillPath": "spectroscopy/SKILL.md",
+          "license": "MIT",
+          "licenseUrl": "https://github.com/axscience/matsci-skills/blob/ac652c4de983c8fe74c8e6f191e492ad6acf53d9/LICENSE.md",
+          "bundledUpstream": "references/upstream.md",
+          "bundledLicense": "references/LICENSE.upstream.txt",
+          "upstreamSha256": "sha256:ef14af9017e58a4359115d01a86dd18fab21ce455c2ba63e409f2d3d04420f9e"
+        },
+        {
+          "author": "matsci-skills contributors",
+          "repo": "https://github.com/axscience/matsci-skills",
+          "commitSha": "ac652c4de983c8fe74c8e6f191e492ad6acf53d9",
+          "skillPath": "spectroscopy/references/raman.md",
+          "license": "MIT",
+          "licenseUrl": "https://github.com/axscience/matsci-skills/blob/ac652c4de983c8fe74c8e6f191e492ad6acf53d9/LICENSE.md",
+          "bundledUpstream": "references/upstream-raman.md",
+          "bundledLicense": "references/LICENSE.upstream.txt",
+          "upstreamSha256": "sha256:b9e1812cab93cb406c957c34c0fc1eaf2c65fd5bb01a7e75b88f7dfdabed92f1"
+        }
+      ]
+    },
+    {
+      "id": "074477e9-e370-57d1-a51f-d99240f2dc27",
+      "name": "mat-eis-impedance-fit",
+      "matIds": [
+        "MAT26"
+      ],
+      "title": "电化学阻抗谱等效电路拟合（EIS）",
+      "shortDescription": "用 impedance.py 执行电化学阻抗谱（EIS）预处理、Lin-KK 因果/线性检验、等效电路非线性复数拟合与留出验证，交付 Nyquist/Bode 表征包。",
+      "version": "1.0.0",
+      "category": "材料表征与谱图分析",
+      "tags": [
+        "EIS",
+        "impedance.py",
+        "Lin-KK",
+        "等效电路"
+      ],
+      "deliverableType": "research-characterization-bundle",
+      "directory": "skills/industry/materials-phase1/mat-eis-impedance-fit",
+      "sourceChecksum": "sha256:bb6cf036cc1ae8b08c7d94654480906efa27de9f22f6ca714738b7132f935252",
+      "contentChecksum": "sha256:0adfbf81e736505c02d3a39051e49749464bf9fef75a3b0ebddc45b2e544aee4",
+      "resources": [
+        {
+          "path": "references/LICENSE.upstream.txt",
+          "bytes": 1849,
+          "checksum": "sha256:3f125e7011668c0c37e7c5e18854c85d4d7e71cf91f4a53356bfee118eb0f3c4"
+        },
+        {
+          "path": "references/delivery-contract.md",
+          "bytes": 3054,
+          "checksum": "sha256:5723cbc9bb2aafd240b10014a345c0a9f01b4fe03a4dea9342d8aae63aa9506d"
+        },
+        {
+          "path": "references/upstream.md",
+          "bytes": 7601,
+          "checksum": "sha256:22dddb3fd7aa3b46be4c4118c749399361de02bdb4243354541813d6430bc42f"
+        },
+        {
+          "path": "scripts/benchmark.py",
+          "bytes": 15670,
+          "checksum": "sha256:894d1537fd812d68958ec43274bd5c35702fbe898466ced1000d78eead551b23"
+        }
+      ],
+      "requirements": {
+        "envArtifactId": "materials-eis",
+        "envMount": "/opt/science/materials-eis",
+        "m5TestEnvPrefix": "/opt/allrice/science/envs/materials/test-phase1-native-verified-arm64-20261201/electrochemical-impedance",
+        "refdataMounts": [
+          "/opt/refdata/materials-eis-example"
+        ],
+        "recommendedMemoryMiB": 4096,
+        "heavyMemoryMiB": 8192,
+        "recommendedThreads": {
+          "4GiB": 1,
+          "8GiB": 2
+        }
+      },
+      "exampleTask": "对 0.1 Hz–100 kHz 的 64 点阻抗谱运行 Lin-KK 检验并用 R0-p(R1,C1) 模量加权复数拟合，校验 20% 留出残差并交付 Nyquist/Bode 表征包。",
+      "upstreams": [
+        {
+          "author": "Charles X. J. Yang",
+          "repo": "https://github.com/charlesxjyang/science-software-skills",
+          "commitSha": "d4fd2abe8e9a990847d168e73794633f0ad65aeb",
+          "skillPath": "src/materials_skills/skills/impedance/SKILL.md",
+          "license": "MIT",
+          "licenseUrl": "https://github.com/charlesxjyang/science-software-skills/blob/d4fd2abe8e9a990847d168e73794633f0ad65aeb/pyproject.toml",
+          "bundledUpstream": "references/upstream.md",
+          "bundledLicense": "references/LICENSE.upstream.txt",
+          "upstreamSha256": "sha256:22dddb3fd7aa3b46be4c4118c749399361de02bdb4243354541813d6430bc42f"
+        }
+      ]
+    }
+  ]
+}

@@ -80,3 +80,12 @@ skills/vocational/*/SKILL.md
 skills/vocational/*/assets/**
 skills/vocational/*/references/**
 skills/vocational/*/scripts/**
+
+# Byte-pinned materials-phase1 industry Skill sources, licenses, and benchmarks.
+skills/industry/materials-phase1/*/SKILL.md
+skills/industry/materials-phase1/*/assets/**
+skills/industry/materials-phase1/*/references/**
+skills/industry/materials-phase1/*/scripts/**
+skills/industry/materials-phase1/SOURCES-LICENSES.tsv
+skills/industry/materials-phase1/pack-manifest.json
+skills/industry/materials-phase1/README.md

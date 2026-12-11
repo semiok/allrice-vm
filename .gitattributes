@@ -3,3 +3,4 @@ patches/dsh-custom/*.patch text eol=lf whitespace=-space-before-tab
 
 # Upstream Skill documents retain their pinned whitespace.
 skills/vocational/*/references/upstream.md whitespace=-blank-at-eol
+skills/industry/materials-phase1/*/references/upstream*.md whitespace=-blank-at-eol

@@ -1,0 +1,60 @@
+---
+name: mat-xrd-phase-rietveld
+description: "执行粉末 XRD 衍射峰提取、Cu Kα 晶面间距换算与 COD 物相候选初筛，以及 GSAS-II 分阶段 Rietveld 精修与残差辩证审查，交付标准表征包。"
+metadata:
+  displayName: "粉末 XRD 物相鉴定与 Rietveld 精修"
+  version: "1.0.0"
+  matId: "MAT17/MAT18"
+  packId: "materials-science-phase1"
+  deliverableType: "research-characterization-bundle"
+  memoryTierMiB: 4096
+---
+
+# 粉末 XRD 物相鉴定与 Rietveld 精修（MAT17 & MAT18）
+
+本技能覆盖粉末 X 射线衍射（XRD）分析完整闭环：先执行原始衍射谱读入、寻峰、Bragg 晶面间距 $d = \lambda / (2\sin\theta)$ 换算与离线 COD 候选物相匹配（MAT17），再使用真实 `GSAS-II`（`GSASIIscriptable`）进行保守分阶段 Rietveld 精修、晶胞/零点敏感性分支对照及正残差峰审查（MAT18）。
+
+## 科学工作流与关键守则
+
+1. **原始谱与仪器参数前置校验。** 显式确认横轴为 $2\theta$（度）、步长均匀性、X 射线波长（如 Cu $K\alpha_1 = 1.540598\text{ Å}$、$K\alpha_2 = 1.544426\text{ Å}$ 或加权平均 $1.5406\text{ Å}$）以及仪器参数文件（`.instprm`）是否经过标样校准。绝不把模拟图谱冒充精修，也不静默替换未知仪器参数。
+2. **物相候选初筛边界（MAT17）。** 提取主峰及次峰位置与半高宽（FWHM），换算晶面间距 $d$ 并对照离线 COD 参考相或用户提供的 CIF；明确列出已匹配峰与**未匹配峰**（同峰允许多个候选解释，初筛仅给出候选排序，不等于定量相含量证明）。对于主峰相近物相（如石英/紫水晶 $26.62^\circ$ 与石墨 $26.47^\circ$），必须结合次峰组与峰宽共同甄别。
+3. **GSAS-II 保守分阶段精修（MAT18）。**
+   - 锁定仪器峰形（$U, V, W$），首先仅精修比例因子与背景多项式（推荐对比两组背景阶数如 6 阶 vs 10 阶，确认背景未吞噬真实衍射峰）；
+   - 从同一基线分支比较 `cell-only`、`Zero-only`、`cell+Zero`、`cell-then-Zero` 与 `Zero-then-cell` 路径敏感性，严禁一开始就同时放开强耦合参数（晶胞参数 + 零点 + 峰形 $U/V/W$ + 原子占位）；
+   - 未经标样校准仪器参数时，自由精修 $U/V/W$ 仅作探索项，不得作为最终结构结论；无独立成分证据与约束时，严禁自由精修原子坐标、空位或掺杂占位度。
+4. **Rwp 不是唯一目标——必须做辩证审查与止损。**
+   - 规范报告 `Rwp`、`Rp`、`R-bkg`、`wR-bkg`、`RF`、`RF²`、`GOF` 及由协方差矩阵给出的 `value(esd)`（严禁使用含糊的 `Rb`/`wRb` 缩写）；
+   - 触发以下任一止损条件必须停止宣称收敛并如实披露：存在显著未解释的正残差峰（$I_{\text{obs}} - I_{\text{calc}} > 0$）、相关系数 $\ge 95\%$、非物理负峰形参数、严重 SVD 告警或背景吞峰。
+
+## AllRice 运行环境与资源适配
+
+- **环境激活路径（`role: 'env'`，`ro,nosuid,nodev`）**：
+  - 4.2 正式挂载点：`/opt/science/materials-diffraction/bin/python`（预装 Linux ARM64 源码编译 C/Fortran 核心的 `GSAS-II`、`scipy`、`numpy`、`matplotlib`）。
+  - 兼容当前只读测试盘前缀：`/opt/allrice/science/envs/materials/test-characterization-arm64-20261130/diffraction/bin/python`。
+  - 确认可真实导入 `GSASIIscriptable` 或调用编译衍射核，不以 GUI 启动代替计算验证。
+- **参考数据路径（`role: 'data'`，`ro,noexec,nosuid,nodev`）**：
+  - 4.2 正式挂载点：`/opt/refdata/materials-powder-xrd`（Zenodo 20032690 紫水晶/石墨/方解石 Cu $K\alpha$ 实测粉末谱）与 `/opt/refdata/materials-cod`（CC0 实验晶体 CIF 源）。
+  - 中间 `.gpx`、`.lst` 暂存文件置于任务可写 staging 目录，最终归档校验完成后清理无用中间态，绝不删除或修改原始 XRD/CIF 输入。
+- **推荐线程数与内存档位（4 GiB vs 8 GiB）**：
+
+| 档位 | 适用规模 | 推荐环境变量 | 进程/内存护栏 |
+| --- | --- | --- | --- |
+| **4 GiB（默认中档）** | 单相至三相常规实验室粉末 XRD（$2{,}000\text{–}10{,}000$ 扫描点）、物相寻峰与分支 Rietveld 精修 | `OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1` | 单线程最稳，避免 Fortran 扩展在多线程 BLAS 下争抢内存与锁 |
+| **8 GiB（扩容中档）** | 高分辨同步辐射/中子衍射（$> 30{,}000$ 点）、4 相以上复杂体系、多温度原位 XRD 序列批精修 | `OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1` | 序列精修按帧流式写出摘要 JSON，避免在内存中常驻全部 GPX 对象 |
+
+- **长计算提示与算力接力**：
+  - 常规物相初筛与单谱分支精修通常耗时 5–60 秒；原位百谱序列精修若超过 20 分钟，由 A3 受管执行 fence 保护，每完成一帧立即落盘 `candidate_summary.json` 以便续跑。
+  - 若需大规模全库 COD 全谱匹配或超复杂非公度结构精修，切入 8 GiB 临时档或经授权的 SSH 算力节点接力并回传 `.gpx`/`.lst`/CIF 与残差数据。
+- **标准化交付包与渲染规范**：
+  - 交付对象类型为 `research-characterization-bundle`，完整契约见 [交付契约](references/delivery-contract.md)。
+  - 必须产出 `manifest.json`、`environment/lock.json`、`checks/receipt.json`、`results/metrics.json`、`results/peaks.csv`、`results/fit.csv`、`results/residual.csv`、`results/xrd_overlay.svg`（实测谱、拟合谱、差值残差曲线与标定 Bragg 峰位刻度图）及 `results/report.md`（含辩证审查表与证据边界声明）。
+  - 随包提供只读可复现基准脚本 [基准脚本](scripts/benchmark.py)。
+
+## 上游来源与许可
+
+- **上游作者与仓库**：R3ze959，`https://github.com/R3ze959/gsas-ii-rietveld-refinement-skill`
+- **固定提交 SHA**：`6638e54e5161173ddb3a4bedc8854827b7c8ab67`（严格锁定 **v2.1.0**）
+- **上游文件**：`gsas-ii-rietveld-refinement/SKILL.md`（SHA-256: `021b6d10216b51a44dce2ac8d5fa61893146dc685771f88e3908cb6d2ff5e590`）
+- **许可证**：`MIT`（详见随包 [原版许可](references/LICENSE.upstream.txt) 与 [上游原文](references/upstream.md)）
+- **合规版本冻结说明**：上游自 v2.2.0 起切换为 PolyForm Noncommercial，本技能严格锁定在 MIT 许可的 v2.1.0 提交 `6638e54e5161173ddb3a4bedc8854827b7c8ab67`，禁止无审升级到非商版本。
+- **AllRice 适配修改说明**：将描述压缩至 500 字符以内以符合 DSH/AllRice 合同；在保留上游保守分阶段精修与辩证止损核心方法的基础上，整合 AllRice 原创 MAT17 粉末物相初筛规范、`/opt/science/materials-diffraction` 与 `/opt/refdata/materials-powder-xrd` 路径、4G/8G 档位及 `research-characterization-bundle` 交付与叠图渲染规范。
