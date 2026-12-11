@@ -570,15 +570,16 @@ export async function exerciseAccountBrandMedia({
   await capture('installed');
 
   await shelf.getByRole('tab', { name: /^员工启停 /u }).click();
-  expect(
-    await shelf
-      .getByRole('button', { name: '数据分析', exact: true })
-      .getAttribute('aria-expanded'),
-  ).toBe('true');
-  const employeeSwitch = shelf.getByRole('switch', {
-    name: '数据分析 · 品牌自媒体',
-    exact: true,
-  });
+  const analystTab = shelf
+    .getByRole('tablist', { name: '员工列表' })
+    .getByRole('tab', { name: /^数据分析 /u });
+  expect(await analystTab.getAttribute('aria-selected')).toBe('true');
+  const employeeSwitch = shelf
+    .getByRole('region', { name: '数据分析', exact: true })
+    .getByRole('switch', {
+      name: '数据分析 · 品牌自媒体',
+      exact: true,
+    });
   await expect
     .poll(() => employeeSwitch.getAttribute('aria-checked'))
     .toBe('true');

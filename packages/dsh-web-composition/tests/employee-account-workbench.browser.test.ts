@@ -9742,11 +9742,16 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                       name: '职业技能',
                       exact: true,
                     });
-                    const first = shelf.getByRole('button', {
-                      name: '产品策划',
-                      exact: true,
+                    const employeeList = shelf.getByRole('tablist', {
+                      name: '员工列表',
                     });
-                    const second = shelf.getByRole('button', {
+                    const first = employeeList.getByRole('tab', {
+                      name: /^产品策划 /u,
+                    });
+                    const second = employeeList.getByRole('tab', {
+                      name: /^数据分析 /u,
+                    });
+                    const panel = shelf.getByRole('region', {
                       name: '数据分析',
                       exact: true,
                     });
@@ -9754,14 +9759,24 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                       .poll(async () => {
                         const a = await first.boundingBox();
                         const b = await second.boundingBox();
-                        if (!a || !b) return 'hidden';
-                        if (Math.abs(a.y - b.y) < 1 && b.x >= a.x + a.width)
-                          return 'two columns';
-                        if (Math.abs(a.x - b.x) < 1 && b.y >= a.y + a.height)
-                          return 'one column';
+                        const list = await employeeList.boundingBox();
+                        const detail = await panel.boundingBox();
+                        if (!a || !b || !list || !detail) return 'hidden';
+                        if (
+                          Math.abs(a.x - b.x) < 1 &&
+                          b.y >= a.y + a.height &&
+                          detail.x >= list.x + list.width
+                        )
+                          return 'two panes';
+                        if (
+                          Math.abs(a.y - b.y) < 1 &&
+                          b.x >= a.x + a.width &&
+                          detail.y >= list.y + list.height
+                        )
+                          return 'stacked';
                         return 'misaligned';
                       })
-                      .toBe(width === 1440 ? 'two columns' : 'one column');
+                      .toBe(width === 1440 ? 'two panes' : 'stacked');
                   }
                   if (state === 'vocational') {
                     const nav = page.getByRole('button', {
