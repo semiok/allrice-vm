@@ -36,7 +36,7 @@ export function denyLinuxEmployee(reason: string): never {
 const inside = (root: string, candidate: string) =>
   candidate === root || candidate.startsWith(root + '/');
 
-type Mount = Readonly<{
+export type LinuxEmployeeMount = Readonly<{
   target: string;
   root: string;
   device: string;
@@ -45,41 +45,55 @@ type Mount = Readonly<{
   source: string;
   superRo: boolean;
   noexec: boolean;
+  nosuid: boolean;
+  nodev: boolean;
+  superNoexec: boolean;
 }>;
+type Mount = LinuxEmployeeMount;
+
+export function parseLinuxEmployeeMounts(mountinfo: string): readonly Mount[] {
+  const trimmed = mountinfo.trim();
+  if (!trimmed) denyLinuxEmployee('mount table');
+  return trimmed.split('\n').map((line) => {
+    const parts = line.split(' - ');
+    if (parts.length !== 2) denyLinuxEmployee('mount table');
+    const [local, backing] = parts;
+    const [, , device, root, target, options] = local!.split(' ');
+    const [format, source, superOptions] = backing!.split(' ');
+    if (
+      !device ||
+      !root ||
+      !target ||
+      !options ||
+      !format ||
+      !source ||
+      !superOptions
+    )
+      denyLinuxEmployee('mount table');
+    const decode = (value: string) =>
+      value.replace(/\\([0-7]{3})/g, (_, octal: string) =>
+        String.fromCharCode(parseInt(octal, 8)),
+      );
+    const localFlags = options.split(',');
+    const superFlags = superOptions.split(',');
+    return {
+      target: decode(target),
+      root: decode(root),
+      device,
+      ro: localFlags.includes('ro') && !localFlags.includes('rw'),
+      noexec: localFlags.includes('noexec'),
+      nosuid: localFlags.includes('nosuid'),
+      nodev: localFlags.includes('nodev'),
+      format,
+      source,
+      superRo: superFlags.includes('ro') && !superFlags.includes('rw'),
+      superNoexec: superFlags.includes('noexec'),
+    };
+  });
+}
 
 export function linuxEmployeeMounts(): readonly Mount[] {
-  return readFileSync('/proc/self/mountinfo', 'utf8')
-    .trim()
-    .split('\n')
-    .map((line) => {
-      const [local, backing] = line.split(' - ');
-      const [, , device, root, target, options] = local!.split(' ');
-      const [format, source, superOptions] = backing?.split(' ') ?? [];
-      if (
-        !device ||
-        !root ||
-        !target ||
-        !options ||
-        !format ||
-        !source ||
-        !superOptions
-      )
-        denyLinuxEmployee('mount table');
-      const decode = (value: string) =>
-        value.replace(/\\([0-7]{3})/g, (_, octal: string) =>
-          String.fromCharCode(parseInt(octal, 8)),
-        );
-      return {
-        target: decode(target),
-        root: decode(root),
-        device,
-        ro: options.split(',').includes('ro'),
-        noexec: options.split(',').includes('noexec'),
-        format,
-        source,
-        superRo: superOptions.split(',').includes('ro'),
-      };
-    });
+  return parseLinuxEmployeeMounts(readFileSync('/proc/self/mountinfo', 'utf8'));
 }
 
 export function noLinuxEmployeeMountsBelow(
@@ -486,6 +500,102 @@ export async function provisionLinuxEmployeeLayout(
   await prepareAccountWorkspace(cwd, layout, signal);
 }
 
+// Standalone Guest closure (staged into /run/allrice-stage-a without node_modules):
+// mirror @allrice/contracts industry volume roots & artifact ID pattern directly.
+export const LINUX_EMPLOYEE_INDUSTRY_VOLUME_ROOTS = Object.freeze({
+  env: '/opt/science',
+  data: '/opt/refdata',
+});
+export const LINUX_EMPLOYEE_INDUSTRY_ARTIFACT_ID_PATTERN =
+  /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
+const INDUSTRY_VOLUME_ROOT_ENTRIES: readonly (readonly [
+  'env' | 'data',
+  string,
+])[] = Object.freeze([
+  ['env', LINUX_EMPLOYEE_INDUSTRY_VOLUME_ROOTS.env],
+  ['data', LINUX_EMPLOYEE_INDUSTRY_VOLUME_ROOTS.data],
+]);
+const SEALED_VIRTIO_DISK_SOURCE =
+  /^\/dev\/(?:vd[a-z]+|disk\/by-id\/virtio-[A-Za-z0-9_-]+)$/;
+
+/** Verify and project sealed read-only industry volumes (`/opt/science/<id>` and
+ * `/opt/refdata/<id>`) into bwrap `--ro-bind` arguments. Fail closed on any
+ * unsealed, writable, non-ext4, nested, duplicate, or flag-weakened mount. */
+export function linuxEmployeeIndustryVolumeMounts(
+  mounts: readonly Mount[],
+  verifyDirectory: (directory: string) => void = (directory) => {
+    requireDirectory(directory, 0, 0o7022);
+  },
+) {
+  const checkedParents = new Set<string>();
+  const seenTargets = new Set<string>();
+  const seenDevices = new Set<string>();
+  const reservedDevices = new Set(
+    mounts
+      .filter(
+        ({ target }) =>
+          !INDUSTRY_VOLUME_ROOT_ENTRIES.some(([, root]) =>
+            inside(root, target),
+          ),
+      )
+      .map(({ device }) => device),
+  );
+  const targets: string[] = [];
+
+  for (const [role, root] of INDUSTRY_VOLUME_ROOT_ENTRIES) {
+    const candidates = mounts.filter(({ target }) => inside(root, target));
+    if (!candidates.length) continue;
+    // Refuse mounts directly on `/opt`, `/opt/science`, or `/opt/refdata`.
+    if (
+      mounts.some(
+        ({ target }) =>
+          target !== '/' && (target === root || inside(target, root)),
+      )
+    )
+      denyLinuxEmployee('unexpected mount above industry volume root ' + root);
+    for (let parent = root; parent !== '/'; parent = path.dirname(parent)) {
+      if (checkedParents.has(parent)) continue;
+      verifyDirectory(parent);
+      checkedParents.add(parent);
+    }
+    const prefix = root + '/';
+    for (const mount of candidates) {
+      if (!mount.target.startsWith(prefix))
+        denyLinuxEmployee('invalid industry volume mount ' + mount.target);
+      const artifactId = mount.target.slice(prefix.length);
+      if (
+        artifactId.includes('/') ||
+        !LINUX_EMPLOYEE_INDUSTRY_ARTIFACT_ID_PATTERN.test(artifactId)
+      )
+        denyLinuxEmployee('invalid industry volume path ' + mount.target);
+      if (seenTargets.has(mount.target))
+        denyLinuxEmployee('duplicate industry volume mount ' + mount.target);
+      const flagsValid =
+        role === 'env' ? !mount.noexec && !mount.superNoexec : mount.noexec;
+      if (
+        mount.root !== '/' ||
+        !mount.ro ||
+        !mount.superRo ||
+        !mount.nosuid ||
+        !mount.nodev ||
+        !flagsValid ||
+        mount.format !== 'ext4' ||
+        !SEALED_VIRTIO_DISK_SOURCE.test(mount.source) ||
+        reservedDevices.has(mount.device) ||
+        seenDevices.has(mount.device)
+      )
+        denyLinuxEmployee('unsealed industry volume mount ' + mount.target);
+      verifyDirectory(mount.target);
+      seenTargets.add(mount.target);
+      seenDevices.add(mount.device);
+      targets.push(mount.target);
+    }
+  }
+
+  targets.sort((a, b) => a.localeCompare(b, 'en'));
+  return targets.flatMap((target) => ['--ro-bind', target, target]);
+}
+
 /** Allow only audited system runtime paths from the Guest image. Refuse
  * recursive binds of unexpected nested mounts, including bind mount aliases. */
 export function linuxEmployeeRuntimeMounts(mounts: readonly Mount[]) {
@@ -543,6 +653,7 @@ export function linuxEmployeeRuntimeMounts(mounts: readonly Mount[]) {
   )
     denyLinuxEmployee('untrusted Guest Node interpreter');
   args.push('--ro-bind', node, node);
+  args.push(...linuxEmployeeIndustryVolumeMounts(mounts));
   return args;
 }
 

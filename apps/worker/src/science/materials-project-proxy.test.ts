@@ -1,11 +1,19 @@
 import { randomUUID } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { createServer } from 'node:net';
 import { Readable, Writable } from 'node:stream';
 import type { RequestContext } from '@allrice/contracts';
-import type {
-  PersonVmAdmissionBindingPort,
-  PersonVmAdmissionBoundary,
-  PersonVmBinding,
+import { DataAccessError } from '@allrice/database';
+import {
+  createEgressGateway,
+  EgressError,
+  type GuestEgressAccess,
+} from '@allrice/egress-gateway';
+import {
+  PersonVmError,
+  type PersonVmAdmissionBindingPort,
+  type PersonVmAdmissionBoundary,
+  type PersonVmBinding,
 } from '@allrice/person-vm';
 import { Context } from '@deepseek-ai/cordis';
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
@@ -124,13 +132,17 @@ afterEach(() => {
 });
 
 describe('materials-project-proxy', () => {
-  it('resolves ALLRICE_MP_API_KEY ahead of MP_API_KEY in host memory only', () => {
+  it('resolves ALLRICE_MP_API_KEY ahead of ALLRICE_MATERIALS_PROJECT_API_KEY and MP_API_KEY in host memory only', () => {
     vi.stubEnv('ALLRICE_MP_API_KEY', '');
+    vi.stubEnv('ALLRICE_MATERIALS_PROJECT_API_KEY', '');
     vi.stubEnv('MP_API_KEY', '');
     expect(resolveMaterialsProjectApiKey()).toBeUndefined();
 
     vi.stubEnv('MP_API_KEY', 'mp-fallback-key');
     expect(resolveMaterialsProjectApiKey()).toBe('mp-fallback-key');
+
+    vi.stubEnv('ALLRICE_MATERIALS_PROJECT_API_KEY', 'mp-full-env-key');
+    expect(resolveMaterialsProjectApiKey()).toBe('mp-full-env-key');
 
     vi.stubEnv('ALLRICE_MP_API_KEY', 'mp-primary-key');
     expect(resolveMaterialsProjectApiKey()).toBe('mp-primary-key');
@@ -138,6 +150,7 @@ describe('materials-project-proxy', () => {
 
   it('fails closed with MP_API_KEY_NOT_CONFIGURED and offline COD/OQMD/Alexandria hints when key is absent', async () => {
     vi.stubEnv('ALLRICE_MP_API_KEY', '');
+    vi.stubEnv('ALLRICE_MATERIALS_PROJECT_API_KEY', '');
     vi.stubEnv('MP_API_KEY', '');
     const { vm, admission } = makeAdmissionFixture();
     const metrics: MaterialsProjectProxyMetricEvent[] = [];
@@ -286,13 +299,15 @@ describe('materials-project-proxy', () => {
       ),
     ).rejects.toMatchObject({ code: 'DENIED' });
 
-    // 2. Revoked mid-flight after upstream returns -> 0 bytes delivered (S1)
+    // 2. Revoked mid-flight after upstream returns -> 0 bytes delivered (S1) + denied metric
     let checks = 0;
+    const midRevokeMetrics: MaterialsProjectProxyMetricEvent[] = [];
     const midRevokeDispatch = createHostMaterialsProjectProxy({
       vm,
       admission,
       apiKey: hostSecret,
       assertSciencePackEnabled: async () => ++checks === 1,
+      onMetric: (event) => midRevokeMetrics.push(event),
       fetcher: async () => ({
         kind: 'ok',
         status: 200,
@@ -317,6 +332,16 @@ describe('materials-project-proxy', () => {
       ),
     ).rejects.toMatchObject({ code: 'DENIED' });
     expect(revokedRec.getBodyText()).toBe('');
+    expect(midRevokeMetrics).toEqual([
+      expect.objectContaining({
+        name: 'science.mp_proxy.request',
+        organizationId: ORG_ID,
+        endpoint: 'materials/summary',
+        outcome: 'denied',
+        status: 403,
+        responseBytes: 0,
+      }),
+    ]);
 
     // 3. Tenant rate limit (1 req/min)
     const rateLimitedDispatch = createHostMaterialsProjectProxy({
@@ -1159,5 +1184,359 @@ describe('materials-project-proxy', () => {
     } finally {
       guest.dispose();
     }
+  });
+
+  it('completes a real loopback EgressGateway HTTP round-trip using ALLRICE_MATERIALS_PROJECT_API_KEY and emits denied metric on upstream DNS denial', async () => {
+    const mpSecret = 'mp-allrice-full-env-secret-999';
+    vi.stubEnv('ALLRICE_MP_API_KEY', '');
+    vi.stubEnv('ALLRICE_MATERIALS_PROJECT_API_KEY', mpSecret);
+    vi.stubEnv('MP_API_KEY', '');
+
+    const probeServer = createServer();
+    await new Promise<void>((resolve) =>
+      probeServer.listen(0, '127.0.0.1', resolve),
+    );
+    const addr = probeServer.address();
+    if (!addr || typeof addr === 'string') throw new Error('expected port');
+    const port = addr.port;
+    await new Promise<void>((resolve, reject) =>
+      probeServer.close((err) => (err ? reject(err) : resolve())),
+    );
+
+    const adapterId = 'c'.repeat(64);
+    const sessionId = 'root-session-egress-gw-1';
+    const ctx = makeContext();
+    const binding = makeBinding();
+    const lifetime = new AbortController();
+    const { vm, admission } = makeAdmissionFixture();
+    const egressAuth = createProductionEgressAuthority({
+      startup: { catalog: vi.fn() },
+      modelAuthority: { assertCall: vi.fn() },
+      modelRoute: () => true,
+      accountHost: true,
+      lifetime: lifetime.signal,
+    });
+    const metrics: MaterialsProjectProxyMetricEvent[] = [];
+    let denyNextUpstream = false;
+    const guestRef: {
+      current?: ReturnType<typeof observeScienceProxyCalls>;
+    } = {};
+
+    const services = createTurnMaterialsProjectProxyServices({
+      bind: egressAuth.bindMaterialsProjectProxy,
+      vm,
+      admission,
+      authorizeAccountScienceProxy: async (_b, wanted, caller) => {
+        const res = guestRef.current!.observe(wanted, { signal: caller });
+        expect(res.status).toBe(200);
+        const reader = res.body!.getReader();
+        const first = await reader.read();
+        const proof = JSON.parse(
+          Buffer.from(first.value!).toString('utf8').trim(),
+        ) as { sessionId: string };
+        expect(proof.sessionId).toBe(sessionId);
+        return {
+          context: ctx,
+          binding,
+          employeeInstanceId: EMPLOYEE_ID,
+          signal: caller,
+          assertCurrent: async () => {},
+          closeProof: async () => {
+            await reader.cancel().catch(() => {});
+          },
+        };
+      },
+      run: (_sig, fn) => fn(new AbortController().signal),
+      selected: new Map(),
+      live: lifetime.signal,
+      resolveLiveSession: vi.fn(),
+      findPromptContributors: vi.fn(),
+      proxyOptions: {
+        assertSciencePackEnabled: async () => true,
+        onMetric: (event) => metrics.push(event),
+        fetcher: async (url, opts) => {
+          expect(url.origin).toBe(MATERIALS_PROJECT_ORIGIN);
+          expect(opts.headers['x-api-key']).toBe(mpSecret);
+          if (denyNextUpstream) {
+            throw new EgressError('DENIED');
+          }
+          return {
+            kind: 'ok',
+            status: 200,
+            byteLength: 56,
+            data: {
+              data: [{ material_id: 'mp-149', formula_pretty: 'Si' }],
+            },
+          };
+        },
+      },
+    });
+
+    let access: GuestEgressAccess | undefined;
+    const gateway = createEgressGateway({
+      policy: { routes: [] },
+      services,
+      admission,
+      vm,
+      authority: egressAuth.authority,
+      transport: {
+        read: vi.fn(),
+      },
+      provisioner: {
+        endpoint: async () => ({
+          host: '127.0.0.1',
+          port,
+          guestOrigin: `http://127.0.0.1:${port}`,
+        }),
+        install: async (_b, _m, installed) => {
+          access = installed;
+        },
+        remove: async () => {},
+      },
+      revokeModel: async () => {},
+      lifetime: lifetime.signal,
+    });
+
+    const receipt = await gateway.prepare(
+      binding,
+      { gatewayPorts: [port], mount: '/synthetic/mp-gw' },
+      lifetime.signal,
+    );
+    expect(access).toBeDefined();
+
+    const registeredTools: {
+      name: string;
+      execute: (args: unknown, ctx: unknown) => Promise<unknown>;
+    }[] = [];
+    guestRef.current = observeScienceProxyCalls(
+      {
+        tools: {
+          register: (tool: {
+            name: string;
+            execute: (args: unknown, ctx: unknown) => Promise<unknown>;
+          }) => {
+            registeredTools.push(tool);
+            return () => {};
+          },
+        },
+      },
+      adapterId,
+      lifetime.signal,
+      (sid: string) =>
+        sid === sessionId
+          ? {
+              signal: lifetime.signal,
+              proof: {
+                rootSessionId: sessionId,
+                claims: [
+                  {
+                    sessionId,
+                    requestId: randomUUID(),
+                    messageId: randomUUID(),
+                    turn: 1,
+                  },
+                ],
+                turn: 1,
+                cursor: 0,
+              },
+            }
+          : null,
+      {
+        origin: access!.origin,
+        capability: access!.capability,
+        enabled: true,
+      },
+    );
+
+    try {
+      const okRaw = (await registeredTools[0]!.execute(
+        { endpoint: 'materials/summary', materialIds: ['mp-149'] },
+        { session: { id: sessionId }, callId: 'gw-mp-ok' },
+      )) as string;
+      expect(okRaw).not.toContain(mpSecret);
+      expect(JSON.parse(okRaw)).toMatchObject({
+        ok: true,
+        source: 'materials-project',
+        endpoint: 'materials/summary',
+        data: { data: [{ material_id: 'mp-149', formula_pretty: 'Si' }] },
+      });
+
+      denyNextUpstream = true;
+      await expect(
+        registeredTools[0]!.execute(
+          { endpoint: 'materials/summary', materialIds: ['mp-149'] },
+          { session: { id: sessionId }, callId: 'gw-mp-denied' },
+        ),
+      ).rejects.toThrow(/\[DENIED\]/);
+
+      expect(metrics).toEqual([
+        expect.objectContaining({
+          name: 'science.mp_proxy.request',
+          organizationId: ORG_ID,
+          endpoint: 'materials/summary',
+          outcome: 'ok',
+          status: 200,
+        }),
+        expect.objectContaining({
+          name: 'science.mp_proxy.request',
+          organizationId: ORG_ID,
+          endpoint: 'materials/summary',
+          outcome: 'denied',
+          status: 403,
+          responseBytes: 0,
+        }),
+      ]);
+      expect(JSON.stringify(metrics)).not.toContain(mpSecret);
+    } finally {
+      guestRef.current.dispose();
+      await gateway.revoke(receipt, 'stop', new AbortController().signal);
+      lifetime.abort();
+    }
+  });
+
+  it('emits a single sanitized denied metric for non-EgressError mid-flight authorization denials', async () => {
+    const mpSecret = 'mp-midflight-denial-secret-777';
+    const denialCases: readonly {
+      readonly label: string;
+      readonly error: Error;
+      readonly where: 'assertCurrent' | 'assertAdmissionBinding';
+    }[] = [
+      {
+        label: 'PersonVmError(AUTHORIZATION_DENIED)',
+        error: new PersonVmError('AUTHORIZATION_DENIED'),
+        where: 'assertCurrent',
+      },
+      {
+        label: 'DataAccessError(authorization_denied)',
+        error: new DataAccessError('authorization_denied'),
+        where: 'assertCurrent',
+      },
+      {
+        label: 'DataAccessError(authentication_required)',
+        error: new DataAccessError('authentication_required'),
+        where: 'assertCurrent',
+      },
+      {
+        label: 'DataAccessError(not_found)',
+        error: new DataAccessError('not_found'),
+        where: 'assertCurrent',
+      },
+      {
+        label: 'PRINCIPAL_EMPLOYEE_SESSION_DENIED',
+        error: new Error('PRINCIPAL_EMPLOYEE_SESSION_DENIED'),
+        where: 'assertCurrent',
+      },
+      {
+        label: 'EgressError(STALE_BINDING)',
+        error: new EgressError('STALE_BINDING'),
+        where: 'assertAdmissionBinding',
+      },
+    ];
+
+    for (const testCase of denialCases) {
+      const metrics: MaterialsProjectProxyMetricEvent[] = [];
+      const fetcher = vi.fn();
+      const { vm, admission } = makeAdmissionFixture();
+      if (testCase.where === 'assertAdmissionBinding') {
+        vi.spyOn(vm, 'assertAdmissionBinding').mockRejectedValueOnce(
+          testCase.error,
+        );
+      }
+      const dispatch = createHostMaterialsProjectProxy({
+        vm,
+        admission,
+        apiKey: mpSecret,
+        assertSciencePackEnabled: async () => true,
+        onMetric: (event) => metrics.push(event),
+        fetcher,
+      });
+
+      const rec = makeResponseRecorder();
+      await expect(
+        dispatch(
+          {
+            context: makeContext(),
+            binding: makeBinding(),
+            employeeInstanceId: EMPLOYEE_ID,
+            signal: new AbortController().signal,
+            assertCurrent: async () => {
+              if (testCase.where === 'assertCurrent') throw testCase.error;
+            },
+            closeProof: async () => {},
+          },
+          { endpoint: 'materials/summary', materialIds: ['mp-149'] },
+          rec.res,
+          new AbortController().signal,
+        ),
+      ).rejects.toBe(testCase.error);
+
+      expect(fetcher).not.toHaveBeenCalled();
+      expect(rec.getBodyText()).toBe('');
+      expect(metrics, testCase.label).toEqual([
+        expect.objectContaining({
+          name: 'science.mp_proxy.request',
+          organizationId: ORG_ID,
+          endpoint: 'materials/summary',
+          outcome: 'denied',
+          status: 403,
+          responseBytes: 0,
+        }),
+      ]);
+      expect(JSON.stringify(metrics)).not.toContain(mpSecret);
+    }
+
+    // Mid-fetch 1s authority renewal denial under renewWhileRunning also emits a single denied metric.
+    const renewalMetrics: MaterialsProjectProxyMetricEvent[] = [];
+    const { vm: renewVm, admission: renewAdmission } = makeAdmissionFixture();
+    let assertCount = 0;
+    const renewDispatch = createHostMaterialsProjectProxy({
+      vm: renewVm,
+      admission: renewAdmission,
+      apiKey: mpSecret,
+      assertSciencePackEnabled: async () => true,
+      onMetric: (event) => renewalMetrics.push(event),
+      fetcher: async (_url, opts) =>
+        await new Promise((_, reject) => {
+          opts.signal.addEventListener(
+            'abort',
+            () => reject(new DOMException('aborted', 'AbortError')),
+            { once: true },
+          );
+        }),
+    });
+    const renewRec = makeResponseRecorder();
+    await expect(
+      renewDispatch(
+        {
+          context: makeContext(),
+          binding: makeBinding(),
+          employeeInstanceId: EMPLOYEE_ID,
+          signal: new AbortController().signal,
+          renewWhileRunning: true,
+          assertCurrent: async () => {
+            assertCount += 1;
+            if (assertCount >= 2) {
+              throw new PersonVmError('AUTHORIZATION_DENIED');
+            }
+          },
+          closeProof: async () => {},
+        },
+        { endpoint: 'materials/summary', materialIds: ['mp-149'] },
+        renewRec.res,
+        new AbortController().signal,
+      ),
+    ).rejects.toThrow();
+    expect(renewRec.getBodyText()).toBe('');
+    expect(renewalMetrics).toEqual([
+      expect.objectContaining({
+        name: 'science.mp_proxy.request',
+        organizationId: ORG_ID,
+        endpoint: 'materials/summary',
+        outcome: 'denied',
+        status: 403,
+        responseBytes: 0,
+      }),
+    ]);
+    expect(JSON.stringify(renewalMetrics)).not.toContain(mpSecret);
   });
 });

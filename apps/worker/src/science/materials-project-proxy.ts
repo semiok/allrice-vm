@@ -31,6 +31,7 @@ import {
 } from '@allrice/egress-gateway';
 import {
   createLinkedAbortSignal,
+  PersonVmError,
   sameVmBinding,
   withLinkedAbortSignal,
   type LinkedAbortSignal,
@@ -194,6 +195,8 @@ export function resolveMaterialsProjectApiKey(
   }
   const fromAllrice = process.env.ALLRICE_MP_API_KEY?.trim();
   if (fromAllrice) return fromAllrice;
+  const fromFullName = process.env.ALLRICE_MATERIALS_PROJECT_API_KEY?.trim();
+  if (fromFullName) return fromFullName;
   const fromStandard = process.env.MP_API_KEY?.trim();
   if (fromStandard) return fromStandard;
   return undefined;
@@ -358,6 +361,33 @@ export interface CreateHostMaterialsProjectProxyOptions {
   readonly now?: () => number;
 }
 
+function isAuthorizationDenialError(error: unknown, depth = 0): boolean {
+  if (depth > 4 || !error) return false;
+  if (
+    error instanceof EgressError &&
+    (error.code === 'DENIED' || error.code === 'STALE_BINDING')
+  )
+    return true;
+  if (error instanceof PersonVmError && error.code === 'AUTHORIZATION_DENIED')
+    return true;
+  if (
+    error instanceof DataAccessError &&
+    (error.code === 'authorization_denied' ||
+      error.code === 'authentication_required' ||
+      error.code === 'not_found')
+  )
+    return true;
+  if (
+    error instanceof Error &&
+    error.message === 'PRINCIPAL_EMPLOYEE_SESSION_DENIED'
+  )
+    return true;
+  if (error instanceof Error && 'cause' in error && error.cause !== undefined) {
+    return isAuthorizationDenialError(error.cause, depth + 1);
+  }
+  return false;
+}
+
 function defaultEmitMpMetric(event: MaterialsProjectProxyMetricEvent): void {
   console.info('[science.mp_proxy.request]', event);
 }
@@ -423,7 +453,20 @@ export function createHostMaterialsProjectProxy(
     } = authority;
     const active = AbortSignal.any([caller, signal]);
 
+    const emitDeniedMetric = () => {
+      emitMetric({
+        name: 'science.mp_proxy.request',
+        organizationId: context.organizationId,
+        endpoint: parsedQuery.endpoint,
+        outcome: 'denied',
+        status: 403,
+        responseBytes: 0,
+        elapsedMs: Math.max(0, Math.round(now() - started)),
+      });
+    };
+
     if (!context.workspaceId) {
+      emitDeniedMetric();
       throw new EgressError('DENIED');
     }
     const packScope = {
@@ -461,6 +504,13 @@ export function createHostMaterialsProjectProxy(
                   owned,
                 ]);
                 let delivered = false;
+                let metricEmitted = false;
+                let renewalDenied = false;
+                const emitDeniedOnce = () => {
+                  if (metricEmitted) return;
+                  metricEmitted = true;
+                  emitDeniedMetric();
+                };
                 try {
                   const checkedAt = performance.now();
                   await assertCurrent(current);
@@ -470,15 +520,7 @@ export function createHostMaterialsProjectProxy(
                     current,
                   );
                   if (!(await assertSciencePackEnabled(packScope, current))) {
-                    emitMetric({
-                      name: 'science.mp_proxy.request',
-                      organizationId: context.organizationId,
-                      endpoint: parsedQuery.endpoint,
-                      outcome: 'denied',
-                      status: 403,
-                      responseBytes: 0,
-                      elapsedMs: Math.max(0, Math.round(now() - started)),
-                    });
+                    emitDeniedOnce();
                     throw new EgressError('DENIED');
                   }
                   current.throwIfAborted();
@@ -507,15 +549,7 @@ export function createHostMaterialsProjectProxy(
                       if (
                         !(await assertSciencePackEnabled(packScope, runSignal))
                       ) {
-                        emitMetric({
-                          name: 'science.mp_proxy.request',
-                          organizationId: context.organizationId,
-                          endpoint: parsedQuery.endpoint,
-                          outcome: 'denied',
-                          status: 403,
-                          responseBytes: 0,
-                          elapsedMs: Math.max(0, Math.round(now() - started)),
-                        });
+                        emitDeniedOnce();
                         throw new EgressError('DENIED');
                       }
                       assertLease();
@@ -530,6 +564,7 @@ export function createHostMaterialsProjectProxy(
                         runSignal,
                       );
                       delivered = true;
+                      metricEmitted = true;
                       emitMetric({
                         name: 'science.mp_proxy.request',
                         organizationId: context.organizationId,
@@ -546,6 +581,7 @@ export function createHostMaterialsProjectProxy(
                     try {
                       spendTenantQuota(context.organizationId);
                     } catch (error) {
+                      metricEmitted = true;
                       emitMetric({
                         name: 'science.mp_proxy.request',
                         organizationId: context.organizationId,
@@ -685,6 +721,7 @@ export function createHostMaterialsProjectProxy(
                       if (
                         !(await assertSciencePackEnabled(packScope, runSignal))
                       ) {
+                        emitDeniedOnce();
                         throw new EgressError('DENIED');
                       }
                       assertLease();
@@ -699,6 +736,7 @@ export function createHostMaterialsProjectProxy(
                         runSignal,
                       );
                       delivered = true;
+                      metricEmitted = true;
                       emitMetric({
                         name: 'science.mp_proxy.request',
                         organizationId: context.organizationId,
@@ -721,6 +759,7 @@ export function createHostMaterialsProjectProxy(
                     if (
                       !(await assertSciencePackEnabled(packScope, runSignal))
                     ) {
+                      emitDeniedOnce();
                       throw new EgressError('DENIED');
                     }
                     assertLease();
@@ -736,6 +775,7 @@ export function createHostMaterialsProjectProxy(
                       runSignal,
                     );
                     delivered = true;
+                    metricEmitted = true;
                     emitMetric({
                       name: 'science.mp_proxy.request',
                       organizationId: context.organizationId,
@@ -751,7 +791,16 @@ export function createHostMaterialsProjectProxy(
                     await searchWhileAuthorized(
                       executeAndDeliver,
                       current,
-                      assertCurrent,
+                      async (renewSignal) => {
+                        try {
+                          await assertCurrent(renewSignal);
+                        } catch (error) {
+                          if (isAuthorizationDenialError(error)) {
+                            renewalDenied = true;
+                          }
+                          throw error;
+                        }
+                      },
                       checkedAt,
                     );
                   } else {
@@ -760,6 +809,9 @@ export function createHostMaterialsProjectProxy(
                   return { ok: true as const };
                 } catch (error) {
                   if (delivered) return { ok: true as const };
+                  if (renewalDenied || isAuthorizationDenialError(error)) {
+                    emitDeniedOnce();
+                  }
                   return { ok: false as const, error };
                 }
               },
