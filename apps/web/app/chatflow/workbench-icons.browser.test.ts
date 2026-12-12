@@ -46,6 +46,16 @@ const summary: NativeSubagentSummary = {
 
 suite('workbench icon scale and workflow identity', () => {
   let browser: Browser, server: Server, origin: string;
+  it('names only current desktop dock modules in an empty pane', async () => {
+    const { desktopEmptyPane, moduleLabels } =
+      await import('./workbench-modules');
+    expect(Object.keys(moduleLabels)).toEqual([
+      'files',
+      'materials',
+      'workflow',
+    ]);
+    expect(desktopEmptyPane).toBe('打开交付成果、企业资料或能力');
+  });
   const feed = new NativeSubagentFixtureFeed();
   beforeAll(async () => {
     const require = createRequire(import.meta.url);

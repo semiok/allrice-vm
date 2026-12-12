@@ -28,6 +28,7 @@ import {
   WorkbenchStart,
   WorkbenchIcon,
   moduleLabels,
+  desktopEmptyPane,
   type WorkbenchModule,
 } from './workbench-modules';
 import { ReferenceSnapshotPreview } from './workbench-reference-preview';
@@ -573,7 +574,7 @@ export const ArtifactWorkbench = memo(function ArtifactWorkbench(props: Props) {
               ? {
                   ...dockLabels,
                   addTab: '新建标签页',
-                  emptyPane: '打开文件、经验或工作流',
+                  emptyPane: desktopEmptyPane,
                 }
               : dockLabels
           }

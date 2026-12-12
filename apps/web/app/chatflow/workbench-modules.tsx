@@ -18,13 +18,13 @@ import {
 import { z } from 'zod';
 import { workbenchJson } from '../../lib/chatflow/workbench-model';
 import css from './workbench-modules.module.css';
-/** `experience` is the persisted dock kind for current V2 employee memory. */
 export type WorkbenchModule = 'files' | 'materials' | 'workflow';
 export const moduleLabels = {
   files: '交付成果',
   materials: '企业资料',
   workflow: '能力',
 };
+export const desktopEmptyPane = `打开${moduleLabels.files}、${moduleLabels.materials}或${moduleLabels.workflow}`;
 export function WorkbenchIcon({
   kind,
   size = 20,
