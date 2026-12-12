@@ -1190,7 +1190,11 @@ export function createDEntryAccountWorkbenchHandlers(
     const bootstrapSignal = bootstrapSignalLink?.signal ?? signal;
     // Existing private Worker consumers still receive their native shapes.
     // Production and explicit Web requests carry a browser receipt.
+    const catalogReceipt =
+      operation === 'rpc' &&
+      request.headers[accountPublicationHeader] === 'catalog';
     const requestedPublication =
+      catalogReceipt ||
       request.headers[accountPublicationHeader] === '1' ||
       dependencies.authenticate === authenticateSession;
     const cancelBody = () => {
@@ -2425,7 +2429,7 @@ export function createDEntryAccountWorkbenchHandlers(
                   checked,
                   accountId,
                   active,
-                  request.headers[accountPublicationHeader] === '1'
+                  catalogReceipt
                     ? {
                         catalog: (publication) =>
                           write(

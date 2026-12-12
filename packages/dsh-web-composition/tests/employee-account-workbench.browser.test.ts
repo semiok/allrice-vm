@@ -6996,6 +6996,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               order by c.thread_id`;
             return ids;
           });
+          expect(fill).toHaveLength(200);
           try {
             const front = await readMentionDirectory();
             expect(front.nextCursor).toBeTruthy();
@@ -10282,7 +10283,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           await closeDetails('数据分析');
           expect(
             await db`select
-              count(*) filter (where marker.resource_id is null)::int as visible,
+              count(*) filter (where marker.resource_id is null and s.thread_id<>all(${fill}::uuid[]))::int as visible,
+              count(*) filter (where marker.resource_id is null and s.thread_id=any(${fill}::uuid[]))::int as archived_fixture,
               count(*) filter (where marker.resource_id is not null)::int as brand_media
               from allrice_d_entry_employee_sessions s
               left join lateral (
@@ -10292,7 +10294,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   and a.resource_type='chat_session' and a.action='session.brand_media.prepare'
                 limit 1
               ) marker on true where s.person_id=${viewerId}`,
-          ).toEqual([{ visible: 2, brand_media: 5 }]);
+          ).toEqual([{ visible: 2, archived_fixture: 200, brand_media: 5 }]);
           expect(await guestSessions()).toEqual(originalGuestSessions);
           const employeeA = await requireEmployeePanelsAccess(
             context,

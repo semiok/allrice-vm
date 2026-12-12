@@ -38,11 +38,16 @@ type AccountWorkerRequest = Pick<
   >;
 };
 
-function accountPublicationHeaders(input: AccountWorkerRequest) {
+function accountPublicationHeaders(
+  input: AccountWorkerRequest,
+  catalog = false,
+) {
   const publication = input.publication;
   if (!publication) return {};
   return {
-    [accountPublicationHeader]: '1',
+    // Opt in to the body receipt only for the native session catalog.
+    // Existing direct Worker clients continue to receive the v1 header.
+    [accountPublicationHeader]: catalog ? 'catalog' : '1',
     ...(input.context.workspaceId && {
       'x-allrice-workspace-id': input.context.workspaceId,
     }),
@@ -183,7 +188,10 @@ export function requestAccountWorkbench(
     headers: {
       authorization: 'Bearer ' + input.token,
       'content-type': 'application/json',
-      ...accountPublicationHeaders(input),
+      ...accountPublicationHeaders(
+        input,
+        operation === 'rpc' && fields.endpoint === 'session/list',
+      ),
     },
     body: JSON.stringify({
       ...fields,
