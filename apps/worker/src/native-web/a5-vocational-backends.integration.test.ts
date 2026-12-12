@@ -54,6 +54,7 @@ import {
   setRuntimePolicyControls,
   updateWorkAutomation,
   withDEntryBusinessAuthority,
+  withRetryableTransaction,
   type DEntryTaskClaim,
   type DEntryDataAction,
 } from '@allrice/database';
@@ -62,6 +63,7 @@ import { LocalStorageAdapter } from '@allrice/storage';
 import { unzipSync } from 'fflate';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import * as database from '../../../../packages/database/src/core/client.ts';
+import { transactionRetryCounts } from '../../../../packages/database/src/core/transaction-retries.ts';
 import { createRunAuthorityFixture } from '../../../../packages/database/src/run-authority.fixture.ts';
 import {
   createRuntimeFixtureDatabase,
@@ -269,6 +271,7 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
     ['browser', 'completed'],
     ['browser', 'prelaunch_failure'],
     ['workspace', 'completed'],
+    ['workspace', 'heartbeat_retry'],
     ['workspace', 'revoked'],
     ['static', 'completed'],
     ['static', 'render_failed'],
@@ -722,7 +725,9 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
         };
         const execution = { runId, executionId };
         const nativeIngress =
-          outcome === 'native_ingress' || outcome === 'native_input_rejection';
+          outcome === 'native_ingress' ||
+          outcome === 'native_input_rejection' ||
+          outcome === 'heartbeat_retry';
         const admission = nativeIngress
           ? await prepareVocationalAdmission(
               {
@@ -730,7 +735,9 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
                 session: f.a,
                 memoryPrompt: { revoked: signal, register() {} },
                 vocationalSource: {
-                  ...f.initial,
+                  instanceId: f.initial.instanceId,
+                  leaseEpoch: f.initial.leaseEpoch,
+                  generation: f.initial.generation,
                   taskId: runId,
                   taskClaimId: armed.claimId,
                   loginSessionId: f.context.sessionId!,
@@ -768,8 +775,9 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
           callSequence: accepted.cursor + 3,
           callId,
           tool,
-          toolVersion: digest,
-          toolSchemaDigest: digest,
+          toolVersion: admission?.declarations[tool]?.version ?? digest,
+          toolSchemaDigest:
+            admission?.declarations[tool]?.schemaDigest ?? digest,
           argumentsDigest: runtimePolicyDigest(args),
         };
         await withDEntryBusinessAuthority(
@@ -814,9 +822,9 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
                 ${tx.json({ ...observed, source: 'dsh-native-tool-operation-v1', kind: 'witness' })})`;
           },
         );
-        if (nativeIngress) {
+        const nativeCall = () => {
           if (!admission) throw Error('Missing vocational admission');
-          const call = {
+          return {
             admission,
             receipt: {
               run: { runId, organizationId, workspaceId, ownerId: personId },
@@ -853,6 +861,9 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
             storageRoot: isolated.storageRoot,
             signal,
           };
+        };
+        if (nativeIngress && kind !== 'workspace') {
+          const call = nativeCall();
           if (outcome === 'native_input_rejection') {
             await expect(
               executeVocationalCall({
@@ -1360,18 +1371,72 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
             observation: BrowserObservation;
           };
           try {
-            const act = await witness({
+            const action = {
               command: 'act',
               workspaceId: opened.workspaceId,
               profileId: opened.profileId,
               fence: opened.fence,
               observationId: opened.observation.id,
               action: { type: 'click', elementId: 'e1' },
-            });
+            };
+            if (outcome === 'heartbeat_retry') {
+              const call = nativeCall();
+              const key = 'd_entry_browser_action:55P03:retrying';
+              const before = transactionRetryCounts()[key] ?? 0;
+              const locked = deferred();
+              const release = deferred();
+              const heartbeat = db.begin(async (tx) => {
+                expect(
+                  await tx`select root_run_id from allrice_runtime_roots
+                    where root_run_id=${runId} for update`,
+                ).toHaveLength(1);
+                locked.resolve();
+                await release.promise;
+              });
+              try {
+                await Promise.race([locked.promise, heartbeat]);
+                // Hold Root until the Worker has rolled back its first witness.
+                // Join the blocker before the next attempt takes Host.
+                const account = call.admission.account;
+                const lock = account.lockVocationalAdmission;
+                let attempts = 0;
+                account.lockVocationalAdmission = async (active, tx) => {
+                  if (++attempts === 2) {
+                    release.resolve();
+                    await heartbeat;
+                    expect(transactionRetryCounts()[key]).toBe(before + 1);
+                    expect(perform).toHaveBeenCalledOnce();
+                  }
+                  await lock(active, tx);
+                };
+                const result = await executeVocationalCall({
+                  ...call,
+                  fact: { ...call.fact, sequence: ++nextSequence },
+                  args: action,
+                });
+                expect(attempts).toBeGreaterThanOrEqual(2);
+                expect(result.outcome).toBe('result');
+                expect(JSON.parse(result.text).observation.revision).toBe(
+                  opened.observation.revision + 1,
+                );
+                expect(perform).toHaveBeenCalledTimes(2);
+                expect(
+                  await db`select payload->>'kind' as kind from allrice_run_events
+                    where run_id=${runId} and event_type='harness.native'
+                      and payload->>'callId'=${call.fact.callId} order by sequence`,
+                ).toEqual([{ kind: 'witness' }, { kind: 'claim' }]);
+                return;
+              } finally {
+                release.resolve();
+                await heartbeat;
+              }
+            }
+            const act = await witness(action);
             // Reproduce executeVocationalCall's Host -> Run locks both on
             // the conflict and on the successful submission of the same claim.
-            const prepareAction = () =>
-              db.begin(async (transaction) => {
+            type Tx = Parameters<typeof assertDEntryAccountHostWriter>[0];
+            const prepareAction =
+              (attempt: DEntryDataAction) => async (transaction: Tx) => {
                 await transaction`set local lock_timeout = '500ms'`;
                 await assertDEntryAccountHostWriter(
                   transaction,
@@ -1385,13 +1450,19 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
                 await transaction`set local statement_timeout = '350ms'`;
                 return prepareDEntryVocationalBackend(
                   {
-                    ...act,
+                    ...attempt,
                     transaction,
                     workerId,
                     storageRoot: isolated.storageRoot,
                   },
                   { db },
                 );
+              };
+            const prepareWithRetry = (attempt: DEntryDataAction) =>
+              withRetryableTransaction(db, prepareAction(attempt), {
+                site: 'test_d_entry_browser_action',
+                signal,
+                retryLockTimeout: true,
               });
             if (outcome === 'completed') {
               await db.begin(async (heartbeat) => {
@@ -1399,13 +1470,16 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
                   await heartbeat`select root_run_id from allrice_runtime_roots
                   where root_run_id=${runId} for update`,
                 ).toHaveLength(1);
-                await expect(prepareAction()).rejects.toMatchObject({
+                await expect(
+                  db.begin(prepareAction(act)),
+                ).rejects.toMatchObject({
                   code: '55P03',
                 });
                 expect(perform).toHaveBeenCalledOnce();
               });
             }
-            const next = (await (await prepareAction())()) as typeof opened;
+            const dispatch = await prepareWithRetry(act);
+            const next = (await dispatch()) as typeof opened;
             expect(next.observation.revision).toBe(
               opened.observation.revision + 1,
             );
@@ -1413,7 +1487,7 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
             expect(browser).toHaveBeenCalledOnce();
             expect(perform).toHaveBeenCalledTimes(2);
             const stale = await witness(act.arguments);
-            await expect(prepare(stale)).rejects.toThrow(
+            await expect(prepareWithRetry(stale)).rejects.toThrow(
               'browser_authority_unavailable',
             );
             if (outcome === 'revoked') {

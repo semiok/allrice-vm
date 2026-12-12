@@ -26,6 +26,7 @@ import {
   runtimePolicyDigest,
   stageEmployeeAuthoredSkill,
   vocationalToolFeatureEnabled,
+  withRetryableTransaction,
 } from '@allrice/database';
 import {
   AuthoredSkillValidationError,
@@ -54,6 +55,7 @@ import {
 import { riceToolDefinitions } from '../tool-broker/definitions.js';
 import { HandlerError } from '../errors.js';
 import { readResolvedSkillResource } from '../personal-skill-storage.js';
+import type { BusinessTransaction } from './production-dentry-business.js';
 import type { createProductionAccountModel } from './production-account-model.js';
 import {
   matchNativeToolObservation,
@@ -617,7 +619,8 @@ export async function executeVocationalCall(input: {
     argumentsDigest: runtimePolicyDigest(args),
   };
   let backendAdmissionStarted = false;
-  const prepared = db.begin(async (transaction) => {
+  const prepare = async (transaction: BusinessTransaction) => {
+    backendAdmissionStarted = false;
     await transaction`set local lock_timeout = '1500ms'`;
     await transaction`set local statement_timeout = '10000ms'`;
     await account.lockVocationalAdmission(signal, transaction);
@@ -832,7 +835,17 @@ export async function executeVocationalCall(input: {
         return vocationalOperationStatus(owned.id, owned.status);
       }
     };
-  });
+  };
+  // An act can hit the open workspace's heartbeat at Root NOWAIT. Recheck
+  // admission and rewrite the witness together. Never replay the driver call.
+  const prepared =
+    browserCommand === 'act'
+      ? withRetryableTransaction(db, prepare, {
+          site: 'd_entry_browser_action',
+          signal,
+          retryLockTimeout: true,
+        })
+      : db.begin(prepare);
   const dispatch = await prepared.catch((error: unknown) => {
     if (error instanceof DEntryVocationalInputError) return async () => error;
     if (error instanceof EmployeeSkillDraftError)
