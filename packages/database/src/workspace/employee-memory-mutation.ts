@@ -62,6 +62,7 @@ export async function insertEmployeeMemoryPair(
     confidence: number;
     lifecycleState: MemoryLifecycleState;
     memoryClass: MemoryClass;
+    supersedes?: string;
     metadata?: Record<string, JSONValue>;
   },
 ) {
@@ -69,11 +70,11 @@ export async function insertEmployeeMemoryPair(
   const [row] = await tx<MemoryRow[]>`
     insert into allrice_memories(organization_id,workspace_id,employee_id,owner_id,instance_id,
       content,summary,details,visibility,source_type,source_id,trust_level,confidence,source_label,
-      lifecycle_state,memory_class,expires_at,last_verified_at,metadata)
+      lifecycle_state,memory_class,expires_at,last_verified_at,metadata,supersedes_memory_id)
     values(${scope.organizationId},${scope.workspaceId},${scope.employeeId},${scope.ownerId},${scope.instanceId},
       ${memoryPairContent(pair)},${pair.summary},${pair.details},'private',${source.sourceType},${source.sourceId},
       ${source.trust},${source.confidence},${source.sourceLabel},${source.lifecycleState},${source.memoryClass},null,
-      ${source.trust === 'user_confirmed' ? new Date() : null},${tx.json(source.metadata ?? {})}) returning *`;
+      ${source.trust === 'user_confirmed' ? new Date() : null},${tx.json(source.metadata ?? {})},${source.supersedes ?? null}) returning *`;
   if (!row) throw new Error('memory creation failed');
   await insertMemoryRevision(
     tx,

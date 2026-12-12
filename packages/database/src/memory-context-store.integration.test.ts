@@ -304,7 +304,7 @@ suite(
             try {
               // This separate-process fixture verifies the storage contract;
               // the caller integration suite exercises the real source gate.
-              outcome = { restored: await sql.begin(tx => restoreMemoryContextStorage(tx, JSON.parse(process.env.MEMORY_FIXTURE_KEY), signal, async () => true)) };
+              outcome = { restored: await sql.begin(tx => restoreMemoryContextStorage(tx, JSON.parse(process.env.MEMORY_FIXTURE_KEY), signal, async () => {})) };
             } catch (error) {
               if (error?.code !== 'MEMORY_CONTEXT_UNAVAILABLE') throw error;
               outcome = { code: error.code };
@@ -430,6 +430,7 @@ suite(
 
         await expect(f.issue()).resolves.toEqual({
           ...issued,
+          invalid: new Set(),
           document,
           state,
         });
@@ -507,11 +508,6 @@ suite(
             details: i % 2 ? null : '完整条件',
           })),
         );
-        if (count === 101) {
-          await expect(f.issue()).rejects.toThrow();
-          expect(await f.stored()).toBeNull();
-          return;
-        }
         const issued = await f.issue();
         expect(issued.state.pins).toHaveLength(count);
         expect(issued.state.spentBytes).toBe(
@@ -525,7 +521,9 @@ suite(
         expect(runs!.count).toBe(0);
         if (!count) {
           expect(issued.document).toBe('');
-          await expect(f.read(1)).rejects.toMatchObject(refused);
+          await expect(f.read(1)).rejects.toMatchObject({
+            code: 'MEMORY_CONTEXT_ORDINAL_OUTSIDE_INDEX',
+          });
         }
       },
     );

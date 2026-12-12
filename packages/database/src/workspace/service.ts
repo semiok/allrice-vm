@@ -32,7 +32,6 @@ import {
   type PersonalMemoryPair,
 } from '@allrice/contracts';
 import {
-  assertEmployeeMemoryAdmission,
   employeeMemoryCounts,
   lockEmployeeMemoryOrder,
   mapEmployeeMemoryRecord,
@@ -115,7 +114,6 @@ import {
   RequestContextSchema,
   UpdateChatSessionInputSchema,
   UuidSchema,
-  authorize,
   type ChatMessageSchema,
   type ChatSessionSchema,
   type EmployeeAssignmentSchema,
@@ -139,6 +137,13 @@ import type { TransactionSql } from 'postgres';
 
 import { DataAccessError, getStoredFile } from '../data.ts';
 import { getDatabase } from '../core/client.ts';
+import {
+  audit,
+  requireUser,
+  hasWorkspaceAccess,
+  canReadSession,
+  requireSessionRead,
+} from './session-policy.ts';
 import {
   scienceReceiptSchemaReady,
   workbenchFileSchemaReady,
@@ -231,50 +236,6 @@ interface AttachmentRow {
   size_bytes: number | string;
   visibility: Visibility;
   state: 'pending' | 'ready' | 'deleted';
-}
-
-function requireUser(context: ResourcePrincipal) {
-  if (context.actor.type !== 'user') {
-    throw new DataAccessError('authentication_required');
-  }
-  return context.actor.id;
-}
-
-function hasWorkspaceAccess(context: ResourcePrincipal, workspaceId: string) {
-  const userId = requireUser(context);
-  return context.memberships.some(
-    (membership) =>
-      membership.active &&
-      membership.userId === userId &&
-      membership.organizationId === context.organizationId &&
-      (membership.workspaceId === null ||
-        membership.workspaceId === workspaceId),
-  );
-}
-
-async function audit(
-  input: {
-    context: ResourcePrincipal;
-    workspaceId: string;
-    action: string;
-    resourceType: string;
-    resourceId: string;
-    decision?: 'allowed' | 'denied' | 'recorded';
-    reason: string;
-  },
-  sql: ReturnType<typeof getDatabase> | TransactionSql = getDatabase(),
-) {
-  await sql`
-    insert into allrice_audit_events (
-      organization_id, workspace_id, actor_id, action, resource_type,
-      resource_id, decision, reason, request_id
-    ) values (
-      ${input.context.organizationId}, ${input.workspaceId},
-      ${requireUser(input.context)}, ${input.action}, ${input.resourceType},
-      ${input.resourceId}, ${input.decision ?? 'allowed'}, ${input.reason},
-      ${input.context.requestId}
-    )
-  `;
 }
 
 export async function resolveWorkspaceId(
@@ -501,22 +462,6 @@ function mapSession(row: SessionRow): ChatSession {
   };
 }
 
-function canReadSession(context: RequestContext, row: SessionRow) {
-  return authorize(
-    {
-      type: 'chat_session',
-      id: row.id,
-      organizationId: row.organization_id,
-      workspaceId: row.workspace_id,
-      ownerId: row.owner_id,
-      visibility: row.visibility,
-      archivedAt: row.archived_at?.toISOString() ?? null,
-    },
-    'resource:read',
-    context,
-  ).allowed;
-}
-
 async function sessionRow(
   context: RequestContext,
   workspaceId: string,
@@ -535,21 +480,7 @@ async function sessionRow(
   `;
   const row = rows[0];
   if (!row) throw new DataAccessError('not_found');
-  if (!canReadSession(context, row)) {
-    const record = () =>
-      audit({
-        context,
-        workspaceId,
-        action: 'session.read',
-        resourceType: 'chat_session',
-        resourceId: row.id,
-        decision: 'denied',
-        reason: 'resource_policy_denied',
-      });
-    if (deferDenialAudit) deferDenialAudit(record);
-    else await record();
-    throw new DataAccessError('authorization_denied');
-  }
+  await requireSessionRead(context, row, deferDenialAudit);
   return row;
 }
 
@@ -3189,9 +3120,6 @@ async function createEmployeeMemoryRecord<
       (memory.sourceType === 'message' && lifecycleState === 'durable')
         ? 'user_confirmed'
         : 'derived';
-    // Scope -> source -> receipt -> row. Pending production does not take this lock.
-    if (lifecycleState === 'durable' && trust === 'user_confirmed')
-      await lockEmployeeMemoryOrder(tx, scope);
     if (source) {
       const [session] = await tx`select id from allrice_chat_sessions
         where id=${source.session_id} and owner_id=${scope.ownerId} and organization_id=${scope.organizationId}
@@ -3210,6 +3138,7 @@ async function createEmployeeMemoryRecord<
       (memory.sourceType === 'user' && memory.sourceId !== null)
     )
       throw new DataAccessError('authorization_denied');
+    await lockEmployeeMemoryOrder(tx, scope);
     if (source) {
       await lockMemorySource(tx, scope, memory.sourceType, memory.sourceId);
     }
@@ -3242,8 +3171,6 @@ async function createEmployeeMemoryRecord<
               and archived_at is not null limit 1`;
           if (discarded) throw new EmployeeMemoryConflict();
         }
-        if (lifecycleState === 'durable' && trust === 'user_confirmed')
-          await assertEmployeeMemoryAdmission(tx, scope);
         const row = await insertEmployeeMemoryPair(tx, context, scope, pair, {
           sourceType: memory.sourceType,
           sourceId: memory.sourceId,
@@ -3383,12 +3310,21 @@ async function correctEmployeeMemoryRecord<
       tx,
       true,
     );
+    const [origin] = await tx<
+      MemoryRow[]
+    >`select m.* from allrice_memories m where m.id=${memoryId} and ${ordinaryMemoryPredicate(tx, scope)} and m.archived_at is null`;
     const nativeSource = await preparePendingNativeMemorySource(
       tx,
       context,
       scope,
       memoryId,
     );
+    if (
+      origin &&
+      (origin.lifecycle_state !== 'durable' ||
+        origin.trust_level !== 'user_confirmed')
+    )
+      await assertPendingMemorySource(tx, context, scope, origin, nativeSource);
     await lockEmployeeMemoryOrder(tx, scope);
     await lockPersonalMemorySource(tx, scope, memoryId);
     return memoryOperation(
@@ -3412,14 +3348,14 @@ async function correctEmployeeMemoryRecord<
           current.lifecycle_state !== 'durable' ||
           current.trust_level !== 'user_confirmed'
         ) {
-          await assertPendingMemorySource(
-            tx,
-            context,
-            scope,
-            current,
-            nativeSource,
-          );
-          await assertEmployeeMemoryAdmission(tx, scope);
+          if (
+            !origin ||
+            origin.revision !== current.revision ||
+            origin.source_type !== current.source_type ||
+            origin.source_id !== current.source_id ||
+            JSON.stringify(origin.metadata) !== JSON.stringify(current.metadata)
+          )
+            throw new EmployeeMemoryConflict();
         }
         const [row] = await tx<MemoryRow[]>`update allrice_memories
         set content=${memoryPairContent(pair)},summary=${pair.summary},details=${pair.details},revision=revision+1,trust_level='user_confirmed',
@@ -3487,12 +3423,21 @@ async function promoteEmployeeMemoryRecord<
       tx,
       true,
     );
+    const [origin] = await tx<
+      MemoryRow[]
+    >`select m.* from allrice_memories m where m.id=${memoryId} and ${ordinaryMemoryPredicate(tx, scope)} and m.archived_at is null`;
     const nativeSource = await preparePendingNativeMemorySource(
       tx,
       context,
       scope,
       memoryId,
     );
+    if (
+      origin &&
+      (origin.lifecycle_state !== 'durable' ||
+        origin.trust_level !== 'user_confirmed')
+    )
+      await assertPendingMemorySource(tx, context, scope, origin, nativeSource);
     await lockEmployeeMemoryOrder(tx, scope);
     await lockPersonalMemorySource(tx, scope, memoryId);
     return memoryOperation(
@@ -3517,14 +3462,14 @@ async function promoteEmployeeMemoryRecord<
           current.trust_level === 'user_confirmed'
         )
           return map(current, tx, scope);
-        await assertPendingMemorySource(
-          tx,
-          context,
-          scope,
-          current,
-          nativeSource,
-        );
-        await assertEmployeeMemoryAdmission(tx, scope);
+        if (
+          !origin ||
+          origin.revision !== current.revision ||
+          origin.source_type !== current.source_type ||
+          origin.source_id !== current.source_id ||
+          JSON.stringify(origin.metadata) !== JSON.stringify(current.metadata)
+        )
+          throw new EmployeeMemoryConflict();
         const [row] = await tx<MemoryRow[]>`update allrice_memories
           set lifecycle_state='durable',revision=revision+1,trust_level='user_confirmed',expires_at=null,
             confidence=greatest(confidence,0.8),source_label=${`${current.source_label} · 用户确认`},
