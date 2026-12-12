@@ -231,10 +231,12 @@ export async function withDEntryAccountWorkDisk<T>(
         ${'d-entry-account-work-disk:' + binding.vmId},0)) locked`;
       if (!lock?.locked) return deny();
     }
-    const verify = (version?: string) =>
-      session.begin((tx) =>
+    const verify = (version?: string) => {
+      active.throwIfAborted();
+      return session.begin((tx) =>
         verifyWorkDiskInTransaction(tx, binding, provision, active, version),
       );
+    };
     const version = await verify();
     const assertCurrent = async () => {
       await verify(version);

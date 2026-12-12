@@ -64,6 +64,7 @@ import {
   DEntryWorkerProblem,
   DEntryWorkerTransportUnavailable,
   accountRenewal,
+  isAccountCatalog,
   readDEntryWorkerJson,
   requestAccountAttachment,
   requestAccountWorkbench,
@@ -632,7 +633,7 @@ export async function controlAccountWorkbench(
             ? (upstream.headers.get('content-type') ?? 'application/json')
             : 'application/javascript';
         if (upstream.headers.get(accountPublicationHeader) === 'catalog') {
-          if (!('endpoint' in fields) || fields.endpoint !== 'session/list')
+          if (!('endpoint' in fields) || !isAccountCatalog(fields.endpoint))
             throw new DataAccessError('authorization_denied');
           const { publication, frame } = z
             .strictObject({

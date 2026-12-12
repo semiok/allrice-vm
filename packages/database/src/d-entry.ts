@@ -856,6 +856,7 @@ export async function readDEntryEmployeeDirectoryProjection(
       ));
     if (
       identity.threadId &&
+      options.nativeSessionIds === undefined &&
       options.cursor === undefined &&
       options.limit === undefined &&
       (!sessions.some(

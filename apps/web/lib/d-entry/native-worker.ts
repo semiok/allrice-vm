@@ -38,6 +38,10 @@ type AccountWorkerRequest = Pick<
   >;
 };
 
+export function isAccountCatalog(endpoint: unknown) {
+  return endpoint === 'session/list' || endpoint === 'schedule/catalog';
+}
+
 function accountPublicationHeaders(
   input: AccountWorkerRequest,
   catalog = false,
@@ -45,7 +49,7 @@ function accountPublicationHeaders(
   const publication = input.publication;
   if (!publication) return {};
   return {
-    // Opt in to the body receipt only for the native session catalog.
+    // Opt in to the body receipt for native session and schedule catalogs.
     // Existing direct Worker clients continue to receive the v1 header.
     [accountPublicationHeader]: catalog ? 'catalog' : '1',
     ...(input.context.workspaceId && {
@@ -190,7 +194,7 @@ export function requestAccountWorkbench(
       'content-type': 'application/json',
       ...accountPublicationHeaders(
         input,
-        operation === 'rpc' && fields.endpoint === 'session/list',
+        operation === 'rpc' && isAccountCatalog(fields.endpoint),
       ),
     },
     body: JSON.stringify({

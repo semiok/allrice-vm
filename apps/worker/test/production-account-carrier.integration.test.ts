@@ -970,7 +970,15 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           streamId: 'workspace/follow',
           value: workspaceOrder,
         });
-      carrier.didPublishDirectory?.({ revision: 4, ...(await directory()) });
+      carrier.didPublishDirectory?.({
+        revision: 4,
+        ...(await directory()),
+        nextCursor: 'current',
+      });
+      // Neither an old response nor an out-of-order page may bring the
+      // archived root back into the projection of the new directory.
+      carrier.didPublishDirectory?.({ revision: 3, ...bothRoots }, 'current');
+      carrier.didPublishDirectory?.({ revision: 4, ...bothRoots }, 'stale');
       await expect
         .poll(() => frames)
         .toContainEqual({

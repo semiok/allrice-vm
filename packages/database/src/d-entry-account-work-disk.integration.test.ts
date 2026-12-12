@@ -137,6 +137,32 @@ suite('physical account work disk custody', () => {
         } finally {
           await rm(scratch, { recursive: true, force: true });
         }
+        // A lost/aborted owner must not start another transaction (which
+        // could reconnect the dedicated client without its advisory locks).
+        const aborted = new AbortController();
+        const previousDebug = db.options.debug;
+        let begins = 0;
+        db.options.debug = (_connection, query) => {
+          if (/^begin\b/i.test(query.trim())) begins++;
+        };
+        try {
+          const reason = Error('disk operation aborted');
+          await expect(
+            withDEntryAccountWorkDisk(
+              db,
+              vm,
+              true,
+              aborted.signal,
+              async (_active, assertCurrent) => {
+                aborted.abort(reason);
+                await assertCurrent();
+              },
+            ),
+          ).rejects.toBe(reason);
+          expect(begins).toBe(1);
+        } finally {
+          db.options.debug = previousDebug;
+        }
         await expect(
           withDEntryAccountWorkDisk(db, vm, true, signal, async () => {
             await db`update person_virtual_machines set lease_owner=${randomUUID()}

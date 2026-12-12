@@ -4,6 +4,7 @@ import { once } from 'node:events';
 import { lstat, mkdir, writeFile } from 'node:fs/promises';
 import {
   createServer,
+  maxHeaderSize,
   type IncomingMessage,
   type Server,
   type ServerResponse,
@@ -23,6 +24,7 @@ import {
   type DEntryAccountHostKey,
 } from '@allrice/contracts';
 import {
+  accountPublicationHeader,
   accountPublicationPeerHeader,
   authenticatePlatformSession,
   authenticateSession,
@@ -41,6 +43,7 @@ import {
   hasUnfinishedDEntryA2Writes,
   preparePersonNativeWebRoster,
   publishDEntryAccountOutput,
+  readDEntryAccountDirectory,
   readDEntryEmployeeSessionOrigin,
   readPersonNativeWebRoster,
   recordDEntryA2Write,
@@ -75,6 +78,9 @@ import {
 import { createProductionCurrentPrewarm } from './production-prewarm.js';
 import { createProductionAccountWorkbench } from './production-account-workbench.js';
 import { installAssignedDEntryNativeRuntime } from '../business-runtime/native-prewarm.js';
+import * as profile from '../d-entry/released-profile.js';
+import type { OpenAccountNativeCarrier } from '../d-entry/account-workbench-owner.js';
+import { createProductionAccountCarrier } from '../native-web/production-account-carrier.js';
 import { createAccountTaskRuntime } from '../native-web/account-task-runtime.js';
 import { accountWorkbenchCarrierRead } from '../native-web/account-authority-cache.js';
 import { personNativeWebRoster } from '../native-web/composition.js';
@@ -2384,6 +2390,7 @@ suite(
 
     async function accountWorkbenchDeletionTarget(
       options: {
+        openCarrier?: OpenAccountNativeCarrier;
         createEmployee?: boolean;
         useProductionRoster?: boolean;
         waitForStartupMemory?: Parameters<
@@ -2806,9 +2813,10 @@ suite(
         upgradeVmReader: accountVmStore,
         store: accountStore,
         control,
-        openCarrier: async ({ host, jobId, initial }) => {
+        openCarrier: async (input) => {
+          const { host, jobId, initial } = input;
           let currentRoot = initial;
-          return {
+          const carrier: Awaited<ReturnType<OpenAccountNativeCarrier>> = {
             host,
             jobId,
             profile: {
@@ -2884,31 +2892,15 @@ suite(
                 muxSenders.delete(push);
               }
             },
-            async rpc(_context, request) {
-              if (request.endpoint !== 'session/list')
-                return unexpectedCarrierOp();
-              return Response.json({
-                type: 'server-response',
-                rpcId: JSON.parse(request.envelope).rpcId,
-                result: {
-                  ok: true,
-                  value: {
-                    items: [
-                      ...nativeSessionsByVm.get(host.vmId)!.keys(),
-                      'foreign',
-                    ].map((sessionId) => ({
-                      sessionId,
-                      running: false,
-                      agentAvailable: true,
-                      blank: false,
-                      updatedAt: 1,
-                    })),
-                  },
-                },
-              });
-            },
+            rpc: unexpectedCarrierOp,
             task: { prompt: unexpectedCarrierOp },
           };
+          return options.openCarrier
+            ? {
+                ...(await options.openCarrier(input)),
+                profile: carrier.profile,
+              }
+            : carrier;
         },
         ...(options.waitForStartupMemory && {
           waitForStartupMemory: options.waitForStartupMemory,
@@ -3266,6 +3258,7 @@ suite(
         accountStore,
         activeControls,
         nativeSessionsByVm,
+        accountServer,
         accountOrigin,
         accountPort,
         native,
@@ -5669,8 +5662,158 @@ suite(
       }
     }, 30_000);
 
-    it('keeps anchor #205, lists and opens unselected #204 via Web status, native catalog and WS-bound select', async () => {
-      const f = await accountWorkbenchDeletionTarget();
+    it('keeps anchor #205 and delivers unselected #204 in Web schedule/catalog, WS streams, title sync and select', async () => {
+      // Use the production carrier and both publication gates. Only the Guest
+      // transport and released asset bundle are fixtures.
+      const sessions: string[] = [];
+      const foreign = randomUUID();
+      let scheduled: string[] = [];
+      let nativeWorkspaceId: string;
+      const title = '第 204 条会话的后台标题';
+      const seal = vi
+        .spyOn(profile, 'readWorkerEmployeeWebSeal')
+        .mockResolvedValue({
+          directory: 'test-profile',
+        } as Awaited<ReturnType<typeof profile.readWorkerEmployeeWebSeal>>);
+      const held = vi.spyOn(profile, 'holdReleasedProfile').mockResolvedValue({
+        injections: [],
+      } as unknown as Awaited<ReturnType<typeof profile.holdReleasedProfile>>);
+      type OpenNative = Parameters<typeof createProductionAccountCarrier>[0];
+      const openCarrier = createProductionAccountCarrier(
+        async ({ host, jobId }) => {
+          const revoked = new AbortController().signal;
+          return {
+            host,
+            jobId,
+            revoked,
+            async assertCurrent(_context: unknown, active: AbortSignal) {
+              active.throwIfAborted();
+              const read = accountWorkbenchCarrierRead(host, jobId);
+              if (read) await read(active, async () => {});
+            },
+            owner: {
+              async runSchedule(endpoint: string) {
+                expect(endpoint).toBe('schedule/catalog');
+                return {
+                  ok: true,
+                  value: scheduled.map((sessionId) => ({
+                    id: randomUUID(),
+                    sessionId,
+                    title: '原生定时任务',
+                    prompt: '生成报告',
+                    kind: 'every',
+                    everySeconds: 60,
+                    scheduledAt: '2028-01-01T00:00:00.000Z',
+                    status: 'active',
+                  })),
+                };
+              },
+              acquirePrincipal: ({ scopeId }: { scopeId: string }) => ({
+                async run() {
+                  return {
+                    revoked,
+                    async invokePage({ endpoint }: { endpoint: string }) {
+                      if (endpoint === 'session/projections')
+                        return {
+                          value: {
+                            kind: 'sequenced',
+                            asOfSeq: 1,
+                            values: { title },
+                          },
+                          attachments: [],
+                        };
+                      expect(endpoint).toBe('session/list');
+                      return {
+                        value: {
+                          items: [...sessions, foreign].map((sessionId) => ({
+                            sessionId,
+                            running: false,
+                            agentAvailable: true,
+                            blank: false,
+                            updatedAt: 1,
+                          })),
+                        },
+                        attachments: [],
+                      };
+                    },
+                    async *stream() {
+                      yield {
+                        scopeId,
+                        value: {
+                          type: 'ready',
+                          clientId: 'fixture',
+                          host: { home: '/work' },
+                        },
+                      };
+                      for (const id of [foreign, sessions[1]])
+                        yield {
+                          scopeId,
+                          value: {
+                            type: 'emit',
+                            event: 'api-session/status',
+                            args: [id, true],
+                          },
+                        };
+                    },
+                    async *streamPage({ endpoint }: { endpoint: string }) {
+                      if (endpoint === 'workspace/follow') {
+                        yield {
+                          scopeId,
+                          value: {
+                            type: 'upsert',
+                            workspace: {
+                              workspaceId: nativeWorkspaceId,
+                              sessionIds: [sessions[1], foreign],
+                            },
+                          },
+                        };
+                        return;
+                      }
+                      expect(endpoint).toBe('session/control');
+                      for (const sessionId of [foreign, sessions[1]])
+                        yield {
+                          scopeId,
+                          value: {
+                            type: 'projection',
+                            key: 'title',
+                            seq: 1,
+                            sessionId,
+                            value: title,
+                          },
+                        };
+                    },
+                  };
+                },
+                async close() {},
+              }),
+            },
+          } as unknown as Awaited<ReturnType<OpenNative>>;
+        },
+      );
+      const f = await accountWorkbenchDeletionTarget({ openCarrier });
+      const catalogHeaders: number[] = [];
+      f.accountServer.on('request', (_request, response) => {
+        response.once('finish', () => {
+          if (response.getHeader(accountPublicationHeader) === 'catalog')
+            catalogHeaders.push(
+              Buffer.byteLength(JSON.stringify(response.getHeaders())),
+            );
+        });
+      });
+      const published: string[][] = [];
+      const recordPublication: typeof publishDEntryAccountOutput = async (
+        proof,
+        token,
+        active,
+        write,
+      ) => {
+        published.push(
+          proof.sources.flatMap(({ nativeSessionId }) =>
+            nativeSessionId ? [nativeSessionId] : [],
+          ),
+        );
+        await publishDEntryAccountOutput(proof, token, active, write);
+      };
       const loadNext = createRequire(
         new URL('../../../web/package.json', import.meta.url),
       );
@@ -5768,7 +5911,7 @@ suite(
             if (result.body) await pipeToNodeResponse(result.body, response);
             else response.end();
           },
-          publishDEntryAccountOutput,
+          recordPublication,
         ).catch(() => {
           response.destroy();
         });
@@ -5780,7 +5923,7 @@ suite(
       const webGateway = createDEntryNativeGateway({
         port: webPort,
         probe: async () => new Response(null, { status: 204 }),
-        publishAccount: publishDEntryAccountOutput,
+        publishAccount: recordPublication,
       });
       webServer.dEntryNativeGateway = webGateway;
       webServer.on('upgrade', (_req, sock) => sock.destroy());
@@ -5804,6 +5947,8 @@ suite(
           (r) => r.threadId === f.selection!.threadId,
         )!;
         expect(oldestRoot).toBeTruthy();
+        nativeWorkspaceId = oldestRoot.nativeWorkspaceId;
+        sessions.push(oldestRoot.nativeSessionId);
         await fixture.db`update allrice_chat_sessions
           set updated_at = '2020-01-01T00:00:00Z'::timestamptz
           where id = ${f.selection!.threadId}`;
@@ -5816,6 +5961,7 @@ suite(
           for (let i = 0; i < 204; i++) {
             const tid = randomUUID();
             const nsid = randomUUID();
+            sessions.push(nsid);
             f.nativeSessionsByVm.get(vm.vmId)!.set(nsid, {
               nativeSessionId: nsid,
               workspaceId: oldestRoot.nativeWorkspaceId,
@@ -5936,6 +6082,40 @@ suite(
               ...fields,
             }),
           });
+        // #204 is neither selected nor loaded. The Guest may return no
+        // schedules, one late root, or enough roots to overflow a v1 header.
+        expect(statusDir.roots.map((r) => r.nativeSessionId)).not.toContain(
+          sessions[1],
+        );
+        for (const expected of [[], [sessions[1]!], sessions]) {
+          scheduled = expected.length ? [...expected, foreign] : [];
+          const count = catalogHeaders.length;
+          const response = await post('rpc', {
+            endpoint: 'schedule/catalog',
+            envelope: JSON.stringify({
+              type: 'client-request',
+              rpcId: randomUUID(),
+              method: 'schedule/catalog',
+              payload: { args: {} },
+            }),
+          });
+          expect(response.status).toBe(200);
+          expect(response.headers.has(accountPublicationHeader)).toBe(false);
+          const result = await response.json();
+          expect(result).not.toHaveProperty('publication');
+          expect(result.result.ok).toBe(true);
+          const sessionId = (row: { sessionId: string }) => row.sessionId;
+          expect(result.result.value.map(sessionId)).toEqual(expected);
+          expect(result.scheduleDirectory.tasks.map(sessionId)).toEqual(
+            expected,
+          );
+          expect(result.scheduleDirectory.employees).toContainEqual(
+            expect.objectContaining({ id: f.employee!.id }),
+          );
+          expect(published.at(-1)?.toSorted()).toEqual(expected.toSorted());
+          expect(catalogHeaders).toHaveLength(count + 1);
+          expect(catalogHeaders.at(-1)).toBeLessThan(maxHeaderSize);
+        }
         const continuation = await post('status', {
           workspaceId: f.owner.workspaceId,
           cursor: statusDir.nextCursor,
@@ -5952,6 +6132,15 @@ suite(
           statusDir.workspace.sessions.some((s) => s.id === threadId),
         ).toBe(false);
         const root = page2.roots.find((r) => r.threadId === threadId)!;
+        expect(root.nativeSessionId).toBe(sessions[1]);
+        const targeted = await readDEntryAccountDirectory(
+          f.owner,
+          f.selection!,
+          vm.vmId,
+          signal(),
+          { nativeSessionIds: [root.nativeSessionId] },
+        );
+        expect(targeted.roots).toEqual([root]);
         const catalog = await post('rpc', {
           endpoint: 'session/list',
           envelope: JSON.stringify({
@@ -5969,7 +6158,71 @@ suite(
         );
         expect(ids).toHaveLength(205);
         expect(ids).toContain(root.nativeSessionId);
-        expect(ids).not.toContain('foreign');
+        expect(ids).not.toContain(foreign);
+        published.length = 0;
+        const items: unknown[] = [];
+        ws.on('message', (raw) => {
+          const text = String(raw);
+          const frame = JSON.parse(
+            text.startsWith(accountFramePrefix)
+              ? text.slice(accountFramePrefix.length)
+              : text,
+          );
+          if (frame.type === 'item') items.push(frame.value);
+        });
+        for (const endpoint of [
+          '$events',
+          'workspace/follow',
+          'session/control',
+        ])
+          ws.send(
+            JSON.stringify({
+              type: 'open',
+              endpoint,
+              streamId: endpoint,
+              payload: { args: {} },
+            }),
+          );
+        await expect
+          .poll(() => items)
+          .toEqual(
+            expect.arrayContaining([
+              {
+                type: 'emit',
+                event: 'api-session/status',
+                args: [root.nativeSessionId, true],
+              },
+              {
+                type: 'upsert',
+                workspace: {
+                  workspaceId: oldestRoot.nativeWorkspaceId,
+                  sessionIds: [root.nativeSessionId],
+                },
+              },
+              {
+                type: 'projection',
+                key: 'title',
+                sessionId: root.nativeSessionId,
+                seq: 1,
+                value: title,
+              },
+            ]),
+          );
+        expect(JSON.stringify(items)).not.toContain(foreign);
+        // Each background update proves only its own root, even with both
+        // pages loaded. Stream endings use the original anchor instead.
+        expect(published.every((ids) => ids.length <= 1)).toBe(true);
+        expect(
+          published.filter((ids) => ids.includes(root.nativeSessionId)),
+        ).toHaveLength(3);
+        await expect
+          .poll(
+            async () =>
+              (
+                await fixture.db`select title from allrice_chat_sessions where id=${threadId}`
+              )[0]?.title,
+          )
+          .toBe(title);
         const selection = await post('select', {
           selection: { ...f.selection, threadId },
           navigation: {
@@ -5998,6 +6251,8 @@ suite(
           webServer.close();
           await once(webServer, 'close');
         }
+        seal.mockRestore();
+        held.mockRestore();
         await f.close();
       }
     }, 60_000);

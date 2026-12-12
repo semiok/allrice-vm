@@ -262,10 +262,7 @@ function catalogEventSession(frame: Record<string, JsonValue>) {
   return typeof id === 'string' ? id : undefined;
 }
 
-function workspacePublicationSources(
-  value: JsonValue,
-  roots: readonly AccountRoot[],
-) {
+function workspaceTargets(value: unknown) {
   const frame = jsonObject.parse(value);
   const sessions = new Set<string>();
   const workspaces = new Set<string>();
@@ -303,6 +300,14 @@ function workspacePublicationSources(
     default:
       throw denied();
   }
+  return { sessions, workspaces };
+}
+
+function workspacePublicationSources(
+  value: JsonValue,
+  roots: readonly AccountRoot[],
+) {
+  const { sessions, workspaces } = workspaceTargets(value);
   // DSH grants access to Workspaces separately from Sessions. The
   // directory binds each native Workspace to its enrolled employee on
   // this Host. Prove that employee for Workspace metadata and prove
@@ -327,33 +332,20 @@ function workspacePublicationSources(
   return sources;
 }
 
-function catalogPublicationSources(
-  endpoint: string,
-  value: JsonValue,
-  roots: readonly AccountRoot[],
-) {
+function catalogSessions(endpoint: string, value: unknown) {
+  const frame = jsonObject.parse(value);
   if (endpoint === '$events') {
-    const id = catalogEventSession(jsonObject.parse(value));
-    return roots.filter((root) => root.nativeSessionId === id).map(rootSource);
+    const id = catalogEventSession(frame);
+    return id === undefined ? [] : [id];
   }
   if (endpoint === 'session/control') {
-    const frame = jsonObject.parse(value);
-    const ids =
-      frame.type === 'baseline'
-        ? new Set(
-            Object.keys(
-              jsonObject.parse(jsonObject.parse(frame.value).projections),
-            ),
-          )
-        : new Set([frame.sessionId]);
-    return roots
-      .filter((root) => ids.has(root.nativeSessionId))
-      .map(rootSource);
+    return frame.type === 'baseline'
+      ? Object.keys(jsonObject.parse(jsonObject.parse(frame.value).projections))
+      : typeof frame.sessionId === 'string'
+        ? [frame.sessionId]
+        : [];
   }
-  if (endpoint === 'workspace/follow')
-    return workspacePublicationSources(value, roots);
   if (endpoint === 'remoteAccess/follow') {
-    const frame = jsonObject.parse(value);
     const resources =
       frame.type === 'baseline'
         ? jsonRows.parse(frame.grants).map((grant) => grant.resource)
@@ -362,17 +354,14 @@ function catalogPublicationSources(
               ? jsonObject.parse(frame.grant).resource
               : frame.resource,
           ];
-    const sessions = new Set(
-      resources.map((raw) => {
-        const resource = jsonObject.parse(raw);
-        return resource.kind === 'session' ? resource.id : undefined;
-      }),
-    );
-    return roots
-      .filter((root) => sessions.has(root.nativeSessionId))
-      .map(rootSource);
+    return resources.flatMap((raw) => {
+      const resource = jsonObject.parse(raw);
+      return resource.kind === 'session' && typeof resource.id === 'string'
+        ? [resource.id]
+        : [];
+    });
   }
-  return roots.map(rootSource);
+  throw denied();
 }
 
 function sameActivityParent(
@@ -720,6 +709,7 @@ export function createProductionAccountCarrier(
     const scheduleObservers = new Set<() => void>();
     let publishedRoots = new Map<string, AccountRoot>();
     let publishedRevision = -1;
+    let publishedCursor: string | null | undefined;
     let selectionDirectoryRevision = -1;
     const modelOwner = native.host.generation;
     const localModelObservers = new Set<(id: string) => void>();
@@ -804,6 +794,7 @@ export function createProductionAccountCarrier(
       socket: Pick<Parameters<DEntryAccountDocument['mux']>[0], 'current'>,
       signal: AbortSignal,
       options?: { observe: true },
+      nativeSessionIds?: readonly string[],
     ) {
       let visible: Awaited<ReturnType<typeof directory>> | undefined;
       // Open and refresh already prove the browser and exact carrier. Keep
@@ -817,7 +808,7 @@ export function createProductionAccountCarrier(
             selection,
             native.host.vmId,
             active,
-            { allowArchivedAnchor: true, transaction: tx },
+            { allowArchivedAnchor: true, transaction: tx, nativeSessionIds },
           );
         },
       );
@@ -825,7 +816,8 @@ export function createProductionAccountCarrier(
       signal.throwIfAborted();
       return {
         context,
-        visible: visible ?? (await directory(context, signal)),
+        visible:
+          visible ?? (await directory(context, signal, nativeSessionIds)),
       };
     }
 
@@ -1126,6 +1118,29 @@ export function createProductionAccountCarrier(
       };
     }
 
+    function publishedCatalog(endpoint: string, item: unknown) {
+      // A selection can be admitted before its directory. Only a later
+      // directory can settle it. Never attach the entire paginated catalog
+      // to a single background event or projection.
+      const pending =
+        focusedCatalogStreams.has(endpoint) &&
+        publishedRevision <= selectionDirectoryRevision &&
+        !publishedRoots.has(selection.nativeSessionId);
+      if (endpoint === 'workspace/follow') {
+        const roots = [...publishedRoots.values()];
+        if (pending) roots.push(selection);
+        return { roots };
+      }
+      const roots: AccountRoot[] = [];
+      for (const id of new Set(catalogSessions(endpoint, item))) {
+        const root = publishedRoots.get(id);
+        if (root) roots.push(root);
+        else if (pending && id === selection.nativeSessionId)
+          roots.push(selection);
+      }
+      return { roots };
+    }
+
     async function projectNativeStreamItem(
       context: RequestContext,
       endpoint: string,
@@ -1148,7 +1163,19 @@ export function createProductionAccountCarrier(
         const value = projectAccountCatalog(endpoint, item, sealed, managed);
         return value === undefined ? undefined : { value };
       }
-      const current = await directory(context, signal);
+      let candidates: string[];
+      if (endpoint === 'workspace/follow') {
+        const { sessions, workspaces } = workspaceTargets(item);
+        // An order/remove or empty Workspace still needs a current employee
+        // binding. Published roots are only lookup hints, never grants.
+        for (const root of [selection, ...publishedRoots.values()]) {
+          if (workspaces.delete(root.nativeWorkspaceId))
+            sessions.add(root.nativeSessionId);
+          if (!workspaces.size) break;
+        }
+        candidates = [...sessions];
+      } else candidates = catalogSessions(endpoint, item);
+      const current = await directory(context, signal, candidates);
       const value = projectAccountCatalog(endpoint, item, current, managed);
       if (value !== undefined) return { value };
       if (endpoint !== '$events') return;
@@ -2091,9 +2118,20 @@ export function createProductionAccountCarrier(
         for (const notify of selectionObservers) notify(catalogChanged);
         publishModelChange(next.nativeSessionId, false);
       },
-      didPublishDirectory({ roots, revision }) {
+      didPublishDirectory({ roots, revision, nextCursor }, cursor) {
+        if (cursor !== undefined) {
+          // Only extend the page chain the browser is currently viewing.
+          // A delayed page must not resurrect roots after a refresh/select.
+          if (revision !== publishedRevision || cursor !== publishedCursor)
+            return;
+          for (const root of roots)
+            publishedRoots.set(root.nativeSessionId, root);
+          publishedCursor = nextCursor;
+          return;
+        }
         if (revision <= publishedRevision) return;
         publishedRevision = revision;
+        publishedCursor = nextCursor;
         const previous = publishedRoots;
         publishedRoots = new Map(
           roots.map((root) => [root.nativeSessionId, root]),
@@ -2884,8 +2922,12 @@ export function createProductionAccountCarrier(
                   context,
                   host: native.host,
                   owner: native.owner,
-                  directory: async (active) => {
-                    const visible = await directory(context, active);
+                  directory: async (active, nativeSessionIds) => {
+                    const visible = await directory(
+                      context,
+                      active,
+                      nativeSessionIds,
+                    );
                     for (const source of accountDirectoryPublicationSources(
                       visible,
                     ))
@@ -4191,7 +4233,12 @@ export function createProductionAccountCarrier(
                         const option = native.adapter?.accountModelSelection;
                         if (!option) return;
                         const { context, visible: current } =
-                          await muxDirectory(socket, active, { observe: true });
+                          await muxDirectory(
+                            socket,
+                            active,
+                            { observe: true },
+                            [sessionId],
+                          );
                         for (const root of current.roots) {
                           if (
                             root.nativeSessionId !== sessionId ||
@@ -4265,9 +4312,19 @@ export function createProductionAccountCarrier(
                         const run = async () => {
                           if (selection !== expected || active.aborted) return;
                           const { context, visible: current } =
-                            await muxDirectory(socket, active, {
-                              observe: true,
-                            });
+                            await muxDirectory(
+                              socket,
+                              active,
+                              {
+                                observe: true,
+                              },
+                              endpoint === '$events'
+                                ? [expected.nativeSessionId]
+                                : [
+                                    expected.nativeSessionId,
+                                    ...publishedRoots.keys(),
+                                  ],
+                            );
                           const publish = async (
                             render: () => JsonValue | undefined,
                             sources = [rootSource(expected)],
@@ -4426,18 +4483,10 @@ export function createProductionAccountCarrier(
                             authority || socket.publication
                               ? context
                               : await socket.current(active, { observe: true });
-                          const sealed = socket.publication
-                            ? { roots: [...publishedRoots.values()] }
-                            : undefined;
-                          // An admitted selection can precede its directory.
-                          // Only a read begun after selection can settle it.
-                          if (
-                            sealed &&
-                            focusedCatalogStreams.has(endpoint) &&
-                            publishedRevision <= selectionDirectoryRevision &&
-                            !publishedRoots.has(selection.nativeSessionId)
-                          )
-                            sealed.roots.push(selection);
+                          const sealed =
+                            socket.publication && !follow
+                              ? publishedCatalog(endpoint, item.value)
+                              : undefined;
                           let value: JsonValue | undefined;
                           const confirm =
                             'confirmDelivery' in stream
@@ -4653,14 +4702,14 @@ export function createProductionAccountCarrier(
                               }
                             }
                             if (!authority && !pinnedFollow) {
-                              const sources =
-                                sealed && !follow
-                                  ? catalogPublicationSources(
-                                      endpoint,
+                              const sources = !sealed
+                                ? source
+                                : endpoint === 'workspace/follow'
+                                  ? workspacePublicationSources(
                                       value,
                                       sealed.roots,
                                     )
-                                  : source;
+                                  : sealed.roots.map(rootSource);
                               if (endpoint === '$events') {
                                 const event = jsonObject.parse(value);
                                 const root = selection;
@@ -4747,7 +4796,11 @@ export function createProductionAccountCarrier(
                                   )
                                 : controlTitleTargets(value);
                               if (titles.length) {
-                                const facts = await directory(current, active);
+                                const facts = await directory(
+                                  current,
+                                  active,
+                                  titles,
+                                );
                                 for (const id of titles) {
                                   try {
                                     await synchronizeTitle(

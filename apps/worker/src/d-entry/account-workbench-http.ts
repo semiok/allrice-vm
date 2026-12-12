@@ -2381,6 +2381,26 @@ export function createDEntryAccountWorkbenchHandlers(
             // authority before Guest I/O; publishBody extends the exact root +
             // delegation/colleague + A2 freeze proof through Worker and Web's
             // final send while guard.release holds any local capacity.
+            // Both catalogs may prove hundreds of roots. Keep the proof in
+            // the bounded response body and preserve the native frame intact.
+            const catalogWriter = (frame: unknown) => ({
+              catalog: (publication: DEntryAccountPublication) =>
+                write(JSON.stringify({ publication, frame })),
+            });
+            if (
+              rpc.endpoint === 'schedule/catalog' &&
+              catalogReceipt &&
+              reply.ok
+            ) {
+              if (contentType !== 'application/json') throw unavailable();
+              await publishBody(
+                checked,
+                accountId,
+                active,
+                catalogWriter(JSON.parse(bytes.toString('utf8'))),
+              );
+              return true;
+            }
             if (rpc.endpoint === 'session/list' && reply.ok) {
               if (contentType !== 'application/json') throw unavailable();
               const frame = serverResponseSchema.parse(
@@ -2430,12 +2450,7 @@ export function createDEntryAccountWorkbenchHandlers(
                   accountId,
                   active,
                   catalogReceipt
-                    ? {
-                        catalog: (publication) =>
-                          write(
-                            JSON.stringify({ publication, frame: catalog }),
-                          ),
-                      }
+                    ? catalogWriter(catalog)
                     : () => write(JSON.stringify(catalog)),
                   listSources,
                   teamDelegation ? capture.delegationBodySources : undefined,

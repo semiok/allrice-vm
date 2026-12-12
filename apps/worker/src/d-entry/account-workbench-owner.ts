@@ -92,7 +92,10 @@ type NativeCarrier = Pick<
       selection: DEntryAccountWorkbenchRoot,
       directoryRevision?: number,
     ): void;
-    didPublishDirectory?(directory: DEntryAccountDirectory): void;
+    didPublishDirectory?(
+      directory: DEntryAccountDirectory,
+      cursor?: string,
+    ): void;
     task: Pick<ReturnType<typeof createAccountTaskRuntime>, 'prompt'> &
       Partial<Pick<ReturnType<typeof createAccountTaskRuntime>, 'steerQueued'>>;
     close(): Promise<void>;
@@ -1264,6 +1267,8 @@ export function createStageAAccountWorkbenchOwner(input: {
             const snapshot = await directory(next, signal, query);
             signal.throwIfAborted();
             if (!query) carrier.didPublishDirectory?.(snapshot);
+            else if (query.cursor)
+              carrier.didPublishDirectory?.(snapshot, query.cursor);
             return snapshot;
           },
           async select(
