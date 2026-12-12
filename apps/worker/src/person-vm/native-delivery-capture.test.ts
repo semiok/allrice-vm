@@ -1,14 +1,20 @@
 import { execFile } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { mkdtemp, realpath, rm, stat, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import type { DEntryEmployeeSessionBinding } from '@allrice/contracts';
 import { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import { ToolCallId } from '@deepseek-ai/dsh-llm';
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection';
+import SkillRegistry from '@deepseek-ai/dsh-skill';
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
 import ToolRuntime from '@deepseek-ai/dsh-tools';
 import { describe, expect, it, vi } from 'vitest';
 import { loadAccountEmployeeToolModules } from '../native-web/account-capabilities/registry.js';
+import { installAccountEmployeeTools } from '../native-web/account-employee-tool-guard.js';
 // @ts-expect-error The sealed guest module is JavaScript.
 import { observeNativeDeliveries } from '../../dsh/allrice-native-delivery-capture.mjs';
 
@@ -399,4 +405,277 @@ describe('observeNativeDeliveries fail-closed present guard (P2-2)', () => {
       await ctx.fiber.dispose();
     }
   });
+
+  it.runIf(process.platform === 'linux')(
+    'completes real Linux Account Host present capture (ack, science reject, and revocation) through installAccountEmployeeTools + observeNativeDeliveries',
+    { tags: ['platform:linux'] },
+    async () => {
+      const parent = await realpath(
+        await mkdtemp('/tmp/allrice-account-present-'),
+      );
+      const reportPath = join(parent, 'report.md');
+      await writeFile(
+        reportPath,
+        '# Report\nRef: https://doi.org/10.1063/1.4812323\n',
+        'utf8',
+      );
+      const ctx = new Context();
+      await ctx.plugin(SystemPrompt, {});
+      await ctx.plugin(ToolRuntime, {});
+      ctx.provide('sessionProjections', {
+        register: () => () => {},
+        stateOf: () => ({ openTurnStartSeq: 1, lastTurn: 1 }),
+      } as unknown as Context['sessionProjections']);
+      await ctx.plugin(SkillRegistry, {});
+      const lifetime = new AbortController();
+      const employeeInstanceId = randomUUID();
+      const nativeSessionId = randomUUID();
+      const binding = {
+        organizationId: randomUUID(),
+        personId: randomUUID(),
+        vmId: randomUUID(),
+        threadId: randomUUID(),
+        workspaceId: randomUUID(),
+        employeeInstanceId,
+        nativeWorkspaceId: randomUUID(),
+        nativeSessionId,
+        parentNativeSessionId: null,
+        cwd: parent,
+        preset: {
+          employeeRevision: 1,
+          employeeVersionId: randomUUID(),
+          agentPreset: 'fixture-preset',
+        },
+      } satisfies DEntryEmployeeSessionBinding;
+      const appended: Array<{ type: string; data: unknown }> = [];
+      const session = {
+        id: nativeSessionId,
+        seq: 1,
+        header: { id: nativeSessionId, cwd: parent },
+        append: vi.fn((type: string, data: unknown) => {
+          appended.push({ type, data });
+        }),
+      };
+      const agent = {
+        id: nativeSessionId,
+        options: {},
+        session,
+      } as unknown as Agent;
+
+      ctx.provide('shellEnv', { collect: () => ({}) });
+      ctx.provide('workingDirectory', {
+        ensure: async () => parent,
+      } as unknown as Context['workingDirectory']);
+      ctx.provide('sandboxPolicy', {
+        resolve: () => ({ mode: 'workspace-write' }),
+      });
+      ctx.provide('userQuestions', {
+        ask: vi.fn(),
+        askTimed: vi.fn(),
+      } as unknown as Context['userQuestions']);
+      ctx.provide(
+        'agents',
+        new Map([[session.id, agent]]) as unknown as Context['agents'],
+      );
+      ctx.provide(
+        'sessions',
+        new Map([[session.id, session]]) as unknown as never,
+      );
+      ctx.provide('fs', {
+        lstat: async (p: string) => {
+          const s = await stat(p, { bigint: true }).catch(() => undefined);
+          return s ? { type: s.isFile() ? 'file' : 'other' } : undefined;
+        },
+        resolve: async (p: string) => (p.startsWith('/') ? p : join(parent, p)),
+        stat: async (p: string) => {
+          const s = await stat(p, { bigint: true });
+          return {
+            type: s.isFile() ? 'file' : 'other',
+            version: [s.dev, s.ino, s.size, s.mtimeNs, s.ctimeNs].join(':'),
+          };
+        },
+        processPath: (p: string) => p,
+      } as unknown as Context['fs']);
+
+      const sessionRevoked = new AbortController();
+      const modules = await loadAccountEmployeeToolModules(
+        import.meta.filename,
+      );
+      await ctx.plugin({
+        inject: ['tools'],
+        async apply(scope) {
+          await installAccountEmployeeTools(scope, {
+            modules,
+            linux: { run: vi.fn() },
+            writes: {
+              register: vi.fn(async () => {}),
+              finish: vi.fn(async () => {}),
+            },
+            plugins: [
+              { name: '@deepseek-ai/dsh-tool-bash' },
+              {
+                name: '@deepseek-ai/dsh-tool-todo',
+                config: { allowParallelInProgress: true },
+              },
+              { name: '@deepseek-ai/dsh-tool-schedule' },
+              { name: '@deepseek-ai/dsh-tool-skill' },
+              {
+                name: '@deepseek-ai/dsh-tool-present',
+                config: { maxFiles: 4 },
+              },
+            ],
+            lifetime: lifetime.signal,
+            readCurrent: async () => ({
+              binding,
+              revoked: sessionRevoked.signal,
+            }),
+          });
+        },
+      });
+
+      const receive = observeNativeDeliveries(ctx, {
+        root: async () => parent,
+        lifetime: lifetime.signal,
+        current: () => true,
+        unwrap: (value: unknown) => value,
+      });
+
+      const emitEvent = ctx.emit.bind(ctx) as (
+        name: string,
+        ...args: unknown[]
+      ) => void;
+      const emitCallObservation = (
+        step: number,
+        assistantSeq: number,
+        callId: string,
+      ) => {
+        const attemptId = `linux-attempt-${step}`;
+        session.seq = assistantSeq;
+        emitEvent('agent/assistant-stream', {
+          agent,
+          frame: { type: 'start', step, turn: 1, attemptId },
+        });
+        emitEvent('session/event', session, {
+          type: 'assistant/message',
+          seq: assistantSeq,
+          data: {
+            step,
+            turn: 1,
+            message: {
+              content: [{ type: 'tool-call', name: 'present', id: callId }],
+            },
+          },
+        });
+        emitEvent('agent/assistant-stream', {
+          agent,
+          frame: {
+            type: 'end',
+            attemptId,
+            outcome: {
+              kind: 'committed',
+              eventType: 'assistant/message',
+              seq: assistantSeq,
+            },
+          },
+        });
+        emitEvent('session/event', session, {
+          type: 'tool/call',
+          seq: assistantSeq + 1,
+          data: { step, turn: 1, name: 'present', callId },
+        });
+      };
+
+      try {
+        // 1. Ack path: real /proc/self/fd file bytes read and acked.
+        emitCallObservation(1, 2, 'linux-present-ack');
+        const ackCall = ctx.tools.execute({
+          agent,
+          signal: lifetime.signal,
+          name: 'present',
+          callId: ToolCallId('linux-present-ack'),
+          arguments: { files: [{ path: reportPath }] },
+        });
+        let offers: Array<Record<string, unknown>> = [];
+        await vi.waitFor(async () => {
+          offers = (await receive({
+            action: 'delivery-pending',
+          }).json()) as Array<Record<string, unknown>>;
+          expect(offers).toHaveLength(1);
+        });
+        const captured = (await receive({
+          ...offers[0],
+          action: 'delivery-read',
+        }).json()) as { files: Array<{ path: string; base64: string }> };
+        expect(captured.files[0]?.path).toBe(reportPath);
+        expect(
+          Buffer.from(captured.files[0]!.base64, 'base64').toString('utf8'),
+        ).toContain('10.1063/1.4812323');
+        expect(receive({ ...offers[0], action: 'delivery-ack' }).status).toBe(
+          200,
+        );
+        const ackRes = await ackCall;
+        expect(ackRes.isError).toBe(false);
+        expect(appended).toHaveLength(1);
+
+        // 2. Science L1 delivery-reject path.
+        emitCallObservation(2, 6, 'linux-present-reject');
+        const rejectCall = ctx.tools.execute({
+          agent,
+          signal: lifetime.signal,
+          name: 'present',
+          callId: ToolCallId('linux-present-reject'),
+          arguments: { files: [{ path: reportPath }] },
+        });
+        await vi.waitFor(async () => {
+          offers = (await receive({
+            action: 'delivery-pending',
+          }).json()) as Array<Record<string, unknown>>;
+          expect(offers).toHaveLength(1);
+        });
+        expect(
+          receive({
+            ...offers[0],
+            action: 'delivery-reject',
+            message: '[SCIENCE_CITATION_BLOCKED] Fabricated DOI',
+          }).status,
+        ).toBe(200);
+        const rejectRes = await rejectCall;
+        expect(rejectRes.isError).toBe(true);
+        expect(JSON.stringify(rejectRes.content)).toContain(
+          '[SCIENCE_CITATION_BLOCKED] Fabricated DOI',
+        );
+        expect(appended).toHaveLength(1);
+
+        // 3. Revocation mid-delivery immediately drops offer & fails closed.
+        emitCallObservation(3, 10, 'linux-present-revoke');
+        const revokeCall = ctx.tools.execute({
+          agent,
+          signal: lifetime.signal,
+          name: 'present',
+          callId: ToolCallId('linux-present-revoke'),
+          arguments: { files: [{ path: reportPath }] },
+        });
+        await vi.waitFor(async () => {
+          offers = (await receive({
+            action: 'delivery-pending',
+          }).json()) as Array<Record<string, unknown>>;
+          expect(offers).toHaveLength(1);
+        });
+        sessionRevoked.abort(Error('revoked'));
+        const revokeRes = await revokeCall;
+        expect(revokeRes.isError).toBe(true);
+        expect(JSON.stringify(revokeRes.content)).toContain(
+          UNIFORM_DELIVERY_ERROR,
+        );
+        expect(await receive({ action: 'delivery-pending' }).json()).toEqual(
+          [],
+        );
+        expect(appended).toHaveLength(1);
+      } finally {
+        lifetime.abort();
+        await ctx.fiber.dispose();
+        await rm(parent, { recursive: true, force: true });
+      }
+    },
+  );
 });

@@ -1,10 +1,12 @@
-import { lookup } from 'node:dns/promises';
 import { request as httpsRequest } from 'node:https';
 import { isIP } from 'node:net';
 import { networkInterfaces } from 'node:os';
 import { EgressError } from '@allrice/egress-gateway';
 import { createLinkedAbortSignal } from '@allrice/person-vm';
-import { sandboxPublicAddress } from '@allrice/project-runtime';
+import {
+  resolvePublicAddresses,
+  sandboxPublicAddress,
+} from '@allrice/project-runtime';
 
 export const SCIENCE_UPSTREAM_TIMEOUT_MS = 6_000;
 export const SCIENCE_UPSTREAM_MAX_BODY_BYTES = 256 * 1024;
@@ -78,30 +80,42 @@ export function assertAllowedScienceHttpsUrl(
   }
 }
 
-interface PinnedDnsAddress {
+export interface PinnedDnsAddress {
   readonly address: string;
   readonly family: 4 | 6;
 }
 
-async function resolvePinnedPublicDnsHost(
+export async function resolvePinnedPublicDnsHost(
   hostname: string,
   signal: AbortSignal,
+  resolveAddresses: typeof resolvePublicAddresses = resolvePublicAddresses,
 ): Promise<PinnedDnsAddress> {
-  if (signal.aborted) throw sanitizedAbortError();
-  const answers = await lookup(hostname, { all: true, verbatim: true });
   if (signal.aborted) throw sanitizedAbortError();
   const ownAddresses = new Set(
     Object.values(networkInterfaces()).flatMap(
       (items) => items?.map((item) => item.address) ?? [],
     ),
   );
+  const allowedAddress = (address: string) =>
+    sandboxPublicAddress(address) && !ownAddresses.has(address);
+  let answers: { address: string; family: number }[];
+  try {
+    // Reuses the sanctioned public-address resolver (same as egress public-proxy):
+    // falls back to Cloudflare DoH (1.1.1.1) ONLY when system DNS returns synthetic
+    // RFC 2544 fake-ip answers (198.18.0.0/15, e.g. Clash Verge TUN), while still
+    // strictly denying private, loopback, own-interface, or mixed DNS responses.
+    answers = await resolveAddresses(hostname, allowedAddress, signal);
+  } catch (error) {
+    if (signal.aborted) throw sanitizedAbortError();
+    if (error instanceof Error && error.message === 'PUBLIC_ADDRESS_DENIED') {
+      throw new EgressError('DENIED');
+    }
+    throw error;
+  }
+  if (signal.aborted) throw sanitizedAbortError();
   if (
     !answers.length ||
-    answers.some(
-      (answer) =>
-        !sandboxPublicAddress(answer.address) ||
-        ownAddresses.has(answer.address),
-    )
+    answers.some((answer) => !allowedAddress(answer.address))
   ) {
     throw new EgressError('DENIED');
   }

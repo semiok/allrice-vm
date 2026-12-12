@@ -570,6 +570,266 @@ suite(
             coordinate([env.rootSessionId, '/work/report-warn.md']),
           ),
         ).toBe(warnReceipt.draftObjectId);
+
+        // Attempting to override a hard-blocked receipt MUST fail closed.
+        await expect(
+          applyScienceGateOverride(
+            env.context,
+            env.f.assignment,
+            blockedReceipt.id,
+            {
+              workspaceId: env.workspaceId,
+              candidateDigest: blockedReceipt.candidateDigest,
+              warningIds: ['warn:attempt'],
+              reason: 'Attempted override of blocked citation',
+            },
+            fixture.db,
+          ),
+        ).rejects.toMatchObject({ code: 'receipt_blocked_unoverridable' });
+      } finally {
+        env.cleanup();
+      }
+    });
+
+    it('blocks fabricated DOI 10.9999/fake-test-doi (non-overridable draft receipt) and publishes verified DOI 10.1063/1.4812323', async () => {
+      const env = await seedLiveRun(true);
+      const metrics: DeliveryScienceGateMetricEvent[] = [];
+
+      const verifier = createCitationL1Verifier({
+        retractionWatchPath: rwCsvPath,
+        fetcher: async (url) => {
+          if (url.href.includes('10.9999')) {
+            return { kind: 'not_found', status: 404 };
+          }
+          if (url.href.includes('10.1063')) {
+            return {
+              kind: 'ok',
+              status: 200,
+              byteLength: 120,
+              data:
+                url.origin === CROSSREF_ORIGIN
+                  ? {
+                      message: {
+                        title: [
+                          'Commentary: The Materials Project: A materials genome approach to accelerating materials innovation',
+                        ],
+                      },
+                    }
+                  : {
+                      title:
+                        'Commentary: The Materials Project: A materials genome approach to accelerating materials innovation',
+                      is_retracted: false,
+                    },
+            };
+          }
+          return { kind: 'not_found', status: 404 };
+        },
+      });
+      const scienceGate = createDeliveryScienceGateEvaluator({
+        verifier,
+        onMetric: (event) => metrics.push(event),
+      });
+
+      try {
+        const fakeOffer = {
+          ticket: randomUUID(),
+          sessionId: env.rootSessionId,
+          turn: 1,
+          callId: 'stage3-fake-doi',
+          callSequence: 30,
+          attemptId: env.attempt.attemptId,
+          cursor: env.attempt.cursor,
+        };
+        const validOffer = {
+          ticket: randomUUID(),
+          sessionId: env.rootSessionId,
+          turn: 1,
+          callId: 'stage3-valid-doi',
+          callSequence: 31,
+          attemptId: env.attempt.attemptId,
+          cursor: env.attempt.cursor,
+        };
+        const ackedCallIds: string[] = [];
+        const rejectedCalls: { callId: string; message: string }[] = [];
+        const pendingOffers = new Map<
+          string,
+          {
+            offer: typeof fakeOffer;
+            files: { path: string; base64: string }[];
+          }
+        >([
+          [
+            fakeOffer.ticket,
+            {
+              offer: fakeOffer,
+              files: [
+                {
+                  path: `/work/employees/${env.f.assignment}/fake-doi-report.md`,
+                  base64: Buffer.from(
+                    '# Silicon Analysis\nRef: https://doi.org/10.9999/fake-test-doi\n',
+                  ).toString('base64'),
+                },
+              ],
+            },
+          ],
+          [
+            validOffer.ticket,
+            {
+              offer: validOffer,
+              files: [
+                {
+                  path: `/work/employees/${env.f.assignment}/valid-doi-report.md`,
+                  base64: Buffer.from(
+                    '# Silicon Analysis\nRef: https://doi.org/10.1063/1.4812323\n',
+                  ).toString('base64'),
+                },
+              ],
+            },
+          ],
+        ]);
+        const stop = new AbortController();
+        const task = reconcileNativeDeliveries(
+          {
+            runJournalOwners: () => [
+              {
+                owner: {
+                  modelAdapterId: env.adapterId,
+                  nativeInstanceId: env.nativeInstanceId,
+                  async readPersistedRunTerminalFor() {
+                    return null;
+                  },
+                  async exchangeNativeDeliveryFor(request) {
+                    if (request.action === 'delivery-pending') {
+                      return [...pendingOffers.values()].map(
+                        (entry) => entry.offer,
+                      );
+                    }
+                    const entry = pendingOffers.get(request.ticket);
+                    if (!entry) return null;
+                    if (request.action === 'delivery-read') {
+                      return { ...entry.offer, files: entry.files };
+                    }
+                    if (request.action === 'delivery-live') return true;
+                    if (request.action === 'delivery-ack') {
+                      ackedCallIds.push(entry.offer.callId);
+                      pendingOffers.delete(request.ticket);
+                      return true;
+                    }
+                    if (request.action === 'delivery-reject') {
+                      rejectedCalls.push({
+                        callId: entry.offer.callId,
+                        message: request.message,
+                      });
+                      pendingOffers.delete(request.ticket);
+                      return true;
+                    }
+                    return null;
+                  },
+                },
+                receipt: {
+                  binding: {
+                    organizationId: env.organizationId,
+                    personId: env.personId,
+                    vmId: env.vmId,
+                    instanceId: env.vmInstanceId,
+                    leaseEpoch: env.leaseEpoch,
+                  },
+                },
+                endpoint: {
+                  workspaceId: env.workspaceId,
+                  employeeInstanceId: env.f.assignment,
+                  employeeVersionId: env.f.version,
+                },
+                revoked: stop.signal,
+              },
+            ],
+          },
+          env.storage,
+          stop.signal,
+          { scienceGate },
+        );
+        try {
+          await vi.waitFor(
+            () => {
+              expect(ackedCallIds).toContain('stage3-valid-doi');
+              expect(rejectedCalls.map((c) => c.callId)).toContain(
+                'stage3-fake-doi',
+              );
+            },
+            { timeout: 10_000, interval: 50 },
+          );
+        } finally {
+          stop.abort();
+          await task;
+        }
+
+        expect(ackedCallIds).not.toContain('stage3-fake-doi');
+        const fakeReject = rejectedCalls.find(
+          (c) => c.callId === 'stage3-fake-doi',
+        );
+        expect(fakeReject?.message).toContain('[SCIENCE_CITATION_BLOCKED]');
+        expect(fakeReject?.message).toContain('10.9999/fake-test-doi');
+
+        const selection = {
+          workspaceId: env.workspaceId,
+          employeeInstanceId: env.f.assignment,
+          threadId: env.f.session,
+        };
+        await expect(
+          findDEntryNativeDelivery(
+            env.context,
+            selection,
+            coordinate([
+              env.rootSessionId,
+              `/work/employees/${env.f.assignment}/fake-doi-report.md`,
+            ]),
+          ),
+        ).rejects.toThrow();
+        expect(
+          await findDEntryNativeDelivery(
+            env.context,
+            selection,
+            coordinate([
+              env.rootSessionId,
+              `/work/employees/${env.f.assignment}/valid-doi-report.md`,
+            ]),
+          ),
+        ).toBeTruthy();
+
+        const receipts = await listScienceDeliveryReceiptsForThread(
+          env.context,
+          selection,
+          fixture.db,
+        );
+        const blocked = receipts.find((r) => r.citationVerdict === 'blocked')!;
+        const passed = receipts.find((r) => r.citationVerdict === 'pass')!;
+        expect(blocked).toBeDefined();
+        expect(blocked.deliverableVersionId).toBeNull();
+        expect(blocked.draftObjectId).toBeTruthy();
+        expect(passed).toBeDefined();
+        expect(passed.deliverableVersionId).toBeTruthy();
+        expect(
+          metrics.some(
+            (m) =>
+              m.name === 'science.citation_l1.verdict' &&
+              m.verdict === 'blocked' &&
+              m.fabricatedCount === 1,
+          ),
+        ).toBe(true);
+        await expect(
+          applyScienceGateOverride(
+            env.context,
+            env.f.assignment,
+            blocked.id,
+            {
+              workspaceId: env.workspaceId,
+              candidateDigest: blocked.candidateDigest,
+              warningIds: ['warn:fake'],
+              reason: 'Blocked fabricated DOI cannot be overridden',
+            },
+            fixture.db,
+          ),
+        ).rejects.toMatchObject({ code: 'receipt_blocked_unoverridable' });
       } finally {
         env.cleanup();
       }

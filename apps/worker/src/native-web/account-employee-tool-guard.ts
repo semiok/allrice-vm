@@ -2530,6 +2530,47 @@ export function installAccountEmployeeToolGuard(
     );
   }
 
+  type PendingPresentPostExecute = {
+    joined: AbortController;
+    supervision: Promise<void> | undefined;
+    retiring: AbortController;
+    unwatch: () => void;
+    settled: boolean;
+  };
+  const pendingPresentPostExecute = new Map<
+    ToolExecution['token'],
+    PendingPresentPostExecute
+  >();
+  const finishPresentPostExecute = async (token: ToolExecution['token']) => {
+    const handoff = pendingPresentPostExecute.get(token);
+    if (!handoff || handoff.settled) return;
+    handoff.settled = true;
+    pendingPresentPostExecute.delete(token);
+    handoff.joined.abort();
+    await handoff.supervision;
+    handoff.retiring.abort();
+    handoff.unwatch();
+  };
+  ctx.on('tools/post-execute', async (exec, _result, next) => {
+    if (exec.name !== 'present') return next();
+    const handoff = pendingPresentPostExecute.get(exec.token);
+    if (!handoff) return next();
+    try {
+      return await next();
+    } finally {
+      await finishPresentPostExecute(exec.token);
+    }
+  });
+  ctx.on('tools/result', (exec) => {
+    if (exec.name !== 'present') return;
+    void finishPresentPostExecute(exec.token);
+  });
+  ctx.effect(() => () => {
+    for (const token of [...pendingPresentPostExecute.keys()]) {
+      void finishPresentPostExecute(token);
+    }
+  });
+
   ctx.on('tools/execute', async (exec, next) => {
     const access = approved(exec.agent, exec.name);
     if (!access) throw Error(unavailable);
@@ -2590,6 +2631,9 @@ export function installAccountEmployeeToolGuard(
     const childEpoch = authority?.childEpoch(access.agent.id);
     const epoch = childEpoch ?? (subagent ? subagent.epoch : undefined);
     const retiring = new AbortController();
+    const joined = new AbortController();
+    let supervision: Promise<void> | undefined;
+    let handoffToPostExecute = false;
     const signal = AbortSignal.any([
       previous,
       retiring.signal,
@@ -2688,8 +2732,6 @@ export function installAccountEmployeeToolGuard(
       if (vocational || epoch) await assertCurrent(read);
       else if (access.ant && usesToolLease(access.agent))
         await assertCapability(read);
-      const joined = new AbortController();
-      let supervision: Promise<void> | undefined;
       if (observed) {
         if (performance.now() >= checkedAt + authorityLeaseMs)
           throw Error(unavailable);
@@ -2762,8 +2804,10 @@ export function installAccountEmployeeToolGuard(
             result = { ...result, value: rows };
         }
       } finally {
-        joined.abort();
-        await supervision;
+        if (exec.name !== 'present') {
+          joined.abort();
+          await supervision;
+        }
       }
       // A delegation receipt describes a write already authorized and
       // committed by A4. A later revoke cannot turn that receipt into a denial.
@@ -2783,11 +2827,29 @@ export function installAccountEmployeeToolGuard(
           ? AbortSignal.any([active, AbortSignal.timeout(authorityLeaseMs)])
           : active,
       );
+      if (exec.name === 'present' && !result.isError && !active.aborted) {
+        // Keep the guard's retiring signal and authority supervision alive
+        // across tools/execute -> tools/post-execute so observeNativeDeliveries
+        // can hand off captured bytes and await Worker reconciliation while
+        // mid-delivery revocation still aborts the pending offer immediately.
+        handoffToPostExecute = true;
+        pendingPresentPostExecute.set(exec.token, {
+          joined,
+          supervision,
+          retiring,
+          unwatch,
+          settled: false,
+        });
+      }
       return result;
     } finally {
       exec.signal = previous;
-      retiring.abort();
-      unwatch();
+      if (!handoffToPostExecute) {
+        joined.abort();
+        await supervision;
+        retiring.abort();
+        unwatch();
+      }
     }
   });
 

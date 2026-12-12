@@ -3732,3 +3732,256 @@ it('preserves provably clean ordinary assistant replies for Goal rounds while ke
     await ctx.fiber.dispose();
   }
 });
+
+it('keeps present guard supervision alive across tools/execute -> tools/post-execute handoff and aborts immediately on mid-delivery revocation', async () => {
+  const ctx = new Context();
+  await ctx.plugin(SystemPrompt, {});
+  await ctx.plugin(ToolRuntime, {});
+  ctx.provide('sessionProjections', {
+    register: () => () => {},
+    stateOf: () => ({ openTurnStartSeq: 1, lastTurn: 1 }),
+  } as unknown as Context['sessionProjections']);
+  const lifetime = new AbortController();
+  const employeeInstanceId = randomUUID();
+  const nativeSessionId = randomUUID();
+  const cwd = `/work/employees/${employeeInstanceId}`;
+  const filePath = `${cwd}/report.md`;
+  const binding = {
+    organizationId: randomUUID(),
+    personId: randomUUID(),
+    vmId: randomUUID(),
+    threadId: randomUUID(),
+    workspaceId: randomUUID(),
+    employeeInstanceId,
+    nativeWorkspaceId: randomUUID(),
+    nativeSessionId,
+    parentNativeSessionId: null,
+    cwd,
+    preset: {
+      employeeRevision: 1,
+      employeeVersionId: randomUUID(),
+      agentPreset: 'fixture-preset',
+    },
+  } satisfies DEntryEmployeeSessionBinding;
+  const appended: Array<{ type: string; data: unknown }> = [];
+  const session = {
+    id: nativeSessionId as SessionId,
+    header: { id: nativeSessionId, cwd },
+    append: vi.fn((type: string, data: unknown) => {
+      appended.push({ type, data });
+    }),
+  };
+  const agent = {
+    id: nativeSessionId as SessionId,
+    options: {},
+    session,
+  } as unknown as Agent;
+
+  ctx.provide('shellEnv', { collect: () => ({}) });
+  ctx.provide('workingDirectory', {
+    ensure: async () => cwd,
+  } as unknown as Context['workingDirectory']);
+  ctx.provide('sandboxPolicy', {
+    resolve: () => ({ mode: 'workspace-write' }),
+  });
+  ctx.provide('userQuestions', {
+    ask: vi.fn(),
+    askTimed: vi.fn(),
+  } as unknown as Context['userQuestions']);
+  ctx.provide(
+    'agents',
+    new Map([[session.id, agent]]) as unknown as Context['agents'],
+  );
+  ctx.provide('fs', {
+    lstat: async (p: string) =>
+      p.endsWith('missing.md') ? undefined : { type: 'file' },
+    resolve: async (p: string) => (p.startsWith('/') ? p : `${cwd}/${p}`),
+    stat: async (p: string) =>
+      p.endsWith('missing.md') ? undefined : { type: 'file', version: 'v1' },
+    processPath: (p: string) => p,
+  } as unknown as Context['fs']);
+  await ctx.plugin(SkillRegistry, {});
+
+  let sessionRevoked = new AbortController();
+  const readCurrent = vi.fn(async (current: Agent, signal: AbortSignal) => {
+    signal.throwIfAborted();
+    if (current !== agent) throw Error('Foreign employee');
+    return { binding, revoked: sessionRevoked.signal };
+  });
+
+  const modules = await loadAccountEmployeeToolModules(import.meta.filename);
+  await ctx.plugin({
+    inject: ['tools'],
+    async apply(scope) {
+      await installAccountEmployeeTools(scope, {
+        modules,
+        linux: {
+          run: vi.fn(),
+        },
+        writes: {
+          register: vi.fn(async () => {}),
+          finish: vi.fn(async () => {}),
+        },
+        plugins: [
+          { name: '@deepseek-ai/dsh-tool-bash' },
+          {
+            name: '@deepseek-ai/dsh-tool-todo',
+            config: { allowParallelInProgress: true },
+          },
+          { name: '@deepseek-ai/dsh-tool-schedule' },
+          { name: '@deepseek-ai/dsh-tool-skill' },
+          { name: '@deepseek-ai/dsh-tool-present', config: { maxFiles: 4 } },
+        ],
+        lifetime: lifetime.signal,
+        readCurrent,
+      });
+    },
+  });
+
+  // Register an inner delivery observer AFTER installAccountEmployeeTools,
+  // mirroring allrice-native-web-owner.mjs -> observeNativeDeliveries ordering.
+  const executing = new Map<
+    symbol,
+    { signal: AbortSignal; forget: () => void }
+  >();
+  let pendingResolve:
+    | ((
+        outcome: { kind: 'ack' } | { kind: 'reject'; message: string } | null,
+      ) => void)
+    | undefined;
+  let pendingSignal: AbortSignal | undefined;
+  const uniformUnavailable =
+    '交付未能保存到个人交付成果，文件仍在工作区。请重试交付。';
+
+  ctx.on('tools/execute', async (exec, next) => {
+    if (exec.name !== 'present') return next();
+    const signal = AbortSignal.any([lifetime.signal, exec.signal]);
+    const forget = () => executing.delete(exec.token);
+    signal.addEventListener('abort', forget, { once: true });
+    executing.set(exec.token, { signal, forget });
+    const result = await next();
+    if (signal.aborted || result.isError) {
+      executing.delete(exec.token);
+      signal.removeEventListener('abort', forget);
+    }
+    return result;
+  });
+
+  ctx.on('tools/post-execute', async (exec, result, next) => {
+    if (exec.name !== 'present') return next();
+    const found = executing.get(exec.token);
+    executing.delete(exec.token);
+    found?.signal.removeEventListener('abort', found.forget);
+    if (result.isError) return next();
+    if (!found || found.signal.aborted) {
+      return {
+        kind: 'block' as const,
+        feedback: [{ type: 'text' as const, text: uniformUnavailable }],
+      };
+    }
+    const selected = await next();
+    if (selected.kind !== 'accept') return selected;
+    pendingSignal = found.signal;
+    const saved = await new Promise<
+      { kind: 'ack' } | { kind: 'reject'; message: string } | null
+    >((resolve) => {
+      const finish = (
+        outcome: { kind: 'ack' } | { kind: 'reject'; message: string } | null,
+      ) => {
+        pendingResolve = undefined;
+        found.signal.removeEventListener('abort', onAbort);
+        resolve(outcome);
+      };
+      const onAbort = () => finish(null);
+      pendingResolve = finish;
+      found.signal.addEventListener('abort', onAbort, { once: true });
+      if (found.signal.aborted) onAbort();
+    });
+    if (found.signal.aborted) {
+      return {
+        kind: 'block' as const,
+        feedback: [{ type: 'text' as const, text: uniformUnavailable }],
+      };
+    }
+    if (saved?.kind === 'ack') return selected;
+    if (saved?.kind === 'reject') {
+      return {
+        kind: 'block' as const,
+        feedback: [{ type: 'text' as const, text: saved.message }],
+      };
+    }
+    return {
+      kind: 'block' as const,
+      feedback: [{ type: 'text' as const, text: uniformUnavailable }],
+    };
+  });
+
+  try {
+    // 1. Authorized present hands off cleanly from tools/execute -> tools/post-execute and succeeds on ack.
+    const ackPromise = ctx.tools.execute({
+      name: 'present',
+      arguments: { files: [{ path: filePath }] },
+      callId: ToolCallId('present-ack-1'),
+      agent,
+      signal: lifetime.signal,
+    });
+    await vi.waitFor(() => expect(pendingResolve).toBeDefined());
+    expect(pendingSignal?.aborted).toBe(false);
+    pendingResolve!({ kind: 'ack' });
+    const ackResult = await ackPromise;
+    expect(ackResult.isError).toBe(false);
+    expect(pendingSignal?.aborted).toBe(true); // Guard retires cleanly after post-execute!
+    expect(appended).toHaveLength(1);
+    expect(appended[0]!.type).toBe('deliverables/presented');
+
+    // 2. Science L1 blocked rejection surfaces structured [SCIENCE_CITATION_BLOCKED] feedback with 0 deliverables.
+    const rejectPromise = ctx.tools.execute({
+      name: 'present',
+      arguments: { files: [{ path: filePath }] },
+      callId: ToolCallId('present-reject-1'),
+      agent,
+      signal: lifetime.signal,
+    });
+    await vi.waitFor(() => expect(pendingResolve).toBeDefined());
+    const blockedMsg =
+      '[SCIENCE_CITATION_BLOCKED] Blocked fabricated citation 10.9999/fake-test-doi.';
+    pendingResolve!({ kind: 'reject', message: blockedMsg });
+    const rejectResult = await rejectPromise;
+    expect(rejectResult.isError).toBe(true);
+    expect(JSON.stringify(rejectResult.content)).toContain(blockedMsg);
+    expect(pendingSignal?.aborted).toBe(true);
+    expect(appended).toHaveLength(1);
+
+    // 3. Mid-delivery revocation during tools/post-execute immediately aborts the pending handoff (S1).
+    const revokePromise = ctx.tools.execute({
+      name: 'present',
+      arguments: { files: [{ path: filePath }] },
+      callId: ToolCallId('present-revoke-1'),
+      agent,
+      signal: lifetime.signal,
+    });
+    await vi.waitFor(() => expect(pendingResolve).toBeDefined());
+    sessionRevoked.abort(Error('revoked'));
+    const revokeResult = await revokePromise;
+    expect(revokeResult.isError).toBe(true);
+    expect(JSON.stringify(revokeResult.content)).toContain(uniformUnavailable);
+    expect(pendingSignal?.aborted).toBe(true);
+    expect(appended).toHaveLength(1);
+
+    // 4. Failed tools/execute (missing file) cleans up immediately without leaving a pending handoff.
+    sessionRevoked = new AbortController();
+    const missingResult = await ctx.tools.execute({
+      name: 'present',
+      arguments: { files: [{ path: `${cwd}/missing.md` }] },
+      callId: ToolCallId('present-missing-1'),
+      agent,
+      signal: lifetime.signal,
+    });
+    expect(missingResult.isError).toBe(true);
+    expect(pendingResolve).toBeUndefined();
+    expect(appended).toHaveLength(1);
+  } finally {
+    lifetime.abort();
+    await ctx.fiber.dispose();
+  }
+});

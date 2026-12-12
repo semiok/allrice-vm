@@ -135,3 +135,77 @@ it('blocks a pending dispatch and preserves the failure when a started launcher 
     await rm(dir, { recursive: true });
   }
 });
+
+it('forwards verified industry volume --ro-bind args into bwrap argv before --remount-ro /', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'allrice-a2-industry-argv-'));
+  const workspace = await open(dir);
+  launch.runRoot = dir;
+  launch.check.mockReturnValue({
+    cwd: dir,
+    peers: [],
+    identity: 'dev:ino',
+    artifact: '/sealed',
+    runtime: [
+      '--ro-bind',
+      '/usr/bin',
+      '/usr/bin',
+      '--ro-bind',
+      '/opt/refdata/materials-cod',
+      '/opt/refdata/materials-cod',
+      '--ro-bind',
+      '/opt/science/materials-crystal',
+      '/opt/science/materials-crystal',
+    ],
+  });
+  launch.openBwrap.mockImplementation(() => openSync('/dev/null', 'r'));
+  launch.pin.mockResolvedValue({ root: workspace, identity: 'dev:ino' });
+  launch.spawn.mockReset();
+  launch.spawn.mockImplementation(() => {
+    const failed = new EventEmitter();
+    queueMicrotask(() => failed.emit('error', Error('synthetic inspect stop')));
+    return failed;
+  });
+  const controller = new AbortController();
+  const broker = createLinuxEmployeeIsolation(
+    {
+      binding: {
+        vmId: 'vm',
+        leaseEpoch: 1,
+        personId: 'p',
+        instanceId: 'i',
+        organizationId: 'o',
+      },
+      layout: { employeeId: 'employee-a', uid: 200_001 },
+      revoked: controller.signal,
+      async assertCurrent() {},
+      async readViews() {
+        return [];
+      },
+    },
+    { runtimeDigest: 'a'.repeat(64), bwrapSha256: 'b'.repeat(64) },
+  );
+  try {
+    await expect(
+      broker.start(
+        { entry: 'shell', command: 'ls /opt/science /opt/refdata' },
+        controller.signal,
+      ),
+    ).rejects.toThrow('LINUX_EMPLOYEE_LAUNCH_FAILED');
+    expect(launch.spawn).toHaveBeenCalledOnce();
+    const spawnArgs = launch.spawn.mock.calls[0]![1] as string[];
+    const sciIdx = spawnArgs.indexOf('/opt/science/materials-crystal');
+    const refIdx = spawnArgs.indexOf('/opt/refdata/materials-cod');
+    const remountIdx = spawnArgs.indexOf('--remount-ro');
+    expect(sciIdx).toBeGreaterThan(0);
+    expect(refIdx).toBeGreaterThan(0);
+    expect(spawnArgs[sciIdx - 1]).toBe('--ro-bind');
+    expect(spawnArgs[sciIdx + 1]).toBe('/opt/science/materials-crystal');
+    expect(spawnArgs[refIdx - 1]).toBe('--ro-bind');
+    expect(spawnArgs[refIdx + 1]).toBe('/opt/refdata/materials-cod');
+    expect(sciIdx).toBeLessThan(remountIdx);
+    expect(refIdx).toBeLessThan(remountIdx);
+  } finally {
+    await broker.close().catch(() => undefined);
+    await rm(dir, { recursive: true });
+  }
+});
