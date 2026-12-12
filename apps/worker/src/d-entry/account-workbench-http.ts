@@ -318,7 +318,10 @@ async function writeObservedSessionList(
   bytes: Buffer,
   loginId: string | undefined,
   signal: AbortSignal,
-  readDirectory: (signal: AbortSignal) => Promise<DEntryAccountDirectory>,
+  readDirectory: (
+    signal: AbortSignal,
+    ids: string[],
+  ) => Promise<DEntryAccountDirectory>,
   write: (body: Buffer) => void,
   verify?: () => Promise<void>,
 ) {
@@ -333,7 +336,7 @@ async function writeObservedSessionList(
   }
   if (!parents.size) return false;
   const { roots } = await awaitAccountAuthorityRead(signal, () =>
-    readDirectory(signal),
+    readDirectory(signal, [...parents]),
   );
   const candidates = roots.filter((root) => parents.has(root.nativeSessionId));
   let visible = new Set<string>();
@@ -368,7 +371,7 @@ async function writeObservedSessionList(
     loginId,
     signal,
     async (proof) => {
-      const latest = await readDirectory(proof);
+      const latest = await readDirectory(proof, [...parents]);
       const byId = new Map(
         latest.roots.map((root) => [root.nativeSessionId, root]),
       );
@@ -418,7 +421,7 @@ const inputs = {
   ]),
   prepare: accountPreparationRequest.extend({ organizationId }),
   'first-entry': accountFirstEntryRequest.extend({ organizationId }),
-  retire: accountStatusSchema.extend({ organizationId }),
+  retire: accountStatusSchema.omit({ cursor: true }).extend({ organizationId }),
   select: accountSelectSchema.extend({
     organizationId,
     portalExpiresAt: z.int().positive().optional(),
@@ -528,6 +531,7 @@ export interface DEntryAccountDocument {
   directory(
     context: RequestContext,
     signal: AbortSignal,
+    query?: { cursor?: string; nativeSessionIds?: readonly string[] },
   ): Promise<DEntryAccountDirectory>;
   delegationStatus?(
     context: RequestContext,
@@ -1210,10 +1214,10 @@ export function createDEntryAccountWorkbenchHandlers(
       async function publishProof(
         proof: DEntryAccountPublication,
         delivery: AbortSignal,
-        write: () => void,
+        write:
+          (() => void) | { catalog(proof: DEntryAccountPublication): void },
         bodySources?: DEntryAccountPublicationSource[],
       ) {
-        const wire = Buffer.from(JSON.stringify(proof)).toString('base64url');
         await publishAccount(
           bodySources
             ? { ...proof, sources: [...proof.sources, ...bodySources] }
@@ -1223,8 +1227,18 @@ export function createDEntryAccountWorkbenchHandlers(
           () => {
             if (response.destroyed || response.writableEnded)
               throw accountWorkbenchClientDisconnected;
-            response.setHeader(accountPublicationHeader, wire);
-            write();
+            // The exact sources of a native catalog can exceed HTTP header
+            // limits. Web consumes the proof before forwarding the native frame.
+            if (typeof write !== 'function') {
+              response.setHeader(accountPublicationHeader, 'catalog');
+              write.catalog(proof);
+            } else {
+              response.setHeader(
+                accountPublicationHeader,
+                Buffer.from(JSON.stringify(proof)).toString('base64url'),
+              );
+              write();
+            }
           },
         );
       }
@@ -1266,7 +1280,8 @@ export function createDEntryAccountWorkbenchHandlers(
         login: RequestContext,
         accountId: string | undefined,
         delivery: AbortSignal,
-        write: () => void,
+        write:
+          (() => void) | { catalog(proof: DEntryAccountPublication): void },
         sources: DEntryAccountPublicationSource[] | undefined = undefined,
         bodySources?: DEntryAccountPublicationSource[],
         navigationProof?: DEntryAccountPublication['navigation'],
@@ -1274,6 +1289,7 @@ export function createDEntryAccountWorkbenchHandlers(
         if (publicationWorkspace && login.workspaceId !== publicationWorkspace)
           throw denied();
         if (!capture.owner && !requestedPublication) {
+          if (typeof write !== 'function') throw denied();
           write();
           return;
         }
@@ -1814,7 +1830,13 @@ export function createDEntryAccountWorkbenchHandlers(
       } else if (operation === 'status') {
         const input = inputs.status.parse(body);
         if (input.workspaceId !== document.scope.workspaceId) throw denied();
-        const result = directory(await document.directory(login, active));
+        const result = directory(
+          await document.directory(
+            login,
+            active,
+            input.cursor ? { cursor: input.cursor } : undefined,
+          ),
+        );
         await current(active);
         active.throwIfAborted();
         await publishJson(login, accountId, active, result, {
@@ -2362,28 +2384,30 @@ export function createDEntryAccountWorkbenchHandlers(
               );
               if (frame.result.ok) {
                 const list = sessionListResult.parse(frame.result.value);
-                const roots = await document.directory(checked, active);
+                const roots = await document.directory(checked, active, {
+                  nativeSessionIds: list.items
+                    .filter((item) => item.origin !== 'subagent')
+                    .map((item) => item.sessionId),
+                });
                 const allowed = new Set(
                   roots.roots.map((root) => root.nativeSessionId),
                 );
                 if (teamDelegation && capture.teamPeerNativeSessionIds)
                   for (const id of capture.teamPeerNativeSessionIds)
                     allowed.add(id);
-                const body = Buffer.from(
-                  JSON.stringify({
-                    ...frame,
-                    result: {
-                      ok: true,
-                      value: {
-                        items: list.items.filter(
-                          (item) =>
-                            allowed.has(item.sessionId) &&
-                            item.origin !== 'subagent',
-                        ),
-                      },
+                const catalog = {
+                  ...frame,
+                  result: {
+                    ok: true,
+                    value: {
+                      items: list.items.filter(
+                        (item) =>
+                          allowed.has(item.sessionId) &&
+                          item.origin !== 'subagent',
+                      ),
                     },
-                  }),
-                );
+                  },
+                };
                 const capturedThreads = new Set(
                   capture.sources.map((source) => source.threadId),
                 );
@@ -2401,7 +2425,14 @@ export function createDEntryAccountWorkbenchHandlers(
                   checked,
                   accountId,
                   active,
-                  () => write(body),
+                  request.headers[accountPublicationHeader] === '1'
+                    ? {
+                        catalog: (publication) =>
+                          write(
+                            JSON.stringify({ publication, frame: catalog }),
+                          ),
+                      }
+                    : () => write(JSON.stringify(catalog)),
                   listSources,
                   teamDelegation ? capture.delegationBodySources : undefined,
                 );
@@ -2425,9 +2456,11 @@ export function createDEntryAccountWorkbenchHandlers(
                 bytes,
                 checked.sessionId,
                 active,
-                async (proof) =>
+                async (proof, nativeSessionIds) =>
                   directory(
-                    await document.directory(await current(proof), proof),
+                    await document.directory(await current(proof), proof, {
+                      nativeSessionIds,
+                    }),
                   ),
                 write,
                 verify,

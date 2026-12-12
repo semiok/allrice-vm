@@ -108,7 +108,7 @@ export interface VmLease {
   readPlatformErasingDisk?(): Promise<PlatformVmErasingDisk | undefined>;
   confirmRetainedDeletion?(): Promise<boolean>;
   claimDeletionCleanup?(): Promise<void>;
-  /** Execute short read-only authority checks on the lease's existing SQL
+  /** Execute short authority checks and roster preparation on the lease's existing SQL
    * session so callers never borrow a second pool connection while holding
    * the physical advisory lock (AGENTS.md D3). */
   withTransaction?<T>(

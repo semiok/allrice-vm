@@ -328,10 +328,8 @@ async function claimEmployeeSessionRoot(
       and employee_version_id=${employeeVersionId}
       and instructions=${instructions}`;
   if (!material) return deny();
-  // Global lock order (D4.1): lock person_virtual_machines FOR SHARE before
-  // the per-thread advisory lock in ONE statement (0 extra round trips vs
-  // baseline), enforcing active retained-disk VM and purge proof consistently
-  // with the 0283 trigger. Rejected targets return 0 rows cleanly.
+  // The 0283 BEFORE INSERT guard takes the thread SHARE lock, then
+  // the advisory lock, after this VM lock (also for direct SQL writers).
   const operationId = delegatedOperationId ?? randomUUID();
   const [claim] = await tx`
     with vm_lock as materialized (
@@ -341,20 +339,13 @@ async function claimEmployeeSessionRoot(
         and vm.organization_id=${target.organizationId}
       for share of vm
     ),
-    vm_state as materialized (
+    guard as materialized (
       select coalesce(bool_or(
           vm_lock.vm_id=${target.vmId}
             and vm_lock.disk_retained
             and vm_lock.phase<>'deleted'
         ), false) as vm_active
       from vm_lock
-    ),
-    guard as materialized (
-      select vm_state.vm_active,
-        pg_advisory_xact_lock(
-          hashtextextended('d-entry-employee-root-claim:' || ${target.threadId}::uuid::text, 0)
-        ) as locked
-      from vm_state
     ),
     prior as materialized (
       select prev.vm_id from guard
@@ -501,20 +492,13 @@ export async function pinDEntryEmployeeSession(
           and vm.organization_id=${pin.organizationId}
         for share of vm
       ),
-      vm_state as materialized (
+      guard as materialized (
         select coalesce(bool_or(
             vm_lock.vm_id=${pin.vmId}
               and vm_lock.disk_retained
               and vm_lock.phase<>'deleted'
           ), false) as vm_active
         from vm_lock
-      ),
-      guard as materialized (
-        select vm_state.vm_active,
-          pg_advisory_xact_lock(
-            hashtextextended('d-entry-employee-root-claim:' || ${pin.threadId}::uuid::text, 0)
-          ) as locked
-        from vm_state
       ),
       prior as materialized (
         select prev.vm_id from guard

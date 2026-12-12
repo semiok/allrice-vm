@@ -5,11 +5,8 @@ import {
   createLinkedAbortSignal,
   PostgresPersonVmStore,
 } from '@allrice/person-vm';
-import { getDatabase } from './core/client.ts';
-import {
-  joinCallerSave,
-  withDedicatedCallerTransaction,
-} from './business-runtime/caller-transaction.ts';
+import { createDedicatedDatabase, getDatabase } from './core/client.ts';
+import { withDedicatedCallerTransaction } from './business-runtime/caller-transaction.ts';
 import { DataAccessError } from './data.ts';
 import { observeAccountRead } from './d-entry-account-observation.ts';
 
@@ -205,59 +202,51 @@ export async function withDEntryAccountWorkDisk<T>(
       if (provision) activeWorkDiskProvisions.delete(binding.vmId);
     }
   }
-  const transactionEnded = new AbortController();
-  using link = createLinkedAbortSignal([signal, transactionEnded.signal]);
+  // Standalone operations need session ownership too. A single dedicated
+  // backend keeps the cutover and physical locks across short SQL checks.
+  // Closing it releases all advisory locks, including on partial acquisition.
+  signal.throwIfAborted();
+  const session = createDedicatedDatabase(db, {
+    max: 1,
+    lockTimeoutMs: 500,
+    statementTimeoutMs: 1500,
+  });
+  const lost = new AbortController();
+  session.options.onclose = () =>
+    lost.abort(new DataAccessError('authorization_denied'));
+  using link = createLinkedAbortSignal([signal, lost.signal]);
   const active = link.signal;
-  let joined: Promise<T> | undefined;
-  async function withLocks(tx: TransactionSql) {
+  try {
+    const [gate] =
+      await session`select pg_try_advisory_lock_shared(${lockClass}::int,${lockObject}::int) locked`;
+    if (!gate?.locked) return deny();
     active.throwIfAborted();
-    await tx`set local lock_timeout='500ms'`;
-    await tx`set local statement_timeout='1500ms'`;
-    await assertDEntryCutoverAdmission(tx, 'account');
+    const key = 'person-vm:' + binding.personId;
+    const [owner] = provision
+      ? await session`select pg_try_advisory_lock(hashtextextended(${key},0)) locked`
+      : await session`select pg_try_advisory_lock_shared(hashtextextended(${key},0)) locked`;
+    if (!owner?.locked) return deny();
     if (provision) {
-      // Serialize with the physical VM lease owner on the same cross-process
-      // per-person advisory lock (person-vm:<personId>) before taking the
-      // per-VM work-disk lock so leased and standalone provisioning cannot run
-      // concurrently on the same starting VM (AGENTS.md D4.1).
-      const [personLock] = await tx<{ locked: boolean }[]>`
-        select pg_try_advisory_xact_lock(hashtextextended(
-          ${'person-vm:' + binding.personId},0)) as locked`;
-      if (!personLock?.locked) return deny();
-      const [lock] = await tx<{ locked: boolean }[]>`
-        select pg_try_advisory_xact_lock(hashtextextended(
-          ${'d-entry-account-work-disk:' + binding.vmId},0)) as locked`;
+      const [lock] = await session`select pg_try_advisory_lock(hashtextextended(
+        ${'d-entry-account-work-disk:' + binding.vmId},0)) locked`;
       if (!lock?.locked) return deny();
     }
-    const [row] = await tx`select vm_id from person_virtual_machines
-      where person_id=${binding.personId}
-        and organization_id=${binding.organizationId} and vm_id=${binding.vmId}
-        and instance_id=${binding.instanceId} and lease_epoch=${binding.leaseEpoch}
-        and disk_retained and ((lease_owner is not null and
-          lease_expires_at>clock_timestamp() and phase in ('starting','running','stopped','cold','failed'))
-          or (phase='running' and lease_owner is null and native_created))
-        and (${!provision} or (
-          phase='starting' and lease_owner is not null and not native_created))
-      for share`;
-    if (!row) return deny();
-    async function assertCurrent() {
+    const verify = (version?: string) =>
+      session.begin((tx) =>
+        verifyWorkDiskInTransaction(tx, binding, provision, active, version),
+      );
+    const version = await verify();
+    const assertCurrent = async () => {
+      await verify(version);
       active.throwIfAborted();
-      await tx`select 1`;
-      active.throwIfAborted();
-    }
-    await assertCurrent();
+    };
+    active.throwIfAborted();
     const result = await operation(active, assertCurrent);
     await assertCurrent();
     return result;
+  } finally {
+    await session.end({ timeout: 2 });
   }
-  active.throwIfAborted();
-  const transaction = db
-    .begin(async (tx) => ({ value: await (joined = withLocks(tx)) }))
-    .then(({ value }) => value)
-    .catch((error: unknown) => {
-      transactionEnded.abort(error);
-      throw error;
-    });
-  return await joinCallerSave(transaction, () => joined);
 }
 
 /** Private release-control port used by the A8 cutover coordinator. It has

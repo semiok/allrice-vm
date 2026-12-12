@@ -94,6 +94,19 @@ export function createProductionPersonVmAuthority(lifetime?: AbortSignal) {
     signal.throwIfAborted();
     if (!operation.active) denied();
   }
+  async function lockSelectedThread(
+    tx: BusinessTransaction,
+    target: DEntryIdentity,
+  ) {
+    if (!target.threadId) return;
+    const [thread] = await tx`select t.id from allrice_chat_sessions t
+      where t.id=${target.threadId} and t.workspace_id=${target.workspaceId}
+        and t.organization_id=${target.organizationId} and t.owner_id=${target.personId}
+        and t.execution_generation='4.0' and t.archived_at is null
+        and coalesce(t.employee_instance_id,t.employee_assignment_id)=${target.employeeInstanceId}
+      for share of t nowait`;
+    if (!thread) denied();
+  }
   async function current(
     operation: Operation,
     signal: AbortSignal,
@@ -143,7 +156,7 @@ export function createProductionPersonVmAuthority(lifetime?: AbortSignal) {
           employeeInstanceId: expected.employeeInstanceId,
           ...(expected.threadId ? { threadId: expected.threadId } : {}),
         },
-        proof,
+        ...(proof ? [proof] : []),
       );
     } finally {
       if (fallbackAudits.length) {
@@ -211,6 +224,7 @@ export function createProductionPersonVmAuthority(lifetime?: AbortSignal) {
       action: PersonVmAction,
       signal: AbortSignal,
       transaction?: BusinessTransaction,
+      write?: 'materialize-roster',
     ) {
       const operation = operations.getStore();
       return own(
@@ -269,6 +283,23 @@ export function createProductionPersonVmAuthority(lifetime?: AbortSignal) {
               operation.context.workspaceId !== scope.workspaceId
             )
               denied();
+            if (write && operation.expected) {
+              if (!transaction || action !== 'start') denied();
+              // Roster admission already holds this login and all writable
+              // memberships. Fence the selected revision, rollout and thread
+              // through the INSERTs, only when an assignment is missing.
+              const target = operation.expected;
+              if (
+                !(await readPersonVmWakeRoster(
+                  transaction,
+                  target,
+                  [target],
+                  'dispatch',
+                ))
+              )
+                denied();
+              await lockSelectedThread(transaction, target);
+            }
             return current(operation, stop, transaction);
           }),
         operation,
@@ -372,48 +403,43 @@ export function createProductionPersonVmAuthority(lifetime?: AbortSignal) {
               )
                 denied();
               guard(operation, checking);
-              await withOwnedPersonVmAuthorityTransaction(
-                getDatabase(),
-                'isolation level read committed',
-                checking,
-                async (tx, locked) => {
-                  await tx`set local statement_timeout = '3000ms'`;
-                  const roster = await readPersonVmWakeRoster(
-                    tx,
-                    binding,
-                    [expected],
-                    true,
-                  );
-                  if (!roster) denied();
-                  const [session] = await tx`select s.id from allrice_sessions s
+              let stopping: Promise<void> | undefined;
+              try {
+                await withOwnedPersonVmAuthorityTransaction(
+                  getDatabase(),
+                  'isolation level read committed',
+                  checking,
+                  async (tx, locked) => {
+                    await tx`set local statement_timeout = '3000ms'`;
+                    const roster = await readPersonVmWakeRoster(
+                      tx,
+                      binding,
+                      [expected],
+                      true,
+                    );
+                    if (!roster) denied();
+                    const [session] =
+                      await tx`select s.id from allrice_sessions s
               where s.id=${context.sessionId} and s.user_id=${binding.personId}
                 and s.revoked_at is null and s.expires_at > clock_timestamp()
               for share of s nowait`;
-                  if (!session) denied();
-                  if (expected.threadId) {
-                    const [thread] =
-                      await tx`select t.id from allrice_chat_sessions t
-                where t.id=${expected.threadId} and t.workspace_id=${expected.workspaceId}
-                  and t.organization_id=${binding.organizationId} and t.owner_id=${binding.personId}
-                  and t.execution_generation='4.0' and t.archived_at is null
-                  and coalesce(t.employee_instance_id,t.employee_assignment_id)=${expected.employeeInstanceId}
-                for share of t nowait`;
-                    if (!thread) denied();
-                  }
-                  await tx`select m.id from allrice_memberships m
-              where m.user_id=${binding.personId} and m.organization_id=${binding.organizationId}
-                and m.active and m.role in ('admin','member')
-                and (m.workspace_id is null or m.workspace_id=${expected.workspaceId})
-              order by m.id for share of m nowait`;
-                  await assertTicket(tx, locked);
-                  guard(operation, locked);
-                },
-              );
-              // Release all PG authority row locks before awaiting the native
-              // stop command so slow stop I/O never blocks concurrent
-              // revocation commits (AGENTS.md D3 / D4.2).
-              guard(operation, checking);
-              await dispatch();
+                    if (!session) denied();
+                    await lockSelectedThread(tx, expected);
+                    // readPersonVmWakeRoster already holds the granting membership.
+                    await assertTicket(tx, locked);
+                    guard(operation, locked);
+                    // stopIdle has completed its probes. Its callback submits the
+                    // command synchronously, before these authority locks release.
+                    stopping = dispatch();
+                    // Observe early failure while COMMIT/close is still pending.
+                    void stopping.catch(() => {});
+                  },
+                );
+              } finally {
+                // Always join an admitted command, including after a failed
+                // COMMIT or disconnect. Never hold the transaction for its I/O.
+                await stopping;
+              }
             },
           ),
         operation,

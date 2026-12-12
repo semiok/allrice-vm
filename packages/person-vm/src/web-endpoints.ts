@@ -81,13 +81,12 @@ export type PersonVmWebStartup = Readonly<
   )
 >;
 export interface PersonVmWebRosterPort {
-  /** When true, interactive starts materialize missing general assignments
-   * outside the physical VM lease, then re-read on the lease's SQL session. */
-  readonly prepareBeforeLease?: true;
   prepare(
     context: RequestContext,
     signal: AbortSignal,
     transaction?: postgres.TransactionSql,
+    /** Recheck this start attempt in the writing transaction. Omitted for reads. */
+    admitMaterialization?: () => Promise<void>,
   ): Promise<PersonVmWebRoster>;
 }
 const filename = 'allrice-native-web-endpoints.json';

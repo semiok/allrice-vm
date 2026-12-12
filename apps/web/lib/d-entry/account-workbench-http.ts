@@ -145,13 +145,16 @@ export function bindBrowserReply(
       | undefined;
   },
   directory?: AccountDirectory,
+  catalogProof?: DEntryAccountPublication,
 ) {
   const { context } = input;
   const encoded = upstream.headers.get(accountPublicationHeader);
   if (!encoded) return;
-  const receipt = DEntryAccountPublicationSchema.parse(
-    JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')),
-  );
+  const receipt =
+    catalogProof ??
+    DEntryAccountPublicationSchema.parse(
+      JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')),
+    );
   if (
     receipt.loginSessionId !== context.sessionId ||
     receipt.personId !== context.actor.id ||
@@ -485,7 +488,9 @@ export async function controlAccountWorkbench(
         );
       }
       case 'retire': {
-        const fields = accountStatusSchema.parse(await request.json());
+        const fields = accountStatusSchema
+          .omit({ cursor: true })
+          .parse(await request.json());
         if (
           input.context.workspaceId &&
           input.context.workspaceId !== fields.workspaceId
@@ -617,7 +622,7 @@ export async function controlAccountWorkbench(
           fields.endpoint === 'session/attachment'
             ? maxBufferedAccountAttachmentBytes
             : maxBufferedAccountRpcBytes;
-        const payload = await readBoundedAccountRpcPayload(
+        let payload = await readBoundedAccountRpcPayload(
           upstream,
           request.signal,
           maxBytes,
@@ -626,7 +631,25 @@ export async function controlAccountWorkbench(
           operation === 'rpc'
             ? (upstream.headers.get('content-type') ?? 'application/json')
             : 'application/javascript';
-        bindBrowserReply(request, upstream, input, fields);
+        if (upstream.headers.get(accountPublicationHeader) === 'catalog') {
+          if (!('endpoint' in fields) || fields.endpoint !== 'session/list')
+            throw new DataAccessError('authorization_denied');
+          const { publication, frame } = z
+            .strictObject({
+              publication: DEntryAccountPublicationSchema,
+              frame: z.json(),
+            })
+            .parse(JSON.parse(new TextDecoder().decode(payload)));
+          bindBrowserReply(
+            request,
+            upstream,
+            input,
+            fields,
+            undefined,
+            publication,
+          );
+          payload = new TextEncoder().encode(JSON.stringify(frame));
+        } else bindBrowserReply(request, upstream, input, fields);
         return reply(
           new Response([204, 304].includes(upstream.status) ? null : payload, {
             status: upstream.status,

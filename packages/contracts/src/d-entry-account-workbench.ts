@@ -237,9 +237,11 @@ export const accountRpcSchema = z
     );
   });
 
-export const accountStatusSchema = accountSocketQuerySchema.omit({
-  organizationId: true,
-});
+export const accountStatusSchema = accountSocketQuerySchema
+  .omit({
+    organizationId: true,
+  })
+  .extend({ cursor: z.string().min(1).optional() });
 
 export const accountSessionChangeSchema =
   DEntrySessionChangeRequestSchema.extend({

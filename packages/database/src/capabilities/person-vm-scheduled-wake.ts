@@ -220,7 +220,7 @@ async function readWakeRosterEntries(
 /** Read the current authority for every employee covered by the observations. */
 export async function readPersonVmWakeRoster(
   tx: TransactionSql,
-  binding: PersonVmBinding,
+  binding: Pick<PersonVmBinding, 'organizationId' | 'personId'>,
   expected: readonly Pick<
     NativeScheduleLedgerOrigin,
     | 'workspaceId'

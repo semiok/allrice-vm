@@ -85,6 +85,43 @@ describe('account workbench directory', () => {
     expect(root()).toBeUndefined();
   });
 
+  it('merges pages once, keeps the selected anchor and rejects continuations overtaken by revocation', () => {
+    const { state, root } = fixture();
+    const anchor = root();
+    state.publish({ ...projection, revision: 2, nextCursor: 'page2' });
+    const extra = {
+      ...projection.roots[0]!,
+      threadId: crypto.randomUUID(),
+      nativeSessionId: 'other',
+    };
+    const page = {
+      ...projection,
+      revision: 2,
+      roots: [...projection.roots, extra],
+      workspace: {
+        ...projection.workspace,
+        sessions: [
+          ...projection.workspace.sessions,
+          { ...projection.workspace.sessions[0]!, id: extra.threadId },
+        ],
+      },
+    };
+    expect(state.publish(page, 'page2')).toBe(true);
+    expect(state.getDirectory()?.workspace.sessions).toHaveLength(2);
+    expect(state.getDirectory()?.roots).toHaveLength(2);
+    expect(root()).toBe(anchor);
+    expect(state.publish(page, 'page2')).toBe(false);
+    state.publish({
+      ...projection,
+      revision: 3,
+      roots: [],
+      nextCursor: 'page2',
+    });
+    expect(state.publish(page, 'page2')).toBe(false);
+    expect(anchor?.signal.aborted).toBe(true);
+    expect(state.getDirectory()?.roots).toHaveLength(0);
+  });
+
   it('does not publish an unrelated VM root and invalidates grants on account abort', () => {
     const { owner, state, root } = fixture();
     const before = root()!;

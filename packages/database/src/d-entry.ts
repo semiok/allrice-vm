@@ -424,6 +424,7 @@ type DirectoryOptions = {
   documentOnly?: boolean;
   accountVmId?: string;
   accountWorkspaceOnly?: boolean;
+  nativeSessionIds?: readonly string[];
   anchorThreadId?: string | null;
   transaction?: TransactionSql;
   cursor?: string;
@@ -524,9 +525,15 @@ async function readAccountDirectorySessions(
   options: {
     cursor?: string;
     limit?: number;
+    nativeSessionIds?: readonly string[];
     anchorThreadId?: string | null;
   } = {},
 ) {
+  // Native calls identify candidates, never grants. Intersect the entire
+  // request with the same release, ownership and publication predicates.
+  const candidates = options.nativeSessionIds && [
+    ...new Set(options.nativeSessionIds),
+  ];
   const cursor = decodeAccountDirectoryCursor(options.cursor);
   const limit = Math.min(Math.max(options.limit ?? 200, 1), 200);
   type DirectorySessionRow = {
@@ -585,6 +592,7 @@ async function readAccountDirectorySessions(
       where s.organization_id=${organizationId} and s.workspace_id=${workspaceId} and s.owner_id=${personId}
         and s.employee_instance_id=any(${employeeIds}::uuid[])
         and s.archived_at is null and s.visibility='private' and s.execution_generation='4.0'
+        ${candidates ? sql`and n.native_session_id=any(${candidates}::text[])` : sql``}
         ${filterThreadId ? sql`and s.id=${filterThreadId}` : sql``}
         and not ${accountBrandMediaRoot(sql)} and ${accountDelegationPublished(sql)}
         and (
@@ -630,20 +638,27 @@ async function readAccountDirectorySessions(
         )
         and (
           ${pageCursor?.updatedAt ?? null}::text::timestamptz is null
-          or ((s.pinned_at is not null), s.updated_at, s.id)
+          or ((s.pinned_at is not null and s.archived_at is null), s.updated_at, s.id)
             < (${pageCursor?.pinned ?? false}, ${pageCursor?.updatedAt ?? null}::text::timestamptz, ${pageCursor?.id ?? null}::uuid)
         )
-      order by (s.pinned_at is not null) desc,s.updated_at desc,s.id desc
+      order by (s.pinned_at is not null and s.archived_at is null) desc,s.updated_at desc,s.id desc
       limit ${pageLimit}`;
   // Keyset-paginated projection in PG (AGENTS.md D2): bounded page fetch with
   // exact ordering; when page 1 omits an older selected anchor thread, fetch
   // that single anchor row directly rather than scanning the entire table.
-  const fetched = await queryRows(threadId, cursor, limit + 1);
-  const page = fetched.slice(0, limit);
+  const fetched = await queryRows(
+    threadId,
+    cursor,
+    candidates?.length ?? limit + 1,
+  );
+  const page = candidates ? fetched : fetched.slice(0, limit);
   const last = page.at(-1);
   const nextCursor =
-    fetched.length > limit && last ? encodeAccountDirectoryCursor(last) : null;
+    !candidates && fetched.length > limit && last
+      ? encodeAccountDirectoryCursor(last)
+      : null;
   if (
+    !candidates &&
     !cursor &&
     !threadId &&
     options.anchorThreadId &&
@@ -820,6 +835,7 @@ export async function readDEntryEmployeeDirectoryProjection(
           UuidSchema.parse(options.accountVmId),
           employeeIds,
           {
+            nativeSessionIds: options.nativeSessionIds,
             cursor: options.cursor,
             limit: options.limit,
             anchorThreadId:

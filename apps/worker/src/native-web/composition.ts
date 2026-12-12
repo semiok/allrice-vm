@@ -22,6 +22,7 @@ import {
 } from '@allrice/person-vm';
 import {
   preparePersonNativeWebRoster,
+  preparePersonNativeWebRosterInTransaction,
   readPersonNativeWebRoster,
   readPersonNativeWebRosterInTransaction,
   type confirmDEntryEmployeeArchive,
@@ -96,15 +97,21 @@ export type AssignedNativeWebCatalog = Readonly<{
 }>;
 /** Bind the real database producer; cancellation still joins its SQL operation. */
 export const personNativeWebRoster: PersonVmWebRosterPort = {
-  prepareBeforeLease: true,
-  async prepare(context, signal, transaction) {
+  async prepare(context, signal, transaction, admitMaterialization) {
     signal.throwIfAborted();
     const roster = transaction
-      ? await readPersonNativeWebRosterInTransaction(
-          context,
-          transaction as BusinessTransaction,
-          signal,
-        )
+      ? admitMaterialization
+        ? await preparePersonNativeWebRosterInTransaction(
+            context,
+            transaction as BusinessTransaction,
+            signal,
+            admitMaterialization,
+          )
+        : await readPersonNativeWebRosterInTransaction(
+            context,
+            transaction as BusinessTransaction,
+            signal,
+          )
       : await preparePersonNativeWebRoster(context);
     signal.throwIfAborted();
     return roster;

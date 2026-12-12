@@ -773,7 +773,11 @@ export function createProductionAccountCarrier(
       return operation;
     }
 
-    async function directory(context: RequestContext, signal: AbortSignal) {
+    async function directory(
+      context: RequestContext,
+      signal: AbortSignal,
+      nativeSessionIds?: readonly string[],
+    ) {
       return awaitAccountAuthorityRead(signal, () =>
         withDatabaseShortRead(
           signal,
@@ -784,7 +788,7 @@ export function createProductionAccountCarrier(
               selection,
               native.host.vmId,
               active,
-              { allowArchivedAnchor: true, transaction: tx },
+              { allowArchivedAnchor: true, transaction: tx, nativeSessionIds },
             );
             native.revoked.throwIfAborted();
             active.throwIfAborted();
@@ -963,7 +967,13 @@ export function createProductionAccountCarrier(
           teamPublication,
         };
       }
-      const permitted = visible ?? (await directory(context, signal));
+      const rootId = origin.rootNativeSessionId;
+      if (!rootId) throw denied();
+      const permitted = visible?.roots.some(
+        (root) => root.nativeSessionId === rootId,
+      )
+        ? visible
+        : await directory(context, signal, [rootId]);
       const root = sessionRootInDirectory(
         permitted,
         found,
@@ -1007,20 +1017,24 @@ export function createProductionAccountCarrier(
 
     async function directSubagentParent(
       id: string,
-      current: Awaited<ReturnType<typeof directory>>,
+      context: RequestContext,
       signal: AbortSignal,
     ) {
       try {
         const origin = await sessionOriginWithRoot(id, signal);
         const found = origin.binding;
-        if (found.workspaceId !== input.workspaceId) return undefined;
+        if (
+          found.workspaceId !== input.workspaceId ||
+          !origin.rootNativeSessionId
+        )
+          return undefined;
         const root = sessionRootInDirectory(
-          current,
+          await directory(context, signal, [origin.rootNativeSessionId]),
           found,
           origin.rootNativeSessionId,
         );
         return found.parentNativeSessionId === root.nativeSessionId
-          ? found.parentNativeSessionId
+          ? root
           : undefined;
       } catch (error) {
         signal.throwIfAborted();
@@ -1037,8 +1051,15 @@ export function createProductionAccountCarrier(
       value: unknown,
       signal: AbortSignal,
     ) {
-      const current = await directory(context, signal);
       const { items } = nativeSessionList.parse(value);
+      const candidatesById = items.flatMap((item) =>
+        item.origin === 'subagent'
+          ? item.parentSessionId
+            ? [item.parentSessionId]
+            : []
+          : [item.sessionId],
+      );
+      const current = await directory(context, signal, candidatesById);
       const parents = new Map(
         current.roots.map((root) => [root.nativeSessionId, root]),
       );
@@ -1082,7 +1103,7 @@ export function createProductionAccountCarrier(
       // Resolving child origins may wait on other employees. Project the root
       // rows and the child facts against the directory current after that work.
       const latest = checkedChildren
-        ? await directory(context, signal)
+        ? await directory(context, signal, candidatesById)
         : current;
       const visible = new Map(
         latest.roots.map((root) => [root.nativeSessionId, root]),
@@ -1131,11 +1152,8 @@ export function createProductionAccountCarrier(
       const value = projectAccountCatalog(endpoint, item, current, managed);
       if (value !== undefined) return { value };
       if (endpoint !== '$events') return;
-      async function visibleChildParent(id: string) {
-        const parent = await directSubagentParent(id, current, signal);
-        if (!parent) return;
-        return current.roots.find((root) => root.nativeSessionId === parent);
-      }
+      const visibleChildParent = (id: string) =>
+        directSubagentParent(id, context, signal);
       const frame = jsonObject.parse(item);
       const event = frame.event;
       if (
@@ -1210,7 +1228,9 @@ export function createProductionAccountCarrier(
           loginId,
           signal,
           async (active) => {
-            const latest = await directory(await current(active), active);
+            const latest = await directory(await current(active), active, [
+              root.nativeSessionId,
+            ]);
             if (
               !sameActivityParent(
                 root,
@@ -3148,7 +3168,9 @@ export function createProductionAccountCarrier(
                           write(body);
                         };
                         const ordinary = await waitForDEntryAccountRead(
-                          directory(context, active),
+                          directory(context, active, [
+                            ...sidebar.parents.keys(),
+                          ]),
                           active,
                         );
                         if (!focused.aborted) {

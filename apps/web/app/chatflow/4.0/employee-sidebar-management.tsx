@@ -53,6 +53,7 @@ export function EmployeeFirstStartActions({
 
 export interface EmployeeSidebarManagement {
   scopeId: string;
+  directoryPages?: { hasMore(): boolean; loadMore(): undefined };
   headers: Record<string, string>;
   lifetime?: AbortSignal;
   onAuthenticationRequired?: () => void;
@@ -185,7 +186,9 @@ export function useEmployeeSidebarManagement(
       />
     ) : null;
   return {
-    archive,
+    archive: management.directoryPages
+      ? { ...archive, ...management.directoryPages }
+      : archive,
     showArchive,
     dialogOpen:
       showArchive || !!details || !!confirmation || archive.dialogOpen,

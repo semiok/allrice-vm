@@ -1,4 +1,18 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  realpath,
+  rm,
+  writeFile,
+} from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  ACCOUNT_WORK_DISK_NAME,
+  createAccountWorkDiskProvisioner,
+} from '@allrice/person-vm';
 import { describe, expect, it, vi } from 'vitest';
 import {
   createDEntryCutoverGateStore,
@@ -66,23 +80,69 @@ suite('physical account work disk custody', () => {
         ).rejects.toMatchObject({ code: 'authorization_denied' });
         expect(operation).not.toHaveBeenCalled();
 
-        await withDEntryAccountWorkDisk(
-          db,
-          vm,
-          true,
-          signal,
-          async (active, assertCurrent) => {
-            await assertCurrent();
-            active.throwIfAborted();
-            await expect(db`select vm_id from person_virtual_machines
-          where person_id=${vm.personId} for update nowait`).rejects.toMatchObject(
-              { code: '55P03' },
-            );
-            await expect(
-              withDEntryAccountWorkDisk(db, vm, true, signal, operation),
-            ).rejects.toMatchObject({ code: 'authorization_denied' });
-          },
+        const scratch = await mkdtemp(
+          join(await realpath(tmpdir()), 'account-work-pg-'),
         );
+        try {
+          // Exercise the production copy and its authority checkpoints. Only
+          // mount discovery and the tiny ext4 template are fixtures.
+          const mount = join(scratch, 'mount');
+          const path = join(scratch, 'template.ext4');
+          const contents = Buffer.alloc(1024 ** 2 + 1);
+          contents.writeUInt16LE(0xef53, 1024 + 56);
+          await mkdir(mount, { mode: 0o700 });
+          await writeFile(path, contents, { mode: 0o444 });
+          const image = { device: '420', inode: '18' };
+          const provisioner = createAccountWorkDiskProvisioner(
+            {
+              inspect: async () => ({
+                state: 'ready',
+                disk: { vmId: vm.vmId, tier: 'warm' },
+                image,
+              }),
+              inspectMount: async () => ({ state: 'attached', mount, image }),
+            },
+            {
+              path,
+              sha256: createHash('sha256').update(contents).digest('hex'),
+            },
+            2 * 1024 ** 2,
+          );
+          let probes = 0;
+          await withDEntryAccountWorkDisk(
+            db,
+            vm,
+            true,
+            signal,
+            async (active, assertCurrent) => {
+              await provisioner.provision(vm, mount, active, async () => {
+                await assertCurrent();
+                await expect(db`select vm_id from person_virtual_machines
+                where person_id=${vm.personId} for update nowait`).resolves.toHaveLength(
+                  1,
+                );
+                probes++;
+              });
+              await expect(
+                withDEntryAccountWorkDisk(db, vm, true, signal, operation),
+              ).rejects.toMatchObject({ code: 'authorization_denied' });
+            },
+          );
+          expect(probes).toBeGreaterThan(0);
+          expect(
+            (await readFile(join(mount, ACCOUNT_WORK_DISK_NAME))).equals(
+              contents,
+            ),
+          ).toBe(true);
+        } finally {
+          await rm(scratch, { recursive: true, force: true });
+        }
+        await expect(
+          withDEntryAccountWorkDisk(db, vm, true, signal, async () => {
+            await db`update person_virtual_machines set lease_owner=${randomUUID()}
+          where person_id=${vm.personId}`;
+          }),
+        ).rejects.toMatchObject({ code: 'authorization_denied' });
         await db`update person_virtual_machines
         set phase='running',native_created=true,lease_owner=null,lease_expires_at=null,egress_receipt='{}'
         where person_id=${vm.personId}`;

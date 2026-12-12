@@ -15,6 +15,13 @@ create index allrice_audit_events_person_vm_purge_succeeded
   where resource_type = 'person_vm'
     and action = 'person_vm.platform.purge-disk.succeeded';
 
+-- Both private directory markers are checked per candidate, including on
+-- cursor pages where the planner may choose a correlated index scan.
+create index allrice_audit_events_directory_marker
+  on allrice_audit_events (organization_id, workspace_id, actor_id, resource_id, action)
+  where resource_type = 'chat_session'
+    and action in ('session.delegation.prepare', 'session.brand_media.prepare');
+
 create function allrice_d_entry_employee_root_claim_insert_guard()
 returns trigger language plpgsql as $$
 declare
@@ -22,25 +29,15 @@ declare
   vm_row record;
   vm_found boolean := false;
 begin
-  select s.organization_id, s.workspace_id, s.owner_id, s.employee_instance_id
-    into thread_scope
-  from allrice_chat_sessions s
-  join allrice_d_entry_employee_presets p
-    on p.id = new.preset_id
-   and p.organization_id = s.organization_id
-   and p.workspace_id = s.workspace_id
-   and p.person_id = s.owner_id
-   and p.employee_instance_id = s.employee_instance_id
-  where s.id = new.thread_id
-    and s.execution_generation = '4.0'
-    and s.visibility = 'private'
-    and s.archived_at is null;
+  -- Resolve the owner from the immutable preset. Do not sample thread
+  -- eligibility until the VM is locked: archiving can commit while we wait.
+  select organization_id, workspace_id, person_id as owner_id, employee_instance_id
+    into thread_scope from allrice_d_entry_employee_presets where id = new.preset_id;
   if not found then
     raise exception 'D entry employee root claim scope mismatch' using errcode = '23514';
   end if;
 
-  -- Global lock order (D4.1): lock person_virtual_machines FOR SHARE before
-  -- the per-thread advisory lock so direct SQL matches Worker outer authority.
+  -- Worker and direct writers: VM SHARE -> thread SHARE -> advisory.
   select vm.vm_id, vm.phase, vm.disk_retained
     into vm_row
   from person_virtual_machines vm
@@ -48,6 +45,16 @@ begin
     and vm.organization_id = thread_scope.organization_id
   for share of vm;
   vm_found := found;
+
+  perform 1 from allrice_chat_sessions s
+  where s.id = new.thread_id and s.organization_id = thread_scope.organization_id
+    and s.workspace_id = thread_scope.workspace_id and s.owner_id = thread_scope.owner_id
+    and s.employee_instance_id = thread_scope.employee_instance_id
+    and s.execution_generation = '4.0' and s.visibility = 'private' and s.archived_at is null
+  for share of s;
+  if not found then
+    raise exception 'D entry employee root claim scope mismatch' using errcode = '23514';
+  end if;
 
   perform pg_advisory_xact_lock(
     hashtextextended('d-entry-employee-root-claim:' || new.thread_id::text, 0)
@@ -124,7 +131,7 @@ create trigger allrice_d_entry_employee_root_claim_insert_guard
   before insert on allrice_d_entry_employee_root_claims
   for each row execute function allrice_d_entry_employee_root_claim_insert_guard();
 
--- Guard fresh root session pins against delayed writes for a purged VM or
+-- Guard all fresh session pins against delayed writes for a purged VM or
 -- cross-VM pins whose prior VMs are not purged, while preserving idempotent
 -- ON CONFLICT DO NOTHING readbacks for already-pinned historical rows.
 create function allrice_d_entry_employee_session_root_vm_guard()
@@ -141,8 +148,7 @@ begin
     return new;
   end if;
 
-  -- Global lock order (D4.1): lock person_virtual_machines FOR SHARE before
-  -- the per-thread advisory lock so direct SQL matches Worker outer authority.
+  -- Worker and direct writers: VM SHARE -> thread SHARE -> advisory.
   select vm.vm_id, vm.phase, vm.disk_retained
     into vm_row
   from person_virtual_machines vm
@@ -150,6 +156,16 @@ begin
     and vm.organization_id = new.organization_id
   for share of vm;
   vm_found := found;
+
+  perform 1 from allrice_chat_sessions s
+  where s.id = new.thread_id and s.organization_id = new.organization_id
+    and s.workspace_id = new.workspace_id and s.owner_id = new.person_id
+    and s.employee_instance_id = new.employee_instance_id
+    and s.execution_generation = '4.0' and s.visibility = 'private' and s.archived_at is null
+  for share of s;
+  if not found then
+    raise exception 'D entry employee session scope mismatch' using errcode = '23514';
+  end if;
 
   perform pg_advisory_xact_lock(
     hashtextextended('d-entry-employee-root-claim:' || new.thread_id::text, 0)
@@ -222,11 +238,9 @@ begin
   return new;
 end $$;
 
--- Name sorts alphabetically before allrice_d_entry_employee_session_immutable
--- so PostgreSQL always locks person_virtual_machines FOR SHARE and the thread
--- advisory lock BEFORE immutable locks allrice_chat_sessions (AGENTS.md D4.1).
+-- Acquire VM and thread locks before the 0262 immutable guard rechecks
+-- the thread and creation claim. Historical IDs still require exact readback.
 create trigger allrice_d_entry_employee_session_00_root_vm_guard
   before insert on allrice_d_entry_employee_sessions
   for each row
-  when (new.parent_native_session_id is null)
   execute function allrice_d_entry_employee_session_root_vm_guard();

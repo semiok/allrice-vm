@@ -1091,6 +1091,10 @@ describe('account browser directory', () => {
         ok: true,
         value: { items: [session, idleChild] },
       });
+      // The parent isn't a catalog item. Both lookup and delivery must prove
+      // it by id, even if it isn't on the displayed directory page.
+      for (const call of readDirectory.mock.calls.slice(-2))
+        expect(call[4]?.nativeSessionIds).toContain(root.nativeSessionId);
       // session/list takes one scope admission, independent of child count.
       expect(pin).toHaveBeenCalledTimes(3);
       expect(scheduleNotices()).toBe(2);

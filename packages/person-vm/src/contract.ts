@@ -64,6 +64,7 @@ export interface PersonVmAuthority {
     action: PersonVmAction,
     signal: AbortSignal,
     transaction?: TransactionSql,
+    write?: 'materialize-roster',
   ): Promise<{
     /** Globally stable allrice_users identity, normally context.actor.id. */
     personId: string;

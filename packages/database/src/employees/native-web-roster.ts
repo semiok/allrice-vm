@@ -29,17 +29,21 @@ export async function preparePersonNativeWebRoster(
   context: RequestContext,
   sql = getDatabase(),
 ): Promise<PersonNativeWebRoster> {
-  return sql.begin(
-    async (tx) => (await readRoster(context, tx, 'prepare')).roster,
-  );
+  return sql.begin(async (tx) => {
+    await tx`set local lock_timeout='400ms'`;
+    return (await readRoster(context, tx, 'prepare')).roster;
+  });
 }
 
 export async function preparePersonNativeWebRosterInTransaction(
   context: RequestContext,
   tx: Tx,
   signal?: AbortSignal,
+  admitMaterialization?: () => Promise<void>,
 ): Promise<PersonNativeWebRoster> {
-  return (await readRoster(context, tx, 'prepare', signal)).roster;
+  return (
+    await readRoster(context, tx, 'prepare', signal, admitMaterialization)
+  ).roster;
 }
 
 /** Same current authority and complete roster, without materializing assignments.
@@ -48,7 +52,10 @@ export async function readPersonNativeWebRoster(
   context: RequestContext,
   sql = getDatabase(),
 ): Promise<PersonNativeWebRoster> {
-  return sql.begin((tx) => readPersonNativeWebRosterInTransaction(context, tx));
+  return sql.begin(async (tx) => {
+    await tx`set local lock_timeout='400ms'`;
+    return readPersonNativeWebRosterInTransaction(context, tx);
+  });
 }
 
 export async function readPersonNativeWebRosterInTransaction(
@@ -388,6 +395,7 @@ async function readRoster(
   tx: Tx,
   mode: 'prepare' | 'read',
   signal?: AbortSignal,
+  admitMaterialization?: () => Promise<void>,
 ) {
   if (context.actor.type !== 'user')
     throw new DataAccessError('authentication_required');
@@ -427,7 +435,11 @@ async function readRoster(
     const missing = assignments
       .filter((assignment) => !assignment.materialized)
       .map((assignment) => assignment.id);
-    if (missing.length) await ensureGeneralEmployeeInstances(tx, missing);
+    if (missing.length) {
+      await admitMaterialization?.();
+      await ensureGeneralEmployeeInstances(tx, missing);
+      signal?.throwIfAborted();
+    }
   } else if (assignments.some((assignment) => !assignment.materialized))
     throw new PersonVmError('WEB_ENDPOINTS_PREPARING');
   const allowed = new Set(assignments.map(({ id }) => id));

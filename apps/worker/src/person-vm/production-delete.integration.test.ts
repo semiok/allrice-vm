@@ -34,12 +34,13 @@ import {
   createEmployeeInstance,
   createSession,
   dEntryReleasePolicyKey,
+  employeeManifest,
+  employeeManifestChecksum,
   ensureBootstrapPortalPrincipal,
   findExistingDEntryAccountThread,
   hasUnfinishedDEntryA2Writes,
   preparePersonNativeWebRoster,
   publishDEntryAccountOutput,
-  readDEntryAccountDirectory,
   readDEntryEmployeeSessionOrigin,
   readPersonNativeWebRoster,
   recordDEntryA2Write,
@@ -2883,7 +2884,29 @@ suite(
                 muxSenders.delete(push);
               }
             },
-            rpc: unexpectedCarrierOp,
+            async rpc(_context, request) {
+              if (request.endpoint !== 'session/list')
+                return unexpectedCarrierOp();
+              return Response.json({
+                type: 'server-response',
+                rpcId: JSON.parse(request.envelope).rpcId,
+                result: {
+                  ok: true,
+                  value: {
+                    items: [
+                      ...nativeSessionsByVm.get(host.vmId)!.keys(),
+                      'foreign',
+                    ].map((sessionId) => ({
+                      sessionId,
+                      running: false,
+                      agentAvailable: true,
+                      blank: false,
+                      updatedAt: 1,
+                    })),
+                  },
+                },
+              });
+            },
             task: { prompt: unexpectedCarrierOp },
           };
         },
@@ -3242,6 +3265,7 @@ suite(
         accountVmStore,
         accountStore,
         activeControls,
+        nativeSessionsByVm,
         accountOrigin,
         accountPort,
         native,
@@ -4373,7 +4397,7 @@ suite(
         expect(recreated8.phase).toBe('running');
 
         // 5. P2-4: Scale across 1 / 8 / 50 authorized workspaces and verify O(1) SQL & O(1) connections
-        // for BOTH direct roster prepare/read AND complete account recreate request (including pre-lease prepare)!
+        // for BOTH direct roster prepare/read AND complete account recreate request.
         const rosterMetrics: Record<
           string,
           { prepareSql: number; readSql: number; connections: number }
@@ -4405,6 +4429,16 @@ suite(
         };
         await addWorkspaces(7, 2);
         await measureRoster('workspaces8');
+        // A blocked identity row must not strand earlier organization/workspace locks.
+        await fixture.db.begin(async (tx) => {
+          await tx`select id from allrice_users where id=${f.personId} for update`;
+          await expect(
+            preparePersonNativeWebRoster(f.owner, businessPool),
+          ).rejects.toMatchObject({ code: '55P03' });
+          await tx`select id from allrice_organizations where id=${f.owner.organizationId} for update nowait`;
+          await tx`select id from allrice_workspaces where organization_id=${f.owner.organizationId}
+            order by id for update nowait`;
+        });
         await addWorkspaces(42, 9);
         await measureRoster('workspaces50');
         // Exact O(1) SQL across 1 / 8 / 50 workspaces (zero per-workspace SQL loop!).
@@ -4422,7 +4456,7 @@ suite(
         );
         expect(rosterMetrics.workspaces50!.connections).toBeLessThanOrEqual(1);
 
-        // Full end-to-end purge-disk recreate with 50 authorized workspaces (counting BOTH pre-lease
+        // Full end-to-end purge-disk recreate with 50 authorized workspaces (counting both
         // shared-pool SQL and in-lease SQL!).
         nativeStates.set(recreated8.vmId, 'stopped');
         await f.purge(recreated8.vmId);
@@ -4504,8 +4538,40 @@ suite(
           .toBe(true);
       }
 
+      async function addLateAssignment(
+        organizationId: string,
+        workspaceId: string,
+        userId: string,
+      ) {
+        const id = randomUUID();
+        const employeeId = randomUUID();
+        const versionId = randomUUID();
+        const manifest = employeeManifest({
+          key: `fixture-roster-${employeeId.slice(0, 6)}`,
+          name: `Roster late assignment`,
+          description: 'Concurrent cold materialization fixture',
+          role: 'Fixture collaborator',
+        });
+        await fixture.db.begin(async (tx) => {
+          await tx`insert into allrice_employees(id,organization_id,workspace_id,employee_key,name)
+          values(${employeeId},${organizationId},${workspaceId},${manifest.key},${manifest.name})`;
+          await tx`insert into allrice_employee_versions
+          (id,organization_id,workspace_id,employee_id,version,name,model,system_prompt,capabilities,
+           description,manifest,provider_snapshot,skill_version_ids,config_checksum)
+          values(${versionId},${organizationId},${workspaceId},${employeeId},1,
+            ${manifest.name},${manifest.provider.model},${manifest.systemPrompt},
+            ${tx.json(manifest.capabilities)},${manifest.description},${tx.json(manifest)},
+            ${tx.json(manifest.provider)},'[]',${employeeManifestChecksum(manifest)})`;
+          await tx`insert into allrice_employee_assignments
+          (id,organization_id,workspace_id,employee_id,employee_version_id,user_id,is_default)
+          values(${id},${organizationId},${workspaceId},${employeeId},${versionId},${userId},false)`;
+        });
+        return id;
+      }
+
       // Case A: Thread archived between initial admission and native start dispatch -> 0 native create/start calls!
       {
+        let assignment: string | undefined;
         let nativeCreateCalls = 0;
         let nativeStartCalls = 0;
         const f = await accountWorkbenchDeletionTarget({
@@ -4523,7 +4589,11 @@ suite(
           );
           vi.spyOn(f.workbench.runtime.service, 'start').mockImplementationOnce(
             async (ctx, active, target) => {
-              // Archive the thread AFTER initial admission & create, BEFORE start's native dispatch!
+              assignment = await addLateAssignment(
+                f.owner.organizationId,
+                f.owner.workspaceId,
+                f.personId,
+              );
               await fixture.db`update allrice_chat_sessions set archived_at=now()
                 where id=${f.selection!.threadId}`;
               return origStart(ctx, active, target);
@@ -4532,6 +4602,21 @@ suite(
           await waitForRevokedPrepare(() => f.prepareOnce());
           expect(nativeCreateCalls).toBe(0);
           expect(nativeStartCalls).toBe(0);
+          expect(assignment).toBeDefined();
+          expect(
+            await fixture.db`select id from allrice_employee_instances where id=${assignment!}`,
+          ).toHaveLength(0);
+          expect(
+            await fixture.db`select instance_id from allrice_employee_instance_revisions where instance_id=${assignment!}`,
+          ).toHaveLength(0);
+          // Confirm this is a valid assignment that the authorized path materializes.
+          await fixture.db`update allrice_chat_sessions set archived_at=null where id=${f.selection!.threadId}`;
+          await f.waitForPrepare('ready', true);
+          expect(
+            await fixture.db`select i.id from allrice_employee_instances i
+            join allrice_employee_instance_revisions r on r.instance_id=i.id and r.revision=1
+            where i.id=${assignment!}`,
+          ).toHaveLength(1);
         } finally {
           await f.close();
         }
@@ -5416,6 +5501,8 @@ suite(
               throw Error('standalone path exited before entering work disk');
             }),
           ]);
+          await fixture.db`select vm_id from person_virtual_machines
+            where person_id=${f.personId} for update nowait`;
           // Direct non-blocking probe on the exact same PG advisory lock key proves mutual exclusion!
           const [tryLock] = await fixture.db<{ locked: boolean }[]>`
             select pg_try_advisory_lock(hashtextextended(${'person-vm:' + f.personId}, 0)) as locked`;
@@ -5444,7 +5531,62 @@ suite(
       }
     }, 30_000);
 
-    it('P2-2: releases PG authority row locks before slow native stop in dispatchUpgradeStop so concurrent revocations commit without lock wait', async () => {
+    it.each(['session', 'membership'])(
+      'rejects upgrade stop when %s revocation commits after selection but before dispatch',
+      async (kind) => {
+        const f = await accountWorkbenchDeletionTarget();
+        const admitted = deferred<void>();
+        const proceed = deferred<void>();
+        const dispatch = vi.fn(async () => {});
+        try {
+          await f.waitForPrepare('ready');
+          const row = (await f.accountVmStore.read(f.personId))!;
+          const upgrade = f.current.withCurrentSelection(
+            f.owner,
+            f.identity!,
+            signal(),
+            async () => {
+              admitted.resolve();
+              await proceed.promise;
+              await f.current.dispatchUpgradeStop(
+                f.owner,
+                f.identity!,
+                { ...row, instanceId: row.instanceId! },
+                signal(),
+                async () => {},
+                dispatch,
+              );
+            },
+          );
+          await Promise.race([admitted.promise, upgrade]);
+          const changed =
+            kind === 'session'
+              ? await fixture.db`update allrice_sessions set revoked_at=now()
+              where id=${f.owner.sessionId} and revoked_at is null returning id`
+              : await fixture.db`update allrice_memberships set active=false
+              where user_id=${f.personId} and organization_id=${f.owner.organizationId} and active returning id`;
+          try {
+            proceed.resolve();
+            expect(changed.length).toBeGreaterThan(0);
+            await expect(upgrade).rejects.toMatchObject({
+              code: 'AUTHORIZATION_DENIED',
+            });
+            expect(dispatch).not.toHaveBeenCalled();
+          } finally {
+            if (kind === 'session')
+              await fixture.db`update allrice_sessions set revoked_at=null where id=${f.owner.sessionId}`;
+            else
+              await fixture.db`update allrice_memberships set active=true where id=any(${changed.map((r) => r.id)}::uuid[])`;
+          }
+        } finally {
+          proceed.resolve();
+          await f.close();
+        }
+      },
+      30_000,
+    );
+
+    it('admits upgrade stop before COMMIT and releases authority locks before slow command join', async () => {
       const f = await accountWorkbenchDeletionTarget();
       try {
         await f.waitForPrepare('ready');
@@ -5463,6 +5605,18 @@ suite(
           lockTimeoutMs: 250,
           statementTimeoutMs: 2_000,
         });
+        const previousDebug = fixture.db.options.debug;
+        const events: string[] = [];
+        let authorityConnection: number | undefined;
+        fixture.db.options.debug = (connection, query) => {
+          if (query.includes('upgrade_stop_ticket_probe'))
+            authorityConnection = connection;
+          if (
+            authorityConnection === connection &&
+            query.toLowerCase() === 'commit'
+          )
+            events.push('commit');
+        };
         try {
           const upgradePromise = f.current.withCurrentSelection(
             f.owner,
@@ -5474,14 +5628,17 @@ suite(
                 f.identity!,
                 binding,
                 signal(),
-                async () => {},
+                async (tx) => {
+                  await tx`select 1 as upgrade_stop_ticket_probe`;
+                },
                 async () => {
+                  events.push('dispatch');
                   stopStarted.resolve();
                   await releaseStop.promise;
                 },
               ),
           );
-          await stopStarted.promise;
+          await Promise.race([stopStarted.promise, upgradePromise]);
           // While slow native stop is in flight, real PG revocations on session, thread, and
           // membership MUST commit immediately with 0 lock wait (no 55P03)!
           await revocationDb.begin(async (tx) => {
@@ -5496,12 +5653,14 @@ suite(
           await expect(upgradePromise).rejects.toMatchObject({
             code: 'authorization_denied',
           });
+          expect(events).toEqual(['dispatch', 'commit']);
           // Restore membership/session/thread cleanly before f.close()
           await fixture.db`update allrice_sessions set revoked_at=null where id=${f.owner.sessionId}`;
           await fixture.db`update allrice_chat_sessions set archived_at=null where id=${f.selection!.threadId}`;
           await fixture.db`update allrice_memberships set active=true
             where user_id=${f.personId} and organization_id=${f.owner.organizationId}`;
         } finally {
+          fixture.db.options.debug = previousDebug;
           releaseStop.resolve();
           await revocationDb.end({ timeout: 2 });
         }
@@ -5510,7 +5669,7 @@ suite(
       }
     }, 30_000);
 
-    it('P1-4: preserves selected thread #205 past the 200-row directory cap and emits nextCursor across real Web HTTP /status and WS /mux publication', async () => {
+    it('keeps anchor #205, lists and opens unselected #204 via Web status, native catalog and WS-bound select', async () => {
       const f = await accountWorkbenchDeletionTarget();
       const loadNext = createRequire(
         new URL('../../../web/package.json', import.meta.url),
@@ -5657,6 +5816,12 @@ suite(
           for (let i = 0; i < 204; i++) {
             const tid = randomUUID();
             const nsid = randomUUID();
+            f.nativeSessionsByVm.get(vm.vmId)!.set(nsid, {
+              nativeSessionId: nsid,
+              workspaceId: oldestRoot.nativeWorkspaceId,
+              cwd: '/work/employees/' + f.employee!.id,
+              agentPreset: presetRow!.id,
+            });
             const ts = new Date(
               Date.UTC(2026, 0, 1, 0, 0, i + 1),
             ).toISOString();
@@ -5741,6 +5906,7 @@ suite(
             : text,
         ) as {
           type: string;
+          brandMediaConnectionId: string;
           directory: {
             nextCursor?: string | null;
             workspace: { sessions: { id: string }[] };
@@ -5761,21 +5927,66 @@ suite(
               r.nativeSessionId === oldestRoot.nativeSessionId,
           ),
         ).toBe(true);
-        ws.close();
-
-        // 3) Continuation cursor cleanly fetches Page 2 (remaining 5 sessions, including #205) with nextCursor: null.
-        const page2 = await readDEntryAccountDirectory(
-          f.owner,
-          f.selection!,
-          vm.vmId,
-          signal(),
-          { cursor: statusDir.nextCursor!, limit: 200 },
-        );
+        const post = (op: string, fields: object) =>
+          fetch(`${webOrigin}/api/v1/d-entry/account/${op}`, {
+            method: 'POST',
+            headers: webHeaders,
+            body: JSON.stringify({
+              accountId: oldestBoot.json.accountId,
+              ...fields,
+            }),
+          });
+        const continuation = await post('status', {
+          workspaceId: f.owner.workspaceId,
+          cursor: statusDir.nextCursor,
+        });
+        expect(continuation.status).toBe(200);
+        const page2 = (await continuation.json()) as typeof statusDir;
         expect(page2.workspace.sessions).toHaveLength(5);
         expect(
           page2.workspace.sessions.some((s) => s.id === f.selection!.threadId),
         ).toBe(true);
         expect(page2.nextCursor).toBeNull();
+        const threadId = page2.workspace.sessions[3]!.id;
+        expect(
+          statusDir.workspace.sessions.some((s) => s.id === threadId),
+        ).toBe(false);
+        const root = page2.roots.find((r) => r.threadId === threadId)!;
+        const catalog = await post('rpc', {
+          endpoint: 'session/list',
+          envelope: JSON.stringify({
+            type: 'client-request',
+            rpcId: randomUUID(),
+            method: 'session/list',
+            payload: { args: { _request: {} } },
+          }),
+        });
+        expect(catalog.status).toBe(200);
+        const frame = await catalog.json();
+        expect(frame).not.toHaveProperty('publication');
+        const ids = frame.result.value.items.map(
+          (item: { sessionId: string }) => item.sessionId,
+        );
+        expect(ids).toHaveLength(205);
+        expect(ids).toContain(root.nativeSessionId);
+        expect(ids).not.toContain('foreign');
+        const selection = await post('select', {
+          selection: { ...f.selection, threadId },
+          navigation: {
+            connectionId: frameJson.brandMediaConnectionId,
+            sequence: 1,
+          },
+        });
+        expect(selection.status).toBe(200);
+        expect(await selection.json()).toMatchObject({
+          threadId,
+          directory: { roots: expect.arrayContaining([root]) },
+        });
+        const reload = await post('status', {
+          workspaceId: f.owner.workspaceId,
+        });
+        expect((await reload.json()).roots).toContainEqual(root);
+        ws.close();
       } finally {
         if (previousWorkerUrl === undefined)
           delete process.env.ALLRICE_WORKER_INTERNAL_URL;

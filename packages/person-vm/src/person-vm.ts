@@ -469,11 +469,20 @@ export class PersonVmService
     action: PersonVmAction,
     signal: AbortSignal,
     transaction?: TransactionSql,
+    write?: 'materialize-roster',
   ) {
     signal.throwIfAborted();
     RequestContextSchema.parse(context); // Shape only; authority below supplies current trust.
     const identity = await (transaction
-      ? this.options.authority.authorize(context, action, signal, transaction)
+      ? write
+        ? this.options.authority.authorize(
+            context,
+            action,
+            signal,
+            transaction,
+            write,
+          )
+        : this.options.authority.authorize(context, action, signal, transaction)
       : this.options.authority.authorize(context, action, signal));
     if (this.workerDrain && (action === 'create' || action === 'start'))
       throw new PersonVmError('RUNTIME_NOT_READY');
@@ -1270,18 +1279,6 @@ export class PersonVmService
         const startup = target?.orphanedStart;
         let started: PersonVmBinding | undefined;
         let createdNative = false;
-        if (
-          this.options.nativeWeb?.prepareBeforeLease &&
-          !this.workerDrain &&
-          this.options.egress &&
-          this.options.runtime?.retireAfterNativeStop &&
-          this.options.native.prepareWebEndpoints &&
-          this.options.native.assertWebEndpoints
-        ) {
-          // Materialize missing general employee instances outside the physical
-          // VM advisory lock; startOwned re-reads on lease.withTransaction.
-          await this.webRoster(context, signal);
-        }
         const view = await measurePersonVmStartupTimingExcluded(
           () =>
             this.leased(
@@ -1519,6 +1516,7 @@ export class PersonVmService
     context: RequestContext,
     signal: AbortSignal,
     lease?: VmLease,
+    start?: { target?: PersonVmPrewarmFence },
   ) {
     if (!this.options.nativeWeb) return undefined;
     try {
@@ -1527,7 +1525,26 @@ export class PersonVmService
       const roster = checkedWebRoster(
         await (lease?.withTransaction
           ? lease.withTransaction((tx) =>
-              nativeWeb.prepare(context, signal, tx),
+              nativeWeb.prepare(
+                context,
+                signal,
+                tx,
+                start &&
+                  (async () => {
+                    // Called only for missing assignments, on the lease session
+                    // after the roster has locked the current principal and grants.
+                    this.assertPrewarmTarget(lease.row, start.target);
+                    await this.identity(
+                      context,
+                      'start',
+                      signal,
+                      tx,
+                      'materialize-roster',
+                    );
+                    await start.target?.assertAuthority(signal, tx);
+                    signal.throwIfAborted();
+                  }),
+              ),
             )
           : nativeWeb.prepare(context, signal)),
       );
@@ -1618,7 +1635,7 @@ export class PersonVmService
     const scheduledStartup = await scheduled?.readStartup(signal);
     const roster = scheduledStartup
       ? checkedWebRoster(scheduledStartup.roster)
-      : await this.webRoster(context!, signal, lease);
+      : await this.webRoster(context!, signal, lease, { target });
     if (
       roster &&
       (roster.personId !== row.personId ||

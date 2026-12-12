@@ -463,6 +463,43 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       };
       await db.begin((tx) => pinDEntryEmployeeSession(tx, rootV1));
 
+      const childV1 = {
+        ...rootV1,
+        nativeSessionId: randomUUID(),
+        parentNativeSessionId: rootV1.nativeSessionId,
+      };
+      await db.begin((tx) => pinDEntryEmployeeSession(tx, childV1));
+      // A direct writer is waiting for the VM lock when archive commits.
+      // It must take a fresh locked thread read before inserting the claim.
+      const archived = await createTarget('Archive before direct claim');
+      let insert!: Promise<unknown>;
+      await db.begin(async (tx) => {
+        const [blocker] =
+          await tx`select pg_backend_pid() as pid from person_virtual_machines
+          where vm_id=${host.vmId} for update`;
+        insert = db`insert into allrice_d_entry_employee_root_claims
+          (thread_id, operation_id, vm_id, native_workspace_id, preset_id)
+          values (${archived.threadId}, ${randomUUID()}, ${host.vmId}, ${archived.nativeWorkspaceId}, ${preset.agentPreset})`.then(
+          () => 'inserted',
+          (error: unknown) => error,
+        );
+        await expect
+          .poll(
+            async () => {
+              const [row] = await db`select exists(select from pg_stat_activity
+            where ${blocker!.pid}=any(pg_blocking_pids(pid))) waiting`;
+              return row!.waiting;
+            },
+            { timeout: 5000, interval: 10 },
+          )
+          .toBe(true);
+        await tx`update allrice_chat_sessions set archived_at=now() where id=${archived.threadId}`;
+      });
+      expect(await insert).toMatchObject({ code: '23514' });
+      expect(
+        await db`select thread_id from allrice_d_entry_employee_root_claims where thread_id=${archived.threadId}`,
+      ).toHaveLength(0);
+
       // Open a second thread on V1 (to verify ordinary directory discoverability on V2).
       await db.begin(async (tx) => {
         expect(
@@ -685,6 +722,17 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             ${lateRootV1.threadId},${lateRootV1.nativeWorkspaceId},${lateRootV1.cwd},
             ${preset.agentPreset},null)`,
       ).rejects.toMatchObject({ code: '23514' });
+      await expect(db`insert into allrice_d_entry_employee_sessions
+        (vm_id,native_session_id,organization_id,workspace_id,person_id,employee_instance_id,thread_id,
+         native_workspace_id,cwd,preset_id,parent_native_session_id)
+        select vm_id,${randomUUID()},organization_id,workspace_id,person_id,employee_instance_id,thread_id,
+          native_workspace_id,cwd,preset_id,native_session_id from allrice_d_entry_employee_sessions
+        where vm_id=${host.vmId} and native_session_id=${rootV1.nativeSessionId}`).rejects.toMatchObject(
+        { code: '23514' },
+      );
+      await expect(
+        db.begin((tx) => pinDEntryEmployeeSession(tx, childV1)),
+      ).resolves.toEqual(childV1);
       // Historical already-pinned V1 root retains exact idempotent readback.
       await expect(
         db.begin((tx) => pinDEntryEmployeeSession(tx, rootV1)),
@@ -771,7 +819,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         ]);
       }
 
-      // P1-3: Unified lock order (person_virtual_machines FOR SHARE -> thread advisory lock)
+      // P1-3: Unified lock order (VM SHARE -> thread SHARE -> advisory)
       // and active retained-disk VM invariant apply to ALL fresh claims & pins (not only cross-VM):
       // 1) Reject fresh first-time claim & pin during erasing checkpoint (phase='deleted', disk_retained=true, no purge audit).
       // 2) Deterministic 2-connection write-gates for first-time claim AND delayed pin vs deletion in BOTH commit orders.
@@ -1239,114 +1287,49 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       // Full production readAccountDirectorySessions SQL EXPLAIN (ANALYZE, BUFFERS) for BOTH
       // Page 1 and Page 2 (keyset continuation cursor), including active_run_ids, pending_approval,
       // pending_question, team_session, brand_media, and delegation predicates (AGENTS.md D4.7).
-      const firstPage = await readDEntryAccountDirectory(
-        context,
-        {
-          workspaceId: f.workspace,
-          employeeInstanceId: targetV1.employeeInstanceId,
-          threadId: targetV2.threadId,
-        },
-        hostV2.vmId,
-        signal,
-        { limit: 40 },
-      );
-      expect(firstPage.nextCursor).toBeTruthy();
-      const decodedPage2 = JSON.parse(
-        Buffer.from(firstPage.nextCursor!, 'base64url').toString('utf8'),
-      ) as { updatedAt: string; id: string; pinned: boolean };
-      const explainDirectoryPage = (
-        cursor: {
-          updatedAt: string;
-          id: string;
-          pinned: boolean;
-        } | null,
-      ) =>
-        db<[{ 'QUERY PLAN': unknown }]>`
-          explain (analyze, buffers, format json)
-          select s.id, s.employee_assignment_id, s.employee_instance_id, s.employee_version_id,
-            s.title, s.created_at, s.updated_at,
-            to_char(s.updated_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as cursor_updated_at,
-            s.pinned_at, n.native_workspace_id, n.native_session_id,
-            coalesce(case when i.kind='custom' then i.profile->>'name' end, v.name) employee_name,
-            exists(select 1 from allrice_d_entry_task_queue q
-              where q.organization_id=s.organization_id and q.workspace_id=s.workspace_id
-                and q.person_id=s.owner_id and q.thread_id=s.id and q.source='delegation') team_session,
-            array(select er.run_id from allrice_employee_runs er join allrice_runs r on r.id=er.run_id
-              and r.organization_id=er.organization_id and r.workspace_id=er.workspace_id and r.owner_id=er.owner_id
-              where er.session_id=s.id and er.organization_id=s.organization_id and er.workspace_id=s.workspace_id
-                and r.state in ('queued','running') order by er.run_id) active_run_ids,
-            exists(select 1 from allrice_employee_runs er
-              join allrice_approval_requests a on a.run_id=er.run_id
-                and a.organization_id=er.organization_id and a.workspace_id=er.workspace_id
-              join allrice_runtime_operations op on op.id=a.resource_id
-                and op.organization_id=a.organization_id and op.workspace_id=a.workspace_id
-              where er.session_id=s.id and er.owner_id=${f.user}
-                and a.runtime_request->>'respondentId'=${f.user}
-                and a.status='pending' and a.runtime_response is null and a.runtime_revoked_at is null
-                and a.runtime_expires_at>now() and op.snapshot->>'status'='waiting_user') pending_approval,
-            exists(select 1 from allrice_employee_runs er join allrice_runs r on r.id=er.run_id
-              join allrice_task_questions q on q.run_id=er.run_id and q.pending
-              where er.session_id=s.id and er.owner_id=${f.user} and r.state in ('queued','running')) pending_question
-          from allrice_chat_sessions s
-          left join allrice_d_entry_employee_sessions n on n.thread_id=s.id and n.vm_id=${hostV2.vmId}
-            and n.organization_id=s.organization_id and n.workspace_id=s.workspace_id
-            and n.person_id=s.owner_id and n.employee_instance_id=s.employee_instance_id
-            and n.parent_native_session_id is null
-          join allrice_employee_instances i on i.id=s.employee_instance_id
-          join allrice_employee_versions v on v.id=s.employee_version_id
-          where s.organization_id=${f.org} and s.workspace_id=${f.workspace} and s.owner_id=${f.user}
-            and s.employee_instance_id=any(${[targetV1.employeeInstanceId]}::uuid[])
-            and s.archived_at is null and s.visibility='private' and s.execution_generation='4.0'
-            and (
-              n.native_session_id is not null
-              or (
-                exists (
-                  select 1 from person_virtual_machines vm
-                  where vm.person_id=s.owner_id and vm.organization_id=s.organization_id
-                    and vm.vm_id=${hostV2.vmId} and vm.disk_retained and vm.phase<>'deleted'
-                )
-                and exists (
-                  select 1 from allrice_d_entry_employee_sessions prev
-                  where prev.thread_id=s.id and prev.vm_id<>${hostV2.vmId}
-                    and prev.organization_id=s.organization_id and prev.workspace_id=s.workspace_id
-                    and prev.person_id=s.owner_id and prev.employee_instance_id=s.employee_instance_id
-                    and prev.parent_native_session_id is null
-                )
-                and not exists (
-                  select 1 from (
-                    select prev.vm_id from allrice_d_entry_employee_root_claims prev
-                    where prev.thread_id=s.id and prev.vm_id<>${hostV2.vmId}
-                    union
-                    select prev.vm_id from allrice_d_entry_employee_sessions prev
-                    where prev.thread_id=s.id and prev.vm_id<>${hostV2.vmId}
-                  ) prior
-                  where not exists (
-                    select 1 from allrice_audit_events e
-                    where e.resource_type='person_vm'
-                      and e.action='person_vm.platform.purge-disk.succeeded'
-                      and e.organization_id=s.organization_id
-                      and e.resource_id=prior.vm_id
-                      and e.metadata @> jsonb_build_object('personId', s.owner_id::text)
-                    union all
-                    select 1 from person_vm_audit a
-                    where a.vm_id=prior.vm_id
-                      and a.person_id=s.owner_id
-                      and a.organization_id=s.organization_id
-                      and a.action='delete-disk'
-                      and a.result='succeeded'
-                  )
-                )
-              )
-            )
-            and (
-              ${cursor?.updatedAt ?? null}::text::timestamptz is null
-              or ((s.pinned_at is not null), s.updated_at, s.id)
-                < (${cursor?.pinned ?? false}, ${cursor?.updatedAt ?? null}::text::timestamptz, ${cursor?.id ?? null}::uuid)
-            )
-          order by (s.pinned_at is not null) desc, s.updated_at desc, s.id desc
-          limit 41`;
-      const [directoryPlan] = await explainDirectoryPage(null);
-      const [directoryPlanPage2] = await explainDirectoryPage(decodedPage2);
+      // Capture the statements actually sent by the production reader. The
+      // driver serializes parameters in place, so replay the wire values.
+      const captured: {
+        query: string;
+        params: Parameters<typeof db.unsafe>[1];
+      }[] = [];
+      const priorDebug = db.options.debug;
+      db.options.debug = (_, query, params) => {
+        if (
+          query.includes('as cursor_updated_at') &&
+          query.includes('from allrice_chat_sessions s')
+        )
+          captured.push({ query, params });
+      };
+      try {
+        const page = (cursor?: string) =>
+          readDEntryAccountDirectory(
+            context,
+            {
+              workspaceId: f.workspace,
+              employeeInstanceId: targetV1.employeeInstanceId,
+              threadId: targetV2.threadId,
+            },
+            hostV2.vmId,
+            signal,
+            { limit: 40, cursor },
+          );
+        const firstPage = await page();
+        expect(firstPage.nextCursor).toBeTruthy();
+        await page(firstPage.nextCursor!);
+      } finally {
+        db.options.debug = priorDebug;
+      }
+      expect(captured).toHaveLength(2);
+      const explainDirectoryPage = (index: number) => {
+        const { query, params } = captured[index]!;
+        return db.unsafe<[{ 'QUERY PLAN': unknown }]>(
+          `explain (analyze,buffers,format json) ${query}`,
+          params,
+        );
+      };
+      const [directoryPlan] = await explainDirectoryPage(0);
+      const [directoryPlanPage2] = await explainDirectoryPage(1);
       expect(JSON.stringify(rootPlan)).toContain(
         'allrice_d_entry_employee_sessions_one_root',
       );
@@ -1371,6 +1354,20 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         ['DIRECTORY_EXPLAIN_PAGE1', page1Json],
         ['DIRECTORY_EXPLAIN_PAGE2', page2Json],
       ] as const) {
+        const indexes = [
+          ...new Set(
+            [
+              ...JSON.stringify(planJson).matchAll(/"Index Name":"([^"]+)"/g),
+            ].map((match) => match[1]),
+          ),
+        ];
+        expect(indexes).toContain('allrice_audit_events_directory_marker');
+        expect(indexes).toContain(
+          'allrice_audit_events_person_vm_purge_succeeded',
+        );
+        expect(JSON.stringify(otherAuditPlan)).not.toContain(
+          'allrice_audit_events_directory_marker',
+        );
         expect(planJson[0].Plan['Node Type']).toBe('Limit');
         expect(planJson[0].Plan['Actual Rows']).toBe(41);
         expect(planJson[0].Plan['Actual Total Time']).toBeLessThan(150);
@@ -1378,6 +1375,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         console.info(
           label,
           JSON.stringify({
+            indexes,
             nodeType: planJson[0].Plan['Node Type'],
             actualRows: planJson[0].Plan['Actual Rows'],
             actualTotalTimeMs: planJson[0].Plan['Actual Total Time'],

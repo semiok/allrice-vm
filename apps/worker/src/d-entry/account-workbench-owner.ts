@@ -1060,8 +1060,13 @@ export function createStageAAccountWorkbenchOwner(input: {
       let selectionOrder = 0;
       let activeSelection: DEntrySelectionInput = initial;
       let activeRoot = root;
-      async function directory(next: RequestContext, signal: AbortSignal) {
-        const mark = ++revision;
+      async function directory(
+        next: RequestContext,
+        signal: AbortSignal,
+        query?: { cursor?: string; nativeSessionIds?: readonly string[] },
+      ) {
+        // Only a fresh first page supersedes a directory / selection.
+        const mark = query ? revision : ++revision;
         if (runtime.checkWorkbenchRoute) {
           let result:
             Awaited<ReturnType<typeof readDEntryAccountDirectory>> | undefined;
@@ -1071,7 +1076,7 @@ export function createStageAAccountWorkbenchOwner(input: {
               activeSelection,
               binding.vmId,
               active,
-              { allowArchivedAnchor: true, transaction: tx },
+              { ...query, allowArchivedAnchor: true, transaction: tx },
             );
           });
           if (!result) throw denied();
@@ -1083,7 +1088,7 @@ export function createStageAAccountWorkbenchOwner(input: {
           activeSelection,
           binding.vmId,
           signal,
-          { allowArchivedAnchor: true },
+          { ...query, allowArchivedAnchor: true },
         );
         await assertCurrent(next, signal);
         return { revision: mark, ...result };
@@ -1255,10 +1260,10 @@ export function createStageAAccountWorkbenchOwner(input: {
           }),
           retire,
           assertCurrent,
-          async directory(next, signal) {
-            const snapshot = await directory(next, signal);
+          async directory(next, signal, query) {
+            const snapshot = await directory(next, signal, query);
             signal.throwIfAborted();
-            carrier.didPublishDirectory?.(snapshot);
+            if (!query) carrier.didPublishDirectory?.(snapshot);
             return snapshot;
           },
           async select(

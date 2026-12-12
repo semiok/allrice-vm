@@ -38,9 +38,7 @@ export const accountSocketQuerySchema = z.strictObject({
 
 export { accountRpcSchema } from '@allrice/contracts';
 
-export const accountStatusSchema = accountSocketQuerySchema.omit({
-  organizationId: true,
-});
+export { accountStatusSchema } from '@allrice/contracts';
 
 export const accountBundleSchema = z.strictObject({
   accountId: UuidSchema,

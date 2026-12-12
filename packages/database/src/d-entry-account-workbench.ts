@@ -295,6 +295,7 @@ export async function readDEntryAccountDirectory(
     allowArchivedAnchor?: boolean;
     transaction?: TransactionSql;
     cursor?: string;
+    nativeSessionIds?: readonly string[];
     limit?: number;
   } = {},
 ) {
@@ -325,6 +326,7 @@ export async function readDEntryAccountDirectory(
         accountWorkspaceOnly: options.allowArchivedAnchor,
         anchorThreadId: selection.threadId ?? null,
         transaction: options.transaction,
+        nativeSessionIds: options.nativeSessionIds,
         cursor: options.cursor,
         limit: options.limit,
       },
