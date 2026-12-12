@@ -1,3 +1,4 @@
+import { ScienceHeaderButton } from './employee-science-header';
 import {
   useCallback,
   useEffect,
@@ -4023,14 +4024,7 @@ export function bindEmployeeScienceReviewBoard(
         const { status } = useSessionSciencePack(sessionId, true);
         if (status !== 'enabled') return null;
         return (
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            className={css.headerTrigger}
-            aria-label="打开科研评审板"
-            title="科研评审板"
-            icon={<IconChecklistOutlineRegular size={16} />}
+          <ScienceHeaderButton
             onClick={() => {
               native.sidebarRight.openResource(
                 formatScienceBundleResourceAddress({ sessionId }),

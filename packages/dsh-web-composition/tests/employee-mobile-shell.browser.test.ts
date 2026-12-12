@@ -54,14 +54,20 @@ suite('mobile employee shell in the installed native profile', () => {
     }
   });
 
-  it.each([390, 1440])(
-    'keeps navigation, read-only history and document actions reachable at %ipx',
-    async (width) => {
+  it.each([
+    { width: 390, touch: false },
+    { width: 1440, touch: false },
+    { width: 390, touch: true },
+  ])(
+    'keeps navigation, read-only history and document actions reachable at $width px (touch=$touch)',
+    async ({ width, touch }) => {
       const mobile = width < 768;
       const height = mobile ? 844 : 900;
       const page = await browser.newPage({
         viewport: { width, height },
         deviceScaleFactor: 1,
+        hasTouch: touch,
+        isMobile: touch,
         timezoneId: 'UTC',
         reducedMotion: 'reduce',
       });
@@ -101,7 +107,10 @@ suite('mobile employee shell in the installed native profile', () => {
           ).toBe(width);
           if (process.env.ALLRICE_COMPOSITION_TEST_ARTIFACT_DIR)
             await page.screenshot({
-              path: join(artifacts, `${width}-${theme}-${state}.png`),
+              path: join(
+                artifacts,
+                `${touch ? 'touch-' : ''}${width}-${theme}-${state}.png`,
+              ),
               animations: 'disabled',
             });
         }
@@ -197,6 +206,37 @@ suite('mobile employee shell in the installed native profile', () => {
         await reachable(corner);
         if (mobile) {
           expect((await board.boundingBox())!.width).toBe(26);
+          const titleBox = (await page
+            .getByRole('navigation', { name: '会话层级' })
+            .getByText(/^核对销售记录/)
+            .boundingBox())!;
+          expect(titleBox.width).toBeGreaterThan(0);
+          expect(titleBox.x + titleBox.width).toBeLessThanOrEqual(
+            (await catalog.boundingBox())!.x,
+          );
+          expect(
+            await catalog.evaluate((n) =>
+              Array.from(n.querySelectorAll('span')).every(
+                (el) => el.scrollWidth <= el.clientWidth,
+              ),
+            ),
+          ).toBe(true);
+          if (touch)
+            expect(
+              await page.evaluate(() => matchMedia('(hover: none)').matches),
+            ).toBe(true);
+          const table = page
+            .locator('[data-conversation-content] .md-table-wide')
+            .first();
+          const metrics = await table.evaluate((n) => {
+            const overflow = getComputedStyle(n).overflowX;
+            n.scrollLeft = n.scrollWidth;
+            const traveled = n.scrollLeft;
+            n.scrollLeft = 0;
+            return { overflow, traveled };
+          });
+          expect(['scroll', 'auto']).toContain(metrics.overflow);
+          expect(metrics.traveled).toBeGreaterThan(0);
           for (const control of await entry.getByRole('button').all())
             await reachable(control);
           const a = (await actions.first().boundingBox())!,
@@ -206,7 +246,7 @@ suite('mobile employee shell in the installed native profile', () => {
           for (const action of await actions.all()) await reachable(action);
         }
         await shots('chat');
-        if (mobile) {
+        if (mobile && !touch) {
           const cdp = await page.context().newCDPSession(page);
           await cdp.send('Emulation.setSafeAreaInsetsOverride', {
             insets: { bottom: 34 },
@@ -231,6 +271,31 @@ suite('mobile employee shell in the installed native profile', () => {
           .getByRole('button', { name: '收起侧边栏', exact: true })
           .first();
         await reachable(dismiss);
+        if (mobile) {
+          expect(
+            await page.evaluate(() => {
+              window.scrollTo(60, 60);
+              return [
+                window.scrollX,
+                window.scrollY,
+                getComputedStyle(document.body).overflow,
+              ];
+            }),
+          ).toEqual([0, 0, 'hidden']);
+          const previous = await catalog.boundingBox();
+          if (previous)
+            expect(
+              await catalog.evaluate((n) => {
+                const r = n.getBoundingClientRect();
+                return n.contains(
+                  document.elementFromPoint(
+                    r.x + r.width / 2,
+                    r.y + r.height / 2,
+                  ),
+                );
+              }),
+            ).toBe(false);
+        }
         await shots('drawer');
         await dismiss.click();
         await reachable(catalog);
@@ -296,7 +361,7 @@ suite('mobile employee shell in the installed native profile', () => {
         ).toBe(0);
         expect((await status.boundingBox())!.y).toBeGreaterThan(height - 65);
         await shots('child');
-        if (mobile) {
+        if (mobile && !touch) {
           const cdp = await page.context().newCDPSession(page);
           await cdp.send('Emulation.setSafeAreaInsetsOverride', {
             insets: { bottom: 34 },
@@ -310,6 +375,8 @@ suite('mobile employee shell in the installed native profile', () => {
           expect((await status.boundingBox())!.y).toBeCloseTo(bottom - 34, 0);
           await cdp.send('Emulation.setSafeAreaInsetsOverride', { insets: {} });
           await cdp.detach();
+        }
+        if (mobile) {
           for (const compactWidth of [740, width]) {
             await page.setViewportSize({ width: compactWidth, height });
             await settle();
@@ -323,6 +390,9 @@ suite('mobile employee shell in the installed native profile', () => {
             const split = right.locator('[data-dockkit-split-button]');
             expect(
               await split.evaluate((n) => {
+                const wrapper = n.parentElement!;
+                wrapper.focus();
+                if (document.activeElement === wrapper) return true;
                 (n as HTMLElement).focus();
                 return document.activeElement === n;
               }),
@@ -342,6 +412,30 @@ suite('mobile employee shell in the installed native profile', () => {
             .filter({ visible: true })
             .first();
           await row.waitFor();
+          if (mobile && state === 'materials') {
+            const listTop = (await phoneBack.boundingBox())!.y;
+            await page.evaluate(() => {
+              const v = window.visualViewport!;
+              Object.defineProperties(v, {
+                height: { configurable: true, value: 500 },
+                offsetTop: { configurable: true, value: 44 },
+              });
+              v.dispatchEvent(new Event('resize'));
+            });
+            await expect
+              .poll(async () => (await phoneBack.boundingBox())!.y)
+              .toBe(listTop + 44);
+            await reachable(phoneBack);
+            await page.evaluate(() => {
+              const v = window.visualViewport!;
+              Reflect.deleteProperty(v, 'height');
+              Reflect.deleteProperty(v, 'offsetTop');
+              v.dispatchEvent(new Event('resize'));
+            });
+            await expect
+              .poll(async () => (await phoneBack.boundingBox())!.y)
+              .toBe(listTop);
+          }
           await shots(state + '-list');
           await row.click();
           const toolbar = right.locator(
@@ -359,7 +453,17 @@ suite('mobile employee shell in the installed native profile', () => {
           const origin = (await back.boundingBox())!;
           expect(
             (await toolbar.boundingBox())!.y - origin.y,
-          ).toBeLessThanOrEqual(38);
+          ).toBeLessThanOrEqual(touch ? 45 : 38);
+          const path = toolbar.locator('[data-path-clipped]');
+          await path.waitFor();
+          const fileLabel = await path.evaluate((n) => ({
+            mask: getComputedStyle(n).maskImage,
+            gap:
+              n.getBoundingClientRect().left -
+              n.previousElementSibling!.getBoundingClientRect().right,
+          }));
+          expect(fileLabel.mask).toContain('linear-gradient');
+          expect(fileLabel.gap).toBeGreaterThanOrEqual(12);
           await shots(state);
           const before = (await toolbar.boundingBox())!;
           await toolbar.evaluate((el) => {
@@ -375,6 +479,38 @@ suite('mobile employee shell in the installed native profile', () => {
           await toolbar.waitFor({ state: 'hidden' });
           await row.waitFor();
           await close();
+        }
+        if (!mobile) {
+          // Restored desktop columns keep their tabs when the viewport narrows.
+          await entry.getByRole('button', { name: /^企业资料/ }).click();
+          await right.locator('[data-dockkit-split-button]').click();
+          const second = right.locator(
+            '[data-dockkit-host="dock"][data-dockkit-column="1"]:visible',
+          );
+          const note = second.getByText('员工交付的文件和你在对话中上传的文件');
+          await note.waitFor();
+          await page.setViewportSize({ width: 390, height: 844 });
+          await settle();
+          await reachable(phoneBack);
+          const strip = second.locator('[data-dockkit-strip]');
+          expect(
+            await strip.evaluate((n) =>
+              parseFloat(getComputedStyle(n).paddingLeft),
+            ),
+          ).toBeLessThan(20);
+          expect(
+            await note.evaluate((n) => {
+              const card = n.closest('button')!.getBoundingClientRect();
+              const box = n.getBoundingClientRect();
+              return (
+                box.top >= card.top &&
+                box.bottom <= card.bottom &&
+                box.right <= card.right
+              );
+            }),
+          ).toBe(true);
+          await phoneBack.click();
+          await right.waitFor({ state: 'detached' });
         }
         expect(errors).toEqual([]);
       } catch (error) {

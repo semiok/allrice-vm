@@ -78,10 +78,16 @@
   border-bottom: 1px solid var(--dsw-alias-border-l2);
   background: var(--dsw-alias-bg-base);
 }
+@media (pointer: coarse) {
+  .backBar {
+    padding-block: 0;
+  }
+}
 .back.back {
+  padding-inline: 10px;
   width: 100%;
   justify-content: flex-start;
-  border-radius: 0;
+  border-radius: var(--dsw-radius-sm);
   color: var(--dsw-alias-label-secondary);
   font: var(--ar-font-caption);
 }
@@ -243,10 +249,13 @@
 .pdfPages {
   min-height: 100%;
 }
+.pdfHeading,
 .pdfFooter {
   position: sticky;
   left: 0;
   width: 100%;
+}
+.pdfFooter {
   padding-bottom: var(--document-zoom-reveal-height);
 }
 

@@ -27,22 +27,27 @@
   min-width: 0;
 }
 /* PDF uses its own scrollport for both the heading and the footer. */
-.deliveryViewport:only-child {
-  grid-row: 2;
-}
-.deliveryViewport .deliveryHeading {
-  position: sticky;
-  left: 0;
-  width: 100%;
+.deliveryReadingArea > .deliveryViewport {
+  grid-area: 2 / 1;
 }
 /* Reserve the visible remainder for the native zoom/sheet viewport. Its
    ordinary footer overflows the zero track into the same outer scrollport. */
 .deliveryReadingArea:has(> .deliveryViewport) {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  grid-template-rows: auto minmax(0, 1fr) 0;
+  grid-template-rows: auto minmax(50%, 1fr) 0;
+  container-type: size;
+}
+/* Leave a full scrollport from the top of the preview, even when a long
+   purpose or an alert makes the heading taller than the ordinary footer. */
+.deliveryReadingArea:has(> .deliveryHeading + .deliveryViewport)::after {
+  content: '';
+  grid-area: 2 / 1;
+  height: 100cqh;
+  pointer-events: none;
 }
 .deliveryReadingArea > .detailFooter {
+  grid-area: 3 / 1;
   align-self: start;
 }
 .deliveryDetail .deliveryPreview {

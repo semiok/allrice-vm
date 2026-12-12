@@ -181,6 +181,39 @@
   color: var(--dsw-alias-label-tertiary);
 }
 
+/* A restored desktop split can leave a phone guide less than 200px wide. */
+@media (width < 768px) {
+  :global([data-dockkit-split]) .guide {
+    container: split-guide / inline-size;
+    justify-content: safe center;
+    padding-inline: var(--ar-space-2);
+  }
+
+  @container split-guide (width < 270px) {
+    .cards {
+      grid-template-columns: minmax(0, 1fr);
+    }
+    .cards .card {
+      gap: var(--ar-space-2);
+    }
+    .card small {
+      font: var(--ar-font-caption);
+    }
+    .card .chevron {
+      display: none;
+    }
+    .card .tile {
+      width: var(--ar-space-8);
+      height: var(--ar-space-8);
+    }
+  }
+  @container split-guide (width < 170px) {
+    .card .tile {
+      display: none;
+    }
+  }
+}
+
 .dockTitle {
   display: inline-flex;
   align-items: center;

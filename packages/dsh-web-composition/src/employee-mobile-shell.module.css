@@ -166,6 +166,13 @@
 }
 
 @media (width < 768px) {
+  /* Both the native #root Host and the web #app Host mount this profile. */
+  .workbenchShell:global(html),
+  .workbenchShell:global(body) {
+    overflow: hidden;
+    overscroll-behavior: none;
+  }
+
   /* The zero-width grid track must not be the panel's containing block. */
   .workbenchShell :global([data-rightbar-col]) {
     position: static;
@@ -202,8 +209,29 @@
     pointer-events: none;
   }
 
-  .workbenchShell :global([data-sidebar-right-panel] [data-dockkit-strip]) {
+  /* WebKit versions without CSS inert must also remove the focusable
+     tooltip wrapper and the enabled landscape split from the tab order. */
+  @supports not (interactivity: inert) {
+    .workbenchShell
+      :global([data-dockkit-strip] > span:has(> [data-dockkit-split-button])) {
+      display: none;
+    }
+  }
+
+  .workbenchShell
+    :global(
+      [data-sidebar-right-panel]
+        [data-dockkit-host='dock'][data-dockkit-column='0']
+        [data-dockkit-strip]
+    ) {
     padding-left: 86px;
+  }
+
+  /* DSH otherwise unlocks wide tables only on hover or keyboard focus. */
+  .workbenchShell :global([data-conversation-content] .md-table-wide) {
+    overflow-x: auto;
+    max-width: 100%;
+    padding-bottom: 0;
   }
 
   .workbenchShell:global(
@@ -211,7 +239,7 @@
     )
     .conversationReturn {
     position: fixed;
-    top: var(--ar-space-1);
+    top: calc(var(--ar-viewport-top, 0px) + var(--ar-space-1));
     left: var(--ar-space-1);
     z-index: 55;
     display: inline-flex;
@@ -220,13 +248,6 @@
     gap: 2px;
     font: var(--dsw-font-xs-13);
     color: var(--dsw-alias-label-primary);
-  }
-
-  .workbenchShell
-    :global(header[data-window-drag] [aria-label='打开科研评审板']) {
-    width: 26px;
-    padding-inline: 0;
-    flex: none;
   }
 
   .workbenchShell :global(header[data-window-drag] [aria-haspopup='tree']) {

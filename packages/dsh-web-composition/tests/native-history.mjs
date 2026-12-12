@@ -38,6 +38,10 @@ export async function prepareNativeHistory(hostRequire, root, mobile = false) {
         raw.replaceAll('__WORKSPACE__', JSON.stringify(workspace).slice(1, -1)),
       );
       if (mobile && name !== 'question-document') {
+        // The standard installed profile still covers one-shot sessions.
+        for (const event of events) {
+          if (event.data?.mode === 'one-shot') event.data.mode = 'continuable';
+        }
         const reply = events.findLast((e) => e.type === 'assistant/message');
         const text = reply.data.message.content[0];
         if (name === 'subagent') {

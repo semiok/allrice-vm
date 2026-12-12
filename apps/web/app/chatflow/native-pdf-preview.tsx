@@ -1,6 +1,7 @@
 'use client';
 import { Button } from '@allrice/ui/workbench';
 import * as React from 'react';
+import { createPortal } from 'react-dom';
 import type { TabId } from '@deepseek-ai/dsh-client-ui-dockkit';
 import {
   ZoomViewport,
@@ -52,7 +53,9 @@ function PdfFooterViewport(props: ZoomViewportProps) {
     <ZoomViewport {...props} horizontalInset={12}>
       {integration?.heading}
       <div className={reader.pdfPages}>{props.children}</div>
-      <div className={reader.pdfFooter}>{integration?.footer}</div>
+      {integration?.footer && (
+        <div className={reader.pdfFooter}>{integration.footer}</div>
+      )}
     </ZoomViewport>
   );
 }
@@ -74,9 +77,26 @@ export function NativePdfPreview({
   const [module, setModule] = React.useState<PdfModule>();
   const [error, setError] = React.useState('');
   const [viewportMounted, setViewportMounted] = React.useState(false);
+  // The native PDF scrollport appears after the chunk and pages load.
+  // Move the portal target so an open font notice or menu stays mounted.
+  const [headingHost] = React.useState(() =>
+    typeof document === 'undefined' ? null : document.createElement('div'),
+  );
+  const attachHeading = React.useCallback(
+    (slot: HTMLDivElement | null) => {
+      if (slot && headingHost) slot.append(headingHost);
+    },
+    [headingHost],
+  );
   const integration = React.useMemo(
-    () => ({ heading, footer, setViewportMounted }),
-    [heading, footer],
+    () => ({
+      heading: heading && (
+        <div className={reader.pdfHeading} ref={attachHeading} />
+      ),
+      footer,
+      setViewportMounted,
+    }),
+    [attachHeading, heading, footer],
   );
   const [store] = React.useState(() => createPdfStore().create());
   const state = React.useSyncExternalStore(
@@ -100,6 +120,7 @@ export function NativePdfPreview({
       });
     return () => lifetime.abort();
   }, [lifetime]);
+  const integrated = Boolean(heading || footer);
   const Body = module?.PdfBody;
   const body = error ? (
     <div className={detail.previewError} role="alert">
@@ -126,7 +147,7 @@ export function NativePdfPreview({
       useStore={(select) => select(state)}
       actions={store.actions}
       retainTab={retain}
-      ZoomViewport={footer ? PdfFooterViewport : ZoomViewport}
+      ZoomViewport={integrated ? PdfFooterViewport : ZoomViewport}
       zoomSurfaceClass={zoomSurfaceClass}
       scrollportRef={scrollport}
       t={(key, params) =>
@@ -139,11 +160,12 @@ export function NativePdfPreview({
   ) : (
     <DocumentPreviewLoading label="正在加载 PDF 预览…" />
   );
-  if (!footer && (!Body || error)) return body;
-  return footer ? (
+  if (!integrated && (!Body || error)) return body;
+  return integrated ? (
     <PdfFooterContext.Provider value={integration}>
       <div className={`${styles.zoomPreview} ${reader.pdfWithFooter}`}>
-        {!viewportMounted && heading}
+        {heading && headingHost && createPortal(heading, headingHost)}
+        {!viewportMounted && integration.heading}
         <div className={reader.pdfRenderer}>{body}</div>
         {!viewportMounted && footer}
       </div>

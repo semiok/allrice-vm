@@ -16288,7 +16288,13 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
             });
             const reference = f.materials.references[0]!;
             reference.fileName = `企业资料阅读验收.${kind === 'image' ? 'png' : kind}`;
-            reference.purpose = '企业资料的独立阅读副本';
+            const longPurpose =
+              width === 390 &&
+              theme === 'dark' &&
+              (kind === 'image' || kind === 'xlsx');
+            reference.purpose = '企业资料的独立阅读副本'.repeat(
+              longPurpose ? 26 : 1,
+            );
             reference.mediaType = {
               md: 'text/markdown',
               docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
@@ -16447,6 +16453,10 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
             expect(previewBox.height).toBeGreaterThanOrEqual(available - 1);
             if (kind !== 'md')
               expect(Math.abs(previewBox.height - available)).toBeLessThan(1);
+            if (longPurpose)
+              expect(heading.height).toBeGreaterThan(
+                (await footer.boundingBox())!.height,
+              );
             await captureF3(f.page, `reading-${kind}-page`, { width, theme });
             if (kind === 'md') {
               await toolbar
@@ -18535,7 +18545,11 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
     await failure.waitFor();
     const geometry = await failure.evaluate((node) => {
       const toolbar = node.previousElementSibling!;
-      const preview = node.parentElement!.nextElementSibling!;
+      const preview =
+        node
+          .closest('[data-document-zoom-scrollport]')
+          ?.querySelector('[data-pdf-page]') ??
+        node.parentElement!.nextElementSibling!;
       const alertBox = node.getBoundingClientRect();
       const toolbarBox = toolbar.getBoundingClientRect();
       const toolbarStyle = getComputedStyle(toolbar);
@@ -18553,7 +18567,7 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
           alertBox.top >= toolbarBox.bottom,
         beforePreview:
           (preview.matches('[class*="deliveryPreview"]') ||
-            preview.querySelector('[data-pdf-page]') !== null) &&
+            preview.matches('[data-pdf-page]')) &&
           alertBox.bottom <= preview.getBoundingClientRect().top,
         inViewport: alertBox.top >= 0 && alertBox.bottom <= innerHeight,
         inlineInsetError: Math.max(
@@ -19011,6 +19025,16 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
             'Noto Sans CJK SC',
             'Aptos Display Semibold',
           ]);
+          const holdPdf = width === 390 && theme === 'dark';
+          if (holdPdf) {
+            const pending = new Promise<void>((done) => {
+              release = done;
+            });
+            await f.page.route('**/api/dsh-ui/pdf?*', async (route) => {
+              await pending;
+              await route.fallback();
+            });
+          }
           const input = f.page.getByRole('textbox', { name: /给 .* 的消息/ });
           await input.fill('元数据失败不清草稿');
           await f.page
@@ -19024,9 +19048,34 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
           const toolbar = f.panel.locator(
             'header[aria-label="文件操作"]:visible',
           );
+          const loadingFonts = f.page.getByRole('dialog', {
+            name: '缺失的字体',
+            exact: true,
+          });
+          if (holdPdf) {
+            await toolbar
+              .getByRole('button', {
+                name: '缺失 2 种字体，点击查看',
+                exact: true,
+              })
+              .click();
+            await loadingFonts.waitFor();
+            expect(
+              await f.panel
+                .locator('[data-document-zoom-frame]:visible')
+                .count(),
+            ).toBe(0);
+            release();
+          }
           await f.panel
             .getByText('Delivery original preview', { exact: true })
             .waitFor({ timeout: 15000 });
+          if (holdPdf) {
+            expect(await loadingFonts.isVisible()).toBe(true);
+            await loadingFonts
+              .getByRole('button', { name: '关闭字体详情', exact: true })
+              .click();
+          }
           const frame = f.panel.locator('[data-document-zoom-frame]:visible');
           const scroll = frame.locator('[data-document-zoom-scrollport]');
           const box = (await frame.boundingBox())!;
