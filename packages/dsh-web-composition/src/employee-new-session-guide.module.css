@@ -509,28 +509,6 @@
   --preview-delay: 90ms;
 }
 
-.memoryPages {
-  --preview-rest-r: -2deg;
-  --preview-hover-x: -3px;
-  --preview-hover-y: -4px;
-  --preview-hover-r: -6deg;
-}
-
-.memoryBookmark {
-  --preview-rest-r: 5deg;
-  --preview-hover-x: 5px;
-  --preview-hover-y: -12px;
-  --preview-hover-r: 12deg;
-  --preview-delay: 55ms;
-}
-
-.memorySparkles {
-  --preview-hover-y: -7px;
-  --preview-hover-r: 13deg;
-  --preview-hover-scale: 1.13;
-  --preview-delay: 100ms;
-}
-
 .skillsBoard {
   --preview-rest-r: -3deg;
   --preview-hover-x: -4px;

@@ -40,11 +40,13 @@ export function EmployeePersonaCard({
   profile,
   view = 'personal',
   flat = false,
+  memoryEntry,
   editAction,
 }: {
   profile: EmployeeDetailsProfile;
   view?: 'personal' | 'shared';
   flat?: boolean;
+  memoryEntry?: ReactNode;
   editAction?: ReactNode;
 }) {
   return (
@@ -63,7 +65,12 @@ export function EmployeePersonaCard({
           accentColor={profile.appearance?.accentColor}
         />
         <h3 className={css.name}>{profile.name}</h3>
-        {editAction}
+        {(memoryEntry || editAction) && (
+          <div className={css.actions}>
+            {memoryEntry}
+            {editAction}
+          </div>
+        )}
       </div>
       <dl className={css.persona}>
         <div className={css.field}>

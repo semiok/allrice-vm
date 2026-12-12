@@ -1,283 +1,638 @@
 'use client';
 
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { EmployeeMemoryListSchema } from '@allrice/contracts';
-import { Button, useOptionalWorkbenchQueryScope } from '@allrice/ui/workbench';
-import { IconChevronRightOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives';
-import { workbenchJson } from '../../lib/chatflow/workbench-model';
-import type { MemoryList } from '../../lib/memory/employee-memory-client';
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from 'react';
+import {
+  PersonalMemoryPairSchema,
+  type EmployeeMemoryRecord,
+} from '@allrice/contracts';
+import { Button, IconButton } from '@allrice/ui/workbench';
+import {
+  Input,
+  IconEditOutlineRegular,
+  IconTrashOutlineRegular,
+  IconPlusOutlineRegular,
+  IconChevronRightOutlineRegular,
+  IconChevronDownOutlineRegular,
+} from '@deepseek-ai/dsh-client-ui-primitives';
+import { DshTextarea } from '../../components/dsh-textarea';
+import {
+  employeeMemoryClient,
+  personalEmployeeMemorySourceReader,
+  MemoryAccessLost,
+  MemoryClientError,
+  memoryUnknown,
+  memoryReadFailed,
+  type MemoryList,
+  type MemoryRow,
+  type MemoryTarget,
+  type MemorySourceRead,
+} from '../../lib/memory/employee-memory-client';
+import { EmployeeDetailsSubview } from './employee-details-modal';
+import { EmployeeMemorySource } from './employee-memory-source';
 import { WorkbenchIcon } from './workbench-modules';
 import css from './employee-memory-entry.module.css';
 
-type Props = {
-  scopeId: string;
-  workspaceId: string;
-  instanceId: string;
-  headers: Record<string, string>;
-  onOpen: (instanceId: string) => void;
+type Props = MemoryTarget & {
+  name: string;
+  signal?: AbortSignal;
   onAuthenticationRequired?: () => void;
 };
+type Draft = {
+  row: EmployeeMemoryRecord | null;
+  summary: string;
+  details: string;
+};
+type Clear = { version: string; count: number; key: string; unknown?: boolean };
 
-/** Counts are owner-authorized totals, never a page length or a profile default. */
 export function EmployeeMemoryEntry(props: Props) {
   return (
-    <MemoryEntry
-      key={`${props.scopeId}/${props.workspaceId}/${props.instanceId}`}
+    <Entry
+      key={JSON.stringify([
+        props.scopeId,
+        props.workspaceId,
+        props.instanceId,
+        props.headers['x-allrice-expected-session-id'],
+        props.headers['x-allrice-expected-viewer-id'],
+      ])}
       {...props}
     />
   );
 }
-
-function readCachedCounts(
-  page: MemoryList | undefined,
-  workspaceId: string,
-  instanceId: string,
-) {
-  if (
-    !page ||
-    page.workspaceId !== workspaceId ||
-    page.instanceId !== instanceId
-  )
-    return null;
-  return {
-    confirmed: page.counts.active,
-    pending: page.counts.pending,
-  };
+function Entry(props: Props) {
+  const [opener, setOpener] = useState<HTMLButtonElement | null>(null);
+  const [denied, setDenied] = useState(false);
+  const close = useCallback(() => setOpener(null), []);
+  const revoke = useCallback(() => {
+    setDenied(true);
+    close();
+  }, [close]);
+  useEffect(() => {
+    props.signal?.addEventListener('abort', revoke, { once: true });
+    return () => props.signal?.removeEventListener('abort', revoke);
+  }, [props.signal, revoke]);
+  if (denied || props.signal?.aborted) return null;
+  return (
+    <>
+      <Button
+        variant="outline"
+        startIcon={<WorkbenchIcon kind="experience" size={16} />}
+        onClick={(event) => setOpener(event.currentTarget)}
+      >
+        员工记忆
+      </Button>
+      {opener && (
+        <EmployeeMemoryManager
+          {...props}
+          opener={opener}
+          close={close}
+          revoke={revoke}
+        />
+      )}
+    </>
+  );
 }
 
-function MemoryEntry(props: Props) {
-  const queryScope = useOptionalWorkbenchQueryScope();
-  const [counts, setCounts] = useState<{
-    confirmed: number;
-    pending: number;
-  } | null>(() => {
-    if (!queryScope || queryScope.signal.aborted) return null;
-    return readCachedCounts(
-      queryScope.getData<MemoryList>('memory-list'),
-      props.workspaceId,
-      props.instanceId,
-    );
-  });
-  const [error, setError] = useState(false);
+function EmployeeMemoryManager(
+  props: Props & { opener: HTMLElement; close: () => void; revoke: () => void },
+) {
+  const [page, setPage] = useState<MemoryList | null>(null);
+  const [search, setSearch] = useState('');
+  const [draft, setDraft] = useState<Draft>();
+  const [expanded, setExpanded] = useState<EmployeeMemoryRecord>();
+  const [deleting, setDeleting] = useState<MemoryRow>();
+  const [clear, setClear] = useState<Clear>();
+  const [error, setError] = useState('');
+  const [discard, setDiscard] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [loading, setLoading] = useState(false);
   const [revision, setRevision] = useState(0);
-  const fetchingRef = useRef(false);
-  const encodedHeaders = JSON.stringify(
-    Object.entries(props.headers).sort(([a], [b]) => a.localeCompare(b)),
+  const [more, setMore] = useState<MemoryList>();
+  const [reference, setReference] = useState('');
+  const [effect, setEffect] = useState('');
+  const mounted = useRef(false);
+  const [lifetime] = useState(() => new AbortController());
+  const [client] = useState(() =>
+    employeeMemoryClient(props, new Map(), {
+      lifetimeSignal: props.signal
+        ? AbortSignal.any([lifetime.signal, props.signal])
+        : lifetime.signal,
+      readSource: personalEmployeeMemorySourceReader(props.headers),
+    }),
   );
-  const headers = useMemo(
-    () => Object.fromEntries(JSON.parse(encodedHeaders)),
-    [encodedHeaders],
+  const { revoke, onAuthenticationRequired, close } = props;
+  const detailRead = useRef<AbortController | null>(null);
+  const back = useRef(close);
+  const onBack = useCallback(() => back.current(), []);
+  const refresh = useCallback(() => {
+    setMore(undefined);
+    setRevision((n) => n + 1);
+  }, []);
+  const loseAccess = useCallback(
+    (cause: MemoryAccessLost) => {
+      lifetime.abort();
+      revoke();
+      if (cause.status === 401) onAuthenticationRequired?.();
+    },
+    [lifetime, revoke, onAuthenticationRequired],
   );
-
-  // Live-sync counts when the shared employee query scope updates, evicts, or
-  // aborts memory-list (optimistic confirm/delete, background SWR, or denial).
-  useEffect(() => {
-    if (!queryScope) return;
-    if (queryScope.signal.aborted) {
-      setCounts(null);
-      return;
-    }
-    const sync = () => {
-      if (queryScope.signal.aborted) {
-        setCounts(null);
+  const readSource = useCallback<MemorySourceRead>(
+    async (row, signal) => {
+      try {
+        return await client.source(row, signal);
+      } catch (cause) {
+        if (!signal.aborted && cause instanceof MemoryAccessLost)
+          loseAccess(cause);
+        throw cause;
+      }
+    },
+    [client, loseAccess],
+  );
+  useLayoutEffect(() => {
+    back.current = () => {
+      if (saving) return;
+      if (discard) {
+        setDiscard(false);
         return;
       }
-      const next = readCachedCounts(
-        queryScope.getData<MemoryList>('memory-list'),
-        props.workspaceId,
-        props.instanceId,
-      );
-      if (next) {
-        setCounts(next);
-        setError(false);
-      } else if (!fetchingRef.current) {
-        setCounts(null);
+      if (draft) {
+        if (
+          draft.summary !== (draft.row?.summary ?? '') ||
+          draft.details !== (draft.row?.details ?? '')
+        )
+          setDiscard(true);
+        else setDraft(undefined);
+        return;
       }
+      if (deleting) {
+        setDeleting(undefined);
+        return;
+      }
+      if (clear && !clear.unknown) {
+        setClear(undefined);
+        return;
+      }
+      close();
     };
-    const onAbort = () => setCounts(null);
-    queryScope.signal.addEventListener('abort', onAbort, { once: true });
-    sync();
-    const unsubscribe = queryScope.subscribe(sync);
+  });
+  useEffect(() => {
+    mounted.current = true;
+    const changed = () => refresh();
+    window.addEventListener('allrice:memory-changed', changed);
     return () => {
-      unsubscribe();
-      queryScope.signal.removeEventListener('abort', onAbort);
+      window.removeEventListener('allrice:memory-changed', changed);
+      mounted.current = false;
+      // Strict Mode can immediately remount this same effect.
+      queueMicrotask(() => {
+        if (!mounted.current) lifetime.abort();
+      });
     };
-  }, [queryScope, props.workspaceId, props.instanceId]);
-
+  }, [lifetime, refresh]);
   useEffect(() => {
     const controller = new AbortController();
-    const fetchPage = async (signal: AbortSignal) => {
-      const query = new URLSearchParams({
-        workspaceId: props.workspaceId,
-        instanceId: props.instanceId,
-      });
-      const raw = await workbenchJson(
-        '/api/v1/memories/manage?' + query,
-        headers,
-        {
-          cache: 'no-store',
-          signal,
-        },
-      );
-      const page = EmployeeMemoryListSchema.parse(raw);
-      if (
-        page.workspaceId !== props.workspaceId ||
-        page.instanceId !== props.instanceId
-      )
-        throw Error('Memory count target changed');
-      return page;
-    };
-
-    if (queryScope && !queryScope.signal.aborted) {
-      const cached = readCachedCounts(
-        queryScope.getData<MemoryList>('memory-list'),
-        props.workspaceId,
-        props.instanceId,
-      );
-      const cachedUpdatedAt = queryScope.getDataUpdatedAt('memory-list');
-      const cachedFresh =
-        cached !== null &&
-        cachedUpdatedAt !== undefined &&
-        Date.now() - cachedUpdatedAt < 60_000;
-      if (cachedFresh && revision === 0) {
-        setCounts(cached);
-        setError(false);
-        return () => controller.abort();
-      }
-      setError(false);
-      if (!cached) setCounts(null);
-      let activeReadSignal: AbortSignal | undefined;
-      fetchingRef.current = true;
-      const read = {
-        resource: 'memory-list',
-        read: (scopeSignal: AbortSignal) => {
-          activeReadSignal = AbortSignal.any([scopeSignal, controller.signal]);
-          return fetchPage(activeReadSignal);
-        },
-        staleTime: 60_000,
-      };
-      const run: Promise<MemoryList> =
-        revision > 0
-          ? queryScope
-              .revalidate('memory-list')
-              .then(() => queryScope.fetch(read))
-          : queryScope.fetch(read);
-      void run
-        .then((page) => {
-          if (!controller.signal.aborted)
-            setCounts({
-              confirmed: page.counts.active,
-              pending: page.counts.pending,
-            });
-        })
-        .catch((cause: unknown) => {
-          if (controller.signal.aborted) return;
-          if (queryScope.signal.aborted) {
-            setCounts(null);
-            setError(true);
-            return;
-          }
-          const superseded =
-            activeReadSignal?.aborted ||
-            (cause instanceof Error && cause.name === 'AbortError');
-          if (superseded) {
-            const latest = readCachedCounts(
-              queryScope.getData<MemoryList>('memory-list'),
-              props.workspaceId,
-              props.instanceId,
-            );
-            setCounts(latest);
-            setError(false);
-            return;
-          }
-          if (
-            cause instanceof Error &&
-            'status' in cause &&
-            (cause.status === 401 || cause.status === 403)
-          ) {
-            void queryScope.evict('memory-list').catch(() => {});
-            if (cause.status === 401) props.onAuthenticationRequired?.();
-          }
-          setCounts(null);
-          setError(true);
-        })
-        .finally(() => {
-          fetchingRef.current = false;
+    const { signal } = controller;
+    setLoading(true);
+    const load = async () => {
+      try {
+        const next = await client.list(signal, {
+          search,
+          activeCursor: more?.nextActiveCursor,
+          pendingCursor: more?.nextPendingCursor,
+          pageVersion: more?.pageVersion,
         });
-      return () => {
-        fetchingRef.current = false;
-        controller.abort();
-      };
-    }
-
-    setCounts(null);
-    setError(false);
-    void fetchPage(controller.signal)
-      .then((page) => {
-        if (!controller.signal.aborted)
-          setCounts({
-            confirmed: page.counts.active,
-            pending: page.counts.pending,
-          });
-      })
-      .catch((cause: unknown) => {
-        if (cause instanceof Error && 'status' in cause && cause.status === 401)
-          props.onAuthenticationRequired?.();
-        if (!controller.signal.aborted) setError(true);
-      });
-    return () => controller.abort();
-  }, [
-    queryScope,
-    props.workspaceId,
-    props.instanceId,
-    props.onAuthenticationRequired,
-    headers,
-    revision,
-  ]);
-
-  useEffect(() => {
-    const listener = (event: Event) => {
-      if ((event as CustomEvent).detail?.scopeId === props.scopeId)
-        setRevision((value) => value + 1);
+        if (signal.aborted) return;
+        if (more && next.pageVersion !== more.pageVersion) {
+          refresh();
+          return;
+        }
+        setPage(
+          more
+            ? {
+                ...next,
+                active: more.nextActiveCursor
+                  ? [...more.active, ...next.active]
+                  : more.active,
+                pending: more.nextPendingCursor
+                  ? [...more.pending, ...next.pending]
+                  : more.pending,
+                nextActiveCursor: more.nextActiveCursor
+                  ? next.nextActiveCursor
+                  : null,
+                nextPendingCursor: more.nextPendingCursor
+                  ? next.nextPendingCursor
+                  : null,
+              }
+            : next,
+        );
+      } catch (cause) {
+        if (signal.aborted) return;
+        if (cause instanceof MemoryAccessLost) loseAccess(cause);
+        else if (
+          more &&
+          cause instanceof MemoryClientError &&
+          cause.reason === 'cas_conflict'
+        )
+          refresh();
+        else setError(memoryReadFailed);
+      } finally {
+        if (!signal.aborted) setLoading(false);
+      }
     };
-    window.addEventListener('allrice:memory-changed', listener);
-    return () => window.removeEventListener('allrice:memory-changed', listener);
-  }, [props.scopeId]);
-
+    const timer = setTimeout(() => void load(), search && !more ? 180 : 0);
+    return () => {
+      controller.abort();
+      clearTimeout(timer);
+    };
+  }, [client, search, more, revision, loseAccess, refresh]);
+  async function inspect(row: MemoryRow, editing: boolean) {
+    detailRead.current?.abort();
+    setError('');
+    if (!editing && expanded?.id === row.id) {
+      setExpanded(undefined);
+      return;
+    }
+    const guard = new AbortController();
+    detailRead.current = guard;
+    try {
+      const result = await client.detail(row, guard.signal);
+      if (guard.signal.aborted) return;
+      if (editing)
+        setDraft({
+          row: result,
+          summary: result.summary,
+          details: result.details ?? '',
+        });
+      else setExpanded(result);
+    } catch (cause) {
+      if (guard.signal.aborted) return;
+      if (cause instanceof MemoryAccessLost) loseAccess(cause);
+      else setError(memoryReadFailed);
+    }
+  }
+  const pair = PersonalMemoryPairSchema.safeParse(
+    draft && { summary: draft.summary, details: draft.details },
+  );
+  async function checkReceipt() {
+    if (saving || !reference.trim()) return;
+    setSaving(true);
+    setEffect('');
+    try {
+      const result = await client.receipt(reference.trim(), lifetime.signal);
+      if (!lifetime.signal.aborted) setEffect(result);
+    } catch (cause) {
+      if (lifetime.signal.aborted) return;
+      if (cause instanceof MemoryAccessLost) loseAccess(cause);
+      else setEffect(memoryUnknown);
+    } finally {
+      if (!lifetime.signal.aborted) setSaving(false);
+    }
+  }
+  async function write() {
+    if (saving) return;
+    setSaving(true);
+    setError('');
+    try {
+      if (clear)
+        await client.clear(
+          clear.version,
+          clear.key,
+          !!clear.unknown,
+          lifetime.signal,
+        );
+      else if (deleting) await client.remove(deleting);
+      else if (draft && pair.success) await client.save(pair.data, draft.row);
+      else return;
+      if (lifetime.signal.aborted) return;
+      setDraft(undefined);
+      setDeleting(undefined);
+      setClear(undefined);
+      setExpanded(undefined);
+      setPage(null);
+      refresh();
+    } catch (cause) {
+      if (lifetime.signal.aborted) return;
+      if (cause instanceof MemoryAccessLost) {
+        loseAccess(cause);
+        return;
+      }
+      if (cause instanceof MemoryClientError && cause.definitive) {
+        setClear(undefined);
+        setDeleting(undefined);
+        setError(cause.message);
+        if (cause.reason === 'cas_conflict') {
+          setDraft(undefined);
+          refresh();
+        }
+      } else {
+        if (clear) setClear({ ...clear, unknown: true });
+        setError(memoryUnknown);
+      }
+    } finally {
+      if (!lifetime.signal.aborted) setSaving(false);
+    }
+  }
+  const count = page ? page.counts.active + page.counts.pending : 0;
+  const locked = saving || !!clear || !!deleting;
+  const cancel = (
+    <Button variant="outline" disabled={saving} onClick={onBack}>
+      取消
+    </Button>
+  );
   return (
-    <section className={css.row} aria-label="记忆">
-      <span className={css.icon}>
-        <WorkbenchIcon kind="experience" size={16} />
-      </span>
-      <span className={css.label}>记忆</span>
-      <span className={css.summary} role={error ? 'alert' : 'status'}>
-        {counts
-          ? `${counts.confirmed} 条 · 待确认 ${counts.pending} 条`
-          : error
-            ? '记忆读取失败，请重试。'
-            : '正在读取…'}
-      </span>
-      <span className={css.actions}>
+    <EmployeeDetailsSubview
+      title="员工记忆"
+      onDismiss={draft || saving ? onBack : undefined}
+      opener={props.opener}
+      onBack={onBack}
+    >
+      <section className={css.page} aria-label={props.name + '的员工记忆'}>
         {error && (
-          <Button
-            type="button"
-            variant="ghost"
-            className={css.link}
-            onClick={() => setRevision((value) => value + 1)}
-          >
-            重试
-          </Button>
+          <p role="alert">
+            {error}{' '}
+            {error === memoryReadFailed && (
+              <Button
+                variant="outline"
+                onClick={() => {
+                  setError('');
+                  refresh();
+                }}
+              >
+                重新读取
+              </Button>
+            )}
+          </p>
         )}
-        <Button
-          type="button"
-          variant="ghost"
-          className={css.link}
-          endIcon={<IconChevronRightOutlineRegular size={14} />}
-          onClick={() => props.onOpen(props.instanceId)}
-        >
-          查看
-        </Button>
-      </span>
-    </section>
+        {draft ? (
+          <>
+            <h3>{draft.row ? '编辑记忆' : '添加记忆'}</h3>
+            <label>
+              一句话 <small>{Array.from(draft.summary).length} / 40 字</small>
+              <Input
+                data-modal-autofocus
+                aria-label="一句话"
+                value={draft.summary}
+                disabled={saving}
+                onChange={(e) =>
+                  setDraft({ ...draft, summary: e.target.value })
+                }
+              />
+            </label>
+            <label>
+              详细说明（选填）{' '}
+              <small>{Array.from(draft.details).length} / 2000 字</small>
+              <DshTextarea
+                rows={6}
+                value={draft.details}
+                disabled={saving}
+                onChange={(e) =>
+                  setDraft({ ...draft, details: e.target.value })
+                }
+              />
+            </label>
+            {discard ? (
+              <div role="alert">
+                放弃未保存的修改？
+                <div className={css.actions}>
+                  <Button variant="outline" onClick={() => setDiscard(false)}>
+                    继续编辑
+                  </Button>
+                  <Button
+                    onClick={() => {
+                      setDiscard(false);
+                      setDraft(undefined);
+                    }}
+                  >
+                    放弃修改
+                  </Button>
+                </div>
+              </div>
+            ) : (
+              <div className={css.actions}>
+                {cancel}
+                <Button
+                  disabled={!pair.success || saving}
+                  onClick={() => void write()}
+                >
+                  保存
+                </Button>
+              </div>
+            )}
+          </>
+        ) : (
+          <>
+            <p>
+              {props.name}
+              会记住你的工作偏好。已收起的记忆不再自动带入对话，仍可查看或修改。
+            </p>
+            <div className={css.actions}>
+              <Input
+                aria-label="搜索记忆"
+                placeholder="搜索记忆"
+                value={search}
+                disabled={locked}
+                onChange={(e) => {
+                  detailRead.current?.abort();
+                  setExpanded(undefined);
+                  setPage(null);
+                  setMore(undefined);
+                  setError('');
+                  setSearch(e.target.value);
+                }}
+              />
+              <Button
+                variant="outline"
+                startIcon={<IconPlusOutlineRegular size={16} />}
+                disabled={locked || !page}
+                onClick={() => {
+                  detailRead.current?.abort();
+                  setError('');
+                  setDraft({ row: null, summary: '', details: '' });
+                }}
+              >
+                添加
+              </Button>
+            </div>
+            {page && (
+              <div>
+                {[...page.active, ...page.pending].map((row) => (
+                  <article key={row.id} className={css.item}>
+                    <div className={css.row}>
+                      <button
+                        type="button"
+                        className={css.summary}
+                        aria-expanded={expanded?.id === row.id}
+                        disabled={locked}
+                        onClick={() => void inspect(row, false)}
+                      >
+                        <span>
+                          {row.summary}
+                          <small>
+                            {row.sourceLabel}
+                            {row.state === 'active' && row.resident === false
+                              ? ' · 已收起'
+                              : ''}{' '}
+                            ·{' '}
+                            {new Date(row.updatedAt).toLocaleDateString(
+                              'zh-CN',
+                            )}
+                          </small>
+                        </span>
+                        {expanded?.id === row.id ? (
+                          <IconChevronDownOutlineRegular size={16} />
+                        ) : (
+                          <IconChevronRightOutlineRegular size={16} />
+                        )}
+                      </button>
+                      <IconButton
+                        aria-label={'编辑 ' + row.summary}
+                        disabled={locked}
+                        onClick={() => void inspect(row, true)}
+                      >
+                        <IconEditOutlineRegular size={16} />
+                      </IconButton>
+                      <IconButton
+                        aria-label={'删除 ' + row.summary}
+                        disabled={locked}
+                        onClick={() => {
+                          detailRead.current?.abort();
+                          setError('');
+                          setDeleting(row);
+                        }}
+                      >
+                        <IconTrashOutlineRegular size={16} />
+                      </IconButton>
+                    </div>
+                    {expanded?.id === row.id && (
+                      <>
+                        <p className={css.detail}>
+                          {expanded.details ?? '没有详细说明'}
+                        </p>
+                        <EmployeeMemorySource
+                          memoryId={row.id}
+                          onRead={readSource}
+                        />
+                      </>
+                    )}
+                    {deleting?.id === row.id && (
+                      <div role="alert">
+                        删除这条记忆？删除后无法恢复。
+                        <div className={css.actions}>
+                          {cancel}
+                          <Button
+                            variant="outline"
+                            className={css.danger}
+                            disabled={saving}
+                            onClick={() => void write()}
+                          >
+                            确认删除
+                          </Button>
+                        </div>
+                      </div>
+                    )}
+                  </article>
+                ))}
+              </div>
+            )}
+            {loading ? (
+              <p role="status">正在读取记忆…</p>
+            ) : (
+              page &&
+              page.active.length + page.pending.length === 0 && (
+                <p className={css.empty}>
+                  {search ? '没有找到相关记忆' : '还没有员工记忆'}
+                </p>
+              )
+            )}
+            {page && (page.nextActiveCursor || page.nextPendingCursor) && (
+              <Button
+                variant="outline"
+                disabled={locked || loading}
+                onClick={() => {
+                  setError('');
+                  setMore(page);
+                }}
+              >
+                加载更多
+              </Button>
+            )}
+            {!clear && page && (
+              <details>
+                <summary>核对记忆操作</summary>
+                <div className={css.row}>
+                  <Input
+                    aria-label="操作标识"
+                    placeholder="输入原操作标识"
+                    value={reference}
+                    disabled={locked}
+                    onChange={(event) => {
+                      setReference(event.target.value);
+                      setEffect('');
+                    }}
+                  />
+                  <Button
+                    variant="outline"
+                    disabled={locked || !reference.trim()}
+                    onClick={() => void checkReceipt()}
+                  >
+                    核对结果
+                  </Button>
+                </div>
+                {effect && <p role="status">{effect}</p>}
+              </details>
+            )}
+            {clear ? (
+              <div role="alert" className={css.footer}>
+                <strong>
+                  清空{props.name}的全部 {clear.count} 条员工记忆？
+                </strong>
+                <p>
+                  包括已收起的记忆和历史草稿，清空后无法恢复。聊天记录、员工人设、企业资料、其他员工的记忆和历史审计记录不受影响。
+                </p>
+                <div className={css.actions}>
+                  {!clear.unknown && cancel}
+                  <Button
+                    className={css.danger}
+                    variant="outline"
+                    disabled={saving}
+                    onClick={() => void write()}
+                  >
+                    {clear.unknown ? '核对清空结果' : '确认清空'}
+                  </Button>
+                </div>
+              </div>
+            ) : (
+              page &&
+              count > 0 && (
+                <div className={css.footer}>
+                  <div className={css.actions}>
+                    <Button
+                      className={css.danger}
+                      variant="outline"
+                      disabled={locked || loading}
+                      onClick={() => {
+                        detailRead.current?.abort();
+                        setError('');
+                        setClear({
+                          count,
+                          version: page.collectionVersion,
+                          key: crypto.randomUUID(),
+                        });
+                      }}
+                    >
+                      清空员工记忆
+                    </Button>
+                  </div>
+                </div>
+              )
+            )}
+          </>
+        )}
+      </section>
+    </EmployeeDetailsSubview>
   );
 }

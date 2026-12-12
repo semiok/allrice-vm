@@ -1,7 +1,5 @@
 'use client';
 import { ReferenceLibrary } from './reference-library';
-import type { MemoryWriteStore } from '../../lib/memory/employee-memory-client';
-import { createEmployeeMemoryDraftDirectory } from '../../lib/memory/employee-memory-drafts';
 import {
   EmptyNativeSubagentDirectory,
   NativeSubagentDirectory,
@@ -218,11 +216,6 @@ const ReferencePublicationDialog = lazy(() =>
     default: module.ReferencePublicationDialog,
   })),
 );
-const WorkbenchExperiencePanel = lazy(() =>
-  import('./workbench-experience-panel').then((module) => ({
-    default: module.WorkbenchExperiencePanel,
-  })),
-);
 
 export function ChatFlowClient({
   workbenchEnabled = false,
@@ -235,7 +228,6 @@ export function ChatFlowClient({
   localMcpEnabled?: boolean;
   taskSuggestionsEnabled?: boolean;
 }) {
-  const memoryWrites = useRef<MemoryWriteStore>(new Map());
   const [draftStore] = useState(createComposerDraftStore);
   const setDraft = draftStore.set;
   const hasDraft = useSyncExternalStore(
@@ -399,17 +391,18 @@ export function ChatFlowClient({
     workspace?.sessions.find((s) => s.id === activeId)?.archivedAt,
   );
   const settingsScope = `${workspace?.organizationId}/${workspace?.workspaceId}/${workspace?.viewerId}`;
-  const memoryDrafts = useMemo(
-    () => createEmployeeMemoryDraftDirectory(settingsScope),
-    [settingsScope],
+  const detailHeaders = useMemo(
+    () => ({
+      ...tenantHeaders,
+      ...(workspace?.loginSessionId && workspace.viewerId
+        ? {
+            'x-allrice-expected-session-id': workspace.loginSessionId,
+            'x-allrice-expected-viewer-id': workspace.viewerId,
+          }
+        : {}),
+    }),
+    [tenantHeaders, workspace?.loginSessionId, workspace?.viewerId],
   );
-  useLayoutEffect(() => memoryDrafts.clear, [memoryDrafts]);
-  useLayoutEffect(() => {
-    if (workspace)
-      memoryDrafts.prune(
-        new Set(employeeChoices(workspace).map(employeeChoiceId)),
-      );
-  }, [workspace, memoryDrafts]);
   const unavailableReferenceRevisionIds =
     referenceFailure?.scope === settingsScope &&
     referenceFailure.sessionId === activeId
@@ -425,7 +418,6 @@ export function ChatFlowClient({
     selectedInstanceId,
     onChanged: (instance) => {
       if (!instance.archivedAt) registerEmployeeInstance(instance);
-      else memoryDrafts.forget(instance.id);
       void loadWorkspace().catch((cause: unknown) =>
         setError(cause instanceof Error ? cause.message : '员工详情更新失败'),
       );
@@ -488,9 +480,8 @@ export function ChatFlowClient({
   currentSettingsScope.current = settingsScope;
   const requireEmployeeSignIn = useCallback(() => {
     if (currentSettingsScope.current !== settingsScope) return;
-    memoryDrafts.requireSignIn();
     requireChatflowSignIn();
-  }, [memoryDrafts, settingsScope]);
+  }, [settingsScope]);
   const imageScope = `${settingsScope}/${activeId}`;
   const messageImages = useMemo(
     () => ({
@@ -754,7 +745,6 @@ export function ChatFlowClient({
     id?: string;
     title?: string;
     category?: 'all' | 'reference' | 'artifact';
-    view?: 'personal-memory';
   } | null>(null);
   const [sceneRequest, setSceneRequest] = useState<{
     scope: string;
@@ -772,12 +762,6 @@ export function ChatFlowClient({
   );
   const currentModuleRequest =
     moduleRequest?.scope === fileScope ? moduleRequest : undefined;
-  const currentMemoryRequest =
-    currentModuleRequest?.kind === 'experience' &&
-    currentModuleRequest.view === 'personal-memory' &&
-    currentModuleRequest.id
-      ? currentModuleRequest
-      : undefined;
   const currentCapabilityRequest =
     currentModuleRequest?.kind === 'workflow'
       ? currentModuleRequest
@@ -790,7 +774,6 @@ export function ChatFlowClient({
   const workbenchRequested =
     (workbenchEnabled ||
       !!currentAutomationRequest ||
-      !!currentMemoryRequest ||
       !!currentSubagentRequest ||
       !!currentCapabilityRequest ||
       currentReferenceSourceRequest ||
@@ -818,7 +801,6 @@ export function ChatFlowClient({
   const [activeModule, setActiveModule] = useState<{
     scope: string;
     kind: WorkbenchModule | 'schedule' | null;
-    memoryInstanceId?: string;
   } | null>(null);
   const workbench = useArtifactWorkbench({
     enabled: workbenchEnabled,
@@ -835,43 +817,27 @@ export function ChatFlowClient({
     () => showWorkbench(undefined, true),
     [showWorkbench],
   );
-  const activeMemoryId =
-    activeModule?.scope === fileScope
-      ? activeModule.memoryInstanceId
-      : undefined;
-  const dismissWorkbench = useCallback(
-    (memoryInstanceId?: string) => {
-      setPublicationNotice(null);
-      const closingFocus = document.activeElement;
-      closeWorkbench();
-      if (memoryInstanceId) {
-        setSceneRequest(null);
-        skillNavigation.current?.navigateHome();
-        setSkillHostOrigin('employee');
-        reuseDetailsSceneSnapshot.current = false;
-        setDetailsAssignmentId(memoryInstanceId);
-        setEmployeeDetailsOpen(true);
-      } else {
-        const closingScope = fileScope;
-        requestAnimationFrame(() => {
-          const current = workbenchFocusScope.current;
-          const focused = document.activeElement;
-          const closingFocusInactive =
-            closingFocus &&
-            (!closingFocus.isConnected ||
-              closingFocus.closest('#artifact-workbench[inert]'));
-          if (
-            current.scope === closingScope &&
-            !current.open &&
-            (focused === closingFocus ||
-              (focused === document.body && closingFocusInactive))
-          )
-            workbenchEntry.current?.focus();
-        });
-      }
-    },
-    [closeWorkbench, fileScope],
-  );
+  const dismissWorkbench = useCallback(() => {
+    setPublicationNotice(null);
+    const closingFocus = document.activeElement;
+    closeWorkbench();
+    const closingScope = fileScope;
+    requestAnimationFrame(() => {
+      const current = workbenchFocusScope.current;
+      const focused = document.activeElement;
+      const closingFocusInactive =
+        closingFocus &&
+        (!closingFocus.isConnected ||
+          closingFocus.closest('#artifact-workbench[inert]'));
+      if (
+        current.scope === closingScope &&
+        !current.open &&
+        (focused === closingFocus ||
+          (focused === document.body && closingFocusInactive))
+      )
+        workbenchEntry.current?.focus();
+    });
+  }, [closeWorkbench, fileScope]);
   const sessionAutomations = useSessionAutomations({
     enabled: workbenchEnabled && !!workspace,
     workspaceId: workspace?.workspaceId ?? '',
@@ -913,7 +879,6 @@ export function ChatFlowClient({
       id?: string;
       title?: string;
       category?: 'all' | 'reference' | 'artifact';
-      view?: 'personal-memory';
     },
   ) => {
     setPublicationNotice(null);
@@ -1021,7 +986,6 @@ export function ChatFlowClient({
     ),
   );
   const hasWorkbenchContent =
-    !!currentMemoryRequest ||
     !!currentSubagentRequest ||
     !!currentCapabilityRequest ||
     !!currentModuleRequest ||
@@ -1943,7 +1907,6 @@ export function ChatFlowClient({
     viewerId: workspace?.viewerId,
     instanceId: sceneTarget ?? undefined,
     headers: tenantHeaders,
-    onAuthenticationRequired: memoryDrafts.requireSignIn,
   });
   const sceneGuard = useRef({
     key: sceneCatalog.key,
@@ -3079,24 +3042,12 @@ export function ChatFlowClient({
                           }
                           onSchedule={openSessionTasks}
                           onOpen={(kind) => {
-                            if (
-                              layout.compact &&
-                              kind === 'experience' &&
-                              activeEmployee?.instanceId
-                            ) {
-                              requestWorkbenchModule('experience', {
-                                id: activeEmployee.instanceId,
-                                title: '记忆',
-                                view: 'personal-memory',
-                              });
-                              return;
-                            }
                             if (kind === 'workflow')
                               skillNavigation.current?.navigateHome();
                             requestWorkbenchModule(kind);
                           }}
                           onToggle={() => {
-                            if (workbenchOpen) dismissWorkbench(activeMemoryId);
+                            if (workbenchOpen) dismissWorkbench();
                             else if (!hasWorkbenchContent)
                               requestWorkbenchModule('guide');
                             else layout.show();
@@ -3326,9 +3277,7 @@ export function ChatFlowClient({
                     >
                       <InputStatusContext.Provider value={inputStatus}>
                         <ChatTranscript
-                          memoryScope={memoryDrafts.scopeId}
-                          memoryWrites={memoryWrites.current}
-                          memoryAuthority={memoryDrafts}
+                          transcriptScope={settingsScope}
                           onOpenReference={openReference}
                           onOpenReferenceCitation={openReferenceCitation}
                           onOpenAutomation={(id) => openAutomationTask({ id })}
@@ -3461,7 +3410,6 @@ export function ChatFlowClient({
 
       {(workbenchEnabled ||
         currentAutomationRequest ||
-        currentMemoryRequest ||
         currentSubagentRequest ||
         currentCapabilityRequest ||
         currentReferenceSourceRequest ||
@@ -3493,31 +3441,23 @@ export function ChatFlowClient({
           desktop={!layout.compact}
           moduleRequest={currentModuleRequest}
           referenceCitations={referenceCitations}
-          experienceAvailable={
-            !!activeEmployee?.instanceId || !!currentMemoryRequest
-          }
           workflowAvailable={
             !!workspace.viewerId && !!activeEmployee?.instanceId
           }
-          onModuleViewed={(kind, memoryInstanceId) => {
-            // Reading one employee's memories is not reading the active
-            // employee's old experience/unread stream.
-            if (memoryInstanceId) return;
+          onModuleViewed={(kind) => {
             announceWorkbenchRead(
               `${settingsScope}/${activeEmployee?.instanceId ?? 'none'}`,
               kind,
             );
           }}
-          onActiveModule={(kind, memoryInstanceId) => {
+          onActiveModule={(kind) => {
             setActiveModule((previous) =>
-              previous?.scope === fileScope &&
-              previous.kind === kind &&
-              previous.memoryInstanceId === memoryInstanceId
+              previous?.scope === fileScope && previous.kind === kind
                 ? previous
-                : { scope: fileScope, kind, memoryInstanceId },
+                : { scope: fileScope, kind },
             );
           }}
-          renderModule={(kind, active, onOpenFile, memoryInstanceId) => (
+          renderModule={(kind, active, onOpenFile) => (
             <Suspense fallback={<p role="status">正在打开工作台…</p>}>
               {kind === 'files' ? (
                 <WorkbenchFilesPanel
@@ -3620,39 +3560,6 @@ export function ChatFlowClient({
                           )
                       : undefined
                   }
-                />
-              ) : kind === 'experience' &&
-                (memoryInstanceId ?? activeEmployee?.instanceId) ? (
-                <WorkbenchExperiencePanel
-                  memoryWrites={memoryWrites.current}
-                  memoryAuthority={memoryDrafts}
-                  memoryRequest={{
-                    instanceId: (memoryInstanceId ??
-                      activeEmployee?.instanceId)!,
-                    revision:
-                      currentMemoryRequest &&
-                      currentMemoryRequest.id === memoryInstanceId
-                        ? currentMemoryRequest.revision
-                        : 0,
-                  }}
-                  scopeId={settingsScope}
-                  workspaceId={workspace.workspaceId}
-                  employees={employeeChoices(workspace).flatMap((employee) =>
-                    employee.instanceId
-                      ? [
-                          {
-                            id: employee.instanceId,
-                            name:
-                              employeeChoiceProfile(
-                                workspace,
-                                employeeChoiceId(employee),
-                              )?.name ?? employee.currentVersion.manifest.name,
-                          },
-                        ]
-                      : [],
-                  )}
-                  headers={tenantHeaders}
-                  active={active}
                 />
               ) : kind === 'workflow' && activeEmployee?.instanceId ? (
                 <EmployeeCapabilitiesPanel
@@ -3889,7 +3796,7 @@ export function ChatFlowClient({
             : undefined
         }
         workspaceId={workspace.workspaceId}
-        headers={tenantHeaders}
+        headers={detailHeaders}
         sceneCatalog={sceneCatalog}
         capabilitiesContent={brandMediaPicker ?? capabilitySections('employee')}
         capabilitiesOwner={skillHostOrigin === 'employee'}
@@ -3898,17 +3805,8 @@ export function ChatFlowClient({
         onCreateScene={() => openEmployeeScene()}
         onPrepare={prepareEmployeeDraft}
         onProfileUpdated={registerEmployeeInstance}
-        onAuthenticationRequired={memoryDrafts.requireSignIn}
+        onAuthenticationRequired={requireEmployeeSignIn}
         onProfileAuthenticationRequired={requireEmployeeSignIn}
-        onOpenMemory={(instanceId) => {
-          if (instanceId !== detailsAssignmentId) return;
-          requestWorkbenchModule('experience', {
-            id: instanceId,
-            title: '记忆',
-            view: 'personal-memory',
-          });
-          setEmployeeDetailsOpen(false);
-        }}
       />
 
       {publicationDialog?.scope === settingsScope && workspace.viewerId && (

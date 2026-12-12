@@ -71,9 +71,6 @@ import { AutomationRunTaskCards } from './automation-run-task-cards';
 import { AssistantMessageActions } from './message-feedback';
 import { isMessageRunActive } from './run-view';
 import { HistoryRefreshNotice } from './history-refresh-notice';
-import { MemoryPanel, memoryReadRevision } from './memory-panel';
-import type { MemoryWriteStore } from '../../lib/memory/employee-memory-client';
-import type { EmployeeMemoryDraftDirectory } from '../../lib/memory/employee-memory-drafts';
 import { workProcessPresentation } from '../../lib/chatflow/work-process-presentation';
 import {
   presentReplyFailure,
@@ -81,9 +78,7 @@ import {
 } from '../../lib/chatflow/reply-failure-copy';
 
 interface ChatTranscriptProps {
-  memoryScope?: string;
-  memoryWrites?: MemoryWriteStore;
-  memoryAuthority?: EmployeeMemoryDraftDirectory;
+  transcriptScope?: string;
   onOpenReference?: (reference: ReferenceDraft) => void;
   onOpenReferenceCitation?: (citation: ReadReferenceCitation) => void;
   messageImages?: MessageImageSource;
@@ -221,9 +216,7 @@ function ProcessMaterialPanels({
 }
 
 export const ChatTranscript = memo(function ChatTranscript({
-  memoryScope,
-  memoryWrites,
-  memoryAuthority,
+  transcriptScope,
   onOpenReference,
   onOpenReferenceCitation,
   messageImages,
@@ -306,13 +299,6 @@ export const ChatTranscript = memo(function ChatTranscript({
   const [browserRevisions, setBrowserRevisions] = useState<
     Record<string, number>
   >({});
-  // A recovered live view can retain only early events while its complete
-  // history trace arrives. Both are read hints, never memory authority.
-  const memoryRevisionForRun = (runId: string | null) =>
-    memoryReadRevision([
-      ...(runViews[runId ?? '']?.events ?? []),
-      ...(runTraces[runId ?? '']?.events ?? []),
-    ]);
   const timingByRun = new Map(
     runTimings.map((entry) => [entry.runId, entry.timing]),
   );
@@ -373,7 +359,7 @@ export const ChatTranscript = memo(function ChatTranscript({
   }
   const withReadingState = (content: ReactNode) => (
     <WorkProcessReadingState
-      key={memoryScope ?? workspaceId}
+      key={transcriptScope ?? workspaceId}
       root={transcriptColumn}
       shareQuestions
     >
@@ -396,7 +382,6 @@ export const ChatTranscript = memo(function ChatTranscript({
                 message.role !== 'assistant' ||
                 message.status !== 'completed' ||
                 message.content.text.length > 0 ||
-                !!memoryRevisionForRun(message.runId) ||
                 !!questions.byOwner.get(message.id)?.length ||
                 adopted.some(
                   (input) => input.steering?.runId === message.runId,
@@ -413,7 +398,6 @@ export const ChatTranscript = memo(function ChatTranscript({
                 ? timingByRun.get(message.runId)
                 : undefined;
               const traceEvents = eventsForMessage(message);
-              const memoryRevision = memoryRevisionForRun(message.runId);
               const messageIsRunning = isMessageRunActive(message, messageRun);
               const streamedText = messageRun
                 ? assistantDelta(messageRun.events)
@@ -744,19 +728,6 @@ export const ChatTranscript = memo(function ChatTranscript({
                             );
                           }}
                         </ProcessMaterialPanels>
-                        {message.runId && memoryRevision && (
-                          <MemoryPanel
-                            key={`${memoryScope}/${workspaceId}/${message.runId}`}
-                            scopeId={memoryScope ?? workspaceId}
-                            workspaceId={workspaceId}
-                            headers={tenantHeaders}
-                            writes={memoryWrites}
-                            ownerSignal={memoryAuthority?.signal}
-                            onSignInRequired={memoryAuthority?.requireSignIn}
-                            runId={message.runId}
-                            refreshKey={memoryRevision}
-                          />
-                        )}
                         {onOpenAutomation &&
                         message.automationTaskIds?.length ? (
                           <AutomationRunTaskCards

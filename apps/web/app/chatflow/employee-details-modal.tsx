@@ -43,6 +43,7 @@ interface DetailsSubview {
   title: string;
   onBack: () => void;
   opener?: HTMLElement | null;
+  onDismiss?: () => void;
 }
 
 const SubviewContext = createContext<{
@@ -75,6 +76,7 @@ export function saveEmployeeDetailsOpener(opener?: HTMLElement) {
 export function EmployeeDetailsSubview({
   title,
   onBack,
+  onDismiss,
   opener,
   children,
 }: DetailsSubview & { children: ReactNode }) {
@@ -82,9 +84,9 @@ export function EmployeeDetailsSubview({
   const setSubview = host?.setSubview;
   useLayoutEffect(() => {
     if (!setSubview) return;
-    setSubview({ title, onBack, opener });
+    setSubview({ title, onBack, opener, onDismiss });
     return () => setSubview();
-  }, [setSubview, title, onBack, opener]);
+  }, [setSubview, title, onBack, opener, onDismiss]);
   return host?.outlet ? createPortal(children, host.outlet) : null;
 }
 
@@ -204,7 +206,7 @@ export function EmployeeDetailsModal({
                 ref={dismiss}
                 aria-label="关闭"
                 disabled={closeDisabled}
-                onClick={onClose}
+                onClick={subview?.onDismiss ?? onClose}
               >
                 <IconCloseOutlineRegular size={16} />
               </IconButton>
