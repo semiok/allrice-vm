@@ -866,38 +866,70 @@ export function createNativeEmployeeMemoryHost() {
       input: NativeMemoryToolTarget & { b: string },
       signal: AbortSignal,
     ) {
-      const { b, ...locators } = input;
-      const originalB = UuidSchema.parse(b);
-      const target = NativeMemoryTargetSchema.parse({
-        ...locators,
-        module: nativeMemoryModule,
-      });
-      const selection = currentTarget(target);
-      const result = await caller(
+      return readStoredCall(
         context,
-        selection,
+        input,
         signal,
-        async (bound) => {
-          if (!bound.reads.storedCall) return denied();
-          const record = await bound.reads.storedCall(
-            originalB,
-            target.nativeRequestRef,
-          );
-          const execution = requireExecution(
-            bound.scope,
-            selection,
-            record.execution,
-          );
-          const source = requireSource(callSelector(execution), record.source);
-          return recordedNativeMemory(bound, execution, source, signal);
-        },
-        'read',
         workflowMemoryRuntime(),
+        recordedNativeMemory,
       );
-      signal.throwIfAborted();
-      return result;
     },
   });
+}
+
+async function readStoredCall<T>(
+  context: RequestContext,
+  input: NativeMemoryToolTarget & { b: string },
+  signal: AbortSignal,
+  assembly: MemoryRuntimeAssembly,
+  read: (...args: Parameters<typeof recordedNativeMemory>) => Promise<T>,
+) {
+  const { b, ...locators } = input;
+  const originalB = UuidSchema.parse(b);
+  const target = NativeMemoryTargetSchema.parse({
+    ...locators,
+    module: nativeMemoryModule,
+  });
+  const selection = currentTarget(target);
+  const result = await caller(
+    context,
+    selection,
+    signal,
+    async (bound) => {
+      if (!bound.reads.storedCall) return denied();
+      const record = await bound.reads.storedCall(
+        originalB,
+        target.nativeRequestRef,
+      );
+      const execution = requireExecution(
+        bound.scope,
+        selection,
+        record.execution,
+      );
+      const source = requireSource(callSelector(execution), record.source);
+      return read(bound, execution, source, signal);
+    },
+    'read',
+    assembly,
+  );
+  signal.throwIfAborted();
+  return result;
+}
+
+/** Only an original V3 operation can answer a Web receipt query. A miss
+ * after the serial point is unknown. Do not fetch a legacy candidate body. */
+export function checkNativeMemoryEffect(
+  context: RequestContext,
+  input: NativeMemoryToolTarget & { b: string },
+  signal: AbortSignal,
+) {
+  return readStoredCall(
+    context,
+    input,
+    signal,
+    workflowMemoryRuntime({ receipt: true }),
+    async (...args) => (await nativeOperation(...args)).result,
+  );
 }
 
 /** Current authorized original-call query. Waits the SAME operation serial
@@ -957,7 +989,7 @@ export async function reconcileNativeEmployeeMemory(
 
 /** A current projection of an already recorded outcome. No mutation or retry
  * of the original write is performed. */
-async function recordedNativeMemory(
+async function nativeOperation(
   bound: BoundMemory,
   execution: MemoryRuntimeExecution,
   source: AdoptedHumanSourceProjection,
@@ -983,6 +1015,22 @@ async function recordedNativeMemory(
     check,
     true,
   );
+  return { metadata, key, check, result };
+}
+
+async function recordedNativeMemory(
+  bound: BoundMemory,
+  execution: MemoryRuntimeExecution,
+  source: AdoptedHumanSourceProjection,
+  signal: AbortSignal,
+) {
+  const { metadata, key, check, result } = await nativeOperation(
+    bound,
+    execution,
+    source,
+    signal,
+  );
+  const s = bound.scope;
   if (result)
     return {
       status: 'recorded' as const,

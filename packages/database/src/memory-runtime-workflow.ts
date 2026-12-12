@@ -220,8 +220,12 @@ function checkCall(evidence: Evidence, expected: NativeMemoryToolObservation) {
 export function workflowMemoryRuntime(
   expected?:
     | { root: NativeMemoryRootObservation; dispatch?: true }
-    | { call: NativeMemoryToolObservation },
+    | { call: NativeMemoryToolObservation }
+    | { receipt: true },
 ): MemoryRuntimeAssembly {
+  // Only the management reader can use Web policy. Original execution
+  // provenance still comes from the sealed call, never the reading process.
+  const receipt = expected !== undefined && 'receipt' in expected;
   return {
     async current(context, target, signal) {
       // Only the external build verification precedes the
@@ -229,11 +233,11 @@ export function workflowMemoryRuntime(
       // instance, assignment, session, generation and rollout under locks.
       if (!target.threadId || !context.sessionId) return deny();
       const modules = ApplicationBuiltinModulesProjectionSchema.parse(
-        await readApplicationBuiltinModules('worker'),
+        await readApplicationBuiltinModules(receipt ? 'web' : 'worker'),
       );
       signal.throwIfAborted();
       if (
-        !modules.applicationBuild ||
+        (!receipt && !modules.applicationBuild) ||
         modules.builtinModules['employee-memory'] !== true
       )
         return deny();
@@ -249,17 +253,20 @@ export function workflowMemoryRuntime(
       }
       const read = (
         selector: Parameters<typeof readLockedNativeMemoryExecutionEvidence>[3],
-      ) =>
-        readLockedNativeMemoryExecutionEvidence(
+      ) => {
+        if (receipt && selector.mode !== 'stored-call') return deny();
+        return readLockedNativeMemoryExecutionEvidence(
           tx,
           context,
           authority().identity,
           selector,
           signal,
         );
+      };
       return {
         async current() {
-          if (!preflight?.applicationBuild) return deny();
+          if (!preflight || (!receipt && !preflight.applicationBuild))
+            return deny();
           locked = await readLockedNativeMemoryAuthority(
             tx,
             context,

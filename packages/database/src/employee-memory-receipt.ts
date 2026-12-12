@@ -7,7 +7,7 @@ import { getDatabase } from './core/client.ts';
 import { DataAccessError } from './data.ts';
 import { withRetryableTransaction } from './core/transaction-retries.ts';
 import { lockEmployeeMemoryOrder } from './employee-memory-management.ts';
-import { createNativeEmployeeMemoryHost } from './employee-memory-runtime.ts';
+import { checkNativeMemoryEffect } from './employee-memory-runtime.ts';
 import { locateNativeMemoryTool } from './memory-runtime-workflow.ts';
 import { prepareMemoryOrigins, retryMemorySource } from './memory-pins.ts';
 import { employeeMemoryScope } from './workspace/employee-memory.ts';
@@ -35,7 +35,7 @@ export async function checkMemoryReceipt(
     } = await locateNativeMemoryTool(context, reference, signal);
     if (actual !== workspaceId || employeeInstanceId !== instanceId)
       return denied();
-    const result = await createNativeEmployeeMemoryHost().reconcileRemember(
+    const result = await checkNativeMemoryEffect(
       context,
       {
         workspaceId,
@@ -46,8 +46,9 @@ export async function checkMemoryReceipt(
       },
       signal,
     );
-    if (!('effect' in result) || !result.effect) return unknown;
-    return { status: result.effect.status, current: result.effect.current };
+    return result
+      ? { status: result.status, current: result.current }
+      : unknown;
   }
   return withRetryableTransaction(
     getDatabase(),

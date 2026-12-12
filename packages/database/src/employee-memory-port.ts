@@ -262,13 +262,25 @@ export function createEmployeeMemoryPort(
     },
     checkReceipt(context, input, signal) {
       const query = MemoryReceiptQuerySchema.parse(input);
-      return employee(context, query, signal, () =>
-        checkMemoryReceipt(
-          { ...context, workspaceId: query.workspaceId },
-          query,
-          signal,
-        ),
-      );
+      return employee(context, query, signal, async () => {
+        try {
+          return await checkMemoryReceipt(
+            { ...context, workspaceId: query.workspaceId },
+            query,
+            signal,
+          );
+        } catch (error) {
+          // Never reveal whether an inaccessible reference exists. Return
+          // through employee() so a concurrent revocation still wins.
+          if (
+            error instanceof DataAccessError &&
+            (error.code === 'authorization_denied' ||
+              error.code === 'not_found')
+          )
+            return { status: 'unknown' as const };
+          throw error;
+        }
+      });
     },
     clear(context, input, signal, checkOnly = false) {
       const command = ClearEmployeeMemorySchema.parse(input);
