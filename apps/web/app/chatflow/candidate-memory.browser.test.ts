@@ -40,7 +40,7 @@ import {
   createEmployeeInstance,
   ensureGeneralEmployeeInstance,
 } from '../../../../packages/database/src/employees/employee-instances.ts';
-import { POST as promote } from '../api/v1/memories/[id]/promote/route';
+import { existsSync } from 'node:fs';
 import {
   DELETE as discard,
   PATCH as correct,
@@ -274,6 +274,7 @@ suite('candidate memory: real auth/API/PG + both product hosts', () => {
                     params: Promise.resolve({ id }),
                   })
                 : new Response(null, { status: 405 });
+            if (parts[5]) return new Response(null, { status: 404 });
             if (req.method !== 'GET') {
               mutations.push(request.method + ' ' + url.pathname);
             }
@@ -292,7 +293,7 @@ suite('candidate memory: real auth/API/PG + both product hosts', () => {
                       ? await correct(request, params)
                       : req.method === 'GET'
                         ? await getMemory(request, params)
-                        : await promote(request, params);
+                        : new Response(null, { status: 405 });
           });
           res.writeHead(result.status, Object.fromEntries(result.headers));
           res.end(Buffer.from(await result.arrayBuffer()));
@@ -699,7 +700,19 @@ suite('candidate memory: real auth/API/PG + both product hosts', () => {
         null,
       ],
       [activePath, write(exact(active, instance), 'DELETE'), null],
-      ['/' + pending.id + '/promote', write(exact(pending, instance)), null],
+      [
+        '/' + pending.id,
+        write(
+          {
+            ...exact(pending, instance),
+            summary: pending.summary,
+            details: pending.details,
+            reason: '本人另存',
+          },
+          'PATCH',
+        ),
+        null,
+      ],
     ] as const;
     for (const [path, init, status] of requests) {
       if (status === null) continue;
@@ -733,10 +746,25 @@ suite('candidate memory: real auth/API/PG + both product hosts', () => {
     expect(await snapshot()).toEqual(before);
   });
 
-  it('keeps real cookie/same-origin/owner scope gates and replays one complete-pair confirmation', async () => {
+  it('keeps real cookie/same-origin/owner scope gates and replays one complete-pair draft edit', async () => {
     const row = await detail(candidate.id),
-      path = '/' + candidate.id + '/promote';
-    const request = write(exact(row));
+      path = '/' + candidate.id;
+    expect(
+      existsSync(
+        new URL('../api/v1/memories/[id]/promote/route.ts', import.meta.url),
+      ),
+    ).toBe(false);
+    expect((await api(path + '/promote', write(exact(row)))).status).toBe(404);
+    expect((await detail(candidate.id)).state).toBe('pending');
+    const request = write(
+      {
+        ...exact(row),
+        summary: row.summary,
+        details: row.details,
+        reason: '本人另存',
+      },
+      'PATCH',
+    );
     expect(
       (
         await api(path, {
@@ -759,12 +787,12 @@ suite('candidate memory: real auth/API/PG + both product hosts', () => {
       expect(
         (await api(suffix!, { method, headers: { origin: '' } })).status,
       ).toBe(403);
-    expect((await api(path, request, readerToken)).status).toBe(403);
+    expect((await api(path, request, readerToken)).status).toBe(404);
     expect(
       (await api(path, request, foreignToken, foreign.workspace)).status,
-    ).toBe(403);
+    ).toBe(404);
     expect(
-      (await api('/' + shared.id, { ...request, method: 'DELETE' })).status,
+      (await api('/' + shared.id, write(exact(row), 'DELETE'))).status,
     ).toBe(404);
     const responses = await Promise.all([
       api(path, request),
@@ -788,7 +816,7 @@ suite('candidate memory: real auth/API/PG + both product hosts', () => {
     ).toEqual([{ revision: 1 }, { revision: 2 }]);
     expect(
       await f.db.unsafe(
-        "select action from allrice_audit_events where resource_id=$1 and action='memory.promote'",
+        "select action from allrice_audit_events where resource_id=$1 and action='memory.correct'",
         [candidate.id],
       ),
     ).toHaveLength(1);
@@ -1131,6 +1159,46 @@ suite('candidate memory: real auth/API/PG + both product hosts', () => {
     },
   );
 
+  it('returns to a fresh admin first page on a real version conflict without recycling the stale cursor', async () => {
+    const [user] =
+      await f.db`select email from allrice_users where id=${identity.user}`;
+    vi.stubEnv('ALLRICE_PLATFORM_ADMIN_EMAILS', user!.email);
+    const [scope] =
+      await f.db`select employee_id from allrice_employee_assignments where id=${identity.assignment}`;
+    await f.db`insert into allrice_memories(organization_id,workspace_id,owner_id,instance_id,employee_id,content,summary,visibility,source_type,lifecycle_state,trust_level)
+      select ${identity.org},${identity.workspace},${identity.user},${identity.assignment},${scope!.employee_id},'归档前'||i,'归档前'||i,'private','user','durable','user_confirmed' from generate_series(1,21)i`;
+    const ui = await open('admin');
+    try {
+      const next = ui.page.getByRole('button', { name: '下一页' });
+      await next.waitFor();
+      const fresh = await createPair(
+        identity.assignment,
+        '冲突后首页新条目',
+        null,
+      );
+      const requests: string[] = [];
+      ui.page.on('response', (r) => {
+        const url = new URL(r.url());
+        if (url.pathname.endsWith('/employee-memories'))
+          requests.push(
+            [
+              r.status(),
+              url.searchParams.has('pageVersion'),
+              url.searchParams.has('activeCursor'),
+            ].join('/'),
+          );
+      });
+      await next.click();
+      await ui.page.getByText(fresh.summary, { exact: true }).waitFor();
+      expect(requests).toEqual(['409/true/true', '200/false/false']);
+      expect(
+        await ui.page.getByRole('button', { name: '返回首页' }).count(),
+      ).toBe(0);
+    } finally {
+      await ui.close();
+      vi.unstubAllEnvs();
+    }
+  });
   it('keeps historical cards and receipts out of the transcript', async () => {
     const ui = await open('chat');
     try {

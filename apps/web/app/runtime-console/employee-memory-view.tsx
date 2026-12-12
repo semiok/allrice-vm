@@ -35,6 +35,7 @@ function useAdminMemoryRead<T>(
   path: string,
   schema: { parse(value: unknown): T },
   onAccessLost: () => void,
+  onStaleCursor?: () => void,
 ) {
   const [attempt, setAttempt] = useState(0);
   const [result, setResult] = useState<{
@@ -56,6 +57,8 @@ function useAdminMemoryRead<T>(
         });
         if ([401, 403, 404].includes(response.status))
           throw new MemoryAccessLost();
+        if (controller.signal.aborted) return;
+        if (response.status === 409 && onStaleCursor) return onStaleCursor();
         if (!response.ok) throw Error(memoryReadFailed);
         const data = schema.parse(await response.json());
         if (!controller.signal.aborted) setResult({ path, data });
@@ -71,7 +74,7 @@ function useAdminMemoryRead<T>(
       }
     })();
     return () => controller.abort();
-  }, [path, schema, attempt, onAccessLost]);
+  }, [path, schema, attempt, onAccessLost, onStaleCursor]);
   return {
     data: result?.path === path ? result.data : undefined,
     error: result?.path === path ? result.error : undefined,
@@ -125,10 +128,15 @@ function ReadableMemories(
     instanceId: props.instanceId,
   });
   const [cursor, setCursor] = useState('');
+  const resetPage = useCallback(() => {
+    setSelected(null);
+    setCursor('');
+  }, []);
   const { data, error, refresh } = useAdminMemoryRead(
     `${base}?${params}${cursor}`,
     EmployeeMemoryListSchema,
     props.onAccessLost,
+    cursor ? resetPage : undefined,
   );
   const visible = (state: 'active' | 'pending') =>
     !cursor || cursor.includes(state + 'Cursor=');

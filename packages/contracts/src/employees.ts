@@ -584,7 +584,6 @@ export const EmployeeHubAssignmentSchema = z
     active: z.boolean(),
     assignedBy: UuidSchema.nullable(),
     assignedAt: TimestampSchema,
-    memoryCount: z.number().int().nonnegative().default(0),
     instances: z.array(EmployeeInstanceSchema).optional(),
     currentVersion: EmployeeVersionSnapshotSchema,
     versions: z.array(EmployeeVersionSnapshotSchema),

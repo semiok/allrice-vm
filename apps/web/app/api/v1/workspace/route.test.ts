@@ -44,7 +44,7 @@ describe('workspace viewer identity for layout preferences', () => {
     mocks.context.mockResolvedValue(context);
     const response = await GET(
       new Request(
-        'https://allrice.test/api/v1/workspace?viewerId=someone-else',
+        'https://allrice.test/api/v1/workspace?viewerId=someone-else&instanceId=ignored',
       ),
     );
     expect(response.status).toBe(200);
@@ -65,7 +65,7 @@ describe('workspace viewer identity for layout preferences', () => {
         },
       },
     });
-    expect(mocks.workspace).toHaveBeenCalledWith(context, undefined, undefined);
+    expect(mocks.workspace).toHaveBeenCalledWith(context, undefined);
     expect(mocks.projection).toHaveBeenCalledWith(context, 'workspace', []);
   });
   it('does not create a shared identity for non-user actors and still rejects missing authentication', async () => {
