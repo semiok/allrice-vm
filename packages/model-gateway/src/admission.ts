@@ -166,17 +166,19 @@ async function ownGatewayPermit<T>(
               try {
                 await boundary.prepareGatewayStream(permit, active);
               } catch (error) {
-                // An explicit refusal joins preparation without an open
-                // provider. Uncertain evidence writes retain the permit.
-                if (
-                  error instanceof ModelGatewayError &&
-                  (error.code === 'AUTHORIZATION_DENIED' ||
-                    error.code === 'ADMISSION_CLOSED' ||
-                    error.code === 'DUPLICATE_CALL' ||
-                    error.code === 'BINDING_INVALID')
-                )
-                  return { ok: false, error };
-                throw error;
+                // Preparation has settled before prepare() can claim a call,
+                // activate the permit or open a provider. Even a lost SQL ACK
+                // is not running VM work. Preserve the error without replaying
+                // the write. Rejections from real work below remain unsafe.
+                return {
+                  ok: false,
+                  error:
+                    error instanceof ModelGatewayError
+                      ? error
+                      : new ModelGatewayError('LEDGER_UNAVAILABLE', {
+                          cause: error,
+                        }),
+                };
               }
             }
             return prepare(active, activate);

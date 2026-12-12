@@ -1,5 +1,6 @@
 import {
   vocationalManagedTools,
+  type DEntryAccountHostKey,
   type RequestContext,
   type RuntimeActionBinding,
   type RuntimeTaskRef,
@@ -28,7 +29,9 @@ type DEntryNativeToolCall = Omit<
   DEntryToolOperationClaim,
   'operationId' | 'operationDigest'
 >;
-type CurrentNativeToolCall<T extends DEntryNativeToolCall> = {
+export type CurrentNativeToolCall<
+  T extends DEntryNativeToolCall = DEntryNativeToolCall,
+> = {
   claim: T;
   scope: DEntryBusinessScope;
   context: RequestContext;
@@ -40,6 +43,40 @@ type CurrentNativeToolCall<T extends DEntryNativeToolCall> = {
 
 const denied = () =>
   new RuntimePolicyError('d_entry_tool_authority_unavailable');
+
+/** Pin cutover -> physical VM -> exact Host before any Run lock,
+ * including the sequence writer and runtime root registration. */
+export async function lockDEntryToolHost<Claim extends DEntryNativeToolCall>(
+  tx: TransactionSql,
+  proof: Claim,
+) {
+  const { session } = proof;
+  const host = {
+    personId: session.personId,
+    organizationId: session.organizationId,
+    vmId: session.vmId,
+    instanceId: proof.instanceId,
+    leaseEpoch: proof.leaseEpoch,
+    generation: proof.generation,
+  };
+  await assertDEntryAccountHostWriter(tx, host, true);
+  // Carry the exact transaction and claim through the locked Run read.
+  return <T>(
+    task: RuntimeTaskRef,
+    requestId: string,
+    use: (input: CurrentNativeToolCall<Claim>) => Promise<T>,
+    projectLeaseExpiry?: Date,
+  ) =>
+    withDEntryNativeToolCallAuthority(
+      tx,
+      task,
+      proof,
+      host,
+      requestId,
+      use,
+      projectLeaseExpiry,
+    );
+}
 
 /** A5 approval and renewals read the immutable exact operation call. The
  * originating login, Run, native step, Host and A4 task remain independent
@@ -66,15 +103,42 @@ export async function withDEntryToolOperationPolicy<T>(
 ) {
   if (binding.policy.source !== 'd-entry-a5') throw denied();
   const { scope, runId } = binding.task;
+  // Discovery is not authority. Re-read the identical claim under lock
+  // after pinning its Host, together with the current Run and service.
+  const [candidate] = await tx<{ payload: unknown }[]>`
+    select payload, set_config('lock_timeout','500ms',true)
+    from allrice_run_events where id=${binding.policy.snapshotId}
+      and run_id=${runId} and organization_id=${scope.organizationId}
+      and workspace_id=${scope.workspaceId} and event_type='harness.native'`;
+  const claim = dEntryToolOperationClaim.safeParse(candidate?.payload);
+  if (
+    !claim.success ||
+    runtimePolicyDigest(claim.data) !== binding.policy.digest
+  )
+    throw denied();
+  const proof = claim.data;
+  const { session } = proof;
+  if (
+    proof.operationId !== binding.attempt.operationId ||
+    runtimePolicyDigest({ ...binding, policy: null }) !==
+      proof.operationDigest ||
+    binding.requestedBy.type !== 'user' ||
+    binding.requestedBy.id !== session.personId ||
+    scope.organizationId !== session.organizationId ||
+    scope.workspaceId !== session.workspaceId ||
+    binding.task.chatSessionId !== session.threadId ||
+    binding.attempt.generation !== proof.leaseEpoch
+  )
+    throw denied();
+  const authorize = await lockDEntryToolHost(tx, proof);
   const [record] = await tx<
     {
-      payload: unknown;
       occurred_at: Date;
       execution_spec: unknown;
       service_expires: Date | null;
     }[]
   >`
-    select event.payload,event.occurred_at,run.execution_spec,
+    select event.occurred_at,run.execution_spec,
       case when ${options?.continuingProjectLease === true}
         then (select least(s.expires_at,s.hard_deadline_at)
           from allrice_project_services s
@@ -97,42 +161,23 @@ export async function withDEntryToolOperationPolicy<T>(
     where event.id=${binding.policy.snapshotId} and event.run_id=${runId}
       and event.organization_id=${scope.organizationId}
       and event.workspace_id=${scope.workspaceId} and event.event_type='harness.native'
+      and event.payload=${tx.json(proof)}
       and run.owner_id=${binding.requestedBy.id}
       and (run.state='running' or (${options?.continuingProjectLease === true} and run.state='succeeded'))
       and run.execution_spec->>'generation'='4.0'
       and (${options?.continuingProjectLease === true} or (event.payload->>'expiresAt')::timestamptz>clock_timestamp())
     for share of event,run`;
-  const claim = dEntryToolOperationClaim.safeParse(record?.payload);
   if (
-    !claim.success ||
     !record ||
     (options?.continuingProjectLease &&
-      (!record.service_expires || claim.data.tool !== 'workspace.project'))
-  )
-    throw denied();
-  const proof = claim.data;
-  const { session } = proof;
-  const expiresAt = new Date(proof.expiresAt);
-  if (
-    runtimePolicyDigest(proof) !== binding.policy.digest ||
-    proof.operationId !== binding.attempt.operationId ||
-    runtimePolicyDigest({ ...binding, policy: null }) !==
-      proof.operationDigest ||
+      (!record.service_expires || proof.tool !== 'workspace.project')) ||
     runtimePolicyDigest(record.execution_spec) !==
       binding.task.frozenConfiguration.digest ||
-    binding.requestedBy.type !== 'user' ||
-    binding.requestedBy.id !== session.personId ||
-    scope.organizationId !== session.organizationId ||
-    scope.workspaceId !== session.workspaceId ||
-    binding.task.chatSessionId !== session.threadId ||
-    binding.attempt.generation !== proof.leaseEpoch ||
-    expiresAt <= record.occurred_at
+    new Date(proof.expiresAt) <= record.occurred_at
   )
     throw denied();
-  return withDEntryNativeToolCallAuthority(
-    tx,
+  return authorize(
     binding.task,
-    proof,
     requestId,
     use,
     record.service_expires ?? undefined,
@@ -141,13 +186,14 @@ export async function withDEntryToolOperationPolicy<T>(
 
 /** Native authorization for a control-plane-only action in its owning
  * transaction. Physical adapters additionally require a ledger operation. */
-export async function withDEntryNativeToolCallAuthority<
+async function withDEntryNativeToolCallAuthority<
   Claim extends DEntryNativeToolCall,
   T,
 >(
   tx: TransactionSql,
   task: RuntimeTaskRef,
   proof: Claim,
+  host: DEntryAccountHostKey,
   requestId: string,
   use: (input: CurrentNativeToolCall<Claim>) => Promise<T>,
   projectLeaseExpiry?: Date,
@@ -165,14 +211,6 @@ export async function withDEntryNativeToolCallAuthority<
     throw denied();
   const expiresAt = projectLeaseExpiry ?? new Date(proof.expiresAt);
   const declaredTools = await assertDEntryToolClaimWitness(tx, { task }, proof);
-  const host = {
-    personId: session.personId,
-    organizationId: session.organizationId,
-    vmId: session.vmId,
-    instanceId: proof.instanceId,
-    leaseEpoch: proof.leaseEpoch,
-    generation: proof.generation,
-  };
   const [login] = await tx<{ authenticated_at: Date }[]>`
     select created_at as authenticated_at from allrice_sessions where id=${proof.loginSessionId}
       and user_id=${session.personId} and revoked_at is null
@@ -187,7 +225,6 @@ export async function withDEntryNativeToolCallAuthority<
     authenticatedAt: login.authenticated_at.toISOString(),
     memberships: [],
   };
-  await assertDEntryAccountHostWriter(tx, host, true);
   const signal = AbortSignal.timeout(3_000);
   const source = { kind: 'human' as const, context };
   return withDEntryBusinessAuthority(

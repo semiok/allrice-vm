@@ -10,6 +10,7 @@ import {
   type DEntryTaskScheduleTurn,
   getDEntryNativeRootPin,
   getDatabase,
+  withRetryableTransaction,
   readDEntryLoginDispatchDeadline,
   readDEntryNativeExecution,
 } from '@allrice/database';
@@ -276,7 +277,10 @@ export async function persistExecution(
   };
   const receipt = business
     ? await business.persist(signal, write)
-    : await getDatabase().begin((tx) => write(tx, signal));
+    : await withRetryableTransaction(getDatabase(), (tx) => write(tx, signal), {
+        site: 'd_entry_execution_record',
+        signal,
+      });
   signal.throwIfAborted();
   return receipt;
 }

@@ -275,6 +275,7 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
     ['static', 'prelaunch_failure'],
     ['browser', 'revoked'],
     ['browser', 'revoked_before_dispatch'],
+    ['browser', 'host_before_run'],
     ['browser', 'late_grant_revoked'],
     ['browser', 'native_input_rejection'],
     ['reconciliation', 'completed'],
@@ -1851,6 +1852,73 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               }),
             ).rejects.toThrow();
             await expectMeter(0);
+            return;
+          }
+          if (outcome === 'host_before_run') {
+            // Exactly two backends. Observe the wait from the model writer
+            // itself, then take the same Run lock used by persistExecution.
+            // The old order leaves a SHARE holder here and times out at 500ms.
+            async function interleave<T>(tool: () => Promise<T>) {
+              let pending: Promise<T> | undefined;
+              try {
+                await f.hostStore.withWriter(f.initial, async ({ tx }) => {
+                  await tx`set local lock_timeout='500ms'`;
+                  pending = tool();
+                  void pending.catch(() => {});
+                  await expect
+                    .poll(
+                      async () => {
+                        const [waiting] = await tx`
+                      select pid from pg_locks where not granted
+                        and pg_backend_pid()=any(pg_blocking_pids(pid))`;
+                        return waiting?.pid;
+                      },
+                      { interval: 5, timeout: 3000 },
+                    )
+                    .toBeDefined();
+                  expect(
+                    await tx`select id from allrice_runs where id=${runId}
+                    for no key update`,
+                  ).toHaveLength(1);
+                });
+              } finally {
+                if (pending) await Promise.allSettled([pending]);
+              }
+              return pending!;
+            }
+            const { binding } = created.snapshot;
+            const operation = {
+              scope: binding.task.scope,
+              operationId: binding.attempt.operationId,
+            };
+            const { leaseToken } = await interleave(() =>
+              created.ledger.dispatch({
+                ...operation,
+                leaseOwner: created.workerId,
+                leaseMs: 15000,
+              }),
+            );
+            const start = {
+              ...operation,
+              leaseToken,
+              attempt: binding.attempt,
+              receiptId: cloudStableId(operation.operationId + ':start'),
+            };
+            expect(
+              await interleave(() => created.ledger.startOperation(start)),
+            ).toMatchObject({ mayExecute: true });
+            expect(await created.ledger.startOperation(start)).toMatchObject({
+              mayExecute: false,
+            });
+            expect(
+              await interleave(() =>
+                created.ledger.heartbeat({
+                  ...operation,
+                  leaseToken,
+                  leaseMs: 15000,
+                }),
+              ),
+            ).toMatchObject({ snapshot: { status: 'running' } });
             return;
           }
           if (outcome === 'late_grant_revoked') {

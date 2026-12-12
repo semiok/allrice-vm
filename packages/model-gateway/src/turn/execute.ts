@@ -198,6 +198,29 @@ function deniedByIdentityOrData(error: unknown): boolean {
   );
 }
 
+// Keep a domain error as the primary code, including when cleanup adds
+// an AggregateError. Never copy driver messages, SQL or arbitrary codes.
+function diagnosticSqlState(error: unknown) {
+  const seen = new Set<Error>();
+  const pending = [error];
+  while (pending.length) {
+    const current = pending.pop();
+    if (!(current instanceof Error) || seen.has(current)) continue;
+    seen.add(current);
+    const code = 'code' in current ? current.code : undefined;
+    if (
+      typeof code === 'string' &&
+      ((current instanceof postgres.PostgresError &&
+        /^[0-9A-Z]{5}$/.test(code)) ||
+        (current.name === 'PostgresError' && postgresDiagnosticCodes.has(code)))
+    )
+      return code;
+    if (current instanceof AggregateError)
+      for (const child of current.errors.toReversed()) pending.push(child);
+    pending.push(current.cause);
+  }
+}
+
 function diagnosticCode(error: unknown): string {
   const seen = new Set<Error>();
   let fallback = 'UNKNOWN';
@@ -286,9 +309,12 @@ export function createModelTurnHandler(
       if (diagnosed) return;
       diagnosed = true;
       try {
+        const code = diagnosticCode(error);
+        const sqlState = diagnosticSqlState(error);
         console.warn('[model-gateway] request checkpoint failed', {
           stage,
-          code: diagnosticCode(error),
+          code,
+          ...(sqlState && sqlState !== code && { sqlState }),
           errorName: diagnosticErrorName(error),
           ...(sealPhase && { sealPhase }),
           ...(callId && { callId }),

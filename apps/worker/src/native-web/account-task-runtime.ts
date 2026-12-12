@@ -213,8 +213,8 @@ export function createAccountTaskRuntime(input: {
       }
       signal.throwIfAborted();
     },
-    withHostWriter: (operation) =>
-      input.store.withWriter(input.host, ({ tx }) => operation(tx)),
+    withHostWriter: (operation, signal) =>
+      input.store.withModelIssueWriter(input.host, operation, signal),
   });
   const dispatcher = createEmployeeTaskDispatcher({
     ...input.ports,

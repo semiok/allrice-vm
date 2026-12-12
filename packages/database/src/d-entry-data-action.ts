@@ -1,7 +1,10 @@
 import { RuntimeTaskRefSchema } from '@allrice/contracts';
 import type { TransactionSql } from 'postgres';
 import type { DEntryToolOperationClaim } from './d-entry-tool-operation-claim.ts';
-import { withDEntryNativeToolCallAuthority } from './d-entry-tool-operation.ts';
+import {
+  lockDEntryToolHost,
+  type CurrentNativeToolCall,
+} from './d-entry-tool-operation.ts';
 import {
   RuntimePolicyError,
   runtimePolicyDigest,
@@ -34,10 +37,7 @@ export async function withDEntryDataAction<T>(
   tool: DEntryDataTool,
   execute: (
     task: ReturnType<typeof RuntimeTaskRefSchema.parse>,
-    source: Pick<
-      Parameters<Parameters<typeof withDEntryNativeToolCallAuthority>[4]>[0],
-      'skills' | 'readSkillAsset'
-    >,
+    source: Pick<CurrentNativeToolCall, 'skills' | 'readSkillAsset'>,
   ) => Promise<T>,
   waitForRun = false,
 ) {
@@ -51,6 +51,7 @@ export async function withDEntryDataAction<T>(
     claim.argumentsDigest !== runtimePolicyDigest(input.arguments)
   )
     throw denied();
+  const authorize = await lockDEntryToolHost(tx, claim);
   const [run] = await tx<{ execution_spec: unknown }[]>`
     select execution_spec from allrice_runs where id=${runId}
       and organization_id=${organizationId} and workspace_id=${workspaceId}
@@ -70,10 +71,8 @@ export async function withDEntryDataAction<T>(
       digest: runtimePolicyDigest(run.execution_spec),
     },
   });
-  return withDEntryNativeToolCallAuthority(
-    tx,
+  return authorize(
     task,
-    claim,
     input.requestId,
     async ({ signal: authority, skills, readSkillAsset }) => {
       const result = await execute(task, { skills, readSkillAsset });

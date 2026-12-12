@@ -33,7 +33,10 @@ import {
   reserveDEntryToolStorage,
   writeDEntryToolStorage,
 } from './d-entry-tool-storage.ts';
-import { withDEntryToolOperationPolicy } from './d-entry-tool-operation.ts';
+import {
+  lockDEntryToolHost,
+  withDEntryToolOperationPolicy,
+} from './d-entry-tool-operation.ts';
 import { registerDEntryToolExport } from './execution/tool-broker.ts';
 import { assertExplicitOutputParent } from './project-output-parent.ts';
 import { createRuntimeOperationLedger } from './runtime-ledger/ledger.ts';
@@ -269,6 +272,7 @@ export async function createDEntryReconciliationExport(
       },
     });
     await assertDEntryToolClaimWitness(tx, { task }, claim);
+    await lockDEntryToolHost(tx, claim);
     const budgets = await ensureRuntimeOperationRoot(
       ledger,
       task,

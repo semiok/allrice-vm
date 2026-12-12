@@ -15,6 +15,7 @@ import {
   describe,
   expect,
   it,
+  vi,
 } from 'vitest';
 import {
   PersonVmService,
@@ -297,7 +298,31 @@ suite('MET268 formal PG host with gateway HTTP/native composition', () => {
     const storeA = new PostgresPersonVmStore(openA);
     const storeB = new PostgresPersonVmStore(openB);
     const ports = harness(storeA); // Never the helper's default MemoryStore.
-    const vmA = new PersonVmService({ ...ports.options, store: storeA });
+    const cursor = { sourceId: 'upgrade', revision: 'idle' };
+    const vmA = new PersonVmService({
+      ...ports.options,
+      store: storeA,
+      upgradeActivity: {
+        async observe(binding, signal) {
+          const activity = await ports.runtime.activity(binding, signal);
+          return {
+            activity,
+            activeScheduleDeliveries: 0,
+            scheduleFingerprints: [],
+            coverage: {
+              state: 'sampled',
+              cursor,
+              from: activity.observedAt,
+              through: activity.observedAt,
+              idleSince: activity.observedAt,
+            },
+          };
+        },
+        assertSampleCurrent(_binding, observed) {
+          expect(observed).toEqual(cursor);
+        },
+      },
+    });
     const vmB = new PersonVmService({ ...ports.options, store: storeB });
     const rc = context();
     await vmA.prewarm(rc, { trigger: 'page' }, caller.signal);
@@ -371,6 +396,7 @@ suite('MET268 formal PG host with gateway HTTP/native composition', () => {
       provider: GatewayProvider,
       options: {
         second?: boolean;
+        prepare?: (signal: AbortSignal) => Promise<void>;
         route?: Pick<ModelCallBinding, 'provider' | 'model'>;
         nativeProof?: NativeLifecycleProof;
         confirmedNativeStop?: () => boolean;
@@ -403,7 +429,10 @@ suite('MET268 formal PG host with gateway HTTP/native composition', () => {
             return observedProvider.stream(...args);
           },
         },
-        admission: { boundary: trace.boundary, participant },
+        admission: {
+          boundary: options.prepare ? hostA : trace.boundary,
+          participant,
+        },
         authority: {
           async assertCall(value, signal) {
             signal.throwIfAborted();
@@ -448,9 +477,19 @@ suite('MET268 formal PG host with gateway HTTP/native composition', () => {
         calls.push(call);
         const handle = () =>
           gateway.handle(request, response, call, caller.signal);
-        const pending = options.nativeProof
-          ? options.nativeProof.runCall(call.native.callId, handle)
-          : handle();
+        const pending = options.prepare
+          ? hostA.withGatewayPreparation(
+              call.context,
+              {
+                binding,
+                request: caller.signal,
+                prepare: options.prepare,
+              },
+              handle,
+            )
+          : options.nativeProof
+            ? options.nativeProof.runCall(call.native.callId, handle)
+            : handle();
         handled.push(
           own(
             pending
@@ -1172,6 +1211,110 @@ suite('MET268 formal PG host with gateway HTTP/native composition', () => {
         active: 1,
         queued: 0,
       });
+    },
+  );
+
+  it.each(['rollback', 'ledger'] as const)(
+    'MET-305 joins a failed managed preparation (%s) and drains only after the live sibling finishes',
+    async (mode) => {
+      const f = await setup();
+      const db = sql('preparation');
+      const entered = latch(),
+        release = latch();
+      const active = caller.signal;
+      const sibling = await f.hostB.admit(
+        f.base.context,
+        f.binding,
+        { participant: 'gateway', operationId: randomUUID() },
+        active,
+      );
+      const running = own(
+        f.hostB.activate(
+          sibling,
+          async () => {
+            entered.resolve();
+            await release.promise;
+          },
+          active,
+        ),
+      );
+      await Promise.race([entered.promise, running]);
+      const up = await upstreamFixture();
+      closers.push(() => up.close());
+      const native = await nativeProviderFixture(up.url);
+      closers.push(() => native.close());
+      const prepare = vi.fn(async () => {
+        expect(await f.peer.observe(f.binding, active)).toMatchObject({
+          active: 1,
+          queued: 1,
+        });
+        try {
+          await db.begin(async (tx) => {
+            await tx`do $$ begin raise exception 'private SQL detail' using errcode='55P03'; end $$`;
+          });
+        } catch (error) {
+          if (mode === 'rollback') throw error;
+          throw new ModelGatewayError('LEDGER_UNAVAILABLE', {
+            cause: new AggregateError([error], 'private preparation failure'),
+          });
+        }
+      });
+      const mounted = await f.mount(native.provider, {
+        route: native.route,
+        prepare,
+      });
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const drain = () =>
+        f.vmA.stopRunningForUpgrade(
+          f.binding,
+          randomUUID(),
+          active,
+          async () => {},
+          async () => ({
+            nextWakeAt: null,
+            scheduleFingerprints: [],
+            dispatch: (signal, stop) => stop(signal),
+          }),
+        );
+      let reopen: (() => void) | undefined;
+      try {
+        const response = await mounted.post();
+        await mounted.join();
+        expect(response.status).toBe(503);
+        expect(JSON.stringify(response)).not.toContain('55P03');
+        expect(JSON.stringify(response)).not.toContain('private');
+        expect(warn).toHaveBeenCalledWith(
+          '[model-gateway] request checkpoint failed',
+          expect.objectContaining({
+            stage: 'gateway-admission',
+            code: 'LEDGER_UNAVAILABLE',
+            sqlState: '55P03',
+          }),
+        );
+        expect(prepare).toHaveBeenCalledOnce();
+        expect(mounted.starts).toBe(0);
+        expect(up.requests).toHaveLength(0);
+        expect(f.claims).toHaveLength(0);
+        expect(await f.slots()).toBe(0);
+        expect(await f.peer.observe(f.binding, active)).toMatchObject({
+          active: 1,
+          queued: 0,
+        });
+        reopen = f.vmA.fenceWorkerStartup();
+        await expect(drain()).rejects.toMatchObject({ code: 'VM_ACTIVE' });
+        expect(f.ports.log).not.toContain('native:stop');
+        release.resolve();
+        await running;
+        await f.hostB.finish(sibling);
+        await drain();
+        expect(f.ports.states.get(f.binding.vmId)).toBe('stopped');
+      } finally {
+        reopen?.();
+        warn.mockRestore();
+        release.resolve();
+        await running;
+        await f.hostB.finish(sibling);
+      }
     },
   );
 

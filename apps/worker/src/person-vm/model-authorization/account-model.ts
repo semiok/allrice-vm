@@ -1667,7 +1667,8 @@ export function createProductionAccountModel(
         },
       }),
       assertHostCurrent: assertAdmission,
-      withHostWriter: (write) => store.withWriter(key, ({ tx }) => write(tx)),
+      withHostWriter: (write, signal) =>
+        store.withModelIssueWriter(key, write, signal),
       proof: {
         async assertSource(
           actual,

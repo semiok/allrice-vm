@@ -3204,6 +3204,54 @@ suite(
       expect(await counts(h.rc.actor.id)).toEqual([]);
     });
 
+    it('MET-305 retries only the joined managed queue deletion on its original host', async () => {
+      const h = await setup();
+      const live = await permit(h, 'gateway');
+      const failure = Error('preparation rolled back');
+      const queued = await h.host.withGatewayPreparation(
+        h.rc,
+        {
+          binding: h.binding,
+          request: signal(),
+          async prepare() {
+            throw failure;
+          },
+        },
+        () => permit(h, 'gateway'),
+      );
+      const outcome = await h.host.queued(
+        queued,
+        async (active) =>
+          h.host
+            .prepareGatewayStream(queued, active)
+            .catch((error: unknown) => ({ error })),
+        signal(),
+      );
+      expect(outcome).toEqual({ error: failure });
+      await db.unsafe(
+        "create function fixture_block_delete() returns trigger language plpgsql as $$ begin raise exception 'fixture release rejected'; end; $$",
+      );
+      await db.unsafe(
+        'create trigger fixture_block_delete before delete on person_vm_admission_permits for each row execute function fixture_block_delete()',
+      );
+      await expect(h.host.finish(queued)).rejects.toThrow(
+        'fixture release rejected',
+      );
+      await db.unsafe(
+        'drop trigger fixture_block_delete on person_vm_admission_permits',
+      );
+      await h.peer.recoverJoinedPermits(h.binding.personId, signal());
+      expect(await counts(h.binding.personId)).toEqual([
+        { count: 2, disposition: 'queued' },
+      ]);
+      await h.host.recoverJoinedPermits(h.binding.personId, signal(), true);
+      expect(
+        await db`select permit_id from person_vm_admission_permits where person_id=${h.binding.personId}`,
+      ).toEqual([{ permit_id: live.permitId }]);
+      await h.host.finish(live);
+      expect(await counts(h.binding.personId)).toEqual([]);
+    });
+
     it('releases a joined public transfer after a temporary finish write failure', async () => {
       const h = await setup();
       await db.unsafe(

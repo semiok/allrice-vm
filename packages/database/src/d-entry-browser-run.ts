@@ -39,7 +39,10 @@ import {
   assertDEntryToolClaimWitness,
   type DEntryToolOperationClaim,
 } from './d-entry-tool-operation-claim.ts';
-import { withDEntryToolOperationPolicy } from './d-entry-tool-operation.ts';
+import {
+  lockDEntryToolHost,
+  withDEntryToolOperationPolicy,
+} from './d-entry-tool-operation.ts';
 import {
   withDEntryDataAction,
   type DEntryDataAction,
@@ -563,6 +566,7 @@ export async function createDEntryBrowserRun(
         digest: digest(proof),
       },
     });
+    await lockDEntryToolHost(tx, claim);
     const budgets = await ensureRuntimeOperationRoot(
       ledger,
       task,

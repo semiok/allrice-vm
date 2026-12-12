@@ -643,18 +643,31 @@ export function createRuntimeOperationLedger(options: {
       )
         throw new RuntimeLedgerError('scope_mismatch');
     }
-    await assertRun(tx, row.snapshot.binding.task, true);
+    // A5 has one root Run. Its policy locks VM -> Host -> Run; doing
+    // either ledger Run check first would invert the model writer order.
+    const { binding } = row.snapshot;
+    const a5 = binding.policy.source === 'd-entry-a5';
+    if (!a5) await assertRun(tx, binding.task, true);
     const decision = await options.admission({
       transaction: tx,
       binding: row.snapshot.binding,
       phase,
       now: at,
     });
+    if (a5) await assertRun(tx, binding.task, true);
     // Admission locks policy controls before target authority. Health refresh
     // uses the same order; taking the target first deadlocks a live heartbeat.
     await assertTarget(tx, row.snapshot);
     if (decision?.status === 'waiting_user')
       throw new RuntimeLedgerError('unavailable');
+  }
+
+  async function assertAdmissionRoot(tx: Tx, root: RootRow, row: OperationRow) {
+    if (row.snapshot.binding.policy.source !== 'd-entry-a5')
+      return assertRun(tx, root.task, true);
+    if (root.task.runId !== row.snapshot.binding.task.runId)
+      throw new RuntimeLedgerError('scope_mismatch');
+    // The locked Run check follows Host admission in admit().
   }
 
   async function dispatchLocked(
@@ -667,7 +680,7 @@ export function createRuntimeOperationLedger(options: {
   ) {
     const at = await now(tx);
     ensureRootAdmits(root, at);
-    await assertRun(tx, root.task, true);
+    await assertAdmissionRoot(tx, root, row);
     if (row.snapshot.status === 'dispatched' && recoverLeaseToken) {
       const token = UuidSchema.parse(recoverLeaseToken(row.snapshot.binding));
       if (
@@ -982,6 +995,8 @@ export function createRuntimeOperationLedger(options: {
         }
         const at = await now(tx);
         ensureRootAdmits(root, at);
+        // A5 creators pin the exact Host before registering the root
+        // on this same transaction (and before the Run sequence lock).
         await assertRun(tx, root.task, true);
         await assertRun(tx, snapshot.binding.task, true);
         if (input.dEntrySource) {
@@ -1606,7 +1621,7 @@ export function createRuntimeOperationLedger(options: {
           throw new RuntimeLedgerError('lease_lost');
         const at = await now(tx);
         ensureRootAdmits(root, at);
-        await assertRun(tx, root.task, true);
+        await assertAdmissionRoot(tx, root, row);
         if (
           !row.lease_expires_at ||
           row.lease_expires_at <= at ||
@@ -1645,7 +1660,7 @@ export function createRuntimeOperationLedger(options: {
         verifyLease(row, input.leaseToken);
         const at = await now(tx);
         ensureRootAdmits(root, at);
-        await assertRun(tx, root.task, true);
+        await assertAdmissionRoot(tx, root, row);
         if (
           !row.lease_expires_at ||
           row.lease_expires_at <= at ||
@@ -1698,7 +1713,7 @@ export function createRuntimeOperationLedger(options: {
           throw new RuntimeLedgerError('lease_lost');
         const at = await now(tx);
         ensureRootAdmits(root, at);
-        await assertRun(tx, root.task, true);
+        await assertAdmissionRoot(tx, root, row);
         if (
           row.snapshot.status !== 'running' ||
           !row.lease_expires_at ||
