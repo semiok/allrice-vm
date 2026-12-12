@@ -51,44 +51,49 @@ export type LinuxEmployeeMount = Readonly<{
 }>;
 type Mount = LinuxEmployeeMount;
 
+export function parseLinuxEmployeeMounts(mountinfo: string): readonly Mount[] {
+  const trimmed = mountinfo.trim();
+  if (!trimmed) denyLinuxEmployee('mount table');
+  return trimmed.split('\n').map((line) => {
+    const parts = line.split(' - ');
+    if (parts.length !== 2) denyLinuxEmployee('mount table');
+    const [local, backing] = parts;
+    const [, , device, root, target, options] = local!.split(' ');
+    const [format, source, superOptions] = backing!.split(' ');
+    if (
+      !device ||
+      !root ||
+      !target ||
+      !options ||
+      !format ||
+      !source ||
+      !superOptions
+    )
+      denyLinuxEmployee('mount table');
+    const decode = (value: string) =>
+      value.replace(/\\([0-7]{3})/g, (_, octal: string) =>
+        String.fromCharCode(parseInt(octal, 8)),
+      );
+    const localFlags = options.split(',');
+    const superFlags = superOptions.split(',');
+    return {
+      target: decode(target),
+      root: decode(root),
+      device,
+      ro: localFlags.includes('ro') && !localFlags.includes('rw'),
+      noexec: localFlags.includes('noexec'),
+      nosuid: localFlags.includes('nosuid'),
+      nodev: localFlags.includes('nodev'),
+      format,
+      source,
+      superRo: superFlags.includes('ro') && !superFlags.includes('rw'),
+      superNoexec: superFlags.includes('noexec'),
+    };
+  });
+}
+
 export function linuxEmployeeMounts(): readonly Mount[] {
-  return readFileSync('/proc/self/mountinfo', 'utf8')
-    .trim()
-    .split('\n')
-    .map((line) => {
-      const [local, backing] = line.split(' - ');
-      const [, , device, root, target, options] = local!.split(' ');
-      const [format, source, superOptions] = backing?.split(' ') ?? [];
-      if (
-        !device ||
-        !root ||
-        !target ||
-        !options ||
-        !format ||
-        !source ||
-        !superOptions
-      )
-        denyLinuxEmployee('mount table');
-      const decode = (value: string) =>
-        value.replace(/\\([0-7]{3})/g, (_, octal: string) =>
-          String.fromCharCode(parseInt(octal, 8)),
-        );
-      const localFlags = options.split(',');
-      const superFlags = superOptions.split(',');
-      return {
-        target: decode(target),
-        root: decode(root),
-        device,
-        ro: localFlags.includes('ro') && !localFlags.includes('rw'),
-        noexec: localFlags.includes('noexec'),
-        nosuid: localFlags.includes('nosuid'),
-        nodev: localFlags.includes('nodev'),
-        format,
-        source,
-        superRo: superFlags.includes('ro') && !superFlags.includes('rw'),
-        superNoexec: superFlags.includes('noexec'),
-      };
-    });
+  return parseLinuxEmployeeMounts(readFileSync('/proc/self/mountinfo', 'utf8'));
 }
 
 export function noLinuxEmployeeMountsBelow(
@@ -527,7 +532,12 @@ export function linuxEmployeeIndustryVolumeMounts(
   const seenDevices = new Set<string>();
   const reservedDevices = new Set(
     mounts
-      .filter(({ target }) => target === '/' || target === '/work')
+      .filter(
+        ({ target }) =>
+          !INDUSTRY_VOLUME_ROOT_ENTRIES.some(([, root]) =>
+            inside(root, target),
+          ),
+      )
       .map(({ device }) => device),
   );
   const targets: string[] = [];

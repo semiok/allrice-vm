@@ -31,6 +31,7 @@ import {
 } from '@allrice/egress-gateway';
 import {
   createLinkedAbortSignal,
+  PersonVmError,
   sameVmBinding,
   withLinkedAbortSignal,
   type LinkedAbortSignal,
@@ -360,6 +361,33 @@ export interface CreateHostMaterialsProjectProxyOptions {
   readonly now?: () => number;
 }
 
+function isAuthorizationDenialError(error: unknown, depth = 0): boolean {
+  if (depth > 4 || !error) return false;
+  if (
+    error instanceof EgressError &&
+    (error.code === 'DENIED' || error.code === 'STALE_BINDING')
+  )
+    return true;
+  if (error instanceof PersonVmError && error.code === 'AUTHORIZATION_DENIED')
+    return true;
+  if (
+    error instanceof DataAccessError &&
+    (error.code === 'authorization_denied' ||
+      error.code === 'authentication_required' ||
+      error.code === 'not_found')
+  )
+    return true;
+  if (
+    error instanceof Error &&
+    error.message === 'PRINCIPAL_EMPLOYEE_SESSION_DENIED'
+  )
+    return true;
+  if (error instanceof Error && 'cause' in error && error.cause !== undefined) {
+    return isAuthorizationDenialError(error.cause, depth + 1);
+  }
+  return false;
+}
+
 function defaultEmitMpMetric(event: MaterialsProjectProxyMetricEvent): void {
   console.info('[science.mp_proxy.request]', event);
 }
@@ -477,6 +505,7 @@ export function createHostMaterialsProjectProxy(
                 ]);
                 let delivered = false;
                 let metricEmitted = false;
+                let renewalDenied = false;
                 const emitDeniedOnce = () => {
                   if (metricEmitted) return;
                   metricEmitted = true;
@@ -762,7 +791,16 @@ export function createHostMaterialsProjectProxy(
                     await searchWhileAuthorized(
                       executeAndDeliver,
                       current,
-                      assertCurrent,
+                      async (renewSignal) => {
+                        try {
+                          await assertCurrent(renewSignal);
+                        } catch (error) {
+                          if (isAuthorizationDenialError(error)) {
+                            renewalDenied = true;
+                          }
+                          throw error;
+                        }
+                      },
                       checkedAt,
                     );
                   } else {
@@ -771,12 +809,8 @@ export function createHostMaterialsProjectProxy(
                   return { ok: true as const };
                 } catch (error) {
                   if (delivered) return { ok: true as const };
-                  if (
-                    !metricEmitted &&
-                    error instanceof EgressError &&
-                    error.code === 'DENIED'
-                  ) {
-                    emitDeniedMetric();
+                  if (renewalDenied || isAuthorizationDenialError(error)) {
+                    emitDeniedOnce();
                   }
                   return { ok: false as const, error };
                 }

@@ -3985,3 +3985,582 @@ it('keeps present guard supervision alive across tools/execute -> tools/post-exe
     await ctx.fiber.dispose();
   }
 });
+
+it('synchronously aborts parked present offers and awaits in-flight supervision renewal on ctx.fiber.dispose()', async () => {
+  const ctx = new Context();
+  await ctx.plugin(SystemPrompt, {});
+  await ctx.plugin(ToolRuntime, {});
+  ctx.provide('sessionProjections', {
+    register: () => () => {},
+    stateOf: () => ({ openTurnStartSeq: 1, lastTurn: 1 }),
+  } as unknown as Context['sessionProjections']);
+  const lifetime = new AbortController();
+  const employeeInstanceId = randomUUID();
+  const nativeSessionId = randomUUID();
+  const cwd = `/work/employees/${employeeInstanceId}`;
+  const filePath = `${cwd}/dispose-report.md`;
+  const binding = {
+    organizationId: randomUUID(),
+    personId: randomUUID(),
+    vmId: randomUUID(),
+    threadId: randomUUID(),
+    workspaceId: randomUUID(),
+    employeeInstanceId,
+    nativeWorkspaceId: randomUUID(),
+    nativeSessionId,
+    parentNativeSessionId: null,
+    cwd,
+    preset: {
+      employeeRevision: 1,
+      employeeVersionId: randomUUID(),
+      agentPreset: 'fixture-preset',
+    },
+  } satisfies DEntryEmployeeSessionBinding;
+  const session = {
+    id: nativeSessionId as SessionId,
+    header: { id: nativeSessionId, cwd },
+    append: vi.fn(),
+  };
+  const agent = {
+    id: nativeSessionId as SessionId,
+    options: {},
+    session,
+  } as unknown as Agent;
+  ctx.provide('shellEnv', { collect: () => ({}) });
+  ctx.provide('workingDirectory', {
+    ensure: async () => cwd,
+  } as unknown as Context['workingDirectory']);
+  ctx.provide('sandboxPolicy', {
+    resolve: () => ({ mode: 'workspace-write' }),
+  });
+  ctx.provide('userQuestions', {
+    ask: vi.fn(),
+    askTimed: vi.fn(),
+  } as unknown as Context['userQuestions']);
+  ctx.provide(
+    'agents',
+    new Map([[session.id, agent]]) as unknown as Context['agents'],
+  );
+  ctx.provide('fs', {
+    lstat: async () => ({ type: 'file' }),
+    resolve: async (p: string) => (p.startsWith('/') ? p : `${cwd}/${p}`),
+    stat: async () => ({ type: 'file', version: 'v1' }),
+    processPath: (p: string) => p,
+  } as unknown as Context['fs']);
+  await ctx.plugin(SkillRegistry, {});
+
+  const sessionRevoked = new AbortController();
+  let renewalStartedResolve!: () => void;
+  const renewalStarted = new Promise<void>((resolve) => {
+    renewalStartedResolve = resolve;
+  });
+  let releaseRenewal!: () => void;
+  const renewalGate = new Promise<void>((resolve) => {
+    releaseRenewal = resolve;
+  });
+  let readCalls = 0;
+  const readCurrent = vi.fn(async (_current: Agent, signal: AbortSignal) => {
+    signal.throwIfAborted();
+    readCalls += 1;
+    // Calls 1 & 2 happen inside tools/execute (pre-dispatch and post-dispatch);
+    // call 3 is the first 1s superviseToolAuthority renewal tick during post-execute.
+    if (readCalls === 3) {
+      renewalStartedResolve();
+      await renewalGate;
+    }
+    return { binding, revoked: sessionRevoked.signal };
+  });
+
+  const modules = await loadAccountEmployeeToolModules(import.meta.filename);
+  await ctx.plugin({
+    inject: ['tools'],
+    async apply(scope) {
+      await installAccountEmployeeTools(scope, {
+        modules,
+        linux: { run: vi.fn() },
+        writes: {
+          register: vi.fn(async () => {}),
+          finish: vi.fn(async () => {}),
+        },
+        plugins: [
+          { name: '@deepseek-ai/dsh-tool-bash' },
+          {
+            name: '@deepseek-ai/dsh-tool-todo',
+            config: { allowParallelInProgress: true },
+          },
+          { name: '@deepseek-ai/dsh-tool-schedule' },
+          { name: '@deepseek-ai/dsh-tool-skill' },
+          { name: '@deepseek-ai/dsh-tool-present', config: { maxFiles: 4 } },
+        ],
+        lifetime: lifetime.signal,
+        readCurrent,
+      });
+    },
+  });
+
+  const executing = new Map<symbol, AbortSignal>();
+  let parkedSignal: AbortSignal | undefined;
+  let parkedStartedResolve!: () => void;
+  const parkedStarted = new Promise<void>((resolve) => {
+    parkedStartedResolve = resolve;
+  });
+
+  ctx.on('tools/execute', async (exec, next) => {
+    if (exec.name !== 'present') return next();
+    executing.set(exec.token, exec.signal);
+    return next();
+  });
+  ctx.on('tools/post-execute', async (exec, _result, next) => {
+    if (exec.name !== 'present') return next();
+    const signal = executing.get(exec.token)!;
+    executing.delete(exec.token);
+    const selected = await next();
+    if (selected.kind !== 'accept') return selected;
+    parkedSignal = signal;
+    parkedStartedResolve();
+    await new Promise<void>((resolve) => {
+      if (signal.aborted) {
+        resolve();
+        return;
+      }
+      signal.addEventListener('abort', () => resolve(), { once: true });
+    });
+    return {
+      kind: 'block' as const,
+      feedback: [{ type: 'text' as const, text: 'aborted on dispose' }],
+    };
+  });
+
+  const execPromise = ctx.tools.execute({
+    name: 'present',
+    arguments: { files: [{ path: filePath }] },
+    callId: ToolCallId('present-dispose-1'),
+    agent,
+    signal: lifetime.signal,
+  });
+
+  await parkedStarted;
+  expect(parkedSignal?.aborted).toBe(false);
+  await renewalStarted;
+  expect(parkedSignal?.aborted).toBe(false);
+
+  let disposeSettled = false;
+  const disposePromise = ctx.fiber.dispose().then(() => {
+    disposeSettled = true;
+  });
+  // Once Cordis invokes the effect disposer, retiring MUST abort immediately
+  // before handoff.supervision settles, while dispose() stays pending until
+  // the in-flight readCurrent renewal completes.
+  await vi.waitFor(() => expect(parkedSignal?.aborted).toBe(true));
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  expect(disposeSettled).toBe(false);
+
+  releaseRenewal();
+  await disposePromise;
+  expect(disposeSettled).toBe(true);
+  const result = await execPromise;
+  expect(result.isError).toBe(true);
+  expect(session.append).not.toHaveBeenCalled();
+  lifetime.abort();
+});
+
+it('cleans up abandoned present post-execute handoffs on agent/disposed and turn abort without leaking supervision polling', async () => {
+  const ctx = new Context();
+  await ctx.plugin(SystemPrompt, {});
+  await ctx.plugin(ToolRuntime, {});
+  ctx.provide('sessionProjections', {
+    register: () => () => {},
+    stateOf: () => ({ openTurnStartSeq: 1, lastTurn: 1 }),
+  } as unknown as Context['sessionProjections']);
+  const lifetime = new AbortController();
+  const employeeInstanceId = randomUUID();
+  const nativeSessionId = randomUUID();
+  const cwd = `/work/employees/${employeeInstanceId}`;
+  const filePath = `${cwd}/abandoned.md`;
+  const binding = {
+    organizationId: randomUUID(),
+    personId: randomUUID(),
+    vmId: randomUUID(),
+    threadId: randomUUID(),
+    workspaceId: randomUUID(),
+    employeeInstanceId,
+    nativeWorkspaceId: randomUUID(),
+    nativeSessionId,
+    parentNativeSessionId: null,
+    cwd,
+    preset: {
+      employeeRevision: 1,
+      employeeVersionId: randomUUID(),
+      agentPreset: 'fixture-preset',
+    },
+  } satisfies DEntryEmployeeSessionBinding;
+  const session = {
+    id: nativeSessionId as SessionId,
+    header: { id: nativeSessionId, cwd },
+    append: vi.fn(),
+  };
+  const agent = {
+    id: nativeSessionId as SessionId,
+    options: {},
+    session,
+  } as unknown as Agent;
+  ctx.provide('shellEnv', { collect: () => ({}) });
+  ctx.provide('workingDirectory', {
+    ensure: async () => cwd,
+  } as unknown as Context['workingDirectory']);
+  ctx.provide('sandboxPolicy', {
+    resolve: () => ({ mode: 'workspace-write' }),
+  });
+  ctx.provide('userQuestions', {
+    ask: vi.fn(),
+    askTimed: vi.fn(),
+  } as unknown as Context['userQuestions']);
+  ctx.provide(
+    'agents',
+    new Map([[session.id, agent]]) as unknown as Context['agents'],
+  );
+  ctx.provide('fs', {
+    lstat: async () => ({ type: 'file' }),
+    resolve: async (p: string) => (p.startsWith('/') ? p : `${cwd}/${p}`),
+    stat: async () => ({ type: 'file', version: 'v1' }),
+    processPath: (p: string) => p,
+  } as unknown as Context['fs']);
+  await ctx.plugin(SkillRegistry, {});
+
+  const sessionRevoked = new AbortController();
+  const readCurrent = vi.fn(async (_current: Agent, signal: AbortSignal) => {
+    signal.throwIfAborted();
+    return { binding, revoked: sessionRevoked.signal };
+  });
+
+  const modules = await loadAccountEmployeeToolModules(import.meta.filename);
+  await ctx.plugin({
+    inject: ['tools'],
+    async apply(scope) {
+      await installAccountEmployeeTools(scope, {
+        modules,
+        linux: { run: vi.fn() },
+        writes: {
+          register: vi.fn(async () => {}),
+          finish: vi.fn(async () => {}),
+        },
+        plugins: [
+          { name: '@deepseek-ai/dsh-tool-bash' },
+          {
+            name: '@deepseek-ai/dsh-tool-todo',
+            config: { allowParallelInProgress: true },
+          },
+          { name: '@deepseek-ai/dsh-tool-schedule' },
+          { name: '@deepseek-ai/dsh-tool-skill' },
+          { name: '@deepseek-ai/dsh-tool-present', config: { maxFiles: 4 } },
+        ],
+        lifetime: lifetime.signal,
+        readCurrent,
+      });
+    },
+  });
+
+  const observedSignals = new Map<symbol, AbortSignal>();
+  ctx.on('tools/execute', async (exec, next) => {
+    if (exec.name === 'present') {
+      observedSignals.set(exec.token, exec.signal);
+    }
+    return next();
+  });
+
+  try {
+    // Simulate DSH runGroup abandoning execution between tools/execute and
+    // tools/post-execute (neither tools/post-execute nor tools/result fires).
+    const tokenDisposed = Symbol('abandoned-agent-disposed');
+    await ctx.waterfall(
+      'tools/execute',
+      {
+        token: tokenDisposed,
+        name: 'present',
+        arguments: { files: [{ path: filePath }] },
+        callId: ToolCallId('present-abandoned-dispose'),
+        agent,
+        signal: lifetime.signal,
+      } as never,
+      async () => ({
+        isError: false,
+        content: [],
+        value: { turn: 1, files: [filePath] },
+      }),
+    );
+    const disposedSignal = observedSignals.get(tokenDisposed);
+    expect(disposedSignal?.aborted).toBe(false);
+    ctx.emit('agent/disposed', { agent } as never);
+    expect(disposedSignal?.aborted).toBe(true);
+
+    // Simulate turn-signal abort between tools/execute and tools/post-execute.
+    const tokenAborted = Symbol('abandoned-turn-abort');
+    const turnAbort = new AbortController();
+    await ctx.waterfall(
+      'tools/execute',
+      {
+        token: tokenAborted,
+        name: 'present',
+        arguments: { files: [{ path: filePath }] },
+        callId: ToolCallId('present-abandoned-abort'),
+        agent,
+        signal: turnAbort.signal,
+      } as never,
+      async () => ({
+        isError: false,
+        content: [],
+        value: { turn: 1, files: [filePath] },
+      }),
+    );
+    const abortedSignal = observedSignals.get(tokenAborted);
+    expect(abortedSignal?.aborted).toBe(false);
+    turnAbort.abort(Error('step cancelled'));
+    expect(abortedSignal?.aborted).toBe(true);
+
+    // Wait past the 1s superviseToolAuthority renewal window and assert 0 leaked polls.
+    const callsAfterCleanup = readCurrent.mock.calls.length;
+    await new Promise((resolve) => setTimeout(resolve, 1_200));
+    expect(readCurrent.mock.calls.length).toBe(callsAfterCleanup);
+  } finally {
+    lifetime.abort();
+    await ctx.fiber.dispose();
+  }
+});
+
+it('isolates concurrent present calls across two employees and keeps slow present handoffs alive across renewal ticks while aborting failed renewals', async () => {
+  const ctx = new Context();
+  await ctx.plugin(SystemPrompt, {});
+  await ctx.plugin(ToolRuntime, {});
+  ctx.provide('sessionProjections', {
+    register: () => () => {},
+    stateOf: () => ({ openTurnStartSeq: 1, lastTurn: 1 }),
+  } as unknown as Context['sessionProjections']);
+  const lifetime = new AbortController();
+  const orgId = randomUUID();
+  const personId = randomUUID();
+  const vmId = randomUUID();
+  const workspaceId = randomUUID();
+
+  const makeEmployee = (label: string) => {
+    const employeeInstanceId = randomUUID();
+    const nativeSessionId = randomUUID();
+    const cwd = `/work/employees/${employeeInstanceId}`;
+    const binding = {
+      organizationId: orgId,
+      personId,
+      vmId,
+      threadId: randomUUID(),
+      workspaceId,
+      employeeInstanceId,
+      nativeWorkspaceId: randomUUID(),
+      nativeSessionId,
+      parentNativeSessionId: null,
+      cwd,
+      preset: {
+        employeeRevision: 1,
+        employeeVersionId: randomUUID(),
+        agentPreset: `preset-${label}`,
+      },
+    } satisfies DEntryEmployeeSessionBinding;
+    const appended: Array<{ type: string; data: unknown }> = [];
+    const session = {
+      id: nativeSessionId as SessionId,
+      header: { id: nativeSessionId, cwd },
+      append: vi.fn((type: string, data: unknown) => {
+        appended.push({ type, data });
+      }),
+    };
+    const agent = {
+      id: nativeSessionId as SessionId,
+      options: {},
+      session,
+    } as unknown as Agent;
+    return {
+      binding,
+      cwd,
+      filePath: `${cwd}/${label}.md`,
+      session,
+      agent,
+      appended,
+      revoked: new AbortController(),
+    };
+  };
+
+  const empA = makeEmployee('emp-a');
+  const empB = makeEmployee('emp-b');
+  ctx.provide('shellEnv', { collect: () => ({}) });
+  ctx.provide('workingDirectory', {
+    ensure: async (current: Agent) =>
+      current === empA.agent ? empA.cwd : empB.cwd,
+  } as unknown as Context['workingDirectory']);
+  ctx.provide('sandboxPolicy', {
+    resolve: () => ({ mode: 'workspace-write' }),
+  });
+  ctx.provide('userQuestions', {
+    ask: vi.fn(),
+    askTimed: vi.fn(),
+  } as unknown as Context['userQuestions']);
+  ctx.provide(
+    'agents',
+    new Map([
+      [empA.session.id, empA.agent],
+      [empB.session.id, empB.agent],
+    ]) as unknown as Context['agents'],
+  );
+  ctx.provide('fs', {
+    lstat: async () => ({ type: 'file' }),
+    resolve: async (p: string) => p,
+    stat: async () => ({ type: 'file', version: 'v1' }),
+    processPath: (p: string) => p,
+  } as unknown as Context['fs']);
+  await ctx.plugin(SkillRegistry, {});
+
+  let empBRenewalCalls = 0;
+  let failEmpBRenewal = false;
+  const readCurrent = vi.fn(async (current: Agent, signal: AbortSignal) => {
+    signal.throwIfAborted();
+    if (current === empA.agent) {
+      return { binding: empA.binding, revoked: empA.revoked.signal };
+    }
+    if (current === empB.agent) {
+      empBRenewalCalls += 1;
+      if (failEmpBRenewal && empBRenewalCalls >= 3) {
+        throw Error('empB authority revoked on renewal');
+      }
+      return { binding: empB.binding, revoked: empB.revoked.signal };
+    }
+    throw Error('Foreign employee');
+  });
+
+  const modules = await loadAccountEmployeeToolModules(import.meta.filename);
+  await ctx.plugin({
+    inject: ['tools'],
+    async apply(scope) {
+      await installAccountEmployeeTools(scope, {
+        modules,
+        linux: { run: vi.fn() },
+        writes: {
+          register: vi.fn(async () => {}),
+          finish: vi.fn(async () => {}),
+        },
+        plugins: [
+          { name: '@deepseek-ai/dsh-tool-bash' },
+          {
+            name: '@deepseek-ai/dsh-tool-todo',
+            config: { allowParallelInProgress: true },
+          },
+          { name: '@deepseek-ai/dsh-tool-schedule' },
+          { name: '@deepseek-ai/dsh-tool-skill' },
+          { name: '@deepseek-ai/dsh-tool-present', config: { maxFiles: 4 } },
+        ],
+        lifetime: lifetime.signal,
+        readCurrent,
+      });
+    },
+  });
+
+  const executing = new Map<symbol, AbortSignal>();
+  const parked = new Map<
+    string,
+    {
+      signal: AbortSignal;
+      resolve: (outcome: { kind: 'ack' } | null) => void;
+    }
+  >();
+
+  ctx.on('tools/execute', async (exec, next) => {
+    if (exec.name !== 'present') return next();
+    executing.set(exec.token, exec.signal);
+    return next();
+  });
+  ctx.on('tools/post-execute', async (exec, result, next) => {
+    if (exec.name !== 'present') return next();
+    const signal = executing.get(exec.token);
+    executing.delete(exec.token);
+    if (result.isError) return next();
+    if (!signal || signal.aborted) {
+      return {
+        kind: 'block' as const,
+        feedback: [{ type: 'text' as const, text: 'aborted' }],
+      };
+    }
+    const selected = await next();
+    if (selected.kind !== 'accept') return selected;
+    const saved = await new Promise<{ kind: 'ack' } | null>((resolve) => {
+      const done = (outcome: { kind: 'ack' } | null) => {
+        parked.delete(String(exec.callId));
+        signal.removeEventListener('abort', onAbort);
+        resolve(outcome);
+      };
+      const onAbort = () => done(null);
+      parked.set(String(exec.callId), { signal, resolve: done });
+      signal.addEventListener('abort', onAbort, { once: true });
+      if (signal.aborted) onAbort();
+    });
+    if (signal.aborted || saved?.kind !== 'ack') {
+      return {
+        kind: 'block' as const,
+        feedback: [{ type: 'text' as const, text: 'aborted' }],
+      };
+    }
+    return selected;
+  });
+
+  try {
+    // 1. Two employees present concurrently; revoking empA must not disturb empB.
+    const presentA = ctx.tools.execute({
+      name: 'present',
+      arguments: { files: [{ path: empA.filePath }] },
+      callId: ToolCallId('concurrent-a'),
+      agent: empA.agent,
+      signal: lifetime.signal,
+    });
+    const presentB = ctx.tools.execute({
+      name: 'present',
+      arguments: { files: [{ path: empB.filePath }] },
+      callId: ToolCallId('concurrent-b'),
+      agent: empB.agent,
+      signal: lifetime.signal,
+    });
+
+    await vi.waitFor(() => {
+      expect(parked.has('concurrent-a')).toBe(true);
+      expect(parked.has('concurrent-b')).toBe(true);
+    });
+    const callsBeforeRenewal = empBRenewalCalls;
+
+    empA.revoked.abort(Error('empA revoked'));
+    const resultA = await presentA;
+    expect(resultA.isError).toBe(true);
+    expect(empA.appended).toHaveLength(0);
+    expect(parked.get('concurrent-b')?.signal.aborted).toBe(false);
+
+    // 2. Slow present for empB survives a real >1s superviseToolAuthority renewal tick and succeeds.
+    await vi.waitFor(
+      () => expect(empBRenewalCalls).toBeGreaterThan(callsBeforeRenewal),
+      { timeout: 2_500 },
+    );
+    expect(parked.get('concurrent-b')?.signal.aborted).toBe(false);
+    parked.get('concurrent-b')!.resolve({ kind: 'ack' });
+    const resultB = await presentB;
+    expect(resultB.isError).toBe(false);
+    expect(empB.appended).toHaveLength(1);
+
+    // 3. When a renewal tick rejects mid-delivery, the parked present aborts promptly with 0 deliverables.
+    empBRenewalCalls = 0;
+    failEmpBRenewal = true;
+    const presentBFail = ctx.tools.execute({
+      name: 'present',
+      arguments: { files: [{ path: empB.filePath }] },
+      callId: ToolCallId('renewal-fail-b'),
+      agent: empB.agent,
+      signal: lifetime.signal,
+    });
+    const resultBFail = await presentBFail;
+    expect(resultBFail.isError).toBe(true);
+    expect(empB.appended).toHaveLength(1);
+  } finally {
+    lifetime.abort();
+    await ctx.fiber.dispose();
+  }
+});

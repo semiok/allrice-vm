@@ -1,20 +1,57 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  realpath,
+  rm,
+  stat,
+  writeFile,
+} from 'node:fs/promises';
+import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { MATERIALS_SCIENCE_PACK_ID } from '@allrice/contracts';
+import {
+  MATERIALS_SCIENCE_PACK_ID,
+  type DEntryAccountHostKey,
+} from '@allrice/contracts';
+import type { DEntryEmployeeSessionNativePort } from '@allrice/d-entry-principal/policy';
+import {
+  createEgressGateway,
+  EgressError,
+  type GuestEgressAccess,
+} from '@allrice/egress-gateway';
+import type {
+  PersonVmAdmissionBindingPort,
+  PersonVmAdmissionBoundary,
+  PersonVmBinding,
+} from '@allrice/person-vm';
 import {
   applyScienceGateOverride,
   authenticateSession,
+  createChatSession,
+  createDEntryAccountHostStore,
+  createDEntryTaskQueue,
+  createEmployeeInstance,
   createSession,
   dEntryReleasePolicyKey,
   ensureBootstrapPortalPrincipal,
   findDEntryNativeDelivery,
+  listScienceBundles,
   listScienceDeliveryReceiptsForThread,
+  recordDEntryBusinessRunOrigin,
   setOrganizationIndustryPack,
+  withDEntryBusinessAuthority,
 } from '@allrice/database';
 import * as database from '@allrice/database';
+import { Context } from '@deepseek-ai/cordis';
+import type { Agent } from '@deepseek-ai/dsh-agent';
+import { ToolCallId } from '@deepseek-ai/dsh-llm/brand';
+import { SessionSeq, type SessionId } from '@deepseek-ai/dsh-session/types';
+import SkillRegistry from '@deepseek-ai/dsh-skill';
+import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
+import ToolRuntime from '@deepseek-ai/dsh-tools';
 import { createFileArchive } from '@allrice/file-archives';
 import { createRunAuthorityFixture } from '../../../../packages/database/src/run-authority.fixture.ts';
 import { ensureGeneralEmployeeInstance } from '../../../../packages/database/src/employees/employee-instances.ts';
@@ -24,9 +61,19 @@ import {
 } from '../../../../packages/database/src/runtime.fixture.ts';
 import * as rootPin from '../../../../packages/database/src/d-entry-native-root.ts';
 import {
+  installAccountEmployeeTools,
+  loadAccountEmployeeToolModules,
+} from '../native-web/account-employee-tool-guard.js';
+import { createEmployeeSessionAuthority } from '../native-web/employee-session-authority.js';
+import { createProductionEgressAuthority } from '../person-vm/model-authorization/egress-authority.js';
+import {
   reconcileNativeDeliveries,
   type NativeRunJournalOwners,
 } from '../person-vm/production-native-run-reconciliation.js';
+// @ts-expect-error The sealed guest plugin is copied as JavaScript.
+import { observeNativeDeliveries } from '../../dsh/allrice-native-delivery-capture.mjs';
+// @ts-expect-error The sealed guest plugin is copied as JavaScript.
+import { observeScienceProxyCalls } from '../../dsh/allrice-native-web-owner.mjs';
 import {
   CROSSREF_ORIGIN,
   createCitationL1Verifier,
@@ -35,6 +82,13 @@ import {
   createDeliveryScienceGateEvaluator,
   type DeliveryScienceGateMetricEvent,
 } from './delivery-science-gate.js';
+import {
+  MATERIALS_PROJECT_ORIGIN,
+  createProductionAccountMaterialsProjectAuthority,
+  createTurnMaterialsProjectProxyServices,
+  materialsProjectProxyPath,
+  type MaterialsProjectProxyMetricEvent,
+} from './materials-project-proxy.js';
 
 const coordinate = (parts: (string | number)[]) =>
   createHash('sha256').update(JSON.stringify(parts)).digest('hex');
@@ -832,6 +886,1230 @@ suite(
         ).rejects.toMatchObject({ code: 'receipt_blocked_unoverridable' });
       } finally {
         env.cleanup();
+      }
+    });
+
+    async function seedAccountHostFixture(options: {
+      readonly enableMaterialsPack: boolean;
+    }) {
+      const { db } = fixture;
+      const signal = new AbortController().signal;
+      const f = await createRunAuthorityFixture(db, {
+        configure: false,
+        executionGeneration: '4.0',
+      });
+      const { organizationId, workspaceId } = f.task.scope;
+      const personId = f.context.actor.id;
+      const login = await createSession(personId);
+      const context = (await authenticateSession(login.token, {
+        organizationId,
+        workspaceId,
+      }))!;
+
+      await db`insert into allrice_settings(scope_type,key,value)
+        values ('system',${dEntryReleasePolicyKey},${db.json({
+          revision: randomUUID(),
+          defaultGeneration: '3.x',
+          selections: [{ organizationId, personId }],
+        })})
+        on conflict(scope_type,scope_id,key) do update set value=excluded.value`;
+      await db`insert into allrice_settings(scope_type,key,value)
+        values ('system','d_entry_account_cutover',${db.json({
+          state: 'new-open',
+          cutoverId: randomUUID(),
+          fence: 'science-account-host-test',
+          plan: 'a'.repeat(64),
+          activation: 'b'.repeat(64),
+          generation: '1',
+        })})
+        on conflict (scope_type,scope_id,key) do update set value=excluded.value`;
+
+      const employee = await createEmployeeInstance(context, {
+        expectedOwnerId: personId,
+        workspaceId,
+        requestId: randomUUID(),
+        profile: { name: 'Materials Scientist' },
+      });
+      const [assignmentRow] = await db<
+        {
+          employee_version_id: string;
+        }[]
+      >`select employee_version_id from allrice_employee_assignments where id = ${employee.assignmentId}`;
+      const employeeVersionId = assignmentRow!.employee_version_id;
+      const thread = await createChatSession(
+        context,
+        {
+          workspaceId,
+          employeeInstanceId: employee.id,
+          title: 'Account Host Science Run',
+        },
+        { executionGeneration: '4.0' },
+      );
+
+      const vmId = randomUUID();
+      const vmInstanceId = randomUUID();
+      const leaseEpoch = 4;
+      const key: DEntryAccountHostKey = {
+        organizationId,
+        personId,
+        vmId,
+        instanceId: vmInstanceId,
+        leaseEpoch,
+        generation: randomUUID(),
+      };
+      const binding: PersonVmBinding = {
+        organizationId,
+        personId,
+        vmId,
+        instanceId: vmInstanceId,
+        leaseEpoch,
+      };
+      const jobId = randomUUID();
+
+      await db.begin(async (tx) => {
+        await ensureGeneralEmployeeInstance(tx, employee.id);
+        await tx`insert into person_virtual_machines
+          (person_id,vm_id,organization_id,phase,disk_tier,native_created,instance_id,lease_epoch,egress_receipt)
+          values (${personId},${vmId},${organizationId},'running','warm',true,${vmInstanceId},${leaseEpoch},'{}')`;
+        await tx`insert into allrice_d_entry_account_hosts
+          (person_id,organization_id,vm_id,instance_id,lease_epoch,generation,phase,job_id,last_activity_at)
+          values (${key.personId},${key.organizationId},${key.vmId},${key.instanceId},${key.leaseEpoch},
+            ${key.generation},'running',${jobId},clock_timestamp())`;
+      });
+
+      const nativeWorkspaceId = randomUUID();
+      const cwd = `/work/employees/${employee.id}`;
+      const sessionsMap = new Map<
+        string,
+        Awaited<ReturnType<DEntryEmployeeSessionNativePort['inspect']>>
+      >();
+      const sessionPort: DEntryEmployeeSessionNativePort = {
+        async ensurePreset() {},
+        async create({ workspaceId: wsId, agentPreset }) {
+          const sessionId = randomUUID();
+          sessionsMap.set(sessionId, {
+            nativeSessionId: sessionId,
+            nativeWorkspaceId: wsId,
+            cwd,
+            agentPreset,
+            liveAgentPreset: agentPreset,
+            parentNativeSessionId: null,
+            started: true,
+            subagent: false,
+          });
+          return { sessionId, agentPreset };
+        },
+        async inspect(id) {
+          const observed = sessionsMap.get(id);
+          if (!observed) throw new Error('fixture_unknown_session');
+          return observed;
+        },
+        async selectBlankPreset() {},
+      };
+      const sessionAuthority = createEmployeeSessionAuthority(sessionPort);
+      const address = await sessionAuthority.open(
+        context,
+        binding,
+        {
+          organizationId,
+          personId,
+          vmId,
+          workspaceId,
+          employeeInstanceId: employee.id,
+          threadId: thread.id,
+          nativeWorkspaceId,
+          cwd,
+        },
+        signal,
+      );
+
+      // Enqueue + reserve + arm + accept an A4 human prompt task on real PG.
+      const hostStore = createDEntryAccountHostStore(db, undefined, {
+        requireCutover: true,
+      });
+      const queue = createDEntryTaskQueue(db, hostStore, {
+        requireCutover: true,
+      });
+      const nativeRequestId = randomUUID();
+      const prompted = await queue.enqueuePrompt(
+        context,
+        address,
+        {
+          requestId: nativeRequestId,
+          input: { text: 'Analyze silicon band gap' },
+        },
+        signal,
+      );
+      const taskId = prompted.id;
+      const claim = await queue.reserve(key);
+      expect(claim?.id).toBe(taskId);
+      const armed = (await queue.arm(key, claim!, 'dispatch'))!;
+      const messageId = armed.attempt!.attemptId;
+      const acceptedCursor = SessionSeq(7);
+      expect(
+        await queue.accepted(key, armed, {
+          receiptId: randomUUID(),
+          messageId,
+          cursor: acceptedCursor,
+        }),
+      ).toBe(true);
+
+      const adapterId = 'd'.repeat(64);
+      const nativeInstanceId = randomUUID();
+      const attemptId = `${address.nativeSessionId}:1`;
+      const executionId = randomUUID();
+      const prompt = {
+        generation: '4.0' as const,
+        source: 'dsh-native-prompt' as const,
+        threadId: thread.id,
+        employeeInstanceId: employee.id,
+        employeeRelease: employeeVersionId,
+        personId,
+        vmId,
+        rootSessionId: address.nativeSessionId,
+        adapterId,
+        loginSessionId: context.sessionId!,
+        nativeRequestId,
+      };
+      const attempt = {
+        source: 'dsh-native-attempt' as const,
+        profile: adapterId,
+        sessionId: address.nativeSessionId,
+        parentSessionId: null,
+        nativeInstanceId,
+        vmInstanceId,
+        leaseEpoch,
+        attemptId,
+        kind: 'assistant' as const,
+        cursor: Number(acceptedCursor),
+        turn: 1,
+        contributingRequestIds: [nativeRequestId],
+      };
+
+      // Persist running Account Host run (NO legacy d_entry_native_root pin on chat session!)
+      // and bind its allrice_d_entry_business_run_origins row via real production authority.
+      await db.begin(async (tx) => {
+        await tx`insert into allrice_runs
+          (id,organization_id,workspace_id,owner_id,state,execution_spec,started_at)
+          values (${taskId},${organizationId},${workspaceId},${personId},'running',${tx.json(prompt)},clock_timestamp())`;
+        await tx`insert into allrice_run_events
+          (id,organization_id,workspace_id,run_id,sequence,event_type,payload)
+          values (${executionId},${organizationId},${workspaceId},${taskId},0,'step.started',${tx.json(attempt)})`;
+      });
+      await withDEntryBusinessAuthority(
+        {
+          address,
+          host: binding,
+          source: { kind: 'human', context },
+        },
+        signal,
+        async (business, tx) => {
+          await recordDEntryBusinessRunOrigin(tx, business, taskId, {
+            kind: 'human',
+            context,
+          });
+        },
+      );
+
+      if (options.enableMaterialsPack) {
+        await setOrganizationIndustryPack(
+          platformAdminContext,
+          organizationId,
+          {
+            packId: MATERIALS_SCIENCE_PACK_ID,
+            enabled: true,
+            memoryTierMiB: 4096,
+            expectedRevision: 0,
+            reason: 'Enable materials pack for Account Host test',
+          },
+          undefined,
+          db,
+        );
+      }
+
+      return {
+        db,
+        context,
+        organizationId,
+        workspaceId,
+        personId,
+        employee,
+        employeeVersionId,
+        thread,
+        key,
+        binding,
+        address,
+        sessionsMap,
+        sessionPort,
+        adapterId,
+        nativeInstanceId,
+        taskId,
+        nativeRequestId,
+        messageId,
+        acceptedCursor: Number(acceptedCursor),
+        attemptId,
+        cwd,
+        storage: runtimeFixtureStorage(db),
+      };
+    }
+
+    it('authorizes and denies real Account Host MP proxy calls through createProductionAccountMaterialsProjectAuthority + observeScienceProxyCalls + loopback EgressGateway on real PG', async () => {
+      const mpSecret = 'mp-real-pg-account-host-secret-425';
+      const savedMpEnv = {
+        ALLRICE_MP_API_KEY: process.env.ALLRICE_MP_API_KEY,
+        ALLRICE_MATERIALS_PROJECT_API_KEY:
+          process.env.ALLRICE_MATERIALS_PROJECT_API_KEY,
+        MP_API_KEY: process.env.MP_API_KEY,
+      };
+      process.env.ALLRICE_MP_API_KEY = '';
+      process.env.ALLRICE_MATERIALS_PROJECT_API_KEY = mpSecret;
+      process.env.MP_API_KEY = '';
+
+      const env = await seedAccountHostFixture({ enableMaterialsPack: true });
+
+      // Seed a real child/subagent session row in PG (parent_native_session_id !== null)
+      // so createProductionAccountMaterialsProjectAuthority must deny it.
+      const childSessionId = randomUUID();
+      await env.db`insert into allrice_d_entry_employee_sessions
+        (vm_id,native_session_id,organization_id,workspace_id,person_id,employee_instance_id,thread_id,
+         native_workspace_id,cwd,preset_id,parent_native_session_id)
+        values (
+          ${env.address.vmId},${childSessionId},${env.address.organizationId},${env.address.workspaceId},
+          ${env.address.personId},${env.address.employeeInstanceId},${env.address.threadId},
+          ${env.address.nativeWorkspaceId},${env.address.cwd},${env.address.preset.agentPreset},
+          ${env.address.nativeSessionId}
+        )`;
+
+      const probeServer = createServer();
+      await new Promise<void>((resolve) =>
+        probeServer.listen(0, '127.0.0.1', resolve),
+      );
+      const addr = probeServer.address();
+      if (!addr || typeof addr === 'string') throw new Error('expected port');
+      const port = addr.port;
+      await new Promise<void>((resolve, reject) =>
+        probeServer.close((err) => (err ? reject(err) : resolve())),
+      );
+
+      const lifetime = new AbortController();
+      const guestRef: {
+        current?: ReturnType<typeof observeScienceProxyCalls>;
+      } = {};
+      const guestOwner = {
+        modelAdapterId: env.adapterId,
+        revoked: lifetime.signal,
+        async observeNativeScienceProxyCallFor(
+          _selector: unknown,
+          wanted: {
+            readonly adapterId: string;
+            readonly sessionId: string;
+            readonly ticket: string;
+            readonly endpoint: string;
+          },
+          caller: AbortSignal,
+        ) {
+          const res = guestRef.current!.observe(wanted, { signal: caller });
+          if (res.status !== 200 || !res.body) {
+            throw new EgressError('DENIED');
+          }
+          const reader = res.body.getReader();
+          const first = await reader.read();
+          if (first.done || !first.value) throw new EgressError('DENIED');
+          const proof = JSON.parse(
+            Buffer.from(first.value).toString('utf8').trim(),
+          ) as {
+            callId: string;
+            sessionId: string;
+            rootSessionId: string;
+            claims: {
+              sessionId: string;
+              scopeId: string;
+              requestId: string;
+              messageId: string;
+              turn: number;
+              parentSessionId?: string;
+            }[];
+            turn: number;
+            cursor: number;
+          };
+          const ended = new AbortController();
+          void (async () => {
+            try {
+              while (!(await reader.read()).done) {
+                // drain keepalives until closed
+              }
+            } catch {
+              // closed/aborted
+            } finally {
+              ended.abort();
+            }
+          })();
+          return {
+            proof,
+            signal: ended.signal,
+            close: async () => {
+              await reader.cancel().catch(() => {});
+            },
+          };
+        },
+      };
+
+      const authorizeAccountScienceProxy = vi.fn(
+        createProductionAccountMaterialsProjectAuthority({
+          currentModel: async () => ({
+            key: env.key,
+            guest: guestOwner,
+            sessions: env.sessionPort,
+          }),
+        }),
+      );
+
+      const vm: PersonVmAdmissionBindingPort = {
+        assertAdmissionBinding: vi.fn(async () => {}),
+      };
+      const permitSignal = new AbortController().signal;
+      const admission: PersonVmAdmissionBoundary = {
+        admit: vi.fn(async (_ctx, b, participant) => ({
+          permitId: randomUUID(),
+          binding: b,
+          participant,
+          disposition: 'queued' as const,
+          signal: permitSignal,
+        })),
+        queued: vi.fn(async (_permit, fn) => fn(new AbortController().signal)),
+        activate: vi.fn(async (_permit, fn) =>
+          fn(new AbortController().signal),
+        ),
+        waitUntilReady: vi.fn(),
+        finish: vi.fn(async () => {}),
+      };
+
+      const egressAuth = createProductionEgressAuthority({
+        startup: { catalog: vi.fn() },
+        modelAuthority: { assertCall: vi.fn() },
+        modelRoute: () => true,
+        accountHost: true,
+        lifetime: lifetime.signal,
+      });
+
+      const metrics: MaterialsProjectProxyMetricEvent[] = [];
+      let upstreamCalls = 0;
+      const services = createTurnMaterialsProjectProxyServices({
+        bind: egressAuth.bindMaterialsProjectProxy,
+        vm,
+        admission,
+        authorizeAccountScienceProxy,
+        run: (_sig, fn) => fn(new AbortController().signal),
+        selected: new Map(),
+        live: lifetime.signal,
+        resolveLiveSession: vi.fn(),
+        findPromptContributors: vi.fn(),
+        proxyOptions: {
+          // NOTE: Do NOT stub assertSciencePackEnabled — reads real PG!
+          onMetric: (event) => metrics.push(event),
+          fetcher: async (url, opts) => {
+            upstreamCalls += 1;
+            expect(url.origin).toBe(MATERIALS_PROJECT_ORIGIN);
+            expect(opts.headers['x-api-key']).toBe(mpSecret);
+            return {
+              kind: 'ok',
+              status: 200,
+              byteLength: 56,
+              data: {
+                data: [{ material_id: 'mp-149', formula_pretty: 'Si' }],
+              },
+            };
+          },
+        },
+      });
+
+      let access: GuestEgressAccess | undefined;
+      const gateway = createEgressGateway({
+        policy: { routes: [] },
+        services,
+        admission,
+        vm,
+        authority: egressAuth.authority,
+        transport: { read: vi.fn() },
+        provisioner: {
+          endpoint: async () => ({
+            host: '127.0.0.1',
+            port,
+            guestOrigin: `http://127.0.0.1:${port}`,
+          }),
+          install: async (_b, _m, installed) => {
+            access = installed;
+          },
+          remove: async () => {},
+        },
+        revokeModel: async () => {},
+        lifetime: lifetime.signal,
+      });
+
+      const receipt = await gateway.prepare(
+        env.binding,
+        { gatewayPorts: [port], mount: '/synthetic/mp-account-pg' },
+        lifetime.signal,
+      );
+      expect(access).toBeDefined();
+
+      let proofCursorOverride: number | undefined;
+      let proofMessageIdOverride: string | undefined;
+      const registeredTools: {
+        name: string;
+        execute: (args: unknown, ctx: unknown) => Promise<unknown>;
+      }[] = [];
+      guestRef.current = observeScienceProxyCalls(
+        {
+          tools: {
+            register: (tool: {
+              name: string;
+              execute: (args: unknown, ctx: unknown) => Promise<unknown>;
+            }) => {
+              registeredTools.push(tool);
+              return () => {};
+            },
+          },
+        },
+        env.adapterId,
+        lifetime.signal,
+        (sid: string) =>
+          sid === env.address.nativeSessionId || sid === childSessionId
+            ? {
+                signal: lifetime.signal,
+                proof: {
+                  rootSessionId: sid,
+                  claims: [
+                    {
+                      sessionId: sid,
+                      scopeId: randomUUID(),
+                      requestId: env.nativeRequestId,
+                      messageId: proofMessageIdOverride ?? env.messageId,
+                      turn: 1,
+                    },
+                  ],
+                  turn: 1,
+                  cursor: proofCursorOverride ?? env.acceptedCursor,
+                },
+              }
+            : null,
+        {
+          origin: access!.origin,
+          capability: access!.capability,
+          enabled: true,
+        },
+      );
+
+      try {
+        // 1. Authorized root-session Account Host query succeeds through real PG authority + real pack state.
+        const okRaw = (await registeredTools[0]!.execute(
+          { endpoint: 'materials/summary', materialIds: ['mp-149'] },
+          {
+            session: { id: env.address.nativeSessionId },
+            callId: 'pg-mp-ok-1',
+          },
+        )) as string;
+        expect(okRaw).not.toContain(mpSecret);
+        expect(JSON.parse(okRaw)).toMatchObject({
+          ok: true,
+          source: 'materials-project',
+          endpoint: 'materials/summary',
+          data: { data: [{ material_id: 'mp-149', formula_pretty: 'Si' }] },
+        });
+        expect(upstreamCalls).toBe(1);
+        expect(authorizeAccountScienceProxy).toHaveBeenCalledTimes(1);
+
+        // 2a. Missing/bad Authorization header is rejected at EgressGateway before authority.
+        const badAuthRes = await fetch(
+          `${access!.origin}${materialsProjectProxyPath}`,
+          {
+            method: 'POST',
+            headers: {
+              'content-type': 'application/json',
+              authorization: 'Bearer wrong-capability',
+            },
+            body: JSON.stringify({
+              adapterId: env.adapterId,
+              sessionId: env.address.nativeSessionId,
+              ticket: randomUUID(),
+              endpoint: 'materials/summary',
+              materialIds: ['mp-149'],
+            }),
+          },
+        );
+        expect(badAuthRes.status).toBe(403);
+        expect(await badAuthRes.json()).toEqual({ code: 'DENIED' });
+        expect(authorizeAccountScienceProxy).toHaveBeenCalledTimes(1);
+        expect(upstreamCalls).toBe(1);
+
+        // 2b. Wrong/unknown sessionId reaches createProductionAccountMaterialsProjectAuthority -> HTTP 403 DENIED, 0 upstream calls.
+        const wrongSessionRes = await fetch(
+          `${access!.origin}${materialsProjectProxyPath}`,
+          {
+            method: 'POST',
+            headers: {
+              'content-type': 'application/json',
+              authorization: `Bearer ${access!.capability}`,
+            },
+            body: JSON.stringify({
+              adapterId: env.adapterId,
+              sessionId: randomUUID(),
+              ticket: randomUUID(),
+              endpoint: 'materials/summary',
+              materialIds: ['mp-149'],
+            }),
+          },
+        );
+        expect(wrongSessionRes.status).toBe(403);
+        expect(await wrongSessionRes.json()).toEqual({ code: 'DENIED' });
+        expect(authorizeAccountScienceProxy).toHaveBeenCalledTimes(2);
+        expect(upstreamCalls).toBe(1);
+
+        // 3. Child/subagent session (parent_native_session_id !== null in PG) -> 403 DENIED, 0 upstream calls.
+        await expect(
+          registeredTools[0]!.execute(
+            { endpoint: 'materials/summary', materialIds: ['mp-149'] },
+            { session: { id: childSessionId }, callId: 'pg-mp-child-deny' },
+          ),
+        ).rejects.toThrow(/\[DENIED\]/);
+        expect(authorizeAccountScienceProxy).toHaveBeenCalledTimes(3);
+        expect(upstreamCalls).toBe(1);
+
+        // 4. Wrong adapterId reaches createProductionAccountMaterialsProjectAuthority -> HTTP 403 DENIED, 0 upstream calls.
+        const wrongAdapterRes = await fetch(
+          `${access!.origin}${materialsProjectProxyPath}`,
+          {
+            method: 'POST',
+            headers: {
+              'content-type': 'application/json',
+              authorization: `Bearer ${access!.capability}`,
+            },
+            body: JSON.stringify({
+              adapterId: 'e'.repeat(64),
+              sessionId: env.address.nativeSessionId,
+              ticket: randomUUID(),
+              endpoint: 'materials/summary',
+              materialIds: ['mp-149'],
+            }),
+          },
+        );
+        expect(wrongAdapterRes.status).toBe(403);
+        expect(await wrongAdapterRes.json()).toEqual({ code: 'DENIED' });
+        expect(authorizeAccountScienceProxy).toHaveBeenCalledTimes(4);
+        expect(upstreamCalls).toBe(1);
+
+        // 5. Missing/mismatched A4 task admission (pre-admission cursor / wrong messageId) -> 403 DENIED, 0 upstream calls.
+        proofCursorOverride = env.acceptedCursor - 1;
+        await expect(
+          registeredTools[0]!.execute(
+            { endpoint: 'materials/summary', materialIds: ['mp-149'] },
+            {
+              session: { id: env.address.nativeSessionId },
+              callId: 'pg-mp-bad-cursor',
+            },
+          ),
+        ).rejects.toThrow(/\[DENIED\]/);
+        proofCursorOverride = undefined;
+        proofMessageIdOverride = `wrong-${randomUUID()}`;
+        await expect(
+          registeredTools[0]!.execute(
+            { endpoint: 'materials/summary', materialIds: ['mp-149'] },
+            {
+              session: { id: env.address.nativeSessionId },
+              callId: 'pg-mp-bad-msg',
+            },
+          ),
+        ).rejects.toThrow(/\[DENIED\]/);
+        proofMessageIdOverride = undefined;
+        expect(upstreamCalls).toBe(1);
+
+        // 6. Revoked/disabled materials-science pack in real PG -> 403 DENIED + denied metric, 0 upstream calls.
+        await setOrganizationIndustryPack(
+          platformAdminContext,
+          env.organizationId,
+          {
+            packId: MATERIALS_SCIENCE_PACK_ID,
+            enabled: false,
+            memoryTierMiB: 4096,
+            expectedRevision: 1,
+            reason: 'Disable pack to verify real PG denial',
+          },
+          undefined,
+          env.db,
+        );
+        await expect(
+          registeredTools[0]!.execute(
+            { endpoint: 'materials/summary', materialIds: ['mp-149'] },
+            {
+              session: { id: env.address.nativeSessionId },
+              callId: 'pg-mp-pack-disabled',
+            },
+          ),
+        ).rejects.toThrow(/\[DENIED\]/);
+        expect(upstreamCalls).toBe(1);
+        expect(metrics).toEqual([
+          expect.objectContaining({
+            name: 'science.mp_proxy.request',
+            organizationId: env.organizationId,
+            endpoint: 'materials/summary',
+            outcome: 'ok',
+            status: 200,
+          }),
+          expect.objectContaining({
+            name: 'science.mp_proxy.request',
+            organizationId: env.organizationId,
+            endpoint: 'materials/summary',
+            outcome: 'denied',
+            status: 403,
+            responseBytes: 0,
+          }),
+        ]);
+        expect(JSON.stringify(metrics)).not.toContain(mpSecret);
+      } finally {
+        guestRef.current.dispose();
+        await gateway.revoke(receipt, 'stop', new AbortController().signal);
+        lifetime.abort();
+        for (const [key, value] of Object.entries(savedMpEnv)) {
+          if (value === undefined) delete process.env[key];
+          else process.env[key] = value;
+        }
+      }
+    });
+
+    it('reconciles Account Host (accountAttributed: true) present deliveries through installAccountEmployeeTools + capture + reconcileNativeDeliveries + L1 gate on real PG', async () => {
+      const deliveryRoot = await realpath(
+        await mkdtemp(join(tempDir, 'account-host-present-')),
+      );
+      await mkdir(deliveryRoot, { recursive: true });
+      const fakePath = join(deliveryRoot, 'fake-doi-report.md');
+      const validPath = join(deliveryRoot, 'valid-doi-report.md');
+      await writeFile(
+        fakePath,
+        '# Silicon Analysis\nRef: https://doi.org/10.9999/fake-test-doi\n',
+        'utf8',
+      );
+      await writeFile(
+        validPath,
+        '# Silicon Analysis\nRef: https://doi.org/10.1063/1.4812323\n',
+        'utf8',
+      );
+
+      const env = await seedAccountHostFixture({
+        enableMaterialsPack: true,
+      });
+      const guestCwd = process.platform === 'linux' ? deliveryRoot : env.cwd;
+      const fakeGuestPath = join(guestCwd, 'fake-doi-report.md');
+      const validGuestPath = join(guestCwd, 'valid-doi-report.md');
+      const toDiskPath = (p: string) =>
+        p.startsWith(`${guestCwd}/`)
+          ? join(deliveryRoot, p.slice(guestCwd.length + 1))
+          : p;
+
+      // Confirm NO legacy d_entry_native_root pin exists on the chat session,
+      // forcing reconciliation through the Account Host accountAttributed=true path.
+      const [sessionRow] = await env.db<{ d_entry_native_root: unknown }[]>`
+        select d_entry_native_root from allrice_chat_sessions where id = ${env.thread.id}`;
+      expect(sessionRow?.d_entry_native_root).toBeNull();
+
+      const ctx = new Context();
+      await ctx.plugin(SystemPrompt, {});
+      await ctx.plugin(ToolRuntime, {});
+      ctx.provide('sessionProjections', {
+        register: () => () => {},
+        stateOf: () => ({ openTurnStartSeq: 1, lastTurn: 1 }),
+      } as unknown as Context['sessionProjections']);
+      await ctx.plugin(SkillRegistry, {});
+
+      const lifetime = new AbortController();
+      const sessionRevoked = new AbortController();
+      const appended: Array<{ type: string; data: unknown }> = [];
+      const session = {
+        id: env.address.nativeSessionId as SessionId,
+        seq: env.acceptedCursor,
+        header: { id: env.address.nativeSessionId, cwd: guestCwd },
+        append: vi.fn((type: string, data: unknown) => {
+          appended.push({ type, data });
+        }),
+      };
+      const agent = {
+        id: env.address.nativeSessionId as SessionId,
+        options: {},
+        session,
+      } as unknown as Agent;
+
+      ctx.provide('shellEnv', { collect: () => ({}) });
+      ctx.provide('workingDirectory', {
+        ensure: async () => guestCwd,
+      } as unknown as Context['workingDirectory']);
+      ctx.provide('sandboxPolicy', {
+        resolve: () => ({ mode: 'workspace-write' }),
+      });
+      ctx.provide('userQuestions', {
+        ask: vi.fn(),
+        askTimed: vi.fn(),
+      } as unknown as Context['userQuestions']);
+      ctx.provide(
+        'agents',
+        new Map([[session.id, agent]]) as unknown as Context['agents'],
+      );
+      ctx.provide(
+        'sessions',
+        new Map([[session.id, session]]) as unknown as never,
+      );
+      ctx.provide('fs', {
+        lstat: async (p: string) => {
+          const s = await stat(toDiskPath(p), { bigint: true }).catch(
+            () => undefined,
+          );
+          return s ? { type: s.isFile() ? 'file' : 'other' } : undefined;
+        },
+        resolve: async (p: string) =>
+          p.startsWith('/') ? p : join(guestCwd, p),
+        stat: async (p: string) => {
+          const s = await stat(toDiskPath(p), { bigint: true });
+          return {
+            type: s.isFile() ? 'file' : 'other',
+            version: [s.dev, s.ino, s.size, s.mtimeNs, s.ctimeNs].join(':'),
+          };
+        },
+        processPath: (p: string) => p,
+      } as unknown as Context['fs']);
+
+      const modules = await loadAccountEmployeeToolModules(
+        import.meta.filename,
+      );
+      await ctx.plugin({
+        inject: ['tools'],
+        async apply(scope) {
+          await installAccountEmployeeTools(scope, {
+            modules,
+            linux: { run: vi.fn() },
+            writes: {
+              register: vi.fn(async () => {}),
+              finish: vi.fn(async () => {}),
+            },
+            plugins: [
+              { name: '@deepseek-ai/dsh-tool-bash' },
+              {
+                name: '@deepseek-ai/dsh-tool-todo',
+                config: { allowParallelInProgress: true },
+              },
+              { name: '@deepseek-ai/dsh-tool-schedule' },
+              { name: '@deepseek-ai/dsh-tool-skill' },
+              {
+                name: '@deepseek-ai/dsh-tool-present',
+                config: { maxFiles: 4 },
+              },
+            ],
+            lifetime: lifetime.signal,
+            readCurrent: async () => ({
+              binding: { ...env.address, cwd: guestCwd },
+              revoked: sessionRevoked.signal,
+            }),
+          });
+        },
+      });
+
+      // Bridge present tools/execute -> tools/post-execute to real reconcileNativeDeliveries.
+      // On Linux use the real observeNativeDeliveries (/proc/self/fd) plugin; on macOS
+      // mirror its exact wire protocol reading real files from deliveryRoot on disk.
+      type JournalOwnerEntry = ReturnType<
+        NativeRunJournalOwners['runJournalOwners']
+      >[number];
+      let exchangeNativeDeliveryFor: JournalOwnerEntry['owner']['exchangeNativeDeliveryFor'];
+
+      let emitCallObservation: (
+        step: number,
+        callSequence: number,
+        callId: string,
+      ) => void;
+
+      if (process.platform === 'linux') {
+        const receive = observeNativeDeliveries(ctx, {
+          root: async () => deliveryRoot,
+          lifetime: lifetime.signal,
+          current: () => true,
+          unwrap: (value: unknown) => value,
+        });
+        const emitEvent = ctx.emit.bind(ctx) as (
+          name: string,
+          ...args: unknown[]
+        ) => void;
+        emitCallObservation = (
+          step: number,
+          callSequence: number,
+          callId: string,
+        ) => {
+          // observeNativeDeliveries computes cursor = session.seq - 1 on
+          // agent/assistant-stream start, and requires assistant.seq < callSequence.
+          const assistantSeq = env.acceptedCursor + 1;
+          session.seq = assistantSeq;
+          emitEvent('agent/assistant-stream', {
+            agent,
+            frame: { type: 'start', step, turn: 1, attemptId: env.attemptId },
+          });
+          emitEvent('session/event', session, {
+            type: 'assistant/message',
+            seq: assistantSeq,
+            data: {
+              step,
+              turn: 1,
+              message: {
+                content: [{ type: 'tool-call', name: 'present', id: callId }],
+              },
+            },
+          });
+          emitEvent('agent/assistant-stream', {
+            agent,
+            frame: {
+              type: 'end',
+              attemptId: env.attemptId,
+              outcome: {
+                kind: 'committed',
+                eventType: 'assistant/message',
+                seq: assistantSeq,
+              },
+            },
+          });
+          emitEvent('session/event', session, {
+            type: 'tool/call',
+            seq: callSequence,
+            data: { step, turn: 1, name: 'present', callId },
+          });
+        };
+        exchangeNativeDeliveryFor = async (request) => {
+          const res = receive(request);
+          if (request.action === 'delivery-pending') {
+            return res.status === 200 ? res.json() : [];
+          }
+          if (request.action === 'delivery-read') {
+            if (res.status !== 200) return null;
+            const capture = (await res.json()) as {
+              files: { path: string; base64: string }[];
+            };
+            // Remap Linux temp deliveryRoot paths to canonical Guest /work/employees/<id>
+            // paths expected by DEntryNativeDeliveryCaptureSchema (nativePath).
+            return {
+              ...capture,
+              files: capture.files.map((file) => ({
+                ...file,
+                path: file.path.startsWith(`${deliveryRoot}/`)
+                  ? join(env.cwd, file.path.slice(deliveryRoot.length + 1))
+                  : file.path,
+              })),
+            };
+          }
+          return res.status === 200;
+        };
+      } else {
+        const executing = new Map<
+          symbol,
+          { signal: AbortSignal; files: { path: string; base64: string }[] }
+        >();
+        const pendingOffers = new Map<
+          string,
+          {
+            offer: {
+              ticket: string;
+              sessionId: string;
+              turn: number;
+              callId: string;
+              callSequence: number;
+              attemptId: string;
+              cursor: number;
+            };
+            files: { path: string; base64: string }[];
+            signal: AbortSignal;
+            resolve: (
+              outcome:
+                { kind: 'ack' } | { kind: 'reject'; message: string } | null,
+            ) => void;
+          }
+        >();
+        const callSeqByCallId = new Map<string, number>();
+        emitCallObservation = (
+          _step: number,
+          callSequence: number,
+          callId: string,
+        ) => {
+          callSeqByCallId.set(callId, callSequence);
+        };
+        const uniformUnavailable =
+          '交付未能保存到个人交付成果，文件仍在工作区。请重试交付。';
+        ctx.on('tools/execute', async (exec, next) => {
+          if (exec.name !== 'present') return next();
+          const signal = AbortSignal.any([lifetime.signal, exec.signal]);
+          const forget = () => executing.delete(exec.token);
+          signal.addEventListener('abort', forget, { once: true });
+          const rawFiles =
+            (exec.arguments as { files?: { path: string }[] })?.files ?? [];
+          const files = await Promise.all(
+            rawFiles.map(async (entry) => ({
+              path: entry.path,
+              base64: (await readFile(toDiskPath(entry.path))).toString(
+                'base64',
+              ),
+            })),
+          );
+          executing.set(exec.token, { signal, files });
+          const result = await next();
+          if (signal.aborted || result.isError) {
+            executing.delete(exec.token);
+            signal.removeEventListener('abort', forget);
+          }
+          return result;
+        });
+        ctx.on('tools/post-execute', async (exec, result, next) => {
+          if (exec.name !== 'present') return next();
+          const found = executing.get(exec.token);
+          executing.delete(exec.token);
+          if (result.isError) return next();
+          if (!found || found.signal.aborted) {
+            return {
+              kind: 'block' as const,
+              feedback: [{ type: 'text' as const, text: uniformUnavailable }],
+            };
+          }
+          const selected = await next();
+          if (selected.kind !== 'accept') return selected;
+          const ticket = randomUUID();
+          const callId = String(exec.callId);
+          const offer = {
+            ticket,
+            sessionId: env.address.nativeSessionId,
+            turn: 1,
+            callId,
+            callSequence: callSeqByCallId.get(callId) ?? 1,
+            attemptId: env.attemptId,
+            cursor: env.acceptedCursor,
+          };
+          const outcome = await new Promise<
+            { kind: 'ack' } | { kind: 'reject'; message: string } | null
+          >((resolve) => {
+            const finish = (
+              value:
+                { kind: 'ack' } | { kind: 'reject'; message: string } | null,
+            ) => {
+              pendingOffers.delete(ticket);
+              found.signal.removeEventListener('abort', onAbort);
+              resolve(value);
+            };
+            const onAbort = () => finish(null);
+            pendingOffers.set(ticket, {
+              offer,
+              files: found.files,
+              signal: found.signal,
+              resolve: finish,
+            });
+            found.signal.addEventListener('abort', onAbort, { once: true });
+            if (found.signal.aborted) onAbort();
+          });
+          if (found.signal.aborted) {
+            return {
+              kind: 'block' as const,
+              feedback: [{ type: 'text' as const, text: uniformUnavailable }],
+            };
+          }
+          if (outcome?.kind === 'ack') return selected;
+          if (outcome?.kind === 'reject') {
+            return {
+              kind: 'block' as const,
+              feedback: [{ type: 'text' as const, text: outcome.message }],
+            };
+          }
+          return {
+            kind: 'block' as const,
+            feedback: [{ type: 'text' as const, text: uniformUnavailable }],
+          };
+        });
+        exchangeNativeDeliveryFor = async (request) => {
+          if (request.action === 'delivery-pending') {
+            return [...pendingOffers.values()].map((entry) => entry.offer);
+          }
+          const entry = pendingOffers.get(request.ticket);
+          if (!entry || entry.signal.aborted) return null;
+          if (request.action === 'delivery-read') {
+            return { ...entry.offer, files: entry.files };
+          }
+          if (request.action === 'delivery-live') return !entry.signal.aborted;
+          if (request.action === 'delivery-ack') {
+            entry.resolve({ kind: 'ack' });
+            return true;
+          }
+          if (request.action === 'delivery-reject') {
+            entry.resolve({ kind: 'reject', message: request.message });
+            return true;
+          }
+          return null;
+        };
+      }
+
+      const metrics: DeliveryScienceGateMetricEvent[] = [];
+      const verifier = createCitationL1Verifier({
+        retractionWatchPath: rwCsvPath,
+        fetcher: async (url) => {
+          if (url.href.includes('10.9999')) {
+            return { kind: 'not_found', status: 404 };
+          }
+          if (url.href.includes('10.1063')) {
+            return {
+              kind: 'ok',
+              status: 200,
+              byteLength: 120,
+              data:
+                url.origin === CROSSREF_ORIGIN
+                  ? {
+                      message: {
+                        title: [
+                          'Commentary: The Materials Project: A materials genome approach to accelerating materials innovation',
+                        ],
+                      },
+                    }
+                  : {
+                      title:
+                        'Commentary: The Materials Project: A materials genome approach to accelerating materials innovation',
+                      is_retracted: false,
+                    },
+            };
+          }
+          return { kind: 'not_found', status: 404 };
+        },
+      });
+      const scienceGate = createDeliveryScienceGateEvaluator({
+        verifier,
+        onMetric: (event) => metrics.push(event),
+      });
+
+      const stopReconcile = new AbortController();
+      const reconcileTask = reconcileNativeDeliveries(
+        {
+          runJournalOwners: () => [
+            {
+              owner: {
+                modelAdapterId: env.adapterId,
+                nativeInstanceId: env.nativeInstanceId,
+                async readPersistedRunTerminalFor() {
+                  return null;
+                },
+                exchangeNativeDeliveryFor,
+              },
+              receipt: { binding: env.binding },
+              endpoint: {
+                workspaceId: env.workspaceId,
+                employeeInstanceId: env.employee.id,
+                employeeVersionId: env.employeeVersionId,
+              },
+              revoked: stopReconcile.signal,
+            },
+          ],
+        },
+        env.storage,
+        stopReconcile.signal,
+        { scienceGate },
+      );
+
+      try {
+        // 1. Fabricated DOI via real present tool -> [SCIENCE_CITATION_BLOCKED] + blocked draft receipt.
+        emitCallObservation(1, 20, 'account-host-fake-doi');
+        const fakeResult = await ctx.tools.execute({
+          name: 'present',
+          arguments: { files: [{ path: fakeGuestPath }] },
+          callId: ToolCallId('account-host-fake-doi'),
+          agent,
+          signal: lifetime.signal,
+        });
+        expect(fakeResult.isError).toBe(true);
+        const fakeText = JSON.stringify(fakeResult.content);
+        expect(fakeText).toContain('[SCIENCE_CITATION_BLOCKED]');
+        expect(fakeText).toContain('10.9999/fake-test-doi');
+        expect(fakeText).not.toContain('交付未能保存到个人交付成果');
+        expect(appended).toHaveLength(0);
+
+        // 2. Valid DOI via real present tool -> acknowledged, official deliverable + v1 science bundle persisted!
+        emitCallObservation(2, 21, 'account-host-valid-doi');
+        const validResult = await ctx.tools.execute({
+          name: 'present',
+          arguments: { files: [{ path: validGuestPath }] },
+          callId: ToolCallId('account-host-valid-doi'),
+          agent,
+          signal: lifetime.signal,
+        });
+        expect(validResult.isError).toBe(false);
+        expect(appended).toHaveLength(1);
+        expect(appended[0]!.type).toBe('deliverables/presented');
+
+        const selection = {
+          workspaceId: env.workspaceId,
+          employeeInstanceId: env.employee.id,
+          threadId: env.thread.id,
+        };
+        const canonicalFakePath = join(env.cwd, 'fake-doi-report.md');
+        const canonicalValidPath = join(env.cwd, 'valid-doi-report.md');
+        await expect(
+          findDEntryNativeDelivery(
+            env.context,
+            selection,
+            coordinate([env.address.nativeSessionId, canonicalFakePath]),
+          ),
+        ).rejects.toThrow();
+        expect(
+          await findDEntryNativeDelivery(
+            env.context,
+            selection,
+            coordinate([env.address.nativeSessionId, canonicalValidPath]),
+          ),
+        ).toBeTruthy();
+
+        const board = await listScienceBundles(
+          env.context,
+          env.employee.id,
+          { workspaceId: env.workspaceId, threadId: env.thread.id },
+          env.db,
+        );
+        expect(board.bundles).toHaveLength(1);
+        expect(board.bundles[0]!.latestVersion).toBe(1);
+        expect(board.draftReceipts).toHaveLength(1);
+        expect(board.draftReceipts[0]!.citationVerdict).toBe('blocked');
+
+        const receipts = await listScienceDeliveryReceiptsForThread(
+          env.context,
+          selection,
+          env.db,
+        );
+        const blockedReceipt = receipts.find(
+          (r) => r.citationVerdict === 'blocked',
+        )!;
+        expect(blockedReceipt.deliverableVersionId).toBeNull();
+        expect(blockedReceipt.draftObjectId).toBeTruthy();
+
+        await expect(
+          applyScienceGateOverride(
+            env.context,
+            env.employee.id,
+            board.draftReceipts[0]!.receiptId,
+            {
+              workspaceId: env.workspaceId,
+              candidateDigest: board.draftReceipts[0]!.candidateDigest,
+              warningIds: ['warn:fake'],
+              reason: 'Blocked fabricated DOI cannot be overridden',
+            },
+            env.db,
+          ),
+        ).rejects.toMatchObject({ code: 'receipt_blocked_unoverridable' });
+        expect(
+          metrics.some(
+            (m) =>
+              m.name === 'science.citation_l1.verdict' &&
+              m.verdict === 'blocked' &&
+              m.fabricatedCount === 1,
+          ),
+        ).toBe(true);
+      } finally {
+        stopReconcile.abort();
+        await reconcileTask;
+        lifetime.abort();
+        await ctx.fiber.dispose();
+        await rm(deliveryRoot, { recursive: true, force: true });
       }
     });
   },

@@ -2531,25 +2531,34 @@ export function installAccountEmployeeToolGuard(
   }
 
   type PendingPresentPostExecute = {
+    agent: Agent;
     joined: AbortController;
     supervision: Promise<void> | undefined;
     retiring: AbortController;
     unwatch: () => void;
-    settled: boolean;
+    detachAbort: () => void;
   };
   const pendingPresentPostExecute = new Map<
     ToolExecution['token'],
     PendingPresentPostExecute
   >();
-  const finishPresentPostExecute = async (token: ToolExecution['token']) => {
+  const retiringPresentSupervisions = new Set<Promise<void>>();
+  let disposed = false;
+  const finishPresentPostExecute = (token: ToolExecution['token']) => {
     const handoff = pendingPresentPostExecute.get(token);
-    if (!handoff || handoff.settled) return;
-    handoff.settled = true;
+    if (!handoff) return Promise.resolve();
     pendingPresentPostExecute.delete(token);
-    handoff.joined.abort();
-    await handoff.supervision;
+    // Synchronously detach and abort retiring/joined before awaiting supervision
+    // so parked delivery offers fail closed immediately on dispose/abort/result.
+    handoff.detachAbort();
     handoff.retiring.abort();
+    handoff.joined.abort();
     handoff.unwatch();
+    const join = Promise.resolve(handoff.supervision).finally(() => {
+      retiringPresentSupervisions.delete(join);
+    });
+    retiringPresentSupervisions.add(join);
+    return join;
   };
   ctx.on('tools/post-execute', async (exec, _result, next) => {
     if (exec.name !== 'present') return next();
@@ -2559,16 +2568,28 @@ export function installAccountEmployeeToolGuard(
       return await next();
     } finally {
       await finishPresentPostExecute(exec.token);
+      await handoff.supervision;
     }
   });
   ctx.on('tools/result', (exec) => {
     if (exec.name !== 'present') return;
     void finishPresentPostExecute(exec.token);
   });
-  ctx.effect(() => () => {
-    for (const token of [...pendingPresentPostExecute.keys()]) {
-      void finishPresentPostExecute(token);
-    }
+  ctx.on(
+    'agent/disposed',
+    ({ agent }) => {
+      for (const [token, handoff] of [...pendingPresentPostExecute]) {
+        if (handoff.agent === agent) void finishPresentPostExecute(token);
+      }
+    },
+    { global: true },
+  );
+  ctx.effect(() => async () => {
+    disposed = true;
+    await Promise.all([
+      ...[...pendingPresentPostExecute.keys()].map(finishPresentPostExecute),
+      ...retiringPresentSupervisions,
+    ]);
   });
 
   ctx.on('tools/execute', async (exec, next) => {
@@ -2804,6 +2825,8 @@ export function installAccountEmployeeToolGuard(
             result = { ...result, value: rows };
         }
       } finally {
+        // present keeps supervision live through post-dispatch assertCurrent into
+        // tools/post-execute; errors and aborts clean up in the outer finally.
         if (exec.name !== 'present') {
           joined.abort();
           await supervision;
@@ -2827,19 +2850,33 @@ export function installAccountEmployeeToolGuard(
           ? AbortSignal.any([active, AbortSignal.timeout(authorityLeaseMs)])
           : active,
       );
-      if (exec.name === 'present' && !result.isError && !active.aborted) {
+      active.throwIfAborted();
+      if (
+        exec.name === 'present' &&
+        !result.isError &&
+        !active.aborted &&
+        !disposed
+      ) {
         // Keep the guard's retiring signal and authority supervision alive
         // across tools/execute -> tools/post-execute so observeNativeDeliveries
         // can hand off captured bytes and await Worker reconciliation while
         // mid-delivery revocation still aborts the pending offer immediately.
         handoffToPostExecute = true;
+        const onActiveAbort = () => {
+          void finishPresentPostExecute(exec.token);
+        };
+        active.addEventListener('abort', onActiveAbort, { once: true });
         pendingPresentPostExecute.set(exec.token, {
+          agent: access.agent,
           joined,
           supervision,
           retiring,
           unwatch,
-          settled: false,
+          detachAbort: () => active.removeEventListener('abort', onActiveAbort),
         });
+        if (active.aborted) {
+          void finishPresentPostExecute(exec.token);
+        }
       }
       return result;
     } finally {

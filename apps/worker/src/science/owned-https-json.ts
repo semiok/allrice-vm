@@ -1,5 +1,5 @@
 import { request as httpsRequest } from 'node:https';
-import { isIP } from 'node:net';
+import { BlockList, isIP } from 'node:net';
 import { networkInterfaces } from 'node:os';
 import { EgressError } from '@allrice/egress-gateway';
 import { createLinkedAbortSignal } from '@allrice/person-vm';
@@ -85,19 +85,61 @@ export interface PinnedDnsAddress {
   readonly family: 4 | 6;
 }
 
+function buildHostInterfaceBlockList(
+  interfaces = networkInterfaces(),
+): BlockList {
+  const host = new BlockList();
+  for (const entries of Object.values(interfaces)) {
+    for (const entry of entries ?? []) {
+      const literal = entry.address.split('%', 1)[0]!;
+      const detected = isIP(literal);
+      if (detected !== 4 && detected !== 6) continue;
+      const family = detected === 6 ? 'ipv6' : 'ipv4';
+      const prefixText = entry.cidr?.split('/')[1];
+      const prefix =
+        prefixText !== undefined && /^\d+$/.test(prefixText)
+          ? Number(prefixText)
+          : undefined;
+      const maxPrefix = family === 'ipv6' ? 128 : 32;
+      if (prefix !== undefined && prefix >= 1 && prefix <= maxPrefix) {
+        host.addSubnet(literal, prefix, family);
+      } else {
+        host.addAddress(literal, family);
+      }
+    }
+  }
+  return host;
+}
+
+function isAllowedSciencePublicAddressWithBlockList(
+  address: string,
+  host: BlockList,
+): boolean {
+  if (!sandboxPublicAddress(address)) return false;
+  const addressFamily = isIP(address);
+  if (addressFamily !== 4 && addressFamily !== 6) return false;
+  return !host.check(address, addressFamily === 6 ? 'ipv6' : 'ipv4');
+}
+
+export function isAllowedSciencePublicAddress(
+  address: string,
+  interfaces = networkInterfaces(),
+): boolean {
+  return isAllowedSciencePublicAddressWithBlockList(
+    address,
+    buildHostInterfaceBlockList(interfaces),
+  );
+}
+
 export async function resolvePinnedPublicDnsHost(
   hostname: string,
   signal: AbortSignal,
   resolveAddresses: typeof resolvePublicAddresses = resolvePublicAddresses,
 ): Promise<PinnedDnsAddress> {
   if (signal.aborted) throw sanitizedAbortError();
-  const ownAddresses = new Set(
-    Object.values(networkInterfaces()).flatMap(
-      (items) => items?.map((item) => item.address) ?? [],
-    ),
-  );
+  const hostBlockList = buildHostInterfaceBlockList(networkInterfaces());
   const allowedAddress = (address: string) =>
-    sandboxPublicAddress(address) && !ownAddresses.has(address);
+    isAllowedSciencePublicAddressWithBlockList(address, hostBlockList);
   let answers: { address: string; family: number }[];
   try {
     // Reuses the sanctioned public-address resolver (same as egress public-proxy):
@@ -115,7 +157,12 @@ export async function resolvePinnedPublicDnsHost(
   if (signal.aborted) throw sanitizedAbortError();
   if (
     !answers.length ||
-    answers.some((answer) => !allowedAddress(answer.address))
+    answers.some(
+      (answer) =>
+        (answer.family !== 4 && answer.family !== 6) ||
+        isIP(answer.address) !== answer.family ||
+        !allowedAddress(answer.address),
+    )
   ) {
     throw new EgressError('DENIED');
   }

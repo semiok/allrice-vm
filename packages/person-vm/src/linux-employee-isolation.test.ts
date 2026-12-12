@@ -15,6 +15,7 @@ import {
   LINUX_EMPLOYEE_INDUSTRY_VOLUME_ROOTS,
   linuxEmployeeIndustryVolumeMounts,
   noLinuxEmployeeMountsBelow,
+  parseLinuxEmployeeMounts,
   type LinuxEmployeeMount,
 } from './linux-employee-layout.ts';
 
@@ -334,6 +335,37 @@ it.each([
     ],
   ],
   [
+    'device aliasing /opt/allrice/dsh runtime disk',
+    [
+      sealedIndustryMount('/opt/science/aliased-dsh', {
+        device: '254:32',
+        source: '/dev/vdc',
+      }),
+    ],
+  ],
+  [
+    'device aliasing another non-industry mount under /opt/allrice',
+    [
+      {
+        target: '/opt/allrice/readonly-volume-probe',
+        root: '/',
+        device: '254:40',
+        ro: true,
+        format: 'ext4',
+        source: '/dev/vdd',
+        superRo: true,
+        noexec: true,
+        nosuid: true,
+        nodev: true,
+        superNoexec: false,
+      },
+      sealedIndustryMount('/opt/science/aliased-probe', {
+        device: '254:40',
+        source: '/dev/vdd',
+      }),
+    ],
+  ],
+  [
     'duplicate mount target',
     [
       sealedIndustryMount('/opt/science/materials-crystal', {
@@ -386,5 +418,85 @@ it.each([
 ])('fails closed on tampered industry mount: %s', (_label, tampered) => {
   expect(() =>
     linuxEmployeeIndustryVolumeMounts([...baseMounts(), ...tampered], () => {}),
+  ).toThrow('LINUX_EMPLOYEE_ISOLATION_DENIED');
+});
+
+it('parses /proc/self/mountinfo flags, superblock flags, octal escapes, and rejects malformed/contradictory lines', () => {
+  const parsed = parseLinuxEmployeeMounts(
+    [
+      '29 1 254:0 / / rw,relatime shared:1 - ext4 /dev/vda rw',
+      '31 29 254:48 / /opt/science/materials-crystal ro,nosuid,nodev shared:2 - ext4 /dev/vdd ro',
+      '32 29 254:64 / /opt/refdata/materials-cod ro,nosuid,nodev,noexec shared:3 - ext4 /dev/vde ro,noexec',
+      '33 29 254:80 /sub\\040dir /opt/science/space\\040pack ro,rw,nosuid,nodev - ext4 /dev/vdf ro,rw',
+    ].join('\n'),
+  );
+  expect(parsed).toEqual([
+    {
+      target: '/',
+      root: '/',
+      device: '254:0',
+      ro: false,
+      noexec: false,
+      nosuid: false,
+      nodev: false,
+      format: 'ext4',
+      source: '/dev/vda',
+      superRo: false,
+      superNoexec: false,
+    },
+    {
+      target: '/opt/science/materials-crystal',
+      root: '/',
+      device: '254:48',
+      ro: true,
+      noexec: false,
+      nosuid: true,
+      nodev: true,
+      format: 'ext4',
+      source: '/dev/vdd',
+      superRo: true,
+      superNoexec: false,
+    },
+    {
+      target: '/opt/refdata/materials-cod',
+      root: '/',
+      device: '254:64',
+      ro: true,
+      noexec: true,
+      nosuid: true,
+      nodev: true,
+      format: 'ext4',
+      source: '/dev/vde',
+      superRo: true,
+      superNoexec: true,
+    },
+    {
+      target: '/opt/science/space pack',
+      root: '/sub dir',
+      device: '254:80',
+      ro: false,
+      noexec: false,
+      nosuid: true,
+      nodev: true,
+      format: 'ext4',
+      source: '/dev/vdf',
+      superRo: false,
+      superNoexec: false,
+    },
+  ]);
+
+  expect(() => parseLinuxEmployeeMounts('')).toThrow(
+    'LINUX_EMPLOYEE_ISOLATION_DENIED',
+  );
+  expect(() =>
+    parseLinuxEmployeeMounts('29 1 254:0 / / ro,nosuid,nodev'),
+  ).toThrow('LINUX_EMPLOYEE_ISOLATION_DENIED');
+  expect(() => parseLinuxEmployeeMounts('malformed - ext4 /dev/vda')).toThrow(
+    'LINUX_EMPLOYEE_ISOLATION_DENIED',
+  );
+  expect(() =>
+    parseLinuxEmployeeMounts(
+      '29 1 254:0 / / ro,nosuid,nodev - ext4 /dev/vda ro - extra',
+    ),
   ).toThrow('LINUX_EMPLOYEE_ISOLATION_DENIED');
 });
