@@ -1,5 +1,8 @@
 import { listAdminEmployeeMemories } from '@allrice/database';
-import { UuidSchema } from '@allrice/contracts';
+import {
+  UuidSchema,
+  EmployeeMemoryPendingPageQuerySchema,
+} from '@allrice/contracts';
 import { z } from 'zod';
 import { requirePlatformAdminContext } from '../../../../../../../lib/identity/platform-admin';
 import { storageErrorResponse } from '../../../../../../../lib/storage/responses';
@@ -11,15 +14,20 @@ export async function GET(
   try {
     const context = await requirePlatformAdminContext(request);
     const { organizationId } = await route.params;
-    const query = z
-      .object({ ownerId: UuidSchema, instanceId: UuidSchema })
+    const { ownerId, instanceId, ...page } = z
+      .object({
+        ownerId: UuidSchema,
+        instanceId: UuidSchema,
+        ...EmployeeMemoryPendingPageQuerySchema.shape,
+      })
       .strict()
       .parse(Object.fromEntries(new URL(request.url).searchParams));
     const result = await listAdminEmployeeMemories(
       context,
       organizationId,
-      query.ownerId,
-      query.instanceId,
+      ownerId,
+      instanceId,
+      page,
     );
     return Response.json(result, {
       headers: { 'cache-control': 'private, no-store' },

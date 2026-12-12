@@ -61,10 +61,11 @@ if (
 }
 
 const beforeDelete = await request(
-  `/api/v1/memories?workspaceId=${state.workspaceId}&instanceId=${state.memoryInstanceId}`,
+  `/api/v1/memories/manage?workspaceId=${state.workspaceId}&instanceId=${state.memoryInstanceId}`,
   { headers },
 );
-const saved = (await beforeDelete.json()).memories;
+const before = await beforeDelete.json();
+const saved = [...before.active, ...before.pending];
 const memory = saved.find((item) => item.id === state.messageMemoryId);
 if (!memory || !saved.some((item) => item.id === state.fileMemoryId)) {
   throw new Error('private memories did not survive database restart');
@@ -99,10 +100,11 @@ await request(
 await request(state.signedUrl, { headers: { cookie } }, 403);
 
 const memoriesResponse = await request(
-  `/api/v1/memories?workspaceId=${state.workspaceId}&instanceId=${state.memoryInstanceId}`,
+  `/api/v1/memories/manage?workspaceId=${state.workspaceId}&instanceId=${state.memoryInstanceId}`,
   { headers },
 );
-const memories = (await memoriesResponse.json()).memories;
+const after = await memoriesResponse.json();
+const memories = [...after.active, ...after.pending];
 if (
   memories.some(
     (memory) =>
