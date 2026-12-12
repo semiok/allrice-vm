@@ -16859,6 +16859,10 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
           exact: true,
         })
         .click();
+      // The popup is portalled. Wait for it before taking the complete action list.
+      await f.page
+        .getByRole('menuitem', { name: '下载', exact: true })
+        .waitFor();
       expect(await f.page.getByRole('menuitem').allTextContents()).toEqual([
         '下载',
         '复制链接',
@@ -19003,6 +19007,193 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
     30000,
   );
 
+  function delayResponse() {
+    let resolve = () => {};
+    const promise = new Promise<void>((done) => {
+      resolve = done;
+    });
+    return { promise, resolve };
+  }
+
+  it.each(['企业资料', '交付成果'])(
+    'MET247 keeps the focused download through delayed preview and PDF viewport in %s',
+    async (name) => {
+      const pdf = deliverablePdf(['Aptos']);
+      const f = await materialFixture({ width: 390 }, pdf);
+      const preview = delayResponse();
+      const chunk = delayResponse();
+      try {
+        const file = catalogFile(9587, {
+          fileName: '异步预览.docx',
+          category: 'artifact',
+        });
+        f.state.workbenchFiles.push(file);
+        f.state.filePreview = pdf;
+        f.materials.references[0]!.fileName = file.fileName;
+        await f.page.route('**/preview*', async (route) => {
+          await preview.promise;
+          await route.fallback();
+        });
+        await f.page.route('**/api/dsh-ui/pdf?*', async (route) => {
+          await chunk.promise;
+          await route.fallback();
+        });
+        await f.page
+          .locator('header')
+          .getByRole('button', { name, exact: true })
+          .click();
+        await f.panel
+          .getByRole('region', { name, exact: true })
+          .getByRole('button', { name: file.fileName, exact: true })
+          .click();
+        const toolbar = f.panel.locator(
+          'header[aria-label="文件操作"]:visible',
+        );
+        await f.panel
+          .locator('[data-document-preview-loading]:visible')
+          .waitFor();
+        const download = toolbar.locator('[aria-label="下载"]');
+        const original = (await download.elementHandle())!;
+        const focused = () =>
+          original.evaluate((node) => node === document.activeElement);
+        await f.panel
+          .getByRole('button', { name: '‹ ' + name, exact: true })
+          .focus();
+        for (let i = 0; i < 8 && !(await focused()); i++)
+          await f.page.keyboard.press('Tab');
+        expect(await focused()).toBe(true);
+        preview.resolve();
+        await toolbar.locator('[data-office-font-warning]').waitFor();
+        expect(
+          await f.panel.locator('[data-document-zoom-frame]:visible').count(),
+        ).toBe(0);
+        expect(await focused(), 'preview response').toBe(true);
+        chunk.resolve();
+        await f.panel
+          .getByText('Delivery original preview', { exact: true })
+          .waitFor();
+        expect(await focused(), 'PDF viewport').toBe(true);
+      } finally {
+        preview.resolve();
+        chunk.resolve();
+        await f.close();
+      }
+    },
+    30000,
+  );
+
+  it.each(['page 3', 'last page'] as const)(
+    'MET247 anchors visible PDF content on %s when a metadata alert appears and clears above it',
+    async (position) => {
+      const f = await fixture({ width: 390 });
+      const favorite = delayResponse();
+      const recovery = delayResponse();
+      try {
+        const file = catalogFile(9588, {
+          fileName: '连续阅读.pdf',
+          category: 'artifact',
+        });
+        f.state.workbenchFiles.push(file);
+        f.state.filePreview = deliverablePdf([], 8);
+        await f.page
+          .locator('header')
+          .getByRole('button', { name: '交付成果', exact: true })
+          .click();
+        await f.panel
+          .getByRole('region', { name: '交付成果', exact: true })
+          .getByRole('button', { name: file.fileName, exact: true })
+          .click();
+        await retainedPdfReader(f);
+        const frame = f.panel.locator('[data-document-zoom-frame]:visible');
+        const scroll = frame.locator('[data-document-zoom-scrollport]');
+        const toolbar = frame.locator('header[aria-label="文件操作"]');
+        const original = (await scroll.elementHandle())!;
+        const zoom = () =>
+          frame.evaluate((node) =>
+            node.style.getPropertyValue('--document-zoom'),
+          );
+        const scale = await zoom();
+        expect(Number(scale)).toBeCloseTo(1.5);
+        const reads = f.state.workbenchPreviewReads;
+        const atEnd = position === 'last page';
+        const anchor = atEnd
+          ? frame.locator('[data-pdf-page]').last()
+          : frame.getByText('Delivery original preview page 3', {
+              exact: true,
+            });
+        const y = async () =>
+          anchor.evaluate(async (node, end) => {
+            await new Promise<void>((done) =>
+              requestAnimationFrame(() => requestAnimationFrame(() => done())),
+            );
+            const rect = node.getBoundingClientRect();
+            return end ? rect.bottom : rect.top;
+          }, atEnd);
+        const failure = f.panel
+          .getByRole('alert')
+          .filter({ hasText: '预览加载失败' });
+        for (const adding of [true, false]) {
+          await scroll.evaluate((n) => {
+            n.scrollTop = 0;
+          });
+          if (adding) {
+            f.state.favoriteDelay = favorite.promise;
+            await toolbar
+              .getByRole('button', { name: '收藏', exact: true })
+              .click();
+            await expect.poll(() => f.state.favoriteWrites.length).toBe(1);
+            f.state.deliverablesStatus = 500;
+          } else {
+            f.state.deliverablesStatus = 200;
+            f.state.fileDelay = recovery.promise;
+            const requests = f.state.deliverableRequests.length;
+            await (await expectPreviewFailureBelowToolbar(failure)).click();
+            await expect
+              .poll(() => f.state.deliverableRequests.length)
+              .toBeGreaterThan(requests);
+          }
+          if (atEnd) {
+            await scroll.evaluate((n) => {
+              n.scrollTop = n.scrollHeight;
+            });
+          } else {
+            // Bring page 3 into the native rendering window before centering its text.
+            await frame
+              .locator('[data-pdf-page]')
+              .nth(2)
+              .evaluate((n) => n.scrollIntoView({ block: 'start' }));
+            await anchor.waitFor();
+            await anchor.evaluate((n) => n.scrollIntoView({ block: 'center' }));
+          }
+          const before = await y();
+          const box = (await scroll.boundingBox())!;
+          expect(before).toBeGreaterThan(box.y);
+          expect(before).toBeLessThan(box.y + box.height);
+          (adding ? favorite : recovery).resolve();
+          await failure.waitFor({ state: adding ? 'visible' : 'hidden' });
+          if (!adding)
+            await toolbar
+              .getByRole('button', { name: '取消收藏', exact: true })
+              .waitFor();
+          expect
+            .soft(
+              Math.abs((await y()) - before),
+              adding ? 'alert added' : 'alert cleared',
+            )
+            .toBeLessThanOrEqual(1);
+          expect(await original.evaluate((n) => n.isConnected)).toBe(true);
+          expect(await zoom()).toBe(scale);
+          expect(f.state.workbenchPreviewReads).toBe(reads);
+        }
+      } finally {
+        favorite.resolve();
+        recovery.resolve();
+        await f.close();
+      }
+    },
+    30000,
+  );
+
   for (const theme of ['light', 'dark'] as const)
     for (const width of [1440, 390]) {
       it(`MET247 metadata failure preserves the native file, fonts and reader state until manual recovery at ${width}px ${theme}`, async () => {
@@ -19072,9 +19263,19 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
             .waitFor({ timeout: 15000 });
           if (holdPdf) {
             expect(await loadingFonts.isVisible()).toBe(true);
+            expect(
+              await loadingFonts.evaluate((n) =>
+                n.contains(document.activeElement),
+              ),
+            ).toBe(true);
             await loadingFonts
               .getByRole('button', { name: '关闭字体详情', exact: true })
               .click();
+            expect(
+              await toolbar
+                .locator('[data-office-font-warning] button')
+                .evaluate((n) => n === document.activeElement),
+            ).toBe(true);
           }
           const frame = f.panel.locator('[data-document-zoom-frame]:visible');
           const scroll = frame.locator('[data-document-zoom-scrollport]');

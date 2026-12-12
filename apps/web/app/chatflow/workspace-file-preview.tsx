@@ -43,6 +43,7 @@ import { DocumentToolbar } from './document-reader';
 import {
   DocumentBackButton,
   DocumentPreviewLoading,
+  DocumentReadingArea,
   DocumentToolbarButton,
 } from './document-preview-controls';
 import { ReferencePrepareStatus } from './reference-prepare-status';
@@ -915,7 +916,6 @@ export function WorkspaceFilePreview(props: {
       )}
     </>
   );
-  const fileHeading = <div className={detail.deliveryHeading}>{heading}</div>;
   const content = (
     <div
       className={`${reader.content} ${nativeViewport ? reader.officeContent : ''} ${props.deliverable ? detail.deliveryPreview : ''} ${props.deliverable && nativeViewport ? detail.deliveryViewport : ''} ${props.deliverable ? documentPreviewPresentation(preview, source) : ''}`}
@@ -932,7 +932,6 @@ export function WorkspaceFilePreview(props: {
             source={source}
             interactive={interactive}
             toolResult={toolResult}
-            heading={pdfFooter ? fileHeading : undefined}
             footer={pdfFooter ? footer : undefined}
             imageHorizontalInset={props.deliverable ? 16 : undefined}
           />
@@ -962,11 +961,10 @@ export function WorkspaceFilePreview(props: {
         <DocumentBackButton label="交付成果" onClick={props.onBack} />
       )}
       {props.deliverable ? (
-        <div className={detail.deliveryReadingArea}>
-          {!pdfFooter && fileHeading}
+        <DocumentReadingArea heading={heading} pdf={pdfFooter}>
           {content}
           {!pdfFooter && footer}
-        </div>
+        </DocumentReadingArea>
       ) : (
         <>
           {heading}

@@ -228,8 +228,7 @@
   min-height: 0;
   overflow: auto;
 }
-/* Keep the native scroll offset when a metadata notice above the pages
-   appears or clears during a favorite write. */
+/* DocumentReadingArea compensates for heading changes above the viewport. */
 .pdfWithFooter [data-document-zoom-scrollport] {
   overflow-anchor: none;
 }
@@ -248,6 +247,9 @@
 }
 .pdfPages {
   min-height: 100%;
+}
+.pdfHeading {
+  display: flow-root;
 }
 .pdfHeading,
 .pdfFooter {

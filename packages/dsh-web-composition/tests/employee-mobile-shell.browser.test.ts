@@ -17,6 +17,7 @@ const suite =
     : describe.skip;
 const title =
   '699378a4ab37d6c0db879f6ec20939a52d717fceb9ae367e2b1bc69071e50b32_opt.webp';
+const deliveryTitle = 'a81b392e' + title.slice(8);
 const sample = Array.from(
   { length: 40 },
   (_, i) =>
@@ -153,7 +154,7 @@ suite('mobile employee shell in the installed native profile', () => {
         }, panelsClock);
         const data = createSyntheticPanelsData();
         data.catalog.references[0]!.fileName = title;
-        data.files.files[0]!.fileName = title;
+        data.files.files[0]!.fileName = deliveryTitle;
         await page.route('**/api/v1/**', async (route) => {
           const p = new URL(route.request().url()).pathname;
           if (p.endsWith('/preview'))
@@ -400,15 +401,15 @@ suite('mobile employee shell in the installed native profile', () => {
           }
         }
         await close();
-        for (const [label, state] of [
-          ['企业资料', 'materials'],
-          ['交付成果', 'delivery'],
+        for (const [label, state, name] of [
+          ['企业资料', 'materials', title],
+          ['交付成果', 'delivery', deliveryTitle],
         ] as const) {
           await entry
             .getByRole('button', { name: new RegExp('^' + label) })
             .click();
           const row = right
-            .getByText(title, { exact: true })
+            .getByText(name, { exact: true })
             .filter({ visible: true })
             .first();
           await row.waitFor();
@@ -456,6 +457,18 @@ suite('mobile employee shell in the installed native profile', () => {
           ).toBeLessThanOrEqual(touch ? 45 : 38);
           const path = toolbar.locator('[data-path-clipped]');
           await path.waitFor();
+          expect(await path.textContent()).toBe(name);
+          expect(await path.getAttribute('title')).toBe(name);
+          const download = toolbar.locator('[aria-label="下载"]');
+          await download.focus();
+          expect(
+            await download.evaluate((n) => {
+              if (n !== document.activeElement) return null;
+              const id = n.getAttribute('aria-describedby');
+              return id && document.getElementById(id)?.textContent;
+            }),
+          ).toBe(name);
+          await download.blur();
           const fileLabel = await path.evaluate((n) => ({
             mask: getComputedStyle(n).maskImage,
             gap:
@@ -516,7 +529,10 @@ suite('mobile employee shell in the installed native profile', () => {
       } catch (error) {
         console.error(errors);
         await page.screenshot({
-          path: join(artifacts, `failure-${width}.png`),
+          path: join(
+            artifacts,
+            `failure-${width}-${touch ? 'touch' : 'mouse'}.png`,
+          ),
         });
         throw error;
       } finally {

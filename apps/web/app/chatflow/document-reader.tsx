@@ -1,6 +1,6 @@
 'use client';
 
-import { memo, useMemo, useState, type ReactNode } from 'react';
+import { memo, useId, useMemo, useState, type ReactNode } from 'react';
 import {
   Button,
   DropdownMenu,
@@ -44,6 +44,8 @@ export function DocumentToolbar(props: {
   description?: string;
   beforeActions?: ReactNode;
 }) {
+  const titleId = useId();
+  const fileDescription = props.delivery ? titleId : undefined;
   const [open, setOpen] = useState(false);
   const refresh = props.actions.find(
     (action) => action.id === 'refresh' && 'label' in action,
@@ -61,7 +63,11 @@ export function DocumentToolbar(props: {
     >
       <div className={styles.identity}>
         <FileTypeIcon path={props.title} size={props.delivery ? 28 : 20} />
-        <PathLabel path={props.title} className={styles.name} />
+        <PathLabel
+          id={fileDescription}
+          path={props.title}
+          className={styles.name}
+        />
       </div>
       {props.description && (
         <p className={styles.materialPurpose}>{props.description}</p>
@@ -97,7 +103,11 @@ export function DocumentToolbar(props: {
         />
         <Tooltip label="下载" side="bottom" delayMs={500} portal>
           {props.onDownload ? (
-            <DocumentToolbarButton onClick={props.onDownload} aria-label="下载">
+            <DocumentToolbarButton
+              onClick={props.onDownload}
+              aria-label="下载"
+              aria-describedby={fileDescription}
+            >
               <IconDownloadOutlineRegular size={16} />
             </DocumentToolbarButton>
           ) : (
@@ -106,6 +116,7 @@ export function DocumentToolbar(props: {
               href={props.downloadUrl}
               download
               aria-label="下载"
+              aria-describedby={fileDescription}
             >
               <IconDownloadOutlineRegular size={16} />
             </a>
