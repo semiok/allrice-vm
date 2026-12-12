@@ -382,7 +382,12 @@ export function createHostMaterialsProjectProxy(
     options.assertSciencePackEnabled ??
     (async (scope, signal) => {
       signal.throwIfAborted();
-      const state = await readEmployeeMaterialsSciencePackState(scope);
+      const state = await readEmployeeMaterialsSciencePackState(
+        scope,
+        undefined,
+        false,
+        signal,
+      );
       return state.enabled;
     });
 

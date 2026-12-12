@@ -55,11 +55,22 @@ export async function run(ctx) {
     await openWorkbench(page, ctx.env.webUrl);
     const reviewTab = page
       .locator(
-        'button:has-text("科研评审板"), [role="tab"]:has-text("科研评审板"), button:has-text("评审板")',
+        'button[aria-label="打开科研评审板"], button:has-text("科研评审板"), [role="tab"]:has-text("科研评审板"), button:has-text("评审板")',
       )
       .first();
     if (await reviewTab.isVisible().catch(() => false)) {
       await reviewTab.click();
+    }
+    const annotCheckbox = page
+      .locator(
+        'label:has-text("选入修订草稿") input[type="checkbox"]:not(:disabled), [role="checkbox"][aria-label*="选入修订草稿"]:not([aria-disabled="true"]), input[type="checkbox"][aria-label*="选入修订草稿"]:not(:disabled)',
+      )
+      .first();
+    if (await annotCheckbox.isVisible().catch(() => false)) {
+      const checked = await annotCheckbox.isChecked().catch(() => false);
+      if (!checked) {
+        await annotCheckbox.click();
+      }
     }
     const backfillBtn = page
       .locator('button:has-text("填入对话草稿（零误发）")')

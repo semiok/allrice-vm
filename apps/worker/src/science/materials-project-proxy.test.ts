@@ -1113,6 +1113,48 @@ describe('materials-project-proxy', () => {
         ),
       ).rejects.toThrow(/parameter "limit"/);
 
+      // Common LLM format errors fail locally on Guest with actionable S3 regex hints (0 Host calls).
+      await expect(
+        registered[0]!.execute(
+          {
+            endpoint: 'materials/summary',
+            elements: ['silicon'],
+          },
+          { session: { id: sessionId }, callId: 'tool-mp-bad-element' },
+        ),
+      ).rejects.toThrow(/parameter "elements".*element symbols/);
+
+      await expect(
+        registered[0]!.execute(
+          {
+            endpoint: 'materials/summary',
+            materialIds: ['149'],
+          },
+          { session: { id: sessionId }, callId: 'tool-mp-bad-id' },
+        ),
+      ).rejects.toThrow(/parameter "materialIds".*mp-/);
+
+      await expect(
+        registered[0]!.execute(
+          {
+            endpoint: 'materials/summary',
+            formula: 'Si',
+            fields: ['bandGap'],
+          },
+          { session: { id: sessionId }, callId: 'tool-mp-bad-field' },
+        ),
+      ).rejects.toThrow(/parameter "fields".*snake_case/);
+
+      await expect(
+        registered[0]!.execute(
+          {
+            endpoint: 'materials/summary',
+            formula: 'SiO₂',
+          },
+          { session: { id: sessionId }, callId: 'tool-mp-bad-formula' },
+        ),
+      ).rejects.toThrow(/parameter "formula".*ASCII/);
+
       expect(capturedBodies).toHaveLength(1);
     } finally {
       guest.dispose();

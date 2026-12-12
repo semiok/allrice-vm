@@ -2259,6 +2259,8 @@ describe('dev-regression real-API module contract parity (Round 2 fixes)', () =>
     }
 
     let composerDraft = '';
+    let reviewBoardOpen = false;
+    let annotationChecked = false;
     let backfillClicked = false;
     const fakePage = {
       on: () => {},
@@ -2276,15 +2278,33 @@ describe('dev-regression real-API module contract parity (Round 2 fixes)', () =>
         first: () => ({
           waitFor: async () => {},
           click: async () => {
-            if (selector.includes('填入对话草稿（零误发）')) {
+            if (selector.includes('button[aria-label="打开科研评审板"]')) {
+              reviewBoardOpen = true;
+            } else if (selector.includes('选入修订草稿') && reviewBoardOpen) {
+              annotationChecked = true;
+            } else if (
+              selector.includes('填入对话草稿（零误发）') &&
+              reviewBoardOpen &&
+              annotationChecked
+            ) {
               backfillClicked = true;
               composerDraft = '请根据评审板批注修订图 1 的纵轴单位';
             }
           },
-          isVisible: async () =>
-            selector.includes('填入对话草稿（零误发）') ||
-            selector.includes('评审板'),
-          isDisabled: async () => false,
+          isVisible: async () => {
+            if (selector.includes('button[aria-label="打开科研评审板"]')) {
+              return true;
+            }
+            if (selector.includes('选入修订草稿')) {
+              return reviewBoardOpen;
+            }
+            if (selector.includes('填入对话草稿（零误发）')) {
+              return reviewBoardOpen;
+            }
+            return false;
+          },
+          isChecked: async () => annotationChecked,
+          isDisabled: async () => !annotationChecked,
           inputValue: async () => composerDraft,
           innerText: async () => composerDraft,
         }),
@@ -2354,6 +2374,8 @@ describe('dev-regression real-API module contract parity (Round 2 fixes)', () =>
     expect(packRevision).toBe(1);
     expect(orgPagesFetched).toBe(2);
     expect(primaryOptedOut).toBe(false);
+    expect(reviewBoardOpen).toBe(true);
+    expect(annotationChecked).toBe(true);
     expect(backfillClicked).toBe(true);
     expect(empToggleBodies.map((b) => b.enabled)).toEqual([false, true]);
     expect(overrideCalls).toHaveLength(2);

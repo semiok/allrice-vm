@@ -1809,6 +1809,10 @@ export function observeScienceProxyCalls(
       'fields',
       'limit',
     ]);
+    const MATERIAL_ID_PATTERN = /^mp-\d{1,10}$/;
+    const ELEMENT_PATTERN = /^[A-Z][a-z]?$/;
+    const FIELD_PATTERN = /^[a-z0-9_]{1,64}$/;
+    const FORMULA_PATTERN = /^[A-Za-z0-9().,\-\s]{1,80}$/;
     const normalizedQuery = Object.create(null);
     if (query !== undefined) {
       if (!query || typeof query !== 'object' || Array.isArray(query)) {
@@ -1830,15 +1834,27 @@ export function observeScienceProxyCalls(
           }
           const maxItems =
             key === 'materialIds' ? 20 : key === 'elements' ? 8 : 25;
+          const pattern =
+            key === 'materialIds'
+              ? MATERIAL_ID_PATTERN
+              : key === 'elements'
+                ? ELEMENT_PATTERN
+                : FIELD_PATTERN;
+          const hint =
+            key === 'materialIds'
+              ? 'IDs matching /^mp-\\d{1,10}$/ (e.g. "mp-149")'
+              : key === 'elements'
+                ? 'element symbols matching /^[A-Z][a-z]?$/ (e.g. "Si", "Li", "O")'
+                : 'snake_case field names matching /^[a-z0-9_]{1,64}$/ (e.g. "band_gap")';
           if (
             !Array.isArray(value) ||
             value.length > maxItems ||
             value.some(
-              (item) => typeof item !== 'string' || item.trim().length === 0,
+              (item) => typeof item !== 'string' || !pattern.test(item),
             )
           ) {
             throw new Error(
-              `Invalid Materials Project query parameter "${key}": expected 1 to ${maxItems} non-empty strings.`,
+              `Invalid Materials Project query parameter "${key}": expected 1 to ${maxItems} ${hint}.`,
             );
           }
           normalizedQuery[key] = value;
@@ -1851,9 +1867,9 @@ export function observeScienceProxyCalls(
           ) {
             continue;
           }
-          if (typeof value !== 'string' || value.length > 64) {
+          if (typeof value !== 'string' || !FORMULA_PATTERN.test(value)) {
             throw new Error(
-              'Invalid Materials Project query parameter "formula": expected a non-empty string of at most 64 characters.',
+              'Invalid Materials Project query parameter "formula": expected 1 to 80 ASCII formula characters matching /^[A-Za-z0-9().,\\-\\s]{1,80}$/ (e.g. "Si", "LiFePO4").',
             );
           }
           normalizedQuery[key] = value;
@@ -1981,18 +1997,22 @@ export function observeScienceProxyCalls(
           },
           materialIds: {
             type: 'array',
-            items: { type: 'string', minLength: 1 },
+            items: { type: 'string', pattern: '^mp-\\d{1,10}$' },
             maxItems: 20,
           },
-          formula: { type: 'string', maxLength: 64 },
+          formula: {
+            type: 'string',
+            maxLength: 80,
+            pattern: '^[A-Za-z0-9().,\\-\\s]{1,80}$',
+          },
           elements: {
             type: 'array',
-            items: { type: 'string', minLength: 1 },
+            items: { type: 'string', pattern: '^[A-Z][a-z]?$' },
             maxItems: 8,
           },
           fields: {
             type: 'array',
-            items: { type: 'string', minLength: 1 },
+            items: { type: 'string', pattern: '^[a-z0-9_]{1,64}$' },
             maxItems: 25,
           },
           limit: { type: 'integer', minimum: 1, maximum: 50 },
