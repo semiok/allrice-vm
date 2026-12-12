@@ -73,13 +73,13 @@ export function benchmarkCommand(executable, env, signal, ...args) {
       args,
       {
         env,
-        encoding: 'utf8',
+        encoding: null, // Keep diagnostic archives and partial stdout byte-exact.
         maxBuffer: 8 * 1024 * 1024,
         killSignal: 'SIGKILL',
       },
       (error, stdout, stderr) => {
         signal.removeEventListener('abort', abort);
-        if (stderr) process.stderr.write(stderr);
+        if (stderr?.length) process.stderr.write(stderr);
         if (!error && !signal.aborted) return resolve(stdout);
         const reason = signal.aborted
           ? signal.reason.name + ': ' + signal.reason.message
@@ -145,15 +145,47 @@ export async function runBenchmarkVm(
     assert.equal(await status(signal), 'absent');
     signal.throwIfAborted();
     save('attempt.json', { name, imageRef });
+    let readGuest;
+    const diagnosticErrors = [];
+    const record = (file, bytes) => {
+      try {
+        save(file, bytes);
+      } catch (error) {
+        diagnosticErrors.push(file + ': ' + error.message);
+      }
+    };
     const failures = [];
     let result;
     try {
       await cli(signal, 'create', imageRef, '--name', name, ...createArgs);
       assert.equal(await status(signal), 'Running');
-      result = await run(createdAt, signal);
+      result = await run(createdAt, signal, (read) => {
+        readGuest = read;
+      });
       signal.throwIfAborted();
     } catch (error) {
       failures.push(error);
+      if (error.stdout?.length) record('failed.stdout.log', error.stdout);
+      // Only armed at the numerical step. Read each original independently
+      // before cleanup, including when the calculation signal is spent.
+      if (readGuest) {
+        for (const [file, ...args] of [
+          ['failed.log', '/bin/cat', '/tmp/checks.log'],
+          ['failed.tar.gz', '/bin/tar', 'czf', '-', '-C', '/tmp/results', '.'],
+        ]) {
+          let reading = false;
+          try {
+            const active = globalThis.AbortSignal.timeout(cleanupMs);
+            assert.equal(await status(active), 'Running');
+            reading = true;
+            record(file, await readGuest(active, ...args));
+          } catch (readError) {
+            diagnosticErrors.push(file + ': ' + readError.message);
+            if (reading && readError.stdout?.length)
+              record(file + '.partial', readError.stdout);
+          }
+        }
+      }
     }
     // Up to three identity reads, one stop and one removal. A stuck command
     // cannot consume the next check's budget or reuse the cancelled signal.
@@ -190,6 +222,7 @@ export async function runBenchmarkVm(
         lastConfirmedState,
         interruption: cancelled.signal.reason?.message,
         primaryError: failures[0]?.message ?? null,
+        diagnosticErrors,
         cleanupErrors: cleanupErrors.map((error) => error.message),
       });
     } catch (error) {

@@ -1,5 +1,6 @@
 // Host-only acceptance. Never attach to an account VM or accept a saved mount report.
 import assert from 'node:assert/strict';
+import { Buffer } from 'node:buffer';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
@@ -77,7 +78,9 @@ mkdirSync(out, { mode: 0o700 });
 const save = (file, data) =>
   writeFileSync(
     join(out, file),
-    typeof data === 'string' ? data : JSON.stringify(data, null, 2) + '\n',
+    typeof data === 'string' || Buffer.isBuffer(data)
+      ? data
+      : JSON.stringify(data, null, 2) + '\n',
     { flag: 'wx', mode: 0o600 },
   );
 const verify = createReadonlyVolumeResolver(root, probeDigest);
@@ -98,8 +101,9 @@ const { selected, skipped } = benchmarkPlan(
 const checked = selected.map((skill) => skill.name);
 save('plan.json', { checked, skipped });
 const name = 'materials-qa-' + randomUUID();
-const execute = (signal, ...args) =>
-  benchmarkCommand(msb, env, signal, ...args);
+const raw = (signal, ...args) => benchmarkCommand(msb, env, signal, ...args);
+const execute = async (signal, ...args) =>
+  (await raw(signal, ...args)).toString('utf8');
 const args = mounts.flatMap((m) => {
   const flags = [
     'ro',
@@ -130,19 +134,18 @@ const result = await runBenchmarkVm(
     '/',
     ...args,
   ],
-  async (createdAt, signal) => {
+  async (createdAt, signal, registerDiagnostics) => {
     const cli = (...args) => execute(signal, ...args);
-    const guest = (...args) =>
-      cli(
-        'exec',
-        name,
-        '--no-stdin',
-        '--no-tty',
-        '--workdir',
-        '/',
-        '--',
-        ...args,
-      );
+    const guestArgs = [
+      'exec',
+      name,
+      '--no-stdin',
+      '--no-tty',
+      '--workdir',
+      '/',
+      '--',
+    ];
+    const guest = (...args) => cli(...guestArgs, ...args);
     async function attest(phase) {
       assert.deepEqual(await verify(profile, signal), launch);
       const inspection = JSON.parse(
@@ -188,96 +191,71 @@ const result = await runBenchmarkVm(
       return digest;
     }
 
-    try {
-      const before = await attest('before');
-      assert.equal(before.createdAt, createdAt);
-      const script = 'scripts/run-materials-phase1-arm64-benchmarks.sh';
-      await guest('/bin/mkdir', '-p', '/tmp/scripts');
-      const runnerSha256 = await stage(join(repo, script), '/tmp/' + script);
-      for (const skill of selected) {
-        const path = skill.directory + '/scripts';
-        await guest('/bin/mkdir', '-p', '/tmp/' + path);
-        const resource = skill.resources.find(
-          (r) => r.path === 'scripts/benchmark.py',
-        );
-        await stage(
-          join(repo, path, 'benchmark.py'),
-          '/tmp/' + path + '/benchmark.py',
-          resource.checksum,
-        );
-      }
-      const log = await guest(
-        '/bin/bash',
-        '-c',
-        'INSIDE_LINUX_ARM64=1 /bin/bash "$@" > /tmp/checks.log 2>&1; rc=$?; cat /tmp/checks.log; exit "$rc"',
-        'bench',
-        '/tmp/' + script,
-        '/tmp/results',
-        ...checked,
+    const before = await attest('before');
+    assert.equal(before.createdAt, createdAt);
+    const script = 'scripts/run-materials-phase1-arm64-benchmarks.sh';
+    await guest('/bin/mkdir', '-p', '/tmp/scripts');
+    const runnerSha256 = await stage(join(repo, script), '/tmp/' + script);
+    for (const skill of selected) {
+      const path = skill.directory + '/scripts';
+      await guest('/bin/mkdir', '-p', '/tmp/' + path);
+      const resource = skill.resources.find(
+        (r) => r.path === 'scripts/benchmark.py',
       );
-      save('guest.log', log);
-      assert.deepEqual(
-        log.split('\n').filter((line) => line.startsWith('CHECKED ')),
-        checked.map((skill) => 'CHECKED ' + skill),
+      await stage(
+        join(repo, path, 'benchmark.py'),
+        '/tmp/' + path + '/benchmark.py',
+        resource.checksum,
       );
-      await guest(
-        '/bin/tar',
-        'czf',
-        '/tmp/results.tar.gz',
-        '-C',
-        '/tmp/results',
-        '.',
-      );
-      await cli(
-        'cp',
-        name + ':/tmp/results.tar.gz',
-        join(out, 'results.tar.gz'),
-      );
-      const resultsSha256 = sha(readFileSync(join(out, 'results.tar.gz')));
-      assert.equal(
-        (await guest('/usr/bin/sha256sum', '/tmp/results.tar.gz')).split(
-          ' ',
-        )[0],
-        resultsSha256,
-      );
-      const after = await attest('after');
-      assert.equal(after.bootId, before.bootId);
-      assert.equal(after.createdAt, before.createdAt);
-      return {
-        before,
-        after,
-        releaseDigest: pack.releaseDigest,
-        manifestSha256: MATERIALS_SCIENCE_PACK_MANIFEST_SHA256,
-        probeDigest,
-        imageRef,
-        volumes: pack.volumes,
-        runnerSha256,
-        resultsSha256,
-        checked,
-        skipped,
-        xrd: 'GSAS-II import, real mineral peaks and synthetic SciPy profile fit only. No GSAS-II refinement.',
-      };
-    } catch (error) {
-      try {
-        if (error.stdout) save('failed.log', error.stdout);
-        await guest(
-          '/bin/tar',
-          'czf',
-          '/tmp/failed.tar.gz',
-          '-C',
-          '/tmp/results',
-          '.',
-        );
-        await cli(
-          'cp',
-          name + ':/tmp/failed.tar.gz',
-          join(out, 'failed.tar.gz'),
-        );
-      } catch {
-        /* A preflight failure may have no numerical outputs. */
-      }
-      throw error;
     }
+    registerDiagnostics((active, ...args) =>
+      raw(active, ...guestArgs, ...args),
+    );
+    const log = await guest(
+      '/bin/bash',
+      '-c',
+      'INSIDE_LINUX_ARM64=1 /bin/bash "$@" 2>&1 | /usr/bin/tee /tmp/checks.log; rc=("${PIPESTATUS[@]}"); exit "$((rc[0] ? rc[0] : rc[1]))"',
+      'bench',
+      '/tmp/' + script,
+      '/tmp/results',
+      ...checked,
+    );
+    save('guest.log', log);
+    assert.deepEqual(
+      log.split('\n').filter((line) => line.startsWith('CHECKED ')),
+      checked.map((skill) => 'CHECKED ' + skill),
+    );
+    await guest(
+      '/bin/tar',
+      'czf',
+      '/tmp/results.tar.gz',
+      '-C',
+      '/tmp/results',
+      '.',
+    );
+    await cli('cp', name + ':/tmp/results.tar.gz', join(out, 'results.tar.gz'));
+    const resultsSha256 = sha(readFileSync(join(out, 'results.tar.gz')));
+    assert.equal(
+      (await guest('/usr/bin/sha256sum', '/tmp/results.tar.gz')).split(' ')[0],
+      resultsSha256,
+    );
+    const after = await attest('after');
+    assert.equal(after.bootId, before.bootId);
+    assert.equal(after.createdAt, before.createdAt);
+    return {
+      before,
+      after,
+      releaseDigest: pack.releaseDigest,
+      manifestSha256: MATERIALS_SCIENCE_PACK_MANIFEST_SHA256,
+      probeDigest,
+      imageRef,
+      volumes: pack.volumes,
+      runnerSha256,
+      resultsSha256,
+      checked,
+      skipped,
+      xrd: 'GSAS-II import, real mineral peaks and synthetic SciPy profile fit only. No GSAS-II refinement.',
+    };
   },
 );
 save('receipt.json', result);

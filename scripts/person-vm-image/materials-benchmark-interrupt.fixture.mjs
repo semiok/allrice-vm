@@ -55,10 +55,34 @@ try {
       cleanupMs: phase === 'stop' ? 100 : 2000,
     },
     [],
-    (_, signal) => (phase === 'guest' ? blocked(signal) : 'ok'),
+    (_, signal, registerDiagnostics) => {
+      if (phase !== 'guest' && phase !== 'log-failure') return 'ok';
+      registerDiagnostics((active, command, ...args) => {
+        active.throwIfAborted();
+        if (rows[1]?.status !== 'Running') throw Error('read after stop');
+        if (command === '/bin/cat' && args[0] === '/tmp/checks.log') {
+          if (phase === 'log-failure') throw Error('log unavailable');
+          return 'CHECKED first\nRUNNING second';
+        }
+        if (
+          command === '/bin/tar' &&
+          args.join(' ') === 'czf - -C /tmp/results .'
+        )
+          return 'first receipt';
+        throw Error('unexpected diagnostic command');
+      });
+      return blocked(signal);
+    },
   );
   throw Error('published success');
 } catch (error) {
   if (!(error instanceof AggregateError)) throw error;
 }
-console.log(JSON.stringify({ rows, cleanup: evidence['cleanup.json'] }));
+console.log(
+  JSON.stringify({
+    rows,
+    cleanup: evidence['cleanup.json'],
+    log: evidence['failed.log'],
+    archive: evidence['failed.tar.gz'],
+  }),
+);

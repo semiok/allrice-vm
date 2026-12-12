@@ -186,6 +186,7 @@ it('does not touch a pre-existing VM even if the image matches', async () => {
 it.each([
   ['create', 'SIGTERM'],
   ['guest', 'SIGINT'],
+  ['log-failure', 'SIGTERM'],
   ['guest', 'TimeoutError'],
   ['cleanup', 'SIGTERM'],
   ['stop', 'TimeoutError'],
@@ -202,7 +203,7 @@ it.each([
       [fixture, phase, cause],
       { timeout: 8000, killSignal: 'SIGKILL' },
     );
-    const { rows, cleanup } = JSON.parse(stdout);
+    const { rows, cleanup, log, archive } = JSON.parse(stdout);
     expect(rows[0]).toEqual({ name: 'other', status: 'Running' });
     if (phase === 'stop') {
       expect(rows[1]).toMatchObject({ name: 'mine', status: 'Running' });
@@ -211,6 +212,14 @@ it.each([
       return;
     }
     expect(rows).toHaveLength(1);
+    if (phase === 'guest') {
+      expect(log).toBe('CHECKED first\nRUNNING second');
+      expect(archive).toBe('first receipt');
+      expect(cleanup.diagnosticErrors).toEqual([]);
+    } else if (phase === 'log-failure') {
+      expect(cleanup.diagnosticErrors).toEqual(['failed.log: log unavailable']);
+      expect(archive).toBe('first receipt');
+    } else expect(archive).toBeUndefined();
     expect(cleanup).toMatchObject({
       state: 'absent',
       createdAt: 'current',
