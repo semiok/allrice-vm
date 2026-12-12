@@ -151,23 +151,12 @@ it('clears an old client error without remounting or changing identity', async (
   }
 });
 
-it('clears and rolls back an in-flight optimistic favorite on unmount so remount does not keep a stuck override', async () => {
-  const mount = await createLauncherMount();
-  const authority = new AbortController();
-  const doc = createWorkbenchQueryDocument(
-    {
-      documentGeneration: 'doc-fav-unmount',
-      organizationId: uid(1),
-      personId: panelsViewer,
-    },
-    authority.signal,
-  );
-  const scope = doc.openWorkspaceScope(
-    { workspaceId: panelsWorkspace, moduleId: 'workbench-files' },
-    authority.signal,
-  );
-  const file: WorkbenchDeliverable = {
-    objectId: uid(320),
+function makeFavoriteTestFile(
+  objectId = uid(320),
+  favorite = false,
+): WorkbenchDeliverable {
+  return {
+    objectId,
     workspaceId: panelsWorkspace,
     fileName: 'deliverable.md',
     mediaType: 'text/markdown',
@@ -184,10 +173,55 @@ it('clears and rolls back an in-flight optimistic favorite on unmount so remount
     isReference: false,
     reference: null,
     origin: 'business-deliverable',
-    favorite: false,
+    favorite,
     canPublishReference: true,
     sources: [],
   };
+}
+
+it('keeps workspace-scoped favorite PUT alive across unmount (Option 1), reconciles late server commit, and reflects final star on list remount', async () => {
+  const mount = await createLauncherMount();
+  const dispatched: Event[] = [];
+  Object.assign(window, {
+    dispatchEvent: (event: Event) => {
+      dispatched.push(event);
+      return true;
+    },
+  });
+  const authority = new AbortController();
+  const doc = createWorkbenchQueryDocument(
+    {
+      documentGeneration: 'doc-fav-option1-commit',
+      organizationId: uid(1),
+      personId: panelsViewer,
+    },
+    authority.signal,
+  );
+  const scope = doc.openWorkspaceScope(
+    { workspaceId: panelsWorkspace, moduleId: 'workbench-files' },
+    authority.signal,
+  );
+  const file = makeFavoriteTestFile(uid(320), false);
+  let serverFavorite = false;
+  let resolvePut!: (value: unknown) => void;
+  let observedSignal!: AbortSignal;
+  const listCalls = vi.fn(async () => ({
+    viewerId: panelsViewer,
+    files: [{ ...file, favorite: serverFavorite }],
+    quotableFileIds: [file.objectId],
+    employees: [],
+    nextCursor: null,
+  }));
+  const client = createEmployeePanelDataClient({
+    listDeliverables: listCalls,
+    favorite: (_input, signal) => {
+      observedSignal = signal;
+      return new Promise((resolve) => {
+        resolvePut = resolve;
+      });
+    },
+  });
+
   await scope.setData<
     WorkbenchInfiniteData<WorkbenchDeliverablesActionsCatalog, string | null>
   >(
@@ -206,20 +240,12 @@ it('clears and rolls back an in-flight optimistic favorite on unmount so remount
     },
     ...deliverablesQueryParams('all', '', ''),
   );
-  let rejectInFlight!: (error: Error) => void;
-  let observedSignal!: AbortSignal;
-  const client = createEmployeePanelDataClient({
-    favorite: (_input, signal) => {
-      observedSignal = signal;
-      return new Promise((_resolve, reject) => {
-        rejectInFlight = reject;
-      });
-    },
-  });
+
   let value!: ReturnType<typeof useWorkbenchFileFavorite>;
-  function Probe({ queryScope }: { queryScope: WorkbenchQueryScope }) {
+  let remountedFavorite: boolean | undefined;
+  function FavoriteProbe({ queryScope }: { queryScope: WorkbenchQueryScope }) {
     value = useWorkbenchFileFavorite({
-      ownerKey: 'fav-unmount-owner',
+      ownerKey: 'fav-option1-owner',
       viewerId: panelsViewer,
       workspaceId: panelsWorkspace,
       headers: {},
@@ -229,8 +255,35 @@ it('clears and rolls back an in-flight optimistic favorite on unmount so remount
     });
     return null;
   }
+  function ListRemountProbe({
+    queryScope,
+  }: {
+    queryScope: WorkbenchQueryScope;
+  }) {
+    const query = useWorkbenchInfiniteQuery<
+      WorkbenchDeliverablesActionsCatalog,
+      string | null
+    >(
+      {
+        resource: WORKBENCH_FILES_RESOURCE,
+        params: deliverablesQueryParams('all', '', ''),
+        initialPageParam: null,
+        getNextPageParam: () => undefined,
+        staleTime: 30_000,
+        read: (_pageParam, signal) =>
+          client.listDeliverables(
+            { workspaceId: panelsWorkspace, category: 'all', query: '' },
+            signal,
+          ),
+      },
+      queryScope,
+    );
+    remountedFavorite = query.data?.pages[0]?.files[0]?.favorite;
+    return null;
+  }
+
   try {
-    await mount.render(createElement(Probe, { queryScope: scope }));
+    await mount.render(createElement(FavoriteProbe, { queryScope: scope }));
     let inFlight!: Promise<void>;
     await act(async () => {
       inFlight = value.setFavorite(file.objectId, true, file, true);
@@ -240,25 +293,118 @@ it('clears and rolls back an in-flight optimistic favorite on unmount so remount
     expect(
       getPendingDeliverableFavorites(scope).get(file.objectId)?.favorite,
     ).toBe(true);
+
+    // Unmount (e.g. user navigates from list into file preview while PUT is still in flight).
+    await mount.render(null);
+    // Option 1: PUT is bound to workspace scope.signal and MUST NOT abort on unmount.
+    expect(observedSignal.aborted).toBe(false);
     expect(
-      scope.getData<
-        WorkbenchInfiniteData<
-          WorkbenchDeliverablesActionsCatalog,
-          string | null
-        >
-      >(WORKBENCH_FILES_RESOURCE, ...deliverablesQueryParams('all', '', ''))
-        ?.pages[0]?.files[0]?.favorite,
+      getPendingDeliverableFavorites(scope).get(file.objectId)?.favorite,
     ).toBe(true);
 
-    // Unmount (e.g. user opens file detail while favorite PATCH is still in-flight).
-    await mount.render(null);
-    expect(observedSignal.aborted).toBe(true);
+    // Server commits late after unmount.
+    serverFavorite = true;
+    await act(async () => {
+      resolvePut({
+        viewerId: panelsViewer,
+        objectId: file.objectId,
+        favorite: true,
+      });
+      await inFlight;
+    });
     expect(getPendingDeliverableFavorites(scope).has(file.objectId)).toBe(
       false,
     );
+    expect(dispatched).toHaveLength(1);
+
+    // Remounting the list after late commit revalidates cleanly and shows final authoritative favorite=true.
     await act(async () => {
-      rejectInFlight(new DOMException('Aborted', 'AbortError'));
-      await inFlight;
+      await mount.render(
+        createElement(ListRemountProbe, { queryScope: scope }),
+      );
+      await new Promise((r) => setTimeout(r, 10));
+    });
+    expect(listCalls).toHaveBeenCalledTimes(1);
+    expect(remountedFavorite).toBe(true);
+  } finally {
+    doc.dispose();
+    await mount.dispose();
+  }
+});
+
+it('rolls back optimistic favorite on late 500 after unmount and aborts immediately when workspace scope revokes or 401 arrives', async () => {
+  const mount = await createLauncherMount();
+  const authority = new AbortController();
+  const doc = createWorkbenchQueryDocument(
+    {
+      documentGeneration: 'doc-fav-option1-fail',
+      organizationId: uid(1),
+      personId: panelsViewer,
+    },
+    authority.signal,
+  );
+  const scope = doc.openWorkspaceScope(
+    { workspaceId: panelsWorkspace, moduleId: 'workbench-files' },
+    authority.signal,
+  );
+  const file = makeFavoriteTestFile(uid(325), false);
+  await scope.setData<
+    WorkbenchInfiniteData<WorkbenchDeliverablesActionsCatalog, string | null>
+  >(
+    WORKBENCH_FILES_RESOURCE,
+    {
+      pages: [
+        {
+          viewerId: panelsViewer,
+          files: [file],
+          quotableFileIds: [file.objectId],
+          employees: [],
+          nextCursor: null,
+        },
+      ],
+      pageParams: [null],
+    },
+    ...deliverablesQueryParams('all', '', ''),
+  );
+  let rejectPut!: (error: Error) => void;
+  let observedSignal!: AbortSignal;
+  const onAuthStatus = vi.fn();
+  const client = createEmployeePanelDataClient({
+    favorite: (_input, signal) => {
+      observedSignal = signal;
+      return new Promise((_resolve, reject) => {
+        rejectPut = reject;
+      });
+    },
+  });
+  let value!: ReturnType<typeof useWorkbenchFileFavorite>;
+  function Probe({ queryScope }: { queryScope: WorkbenchQueryScope }) {
+    value = useWorkbenchFileFavorite({
+      ownerKey: 'fav-option1-fail',
+      viewerId: panelsViewer,
+      workspaceId: panelsWorkspace,
+      headers: {},
+      active: true,
+      dataClient: client,
+      queryScope,
+      onAuthStatus,
+    });
+    return null;
+  }
+  try {
+    // 1. Late 500 after unmount rolls back optimistic favorite cleanly.
+    await mount.render(createElement(Probe, { queryScope: scope }));
+    let firstPut!: Promise<void>;
+    await act(async () => {
+      firstPut = value.setFavorite(file.objectId, true, file, true);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await mount.render(null);
+    expect(observedSignal.aborted).toBe(false);
+    await act(async () => {
+      rejectPut(Object.assign(Error('Server failure'), { status: 500 }));
+      await firstPut;
     });
     expect(getPendingDeliverableFavorites(scope).has(file.objectId)).toBe(
       false,
@@ -272,6 +418,86 @@ it('clears and rolls back an in-flight optimistic favorite on unmount so remount
       >(WORKBENCH_FILES_RESOURCE, ...deliverablesQueryParams('all', '', ''))
         ?.pages[0]?.files[0]?.favorite,
     ).toBe(false);
+
+    // 2. 401 from favorite PUT terminates the whole login document and notifies onAuthStatus(401).
+    await mount.render(createElement(Probe, { queryScope: scope }));
+    let secondPut!: Promise<void>;
+    await act(async () => {
+      secondPut = value.setFavorite(file.objectId, true, file, true);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await act(async () => {
+      rejectPut(Object.assign(Error('Unauthorized'), { status: 401 }));
+      await secondPut;
+    });
+    expect(doc.signal.aborted).toBe(true);
+    expect(scope.signal.aborted).toBe(true);
+    expect(onAuthStatus).toHaveBeenCalledExactlyOnceWith(401);
+  } finally {
+    doc.dispose();
+    await mount.dispose();
+  }
+});
+
+it('aborts an in-flight workspace-scoped favorite PUT immediately when workspace access is revoked after unmount', async () => {
+  const mount = await createLauncherMount();
+  const authority = new AbortController();
+  const doc = createWorkbenchQueryDocument(
+    {
+      documentGeneration: 'doc-fav-option1-revoke',
+      organizationId: uid(1),
+      personId: panelsViewer,
+    },
+    authority.signal,
+  );
+  const scope = doc.openWorkspaceScope(
+    { workspaceId: panelsWorkspace, moduleId: 'workbench-files' },
+    authority.signal,
+  );
+  const file = makeFavoriteTestFile(uid(326), false);
+  let observedSignal!: AbortSignal;
+  let rejectPut!: (error: Error) => void;
+  const client = createEmployeePanelDataClient({
+    favorite: (_input, signal) => {
+      observedSignal = signal;
+      return new Promise((_resolve, reject) => {
+        rejectPut = reject;
+      });
+    },
+  });
+  let value!: ReturnType<typeof useWorkbenchFileFavorite>;
+  function Probe() {
+    value = useWorkbenchFileFavorite({
+      ownerKey: 'fav-option1-revoke',
+      viewerId: panelsViewer,
+      workspaceId: panelsWorkspace,
+      headers: {},
+      active: true,
+      dataClient: client,
+      queryScope: scope,
+    });
+    return null;
+  }
+  try {
+    await mount.render(createElement(Probe));
+    let pending!: Promise<void>;
+    await act(async () => {
+      pending = value.setFavorite(file.objectId, true, file, true);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await mount.render(null);
+    expect(observedSignal.aborted).toBe(false);
+    doc.denyScope('workspace', { workspaceId: panelsWorkspace });
+    expect(observedSignal.aborted).toBe(true);
+    expect(getPendingDeliverableFavorites(scope).has(file.objectId)).toBe(
+      false,
+    );
+    await act(async () => {
+      rejectPut(new DOMException('Aborted', 'AbortError'));
+      await pending;
+    });
   } finally {
     doc.dispose();
     await mount.dispose();

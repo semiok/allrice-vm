@@ -4,7 +4,9 @@ import {
   useCallback,
   useEffect,
   useMemo,
+  useRef,
   useState,
+  useSyncExternalStore,
   type ReactNode,
 } from 'react';
 import {
@@ -33,6 +35,8 @@ import css from './document-reader.module.css';
 import { WorkbenchPanelAlert } from './workbench-panel-alert';
 import detail from './workbench-files-panel.module.css';
 import {
+  clearMaterialsScopeOnDenial,
+  isWorkbenchReadDeniedStatus,
   MATERIAL_PREVIEW_RESOURCE,
   previewLruForScope,
   useWorkbenchPanelQueryScope,
@@ -50,6 +54,7 @@ export function ReferenceSnapshotPreview(props: {
   queryScope?: WorkbenchQueryScope;
   scopedDownload?: boolean;
   onReadFailure?: (cause: unknown) => void;
+  onAuthStatus?: (status: number) => void;
   material?: {
     purpose: string;
     beforePreview?: ReactNode;
@@ -68,6 +73,17 @@ export function ReferenceSnapshotPreview(props: {
     headers: props.headers,
     dataClient: data,
   });
+  const subscribeScope = useCallback(
+    (listener: () => void) => queryScope.subscribe(listener),
+    [queryScope],
+  );
+  const scopeAborted = useSyncExternalStore(
+    subscribeScope,
+    () => queryScope.signal.aborted,
+    () => queryScope.signal.aborted,
+  );
+  const onAuthStatusRef = useRef(props.onAuthStatus);
+  onAuthStatusRef.current = props.onAuthStatus;
   const previewLru = useMemo(
     () => previewLruForScope(queryScope),
     [queryScope],
@@ -76,16 +92,34 @@ export function ReferenceSnapshotPreview(props: {
     () => [props.revisionId, props.workspaceId] as const,
     [props.revisionId, props.workspaceId],
   );
-  const download = useEmployeePanelDownload(data, scope, props.active);
+  const download = useEmployeePanelDownload(data, scope, props.active, {
+    signal: queryScope.signal,
+  });
   const useScopedDownload = !!props.dataClient || !!props.scopedDownload;
   const onReadFailure = useCallback(
     (cause: unknown, signal: AbortSignal) => {
       if (!signal.aborted) {
-        previewLru.delete(MATERIAL_PREVIEW_RESOURCE, ...previewParams);
-        props.onReadFailure?.(cause);
+        if (props.onReadFailure) {
+          previewLru.delete(MATERIAL_PREVIEW_RESOURCE, ...previewParams);
+          props.onReadFailure(cause);
+        } else if (isWorkbenchReadDeniedStatus(cause)) {
+          clearMaterialsScopeOnDenial(queryScope, {
+            cause,
+            onAuthStatus: onAuthStatusRef.current,
+            revisionId: props.revisionId,
+          });
+        } else {
+          previewLru.delete(MATERIAL_PREVIEW_RESOURCE, ...previewParams);
+        }
       }
     },
-    [props.onReadFailure, previewLru, previewParams],
+    [
+      props.onReadFailure,
+      props.revisionId,
+      previewLru,
+      previewParams,
+      queryScope,
+    ],
   );
   const readPage = useCallback(
     (page: { source: true; offset?: number }, signal: AbortSignal) =>
@@ -160,6 +194,8 @@ export function ReferenceSnapshotPreview(props: {
       ? previewQuery.error.message
       : '此资料版本暂不可用。'
     : '';
+
+  if (scopeAborted) return <p className={detail.empty}>无权访问</p>;
 
   const nativeViewport = hasNativeViewport(preview) && !source;
   const pdfFooter = !!props.material && preview?.kind === 'pdf' && !source;

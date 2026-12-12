@@ -24,9 +24,13 @@ export function useEmployeePanelDownload(
   client: EmployeePanelDataClient,
   scope: string,
   active: boolean,
+  options?: {
+    signal?: AbortSignal;
+    onDenied?: (cause: unknown) => void;
+  },
 ) {
-  const current = useRef({ client, scope, active });
-  current.current = { client, scope, active };
+  const current = useRef({ client, scope, active, options });
+  current.current = { client, scope, active, options };
   const operation = useRef<AbortController | null>(null);
   const [error, setError] = useState('');
   useEffect(() => {
@@ -38,21 +42,37 @@ export function useEmployeePanelDownload(
     async download(
       read: (signal: AbortSignal) => Promise<Blob>,
       fileName: string,
+      downloadOptions?: {
+        onDenied?: (cause: unknown) => void;
+      },
     ) {
-      if (!active) return;
+      if (!active || current.current.options?.signal?.aborted) return;
       operation.current?.abort();
       const controller = new AbortController();
       operation.current = controller;
+      const scopeSignal = current.current.options?.signal;
+      const requestSignal = scopeSignal
+        ? AbortSignal.any([controller.signal, scopeSignal])
+        : controller.signal;
       const live = () =>
-        !controller.signal.aborted &&
+        !requestSignal.aborted &&
         current.current.active &&
         current.current.client === client &&
         current.current.scope === scope;
       setError('');
       try {
-        const bytes = await read(controller.signal);
+        const bytes = await read(requestSignal);
         if (live()) savePanelDownload(bytes, fileName);
       } catch (cause) {
+        if (!requestSignal.aborted) {
+          const status = (cause as { status?: unknown } | null | undefined)
+            ?.status;
+          if (status === 401 || status === 403 || status === 404) {
+            (downloadOptions?.onDenied ?? current.current.options?.onDenied)?.(
+              cause,
+            );
+          }
+        }
         if (live())
           setError(
             cause instanceof Error ? cause.message : '文件下载失败，请重试。',

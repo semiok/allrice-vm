@@ -1,6 +1,13 @@
 'use client';
 import { documentPreviewPresentation } from './document-preview-presentation';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from 'react';
 import type { EmployeePanelDataClient } from '../../lib/chatflow/employee-panel-data';
 import {
   useEmployeePanelData,
@@ -51,6 +58,7 @@ import { WorkbenchIcon } from './workbench-modules';
 import { useReferencePublicationOptions } from './use-reference-publication-options';
 import {
   clearDeliverablesScopeOnDenial,
+  getWorkbenchErrorStatus,
   previewLruForScope,
   useWorkbenchPanelQueryScope,
   WORKBENCH_FILE_DETAIL_RESOURCE,
@@ -90,6 +98,7 @@ export function WorkbenchDeliverablePreview(props: {
   dataClient?: EmployeePanelDataClient;
   queryScope?: WorkbenchQueryScope;
   initialDeliverable?: WorkbenchDeliverable;
+  initialDeliverableDenialRevision?: number;
   employeeColors?: Record<string, EmployeeAccentColor | undefined>;
   onBack: () => void;
   onSource?: (sessionId: string) => void;
@@ -98,6 +107,7 @@ export function WorkbenchDeliverablePreview(props: {
     sourceId: string;
     revisionId: string;
   }) => void;
+  onAuthStatus?: (status: number) => void;
   fileActions?: Pick<
     WorkbenchFileReferenceProps,
     'sessionId' | 'readOnly' | 'onUse' | 'onTemplate'
@@ -113,24 +123,82 @@ export function WorkbenchDeliverablePreview(props: {
     headers: props.tenantHeaders,
     dataClient: data,
   });
+  const subscribeScope = useCallback(
+    (listener: () => void) => queryScope.subscribe(listener),
+    [queryScope],
+  );
+  const scopeAborted = useSyncExternalStore(
+    subscribeScope,
+    () => queryScope.signal.aborted,
+    () => queryScope.signal.aborted,
+  );
+  const denialRevision = useSyncExternalStore(
+    subscribeScope,
+    () => queryScope.denialRevision,
+    () => queryScope.denialRevision,
+  );
+  const onAuthStatusRef = useRef(props.onAuthStatus);
+  onAuthStatusRef.current = props.onAuthStatus;
   const key = `${props.scope}/${props.objectId}`;
   const [deniedKey, setDeniedKey] = useState<string | null>(null);
   const denied = deniedKey === key;
 
-  const forgetPreview = useCallback(() => {
-    setDeniedKey(key);
-    clearDeliverablesScopeOnDenial(queryScope, { objectId: props.objectId });
-  }, [key, props.objectId, queryScope]);
+  const forgetPreview = useCallback(
+    (cause?: unknown) => {
+      setDeniedKey(key);
+      clearDeliverablesScopeOnDenial(queryScope, {
+        cause,
+        onAuthStatus: onAuthStatusRef.current,
+        objectId: props.objectId,
+      });
+    },
+    [key, props.objectId, queryScope],
+  );
+
+  // Bind initialDeliverable validity to the denialRevision at open time so
+  // evicted/denied previews never re-seed stale rows onto a rotated query key.
+  const seedGuardRef = useRef<{
+    scope: WorkbenchQueryScope;
+    key: string;
+    initialDeliverable: WorkbenchDeliverable | undefined;
+    denialRevision: number;
+  } | null>(null);
+  if (
+    !seedGuardRef.current ||
+    seedGuardRef.current.scope !== queryScope ||
+    seedGuardRef.current.key !== key ||
+    seedGuardRef.current.initialDeliverable !== props.initialDeliverable
+  ) {
+    seedGuardRef.current = {
+      scope: queryScope,
+      key,
+      initialDeliverable: props.initialDeliverable,
+      denialRevision: props.initialDeliverableDenialRevision ?? denialRevision,
+    };
+  }
+  const expectedSeedRevision =
+    props.initialDeliverableDenialRevision ??
+    seedGuardRef.current.denialRevision;
 
   const initialSeed = useMemo<DeliverableDetailCacheEntry | undefined>(() => {
+    if (scopeAborted || denied) return undefined;
     if (!props.initialDeliverable) return undefined;
     if (props.initialDeliverable.objectId !== props.objectId) return undefined;
+    if (denialRevision !== expectedSeedRevision) return undefined;
     return {
       file: props.initialDeliverable,
       quotable: false,
       publicationViewerId: props.viewerId,
     };
-  }, [props.initialDeliverable, props.objectId, props.viewerId]);
+  }, [
+    scopeAborted,
+    denied,
+    props.initialDeliverable,
+    props.objectId,
+    props.viewerId,
+    denialRevision,
+    expectedSeedRevision,
+  ]);
 
   const detailQuery = useWorkbenchQuery<DeliverableDetailCacheEntry>(
     {
@@ -142,26 +210,36 @@ export function WorkbenchDeliverablePreview(props: {
       initialDataUpdatedAt: initialSeed ? 0 : undefined,
       enabled: props.active && !denied,
       async read(signal) {
-        const catalog = await data.listDeliverables(
-          { workspaceId: props.workspaceId, objectId: props.objectId },
-          signal,
-        );
-        if (
-          catalog.viewerId &&
-          props.viewerId &&
-          catalog.viewerId !== props.viewerId
-        ) {
-          throw Error('文件加载失败，请重新加载。');
+        try {
+          const catalog = await data.listDeliverables(
+            { workspaceId: props.workspaceId, objectId: props.objectId },
+            signal,
+          );
+          if (
+            catalog.viewerId &&
+            props.viewerId &&
+            catalog.viewerId !== props.viewerId
+          ) {
+            throw Error('文件加载失败，请重新加载。');
+          }
+          const file = catalog.files.find(
+            (entry) => entry.objectId === props.objectId,
+          );
+          if (!file) throw new DeliverableDeniedError();
+          return {
+            file,
+            quotable: catalog.quotableFileIds.includes(file.objectId),
+            publicationViewerId: catalog.viewerId,
+          };
+        } catch (cause) {
+          if (!signal.aborted && getWorkbenchErrorStatus(cause) === 401) {
+            clearDeliverablesScopeOnDenial(queryScope, {
+              cause,
+              onAuthStatus: onAuthStatusRef.current,
+            });
+          }
+          throw cause;
         }
-        const file = catalog.files.find(
-          (entry) => entry.objectId === props.objectId,
-        );
-        if (!file) throw new DeliverableDeniedError();
-        return {
-          file,
-          quotable: catalog.quotableFileIds.includes(file.objectId),
-          publicationViewerId: catalog.viewerId,
-        };
       },
     },
     undefined,
@@ -170,7 +248,7 @@ export function WorkbenchDeliverablePreview(props: {
 
   useEffect(() => {
     if (detailQuery.error && accessDenied(detailQuery.error)) {
-      forgetPreview();
+      forgetPreview(detailQuery.error);
     }
   }, [detailQuery.error, forgetPreview]);
 
@@ -213,9 +291,13 @@ export function WorkbenchDeliverablePreview(props: {
   }, [detailQuery.refetch]);
 
   const metadataError = !!detailQuery.error && !accessDenied(detailQuery.error);
-  const snapshot = denied ? undefined : detailQuery.data;
+  const snapshot = scopeAborted || denied ? undefined : detailQuery.data;
 
-  if (denied || (detailQuery.error && accessDenied(detailQuery.error))) {
+  if (
+    scopeAborted ||
+    denied ||
+    (detailQuery.error && accessDenied(detailQuery.error))
+  ) {
     return <p className={detail.empty}>无权访问</p>;
   }
   if (metadataError && !snapshot) {
@@ -256,6 +338,7 @@ export function WorkbenchDeliverablePreview(props: {
         metadataError={metadataError}
         onReloadMetadata={reloadMetadata}
         onAccessDenied={forgetPreview}
+        onAuthStatus={props.onAuthStatus}
       />
     </div>
   );
@@ -277,7 +360,8 @@ export function WorkspaceFilePreview(props: {
   quotable?: boolean;
   metadataError?: boolean;
   onReloadMetadata?: () => void;
-  onAccessDenied?: () => void;
+  onAccessDenied?: (cause?: unknown) => void;
+  onAuthStatus?: (status: number) => void;
   onBack?: () => void;
   onSource?: (sessionId: string) => void;
   onPublish?: (file: WorkbenchDeliverable) => void;
@@ -300,6 +384,17 @@ export function WorkspaceFilePreview(props: {
     headers: props.tenantHeaders,
     dataClient: data,
   });
+  const subscribeScope = useCallback(
+    (listener: () => void) => queryScope.subscribe(listener),
+    [queryScope],
+  );
+  const scopeAborted = useSyncExternalStore(
+    subscribeScope,
+    () => queryScope.signal.aborted,
+    () => queryScope.signal.aborted,
+  );
+  const onAuthStatusRef = useRef(props.onAuthStatus);
+  onAuthStatusRef.current = props.onAuthStatus;
   const previewLru = useMemo(
     () => previewLruForScope(queryScope),
     [queryScope],
@@ -317,6 +412,7 @@ export function WorkspaceFilePreview(props: {
     data,
     `${props.ownerKey}/${props.workspaceId}/${props.objectId}`,
     props.active ?? true,
+    { signal: queryScope.signal },
   );
   const [denied, setDenied] = useState(false);
   const [source, setSource] = useState(false);
@@ -325,12 +421,26 @@ export function WorkspaceFilePreview(props: {
   const rejectPreview = useCallback(
     (error: unknown, signal: AbortSignal) => {
       if (!signal.aborted && accessDenied(error)) {
+        if (getWorkbenchErrorStatus(error) === 401) {
+          setDenied(true);
+          if (onAccessDenied) {
+            onAccessDenied(error);
+          } else {
+            clearDeliverablesScopeOnDenial(queryScope, {
+              cause: error,
+              onAuthStatus: onAuthStatusRef.current,
+            });
+          }
+          return;
+        }
         previewLru.delete(WORKBENCH_FILE_PREVIEW_RESOURCE, ...previewParams);
         setDenied(true);
         if (onAccessDenied) {
-          onAccessDenied();
+          onAccessDenied(error);
         } else {
           clearDeliverablesScopeOnDenial(queryScope, {
+            cause: error,
+            onAuthStatus: onAuthStatusRef.current,
             objectId: props.objectId,
           });
         }
@@ -447,6 +557,7 @@ export function WorkspaceFilePreview(props: {
     active: props.active ?? true,
     dataClient: props.dataClient,
     queryScope,
+    onAuthStatus: props.onAuthStatus,
   });
   const reference = useWorkbenchFileReference({
     workspaceId: props.workspaceId,
@@ -472,6 +583,7 @@ export function WorkspaceFilePreview(props: {
     active: !!props.active && !!publication,
     dataClient: props.dataClient,
     queryScope,
+    onAuthStatus: props.onAuthStatus,
   }).options;
   const publicationLabel = publication ? '已添加为企业资料' : '添加为企业资料';
   const publishDisabled =
@@ -504,7 +616,7 @@ export function WorkspaceFilePreview(props: {
   };
   const toolResult = isToolResultFile(props.title, props.objectId);
 
-  if (denied) return <p className={detail.empty}>无权访问</p>;
+  if (scopeAborted || denied) return <p className={detail.empty}>无权访问</p>;
   const footer = props.deliverable ? (
     <footer className={detail.detailFooter}>
       <dl className={detail.metadata}>

@@ -406,7 +406,7 @@ export function bindEmployeeDelegationTeam(
             panel.current?.focus();
             return;
           }
-          // Stock rc.2 TeamAction dismisses outside clicks via capture-phase
+          // Stock rc.2 TeamAction dismisses outside clicks via bubbling-phase
           // pointerdown (`useDismissOnOutsidePointer`), not Base UI's click-based
           // `outside-press`. Non-guard `focus-out` (e.g. composer focus on thread
           // restore) is also canceled, while Base UI focus-guard Tab exit remains

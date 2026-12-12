@@ -871,9 +871,9 @@ suite('installed native employee panels with synthetic business owner', () => {
           const panel = target.locator(`[role="tabpanel"][id="${controls}"]`);
           expect(await panel.count()).toBe(1);
           expect(await panel.getAttribute('aria-labelledby')).toBe(tabId);
-          expect(
-            await panel.evaluate((node) => node.hasAttribute('hidden')),
-          ).toBe(name !== selected);
+          await expect
+            .poll(() => panel.evaluate((node) => node.hasAttribute('hidden')))
+            .toBe(name !== selected);
         }
       };
 

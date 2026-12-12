@@ -3,7 +3,6 @@
 import {
   QueryClient,
   QueryClientProvider,
-  keepPreviousData,
   useInfiniteQuery,
   useQuery,
   type InfiniteData,
@@ -11,6 +10,8 @@ import {
 import {
   createContext,
   useContext,
+  useMemo,
+  useRef,
   useSyncExternalStore,
   type ReactNode,
 } from 'react';
@@ -170,6 +171,10 @@ export interface WorkbenchQueryLru {
 
 export interface WorkbenchQueryScope {
   readonly signal: AbortSignal;
+  /** Monotonic revision incremented on clearData/clearResourceData/evictResource/evictAll/abort. */
+  readonly denialRevision: number;
+  /** Terminate the entire owning login document (used on 401 session loss). */
+  denyLogin(): void;
   fetch<T>(read: WorkbenchRead<T>): Promise<T>;
   prefetch<T>(read: WorkbenchRead<T>): Promise<void>;
   prefetchInfinite<TPage, TPageParam = string | null>(
@@ -273,6 +278,8 @@ const bindings = new WeakMap<
     resources: Map<string, ReturnType<typeof createResource>>;
     client: QueryClient;
     nextGeneration(): number;
+    denialRevision(): number;
+    subscribeDenial(listener: () => void): () => void;
     subscribe(listener: () => void): () => void;
     active(): boolean;
     Provider(props: { children: ReactNode }): ReactNode;
@@ -290,6 +297,9 @@ interface ResourceGeneration {
   signal: AbortSignal;
   writeEpoch(): number;
   readSignal(): AbortSignal;
+  dataDenialRevision(): number;
+  markDataDenialRevision(revision: number): void;
+  denialRevisionNow(): number;
   collectIfCurrent(): void;
 }
 
@@ -300,6 +310,7 @@ function createResource(
   authority: AbortSignal,
   client: QueryClient,
   nextGeneration: () => number,
+  getDenialRevision: () => number,
   forget: () => void,
 ) {
   const frozenParams = Object.freeze([...params]);
@@ -314,11 +325,17 @@ function createResource(
     const versionedKey = [...key, nextGeneration()] as const;
     const retireSignal = retirement.signal;
     const baseSignal = AbortSignal.any([authority, retireSignal]);
+    let committedDenialRevision = -1;
     return {
       key: versionedKey,
       signal: baseSignal,
       writeEpoch: () => epoch,
       readSignal: () => AbortSignal.any([baseSignal, readCycle.signal]),
+      dataDenialRevision: () => committedDenialRevision,
+      markDataDenialRevision(revision: number) {
+        committedDenialRevision = revision;
+      },
+      denialRevisionNow: getDenialRevision,
       collectIfCurrent() {
         if (current.key === versionedKey) collectIfUnused();
       },
@@ -344,6 +361,7 @@ function createResource(
     const retire = retirement;
     const priorRead = readCycle;
     epoch += 1;
+    previous.markDataDenialRevision(-1);
     retirement = new AbortController();
     readCycle = new AbortController();
     // Retire the cache key itself. A settled retryer can still commit its
@@ -380,15 +398,20 @@ function createResource(
       updater: T | ((previous: T | undefined) => T),
     ): Promise<WorkbenchOptimisticWrite<T>> {
       authority.throwIfAborted();
-      const targetKey = current.key;
+      const target = current;
+      const targetKey = target.key;
       const appliedEpoch = advanceWriteEpoch();
       const previous = client.getQueryData<T>(targetKey);
+      const previousDenialRevision = target.dataDenialRevision();
       const next =
         typeof updater === 'function'
           ? (updater as (prev: T | undefined) => T)(previous)
           : updater;
       // Commit synchronously for 0ms optimistic UI feedback, then cancel any
       // in-flight query without reverting the optimistic cache entry.
+      target.markDataDenialRevision(
+        next === undefined ? -1 : getDenialRevision(),
+      );
       client.setQueryData<T>(targetKey, next);
       await client.cancelQueries(
         { queryKey: targetKey, exact: true },
@@ -400,6 +423,9 @@ function createResource(
         epoch === appliedEpoch &&
         client.getQueryData<T>(targetKey) !== next
       ) {
+        target.markDataDenialRevision(
+          next === undefined ? -1 : getDenialRevision(),
+        );
         client.setQueryData<T>(targetKey, next);
       }
       return {
@@ -413,6 +439,9 @@ function createResource(
           )
             return;
           const rollbackEpoch = advanceWriteEpoch();
+          target.markDataDenialRevision(
+            previous === undefined ? -1 : previousDenialRevision,
+          );
           if (previous === undefined) {
             client
               .getQueryCache()
@@ -435,6 +464,9 @@ function createResource(
             epoch === rollbackEpoch &&
             client.getQueryData<T>(targetKey) !== previous
           ) {
+            target.markDataDenialRevision(
+              previous === undefined ? -1 : previousDenialRevision,
+            );
             if (previous === undefined) {
               client
                 .getQueryCache()
@@ -475,6 +507,7 @@ function createResource(
       // stale data, without self-aborting an active read's HTTP response stream
       // when clearData() is invoked from inside that read's 401/403/404 catch.
       epoch += 1;
+      current.markDataDenialRevision(-1);
       client
         .getQueryCache()
         .find({ queryKey: targetKey, exact: true })
@@ -506,7 +539,8 @@ function resourceFor(
   resource: string,
   params: readonly WorkbenchKeyPart[],
 ) {
-  const { prefix, resources, client, nextGeneration } = getBinding(scope);
+  const { prefix, resources, client, nextGeneration, denialRevision } =
+    getBinding(scope);
   const key = resourceKey(prefix, resource, params);
   const index = JSON.stringify(key);
   let entry = resources.get(index);
@@ -518,6 +552,7 @@ function resourceFor(
       scope.signal,
       client,
       nextGeneration,
+      denialRevision,
       () => {
         if (resources.get(index) === created) resources.delete(index);
       },
@@ -531,19 +566,25 @@ function resourceFor(
 function optionsFor<T>(
   request: WorkbenchRead<T>,
   generation: ResourceGeneration,
+  options?: { allowInitialData?: boolean },
 ) {
+  const includeInitialData =
+    options?.allowInitialData !== false && request.initialData !== undefined;
   return {
     queryKey: generation.key,
     staleTime: request.staleTime,
     ...(request.gcTime !== undefined && { gcTime: request.gcTime }),
-    ...(request.keepPreviousData && { placeholderData: keepPreviousData }),
-    ...(request.initialData !== undefined && {
+    ...(includeInitialData && {
       initialData: request.initialData,
     }),
-    ...(request.initialDataUpdatedAt !== undefined && {
-      initialDataUpdatedAt: request.initialDataUpdatedAt,
-    }),
-    meta: { collectWorkbenchResource: generation.collectIfCurrent },
+    ...(includeInitialData &&
+      request.initialDataUpdatedAt !== undefined && {
+        initialDataUpdatedAt: request.initialDataUpdatedAt,
+      }),
+    meta: {
+      collectWorkbenchResource: generation.collectIfCurrent,
+      workbenchDataDenialRevision: generation.dataDenialRevision,
+    },
     // Mounting and unmounting observers does not own the lifetime of a shared
     // read. The admitted scope and exact invalidation own its cancellation.
     async queryFn() {
@@ -559,6 +600,7 @@ function optionsFor<T>(
           'AbortError',
         );
       }
+      generation.markDataDenialRevision(generation.denialRevisionNow());
       return value;
     },
   };
@@ -577,12 +619,10 @@ function infiniteOptionsFor<TPage, TPageParam>(
     ): TPageParam | undefined => request.getNextPageParam(lastPage, allPages),
     staleTime: request.staleTime,
     ...(request.gcTime !== undefined && { gcTime: request.gcTime }),
-    ...(request.keepPreviousData && {
-      placeholderData: (
-        previousData: InfiniteData<TPage, TPageParam> | undefined,
-      ) => previousData,
-    }),
-    meta: { collectWorkbenchResource: generation.collectIfCurrent },
+    meta: {
+      collectWorkbenchResource: generation.collectIfCurrent,
+      workbenchDataDenialRevision: generation.dataDenialRevision,
+    },
     async queryFn({ pageParam }: { pageParam?: unknown }) {
       generation.signal.throwIfAborted();
       const capturedWriteEpoch = generation.writeEpoch();
@@ -600,6 +640,7 @@ function infiniteOptionsFor<TPage, TPageParam>(
           'AbortError',
         );
       }
+      generation.markDataDenialRevision(generation.denialRevisionNow());
       return value;
     },
   };
@@ -729,6 +770,81 @@ export function createWorkbenchQueryDocument(
     { once: true },
   );
 
+  function denyScope(
+    level: WorkbenchScopeDenialLevel,
+    target?: WorkbenchScopeDenialTarget,
+  ) {
+    if (signal.aborted) return;
+    if (level === 'login') {
+      loginDenied = true;
+      controller.abort(new DOMException('Login access lost', 'AbortError'));
+      return;
+    }
+    if (level === 'workspace' && target?.workspaceId) {
+      deniedWorkspaces.add(target.workspaceId);
+      for (const entry of [...scopes.values()]) {
+        if (entry.active?.address.workspaceId === target.workspaceId) {
+          entry.active.retire.abort();
+        }
+      }
+    } else if (
+      level === 'employee' &&
+      target?.workspaceId &&
+      target.employeeInstanceId
+    ) {
+      deniedEmployees.add(
+        deniedEmployeeKey(target.workspaceId, target.employeeInstanceId),
+      );
+      for (const entry of [...scopes.values()]) {
+        if (
+          entry.active?.address.workspaceId === target.workspaceId &&
+          entry.active?.address.employeeInstanceId === target.employeeInstanceId
+        ) {
+          entry.active.retire.abort();
+        }
+      }
+    } else if (
+      level === 'scope' &&
+      (target?.scopeKey ||
+        (target?.workspaceId && target?.employeeInstanceId && target?.moduleId))
+    ) {
+      if (target.scopeKey) deniedScopeKeys.add(target.scopeKey);
+      if (target.workspaceId && target.employeeInstanceId && target.moduleId) {
+        deniedModuleScopes.add(
+          deniedModuleScopeKey(
+            target.workspaceId,
+            target.employeeInstanceId,
+            target.moduleId,
+          ),
+        );
+      }
+      for (const entry of [...scopes.values()]) {
+        if (!entry.active) continue;
+        const matchesKey =
+          Boolean(target.scopeKey) &&
+          JSON.stringify(prefixFor(identity, entry.active.address)) ===
+            target.scopeKey;
+        const matchesModule =
+          Boolean(
+            target.workspaceId && target.employeeInstanceId && target.moduleId,
+          ) &&
+          entry.active.address.workspaceId === target.workspaceId &&
+          entry.active.address.employeeInstanceId ===
+            target.employeeInstanceId &&
+          entry.active.address.moduleId === target.moduleId;
+        if (matchesKey || matchesModule) {
+          entry.active.retire.abort();
+        }
+      }
+    } else {
+      for (const entry of [...scopes.values()]) {
+        entry.active?.retire.abort();
+      }
+      client.clear();
+    }
+    notifyAccess();
+  }
+
   function openScope(
     address: WorkbenchQueryAddress,
     scopeAuthority: AbortSignal,
@@ -770,8 +886,20 @@ export function createWorkbenchQueryDocument(
     const retire = new AbortController();
     const lifetime = AbortSignal.any([signal, scopeAuthority, retire.signal]);
     const resources = new Map<string, ReturnType<typeof createResource>>();
+    let denialVersion = 0;
+    const denialListeners = new Set<() => void>();
+    const bumpDenialRevision = () => {
+      denialVersion += 1;
+      for (const listener of [...denialListeners]) listener();
+    };
     const scope: WorkbenchQueryScope = Object.freeze({
       signal: lifetime,
+      get denialRevision() {
+        return denialVersion;
+      },
+      denyLogin() {
+        denyScope('login');
+      },
       async fetch<T>(read: WorkbenchRead<T>) {
         lifetime.throwIfAborted();
         const generation = resourceFor(
@@ -881,6 +1009,7 @@ export function createWorkbenchQueryDocument(
         const key = resourceKey(prefix, resource, params);
         const entry = resources.get(JSON.stringify(key));
         entry?.clearData();
+        bumpDenialRevision();
       },
       clearResourceData(resource: string) {
         if (lifetime.aborted) return;
@@ -890,6 +1019,7 @@ export function createWorkbenchQueryDocument(
             entry.clearData();
           }
         }
+        bumpDenialRevision();
       },
       async evict(resource: string, ...params: WorkbenchKeyPart[]) {
         lifetime.throwIfAborted();
@@ -916,6 +1046,7 @@ export function createWorkbenchQueryDocument(
             entry.evict();
           }
         }
+        bumpDenialRevision();
       },
       async invalidate(resource: string, ...params: WorkbenchKeyPart[]) {
         lifetime.throwIfAborted();
@@ -924,6 +1055,7 @@ export function createWorkbenchQueryDocument(
       evictAll() {
         if (lifetime.aborted) return;
         for (const entry of [...resources.values()]) entry.evict();
+        bumpDenialRevision();
       },
       createLru(maxEntries = DEFAULT_PREVIEW_LRU_LIMIT) {
         if (!Number.isSafeInteger(maxEntries) || maxEntries < 1) {
@@ -1006,6 +1138,7 @@ export function createWorkbenchQueryDocument(
       },
       subscribe(listener: () => void) {
         if (lifetime.aborted) return () => undefined;
+        denialListeners.add(listener);
         const unsubscribe = client.getQueryCache().subscribe((event) => {
           if (lifetime.aborted) return;
           const queryKey = event?.query?.queryKey;
@@ -1019,6 +1152,7 @@ export function createWorkbenchQueryDocument(
         const onAbort = () => listener();
         lifetime.addEventListener('abort', onAbort, { once: true });
         return () => {
+          denialListeners.delete(listener);
           unsubscribe();
           lifetime.removeEventListener('abort', onAbort);
         };
@@ -1029,6 +1163,14 @@ export function createWorkbenchQueryDocument(
       resources,
       client,
       nextGeneration,
+      denialRevision: () => denialVersion,
+      subscribeDenial(listener) {
+        if (lifetime.aborted) return () => undefined;
+        denialListeners.add(listener);
+        return () => {
+          denialListeners.delete(listener);
+        };
+      },
       active: () => !lifetime.aborted,
       subscribe(listener) {
         lifetime.addEventListener('abort', listener);
@@ -1062,6 +1204,8 @@ export function createWorkbenchQueryDocument(
           scopes.set(family, { revision });
         client.removeQueries({ queryKey: prefix });
         resources.clear();
+        bumpDenialRevision();
+        denialListeners.clear();
       },
       { once: true },
     );
@@ -1137,89 +1281,7 @@ export function createWorkbenchQueryDocument(
         scopeAuthority,
       );
     },
-    denyScope(
-      level: WorkbenchScopeDenialLevel,
-      target?: WorkbenchScopeDenialTarget,
-    ) {
-      if (signal.aborted) return;
-      if (level === 'login') {
-        loginDenied = true;
-        controller.abort(new DOMException('Login access lost', 'AbortError'));
-        return;
-      }
-      if (level === 'workspace' && target?.workspaceId) {
-        deniedWorkspaces.add(target.workspaceId);
-        for (const entry of [...scopes.values()]) {
-          if (entry.active?.address.workspaceId === target.workspaceId) {
-            entry.active.retire.abort();
-          }
-        }
-      } else if (
-        level === 'employee' &&
-        target?.workspaceId &&
-        target.employeeInstanceId
-      ) {
-        deniedEmployees.add(
-          deniedEmployeeKey(target.workspaceId, target.employeeInstanceId),
-        );
-        for (const entry of [...scopes.values()]) {
-          if (
-            entry.active?.address.workspaceId === target.workspaceId &&
-            entry.active?.address.employeeInstanceId ===
-              target.employeeInstanceId
-          ) {
-            entry.active.retire.abort();
-          }
-        }
-      } else if (
-        level === 'scope' &&
-        (target?.scopeKey ||
-          (target?.workspaceId &&
-            target?.employeeInstanceId &&
-            target?.moduleId))
-      ) {
-        if (target.scopeKey) deniedScopeKeys.add(target.scopeKey);
-        if (
-          target.workspaceId &&
-          target.employeeInstanceId &&
-          target.moduleId
-        ) {
-          deniedModuleScopes.add(
-            deniedModuleScopeKey(
-              target.workspaceId,
-              target.employeeInstanceId,
-              target.moduleId,
-            ),
-          );
-        }
-        for (const entry of [...scopes.values()]) {
-          if (!entry.active) continue;
-          const matchesKey =
-            Boolean(target.scopeKey) &&
-            JSON.stringify(prefixFor(identity, entry.active.address)) ===
-              target.scopeKey;
-          const matchesModule =
-            Boolean(
-              target.workspaceId &&
-              target.employeeInstanceId &&
-              target.moduleId,
-            ) &&
-            entry.active.address.workspaceId === target.workspaceId &&
-            entry.active.address.employeeInstanceId ===
-              target.employeeInstanceId &&
-            entry.active.address.moduleId === target.moduleId;
-          if (matchesKey || matchesModule) {
-            entry.active.retire.abort();
-          }
-        }
-      } else {
-        for (const entry of [...scopes.values()]) {
-          entry.active?.retire.abort();
-        }
-        client.clear();
-      }
-      notifyAccess();
-    },
+    denyScope,
     isDenied: isDeniedTarget,
     clearDenied(target?: WorkbenchScopeDenialTarget) {
       if (signal.aborted || loginDenied) return;
@@ -1332,6 +1394,10 @@ export function createDeniedWorkbenchQueryScope(
   const rejectAborted = () => Promise.reject(signal.reason);
   const scope: WorkbenchQueryScope = Object.freeze({
     signal,
+    get denialRevision() {
+      return 1;
+    },
+    denyLogin() {},
     fetch: rejectAborted,
     prefetch: rejectAborted,
     prefetchInfinite: rejectAborted,
@@ -1373,6 +1439,8 @@ export function createDeniedWorkbenchQueryScope(
     resources,
     client: DENIED_QUERY_CLIENT,
     nextGeneration,
+    denialRevision: () => 1,
+    subscribeDenial: () => () => undefined,
     active: () => false,
     subscribe: () => () => undefined,
     Provider({ children }) {
@@ -1409,6 +1477,37 @@ export function useOptionalWorkbenchQueryScope() {
   return useContext(ScopeContext);
 }
 
+function createDenialGuardedPlaceholderData(
+  client: QueryClient,
+  prefix: readonly WorkbenchKeyPart[],
+  denialRevision: number,
+) {
+  return <TData,>(
+    previousData: TData | undefined,
+    previousQuery:
+      | {
+          readonly queryHash: string;
+          readonly queryKey: readonly unknown[];
+          readonly meta?: Record<string, unknown>;
+        }
+      | undefined,
+  ): TData | undefined => {
+    if (previousData === undefined || !previousQuery) return undefined;
+    const live = client.getQueryCache().get(previousQuery.queryHash);
+    if (!live || live !== previousQuery) return undefined;
+    if (
+      !Array.isArray(previousQuery.queryKey) ||
+      !prefix.every((part, index) => previousQuery.queryKey[index] === part)
+    )
+      return undefined;
+    const getRev = previousQuery.meta?.workbenchDataDenialRevision as
+      (() => number) | undefined;
+    if (typeof getRev !== 'function' || getRev() !== denialRevision)
+      return undefined;
+    return previousData;
+  };
+}
+
 /** The read contract deliberately uses the admitted scope and the current key. */
 export function useWorkbenchQuery<T, Selected = T>(
   request: WorkbenchRead<T>,
@@ -1424,18 +1523,68 @@ export function useWorkbenchQuery<T, Selected = T>(
     binding.active,
     binding.active,
   );
+  const denialRevision = useSyncExternalStore(
+    binding.subscribeDenial,
+    binding.denialRevision,
+    binding.denialRevision,
+  );
   const resource = resourceFor(scope, request.resource, request.params ?? []);
   const generation = useSyncExternalStore(
     resource.subscribe,
     resource.snapshot,
     resource.snapshot,
   );
+  const paramsKey = JSON.stringify(request.params ?? []);
+  const initialSeedRef = useRef<{
+    scope: WorkbenchQueryScope;
+    resource: string;
+    paramsKey: string;
+    denialRevision: number;
+    generationKey: readonly WorkbenchKeyPart[];
+  } | null>(null);
+  let allowInitialData = false;
+  if (scopeActive && request.initialData !== undefined) {
+    const prev = initialSeedRef.current;
+    if (
+      !prev ||
+      prev.scope !== scope ||
+      prev.resource !== request.resource ||
+      prev.paramsKey !== paramsKey
+    ) {
+      initialSeedRef.current = {
+        scope,
+        resource: request.resource,
+        paramsKey,
+        denialRevision,
+        generationKey: generation.key,
+      };
+      allowInitialData = true;
+    } else {
+      allowInitialData =
+        prev.denialRevision === denialRevision &&
+        prev.generationKey === generation.key;
+    }
+  } else if (request.initialData === undefined) {
+    initialSeedRef.current = null;
+  }
+  const placeholderData = useMemo(
+    () =>
+      request.keepPreviousData && scopeActive
+        ? createDenialGuardedPlaceholderData(
+            binding.client,
+            binding.prefix,
+            denialRevision,
+          )
+        : undefined,
+    [request.keepPreviousData, scopeActive, scope, binding, denialRevision],
+  );
   const enabled =
     scopeActive && request.enabled !== false && !generation.signal.aborted;
   const { data, error, status, fetchStatus, isPending, isFetching, refetch } =
     useQuery(
       {
-        ...optionsFor(request, generation),
+        ...optionsFor(request, generation, { allowInitialData }),
+        ...(placeholderData ? { placeholderData } : {}),
         enabled,
         select,
       },
@@ -1466,17 +1615,34 @@ export function useWorkbenchInfiniteQuery<TPage, TPageParam = string | null>(
     binding.active,
     binding.active,
   );
+  const denialRevision = useSyncExternalStore(
+    binding.subscribeDenial,
+    binding.denialRevision,
+    binding.denialRevision,
+  );
   const resource = resourceFor(scope, request.resource, request.params ?? []);
   const generation = useSyncExternalStore(
     resource.subscribe,
     resource.snapshot,
     resource.snapshot,
   );
+  const placeholderData = useMemo(
+    () =>
+      request.keepPreviousData && scopeActive
+        ? createDenialGuardedPlaceholderData(
+            binding.client,
+            binding.prefix,
+            denialRevision,
+          )
+        : undefined,
+    [request.keepPreviousData, scopeActive, scope, binding, denialRevision],
+  );
   const enabled =
     scopeActive && request.enabled !== false && !generation.signal.aborted;
   const result = useInfiniteQuery(
     {
       ...infiniteOptionsFor(request, generation),
+      ...(placeholderData ? { placeholderData } : {}),
       enabled,
     },
     binding.client,

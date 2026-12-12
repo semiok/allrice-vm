@@ -541,4 +541,99 @@ describe('UI-PR2 cache, optimistic favorite, preview LRU and BrandMedia grant is
     ).toBeUndefined();
     expect(previewLruForScope(matScope).size()).toBe(0);
   });
+
+  it('routes 401 in clearDeliverablesScopeOnDenial and clearMaterialsScopeOnDenial to whole-document login denial + onAuthStatus(401)', async () => {
+    for (const trigger of ['deliverables', 'materials'] as const) {
+      const authority = new AbortController();
+      const doc = createWorkbenchQueryDocument(
+        {
+          documentGeneration: `doc-pr2-401-${trigger}`,
+          organizationId: id(1),
+          personId: id(3),
+        },
+        authority.signal,
+      );
+      disposers.push(doc.dispose);
+      const filesScope = doc.openWorkspaceScope(
+        { workspaceId: id(2), moduleId: 'workbench-files' },
+        authority.signal,
+      );
+      const matScope = doc.openWorkspaceScope(
+        { workspaceId: id(2), moduleId: 'enterprise-materials' },
+        authority.signal,
+      );
+      const file1 = makeDeliverable(1, false);
+      const file2 = makeDeliverable(2, false);
+
+      await filesScope.setData(
+        WORKBENCH_FILES_RESOURCE,
+        { pages: [makeCatalog([file1, file2])], pageParams: [null] },
+        ...deliverablesQueryParams('all', '', ''),
+      );
+      await filesScope.setData(
+        WORKBENCH_FILE_DETAIL_RESOURCE,
+        { file: file2, quotable: true, publicationViewerId: id(3) },
+        file2.objectId,
+      );
+      await previewLruForScope(filesScope).fetch({
+        resource: WORKBENCH_FILE_PREVIEW_RESOURCE,
+        params: [file2.objectId, file2.fileName, 'workbench'],
+        staleTime: WORKBENCH_LIST_STALE_MS,
+        read: async () => ({ kind: 'text', text: 'other-file-preview' }),
+      });
+      await matScope.setData(
+        ENTERPRISE_MATERIALS_RESOURCE,
+        { pages: [{ references: [] }], pageParams: [null] },
+        ...materialsQueryParams('all', '', undefined),
+      );
+      await previewLruForScope(matScope).fetch({
+        resource: MATERIAL_PREVIEW_RESOURCE,
+        params: [id(602), id(2)],
+        staleTime: WORKBENCH_LIST_STALE_MS,
+        read: async () => ({ kind: 'text', text: 'other-material-preview' }),
+      });
+
+      const onAuthStatus = vi.fn();
+      const unauthorized = Object.assign(Error('登录已失效'), { status: 401 });
+      if (trigger === 'deliverables') {
+        clearDeliverablesScopeOnDenial(filesScope, {
+          cause: unauthorized,
+          objectId: file1.objectId,
+          onAuthStatus,
+        });
+      } else {
+        clearMaterialsScopeOnDenial(matScope, {
+          cause: unauthorized,
+          revisionId: id(601),
+          onAuthStatus,
+        });
+      }
+
+      // Entire document is terminated — unrelated file2 detail/preview AND sibling scope are all cleared.
+      expect(doc.signal.aborted).toBe(true);
+      expect(filesScope.signal.aborted).toBe(true);
+      expect(matScope.signal.aborted).toBe(true);
+      expect(
+        filesScope.getData(WORKBENCH_FILE_DETAIL_RESOURCE, file2.objectId),
+      ).toBeUndefined();
+      expect(
+        filesScope.getData(
+          WORKBENCH_FILE_PREVIEW_RESOURCE,
+          file2.objectId,
+          file2.fileName,
+          'workbench',
+        ),
+      ).toBeUndefined();
+      expect(
+        matScope.getData(
+          ENTERPRISE_MATERIALS_RESOURCE,
+          ...materialsQueryParams('all', '', undefined),
+        ),
+      ).toBeUndefined();
+      expect(
+        matScope.getData(MATERIAL_PREVIEW_RESOURCE, id(602), id(2)),
+      ).toBeUndefined();
+      expect(onAuthStatus).toHaveBeenCalledExactlyOnceWith(401);
+    }
+  });
 });

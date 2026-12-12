@@ -1624,5 +1624,328 @@ suite(
           await context.close();
         }
       }, 120_000);
+
+    it('enforces Section 4.2 cache-revocation convergence across mounted files, preview, deep-link, download, hidden materials, and denied scopes', async () => {
+      const require = createRequire(import.meta.url);
+      const { build } = createRequire(require.resolve('tsx'))('esbuild');
+      const built = await build({
+        absWorkingDir: process.cwd(),
+        entryPoints: [
+          'packages/dsh-web-composition/tests/fixtures/employee-panels/cache-convergence-page.tsx',
+        ],
+        bundle: true,
+        format: 'esm',
+        splitting: true,
+        platform: 'browser',
+        write: false,
+        outdir: '/unused-cache-convergence',
+        jsx: 'automatic',
+        loader: {
+          '.woff2': 'dataurl',
+          '.woff': 'dataurl',
+          '.ttf': 'dataurl',
+          '.svg': 'dataurl',
+        },
+        define: { 'process.env.NODE_ENV': '"production"' },
+      });
+      const assets = new Map<string, Uint8Array>(
+        built.outputFiles.map(
+          (file: { path: string; contents: Uint8Array }) => [
+            file.path.slice(file.path.lastIndexOf('/')),
+            file.contents,
+          ],
+        ),
+      );
+      const convServer = createServer((req, res) => {
+        const pathname = new URL(req.url!, 'http://127.0.0.1').pathname;
+        const asset = assets.get(pathname);
+        if (asset) {
+          res.writeHead(200, {
+            'Content-Type': pathname.endsWith('.css')
+              ? 'text/css'
+              : 'application/javascript',
+          });
+          res.end(asset);
+        } else {
+          res.writeHead(200, { 'Content-Type': 'text/html' });
+          res.end(
+            '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><link rel="stylesheet" href="/cache-convergence-page.css"></head><body><div id="root"></div><script type="module" src="/cache-convergence-page.js"></script></body></html>',
+          );
+        }
+      });
+      await new Promise<void>((done) =>
+        convServer.listen(0, '127.0.0.1', done),
+      );
+      const convOrigin = `http://127.0.0.1:${(convServer.address() as { port: number }).port}`;
+      const page = await browser.newPage({
+        viewport: { width: 1440, height: 900 },
+      });
+      const harness = page.getByRole('main', { name: '缓存收敛夹具' });
+      type ConvWin = {
+        __convergenceFixture: {
+          setMode(mode: string): void;
+          setActive(active: boolean): void;
+          holdList(hold: boolean): void;
+          holdDeepLink(hold: boolean): void;
+          resolveHeldDeepLink(): void;
+          rejectDeepLinkStatus(status: number | null): void;
+          rejectDownloadStatus(status: number | null): void;
+          holdMaterialPreview(hold: boolean): void;
+          rejectHeldMaterialPreview(status: number): void;
+          holdMaterialsList(hold: boolean): void;
+          triggerSiblingDeliverablesDenial(): void;
+          denyWorkspace(): void;
+          seedDeliverableDetail(): Promise<void>;
+          seedDeliverableList(): Promise<void>;
+          hasDeliverableListCache(category: 'all' | 'artifact'): boolean;
+          hasDeliverableDetailCache(): boolean;
+          hasMaterialsListCache(): boolean;
+          openedCount(): number;
+          authStatuses(): number[];
+          clientCallCount(): number;
+          resetDoc(): void;
+        };
+      };
+      try {
+        await page.goto(convOrigin + '/');
+        await page.waitForFunction(
+          () => !!(window as unknown as Partial<ConvWin>).__convergenceFixture,
+        );
+
+        // 1. Mounted WorkbenchFilesPanel on 'artifact': sibling hover-prefetch 403 MUST immediately erase old rows (no keepPreviousData leak).
+        await harness.getByText(firstFile, { exact: true }).waitFor();
+        await harness
+          .getByRole('tab', { name: '员工交付', exact: true })
+          .click();
+        await harness.getByText(firstFile, { exact: true }).waitFor();
+        await page.evaluate(() => {
+          const f = (window as unknown as ConvWin).__convergenceFixture;
+          f.holdList(true);
+          f.triggerSiblingDeliverablesDenial();
+        });
+        await expect
+          .poll(() => harness.getByText(firstFile, { exact: true }).count())
+          .toBe(0);
+
+        // 2. Mounted WorkbenchDeliverablePreview: sibling catalog denial while active=false MUST NOT re-seed initialDeliverable onto rotated key.
+        await page.evaluate(() => {
+          const f = (window as unknown as ConvWin).__convergenceFixture;
+          f.resetDoc();
+          f.setMode('preview');
+        });
+        await harness.getByText(firstFile, { exact: true }).waitFor();
+        await page.evaluate(() => {
+          const f = (window as unknown as ConvWin).__convergenceFixture;
+          f.setActive(false);
+          f.holdDeepLink(true);
+          f.triggerSiblingDeliverablesDenial();
+        });
+        expect(
+          await page.evaluate(() =>
+            (
+              window as unknown as ConvWin
+            ).__convergenceFixture.hasDeliverableDetailCache(),
+          ),
+        ).toBe(false);
+        expect(
+          await harness.getByText(firstFile, { exact: true }).count(),
+        ).toBe(0);
+        await page.evaluate(() =>
+          (window as unknown as ConvWin).__convergenceFixture.setActive(true),
+        );
+        expect(
+          await harness.getByText(firstFile, { exact: true }).count(),
+        ).toBe(0);
+
+        // 3. Mounted WorkbenchFilesPanel row download 403 clears warm list + detail cache.
+        await page.evaluate(() => {
+          const f = (window as unknown as ConvWin).__convergenceFixture;
+          f.resetDoc();
+          f.setMode('files');
+        });
+        await harness.getByText(firstFile, { exact: true }).waitFor();
+        await page.evaluate(async () => {
+          const f = (window as unknown as ConvWin).__convergenceFixture;
+          await f.seedDeliverableDetail();
+          f.rejectDownloadStatus(403);
+          f.holdList(true);
+        });
+        expect(
+          await page.evaluate(() =>
+            (
+              window as unknown as ConvWin
+            ).__convergenceFixture.hasDeliverableDetailCache(),
+          ),
+        ).toBe(true);
+        await harness
+          .getByRole('button', { name: `文件选项 ${firstFile}`, exact: true })
+          .click();
+        await page.getByRole('menuitem', { name: '下载', exact: true }).click();
+        await expect
+          .poll(() =>
+            page.evaluate(() =>
+              (
+                window as unknown as ConvWin
+              ).__convergenceFixture.hasDeliverableDetailCache(),
+            ),
+          )
+          .toBe(false);
+        expect(
+          await page.evaluate(() =>
+            (
+              window as unknown as ConvWin
+            ).__convergenceFixture.hasDeliverableListCache('all'),
+          ),
+        ).toBe(false);
+
+        // 4a. Mounted ?file= deep-link 403 clears warm list + detail cache and shows "无权访问".
+        await page.goto(
+          `${convOrigin}/?mode=idle&file=${uid(300)}&workspaceId=${uid(2)}`,
+        );
+        await page.waitForFunction(
+          () => !!(window as unknown as Partial<ConvWin>).__convergenceFixture,
+        );
+        await page.evaluate(async () => {
+          const f = (window as unknown as ConvWin).__convergenceFixture;
+          await f.seedDeliverableList();
+          await f.seedDeliverableDetail();
+          f.holdList(true);
+          f.rejectDeepLinkStatus(403);
+          f.setMode('files');
+        });
+        await harness.getByText('无权访问', { exact: true }).waitFor();
+        expect(
+          await page.evaluate(() =>
+            (
+              window as unknown as ConvWin
+            ).__convergenceFixture.hasDeliverableDetailCache(),
+          ),
+        ).toBe(false);
+        expect(
+          await page.evaluate(() =>
+            (
+              window as unknown as ConvWin
+            ).__convergenceFixture.hasDeliverableListCache('all'),
+          ),
+        ).toBe(false);
+
+        // 4b. Mounted ?file= deep-link mid-flight scope abort suppresses onOpen(file) even if transport resolves.
+        await page.evaluate(() => {
+          const f = (window as unknown as ConvWin).__convergenceFixture;
+          f.resetDoc();
+          f.holdList(true);
+          f.holdDeepLink(true);
+          f.setMode('files');
+        });
+        await expect
+          .poll(() =>
+            page.evaluate(() =>
+              (
+                window as unknown as ConvWin
+              ).__convergenceFixture.clientCallCount(),
+            ),
+          )
+          .toBeGreaterThanOrEqual(2);
+        await page.evaluate(() => {
+          const f = (window as unknown as ConvWin).__convergenceFixture;
+          f.denyWorkspace();
+          f.resolveHeldDeepLink();
+        });
+        await harness.getByText('无权访问', { exact: true }).waitFor();
+        expect(
+          await page.evaluate(() =>
+            (window as unknown as ConvWin).__convergenceFixture.openedCount(),
+          ),
+        ).toBe(0);
+
+        // 5. Hidden keep-alive EnterpriseMaterialsPanel receiving preview 403 MUST still purge warm catalog & clear selection.
+        await page.goto(convOrigin + '/?mode=idle');
+        await page.waitForFunction(
+          () => !!(window as unknown as Partial<ConvWin>).__convergenceFixture,
+        );
+        await page.evaluate(() => {
+          const f = (window as unknown as ConvWin).__convergenceFixture;
+          f.resetDoc();
+          f.setMode('materials');
+        });
+        await harness.getByText(firstFile, { exact: true }).waitFor();
+        expect(
+          await page.evaluate(() =>
+            (
+              window as unknown as ConvWin
+            ).__convergenceFixture.hasMaterialsListCache(),
+          ),
+        ).toBe(true);
+        await page.evaluate(() =>
+          (
+            window as unknown as ConvWin
+          ).__convergenceFixture.holdMaterialPreview(true),
+        );
+        await harness.getByText(firstFile, { exact: true }).click();
+        await harness
+          .getByRole('button', { name: '‹ 企业资料', exact: true })
+          .waitFor();
+        // Hide the keep-alive materials panel while previewMaterial is still in flight.
+        await page.evaluate(() => {
+          const f = (window as unknown as ConvWin).__convergenceFixture;
+          f.setActive(false);
+          f.holdMaterialsList(true);
+          f.rejectHeldMaterialPreview(403);
+        });
+        await expect
+          .poll(() =>
+            page.evaluate(() =>
+              (
+                window as unknown as ConvWin
+              ).__convergenceFixture.hasMaterialsListCache(),
+            ),
+          )
+          .toBe(false);
+        // Re-activating materials panel must not show stale detail or stale rows.
+        await page.evaluate(() =>
+          (window as unknown as ConvWin).__convergenceFixture.setActive(true),
+        );
+        expect(
+          await harness
+            .getByRole('button', { name: '‹ 企业资料', exact: true })
+            .count(),
+        ).toBe(0);
+        expect(
+          await harness.getByText(firstFile, { exact: true }).count(),
+        ).toBe(0);
+
+        // 6. Explicitly denied queryScope renders "无权访问" directly in both real mounted panels with 0 reads.
+        await page.evaluate(() => {
+          const f = (window as unknown as ConvWin).__convergenceFixture;
+          f.resetDoc();
+          f.setMode('denied-both');
+        });
+        const deniedFiles = harness.getByTestId('denied-files');
+        const deniedMaterials = harness.getByTestId('denied-materials');
+        await deniedFiles.getByText('无权访问', { exact: true }).waitFor();
+        await deniedMaterials.getByText('无权访问', { exact: true }).waitFor();
+        expect(
+          await deniedFiles
+            .getByText('还没有交付成果', { exact: true })
+            .count(),
+        ).toBe(0);
+        expect(
+          await deniedMaterials
+            .getByText('正在读取企业资料', { exact: true })
+            .count(),
+        ).toBe(0);
+        expect(
+          await page.evaluate(() =>
+            (
+              window as unknown as ConvWin
+            ).__convergenceFixture.clientCallCount(),
+          ),
+        ).toBe(0);
+      } finally {
+        await page.close();
+        convServer.closeAllConnections();
+        await new Promise<void>((done) => convServer.close(() => done()));
+      }
+    }, 60_000);
   },
 );

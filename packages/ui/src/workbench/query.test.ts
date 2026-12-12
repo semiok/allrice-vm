@@ -1,8 +1,11 @@
+import { act, createElement, Fragment } from 'react';
 import { describe, expect, it, vi } from 'vitest';
 import { onlineManager, QueryClient } from '@tanstack/react-query';
 import {
   createDeniedWorkbenchQueryScope,
   createWorkbenchQueryDocument,
+  useWorkbenchInfiniteQuery,
+  useWorkbenchQuery,
   workbenchQueryKey,
 } from './query';
 
@@ -938,5 +941,181 @@ describe('workbench query authority', () => {
       lru.fetch({ resource: 'preview', read }),
     ).rejects.toMatchObject({ name: 'AbortError' });
     expect(read).not.toHaveBeenCalled();
+  });
+
+  it('increments monotonic denialRevision on revocation ops, supports denyLogin(), and drops keepPreviousData & initialData across revocations', async () => {
+    const view = {
+      HTMLElement: class {},
+      HTMLIFrameElement: class {},
+      document: null as unknown,
+    };
+    const docStub = {
+      nodeType: 9,
+      defaultView: view,
+      activeElement: null,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    };
+    view.document = docStub;
+    const container = {
+      nodeType: 1,
+      nodeName: 'DIV',
+      tagName: 'DIV',
+      namespaceURI: 'http://www.w3.org/1999/xhtml',
+      ownerDocument: docStub,
+      textContent: '',
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    };
+    vi.stubGlobal('window', view);
+    vi.stubGlobal('document', docStub);
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    const { createRoot } = await import('react-dom/client');
+    const root = createRoot(container as unknown as Element);
+
+    const authority = new AbortController();
+    const document = createWorkbenchQueryDocument(identity, authority.signal);
+    try {
+      const filesScope = document.openWorkspaceScope(
+        { workspaceId: 'workspace-1', moduleId: 'workbench-files' },
+        authority.signal,
+      );
+      const siblingScope = document.openWorkspaceScope(
+        { workspaceId: 'workspace-1', moduleId: 'enterprise-materials' },
+        authority.signal,
+      );
+      await siblingScope.setData('materials', ['mat-1'], 'all');
+
+      expect(filesScope.denialRevision).toBe(0);
+      // Single-key non-denial evict must NOT bump denialRevision.
+      await filesScope.evict('deliverables', 'temp');
+      expect(filesScope.denialRevision).toBe(0);
+
+      // Mount an infinite observer on 'artifact' with keepPreviousData: true.
+      let resolveArtifact!: (page: { rows: string[] }) => void;
+      let latestRows: string[] | undefined;
+      let artifactCalls = 0;
+      let currentTab = 'artifact';
+      function ListProbe({ tab }: { tab: string }) {
+        const q = useWorkbenchInfiniteQuery<{ rows: string[] }, string | null>(
+          {
+            resource: 'deliverables',
+            params: [tab],
+            initialPageParam: null,
+            getNextPageParam: () => undefined,
+            staleTime: 30_000,
+            keepPreviousData: true,
+            read: () => {
+              artifactCalls += 1;
+              return new Promise((resolve) => {
+                resolveArtifact = resolve;
+              });
+            },
+          },
+          filesScope,
+        );
+        latestRows = q.data?.pages.flatMap((p) => p.rows);
+        return null;
+      }
+
+      // Mount a detail observer with persistent initialData and enabled: false.
+      let latestDetail: { name: string } | undefined;
+      const staleSeed = { name: 'secret-doc.md' };
+      function DetailProbe({ enabled }: { enabled: boolean }) {
+        const q = useWorkbenchQuery<{ name: string }>(
+          {
+            resource: 'deliverable-detail',
+            params: ['obj-1'],
+            staleTime: 30_000,
+            initialData: staleSeed,
+            initialDataUpdatedAt: 0,
+            enabled,
+            read: async () => ({ name: 'authoritative.md' }),
+          },
+          undefined,
+          filesScope,
+        );
+        latestDetail = q.data;
+        return null;
+      }
+
+      await act(async () => {
+        root.render(
+          createElement(
+            Fragment,
+            null,
+            createElement(ListProbe, { tab: currentTab }),
+            createElement(DetailProbe, { enabled: false }),
+          ),
+        );
+      });
+      await act(async () => {
+        resolveArtifact({ rows: ['secret-file.md'] });
+        await new Promise((r) => setTimeout(r, 10));
+      });
+      expect(latestRows).toEqual(['secret-file.md']);
+      expect(latestDetail).toEqual(staleSeed);
+      expect(artifactCalls).toBe(1);
+
+      // Normal non-revoked tab switch preserves previous rows via keepPreviousData.
+      currentTab = 'upload';
+      await act(async () => {
+        root.render(
+          createElement(
+            Fragment,
+            null,
+            createElement(ListProbe, { tab: currentTab }),
+            createElement(DetailProbe, { enabled: false }),
+          ),
+        );
+      });
+      expect(latestRows).toEqual(['secret-file.md']);
+
+      // Simulate hover-prefetch 403 on 'all': clearData('all') + evictResource(excludeParams:['all']) + evictResource(detail).
+      await act(async () => {
+        filesScope.clearData('deliverables', 'all');
+        filesScope.evictResource('deliverables', { excludeParams: ['all'] });
+        filesScope.evictResource('deliverable-detail');
+      });
+      expect(filesScope.denialRevision).toBe(3);
+      // Both mounted observers MUST drop old rows & NOT re-seed initialData immediately!
+      expect(latestRows).toBeUndefined();
+      expect(latestDetail).toBeUndefined();
+      expect(filesScope.getData('deliverable-detail', 'obj-1')).toBeUndefined();
+
+      // After access recovers at denialRevision=3, fresh data restores keepPreviousData for subsequent transitions.
+      await act(async () => {
+        resolveArtifact({ rows: ['recovered-file.md'] });
+        await new Promise((r) => setTimeout(r, 10));
+      });
+      expect(latestRows).toEqual(['recovered-file.md']);
+      currentTab = 'artifact';
+      await act(async () => {
+        root.render(
+          createElement(
+            Fragment,
+            null,
+            createElement(ListProbe, { tab: currentTab }),
+            createElement(DetailProbe, { enabled: false }),
+          ),
+        );
+      });
+      expect(latestRows).toEqual(['recovered-file.md']);
+
+      // scope.denyLogin() terminates the entire owning document, including sibling scopes.
+      await act(async () => {
+        filesScope.denyLogin();
+      });
+      expect(document.signal.aborted).toBe(true);
+      expect(filesScope.signal.aborted).toBe(true);
+      expect(siblingScope.signal.aborted).toBe(true);
+      expect(siblingScope.getData('materials', 'all')).toBeUndefined();
+      expect(latestRows).toBeUndefined();
+      expect(latestDetail).toBeUndefined();
+    } finally {
+      await act(async () => root.unmount());
+      document.dispose();
+      vi.unstubAllGlobals();
+    }
   });
 });

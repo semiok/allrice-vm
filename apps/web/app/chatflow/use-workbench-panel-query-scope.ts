@@ -176,6 +176,8 @@ export interface PendingDeliverableFavorite {
 
 interface PendingFavoritesStore {
   entries: Map<string, PendingDeliverableFavorite>;
+  writeSeqs: Map<string, number>;
+  nextWriteSeq: number;
   version: number;
   listeners: Set<() => void>;
 }
@@ -190,13 +192,20 @@ function getPendingFavoritesStore(
 ): PendingFavoritesStore {
   let store = pendingFavoritesByScope.get(scope);
   if (!store) {
-    store = { entries: new Map(), version: 0, listeners: new Set() };
+    store = {
+      entries: new Map(),
+      writeSeqs: new Map(),
+      nextWriteSeq: 0,
+      version: 0,
+      listeners: new Set(),
+    };
     pendingFavoritesByScope.set(scope, store);
     scope.signal.addEventListener(
       'abort',
       () => {
         if (!store) return;
         store.entries.clear();
+        store.writeSeqs.clear();
         store.version += 1;
         for (const listener of [...store.listeners]) listener();
         store.listeners.clear();
@@ -270,22 +279,59 @@ export function clearAllPendingDeliverableFavorites(
   notifyPendingFavorites(store);
 }
 
+export function beginDeliverableFavoriteWrite(
+  scope: WorkbenchQueryScope,
+  objectId: string,
+): number {
+  if (scope.signal.aborted) return 0;
+  const store = getPendingFavoritesStore(scope);
+  const seq = ++store.nextWriteSeq;
+  store.writeSeqs.set(objectId, seq);
+  return seq;
+}
+
+export function isLatestDeliverableFavoriteWrite(
+  scope: WorkbenchQueryScope,
+  objectId: string,
+  seq: number,
+): boolean {
+  if (scope.signal.aborted || seq <= 0) return false;
+  return pendingFavoritesByScope.get(scope)?.writeSeqs.get(objectId) === seq;
+}
+
+export function getWorkbenchErrorStatus(cause: unknown): number | undefined {
+  const status = (cause as { status?: unknown } | null | undefined)?.status;
+  return typeof status === 'number' ? status : undefined;
+}
+
 export function isWorkbenchReadDeniedStatus(cause: unknown): boolean {
-  const status = (cause as { status?: number } | null | undefined)?.status;
+  const status = getWorkbenchErrorStatus(cause);
   return status === 401 || status === 403 || status === 404;
 }
 
 /**
  * Clears cached deliverables list, detail, preview, LRU, and pending favorite
  * state when any read/write entry point observes an access denial.
+ * On 401 login loss, terminates the entire owning document via `denyLogin()`
+ * and notifies `onAuthStatus(401)` instead of per-resource clearing.
  */
 export function clearDeliverablesScopeOnDenial(
   scope: WorkbenchQueryScope,
   options?: {
+    status?: number;
+    cause?: unknown;
+    onAuthStatus?: (status: number) => void;
     excludeListParams?: readonly WorkbenchKeyPart[];
     objectId?: string;
   },
 ) {
+  const status = options?.status ?? getWorkbenchErrorStatus(options?.cause);
+  if (status === 401) {
+    clearAllPendingDeliverableFavorites(scope);
+    scope.denyLogin();
+    options?.onAuthStatus?.(401);
+    return;
+  }
   if (scope.signal.aborted) return;
   if (options?.excludeListParams) {
     scope.clearData(WORKBENCH_FILES_RESOURCE, ...options.excludeListParams);
@@ -319,14 +365,25 @@ export function clearDeliverablesScopeOnDenial(
 /**
  * Clears cached enterprise materials list and preview entries when any read
  * entry point observes an access denial.
+ * On 401 login loss, terminates the entire owning document via `denyLogin()`
+ * and notifies `onAuthStatus(401)` instead of per-resource clearing.
  */
 export function clearMaterialsScopeOnDenial(
   scope: WorkbenchQueryScope,
   options?: {
+    status?: number;
+    cause?: unknown;
+    onAuthStatus?: (status: number) => void;
     excludeListParams?: readonly WorkbenchKeyPart[];
     revisionId?: string;
   },
 ) {
+  const status = options?.status ?? getWorkbenchErrorStatus(options?.cause);
+  if (status === 401) {
+    scope.denyLogin();
+    options?.onAuthStatus?.(401);
+    return;
+  }
   if (scope.signal.aborted) return;
   if (options?.excludeListParams) {
     scope.clearData(

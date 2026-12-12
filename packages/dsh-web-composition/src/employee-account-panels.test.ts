@@ -410,3 +410,55 @@ it('passes explicit aborted query scopes for files and materials when workspace 
     f.close();
   }
 });
+
+it('routes 401 from files/materials onAuthStatus to queryDocument.denyScope(login) + confirmLogout and binds initialDeliverableDenialRevision on open', () => {
+  const f = fixture({ withQueryHub: true });
+  try {
+    const [, port] = vi.mocked(bindEmployeePanelsHttp).mock.lastCall!;
+    f.open(firstEmployee, id(16));
+    const snapshot = port.getSnapshot(
+      id(16) as Parameters<typeof port.getSnapshot>[0],
+    )!;
+    const filesScope = snapshot.files.queryScope!;
+    expect(filesScope.denialRevision).toBe(0);
+
+    // Bump denialRevision before opening a file preview -> filePreview records exact revision.
+    filesScope.clearResourceData('deliverables');
+    expect(filesScope.denialRevision).toBe(1);
+    snapshot.files.onOpen({
+      objectId: id(901),
+      workspaceId,
+      fileName: 'report.md',
+      mediaType: 'text/markdown',
+      checksum: '0'.repeat(64),
+      sizeBytes: 12,
+      createdAt: '2026-12-01T00:00:00.000Z',
+      ownedByMe: true,
+      canMaintain: true,
+      revision: 1,
+      sharing: { scope: 'personal', departmentIds: [], departmentNames: [] },
+      category: 'artifact',
+      sessionIds: [id(16)],
+      artifact: null,
+      isReference: false,
+      reference: null,
+      origin: 'business-deliverable',
+      favorite: false,
+      canPublishReference: true,
+      sources: [],
+    } as Parameters<typeof snapshot.files.onOpen>[0]);
+    const opened = port.getSnapshot(
+      id(16) as Parameters<typeof port.getSnapshot>[0],
+    )!;
+    expect(opened.filePreview?.initialDeliverableDenialRevision).toBe(1);
+
+    // 401 via onAuthStatus terminates the entire queryDocument and confirms logout.
+    expect(f.queryDocument!.signal.aborted).toBe(false);
+    opened.files.onAuthStatus?.(401);
+    expect(f.queryDocument!.signal.aborted).toBe(true);
+    expect(opened.files.queryScope!.signal.aborted).toBe(true);
+    expect(opened.materials.queryScope!.signal.aborted).toBe(true);
+  } finally {
+    f.close();
+  }
+});

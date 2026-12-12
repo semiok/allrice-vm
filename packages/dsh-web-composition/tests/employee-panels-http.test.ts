@@ -1,6 +1,11 @@
 import { createEmployeePanelsHttpClient } from '../../../apps/web/lib/chatflow/employee-panel-data-http';
+import { createWorkbenchQueryDocument } from '@allrice/ui/workbench';
 import { Context } from '@deepseek-ai/cordis';
 import { describe, expect, it, vi } from 'vitest';
+import {
+  deliverablesQueryParams,
+  WORKBENCH_FILES_RESOURCE,
+} from '../../../apps/web/app/chatflow/use-workbench-panel-query-scope';
 import {
   bindEmployeePanelsHttp,
   EmployeePanelsWriteUnknownError,
@@ -328,29 +333,75 @@ describe('deliverable list reads scoped to the current document', () => {
     threadId: uid(707),
   };
   const input = { workspaceId: panelsWorkspace };
-  it('joins a pending request on a fast tab return and revalidates after settlement', async () => {
+  it('aborts cancelled raw reads independently and coalesces concurrent reads within WorkbenchQueryScope', async () => {
     const f = await fixture();
+    const doc = createWorkbenchQueryDocument(
+      {
+        documentGeneration: 'http-coalesce-1',
+        organizationId: uid(1),
+        personId: panelsViewer,
+      },
+      f.binding.signal,
+    );
+    const scope = doc.openWorkspaceScope(
+      { workspaceId: panelsWorkspace, moduleId: 'workbench-files' },
+      f.binding.signal,
+    );
     try {
+      let abortedTransportSignal!: AbortSignal;
       const firstTab = new AbortController();
-      const waiting = Promise.withResolvers<Response>();
+      const firstWaiting = Promise.withResolvers<Response>();
+      const sharedWaiting = Promise.withResolvers<Response>();
       f.fetcher
-        .mockImplementationOnce(() => waiting.promise)
+        .mockImplementationOnce((_input, init) => {
+          abortedTransportSignal = init!.signal!;
+          return firstWaiting.promise;
+        })
+        .mockImplementationOnce(() => sharedWaiting.promise)
         .mockResolvedValueOnce(new Response(null, { status: 403 }));
+
+      // Raw data port no longer retains legacy sharePendingFileList state:
+      // aborting a caller cancels its transport immediately.
       const closed = f.client.listDeliverables(input, firstTab.signal);
       const cancel = expect(closed).rejects.toMatchObject({
         name: 'AbortError',
       });
       firstTab.abort();
-      const open = f.client.listDeliverables(input, signal());
-      expect(f.fetcher).toHaveBeenCalledTimes(1);
-      waiting.resolve(Response.json(f.data.files));
+      expect(abortedTransportSignal.aborted).toBe(true);
+      firstWaiting.resolve(Response.json(f.data.files));
       await cancel;
-      expect((await open).files).toEqual(f.data.files.files);
+
+      // In-flight deduplication lives solely in TanStack Query 5 + WorkbenchQueryScope.
+      const params = deliverablesQueryParams('all', '', '');
+      const read = (_page: string | null, readSignal: AbortSignal) =>
+        f.client.listDeliverables(input, readSignal);
+      const p1 = scope.prefetchInfinite({
+        resource: WORKBENCH_FILES_RESOURCE,
+        params,
+        initialPageParam: null,
+        read,
+      });
+      const p2 = scope.prefetchInfinite({
+        resource: WORKBENCH_FILES_RESOURCE,
+        params,
+        initialPageParam: null,
+        read,
+      });
+      expect(f.fetcher).toHaveBeenCalledTimes(2);
+      sharedWaiting.resolve(Response.json(f.data.files));
+      await Promise.all([p1, p2]);
+      const cached = scope.getData<{
+        pages: Array<{ files: unknown[] }>;
+      }>(WORKBENCH_FILES_RESOURCE, ...params);
+      expect(cached?.pages[0]?.files).toEqual(f.data.files.files);
+
+      // Post-settlement direct call revalidates live authorization.
       await expect(
         f.client.listDeliverables(input, signal()),
       ).rejects.toMatchObject({ status: 403 });
-      expect(f.fetcher).toHaveBeenCalledTimes(2);
+      expect(f.fetcher).toHaveBeenCalledTimes(3);
     } finally {
+      doc.dispose();
       await f.dispose();
     }
   });
@@ -376,29 +427,65 @@ describe('deliverable list reads scoped to the current document', () => {
     }
   });
 
-  it('invalidates a pre-write directory even if its transport ignores abort', async () => {
+  it('evicts a pre-revocation directory read even if its transport ignores abort and never rejoins the old promise', async () => {
     const f = await fixture();
-    const events = new EventTarget();
-    vi.stubGlobal('window', events);
+    const doc = createWorkbenchQueryDocument(
+      {
+        documentGeneration: 'http-evict-1',
+        organizationId: uid(1),
+        personId: panelsViewer,
+      },
+      f.binding.signal,
+    );
+    const scope = doc.openWorkspaceScope(
+      { workspaceId: panelsWorkspace, moduleId: 'workbench-files' },
+      f.binding.signal,
+    );
     try {
       const waiting = Promise.withResolvers<Response>();
       const refreshed = { ...f.data.files, files: [] };
       f.fetcher
         .mockImplementationOnce(() => waiting.promise)
         .mockResolvedValueOnce(Response.json(refreshed));
-      const old = f.client.listDeliverables(input, signal());
-      const cancelled = expect(old).rejects.toMatchObject({
+      const params = deliverablesQueryParams('all', '', '');
+      const read = (_page: string | null, readSignal: AbortSignal) =>
+        f.client.listDeliverables(input, readSignal);
+
+      const old = scope.prefetchInfinite({
+        resource: WORKBENCH_FILES_RESOURCE,
+        params,
+        initialPageParam: null,
+        read,
+      });
+      const oldCancelled = expect(old).rejects.toMatchObject({
         name: 'AbortError',
       });
-      events.dispatchEvent(new Event('allrice:workbench-files-changed'));
-      expect((await f.client.listDeliverables(input, signal())).files).toEqual(
-        [],
-      );
-      waiting.resolve(Response.json(f.data.files));
-      await cancelled;
+      // Evicting the resource rotates generation + denialRevision and drops any
+      // pre-revocation in-flight promise even if the underlying fetch ignores abort.
+      scope.evictResource(WORKBENCH_FILES_RESOURCE);
+      expect(scope.denialRevision).toBe(1);
+
+      await scope.prefetchInfinite({
+        resource: WORKBENCH_FILES_RESOURCE,
+        params,
+        initialPageParam: null,
+        read,
+      });
       expect(f.fetcher).toHaveBeenCalledTimes(2);
+      const afterRefresh = scope.getData<{
+        pages: Array<{ files: unknown[] }>;
+      }>(WORKBENCH_FILES_RESOURCE, ...params);
+      expect(afterRefresh?.pages[0]?.files).toEqual([]);
+
+      // Late resolution of the pre-eviction transport must never overwrite fresh data.
+      waiting.resolve(Response.json(f.data.files));
+      await oldCancelled;
+      const afterLateResolve = scope.getData<{
+        pages: Array<{ files: unknown[] }>;
+      }>(WORKBENCH_FILES_RESOURCE, ...params);
+      expect(afterLateResolve?.pages[0]?.files).toEqual([]);
     } finally {
-      vi.unstubAllGlobals();
+      doc.dispose();
       await f.dispose();
     }
   });

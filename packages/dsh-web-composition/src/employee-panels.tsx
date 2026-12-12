@@ -317,6 +317,7 @@ function employeePanelView(
       return (
         <EnterpriseMaterialsPanel
           {...props}
+          onAuthStatus={snapshot.materials.onAuthStatus}
           active={isActive}
           readOnly={snapshot.materials.readOnly || !binding.port.useReference}
           initialReference={
@@ -355,10 +356,14 @@ function employeePanelView(
             viewerId={props.viewerId}
             objectId={snapshot.filePreview.objectId}
             initialDeliverable={snapshot.filePreview.initialDeliverable}
+            initialDeliverableDenialRevision={
+              snapshot.filePreview.initialDeliverableDenialRevision
+            }
             workspaceId={props.workspaceId}
             tenantHeaders={props.headers}
             dataClient={props.dataClient}
             queryScope={props.queryScope}
+            onAuthStatus={snapshot.files.onAuthStatus}
             active={isActive}
             onBack={() => {
               current();
@@ -375,6 +380,7 @@ function employeePanelView(
       return (
         <WorkbenchFilesPanel
           {...props}
+          onAuthStatus={snapshot.files.onAuthStatus}
           active={isActive}
           onRead={guardedOnRead}
           readOnly={readOnly}
@@ -720,6 +726,8 @@ export function EmployeePanelsEntries({
                 } catch (cause) {
                   if (!signal.aborted && isWorkbenchReadDeniedStatus(cause)) {
                     clearDeliverablesScopeOnDenial(queryScope, {
+                      cause,
+                      onAuthStatus: snapshot.files.onAuthStatus,
                       excludeListParams: params,
                     });
                   }
@@ -774,6 +782,8 @@ export function EmployeePanelsEntries({
                 } catch (cause) {
                   if (!signal.aborted && isWorkbenchReadDeniedStatus(cause)) {
                     clearMaterialsScopeOnDenial(queryScope, {
+                      cause,
+                      onAuthStatus: snapshot.materials.onAuthStatus,
                       excludeListParams: params,
                     });
                   }
@@ -1110,7 +1120,13 @@ function EmployeeNativeDelivery({
       active.throwIfAborted();
       setResolution({ signal, objectId });
     };
-    void load().catch(() => {
+    void load().catch((cause) => {
+      if (
+        !active.aborted &&
+        (cause as { status?: unknown } | null | undefined)?.status === 401
+      ) {
+        snapshot?.files.onAuthStatus?.(401);
+      }
       if (!active.aborted) setResolution({ signal, objectId: null });
     });
     return () => pending.abort();

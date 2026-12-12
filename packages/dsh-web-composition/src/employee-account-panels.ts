@@ -41,8 +41,12 @@ export function bindEmployeeAccountPanels(
 ) {
   const { signal, loginSessionId } = workbench;
   const requireSignIn = () => {
+    ctx.get?.('allriceWorkbenchQueries')?.document.denyScope('login');
     if (loginSessionId && !signal.aborted)
       workbench.confirmLogout?.(loginSessionId);
+  };
+  const onAuthStatus = (status: number) => {
+    if (status === 401) requireSignIn();
   };
   const listeners = new Set<() => void>();
   let selected: EmployeeAccountActiveRoot | null = null;
@@ -138,7 +142,14 @@ export function bindEmployeeAccountPanels(
               : 0;
           notify();
         })
-        .catch(() => {})
+        .catch((cause) => {
+          if (
+            !attemptSignal.aborted &&
+            (cause as { status?: unknown } | null | undefined)?.status === 401
+          ) {
+            onAuthStatus(401);
+          }
+        })
         .finally(() => {
           if (fileReading === attemptSignal) fileReading = undefined;
         });
@@ -301,6 +312,7 @@ export function bindEmployeeAccountPanels(
       sessionId: threadId,
       headers,
       readOnly: true as const,
+      onAuthStatus,
     };
     const memoryTarget = {
       scopeId: ownerKey,
@@ -478,7 +490,12 @@ export function bindEmployeeAccountPanels(
         currentEmployee: { id: employeeInstanceId, name: employeeName },
         onRead: readFileCatalog(view, filesQueryScope?.signal),
         onOpen(file) {
-          if (active.aborted || snapshot?.scopeKey !== scopeKey) return;
+          if (
+            active.aborted ||
+            filesQueryScope?.signal.aborted ||
+            snapshot?.scopeKey !== scopeKey
+          )
+            return;
           const initialDeliverable =
             'origin' in file && 'sources' in file
               ? (file as WorkbenchDeliverable)
@@ -488,6 +505,7 @@ export function bindEmployeeAccountPanels(
             filePreview: {
               objectId: file.objectId,
               initialDeliverable,
+              initialDeliverableDenialRevision: filesQueryScope?.denialRevision,
               close() {
                 if (active.aborted || snapshot?.scopeKey !== scopeKey) return;
                 snapshot = { ...snapshot, filePreview: undefined };

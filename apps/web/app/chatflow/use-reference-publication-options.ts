@@ -8,6 +8,7 @@ import {
 import type { EmployeePanelDataClient } from '../../lib/chatflow/employee-panel-data';
 import { useEmployeePanelData } from './use-employee-panel-data';
 import {
+  getWorkbenchErrorStatus,
   PUBLICATION_OPTIONS_RESOURCE,
   useWorkbenchPanelQueryScope,
   WORKBENCH_OPTIONS_STALE_MS,
@@ -32,6 +33,7 @@ export function useReferencePublicationOptions(props: {
   dataClient?: EmployeePanelDataClient;
   supplied?: ReferencePublicationOptions;
   queryScope?: WorkbenchQueryScope;
+  onAuthStatus?: (status: number) => void;
 }): ReferencePublicationOptionsResult {
   const data = useEmployeePanelData(props);
   const scope = useWorkbenchPanelQueryScope({
@@ -55,17 +57,25 @@ export function useReferencePublicationOptions(props: {
       gcTime: WORKBENCH_PREVIEW_GC_MS,
       enabled,
       async read(signal) {
-        const value = await data.publicationOptions(
-          { workspaceId: props.workspaceId },
-          signal,
-        );
-        if (
-          value.viewerId !== props.viewerId ||
-          value.options.workspaceId !== props.workspaceId
-        ) {
-          throw Error('Publication viewer changed');
+        try {
+          const value = await data.publicationOptions(
+            { workspaceId: props.workspaceId },
+            signal,
+          );
+          if (
+            value.viewerId !== props.viewerId ||
+            value.options.workspaceId !== props.workspaceId
+          ) {
+            throw Error('Publication viewer changed');
+          }
+          return value.options;
+        } catch (cause) {
+          if (!signal.aborted && getWorkbenchErrorStatus(cause) === 401) {
+            scope.denyLogin();
+            props.onAuthStatus?.(401);
+          }
+          throw cause;
         }
-        return value.options;
       },
     },
     undefined,

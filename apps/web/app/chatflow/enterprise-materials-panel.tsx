@@ -6,6 +6,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type ReactNode,
 } from 'react';
 import { SearchField } from '../../components/search-field';
@@ -76,6 +77,7 @@ import { formatFileListDate } from '../../lib/chatflow/file-list-date';
 import {
   clearMaterialsScopeOnDenial,
   ENTERPRISE_MATERIALS_RESOURCE,
+  getWorkbenchErrorStatus,
   isWorkbenchReadDeniedStatus,
   MATERIAL_PREVIEW_RESOURCE,
   materialsQueryParams,
@@ -121,6 +123,7 @@ export function EnterpriseMaterialsPanel(props: {
     action: ReferencePublicationManagementAction,
     options: ReferencePublicationOptions,
   ) => void;
+  onAuthStatus?: (status: number) => void;
 }) {
   const data = useEmployeePanelData(props);
   const identity = `${props.ownerKey}/${props.workspaceId}/${props.viewerId}/${props.sessionId ?? 'draft'}`;
@@ -133,7 +136,20 @@ export function EnterpriseMaterialsPanel(props: {
     headers: props.headers,
     dataClient: data,
   });
-  const download = useEmployeePanelDownload(data, identity, props.active);
+  const subscribeScope = useCallback(
+    (listener: () => void) => queryScope.subscribe(listener),
+    [queryScope],
+  );
+  const scopeAborted = useSyncExternalStore(
+    subscribeScope,
+    () => queryScope.signal.aborted,
+    () => queryScope.signal.aborted,
+  );
+  const onAuthStatusRef = useRef(props.onAuthStatus);
+  onAuthStatusRef.current = props.onAuthStatus;
+  const download = useEmployeePanelDownload(data, identity, props.active, {
+    signal: queryScope.signal,
+  });
   const scopedDownload = !!props.dataClient || !!props.initialReference;
   const current = useRef(identity);
   current.current = identity;
@@ -212,8 +228,6 @@ export function EnterpriseMaterialsPanel(props: {
     wasActive.current = props.active;
   }, [props.active]);
 
-  const [withdrawnCatalog, setWithdrawnCatalog] = useState(false);
-
   const materialsQuery = useWorkbenchInfiniteQuery<
     MaterialsCatalog,
     MaterialCursor | null
@@ -245,12 +259,12 @@ export function EnterpriseMaterialsPanel(props: {
           ) {
             throw Error('资料加载失败');
           }
-          setWithdrawnCatalog(false);
           return value;
         } catch (cause) {
           if (!signal.aborted && isWorkbenchReadDeniedStatus(cause)) {
-            setWithdrawnCatalog(true);
             clearMaterialsScopeOnDenial(queryScope, {
+              cause,
+              onAuthStatus: onAuthStatusRef.current,
               excludeListParams: queryParams,
             });
           }
@@ -275,26 +289,32 @@ export function EnterpriseMaterialsPanel(props: {
 
   const onResourceFailure = useCallback(
     (cause: unknown, failedRevisionId?: string) => {
-      if (
-        !referenceReadDenied(cause) ||
-        !active.current ||
-        current.current !== identity ||
-        currentClient.current !== data
-      )
-        return;
-      if (!queryScope.signal.aborted) {
-        setWithdrawnCatalog(true);
+      if (!referenceReadDenied(cause)) return;
+      if (getWorkbenchErrorStatus(cause) === 401) {
         clearMaterialsScopeOnDenial(queryScope, {
-          revisionId: failedRevisionId,
+          cause,
+          onAuthStatus: onAuthStatusRef.current,
         });
+        setSelected(null);
+        setDeniedRevisions([]);
+        return;
       }
+      if (current.current !== identity || currentClient.current !== data)
+        return;
+      // Always evict revoked cache and clear selection even when hidden via keep-alive.
+      clearMaterialsScopeOnDenial(queryScope, {
+        cause,
+        onAuthStatus: onAuthStatusRef.current,
+        revisionId: failedRevisionId,
+      });
       setSelected(null);
       setDeniedRevisions([]);
+      if (!active.current || queryScope.signal.aborted) return;
       setAction((prior) => ({
         ...prior,
         error: cause instanceof Error ? cause.message : '此资料版本暂不可用。',
       }));
-      if ((cause as { status?: number }).status === 404) reload();
+      if (getWorkbenchErrorStatus(cause) === 404) reload();
     },
     [identity, data, queryScope, reload],
   );
@@ -361,7 +381,7 @@ export function EnterpriseMaterialsPanel(props: {
   }, [props.readOnly, cancelQuote]);
 
   const catalog = useMemo<MaterialsCatalog | null>(() => {
-    if (materialsQuery.error || withdrawnCatalog) return null;
+    if (materialsQuery.error) return null;
     const pages = materialsQuery.data?.pages;
     if (!pages?.length) return null;
     const latest = pages[pages.length - 1]!;
@@ -380,7 +400,7 @@ export function EnterpriseMaterialsPanel(props: {
         ).values(),
       ],
     };
-  }, [materialsQuery.data, materialsQuery.error, withdrawnCatalog]);
+  }, [materialsQuery.data, materialsQuery.error]);
 
   const queryDenied = useMemo(() => {
     if (!locatedSourceId) return false;
@@ -656,7 +676,7 @@ export function EnterpriseMaterialsPanel(props: {
       </section>
     ) : null;
 
-  if (queryDenied)
+  if (scopeAborted || queryDenied)
     return (
       <section
         className={files.empty}
@@ -700,6 +720,7 @@ export function EnterpriseMaterialsPanel(props: {
             active={props.active}
             dataClient={props.dataClient}
             queryScope={queryScope}
+            onAuthStatus={props.onAuthStatus}
             scopedDownload={scopedDownload}
             onReadFailure={(cause) =>
               onResourceFailure(cause, reference.revisionId)

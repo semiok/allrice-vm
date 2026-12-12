@@ -6,6 +6,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
 } from 'react';
 import { SelectField } from '../../components/select-field';
 import { SearchField } from '../../components/search-field';
@@ -99,6 +100,7 @@ export function WorkbenchFilesPanel(props: {
   onTemplate?: (reference: ReferenceRevision) => void;
   onRead?: () => void;
   onPublish?: (file: WorkbenchDeliverable) => void;
+  onAuthStatus?: (status: number) => void;
 }) {
   const data = useEmployeePanelData(props);
   const queryScope = useWorkbenchPanelQueryScope({
@@ -110,10 +112,27 @@ export function WorkbenchFilesPanel(props: {
     headers: props.headers,
     dataClient: data,
   });
-  const download = useEmployeePanelDownload(data, props.ownerKey, props.active);
+  const subscribeScope = useCallback(
+    (listener: () => void) => queryScope.subscribe(listener),
+    [queryScope],
+  );
+  const scopeAborted = useSyncExternalStore(
+    subscribeScope,
+    () => queryScope.signal.aborted,
+    () => queryScope.signal.aborted,
+  );
+  const onAuthStatusRef = useRef(props.onAuthStatus);
+  onAuthStatusRef.current = props.onAuthStatus;
+  const download = useEmployeePanelDownload(
+    data,
+    props.ownerKey,
+    props.active,
+    { signal: queryScope.signal },
+  );
   const publicationOptions = useReferencePublicationOptions({
     ...props,
     queryScope,
+    onAuthStatus: props.onAuthStatus,
     active: props.active && !!props.onPublish,
   }).options;
   const employeeScope = `${props.ownerKey}/${props.currentEmployee?.id ?? ''}`;
@@ -202,8 +221,6 @@ export function WorkbenchFilesPanel(props: {
     wasActive.current = props.active;
   }, [props.active]);
 
-  const [withdrawnCatalog, setWithdrawnCatalog] = useState(false);
-
   const deliverablesQuery = useWorkbenchInfiniteQuery<
     WorkbenchDeliverablesActionsCatalog,
     string | null
@@ -215,7 +232,7 @@ export function WorkbenchFilesPanel(props: {
       getNextPageParam: (lastPage) => lastPage.nextCursor ?? undefined,
       staleTime: WORKBENCH_LIST_STALE_MS,
       gcTime: WORKBENCH_LIST_GC_MS,
-      keepPreviousData: !withdrawnCatalog,
+      keepPreviousData: true,
       enabled: props.active,
       async read(pageParam, signal) {
         try {
@@ -236,12 +253,12 @@ export function WorkbenchFilesPanel(props: {
           ) {
             throw Error('文件加载失败，请重新加载。');
           }
-          setWithdrawnCatalog(false);
           return value;
         } catch (cause) {
           if (!signal.aborted && isWorkbenchReadDeniedStatus(cause)) {
-            setWithdrawnCatalog(true);
             clearDeliverablesScopeOnDenial(queryScope, {
+              cause,
+              onAuthStatus: onAuthStatusRef.current,
               excludeListParams: queryParams,
             });
           }
@@ -268,7 +285,6 @@ export function WorkbenchFilesPanel(props: {
 
   const catalog = useMemo<WorkbenchDeliverablesActionsCatalog | null>(() => {
     void pendingFavoritesVersion;
-    if (withdrawnCatalog) return null;
     const pages = deliverablesQuery.data?.pages;
     if (!pages?.length) return null;
     const errorStatus = (
@@ -325,7 +341,6 @@ export function WorkbenchFilesPanel(props: {
   }, [
     deliverablesQuery.data,
     deliverablesQuery.error,
-    withdrawnCatalog,
     props.dataClient,
     queryScope,
     pendingFavoritesVersion,
@@ -342,7 +357,11 @@ export function WorkbenchFilesPanel(props: {
       (!catalog && deliverablesQuery.isPending));
 
   const referenceActions = useWorkbenchFileReference(props);
-  const favorite = useWorkbenchFileFavorite({ ...props, queryScope });
+  const favorite = useWorkbenchFileFavorite({
+    ...props,
+    queryScope,
+    onAuthStatus: props.onAuthStatus,
+  });
 
   const reload = useCallback(() => {
     setLinkRevision((n) => n + 1);
@@ -416,6 +435,10 @@ export function WorkbenchFilesPanel(props: {
       id = UuidSchema.safeParse(url.searchParams.get('file'));
     if (!id.success) return;
     const controller = new AbortController();
+    const requestSignal = AbortSignal.any([
+      controller.signal,
+      queryScope.signal,
+    ]);
     setLinkStatus(null);
     if (url.searchParams.get('workspaceId') !== props.workspaceId) {
       setLinkStatus({ scope: props.ownerKey, denied: true, error: '' });
@@ -424,10 +447,10 @@ export function WorkbenchFilesPanel(props: {
     void data
       .listDeliverables(
         { workspaceId: props.workspaceId, objectId: id.data },
-        controller.signal,
+        requestSignal,
       )
       .then((value) => {
-        if (controller.signal.aborted) return;
+        if (controller.signal.aborted || queryScope.signal.aborted) return;
         if (
           value.viewerId &&
           props.viewerId &&
@@ -436,29 +459,36 @@ export function WorkbenchFilesPanel(props: {
           throw Error('文件加载失败，请重新加载。');
         const file = value.files.find((file) => file.objectId === id.data);
         if (!file) {
+          clearDeliverablesScopeOnDenial(queryScope, {
+            objectId: id.data,
+          });
           setLinkStatus({ scope: props.ownerKey, denied: true, error: '' });
           return;
         }
-        if (!queryScope.signal.aborted) {
-          void queryScope
-            .setData<DeliverableDetailCacheEntry>(
-              WORKBENCH_FILE_DETAIL_RESOURCE,
-              {
-                file,
-                quotable: value.quotableFileIds.includes(file.objectId),
-                publicationViewerId: value.viewerId,
-              },
-              file.objectId,
-            )
-            .catch(() => {});
-        }
+        void queryScope
+          .setData<DeliverableDetailCacheEntry>(
+            WORKBENCH_FILE_DETAIL_RESOURCE,
+            {
+              file,
+              quotable: value.quotableFileIds.includes(file.objectId),
+              publicationViewerId: value.viewerId,
+            },
+            file.objectId,
+          )
+          .catch(() => {});
+        if (controller.signal.aborted || queryScope.signal.aborted) return;
         props.onOpen(file);
       })
       .catch((cause) => {
-        if (controller.signal.aborted) return;
-        const denied = [401, 403, 404].includes(
-          (cause as { status?: number }).status ?? 0,
-        );
+        if (controller.signal.aborted || queryScope.signal.aborted) return;
+        const denied = isWorkbenchReadDeniedStatus(cause);
+        if (denied) {
+          clearDeliverablesScopeOnDenial(queryScope, {
+            cause,
+            onAuthStatus: onAuthStatusRef.current,
+            objectId: id.data,
+          });
+        }
         setLinkStatus({
           scope: props.ownerKey,
           denied,
@@ -497,7 +527,10 @@ export function WorkbenchFilesPanel(props: {
     [queryScope, catalog, props.onOpen],
   );
 
-  if (linkStatus?.scope === props.ownerKey && linkStatus.denied)
+  if (
+    scopeAborted ||
+    (linkStatus?.scope === props.ownerKey && linkStatus.denied)
+  )
     return (
       <section
         className={css.empty}
@@ -716,6 +749,18 @@ export function WorkbenchFilesPanel(props: {
                                             signal,
                                           ),
                                         file.fileName,
+                                        {
+                                          onDenied: (cause) =>
+                                            clearDeliverablesScopeOnDenial(
+                                              queryScope,
+                                              {
+                                                cause,
+                                                onAuthStatus:
+                                                  onAuthStatusRef.current,
+                                                objectId: file.objectId,
+                                              },
+                                            ),
+                                        },
                                       )
                                   : undefined
                               }

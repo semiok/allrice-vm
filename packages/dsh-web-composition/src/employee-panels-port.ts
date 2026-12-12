@@ -49,6 +49,7 @@ export interface EmployeePanelsSnapshot {
   readonly filePreview?: {
     readonly objectId: string;
     readonly initialDeliverable?: WorkbenchDeliverable;
+    readonly initialDeliverableDenialRevision?: number;
     close(): void;
   };
   readonly experience?:
