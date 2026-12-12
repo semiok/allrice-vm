@@ -737,6 +737,7 @@ suite('4.2.5 PR-2B science review board PostgreSQL integration', () => {
                doi: '10.1038/s41586-023-05742-0',
                verdict: 'blocked_retracted',
                source: 'Retraction Watch',
+               reasons: ['   ', '  retracted  ', '', '  notice  '],
              },
            ],
          })},
@@ -764,7 +765,7 @@ suite('4.2.5 PR-2B science review board PostgreSQL integration', () => {
            verified: 0,
            warn: 1,
            blocked: 0,
-           items: [
+           citations: [
              {
                doi: '10.48550/arXiv.2602.00001',
                verdict: 'warn_unverified',
@@ -828,6 +829,20 @@ suite('4.2.5 PR-2B science review board PostgreSQL integration', () => {
     );
     expect(listed.bundles).toHaveLength(1);
     expect(listed.bundles[0]!.seriesId).toBe(seriesId);
+    expect(listed.bundles[0]!.citationCounts).toEqual({
+      total: 2,
+      verified: 2,
+      warn: 0,
+      blocked: 0,
+    });
+    expect(
+      listed.draftReceipts.find((r) => r.receiptId === blockedReceiptId)
+        ?.citationSummary.items[0],
+    ).toMatchObject({
+      verdict: 'blocked_retracted',
+      detail: 'retracted · notice',
+      source: 'Retraction Watch',
+    });
     // Only warn & blocked draft receipts appear (unlinked pass is excluded), and warn draft includes override!
     expect(listed.draftReceipts).toHaveLength(2);
     expect(
@@ -838,6 +853,7 @@ suite('4.2.5 PR-2B science review board PostgreSQL integration', () => {
       (r) => r.receiptId === warnDraftReceiptId,
     );
     expect(warnDraft?.citationVerdict).toBe('warn');
+    expect(warnDraft?.citationSummary.items[0]?.warningId).toBe('warn-arxiv-1');
     expect(warnDraft?.override?.id).toBe(overrideId);
     expect(warnDraft?.override?.reason).toBe('Verified preprint PDF manually');
 
@@ -1007,6 +1023,22 @@ suite('4.2.5 PR-2B science review board PostgreSQL integration', () => {
     expect(draft.sourceVersion).toBe(1);
     expect(draft.targetVersion).toBe(2);
     expect(draft.draftDigest).toMatch(/^sha256:[a-f0-9]{64}$/);
+    expect(draft.draftText).toContain('保留 v1 原文件，使用新文件名');
+    expect(draft.draftText).toContain(
+      '同目录的 manifest.json 一起用一次 present 交付',
+    );
+    expect(draft.draftText).toContain('完整的 36 位 UUID');
+    expect(draft.draftText).toContain(
+      JSON.stringify({
+        type: 'research-characterization-bundle',
+        seriesId,
+        parentVersionId: v1.versionId,
+        replacesFeedbackIds: draft.annotationIds,
+      }),
+    );
+    for (const id of createdIds)
+      expect(draft.draftText).toContain(`[批注 ${id}]`);
+    expect(draft.draftText).not.toContain(emptyAxisAnnotId);
     expect(draft.draftText).toContain('0.410, 0.160 -> 0.550, 0.880');
     expect(draft.draftText).toContain('47.3 2theta_deg');
     expect(draft.draftText).toContain('请同时保留残差图例');

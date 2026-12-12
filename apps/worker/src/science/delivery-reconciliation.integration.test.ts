@@ -28,18 +28,21 @@ import type {
   PersonVmBinding,
 } from '@allrice/person-vm';
 import {
+  addScienceBundleAnnotation,
   applyScienceGateOverride,
   authenticateSession,
   createChatSession,
   createDEntryAccountHostStore,
   createDEntryTaskQueue,
   createEmployeeInstance,
+  createScienceRevisionDraft,
   createSession,
   dEntryReleasePolicyKey,
   ensureBootstrapPortalPrincipal,
   findDEntryNativeDelivery,
   listScienceBundles,
   listScienceDeliveryReceiptsForThread,
+  readScienceBundleSeries,
   recordDEntryBusinessRunOrigin,
   setOrganizationIndustryPack,
   withDEntryBusinessAuthority,
@@ -602,6 +605,19 @@ suite(
         expect(passReceipt.deliverableVersionId).toBeTruthy();
         expect(warnReceipt.deliverableVersionId).toBeNull();
 
+        const draftBoard = await listScienceBundles(
+          env.context,
+          env.f.assignment,
+          { workspaceId: env.workspaceId, threadId: env.f.session },
+          fixture.db,
+        );
+        const warnSummary = draftBoard.draftReceipts.find(
+          (r) => r.receiptId === warnReceipt.id,
+        )!.citationSummary;
+        expect(warnSummary.warningIds).toEqual(
+          warnReceipt.citationSummary.warningIds,
+        );
+        expect(warnSummary.items[0]?.verdict).toBe('warn_unverified');
         const overridden = await applyScienceGateOverride(
           env.context,
           env.f.assignment,
@@ -2075,6 +2091,40 @@ suite(
           expect(board.draftReceipts).toHaveLength(1);
           expect(board.draftReceipts[0]!.citationVerdict).toBe('blocked');
 
+          expect(board.bundles[0]!.citationCounts).toEqual({
+            total: 1,
+            verified: 1,
+            warn: 0,
+            blocked: 0,
+          });
+          const series = await readScienceBundleSeries(
+            env.context,
+            env.employee.id,
+            board.bundles[0]!.seriesId,
+            { workspaceId: env.workspaceId },
+            env.db,
+          );
+          expect(
+            series.versions[0]!.receipt?.citationSummary.items,
+          ).toMatchObject([
+            {
+              doi: '10.1063/1.4812323',
+              verdict: 'verified',
+              source: expect.stringMatching(/Crossref.*OpenAlex/),
+            },
+          ]);
+          expect(board.draftReceipts[0]!.citationSummary).toMatchObject({
+            total: 1,
+            blocked: 1,
+            items: [
+              {
+                doi: '10.9999/fake-test-doi',
+                verdict: 'blocked_fabricated',
+                detail: 'doi_not_found_crossref_and_openalex',
+              },
+            ],
+          });
+
           const receipts = await listScienceDeliveryReceiptsForThread(
             env.context,
             selection,
@@ -2108,6 +2158,106 @@ suite(
                 m.fabricatedCount === 1,
             ),
           ).toBe(true);
+
+          const source = series.versions[0]!;
+          const { annotation } = await addScienceBundleAnnotation(
+            env.context,
+            env.employee.id,
+            source.versionId,
+            {
+              workspaceId: env.workspaceId,
+              checksum: source.checksum,
+              anchor: {
+                kind: 'rect',
+                panelId: 'main',
+                x0: 0.1,
+                y0: 0.1,
+                x1: 0.4,
+                y1: 0.4,
+              },
+              body: '补充计算条件',
+            },
+            env.db,
+          );
+          const draft = await createScienceRevisionDraft(
+            env.context,
+            env.employee.id,
+            source.versionId,
+            { workspaceId: env.workspaceId, annotationIds: [annotation.id] },
+            env.db,
+          );
+          // Send the exact manifest from the generated draft through native present.
+          const manifest = draft.draftText
+            .split('\n')
+            .find((line) => line.startsWith('{'))!;
+          expect(JSON.parse(manifest)).toMatchObject({
+            seriesId: source.seriesId,
+            parentVersionId: source.versionId,
+            replacesFeedbackIds: [annotation.id],
+          });
+          const revised = 'valid-doi-report-v2.md';
+          await writeFile(
+            join(deliveryRoot, revised),
+            '# Revised report\nRef: https://doi.org/10.1063/1.4812323\n',
+          );
+          const presentRevision = async (step: number, contents: string) => {
+            const callId = 'revision-' + step;
+            await writeFile(join(deliveryRoot, 'manifest.json'), contents);
+            emitCallObservation(step, 19 + step, callId);
+            return ctx.tools.execute({
+              name: 'present',
+              arguments: {
+                files: [
+                  { path: join(guestCwd, 'manifest.json') },
+                  { path: join(guestCwd, revised) },
+                ],
+              },
+              callId: ToolCallId(callId),
+              agent,
+              signal: lifetime.signal,
+            });
+          };
+          const invalid = await presentRevision(
+            3,
+            manifest.replace(annotation.id, randomUUID()),
+          );
+          expect(invalid.isError).toBe(true);
+          expect(JSON.stringify(invalid.content)).toContain(
+            'replacesFeedbackIds',
+          );
+          expect(appended).toHaveLength(1);
+          expect((await presentRevision(4, manifest)).isError).toBe(false);
+          expect(appended).toHaveLength(2);
+          const updated = await readScienceBundleSeries(
+            env.context,
+            env.employee.id,
+            source.seriesId,
+            { workspaceId: env.workspaceId },
+            env.db,
+          );
+          const version = updated.versions[0]!;
+          expect(updated.versions).toMatchObject([
+            {
+              version: 2,
+              fileName: revised,
+              parentVersionId: source.versionId,
+              replacesFeedbackIds: [annotation.id],
+            },
+            {
+              version: 1,
+              checksum: source.checksum,
+              annotations: [
+                { state: 'addressed', resultVersionId: version.versionId },
+              ],
+            },
+          ]);
+          expect(
+            await findDEntryNativeDelivery(
+              env.context,
+              selection,
+              coordinate([env.address.nativeSessionId, join(env.cwd, revised)]),
+            ),
+          ).toBe(version.objectId);
         } finally {
           stopReconcile.abort();
           await reconcileTask;

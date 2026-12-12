@@ -24,6 +24,7 @@ import {
   runtimeFixtureStorage,
 } from '../../../../packages/database/src/runtime.fixture.ts';
 import {
+  listMeIndustryPacks,
   setMeIndustryPackEmployees,
   setOrganizationIndustryPack,
 } from '../../../../packages/database/src/science-pack.ts';
@@ -161,7 +162,7 @@ integration(
       preview: Record<string, unknown>;
       createdAt: string;
       receipt?: {
-        verdict: 'pass' | 'warn' | 'blocked';
+        verdict: 'pass' | 'warn' | 'blocked' | 'not_applicable';
         summary: Record<string, unknown>;
       };
     }) {
@@ -472,6 +473,16 @@ integration(
         title: 'Si 晶胞 QE SCF 收敛曲线',
         manifestType: 'research-computation-bundle',
         createdAt: '2026-12-11T08:30:00.000Z',
+        receipt: {
+          verdict: 'not_applicable',
+          summary: {
+            totalCitations: 0,
+            verifiedCount: 0,
+            blockedCount: 0,
+            warnCount: 0,
+            entries: [],
+          },
+        },
         preview: {
           panelId: 'comp-scf-main',
           axes: {
@@ -613,17 +624,19 @@ integration(
            null, null, 'warn',
            ${fixture.db.json({
              title: '待人工核验的预印本候选图',
-             total: 1,
-             verified: 0,
-             warn: 1,
-             blocked: 0,
-             items: [
+             totalCitations: 1,
+             verifiedCount: 0,
+             warnCount: 1,
+             blockedCount: 0,
+             warningIds: ['warn:doi:10.48550/arxiv.2602.00456'],
+             entries: [
                {
-                 doi: '10.48550/arXiv.2602.00456',
+                 id: 'ref-1',
+                 doi: '10.48550/arxiv.2602.00456',
                  title: 'Solid-state electrolyte impedance preprint',
-                 verdict: 'warn_unverified',
-                 source: 'CrossRef（未匹配 DOI）',
-                 warningId: 'warn-draft-arxiv',
+                 status: 'warn_unverified',
+                 sources: { crossref: 'timeout' },
+                 reasons: ['crossref_timeout'],
                },
              ],
            } as never)},
@@ -962,8 +975,131 @@ integration(
       expect(failures).toEqual([]);
     }, 30_000);
 
+    it('distinguishes pending, opted out and failed pack reads when reopening the DSH pane after cache expiry', async () => {
+      const packs = await listMeIndustryPacks(
+        memberUser.context,
+        memberUser.workspaceId,
+        {},
+        fixture.db,
+      );
+      const page = await browser.newPage();
+      let release!: () => void;
+      const pending = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let reads = 0;
+      try {
+        const now = Date.now();
+        await page.clock.setFixedTime(new Date(now));
+        await page.route('**/api/v1/me/industry-packs?*', async (route) => {
+          if (++reads % 2 === 1) {
+            if (reads === 1) await pending;
+            await route.fulfill({ json: packs });
+          } else {
+            await route.fulfill({ status: reads === 6 ? 403 : 503 });
+          }
+        });
+        await page.goto(`${origin}/?pack-slot`);
+        const disabled = page.getByText('当前员工未启用材料科研能力包');
+        await page
+          .getByRole('status')
+          .getByText('正在加载科研评审板…')
+          .waitFor();
+        expect(await disabled.count()).toBe(0);
+        release();
+        await disabled.waitFor();
+        expect(reads).toBe(1);
+
+        const toggle = page.getByRole('button', { name: '切换侧栏' });
+        await toggle.click();
+        await disabled.waitFor({ state: 'hidden' });
+        await page.clock.setFixedTime(new Date(now + 30_000));
+        await toggle.click();
+        const failure = page
+          .getByRole('alert')
+          .getByText('暂时无法读取材料科研能力包状态');
+        await failure.waitFor();
+        expect(await disabled.count()).toBe(0);
+        expect(reads).toBe(2);
+        await page.getByRole('button', { name: '重试加载' }).click();
+        await disabled.waitFor();
+        expect(reads).toBe(3);
+        await toggle.click();
+        await page.clock.setFixedTime(new Date(now + 60_000));
+        await toggle.click();
+        await failure.waitFor();
+        expect(reads).toBe(4);
+        await toggle.click();
+        await failure.waitFor({ state: 'hidden' });
+        await toggle.click();
+        await disabled.waitFor();
+        expect(reads).toBe(5);
+        await toggle.click();
+        await page.clock.setFixedTime(new Date(now + 90_000));
+        await toggle.click();
+        await page
+          .getByRole('alert')
+          .getByText(/确认你仍有权访问/)
+          .waitFor();
+        expect(
+          await page.getByRole('button', { name: '重试加载' }).count(),
+        ).toBe(0);
+        await toggle.click();
+        await failure.waitFor({ state: 'hidden' });
+        await toggle.click();
+        await failure.waitFor();
+        expect(reads).toBe(6);
+      } finally {
+        release();
+        await page.close();
+      }
+    });
+
+    it('restores both file and header actions after 30s without a mounted sidebar', async () => {
+      const packs = await listMeIndustryPacks(
+        memberUser.context,
+        memberUser.workspaceId,
+        {},
+        fixture.db,
+      );
+      const page = await browser.newPage();
+      let reads = 0;
+      try {
+        await page.context().addCookies([
+          {
+            name: 'fixture_session',
+            value: memberUser.session.token,
+            url: origin,
+          },
+        ]);
+        const now = Date.now();
+        await page.clock.setFixedTime(new Date(now));
+        await page.route('**/api/v1/me/industry-packs?*', async (route) => {
+          reads++;
+          await route.fulfill({ json: packs });
+        });
+        await page.goto(`${origin}/?pack-actions`);
+        const header = page.getByRole('button', { name: '打开科研评审板' });
+        const toggle = page.getByRole('button', { name: '切换交付卡片' });
+        await header.waitFor();
+        expect(reads).toBe(1);
+        await page.clock.setFixedTime(new Date(now + 30_000));
+        await toggle.click();
+        await page
+          .getByRole('button', { name: '科研评审板', exact: true })
+          .waitFor();
+        expect(reads).toBe(2);
+        await page.clock.setFixedTime(new Date(now + 60_000));
+        await toggle.click();
+        await header.waitFor();
+        expect(reads).toBe(3);
+      } finally {
+        await page.close();
+      }
+    });
+
     it(
-      'verifies 3 bundle views, drag/keyboard annotations, v1/v2 compare, L1 warn/blocked popovers, Option A draft (0 auto-send), 403 cache clearing, and 4 viewports',
+      'verifies 3 bundle views, drag/keyboard annotations, v1/v2 compare, L1 warn/not_applicable/blocked popovers, Option A draft (0 auto-send), 403 cache clearing, and 4 viewports',
       { timeout: 120_000 },
       async () => {
         const context = await browser.newContext({
@@ -997,6 +1133,19 @@ integration(
           }
         });
 
+        // Legacy clients can receive an empty ID array alongside item-level warning IDs.
+        let suppliedEmptyIds = false;
+        await page.route('**/science/bundles/*', async (route) => {
+          const response = await route.fetch();
+          const body = await response.json();
+          for (const version of body.versions ?? []) {
+            if (version.receipt?.citationVerdict === 'warn') {
+              version.receipt.citationSummary.warningIds = [];
+              suppliedEmptyIds = true;
+            }
+          }
+          await route.fulfill({ response, json: body });
+        });
         await page.goto(origin, { waitUntil: 'networkidle' });
 
         // 1) Initial load: Figure bundle v2 (latest) visible with L1 warn badge.
@@ -1068,6 +1217,11 @@ integration(
           .waitFor({ state: 'visible' });
 
         // Option A primary CTA: insert signed revision draft into composer (ZERO auto-send!)
+        const draftResponse = page.waitForResponse(
+          (response) =>
+            response.url().endsWith('/revision-draft') &&
+            response.request().method() === 'POST',
+        );
         await page
           .getByRole('button', { name: '填入对话草稿（零误发）' })
           .click();
@@ -1077,6 +1231,24 @@ integration(
         const composerValue = await page
           .getByTestId('native-composer-input')
           .inputValue();
+        const draft = await (await draftResponse).json();
+        expect(draft.annotationIds).toHaveLength(2);
+        expect(composerValue).toContain('保留 v2 原文件，使用新文件名');
+        expect(composerValue).toContain(
+          'manifest.json 一起用一次 present 交付',
+        );
+        expect(composerValue).toContain(
+          JSON.stringify({
+            type: 'research-figure-bundle',
+            seriesId: draft.seriesId,
+            parentVersionId: draft.sourceVersionId,
+            replacesFeedbackIds: draft.annotationIds,
+          }),
+        );
+        for (const id of draft.annotationIds) {
+          expect(id).toHaveLength(36);
+          expect(composerValue).toContain(`[批注 ${id}]`);
+        }
         expect(composerValue).toContain('LiFePO4 倍率充放电曲线');
         expect(composerValue).toContain('请增大 0.5C 曲线图例字号');
         expect(
@@ -1129,7 +1301,14 @@ integration(
         await page
           .getByRole('textbox', { name: '人工核验放行依据' })
           .fill('已人工比对 arXiv 原文与实验参数，确认数据来源可靠');
+        expect(suppliedEmptyIds).toBe(true);
+        const approval = page.waitForRequest(
+          (req) => req.url().endsWith('/override') && req.method() === 'POST',
+        );
         await page.getByRole('button', { name: '确认已核验并放行' }).click();
+        expect((await approval).postDataJSON().warningIds).toEqual([
+          'warn-preprint-1',
+        ]);
         await page
           .getByText('已记录 L1 人工核验放行')
           .waitFor({ state: 'visible' });
@@ -1145,6 +1324,24 @@ integration(
         await page.getByRole('button', { name: /展开只读输入脚本/ }).click();
         await page.getByText(/ecutwfc = 60.0/).waitFor({ state: 'visible' });
 
+        expect(
+          await page
+            .getByRole('button', { name: '查看 L1 引用核验明细' })
+            .textContent(),
+        ).toBe('L1 无需核验');
+        await page
+          .getByRole('button', { name: '查看 L1 引用核验明细' })
+          .click();
+        await page
+          .getByText('L1 文献引用核验回执')
+          .waitFor({ state: 'visible' });
+        expect(await page.getByText(/检测到撤稿或疑似捏造引用/).count()).toBe(
+          0,
+        );
+        await page.keyboard.press('Escape');
+        await page
+          .getByText('L1 文献引用核验回执')
+          .waitFor({ state: 'hidden' });
         // Capture Screenshot 2: 1440x900 Dark (Computation bundle + non-converged + pw.in)
         await assertNoOverflowAndCapture(page, {
           width: 1440,
@@ -1191,7 +1388,14 @@ integration(
         await page
           .getByRole('textbox', { name: '人工核验放行依据' })
           .fill('已核对原文无误');
+        const overrideRequest = page.waitForRequest(
+          (request) =>
+            request.method() === 'POST' && request.url().endsWith('/override'),
+        );
         await page.getByRole('button', { name: '确认已核验并放行' }).click();
+        expect((await overrideRequest).postDataJSON()).toMatchObject({
+          warningIds: ['warn:doi:10.48550/arxiv.2602.00456'],
+        });
         await page
           .getByText('已记录 L1 人工核验放行')
           .waitFor({ state: 'visible' });
@@ -1216,6 +1420,11 @@ integration(
         await page
           .getByText(/候选产物已被 L1 引用闸门强制阻断/)
           .waitFor({ state: 'visible' });
+        expect(
+          await page
+            .getByRole('button', { name: '查看 L1 引用核验明细' })
+            .textContent(),
+        ).toContain('L1 已阻断 · 1 异常');
         await page
           .getByRole('button', { name: '查看 L1 引用核验明细' })
           .click();

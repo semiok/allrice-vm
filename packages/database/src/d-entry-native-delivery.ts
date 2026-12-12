@@ -14,10 +14,18 @@ import { withRetryableTransaction } from './core/transaction-retries.ts';
 import { DataAccessError } from './data.ts';
 import { lockWorkspaceStorageQuota } from './core/storage-quota.ts';
 import type { DEntryNativeRunCandidate } from './d-entry-native-execution.ts';
+import { ScienceReviewBoardError } from './science-review-board.ts';
+import {
+  addressScienceRevision,
+  capturedScienceRevision,
+  nativeDeliveryHeads,
+  scienceRevisionParent,
+} from './native-delivery-lineage.ts';
 import { allocateWorkbenchFileName } from './workbench-file-name.ts';
 import {
   ScienceGateEvaluationSchema,
   readCommittedScienceDeliveryReceipts,
+  readEmployeeMaterialsSciencePackState,
   recordScienceDeliveryReceipt,
   type ScienceDeliveryReceiptDetail,
   type ScienceGateBlockedError,
@@ -282,6 +290,22 @@ export async function publishCapturedDEntryDelivery(
     scienceEvaluation !== null &&
     (scienceEvaluation.verdict === 'warn' ||
       scienceEvaluation.verdict === 'blocked');
+  const revision =
+    scienceEvaluation && scienceEvaluation.verdict !== 'blocked'
+      ? capturedScienceRevision(files)
+      : undefined;
+  const scope = {
+    organizationId,
+    workspaceId,
+    ownerId,
+    threadId: prompt.threadId,
+  };
+  const revisionPaths = revision
+    ? {
+        seriesId: revision.provenance.seriesId,
+        manifestPrefix: revision.manifest.prefix,
+      }
+    : undefined;
   async function authorize(tx: TransactionSql) {
     signal.throwIfAborted();
     await lockWorkspaceStorageQuota(tx, organizationId, workspaceId);
@@ -405,6 +429,17 @@ export async function publishCapturedDEntryDelivery(
         }
         writes.push(file);
       }
+      if (revision && writes.length) {
+        if (writes.length !== files.length)
+          throw new ScienceReviewBoardError('invalid_annotation_state');
+        await nativeDeliveryHeads(
+          tx,
+          scope,
+          revision.target.prefix,
+          revisionPaths,
+        );
+        await scienceRevisionParent(tx, candidate, revision.provenance, false);
+      }
       return writes;
     },
     { site: 'd-entry-native-delivery.reserve', signal },
@@ -417,6 +452,30 @@ export async function publishCapturedDEntryDelivery(
     db,
     async (tx) => {
       await authorize(tx);
+      if (revision && pending.length) {
+        await tx`set local lock_timeout = '500ms'`;
+        const pack = await readEmployeeMaterialsSciencePackState(
+          {
+            organizationId,
+            workspaceId,
+            ownerId,
+            employeeInstanceId: prompt.employeeInstanceId,
+          },
+          tx,
+          true,
+        );
+        if (!pack.enabled)
+          throw new ScienceReviewBoardError('invalid_annotation_state');
+      }
+      const revisionHeads =
+        revision && pending.length
+          ? await nativeDeliveryHeads(
+              tx,
+              scope,
+              revision.target.prefix,
+              revisionPaths,
+            )
+          : undefined;
       const versionIds: string[] = [];
       const receipts: ScienceDeliveryReceiptDetail[] = [];
       for (const file of files) {
@@ -460,6 +519,16 @@ export async function publishCapturedDEntryDelivery(
           }
           continue;
         }
+        const revisionForFile =
+          revision?.target === file ? revision.provenance : undefined;
+        const companionManifest =
+          scienceEvaluation &&
+          posix.basename(path).toLowerCase() === 'manifest.json' &&
+          files.some(
+            (sibling) =>
+              posix.dirname(sibling.path) === posix.dirname(path) &&
+              posix.basename(sibling.path).toLowerCase() !== 'manifest.json',
+          );
         if (isScienceDraftOnly) {
           const draftVerdict = scienceEvaluation.verdict as 'warn' | 'blocked';
           const draftSummary = {
@@ -472,6 +541,8 @@ export async function publishCapturedDEntryDelivery(
               requestPrefix: prefix,
               executionId: candidate.executionId,
               sizeBytes: object.sizeBytes,
+              ...(revisionForFile && { revision: revisionForFile }),
+              ...(companionManifest && { companionManifest: true as const }),
             },
           };
           if (reservation.state !== 'pending')
@@ -522,22 +593,14 @@ export async function publishCapturedDEntryDelivery(
         }
         if (reservation.state !== 'pending')
           throw new DataAccessError('not_found');
-        const [previous] = await tx<
-          {
-            id: string;
-            series_id: string;
-            version: number;
-            file_name: string;
-          }[]
-        >`
-          select d.id, d.series_id, d.version, d.file_name from allrice_deliverable_versions d
-          join allrice_workbench_artifacts a on a.version_id=d.id
-          where d.organization_id=${organizationId} and d.workspace_id=${workspaceId}
-            and d.owner_id=${ownerId} and d.session_id=${prompt.threadId}
-            and left(a.request_id, ${prefix.length})=${prefix}
-          order by d.version desc limit 1`;
+        const matched = (
+          revisionHeads ?? (await nativeDeliveryHeads(tx, scope, prefix))
+        ).get(prefix);
+        const previous = revisionForFile
+          ? await scienceRevisionParent(tx, candidate, revisionForFile, true)
+          : matched;
         const fileName =
-          previous?.file_name ??
+          matched?.file_name ??
           (await allocateWorkbenchFileName(
             tx,
             candidate,
@@ -559,6 +622,8 @@ export async function publishCapturedDEntryDelivery(
                 packVersion: scienceEvaluation.packVersion,
                 manifestType: scienceEvaluation.manifestType,
                 citationVerdict: scienceEvaluation.verdict,
+                ...revisionForFile,
+                ...(companionManifest && { companionManifest: true }),
               },
             }
           : {
@@ -571,6 +636,13 @@ export async function publishCapturedDEntryDelivery(
           (version_id, organization_id, workspace_id, owner_id, run_id, kind, provenance, request_id, request_digest)
           values (${versionId}, ${organizationId}, ${workspaceId}, ${ownerId}, ${runId}, 'file', ${tx.json(provenance)}, ${requestId}, ${'sha256:' + sha256(JSON.stringify([requestId, object.checksum]))})`;
         await tx`update allrice_storage_objects set state='ready',updated_at=clock_timestamp() where id=${object.id} and state='pending'`;
+        if (revisionForFile)
+          await addressScienceRevision(
+            tx,
+            candidate,
+            revisionForFile,
+            versionId,
+          );
         versionIds.push(versionId);
         if (scienceEvaluation) {
           const receipt = await recordScienceDeliveryReceipt(tx, {
@@ -645,6 +717,7 @@ export async function publishCapturedDEntryDelivery(
   const unpromotedWarnReceipt = finalized.receipts.find(
     (receipt) =>
       receipt.citationVerdict === 'warn' &&
+      !receipt.citationSummary.draftDelivery?.companionManifest &&
       receipt.deliverableVersionId === null,
   );
   if (unpromotedWarnReceipt) {

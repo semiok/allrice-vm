@@ -585,10 +585,15 @@ describe('createScienceReviewBoardCache scope isolation & access-loss clearing (
       createdAt: '2026-12-11T00:00:00.000Z',
     };
 
+    let packResponse: 'enabled' | 'disabled' | 'failed' = 'enabled';
+    let packReads = 0;
     const originalFetch = globalThis.fetch;
     globalThis.fetch = vi.fn(async (input) => {
       const url = String(input);
       if (url.includes('/industry-packs')) {
+        packReads++;
+        if (packResponse === 'failed')
+          return new Response(null, { status: 503 });
         return new Response(
           JSON.stringify({
             organizationId: ORG_A,
@@ -611,8 +616,8 @@ describe('createScienceReviewBoardCache scope isolation & access-loss clearing (
                 employees: [
                   {
                     instanceId: EMP_A,
-                    enabled: true,
-                    optedOut: false,
+                    enabled: packResponse === 'enabled',
+                    optedOut: packResponse === 'disabled',
                     bindingRevision: 1,
                     revokedAt: null,
                   },
@@ -743,23 +748,47 @@ describe('createScienceReviewBoardCache scope isolation & access-loss clearing (
         'sidebar.right.pane.tab',
       ]);
 
+      const renderPane = () =>
+        renderToStaticMarkup(
+          createElement(
+            registeredSlots.find(
+              (s) => s.meta.name === 'sidebar.right.pane.tab',
+            )!.component,
+            {
+              sessionId: 'native-sess-1',
+              useTabInfo: () => ({
+                tab: {
+                  visible: true,
+                  contentId:
+                    'dsh-resource://allrice-science-bundle/native-sess-1',
+                },
+              }),
+            },
+          ),
+        );
+      expect(renderPane()).not.toContain('当前员工未启用材料科研能力包');
+      expect(renderPane()).toContain('正在加载科研评审板…');
       // Populate industry pack + science bundles cache for scopeA
-      await readScopedIndustryPacks(
-        {
-          organizationId: ORG_A,
-          workspaceId: WS_A,
-          personId: VIEWER_A,
-          employeeInstanceId: EMP_A,
-          loginSessionId: 'session-alpha',
-        },
-        new AbortController().signal,
-      );
+      const waitForPack = () =>
+        readScopedIndustryPacks(
+          {
+            organizationId: ORG_A,
+            workspaceId: WS_A,
+            personId: VIEWER_A,
+            employeeInstanceId: EMP_A,
+            loginSessionId: 'session-alpha',
+          },
+          new AbortController().signal,
+        );
+      await waitForPack();
+      expect(packReads).toBe(1);
       await sharedScienceReviewBoardCache.listBundles(
         makeScope(),
         new AbortController().signal,
         { threadId: THREAD_ID, limit: 20 },
       );
 
+      expect(renderPane()).toContain('data-slot="science-review-board"');
       // Verify deliverables.file.actions works in headless SaaS (`available: false`, P1-NEW-1):
       const DeliverableAction = registeredSlots.find(
         (s) => s.meta.name === 'deliverables.file.actions',
@@ -790,8 +819,33 @@ describe('createScienceReviewBoardCache scope isolation & access-loss clearing (
       );
       expect(nonScienceHtml).toBe('');
 
+      // Join the exact in-flight request issued by the slot, without timing sleeps.
+      packResponse = 'failed';
+      directoryListener!();
+      expect(renderPane()).toContain('正在加载科研评审板…');
+      await expect(waitForPack()).rejects.toMatchObject({ status: 503 });
+      expect(renderPane()).toContain('暂时无法读取材料科研能力包状态');
+      expect(renderPane()).toContain('role="alert"');
+      expect(renderPane()).toContain('重试加载');
+      expect(renderPane()).not.toContain('当前员工未启用材料科研能力包');
+      expect(renderPane()).not.toContain('data-slot="science-review-board"');
+
+      packResponse = 'disabled';
+      directoryListener!();
+      expect(renderPane()).toContain('正在加载科研评审板…');
+      await waitForPack();
+      expect(renderPane()).toContain('当前员工未启用材料科研能力包');
+      packResponse = 'enabled';
+      directoryListener!();
+      await waitForPack();
+      expect(renderPane()).toContain('data-slot="science-review-board"');
+      expect(packReads).toBe(4);
+
       // Trigger read-authority abort -> BOTH caches clear immediately!
       authority.abort();
+      expect(renderPane()).not.toContain('重试加载');
+      expect(renderPane()).not.toContain('data-slot="science-review-board"');
+      expect(renderPane()).not.toContain('当前员工未启用材料科研能力包');
       expect(sharedScienceReviewBoardCache.getScopeKey()).toBeNull();
       expect(
         peekCachedIndustryPacks({
@@ -806,6 +860,7 @@ describe('createScienceReviewBoardCache scope isolation & access-loss clearing (
       // Directory change callback also refreshes cleanly
       expect(directoryListener).toBeTypeOf('function');
       directoryListener?.();
+      expect(packReads).toBe(4);
       for (const dispose of cleanups) dispose();
       switchIndustryPackScope(null);
       sharedScienceReviewBoardCache.switchScope(null);

@@ -166,6 +166,7 @@ const ScienceCitationSummaryClientSchema = z
     verified: z.number().int().nonnegative(),
     warn: z.number().int().nonnegative(),
     blocked: z.number().int().nonnegative(),
+    warningIds: z.array(z.string().min(1).max(120)).max(50).optional(),
     items: z.array(ScienceCitationItemClientSchema).max(100),
   })
   .strict();

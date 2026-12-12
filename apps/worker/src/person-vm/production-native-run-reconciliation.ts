@@ -10,6 +10,7 @@ import {
   DEntryNativeDeliveryClaimSchema,
   DEntryNativeDeliveryCaptureSchema,
   publishCapturedDEntryDelivery,
+  ScienceReviewBoardError,
   sweepDEntryNativeDeliveryReservations,
   type DEntryNativeRunCandidate,
   type DEntryNativeRunJournalOwner,
@@ -224,7 +225,25 @@ async function reconcileDeliveries(
         { ...offer, action: 'delivery-ack' },
         active,
       );
-    } catch {
+    } catch (error) {
+      if (
+        error instanceof ScienceReviewBoardError &&
+        error.code === 'invalid_annotation_state'
+      ) {
+        // A deterministic rejection is safe to report. Never disclose whether a foreign ID exists.
+        await owner
+          .exchangeNativeDeliveryFor(
+            {
+              ...offer,
+              action: 'delivery-reject',
+              message:
+                '修订清单无法匹配。请从当前会话最新版本重新生成批注草稿，核对 seriesId、parentVersionId 和 replacesFeedbackIds，再将一份修订产物和同目录 manifest.json 一起交付。',
+            },
+            active,
+          )
+          .catch(() => {});
+        continue;
+      }
       // A lost response or a transient write retries the original in-memory
       // offer. No persisted journal or fresh pathname can recreate it.
     }

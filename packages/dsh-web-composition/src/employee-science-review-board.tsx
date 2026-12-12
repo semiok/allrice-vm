@@ -64,6 +64,7 @@ import type {
   EmployeeAccountSelection,
   EmployeeAccountWorkbenchPort,
 } from './employee-account-workbench';
+import { VocationalSkillRequestError } from './employee-vocational-skills-http';
 import { exampleInsertion } from './employee-plugin-example-insertion';
 import {
   invalidateIndustryPackCache,
@@ -413,10 +414,12 @@ function l1ButtonLabel(
     blocked: number;
   } | null,
 ): string {
-  if (!verdict || !counts) return '无 L1 引用回执';
+  if (verdict === 'not_applicable') return 'L1 无需核验';
+  if (!counts) return '无 L1 引用回执';
   if (verdict === 'pass') return `L1 已通过 ${counts.verified}/${counts.total}`;
   if (verdict === 'warn') return `L1 需复核 · ${counts.warn} 待核验`;
-  return `L1 已阻断 · ${counts.blocked} 异常`;
+  if (verdict === 'blocked') return `L1 已阻断 · ${counts.blocked} 异常`;
+  return '无 L1 引用回执';
 }
 
 function citationItemTone(
@@ -1486,6 +1489,7 @@ function L1CitationPopover({
       verified: number;
       warn: number;
       blocked: number;
+      warningIds?: readonly string[];
       items: ReadonlyArray<{
         doi: string;
         title?: string;
@@ -1554,7 +1558,11 @@ function L1CitationPopover({
       await onOverrideWarning({
         receiptId: receipt.id,
         candidateDigest: receipt.candidateDigest,
-        warningIds: warningIds.length > 0 ? warningIds : ['warn-unverified'],
+        warningIds: receipt.citationSummary.warningIds?.length
+          ? receipt.citationSummary.warningIds
+          : warningIds.length
+            ? warningIds
+            : ['warn-unverified'],
         reason: trimmed,
       });
       setReason('');
@@ -3826,6 +3834,8 @@ export function bindEmployeeScienceReviewBoard(
   const refreshedDeliverables = new Set<string>();
   let packVersion = 0;
   let readAuthority: AbortSignal | undefined;
+  // Successful reads live only in the shared, scope-bound pack cache.
+  let packRead: AbortSignal | 'failed' | 'denied' | undefined;
 
   const notifyPackState = () => {
     packVersion += 1;
@@ -3848,6 +3858,14 @@ export function bindEmployeeScienceReviewBoard(
 
   function syncScope() {
     refreshedDeliverables.clear();
+    packRead = undefined;
+    const signal = workbench.queryReadAuthority?.();
+    if (signal !== readAuthority) {
+      readAuthority?.removeEventListener('abort', onAuthorityAbort);
+      readAuthority = signal;
+      signal?.addEventListener('abort', onAuthorityAbort, { once: true });
+    }
+    if (signal?.aborted) return onAuthorityAbort();
     const view = selection.getSnapshot();
     if (!view || view.signal.aborted || active.aborted) {
       sharedScienceReviewBoardCache.switchScope(null);
@@ -3860,9 +3878,11 @@ export function bindEmployeeScienceReviewBoard(
       );
       switchIndustryPackScope(sciencePackScopeKey(pScope));
       const attempt = AbortSignal.any([active, view.signal]);
+      packRead = attempt;
       void readScopedIndustryPacks(pScope, attempt)
         .then((res) => {
-          if (attempt.aborted) return;
+          if (attempt.aborted || packRead !== attempt) return;
+          packRead = undefined;
           notifyPackState();
           if (
             findEnabledSciencePack(
@@ -3883,34 +3903,46 @@ export function bindEmployeeScienceReviewBoard(
               });
           }
         })
-        .catch(() => {
-          if (!attempt.aborted) notifyPackState();
+        .catch((error) => {
+          if (attempt.aborted || packRead !== attempt) return;
+          if (
+            error instanceof VocationalSkillRequestError &&
+            (error.panelAccessLoss || [401, 403, 404].includes(error.status))
+          )
+            return onAuthorityAbort();
+          packRead = 'failed';
+          notifyPackState();
         });
-    }
-    const signal = workbench.queryReadAuthority?.();
-    if (signal !== readAuthority) {
-      readAuthority?.removeEventListener('abort', onAuthorityAbort);
-      readAuthority = signal;
-      if (signal?.aborted) {
-        sharedScienceReviewBoardCache.switchScope(null);
-        switchIndustryPackScope(null);
-        notifyPackState();
-      } else {
-        signal?.addEventListener('abort', onAuthorityAbort, { once: true });
-      }
     }
     notifyPackState();
   }
 
-  const onAuthorityAbort = () => {
+  function onAuthorityAbort() {
+    packRead = 'denied';
     sharedScienceReviewBoardCache.switchScope(null);
     switchIndustryPackScope(null);
     notifyPackState();
-  };
+  }
 
-  function useSessionScienceEnabled(sessionId: SessionIdOf): {
+  function retryPackRead(
+    sessionId: SessionIdOf,
+    view: EmployeeAccountActiveRoot | null,
+  ) {
+    if (
+      view &&
+      packRead === 'failed' &&
+      !readAuthority?.aborted &&
+      activeViewForSession(sessionId) === view
+    )
+      syncScope();
+  }
+
+  function useSessionSciencePack(
+    sessionId: SessionIdOf,
+    active = true,
+  ): {
     view: EmployeeAccountActiveRoot | null;
-    enabled: boolean;
+    status: 'loading' | 'failed' | 'disabled' | 'enabled';
   } {
     const tick = useSyncExternalStore(
       useCallback((listener: () => void) => {
@@ -3926,15 +3958,33 @@ export function bindEmployeeScienceReviewBoard(
     );
     void tick;
     const view = activeViewForSession(sessionId);
-    if (!view) return { view: null, enabled: false };
-    const cached = peekCachedIndustryPacks(
-      packScopeFromView(view, workbench.loginSessionId),
+    const denied = readAuthority?.aborted || packRead === 'denied';
+    const cached =
+      view && !denied
+        ? peekCachedIndustryPacks(
+            packScopeFromView(view, workbench.loginSessionId),
+          )
+        : undefined;
+    const loading = !cached && !denied && packRead !== 'failed';
+    // Any visible entry point may be the first to render after the shared TTL.
+    useEffect(() => {
+      if (
+        active &&
+        view &&
+        loading &&
+        packRead === undefined &&
+        activeViewForSession(sessionId) === view
+      ) {
+        syncScope();
+      }
+    }, [active, loading, sessionId, view]);
+    if (!view) return { view, status: 'loading' };
+    if (!cached) return { view, status: loading ? 'loading' : 'failed' };
+    const enabled = findEnabledSciencePack(
+      cached.packs,
+      view.root.target.employeeInstanceId,
     );
-    const enabled = Boolean(
-      cached &&
-      findEnabledSciencePack(cached.packs, view.root.target.employeeInstanceId),
-    );
-    return { view, enabled };
+    return { view, status: enabled ? 'enabled' : 'disabled' };
   }
 
   ctx.inject(
@@ -3971,8 +4021,8 @@ export function bindEmployeeScienceReviewBoard(
       function ScienceHeaderAction({
         sessionId,
       }: PropsRuntime<'conversation.session.header.actions'>) {
-        const { enabled } = useSessionScienceEnabled(sessionId);
-        if (!enabled) return null;
+        const { status } = useSessionSciencePack(sessionId, true);
+        if (status !== 'enabled') return null;
         return (
           <Button
             type="button"
@@ -4001,7 +4051,8 @@ export function bindEmployeeScienceReviewBoard(
       > & {
         uiConversation: Context['uiConversation'];
       }) {
-        const { view, enabled } = useSessionScienceEnabled(sessionId);
+        const { view, status } = useSessionSciencePack(sessionId, true);
+        const enabled = status === 'enabled';
         // Do NOT gate on `props.available`: in headless AllRice 4.0 SaaS `present.host`
         // reports `available: false` (desktop Finder/Explorer opening), whereas the web
         // right-sidebar Review Board is always available (aligned with NativeDeliveryVersionAction).
@@ -4080,7 +4131,7 @@ export function bindEmployeeScienceReviewBoard(
                   err.status === 403 ||
                   err.accessLoss !== null)
               ) {
-                switchIndustryPackScope(null);
+                return onAuthorityAbort();
               }
               notifyPackState();
             });
@@ -4115,7 +4166,11 @@ export function bindEmployeeScienceReviewBoard(
         useTabInfo,
       }: PropsRuntime<'sidebar.right.pane.tab'>) {
         const { tab } = useTabInfo();
-        const { view, enabled } = useSessionScienceEnabled(sessionId);
+        const { view, status } = useSessionSciencePack(sessionId, tab.visible);
+        // Retry only on open, never as a reaction to a failed response.
+        useEffect(() => {
+          if (tab.visible) retryPackRead(sessionId, view);
+        }, [sessionId, tab.visible, view]);
         const parsed = parseScienceBundleResourceAddress(tab.contentId);
         const boardScope = useMemo(
           () =>
@@ -4172,22 +4227,58 @@ export function bindEmployeeScienceReviewBoard(
         );
 
         const handleAccessLost = useCallback((reason: string | null) => {
+          if (reason !== null) return onAuthorityAbort();
           sharedScienceReviewBoardCache.switchScope(null);
-          if (reason !== null) {
-            switchIndustryPackScope(null);
-          }
           notifyPackState();
         }, []);
 
         if (!tab.visible) return null;
-        if (!view || !enabled || !boardScope) {
+        if (status === 'failed') {
+          const canRetry = packRead === 'failed' && !readAuthority?.aborted;
           return (
             <div className={css.surface}>
               <div className={css.emptyState}>
-                <p className={css.emptyTitle}>当前员工未启用材料科研能力包</p>
-                <p className={css.emptyBody}>
-                  启用材料科研行业包后，可在此审阅图表、计算仿真与表征谱图产物。
+                <StatusNotice tone="danger">
+                  <div className={css.noticeContent}>
+                    <strong>暂时无法读取材料科研能力包状态</strong>
+                    <span>
+                      {canRetry
+                        ? '请重试加载，或关闭后重新打开评审板。'
+                        : '请刷新页面，确认你仍有权访问此员工。'}
+                    </span>
+                  </div>
+                </StatusNotice>
+                {canRetry && (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={() => retryPackRead(sessionId, view)}
+                  >
+                    重试加载
+                  </Button>
+                )}
+              </div>
+            </div>
+          );
+        }
+        if (!view || status !== 'enabled' || !boardScope) {
+          return (
+            <div className={css.surface}>
+              <div
+                className={css.emptyState}
+                role={status === 'loading' ? 'status' : undefined}
+              >
+                <p className={css.emptyTitle}>
+                  {status === 'disabled'
+                    ? '当前员工未启用材料科研能力包'
+                    : '正在加载科研评审板…'}
                 </p>
+                {status === 'disabled' && (
+                  <p className={css.emptyBody}>
+                    启用材料科研行业包后，可在此审阅图表、计算仿真与表征谱图产物。
+                  </p>
+                )}
               </div>
             </div>
           );
