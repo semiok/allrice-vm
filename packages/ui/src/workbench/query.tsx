@@ -471,7 +471,10 @@ function createResource(
     },
     clearData() {
       const targetKey = current.key;
-      advanceWriteEpoch();
+      // Bump epoch so any in-flight read started before clearData cannot commit
+      // stale data, without self-aborting an active read's HTTP response stream
+      // when clearData() is invoked from inside that read's 401/403/404 catch.
+      epoch += 1;
       client
         .getQueryCache()
         .find({ queryKey: targetKey, exact: true })
