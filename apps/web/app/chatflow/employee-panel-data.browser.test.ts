@@ -2069,12 +2069,15 @@ suite(
           ),
         ).toBe(true);
         let optionsReads = 0;
-        const optionsResponse = Promise.withResolvers<void>();
+        let releaseOptionsResponse!: () => void;
+        const optionsResponse = new Promise<void>((resolve) => {
+          releaseOptionsResponse = resolve;
+        });
         await page.route(
           '**/api/v1/d-entry/panels/*/materials/options?*',
           async (route) => {
             optionsReads++;
-            await optionsResponse.promise;
+            await optionsResponse;
             await route.fulfill({
               status: 401,
               json: {},
@@ -2095,7 +2098,7 @@ suite(
           await dialog.waitFor();
           await expect.poll(() => optionsReads).toBe(1);
         } finally {
-          optionsResponse.resolve();
+          releaseOptionsResponse();
         }
         await dialog
           .getByRole('alert')
