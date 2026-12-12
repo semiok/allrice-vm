@@ -36,6 +36,8 @@ export interface EmployeePanelsSnapshot {
   /** Changes when the authenticated UI target or authority revision changes.
    * This is a lifecycle key, never an authorization assertion. */
   readonly scopeKey: string;
+  /** Stable across presentation-only snapshots of this admitted root. */
+  readonly dataAuthority?: AbortSignal;
   /** Existing files-unread semantics. null means unknown, not successful zero. */
   readonly filesUnread: number | null;
   /** Presentation updates may arrive while the authenticated data owner is held. */

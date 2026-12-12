@@ -1,6 +1,11 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import {
+  useWorkbenchPanelQueryScope,
+  clearDeliverablesScopeOnDenial,
+  isWorkbenchReadDeniedStatus,
+} from './use-workbench-panel-query-scope';
+import { useEffect, useRef, useState } from 'react';
 import {
   IconContextInjectionOutlineRegular,
   Tooltip,
@@ -31,11 +36,21 @@ export function WorkbenchFileToolbarActions(
     'files' | 'quotableFileIds'
   > | null>(null);
   const [revision, setRevision] = useState(0);
-  const reference = useWorkbenchFileReference(props);
+  const queryScope = useWorkbenchPanelQueryScope({
+    ...props,
+    ownerKey: props.workspaceId,
+    moduleId: 'workbench-files',
+    dataClient: data,
+  });
+  const onAuthStatus = useRef(props.onAuthStatus);
+  onAuthStatus.current = props.onAuthStatus;
+  const reference = useWorkbenchFileReference({ ...props, queryScope });
   const file = catalog?.files.find((f) => f.objectId === props.objectId);
   useEffect(() => {
-    if (!props.active) return;
+    if (!props.active || queryScope.signal.aborted) return;
     const abort = new AbortController();
+    const signal = AbortSignal.any([abort.signal, queryScope.signal]);
+    const revision = queryScope.denialRevision;
     setCatalog(null);
     const query = new URLSearchParams({
       workspaceId: props.workspaceId,
@@ -46,24 +61,32 @@ export function WorkbenchFileToolbarActions(
       props.dataClient
         ? data.listDeliverables(
             { workspaceId: props.workspaceId, objectId: props.objectId },
-            abort.signal,
+            signal,
           )
         : workbenchJson('/api/v1/workbench/files?' + query, props.headers, {
-            signal: abort.signal,
+            signal,
           }).then(WorkbenchFileActionsCatalogSchema.parse)
     )
       .then((data) => {
-        if (!abort.signal.aborted) setCatalog(data);
+        if (!signal.aborted && revision === queryScope.denialRevision)
+          setCatalog(data);
       })
-      .catch(() => {
-        if (!abort.signal.aborted) setCatalog(null);
+      .catch((cause) => {
+        if (signal.aborted) return;
+        if (isWorkbenchReadDeniedStatus(cause))
+          clearDeliverablesScopeOnDenial(queryScope, {
+            cause,
+            objectId: props.objectId,
+            onAuthStatus: onAuthStatus.current,
+          });
+        setCatalog(null);
       });
     return () => abort.abort();
   }, [
     props.objectId,
     props.fileName,
     props.workspaceId,
-    props.headers,
+    queryScope,
     props.active,
     revision,
     data,
@@ -75,7 +98,7 @@ export function WorkbenchFileToolbarActions(
     return () =>
       window.removeEventListener('allrice:workbench-files-changed', changed);
   }, []);
-  if (!props.active) return null;
+  if (!props.active || queryScope.signal.aborted) return null;
   if (!file || !catalog) return null;
   return (
     <>

@@ -1,4 +1,22 @@
-import { act, createElement, useEffect } from 'react';
+import { useReferencePublicationOptions } from '../../../apps/web/app/chatflow/use-reference-publication-options';
+import { useWorkbenchFileReference } from '../../../apps/web/app/chatflow/use-workbench-file-reference';
+import { createEmployeePanelsHttpClient } from '../../../apps/web/lib/chatflow/employee-panel-data-http';
+import { NativeDocumentPreview } from '../../../apps/web/app/chatflow/native-document-preview';
+import { ReferenceSnapshotPreview } from '../../../apps/web/app/chatflow/workbench-reference-preview';
+import {
+  WorkbenchFilesPanel,
+  prefetchEmployeeFiles,
+} from '../../../apps/web/app/chatflow/workbench-files-panel';
+import { useEmployeePanelDownload } from '../../../apps/web/app/chatflow/use-employee-panel-data';
+import { EnterpriseMaterialsPanel } from '../../../apps/web/app/chatflow/enterprise-materials-panel';
+import {
+  isValidElement,
+  type ReactNode,
+  StrictMode,
+  act,
+  createElement,
+  useEffect,
+} from 'react';
 import { afterEach, expect, it, vi } from 'vitest';
 import {
   createDeniedWorkbenchQueryScope,
@@ -19,9 +37,12 @@ import {
   getPendingDeliverableFavorites,
   useWorkbenchPanelQueryScope,
   WORKBENCH_FILES_RESOURCE,
+  WORKBENCH_FILE_DETAIL_RESOURCE,
 } from '../../../apps/web/app/chatflow/use-workbench-panel-query-scope';
 import { createLauncherMount } from './fixtures/employee-settings/launcher-mount';
 import {
+  createSyntheticPanelsData,
+  panelsEmployee,
   panelsViewer,
   panelsWorkspace,
   uid,
@@ -542,5 +563,479 @@ it('preserves an explicit denied queryScope in useWorkbenchPanelQueryScope witho
     expect(read).not.toHaveBeenCalled();
   } finally {
     await mount.dispose();
+  }
+});
+
+function admitted() {
+  const authority = new AbortController();
+  const doc = createWorkbenchQueryDocument(
+    {
+      documentGeneration: 'mounted',
+      organizationId: uid(1),
+      personId: panelsViewer,
+    },
+    authority.signal,
+  );
+  const scope = doc.openWorkspaceScope(
+    { workspaceId: panelsWorkspace, moduleId: 'workbench-files' },
+    authority.signal,
+  );
+  const sibling = doc.openWorkspaceScope(
+    { workspaceId: uid(45), moduleId: 'enterprise-materials' },
+    authority.signal,
+  );
+  return { scope, sibling, doc };
+}
+
+it.each([true, false])(
+  'an unmounted PUT failure cannot undo a remounted write (old optimistic=%s)',
+  async (optimistic) => {
+    const mount = await createLauncherMount();
+    const { scope, doc } = admitted();
+    const file = makeFavoriteTestFile(uid(333), false);
+    const params = deliverablesQueryParams('all', '', '');
+    const catalog = {
+      pages: [
+        {
+          viewerId: panelsViewer,
+          files: [file],
+          quotableFileIds: [],
+          employees: [],
+          nextCursor: null,
+        },
+      ],
+      pageParams: [null],
+    };
+    await scope.setData(WORKBENCH_FILES_RESOURCE, catalog, ...params);
+    const old = Promise.withResolvers<unknown>(),
+      next = Promise.withResolvers<unknown>();
+    const favorite = vi
+      .fn()
+      .mockReturnValueOnce(old.promise)
+      .mockReturnValueOnce(next.promise);
+    const dataClient = createEmployeePanelDataClient({ favorite });
+    let value!: ReturnType<typeof useWorkbenchFileFavorite>;
+    function Probe() {
+      value = useWorkbenchFileFavorite({
+        ownerKey: 'owner',
+        viewerId: panelsViewer,
+        workspaceId: panelsWorkspace,
+        headers: {},
+        active: true,
+        dataClient,
+        queryScope: scope,
+      });
+      return null;
+    }
+    Object.assign(window, { dispatchEvent: vi.fn() });
+    try {
+      await mount.render(createElement(Probe));
+      let first!: Promise<void>, second!: Promise<void>;
+      await act(async () => {
+        first = value.setFavorite(file.objectId, true, file, true, {
+          optimistic,
+        });
+      });
+      await mount.render(null);
+      await mount.render(createElement(Probe));
+      await act(async () => {
+        second = value.setFavorite(file.objectId, true, file, true);
+      });
+      expect(favorite).toHaveBeenCalledTimes(2);
+      await act(async () => {
+        old.reject(Object.assign(Error('failed'), { status: 500 }));
+        await first;
+      });
+      expect(
+        getPendingDeliverableFavorites(scope).get(file.objectId)?.favorite,
+      ).toBe(true);
+      expect(
+        scope.getData<typeof catalog>(WORKBENCH_FILES_RESOURCE, ...params)
+          ?.pages[0]?.files[0]?.favorite,
+      ).toBe(true);
+      expect(value.using).toBe(file.objectId);
+      await act(async () => {
+        next.resolve({
+          viewerId: panelsViewer,
+          objectId: file.objectId,
+          favorite: true,
+        });
+        await second;
+      });
+      expect(getPendingDeliverableFavorites(scope).size).toBe(0);
+      expect(value.using).toBe('');
+    } finally {
+      await mount.dispose();
+      doc.dispose();
+    }
+  },
+);
+
+const panelProps = {
+  workspaceId: panelsWorkspace,
+  headers: {},
+  active: true,
+  viewerId: panelsViewer,
+};
+const settle = () =>
+  act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 15));
+  });
+it('keeps fallback login denial terminal in StrictMode and notifies the latest host once', async () => {
+  const mount = await createLauncherMount();
+  const stale = vi.fn(),
+    current = vi.fn();
+  const held = Promise.withResolvers<Response>();
+  const fetch = vi.fn(() => held.promise);
+  const dataClient = createEmployeePanelDataClient(
+    createEmployeePanelsHttpClient(
+      {
+        workspaceId: panelsWorkspace,
+        employeeInstanceId: panelsEmployee,
+        threadId: uid(7),
+      },
+      { fetch },
+    ),
+  );
+  let value!: ReturnType<typeof useReferencePublicationOptions>;
+  function Probe({ onAuthStatus }: { onAuthStatus: (status: number) => void }) {
+    value = useReferencePublicationOptions({
+      ...panelProps,
+      dataClient,
+      onAuthStatus,
+    });
+    return null;
+  }
+  const render = (onAuthStatus: typeof stale) =>
+    mount.render(
+      createElement(StrictMode, null, createElement(Probe, { onAuthStatus })),
+    );
+  try {
+    await render(stale);
+    await render(current);
+    const count = fetch.mock.calls.length;
+    expect(count).toBeGreaterThan(0);
+    held.resolve(Response.json({}, { status: 401 }));
+    await settle();
+    await render(current);
+    await settle();
+    expect(value).toEqual({ error: '无权访问' });
+    expect(stale).not.toHaveBeenCalled();
+    expect(current.mock.calls).toEqual([[401]]);
+    expect(fetch).toHaveBeenCalledTimes(count);
+  } finally {
+    await mount.dispose();
+  }
+});
+
+it.each(['capture', 'poll'])(
+  'clears sibling caches on real HTTP 401 during %s, including unknown write causes',
+  async (phase) => {
+    const mount = await createLauncherMount();
+    const { scope, sibling, doc } = admitted();
+    const sample = createSyntheticPanelsData('list');
+    const onUse = vi.fn(),
+      onAuthStatus = vi.fn();
+    const fetch = vi.fn(async () =>
+      Response.json(
+        {},
+        { status: 401, headers: { 'x-allrice-panel-access-loss': 'login' } },
+      ),
+    );
+    const http = createEmployeePanelsHttpClient(
+      {
+        workspaceId: panelsWorkspace,
+        employeeInstanceId: panelsEmployee,
+        threadId: uid(7),
+      },
+      { fetch },
+    );
+    const dataClient = createEmployeePanelDataClient({
+      ...http,
+      ...(phase === 'poll'
+        ? {
+            captureReference: async () => ({
+              reference: { ...sample.references[0]!, processing: 'processing' },
+            }),
+          }
+        : {}),
+    });
+    let value!: ReturnType<typeof useWorkbenchFileReference>;
+    function Probe() {
+      value = useWorkbenchFileReference({
+        ...panelProps,
+        sessionId: uid(7),
+        onUse,
+        onAuthStatus,
+        dataClient,
+        queryScope: scope,
+      });
+      return null;
+    }
+    try {
+      await sibling.setData('private', 'secret');
+      await mount.render(createElement(Probe));
+      await act(async () => {
+        await value.useFile(sample.files.files[0]!);
+      });
+      if (phase === 'poll') {
+        expect(value.pending).toBeTruthy();
+        await act(async () => {
+          await new Promise((resolve) => setTimeout(resolve, 1550));
+        });
+      }
+      expect(fetch).toHaveBeenCalledTimes(1);
+      expect(doc.signal.aborted).toBe(true);
+      expect(sibling.getData('private')).toBeUndefined();
+      expect(onAuthStatus.mock.calls).toEqual([[401]]);
+      expect(onUse).not.toHaveBeenCalled();
+    } finally {
+      await mount.dispose();
+      doc.dispose();
+    }
+  },
+);
+
+it.each([500, 503, 0, 403, 404])(
+  'a standalone snapshot settles after %s and retries only transient errors on demand',
+  async (status) => {
+    const mount = await createLauncherMount();
+    const previewMaterial = vi
+      .fn()
+      .mockRejectedValueOnce(
+        status
+          ? Object.assign(Error('failed'), { status })
+          : new TypeError('offline'),
+      )
+      .mockResolvedValue({
+        kind: 'text',
+        mediaType: 'text/plain',
+        text: 'retry',
+        offset: 1,
+        lines: 1,
+        eof: true,
+      });
+    const dataClient = createEmployeePanelDataClient({ previewMaterial });
+    let output!: ReturnType<typeof ReferenceSnapshotPreview>;
+    function Probe() {
+      output = ReferenceSnapshotPreview({
+        ...panelProps,
+        dataClient,
+        title: '资料',
+        revisionId: uid(27),
+        material: { purpose: '', footer: null },
+      });
+      return null;
+    }
+    try {
+      await mount.render(createElement(Probe));
+      await settle();
+      await mount.render(createElement(Probe));
+      await settle();
+      expect(previewMaterial).toHaveBeenCalledTimes(1);
+      if (status === 403 || status === 404) {
+        expect(output.props.children).toBe('无权访问');
+      } else {
+        const findError = () =>
+          output.props.children.find(
+            (node: { props?: { children?: string[] } }) =>
+              node?.props?.children?.[0] === '预览加载失败',
+          );
+        const alert = findError();
+        const retry = alert.props.children[1];
+        expect(retry.props.children).toBe('重新加载');
+        await act(async () => {
+          retry.props.onClick();
+        });
+        await settle();
+        expect(previewMaterial).toHaveBeenCalledTimes(2);
+        expect(output.props.children).not.toContain(alert);
+        expect(findError()).toBeUndefined();
+        const material = output.props.children.at(-1);
+        const document = material.props.children[0].props.children;
+        expect(document.type).toBe(NativeDocumentPreview);
+        expect(document.props.preview).toMatchObject({
+          kind: 'text',
+          text: 'retry',
+        });
+      }
+    } finally {
+      await mount.dispose();
+    }
+  },
+);
+
+function attachPanelWindow(href: string) {
+  const events = new EventTarget();
+  Object.assign(window, {
+    location: { href },
+    addEventListener: events.addEventListener.bind(events),
+    removeEventListener: events.removeEventListener.bind(events),
+  });
+}
+
+it('drops a successful deep link and Blob after a sibling HTTP 403 without aborting the document', async () => {
+  const mount = await createLauncherMount();
+  const { scope, doc } = admitted();
+  const sample = createSyntheticPanelsData();
+  const id = sample.files.files[0]!.objectId;
+  attachPanelWindow(
+    'https://test.invalid/?workspaceId=' + panelsWorkspace + '&file=' + id,
+  );
+  const held = Promise.withResolvers<void>();
+  const onOpen = vi.fn(),
+    downloaded = vi.spyOn(URL, 'createObjectURL');
+  const deep = vi.fn(async () => {
+    await held.promise;
+    return sample.files;
+  });
+  const dataClient = createEmployeePanelDataClient({
+    listDeliverables: async (input) => (input.objectId ? deep() : sample.files),
+  });
+  const fetch = vi.fn(async () =>
+    Response.json(
+      {},
+      { status: 403, headers: { 'x-allrice-panel-access-loss': 'item' } },
+    ),
+  );
+  const http = createEmployeePanelDataClient(
+    createEmployeePanelsHttpClient(
+      {
+        workspaceId: panelsWorkspace,
+        employeeInstanceId: panelsEmployee,
+        threadId: uid(7),
+      },
+      { fetch },
+    ),
+  );
+  let download!: ReturnType<typeof useEmployeePanelDownload>;
+  function Probe() {
+    WorkbenchFilesPanel({
+      ...panelProps,
+      ownerKey: 'files',
+      sessionId: uid(7),
+      refreshKey: '1',
+      currentEmployee: { id: panelsEmployee, name: 'Rice' },
+      dataClient,
+      queryScope: scope,
+      onUse: vi.fn(),
+      onOpen,
+    });
+    download = useEmployeePanelDownload(dataClient, 'files', true, {
+      queryScope: scope,
+    });
+    return null;
+  }
+  try {
+    await mount.render(createElement(Probe));
+    expect(deep).toHaveBeenCalledTimes(1);
+    const bytes = vi.fn(async () => {
+      await held.promise;
+      return new Blob(['late']);
+    });
+    let pending!: Promise<void>;
+    await act(async () => {
+      pending = download.download(bytes, 'late.txt');
+    });
+    expect(bytes).toHaveBeenCalledTimes(1);
+    const revision = scope.denialRevision;
+    await act(async () => {
+      prefetchEmployeeFiles({
+        ...panelProps,
+        queryScope: scope,
+        dataClient: http,
+      });
+      await vi.waitFor(() =>
+        expect(scope.denialRevision).toBeGreaterThan(revision),
+      );
+    });
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(scope.signal.aborted).toBe(false);
+    await act(async () => {
+      held.resolve();
+      await pending;
+    });
+    await settle();
+    expect(deep).toHaveBeenCalledTimes(1);
+    expect(onOpen).not.toHaveBeenCalled();
+    expect(downloaded).not.toHaveBeenCalled();
+    expect(scope.getData(WORKBENCH_FILE_DETAIL_RESOURCE, id)).toBeUndefined();
+  } finally {
+    downloaded.mockRestore();
+    await mount.dispose();
+    doc.dispose();
+  }
+});
+
+function quoteAction(node: ReactNode): (() => void) | undefined {
+  if (Array.isArray(node)) return node.map(quoteAction).find(Boolean);
+  if (!isValidElement<{ children?: ReactNode; onClick?: () => void }>(node))
+    return;
+  if (node.props.children === '引用到对话') return node.props.onClick;
+  return quoteAction(node.props.children);
+}
+
+it('cancels an active quote on a sibling preview 404 before late selection success', async () => {
+  const mount = await createLauncherMount();
+  const { doc } = admitted();
+  const scope = doc.openWorkspaceScope(
+    { workspaceId: panelsWorkspace, moduleId: 'enterprise-materials' },
+    doc.signal,
+  );
+  attachPanelWindow('https://test.invalid/');
+  const sample = createSyntheticPanelsData();
+  const r = sample.references[0]!;
+  const onUse = vi.fn(),
+    held = Promise.withResolvers<void>();
+  let signal!: AbortSignal;
+  const selectMaterial = vi.fn(async (_input: unknown, active: AbortSignal) => {
+    signal = active;
+    await held.promise;
+    return sample.selection(r.revisionId);
+  });
+  const dataClient = createEmployeePanelDataClient({
+    queryMaterials: async () => sample.catalog,
+    selectMaterial,
+  });
+  let output!: ReturnType<typeof EnterpriseMaterialsPanel>;
+  function Probe() {
+    output = EnterpriseMaterialsPanel({
+      ...panelProps,
+      ownerKey: 'materials',
+      sessionId: uid(7),
+      initialReference: { sourceId: r.sourceId, revisionId: r.revisionId },
+      dataClient,
+      queryScope: scope,
+      onUse,
+    });
+    return null;
+  }
+  try {
+    await mount.render(createElement(Probe));
+    await settle();
+    const preview = output.props.children[2].props.children[1];
+    expect(preview.type).toBe(ReferenceSnapshotPreview);
+    const click = quoteAction(preview.props.material.footer);
+    expect(click).toBeTypeOf('function');
+    await act(async () => {
+      click!();
+    });
+    expect(selectMaterial).toHaveBeenCalledTimes(1);
+    expect(signal.aborted).toBe(false);
+    await act(async () => {
+      preview.props.onReadFailure(
+        Object.assign(Error('denied'), { status: 404 }),
+      );
+    });
+    expect(scope.signal.aborted).toBe(false);
+    expect(signal.aborted).toBe(true);
+    await act(async () => {
+      held.resolve();
+    });
+    await settle();
+    expect(onUse).not.toHaveBeenCalled();
+  } finally {
+    await mount.dispose();
+    doc.dispose();
   }
 });

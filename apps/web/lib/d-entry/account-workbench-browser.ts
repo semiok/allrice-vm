@@ -324,6 +324,7 @@ export function createAccountWorkbenchBrowser(
   const authSourceId = createAuthAuthoritySourceId();
   let businessReads = new AbortController();
   let navigationPeer = createNavigationPeer();
+  let brandReads: AbortSignal | undefined;
   let currentNavigation = new AbortController();
   let directoryRevision = bootstrap.directory.revision;
   let hostRoot = knownRoot(bootstrap.initial);
@@ -1909,12 +1910,17 @@ export function createAccountWorkbenchBrowser(
       return true;
     },
     queryReadAuthority: () => businessReads.signal,
-    brandMediaReadAuthority: () =>
-      AbortSignal.any([
-        signal,
-        businessReads.signal,
-        navigationPeer.controller.signal,
-      ]),
+    brandMediaReadAuthority() {
+      // Both replaceable sources abort before handoff. Keep one authority
+      // identity across the carrier's hover, grant observation and open.
+      if (!brandReads || brandReads.aborted)
+        brandReads = AbortSignal.any([
+          signal,
+          businessReads.signal,
+          navigationPeer.controller.signal,
+        ]);
+      return brandReads;
+    },
     sidebar: {
       createEmployee: {
         workspace: { organizationId, workspaceId, viewerId },

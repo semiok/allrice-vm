@@ -17,6 +17,7 @@ import {
   type WorkbenchDeliverable,
 } from '@allrice/contracts';
 import {
+  type WorkbenchQueryScope,
   Button,
   Dialog,
   DialogBody,
@@ -48,6 +49,13 @@ import {
   useEmployeePanelData,
   useEmployeePanelDownload,
 } from './use-employee-panel-data';
+import {
+  useWorkbenchPanelQueryScope,
+  getWorkbenchErrorStatus,
+  clearDeliverablesScopeOnDenial,
+  clearMaterialsScopeOnDenial,
+  isWorkbenchReadDeniedStatus,
+} from './use-workbench-panel-query-scope';
 import css from './reference-publication-dialog.module.css';
 import {
   useReferencePublicationOptions,
@@ -69,6 +77,8 @@ export type ReferencePublicationTarget =
       reference: ReferenceRevision;
     };
 type Props = {
+  queryScope?: WorkbenchQueryScope;
+  onAuthStatus?: (status: number) => void;
   workspaceId: string;
   viewerId: string;
   headers: Record<string, string>;
@@ -245,6 +255,8 @@ export function ReferencePublicationPending({
   panel,
   dialogOpen,
   signal,
+  queryScope,
+  onAuthStatus,
 }: {
   workspaceId: string;
   viewerId: string;
@@ -253,10 +265,14 @@ export function ReferencePublicationPending({
   panel: 'files' | 'materials';
   dialogOpen: boolean;
   signal: AbortSignal;
+  queryScope?: WorkbenchQueryScope;
+  onAuthStatus?: (status: number) => void;
 }) {
+  const auth = useRef(onAuthStatus);
+  auth.current = onAuthStatus;
   const { organizationId, employeeInstanceId, threadId } = receiptScope;
   useEffect(() => {
-    if (dialogOpen || signal.aborted) return;
+    if (dialogOpen || signal.aborted || queryScope?.signal.aborted) return;
     const records: { key: string; receipt: PublicationReceipt }[] = [];
     try {
       for (let index = 0; index < sessionStorage.length; index++) {
@@ -297,14 +313,28 @@ export function ReferencePublicationPending({
       return;
     }
     const controller = new AbortController();
-    const active = AbortSignal.any([signal, controller.signal]);
+    const active = AbortSignal.any([
+      signal,
+      controller.signal,
+      ...(queryScope ? [queryScope.signal] : []),
+    ]);
     for (const { key, receipt } of records)
       void checkPublication(dataClient, workspaceId, key, receipt, active)
         .then((result) => {
           if (!active.aborted && result?.outcome === 'recorded')
             refreshPublishedFiles();
         })
-        .catch(() => {});
+        .catch((cause) => {
+          if (active.aborted || !isWorkbenchReadDeniedStatus(cause)) return;
+          if (queryScope)
+            (panel === 'files'
+              ? clearDeliverablesScopeOnDenial
+              : clearMaterialsScopeOnDenial)(queryScope, {
+              cause,
+              onAuthStatus: auth.current,
+            });
+          else if (getWorkbenchErrorStatus(cause) === 401) auth.current?.(401);
+        });
     return () => controller.abort();
   }, [
     dataClient,
@@ -313,6 +343,7 @@ export function ReferencePublicationPending({
     organizationId,
     panel,
     signal,
+    queryScope,
     threadId,
     viewerId,
     workspaceId,
@@ -350,6 +381,8 @@ function PublicationForm({
   viewerId,
   headers,
   options: suppliedOptions,
+  queryScope: providedScope,
+  onAuthStatus,
   dataClient,
   receiptScope,
   target,
@@ -357,10 +390,44 @@ function PublicationForm({
   onSaved,
 }: Props) {
   const data = useEmployeePanelData({ dataClient, headers, viewerId });
+  const queryScope = useWorkbenchPanelQueryScope({
+    queryScope: providedScope,
+    workspaceId,
+    viewerId,
+    ownerKey: workspaceId,
+    moduleId:
+      target.kind === 'file' ? 'workbench-files' : 'enterprise-materials',
+    headers,
+    dataClient: data,
+  });
+  const auth = useRef(onAuthStatus);
+  auth.current = onAuthStatus;
+  const objectId = target.kind === 'file' ? target.file.objectId : undefined;
+  const revisionId =
+    'reference' in target ? target.reference.revisionId : undefined;
+  const onDenied = useCallback(
+    (cause: unknown) => {
+      if (!isWorkbenchReadDeniedStatus(cause)) return;
+      if (objectId)
+        clearDeliverablesScopeOnDenial(queryScope, {
+          cause,
+          objectId,
+          onAuthStatus: auth.current,
+        });
+      else
+        clearMaterialsScopeOnDenial(queryScope, {
+          cause,
+          revisionId,
+          onAuthStatus: auth.current,
+        });
+    },
+    [queryScope, objectId, revisionId],
+  );
   const download = useEmployeePanelDownload(
     data,
     `${workspaceId}/${viewerId}`,
     true,
+    { queryScope, onDenied },
   );
   const purposeLabelId = useId();
   const uploadLimitId = useId();
@@ -370,6 +437,8 @@ function PublicationForm({
     headers,
     active: true,
     supplied: suppliedOptions,
+    queryScope,
+    onAuthStatus,
     dataClient,
   });
   const options = available.options;
@@ -415,18 +484,23 @@ function PublicationForm({
   ).current;
   const [initialReceipts] = useState(() => restorePublications(receiptKey));
   useEffect(() => {
-    alive.current = true;
-    return () => {
+    alive.current = !queryScope.signal.aborted;
+    const stop = () => {
       alive.current = false;
       transport.current?.abort();
       for (const { controller } of checks.values()) controller.abort();
       checks.clear();
     };
-  }, [checks]);
+    queryScope.signal.addEventListener('abort', stop, { once: true });
+    return () => {
+      queryScope.signal.removeEventListener('abort', stop);
+      stop();
+    };
+  }, [checks, queryScope]);
 
   const reconcile = useCallback(
     (receipt: PublicationReceipt) => {
-      if (!receiptKey) return;
+      if (!receiptKey || queryScope.signal.aborted) return;
       const existing = checks.get(receipt.requestId);
       if (existing) return existing.result;
       const controller = new AbortController();
@@ -437,7 +511,10 @@ function PublicationForm({
         receipt,
         controller.signal,
       )
-        .catch(() => undefined)
+        .catch((cause) => {
+          if (!controller.signal.aborted) onDenied(cause);
+          return undefined;
+        })
         .finally(() => {
           if (checks.get(receipt.requestId)?.controller === controller)
             checks.delete(receipt.requestId);
@@ -445,7 +522,7 @@ function PublicationForm({
       checks.set(receipt.requestId, { controller, result });
       return result;
     },
-    [checks, data, receiptKey, workspaceId],
+    [checks, data, receiptKey, workspaceId, onDenied, queryScope],
   );
   useEffect(() => {
     for (const receipt of initialReceipts)
@@ -501,6 +578,7 @@ function PublicationForm({
 
   async function save() {
     if (
+      queryScope.signal.aborted ||
       !permitted ||
       pending.current ||
       (!destructive && scope === 'departments' && departmentIds.length === 0) ||
@@ -598,7 +676,10 @@ function PublicationForm({
             receiptKey,
             prior,
             controller.signal,
-          ).catch(() => undefined);
+          ).catch((cause) => {
+            if (!controller.signal.aborted) onDenied(cause);
+            return undefined;
+          });
           if (
             !alive.current ||
             controller.signal.aborted ||
@@ -666,11 +747,13 @@ function PublicationForm({
         settlePublication(receiptKey, issued, { outcome: 'recorded', saved });
       if (
         alive.current &&
+        !queryScope.signal.aborted &&
         !controller.signal.aborted &&
         edits.current === formVersion
       )
         onSaved(saved);
     } catch (caught) {
+      if (!controller.signal.aborted) onDenied(caught);
       const definite =
         caught instanceof EmployeePanelDataUnavailableError ||
         caught instanceof EmployeePanelsWriteRejectedError;

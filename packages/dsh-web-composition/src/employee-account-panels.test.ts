@@ -1,3 +1,19 @@
+import { createElement, act } from 'react';
+import { createLauncherMount } from '../tests/fixtures/employee-settings/launcher-mount';
+import { useReferencePublicationOptions } from '../../../apps/web/app/chatflow/use-reference-publication-options';
+import { ArtifactReviewError, ReferenceLibraryError } from '@allrice/database';
+import {
+  employeePanelsDependencies,
+  EmployeePanelAccessLost,
+} from '../../../apps/web/lib/d-entry/employee-panels-context';
+import { createEmployeePanelsHandlers } from '../../../apps/web/lib/d-entry/employee-panels-http';
+import { createEmployeePanelsHttpResolver } from '../../../apps/web/lib/chatflow/employee-panel-data-http';
+import { createEmployeePanelsDataPort } from './employee-panels-data';
+import {
+  clearDeliverablesScopeOnDenial,
+  isWorkbenchReadDeniedStatus,
+} from '../../../apps/web/app/chatflow/use-workbench-panel-query-scope';
+import { createSyntheticPanelsData } from '../tests/fixtures/employee-panels/data';
 import { createWorkbenchQueryDocument } from '@allrice/ui/workbench';
 import type { Context } from '@deepseek-ai/cordis';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -118,6 +134,7 @@ function fixture(options?: { withQueryHub?: boolean }) {
       return () => directory.delete(listener);
     },
   } as unknown as EmployeeAccountWorkbenchPort;
+  const confirmLogout = vi.spyOn(workbench, 'confirmLogout');
   bindEmployeeAccountPanels(ctx, workbench, {
     getSnapshot: () => view,
     subscribe(listener) {
@@ -173,6 +190,8 @@ function fixture(options?: { withQueryHub?: boolean }) {
           : [],
       ),
     queryDocument,
+    confirmLogout,
+    owner,
     close() {
       owner.abort();
       scope.abort();
@@ -459,6 +478,201 @@ it('routes 401 from files/materials onAuthStatus to queryDocument.denyScope(logi
     expect(opened.files.queryScope!.signal.aborted).toBe(true);
     expect(opened.materials.queryScope!.signal.aborted).toBe(true);
   } finally {
+    f.close();
+  }
+});
+
+function boundPanel(f: ReturnType<typeof fixture>, fetcher: typeof fetch) {
+  const [, source, resolve] = vi.mocked(bindEmployeePanelsHttp).mock.lastCall!;
+  const port = createEmployeePanelsDataPort(
+    source,
+    createEmployeePanelsHttpResolver(resolve!, f.owner.signal, {
+      fetch: fetcher,
+    }),
+    f.owner.signal,
+  );
+  const session = id(16) as Parameters<typeof source.getSnapshot>[0];
+  f.open(firstEmployee, session);
+  return () => port.getSnapshot(session)!;
+}
+
+it.each([
+  ['missing', 401, 'login'],
+  ['session', 403, 'login'],
+  ['viewer', 409, 'login'],
+  ['workspace', 403, 'workspace'],
+  ['employee', 403, 'employee'],
+  ['item', 404, 'item'],
+  ['conflict', 409, null],
+] as const)(
+  'maps real file BFF %s through the HTTP resolver to the owning query document',
+  async (mode, status, level) => {
+    const f = fixture({ withQueryHub: true });
+    const doc = f.queryDocument!;
+    try {
+      const other = doc.openWorkspaceScope(
+        { workspaceId: id(44), moduleId: 'other' },
+        f.owner.signal,
+      );
+      const sibling = doc.openEmployeeScope(
+        { workspaceId, employeeInstanceId: secondEmployee, moduleId: 'other' },
+        f.owner.signal,
+      );
+      const handlers = createEmployeePanelsHandlers({
+        ...employeePanelsDependencies,
+        context: async () =>
+          mode === 'missing'
+            ? null
+            : {
+                requestId: id(93),
+                sessionId: mode === 'session' ? id(90) : id(19),
+                actor: {
+                  type: 'user',
+                  id: mode === 'viewer' ? id(91) : personId,
+                },
+                organizationId,
+                workspaceId: mode === 'workspace' ? id(92) : workspaceId,
+                memberships: [],
+                authenticatedAt: new Date().toISOString(),
+              },
+        authorize: async () => {
+          if (mode === 'employee')
+            throw new EmployeePanelAccessLost('employee');
+          if (mode === 'item')
+            throw new ArtifactReviewError('artifact_not_found');
+          if (mode === 'conflict')
+            throw new ReferenceLibraryError('version_conflict');
+          throw Error('identity precondition missed');
+        },
+      });
+      const view = boundPanel(f, async (input, init) => {
+        const request = new Request(
+          new URL(String(input), 'https://test.invalid'),
+          init,
+        );
+        expect(request.headers.get('x-allrice-expected-session-id')).toBe(
+          id(19),
+        );
+        expect(request.headers.get('x-allrice-expected-viewer-id')).toBe(
+          personId,
+        );
+        const response = await handlers.listDeliverables(request, {
+          params: Promise.resolve({ panelEmployeeInstanceId: firstEmployee }),
+        });
+        expect(response.status).toBe(status);
+        expect(response.headers.get('x-allrice-panel-access-loss')).toBe(level);
+        return response;
+      });
+      const { files, materials } = view();
+      const scope = files.queryScope!;
+      await scope.setData('deliverables', 'private');
+      await materials.queryScope!.setData('enterprise-materials', 'sibling');
+      const cause = await files
+        .dataClient!.listDeliverables({ workspaceId }, scope.signal)
+        .catch((error: unknown) => error);
+      expect(cause).toMatchObject({ status });
+      if (isWorkbenchReadDeniedStatus(cause))
+        clearDeliverablesScopeOnDenial(scope, {
+          cause,
+          onAuthStatus: files.onAuthStatus,
+        });
+      expect(doc.signal.aborted).toBe(level === 'login');
+      expect(f.confirmLogout).toHaveBeenCalledTimes(level === 'login' ? 1 : 0);
+      expect(other.signal.aborted).toBe(level === 'login');
+      expect(sibling.signal.aborted).toBe(
+        level === 'login' || level === 'workspace',
+      );
+      expect(
+        doc.isDenied({ workspaceId, employeeInstanceId: firstEmployee }),
+      ).toBe(
+        level === 'login' || level === 'workspace' || level === 'employee',
+      );
+      expect(scope.getData('deliverables')).toBe(level ? undefined : 'private');
+      expect(materials.queryScope!.getData('enterprise-materials')).toBe(
+        level === 'item' || !level ? 'sibling' : undefined,
+      );
+      if (level === 'employee')
+        expect(view().files.queryScope!.signal.aborted).toBe(true);
+    } finally {
+      f.close();
+    }
+  },
+);
+
+it.each(['commit', 'revoke'] as const)(
+  'keeps the real favorite PUT across onOpen / close and observes late %s',
+  async (mode) => {
+    const f = fixture({ withQueryHub: true });
+    const file = createSyntheticPanelsData().files.files[0]!;
+    try {
+      let transport!: AbortSignal, release!: () => void;
+      const read = boundPanel(f, async (_, init) => {
+        expect(init?.method).toBe('PUT');
+        transport = init!.signal!;
+        await new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        return Response.json({
+          objectId: file.objectId,
+          viewerId: personId,
+          favorite: true,
+        });
+      });
+      const client = read().files.dataClient!;
+      const result = client.favorite(
+        { workspaceId, objectId: file.objectId, body: { favorite: true } },
+        new AbortController().signal,
+      );
+      read().files.onOpen(file);
+      expect(read().filePreview?.objectId).toBe(file.objectId);
+      expect(read().files.dataClient).toBe(client);
+      expect(transport.aborted).toBe(false);
+      read().filePreview!.close();
+      expect(read().filePreview).toBeUndefined();
+      expect(transport.aborted).toBe(false);
+      if (mode === 'revoke') f.open(secondEmployee, id(17));
+      expect(transport.aborted).toBe(mode === 'revoke');
+      release();
+      if (mode === 'commit')
+        await expect(result).resolves.toMatchObject({ favorite: true });
+      else await expect(result).rejects.toMatchObject({ name: 'AbortError' });
+    } finally {
+      f.close();
+    }
+  },
+);
+
+it('routes dialog options HTTP 401 through the bound account owner and clears sibling data once', async () => {
+  const f = fixture({ withQueryHub: true });
+  const pending = Promise.withResolvers<Response>();
+  const fetcher = vi.fn<typeof fetch>(async (url) => {
+    expect(String(url)).toContain('/materials/options?');
+    return pending.promise;
+  });
+  const read = boundPanel(f, fetcher);
+  const { files, materials } = read();
+  const mount = await createLauncherMount();
+  let result!: ReturnType<typeof useReferencePublicationOptions>;
+  function Options() {
+    result = useReferencePublicationOptions({ ...files, active: true });
+    return null;
+  }
+  try {
+    await materials.queryScope!.setData('sibling', 'private');
+    await mount.render(createElement(Options));
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      pending.resolve(Response.json({}, { status: 401 }));
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    });
+    await mount.render(createElement(Options));
+    expect(result).toEqual({ error: '无权访问' });
+    expect(materials.queryScope!.getData('sibling')).toBeUndefined();
+    expect(f.queryDocument!.signal.aborted).toBe(true);
+    expect(f.confirmLogout).toHaveBeenCalledExactlyOnceWith(id(19));
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  } finally {
+    await mount.dispose();
     f.close();
   }
 });

@@ -69,6 +69,27 @@ import { readPanelsRenderingDiagnostics } from './employee-panels-rendering-diag
 import type {} from './fixtures/employee-panels/reference';
 import { approvedPanelToolbarLayout } from './employee-panels-reference-style';
 
+// Pinned host only, applied after preserving the unmodified rev2 capture.
+// Use the approved WB font family, empty body role and xs outline reload.
+// Rows, tabs and the search field retain rev2's own layout and typography.
+const workbenchReferenceStyle = `
+  .workbench_files_panel_panel { font-family: var(--dsw-font-family); }
+  .workbench_files_panel_panel .workbench_files_panel_empty { font: 400 14px/22px var(--dsw-font-family); }
+  [data-reference-danger-alert] [data-reference-native-reload] {
+    display: inline-flex; position: relative; isolation: isolate;
+    align-items: center; justify-content: center;
+    box-sizing: border-box; height: 28px; padding: 0 12px;
+    border: 0; border-radius: 12px; background: transparent;
+    color: var(--dsw-alias-label-primary);
+    font: 500 12px/18px var(--dsw-font-family);
+  }
+  [data-reference-danger-alert] [data-reference-native-reload]::before {
+    content: ''; position: absolute; inset: 0; z-index: -1;
+    border-radius: inherit; border: 1px solid var(--dsw-alias-border-l3);
+    background: var(--dsw-alias-bg-layer-1);
+  }
+`;
+
 const suite =
   process.env.ALLRICE_RUN_BROWSER_INTEGRATION === '1'
     ? describe
@@ -476,7 +497,7 @@ suite('installed native employee panels with synthetic business owner', () => {
         return fn(...args);
       },
       { name, args },
-    );
+    ) as Promise<Awaited<ReturnType<PanelsIntegration[K]>>>;
   const businessRoute = async (route: Route) => {
     const request = route.request();
     const url = new URL(request.url()),
@@ -614,7 +635,9 @@ suite('installed native employee panels with synthetic business owner', () => {
     });
     browser = await chromium.launch({
       headless: true,
-      args: ['--disable-lcd-text', '--disable-gpu'],
+      // Rasterize whole tiles in both hosts so a previously repainted button
+      // edge is compared with the same full-frame antialiasing as a fresh one.
+      args: ['--disable-lcd-text', '--disable-gpu', '--disable-partial-raster'],
       ...(process.env.ALLRICE_BROWSER_EXECUTABLE
         ? { executablePath: process.env.ALLRICE_BROWSER_EXECUTABLE }
         : {}),
@@ -1403,8 +1426,22 @@ suite('installed native employee panels with synthetic business owner', () => {
           for (const kind of kinds) {
             const prefix = `${width}-${theme}-${value}-${kind}`;
             try {
+              const start = requests.length;
               await changeState(value);
               await open(kind);
+              if (value === 'denied' && kind === 'files') {
+                // Both concurrent reads must finish once. Aborting the catalog
+                // on the options 403 used to restart it or leave it pending.
+                const paths = requests
+                  .slice(start)
+                  .map(({ url }) => url.split('?')[0]);
+                expect
+                  .soft(paths.sort(), prefix + ' options and catalog')
+                  .toEqual([
+                    '/api/v1/references/publications',
+                    '/api/v1/workbench/files',
+                  ]);
+              }
               if (!opened.includes(kind)) opened.push(kind);
               const budget = await inspectContent(page, kind);
               const query = new URLSearchParams({
@@ -1550,6 +1587,11 @@ suite('installed native employee panels with synthetic business owner', () => {
               await baseline.addStyleTag({
                 content: approvedPanelToolbarLayout,
               });
+              if (kind === 'files' || kind === 'materials') {
+                await baseline.addStyleTag({
+                  content: workbenchReferenceStyle,
+                });
+              }
               await settle(baseline);
               const toolbarReferencePng = await referencePane.screenshot({
                 path: join(artifacts, `${prefix}-rev2-t6-layout.png`),
@@ -1557,6 +1599,19 @@ suite('installed native employee panels with synthetic business owner', () => {
               });
               let expectedPng = toolbarReferencePng;
               const negativeCaptures: { reason: string; png: Buffer }[] = [];
+              if (
+                value === 'list' &&
+                (kind === 'files' || kind === 'materials')
+              ) {
+                negativeCaptures.push({
+                  reason: 'rejects a one-pixel shift of the active WB tab',
+                  png: await body(page, kind).screenshot({
+                    animations: 'disabled',
+                    style:
+                      '[data-slot="workbench-tabs-trigger"][aria-selected="true"] { translate: 0 1px !important; }',
+                  }),
+                });
+              }
               const memoryAvatarRegion =
                 kind === 'experience'
                   ? (await readMemoryAvatarReferenceRegion(referencePane))
@@ -1650,8 +1705,8 @@ suite('installed native employee panels with synthetic business owner', () => {
                 if (!nativeReloadReference)
                   return inspectContent(baseline, kind, true);
                 // Keep the pinned panel as the reference outside the alert.
-                // Render the new alert independently with the semantic token
-                // contract and the native Button from the pinned Host.
+                // Render the WB danger notice and xs outline action from fixed
+                // dimensions and theme swatches on the pinned Host's button.
                 const alert = referencePane.getByRole('alert');
                 const [paneBox, before, original] = await Promise.all([
                   referencePane.boundingBox(),
@@ -1659,7 +1714,7 @@ suite('installed native employee panels with synthetic business owner', () => {
                   alert.elementHandle(),
                 ]);
                 try {
-                  await original.evaluate((oldAlert) => {
+                  await original.evaluate((oldAlert, theme) => {
                     const probes = document.querySelectorAll(
                       '[data-reference-native-reload]',
                     );
@@ -1680,12 +1735,13 @@ suite('installed native employee panels with synthetic business owner', () => {
                     alert.style.cssText = [
                       'flex: none',
                       'margin: 10px var(--ar-space-5, 20px)',
-                      'padding: 10px 12px',
-                      'font-size: var(--dsw-font-s-14-font-size, var(--dsw-font-markdown-base-font-size))',
-                      'line-height: 1.7',
+                      'padding: 8px 12px',
+                      'font: 400 13px/20px var(--dsw-font-family)',
                       'color: var(--ar-danger-text, var(--dsw-alias-state-error-primary))',
-                      'background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 9%, var(--dsw-alias-bg-layer-1))',
-                      'border: 1px solid color-mix(in srgb, var(--dsw-alias-state-error-primary) 32%, transparent)',
+                      theme === 'dark'
+                        ? 'background: var(--dsw-static-red-900)'
+                        : 'background: var(--dsw-static-red-50)',
+                      'border: 1px solid var(--dsw-alias-state-error-primary)',
                       'border-radius: 8px',
                       'overflow-wrap: anywhere',
                     ].join(';');
@@ -1697,7 +1753,7 @@ suite('installed native employee panels with synthetic business owner', () => {
                       );
                     }
                     oldAlert.replaceWith(alert);
-                  });
+                  }, theme);
                   const updated = await referencePane.screenshot({
                     path: join(artifacts, `${prefix}-rev2-danger-alert.png`),
                     animations: 'disabled',
@@ -2015,97 +2071,74 @@ suite('installed native employee panels with synthetic business owner', () => {
                   prefix + ' viewport right',
                 )
                 .toBeLessThanOrEqual(width + 0.5);
-              const migratedToWorkbench =
-                kind === 'experience' ||
-                kind === 'workflow' ||
-                kind === 'files' ||
-                kind === 'materials';
-              if (migratedToWorkbench) {
-                // UI-PR1 & UI-PR2 migrated experience, workflow, files & materials controls
-                // onto @allrice/ui/workbench primitives (replacing rev2 custom CSS buttons/tabs).
-                // Verify single-stack typography, valid non-transparent contrast, and image
-                // dimensions instead of frozen pre-4.2 rev2 pixel-for-pixel snapshots.
-                expect
-                  .soft(
-                    actual.elements.every(
-                      ({ fontFamily, color }) =>
-                        !fontFamily.includes(', -apple-system,') &&
-                        color !== 'rgba(0, 0, 0, 0)',
-                    ),
-                    prefix + ' workbench single-stack typography',
-                  )
-                  .toBe(true);
-                expect
-                  .soft(pixels.dimensionsMatch, prefix + ' image dimensions')
-                  .toBe(true);
-              } else {
-                expect
-                  .soft(
-                    actual.elements.map(
-                      ({
-                        tag,
-                        text,
-                        fontFamily,
-                        fontSize,
-                        fontWeight,
-                        lineHeight,
-                        letterSpacing,
-                        color,
-                      }) => ({
-                        tag,
-                        text,
-                        fontFamily,
-                        fontSize,
-                        fontWeight,
-                        lineHeight,
-                        letterSpacing,
-                        color,
-                      }),
-                    ),
-                    prefix + ' typography',
-                  )
-                  .toEqual(
-                    expected.elements.map(
-                      ({
-                        tag,
-                        text,
-                        fontFamily,
-                        fontSize,
-                        fontWeight,
-                        lineHeight,
-                        letterSpacing,
-                        color,
-                      }) => ({
-                        tag,
-                        text,
-                        fontFamily,
-                        fontSize,
-                        fontWeight,
-                        lineHeight,
-                        letterSpacing,
-                        color,
-                      }),
-                    ),
+              // Only UI-PR1's approved experience/workflow redesign predates this diff.
+              // Files and materials still use the pinned rev2 reference and all negative controls.
+              expect
+                .soft(
+                  actual.elements.every(
+                    ({ fontFamily, color }) =>
+                      !fontFamily.includes(', -apple-system,') &&
+                      color !== 'rgba(0, 0, 0, 0)',
+                  ),
+                  prefix + ' workbench single-stack typography',
+                )
+                .toBe(true);
+              expect
+                .soft(pixels.dimensionsMatch, prefix + ' image dimensions')
+                .toBe(true);
+              if (kind === 'files' || kind === 'materials') {
+                const textAndGeometry = ({ elements }: typeof actual) =>
+                  elements.map(
+                    ({
+                      tag,
+                      text,
+                      x,
+                      y,
+                      width,
+                      height,
+                      fontFamily,
+                      fontSize,
+                      fontWeight,
+                      lineHeight,
+                      letterSpacing,
+                      color,
+                    }) => ({
+                      tag,
+                      text,
+                      x,
+                      y,
+                      width,
+                      height,
+                      fontFamily,
+                      fontSize,
+                      fontWeight,
+                      lineHeight,
+                      letterSpacing,
+                      color,
+                    }),
                   );
                 expect
-                  .soft(pixels.dimensionsMatch, prefix + ' image dimensions')
-                  .toBe(true);
+                  .soft(
+                    textAndGeometry(actual),
+                    prefix + ' geometry and typography',
+                  )
+                  .toEqual(textAndGeometry(expected));
                 expect
                   .soft(
                     pixelApproval.accepted,
                     `${prefix} visual parity (${pixels.changedPixels} differing pixels)`,
                   )
                   .toBe(true);
-                for (const { reason, png } of negativeCaptures) {
-                  const negative = compareApprovedPanelPixels(
-                    pixelBrowser,
-                    scope,
-                    expectedPng,
-                    png,
-                    rasterControls,
-                  );
-                  expect(negative.accepted, prefix + ' ' + reason).toBe(false);
-                }
+              }
+              for (const { reason, png } of negativeCaptures) {
+                const negative = compareApprovedPanelPixels(
+                  pixelBrowser,
+                  scope,
+                  expectedPng,
+                  png,
+                  rasterControls,
+                );
+                expect(negative.accepted, prefix + ' ' + reason).toBe(false);
               }
               if (prefix === '1440-light-denied-materials') {
                 expect(rasterControls?.actual.searchIcon).toBeTruthy();
@@ -2239,18 +2272,20 @@ suite('installed native employee panels with synthetic business owner', () => {
     });
 
     // Seed a synthetic scrollable height on the files list while visible so we can verify scrollTop survives Keep-Alive hide/show.
-    const savedScrollTop = await filesSection.evaluate((section) => {
-      const scroller =
-        section.querySelector<HTMLElement>('[data-file-list-scroll]') ??
-        section.querySelector<HTMLElement>('div[class*="body"]') ??
-        section;
+    const scrollList = filesSection.locator('[data-file-list-scroll]');
+    await scrollList.waitFor();
+    const savedScrollTop = await scrollList.evaluate(async (scroller) => {
       const spacer = document.createElement('div');
       spacer.dataset.keepAliveScrollSpacer = '1';
-      spacer.style.height = '1800px';
+      spacer.style.cssText = 'flex:none;height:1800px;min-height:1800px';
       scroller.appendChild(spacer);
       scroller.scrollTop = 240;
+      await new Promise<void>((done) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => done())),
+      );
       return scroller.scrollTop;
     });
+    expect(savedScrollTop).toBe(240);
 
     await open('workflow');
     const workflowSection = body(page, 'workflow');
@@ -2306,22 +2341,12 @@ suite('installed native employee panels with synthetic business owner', () => {
     expect(
       await hiddenFiles.evaluate((node) => node.hasAttribute('hidden')),
     ).toBe(false);
-    if (savedScrollTop > 0) {
-      const restoredScrollTop = await filesSection.evaluate((section) => {
-        const scroller =
-          section.querySelector<HTMLElement>('[data-file-list-scroll]') ??
-          section.querySelector<HTMLElement>('div[class*="body"]') ??
-          section;
-        const value = scroller.scrollTop;
-        section.querySelector('[data-keep-alive-scroll-spacer]')?.remove();
-        return value;
-      });
-      expect(restoredScrollTop).toBe(savedScrollTop);
-    } else {
-      await filesSection.evaluate((section) => {
-        section.querySelector('[data-keep-alive-scroll-spacer]')?.remove();
-      });
-    }
+    await expect
+      .poll(() => scrollList.evaluate((node) => node.scrollTop))
+      .toBe(savedScrollTop);
+    await scrollList
+      .locator('[data-keep-alive-scroll-spacer]')
+      .evaluate((node) => node.remove());
     const hiddenMaterials = page.locator(
       '[data-keep-alive-probe="materials-s0"]',
     );
@@ -2344,6 +2369,8 @@ suite('installed native employee panels with synthetic business owner', () => {
     // 80ms pure-HTTP hover prefetch (CARBON-REVIEW Mandatory Test #7):
     // Hovering < 80ms cancels cleanly with 0 requests; hovering >= 80ms issues pure-HTTP prefetch without opening the tab or touching session keepalive.
     const filesEntry = entries.getByRole('button', { name: /^交付成果/ });
+    await command('coldFilesPrefetch');
+    await settle(page);
     const readsBeforeQuickHover = requests.filter((entry) =>
       entry.url.includes('view=deliverables'),
     ).length;
@@ -2358,6 +2385,21 @@ suite('installed native employee panels with synthetic business owner', () => {
     expect(requests.some((entry) => entry.url.includes('keepalive'))).toBe(
       false,
     );
+
+    await filesEntry.hover();
+    await expect
+      .poll(
+        () =>
+          requests.filter((entry) => entry.url.includes('view=deliverables'))
+            .length,
+      )
+      .toBe(readsBeforeQuickHover + 1);
+    await page.mouse.move(10, 10);
+    expect(await filesSection.count()).toBe(0);
+    expect(requests.some((entry) => entry.url.includes('keepalive'))).toBe(
+      false,
+    );
+    await command('finishFilesPrefetch');
 
     // Switching to another session hides retained background views (zero visible s0 probes).
     await command('openSession', sessions[1]!);

@@ -25,6 +25,7 @@ import { readStaticArtifactPreview } from '../runtime/static-artifact-preview';
 import {
   requireEmployeePanelsContext,
   employeePanelsDependencies,
+  withEmployeePanelAccessLoss,
 } from './employee-panels-context';
 import {
   preparePanelDownload,
@@ -126,12 +127,23 @@ export function createEmployeePanelsHandlers(
           ? result
           : Response.json(result, { headers: workbenchFileHeaders });
       } catch (error) {
-        return workbenchFileError(
-          finalGate === 'materials-query' &&
-            error instanceof ReferenceRuntimeError
-            ? new DataAccessError('not_found')
-            : error,
+        const cause =
+          error instanceof AggregateError && error.cause ? error.cause : error;
+        const response = withEmployeePanelAccessLoss(
+          workbenchFileError(
+            finalGate === 'materials-query' &&
+              cause instanceof ReferenceRuntimeError
+              ? new DataAccessError('not_found')
+              : cause,
+          ),
+          cause,
         );
+        if (
+          !response.headers.has('x-allrice-panel-access-loss') &&
+          (response.status === 403 || response.status === 404)
+        )
+          response.headers.set('x-allrice-panel-access-loss', 'item');
+        return response;
       }
     };
   const workspace = (scope: Scope, input: { workspaceId: string }) => {

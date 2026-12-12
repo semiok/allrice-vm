@@ -1,3 +1,4 @@
+import { createAccountReadLifetime } from './employee-account-read-lifetime';
 import {
   bindEmployeeDetailPlugins,
   type EmployeePluginSelectionAdmission,
@@ -615,17 +616,7 @@ export function bindEmployeeAccountWorkbench(
         );
       }
 
-      const scopedReads = new WeakMap<
-        AbortSignal,
-        WeakMap<
-          AbortSignal,
-          {
-            admitted: AbortSignal;
-            brandAuthority?: AbortSignal;
-            lifetime: AbortSignal;
-          }
-        >
-      >();
+      const readLifetime = createAccountReadLifetime(active);
       const queries: EmployeeAccountQueries | undefined = directoryReadAuthority
         ? {
             openScope(view, module, authority) {
@@ -642,29 +633,6 @@ export function bindEmployeeAccountWorkbench(
               // (`view.signal`) so switching Employee A -> B -> A retains
               // cached reads while preserving grant/authority revocation.
               const rootAnchor = view.root.signal;
-              let byGrant = scopedReads.get(rootAnchor);
-              if (!byGrant) {
-                byGrant = new WeakMap();
-                scopedReads.set(rootAnchor, byGrant);
-              }
-              let grant = byGrant.get(authority);
-              if (
-                grant?.admitted !== admitted ||
-                grant?.brandAuthority !== brandAuthority
-              ) {
-                grant = {
-                  admitted,
-                  brandAuthority,
-                  lifetime: AbortSignal.any([
-                    active,
-                    rootAnchor,
-                    authority,
-                    admitted,
-                    ...(brandAuthority ? [brandAuthority] : []),
-                  ]),
-                };
-                byGrant.set(authority, grant);
-              }
               const target = view.root.target;
               return queryDocument.openScope(
                 {
@@ -677,7 +645,7 @@ export function bindEmployeeAccountWorkbench(
                     target.nativeSessionId,
                   ]),
                 },
-                grant.lifetime,
+                readLifetime(rootAnchor, authority, admitted, brandAuthority),
               );
             },
           }

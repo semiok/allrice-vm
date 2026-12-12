@@ -1,5 +1,7 @@
 'use client';
 import { useEffect, useMemo, useRef, useState } from 'react';
+import type { WorkbenchQueryScope } from '@allrice/ui/workbench';
+import { isWorkbenchReadDeniedStatus } from './use-workbench-panel-query-scope';
 import type { EmployeePanelDataClient } from '../../lib/chatflow/employee-panel-data';
 import { savePanelDownload } from '../../lib/chatflow/employee-panel-data';
 import { legacyEmployeePanelDataClient } from '../../lib/chatflow/employee-panel-data-legacy';
@@ -25,7 +27,7 @@ export function useEmployeePanelDownload(
   scope: string,
   active: boolean,
   options?: {
-    signal?: AbortSignal;
+    queryScope?: WorkbenchQueryScope;
     onDenied?: (cause: unknown) => void;
   },
 ) {
@@ -36,7 +38,7 @@ export function useEmployeePanelDownload(
   useEffect(() => {
     setError('');
     return () => operation.current?.abort();
-  }, [client, scope, active]);
+  }, [client, scope, active, options?.queryScope]);
   return {
     error,
     async download(
@@ -46,16 +48,20 @@ export function useEmployeePanelDownload(
         onDenied?: (cause: unknown) => void;
       },
     ) {
-      if (!active || current.current.options?.signal?.aborted) return;
+      if (!active || options?.queryScope?.signal.aborted) return;
       operation.current?.abort();
       const controller = new AbortController();
       operation.current = controller;
-      const scopeSignal = current.current.options?.signal;
+      const owner = options?.queryScope;
+      const revision = owner?.denialRevision;
+      const scopeSignal = owner?.signal;
       const requestSignal = scopeSignal
         ? AbortSignal.any([controller.signal, scopeSignal])
         : controller.signal;
       const live = () =>
         !requestSignal.aborted &&
+        current.current.options?.queryScope === owner &&
+        owner?.denialRevision === revision &&
         current.current.active &&
         current.current.client === client &&
         current.current.scope === scope;
@@ -65,9 +71,7 @@ export function useEmployeePanelDownload(
         if (live()) savePanelDownload(bytes, fileName);
       } catch (cause) {
         if (!requestSignal.aborted) {
-          const status = (cause as { status?: unknown } | null | undefined)
-            ?.status;
-          if (status === 401 || status === 403 || status === 404) {
+          if (isWorkbenchReadDeniedStatus(cause)) {
             (downloadOptions?.onDenied ?? current.current.options?.onDenied)?.(
               cause,
             );

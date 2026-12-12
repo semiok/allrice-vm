@@ -25,7 +25,10 @@ import { parseFileAddress } from '@deepseek-ai/dsh-util-workspace-path';
 import { EnterpriseMaterialsPanel } from '../../../apps/web/app/chatflow/enterprise-materials-panel';
 import { DocumentPreviewLoading } from '../../../apps/web/app/chatflow/document-preview-controls';
 import { WorkbenchToastNotice } from '../../../apps/web/app/chatflow/workbench-panel-alert';
-import { WorkbenchFilesPanel } from '../../../apps/web/app/chatflow/workbench-files-panel';
+import {
+  WorkbenchFilesPanel,
+  prefetchEmployeeFiles,
+} from '../../../apps/web/app/chatflow/workbench-files-panel';
 import { EmployeeMemorySidebar } from '../../../apps/web/app/chatflow/employee-memory-sidebar';
 import { EmployeeMemoryManager } from '../../../apps/web/app/chatflow/employee-memory-manager';
 import { EmployeeCapabilitiesPanel } from '../../../apps/web/app/chatflow/employee-capabilities-panel';
@@ -38,11 +41,10 @@ import {
 import {
   clearDeliverablesScopeOnDenial,
   clearMaterialsScopeOnDenial,
-  deliverablesQueryParams,
   ENTERPRISE_MATERIALS_RESOURCE,
   isWorkbenchReadDeniedStatus,
+  getWorkbenchErrorStatus,
   materialsQueryParams,
-  WORKBENCH_FILES_RESOURCE,
   WORKBENCH_LIST_GC_MS,
   WORKBENCH_LIST_STALE_MS,
 } from '../../../apps/web/app/chatflow/use-workbench-panel-query-scope';
@@ -201,7 +203,8 @@ function EmployeePublicationPanel({
 }) {
   const { binding, kind, signal, snapshot } = props;
   const isActive = props.active !== false;
-  const { workspaceId, headers, dataClient } = snapshot[kind];
+  const { workspaceId, headers, dataClient, queryScope, onAuthStatus } =
+    snapshot[kind];
   const [publication, setPublication] = useState<{
     target: ReferencePublicationTarget;
     options?: ReferencePublicationOptions;
@@ -216,6 +219,8 @@ function EmployeePublicationPanel({
       {dataClient && snapshot.publicationManagement && (
         <Suspense fallback={null}>
           <ReferencePublicationPending
+            queryScope={queryScope}
+            onAuthStatus={onAuthStatus}
             workspaceId={workspaceId}
             viewerId={viewerId}
             receiptScope={snapshot.publicationManagement}
@@ -237,6 +242,8 @@ function EmployeePublicationPanel({
       {isActive && publication && (
         <Suspense fallback={null}>
           <ReferencePublicationDialog
+            queryScope={queryScope}
+            onAuthStatus={onAuthStatus}
             workspaceId={workspaceId}
             viewerId={viewerId}
             headers={headers}
@@ -246,7 +253,12 @@ function EmployeePublicationPanel({
             options={publication.options}
             onClose={() => setPublication(null)}
             onSaved={(saved) => {
-              if (signal.aborted || binding.signal.aborted) return;
+              if (
+                signal.aborted ||
+                binding.signal.aborted ||
+                queryScope?.signal.aborted
+              )
+                return;
               if (publication.target.kind === 'upload' && saved.revisionId)
                 setCreatedMaterial({
                   sourceId: saved.sourceId,
@@ -676,66 +688,7 @@ export function EmployeePanelsEntries({
           return;
         }
         if (kind === 'files') {
-          const {
-            queryScope,
-            dataClient,
-            workspaceId,
-            currentEmployee,
-            viewerId,
-          } = snapshot.files;
-          if (
-            !queryScope ||
-            queryScope.signal.aborted ||
-            !dataClient ||
-            !viewerId
-          )
-            return;
-          const employeeId = currentEmployee?.id ?? '';
-          const params = deliverablesQueryParams('all', employeeId, '');
-          void queryScope
-            .prefetchInfinite<
-              Awaited<ReturnType<typeof dataClient.listDeliverables>>,
-              string | null
-            >({
-              resource: WORKBENCH_FILES_RESOURCE,
-              params,
-              initialPageParam: null,
-              getNextPageParam: (lastPage) => lastPage.nextCursor ?? undefined,
-              staleTime: WORKBENCH_LIST_STALE_MS,
-              gcTime: WORKBENCH_LIST_GC_MS,
-              async read(pageParam, signal) {
-                try {
-                  const value = await dataClient.listDeliverables(
-                    {
-                      workspaceId,
-                      category: 'all',
-                      ...(employeeId ? { employeeInstanceId: employeeId } : {}),
-                      query: '',
-                      ...(pageParam ? { cursor: pageParam } : {}),
-                    },
-                    signal,
-                  );
-                  if (
-                    value.viewerId &&
-                    viewerId &&
-                    value.viewerId !== viewerId
-                  ) {
-                    throw Error('文件加载失败，请重新加载。');
-                  }
-                  return value;
-                } catch (cause) {
-                  if (!signal.aborted && isWorkbenchReadDeniedStatus(cause)) {
-                    clearDeliverablesScopeOnDenial(queryScope, {
-                      cause,
-                      onAuthStatus: snapshot.files.onAuthStatus,
-                      excludeListParams: params,
-                    });
-                  }
-                  throw cause;
-                }
-              },
-            })
-            .catch(() => {});
+          prefetchEmployeeFiles(snapshot.files);
           return;
         }
         if (kind === 'materials') {
@@ -1008,6 +961,8 @@ function EmployeeNativeDelivery({
       tab.contentId,
       tab.visible,
       snapshot?.scopeKey,
+      snapshot?.files.queryScope,
+      snapshot?.files.dataClient,
       visit,
     ],
   );
@@ -1017,6 +972,9 @@ function EmployeeNativeDelivery({
     [binding.signal, tab.signal, lifetime.signal],
   );
   const data = snapshot?.files.dataClient;
+  const filesScope = snapshot?.files.queryScope;
+  const onAuthStatus = useRef(snapshot?.files.onAuthStatus);
+  onAuthStatus.current = snapshot?.files.onAuthStatus;
   const workspaceId = snapshot?.files.workspaceId;
   const scopeKey = snapshot?.scopeKey;
   const [resolution, setResolution] = useState<{
@@ -1036,10 +994,18 @@ function EmployeeNativeDelivery({
     )
       return;
     const pending = new AbortController();
-    const active = AbortSignal.any([signal, pending.signal]);
+    const active = AbortSignal.any([
+      signal,
+      pending.signal,
+      ...(filesScope ? [filesScope.signal] : []),
+    ]);
+    const revision = filesScope?.denialRevision;
+    if (active.aborted) return;
     const assertCurrent = () => {
       assertEmployeePanelSession(ctx, sessionId);
       assertEmployeePanelsCurrent(binding, sessionId, { scopeKey }, active);
+      if (revision !== filesScope?.denialRevision)
+        throw Error('DELIVERY_VERSION_UNAVAILABLE');
     };
     const load = async () => {
       assertCurrent();
@@ -1117,15 +1083,18 @@ function EmployeeNativeDelivery({
         { workspaceId, coordinate, occurrence },
         active,
       );
-      active.throwIfAborted();
+      assertCurrent();
       setResolution({ signal, objectId });
     };
     void load().catch((cause) => {
-      if (
-        !active.aborted &&
-        (cause as { status?: unknown } | null | undefined)?.status === 401
-      ) {
-        snapshot?.files.onAuthStatus?.(401);
+      if (!active.aborted && isWorkbenchReadDeniedStatus(cause)) {
+        if (filesScope)
+          clearDeliverablesScopeOnDenial(filesScope, {
+            cause,
+            onAuthStatus: onAuthStatus.current,
+          });
+        else if (getWorkbenchErrorStatus(cause) === 401)
+          onAuthStatus.current?.(401);
       }
       if (!active.aborted) setResolution({ signal, objectId: null });
     });
@@ -1134,6 +1103,7 @@ function EmployeeNativeDelivery({
     ctx,
     binding,
     data,
+    filesScope,
     workspaceId,
     scopeKey,
     sessionId,

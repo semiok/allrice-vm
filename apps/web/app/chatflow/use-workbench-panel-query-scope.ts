@@ -1,12 +1,6 @@
 'use client';
 
-import {
-  useCallback,
-  useEffect,
-  useRef,
-  useState,
-  useSyncExternalStore,
-} from 'react';
+import { useCallback, useEffect, useRef, useSyncExternalStore } from 'react';
 import {
   createWorkbenchQueryDocument,
   useOptionalWorkbenchQueryScope,
@@ -16,6 +10,7 @@ import {
   type WorkbenchQueryLru,
   type WorkbenchQueryScope,
 } from '@allrice/ui/workbench';
+import { panelFailure } from '../../lib/chatflow/reference-selection';
 import type { WorkbenchDeliverable } from '@allrice/contracts';
 import type { WorkbenchDeliverablesActionsCatalog } from '../../lib/chatflow/workbench-file-actions';
 
@@ -79,7 +74,7 @@ export function useWorkbenchPanelQueryScope(input: {
 }): WorkbenchQueryScope {
   const inherited = useOptionalWorkbenchQueryScope();
   const provided = input.queryScope ?? inherited ?? undefined;
-  const [version, setVersion] = useState(0);
+
   const localKey = provided
     ? ''
     : JSON.stringify([
@@ -96,12 +91,7 @@ export function useWorkbenchPanelQueryScope(input: {
     scope: WorkbenchQueryScope;
   } | null>(null);
 
-  if (
-    !provided &&
-    (!ownedRef.current ||
-      ownedRef.current.key !== localKey ||
-      ownedRef.current.doc.signal.aborted)
-  ) {
+  if (!provided && (!ownedRef.current || ownedRef.current.key !== localKey)) {
     ownedRef.current?.doc.dispose();
     const doc = createWorkbenchQueryDocument(
       {
@@ -121,28 +111,26 @@ export function useWorkbenchPanelQueryScope(input: {
     ownedRef.current = { key: localKey, doc, scope };
   }
 
+  // StrictMode replays effects synchronously. Dispose only if this exact
+  // owner was not reclaimed. Login loss is terminal for the same local key.
+  const lease = useRef(0);
   useEffect(() => {
+    const token = ++lease.current;
+    const current = ownedRef.current;
+    if (!current) return;
     if (provided) {
-      ownedRef.current?.doc.dispose();
+      current.doc.dispose();
       ownedRef.current = null;
       return;
     }
-    if (
-      !ownedRef.current ||
-      ownedRef.current.key !== localKey ||
-      ownedRef.current.doc.signal.aborted
-    ) {
-      setVersion((v) => v + 1);
-      return;
-    }
-    const current = ownedRef.current;
-    return () => {
-      if (ownedRef.current === current) {
-        current.doc.dispose();
-        ownedRef.current = null;
-      }
-    };
-  }, [provided, localKey, version]);
+    return () =>
+      queueMicrotask(() => {
+        if (lease.current === token && ownedRef.current === current) {
+          current.doc.dispose();
+          ownedRef.current = null;
+        }
+      });
+  }, [provided, localKey]);
 
   return provided ?? ownedRef.current!.scope;
 }
@@ -300,8 +288,7 @@ export function isLatestDeliverableFavoriteWrite(
 }
 
 export function getWorkbenchErrorStatus(cause: unknown): number | undefined {
-  const status = (cause as { status?: unknown } | null | undefined)?.status;
-  return typeof status === 'number' ? status : undefined;
+  return panelFailure(cause).status;
 }
 
 export function isWorkbenchReadDeniedStatus(cause: unknown): boolean {
@@ -325,6 +312,7 @@ export function clearDeliverablesScopeOnDenial(
     objectId?: string;
   },
 ) {
+  if (scope.signal.aborted) return;
   const status = options?.status ?? getWorkbenchErrorStatus(options?.cause);
   if (status === 401) {
     clearAllPendingDeliverableFavorites(scope);
@@ -332,7 +320,6 @@ export function clearDeliverablesScopeOnDenial(
     options?.onAuthStatus?.(401);
     return;
   }
-  if (scope.signal.aborted) return;
   if (options?.excludeListParams) {
     scope.clearData(WORKBENCH_FILES_RESOURCE, ...options.excludeListParams);
     scope.evictResource(WORKBENCH_FILES_RESOURCE, {
@@ -378,13 +365,13 @@ export function clearMaterialsScopeOnDenial(
     revisionId?: string;
   },
 ) {
+  if (scope.signal.aborted) return;
   const status = options?.status ?? getWorkbenchErrorStatus(options?.cause);
   if (status === 401) {
     scope.denyLogin();
     options?.onAuthStatus?.(401);
     return;
   }
-  if (scope.signal.aborted) return;
   if (options?.excludeListParams) {
     scope.clearData(
       ENTERPRISE_MATERIALS_RESOURCE,
@@ -424,11 +411,16 @@ export async function applyDeliverableFavoriteToScope(
     favorite: boolean;
     file?: WorkbenchDeliverable;
     quotable?: boolean;
+    writeSeq?: number;
   },
 ): Promise<{ rollback(): Promise<void> }> {
   if (scope.signal.aborted) {
     return { rollback: async () => undefined };
   }
+  const latest = () =>
+    !scope.signal.aborted &&
+    (input.writeSeq === undefined ||
+      isLatestDeliverableFavoriteWrite(scope, input.objectId, input.writeSeq));
   let resolvedFile = input.file;
   let resolvedQuotable = input.quotable;
 
@@ -516,7 +508,8 @@ export async function applyDeliverableFavoriteToScope(
   });
 
   // Update pending map if we discovered file metadata from cached list pages.
-  if (resolvedFile && !scope.signal.aborted) {
+  if (!latest()) return { rollback: async () => undefined };
+  if (resolvedFile) {
     setPendingDeliverableFavorite(scope, input.objectId, {
       favorite: input.favorite,
       file: { ...resolvedFile, favorite: input.favorite },
@@ -541,9 +534,10 @@ export async function applyDeliverableFavoriteToScope(
 
   return {
     async rollback() {
+      if (!latest()) return;
       clearPendingDeliverableFavorite(scope, input.objectId);
       await batch.rollback();
-      await detailWrite?.rollback();
+      if (latest()) await detailWrite?.rollback();
     },
   };
 }

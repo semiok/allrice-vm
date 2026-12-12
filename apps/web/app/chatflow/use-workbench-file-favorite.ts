@@ -47,9 +47,8 @@ function releasePendingOptimisticFavorite(
   if (!pending) return;
   pendingRef.current = null;
   const { scope, objectId, rollback } = pending;
-  if (!scope.signal.aborted) {
-    clearPendingDeliverableFavorite(scope, objectId);
-  }
+  if (!isLatestDeliverableFavoriteWrite(scope, objectId, pending.scopeWriteSeq))
+    return;
   void rollback()
     .then(() => {
       if (!reconcile) return;
@@ -173,6 +172,7 @@ export function useWorkbenchFileFavorite(props: {
           favorite,
           file,
           quotable,
+          writeSeq: scopeWriteSeq,
         });
         if (
           putSignal.aborted ||
@@ -183,9 +183,8 @@ export function useWorkbenchFileFavorite(props: {
           if (
             isLatestDeliverableFavoriteWrite(scope, objectId, scopeWriteSeq)
           ) {
-            clearPendingDeliverableFavorite(scope, objectId);
+            await optimistic.rollback().catch(() => {});
           }
-          await optimistic.rollback().catch(() => {});
           optimistic = undefined;
         } else {
           pendingOptimistic.current = {
@@ -286,7 +285,7 @@ export function useWorkbenchFileFavorite(props: {
           current.current.onAuthStatus?.(401);
         }
       } else if (!putSignal.aborted) {
-        if (optimistic && (stillPending || (scope && isLatestForScope))) {
+        if (optimistic && isLatestForScope) {
           await optimistic.rollback().catch(() => {});
         } else if (scope && !scope.signal.aborted && isLatestForScope) {
           clearPendingDeliverableFavorite(scope, objectId);

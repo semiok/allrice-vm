@@ -19,6 +19,7 @@ import {
   type ReferenceRevision,
 } from '@allrice/contracts';
 import {
+  Badge,
   Button,
   DropdownMenu,
   DropdownMenuContent,
@@ -148,7 +149,7 @@ export function EnterpriseMaterialsPanel(props: {
   const onAuthStatusRef = useRef(props.onAuthStatus);
   onAuthStatusRef.current = props.onAuthStatus;
   const download = useEmployeePanelDownload(data, identity, props.active, {
-    signal: queryScope.signal,
+    queryScope,
   });
   const scopedDownload = !!props.dataClient || !!props.initialReference;
   const current = useRef(identity);
@@ -157,6 +158,10 @@ export function EnterpriseMaterialsPanel(props: {
   currentClient.current = data;
   const active = useRef(props.active);
   active.current = props.active;
+  const onUse = useRef(props.onUse);
+  onUse.current = props.onUse;
+  const currentScope = useRef(queryScope);
+  currentScope.current = queryScope;
   const inputAllowed = useRef(false);
   inputAllowed.current = props.active && !props.readOnly;
   const [category, setCategory] = useState<MaterialCategory>('all');
@@ -228,6 +233,15 @@ export function EnterpriseMaterialsPanel(props: {
     wasActive.current = props.active;
   }, [props.active]);
 
+  const cancelQuote = useCallback(() => {
+    const controller = quoteOperation.current;
+    if (!controller) return;
+    quoteOperation.current = null;
+    controller.abort();
+    if (operation.current === controller)
+      setAction((prior) => ({ ...prior, busy: '', quoting: false }));
+  }, []);
+
   const materialsQuery = useWorkbenchInfiniteQuery<
     MaterialsCatalog,
     MaterialCursor | null
@@ -262,6 +276,7 @@ export function EnterpriseMaterialsPanel(props: {
           return value;
         } catch (cause) {
           if (!signal.aborted && isWorkbenchReadDeniedStatus(cause)) {
+            cancelQuote();
             clearMaterialsScopeOnDenial(queryScope, {
               cause,
               onAuthStatus: onAuthStatusRef.current,
@@ -290,6 +305,8 @@ export function EnterpriseMaterialsPanel(props: {
   const onResourceFailure = useCallback(
     (cause: unknown, failedRevisionId?: string) => {
       if (!referenceReadDenied(cause)) return;
+      if (current.current === identity && currentClient.current === data)
+        cancelQuote();
       if (getWorkbenchErrorStatus(cause) === 401) {
         clearMaterialsScopeOnDenial(queryScope, {
           cause,
@@ -316,7 +333,7 @@ export function EnterpriseMaterialsPanel(props: {
       }));
       if (getWorkbenchErrorStatus(cause) === 404) reload();
     },
-    [identity, data, queryScope, reload],
+    [identity, data, queryScope, reload, cancelQuote],
   );
 
   const downloadFile = (r: ReferenceRevision) =>
@@ -365,16 +382,7 @@ export function EnterpriseMaterialsPanel(props: {
         : { key: identity, busy: '', error: '', notice: '' },
     );
     return () => operation.current?.abort();
-  }, [identity, props.active, data]);
-
-  const cancelQuote = useCallback(() => {
-    const controller = quoteOperation.current;
-    if (!controller) return;
-    quoteOperation.current = null;
-    controller.abort();
-    if (operation.current === controller)
-      setAction((prior) => ({ ...prior, busy: '', quoting: false }));
-  }, []);
+  }, [identity, props.active, data, queryScope]);
 
   useEffect(() => {
     if (props.readOnly) cancelQuote();
@@ -405,9 +413,7 @@ export function EnterpriseMaterialsPanel(props: {
   const queryDenied = useMemo(() => {
     if (!locatedSourceId) return false;
     if (materialsQuery.error) {
-      return [401, 403, 404].includes(
-        (materialsQuery.error as { status?: number }).status ?? 0,
-      );
+      return isWorkbenchReadDeniedStatus(materialsQuery.error);
     }
     if (catalog) {
       return !catalog.references.some(
@@ -460,11 +466,19 @@ export function EnterpriseMaterialsPanel(props: {
     r.processing !== 'ready';
 
   async function quote(r: ReferenceRevision) {
-    if (quoteDisabled(r) || !props.active || !props.viewerId) return;
+    if (
+      queryScope.signal.aborted ||
+      quoteDisabled(r) ||
+      !props.active ||
+      !props.viewerId
+    )
+      return;
     operation.current?.abort();
     const controller = new AbortController();
     operation.current = controller;
     quoteOperation.current = controller;
+    const revision = queryScope.denialRevision;
+    const signal = AbortSignal.any([controller.signal, queryScope.signal]);
     setAction({
       key: identity,
       busy: r.revisionId,
@@ -475,10 +489,12 @@ export function EnterpriseMaterialsPanel(props: {
     try {
       const value = await data.selectMaterial(
         { workspaceId: props.workspaceId, revisionId: r.revisionId },
-        controller.signal,
+        signal,
       );
       if (
-        controller.signal.aborted ||
+        signal.aborted ||
+        currentClient.current !== data ||
+        queryScope.denialRevision !== revision ||
         current.current !== identity ||
         !inputAllowed.current
       )
@@ -494,7 +510,13 @@ export function EnterpriseMaterialsPanel(props: {
           value.selection.digest !== r.manifestDigest)
       )
         throw Error('操作未完成，请重试。');
-      props.onUse({ ...value.selection, publication: r.publication });
+      if (
+        signal.aborted ||
+        currentScope.current !== queryScope ||
+        queryScope.denialRevision !== revision
+      )
+        return;
+      onUse.current({ ...value.selection, publication: r.publication });
       setDeniedRevisions((ids) => ids.filter((id) => id !== r.revisionId));
       setAction({ key: identity, busy: '', error: '', notice: '' });
     } catch (cause) {
@@ -522,7 +544,14 @@ export function EnterpriseMaterialsPanel(props: {
         notice: '',
       });
     } finally {
-      if (quoteOperation.current === controller) quoteOperation.current = null;
+      if (quoteOperation.current === controller) {
+        quoteOperation.current = null;
+        if (
+          !controller.signal.aborted &&
+          revision !== queryScope.denialRevision
+        )
+          setAction((prior) => ({ ...prior, busy: '', quoting: false }));
+      }
     }
   }
 
@@ -555,7 +584,7 @@ export function EnterpriseMaterialsPanel(props: {
   }
 
   async function retry(r: ReferenceRevision) {
-    if (props.readOnly) return;
+    if (props.readOnly || queryScope.signal.aborted) return;
     if (
       r.canRetryProcessing !== true ||
       r.processing !== 'failed' ||
@@ -566,6 +595,7 @@ export function EnterpriseMaterialsPanel(props: {
     operation.current?.abort();
     const controller = new AbortController();
     operation.current = controller;
+    const retrySignal = AbortSignal.any([controller.signal, queryScope.signal]);
     const retryKey = `${identity}/${r.sourceId}/${r.revision}`;
     const requestId =
       retryRequests.current.get(retryKey) ?? crypto.randomUUID();
@@ -582,16 +612,26 @@ export function EnterpriseMaterialsPanel(props: {
             action: 'retry',
           },
         },
-        controller.signal,
+        retrySignal,
       );
-      if (controller.signal.aborted || current.current !== identity) return;
+      if (
+        retrySignal.aborted ||
+        current.current !== identity ||
+        currentScope.current !== queryScope
+      )
+        return;
       // A later processing failure is a new user retry, while an unconfirmed
       // transport keeps the same key above until its receipt is received.
       retryRequests.current.delete(retryKey);
       setAction({ key: identity, busy: '', error: '', notice: '' });
       reload();
     } catch (cause) {
-      if (!controller.signal.aborted && current.current === identity)
+      if (
+        !retrySignal.aborted &&
+        current.current === identity &&
+        currentScope.current === queryScope
+      ) {
+        onResourceFailure(cause, r.revisionId);
         setAction({
           key: identity,
           busy: '',
@@ -599,6 +639,7 @@ export function EnterpriseMaterialsPanel(props: {
             cause instanceof Error ? cause.message : '操作未完成，请重试。',
           notice: '',
         });
+      }
     }
   }
 
@@ -899,13 +940,13 @@ export function EnterpriseMaterialsPanel(props: {
               }
             }}
           >
-            <TabsList className={files.tabsList} aria-label="资料范围">
+            <TabsList
+              variant="underline"
+              className={files.tabsList}
+              aria-label="资料范围"
+            >
               {Object.entries(categories).map(([value, label]) => (
-                <TabsTrigger
-                  key={value}
-                  value={value}
-                  className={files.tabTrigger}
-                >
+                <TabsTrigger key={value} value={value}>
                   {label}
                 </TabsTrigger>
               ))}
@@ -980,13 +1021,14 @@ export function EnterpriseMaterialsPanel(props: {
                                 })
                               }
                               titleTrailing={
-                                <span
+                                <Badge
+                                  variant="outline"
                                   className={css.scope}
                                   title={audienceLabel(r)}
                                   data-file-row-scope
                                 >
                                   {audienceLabel(r)}
-                                </span>
+                                </Badge>
                               }
                               subtitle={subtitle}
                               subtitleTitle={subtitle}

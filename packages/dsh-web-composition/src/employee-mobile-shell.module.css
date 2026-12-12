@@ -29,8 +29,13 @@
   min-height: 0;
 }
 
-.workbenchShell :global([data-conversation-content] > [data-composer-seat]) {
-  flex: none;
+.workbenchShell:global(html[data-ar-viewport-shrunk])
+  :global(:is(#app, #root)) {
+  /* The keyboard can pan the visual viewport within the layout viewport.
+     Position the app in the latter without clipping the panned bottom edge. */
+  position: fixed;
+  left: 0;
+  top: var(--ar-viewport-top);
 }
 
 /* Keep every conversation phase inside its flex column so only the message scroller scrolls. */

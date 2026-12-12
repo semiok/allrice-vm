@@ -198,7 +198,9 @@
 }
 
 .sidebarToggle {
-  font: var(--ar-font-heading);
+  /* Reuse the pinned sidebar logo row's 17px text metrics for its
+     typographic chevrons, without importing the legacy SaaS sheet. */
+  composes: fallbackBrandName from './dsh-upstream/SidebarRoot.module.css';
 }
 
 .automationNavigation {

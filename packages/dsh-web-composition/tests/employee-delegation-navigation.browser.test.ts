@@ -343,6 +343,41 @@ async function assertTeamSidebar(
   await expect
     .poll(() => menu.evaluate((node) => document.activeElement === node))
     .toBe(true);
+  // Base UI protects the active IME composition. A subsequent ordinary
+  // Escape must still close and return focus to the trigger.
+  await menu.evaluate((node) => {
+    node.dispatchEvent(
+      new CompositionEvent('compositionstart', { bubbles: true }),
+    );
+    node.dispatchEvent(
+      new KeyboardEvent('keydown', {
+        key: 'Escape',
+        code: 'Escape',
+        isComposing: true,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+  });
+  await page.evaluate(
+    () =>
+      new Promise<void>((resolve) => requestAnimationFrame(() => resolve())),
+  );
+  expect(await menu.isVisible()).toBe(true);
+  expect(await menu.evaluate((node) => document.activeElement === node)).toBe(
+    true,
+  );
+  await menu.evaluate((node) =>
+    node.dispatchEvent(
+      new CompositionEvent('compositionend', { bubbles: true }),
+    ),
+  );
+  await page.evaluate(
+    () =>
+      new Promise<void>((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+      ),
+  );
   await page.keyboard.press('Escape');
   await menu.waitFor({ state: 'hidden' });
   expect(

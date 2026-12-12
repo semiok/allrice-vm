@@ -1681,36 +1681,54 @@ suite(
         viewport: { width: 1440, height: 900 },
       });
       const harness = page.getByRole('main', { name: '缓存收敛夹具' });
-      type ConvWin = {
-        __convergenceFixture: {
-          setMode(mode: string): void;
-          setActive(active: boolean): void;
-          holdList(hold: boolean): void;
-          holdDeepLink(hold: boolean): void;
-          resolveHeldDeepLink(): void;
-          rejectDeepLinkStatus(status: number | null): void;
-          rejectDownloadStatus(status: number | null): void;
-          holdMaterialPreview(hold: boolean): void;
-          rejectHeldMaterialPreview(status: number): void;
-          holdMaterialsList(hold: boolean): void;
-          triggerSiblingDeliverablesDenial(): void;
-          denyWorkspace(): void;
-          seedDeliverableDetail(): Promise<void>;
-          seedDeliverableList(): Promise<void>;
-          hasDeliverableListCache(category: 'all' | 'artifact'): boolean;
-          hasDeliverableDetailCache(): boolean;
-          hasMaterialsListCache(): boolean;
-          openedCount(): number;
-          authStatuses(): number[];
-          clientCallCount(): number;
-          resetDoc(): void;
-        };
-      };
+      let hoverStatus = 403,
+        requests = 0;
+      await page.route(
+        '**/api/v1/d-entry/panels/*/deliverables?*',
+        async (route) => {
+          requests++;
+          await route.fulfill({
+            status: hoverStatus,
+            json: {},
+            headers: {
+              'x-allrice-panel-access-loss':
+                hoverStatus === 401 ? 'login' : 'item',
+            },
+          });
+        },
+      );
+      async function denyByHover(status = 403) {
+        hoverStatus = status;
+        const before = requests;
+        const revision = await page.evaluate(() =>
+          window.__convergenceFixture.revision(),
+        );
+        await page.mouse.move(0, 0);
+        await harness
+          .getByRole('button', { name: '交付成果', exact: true })
+          .hover();
+        await expect.poll(() => requests).toBe(before + 1);
+        await page.waitForFunction(
+          ({ revision, status }) =>
+            status === 401
+              ? window.__convergenceFixture.loginLost()
+              : window.__convergenceFixture.revision() > revision,
+          { revision, status },
+        );
+        await page.mouse.move(0, 0);
+      }
+      const settle = () =>
+        page.evaluate(
+          () =>
+            new Promise<void>((resolve) =>
+              requestAnimationFrame(() =>
+                requestAnimationFrame(() => resolve()),
+              ),
+            ),
+        );
       try {
         await page.goto(convOrigin + '/');
-        await page.waitForFunction(
-          () => !!(window as unknown as Partial<ConvWin>).__convergenceFixture,
-        );
+        await page.waitForFunction(() => !!window.__convergenceFixture);
 
         // 1. Mounted WorkbenchFilesPanel on 'artifact': sibling hover-prefetch 403 MUST immediately erase old rows (no keepPreviousData leak).
         await harness.getByText(firstFile, { exact: true }).waitFor();
@@ -1719,62 +1737,58 @@ suite(
           .click();
         await harness.getByText(firstFile, { exact: true }).waitFor();
         await page.evaluate(() => {
-          const f = (window as unknown as ConvWin).__convergenceFixture;
+          const f = window.__convergenceFixture;
           f.holdList(true);
-          f.triggerSiblingDeliverablesDenial();
         });
+        await denyByHover();
         await expect
           .poll(() => harness.getByText(firstFile, { exact: true }).count())
           .toBe(0);
 
         // 2. Mounted WorkbenchDeliverablePreview: sibling catalog denial while active=false MUST NOT re-seed initialDeliverable onto rotated key.
         await page.evaluate(() => {
-          const f = (window as unknown as ConvWin).__convergenceFixture;
+          const f = window.__convergenceFixture;
           f.resetDoc();
           f.setMode('preview');
         });
         await harness.getByText(firstFile, { exact: true }).waitFor();
         await page.evaluate(() => {
-          const f = (window as unknown as ConvWin).__convergenceFixture;
+          const f = window.__convergenceFixture;
           f.setActive(false);
           f.holdDeepLink(true);
-          f.triggerSiblingDeliverablesDenial();
         });
+        await page.locator('main[data-active="false"]').waitFor();
+        await denyByHover();
         expect(
           await page.evaluate(() =>
-            (
-              window as unknown as ConvWin
-            ).__convergenceFixture.hasDeliverableDetailCache(),
+            window.__convergenceFixture.hasDeliverableDetailCache(),
           ),
         ).toBe(false);
         expect(
           await harness.getByText(firstFile, { exact: true }).count(),
         ).toBe(0);
-        await page.evaluate(() =>
-          (window as unknown as ConvWin).__convergenceFixture.setActive(true),
-        );
+        await page.evaluate(() => window.__convergenceFixture.setActive(true));
+        await page.locator('main[data-active="true"]').waitFor();
         expect(
           await harness.getByText(firstFile, { exact: true }).count(),
         ).toBe(0);
 
         // 3. Mounted WorkbenchFilesPanel row download 403 clears warm list + detail cache.
         await page.evaluate(() => {
-          const f = (window as unknown as ConvWin).__convergenceFixture;
+          const f = window.__convergenceFixture;
           f.resetDoc();
           f.setMode('files');
         });
         await harness.getByText(firstFile, { exact: true }).waitFor();
         await page.evaluate(async () => {
-          const f = (window as unknown as ConvWin).__convergenceFixture;
+          const f = window.__convergenceFixture;
           await f.seedDeliverableDetail();
           f.rejectDownloadStatus(403);
           f.holdList(true);
         });
         expect(
           await page.evaluate(() =>
-            (
-              window as unknown as ConvWin
-            ).__convergenceFixture.hasDeliverableDetailCache(),
+            window.__convergenceFixture.hasDeliverableDetailCache(),
           ),
         ).toBe(true);
         await harness
@@ -1784,29 +1798,87 @@ suite(
         await expect
           .poll(() =>
             page.evaluate(() =>
-              (
-                window as unknown as ConvWin
-              ).__convergenceFixture.hasDeliverableDetailCache(),
+              window.__convergenceFixture.hasDeliverableDetailCache(),
             ),
           )
           .toBe(false);
         expect(
           await page.evaluate(() =>
-            (
-              window as unknown as ConvWin
-            ).__convergenceFixture.hasDeliverableListCache('all'),
+            window.__convergenceFixture.hasDeliverableListCache('all'),
           ),
         ).toBe(false);
+
+        // A sibling's real HTTP denial wins even when the original transport returns valid bytes afterwards.
+        await page.goto(convOrigin + '/');
+        await harness.getByText(firstFile, { exact: true }).waitFor();
+        const downloads: string[] = [];
+        page.on('download', (download) =>
+          downloads.push(download.suggestedFilename()),
+        );
+        await page.evaluate(() => {
+          document.addEventListener(
+            'click',
+            (event) => {
+              if (
+                event.target instanceof HTMLAnchorElement &&
+                event.target.download
+              )
+                document.documentElement.dataset.saved = 'true';
+            },
+            true,
+          );
+          window.__convergenceFixture.hold('download');
+        });
+        await harness
+          .getByRole('button', { name: `文件选项 ${firstFile}`, exact: true })
+          .click();
+        await page.getByRole('menuitem', { name: '下载', exact: true }).click();
+        await page.waitForFunction(() =>
+          window.__convergenceFixture.pending('download'),
+        );
+        await denyByHover();
+        await page.evaluate(() =>
+          window.__convergenceFixture.resolve('download'),
+        );
+        await settle();
+        expect(
+          await page.locator('html').getAttribute('data-saved'),
+        ).toBeNull();
+        expect(downloads).toEqual([]);
+
+        await page.goto(
+          `${convOrigin}/?mode=idle&file=${uid(300)}&workspaceId=${uid(2)}`,
+        );
+        await harness.waitFor();
+        await page.evaluate(() => {
+          const f = window.__convergenceFixture;
+          f.holdDeepLink(true);
+          f.holdList(true);
+          f.setMode('files');
+        });
+        await page.waitForFunction(() =>
+          window.__convergenceFixture.pending('deep'),
+        );
+        await denyByHover();
+        await page.evaluate(() =>
+          window.__convergenceFixture.resolveHeldDeepLink(),
+        );
+        await settle();
+        expect(
+          await page.evaluate(() => [
+            window.__convergenceFixture.openedCount(),
+            window.__convergenceFixture.hasDeliverableDetailCache(),
+            window.__convergenceFixture.loginLost(),
+          ]),
+        ).toEqual([0, false, false]);
 
         // 4a. Mounted ?file= deep-link 403 clears warm list + detail cache and shows "无权访问".
         await page.goto(
           `${convOrigin}/?mode=idle&file=${uid(300)}&workspaceId=${uid(2)}`,
         );
-        await page.waitForFunction(
-          () => !!(window as unknown as Partial<ConvWin>).__convergenceFixture,
-        );
+        await page.waitForFunction(() => !!window.__convergenceFixture);
         await page.evaluate(async () => {
-          const f = (window as unknown as ConvWin).__convergenceFixture;
+          const f = window.__convergenceFixture;
           await f.seedDeliverableList();
           await f.seedDeliverableDetail();
           f.holdList(true);
@@ -1816,22 +1888,18 @@ suite(
         await harness.getByText('无权访问', { exact: true }).waitFor();
         expect(
           await page.evaluate(() =>
-            (
-              window as unknown as ConvWin
-            ).__convergenceFixture.hasDeliverableDetailCache(),
+            window.__convergenceFixture.hasDeliverableDetailCache(),
           ),
         ).toBe(false);
         expect(
           await page.evaluate(() =>
-            (
-              window as unknown as ConvWin
-            ).__convergenceFixture.hasDeliverableListCache('all'),
+            window.__convergenceFixture.hasDeliverableListCache('all'),
           ),
         ).toBe(false);
 
         // 4b. Mounted ?file= deep-link mid-flight scope abort suppresses onOpen(file) even if transport resolves.
         await page.evaluate(() => {
-          const f = (window as unknown as ConvWin).__convergenceFixture;
+          const f = window.__convergenceFixture;
           f.resetDoc();
           f.holdList(true);
           f.holdDeepLink(true);
@@ -1839,47 +1907,35 @@ suite(
         });
         await expect
           .poll(() =>
-            page.evaluate(() =>
-              (
-                window as unknown as ConvWin
-              ).__convergenceFixture.clientCallCount(),
-            ),
+            page.evaluate(() => window.__convergenceFixture.clientCallCount()),
           )
           .toBeGreaterThanOrEqual(2);
         await page.evaluate(() => {
-          const f = (window as unknown as ConvWin).__convergenceFixture;
+          const f = window.__convergenceFixture;
           f.denyWorkspace();
           f.resolveHeldDeepLink();
         });
         await harness.getByText('无权访问', { exact: true }).waitFor();
         expect(
-          await page.evaluate(() =>
-            (window as unknown as ConvWin).__convergenceFixture.openedCount(),
-          ),
+          await page.evaluate(() => window.__convergenceFixture.openedCount()),
         ).toBe(0);
 
         // 5. Hidden keep-alive EnterpriseMaterialsPanel receiving preview 403 MUST still purge warm catalog & clear selection.
         await page.goto(convOrigin + '/?mode=idle');
-        await page.waitForFunction(
-          () => !!(window as unknown as Partial<ConvWin>).__convergenceFixture,
-        );
+        await page.waitForFunction(() => !!window.__convergenceFixture);
         await page.evaluate(() => {
-          const f = (window as unknown as ConvWin).__convergenceFixture;
+          const f = window.__convergenceFixture;
           f.resetDoc();
           f.setMode('materials');
         });
         await harness.getByText(firstFile, { exact: true }).waitFor();
         expect(
           await page.evaluate(() =>
-            (
-              window as unknown as ConvWin
-            ).__convergenceFixture.hasMaterialsListCache(),
+            window.__convergenceFixture.hasMaterialsListCache(),
           ),
         ).toBe(true);
         await page.evaluate(() =>
-          (
-            window as unknown as ConvWin
-          ).__convergenceFixture.holdMaterialPreview(true),
+          window.__convergenceFixture.holdMaterialPreview(true),
         );
         await harness.getByText(firstFile, { exact: true }).click();
         await harness
@@ -1887,24 +1943,27 @@ suite(
           .waitFor();
         // Hide the keep-alive materials panel while previewMaterial is still in flight.
         await page.evaluate(() => {
-          const f = (window as unknown as ConvWin).__convergenceFixture;
+          const f = window.__convergenceFixture;
           f.setActive(false);
           f.holdMaterialsList(true);
-          f.rejectHeldMaterialPreview(403);
         });
+        await page.locator('main[data-active="false"]').waitFor();
+        await page.waitForFunction(() =>
+          window.__convergenceFixture.pending('preview'),
+        );
+        await page.evaluate(() =>
+          window.__convergenceFixture.rejectHeldMaterialPreview(403),
+        );
         await expect
           .poll(() =>
             page.evaluate(() =>
-              (
-                window as unknown as ConvWin
-              ).__convergenceFixture.hasMaterialsListCache(),
+              window.__convergenceFixture.hasMaterialsListCache(),
             ),
           )
           .toBe(false);
         // Re-activating materials panel must not show stale detail or stale rows.
-        await page.evaluate(() =>
-          (window as unknown as ConvWin).__convergenceFixture.setActive(true),
-        );
+        await page.evaluate(() => window.__convergenceFixture.setActive(true));
+        await page.locator('main[data-active="true"]').waitFor();
         expect(
           await harness
             .getByRole('button', { name: '‹ 企业资料', exact: true })
@@ -1914,9 +1973,153 @@ suite(
           await harness.getByText(firstFile, { exact: true }).count(),
         ).toBe(0);
 
+        // Keep the quote mounted and active until the sibling preview has denied this revision.
+        await page.goto(convOrigin + '/?mode=materials');
+        await harness.getByText(firstFile, { exact: true }).waitFor();
+        await page.evaluate(() => {
+          const f = window.__convergenceFixture;
+          f.holdMaterialPreview(true);
+          f.hold('quote');
+        });
+        await harness.getByText(firstFile, { exact: true }).click();
+        await page.waitForFunction(() =>
+          window.__convergenceFixture.pending('preview'),
+        );
+        await harness
+          .locator('footer')
+          .getByRole('button', { name: '引用到对话', exact: true })
+          .click();
+        await page.waitForFunction(() =>
+          window.__convergenceFixture.pending('quote'),
+        );
+        await page.evaluate(() => {
+          const f = window.__convergenceFixture;
+          f.holdMaterialsList(true);
+          f.rejectHeldMaterialPreview(404);
+        });
+        await page.waitForFunction(
+          () => !window.__convergenceFixture.hasMaterialsListCache(),
+        );
+        await page.evaluate(() => window.__convergenceFixture.resolve('quote'));
+        await settle();
+        expect(
+          await page.evaluate(() => window.__convergenceFixture.delivered()),
+        ).toBe(0);
+
+        for (const status of [500, 503, 0, 403, 404]) {
+          await page.goto(convOrigin + '/?mode=idle');
+          await harness.waitFor();
+          await page.evaluate((status) => {
+            const f = window.__convergenceFixture;
+            f.previewFailure(status);
+            f.setMode('snapshot');
+          }, status);
+          const denied = status === 403 || status === 404;
+          const notice = denied
+            ? harness.getByText('无权访问', { exact: true })
+            : harness
+                .getByRole('alert')
+                .filter({ hasText: /^预览加载失败\s*重新加载$/ });
+          await notice.waitFor();
+          await settle();
+          expect(
+            await page.evaluate(() =>
+              window.__convergenceFixture.clientCallCount(),
+            ),
+          ).toBe(1);
+          const retry = harness.getByRole('button', {
+            name: '重新加载',
+            exact: true,
+          });
+          expect(await retry.count()).toBe(denied ? 0 : 1);
+          if (!denied) {
+            await page.evaluate(() =>
+              window.__convergenceFixture.previewFailure(null),
+            );
+            await retry.click();
+            await notice.waitFor({ state: 'detached' });
+            expect(await retry.count()).toBe(0);
+            // DSH renders plain text as a numbered CodeBlock. Verify the
+            // complete visible code, independent of syntax highlighting spans.
+            const text = harness.locator('[data-code-block-content] code');
+            await text.waitFor({ state: 'visible' });
+            expect(await text.textContent()).toBe('资料预览正文');
+            expect(
+              await page.evaluate(() =>
+                window.__convergenceFixture.clientCallCount(),
+              ),
+            ).toBe(2);
+          }
+        }
+        await page.goto(convOrigin + '/');
+        await harness.getByText(firstFile, { exact: true }).waitFor();
+        await denyByHover(401);
+        await harness.getByText('无权访问', { exact: true }).waitFor();
+        expect(
+          await page.evaluate(() => window.__convergenceFixture.authStatuses()),
+        ).toEqual([401]);
+
+        // A real dialog options read must clear both live directories and
+        // must remain terminal when the component re-renders.
+        await page.goto(convOrigin + '/?mode=materials');
+        await harness.getByText(firstFile, { exact: true }).waitFor();
+        expect(
+          await page.evaluate(() =>
+            window.__convergenceFixture.hasMaterialsListCache(),
+          ),
+        ).toBe(true);
+        let optionsReads = 0;
+        const optionsResponse = Promise.withResolvers<void>();
+        await page.route(
+          '**/api/v1/d-entry/panels/*/materials/options?*',
+          async (route) => {
+            optionsReads++;
+            await optionsResponse.promise;
+            await route.fulfill({
+              status: 401,
+              json: {},
+              headers: { 'x-allrice-panel-access-loss': 'login' },
+            });
+          },
+        );
+        await page.evaluate(async () => {
+          const f = window.__convergenceFixture;
+          await f.seedDeliverableDetail();
+          f.setMode('publication');
+        });
+        const dialog = page.getByRole('dialog', {
+          name: '添加为企业资料',
+          exact: true,
+        });
+        try {
+          await dialog.waitFor();
+          await expect.poll(() => optionsReads).toBe(1);
+        } finally {
+          optionsResponse.resolve();
+        }
+        await dialog
+          .getByRole('alert')
+          .filter({ hasText: '无权访问' })
+          .waitFor();
+        await settle();
+        expect(
+          await page.evaluate(() => {
+            const f = window.__convergenceFixture;
+            return [
+              f.loginLost(),
+              f.authStatuses(),
+              f.hasMaterialsListCache(),
+              f.hasDeliverableDetailCache(),
+              f.delivered(),
+            ];
+          }),
+        ).toEqual([true, [401], false, false, 0]);
+        expect(optionsReads).toBe(1);
+        await dialog.getByRole('button', { name: '关闭', exact: true }).click();
+
         // 6. Explicitly denied queryScope renders "无权访问" directly in both real mounted panels with 0 reads.
         await page.evaluate(() => {
-          const f = (window as unknown as ConvWin).__convergenceFixture;
+          const f = window.__convergenceFixture;
           f.resetDoc();
           f.setMode('denied-both');
         });
@@ -1936,9 +2139,7 @@ suite(
         ).toBe(0);
         expect(
           await page.evaluate(() =>
-            (
-              window as unknown as ConvWin
-            ).__convergenceFixture.clientCallCount(),
+            window.__convergenceFixture.clientCallCount(),
           ),
         ).toBe(0);
       } finally {

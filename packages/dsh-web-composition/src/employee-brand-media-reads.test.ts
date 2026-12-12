@@ -8,6 +8,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { createEmployeeBrandMediaClient } from './employee-brand-media-client';
 import {
   createBrandMediaReads,
+  deniedArticleGroups,
   type BrandMediaPanel,
 } from './employee-brand-media-reads';
 import { EmployeePluginUnavailableError } from './employee-plugin-carrier-authority';
@@ -383,4 +384,40 @@ it('passes only exact view input and retires a prior uncached read without F0', 
   });
   deliver(Response.json({ view: 'calendar', items: [] }));
   await rejected;
+});
+
+it('retires every filtered list and month, including in-flight reads, after article HTTP 404', async () => {
+  const { reads, fetcher } = fixture().start();
+  const reader = new AbortController().signal;
+  await Promise.all([
+    reads.context(reader),
+    reads.read(draftList, reader),
+    reads.read(calendar, reader),
+  ]);
+  expect(fetcher).toHaveBeenCalledTimes(3);
+  const held = Promise.withResolvers<Response>();
+  let signal!: AbortSignal;
+  fetcher.mockImplementationOnce(async (_, init) => {
+    signal = init!.signal!;
+    return held.promise;
+  });
+  const pending = reads.read({ ...calendar, month: '2027-01' }, reader);
+  const cancelled = expect(pending).rejects.toThrow();
+  await vi.waitFor(() => expect(signal).toBeDefined());
+  fetcher.mockResolvedValueOnce(Response.json({}, { status: 404 }));
+  await expect(
+    reads.read({ view: 'article', articleId: id(9) }, reader),
+  ).rejects.toMatchObject({ status: 404 });
+  await reads.invalidate(deniedArticleGroups, new Set([id(9)]));
+  expect(signal.aborted).toBe(true);
+  held.resolve(Response.json({ view: 'calendar', items: [] }));
+  await cancelled;
+  await reads.context(reader);
+  expect(fetcher).toHaveBeenCalledTimes(5);
+  await Promise.all([
+    reads.read(draftList, reader),
+    reads.read(calendar, reader),
+    reads.read({ ...calendar, month: '2027-01' }, reader),
+  ]);
+  expect(fetcher).toHaveBeenCalledTimes(8);
 });

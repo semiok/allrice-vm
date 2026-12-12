@@ -59,6 +59,7 @@ import { useReferencePublicationOptions } from './use-reference-publication-opti
 import {
   clearDeliverablesScopeOnDenial,
   getWorkbenchErrorStatus,
+  isWorkbenchReadDeniedStatus,
   previewLruForScope,
   useWorkbenchPanelQueryScope,
   WORKBENCH_FILE_DETAIL_RESOURCE,
@@ -71,12 +72,12 @@ import {
 } from './use-workbench-panel-query-scope';
 
 const accessDenied = (error: unknown) =>
-  error instanceof Error &&
-  'status' in error &&
-  ([401, 403, 404].some((status) => status === error.status) ||
-    (error.status === 409 &&
-      'code' in error &&
-      error.code === 'EMPLOYEE_INSTANCE_ARCHIVED'));
+  isWorkbenchReadDeniedStatus(error) ||
+  (error instanceof Error &&
+    'status' in error &&
+    error.status === 409 &&
+    'code' in error &&
+    error.code === 'EMPLOYEE_INSTANCE_ARCHIVED');
 
 class DeliverableDeniedError extends Error {
   status = 403;
@@ -412,7 +413,7 @@ export function WorkspaceFilePreview(props: {
     data,
     `${props.ownerKey}/${props.workspaceId}/${props.objectId}`,
     props.active ?? true,
-    { signal: queryScope.signal },
+    { queryScope },
   );
   const [denied, setDenied] = useState(false);
   const [source, setSource] = useState(false);
@@ -560,6 +561,8 @@ export function WorkspaceFilePreview(props: {
     onAuthStatus: props.onAuthStatus,
   });
   const reference = useWorkbenchFileReference({
+    queryScope,
+    onAuthStatus: props.onAuthStatus,
     workspaceId: props.workspaceId,
     sessionId: props.fileActions?.sessionId ?? null,
     headers: props.tenantHeaders,
@@ -847,6 +850,8 @@ export function WorkspaceFilePreview(props: {
           ) : props.fileActions ? (
             <WorkbenchFileToolbarActions
               {...props.fileActions}
+              queryScope={queryScope}
+              onAuthStatus={props.onAuthStatus}
               objectId={props.objectId}
               fileName={props.title}
               workspaceId={props.workspaceId}

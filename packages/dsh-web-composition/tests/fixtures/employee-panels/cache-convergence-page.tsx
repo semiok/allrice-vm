@@ -8,11 +8,17 @@ import {
 } from '@allrice/ui/workbench';
 import type { WorkbenchDeliverable } from '@allrice/contracts';
 import { createEmployeePanelDataClient } from '../../../../../apps/web/lib/chatflow/employee-panel-data';
-import { WorkbenchFilesPanel } from '../../../../../apps/web/app/chatflow/workbench-files-panel';
+import { createEmployeePanelsHttpClient } from '../../../../../apps/web/lib/chatflow/employee-panel-data-http';
+import { ReferencePublicationDialog } from '../../../../../apps/web/app/chatflow/reference-publication-dialog';
+import { ReferenceSnapshotPreview } from '../../../../../apps/web/app/chatflow/workbench-reference-preview';
+import { WorkbenchEntries } from '../../../../../apps/web/app/chatflow/workbench-modules';
+import {
+  WorkbenchFilesPanel,
+  prefetchEmployeeFiles,
+} from '../../../../../apps/web/app/chatflow/workbench-files-panel';
 import { EnterpriseMaterialsPanel } from '../../../../../apps/web/app/chatflow/enterprise-materials-panel';
 import { WorkbenchDeliverablePreview } from '../../../../../apps/web/app/chatflow/workspace-file-preview';
 import {
-  clearDeliverablesScopeOnDenial,
   deliverablesQueryParams,
   ENTERPRISE_MATERIALS_RESOURCE,
   materialsQueryParams,
@@ -30,37 +36,7 @@ import {
   uid,
 } from './data';
 
-type Mode = 'idle' | 'files' | 'preview' | 'materials' | 'denied-both';
-
-interface ConvergenceController {
-  setMode(mode: Mode): void;
-  setActive(active: boolean): void;
-  holdList(hold: boolean): void;
-  holdDeepLink(hold: boolean): void;
-  resolveHeldDeepLink(): void;
-  rejectDeepLinkStatus(status: number | null): void;
-  rejectDownloadStatus(status: number | null): void;
-  holdMaterialPreview(hold: boolean): void;
-  rejectHeldMaterialPreview(status: number): void;
-  holdMaterialsList(hold: boolean): void;
-  triggerSiblingDeliverablesDenial(): void;
-  denyWorkspace(): void;
-  seedDeliverableDetail(): Promise<void>;
-  seedDeliverableList(): Promise<void>;
-  hasDeliverableListCache(category: 'all' | 'artifact'): boolean;
-  hasDeliverableDetailCache(): boolean;
-  hasMaterialsListCache(): boolean;
-  openedCount(): number;
-  authStatuses(): number[];
-  clientCallCount(): number;
-  resetDoc(): void;
-}
-
-declare global {
-  interface Window {
-    __convergenceFixture: ConvergenceController;
-  }
-}
+import type { ConvergenceMode as Mode } from './employee-panel-data-types';
 
 const sample = createSyntheticPanelsData('list');
 const file0: WorkbenchDeliverable = sample.files.files[0]!;
@@ -110,6 +86,10 @@ function ConvergenceHarness() {
   const state = ((
     window as unknown as {
       __convInternal?: {
+        held: Partial<Record<'download' | 'quote', () => void>>;
+        waitFor?: 'download' | 'quote';
+        failure?: number | null;
+        delivered: number;
         holdList: boolean;
         holdDeepLink: boolean;
         deepLinkRejectStatus: number | null;
@@ -125,6 +105,8 @@ function ConvergenceHarness() {
     }
   ).__convInternal ??= {
     holdList: false,
+    held: {},
+    delivered: 0,
     holdDeepLink: false,
     deepLinkRejectStatus: null,
     downloadRejectStatus: null,
@@ -163,7 +145,7 @@ function ConvergenceHarness() {
         kind: 'text',
         text: '预览正文内容',
         mediaType: 'text/plain',
-        offset: 0,
+        offset: 1,
         lines: 1,
         eof: true,
       }),
@@ -174,7 +156,18 @@ function ConvergenceHarness() {
             status: state.downloadRejectStatus,
           });
         }
+        if (state.waitFor === 'download')
+          await new Promise<void>((resolve) => {
+            state.held.download = resolve;
+          });
         return new Blob(['ok']);
+      },
+      selectMaterial: async ({ revisionId }) => {
+        if (state.waitFor === 'quote')
+          await new Promise<void>((resolve) => {
+            state.held.quote = resolve;
+          });
+        return sample.selection(revisionId);
       },
       queryMaterials: async () => {
         state.calls += 1;
@@ -185,6 +178,9 @@ function ConvergenceHarness() {
       },
       previewMaterial: async () => {
         state.calls += 1;
+        if (state.failure === 0) throw new TypeError('离线');
+        if (state.failure)
+          throw Object.assign(Error('失败'), { status: state.failure });
         if (state.holdMaterialPreview) {
           return new Promise((_resolve, reject) => {
             state.heldMaterialPreviewReject = (status: number) =>
@@ -195,7 +191,7 @@ function ConvergenceHarness() {
           kind: 'text',
           text: '资料预览正文',
           mediaType: 'text/plain',
-          offset: 0,
+          offset: 1,
           lines: 1,
           eof: true,
         };
@@ -203,6 +199,18 @@ function ConvergenceHarness() {
     }),
   );
 
+  const [http] = useState(() =>
+    createEmployeePanelDataClient(
+      createEmployeePanelsHttpClient(
+        {
+          workspaceId: panelsWorkspace,
+          employeeInstanceId: panelsEmployee,
+          threadId: uid(7),
+        },
+        { expectedViewerId: panelsViewer },
+      ),
+    ),
+  );
   const onAuthStatus = (status: number) => {
     state.authStatuses.push(status);
   };
@@ -243,13 +251,30 @@ function ConvergenceHarness() {
     holdMaterialsList(hold) {
       state.holdMaterialsList = hold;
     },
-    triggerSiblingDeliverablesDenial() {
-      clearDeliverablesScopeOnDenial(session.filesScope, {
-        cause: Object.assign(Error('无权访问'), { status: 403 }),
-        excludeListParams: deliverablesQueryParams('all', panelsEmployee, ''),
-        onAuthStatus,
-      });
+    revision: () => session.filesScope.denialRevision,
+    hold(action) {
+      state.waitFor = action;
     },
+    pending(action) {
+      return action === 'deep'
+        ? !!state.heldDeepLinkResolve
+        : action === 'preview'
+          ? !!state.heldMaterialPreviewReject
+          : !!state.held[action];
+    },
+    resolve(action) {
+      state.held[action]!();
+      delete state.held[action];
+      state.waitFor = undefined;
+    },
+    previewFailure(status) {
+      state.failure = status;
+    },
+    delivered: () => state.delivered,
+    loginLost: () =>
+      session.doc.signal.aborted &&
+      session.filesScope.signal.aborted &&
+      session.materialsScope.signal.aborted,
     denyWorkspace() {
       session.doc.denyScope('workspace', { workspaceId: panelsWorkspace });
     },
@@ -305,6 +330,9 @@ function ConvergenceHarness() {
       state.opened = 0;
       state.authStatuses = [];
       state.calls = 0;
+      state.failure = null;
+      state.delivered = 0;
+      state.waitFor = undefined;
       setActive(true);
       setSession((prev) => ({ ...openFreshSession(), key: prev.key + 1 }));
     },
@@ -350,7 +378,61 @@ function ConvergenceHarness() {
   }
 
   return (
-    <main aria-label="缓存收敛夹具" key={session.key}>
+    <main aria-label="缓存收敛夹具" key={session.key} data-active={active}>
+      <WorkbenchEntries
+        counts={{ files: 0, materials: 0, experience: 0, workflow: 0 }}
+        workflow={false}
+        experience={false}
+        open={false}
+        onOpen={() => {}}
+        onToggle={() => {}}
+        onPrefetch={(kind) => {
+          if (kind === 'files')
+            prefetchEmployeeFiles({
+              queryScope: session.filesScope,
+              dataClient: http,
+              workspaceId: panelsWorkspace,
+              viewerId: panelsViewer,
+              onAuthStatus,
+            });
+        }}
+      />
+      {mode === 'publication' && (
+        <ReferencePublicationDialog
+          workspaceId={panelsWorkspace}
+          viewerId={panelsViewer}
+          headers={{}}
+          queryScope={session.filesScope}
+          onAuthStatus={onAuthStatus}
+          dataClient={http}
+          receiptScope={{
+            organizationId: uid(4),
+            employeeInstanceId: panelsEmployee,
+            threadId: uid(7),
+          }}
+          target={{
+            kind: 'file',
+            file: { ...file0, canPublishReference: true },
+          }}
+          onClose={() => setMode('idle')}
+          onSaved={() => {
+            state.delivered++;
+          }}
+        />
+      )}
+      {mode === 'snapshot' && (
+        <ReferenceSnapshotPreview
+          revisionId={sample.references[0]!.revisionId}
+          title="资料"
+          workspaceId={panelsWorkspace}
+          headers={{}}
+          active={active}
+          dataClient={dataClient}
+          queryScope={session.materialsScope}
+          onAuthStatus={onAuthStatus}
+          material={{ purpose: '资料', footer: null }}
+        />
+      )}
       {mode === 'files' && (
         <WorkbenchFilesPanel
           ownerKey={`files-${session.key}`}
@@ -396,7 +478,9 @@ function ConvergenceHarness() {
           active={active}
           dataClient={dataClient}
           queryScope={session.materialsScope}
-          onUse={() => {}}
+          onUse={() => {
+            state.delivered++;
+          }}
           onAuthStatus={onAuthStatus}
         />
       )}

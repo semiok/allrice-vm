@@ -37,6 +37,14 @@
   font: var(--dsw-font-xs-13);
   font-family: var(--ar-font-family-ui);
   font-weight: 400;
+  line-height: normal;
+}
+.uploadButton.uploadButton > span {
+  inline-size: var(--ar-space-5);
+  block-size: var(--ar-space-5);
+}
+.search input[type='search'] {
+  line-height: normal;
 }
 .uploadButton.uploadButton::before {
   display: none;
@@ -109,9 +117,4 @@
   white-space: nowrap;
   text-overflow: ellipsis;
   box-sizing: border-box;
-  border: 1px solid var(--dsw-alias-border-l2);
-  border-radius: 4px;
-  padding: 0 4px;
-  font: var(--ar-font-caption);
-  color: var(--dsw-alias-label-secondary);
 }

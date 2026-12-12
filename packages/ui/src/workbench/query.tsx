@@ -3,12 +3,15 @@
 import {
   QueryClient,
   QueryClientProvider,
-  useInfiniteQuery,
-  useQuery,
+  InfiniteQueryObserver,
+  QueryObserver,
+  notifyManager,
   type InfiniteData,
 } from '@tanstack/react-query';
 import {
   createContext,
+  useEffect,
+  useCallback,
   useContext,
   useMemo,
   useRef,
@@ -1508,6 +1511,26 @@ function createDenialGuardedPlaceholderData(
   };
 }
 
+// TanStack's React hooks retain their first observer for the component lifetime.
+// A panel can survive a document change. Subscribe to a new public observer
+// for each client, while retaining its placeholder history within one client.
+function useObserverSubscription(observer: {
+  subscribe(listener: () => void): () => void;
+  updateResult(): void;
+  getCurrentResult(): unknown;
+}) {
+  const subscribe = useCallback(
+    (notify: () => void) => {
+      const unsubscribe = observer.subscribe(notifyManager.batchCalls(notify));
+      observer.updateResult();
+      return unsubscribe;
+    },
+    [observer],
+  );
+  const snapshot = () => observer.getCurrentResult();
+  useSyncExternalStore(subscribe, snapshot, snapshot);
+}
+
 /** The read contract deliberately uses the admitted scope and the current key. */
 export function useWorkbenchQuery<T, Selected = T>(
   request: WorkbenchRead<T>,
@@ -1580,16 +1603,21 @@ export function useWorkbenchQuery<T, Selected = T>(
   );
   const enabled =
     scopeActive && request.enabled !== false && !generation.signal.aborted;
+  const client = binding.client;
+  const options = client.defaultQueryOptions<T, Error, Selected, T>({
+    ...optionsFor(request, generation, { allowInitialData }),
+    placeholderData,
+    enabled,
+    select,
+  });
+  const observer = useMemo(
+    () => new QueryObserver<T, Error, Selected>(client, options),
+    [client],
+  );
   const { data, error, status, fetchStatus, isPending, isFetching, refetch } =
-    useQuery(
-      {
-        ...optionsFor(request, generation, { allowInitialData }),
-        ...(placeholderData ? { placeholderData } : {}),
-        enabled,
-        select,
-      },
-      binding.client,
-    );
+    observer.getOptimisticResult(options);
+  useEffect(() => observer.setOptions(options), [observer, options]);
+  useObserverSubscription(observer);
   return {
     data: scopeActive ? data : undefined,
     error: scopeActive ? error : null,
@@ -1639,14 +1667,46 @@ export function useWorkbenchInfiniteQuery<TPage, TPageParam = string | null>(
   );
   const enabled =
     scopeActive && request.enabled !== false && !generation.signal.aborted;
-  const result = useInfiniteQuery(
-    {
-      ...infiniteOptionsFor(request, generation),
-      ...(placeholderData ? { placeholderData } : {}),
+  type Pages = InfiniteData<TPage, TPageParam>;
+  const client = binding.client;
+  const input = infiniteOptionsFor(request, generation);
+  // defaultQueryOptions returns the ordinary query function type. Keep the
+  // public infinite observer's page-aware options, including its queryFn.
+  const { queryHash, refetchOnReconnect, throwOnError } =
+    client.defaultQueryOptions<
+      TPage,
+      Error,
+      Pages,
+      Pages,
+      readonly unknown[],
+      TPageParam
+    >({
+      ...input,
+      placeholderData,
       enabled,
-    },
-    binding.client,
+    });
+  const options = {
+    ...input,
+    placeholderData,
+    enabled,
+    queryHash,
+    refetchOnReconnect,
+    throwOnError,
+  };
+  const observer = useMemo(
+    () =>
+      new InfiniteQueryObserver<
+        TPage,
+        Error,
+        Pages,
+        readonly unknown[],
+        TPageParam
+      >(client, options),
+    [client],
   );
+  const result = observer.getOptimisticResult(options);
+  useEffect(() => observer.setOptions(options), [observer, options]);
+  useObserverSubscription(observer);
   return {
     data: scopeActive ? result.data : undefined,
     error: scopeActive ? result.error : null,

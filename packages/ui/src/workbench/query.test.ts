@@ -943,7 +943,7 @@ describe('workbench query authority', () => {
     expect(read).not.toHaveBeenCalled();
   });
 
-  it('increments monotonic denialRevision on revocation ops, supports denyLogin(), and drops keepPreviousData & initialData across revocations', async () => {
+  async function mountQueryRoot() {
     const view = {
       HTMLElement: class {},
       HTMLIFrameElement: class {},
@@ -973,6 +973,80 @@ describe('workbench query authority', () => {
     const { createRoot } = await import('react-dom/client');
     const root = createRoot(container as unknown as Element);
 
+    return root;
+  }
+
+  it('binds both mounted observers to the live client on denied → live → another document', async () => {
+    const root = await mountQueryRoot();
+    const auth = new AbortController();
+    const documents = [1, 2].map(() =>
+      createWorkbenchQueryDocument(identity, auth.signal),
+    );
+    const scopes = documents.map((doc) => doc.openScope(address, auth.signal));
+    const denied = createDeniedWorkbenchQueryScope();
+    let latest: unknown;
+    const reads = vi.fn(async (id: number) => String(id));
+    function Probe({ id }: { id: number }) {
+      const scope = scopes[id] ?? denied;
+      const options = {
+        read: () => reads(id),
+        staleTime: Infinity,
+        keepPreviousData: true,
+      };
+      const detail = useWorkbenchQuery(
+        { ...options, resource: 'detail' },
+        undefined,
+        scope,
+      );
+      const list = useWorkbenchInfiniteQuery(
+        {
+          ...options,
+          resource: 'list',
+          initialPageParam: null,
+          getNextPageParam: () => undefined,
+        },
+        scope,
+      );
+      latest = [detail.data, list.data?.pages[0]];
+      return null;
+    }
+    try {
+      await act(async () => root.render(createElement(Probe, { id: -1 })));
+      expect(reads).not.toHaveBeenCalled();
+      for (const [id, scope] of scopes.entries()) {
+        await act(async () => root.render(createElement(Probe, { id })));
+        expect(scope.getData('detail')).toBe(String(id));
+        expect(scope.getData('list')).toEqual({
+          pages: [String(id)],
+          pageParams: [null],
+        });
+        await act(async () => {
+          await scope.setData('detail', 'new' + id);
+          await scope.setData('list', {
+            pages: ['new' + id],
+            pageParams: [null],
+          });
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        });
+        expect(latest).toEqual(['new' + id, 'new' + id]);
+        await act(async () => {
+          scope.clearData('detail');
+          scope.clearData('list');
+        });
+        expect(latest).toEqual([undefined, undefined]);
+      }
+      expect(reads).toHaveBeenCalledTimes(4);
+      await act(async () => scopes[1]!.denyLogin());
+      expect(latest).toEqual([undefined, undefined]);
+    } finally {
+      await act(async () => root.unmount());
+      auth.abort();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('increments monotonic denialRevision on revocation ops, supports denyLogin(), and drops keepPreviousData & initialData across revocations', async () => {
+    const root = await mountQueryRoot();
     const authority = new AbortController();
     const document = createWorkbenchQueryDocument(identity, authority.signal);
     try {

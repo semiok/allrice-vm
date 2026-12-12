@@ -72,6 +72,7 @@ import {
 import {
   brandMediaInitialCalendar,
   brandMediaReadGroups,
+  deniedArticleGroups,
   createBrandMediaReads,
   type BrandMediaPanel,
   type BrandMediaReadGroup,
@@ -1277,7 +1278,7 @@ function BrandMediaWorkspaceContent({
         return;
       visibleArticle.lifetime.abort();
       // Retire this resource key before any retry can join an older request.
-      refresh(['article'], new Set([visibleArticle.id]));
+      refresh(deniedArticleGroups, new Set([visibleArticle.id]));
       setDeniedArticle({ view: visibleArticle, message: message(cause) });
       setError('');
       setNeedsRevision(false);

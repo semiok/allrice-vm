@@ -1,3 +1,13 @@
+import { createWorkbenchQueryDocument } from '@allrice/ui/workbench';
+import { brandMediaRelease } from '@allrice/contracts';
+import { pluginCarrierFixture } from '../../../../packages/dsh-web-composition/tests/fixtures/employee-plugin-carrier';
+import { createAccountReadLifetime } from '../../../../packages/dsh-web-composition/src/employee-account-read-lifetime';
+import {
+  createBrandMediaReads,
+  prefetchBrandMediaReads,
+  brandMediaInitialCalendar,
+} from '../../../../packages/dsh-web-composition/src/employee-brand-media-reads';
+import { createEmployeeBrandMediaClient } from '../../../../packages/dsh-web-composition/src/employee-brand-media-client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { parseRemoteStreamClientMessage } from '@deepseek-ai/dsh-api-gateway/stream-protocol';
 import { createAccountWorkbenchBrowser } from './account-workbench-browser';
@@ -1389,6 +1399,103 @@ it.each([
 );
 
 describe('BrandMedia account navigation', () => {
+  it('uses the same admitted owner and carrier lease for hover and open, including the initial month', async () => {
+    const f = fixture();
+    const port = f.workbench;
+    const {
+      organizationId,
+      personId,
+      workspaceId,
+      employeeInstanceId,
+      threadId,
+    } = f.first;
+    const doc = createWorkbenchQueryDocument(
+      { organizationId, personId, documentGeneration: 'hover-open' },
+      port.signal,
+    );
+    const lifetime = createAccountReadLifetime(port.signal);
+    const fetcher = vi.fn<typeof fetch>(async (input) =>
+      Response.json(
+        String(input).includes('/context')
+          ? f.result().context
+          : { view: 'calendar', items: [] },
+      ),
+    );
+    const open = vi.fn();
+    const carrier = pluginCarrierFixture(
+      brandMediaRelease.moduleId,
+      undefined,
+      port.brandMediaReadAuthority,
+      {
+        open(selection, grant, signal) {
+          const scope = doc.openScope(
+            {
+              workspaceId,
+              employeeInstanceId,
+              rootId: threadId,
+              moduleId: grant.release.moduleId,
+              moduleRevision: grant.revision,
+            },
+            lifetime(
+              selection.signal,
+              signal,
+              port.queryReadAuthority!(),
+              port.brandMediaReadAuthority!(),
+            ),
+          );
+          open(scope);
+          return { scope, render: (children) => children };
+        },
+        prefetch: (target, queries, signal) =>
+          prefetchBrandMediaReads(
+            createEmployeeBrandMediaClient(target, fetcher),
+            target,
+            queries,
+            signal,
+          ),
+      },
+    );
+    const grant = {
+      release: brandMediaRelease,
+      revision: 1,
+      employee: {
+        revision: 1,
+        versionId: f.result().identity.employeeVersionId,
+      },
+    };
+    try {
+      carrier.owner.set({
+        organizationId,
+        personId,
+        workspaceId,
+        employeeInstanceId,
+        threadId,
+      });
+      carrier.access.set(grant);
+      await carrier.carrier.prefetch!(carrier.moduleId, grant);
+      expect(fetcher).toHaveBeenCalledTimes(2);
+      await carrier.carrier.open(carrier.moduleId);
+      const panel = carrier.panel();
+      expect(open).toHaveBeenCalledTimes(2);
+      expect(panel.queries).toBe(open.mock.calls[0]![0]);
+      const reads = createBrandMediaReads(
+        createEmployeeBrandMediaClient(panel, fetcher),
+        panel,
+      );
+      await reads.context(panel.signal);
+      await reads.read(
+        { view: 'calendar', ...brandMediaInitialCalendar() },
+        panel.signal,
+      );
+      expect(fetcher).toHaveBeenCalledTimes(2);
+      f.socket().close(1006);
+      expect(panel.queries!.signal.aborted).toBe(true);
+    } finally {
+      carrier.lifetime.abort();
+      doc.dispose();
+    }
+  });
+
   it.each(['management', 'reconnect'] as const)(
     'ignores a late %s denial once its physical connection is retired',
     async (source) => {
@@ -1557,6 +1664,7 @@ describe('BrandMedia account navigation', () => {
       await opening;
       f.focus(f.next);
       const authority = f.workbench.brandMediaReadAuthority!();
+      expect(f.workbench.brandMediaReadAuthority!()).toBe(authority);
       const abandoned = restoring
         ? expect(f.open(f.first, authority, false)).rejects.toMatchObject({
             name: 'AbortError',

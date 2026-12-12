@@ -34,6 +34,7 @@ export type BrandMediaMonth = Omit<
 export type BrandMediaReadGroup = 'context' | View['view'];
 export const brandMediaListStaleTimeMs = 15_000;
 
+export const deniedArticleGroups = ['article', 'articles', 'calendar'] as const;
 export const brandMediaReadGroups = [
   'context',
   'calendar',
@@ -262,6 +263,17 @@ export function createBrandMediaReads(client: Client, panel: BrandMediaPanel) {
       if (groups.includes('context')) contextSeed = false;
       if (groups.includes('calendar')) calendarSeed = false;
       if (signal.aborted) return;
+      // Prefetched months and lists from previous mounts need not be in
+      // this reader's local index. Retire all derived keys for this grant.
+      const derived = new Set(
+        groups.filter((group) => group === 'calendar' || group === 'articles'),
+      );
+      if (queries)
+        for (const group of derived)
+          queries.evictResource('brand-media.' + group, {
+            predicate: (params) =>
+              authority.every((value, index) => params[index] === value),
+          });
       const retire: Promise<void>[] = [];
       for (const [key, { group, name, params, articleId }] of resourceKeys) {
         if (
@@ -270,8 +282,10 @@ export function createBrandMediaReads(client: Client, panel: BrandMediaPanel) {
         )
           continue;
         resourceKeys.delete(key);
-        if (queries) retire.push(queries.invalidate(name, ...params));
-        else {
+        if (queries) {
+          if (group !== 'calendar' && group !== 'articles')
+            retire.push(queries.invalidate(name, ...params));
+        } else {
           uncachedReads.get(key)?.abort();
           uncachedReads.delete(key);
         }

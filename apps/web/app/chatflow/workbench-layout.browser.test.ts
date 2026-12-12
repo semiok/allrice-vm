@@ -17637,9 +17637,27 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
               expect(
                 await body.evaluate((n) => getComputedStyle(n).backgroundColor),
               ).toBe('rgb(255, 255, 255)');
+              // CSS Color 4 serializes a mixture as color(srgb ...). Require
+              // the exact original RGBA bytes in both themes, including alpha.
               expect(
-                await body.evaluate((n) => getComputedStyle(n).color),
-              ).toBe('rgb(15, 17, 21)');
+                await body.evaluate((n) => {
+                  const swatch = document
+                    .createElement('canvas')
+                    .getContext('2d')!;
+                  // Check rendered Markdown as well as its paper container.
+                  return [
+                    n,
+                    n.querySelector('h1')!,
+                    n.querySelector('p')!,
+                    n.querySelector('strong')!,
+                  ].map((element) => {
+                    swatch.clearRect(0, 0, 1, 1);
+                    swatch.fillStyle = getComputedStyle(element).color;
+                    swatch.fillRect(0, 0, 1, 1);
+                    return [...swatch.getImageData(0, 0, 1, 1).data];
+                  });
+                }),
+              ).toEqual(Array(4).fill([32, 36, 43, 255]));
             }
             if (kind === 'txt-long') {
               expect(contentBox.height).toBeGreaterThan(areaBox.height);

@@ -1,4 +1,5 @@
 'use client';
+import { useRef } from 'react';
 import type { z } from 'zod';
 import type { ReferenceLibraryOptionsSchema } from '@allrice/contracts';
 import {
@@ -45,6 +46,8 @@ export function useReferencePublicationOptions(props: {
     headers: props.headers,
     dataClient: data,
   });
+  const onAuthStatus = useRef(props.onAuthStatus);
+  onAuthStatus.current = props.onAuthStatus;
   const enabled =
     props.active &&
     !!props.viewerId &&
@@ -70,9 +73,19 @@ export function useReferencePublicationOptions(props: {
           }
           return value.options;
         } catch (cause) {
-          if (!signal.aborted && getWorkbenchErrorStatus(cause) === 401) {
+          const status = getWorkbenchErrorStatus(cause);
+          if (!signal.aborted && status === 401) {
             scope.denyLogin();
-            props.onAuthStatus?.(401);
+            onAuthStatus.current?.(401);
+          } else if (!signal.aborted && (status === 403 || status === 404)) {
+            // The BFF forwards wider access losses to the document owner.
+            // A denial of just the options must not cancel the concurrent
+            // deliverables catalog read (including its own denial response).
+            scope.clearData(
+              PUBLICATION_OPTIONS_RESOURCE,
+              props.workspaceId,
+              props.viewerId ?? '',
+            );
           }
           throw cause;
         }
@@ -81,6 +94,7 @@ export function useReferencePublicationOptions(props: {
     undefined,
     scope,
   );
+  if (scope.signal.aborted) return { error: '无权访问' };
   if (props.supplied?.workspaceId === props.workspaceId) {
     return { options: props.supplied };
   }

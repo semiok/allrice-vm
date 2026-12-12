@@ -93,33 +93,38 @@ export function ReferenceSnapshotPreview(props: {
     [props.revisionId, props.workspaceId],
   );
   const download = useEmployeePanelDownload(data, scope, props.active, {
-    signal: queryScope.signal,
+    queryScope,
   });
   const useScopedDownload = !!props.dataClient || !!props.scopedDownload;
+  const [denial, setDenial] = useState<{
+    owner: WorkbenchQueryScope;
+    key: string;
+  }>();
+  const denied = denial?.owner === queryScope && denial.key === scope;
+  useEffect(() => {
+    setDenial((previous) =>
+      previous?.owner === queryScope && previous.key === scope
+        ? previous
+        : undefined,
+    );
+  }, [queryScope, scope]);
   const onReadFailure = useCallback(
     (cause: unknown, signal: AbortSignal) => {
-      if (!signal.aborted) {
-        if (props.onReadFailure) {
-          previewLru.delete(MATERIAL_PREVIEW_RESOURCE, ...previewParams);
-          props.onReadFailure(cause);
-        } else if (isWorkbenchReadDeniedStatus(cause)) {
-          clearMaterialsScopeOnDenial(queryScope, {
-            cause,
-            onAuthStatus: onAuthStatusRef.current,
-            revisionId: props.revisionId,
-          });
-        } else {
-          previewLru.delete(MATERIAL_PREVIEW_RESOURCE, ...previewParams);
-        }
+      if (signal.aborted) return;
+      if (!isWorkbenchReadDeniedStatus(cause)) {
+        props.onReadFailure?.(cause);
+        return;
       }
+      setDenial({ owner: queryScope, key: scope });
+      if (props.onReadFailure) props.onReadFailure(cause);
+      else
+        clearMaterialsScopeOnDenial(queryScope, {
+          cause,
+          onAuthStatus: onAuthStatusRef.current,
+          revisionId: props.revisionId,
+        });
     },
-    [
-      props.onReadFailure,
-      props.revisionId,
-      previewLru,
-      previewParams,
-      queryScope,
-    ],
+    [props.onReadFailure, props.revisionId, scope, queryScope],
   );
   const readPage = useCallback(
     (page: { source: true; offset?: number }, signal: AbortSignal) =>
@@ -152,7 +157,7 @@ export function ReferenceSnapshotPreview(props: {
       params: previewParams,
       staleTime: WORKBENCH_PREVIEW_STALE_MS,
       gcTime: WORKBENCH_PREVIEW_GC_MS,
-      enabled: props.active,
+      enabled: props.active && !denied,
       async read(signal) {
         try {
           const raw = props.dataClient
@@ -184,9 +189,8 @@ export function ReferenceSnapshotPreview(props: {
   }, [previewQuery.data, queryScope, previewLru, previewParams]);
 
   const reloadPreview = useCallback(() => {
-    previewLru.delete(MATERIAL_PREVIEW_RESOURCE, ...previewParams);
     void previewQuery.refetch().catch(() => {});
-  }, [previewLru, previewParams, previewQuery.refetch]);
+  }, [previewQuery.refetch]);
 
   const preview = previewQuery.data ?? null;
   const error = previewQuery.error
@@ -195,7 +199,7 @@ export function ReferenceSnapshotPreview(props: {
       : '此资料版本暂不可用。'
     : '';
 
-  if (scopeAborted) return <p className={detail.empty}>无权访问</p>;
+  if (scopeAborted || denied) return <p className={detail.empty}>无权访问</p>;
 
   const nativeViewport = hasNativeViewport(preview) && !source;
   const pdfFooter = !!props.material && preview?.kind === 'pdf' && !source;

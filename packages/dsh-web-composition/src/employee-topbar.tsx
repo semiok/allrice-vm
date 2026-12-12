@@ -146,6 +146,8 @@ const SCROLL_TO_BOTTOM_SHOW_PX = 80;
 const SCROLL_TO_BOTTOM_HIDE_PX = 40;
 const SCROLL_TO_BOTTOM_GAP_PX = 12;
 const SCROLL_TO_BOTTOM_SIZE_PX = 36;
+const nativeTailAction =
+  'button[aria-label="回到底部"],button[aria-label="Back to bottom"]';
 
 function bindMobileViewportSync(): () => void {
   if (typeof window === 'undefined' || typeof document === 'undefined') {
@@ -165,19 +167,22 @@ function bindMobileViewportSync(): () => void {
     if (Math.abs(scale - 1) > 0.02) {
       delete root.dataset.arViewportShrunk;
       root.style.removeProperty('--ar-viewport-height');
+      root.style.removeProperty('--ar-viewport-top');
       return;
     }
-    const visualHeight = Math.round(vv.height);
+    const visualHeight = vv.height;
     const layoutHeight = window.innerHeight;
     if (
       visualHeight > 0 &&
       (layoutHeight - visualHeight > 1 || vv.offsetTop > 0)
     ) {
       root.dataset.arViewportShrunk = '';
+      root.style.setProperty('--ar-viewport-top', `${vv.offsetTop}px`);
       root.style.setProperty('--ar-viewport-height', `${visualHeight}px`);
     } else {
       delete root.dataset.arViewportShrunk;
       root.style.removeProperty('--ar-viewport-height');
+      root.style.removeProperty('--ar-viewport-top');
     }
     if (vv.offsetTop > 0 || window.scrollY > 0) {
       window.scrollTo(0, 0);
@@ -215,6 +220,7 @@ function bindMobileViewportSync(): () => void {
     document.removeEventListener('focusout', onFocusTransition);
     delete root.dataset.arViewportShrunk;
     root.style.removeProperty('--ar-viewport-height');
+    root.style.removeProperty('--ar-viewport-top');
   };
 }
 
@@ -291,15 +297,11 @@ function createScrollToBottomController(): {
       };
     },
     scrollToBottom() {
-      if (!currentScroller) return;
-      const reduceMotion =
-        typeof window !== 'undefined' &&
-        typeof window.matchMedia === 'function' &&
-        window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-      currentScroller.scrollTo({
-        top: currentScroller.scrollHeight,
-        behavior: reduceMotion ? 'auto' : 'smooth',
-      });
+      // Activate the mounted DSH action. It owns pending follow, history
+      // cancellation and followTail, including subsequent streamed rows.
+      findActiveConversation()
+        ?.scroller.querySelector<HTMLButtonElement>(nativeTailAction)
+        ?.click();
     },
   };
 
@@ -372,7 +374,7 @@ function createScrollToBottomController(): {
         visible = true;
       }
 
-      if (!visible) {
+      if (!visible || !currentScroller.querySelector(nativeTailAction)) {
         publish({ ...snapshot, visible: false });
         return;
       }

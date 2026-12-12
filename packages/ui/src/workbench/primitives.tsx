@@ -111,14 +111,16 @@ export function Switch({
 type Tone = 'neutral' | 'danger';
 
 export function Badge({
+  variant,
   tone = 'neutral',
   className,
   ...props
-}: ComponentPropsWithRef<'span'> & { tone?: Tone }) {
+}: ComponentPropsWithRef<'span'> & { tone?: Tone; variant?: 'outline' }) {
   return (
     <span
       {...props}
       data-slot="workbench-badge"
+      data-variant={variant}
       data-tone={tone}
       className={classes(styles.badge, className)}
     />

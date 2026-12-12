@@ -81,6 +81,64 @@ function message(error: unknown) {
   return error instanceof Error ? error.message : '操作未完成，请重试。';
 }
 
+export function prefetchEmployeeFiles(
+  files: Pick<
+    Parameters<typeof WorkbenchFilesPanel>[0],
+    | 'queryScope'
+    | 'dataClient'
+    | 'workspaceId'
+    | 'currentEmployee'
+    | 'viewerId'
+    | 'onAuthStatus'
+  >,
+) {
+  const { queryScope, dataClient, workspaceId, currentEmployee, viewerId } =
+    files;
+  if (!queryScope || queryScope.signal.aborted || !dataClient || !viewerId)
+    return;
+  const employeeId = currentEmployee?.id ?? '';
+  const params = deliverablesQueryParams('all', employeeId, '');
+  void queryScope
+    .prefetchInfinite<
+      Awaited<ReturnType<typeof dataClient.listDeliverables>>,
+      string | null
+    >({
+      resource: WORKBENCH_FILES_RESOURCE,
+      params,
+      initialPageParam: null,
+      getNextPageParam: (lastPage) => lastPage.nextCursor ?? undefined,
+      staleTime: WORKBENCH_LIST_STALE_MS,
+      gcTime: WORKBENCH_LIST_GC_MS,
+      async read(pageParam, signal) {
+        try {
+          const value = await dataClient.listDeliverables(
+            {
+              workspaceId,
+              category: 'all',
+              ...(employeeId ? { employeeInstanceId: employeeId } : {}),
+              query: '',
+              ...(pageParam ? { cursor: pageParam } : {}),
+            },
+            signal,
+          );
+          if (value.viewerId && viewerId && value.viewerId !== viewerId) {
+            throw Error('文件加载失败，请重新加载。');
+          }
+          return value;
+        } catch (cause) {
+          if (!signal.aborted && isWorkbenchReadDeniedStatus(cause)) {
+            clearDeliverablesScopeOnDenial(queryScope, {
+              cause,
+              onAuthStatus: files.onAuthStatus,
+              excludeListParams: params,
+            });
+          }
+          throw cause;
+        }
+      },
+    })
+    .catch(() => {});
+}
 export function WorkbenchFilesPanel(props: {
   workspaceId: string;
   ownerKey: string;
@@ -121,13 +179,15 @@ export function WorkbenchFilesPanel(props: {
     () => queryScope.signal.aborted,
     () => queryScope.signal.aborted,
   );
+  const onOpenRef = useRef(props.onOpen);
+  onOpenRef.current = props.onOpen;
   const onAuthStatusRef = useRef(props.onAuthStatus);
   onAuthStatusRef.current = props.onAuthStatus;
   const download = useEmployeePanelDownload(
     data,
     props.ownerKey,
     props.active,
-    { signal: queryScope.signal },
+    { queryScope },
   );
   const publicationOptions = useReferencePublicationOptions({
     ...props,
@@ -356,7 +416,7 @@ export function WorkbenchFilesPanel(props: {
       deliverablesQuery.isFetchingNextPage ||
       (!catalog && deliverablesQuery.isPending));
 
-  const referenceActions = useWorkbenchFileReference(props);
+  const referenceActions = useWorkbenchFileReference({ ...props, queryScope });
   const favorite = useWorkbenchFileFavorite({
     ...props,
     queryScope,
@@ -439,6 +499,9 @@ export function WorkbenchFilesPanel(props: {
       controller.signal,
       queryScope.signal,
     ]);
+    const revision = queryScope.denialRevision;
+    const current = () =>
+      !requestSignal.aborted && queryScope.denialRevision === revision;
     setLinkStatus(null);
     if (url.searchParams.get('workspaceId') !== props.workspaceId) {
       setLinkStatus({ scope: props.ownerKey, denied: true, error: '' });
@@ -449,8 +512,8 @@ export function WorkbenchFilesPanel(props: {
         { workspaceId: props.workspaceId, objectId: id.data },
         requestSignal,
       )
-      .then((value) => {
-        if (controller.signal.aborted || queryScope.signal.aborted) return;
+      .then(async (value) => {
+        if (!current()) return;
         if (
           value.viewerId &&
           props.viewerId &&
@@ -465,7 +528,7 @@ export function WorkbenchFilesPanel(props: {
           setLinkStatus({ scope: props.ownerKey, denied: true, error: '' });
           return;
         }
-        void queryScope
+        await queryScope
           .setData<DeliverableDetailCacheEntry>(
             WORKBENCH_FILE_DETAIL_RESOURCE,
             {
@@ -476,8 +539,7 @@ export function WorkbenchFilesPanel(props: {
             file.objectId,
           )
           .catch(() => {});
-        if (controller.signal.aborted || queryScope.signal.aborted) return;
-        props.onOpen(file);
+        if (current()) onOpenRef.current(file);
       })
       .catch((cause) => {
         if (controller.signal.aborted || queryScope.signal.aborted) return;
@@ -500,7 +562,7 @@ export function WorkbenchFilesPanel(props: {
     props.active,
     props.ownerKey,
     props.workspaceId,
-    props.headers,
+    props.viewerId,
     linkRevision,
     data,
     queryScope,
@@ -522,7 +584,7 @@ export function WorkbenchFilesPanel(props: {
           )
           .catch(() => {});
       }
-      props.onOpen(file);
+      if (!queryScope.signal.aborted) props.onOpen(file);
     },
     [queryScope, catalog, props.onOpen],
   );
@@ -604,9 +666,13 @@ export function WorkbenchFilesPanel(props: {
           }
         }}
       >
-        <TabsList className={css.tabsList} aria-label="文件类型">
+        <TabsList
+          variant="underline"
+          className={css.tabsList}
+          aria-label="文件类型"
+        >
           {fileCategories.map(([id, label]) => (
-            <TabsTrigger key={id} value={id} className={css.tabTrigger}>
+            <TabsTrigger key={id} value={id}>
               {label}
             </TabsTrigger>
           ))}
@@ -646,11 +712,12 @@ export function WorkbenchFilesPanel(props: {
                 )}
                 <div
                   className={nativeFiles.body}
+                  data-file-list-scroll=""
                   ref={list}
                   aria-busy={loading}
                   onScroll={() => {
                     const node = list.current;
-                    if (!node) return;
+                    if (!node || !props.active) return;
                     savedScrollTop.current = node.scrollTop;
                     if (
                       props.active &&

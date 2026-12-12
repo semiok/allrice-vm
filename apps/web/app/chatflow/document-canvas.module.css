@@ -87,19 +87,30 @@
   height: auto;
 }
 
+.previewMarkdown > section,
+.previewSpreadsheet > div > [data-excel-preview] {
+  /* Keep the fixed white paper's original sRGB ink (#20242b) in either theme. */
+  color: color-mix(
+    in hsl,
+    var(--dsw-static-neutral-bluish-1000) 83%,
+    var(--dsw-static-neutral-bluish-600)
+  );
+}
+
 .previewMarkdown > section {
   width: 100%;
   max-width: 760px;
   padding: 28px 36px;
   background: var(--dsw-static-neutral-00);
-  color: var(--dsw-static-neutral-bluish-1000);
   color-scheme: light;
   box-shadow: var(--dsw-shadow-lv1);
   outline: 1px solid var(--dsw-alias-border-l2);
 }
 
-.previewSpreadsheet > div > [data-excel-preview] {
-  color: var(--dsw-static-neutral-900);
+/* The Markdown body sets its own theme ink. Inherit the paper ink without
+   changing the theme of links, controls or the surrounding application. */
+.previewMarkdown > section > div {
+  color: inherit;
 }
 
 .previewMarkdown > section h1 {
