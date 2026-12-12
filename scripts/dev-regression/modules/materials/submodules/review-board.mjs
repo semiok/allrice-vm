@@ -138,9 +138,13 @@ export async function run(ctx) {
       'HTTP 200',
       `HTTP ${listRes.status}`,
     );
-    const bundles = Array.isArray(listRes.json?.bundles)
-      ? listRes.json.bundles
-      : [];
+    ctx.assert.ok(
+      Array.isArray(listRes.json?.bundles),
+      'GET science bundles for v1->v2 check must return bundles[] array',
+      '{ bundles: [] }',
+      JSON.stringify(listRes.json),
+    );
+    const bundles = listRes.json.bundles;
     let verifiedMultiVersionSeries = 0;
     for (const bundle of bundles) {
       if (bundle.latestVersion >= 2 && bundle.seriesId) {
@@ -166,6 +170,11 @@ export async function run(ctx) {
         );
         verifiedMultiVersionSeries += 1;
       }
+    }
+    if (verifiedMultiVersionSeries === 0) {
+      t.skip(
+        `No multi-version (v2+) science bundle series seeded (${bundles.length} bundle(s)); skipping v1->v2 chain check instead of vacuous pass`,
+      );
     }
     t.note(
       `PR-2 v1->v2 revision chain verified (${bundles.length} bundle(s), ${verifiedMultiVersionSeries} multi-version series checked)`,

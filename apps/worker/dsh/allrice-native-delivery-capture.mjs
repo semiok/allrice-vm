@@ -233,12 +233,14 @@ export function observeNativeDeliveries(
   );
   const executing = new Map();
   const pending = new Map();
+  const unavailableMessage =
+    '交付未能保存到个人交付成果，文件仍在工作区。请重试交付。';
   const unavailable = () => ({
     kind: 'block',
     feedback: [
       {
         type: 'text',
-        text: '交付未能保存到个人交付成果，文件仍在工作区。请重试交付。',
+        text: unavailableMessage,
       },
     ],
   });
@@ -248,9 +250,11 @@ export function observeNativeDeliveries(
     unwrap(scope.sessions.get(session.id)) === session;
 
   scope.on('tools/execute', async (exec, next) => {
-    if (exec.name !== 'present' || !exec.agent) return next();
+    if (exec.name !== 'present') return next();
+    if (!exec.agent) throw Error(unavailableMessage);
     const session = unwrap(exec.agent.session);
-    if (executing.size + pending.size >= 4 || !isLive(session)) return next();
+    if (!session || executing.size + pending.size >= 4 || !isLive(session))
+      throw Error(unavailableMessage);
     const signal = globalThis.AbortSignal.any([lifetime, exec.signal]);
     const attempt = attempts.get(session);
     const callSequence = attempt?.calls.get(exec.callId);
@@ -259,7 +263,7 @@ export function observeNativeDeliveries(
       exec.parent !== undefined ||
       unwrap(scope.agents.get(session.id)) !== unwrap(exec.agent)
     )
-      return next();
+      throw Error(unavailableMessage);
     attempt.calls.delete(exec.callId);
     executing.set(exec.token, null);
     const forget = () => executing.delete(exec.token);
@@ -295,20 +299,21 @@ export function observeNativeDeliveries(
         });
       } else {
         executing.delete(exec.token);
+        signal.removeEventListener('abort', forget);
       }
       return result;
     } catch (error) {
       executing.delete(exec.token);
+      signal.removeEventListener('abort', forget);
       if (signal.aborted) throw error;
       // The registry applies the post-execution policy to the result.
-      throw Error(
-        '交付文件无法固定到个人交付成果，请检查工作区内的文件并重试。',
-      );
+      throw Error(unavailableMessage);
     }
   });
 
   scope.on('tools/post-execute', async (exec, result, next) => {
-    if (exec.name !== 'present' || !exec.agent) return next();
+    if (exec.name !== 'present') return next();
+    if (!exec.agent) return result.isError ? next() : unavailable();
     const found = executing.get(exec.token);
     executing.delete(exec.token);
     found?.signal.removeEventListener('abort', found.forget);

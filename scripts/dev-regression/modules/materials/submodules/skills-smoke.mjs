@@ -136,21 +136,44 @@ export async function run(ctx) {
         200,
         'GET /api/v1/me/industry-packs must return 200',
       );
-      const sciencePack = (mePacks.json?.packs ?? []).find(
+      ctx.assert.ok(
+        Array.isArray(mePacks.json?.packs),
+        'GET /api/v1/me/industry-packs must return a packs[] array',
+        '{ packs: [...] }',
+        JSON.stringify(mePacks.json),
+      );
+      const sciencePack = mePacks.json.packs.find(
         (p) => p.packId === 'allrice.materials-science',
       );
-      if (sciencePack && Array.isArray(sciencePack.catalog?.skills)) {
-        const apiSkillNames = new Set(
-          sciencePack.catalog.skills.map((s) => s.name),
-        );
-        for (const expectedName of EXPECTED_PHASE1_SKILL_NAMES) {
+      if (!sciencePack) {
+        if (ctx.shared?.materialsPackEnabled) {
           ctx.assert.ok(
-            apiSkillNames.has(expectedName),
-            `/api/v1/me/industry-packs catalog missing "${expectedName}"`,
-            expectedName,
-            JSON.stringify([...apiSkillNames]),
+            false,
+            '/api/v1/me/industry-packs missing allrice.materials-science even though pack is enabled on regression org',
+            'packId=allrice.materials-science',
+            JSON.stringify(mePacks.json.packs),
           );
         }
+        t.skip(
+          'Repo pack-manifest.json verified (10/10 skills), but allrice.materials-science is not enabled on regression org in standalone run; skipping live /api/v1/me/industry-packs catalog parity check instead of vacuous pass',
+        );
+      }
+      ctx.assert.ok(
+        Array.isArray(sciencePack.catalog?.skills),
+        '/api/v1/me/industry-packs allrice.materials-science entry must expose catalog.skills[]',
+        'Array of 10 phase-1 skills',
+        JSON.stringify(sciencePack.catalog ?? null),
+      );
+      const apiSkillNames = new Set(
+        sciencePack.catalog.skills.map((s) => s.name),
+      );
+      for (const expectedName of EXPECTED_PHASE1_SKILL_NAMES) {
+        ctx.assert.ok(
+          apiSkillNames.has(expectedName),
+          `/api/v1/me/industry-packs catalog missing "${expectedName}"`,
+          expectedName,
+          JSON.stringify([...apiSkillNames]),
+        );
       }
     }
     t.note(

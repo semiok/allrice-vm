@@ -15,6 +15,7 @@ import {
   requireDEntryNativeIdentity,
   skillBytesChecksum,
   subscribeDEntrySkillChanges,
+  withQueuedDatabaseRead,
 } from '@allrice/database';
 import {
   PRINCIPAL_SKILL_FRAME_MAX_BYTES,
@@ -188,16 +189,18 @@ export function nativeWebSkillSource(
     const industryNames = new Set<string>();
     if (account) {
       signal.throwIfAborted();
-      const packState = await readEmployeeMaterialsSciencePackState(
-        {
-          organizationId: identity.organizationId,
-          workspaceId: identity.workspaceId,
-          ownerId: identity.personId,
-          employeeInstanceId: identity.employeeInstanceId,
-        },
-        undefined,
-        false,
-        signal,
+      const packState = await withQueuedDatabaseRead(signal, () =>
+        readEmployeeMaterialsSciencePackState(
+          {
+            organizationId: identity.organizationId,
+            workspaceId: identity.workspaceId,
+            ownerId: identity.personId,
+            employeeInstanceId: identity.employeeInstanceId,
+          },
+          undefined,
+          false,
+          signal,
+        ),
       );
       signal.throwIfAborted();
       if (packState.enabled) {

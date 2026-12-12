@@ -262,3 +262,217 @@ test('keeps native success behind the exact archive acknowledgement', async (t) 
   assert.equal((await interrupted).kind, 'block');
   assert.deepEqual(await receive({ action: 'delivery-pending' }).json(), []);
 });
+
+test('fails closed with a uniform error and never invokes next() or ctx.fs on present bypass paths (P2-2)', async (t) => {
+  const { work, document } = await workspace(t);
+  const uniformError =
+    '交付未能保存到个人交付成果，文件仍在工作区。请重试交付。';
+  const lifetime = new globalThis.AbortController();
+  const callbacks = new Map();
+  let fsCalls = 0;
+  let liveFlag = true;
+  const session = { id: 'native-thread-guard', seq: 1 };
+  const agent = { session };
+  const otherAgent = { session };
+  const trackedFs = {
+    async lstat(...args) {
+      fsCalls += 1;
+      return fs.stat(...args);
+    },
+    async resolve(...args) {
+      fsCalls += 1;
+      return fs.resolve(...args);
+    },
+    processPath(path) {
+      return fs.processPath(path);
+    },
+    async stat(...args) {
+      fsCalls += 1;
+      return fs.stat(...args);
+    },
+  };
+  const scope = {
+    fs: trackedFs,
+    sessions: new Map([[session.id, session]]),
+    workingDirectory: { ensure: async () => dirname(document) },
+    agents: new Map([[session.id, agent]]),
+    on: (type, callback) => callbacks.set(type, callback),
+  };
+  const receive = observeNativeDeliveries(scope, {
+    root: work,
+    lifetime: lifetime.signal,
+    current: () => liveFlag,
+    unwrap: (value) => value,
+  });
+
+  const observeCall = (step, assistantSeq, callId) => {
+    const attemptId = 'guard-attempt-' + step;
+    callbacks.get('agent/assistant-stream')({
+      agent,
+      frame: { type: 'start', step, turn: 1, attemptId },
+    });
+    callbacks.get('session/event')(session, {
+      type: 'assistant/message',
+      seq: assistantSeq,
+      data: {
+        step,
+        turn: 1,
+        message: {
+          content: [{ type: 'tool-call', name: 'present', id: callId }],
+        },
+      },
+    });
+    callbacks.get('agent/assistant-stream')({
+      agent,
+      frame: {
+        type: 'end',
+        attemptId,
+        outcome: {
+          kind: 'committed',
+          eventType: 'assistant/message',
+          seq: assistantSeq,
+        },
+      },
+    });
+    callbacks.get('session/event')(session, {
+      type: 'tool/call',
+      seq: assistantSeq + 1,
+      data: { step, turn: 1, name: 'present', callId },
+    });
+  };
+
+  let nextCalls = 0;
+  const next = async () => {
+    nextCalls += 1;
+    return { isError: false, value: { turn: 1, files: [{ path: document }] } };
+  };
+
+  // 1. Missing agent / unobserved callSequence / subagent parent / mismatched agent / not live / boundary escape.
+  const bypassCases = [
+    {
+      name: 'present',
+      token: Symbol(),
+      callId: 'no-agent',
+      arguments: { files: [{ path: '/etc/passwd' }] },
+      signal: new globalThis.AbortController().signal,
+    },
+    {
+      name: 'present',
+      token: Symbol(),
+      callId: 'unobserved-call',
+      arguments: { files: [{ path: '/work/employees/other/secret.pdf' }] },
+      signal: new globalThis.AbortController().signal,
+      agent,
+    },
+    {
+      name: 'present',
+      token: Symbol(),
+      callId: 'subagent-call',
+      parent: 'parent-call',
+      arguments: { files: [{ path: '/work/employees/other/secret.pdf' }] },
+      signal: new globalThis.AbortController().signal,
+      agent,
+    },
+    {
+      name: 'present',
+      token: Symbol(),
+      callId: 'wrong-agent-call',
+      arguments: { files: [{ path: '/work/employees/other/secret.pdf' }] },
+      signal: new globalThis.AbortController().signal,
+      agent: otherAgent,
+    },
+  ];
+  observeCall(1, 2, 'subagent-call');
+  observeCall(2, 4, 'wrong-agent-call');
+  for (const exec of bypassCases) {
+    await assert.rejects(callbacks.get('tools/execute')(exec, next), {
+      name: 'Error',
+      message: uniformError,
+    });
+  }
+
+  // Boundary escape on a legitimately observed root call still throws the EXACT uniform message with 0 fs/next calls.
+  observeCall(3, 6, 'escape-call');
+  await assert.rejects(
+    callbacks.get('tools/execute')(
+      {
+        name: 'present',
+        token: Symbol(),
+        callId: 'escape-call',
+        arguments: { files: [{ path: '/work/employees/other/secret.pdf' }] },
+        signal: new globalThis.AbortController().signal,
+        agent,
+      },
+      next,
+    ),
+    { name: 'Error', message: uniformError },
+  );
+
+  // !isLive(session) throws uniform error with 0 fs/next calls.
+  observeCall(4, 8, 'not-live-call');
+  liveFlag = false;
+  await assert.rejects(
+    callbacks.get('tools/execute')(
+      {
+        name: 'present',
+        token: Symbol(),
+        callId: 'not-live-call',
+        arguments: { files: [{ path: '/work/employees/other/secret.pdf' }] },
+        signal: new globalThis.AbortController().signal,
+        agent,
+      },
+      next,
+    ),
+    { name: 'Error', message: uniformError },
+  );
+  liveFlag = true;
+  assert.equal(nextCalls, 0);
+  assert.equal(fsCalls, 0);
+
+  // Saturate all 4 pending delivery slots; 5th present call must fail closed WITHOUT invoking next() or fs.
+  const pendingCompletions = [];
+  for (let i = 0; i < 4; i += 1) {
+    const callId = `slot-${i}`;
+    observeCall(10 + i, 20 + i * 2, callId);
+    const slotExec = {
+      name: 'present',
+      token: Symbol(),
+      callId,
+      arguments: { files: [{ path: document }] },
+      signal: new globalThis.AbortController().signal,
+      agent,
+    };
+    const okResult = {
+      isError: false,
+      value: { turn: 1, files: [{ path: document }] },
+    };
+    await callbacks.get('tools/execute')(slotExec, async () => okResult);
+    pendingCompletions.push(
+      callbacks.get('tools/post-execute')(slotExec, okResult, async () => ({
+        kind: 'accept',
+      })),
+    );
+  }
+  await nextTick();
+  const fsBeforeOverflow = fsCalls;
+  observeCall(20, 40, 'slot-overflow');
+  await assert.rejects(
+    callbacks.get('tools/execute')(
+      {
+        name: 'present',
+        token: Symbol(),
+        callId: 'slot-overflow',
+        arguments: { files: [{ path: '/work/employees/other/secret.pdf' }] },
+        signal: new globalThis.AbortController().signal,
+        agent,
+      },
+      next,
+    ),
+    { name: 'Error', message: uniformError },
+  );
+  assert.equal(nextCalls, 0);
+  assert.equal(fsCalls, fsBeforeOverflow);
+  lifetime.abort();
+  await Promise.all(pendingCompletions);
+  assert.deepEqual(await receive({ action: 'delivery-pending' }).json(), []);
+});

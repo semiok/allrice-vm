@@ -46,14 +46,27 @@ export async function run(ctx) {
       `HTTP ${res.status}`,
     );
 
-    const draftReceipts = Array.isArray(res.json?.draftReceipts)
-      ? res.json.draftReceipts
-      : [];
-    const bundles = Array.isArray(res.json?.bundles) ? res.json.bundles : [];
+    ctx.assert.ok(
+      Array.isArray(res.json?.bundles) &&
+        Array.isArray(res.json?.draftReceipts),
+      'GET science bundles must return bundles[] and draftReceipts[] arrays',
+      '{ bundles: [], draftReceipts: [] }',
+      JSON.stringify(res.json),
+    );
+    const draftReceipts = res.json.draftReceipts;
+    const bundles = res.json.bundles;
     const overrideBase = `/api/v1/d-entry/employees/${encodeURIComponent(instanceId)}/science/receipts`;
+    let blockedChecked = 0;
+    let warnChecked = 0;
 
     const blocked = draftReceipts.find((r) => r.citationVerdict === 'blocked');
-    if (blocked?.receiptId && blocked?.candidateDigest) {
+    if (blocked) {
+      ctx.assert.ok(
+        Boolean(blocked.receiptId && blocked.candidateDigest),
+        'Blocked draft receipt must include receiptId and candidateDigest',
+        '{ receiptId, candidateDigest }',
+        JSON.stringify(blocked),
+      );
       const blockedWarningIds = extractWarningIds(blocked);
       const overrideBlocked = await ctx.sandbox.apiFetch(
         `${overrideBase}/${encodeURIComponent(blocked.receiptId)}/override`,
@@ -79,10 +92,17 @@ export async function run(ctx) {
         'HTTP 403 or 409',
         `HTTP ${overrideBlocked.status}`,
       );
+      blockedChecked += 1;
     }
 
     const warn = draftReceipts.find((r) => r.citationVerdict === 'warn');
-    if (warn?.receiptId && warn?.candidateDigest) {
+    if (warn) {
+      ctx.assert.ok(
+        Boolean(warn.receiptId && warn.candidateDigest),
+        'Warn draft receipt must include receiptId and candidateDigest',
+        '{ receiptId, candidateDigest }',
+        JSON.stringify(warn),
+      );
       const warnIds = extractWarningIds(warn);
       ctx.assert.ok(
         warnIds.length > 0,
@@ -108,9 +128,15 @@ export async function run(ctx) {
         400,
         'Warn override with < 5 chars reason must be rejected with HTTP 400',
       );
+      warnChecked += 1;
+    }
+    if (blockedChecked === 0 && warnChecked === 0) {
+      t.skip(
+        `No blocked or warn draft receipts seeded (${bundles.length} bundle(s), ${draftReceipts.length} draft receipt(s)); skipping L1 citation override gate checks instead of vacuous pass`,
+      );
     }
     t.note(
-      `PR-2 L1 citation gate verified (${bundles.length} bundle(s), ${draftReceipts.length} draft receipt(s))`,
+      `PR-2 L1 citation gate verified (${bundles.length} bundle(s), ${draftReceipts.length} draft receipt(s), blockedChecked=${blockedChecked}, warnChecked=${warnChecked})`,
     );
   });
 

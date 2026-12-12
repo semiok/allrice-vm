@@ -61,6 +61,7 @@ export interface IndustrySkillEntry {
   readonly content: string;
 }
 
+let cachedDefaultCanonicalPackRoot: Promise<string> | undefined;
 const cachedSkillsByRoot = new Map<
   string,
   Promise<readonly IndustrySkillEntry[]>
@@ -68,6 +69,7 @@ const cachedSkillsByRoot = new Map<
 
 /** Clears the in-process verified industry skill cache (intended for tests). */
 export function clearMaterialsSciencePackSkillsCache(): void {
+  cachedDefaultCanonicalPackRoot = undefined;
   cachedSkillsByRoot.clear();
 }
 
@@ -328,6 +330,29 @@ async function loadVerifiedSkills(
   return Object.freeze(entries);
 }
 
+async function resolveVerifiedDefaultPackRoot(
+  signal: AbortSignal,
+): Promise<string> {
+  signal.throwIfAborted();
+  let pending = cachedDefaultCanonicalPackRoot;
+  if (!pending) {
+    // Do not bind the shared default root resolution to a single caller's
+    // signal; failures evict the cache entry so subsequent callers can retry.
+    pending = resolveDefaultPackRoot()
+      .then((resolvedRoot) => verifyPackRootDirectory(resolvedRoot))
+      .catch((error) => {
+        if (cachedDefaultCanonicalPackRoot === pending) {
+          cachedDefaultCanonicalPackRoot = undefined;
+        }
+        throw error;
+      });
+    cachedDefaultCanonicalPackRoot = pending;
+  }
+  const canonicalPackRoot = await pending;
+  signal.throwIfAborted();
+  return canonicalPackRoot;
+}
+
 /**
  * Loads and checksum-verifies the bundled 4.2.5 materials-phase1 skills
  * (frontmatter-stripped SKILL.md plus verified actionable contracts/scripts).
@@ -341,9 +366,10 @@ export async function readMaterialsSciencePackSkills(
   },
 ): Promise<readonly IndustrySkillEntry[]> {
   signal.throwIfAborted();
-  const resolvedRoot =
-    options?.packRoot ?? (await resolveDefaultPackRoot(signal));
-  const canonicalPackRoot = await verifyPackRootDirectory(resolvedRoot, signal);
+  const canonicalPackRoot =
+    options?.packRoot !== undefined
+      ? await verifyPackRootDirectory(options.packRoot, signal)
+      : await resolveVerifiedDefaultPackRoot(signal);
   const expectedManifestChecksum =
     options?.expectedManifestChecksum === undefined
       ? MATERIALS_SCIENCE_PACK_MANIFEST_SHA256

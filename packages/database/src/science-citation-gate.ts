@@ -503,16 +503,27 @@ export async function readEmployeeMaterialsSciencePackState(
   };
 
   async function runAbortable<T>(
-    query: Promise<T> & { cancel?: () => void },
+    query: Promise<T> & { cancel?: () => unknown },
   ): Promise<T> {
     if (!signal) return query;
     signal.throwIfAborted();
-    const onAbort = () => query.cancel?.();
+    const onAbort = () => {
+      try {
+        void Promise.resolve(query.cancel?.()).catch(() => {});
+      } catch {
+        // Ignore synchronous cancellation channel errors; signal.throwIfAborted() surfaces abort.
+      }
+    };
     signal.addEventListener('abort', onAbort, { once: true });
     try {
       const result = await query;
       signal.throwIfAborted();
       return result;
+    } catch (error) {
+      if (signal.aborted) {
+        signal.throwIfAborted();
+      }
+      throw error;
     } finally {
       signal.removeEventListener('abort', onAbort);
     }

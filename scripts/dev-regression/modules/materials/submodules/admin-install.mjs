@@ -2,6 +2,8 @@ import { assertSafeOrganizationRecord } from '../../../core/sandbox-tenant.mjs';
 
 const PACK_ID = 'allrice.materials-science';
 const MAX_ORG_PAGES = 20;
+const UUID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 async function readCurrentPackState(ctx, orgId) {
   const route = `/api/v1/admin/tenants/${encodeURIComponent(orgId)}/industry-packs`;
@@ -45,6 +47,7 @@ export async function run(ctx) {
         `HTTP ${enableRes.status}`,
       );
       ctx.sandbox.trackResource('industry-pack', PACK_ID);
+      if (ctx.shared) ctx.shared.materialsPackEnabled = true;
     }
     return;
   }
@@ -104,6 +107,7 @@ export async function run(ctx) {
       `HTTP ${enableRes.status}`,
     );
     ctx.sandbox.trackResource('industry-pack', PACK_ID);
+    if (ctx.shared) ctx.shared.materialsPackEnabled = true;
 
     // Verify persisted state via GET after PUT.
     const after = await readCurrentPackState(ctx, orgId);
@@ -116,12 +120,14 @@ export async function run(ctx) {
       JSON.stringify(after.pack),
     );
 
-    // 3. Control-plane isolation: paginate /api/v1/admin/organizations and assert
-    //    `allrice-platform` is excluded from managed tenants, AND direct GET against
-    //    `allrice-platform` slug is explicitly rejected (HTTP 400 or 404, never 200).
+    // 3. Control-plane isolation: paginate /api/v1/admin/organizations completely
+    //    (failing if pagination truncates at MAX_ORG_PAGES or cycles) and assert
+    //    `allrice-platform` is excluded from managed tenants.
     let afterCursor = null;
     let pagesScanned = 0;
+    let lastNextCursor = null;
     const seenCursors = new Set();
+    const managedOrgIds = new Set();
     while (pagesScanned < MAX_ORG_PAGES) {
       pagesScanned += 1;
       const listRoute = afterCursor
@@ -139,6 +145,11 @@ export async function run(ctx) {
       const orgs = Array.isArray(orgListRes.json?.organizations)
         ? orgListRes.json.organizations
         : [];
+      for (const org of orgs) {
+        if (typeof org?.id === 'string' && org.id) {
+          managedOrgIds.add(org.id.trim().toLowerCase());
+        }
+      }
       const leakedControlPlane = orgs.find(
         (org) =>
           org?.slug === 'allrice-platform' || org?.name === 'allrice-platform',
@@ -149,29 +160,66 @@ export async function run(ctx) {
         'Control-plane org allrice-platform must be excluded from /api/v1/admin/organizations',
       );
       const nextCursor = orgListRes.json?.nextCursor;
-      if (
-        typeof nextCursor !== 'string' ||
-        !nextCursor ||
-        seenCursors.has(nextCursor)
-      ) {
+      lastNextCursor =
+        typeof nextCursor === 'string' && nextCursor.length > 0
+          ? nextCursor
+          : null;
+      if (!lastNextCursor) {
         break;
       }
-      seenCursors.add(nextCursor);
-      afterCursor = nextCursor;
+      ctx.assert.equal(
+        seenCursors.has(lastNextCursor),
+        false,
+        `Pagination cursor cycle detected on /api/v1/admin/organizations: ${lastNextCursor}`,
+      );
+      seenCursors.add(lastNextCursor);
+      afterCursor = lastNextCursor;
     }
+    ctx.assert.equal(
+      lastNextCursor,
+      null,
+      `Admin /api/v1/admin/organizations pagination hit MAX_ORG_PAGES (${MAX_ORG_PAGES}) with non-empty nextCursor; full control-plane exclusion scan incomplete`,
+    );
 
-    const controlPlaneRes = await ctx.sandbox.adminFetch(
+    // 3b. Literal non-UUID slug 'allrice-platform' must be rejected at UUID schema
+    //     validation with HTTP 400 (cannot hit DB tenant lookup).
+    const controlPlaneSlugRes = await ctx.sandbox.adminFetch(
       '/api/v1/admin/tenants/allrice-platform/industry-packs',
       { method: 'GET' },
     );
-    ctx.assert.ok(
-      controlPlaneRes.status === 400 || controlPlaneRes.status === 404,
-      `Direct GET for control-plane slug allrice-platform must be rejected with 400 or 404, got HTTP ${controlPlaneRes.status}`,
-      'HTTP 400 or 404',
-      `HTTP ${controlPlaneRes.status}`,
+    ctx.assert.equal(
+      controlPlaneSlugRes.status,
+      400,
+      'Direct GET with literal non-UUID slug allrice-platform must be rejected by UUID validation with HTTP 400',
     );
+
+    // 3c. If the platform admin's session resolves to a real UUID outside the
+    //     managed tenants list (i.e. the allrice-platform control-plane org),
+    //     verify DB-level `slug <> 'allrice-platform'` enforcement returns HTTP 404.
+    let controlPlaneUuidStatus = null;
+    const adminSessionRes = await ctx.sandbox.adminFetch(
+      '/api/v1/auth/session',
+      { method: 'GET' },
+    );
+    const adminOrgId =
+      adminSessionRes.ok &&
+      typeof adminSessionRes.json?.context?.organizationId === 'string'
+        ? adminSessionRes.json.context.organizationId.trim().toLowerCase()
+        : '';
+    if (UUID_PATTERN.test(adminOrgId) && !managedOrgIds.has(adminOrgId)) {
+      const controlPlaneUuidRes = await ctx.sandbox.adminFetch(
+        `/api/v1/admin/tenants/${encodeURIComponent(adminOrgId)}/industry-packs`,
+        { method: 'GET' },
+      );
+      controlPlaneUuidStatus = controlPlaneUuidRes.status;
+      ctx.assert.equal(
+        controlPlaneUuidRes.status,
+        404,
+        `Direct GET for control-plane UUID ${adminOrgId} must be rejected by slug <> 'allrice-platform' with HTTP 404`,
+      );
+    }
     t.note(
-      `materials-science@1.0.0 enabled on regression org (8192 MiB); member 403 & control-plane exclusion (${pagesScanned} org page(s), slug GET HTTP ${controlPlaneRes.status}) verified`,
+      `materials-science@1.0.0 enabled on regression org (8192 MiB); member 403 & control-plane exclusion (${pagesScanned} org page(s), literal slug HTTP ${controlPlaneSlugRes.status}${controlPlaneUuidStatus !== null ? `, control-plane UUID HTTP ${controlPlaneUuidStatus}` : ''}) verified`,
     );
   });
 

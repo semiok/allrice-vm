@@ -74,9 +74,23 @@ describe('industry-pack-skills (4.2.5 materials-phase1)', () => {
     expect(first).toHaveLength(10);
     expect(first.map((s) => s.name)).toEqual(EXPECTED_MAT_SKILLS);
 
-    // Cached reference returned on second read.
+    // Cached reference returned on second read (both default canonicalPackRoot and skill bundle cached).
     const second = await readMaterialsSciencePackSkills(signal);
     expect(second).toBe(first);
+
+    // Aborted signal still rejects immediately even when caches are warm.
+    const aborted = new AbortController();
+    const abortReason = new Error('WARM_CACHE_ABORT');
+    aborted.abort(abortReason);
+    await expect(readMaterialsSciencePackSkills(aborted.signal)).rejects.toBe(
+      abortReason,
+    );
+
+    // Clearing cache resets both default root resolution and verified entries.
+    clearMaterialsSciencePackSkillsCache();
+    const afterClear = await readMaterialsSciencePackSkills(signal);
+    expect(afterClear).not.toBe(first);
+    expect(afterClear).toEqual(first);
 
     for (const skill of first) {
       expect(skill.userInvocable).toBe(true);

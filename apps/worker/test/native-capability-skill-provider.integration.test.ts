@@ -9,6 +9,7 @@ import {
 } from '@allrice/contracts';
 import {
   createBuiltinSkillSourcesPort,
+  createDedicatedDatabase,
   createPostgresPersonalSkillPackageSource,
   requireEmployeePanelsAccess,
   requireDEntryNativeIdentity,
@@ -1003,6 +1004,227 @@ suite(
         await closeDEntryAuthorityFeeds();
         vi.unstubAllEnvs();
         await f.db`delete from allrice_employee_module_bindings where organization_id = ${identity.organizationId} and module_id = ${MATERIALS_SCIENCE_PACK_ID}`;
+        await f.db`delete from allrice_organization_industry_packs where organization_id = ${identity.organizationId} and pack_id = ${MATERIALS_SCIENCE_PACK_ID}`;
+      }
+    }, 30_000);
+
+    it('keeps nativeWebSkillSource.read() SQL statement counts O(1) across 0 / 1 / 8 / 50 bindings and cancels queued pack-state reads via AbortSignal (D1 / P3-2)', async () => {
+      const signal = AbortSignal.timeout(20_000);
+      const { context, identity, otherIdentity } = await prepareProduction();
+      const binding = {
+        organizationId: identity.organizationId,
+        personId: identity.personId,
+        vmId: 'vm-materials-skill-scale',
+        instanceId: 'instance-materials-skill-scale',
+        leaseEpoch: 1,
+      };
+      const makeScope = (id: typeof identity) => ({
+        scopeId: randomUUID(),
+        identity: id,
+        access: 'page' as const,
+      });
+
+      const originalDb = client.db;
+      const readerDb = createDedicatedDatabase(f.db, {
+        max: 1,
+        lockTimeoutMs: 5_000,
+        statementTimeoutMs: 5_000,
+      });
+
+      try {
+        await f.db`insert into allrice_organization_industry_packs
+          (organization_id, pack_id, pack_version, release_digest, enabled, memory_tier_mib, revision, updated_by, reason)
+          values (${identity.organizationId}, ${MATERIALS_SCIENCE_PACK_ID}, '1.0.0', ${MATERIALS_SCIENCE_PACK_RELEASE_DIGEST}, true, 4096, 1, ${identity.personId}, 'scale invariance integration test')`;
+
+        // 1. O(1) SQL count invariance across 0 / 1 / 8 / 50 module bindings.
+        let totalSql = 0;
+        let packStateSql = 0;
+        const wrapSql = <T extends object>(target: T): T =>
+          new Proxy(target, {
+            apply(fn, thisArg, argArray) {
+              if (Array.isArray(argArray[0]) && 'raw' in argArray[0]) {
+                totalSql += 1;
+                const text = (argArray[0] as readonly string[]).join(' ');
+                if (text.includes('allrice_organization_industry_packs')) {
+                  packStateSql += 1;
+                }
+              }
+              return Reflect.apply(
+                fn as (...args: unknown[]) => unknown,
+                thisArg,
+                argArray,
+              );
+            },
+            get(obj, prop, receiver) {
+              if (prop === 'begin') {
+                return (...args: unknown[]) => {
+                  const cbIndex = typeof args[0] === 'function' ? 0 : 1;
+                  const cb = args[cbIndex] as (tx: object) => Promise<unknown>;
+                  const wrappedArgs = [...args];
+                  wrappedArgs[cbIndex] = (tx: object) => cb(wrapSql(tx));
+                  return (
+                    obj as unknown as {
+                      begin: (...a: unknown[]) => Promise<unknown>;
+                    }
+                  ).begin(...wrappedArgs);
+                };
+              }
+              const value = Reflect.get(obj, prop, receiver);
+              return typeof value === 'function' ? value.bind(obj) : value;
+            },
+          });
+
+        const countingDb = wrapSql(f.db);
+        client.db = countingDb;
+        const vm = { assertCurrentBinding: vi.fn(async () => {}) };
+        const accountSource = nativeWebSkillSource(
+          context,
+          makeScope(identity),
+          binding,
+          vm,
+          true,
+        )!;
+
+        const scales = [0, 1, 8, 50] as const;
+        let seeded = 0;
+        const counts: Record<
+          number,
+          { totalSql: number; packStateSql: number }
+        > = {};
+
+        for (const target of scales) {
+          while (seeded < target) {
+            seeded += 1;
+            const targetIdentity = seeded % 2 === 0 ? identity : otherIdentity;
+            await f.db`insert into allrice_employee_module_bindings
+              (organization_id, workspace_id, owner_id, instance_id, module_id, contract_version, content_version, digest, revision, revoked_at)
+              values (${targetIdentity.organizationId}, ${targetIdentity.workspaceId}, ${targetIdentity.personId}, ${targetIdentity.employeeInstanceId}, ${`scale.probe.module.${seeded}`}, 1, '1.0.0', ${MATERIALS_SCIENCE_PACK_RELEASE_DIGEST}, 1, null)`;
+          }
+          totalSql = 0;
+          packStateSql = 0;
+          const catalog = await accountSource.read({ kind: 'list' }, signal);
+          expect(catalog.kind).toBe('catalog');
+          if (catalog.kind !== 'catalog') throw Error('Expected catalog');
+          expect(
+            catalog.entries.filter((e) => e.name.startsWith('mat-')),
+          ).toHaveLength(10);
+          counts[target] = { totalSql, packStateSql };
+        }
+
+        // Exact O(1) SQL invariance across 0 / 1 / 8 / 50 module bindings;
+        // 2 PK lookups for double-read read() invariant regardless of 10 mat-* skills or 50 bindings.
+        expect(counts[0]!.totalSql).toBe(counts[1]!.totalSql);
+        expect(counts[1]!.totalSql).toBe(counts[8]!.totalSql);
+        expect(counts[8]!.totalSql).toBe(counts[50]!.totalSql);
+        expect(counts[0]!.packStateSql).toBe(2);
+        expect(counts[1]!.packStateSql).toBe(2);
+        expect(counts[8]!.packStateSql).toBe(2);
+        expect(counts[50]!.packStateSql).toBe(2);
+
+        // 2. AbortSignal mid-read cancellation triggers PendingQuery.cancel() on the queued
+        //    pack-state lookup, throws signal.reason before the connection blocker releases,
+        //    and leaves the 1-connection pool healthy for subsequent reads.
+        let cancelCalls = 0;
+        let holdPoolOnNextAssert = true;
+        let releaseBlocker!: () => void;
+        const blockerGate = new Promise<void>((resolve) => {
+          releaseBlocker = resolve;
+        });
+        let blockerDone: Promise<void> | undefined;
+        const abortController = new AbortController();
+        const abortReason = new Error('NATIVE_SKILL_SOURCE_MID_READ_ABORT');
+
+        const cancelSpyReaderDb = new Proxy(readerDb, {
+          apply(fn, thisArg, argArray) {
+            const query = Reflect.apply(
+              fn as (...args: unknown[]) => unknown,
+              thisArg,
+              argArray,
+            ) as Promise<unknown> & { cancel?: () => unknown };
+            if (
+              Array.isArray(argArray[0]) &&
+              'raw' in argArray[0] &&
+              (argArray[0] as readonly string[])
+                .join(' ')
+                .includes('allrice_organization_industry_packs') &&
+              query &&
+              typeof query.cancel === 'function'
+            ) {
+              const origCancel = query.cancel.bind(query);
+              query.cancel = () => {
+                cancelCalls += 1;
+                return origCancel();
+              };
+              if (!abortController.signal.aborted) {
+                setImmediate(() => abortController.abort(abortReason));
+              }
+            }
+            return query;
+          },
+        });
+
+        const cancelVm = {
+          assertCurrentBinding: vi.fn(async () => {
+            if (!holdPoolOnNextAssert) return;
+            holdPoolOnNextAssert = false;
+            let notifyLocked!: () => void;
+            const locked = new Promise<void>((resolve) => {
+              notifyLocked = resolve;
+            });
+            blockerDone = readerDb.begin(async (tx) => {
+              await tx`select 1`;
+              notifyLocked();
+              await blockerGate;
+            });
+            await locked;
+          }),
+        };
+
+        client.db = cancelSpyReaderDb;
+        const cancellableSource = nativeWebSkillSource(
+          context,
+          makeScope(identity),
+          binding,
+          cancelVm,
+          true,
+        )!;
+
+        let settledBeforeUnblock = false;
+        const abortedResult = await cancellableSource
+          .read({ kind: 'list' }, abortController.signal)
+          .then(
+            () => ({ ok: true as const }),
+            (error: unknown) => {
+              settledBeforeUnblock = true;
+              return { ok: false as const, error };
+            },
+          );
+
+        expect(settledBeforeUnblock).toBe(true);
+        expect(abortedResult.ok).toBe(false);
+        if (!abortedResult.ok) {
+          expect(abortedResult.error).toBe(abortReason);
+        }
+        expect(cancelCalls).toBe(1);
+
+        releaseBlocker();
+        await blockerDone;
+
+        // Same 1-connection pool immediately serves a follow-up read cleanly.
+        const recovered = await cancellableSource.read(
+          { kind: 'list' },
+          signal,
+        );
+        expect(recovered.kind).toBe('catalog');
+        if (recovered.kind === 'catalog') {
+          expect(
+            recovered.entries.filter((e) => e.name.startsWith('mat-')),
+          ).toHaveLength(10);
+        }
+      } finally {
+        client.db = originalDb;
+        await readerDb.end({ timeout: 5 });
+        await f.db`delete from allrice_employee_module_bindings where organization_id = ${identity.organizationId} and module_id like 'scale.probe.module.%'`;
         await f.db`delete from allrice_organization_industry_packs where organization_id = ${identity.organizationId} and pack_id = ${MATERIALS_SCIENCE_PACK_ID}`;
       }
     }, 30_000);

@@ -18,6 +18,7 @@ import {
   readDEntryEmployeeSessionOrigin,
   readEmployeeMaterialsSciencePackState,
   withDEntryBusinessAuthority,
+  withQueuedDatabaseRead,
 } from '@allrice/database';
 import {
   createDEntryEmployeeSessionGate,
@@ -382,11 +383,8 @@ export function createHostMaterialsProjectProxy(
     options.assertSciencePackEnabled ??
     (async (scope, signal) => {
       signal.throwIfAborted();
-      const state = await readEmployeeMaterialsSciencePackState(
-        scope,
-        undefined,
-        false,
-        signal,
+      const state = await withQueuedDatabaseRead(signal, () =>
+        readEmployeeMaterialsSciencePackState(scope, undefined, false, signal),
       );
       return state.enabled;
     });

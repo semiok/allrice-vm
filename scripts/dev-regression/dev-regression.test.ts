@@ -7,7 +7,11 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import { parseArgs, CliArgumentError } from './cli.mjs';
-import { assertions, RegressionAssertionError } from './core/assertions.mjs';
+import {
+  assertions,
+  CaseSkippedError,
+  RegressionAssertionError,
+} from './core/assertions.mjs';
 import { createFeatureGateProber } from './core/feature-gates.mjs';
 import { loadRegistry, validateSuite } from './core/registry.mjs';
 import { renderHtmlReport, renderMarkdownReport } from './core/reporter.mjs';
@@ -1893,6 +1897,7 @@ describe('dev-regression real-API module contract parity (Round 2 fixes)', () =>
 
   it('aligns materials submodules (admin-install, capability-toggle, citation-l1, review-board, skills-smoke) with strict Dev API contracts', async () => {
     const orgId = '11111111-1111-4111-8111-111111111111';
+    const platformOrgId = '00000000-0000-4000-8000-000000000001';
     const wsId = '22222222-2222-4222-8222-222222222222';
     const viewerId = '33333333-3333-4333-8333-333333333333';
     const empId = '44444444-4444-4444-8444-444444444444';
@@ -1906,6 +1911,8 @@ describe('dev-regression real-API module contract parity (Round 2 fixes)', () =>
     let packEnabled = false;
     let primaryOptedOut = false;
     let orgPagesFetched = 0;
+    let controlPlaneSlugProbed = false;
+    let controlPlaneUuidProbed = false;
     const empToggleBodies: Record<string, unknown>[] = [];
     const overrideCalls: Array<{
       receiptId: string;
@@ -1964,13 +1971,37 @@ describe('dev-regression real-API module contract parity (Round 2 fixes)', () =>
         }
         return;
       }
+      if (reqUrl.pathname === '/api/v1/auth/session' && method === 'GET') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            context: {
+              organizationId: isAdmin ? platformOrgId : orgId,
+              workspaceId: isAdmin ? null : wsId,
+              actor: { type: 'user', id: viewerId },
+            },
+          }),
+        );
+        return;
+      }
       if (
         reqUrl.pathname ===
         '/api/v1/admin/tenants/allrice-platform/industry-packs'
       ) {
         // Mirror real UuidSchema.parse(organizationId) -> HTTP 400 VALIDATION_FAILED
+        controlPlaneSlugProbed = true;
         res.writeHead(400, { 'content-type': 'application/json' });
         res.end(JSON.stringify({ code: 'VALIDATION_FAILED' }));
+        return;
+      }
+      if (
+        reqUrl.pathname ===
+        `/api/v1/admin/tenants/${platformOrgId}/industry-packs`
+      ) {
+        // Mirror real requireTenantAdministrationTarget slug <> 'allrice-platform' -> HTTP 404
+        controlPlaneUuidProbed = true;
+        res.writeHead(404, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ code: 'NOT_FOUND' }));
         return;
       }
       if (reqUrl.pathname === `/api/v1/admin/tenants/${orgId}/industry-packs`) {
@@ -2328,6 +2359,7 @@ describe('dev-regression real-API module contract parity (Round 2 fixes)', () =>
     };
 
     const ran: string[] = [];
+    const skipped: string[] = [];
     const ctx = {
       env: { webUrl: url, repoRoot: REPO_ROOT },
       assert: assertions,
@@ -2365,18 +2397,28 @@ describe('dev-regression real-API module contract parity (Round 2 fixes)', () =>
         id: string,
         fn: (t: {
           note: (msg: string) => void;
-          skip: (msg: string) => void;
+          skip: (msg: string) => never;
           attachMetric: () => void;
           newPage: () => Promise<{ page: typeof fakePage }>;
         }) => Promise<void>,
       ) => {
         ran.push(id);
-        await fn({
-          note: () => {},
-          skip: () => {},
-          attachMetric: () => {},
-          newPage: async () => ({ page: fakePage }),
-        });
+        try {
+          await fn({
+            note: () => {},
+            skip: (reason: string) => {
+              throw new CaseSkippedError(reason);
+            },
+            attachMetric: () => {},
+            newPage: async () => ({ page: fakePage }),
+          });
+        } catch (error) {
+          if (error instanceof CaseSkippedError) {
+            skipped.push(id);
+            return;
+          }
+          throw error;
+        }
       },
     };
 
@@ -2389,6 +2431,8 @@ describe('dev-regression real-API module contract parity (Round 2 fixes)', () =>
     expect(packEnabled).toBe(true);
     expect(packRevision).toBe(1);
     expect(orgPagesFetched).toBe(2);
+    expect(controlPlaneSlugProbed).toBe(true);
+    expect(controlPlaneUuidProbed).toBe(true);
     expect(primaryOptedOut).toBe(false);
     expect(reviewTabClicked).toBe(true);
     expect(reviewBoardReady).toBe(true);
@@ -2413,5 +2457,382 @@ describe('dev-regression real-API module contract parity (Round 2 fixes)', () =>
     expect(ran).toContain('citation-l1-pass-blocked-warn-gates');
     expect(ran).toContain('review-board-v1-to-v2-revision-loop');
     expect(ran).toContain('materials-phase1-ten-skills-manifest-parity');
+    // Only the live-ARM64-guest benchmark case should skip when seeded fixtures are present.
+    expect(skipped).toEqual(['materials-phase1-arm64-guest-benchmark']);
+  });
+
+  it('prevents vacuous passes and pagination truncation across review-board, citation-l1, skills-smoke, and admin-install (P2-1)', async () => {
+    const orgId = '11111111-1111-4111-8111-111111111111';
+    const platformOrgId = '00000000-0000-4000-8000-000000000001';
+    const wsId = '22222222-2222-4222-8222-222222222222';
+    const viewerId = '33333333-3333-4333-8333-333333333333';
+    const empId = '44444444-4444-4444-8444-444444444444';
+
+    let bundlesPayload: { bundles: unknown[]; draftReceipts: unknown[] } = {
+      bundles: [
+        { seriesId: '55555555-5555-4555-8555-555555555555', latestVersion: 1 },
+      ],
+      draftReceipts: [],
+    };
+    let mePacksPayload: { packs: unknown[] } = { packs: [] };
+    let truncateOrgPages = false;
+    let controlPlaneUuidStatus = 404;
+
+    const { url } = await startMockServer(async (req, res) => {
+      const reqUrl = new URL(req.url ?? '/', 'http://127.0.0.1');
+      const method = req.method ?? 'GET';
+      const body = await readJsonBody(req);
+      const isAdmin = req.headers.cookie === 'admin';
+
+      if (reqUrl.pathname === '/api/v1/employee-instances') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            instances: [
+              { id: empId, kind: 'general', profile: { name: '小 A' } },
+            ],
+          }),
+        );
+        return;
+      }
+      if (
+        reqUrl.pathname ===
+          `/api/v1/d-entry/employees/${empId}/science/bundles` &&
+        method === 'GET'
+      ) {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify(bundlesPayload));
+        return;
+      }
+      if (reqUrl.pathname === '/api/v1/me/industry-packs' && method === 'GET') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify(mePacksPayload));
+        return;
+      }
+      if (
+        reqUrl.pathname === '/api/v1/admin/organizations' &&
+        method === 'GET'
+      ) {
+        const pageNo = Number(reqUrl.searchParams.get('after') ?? '0') + 1;
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            organizations:
+              pageNo === 1
+                ? [
+                    {
+                      id: orgId,
+                      name: 'regression-fixed-slot-1',
+                      slug: 'regression-slot-1',
+                    },
+                  ]
+                : [],
+            nextCursor: truncateOrgPages ? String(pageNo) : null,
+          }),
+        );
+        return;
+      }
+      if (reqUrl.pathname === '/api/v1/auth/session' && method === 'GET') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            context: {
+              organizationId: isAdmin ? platformOrgId : orgId,
+              workspaceId: isAdmin ? null : wsId,
+              actor: { type: 'user', id: viewerId },
+            },
+          }),
+        );
+        return;
+      }
+      if (
+        reqUrl.pathname ===
+        '/api/v1/admin/tenants/allrice-platform/industry-packs'
+      ) {
+        res.writeHead(400, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ code: 'VALIDATION_FAILED' }));
+        return;
+      }
+      if (
+        reqUrl.pathname ===
+        `/api/v1/admin/tenants/${platformOrgId}/industry-packs`
+      ) {
+        res.writeHead(controlPlaneUuidStatus, {
+          'content-type': 'application/json',
+        });
+        res.end(
+          JSON.stringify(
+            controlPlaneUuidStatus === 404
+              ? { code: 'NOT_FOUND' }
+              : { packs: [] },
+          ),
+        );
+        return;
+      }
+      if (reqUrl.pathname === `/api/v1/admin/tenants/${orgId}/industry-packs`) {
+        if (!isAdmin) {
+          res.writeHead(403, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ code: 'AUTHORIZATION_DENIED' }));
+          return;
+        }
+        if (method === 'GET') {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              organizationId: orgId,
+              packs: [
+                {
+                  packId: 'allrice.materials-science',
+                  enabled: true,
+                  revision: 1,
+                  memoryTierMiB: 8192,
+                },
+              ],
+            }),
+          );
+          return;
+        }
+        if (method === 'PUT') {
+          if (body.expectedRevision === 999999) {
+            res.writeHead(409, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ code: 'CONFLICT' }));
+            return;
+          }
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: true }));
+          return;
+        }
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    async function fetchAs(
+      cookie: string,
+      routePath: string,
+      init: {
+        method?: string;
+        headers?: Record<string, string>;
+        body?: string;
+      } = {},
+    ) {
+      const response = await fetch(`${url}${routePath}`, {
+        method: init.method ?? 'GET',
+        headers: {
+          accept: 'application/json',
+          cookie,
+          ...(init.body ? { 'content-type': 'application/json' } : {}),
+          ...(init.headers ?? {}),
+        },
+        body: init.body,
+      });
+      const text = await response.text();
+      let json = null;
+      try {
+        json = text ? JSON.parse(text) : null;
+      } catch {
+        json = null;
+      }
+      return {
+        ok: response.ok,
+        status: response.status,
+        headers: response.headers,
+        text,
+        json,
+      };
+    }
+
+    function createHarness(
+      options: {
+        shared?: Record<string, unknown>;
+        onlyCase?: string;
+      } = {},
+    ) {
+      const outcomes = new Map<
+        string,
+        { status: 'pass' | 'skip' | 'fail'; reason?: string }
+      >();
+      const ctx = {
+        env: { webUrl: url, repoRoot: REPO_ROOT },
+        assert: assertions,
+        shared: options.shared ?? {},
+        gates: {
+          check: async () => ({ available: true, reason: null }),
+        },
+        sandbox: {
+          state: {
+            organizationId: orgId,
+            workspaceId: wsId,
+            organizationRecord: {
+              id: orgId,
+              name: 'regression-fixed-slot-1',
+              slug: 'regression-slot-1',
+            },
+            userA: {
+              userId: viewerId,
+              cookie: 'member',
+              identityHeaders: {
+                'x-allrice-expected-viewer-id': viewerId,
+                'x-allrice-expected-session-id': 'sess-mat-p21',
+                'x-allrice-expected-organization-id': orgId,
+                'x-allrice-expected-workspace-id': wsId,
+              },
+            },
+          },
+          apiFetch: (routePath: string, init?: Record<string, unknown>) =>
+            fetchAs('member', routePath, init),
+          adminFetch: (routePath: string, init?: Record<string, unknown>) =>
+            fetchAs('admin', routePath, init),
+          trackResource: () => {},
+        },
+        case: async (
+          id: string,
+          fn: (t: {
+            note: (msg: string) => void;
+            skip: (msg: string) => never;
+            attachMetric: () => void;
+            newPage: () => Promise<never>;
+          }) => Promise<void>,
+        ) => {
+          if (options.onlyCase && id !== options.onlyCase) return;
+          try {
+            await fn({
+              note: () => {},
+              skip: (reason: string) => {
+                throw new CaseSkippedError(reason);
+              },
+              attachMetric: () => {},
+              newPage: async () => {
+                throw new Error('newPage not expected');
+              },
+            });
+            outcomes.set(id, { status: 'pass' });
+          } catch (error) {
+            if (error instanceof CaseSkippedError) {
+              outcomes.set(id, { status: 'skip', reason: error.message });
+              return;
+            }
+            if (error instanceof RegressionAssertionError) {
+              outcomes.set(id, { status: 'fail', reason: error.message });
+              return;
+            }
+            throw error;
+          }
+        },
+      };
+      return { ctx, outcomes };
+    }
+
+    // 1. review-board-v1-to-v2-revision-loop skips instead of vacuous pass when no v2+ series exist.
+    const rbOnlyV1 = createHarness({
+      onlyCase: 'review-board-v1-to-v2-revision-loop',
+    });
+    await runReviewBoard(rbOnlyV1.ctx);
+    expect(
+      rbOnlyV1.outcomes.get('review-board-v1-to-v2-revision-loop'),
+    ).toEqual({
+      status: 'skip',
+      reason: expect.stringContaining('No multi-version (v2+)'),
+    });
+
+    bundlesPayload = { bundles: [], draftReceipts: [] };
+    const rbEmpty = createHarness({
+      onlyCase: 'review-board-v1-to-v2-revision-loop',
+    });
+    await runReviewBoard(rbEmpty.ctx);
+    expect(rbEmpty.outcomes.get('review-board-v1-to-v2-revision-loop')).toEqual(
+      {
+        status: 'skip',
+        reason: expect.stringContaining('No multi-version (v2+)'),
+      },
+    );
+
+    // 2. citation-l1-pass-blocked-warn-gates skips instead of vacuous pass when neither blocked nor warn receipts exist.
+    const citEmpty = createHarness({
+      onlyCase: 'citation-l1-pass-blocked-warn-gates',
+    });
+    await runCitationL1(citEmpty.ctx);
+    expect(
+      citEmpty.outcomes.get('citation-l1-pass-blocked-warn-gates'),
+    ).toEqual({
+      status: 'skip',
+      reason: expect.stringContaining('No blocked or warn draft receipts'),
+    });
+
+    // 3a. skills-smoke standalone without pack enabled skips instead of silently skipping 10 catalog assertions.
+    mePacksPayload = { packs: [] };
+    const skillsStandalone = createHarness({
+      onlyCase: 'materials-phase1-ten-skills-manifest-parity',
+    });
+    await runSkillsSmoke(skillsStandalone.ctx);
+    expect(
+      skillsStandalone.outcomes.get(
+        'materials-phase1-ten-skills-manifest-parity',
+      ),
+    ).toEqual({
+      status: 'skip',
+      reason: expect.stringContaining('not enabled on regression org'),
+    });
+
+    // 3b. skills-smoke FAILS when pack was enabled by admin-install yet missing from /api/v1/me/industry-packs.
+    const skillsMissingAfterEnable = createHarness({
+      shared: { materialsPackEnabled: true },
+      onlyCase: 'materials-phase1-ten-skills-manifest-parity',
+    });
+    await runSkillsSmoke(skillsMissingAfterEnable.ctx);
+    expect(
+      skillsMissingAfterEnable.outcomes.get(
+        'materials-phase1-ten-skills-manifest-parity',
+      ),
+    ).toEqual({
+      status: 'fail',
+      reason: expect.stringContaining('missing allrice.materials-science'),
+    });
+
+    // 3c. skills-smoke FAILS when sciencePack exists but catalog.skills is missing instead of vacuous pass.
+    mePacksPayload = {
+      packs: [{ packId: 'allrice.materials-science', catalog: {} }],
+    };
+    const skillsMissingCatalog = createHarness({
+      onlyCase: 'materials-phase1-ten-skills-manifest-parity',
+    });
+    await runSkillsSmoke(skillsMissingCatalog.ctx);
+    expect(
+      skillsMissingCatalog.outcomes.get(
+        'materials-phase1-ten-skills-manifest-parity',
+      ),
+    ).toEqual({
+      status: 'fail',
+      reason: expect.stringContaining('must expose catalog.skills[]'),
+    });
+
+    // 4a. admin-install FAILS when /api/v1/admin/organizations hits MAX_ORG_PAGES with non-empty nextCursor.
+    truncateOrgPages = true;
+    const adminTruncated = createHarness({
+      onlyCase: 'materials-admin-enable-and-member-403',
+    });
+    await runAdminInstall(adminTruncated.ctx);
+    expect(
+      adminTruncated.outcomes.get('materials-admin-enable-and-member-403'),
+    ).toEqual({
+      status: 'fail',
+      reason: expect.stringContaining('MAX_ORG_PAGES'),
+    });
+
+    // 4b. admin-install FAILS if real control-plane UUID returns 200 instead of 404.
+    truncateOrgPages = false;
+    controlPlaneUuidStatus = 200;
+    const adminLeakedControlPlane = createHarness({
+      onlyCase: 'materials-admin-enable-and-member-403',
+    });
+    await runAdminInstall(adminLeakedControlPlane.ctx);
+    expect(
+      adminLeakedControlPlane.outcomes.get(
+        'materials-admin-enable-and-member-403',
+      ),
+    ).toEqual({
+      status: 'fail',
+      reason: expect.stringContaining('HTTP 404'),
+    });
   });
 });
