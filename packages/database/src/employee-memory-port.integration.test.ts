@@ -295,6 +295,24 @@ suite('memory public management port: real transactions without a Run', () => {
     expect(JSON.stringify(audits)).not.toContain(saved.memory.details!);
   });
 
+  it('rechecks access after a reference miss and never masks a denial at either gate', async () => {
+    const f = await setup();
+    const { port, requireCurrentAccess } = permitted();
+    const request = { ...query(f), reference: randomUUID() };
+    const check = () => port.checkReceipt(f.context, request, signal());
+    await expect(check()).resolves.toEqual({ status: 'unknown' });
+    expect(requireCurrentAccess).toHaveBeenCalledTimes(2);
+    const denied = new DataAccessError('authorization_denied');
+    requireCurrentAccess.mockRejectedValueOnce(denied);
+    await expect(check()).rejects.toBe(denied);
+    expect(requireCurrentAccess).toHaveBeenCalledTimes(3);
+    requireCurrentAccess
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(denied);
+    await expect(check()).rejects.toBe(denied);
+    expect(requireCurrentAccess).toHaveBeenCalledTimes(5);
+  });
+
   it('refuses missing qualification, mixed selectors, revoked personal delivery and a revoked real login', async () => {
     const f = await setup(),
       { port, requireCurrentAccess } = permitted();
