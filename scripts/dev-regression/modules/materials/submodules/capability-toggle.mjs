@@ -1,7 +1,10 @@
 import {
   openWorkbench,
+  readExpectedIdentityHeaders,
   resolvePrimaryEmployeeInstance,
 } from '../../../core/workbench-helpers.mjs';
+
+const PACK_ID = 'allrice.materials-science';
 
 export async function run(ctx) {
   if (ctx.isSetupOnly) return;
@@ -19,17 +22,27 @@ export async function run(ctx) {
         });
       }
 
+      const workspaceId = ctx.sandbox.state.workspaceId;
+      ctx.assert.ok(
+        Boolean(workspaceId),
+        'workspaceId required for /api/v1/me/industry-packs',
+        'UUID workspaceId',
+        String(workspaceId),
+      );
+      const identityHeaders = await readExpectedIdentityHeaders(ctx);
+      const mePacksRoute = `/api/v1/me/industry-packs?workspaceId=${encodeURIComponent(workspaceId)}`;
+
       // 1. After org-level enablement, employees inherit enabled=true by default (opt-out model).
-      const mePacks = await ctx.sandbox.apiFetch('/api/v1/me/industry-packs');
+      const mePacks = await ctx.sandbox.apiFetch(mePacksRoute, {
+        headers: identityHeaders,
+      });
       ctx.assert.equal(
         mePacks.status,
         200,
         'GET /api/v1/me/industry-packs expected 200',
       );
       const pack = (mePacks.json?.packs ?? []).find(
-        (p) =>
-          p.packId === 'allrice.materials-science' ||
-          p.id === 'allrice.materials-science',
+        (p) => p.packId === PACK_ID || p.id === PACK_ID,
       );
       ctx.assert.ok(
         Boolean(pack),
@@ -71,13 +84,14 @@ export async function run(ctx) {
         'UUID',
         String(instanceId),
       );
-      const toggleRoute =
-        '/api/v1/me/industry-packs/allrice.materials-science/employees';
+      const toggleRoute = `/api/v1/me/industry-packs/${encodeURIComponent(PACK_ID)}/employees`;
       try {
         const offRes = await ctx.sandbox.apiFetch(toggleRoute, {
           method: 'PUT',
+          headers: identityHeaders,
           body: JSON.stringify({
-            employeeInstanceId: instanceId,
+            workspaceId,
+            employeeIds: [instanceId],
             enabled: false,
           }),
         });
@@ -90,8 +104,10 @@ export async function run(ctx) {
       } finally {
         const onRes = await ctx.sandbox.apiFetch(toggleRoute, {
           method: 'PUT',
+          headers: identityHeaders,
           body: JSON.stringify({
-            employeeInstanceId: instanceId,
+            workspaceId,
+            employeeIds: [instanceId],
             enabled: true,
           }),
         });
@@ -115,7 +131,17 @@ export async function run(ctx) {
     if (!pr1.available) {
       t.skip(pr1.reason, { gated: true, gateName: 'materials-industry-pack' });
     }
-    const res = await ctx.sandbox.apiFetch('/api/v1/me/industry-packs');
+    const workspaceId = ctx.sandbox.state.workspaceId;
+    const identityHeaders = await readExpectedIdentityHeaders(ctx);
+    const query = workspaceId
+      ? `?workspaceId=${encodeURIComponent(workspaceId)}`
+      : '';
+    const res = await ctx.sandbox.apiFetch(
+      `/api/v1/me/industry-packs${query}`,
+      {
+        headers: identityHeaders,
+      },
+    );
     ctx.assert.equal(
       res.status,
       200,

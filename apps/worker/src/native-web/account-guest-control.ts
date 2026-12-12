@@ -170,6 +170,7 @@ export const inject = [
   'commands',
   'connection',
   'fileUploads',
+  'fs',
   'goals',
   'sandboxPolicy',
   'sessionController',

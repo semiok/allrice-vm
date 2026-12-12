@@ -24,11 +24,11 @@ metadata:
 ## AllRice 运行环境与资源适配
 
 - **环境激活路径（`role: 'env'`，`ro,nosuid,nodev`）**：
-  - 4.2 正式挂载点：`/opt/science/materials-crystal/bin/python`（预装 ASE `>= 3.26`、NumPy、SciPy、Matplotlib）。
+  - 4.2 正式挂载点：`/opt/science/materials-crystal/crystal/bin/python`（预装 ASE `>= 3.26`、NumPy、SciPy、Matplotlib）。
   - 兼容当前只读测试盘前缀：`/opt/allrice/science/envs/materials/test-crystal-20261130/crystal/bin/python` 或 `/opt/allrice/science/envs/chem/test-native-20261130/gpaw/bin/python`。
   - 仅使用只读环境盘内置解释器，严禁在任务内执行 `pip install` / `conda install`。
 - **参考数据路径（`role: 'data'`，`ro,noexec,nosuid,nodev`）**：
-  - 4.2 正式挂载点：`/opt/refdata/materials-crystals`（示例标准 CIF/晶体夹具）与 `/opt/refdata/materials-cod`（只读实验晶体源）。
+  - 4.2 正式挂载点：`/opt/refdata/materials-reference`（示例标准 CIF/晶体夹具）与 `/opt/refdata/materials-cod`（只读实验晶体源）。
   - 可写输出、中间轨迹与临时文件一律写入当前任务工作目录（`/work/...` 或临时 scratch），不得向只读盘写入。
 - **推荐线程数与内存档位（4 GiB vs 8 GiB）**：
 

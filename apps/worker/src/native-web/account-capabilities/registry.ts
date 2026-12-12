@@ -42,6 +42,7 @@ const nativeTools = [
   ['@deepseek-ai/dsh-tool-skill', ['skill']],
   ['@deepseek-ai/dsh-tool-schedule', scheduleTools],
   ['@deepseek-ai/dsh-tool-web', ['web_search']],
+  ['@deepseek-ai/dsh-tool-present', ['present']],
 ] as const;
 const subagentTools = [
   ['@deepseek-ai/dsh-tool-subagent', ['subagent']],
@@ -71,8 +72,34 @@ export const isSubagentTool = (name: string) =>
 export const requiresRootAgent = (name: string) =>
   name === 'web_search' ||
   name === 'materials_project_query' ||
+  name === 'present' ||
   name === DEntryDelegationToolName ||
   scheduleTools.some((tool) => tool === name);
+
+type PresetPluginRow = PresetDefinition['plugins'][number];
+
+function isGroupPluginRow(row: PresetPluginRow): boolean {
+  return (
+    row.name === 'cordis:group' ||
+    row.name === '@deepseek-ai/cordis-plugin-group' ||
+    (row as { group?: boolean }).group === true
+  );
+}
+
+function findManagedPlugin(
+  rows: readonly PresetPluginRow[],
+  pkg: string,
+): PresetPluginRow | undefined {
+  for (const row of rows) {
+    if ((row as { disabled?: boolean }).disabled === true) continue;
+    if (row.name === pkg) return row;
+    if (isGroupPluginRow(row) && Array.isArray(row.config)) {
+      const nested = findManagedPlugin(row.config, pkg);
+      if (nested) return nested;
+    }
+  }
+  return undefined;
+}
 
 export function accountEmployeePresetTools(
   plugins: PresetDefinition['plugins'],
@@ -81,13 +108,7 @@ export function accountEmployeePresetTools(
   // interactive question packages (`ask_user_question`, `exit_plan_mode`). A
   // preset may still provide context and other capabilities, but cannot shadow
   // or re-mount this managed set.
-
-  type Group = PresetDefinition['plugins'][number];
-  const isGroupRow = (row: Group) =>
-    row.name === 'cordis:group' ||
-    row.name === '@deepseek-ai/cordis-plugin-group' ||
-    (row as { group?: boolean }).group === true;
-  function hostControls(rows: readonly Group[]): Group[] {
+  function hostControls(rows: readonly PresetPluginRow[]): PresetPluginRow[] {
     return rows
       .filter(
         ({ name }) =>
@@ -98,7 +119,7 @@ export function accountEmployeePresetTools(
           name !== '@deepseek-ai/dsh-tool-fs-search',
       )
       .map((row) =>
-        isGroupRow(row) && Array.isArray(row.config)
+        isGroupPluginRow(row) && Array.isArray(row.config)
           ? { ...row, config: hostControls(row.config) }
           : row,
       );
@@ -181,7 +202,7 @@ export function createAccountEmployeeToolRegistry(ctx: Context) {
       definitions = admitted,
     ) {
       const plugin = input.modules.tools.get(pkg);
-      const source = input.plugins.find(({ name }) => name === pkg);
+      const source = findManagedPlugin(input.plugins, pkg);
       const subagent = subagentTools.some(([name]) => name === pkg);
       if (
         !plugin ||
@@ -214,6 +235,11 @@ export function createAccountEmployeeToolRegistry(ctx: Context) {
     }
     for (const [pkg, names] of nativeTools) {
       if (pkg === '@deepseek-ai/dsh-tool-web' && !input.webSearchEnabled)
+        continue;
+      if (
+        pkg === '@deepseek-ai/dsh-tool-present' &&
+        !findManagedPlugin(input.plugins, pkg)
+      )
         continue;
       if (pkg === '@deepseek-ai/dsh-tool-schedule') {
         // Its native service follows account-ready publication. Keep rc.2's

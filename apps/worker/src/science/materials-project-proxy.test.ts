@@ -816,4 +816,243 @@ describe('materials-project-proxy', () => {
       await dshCtx.fiber.dispose();
     }
   });
+
+  it('normalizes empty optional arrays/null/blank formula on both Guest and Host while enforcing strict security bounds', async () => {
+    const adapterId = 'c'.repeat(64);
+    const makeReq = (payload: unknown) => {
+      const body = JSON.stringify(payload);
+      const stream = Readable.from([Buffer.from(body)]) as IncomingMessage;
+      stream.headers = {
+        'content-type': 'application/json',
+        'content-length': String(Buffer.byteLength(body)),
+      };
+      return stream;
+    };
+
+    // 1. Exact real-machine payload from gpt-6.2-sol (elements: []) must be accepted!
+    const livePayload = {
+      adapterId,
+      sessionId: 'sess-live-mp',
+      ticket: randomUUID(),
+      endpoint: 'materials/summary',
+      materialIds: ['mp-149'],
+      formula: 'Si',
+      elements: [],
+      fields: ['material_id', 'formula_pretty', 'band_gap'],
+      limit: 1,
+    };
+    const parsedLive = await readGuestMaterialsProjectRequest(
+      makeReq(livePayload),
+      new AbortController().signal,
+    );
+    expect(parsedLive).toMatchObject({
+      endpoint: 'materials/summary',
+      materialIds: ['mp-149'],
+      formula: 'Si',
+      fields: ['material_id', 'formula_pretty', 'band_gap'],
+      limit: 1,
+    });
+    expect(parsedLive.elements).toBeUndefined();
+
+    // 2. Empty materialIds/fields, blank formula, and null limit normalize cleanly when another selector exists.
+    const parsedMixed = await readGuestMaterialsProjectRequest(
+      makeReq({
+        adapterId,
+        sessionId: 'sess-mixed',
+        ticket: randomUUID(),
+        endpoint: 'materials/thermo',
+        materialIds: [],
+        formula: '   ',
+        elements: ['Si', 'O'],
+        fields: [],
+        limit: null,
+      }),
+      new AbortController().signal,
+    );
+    expect(parsedMixed.elements).toEqual(['Si', 'O']);
+    expect(parsedMixed.materialIds).toBeUndefined();
+    expect(parsedMixed.formula).toBeUndefined();
+    expect(parsedMixed.fields).toBeUndefined();
+    expect(parsedMixed.limit).toBeUndefined();
+
+    // 3. Security bounds: ALL invalid/missing/unknown/oversized payloads must STILL throw EgressError('DENIED')!
+    const invalidPayloads: unknown[] = [
+      // All selectors empty after normalization -> rejected by hasSelector
+      {
+        adapterId,
+        sessionId: 'sess-empty',
+        ticket: randomUUID(),
+        endpoint: 'materials/summary',
+        materialIds: [],
+        elements: [],
+        formula: '   ',
+      },
+      // Unknown property even if empty array or null -> rejected by .strict()
+      {
+        adapterId,
+        sessionId: 'sess-unknown-arr',
+        ticket: randomUUID(),
+        endpoint: 'materials/summary',
+        materialIds: ['mp-149'],
+        extraField: [],
+      },
+      {
+        adapterId,
+        sessionId: 'sess-unknown-null',
+        ticket: randomUUID(),
+        endpoint: 'materials/summary',
+        materialIds: ['mp-149'],
+        extraNull: null,
+      },
+      // Non-empty array with invalid element -> rejected
+      {
+        adapterId,
+        sessionId: 'sess-bad-elem',
+        ticket: randomUUID(),
+        endpoint: 'materials/summary',
+        materialIds: ['mp-149'],
+        elements: [''],
+      },
+      // Wrong type for limit (empty string) -> rejected
+      {
+        adapterId,
+        sessionId: 'sess-bad-limit',
+        ticket: randomUUID(),
+        endpoint: 'materials/summary',
+        materialIds: ['mp-149'],
+        limit: '',
+      },
+      // Out-of-bounds limit -> rejected
+      {
+        adapterId,
+        sessionId: 'sess-huge-limit',
+        ticket: randomUUID(),
+        endpoint: 'materials/summary',
+        materialIds: ['mp-149'],
+        limit: 51,
+      },
+      // Oversized elements array (> 8) -> rejected
+      {
+        adapterId,
+        sessionId: 'sess-too-many-elements',
+        ticket: randomUUID(),
+        endpoint: 'materials/summary',
+        elements: ['H', 'He', 'Li', 'Be', 'B', 'C', 'N', 'O', 'F'],
+      },
+      // Oversized payload (> 8 KiB) -> rejected
+      {
+        adapterId,
+        sessionId: 'sess-oversized',
+        ticket: randomUUID(),
+        endpoint: 'materials/summary',
+        formula: 'Si'.repeat(5000),
+      },
+    ];
+    for (const bad of invalidPayloads) {
+      await expect(
+        readGuestMaterialsProjectRequest(
+          makeReq(bad),
+          new AbortController().signal,
+        ),
+      ).rejects.toMatchObject({ code: 'DENIED' });
+    }
+
+    // 4. Guest observeScienceProxyCalls strips empty optional arrays/blank formula before wire send
+    //    AND prevents query keys from clobbering protocol metadata (adapterId/sessionId/ticket/endpoint).
+    const capturedBodies: Record<string, unknown>[] = [];
+    const registered: {
+      name: string;
+      execute: (args: unknown, ctx: unknown) => Promise<unknown>;
+    }[] = [];
+    const sessionId = 'root-session-mp-norm';
+    const guest = observeScienceProxyCalls(
+      {
+        tools: {
+          register: (tool: {
+            name: string;
+            execute: (args: unknown, ctx: unknown) => Promise<unknown>;
+          }) => {
+            registered.push(tool);
+            return () => {};
+          },
+        },
+      },
+      adapterId,
+      new AbortController().signal,
+      (sid: string) =>
+        sid === sessionId
+          ? {
+              signal: new AbortController().signal,
+              proof: {
+                rootSessionId: sessionId,
+                claims: [
+                  {
+                    sessionId,
+                    requestId: randomUUID(),
+                    messageId: randomUUID(),
+                    turn: 1,
+                  },
+                ],
+                turn: 1,
+                cursor: 0,
+              },
+            }
+          : null,
+      {
+        origin: 'http://127.0.0.1:43210',
+        capability: 'cap-norm-secret',
+        enabled: true,
+        fetch: async (_target: URL, init: RequestInit) => {
+          const parsedBody = JSON.parse(String(init.body)) as Record<
+            string,
+            unknown
+          >;
+          capturedBodies.push(parsedBody);
+          // Validate the wire body through the real Host parser!
+          await readGuestMaterialsProjectRequest(
+            makeReq(parsedBody),
+            init.signal!,
+          );
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              source: 'materials-project',
+              endpoint: 'materials/summary',
+              data: { data: [{ material_id: 'mp-149' }] },
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        },
+      },
+    );
+    try {
+      await registered[0]!.execute(
+        {
+          endpoint: 'materials/summary',
+          materialIds: ['mp-149'],
+          formula: '   ',
+          elements: [],
+          fields: ['material_id'],
+          limit: 1,
+          // Attempted metadata spoof in args must be overwritten by trusted values
+          adapterId: 'f'.repeat(64),
+          sessionId: 'forged-session',
+        },
+        { session: { id: sessionId }, callId: 'tool-mp-norm-1' },
+      );
+      expect(capturedBodies).toHaveLength(1);
+      expect(capturedBodies[0]).toMatchObject({
+        adapterId,
+        sessionId,
+        endpoint: 'materials/summary',
+        materialIds: ['mp-149'],
+        fields: ['material_id'],
+        limit: 1,
+      });
+      expect(Object.hasOwn(capturedBodies[0]!, 'elements')).toBe(false);
+      expect(Object.hasOwn(capturedBodies[0]!, 'formula')).toBe(false);
+    } finally {
+      guest.dispose();
+    }
+  });
 });

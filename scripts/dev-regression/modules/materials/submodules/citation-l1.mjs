@@ -1,25 +1,70 @@
-import { resolvePrimaryEmployeeInstance } from '../../../core/workbench-helpers.mjs';
+import {
+  readExpectedIdentityHeaders,
+  resolvePrimaryEmployeeInstance,
+} from '../../../core/workbench-helpers.mjs';
+
+function extractWarningIds(receipt) {
+  const warnings = Array.isArray(receipt?.citationSummary?.warnings)
+    ? receipt.citationSummary.warnings
+    : [];
+  const ids = warnings
+    .map((item) =>
+      typeof item === 'string'
+        ? item
+        : typeof item?.id === 'string'
+          ? item.id
+          : typeof item?.warningId === 'string'
+            ? item.warningId
+            : null,
+    )
+    .filter(Boolean);
+  return ids.length > 0 ? ids : ['warn-probe-1'];
+}
 
 export async function run(ctx) {
   await ctx.case('citation-l1-pass-blocked-warn-gates', async (t) => {
     const instanceId = await resolvePrimaryEmployeeInstance(ctx);
-    const base = `/api/v1/d-entry/employees/${encodeURIComponent(instanceId)}/science/citation-receipts`;
-    const res = await ctx.sandbox.apiFetch(base);
+    const workspaceId = ctx.sandbox.state.workspaceId;
+    ctx.assert.ok(
+      Boolean(workspaceId),
+      'workspaceId required for science bundles/citation-l1 check',
+      'UUID workspaceId',
+      String(workspaceId),
+    );
+    const identityHeaders = await readExpectedIdentityHeaders(ctx);
+    const employeeHeaders = {
+      ...identityHeaders,
+      'x-allrice-expected-employee-id': instanceId,
+    };
+
+    const bundlesRoute = `/api/v1/d-entry/employees/${encodeURIComponent(instanceId)}/science/bundles?workspaceId=${encodeURIComponent(workspaceId)}`;
+    const res = await ctx.sandbox.apiFetch(bundlesRoute, {
+      headers: identityHeaders,
+    });
     ctx.assert.ok(
       res.ok,
-      `GET ${base} expected 200, got ${res.status}`,
+      `GET ${bundlesRoute} expected 200, got ${res.status}`,
       'HTTP 200',
       `HTTP ${res.status}`,
     );
 
-    const receipts = Array.isArray(res.json?.receipts) ? res.json.receipts : [];
-    const blocked = receipts.find((r) => r.status === 'blocked');
-    if (blocked?.id) {
+    const draftReceipts = Array.isArray(res.json?.draftReceipts)
+      ? res.json.draftReceipts
+      : [];
+    const bundles = Array.isArray(res.json?.bundles) ? res.json.bundles : [];
+    const overrideBase = `/api/v1/d-entry/employees/${encodeURIComponent(instanceId)}/science/receipts`;
+
+    const blocked = draftReceipts.find((r) => r.citationVerdict === 'blocked');
+    if (blocked?.receiptId && blocked?.candidateDigest) {
       const overrideBlocked = await ctx.sandbox.apiFetch(
-        `${base}/${encodeURIComponent(blocked.id)}/override`,
+        `${overrideBase}/${encodeURIComponent(blocked.receiptId)}/override`,
         {
           method: 'POST',
+          headers: employeeHeaders,
           body: JSON.stringify({
+            workspaceId,
+            candidateDigest: blocked.candidateDigest,
+            warningIds: extractWarningIds(blocked),
             reason: 'attempt override on blocked fabricated DOI',
           }),
         },
@@ -32,13 +77,19 @@ export async function run(ctx) {
       );
     }
 
-    const warn = receipts.find((r) => r.status === 'warn');
-    if (warn?.id) {
+    const warn = draftReceipts.find((r) => r.citationVerdict === 'warn');
+    if (warn?.receiptId && warn?.candidateDigest) {
       const shortReason = await ctx.sandbox.apiFetch(
-        `${base}/${encodeURIComponent(warn.id)}/override`,
+        `${overrideBase}/${encodeURIComponent(warn.receiptId)}/override`,
         {
           method: 'POST',
-          body: JSON.stringify({ reason: '短' }),
+          headers: employeeHeaders,
+          body: JSON.stringify({
+            workspaceId,
+            candidateDigest: warn.candidateDigest,
+            warningIds: extractWarningIds(warn),
+            reason: '短',
+          }),
         },
       );
       ctx.assert.equal(
@@ -48,22 +99,28 @@ export async function run(ctx) {
       );
     }
     t.note(
-      `PR-2 L1 citation gate receipts verified (${receipts.length} receipt(s))`,
+      `PR-2 L1 citation gate verified (${bundles.length} bundle(s), ${draftReceipts.length} draft receipt(s))`,
     );
   });
 
   await ctx.case('citation-l1-offline-retraction-watch-closure', async (t) => {
     const instanceId = await resolvePrimaryEmployeeInstance(ctx);
+    const workspaceId = ctx.sandbox.state.workspaceId;
+    const identityHeaders = await readExpectedIdentityHeaders(ctx);
+    const query = workspaceId
+      ? `?workspaceId=${encodeURIComponent(workspaceId)}`
+      : '';
     const res = await ctx.sandbox.apiFetch(
-      `/api/v1/d-entry/employees/${encodeURIComponent(instanceId)}/science/citation-receipts`,
+      `/api/v1/d-entry/employees/${encodeURIComponent(instanceId)}/science/bundles${query}`,
+      { headers: identityHeaders },
     );
     ctx.assert.ok(
       res.ok,
-      `GET science citation-receipts expected 200, got ${res.status}`,
+      `GET science bundles expected 200, got ${res.status}`,
       'HTTP 200',
       `HTTP ${res.status}`,
     );
-    ctx.assert.noHostPathOrSecretLeak(res.text, 'citation-l1 receipt payload');
+    ctx.assert.noHostPathOrSecretLeak(res.text, 'citation-l1 bundles payload');
     t.note('PR-2 L1 citation closure & zero-secret-leak verified');
   });
 }

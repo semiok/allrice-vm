@@ -16,6 +16,36 @@
         "mode": "ro,nosuid,nodev"
       },
       {
+        "artifactId": "materials-phase1-native",
+        "role": "env",
+        "guestMount": "/opt/science/materials-phase1-native",
+        "mode": "ro,nosuid,nodev"
+      },
+      {
+        "artifactId": "materials-characterization-env",
+        "role": "env",
+        "guestMount": "/opt/science/materials-characterization-env",
+        "mode": "ro,nosuid,nodev"
+      },
+      {
+        "artifactId": "materials-phase-equilibrium",
+        "role": "env",
+        "guestMount": "/opt/science/materials-phase-equilibrium",
+        "mode": "ro,nosuid,nodev"
+      },
+      {
+        "artifactId": "materials-cod-query",
+        "role": "env",
+        "guestMount": "/opt/science/materials-cod-query",
+        "mode": "ro,nosuid,nodev"
+      },
+      {
+        "artifactId": "materials-mattersim",
+        "role": "env",
+        "guestMount": "/opt/science/materials-mattersim",
+        "mode": "ro,nosuid,nodev"
+      },
+      {
         "artifactId": "chem-qe",
         "role": "env",
         "guestMount": "/opt/science/chem-qe",
@@ -34,51 +64,15 @@
         "mode": "ro,nosuid,nodev"
       },
       {
-        "artifactId": "materials-diffraction",
-        "role": "env",
-        "guestMount": "/opt/science/materials-diffraction",
-        "mode": "ro,nosuid,nodev"
-      },
-      {
-        "artifactId": "materials-phase-equilibrium",
-        "role": "env",
-        "guestMount": "/opt/science/materials-phase-equilibrium",
-        "mode": "ro,nosuid,nodev"
-      },
-      {
-        "artifactId": "materials-cod-query",
-        "role": "env",
-        "guestMount": "/opt/science/materials-cod-query",
-        "mode": "ro,nosuid,nodev"
-      },
-      {
-        "artifactId": "materials-spectra",
-        "role": "env",
-        "guestMount": "/opt/science/materials-spectra",
-        "mode": "ro,nosuid,nodev"
-      },
-      {
-        "artifactId": "materials-eis",
-        "role": "env",
-        "guestMount": "/opt/science/materials-eis",
-        "mode": "ro,nosuid,nodev"
-      },
-      {
-        "artifactId": "materials-crystals",
+        "artifactId": "materials-reference",
         "role": "data",
-        "guestMount": "/opt/refdata/materials-crystals",
+        "guestMount": "/opt/refdata/materials-reference",
         "mode": "ro,noexec,nosuid,nodev"
       },
       {
-        "artifactId": "materials-sssp",
+        "artifactId": "materials-cod",
         "role": "data",
-        "guestMount": "/opt/refdata/materials-sssp",
-        "mode": "ro,noexec,nosuid,nodev"
-      },
-      {
-        "artifactId": "chem-eam",
-        "role": "data",
-        "guestMount": "/opt/refdata/chem-eam",
+        "guestMount": "/opt/refdata/materials-cod",
         "mode": "ro,noexec,nosuid,nodev"
       },
       {
@@ -88,21 +82,9 @@
         "mode": "ro,noexec,nosuid,nodev"
       },
       {
-        "artifactId": "materials-powder-xrd",
-        "role": "data",
-        "guestMount": "/opt/refdata/materials-powder-xrd",
-        "mode": "ro,noexec,nosuid,nodev"
-      },
-      {
         "artifactId": "materials-tdb",
         "role": "data",
         "guestMount": "/opt/refdata/materials-tdb",
-        "mode": "ro,noexec,nosuid,nodev"
-      },
-      {
-        "artifactId": "materials-cod",
-        "role": "data",
-        "guestMount": "/opt/refdata/materials-cod",
         "mode": "ro,noexec,nosuid,nodev"
       },
       {
@@ -118,15 +100,21 @@
         "mode": "ro,noexec,nosuid,nodev"
       },
       {
+        "artifactId": "materials-powder-xrd",
+        "role": "data",
+        "guestMount": "/opt/refdata/materials-powder-xrd",
+        "mode": "ro,noexec,nosuid,nodev"
+      },
+      {
         "artifactId": "materials-raman-sers",
         "role": "data",
         "guestMount": "/opt/refdata/materials-raman-sers",
         "mode": "ro,noexec,nosuid,nodev"
       },
       {
-        "artifactId": "materials",
+        "artifactId": "materials-eis-example",
         "role": "data",
-        "guestMount": "/opt/refdata/materials",
+        "guestMount": "/opt/refdata/materials-eis-example",
         "mode": "ro,noexec,nosuid,nodev"
       },
       {
@@ -136,9 +124,9 @@
         "mode": "ro,noexec,nosuid,nodev"
       },
       {
-        "artifactId": "materials-eis-example",
+        "artifactId": "chem-eam",
         "role": "data",
-        "guestMount": "/opt/refdata/materials-eis-example",
+        "guestMount": "/opt/refdata/chem-eam",
         "mode": "ro,noexec,nosuid,nodev"
       }
     ]
@@ -182,8 +170,8 @@
       ],
       "deliverableType": "research-computation-bundle",
       "directory": "skills/industry/materials-phase1/mat-ase-structures",
-      "sourceChecksum": "sha256:a3568ecafe738b114787f061a99c9861697c16cfb4f0f176c488a9f64dbff804",
-      "contentChecksum": "sha256:d46621a492ac0f3bab9d01e2107942feba09e3ed9199f16fc91ff6fe22d5be1c",
+      "sourceChecksum": "sha256:84d699acae6cc5410d4445394d3977213be7f720183eac4a3b4764b5ea523e36",
+      "contentChecksum": "sha256:6b9484ffdf3e0cec89857115995f2df9cdc2da53588378b8d425d1ae12f29e6a",
       "resources": [
         {
           "path": "references/LICENSE.upstream.txt",
@@ -202,8 +190,8 @@
         },
         {
           "path": "scripts/benchmark.py",
-          "bytes": 12446,
-          "checksum": "sha256:31dc7f703208d5cfd521bd6cb7b471ca37b51adbb8e88e8ad497044fe912045d"
+          "bytes": 12447,
+          "checksum": "sha256:0a985696bfe5bc456b1e978d1d82233e5a20604a09595b6621658a855873f918"
         }
       ],
       "requirements": {
@@ -211,7 +199,7 @@
         "envMount": "/opt/science/materials-crystal",
         "m5TestEnvPrefix": "/opt/allrice/science/envs/materials/test-crystal-20261130/crystal",
         "refdataMounts": [
-          "/opt/refdata/materials-crystals",
+          "/opt/refdata/materials-reference",
           "/opt/refdata/materials-cod"
         ],
         "recommendedMemoryMiB": 4096,
@@ -254,8 +242,8 @@
       ],
       "deliverableType": "research-computation-bundle",
       "directory": "skills/industry/materials-phase1/mat-pymatgen-analysis",
-      "sourceChecksum": "sha256:f47ad3448097b88c1d6f935656f518eafacc7e57b2c3326e663868a0dd073934",
-      "contentChecksum": "sha256:15535a44067a99550d5ecd03a864196893bec7149b6bc0eaac2a3a3a9eabe369",
+      "sourceChecksum": "sha256:bf2e53ad4647c999d538c025f9d95003d1e9677c5acbb1b8409dadb25770b459",
+      "contentChecksum": "sha256:b4dd89bc7b8985760a6def5d120d85c097dd0a34eb686c3d2f60981f5e321443",
       "resources": [
         {
           "path": "references/LICENSE.upstream.txt",
@@ -274,8 +262,8 @@
         },
         {
           "path": "scripts/benchmark.py",
-          "bytes": 11913,
-          "checksum": "sha256:c11941b707ce0d0c32625ddbc02c4dffb21d3daf1e00bf9e8abe51b01646bc2e"
+          "bytes": 11914,
+          "checksum": "sha256:f7d4e421bd55ac862bd4640290ad966988ce58a3adc22f8bd89de611ed8dc6eb"
         }
       ],
       "requirements": {
@@ -283,7 +271,7 @@
         "envMount": "/opt/science/materials-crystal",
         "m5TestEnvPrefix": "/opt/allrice/science/envs/materials/test-crystal-20261130/crystal",
         "refdataMounts": [
-          "/opt/refdata/materials-crystals",
+          "/opt/refdata/materials-reference",
           "/opt/refdata/materials-cod"
         ],
         "recommendedMemoryMiB": 4096,
@@ -326,8 +314,8 @@
       ],
       "deliverableType": "research-computation-bundle",
       "directory": "skills/industry/materials-phase1/mat-qe-dft-convergence",
-      "sourceChecksum": "sha256:898a49c1206854160c20e2ce13f6bbab251aa6884b5e681ff22bf212d031aeff",
-      "contentChecksum": "sha256:13512b066c63be2b1b68237bc240f6c0c6180590bb529dce4690154a6450d3b8",
+      "sourceChecksum": "sha256:ea2188709a12056fa8d57f5e92576ce3572bd314e109b6972c6401ed39101d35",
+      "contentChecksum": "sha256:aa8b701ce8439554d2782cdc84e6790af23358eee9ab0626ad862168bfd7ff87",
       "resources": [
         {
           "path": "references/LICENSE.upstream.txt",
@@ -346,8 +334,8 @@
         },
         {
           "path": "scripts/benchmark.py",
-          "bytes": 13429,
-          "checksum": "sha256:f851e3f37310cf6617447219448e2de7a90b7e2e8779699f864cc39ee57a71dc"
+          "bytes": 13535,
+          "checksum": "sha256:4d939f412b4180ccc40a321bc9e2aa581e6619be66e83ed1fc786955d88df5b6"
         }
       ],
       "requirements": {
@@ -355,8 +343,8 @@
         "envMount": "/opt/science/chem-qe",
         "m5TestEnvPrefix": "/opt/allrice/science/envs/chem/test-native-20261130/qe",
         "refdataMounts": [
-          "/opt/refdata/materials-sssp",
-          "/opt/refdata/materials-crystals"
+          "/opt/refdata/materials-reference",
+          "/opt/refdata/materials-cod"
         ],
         "recommendedMemoryMiB": 4096,
         "heavyMemoryMiB": 8192,
@@ -398,8 +386,8 @@
       ],
       "deliverableType": "research-computation-bundle",
       "directory": "skills/industry/materials-phase1/mat-lammps-elastic-md",
-      "sourceChecksum": "sha256:0f64d5caa417b88af5d0718484e224f1e74ab781c0fa6e11b2738a2688eb8e0f",
-      "contentChecksum": "sha256:441e2ac51d73c2ece3d706b4240da8e7ae60cd56c9ab5188a6e0a97e78e65647",
+      "sourceChecksum": "sha256:3ab8397b18d56f470ee639e1839a2b2d8ddf56141c675bde82a437aa344559ac",
+      "contentChecksum": "sha256:f7b0cc29e404cbc486209471aaf75b8aff00b24d2cf079503298211e225bfb9d",
       "resources": [
         {
           "path": "references/LICENSE.upstream.txt",
@@ -428,7 +416,7 @@
         "m5TestEnvPrefix": "/opt/allrice/science/envs/chem/test-native-20261130/lammps",
         "refdataMounts": [
           "/opt/refdata/chem-eam",
-          "/opt/refdata/materials-crystals"
+          "/opt/refdata/materials-reference"
         ],
         "recommendedMemoryMiB": 4096,
         "heavyMemoryMiB": 8192,
@@ -479,8 +467,8 @@
       ],
       "deliverableType": "research-computation-bundle",
       "directory": "skills/industry/materials-phase1/mat-mlip-mace-chgnet",
-      "sourceChecksum": "sha256:77541c835e405d8ff2601e578be09e8f275e182b823d752022617f780b386c81",
-      "contentChecksum": "sha256:58499fc6153e7c955b9806d8242740cbc23bb0d9068a921bf4448fc51c3f4195",
+      "sourceChecksum": "sha256:3c36168604a51495103ab41d2a4502a8466100037ab5b74b30c6f0c3683cec64",
+      "contentChecksum": "sha256:38b7c120d4d5a8a1833808feea01f24bbfcfae2bb62eb031fdfc093a53d15de5",
       "resources": [
         {
           "path": "references/LICENSE.chgnet.txt",
@@ -519,7 +507,7 @@
         "m5TestEnvPrefix": "/opt/allrice/science/envs/chem/test-ml-20261130/mlip-cpu",
         "refdataMounts": [
           "/opt/refdata/materials-phase1-models",
-          "/opt/refdata/materials-crystals"
+          "/opt/refdata/materials-reference"
         ],
         "recommendedMemoryMiB": 8192,
         "heavyMemoryMiB": 8192,
@@ -573,8 +561,8 @@
       ],
       "deliverableType": "research-characterization-bundle",
       "directory": "skills/industry/materials-phase1/mat-xrd-phase-rietveld",
-      "sourceChecksum": "sha256:20e88199a1315d2500208f4771d65940e89bea4a987a6fe53144c8228a1b6e50",
-      "contentChecksum": "sha256:e4bcc0acd8fce8f7987b9966a5e66d8bfaf09aa9b08f6bb274178fcf493714b4",
+      "sourceChecksum": "sha256:7a01a136951ec2dec6ee3070494fc96d34be07667adaf1191f2395e4690c25cf",
+      "contentChecksum": "sha256:6ccb97c459d4fb0d4323549bb139fababcb06db9e0e8282f69bc120781b313d0",
       "resources": [
         {
           "path": "references/LICENSE.upstream.txt",
@@ -598,8 +586,8 @@
         }
       ],
       "requirements": {
-        "envArtifactId": "materials-diffraction",
-        "envMount": "/opt/science/materials-diffraction",
+        "envArtifactId": "materials-characterization-env",
+        "envMount": "/opt/science/materials-characterization-env",
         "m5TestEnvPrefix": "/opt/allrice/science/envs/materials/test-characterization-arm64-20261130/diffraction",
         "refdataMounts": [
           "/opt/refdata/materials-powder-xrd",
@@ -653,8 +641,8 @@
       ],
       "deliverableType": "research-computation-bundle",
       "directory": "skills/industry/materials-phase1/mat-pycalphad-phase-diagram",
-      "sourceChecksum": "sha256:c16d1098ece10e1490af3045d49523ec0e96344c5da18842e7ac6b2269bee6f4",
-      "contentChecksum": "sha256:ec09c804d7ffebf4ef8f3e07f21186a8107e9aa6a2b6c42df7d938761c4a5633",
+      "sourceChecksum": "sha256:5b840cf066d81578c1919e88a1d94a24731bd1b4cd4387cdbdac22eb74c5152e",
+      "contentChecksum": "sha256:ed8fdda6e78ca461a620f4ac5c4a1b8e954a8ab95191c1342f2bcfce0f5d4bd3",
       "resources": [
         {
           "path": "references/LICENSE.upstream.txt",
@@ -726,8 +714,8 @@
       ],
       "deliverableType": "research-computation-bundle",
       "directory": "skills/industry/materials-phase1/mat-offline-refdb-verify",
-      "sourceChecksum": "sha256:f1a96b0257fa1bc4575ccb1a00496d46513a3da9189f3c00c0127921a21d9fd7",
-      "contentChecksum": "sha256:a055f2a229202f90f4f97a83252178e2b56c804d22992e9e43a65ceaa5d44bfd",
+      "sourceChecksum": "sha256:45cbe7129048d3a123adc84c11c21aa101288585a133648e385fd3511aa48e6c",
+      "contentChecksum": "sha256:6ef5f90fd702d79010b655fa5920981bc60eac3e36df4f0bb1f99cfcb4ec036d",
       "resources": [
         {
           "path": "references/LICENSE.axscience.txt",
@@ -767,7 +755,7 @@
         "refdataMounts": [
           "/opt/refdata/materials-cod",
           "/opt/refdata/materials-oqmd",
-          "/opt/refdata/materials",
+          "/opt/refdata/materials-characterization",
           "/opt/refdata/materials-alexandria"
         ],
         "recommendedMemoryMiB": 4096,
@@ -821,8 +809,8 @@
       ],
       "deliverableType": "research-characterization-bundle",
       "directory": "skills/industry/materials-phase1/mat-raman-spectroscopy",
-      "sourceChecksum": "sha256:4dd5dc4ad7c861e96983026ee6d0e9d92bb98509e5a37d612f4a97aa18ed2924",
-      "contentChecksum": "sha256:c695ff709bf1098f639323d400c9456e8a36444a6d9bb755947182f32d3012ef",
+      "sourceChecksum": "sha256:4561ca2e9acc8833d3984220a6c9b32c317cc62ebe7dc1e122ebb792b8789fdc",
+      "contentChecksum": "sha256:68b67b87ffb4502a51860760e06351efbdca7022dade69c65168bd3037fd1b36",
       "resources": [
         {
           "path": "references/LICENSE.upstream.txt",
@@ -851,8 +839,8 @@
         }
       ],
       "requirements": {
-        "envArtifactId": "materials-spectra",
-        "envMount": "/opt/science/materials-spectra",
+        "envArtifactId": "materials-characterization-env",
+        "envMount": "/opt/science/materials-characterization-env",
         "m5TestEnvPrefix": "/opt/allrice/science/envs/materials/test-characterization-arm64-20261130/spectra",
         "refdataMounts": [
           "/opt/refdata/materials-raman-sers",
@@ -909,8 +897,8 @@
       ],
       "deliverableType": "research-characterization-bundle",
       "directory": "skills/industry/materials-phase1/mat-eis-impedance-fit",
-      "sourceChecksum": "sha256:bb6cf036cc1ae8b08c7d94654480906efa27de9f22f6ca714738b7132f935252",
-      "contentChecksum": "sha256:0adfbf81e736505c02d3a39051e49749464bf9fef75a3b0ebddc45b2e544aee4",
+      "sourceChecksum": "sha256:bce6bbd640058d48132f45dc1e20a220491b18389778fbf1ee87b015e960a418",
+      "contentChecksum": "sha256:cdc9a28e20ce37d375ea87c0cebdcfbdcc5101ffecfa8ac0f2cb9c2a2acd7cfa",
       "resources": [
         {
           "path": "references/LICENSE.upstream.txt",
@@ -934,8 +922,8 @@
         }
       ],
       "requirements": {
-        "envArtifactId": "materials-eis",
-        "envMount": "/opt/science/materials-eis",
+        "envArtifactId": "materials-phase1-native",
+        "envMount": "/opt/science/materials-phase1-native",
         "m5TestEnvPrefix": "/opt/allrice/science/envs/materials/test-phase1-native-verified-arm64-20261201/electrochemical-impedance",
         "refdataMounts": [
           "/opt/refdata/materials-eis-example"

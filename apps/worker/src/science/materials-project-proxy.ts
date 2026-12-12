@@ -219,6 +219,41 @@ export function buildMaterialsProjectUpstreamUrl(
   return url;
 }
 
+function normalizeRawMaterialsProjectRequest(raw: unknown): unknown {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return raw;
+  }
+  const normalized = { ...(raw as Record<string, unknown>) };
+  for (const key of ['materialIds', 'elements', 'fields'] as const) {
+    if (!Object.hasOwn(normalized, key)) continue;
+    const val = normalized[key];
+    if (
+      val === undefined ||
+      val === null ||
+      (Array.isArray(val) && val.length === 0)
+    ) {
+      delete normalized[key];
+    }
+  }
+  if (Object.hasOwn(normalized, 'formula')) {
+    const formula = normalized.formula;
+    if (
+      formula === undefined ||
+      formula === null ||
+      (typeof formula === 'string' && formula.trim().length === 0)
+    ) {
+      delete normalized.formula;
+    }
+  }
+  if (
+    Object.hasOwn(normalized, 'limit') &&
+    (normalized.limit === undefined || normalized.limit === null)
+  ) {
+    delete normalized.limit;
+  }
+  return normalized;
+}
+
 export async function readGuestMaterialsProjectRequest(
   request: IncomingMessage,
   signal: AbortSignal,
@@ -249,8 +284,9 @@ export async function readGuestMaterialsProjectRequest(
     signal.throwIfAborted();
     try {
       if (size !== Number(length)) throw new EgressError('DENIED');
+      const raw: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'));
       return WireMaterialsProjectRequestSchema.parse(
-        JSON.parse(Buffer.concat(chunks).toString('utf8')),
+        normalizeRawMaterialsProjectRequest(raw),
       );
     } catch {
       throw new EgressError('DENIED');

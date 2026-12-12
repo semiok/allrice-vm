@@ -28,12 +28,12 @@ metadata:
 ## AllRice 运行环境与资源适配
 
 - **环境激活路径（`role: 'env'`，`ro,nosuid,nodev`）**：
-  - 4.2 正式挂载点：`/opt/science/materials-cod-query/bin/python`（DuckDB + Gemmi + Python 标准库流式 ZIP/BZ2/SQLite 解析，单环境完整覆盖 COD/OQMD/JARVIS/Alexandria 离线核验）。
+  - 4.2 正式挂载点：`/opt/science/materials-cod-query/cod-query/bin/python`（DuckDB + Gemmi + Python 标准库流式 ZIP/BZ2/SQLite 解析，单环境完整覆盖 COD/OQMD/JARVIS/Alexandria 离线核验）。
   - 兼容当前只读测试盘前缀：`/opt/allrice/science/envs/materials/test-cod-query-20261130/cod-query/bin/python`（可选扩展 `ijson` 位于 `test-characterization-arm64-20261130/jarvis-db`）。
 - **参考数据路径（`role: 'data'`，`ro,noexec,nosuid,nodev`）**：
   - `/opt/refdata/materials-cod/cod_full.parquet`（约 37 GiB 只读块设备，533,486 条实验晶体）
   - `/opt/refdata/materials-oqmd/formation-energy.sqlite`（约 242 MiB，2,256,458 条形成能记录）
-  - `/opt/refdata/materials/`（JARVIS-DFT 3D/2D 原始 ZIP 归档）
+  - `/opt/refdata/materials-characterization/`（JARVIS-DFT 3D/2D 原始 ZIP 归档：`jdft_3d-9-24-2025.json.zip`、`d2-12-12-2022.json.zip`）
   - `/opt/refdata/materials-alexandria/`（58 分片 + `convex_hull.json.bz2`）
 - **推荐线程数与内存档位（4 GiB vs 8 GiB）**：
 

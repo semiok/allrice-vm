@@ -32,7 +32,7 @@ metadata:
 ## AllRice 运行环境与资源适配
 
 - **环境激活路径（`role: 'env'`，`ro,nosuid,nodev`）**：
-  - 4.2 正式挂载点：`/opt/science/materials-phase-equilibrium/bin/python`（预装 `pycalphad >= 0.11.2`、Linux ARM64 `symengine` LLVM 后端、`numpy`、`xarray`、`matplotlib`）。
+  - 4.2 正式挂载点：`/opt/science/materials-phase-equilibrium/phase-equilibrium-portable/bin/python`（预装 `pycalphad >= 0.11.2`、Linux ARM64 `symengine` LLVM 后端、`numpy`、`xarray`、`matplotlib`）。
   - 兼容当前只读测试盘前缀：`/opt/allrice/science/envs/materials/test-phase-arm64-20261130/phase-equilibrium-portable/bin/python`。
 - **参考数据路径（`role: 'data'`，`ro,noexec,nosuid,nodev`）**：
   - 4.2 正式挂载点：`/opt/refdata/materials-tdb`（已封签 Al–Zn SGTE TDB：`AlZn-00Mat.tdb`、`AlZn-20Din-3g.tdb`）。

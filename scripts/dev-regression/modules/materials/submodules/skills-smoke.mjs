@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { readExpectedIdentityHeaders } from '../../../core/workbench-helpers.mjs';
 
 export const EXPECTED_PHASE1_SKILL_NAMES = Object.freeze([
   'mat-ase-structures',
@@ -16,6 +17,7 @@ export const EXPECTED_PHASE1_SKILL_NAMES = Object.freeze([
 
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const CHECKSUM_PATTERN = /^sha256:[a-f0-9]{64}$/;
 
 export function verifyMaterialsPhase1Manifest(repoRoot) {
   const manifestPath = path.join(
@@ -31,6 +33,10 @@ export function verifyMaterialsPhase1Manifest(repoRoot) {
   }
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
   const skills = Array.isArray(manifest.skills) ? manifest.skills : [];
+  const volumes = Array.isArray(manifest.vm?.readOnlyVolumes)
+    ? manifest.vm.readOnlyVolumes
+    : [];
+  const declaredMounts = new Set(volumes.map((v) => v?.guestMount));
   const errors = [];
 
   if (skills.length !== EXPECTED_PHASE1_SKILL_NAMES.length) {
@@ -50,12 +56,35 @@ export function verifyMaterialsPhase1Manifest(repoRoot) {
     if (!UUID_PATTERN.test(String(skill.id ?? ''))) {
       errors.push(`${expectedName}: invalid UUID "${skill.id}"`);
     }
-    if (
-      !String(skill.requirements?.envMount ?? '').startsWith('/opt/science/')
-    ) {
+    if (!CHECKSUM_PATTERN.test(String(skill.sourceChecksum ?? ''))) {
+      errors.push(`${expectedName}: invalid sourceChecksum`);
+    }
+    if (!CHECKSUM_PATTERN.test(String(skill.contentChecksum ?? ''))) {
+      errors.push(`${expectedName}: invalid contentChecksum`);
+    }
+    const envMount = String(skill.requirements?.envMount ?? '');
+    if (!envMount.startsWith('/opt/science/')) {
+      errors.push(`${expectedName}: invalid envMount "${envMount}"`);
+    } else if (!declaredMounts.has(envMount)) {
       errors.push(
-        `${expectedName}: invalid envMount "${skill.requirements?.envMount}"`,
+        `${expectedName}: envMount "${envMount}" missing from vm.readOnlyVolumes`,
       );
+    }
+    const refdataMounts = Array.isArray(skill.requirements?.refdataMounts)
+      ? skill.requirements.refdataMounts
+      : [];
+    if (refdataMounts.length === 0) {
+      errors.push(`${expectedName}: missing requirements.refdataMounts`);
+    }
+    for (const refMount of refdataMounts) {
+      if (
+        !String(refMount).startsWith('/opt/refdata/') ||
+        !declaredMounts.has(refMount)
+      ) {
+        errors.push(
+          `${expectedName}: undeclared refdataMount "${refMount}" in vm.readOnlyVolumes`,
+        );
+      }
     }
     const skillDir = path.join(repoRoot, skill.directory ?? '');
     if (!fs.existsSync(path.join(skillDir, 'SKILL.md'))) {
@@ -84,7 +113,7 @@ export async function run(ctx) {
     ctx.assert.ok(
       result.ok,
       `Materials phase-1 manifest check failed: ${result.errors[0] ?? ''}`,
-      '10/10 phase-1 skills with valid UUID, envMount, and SKILL.md',
+      '10/10 phase-1 skills with valid UUID, envMount, refdataMounts, checksums, and SKILL.md',
       result.errors.join(' | '),
     );
 
@@ -93,12 +122,36 @@ export async function run(ctx) {
       cookie: ctx.sandbox.state.userA?.cookie,
     });
     if (pr1.available) {
-      const mePacks = await ctx.sandbox.apiFetch('/api/v1/me/industry-packs');
+      const workspaceId = ctx.sandbox.state.workspaceId;
+      const identityHeaders = await readExpectedIdentityHeaders(ctx);
+      const query = workspaceId
+        ? `?workspaceId=${encodeURIComponent(workspaceId)}`
+        : '';
+      const mePacks = await ctx.sandbox.apiFetch(
+        `/api/v1/me/industry-packs${query}`,
+        { headers: identityHeaders },
+      );
       ctx.assert.equal(
         mePacks.status,
         200,
         'GET /api/v1/me/industry-packs must return 200',
       );
+      const sciencePack = (mePacks.json?.packs ?? []).find(
+        (p) => p.packId === 'allrice.materials-science',
+      );
+      if (sciencePack && Array.isArray(sciencePack.catalog?.skills)) {
+        const apiSkillNames = new Set(
+          sciencePack.catalog.skills.map((s) => s.name),
+        );
+        for (const expectedName of EXPECTED_PHASE1_SKILL_NAMES) {
+          ctx.assert.ok(
+            apiSkillNames.has(expectedName),
+            `/api/v1/me/industry-packs catalog missing "${expectedName}"`,
+            expectedName,
+            JSON.stringify([...apiSkillNames]),
+          );
+        }
+      }
     }
     t.note(
       `10/10 phase-1 skills verified (${result.packId}@${result.version})`,

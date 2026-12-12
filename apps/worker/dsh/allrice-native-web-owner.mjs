@@ -1802,13 +1802,36 @@ export function observeScienceProxyCalls(
     if (active.aborted) {
       throw new Error('Materials Project proxy request aborted');
     }
+    const normalizedQuery = {};
+    if (query && typeof query === 'object' && !Array.isArray(query)) {
+      for (const [key, value] of Object.entries(query)) {
+        if (value === undefined) continue;
+        if (
+          (key === 'materialIds' || key === 'elements' || key === 'fields') &&
+          (value === null || (Array.isArray(value) && value.length === 0))
+        ) {
+          continue;
+        }
+        if (
+          key === 'formula' &&
+          (value === null ||
+            (typeof value === 'string' && value.trim().length === 0))
+        ) {
+          continue;
+        }
+        if (key === 'limit' && value === null) {
+          continue;
+        }
+        normalizedQuery[key] = value;
+      }
+    }
     const ticket = randomUUID();
     const body = JSON.stringify({
+      ...normalizedQuery,
       adapterId,
       sessionId,
       ticket,
       endpoint,
-      ...query,
     });
     if (body.includes(capability)) {
       throw new Error('Materials Project query contains a host credential');

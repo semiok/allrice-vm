@@ -38,7 +38,14 @@ import { run as runAutomation } from './modules/base/submodules/automation.mjs';
 import { run as runMemory } from './modules/base/submodules/memory.mjs';
 import { run as runTeam } from './modules/base/submodules/team.mjs';
 import { run as runBrandMediaAssets } from './modules/core/submodules/brandmedia-assets.mjs';
-import { verifyMaterialsPhase1Manifest } from './modules/materials/submodules/skills-smoke.mjs';
+import { run as runAdminInstall } from './modules/materials/submodules/admin-install.mjs';
+import { run as runCapabilityToggle } from './modules/materials/submodules/capability-toggle.mjs';
+import { run as runCitationL1 } from './modules/materials/submodules/citation-l1.mjs';
+import { run as runReviewBoard } from './modules/materials/submodules/review-board.mjs';
+import {
+  run as runSkillsSmoke,
+  verifyMaterialsPhase1Manifest,
+} from './modules/materials/submodules/skills-smoke.mjs';
 import { verifyLocalSciencePacks } from './modules/materials/submodules/vm-volumes.mjs';
 import { run as runVocationalToggles } from './modules/vocational/submodules/toggles.mjs';
 
@@ -1784,5 +1791,418 @@ describe('dev-regression real-API module contract parity (Round 2 fixes)', () =>
     expect(trackedMemories[0]?.pairDigest).toBe('2'.repeat(64));
     // Automation revert PATCH read nested operation.task.revision (1 -> 10) instead of rev + 1 (2)!
     expect(automationRevs).toEqual([1, 10]);
+  });
+
+  it('aligns materials submodules (admin-install, capability-toggle, citation-l1, review-board, skills-smoke) with strict Dev API contracts', async () => {
+    const orgId = '11111111-1111-4111-8111-111111111111';
+    const cpOrgId = '99999999-9999-4999-8999-999999999999';
+    const wsId = '22222222-2222-4222-8222-222222222222';
+    const viewerId = '33333333-3333-4333-8333-333333333333';
+    const empId = '44444444-4444-4444-8444-444444444444';
+    const seriesId = '55555555-5555-4555-8555-555555555555';
+    const blockedReceiptId = '66666666-6666-4666-8666-666666666666';
+    const warnReceiptId = '77777777-7777-4777-8777-777777777777';
+    const digest = `sha256:${'a'.repeat(64)}`;
+
+    let packRevision = 0;
+    let packEnabled = false;
+    const empToggleBodies: Record<string, unknown>[] = [];
+    const overrideCalls: Array<{
+      receiptId: string;
+      empHeader: string | undefined;
+      body: Record<string, unknown>;
+    }> = [];
+
+    const { url } = await startMockServer(async (req, res) => {
+      const reqUrl = new URL(req.url ?? '/', 'http://127.0.0.1');
+      const method = req.method ?? 'GET';
+      const body = await readJsonBody(req);
+      const isAdmin = req.headers.cookie === 'admin';
+      const expectedWs = req.headers['x-allrice-expected-workspace-id'];
+      const expectedViewer = req.headers['x-allrice-expected-viewer-id'];
+
+      if (reqUrl.pathname === '/api/v1/employee-instances') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            instances: [
+              { id: empId, kind: 'general', profile: { name: '小 A' } },
+            ],
+          }),
+        );
+        return;
+      }
+      if (
+        reqUrl.pathname === '/api/v1/admin/organizations' &&
+        method === 'GET'
+      ) {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            organizations: [
+              {
+                id: cpOrgId,
+                name: 'allrice-platform',
+                slug: 'allrice-platform',
+              },
+              {
+                id: orgId,
+                name: 'regression-fixed-slot-1',
+                slug: 'regression-slot-1',
+              },
+            ],
+          }),
+        );
+        return;
+      }
+      if (
+        reqUrl.pathname === `/api/v1/admin/tenants/${cpOrgId}/industry-packs`
+      ) {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            organizationId: cpOrgId,
+            packs: [
+              {
+                packId: 'allrice.materials-science',
+                enabled: false,
+                revision: 0,
+              },
+            ],
+          }),
+        );
+        return;
+      }
+      if (reqUrl.pathname === `/api/v1/admin/tenants/${orgId}/industry-packs`) {
+        if (!isAdmin) {
+          res.writeHead(403, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ code: 'AUTHORIZATION_DENIED' }));
+          return;
+        }
+        if (method === 'GET') {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              organizationId: orgId,
+              packs: [
+                {
+                  packId: 'allrice.materials-science',
+                  enabled: packEnabled,
+                  revision: packRevision,
+                  memoryTierMiB: 8192,
+                },
+              ],
+            }),
+          );
+          return;
+        }
+        if (method === 'PUT') {
+          // Enforce exact strict AdminUpdateIndustryPackInputSchema fields!
+          if (
+            'version' in body ||
+            'memoryMiB' in body ||
+            typeof body.expectedRevision !== 'number' ||
+            (body.memoryTierMiB !== undefined &&
+              ![2048, 4096, 8192].includes(Number(body.memoryTierMiB)))
+          ) {
+            res.writeHead(400, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ code: 'VALIDATION_FAILED' }));
+            return;
+          }
+          if (body.expectedRevision !== packRevision) {
+            res.writeHead(409, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ code: 'CONFLICT' }));
+            return;
+          }
+          packRevision += 1;
+          packEnabled = Boolean(body.enabled);
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              organizationId: orgId,
+              packId: 'allrice.materials-science',
+              enabled: packEnabled,
+              revision: packRevision,
+            }),
+          );
+          return;
+        }
+      }
+      if (reqUrl.pathname === '/api/v1/me/industry-packs' && method === 'GET') {
+        if (
+          reqUrl.searchParams.get('workspaceId') !== wsId ||
+          expectedWs !== wsId ||
+          expectedViewer !== viewerId
+        ) {
+          res.writeHead(403, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ code: 'AUTHORIZATION_DENIED' }));
+          return;
+        }
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            packs: [
+              {
+                packId: 'allrice.materials-science',
+                revision: packRevision,
+                catalog: {
+                  skills: [
+                    'mat-ase-structures',
+                    'mat-pymatgen-analysis',
+                    'mat-qe-dft-convergence',
+                    'mat-lammps-elastic-md',
+                    'mat-mlip-mace-chgnet',
+                    'mat-xrd-phase-rietveld',
+                    'mat-pycalphad-phase-diagram',
+                    'mat-offline-refdb-verify',
+                    'mat-raman-spectroscopy',
+                    'mat-eis-impedance-fit',
+                  ].map((name) => ({ name })),
+                },
+              },
+            ],
+          }),
+        );
+        return;
+      }
+      if (
+        reqUrl.pathname ===
+          '/api/v1/me/industry-packs/allrice.materials-science/employees' &&
+        method === 'PUT'
+      ) {
+        if (
+          body.workspaceId !== wsId ||
+          !Array.isArray(body.employeeIds) ||
+          body.employeeIds[0] !== empId ||
+          'employeeInstanceId' in body ||
+          expectedWs !== wsId
+        ) {
+          res.writeHead(400, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ code: 'VALIDATION_FAILED' }));
+          return;
+        }
+        empToggleBodies.push(body);
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+      if (
+        reqUrl.pathname ===
+          `/api/v1/d-entry/employees/${empId}/science/bundles` &&
+        method === 'GET'
+      ) {
+        if (
+          reqUrl.searchParams.get('workspaceId') !== wsId ||
+          expectedWs !== wsId
+        ) {
+          res.writeHead(403, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ code: 'AUTHORIZATION_DENIED' }));
+          return;
+        }
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            bundles: [{ seriesId, latestVersion: 2 }],
+            draftReceipts: [
+              {
+                receiptId: blockedReceiptId,
+                candidateDigest: digest,
+                citationVerdict: 'blocked',
+                citationSummary: { warnings: [{ id: 'blocked-1' }] },
+              },
+              {
+                receiptId: warnReceiptId,
+                candidateDigest: digest,
+                citationVerdict: 'warn',
+                citationSummary: { warnings: [{ id: 'warn-1' }] },
+              },
+            ],
+          }),
+        );
+        return;
+      }
+      if (
+        reqUrl.pathname ===
+          `/api/v1/d-entry/employees/${empId}/science/bundles/${seriesId}` &&
+        method === 'GET'
+      ) {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            versions: [
+              { version: 1, parentVersionId: null },
+              {
+                version: 2,
+                parentVersionId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+              },
+            ],
+          }),
+        );
+        return;
+      }
+      const overrideMatch = reqUrl.pathname.match(
+        new RegExp(
+          `^/api/v1/d-entry/employees/${empId}/science/receipts/([^/]+)/override$`,
+        ),
+      );
+      if (overrideMatch && method === 'POST') {
+        const receiptId = overrideMatch[1]!;
+        overrideCalls.push({
+          receiptId,
+          empHeader: req.headers['x-allrice-expected-employee-id'] as
+            string | undefined,
+          body,
+        });
+        if (
+          body.workspaceId !== wsId ||
+          body.candidateDigest !== digest ||
+          !Array.isArray(body.warningIds) ||
+          body.warningIds.length === 0 ||
+          typeof body.reason !== 'string' ||
+          body.reason.trim().length < 5
+        ) {
+          res.writeHead(400, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ code: 'VALIDATION_FAILED' }));
+          return;
+        }
+        if (receiptId === blockedReceiptId) {
+          res.writeHead(403, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ code: 'AUTHORIZATION_DENIED' }));
+          return;
+        }
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    async function fetchAs(
+      cookie: string,
+      routePath: string,
+      init: {
+        method?: string;
+        headers?: Record<string, string>;
+        body?: string;
+      } = {},
+    ) {
+      const response = await fetch(`${url}${routePath}`, {
+        method: init.method ?? 'GET',
+        headers: {
+          accept: 'application/json',
+          cookie,
+          ...(init.body ? { 'content-type': 'application/json' } : {}),
+          ...(init.headers ?? {}),
+        },
+        body: init.body,
+      });
+      const text = await response.text();
+      let json = null;
+      try {
+        json = text ? JSON.parse(text) : null;
+      } catch {
+        json = null;
+      }
+      return {
+        ok: response.ok,
+        status: response.status,
+        headers: response.headers,
+        text,
+        json,
+      };
+    }
+
+    const fakePage = {
+      on: () => {},
+      goto: async () => ({ status: () => 200 }),
+      waitForFunction: async () => {},
+      waitForLoadState: async () => {},
+      evaluate: async () => ({ switches: 0 }),
+      locator: () => ({
+        first: () => ({
+          waitFor: async () => {},
+          click: async () => {},
+          isVisible: async () => false,
+        }),
+      }),
+    };
+
+    const ran: string[] = [];
+    const ctx = {
+      env: { webUrl: url, repoRoot: REPO_ROOT },
+      assert: assertions,
+      shared: {},
+      gates: {
+        check: async () => ({ available: true, reason: null }),
+      },
+      sandbox: {
+        state: {
+          organizationId: orgId,
+          workspaceId: wsId,
+          organizationRecord: {
+            id: orgId,
+            name: 'regression-fixed-slot-1',
+            slug: 'regression-slot-1',
+          },
+          userA: {
+            userId: viewerId,
+            cookie: 'member',
+            identityHeaders: {
+              'x-allrice-expected-viewer-id': viewerId,
+              'x-allrice-expected-session-id': 'sess-mat-contract',
+              'x-allrice-expected-organization-id': orgId,
+              'x-allrice-expected-workspace-id': wsId,
+            },
+          },
+        },
+        apiFetch: (routePath: string, init?: Record<string, unknown>) =>
+          fetchAs('member', routePath, init),
+        adminFetch: (routePath: string, init?: Record<string, unknown>) =>
+          fetchAs('admin', routePath, init),
+        trackResource: () => {},
+      },
+      case: async (
+        id: string,
+        fn: (t: {
+          note: (msg: string) => void;
+          skip: (msg: string) => void;
+          attachMetric: () => void;
+          newPage: () => Promise<{ page: typeof fakePage }>;
+        }) => Promise<void>,
+      ) => {
+        ran.push(id);
+        await fn({
+          note: () => {},
+          skip: () => {},
+          attachMetric: () => {},
+          newPage: async () => ({ page: fakePage }),
+        });
+      },
+    };
+
+    await runAdminInstall(ctx);
+    await runCapabilityToggle(ctx);
+    await runCitationL1(ctx);
+    await runReviewBoard(ctx);
+    await runSkillsSmoke(ctx);
+
+    expect(packEnabled).toBe(true);
+    expect(packRevision).toBe(1);
+    expect(empToggleBodies.map((b) => b.enabled)).toEqual([false, true]);
+    expect(overrideCalls).toHaveLength(2);
+    expect(overrideCalls[0]).toMatchObject({
+      receiptId: blockedReceiptId,
+      empHeader: empId,
+    });
+    expect(overrideCalls[1]).toMatchObject({
+      receiptId: warnReceiptId,
+      empHeader: empId,
+    });
+    expect(ran).toContain('materials-admin-enable-and-member-403');
+    expect(ran).toContain('materials-default-opt-out-and-six-readonly-cards');
+    expect(ran).toContain('citation-l1-pass-blocked-warn-gates');
+    expect(ran).toContain('review-board-v1-to-v2-revision-loop');
+    expect(ran).toContain('materials-phase1-ten-skills-manifest-parity');
   });
 });

@@ -6,16 +6,16 @@
 
 | # | MAT 编号 | 技能名 | 环境挂载点 (`/opt/science/...`) | 数据挂载点 (`/opt/refdata/...`) | 推荐内存档 | 交付对象 | 上游许可 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| 1 | `MAT12` | `mat-ase-structures` | `/opt/science/materials-crystal` | `/opt/refdata/materials-crystals` | 4 GiB | `research-computation-bundle` | MIT (`jkitchin/skillz`) |
-| 2 | `MAT11` | `mat-pymatgen-analysis` | `/opt/science/materials-crystal` | `/opt/refdata/materials-crystals` | 4 GiB | `research-computation-bundle` | MIT (`K-Dense-AI`) |
-| 3 | `MAT01` | `mat-qe-dft-convergence` | `/opt/science/chem-qe` | `/opt/refdata/materials-sssp` | 4 GiB / 8 GiB | `research-computation-bundle` | MIT (`SFETNI`) |
-| 4 | `MAT05` | `mat-lammps-elastic-md` | `/opt/science/chem-lammps` | `/opt/refdata/chem-eam` | 4 GiB / 8 GiB | `research-computation-bundle` | MIT (`SFETNI`; 排除 JCLiu CC-BY-NC-4.0) |
-| 5 | `MAT08/10` | `mat-mlip-mace-chgnet` | `/opt/science/chem-mlip-cpu` | `/opt/refdata/materials-phase1-models` | 8 GiB (4 GiB 小单点) | `research-computation-bundle` | MIT (`learningmatter-mit`) + Apache-2.0 (`mindspore-ai`, 已适配 CPU) |
-| 6 | `MAT17/18` | `mat-xrd-phase-rietveld` | `/opt/science/materials-diffraction` | `/opt/refdata/materials-powder-xrd` | 4 GiB | `research-characterization-bundle` | MIT (`R3ze959` 严格锁定 v2.1.0) |
-| 7 | `MAT25` | `mat-pycalphad-phase-diagram` | `/opt/science/materials-phase-equilibrium` | `/opt/refdata/materials-tdb` | 4 GiB | `research-computation-bundle` | MIT (`K-Dense-AI`) |
-| 8 | `MAT14–16` | `mat-offline-refdb-verify` | `/opt/science/materials-cod-query` | `/opt/refdata/materials-{cod,oqmd,alexandria}` | 4 GiB | `research-computation-bundle` | MIT (`K-Dense-AI` + `axscience`) |
-| 9 | `MAT20` | `mat-raman-spectroscopy` | `/opt/science/materials-spectra` | `/opt/refdata/materials-raman-sers` | 4 GiB (2 GiB 可跑) | `research-characterization-bundle` | MIT (`axscience`) |
-| 10 | `MAT26` | `mat-eis-impedance-fit` | `/opt/science/materials-eis` | `/opt/refdata/materials-eis-example` | 4 GiB (2 GiB 可跑) | `research-characterization-bundle` | MIT (`charlesxjyang`) |
+| 1 | `MAT12` | `mat-ase-structures` | `/opt/science/materials-crystal/crystal` | `/opt/refdata/materials-reference`, `/opt/refdata/materials-cod` | 4 GiB | `research-computation-bundle` | MIT (`jkitchin/skillz`) |
+| 2 | `MAT11` | `mat-pymatgen-analysis` | `/opt/science/materials-crystal/crystal` | `/opt/refdata/materials-reference`, `/opt/refdata/materials-cod` | 4 GiB | `research-computation-bundle` | MIT (`K-Dense-AI`) |
+| 3 | `MAT01` | `mat-qe-dft-convergence` | `/opt/science/chem-qe` (待传盘) | `/opt/refdata/materials-reference/sssp` | 4 GiB / 8 GiB | `research-computation-bundle` | MIT (`SFETNI`) |
+| 4 | `MAT05` | `mat-lammps-elastic-md` | `/opt/science/chem-lammps` (待传盘) | `/opt/refdata/chem-eam` (待传盘) | 4 GiB / 8 GiB | `research-computation-bundle` | MIT (`SFETNI`; 排除 JCLiu CC-BY-NC-4.0) |
+| 5 | `MAT08/10` | `mat-mlip-mace-chgnet` | `/opt/science/chem-mlip-cpu` (待传盘) / `/opt/science/materials-mattersim/mattersim-cpu` | `/opt/refdata/materials-phase1-models` | 8 GiB (4 GiB 小单点) | `research-computation-bundle` | MIT (`learningmatter-mit`) + Apache-2.0 (`mindspore-ai`, 已适配 CPU) |
+| 6 | `MAT17/18` | `mat-xrd-phase-rietveld` | `/opt/science/materials-characterization-env/diffraction` | `/opt/refdata/materials-powder-xrd` | 4 GiB | `research-characterization-bundle` | MIT (`R3ze959` 严格锁定 v2.1.0) |
+| 7 | `MAT25` | `mat-pycalphad-phase-diagram` | `/opt/science/materials-phase-equilibrium/phase-equilibrium-portable` | `/opt/refdata/materials-tdb` | 4 GiB | `research-computation-bundle` | MIT (`K-Dense-AI`) |
+| 8 | `MAT14–16` | `mat-offline-refdb-verify` | `/opt/science/materials-cod-query/cod-query` | `/opt/refdata/materials-{cod,oqmd,characterization,alexandria}` | 4 GiB | `research-computation-bundle` | MIT (`K-Dense-AI` + `axscience`) |
+| 9 | `MAT20` | `mat-raman-spectroscopy` | `/opt/science/materials-characterization-env/spectra` | `/opt/refdata/materials-raman-sers` | 4 GiB (2 GiB 可跑) | `research-characterization-bundle` | MIT (`axscience`) |
+| 10 | `MAT26` | `mat-eis-impedance-fit` | `/opt/science/materials-phase1-native/electrochemical-impedance` | `/opt/refdata/materials-eis-example` | 4 GiB (2 GiB 可跑) | `research-characterization-bundle` | MIT (`charlesxjyang`) |
 
 ## 合规与来源追溯
 

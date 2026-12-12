@@ -1,5 +1,21 @@
 import { assertSafeOrganizationRecord } from '../../../core/sandbox-tenant.mjs';
 
+const PACK_ID = 'allrice.materials-science';
+const UUID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+async function readCurrentPackState(ctx, orgId) {
+  const route = `/api/v1/admin/tenants/${encodeURIComponent(orgId)}/industry-packs`;
+  const res = await ctx.sandbox.adminFetch(route, { method: 'GET' });
+  const packs = Array.isArray(res.json?.packs) ? res.json.packs : [];
+  const current = packs.find((p) => p?.packId === PACK_ID) ?? null;
+  return {
+    res,
+    pack: current,
+    revision: Number.isSafeInteger(current?.revision) ? current.revision : 0,
+  };
+}
+
 export async function run(ctx) {
   if (ctx.isSetupOnly) {
     const pr1 = await ctx.gates.check('materials-industry-pack', {
@@ -7,21 +23,29 @@ export async function run(ctx) {
     });
     if (pr1.available && ctx.sandbox.state.organizationId) {
       assertSafeOrganizationRecord(ctx.sandbox.state.organizationRecord);
-      await ctx.sandbox.adminFetch(
-        `/api/v1/admin/tenants/${encodeURIComponent(ctx.sandbox.state.organizationId)}/industry-packs`,
+      const orgId = ctx.sandbox.state.organizationId;
+      const { revision } = await readCurrentPackState(ctx, orgId);
+      const enableRes = await ctx.sandbox.adminFetch(
+        `/api/v1/admin/tenants/${encodeURIComponent(orgId)}/industry-packs`,
         {
           method: 'PUT',
           organization: ctx.sandbox.state.organizationRecord,
           body: JSON.stringify({
-            packId: 'allrice.materials-science',
-            version: '1.0.0',
+            packId: PACK_ID,
             enabled: true,
-            memoryMiB: 8192,
+            memoryTierMiB: 8192,
+            expectedRevision: revision,
             reason: 'dev-regression setup prerequisite',
           }),
         },
       );
-      ctx.sandbox.trackResource('industry-pack', 'allrice.materials-science');
+      ctx.assert.ok(
+        enableRes.ok,
+        `Setup PUT admin industry-packs expected 200, got ${enableRes.status}`,
+        'HTTP 200',
+        `HTTP ${enableRes.status}`,
+      );
+      ctx.sandbox.trackResource('industry-pack', PACK_ID);
     }
     return;
   }
@@ -42,9 +66,10 @@ export async function run(ctx) {
     const memberAttempt = await ctx.sandbox.apiFetch(adminRoute, {
       method: 'PUT',
       body: JSON.stringify({
-        packId: 'allrice.materials-science',
+        packId: PACK_ID,
         enabled: true,
-        memoryMiB: 8192,
+        memoryTierMiB: 8192,
+        expectedRevision: 0,
         reason: 'unauthorized member check',
       }),
     });
@@ -54,15 +79,22 @@ export async function run(ctx) {
       'Ordinary member calling admin industry-packs PUT must receive HTTP 403',
     );
 
-    // 2. Platform admin enables allrice.materials-science@1.0.0 on the regression org.
+    // 2. Read current optimistic-lock revision and enable allrice.materials-science on regression org.
+    const before = await readCurrentPackState(ctx, orgId);
+    ctx.assert.ok(
+      before.res.ok,
+      `Admin GET ${adminRoute} expected 200, got ${before.res.status}`,
+      'HTTP 200',
+      `HTTP ${before.res.status}`,
+    );
     const enableRes = await ctx.sandbox.adminFetch(adminRoute, {
       method: 'PUT',
       organization: ctx.sandbox.state.organizationRecord,
       body: JSON.stringify({
-        packId: 'allrice.materials-science',
-        version: '1.0.0',
+        packId: PACK_ID,
         enabled: true,
-        memoryMiB: 8192,
+        memoryTierMiB: 8192,
+        expectedRevision: before.revision,
         reason: 'dev-regression materials pack activation',
       }),
     });
@@ -72,12 +104,27 @@ export async function run(ctx) {
       'HTTP 200',
       `HTTP ${enableRes.status}`,
     );
-    ctx.sandbox.trackResource('industry-pack', 'allrice.materials-science');
+    ctx.sandbox.trackResource('industry-pack', PACK_ID);
 
     // 3. Read-only verification that control-plane org never holds an enabled industry pack
     //    (mutating requests to control-plane orgs are hard-blocked by sandbox-tenant safety guard).
+    const orgListRes = await ctx.sandbox.adminFetch(
+      '/api/v1/admin/organizations',
+      { method: 'GET' },
+    );
+    const orgs = Array.isArray(orgListRes.json?.organizations)
+      ? orgListRes.json.organizations
+      : [];
+    const controlPlaneOrg = orgs.find(
+      (org) =>
+        org?.slug === 'allrice-platform' || org?.name === 'allrice-platform',
+    );
+    const cpTargetId =
+      controlPlaneOrg?.id && UUID_PATTERN.test(String(controlPlaneOrg.id))
+        ? String(controlPlaneOrg.id)
+        : 'allrice-platform';
     const controlPlaneRes = await ctx.sandbox.adminFetch(
-      '/api/v1/admin/tenants/allrice-platform/industry-packs',
+      `/api/v1/admin/tenants/${encodeURIComponent(cpTargetId)}/industry-packs`,
       { method: 'GET' },
     );
     const cpPacks = Array.isArray(controlPlaneRes.json?.packs)
@@ -108,8 +155,9 @@ export async function run(ctx) {
         method: 'PUT',
         organization: ctx.sandbox.state.organizationRecord,
         body: JSON.stringify({
-          packId: 'allrice.materials-science',
+          packId: PACK_ID,
           enabled: true,
+          memoryTierMiB: 8192,
           expectedRevision: 999999,
           reason: 'stale optimistic lock probe',
         }),

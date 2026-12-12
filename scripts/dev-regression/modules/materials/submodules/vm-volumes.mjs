@@ -191,8 +191,26 @@ export function verifyLocalSciencePacks(packsDir, options = {}) {
       fs.readFileSync(options.packManifestPath, 'utf8'),
     );
     const volumes = packManifest?.vm?.readOnlyVolumes ?? [];
+    const seenArtifactIds = new Set();
+    const seenGuestMounts = new Set();
     for (const vol of volumes) {
       policyChecked += 1;
+      if (vol.artifactId) {
+        if (seenArtifactIds.has(vol.artifactId)) {
+          errors.push(
+            `Duplicate readOnlyVolume artifactId "${vol.artifactId}"`,
+          );
+        }
+        seenArtifactIds.add(vol.artifactId);
+      }
+      if (vol.guestMount) {
+        if (seenGuestMounts.has(vol.guestMount)) {
+          errors.push(
+            `Duplicate readOnlyVolume guestMount "${vol.guestMount}"`,
+          );
+        }
+        seenGuestMounts.add(vol.guestMount);
+      }
       const modeFlags = String(vol.mode ?? '')
         .split(',')
         .map((s) => s.trim())

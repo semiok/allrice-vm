@@ -1,13 +1,20 @@
 import {
   openWorkbench,
+  readExpectedIdentityHeaders,
   resolvePrimaryEmployeeInstance,
 } from '../../../core/workbench-helpers.mjs';
 
 export async function run(ctx) {
   await ctx.case('review-board-three-objects-and-annotations', async (t) => {
     const instanceId = await resolvePrimaryEmployeeInstance(ctx);
+    const workspaceId = ctx.sandbox.state.workspaceId;
+    const identityHeaders = await readExpectedIdentityHeaders(ctx);
+    const query = workspaceId
+      ? `?workspaceId=${encodeURIComponent(workspaceId)}`
+      : '';
     const listRes = await ctx.sandbox.apiFetch(
-      `/api/v1/d-entry/employees/${encodeURIComponent(instanceId)}/science/bundles`,
+      `/api/v1/d-entry/employees/${encodeURIComponent(instanceId)}/science/bundles${query}`,
+      { headers: identityHeaders },
     );
     ctx.assert.ok(
       listRes.ok,
@@ -44,8 +51,14 @@ export async function run(ctx) {
 
   await ctx.case('review-board-v1-to-v2-revision-loop', async (t) => {
     const instanceId = await resolvePrimaryEmployeeInstance(ctx);
+    const workspaceId = ctx.sandbox.state.workspaceId;
+    const identityHeaders = await readExpectedIdentityHeaders(ctx);
+    const query = workspaceId
+      ? `?workspaceId=${encodeURIComponent(workspaceId)}`
+      : '';
     const listRes = await ctx.sandbox.apiFetch(
-      `/api/v1/d-entry/employees/${encodeURIComponent(instanceId)}/science/bundles`,
+      `/api/v1/d-entry/employees/${encodeURIComponent(instanceId)}/science/bundles${query}`,
+      { headers: identityHeaders },
     );
     ctx.assert.ok(
       listRes.ok,
@@ -64,6 +77,29 @@ export async function run(ctx) {
           'non-empty parentVersionId',
           String(bundle.parentVersionId ?? bundle.parent_version_id),
         );
+      } else if (bundle.latestVersion >= 2 && bundle.seriesId) {
+        const seriesRes = await ctx.sandbox.apiFetch(
+          `/api/v1/d-entry/employees/${encodeURIComponent(instanceId)}/science/bundles/${encodeURIComponent(bundle.seriesId)}${query}`,
+          { headers: identityHeaders },
+        );
+        ctx.assert.ok(
+          seriesRes.ok,
+          `GET science bundle series ${bundle.seriesId} expected 200, got ${seriesRes.status}`,
+          'HTTP 200',
+          `HTTP ${seriesRes.status}`,
+        );
+        const versions = Array.isArray(seriesRes.json?.versions)
+          ? seriesRes.json.versions
+          : [];
+        const v2 = versions.find((v) => v.version === 2);
+        if (v2) {
+          ctx.assert.ok(
+            Boolean(v2.parentVersionId ?? v2.parent_version_id),
+            'v2 science bundle must keep immutable parent_version_id chain to v1',
+            'non-empty parentVersionId',
+            String(v2.parentVersionId ?? v2.parent_version_id),
+          );
+        }
       }
     }
     t.note(`PR-2 v1->v2 revision chain verified (${bundles.length} bundle(s))`);

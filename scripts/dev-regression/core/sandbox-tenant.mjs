@@ -929,19 +929,31 @@ export function createSandboxTenant(options = {}) {
     if (industryPackEnabledByRun && state.organizationId && adminCookie) {
       await runStep('disable-industry-pack', async () => {
         assertSafeOrganizationRecord(state.organizationRecord);
-        const res = await httpRequest(
-          adminUrl,
-          `/api/v1/admin/tenants/${encodeURIComponent(state.organizationId)}/industry-packs`,
-          {
-            method: 'PUT',
-            cookie: adminCookie,
-            body: JSON.stringify({
-              packId: 'allrice.materials-science',
-              enabled: false,
-              reason: 'dev-regression cleanup',
-            }),
-          },
+        const route = `/api/v1/admin/tenants/${encodeURIComponent(state.organizationId)}/industry-packs`;
+        const currentRes = await httpRequest(adminUrl, route, {
+          method: 'GET',
+          cookie: adminCookie,
+        });
+        const packs = Array.isArray(currentRes.json?.packs)
+          ? currentRes.json.packs
+          : [];
+        const current = packs.find(
+          (p) => p?.packId === 'allrice.materials-science',
         );
+        if (current && current.enabled === false) return;
+        const expectedRevision = Number.isSafeInteger(current?.revision)
+          ? current.revision
+          : 1;
+        const res = await httpRequest(adminUrl, route, {
+          method: 'PUT',
+          cookie: adminCookie,
+          body: JSON.stringify({
+            packId: 'allrice.materials-science',
+            enabled: false,
+            expectedRevision,
+            reason: 'dev-regression cleanup',
+          }),
+        });
         assertCleanupHttpOk(res, 'disable-industry-pack', [404]);
       });
     }

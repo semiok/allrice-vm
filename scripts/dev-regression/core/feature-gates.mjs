@@ -10,7 +10,7 @@ export const KNOWN_FEATURE_GATES = Object.freeze({
   'science-citation-l1': {
     releaseLabel: 'PR-2',
     description: '4.2.5 PR-2 后端 L1 引用核验拦截/放行',
-    probePaths: ['/api/v1/d-entry/employees/_probe/science/citation-receipts'],
+    probePaths: ['/api/v1/d-entry/employees/_probe/science/bundles'],
     capabilityKeys: ['scienceCitationL1', 'science_citation_l1'],
   },
   'materials-industry-pack': {

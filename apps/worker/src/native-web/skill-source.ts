@@ -9,6 +9,7 @@ import {
   getDatabase,
   readDEntryWorkflowSkills,
   readActiveOfficialSkills,
+  readEmployeeMaterialsSciencePackState,
   readOfficialSkillBody,
   requireCurrentWorkspaceWriteAuthority,
   requireDEntryNativeIdentity,
@@ -23,6 +24,7 @@ import {
   type PrincipalSkillSummary,
 } from '@allrice/d-entry-principal/types';
 import { PersonVmError, type PersonVmBinding } from '@allrice/person-vm';
+import { readMaterialsSciencePackSkills } from '../science/industry-pack-skills.js';
 
 const unavailable = { kind: 'unavailable' } as const;
 type Skill = PrincipalSkillSummary & {
@@ -234,6 +236,23 @@ export function nativeWebSkillSource(
         ...definition.invocation,
         content: definition.content,
       });
+    }
+    if (account) {
+      signal.throwIfAborted();
+      const packState = await readEmployeeMaterialsSciencePackState({
+        organizationId: identity.organizationId,
+        workspaceId: identity.workspaceId,
+        ownerId: identity.personId,
+        employeeInstanceId: identity.employeeInstanceId,
+      });
+      signal.throwIfAborted();
+      if (packState.enabled) {
+        const industrySkills = await readMaterialsSciencePackSkills(signal);
+        for (const entry of industrySkills) {
+          if (name && entry.name !== name) continue;
+          found.push(entry);
+        }
+      }
     }
     const workflows = await readDEntryWorkflowSkills(
       context,

@@ -1,5 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import {
+  MATERIALS_SCIENCE_PACK_ID,
+  MATERIALS_SCIENCE_PACK_RELEASE_DIGEST,
   PersonalSkillConfirmResponseSchema,
   PersonalSkillRemoveResponseSchema,
   type PersonalSkillDefinition,
@@ -831,5 +833,178 @@ suite(
       expect(await m.ctx.skills.list()).toEqual([]);
       expect(await m.ctx.skills.get(installed.definition.name)).toBeUndefined();
     });
+
+    it('gates the 10 materials-science industry skills in nativeWebSkillSource by org enablement, employee opt-out, account flag, and notifies watch() on change', async () => {
+      const signal = AbortSignal.timeout(20_000);
+      const { context, identity, otherIdentity } = await prepareProduction();
+      const binding = {
+        organizationId: identity.organizationId,
+        personId: identity.personId,
+        vmId: 'vm-materials-skill-gate',
+        instanceId: 'instance-materials-skill-gate',
+        leaseEpoch: 1,
+      };
+      const vm = { assertCurrentBinding: vi.fn(async () => {}) };
+      const makeScope = (id: typeof identity) => ({
+        scopeId: randomUUID(),
+        identity: id,
+        access: 'page' as const,
+      });
+
+      const accountSource = nativeWebSkillSource(
+        context,
+        makeScope(identity),
+        binding,
+        vm,
+        true,
+      )!;
+      const otherEmployeeSource = nativeWebSkillSource(
+        context,
+        makeScope(otherIdentity),
+        binding,
+        vm,
+        true,
+      )!;
+      const nonAccountSource = nativeWebSkillSource(
+        context,
+        makeScope(identity),
+        binding,
+        vm,
+      )!;
+
+      // 1. Pack not enabled for org -> ZERO mat-* skills exposed.
+      const before = await accountSource.read({ kind: 'list' }, signal);
+      expect(before.kind).toBe('catalog');
+      if (before.kind !== 'catalog') throw Error('Expected catalog');
+      expect(before.entries.filter((e) => e.name.startsWith('mat-'))).toEqual(
+        [],
+      );
+
+      // 2. Enable allrice.materials-science for the organization -> watch() notifies and all 10 mat-* skills appear.
+      vi.stubEnv('DATABASE_URL', process.env.ALLRICE_TEST_DATABASE_URL);
+      let watchNotified = 0;
+      let watch: Awaited<ReturnType<typeof accountSource.watch>> | undefined;
+      try {
+        watch = await accountSource.watch(
+          signal,
+          () => {
+            watchNotified += 1;
+          },
+          () => {},
+        );
+        await f.db`insert into allrice_organization_industry_packs
+          (organization_id, pack_id, pack_version, release_digest, enabled, memory_tier_mib, revision, updated_by, reason)
+          values (${identity.organizationId}, ${MATERIALS_SCIENCE_PACK_ID}, '1.0.0', ${MATERIALS_SCIENCE_PACK_RELEASE_DIGEST}, true, 4096, 1, ${identity.personId}, 'integration test enable')`;
+        await watch.throughCommit(signal);
+        expect(watchNotified).toBeGreaterThanOrEqual(1);
+
+        const enabledCatalog = await accountSource.read(
+          { kind: 'list' },
+          signal,
+        );
+        expect(enabledCatalog.kind).toBe('catalog');
+        if (enabledCatalog.kind !== 'catalog') throw Error('Expected catalog');
+        const matEntries = enabledCatalog.entries.filter((e) =>
+          e.name.startsWith('mat-'),
+        );
+        expect(matEntries).toHaveLength(10);
+        const pymatgen = matEntries.find(
+          (e) => e.name === 'mat-pymatgen-analysis',
+        )!;
+        expect(pymatgen).toBeDefined();
+
+        // Reading body returns verified SKILL.md + embedded scripts/benchmark.py.
+        const body = await accountSource.read(
+          {
+            kind: 'body',
+            name: pymatgen.name,
+            revision: pymatgen.revision,
+          },
+          signal,
+        );
+        expect(body.kind).toBe('body');
+        if (body.kind !== 'body') throw Error('Expected body');
+        expect(body.content).toContain(
+          '/opt/science/materials-crystal/crystal/bin/python',
+        );
+        expect(body.content).toContain(
+          '<skill-resource path="scripts/benchmark.py">',
+        );
+
+        // Non-account source never exposes account industry skills.
+        const nonAccountCatalog = await nonAccountSource.read(
+          { kind: 'list' },
+          signal,
+        );
+        expect(nonAccountCatalog.kind).toBe('catalog');
+        if (nonAccountCatalog.kind === 'catalog') {
+          expect(
+            nonAccountCatalog.entries.filter((e) => e.name.startsWith('mat-')),
+          ).toEqual([]);
+        }
+
+        // 3. Opt out ONLY the primary employee -> 0 mat-* skills for primary, still 10 for colleague!
+        const beforeOptOutNotifies = watchNotified;
+        await f.db`insert into allrice_employee_module_bindings
+          (organization_id, workspace_id, owner_id, instance_id, module_id, contract_version, content_version, digest, revision, revoked_at)
+          values (${identity.organizationId}, ${identity.workspaceId}, ${identity.personId}, ${identity.employeeInstanceId}, ${MATERIALS_SCIENCE_PACK_ID}, 1, '1.0.0', ${MATERIALS_SCIENCE_PACK_RELEASE_DIGEST}, 1, clock_timestamp())`;
+        await watch.throughCommit(signal);
+        expect(watchNotified).toBeGreaterThan(beforeOptOutNotifies);
+
+        const optedOutCatalog = await accountSource.read(
+          { kind: 'list' },
+          signal,
+        );
+        expect(optedOutCatalog.kind).toBe('catalog');
+        if (optedOutCatalog.kind === 'catalog') {
+          expect(
+            optedOutCatalog.entries.filter((e) => e.name.startsWith('mat-')),
+          ).toEqual([]);
+        }
+        expect(
+          await accountSource.read(
+            {
+              kind: 'body',
+              name: pymatgen.name,
+              revision: pymatgen.revision,
+            },
+            signal,
+          ),
+        ).toEqual({ kind: 'unavailable' });
+
+        // Colleague still has all 10 mat-* skills.
+        const colleagueCatalog = await otherEmployeeSource.read(
+          { kind: 'list' },
+          signal,
+        );
+        expect(colleagueCatalog.kind).toBe('catalog');
+        if (colleagueCatalog.kind === 'catalog') {
+          expect(
+            colleagueCatalog.entries.filter((e) => e.name.startsWith('mat-')),
+          ).toHaveLength(10);
+        }
+
+        // 4. Disable org pack -> 0 mat-* skills for colleague too!
+        await f.db`update allrice_organization_industry_packs
+          set enabled = false, revision = revision + 1
+          where organization_id = ${identity.organizationId} and pack_id = ${MATERIALS_SCIENCE_PACK_ID}`;
+        const afterOrgDisable = await otherEmployeeSource.read(
+          { kind: 'list' },
+          signal,
+        );
+        expect(afterOrgDisable.kind).toBe('catalog');
+        if (afterOrgDisable.kind === 'catalog') {
+          expect(
+            afterOrgDisable.entries.filter((e) => e.name.startsWith('mat-')),
+          ).toEqual([]);
+        }
+      } finally {
+        watch?.close();
+        await closeDEntryAuthorityFeeds();
+        vi.unstubAllEnvs();
+        await f.db`delete from allrice_employee_module_bindings where organization_id = ${identity.organizationId} and module_id = ${MATERIALS_SCIENCE_PACK_ID}`;
+        await f.db`delete from allrice_organization_industry_packs where organization_id = ${identity.organizationId} and pack_id = ${MATERIALS_SCIENCE_PACK_ID}`;
+      }
+    }, 30_000);
   },
 );

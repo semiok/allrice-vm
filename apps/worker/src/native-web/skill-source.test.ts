@@ -1,0 +1,165 @@
+import { randomUUID } from 'node:crypto';
+import type { RequestContext } from '@allrice/contracts';
+import type * as DatabaseModule from '@allrice/database';
+import type { DEntryScopeIssue } from '@allrice/d-entry-principal/types';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+const mocks = vi.hoisted(() => ({
+  packState: { enabled: false } as { enabled: boolean },
+  packStateError: undefined as Error | undefined,
+  readActiveOfficialSkills: vi.fn(async () => ({
+    skills: [],
+    managedNames: new Set<string>(),
+    read: vi.fn(),
+  })),
+  readDEntryWorkflowSkills: vi.fn(async () => []),
+  readOfficialSkillBody: vi.fn(async () => ''),
+  requireCurrentWorkspaceWriteAuthority: vi.fn(async () => {}),
+  requireDEntryNativeIdentity: vi.fn(),
+  subscribeDEntrySkillChanges: vi.fn(),
+  personalListPins: vi.fn(async () => []),
+  personalReadPackage: vi.fn(),
+  platformRows: [] as unknown[],
+}));
+
+vi.mock('@allrice/database', async (original) => {
+  const actual = await original<typeof DatabaseModule>();
+  const fakeSql = Object.assign(() => {
+    const promise = Promise.resolve(mocks.platformRows) as Promise<
+      unknown[]
+    > & { cancel: () => void };
+    promise.cancel = () => {};
+    return promise;
+  }, {});
+  return {
+    ...actual,
+    getDatabase: () => fakeSql,
+    createPostgresPersonalSkillPackageSource: () => ({
+      listPackagePins: mocks.personalListPins,
+      readPackage: mocks.personalReadPackage,
+    }),
+    readActiveOfficialSkills: mocks.readActiveOfficialSkills,
+    readDEntryWorkflowSkills: mocks.readDEntryWorkflowSkills,
+    readOfficialSkillBody: mocks.readOfficialSkillBody,
+    requireCurrentWorkspaceWriteAuthority:
+      mocks.requireCurrentWorkspaceWriteAuthority,
+    requireDEntryNativeIdentity: mocks.requireDEntryNativeIdentity,
+    subscribeDEntrySkillChanges: mocks.subscribeDEntrySkillChanges,
+    readEmployeeMaterialsSciencePackState: vi.fn(async () => {
+      if (mocks.packStateError) throw mocks.packStateError;
+      return mocks.packState;
+    }),
+  };
+});
+
+import { nativeWebSkillSource } from './skill-source.js';
+
+const ORG_ID = '11111111-1111-4111-8111-111111111111';
+const WORKSPACE_ID = '22222222-2222-4222-8222-222222222222';
+const PERSON_ID = '33333333-3333-4333-8333-333333333333';
+const EMPLOYEE_ID = '44444444-4444-4444-8444-444444444444';
+const VERSION_ID = '55555555-5555-4555-8555-555555555555';
+
+const identity = {
+  organizationId: ORG_ID,
+  workspaceId: WORKSPACE_ID,
+  personId: PERSON_ID,
+  employeeInstanceId: EMPLOYEE_ID,
+  employeeVersionId: VERSION_ID,
+  employeeRevision: 1,
+  threadId: null,
+};
+
+function makeContext(): RequestContext {
+  return {
+    requestId: randomUUID(),
+    organizationId: ORG_ID,
+    workspaceId: WORKSPACE_ID,
+    sessionId: randomUUID(),
+    actor: { type: 'user', id: PERSON_ID },
+    memberships: [],
+    authenticatedAt: '2026-12-12T00:00:00.000Z',
+  };
+}
+
+const binding = {
+  organizationId: ORG_ID,
+  personId: PERSON_ID,
+  vmId: 'vm-unit-skill-source',
+  instanceId: 'inst-unit-skill-source',
+  leaseEpoch: 1,
+};
+
+const issue: DEntryScopeIssue = {
+  scopeId: randomUUID(),
+  identity,
+  access: 'page',
+};
+
+const vm = {
+  assertCurrentBinding: vi.fn(async () => {}),
+};
+
+beforeEach(() => {
+  mocks.packState = { enabled: false };
+  mocks.packStateError = undefined;
+  mocks.requireDEntryNativeIdentity.mockResolvedValue(identity);
+  vm.assertCurrentBinding.mockReset().mockResolvedValue(undefined);
+});
+
+describe('nativeWebSkillSource materials-science pack gating', () => {
+  it('exposes zero mat-* skills when pack is disabled or on non-account sessions, exposes all 10 when enabled, and fails closed on transient DB read errors', async () => {
+    const signal = new AbortController().signal;
+    const context = makeContext();
+
+    // 1. Disabled -> zero mat-* skills leaked.
+    const accountSource = nativeWebSkillSource(
+      context,
+      issue,
+      binding,
+      vm,
+      true,
+    )!;
+    const disabledCatalog = await accountSource.read({ kind: 'list' }, signal);
+    expect(disabledCatalog).toEqual({ kind: 'catalog', entries: [] });
+
+    // 2. Enabled on account -> all 10 mat-* skills exposed and readable with scripts/benchmark.py.
+    mocks.packState = { enabled: true };
+    const enabledCatalog = await accountSource.read({ kind: 'list' }, signal);
+    expect(enabledCatalog.kind).toBe('catalog');
+    if (enabledCatalog.kind !== 'catalog') throw Error('Expected catalog');
+    expect(enabledCatalog.entries).toHaveLength(10);
+    expect(enabledCatalog.entries.every((e) => e.name.startsWith('mat-'))).toBe(
+      true,
+    );
+
+    const ase = enabledCatalog.entries.find(
+      (e) => e.name === 'mat-ase-structures',
+    )!;
+    const body = await accountSource.read(
+      { kind: 'body', name: ase.name, revision: ase.revision },
+      signal,
+    );
+    expect(body.kind).toBe('body');
+    if (body.kind !== 'body') throw Error('Expected body');
+    expect(body.content).toContain(
+      '/opt/science/materials-crystal/crystal/bin/python',
+    );
+    expect(body.content).toContain(
+      '<skill-resource path="scripts/benchmark.py">',
+    );
+
+    // 3. Non-account session -> zero mat-* skills even when packState.enabled === true.
+    const nonAccount = nativeWebSkillSource(context, issue, binding, vm)!;
+    expect(await nonAccount.read({ kind: 'list' }, signal)).toEqual({
+      kind: 'catalog',
+      entries: [],
+    });
+
+    // 4. Transient PG error MUST reject (fail closed) rather than silently returning an empty catalog!
+    mocks.packStateError = new Error('transient pg read timeout');
+    await expect(accountSource.read({ kind: 'list' }, signal)).rejects.toThrow(
+      'transient pg read timeout',
+    );
+  });
+});
