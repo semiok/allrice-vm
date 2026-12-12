@@ -461,7 +461,7 @@ suite(
               mode,
               viewport: b.viewport,
               theme: 'light',
-              state: 'empty',
+              state: 'denied',
               panel: 'workflow',
               expectedCapture: `${a.label}-frame`,
               actualCapture: `${b.label}-frame`,
@@ -714,7 +714,7 @@ suite(
         );
         await native.evaluate(() => {
           window.__allricePanelsIntegration!.setTheme('light');
-          window.__allricePanelsIntegration!.setState('empty');
+          window.__allricePanelsIntegration!.setState('denied');
         });
         await native
           .locator('[aria-label="工作台入口"]')
@@ -731,7 +731,7 @@ suite(
             '/?' +
             new URLSearchParams({
               kind: 'workflow',
-              state: 'empty',
+              state: 'denied',
               theme: 'light',
               paneWidth: String(nativeRoot.width),
               paneHeight: String(nativeRoot.height),
@@ -1072,7 +1072,7 @@ suite(
           actualPngs,
           cleanup,
           measuredScope:
-            'One native 1440/light/empty/workflow panel with the deliverables button compositing hint held constant across native captures. Reversible observed pixels under public positioning methods only; discrete sampling, not whole-domain visibility or product repair. Internal compositing/raster cause and full layer diagnostics not assessed. Current baseline required; no historical pixels used.',
+            'One native 1440/light/denied/workflow panel with the deliverables button compositing hint held constant across native captures. Reversible observed pixels under public positioning methods only; discrete sampling, not whole-domain visibility or product repair. Internal compositing/raster cause and full layer diagnostics not assessed. Current baseline required; no historical pixels used.',
           failures: failures.map((error) => ({
             message: String(error),
             stack: error instanceof Error ? error.stack : null,

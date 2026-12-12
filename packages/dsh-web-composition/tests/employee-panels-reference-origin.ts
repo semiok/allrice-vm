@@ -213,3 +213,37 @@ export function comparePanelsOriginContent(
   }
   return differences;
 }
+
+// Chromium subtracts float32 screen edges to report SVG path extents. Require
+// identical local bbox and transform (checked separately by comparePanelsOriginContent)
+// and reproduce all four native edges exactly. Never relax same-origin checks.
+export function matchesTranslatedSvgEdges(
+  native: PanelsCausalSnapshot,
+  reference: PanelsCausalSnapshot,
+  index: number,
+) {
+  const a = native.nodes[index],
+    b = reference.nodes[index];
+  if (
+    !a?.bbox ||
+    !b?.bbox ||
+    !a.matrix ||
+    !b.matrix ||
+    !['path', 'g'].includes(a.tag) ||
+    a.tag !== b.tag ||
+    reference.root.x !== 0 ||
+    reference.root.y !== 0 ||
+    (native.root.x === 0 && native.root.y === 0)
+  )
+    return false;
+  const left = Math.fround(b.rect.x + native.root.x);
+  const top = Math.fround(b.rect.y + native.root.y);
+  return (
+    left === a.rect.x &&
+    top === a.rect.y &&
+    Math.fround(b.rect.x + b.rect.width + native.root.x) - left ===
+      a.rect.width &&
+    Math.fround(b.rect.y + b.rect.height + native.root.y) - top ===
+      a.rect.height
+  );
+}
