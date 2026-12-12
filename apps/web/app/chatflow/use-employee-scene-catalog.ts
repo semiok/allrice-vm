@@ -92,6 +92,7 @@ type ReadView = {
   catalog?: SceneCatalog;
   loading: boolean;
   error?: string;
+  instanceReadDenied?: boolean;
 };
 type Mutation = (
   | {
@@ -432,7 +433,7 @@ export function useEmployeeSceneCatalog(input: Scope) {
     };
   }, [queryScope, key, detailLru]);
 
-  function revoked(cause: unknown) {
+  function revoked(cause: unknown, instanceReadDenied = false) {
     if (
       cause instanceof SceneSourceHttpError &&
       ([401, 403, 404].includes(cause.status) ||
@@ -447,7 +448,12 @@ export function useEmployeeSceneCatalog(input: Scope) {
         detailLru?.clear();
       }
       setSelection({ key, loading: false });
-      setView({ key, loading: false, error: cause.message });
+      setView({
+        key,
+        loading: false,
+        error: cause.message,
+        instanceReadDenied,
+      });
       const operation = pending.get(key);
       if (operation?.uncertain)
         unresolved.set(key, unresolvedIdentity(operation));
@@ -1102,7 +1108,16 @@ export function useEmployeeSceneCatalog(input: Scope) {
       validateInstance(instance);
       return current() ? instance : undefined;
     } catch (cause) {
-      if (current()) revoked(cause);
+      if (current()) {
+        // A fresh Skill/Workflow start already read the same instance URL
+        // used for history. A rejected GET must not cause an automatic replay.
+        revoked(
+          cause,
+          !input.nativeThreadId &&
+            cause instanceof SceneSourceHttpError &&
+            [401, 403, 404].includes(cause.status),
+        );
+      }
       throw cause;
     }
   }
@@ -1131,6 +1146,7 @@ export function useEmployeeSceneCatalog(input: Scope) {
     catalog: visible.catalog,
     loading: visible.loading,
     error: visible.error,
+    instanceReadDenied: visible.instanceReadDenied,
     accessUnavailable: Boolean(visible.error && !visible.profile),
     needsAuthorityRead: Boolean(input.nativeThreadId && unresolved.has(key)),
     detail,

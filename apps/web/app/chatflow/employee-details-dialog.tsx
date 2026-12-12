@@ -377,7 +377,13 @@ function EmployeeDetailsReader(
   // Preserve the existing owner/history reader when current content is gone.
   // This is not a fallback catalog and never restores maintenance authority.
   useEffect(() => {
-    if (!sceneCatalog?.error || data || !props.instanceId || result?.error)
+    if (
+      !sceneCatalog?.error ||
+      sceneCatalog.instanceReadDenied ||
+      data ||
+      !props.instanceId ||
+      result?.error
+    )
       return;
     const controller = new AbortController();
     void readDetails(
@@ -406,6 +412,7 @@ function EmployeeDetailsReader(
     return () => controller.abort();
   }, [
     sceneCatalog?.error,
+    sceneCatalog?.instanceReadDenied,
     sceneCatalog?.key,
     data,
     props.instanceId,

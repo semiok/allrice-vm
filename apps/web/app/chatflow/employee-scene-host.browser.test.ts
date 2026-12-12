@@ -1816,6 +1816,11 @@ suite('U1 mounted employee Workflow host', () => {
           const catalogReads = () =>
             f.state.reads.filter((path) => path === catalogPath).length;
           const before = catalogReads();
+          const instanceReads = () =>
+            f.state.reads.filter(
+              (path) => path === `/api/v1/employee-instances/${id(7)}`,
+            ).length;
+          const instanceBefore = instanceReads();
           f.state.instanceReadStatus = status;
           await Promise.all([
             f.page.waitForResponse(
@@ -1877,6 +1882,7 @@ suite('U1 mounted employee Workflow host', () => {
             offset: 0,
           });
           expect(catalogReads()).toBe(before);
+          expect(instanceReads()).toBe(instanceBefore + 1);
           expect(f.state.writes).toEqual([]);
           f.state.instanceReadStatus = undefined;
           await parent
