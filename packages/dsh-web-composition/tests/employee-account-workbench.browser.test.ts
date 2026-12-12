@@ -4827,6 +4827,17 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await dialog.waitFor({ state: 'hidden' });
           }
           async function holdBrandPanelOpening(employeeId: string) {
+            // Returning to chat can retain the active stream. Invalidate this
+            // employee's cached lease so the opening needs a fresh handshake.
+            await page.evaluate(
+              (topic) => window.dispatchEvent(new Event(topic)),
+              employeePluginGrantChanged({
+                organizationId,
+                workspaceId,
+                personId: viewerId,
+                employeeInstanceId: employeeId,
+              }),
+            );
             const requested = Promise.withResolvers<void>();
             const release = Promise.withResolvers<void>();
             const events = (url: URL) =>
