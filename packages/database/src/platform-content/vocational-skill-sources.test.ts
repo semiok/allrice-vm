@@ -139,6 +139,8 @@ it('validates all seven real managed packages and requires their complete tool s
     '实验参考线',
     'Pillow 局部裁剪',
     '不假定有 LibreOffice',
+    '只承诺文本型 DOCX',
+    '图片路径写入正文也不会嵌图',
     '不追加用户未要求的成果',
     '只交图',
     'https://doi.org/<DOI>',

@@ -154,6 +154,16 @@ describe('science-pack contracts', () => {
         manifestMap.get(example.skillId)?.requirements.envArtifactId,
       );
     }
+    const { datasets, models } = materialsSciencePackRelease.catalog;
+    expect(datasets.find((item) => item.id === 'sssp-ref')).toMatchObject({
+      volumeArtifactId: 'materials-reference',
+      mountSubpath: 'sssp',
+    });
+    for (const id of ['mace-mp0-small', 'chgnet']) {
+      expect(models.find((item) => item.id === id)?.summary).toContain(
+        'chem-mlip-cpu 待挂载',
+      );
+    }
     for (const [id, artifact] of [
       ['qe', 'chem-qe'],
       ['lammps', 'chem-lammps'],

@@ -127,7 +127,7 @@ def render_svg(x: np.ndarray, y_raw: np.ndarray, fit_ref: dict, shift_cm: float,
             'role="img" aria-label="拉曼谱 AsLS 基线与 Voigt 峰拟合">',
             '<rect width="100%" height="100%" fill="#ffffff"/>',
             '<text x="20" y="22" font-family="sans-serif" font-size="13" font-weight="600" fill="#0f172a">'
-            f"MAT20 硅拉曼谱 520.5 cm⁻¹ · AsLS 与 Voigt 拟合 (位移{shift_cm:+.3f} cm^-1)</text>",
+            f"MAT20 硅拉曼谱 520.5 1/cm · AsLS 与 Voigt 拟合 (位移 {shift_cm:+.3f} 1/cm)</text>",
             '<line x1="45" y1="160" x2="515" y2="160" stroke="#64748b"/>',
             '<line x1="45" y1="40" x2="45" y2="160" stroke="#64748b"/>',
             f'<polyline fill="none" stroke="#94a3b8" stroke-width="1.2" points="{raw_pts}"/>',
@@ -136,7 +136,7 @@ def render_svg(x: np.ndarray, y_raw: np.ndarray, fit_ref: dict, shift_cm: float,
             '<line x1="45" y1="215" x2="515" y2="215" stroke="#94a3b8" stroke-dasharray="3,3"/>',
             f'<polyline fill="none" stroke="#2563eb" stroke-width="1.2" points="{res_pts}"/>',
             '<text x="45" y="247" font-family="sans-serif" font-size="10" fill="#475569">'
-            "拉曼位移 490–550 cm⁻¹ | 灰线为原谱（含宇宙射线），橙线为基线，红线为拟合，蓝线为残差</text>",
+            "拉曼位移 490–550 1/cm | 灰线为原谱（含宇宙射线），橙线为基线，红线为拟合，蓝线为残差</text>",
             "</svg>",
             "",
         ]

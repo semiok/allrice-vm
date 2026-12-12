@@ -282,7 +282,7 @@ def verify_alexandria(bz2_path: Path) -> dict:
 
 def render_svg(cod: dict, oqmd: dict, jarvis: dict, alex: dict, data_source: str, out_svg: Path) -> None:
     rows = [
-        ("COD（实验）", f"{cod['recordId']} | NaCl SG#{cod['spaceGroup']} a={cod['latticeAAng']} A", "#2563eb"),
+        ("COD（实验）", f"{cod['recordId']} | NaCl SG#{cod['spaceGroup']} a={cod['latticeAAng']} Å", "#2563eb"),
         ("OQMD（DFT 标准态）", f"{oqmd['recordId']} | {oqmd['formula']} dH={oqmd['formationEnergyEvPerAtom']:.4f} eV/at", "#059669"),
         ("JARVIS-DFT (NIST)", f"{jarvis['recordId']} | Si optB88={jarvis['optb88vdwBandgapEv']} eV, mBJ={jarvis['mbjBandgapEv']} eV", "#d97706"),
         ("Alexandria (PBE 3D)", f"{alex['recordId']} | {alex['formula']} E={alex['energyPerAtomEv']:.4f} eV/at", "#7c3aed"),

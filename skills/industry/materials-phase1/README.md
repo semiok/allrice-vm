@@ -4,6 +4,8 @@
 
 包 1.1.0 的所有绘图任务共用只读 `/opt/refdata/materials-fonts/NotoSansCJKsc-Regular.otf`。通用计算和绘图用 crystal，EIS 用 electrochemical-impedance。diffraction 与 spectra 分别负责精修和光谱处理，传表回 crystal 绘图。表内仅另列学科数据盘。
 
+正式挂盘验收在隔离 Linux ARM64 中运行 `INSIDE_LINUX_ARM64=1 bash scripts/run-materials-phase1-arm64-benchmarks.sh "$OUTPUT"`。必须挂载字体与 crystal。脚本用 crystal 将各求解器输出的单行标签转为 Noto 字形路径，EIS 直接导出字形路径。回读每包 `checks/receipt.json` 的 `chartFont` 字体摘要与 `manifest.json` 文件校验值。仅在明确允许跳过待挂载求解器时设置 `SKIP_UNMOUNTED_SOLVERS=1`，分列 PASS 与 SKIP。单独执行数值夹具不等同于整包中文图验收。
+
 ## 技能矩阵（10 条覆盖高频材料科研闭环）
 
 | # | MAT 编号 | 技能名 | 环境挂载点 (`/opt/science/...`) | 数据挂载点 (`/opt/refdata/...`) | 推荐内存档 | 交付对象 | 上游许可 |

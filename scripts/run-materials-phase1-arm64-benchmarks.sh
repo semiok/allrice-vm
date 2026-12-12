@@ -47,6 +47,77 @@ export TORCH_NUM_THREADS="${TORCH_NUM_THREADS:-1}"
 export TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD="${TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD:-1}"
 export MPLBACKEND=Agg MPLCONFIGDIR=/tmp/mpl PYTHONDONTWRITEBYTECODE=1 PYTHONUTF8=1
 
+# The release suite requires the same font for every interpreter. Standalone
+# numerical fixtures can still be run directly without the industry volumes.
+font=/opt/refdata/materials-fonts/NotoSansCJKsc-Regular.otf
+crystal=/opt/science/materials-crystal/crystal/bin/python
+if [[ ! -r "$font" || ! -x "$crystal" ]]; then
+  echo "ERROR: release benchmarks require $font and $crystal" >&2
+  exit 1
+fi
+
+# The solver fixtures emit simple single-line SVG labels. Convert these with
+# crystal's fontTools so the offline bundle does not require a viewer font.
+finish_chart() {
+  "$crystal" - "$1" "$font" <<'PY'
+import hashlib, json, sys
+from pathlib import Path
+from xml.etree import ElementTree as ET
+from fontTools.pens.svgPathPen import SVGPathPen
+from fontTools.pens.transformPen import TransformPen
+from fontTools.ttLib import TTFont
+
+root, font_path = map(Path, sys.argv[1:])
+manifest_path = root / "manifest.json"
+manifest = json.loads(manifest_path.read_bytes())
+svg_path, = (root / "results").glob("*.svg")
+receipt_path = root / "checks/receipt.json"
+def describe(data):
+    return {"sha256": "sha256:" + hashlib.sha256(data).hexdigest(), "size": len(data)}
+
+for path in (svg_path, receipt_path):
+    if describe(path.read_bytes()) != manifest["files"][str(path.relative_to(root))]:
+        raise ValueError("Stale benchmark manifest: " + path.name)
+
+ns = "http://www.w3.org/2000/svg"
+ET.register_namespace("", ns)
+svg = ET.parse(svg_path)
+labels = svg.findall(f".//{{{ns}}}text")
+if labels:
+    with TTFont(font_path) as font:
+        glyphs, cmap = font.getGlyphSet(), font.getBestCmap()
+        for label in labels:
+            text = label.text
+            scale = float(label.attrib["font-size"]) / font["head"].unitsPerEm
+            names = [cmap[ord(c)] for c in text]
+            width = sum(glyphs[name].width for name in names)
+            anchor = {"start": 0, "middle": 0.5, "end": 1}[label.get("text-anchor", "start")]
+            x = float(label.attrib["x"]) - anchor * width * scale
+            y = float(label.attrib["y"])
+            pen = SVGPathPen(glyphs)
+            for name in names:
+                glyph = glyphs[name]
+                glyph.draw(TransformPen(pen, (scale, 0, 0, -scale, x, y)))
+                x += glyph.width * scale
+            label.tag, label.text = f"{{{ns}}}path", None
+            label.attrib = {"d": pen.getCommands(), "fill": label.attrib["fill"], "aria-label": text}
+    svg.write(svg_path, encoding="utf-8")
+elif b"NotoSansCJKsc-Regular" not in svg_path.read_bytes():
+    raise ValueError("Expected Noto outlines in the Matplotlib chart")
+
+def save(path, obj):
+    path.write_text(json.dumps(obj, ensure_ascii=False, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+
+receipt = json.loads(receipt_path.read_bytes())
+receipt["chartFont"] = {"file": font_path.name, **describe(font_path.read_bytes())}
+save(receipt_path, receipt)
+for path in (svg_path, receipt_path):
+    manifest["files"][str(path.relative_to(root))] = describe(path.read_bytes())
+save(manifest_path, manifest)
+PY
+}
+
+
 ALLOW_SYSTEM_PYTHON="${ALLOW_SYSTEM_PYTHON:-0}"
 
 resolve_python() {
@@ -177,5 +248,6 @@ for skill in "${SKILLS[@]}"; do
   mkdir -p "$out"
   echo "--- Running $skill with $py ---"
   "$py" "$PACK_ROOT/$skill/scripts/benchmark.py" --output "$out" "${solver_args[@]}" > "$out/stdout.json"
+  finish_chart "$out"
   echo "PASS $skill"
 done

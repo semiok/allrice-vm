@@ -164,7 +164,7 @@ def render_svg(rows: list[dict], b_p: float, b_e: float, out_svg: Path) -> None:
             '<line x1="305" y1="55" x2="305" y2="175" stroke="#64748b"/>',
             f'<polyline fill="none" stroke="#059669" stroke-width="2" points="{pts_p}"/>',
             '<text x="20" y="212" font-family="sans-serif" font-size="11" fill="#475569">'
-            "面心立方铝参考值 B₀ = 76.0 GPa（Kittel） · 体积应变 −2% 至 +2%</text>",
+            "面心立方铝参考值 B0 = 76.0 GPa（Kittel） · 体积应变 −2% 至 +2%</text>",
             "</svg>",
             "",
         ]

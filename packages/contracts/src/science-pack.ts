@@ -551,7 +551,7 @@ const materialsScienceCatalog: SciencePackCatalog = {
       license: 'CC BY 4.0 / GPL',
       mode: 'local-ro',
       volumeArtifactId: 'materials-reference',
-      mountSubpath: 'pseudo/sssp',
+      mountSubpath: 'sssp',
       sha256:
         '22815ea7b9baa7bdb47fff94c79a3cedba4cd6cb428c462c74d246418dacc760',
       summary: '固定摘要的 SSSP 赝势与 GPAW 数据，用于 QE 收敛与离线复核。',
@@ -656,7 +656,7 @@ const materialsScienceCatalog: SciencePackCatalog = {
       sha256:
         '0b43f17ad3ebb99a2240693da29fe4f1c724f31e4d347f101c8e59ec2c301d3b',
       summary:
-        '带电荷态与磁矩感知的电池正极材料（如 LiFePO4 / NCM）晶体松弛机器学习势。',
+        '权重已封签，chem-mlip-cpu 待挂载。带电荷态与磁矩感知的电池正极材料（如 LiFePO4 / NCM）晶体松弛机器学习势。',
       aliases: ['CHGNet', 'MLIP', '电荷态', '电池正极', '松弛'],
       recommendedParams: 'device=cpu · fmax=0.05 eV/Å · steps<=50',
       requiresLocalVolume: true,
@@ -970,7 +970,7 @@ export const materialsSciencePackCanonicalDescriptor = {
 
 /** SHA-256 of JSON.stringify(materialsSciencePackCanonicalDescriptor), verified by unit test. */
 export const MATERIALS_SCIENCE_PACK_RELEASE_DIGEST =
-  'sha256:61a94f2e045b93b3f524a841b060f125dc0cc471d0a790c16e69658128775028' as const;
+  'sha256:12343e99d480657f85b414c56c98dd744afe81c44ec0b68f547c1f6c4b56efb8' as const;
 
 export const materialsSciencePackRelease = {
   ...materialsSciencePackCanonicalDescriptor,
