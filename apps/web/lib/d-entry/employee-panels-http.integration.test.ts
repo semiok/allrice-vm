@@ -130,6 +130,7 @@ import { ReferenceSelectionUnavailableError } from '../chatflow/reference-select
 import { GET as listSessions } from '../../app/api/v1/sessions/route';
 import { GET as manageMemory } from '../../app/api/v1/memories/manage/route';
 import { GET as readDetails } from '../../app/api/v1/employee-instances/[id]/content/route';
+import { POST as checkMemory } from '../../app/api/v1/memories/check/route';
 import { POST as clearMemories } from '../../app/api/v1/memories/clear/route';
 import { POST as addMemory } from '../../app/api/v1/memories/route';
 import {
@@ -336,17 +337,19 @@ suite(
                   ? await addMemory(request)
                   : request.method === 'POST' && id === 'clear'
                     ? await clearMemories(request)
-                    : request.method === 'PATCH'
-                      ? await editMemory(request, target)
-                      : request.method === 'DELETE'
-                        ? await deleteMemory(request, target)
-                        : request.method === 'GET' && id === 'manage'
-                          ? await manageMemory(request)
-                          : request.method === 'GET' && operation === 'source'
-                            ? await readMemorySource(request, target)
-                            : request.method === 'GET' && !operation
-                              ? await readMemory(request, target)
-                              : new Response(null, { status: 405 });
+                    : request.method === 'POST' && id === 'check'
+                      ? await checkMemory(request)
+                      : request.method === 'PATCH'
+                        ? await editMemory(request, target)
+                        : request.method === 'DELETE'
+                          ? await deleteMemory(request, target)
+                          : request.method === 'GET' && id === 'manage'
+                            ? await manageMemory(request)
+                            : request.method === 'GET' && operation === 'source'
+                              ? await readMemorySource(request, target)
+                              : request.method === 'GET' && !operation
+                                ? await readMemory(request, target)
+                                : new Response(null, { status: 405 });
               outgoing.writeHead(
                 response.status,
                 Object.fromEntries(response.headers),
@@ -2657,6 +2660,21 @@ suite(
           await button('查看另一员工详情').click();
           await button('员工记忆').click();
           const memoryDialog = page.getByRole('dialog', { name: '员工记忆' });
+          const checkReceipt = async () => {
+            await memoryDialog
+              .getByText('核对记忆操作', { exact: true })
+              .click();
+            await memoryDialog.getByLabel('操作标识').fill(randomUUID());
+            const receipt = page.waitForResponse(
+              (r) => new URL(r.url()).pathname === '/api/v1/memories/check',
+            );
+            await button('核对结果').click();
+            return receipt;
+          };
+          const missing = await checkReceipt();
+          expect(missing.status()).toBe(200);
+          expect(await missing.json()).toEqual({ status: 'unknown' });
+          await memoryDialog.getByText('暂时无法确认操作结果。').waitFor();
           await memoryDialog
             .getByRole('button', { name: /^发布前先复核摘要/ })
             .click();
@@ -2727,6 +2745,13 @@ suite(
           expect(await button('编辑 ' + later.summary).count()).toBe(0);
           expect(await button('编辑 周报先列风险').count()).toBe(0);
           await button('返回员工详情').click();
+          await button('员工记忆').click();
+          await button('编辑 ' + after.summary).waitFor();
+          await f.db`update allrice_employee_instances set archived_at=now() where id=${colleague.id}`;
+          expect((await checkReceipt()).status()).toBe(403);
+          await memoryDialog.waitFor({ state: 'detached' });
+          expect(await button('员工记忆').count()).toBe(0);
+          expect(await page.getByText(after.summary).count()).toBe(0);
           await page
             .getByRole('dialog')
             .getByRole('button', { name: '关闭', exact: true })
