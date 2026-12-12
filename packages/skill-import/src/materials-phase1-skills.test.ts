@@ -185,6 +185,39 @@ function scanSecrets(text: string): string[] {
 }
 
 describe('AllRice 4.2.5 materials-phase1 industry skill pack', () => {
+  it('keeps the ARM64 release runner on the sealed input paths and preserves prior evidence', async () => {
+    const script = join(
+      repositoryRoot,
+      'scripts/run-materials-phase1-arm64-benchmarks.sh',
+    );
+    const runner = await readFile(script, 'utf8');
+    execFileSync('bash', ['-n', script]);
+    for (const path of [
+      'materials-cod/cod_full.parquet',
+      'materials-oqmd/formation-energy.sqlite',
+      'materials-characterization/jdft_3d-9-24-2025.json.zip',
+      'materials-reference/sssp/efficiency/Si.pbe-n-rrkjus_psl.1.0.0.UPF',
+      '/opt/science/chem-qe/bin/pw.x',
+      '/opt/science/chem-lammps/bin/lmp',
+      '/opt/science/chem-mlip-cpu/bin/python',
+    ])
+      expect(runner).toContain(path);
+    expect(runner).not.toMatch(
+      /\/opt\/allrice\/science|ALLOW_SYSTEM_PYTHON|PYTHON_BIN|command -v|rm -rf/u,
+    );
+    expect(runner).toContain(
+      '2c76254f6fc379fddfce0a7e84fb5385bb135d3e399294f6eeb6680d0365b74b',
+    );
+    expect(runner).toContain('sha256sum --check --status');
+    expect(runner).toContain('mkdir "$EVIDENCE_DIR"');
+    const refdb = await readFile(
+      join(packRoot, 'mat-offline-refdb-verify/SKILL.md'),
+      'utf8',
+    );
+    expect(refdb).toContain('标准库增量解码');
+    expect(refdb).not.toContain('必须 `ijson`');
+  });
+
   it('validates pack-manifest.json, DSH rc.2 importer compatibility, AllRice adaptation sections, and resource integrity for all 10 skills', async () => {
     const manifestRaw = await readFile(
       join(packRoot, 'pack-manifest.json'),

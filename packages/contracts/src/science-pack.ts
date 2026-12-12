@@ -565,7 +565,7 @@ const materialsScienceCatalog: SciencePackCatalog = {
       license: 'CC0',
       mode: 'local-ro',
       volumeArtifactId: 'materials-cod',
-      mountSubpath: 'cod-2026-07-06',
+      mountSubpath: 'cod_full.parquet',
       sha256:
         'db87c06a027f9ed6a4280c50e1c4f1ee586dbb2aeb54b556a9b548c46cf1684c',
       summary:
@@ -580,7 +580,7 @@ const materialsScienceCatalog: SciencePackCatalog = {
       license: 'CC BY 4.0',
       mode: 'local-ro',
       volumeArtifactId: 'materials-oqmd',
-      mountSubpath: 'oqmd-1.8',
+      mountSubpath: 'formation-energy.sqlite',
       sha256:
         '0c228fe660f2a441a67e45ce0de0da721d4e46c74395a8143680bde9ac53e395',
       summary:
@@ -595,7 +595,6 @@ const materialsScienceCatalog: SciencePackCatalog = {
       license: 'MIT / 学术公开',
       mode: 'local-ro',
       volumeArtifactId: 'materials-tdb',
-      mountSubpath: 'tdb/al-zn',
       sha256:
         '3f5cbdfa9bd309f49ee527f10219a96aa83a8a4ff338d5281fce94908d8db4e8',
       summary:
@@ -970,7 +969,7 @@ export const materialsSciencePackCanonicalDescriptor = {
 
 /** SHA-256 of JSON.stringify(materialsSciencePackCanonicalDescriptor), verified by unit test. */
 export const MATERIALS_SCIENCE_PACK_RELEASE_DIGEST =
-  'sha256:12343e99d480657f85b414c56c98dd744afe81c44ec0b68f547c1f6c4b56efb8' as const;
+  'sha256:18f90ccb64946505c80ec6f1ccd959b851f6b8e84d2ac1bfd127a020b70e18a1' as const;
 
 export const materialsSciencePackRelease = {
   ...materialsSciencePackCanonicalDescriptor,

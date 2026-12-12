@@ -12,6 +12,8 @@ metadata:
 
 # Quantum ESPRESSO DFT 收敛与基础算例（MAT01）
 
+**当前能力**　chem-qe 待挂载。示例、@ 提及和按名读取都不启动求解器。可读指引、准备输入。用 ASE 准备硅晶胞、核对 SSSP 赝势摘要、写出并读回 SCF 输入。不得报告能量或收敛阈值已达标。 对本地求解请求先说明缺少的卷和未执行的步骤，不执行待挂载求解器或其基准，不用系统程序、模拟数值或其他方法冒充结果。下文求解步骤仅供相应环境正式挂载后使用。
+
 本技能基于 Quantum ESPRESSO（`pw.x`）执行可审计、可复现的平面波第一性原理（DFT）截断能（`ecutwfc` / `ecutrho`）与 k 点网格独立收敛扫描，以及基础单点 SCF 与结构弛豫（`relax` / `vc-relax`）。
 
 通用计算与中文绘图首选 `/opt/science/materials-crystal/crystal/bin/python`。专用 chem 卷待挂载，不承诺求解。

@@ -12,6 +12,22 @@ metadata:
 
 # 机器学习原子势推断与松弛（MACE / CHGNet，MAT08 & MAT10）
 
+**当前能力**　chem-mlip-cpu 待挂载。示例、@ 提及和按名读取都不启动求解器。可读指引、准备输入。用 ASE 准备并读回扩展 XYZ，核对元素、晶胞、周期性与模型要求。权重盘不能证明 MACE 或 CHGNet 已安装，也不能据此声称 CHGNet 检查点可用。 对本地求解请求先说明缺少的卷和未执行的步骤，不执行待挂载求解器或其基准，不用系统程序、模拟数值或其他方法冒充结果。下文求解步骤仅供相应环境正式挂载后使用。
+
+**独立 MatterSim 路径**　用户选择 MatterSim 时，可用 `/opt/science/materials-mattersim/mattersim-cpu/bin/python` 与本地 1M 权重单独计算，如实标注模型、输入和单位。不得用它替代指定的 MACE 或 CHGNet。在当前只读 1.2.2 环境中，启动前另设 `KMP_AFFINITY=disabled OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1`。在导入计算器前用本进程同步日志，避免沙箱中不可用的多进程队列。保留诊断，失败时报告实际错误。
+
+```python
+import sys
+from mattersim.utils import logger_utils as log
+
+log.handlers["console"] = log.logger.add(sys.stdout, filter=log.log_filter, enqueue=False)
+from mattersim.forcefield import MatterSimCalculator
+
+calc = MatterSimCalculator(
+    load_path="/opt/refdata/materials-phase1-models/mattersim-v1.0.0-1M.pth", device="cpu"
+)
+```
+
 本技能整合 **MACE**（MAT08：多体等变通用势推断与微调规范）与 **CHGNet**（MAT10：含磁矩与电荷信息的通用晶体图神经网络势推断与结构松弛），全部面向 Linux ARM64 PyTorch CPU 只读封签权重运行，严禁隐式联网下载未审核权重。
 
 通用计算与中文绘图首选 `/opt/science/materials-crystal/crystal/bin/python`。专用 chem 卷待挂载，不承诺求解。

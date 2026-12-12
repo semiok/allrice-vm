@@ -159,6 +159,19 @@ describe('science-pack contracts', () => {
       volumeArtifactId: 'materials-reference',
       mountSubpath: 'sssp',
     });
+    expect(datasets.find((item) => item.id === 'cod-snapshot')).toMatchObject({
+      volumeArtifactId: 'materials-cod',
+      mountSubpath: 'cod_full.parquet',
+    });
+    expect(
+      datasets.find((item) => item.id === 'oqmd-alexandria'),
+    ).toMatchObject({
+      volumeArtifactId: 'materials-oqmd',
+      mountSubpath: 'formation-energy.sqlite',
+    });
+    expect(
+      datasets.find((item) => item.id === 'materials-tdb'),
+    ).not.toHaveProperty('mountSubpath');
     for (const id of ['mace-mp0-small', 'chgnet']) {
       expect(models.find((item) => item.id === id)?.summary).toContain(
         'chem-mlip-cpu 待挂载',

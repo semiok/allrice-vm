@@ -933,6 +933,26 @@ suite(
           '<skill-resource path="scripts/benchmark.py">',
         );
 
+        const guides = matEntries.filter(({ name }) =>
+          [
+            'mat-qe-dft-convergence',
+            'mat-lammps-elastic-md',
+            'mat-mlip-mace-chgnet',
+          ].includes(name),
+        );
+        expect(guides).toHaveLength(3);
+        for (const { name, revision } of guides) {
+          const request = { kind: 'body', name, revision } as const;
+          const guide = await accountSource.read(request, signal);
+          expect(guide).toMatchObject({
+            kind: 'body',
+            content: expect.stringContaining('可读指引、准备输入'),
+          });
+          expect(await nonAccountSource.read(request, signal)).toEqual({
+            kind: 'unavailable',
+          });
+        }
+
         // Non-account source never exposes account industry skills.
         const nonAccountCatalog = await nonAccountSource.read(
           { kind: 'list' },
@@ -973,6 +993,12 @@ suite(
             signal,
           ),
         ).toEqual({ kind: 'unavailable' });
+
+        for (const { name, revision } of guides) {
+          expect(
+            await accountSource.read({ kind: 'body', name, revision }, signal),
+          ).toEqual({ kind: 'unavailable' });
+        }
 
         // Colleague still has all 10 mat-* skills.
         const colleagueCatalog = await otherEmployeeSource.read(

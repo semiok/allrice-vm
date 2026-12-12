@@ -266,6 +266,32 @@ describe('industry-pack-skills (4.2.5 materials-phase1)', () => {
       );
       expect(loaded?.content).toContain('def main()');
 
+      // Pending solver dependencies still allow reading guidance by name.
+      for (const [name, dependency, input] of [
+        ['mat-qe-dft-convergence', 'chem-qe', 'SCF 输入'],
+        ['mat-lammps-elastic-md', 'chem-lammps 和 chem-eam', 'LAMMPS 结构文件'],
+        ['mat-mlip-mace-chgnet', 'chem-mlip-cpu', '扩展 XYZ'],
+      ] as const) {
+        const skill = await providerControl.run(
+          scope,
+          signal,
+          () => ctx.skills.get(name, { cwd: '/work', signal }),
+          false,
+        );
+        expect(skill?.content).toContain(`${dependency} 待挂载`);
+        expect(skill?.content).toContain('不执行待挂载求解器或其基准');
+        expect(skill?.content).toContain(input);
+        if (name === 'mat-mlip-mace-chgnet') {
+          expect(skill?.content).toContain(
+            '/opt/science/materials-mattersim/mattersim-cpu/bin/python',
+          );
+          expect(skill?.content).toContain(
+            '/opt/refdata/materials-phase1-models/mattersim-v1.0.0-1M.pth',
+          );
+          expect(skill?.content).toContain('不得用它替代指定的 MACE 或 CHGNet');
+        }
+      }
+
       // 3. Disabling pack + sending skills-changed invalidates DSH cache -> ZERO mat-* skills leaked!
       packEnabled = false;
       client.receive({ type: 'skills-changed' });

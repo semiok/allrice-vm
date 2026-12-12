@@ -138,7 +138,7 @@ export async function buildScienceDataVolume(manifest, output, sizeMiB) {
       const inode = run('debugfs', '-R', 'stat ' + path, image);
       if (
         !inode.includes('Type: ' + type) ||
-        !inode.includes('Mode:  ' + mode) ||
+        /\bMode:\s+(\d+)\b/u.exec(inode)?.[1] !== mode ||
         !/^User:\s+0\s+Group:\s+0\b/m.test(inode)
       )
         throw Error('Unexpected ext4 inode: ' + path);

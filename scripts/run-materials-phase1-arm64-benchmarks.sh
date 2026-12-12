@@ -8,24 +8,11 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PACK_ROOT="$REPO_ROOT/skills/industry/materials-phase1"
 EVIDENCE_DIR="${1:-${EVIDENCE_DIR:-$REPO_ROOT/.local/materials-phase1-evidence}}"
-EXT4_ROOT="${SCIENCE_PACKS_ROOT:-/mnt/allrice-science-packs}"
 SKIP_UNMOUNTED_SOLVERS="${SKIP_UNMOUNTED_SOLVERS:-0}"
 
 echo "=== AllRice 4.2.5 Materials Phase 1 ARM64 Benchmark Runner ==="
 echo "PACK_ROOT=$PACK_ROOT"
 echo "EVIDENCE_DIR=$EVIDENCE_DIR"
-echo "EXT4_ROOT=$EXT4_ROOT"
-
-if [[ -f "$EXT4_ROOT/M1-MANIFEST.json" ]]; then
-  echo "Detected sealed pack manifest: $EXT4_ROOT/M1-MANIFEST.json"
-  ls -lh "$EXT4_ROOT/images/" 2>/dev/null || true
-elif [[ -f "$EXT4_ROOT/M5-COPY-MANIFEST.json" ]]; then
-  echo "Detected M5 copy manifest: $EXT4_ROOT/M5-COPY-MANIFEST.json"
-  ls -lh "$EXT4_ROOT/images/" 2>/dev/null || true
-else
-  echo "Notice: sealed pack manifest not present under $EXT4_ROOT (set SCIENCE_PACKS_ROOT if packs are mounted elsewhere)."
-fi
-
 if [[ "${INSIDE_LINUX_ARM64:-0}" != "1" ]]; then
   echo "Refusing host execution: run inside an isolated linux/arm64 VM/container with INSIDE_LINUX_ARM64=1."
   exit 0
@@ -37,8 +24,6 @@ if [[ "$SYS" != "Linux" || "$ARCH" != "aarch64" ]]; then
   echo "ERROR: Expected Linux aarch64, got $SYS $ARCH" >&2
   exit 1
 fi
-
-mkdir -p "$EVIDENCE_DIR"
 
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}"
 export OPENBLAS_NUM_THREADS="${OPENBLAS_NUM_THREADS:-1}"
@@ -53,6 +38,12 @@ font=/opt/refdata/materials-fonts/NotoSansCJKsc-Regular.otf
 crystal=/opt/science/materials-crystal/crystal/bin/python
 if [[ ! -r "$font" || ! -x "$crystal" ]]; then
   echo "ERROR: release benchmarks require $font and $crystal" >&2
+  exit 1
+fi
+
+font_sha256=2c76254f6fc379fddfce0a7e84fb5385bb135d3e399294f6eeb6680d0365b74b
+if ! printf '%s  %s\n' "$font_sha256" "$font" | sha256sum --check --status; then
+  echo "ERROR: unexpected SHA-256 for $font" >&2
   exit 1
 fi
 
@@ -109,6 +100,12 @@ def save(path, obj):
     path.write_text(json.dumps(obj, ensure_ascii=False, sort_keys=True, indent=2) + "\n", encoding="utf-8")
 
 receipt = json.loads(receipt_path.read_bytes())
+source = receipt["dataSource"]
+analytical = root.name in {"mat-ase-structures", "mat-pymatgen-analysis"}
+if receipt["status"] != "pass" or (
+    source != "standard-analytical-crystal" if analytical else source.split("+")[0] != "sealed-refdata"
+):
+    raise ValueError(f"Unexpected benchmark receipt for {root.name}: {source}")
 receipt["chartFont"] = {"file": font_path.name, **describe(font_path.read_bytes())}
 save(receipt_path, receipt)
 for path in (svg_path, receipt_path):
@@ -117,26 +114,23 @@ save(manifest_path, manifest)
 PY
 }
 
-
-ALLOW_SYSTEM_PYTHON="${ALLOW_SYSTEM_PYTHON:-0}"
-
-resolve_python() {
-  for candidate in "$@"; do
-    if [[ -x "$candidate" ]]; then
-      echo "$candidate"
-      return 0
-    fi
-  done
-  if [[ "$ALLOW_SYSTEM_PYTHON" == "1" || -n "${PYTHON_BIN:-}" ]]; then
-    local fallback="${PYTHON_BIN:-python3}"
-    if [[ -x "$fallback" ]] || command -v "$fallback" >/dev/null 2>&1; then
-      echo "$fallback"
-      return 0
-    fi
+# A release run must not inherit old receipts, solver paths or fixture data.
+mkdir -p "$(dirname "$EVIDENCE_DIR")"
+mkdir "$EVIDENCE_DIR"
+for input in \
+  materials-reference/sssp/efficiency/Si.pbe-n-rrkjus_psl.1.0.0.UPF \
+  materials-phase1-models/2023-12-10-mace-128-L0_energy_epoch-249.model \
+  materials-cod/cod_full.parquet materials-oqmd/formation-energy.sqlite \
+  materials-characterization/jdft_3d-9-24-2025.json.zip \
+  materials-alexandria/alexandria_00000.json.bz2 \
+  materials-powder-xrd/{Amethyst,Graphite,Calcite}.dat \
+  materials-tdb/{AlZn-00Mat,AlZn-20Din-3g}.tdb \
+  materials-raman-sers/ILSdata.csv materials-eis-example/exampleData.csv; do
+  if [[ ! -f "/opt/refdata/$input" || ! -s "/opt/refdata/$input" ]]; then
+    echo "ERROR: missing sealed input /opt/refdata/$input" >&2
+    exit 1
   fi
-  echo "ERROR: No sealed Python executable found in candidates: $*" >&2
-  return 1
-}
+done
 
 SKILLS=(
   "mat-ase-structures"
@@ -154,98 +148,51 @@ SKILLS=(
 for skill in "${SKILLS[@]}"; do
   out="$EVIDENCE_DIR/$skill"
   solver_args=()
+  py="$crystal"
+  pending=()
   case "$skill" in
-    mat-ase-structures|mat-pymatgen-analysis)
-      py="$(resolve_python \
-        /opt/science/materials-crystal/crystal/bin/python \
-        /opt/allrice/science/envs/materials/test-crystal-20261130/crystal/bin/python)"
-      ;;
     mat-qe-dft-convergence)
-      if [[ "$SKIP_UNMOUNTED_SOLVERS" == "1" ]] \
-        && [[ ! -x /opt/science/chem-qe/bin/pw.x ]] \
-        && [[ ! -x /opt/allrice/science/envs/chem/test-native-20261130/qe/bin/pw.x ]] \
-        && ! command -v pw.x >/dev/null 2>&1; then
-        echo "SKIP $skill (pw.x / /opt/science/chem-qe not mounted)"
-        continue
-      fi
-      if [[ ! -x /opt/science/chem-qe/bin/pw.x ]]; then
-        solver=/opt/allrice/science/envs/chem/test-native-20261130/qe/bin/pw.x
-        if [[ -x "$solver" ]]; then solver_args=(--solver "$solver"); fi
-      fi
-      if [[ ! -f /opt/refdata/materials-reference/sssp/efficiency/Si.pbe-n-rrkjus_psl.1.0.0.UPF ]]; then
-        for ref in /opt/refdata/materials/sssp/efficiency /opt/refdata/materials-sssp; do
-          if [[ -f "$ref/Si.pbe-n-rrkjus_psl.1.0.0.UPF" ]]; then solver_args+=(--refdata "$ref"); break; fi
-        done
-      fi
-      py="$(resolve_python \
-        /opt/science/chem-qe/bin/python \
-        /opt/science/materials-crystal/crystal/bin/python \
-        /opt/allrice/science/envs/chem/test-native-20261130/qe/bin/python)"
+      solver=/opt/science/chem-qe/bin/pw.x
+      [[ -x "$solver" ]] || pending+=(chem-qe)
+      solver_args=(--solver "$solver")
       ;;
     mat-lammps-elastic-md)
-      if [[ "$SKIP_UNMOUNTED_SOLVERS" == "1" ]] \
-        && [[ ! -x /opt/science/chem-lammps/bin/lmp ]] \
-        && [[ ! -x /opt/science/chem-lammps/bin/lammps ]] \
-        && [[ ! -x /opt/allrice/science/envs/chem/test-native-20261130/lammps/bin/lmp ]] \
-        && [[ ! -x /opt/allrice/science/envs/chem/test-native-20261130/lammps/bin/lammps ]] \
-        && ! command -v lmp >/dev/null 2>&1 \
-        && ! command -v lammps >/dev/null 2>&1; then
-        echo "SKIP $skill (lmp / /opt/science/chem-lammps not mounted)"
-        continue
+      solver=/opt/science/chem-lammps/bin/lmp
+      if [[ ! -x "$solver" ]]; then solver=/opt/science/chem-lammps/bin/lammps; fi
+      [[ -x "$solver" ]] || pending+=(chem-lammps)
+      if [[ ! -f /opt/refdata/chem-eam/Al99.eam.alloy && ! -f /opt/refdata/chem-eam/Al_mm.eam.fs && ! -f /opt/refdata/chem-eam/Al_jnp.eam ]]; then
+        pending+=(chem-eam)
       fi
-      if [[ ! -x /opt/science/chem-lammps/bin/lmp && ! -x /opt/science/chem-lammps/bin/lammps ]]; then
-        for solver in /opt/allrice/science/envs/chem/test-native-20261130/lammps/bin/lmp /opt/allrice/science/envs/chem/test-native-20261130/lammps/bin/lammps; do
-          if [[ -x "$solver" ]]; then solver_args=(--solver "$solver"); break; fi
-        done
-      fi
-      py="$(resolve_python \
-        /opt/science/chem-lammps/bin/python \
-        /opt/science/materials-crystal/crystal/bin/python \
-        /opt/allrice/science/envs/chem/test-native-20261130/lammps/bin/python)"
+      solver_args=(--solver "$solver")
       ;;
     mat-mlip-mace-chgnet)
-      if [[ "$SKIP_UNMOUNTED_SOLVERS" == "1" ]]; then
-        py="$(resolve_python \
-          /opt/science/chem-mlip-cpu/bin/python \
-          /opt/allrice/science/envs/chem/test-ml-20261130/mlip-cpu/bin/python 2>/dev/null || true)"
-        if [[ -z "$py" ]] || ! "$py" -c "import mace, chgnet" >/dev/null 2>&1; then
-          echo "SKIP $skill (mace/chgnet not installed; mount /opt/science/chem-mlip-cpu)"
-          continue
-        fi
-      else
-        py="$(resolve_python \
-          /opt/science/chem-mlip-cpu/bin/python \
-          /opt/allrice/science/envs/chem/test-ml-20261130/mlip-cpu/bin/python)"
-      fi
+      py=/opt/science/chem-mlip-cpu/bin/python
+      [[ -x "$py" ]] || pending+=(chem-mlip-cpu)
       ;;
     mat-xrd-phase-rietveld)
-      py="$(resolve_python \
-        /opt/science/materials-characterization-env/diffraction/bin/python \
-        /opt/allrice/science/envs/materials/test-characterization-arm64-20261130/diffraction/bin/python)"
-      ;;
+      py=/opt/science/materials-characterization-env/diffraction/bin/python ;;
     mat-pycalphad-phase-diagram)
-      py="$(resolve_python \
-        /opt/science/materials-phase-equilibrium/phase-equilibrium-portable/bin/python \
-        /opt/allrice/science/envs/materials/test-phase-arm64-20261130/phase-equilibrium-portable/bin/python)"
-      ;;
+      py=/opt/science/materials-phase-equilibrium/phase-equilibrium-portable/bin/python ;;
     mat-offline-refdb-verify)
-      py="$(resolve_python \
-        /opt/science/materials-cod-query/cod-query/bin/python \
-        /opt/allrice/science/envs/materials/test-cod-query-20261130/cod-query/bin/python)"
-      ;;
+      py=/opt/science/materials-cod-query/cod-query/bin/python ;;
     mat-raman-spectroscopy)
-      py="$(resolve_python \
-        /opt/science/materials-characterization-env/spectra/bin/python \
-        /opt/allrice/science/envs/materials/test-characterization-arm64-20261130/spectra/bin/python)"
-      ;;
+      py=/opt/science/materials-characterization-env/spectra/bin/python ;;
     mat-eis-impedance-fit)
-      py="$(resolve_python \
-        /opt/science/materials-phase1-native/electrochemical-impedance/bin/python \
-        /opt/allrice/science/envs/materials/test-phase1-native-verified-arm64-20261201/electrochemical-impedance/bin/python)"
-      ;;
+      py=/opt/science/materials-phase1-native/electrochemical-impedance/bin/python ;;
   esac
-  rm -rf "$out"
-  mkdir -p "$out"
+  if (( ${#pending[@]} )); then
+    if [[ "$SKIP_UNMOUNTED_SOLVERS" == "1" ]]; then
+      echo "SKIP $skill (pending: ${pending[*]})"
+      continue
+    fi
+    echo "ERROR: $skill requires ${pending[*]}" >&2
+    exit 1
+  fi
+  if [[ ! -x "$py" ]]; then
+    echo "ERROR: missing sealed interpreter $py" >&2
+    exit 1
+  fi
+  mkdir "$out"
   echo "--- Running $skill with $py ---"
   "$py" "$PACK_ROOT/$skill/scripts/benchmark.py" --output "$out" "${solver_args[@]}" > "$out/stdout.json"
   finish_chart "$out"
